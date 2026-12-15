@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hangar mockups · gallery</title>
+<link rel="icon" href="favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="views.css">
+<style>
+  html, body { height: auto; overflow: auto; }
+  .gal { max-width: 1360px; margin: 0 auto; padding: 28px 24px 60px; display: flex; flex-direction: column; gap: 22px; }
+  .gal header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .gal header h1 { margin: 0; font-size: 18px; }
+  .gal header .r { margin-left: auto; display: flex; gap: 8px; }
+  .gv { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; padding: 14px 16px; }
+  .gs { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .gs .th { aspect-ratio: 16 / 10; border: 1px solid var(--line-soft); border-radius: 8px; overflow: hidden; background: var(--panel-2); display: grid; place-items: center; color: var(--faint); font-size: var(--fs-sm); }
+  .gs .th img { width: 100%; height: 100%; object-fit: cover; object-position: top left; display: block; }
+  .gs b { font-weight: 500; }
+  .gs .links { display: flex; gap: 10px; font-size: var(--fs-sm); flex-wrap: wrap; }
+  .gs .links a { color: var(--text-2); text-decoration: underline; text-decoration-color: var(--line-strong); }
+  .gs .nw { font-size: var(--fs-sm); color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="gal" id="gal"></div>
+<script type="module">
+  import { loadViews, card, html, v } from "./mock.js";
+  const theme = new URLSearchParams(location.search).get("theme") || "dark";
+  document.documentElement.dataset.theme = theme;
+  const other = theme === "light" ? "dark" : "light";
+  const q = (o) => new URLSearchParams(o).toString();
+  const VIEWS = await loadViews();
+  let total = 0;
+  const cards = Object.values(VIEWS).map((pg) => {
+    const items = Object.entries(pg.states).map(([key, st]) => {
+      total++;
+      const p = { view: pg.name, state: key };
+      const shot = `shots/${pg.name}-${key}-${theme}.png`;
+      const narrow = (st.shape || pg.shape || "split") === "split" ? html` · <a href="shots/${pg.name}-${key}-${theme}-1000.png">1000px</a>` : "";
+      return html`<div class="gs"><a class="th" href="index.html?${q({ ...p, theme })}"><img src="${shot}" alt="" onerror="this.replaceWith('not rendered yet')"></a>
+        <b>${st.label || key}</b>
+        <div class="links"><a href="index.html?${q({ ...p, theme })}">open ${theme}</a><a href="index.html?${q({ ...p, theme: other })}">${other}</a><a href="${shot}">png</a>${narrow}</div>
+        ${st.covers && st.covers.length ? html`<div class="nw">covers: ${st.covers.join(" · ")}</div>` : ""}</div>`;
+    });
+    return card({ icon: pg.icon || "", title: pg.label, aside: pg.summary || "", right: `${Object.keys(pg.states).length} screens`, body: html`<div class="gv">${items}</div>` });
+  });
+  document.getElementById("gal").innerHTML = v(html`<header><h1>Hangar console · design mockups</h1><span class="muted">${Object.keys(VIEWS).length} pages · ${total} screens · sample data</span><span class="r"><a class="btn" href="gallery.html?theme=${other}">${other} theme</a><a class="btn" href="viewer.html">Viewer</a><a class="btn" href="index.html?view=system&theme=${theme}">Design system</a></span></header>${cards}`);
+</script>
+</body>
+</html>

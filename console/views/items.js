@@ -1,0 +1,102 @@
+import {
+  view, layout, top, html, raw, v, ic, row, stats, tabs, dhead, head, card, kv, grid, btn, ibtn, input, select, empty, skelRows, skelDetail,
+  pri, own, itemStatus, lnk, meta, chip, PRIORITIES, OWNERS, ITEM_STATUSES, label, keys, dialog, dialogActions, toasts,
+} from "../mock.js";
+import { ITEMS } from "../data.js";
+
+const TABS = [["Mine", "mine"], ["Claude", "claude"], ["Waiting", "waiting"], ["All open", "open"], ["Resolved", "resolved"]];
+const OPEN = (i) => !["done", "dropped"].includes(i.status);
+const FILTER = {
+  mine: (i) => i.owner === "me" && OPEN(i),
+  claude: (i) => i.owner === "claude" && OPEN(i),
+  waiting: (i) => i.owner === "someone" && OPEN(i),
+  open: OPEN,
+  resolved: (i) => !OPEN(i),
+};
+
+function rowFor(i, on, kb) {
+  const resolved = !OPEN(i);
+  const lead = html`<button type="button" class="lead-btn" title="${resolved ? "Reopen" : "Mark done (d)"}">${ic(i.status === "dropped" ? "x" : "check")}</button>`;
+  const facts = [pri(i.priority), own(i.owner), i.status !== "open" ? label(i.status) : "", i.triaging ? "triaging…" : "", ...i.tags.slice(0, 3).map((t) => `#${t}`)];
+  const r = row(lead, html`<a href="#">${i.title}</a>`, i.due ? html`<span class="${i.due.includes("late") ? "bad" : ""}">${i.due}</span>` : i.age, meta(facts.filter(Boolean)), { on, id: i.id });
+  return raw(v(r).replace('class="row', `class="row item${resolved ? " done" : ""}${i.status === "dropped" ? " dropped" : ""}${kb ? " kb" : ""}`));
+}
+
+function listPane(tab, { sel = "", kb = "", q = "", priority = "", tag = "", items = null, triaging = "" } = {}) {
+  let rows = (items || ITEMS).filter(FILTER[tab]).map((i) => (i.id === triaging ? { ...i, triaging: true } : i));
+  if (priority) rows = rows.filter((i) => i.priority === priority);
+  if (tag) rows = rows.filter((i) => i.tags.includes(tag));
+  if (q) rows = rows.filter((i) => i.title.toLowerCase().includes(q.toLowerCase()));
+  const counts = PRIORITIES.map((p) => rows.filter((i) => i.priority === p).length);
+  const msg = { mine: "Nothing on your plate.", claude: "Nothing waiting for Claude.", waiting: "Not waiting on anyone.", open: "No open action items.", resolved: "Nothing resolved yet." }[tab];
+  return html`
+    <div class="list-top">${tabs(TABS.map(([l, k]) => [l, null, k]), tab, ibtn("plus", { title: "Capture an item (c)" }), { hrefFor: () => "#" })}
+      ${stats(PRIORITIES.map((p, n) => [label(p), counts[n], p === "required" && counts[n] ? "bad" : "", p]), PRIORITIES.indexOf(priority))}</div>
+    <div class="list-search">${input(q, { ph: "Search titles and detail", icon: "search", type: "search" })}${tag ? html`<div class="active-f" style="margin-top:8px">${chip(`#${tag}`, "x")}</div>` : ""}</div>
+    <div class="rows" role="list">${rows.length ? rows.map((i) => rowFor(i, i.id === sel, i.id === kb)) : empty(q || tag || priority ? "No items match." : msg, q || tag || priority ? "Clear the search or the filter." : tab === "resolved" ? "" : "Capture one with c, or let an automation propose them.", { icon: "todo" })}</div>
+    ${keys([["j k", "move"], ["d", "done"], ["s", "next status"], ["1 2 3", "priority"], ["x", "drop"], ["t", "triage"]])}`;
+}
+
+const TRIAGE = {
+  done: html`<div><span class="muted">Triaged by Claude (85% sure): you are the voter of record and only you can run the RC check on your machine.</span></div>`,
+  pending: html`<div><span class="muted">${ic("sparkle")} Claude is triaging…</span></div>`,
+  failed: html`<div><span class="bad">Triage failed: claude exited 1 (not logged in). Set owner and priority yourself, or retry with t.</span></div>`,
+};
+
+function detailPane(i, { triage = "done" } = {}) {
+  const seg = (vals, cur, key) => html`<span class="seg" role="group">${vals.map((s, n) => html`<span class="${s === cur ? "on" : ""}" role="button" title="${key === "priority" ? n + 1 : ""}">${label(s)}</span>`)}</span>`;
+  const prompt = "Re-run the RC verification for lumen 3.2.0rc2 with JAVA_HOME pointing at Temurin 21. Use the rc-verification skill; report only what differs from the Java 17 run.";
+  return html`
+    ${dhead(html`<span class="chipset">${btn("Edit", { icon: "edit", cls: "sm", kbd: "e" })}${btn("Triage", { icon: "sparkle", cls: "sm", kbd: "t" })}</span>`,
+      html`${btn("Source", { icon: "ext", cls: "sm", kbd: "o" })}${btn("Drop", { icon: "x", cls: "sm", kbd: "x" })}${btn("", { icon: "trash", cls: "sm quiet", title: "Delete" })}`,
+      { href: "#", label: "Items" })}
+    ${head(i.title, [pri(i.priority), own(i.owner), itemStatus(i.status), i.due || "", `created ${i.age || "3h"} ago`])}
+    ${TRIAGE[triage]}
+    ${card({ title: "Status and priority", body: html`<div class="pad chipset">${seg(ITEM_STATUSES, i.status, "status")}${seg(PRIORITIES, i.priority, "priority")}${i.status === "blocked" ? html`<span class="muted">blocked on the release manager's reply</span>` : ""}</div>` })}
+    ${card({ title: "Owner, due date and tags", body: grid(3, [
+      kv("Owner", select(OWNERS.map((o) => [o, { me: "Me", claude: "Claude", automation: "An automation", someone: "Someone else" }[o]]), i.owner)),
+      kv("Due", html`<input class="input" type="date" value="2026-12-15">`),
+      kv("Tags", html`<span class="chipset">${i.tags.map((t) => html`<a class="chip" href="#">#${t}</a>`)}${input("", { ph: "add ↵" })}</span>`),
+    ]) })}
+    ${card({ title: "Detail", body: html`<div class="md"><p>The run passed on Java 17. The 3.2.0 release notes say Java 21 is now supported for the Java SDK, and nobody on the thread has checked it yet.</p></div>` })}
+    ${card({ icon: "user", title: "How to do it", body: html`<div class="md"><ol><li>Install Temurin 21: <code>brew install --cask temurin@21</code></li><li>Re-run step 5 of the runbook with <code>JAVA_HOME</code> set.</li><li>Add the result to the vote draft.</li></ol></div>` })}
+    ${card({ icon: "terminal", title: "Prompt for Claude", right: btn("Copy as a claude command", { icon: "copy", cls: "sm" }), body: html`<div class="code box" style="margin:12px 16px;white-space:pre-wrap">${prompt}</div>` })}
+    ${card({ title: "Where it came from", body: grid(3, [kv("Run", lnk("open the run", "#")), kv("Automation", lnk(i.auto, "#")), kv("Source", lnk("lists.example.org/thread/7k2…", "#"))]) })}`;
+}
+
+function page(tab, opts = {}) {
+  const i = ITEMS.find((x) => x.id === opts.sel);
+  top(i ? ["Work", "Action items", i.title] : ["Work", "Action items"]);
+  const { list, detail } = layout("split", { sel: !!i });
+  list(listPane(tab, opts));
+  detail(i ? detailPane(i, opts) : empty("Select an item", "Or press c to capture a new one.", { icon: "todo" }));
+}
+
+const BLOCKED = () => dialog("What is it blocked on?", input("The release manager's reply", { name: "blocked_on", ph: "A maintainer's reply, a release, …" }), dialogActions("Mark blocked"), { icon: "pause" });
+
+view("items", {
+  label: "Action items", icon: "todo", nav: "items", summary: "Everything someone has to do: from runs, or captured by hand. Keyboard-first.",
+  states: {
+    mine: { label: "Mine", covers: ["GET /items?owner=me", "priority stats", "check to complete"], render: () => page("mine", { kb: "i3" }) },
+    selected: { label: "Item open", sel: true, covers: ["status and priority segments", "owner, due, tags", "how", "prompt"], render: () => page("mine", { sel: "i3" }) },
+    triaging: { label: "Captured, Claude triaging", sel: true, covers: ["POST /items/capture", "triage pending"], render: () => { const items = [{ id: "c1", priority: "recommended", owner: "me", status: "open", title: "Tell the release manager the NOTICE fix is merged", age: "0s", tags: [], auto: "—" }, ...ITEMS]; top(["Work", "Action items", items[0].title]); const { list, detail } = layout("split", { sel: true }); list(listPane("mine", { sel: "c1", items, triaging: "c1" })); detail(detailPane(items[0], { triage: "pending" })); toasts([["Captured; Claude is triaging it", "ok", "Open"]]); } },
+    "triage-failed": { label: "Triage failed", sel: true, render: () => page("mine", { sel: "i6", triage: "failed" }) },
+    filtered: { label: "Filtered: required, #lumen, search", covers: ["stat filter", "tag chip", "search"], render: () => page("open", { priority: "required", tag: "lumen", q: "rc" }) },
+    "no-match": { label: "Filter matches nothing", render: () => page("mine", { q: "kubernetes" }) },
+    claude: { label: "Claude's items", render: () => page("claude", { kb: "i7" }) },
+    waiting: { label: "Waiting on someone", render: () => page("waiting", {}) },
+    resolved: { label: "Resolved", covers: ["done and dropped", "reopen"], render: () => page("resolved", {}) },
+    blocked: { label: "Mark blocked (b)", sel: true, covers: ["blocked_on"], render: () => { page("mine", { sel: "i4" }); BLOCKED(); } },
+    drop: { label: "Drop (x), reason required", sel: true, render: () => { page("mine", { sel: "i6" }); dialog("Drop this item?", html`<div>Dropping records that you decided not to do it. Say why, for later.</div>${input("", { name: "reason", ph: "Reported upstream already, not worth it, …" })}`, dialogActions("Drop", { kind: "danger" }), { icon: "x" }); } },
+    edit: { label: "Edit (e)", sel: true, covers: ["title", "detail", "how", "prompt", "source link"], render: () => { page("mine", { sel: "i3" }); dialog("Edit item", html`<div class="form one" style="padding:0">
+        <div class="field"><label>Title</label>${input("Re-run the RC check on Java 21 before voting")}</div>
+        <div class="field"><label>Detail</label><textarea class="area sans" rows="4">The run passed on Java 17. The 3.2.0 release notes say Java 21 is now supported for the Java SDK.</textarea></div>
+        <div class="field"><label>How (for a person)</label><textarea class="area sans" rows="3">1. Install Temurin 21\n2. Re-run step 5 with JAVA_HOME set</textarea></div>
+        <div class="field"><label>Prompt (for Claude)</label><textarea class="area sans" rows="3">Re-run the RC verification for lumen 3.2.0rc2 with JAVA_HOME pointing at Temurin 21.</textarea></div>
+        <div class="field"><label>Source link</label>${input("https://lists.example.org/thread/7k2…")}</div></div>`, dialogActions("Save"), { icon: "edit", wide: true }); } },
+    delete: { label: "Delete confirmation", sel: true, render: () => { page("mine", { sel: "i6" }); dialog("Delete this item?", html`<div>It is removed for good. To keep a record, drop it instead.</div>`, dialogActions("Delete", { kind: "danger" }), { icon: "alert" }); } },
+    done: { label: "Marked done (d)", covers: ["toast", "row leaves the tab"], render: () => { page("mine", { kb: "i4", items: ITEMS.filter((x) => x.id !== "i3") }); toasts([["Done"]]); } },
+    empty: { label: "Empty", badges: { items: 0 }, render: () => page("mine", { items: [] }) },
+    loading: { label: "Loading", render: () => { top(["Work", "Action items"]); const { list, detail } = layout("split", { sel: true }); list(html`<div class="rows">${skelRows(6)}</div>`); detail(skelDetail(3)); } },
+  },
+});

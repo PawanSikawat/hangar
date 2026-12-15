@@ -1,0 +1,120 @@
+/* Page-level styles for Hangar's views. Tokens only; anything reusable lives in
+   styles.css. */
+
+/* ---- vocabulary chips: priority, owner, status ---- */
+.pri { display: inline-flex; align-items: center; gap: 5px; font-size: var(--fs-sm); color: var(--text-2); white-space: nowrap; }
+.pri::before { content: ""; width: 7px; height: 7px; border-radius: 2px; background: var(--faint); }
+.pri.required::before { background: var(--bad); }
+.pri.recommended::before { background: var(--warn); }
+.pri.optional::before { background: var(--line-strong); }
+.own { font-size: var(--fs-sm); color: var(--muted); white-space: nowrap; }
+.st { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-sm); color: var(--text-2); white-space: nowrap; }
+.st .ring { margin-top: 0; width: 11px; height: 11px; }
+button.chipbtn { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--panel); color: var(--text-2); font-size: var(--fs-sm); cursor: pointer; }
+button.chipbtn:hover { border-color: var(--line-strong); color: var(--text); }
+.chipset { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+/* ---- item rows: a check button before the ring ---- */
+.row.item { grid-template-columns: 18px minmax(0, 1fr) auto; }
+.row.item.done .t { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--line-strong); }
+.row .lead-btn { width: 16px; height: 16px; border-radius: 50%; border: 1.5px solid var(--line-strong); margin-top: 2px; display: grid; place-items: center; color: transparent; background: transparent; padding: 0; cursor: pointer; }
+.row .lead-btn:hover { border-color: var(--ok); color: var(--ok); }
+.row .lead-btn svg.i { width: 10px; height: 10px; stroke-width: 2.4; }
+.row.item.done .lead-btn { background: var(--ok); border-color: var(--ok); color: var(--panel); }
+.row .meta .pri, .row .meta .own { font-size: inherit; }
+
+/* ---- key hints under lists ---- */
+.keys { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--faint); font-size: var(--fs-xs); padding: 4px 2px 0; }
+.keys kbd { margin-right: 3px; }
+
+/* ---- markdown bodies ---- */
+.md { padding: 14px 16px; color: var(--text-2); line-height: 1.6; max-width: 880px; }
+.md > * + * { margin-top: 10px; }
+.md h1, .md h2, .md h3, .md h4 { color: var(--text); font-weight: 600; letter-spacing: -.01em; white-space: normal; overflow: visible; }
+.md h1 { font-size: 17px; margin-top: 4px; } .md h2 { font-size: 15px; } .md h3, .md h4 { font-size: 13.5px; }
+.md ul, .md ol { padding-left: 20px; }
+.md li + li { margin-top: 3px; }
+.md pre { font: var(--fs-sm)/1.6 var(--mono); background: var(--panel-2); border: 1px solid var(--line-soft); border-radius: var(--r); padding: 10px 12px; overflow: auto; white-space: pre; }
+.md code { font-size: 12px; }
+.md pre code { background: none; border: 0; padding: 0; }
+.md a { text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 2px; }
+.md blockquote { border-left: 3px solid var(--line-strong); padding-left: 12px; color: var(--muted); }
+
+/* ---- the run transcript ---- */
+.tx { display: flex; flex-direction: column; }
+.tx .ln { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 10px; padding: 7px 16px; border-top: 1px solid var(--line-soft); font-size: 12.5px; }
+.tx .ln:first-child { border-top: 0; }
+.tx .k { color: var(--muted); font-size: var(--fs-sm); white-space: nowrap; }
+.tx .k.tool { color: var(--info); } .tx .k.res { color: var(--ok); } .tx .k.err { color: var(--bad); }
+.tx .v { color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.tx .v.mono { font: var(--fs-sm)/1.55 var(--mono); }
+.tx .v .clip { color: var(--faint); }
+
+/* ---- drafts ---- */
+.draft-body { width: 100%; min-height: 220px; font: var(--fs)/1.6 var(--sans); padding: 12px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); color: var(--text); resize: vertical; white-space: pre-wrap; }
+.draft-body:focus { outline: none; border-color: var(--muted); }
+.draft-text { padding: 12px 16px; white-space: pre-wrap; color: var(--text-2); line-height: 1.6; }
+
+/* ---- health checks ---- */
+.checks { display: flex; flex-direction: column; }
+.check-row { display: grid; grid-template-columns: 18px minmax(140px, 220px) minmax(0, 1fr); gap: 4px 10px; padding: 9px 16px; border-top: 1px solid var(--line-soft); align-items: start; }
+.check-row:first-child { border-top: 0; }
+.check-row .ring { margin-top: 3px; }
+.check-row .lab { color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.check-row .lab small { display: block; color: var(--faint); font-size: var(--fs-xs); }
+.check-row .det { color: var(--text-2); overflow-wrap: anywhere; }
+.check-row .fix { grid-column: 3; color: var(--muted); font-size: var(--fs-sm); }
+.check-row .fix code { user-select: all; }
+
+/* ---- lists of linked definitions inside cards ---- */
+.links { display: flex; flex-direction: column; }
+.link-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; padding: 9px 16px; border-top: 1px solid var(--line-soft); }
+.link-row:first-child { border-top: 0; }
+.link-row .d { grid-column: 1 / -1; color: var(--muted); font-size: var(--fs-sm); }
+.link-row .tools { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px; }
+a.link-row:hover { background: var(--hover); }
+
+/* ---- steps of an automation ---- */
+.steplist { counter-reset: s; padding: 6px 0; }
+.steplist .st-i { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 2px 8px; padding: 8px 16px; }
+.steplist .st-i::before { counter-increment: s; content: counter(s); width: 20px; height: 20px; border-radius: 50%; border: 1.5px solid var(--line-strong); display: grid; place-items: center; font-size: var(--fs-xs); color: var(--muted); }
+.steplist .st-i b { font-weight: 500; color: var(--text); }
+.steplist .st-i p { grid-column: 2; color: var(--text-2); white-space: pre-wrap; }
+
+/* ---- overview tiles ---- */
+.tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--gap); }
+.tile { background: var(--panel); border: 1px solid var(--line-soft); border-radius: var(--r-card); padding: 14px 16px; display: flex; flex-direction: column; gap: 4px; }
+a.tile:hover { border-color: var(--line); background: var(--panel-2); }
+.tile small { color: var(--muted); font-size: var(--fs-sm); }
+.tile b { font-size: 24px; font-weight: 600; letter-spacing: -.02em; }
+.tile b.warn { color: var(--warn); } .tile b.bad { color: var(--bad); }
+.tile span { color: var(--faint); font-size: var(--fs-sm); }
+
+/* ---- capture dialog ---- */
+.capture textarea { width: 100%; min-height: 84px; font: 14px/1.5 var(--sans); padding: 10px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); color: var(--text); resize: vertical; }
+.capture textarea:focus { outline: none; border-color: var(--muted); }
+
+/* ---- banners ---- */
+.paused-banner { display: flex; align-items: center; gap: 10px; }
+
+@media (max-width: 1100px) {
+  .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .check-row { grid-template-columns: 18px minmax(0, 1fr); }
+  .check-row .det, .check-row .fix { grid-column: 2; }
+}
+
+/* segmented controls never break inside a word */
+.seg span { white-space: nowrap; }
+.chipset .input { width: 120px; height: 26px; }
+
+/* table cells that must stay on one line (dates, ages, short statuses) */
+td.nw, th.nw { white-space: nowrap; }
+/* a muted second line under a table cell's main text */
+td .sub2 { display: block; color: var(--muted); font-size: var(--fs-sm); }
+
+/* dropped items: a muted cross instead of the done check */
+.row.item.dropped .lead-btn { background: var(--line-strong); border-color: var(--line-strong); color: var(--panel); }
+
+/* health checks inside a half-width column stack their detail under the label */
+.two .check-row { grid-template-columns: 18px minmax(0, 1fr); }
+.two .check-row .det, .two .check-row .fix { grid-column: 2; }

@@ -1,0 +1,124 @@
+import {
+  view, layout, top, html, raw, v, row, dhead, head, card, btn, input, empty, alert, skelRows, skelDetail, tbl, pill, tag, lnk, meta, chip,
+  checkRing, checkPill, runPill, closurePill, field, keys, fold, dialog, dialogActions, toasts,
+} from "../mock.js";
+import { AUTOMATIONS } from "../data.js";
+
+function listPane(sel, { autos = AUTOMATIONS, broken = false, kb = "" } = {}) {
+  const all = broken ? [...autos, { id: "release-notes", name: "release-notes", broken: true, health: "fail", tags: [], last: "" }] : autos;
+  return html`<div class="rows">${all.length ? all.map((a) => {
+    const r = row(checkRing(a.broken ? "fail" : a.health), html`<a href="#">${a.name}</a>`, a.last, meta([a.broken ? "cannot load" : a.trigger, a.paused ? "paused" : "", ...a.tags.map((t) => `#${t}`)]), { on: a.id === sel, id: a.id });
+    return a.id === kb ? raw(v(r).replace('class="row', 'class="row kb')) : r;
+  }) : empty("No automations yet.", "", { icon: "bot" })}</div>
+  ${keys([["j k", "move"], ["r", "run"], ["h", "check health"]])}`;
+}
+
+const runsTable = (rows) => tbl(["Status", "Run", ["Started", "nw"]], rows.map(([st, title, trig, closure, age]) => [runPill(st), html`${lnk(title, "#")}<span class="sub2">${trig}${closure && closure !== "closed" ? ` · ${closure.replace(/_/g, " ")}` : ""}</span>`, age]));
+const docRow = (name, local, desc, href = "#") => html`<a class="link-row" href="${href}"><b>${name}</b>${tag(local ? "local" : "global")}<div class="d">${desc}</div></a>`;
+const checkRow = (status, label, cat, det, fix = "") => html`<div class="check-row">${checkRing(status)}<span class="lab">${label}<small>${cat}</small></span><span class="det">${det}</span>${fix && status !== "pass" ? html`<span class="fix">Fix: <code>${fix}</code></span>` : ""}</div>`;
+
+const VOTE_STEPS = [
+  ["Read the thread", "Find the RC version, the artefact URL and the deadline in the [VOTE] message."],
+  ["Verify the release", "Use the rc-verification skill: signatures, checksums, licences, a clean build, the smoke tests."],
+  ["Check against history", "Compare with the last three RCs in the rc-history knowledge pack; call out anything new."],
+  ["Draft the vote", "Draft a reply in the vote-format guideline. +1 only if every required check passed."],
+  ["Record follow-ups", "Anything to report upstream becomes an action item; a -1 is never drafted on its own."],
+];
+
+function voteDetail(opts = {}) {
+  const paused = !!opts.paused;
+  const facts = [
+    AUTOMATIONS[0].detail, "claude executor", paused ? html`<span class="warn">paused</span>` : "", "polled 3m ago", html`<span class="mono">~/Hangar/automations/release-vote</span>`,
+  ];
+  const tools = ["uv", "uvx", "gpg", "git", "svn", "python3", "curl", "shasum", "tar", "java", "psql", "sqlite3"];
+  return html`
+    ${dhead(html`${checkPill("pass")}${tag("event")}`,
+      html`${btn("Check health", { icon: "pulse", kbd: "h" })}${btn("Poll now", { icon: "refresh" })}${btn(paused ? "Resume" : "Pause", { icon: paused ? "play" : "pause" })}${btn("Run", { kind: "primary", icon: "play", kbd: "r" })}`,
+      { href: "#", label: "Automations" })}
+    ${head("Lumen release vote", facts, "Tests each [VOTE] release candidate on dev@lumen.example.org, drafts my vote and follows the thread until its [RESULT].")}
+    ${opts.lastError ? alert("The trigger's last attempt failed.", "event source exited 1: lists.example.org answered 503. It will try again in 15 min.", "warn") : ""}
+    <div class="two">
+      <div class="stack">
+        ${card({ icon: "logs", title: "Steps", tag: VOTE_STEPS.length, body: html`<div class="steplist">${VOTE_STEPS.map(([t, d]) => html`<div class="st-i"><b>${t}</b><p>${d}</p></div>`)}</div>` })}
+        ${fold("Runbook", "runbook.md", html`<div class="md"><h2>Before voting</h2><ul><li>Only vote on what was verified on this machine.</li><li>Binding votes are for PMC members; mine is non-binding.</li></ul></div>`, !!opts.runbook)}
+        ${card({ icon: "alert", title: "When it finds something", body: tbl(["When", "Then"], [["a required check fails", "draft a -1 for approval with the failing output, and a required item"], ["a licence or NOTICE gap", "a recommended item for Claude to open a follow-up PR"], ["something only I can judge", "a required item for me, with how to check it"]]) })}
+        ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["running", "[VOTE] Release Lumen 3.2.0 from 3.2.0rc2", "event", "", "14m"], ["succeeded", "Re: [VOTE] Release Lumen Providers 2026-12-10", "follow up", "closed", "3d"], ["succeeded", "[VOTE] Release Lumen Providers 2026-12-10", "event", "closed", "4d"]]) })}
+        ${card({ icon: "case", title: "Active cases", tag: 1, body: tbl(["Case", "Updated"], [[lnk("[VOTE] Release Lumen 3.2.0 from 3.2.0rc2", "#"), "14m"]]) })}
+        ${card({ icon: "pulse", title: "Health", aside: "checked 13:58", body: html`<div class="checks">
+          ${checkRow("pass", "Executor: claude", "executor", "claude 2.3.1 at /opt/homebrew/bin/claude")}
+          ${checkRow("pass", "Tool: gpg", "tool", "gpg (GnuPG) 2.4.7")}
+          ${checkRow("pass", "Tool: java", "tool", "openjdk 17.0.13")}
+          ${checkRow("pass", "Path: ~/rc-checks", "path", "exists, writable")}
+          ${checkRow("pass", "Knowledge: rc-history", "knowledge", "fresh (4d, limit 30d)")}
+          ${checkRow("skip", "Connector: gmail", "connector", "account connectors can only be checked from inside Claude")}
+          ${checkRow("pass", "Event source: python3", "event", "bin/team-list-events.py ran in 0.8 s")}</div>` })}
+      </div>
+      <div class="stack">
+        ${card({ icon: "book", title: "Skills", tag: 2, body: html`<div class="links">${docRow("RC verification", false, "Verify a release candidate: signatures, checksums, licences, a clean build and the smoke tests.")}${docRow("Provider package checks", true, "Extra checks for provider releases: changelog entries and min-version bumps.")}</div>` })}
+        ${card({ icon: "layers", title: "Knowledge", tag: 2, body: html`<div class="links"><a class="link-row" href="#"><b>Lumen repository</b>${tag("trust high")}<div class="d">ground answers in the code</div></a><a class="link-row" href="#"><b>RC verification history</b>${tag("trust high")}<div class="d">what was decided before</div></a></div>` })}
+        ${card({ icon: "compass", title: "Guidelines", tag: 2, body: html`<div class="links">${docRow("Public voice", false, "How anything written in my name reads: plain, specific, no AI notes, no hedging.")}${docRow("Vote format", true, "A vote reply states the vote, what was checked and on what, in that order.")}</div>` })}
+        ${card({ icon: "plug", title: "Connectors", tag: 2, body: html`<div class="links"><div class="link-row"><b>GitHub</b>${pill("read")}<div class="tools">${["Bash(gh pr view *)", "Bash(gh api repos/*)"].map((t) => chip(t, "mono"))}</div></div><div class="link-row"><b>Gmail</b>${pill("read")}<div class="tools">${["mcp__claude_ai_Gmail__search_threads", "mcp__claude_ai_Gmail__get_thread"].map((t) => chip(t, "mono"))}</div></div></div>` })}
+        ${card({ icon: "send", title: "Permissions", aside: "default: approve", body: tbl(["Action", "Kind", "Policy"], [[lnk("Reply on the dev list", "#"), "manual", pill("approve", "ok")], [lnk("Comment on a GitHub PR", "#"), "command", pill("never")]]), note: "auto runs without asking · approve waits in the Inbox · never refuses the draft." })}
+        ${card({ icon: "shield", title: "Capabilities", tag: tools.length + 3, body: tbl(["Kind", "Grant"], [...tools.map((t) => ["tool", html`<span class="mono">${t}</span>`]), ["path · write", html`<span class="mono">~/rc-checks</span>`], ["network", html`<span class="mono">dist.example.org</span>`], ["network", html`<span class="mono">downloads.example.org</span>`]]) })}
+        ${fold("What Claude may do", "41 allowed · 4 denied · 1 directory", html`<div class="pad stack"><div><small class="muted">Allowed tools and rules</small><div class="chipset" style="margin-top:6px">${["Read", "Glob", "Grep", "Skill", "Edit", "Write", "Bash(gpg *)", "Bash(svn *)", "Bash(java *)", "WebFetch(domain:dist.example.org)", "…"].map((t) => chip(t, "mono"))}</div></div><div><small class="muted">Denied</small><div class="chipset" style="margin-top:6px">${["Edit(//~/lumen/**)", "Write(//~/lumen/**)"].map((t) => chip(t, "mono"))}</div></div><div><small class="muted">Directories it can reach</small><div class="chipset" style="margin-top:6px">${chip("~/rc-checks", "mono")}</div></div><span class="muted">Anything else is denied by Claude Code (permission mode dontAsk), except the read-only commands Claude Code itself treats as safe (such as <code>whoami</code>).</span></div>`, !!opts.confinement)}
+      </div>
+    </div>`;
+}
+
+function scriptDetail() {
+  return html`
+    ${dhead(html`${checkPill("pass")}${tag("manual")}`, html`${btn("Check health", { icon: "pulse", kbd: "h" })}${btn("Run", { kind: "primary", icon: "play", kbd: "r" })}`, { href: "#", label: "Automations" })}
+    ${head("Example script", ["started by hand", "command executor", html`<span class="mono">~/Hangar/automations/example-script</span>`], "A script automation that runs offline, to see the whole flow (result, items, a draft) without an agent.")}
+    <div class="two"><div class="stack">
+      ${card({ icon: "logs", title: "Steps", body: html`<div class="empty-line">No steps; the command does the work: <span class="mono">sh ./run.sh</span></div>` })}
+      ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["succeeded", "Example script", "manual", "closed_with_open_items", "1d"]]) })}
+      ${card({ icon: "pulse", title: "Health", aside: "checked 13:58", body: html`<div class="checks">${checkRow("pass", "Executor: sh", "executor", "/bin/sh")}</div>` })}
+    </div><div class="stack">
+      ${card({ icon: "book", title: "Skills", body: html`<div class="empty-line">None linked.</div>` })}
+      ${card({ icon: "layers", title: "Knowledge", body: html`<div class="empty-line">None linked.</div>` })}
+      ${card({ icon: "compass", title: "Guidelines", body: html`<div class="empty-line">None linked.</div>` })}
+      ${card({ icon: "send", title: "Permissions", aside: "default: approve", body: tbl(["Action", "Kind", "Policy"], [[lnk("Reply by hand", "#"), "manual", pill("approve", "ok")]]) })}
+    </div></div>`;
+}
+
+function digestDetail() {
+  return html`
+    ${dhead(html`${checkPill("fail")}${tag("schedule")}`, html`${btn("Check health", { icon: "pulse", kbd: "h" })}${btn("Pause", { icon: "pause" })}${btn("Run", { kind: "primary", icon: "play", kbd: "r" })}`, { href: "#", label: "Automations" })}
+    ${head("Weekly PR digest", [AUTOMATIONS[2].detail, `next ${AUTOMATIONS[2].next}`, "claude executor", html`<span class="mono">~/Hangar/automations/pr-digest</span>`], "Every Monday: my open PRs, reviews waiting on me, and what changed on the ones I follow.")}
+    ${alert("Runs are blocked until the failing checks pass.", html`<div>Connector: github: gh auth status: You are not logged into any GitHub hosts. Fix: <code>gh auth login</code></div>`, "bad", btn("Check again", { icon: "refresh", cls: "sm" }))}
+    <div class="two"><div class="stack">
+      ${card({ icon: "pulse", title: "Health", aside: "checked 13:58", body: html`<div class="checks">${checkRow("pass", "Executor: claude", "executor", "claude 2.3.1")}${checkRow("fail", "Connector: github", "connector", "gh auth status: You are not logged into any GitHub hosts.", "gh auth login")}${checkRow("pass", "Skill: summarize-thread", "skill", "present")}</div>` })}
+      ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["blocked", "Weekly PR digest · 15 Dec", "schedule", "open", "3h"], ["cancelled", "Weekly PR digest · 8 Dec", "schedule", "closed", "1w"]]) })}
+    </div><div class="stack">
+      ${card({ icon: "book", title: "Skills", tag: 1, body: html`<div class="links">${docRow("Summarize a thread", false, "Summarize a mailing-list or GitHub thread: positions, open questions, who decides.")}</div>` })}
+      ${card({ icon: "plug", title: "Connectors", tag: 1, body: html`<div class="links"><div class="link-row"><b>GitHub</b>${pill("read")}<div class="tools">${chip("Bash(gh search prs *)", "mono")}</div></div></div>` })}
+    </div></div>`;
+}
+
+function page(sel, opts = {}) {
+  const a = AUTOMATIONS.find((x) => x.id === sel);
+  top(a ? ["Build", "Automations", a.name] : sel ? ["Build", "Automations", sel] : ["Build", "Automations"]);
+  const { list, detail } = layout("split", { sel: !!sel });
+  list(listPane(sel, opts));
+  if (!sel) detail(opts.autos && !opts.autos.length ? empty("Nothing here yet.", "An automation is a folder: automations/<id>/automation.yaml, with an optional runbook, skills/ and guidelines/. Run hangar init to start from two examples.", { icon: "bot" }) : empty("Select an automation", "You will see its trigger, steps, linked skills, knowledge and guidelines, what it may do, its health and its runs.", { icon: "bot" }));
+  else if (sel === "release-notes") detail(html`${head("release-notes", ["cannot load", html`<span class="mono">~/Hangar/automations/release-notes/automation.yaml</span>`])}${alert("This automation's definition cannot be loaded.", html`<div>line 9, column 14: mapping values are not allowed here</div><div class="muted">A value containing “: ” needs quotes, or a folded block (&gt;).</div>`, "bad")}`);
+  else detail(sel === "example-script" ? scriptDetail() : sel === "pr-digest" ? digestDetail() : voteDetail(opts));
+}
+
+view("automations", {
+  label: "Automations", icon: "bot", summary: "Each automation with everything it links: skills, knowledge, guidelines, connectors, permissions, health, runs.",
+  states: {
+    list: { label: "List, nothing selected", covers: ["GET /automations", "health rings"], render: () => page("", { kb: "release-vote" }) },
+    event: { label: "Event automation (VOTE)", sel: true, covers: ["steps", "skills / knowledge / guidelines", "connectors", "permissions", "capabilities", "health", "cases"], render: () => page("release-vote") },
+    confinement: { label: "What Claude may do, expanded", sel: true, covers: ["allow / deny rules", "add_dirs"], render: () => page("release-vote", { confinement: true }) },
+    runbook: { label: "Runbook expanded", sel: true, render: () => page("release-vote", { runbook: true }) },
+    unhealthy: { label: "Schedule, failing health", sel: true, covers: ["blocked runs", "remedy"], render: () => page("pr-digest") },
+    command: { label: "Command automation", sel: true, covers: ["empty linked sections"], render: () => page("example-script") },
+    paused: { label: "Paused, trigger error", sel: true, render: () => page("release-vote", { paused: true, lastError: true, autos: AUTOMATIONS.map((a) => (a.id === "release-vote" ? { ...a, paused: true } : a)) }) },
+    broken: { label: "Cannot load", sel: true, covers: ["YAML error with a hint"], render: () => page("release-notes", { broken: true }) },
+    "run-dialog": { label: "Run with inputs", sel: true, covers: ["POST /automations/:id/runs"], render: () => { page("example-script"); dialog("Run Example script", html`<div class="form one" style="padding:0">${field("topic", input("hangar", { ph: "What to write about" }), { help: "What to write about" })}</div>`, dialogActions("Run", { icon: "play" }), { icon: "play" }); } },
+    started: { label: "Run started", sel: true, render: () => { page("release-vote"); toasts([["Run started", "ok", "Watch it"]]); } },
+    empty: { label: "No automations", badges: { automations: 0, health: 0 }, render: () => page("", { autos: [] }) },
+    loading: { label: "Loading", sel: true, render: () => { top(["Build", "Automations"]); const { list, detail } = layout("split", { sel: true }); list(html`<div class="rows">${skelRows(4)}</div>`); detail(skelDetail(4)); } },
+  },
+});

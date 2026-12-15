@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hangar mockup</title>
+<link rel="icon" href="favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="views.css">
+</head>
+<body>
+<!-- The same skeleton as crates/server/ui/index.html. -->
+<div class="app" id="app">
+  <aside class="side" id="side" aria-label="Navigation"></aside>
+  <main class="main" id="main">
+    <header class="top" id="top">
+      <div class="crumb" id="crumb"></div>
+      <div class="right">
+        <span id="ctx" style="display:contents"></span>
+        <button type="button" class="ibtn" id="theme-toggle" title="Switch theme"></button>
+        <button type="button" class="ibtn" id="copy-link" title="Copy a link to this page"></button>
+      </div>
+    </header>
+    <div class="sys-banner" id="sys-banner" hidden></div>
+    <section class="body" id="view"></section>
+    <footer class="status" id="status"></footer>
+  </main>
+</div>
+<script type="module">import { boot } from "./mock.js"; boot();</script>
+</body>
+</html>
