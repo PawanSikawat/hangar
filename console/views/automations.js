@@ -3,14 +3,17 @@ import {
   checkRing, checkPill, runPill, closurePill, field, keys, fold, dialog, dialogActions, toasts,
 } from "../mock.js";
 import { AUTOMATIONS } from "../data.js";
+import { tagBar, tagLine, withTags } from "../tags.js";
 
-function listPane(sel, { autos = AUTOMATIONS, broken = false, kb = "" } = {}) {
+function listPane(sel, { autos = AUTOMATIONS, broken = false, kb = "", tags = [], q = "" } = {}) {
   const all = broken ? [...autos, { id: "release-notes", name: "release-notes", broken: true, health: "fail", tags: [], last: "" }] : autos;
-  return html`<div class="rows">${all.length ? all.map((a) => {
+  const shown = withTags(all, tags);
+  return html`<div class="list-top">${input(q, { ph: "Filter by name or #tag", icon: "search", type: "search" })}${tagBar(all, tags)}</div>
+  <div class="rows">${shown.length ? shown.map((a) => {
     const r = row(checkRing(a.broken ? "fail" : a.health), html`<a href="#">${a.name}</a>`, a.last, meta([a.broken ? "cannot load" : a.trigger, a.paused ? "paused" : "", ...a.tags.map((t) => `#${t}`)]), { on: a.id === sel, id: a.id });
     return a.id === kb ? raw(v(r).replace('class="row', 'class="row kb')) : r;
-  }) : empty("No automations yet.", "", { icon: "bot" })}</div>
-  ${keys([["j k", "move"], ["r", "run"], ["h", "check health"]])}`;
+  }) : tags.length ? empty(`Nothing tagged ${tags.map((t) => `#${t}`).join(" and ")}.`, "Remove a tag from the filter.", { icon: "bot", btns: btn("Clear the filter", { cls: "sm" }) }) : empty("No automations yet.", "", { icon: "bot" })}</div>
+  ${keys([["j k", "move"], ["r", "run"], ["h", "check health"], ["#", "tag"]])}`;
 }
 
 const runsTable = (rows) => tbl(["Status", "Run", ["Started", "nw"]], rows.map(([st, title, trig, closure, age]) => [runPill(st), html`${lnk(title, "#")}<span class="sub2">${trig}${closure && closure !== "closed" ? ` · ${closure.replace(/_/g, " ")}` : ""}</span>`, age]));
@@ -36,6 +39,7 @@ function voteDetail(opts = {}) {
       html`${btn("Check health", { icon: "pulse", kbd: "h" })}${btn("Poll now", { icon: "refresh" })}${btn(paused ? "Resume" : "Pause", { icon: paused ? "play" : "pause" })}${btn("Run", { kind: "primary", icon: "play", kbd: "r" })}`,
       { href: "#", label: "Automations" })}
     ${head("Lumen release vote", facts, "Tests each [VOTE] release candidate on dev@lumen.example.org, drafts my vote and follows the thread until its [RESULT].")}
+    ${tagLine([...AUTOMATIONS[0].tags, ...(opts.extraTag ? [opts.extraTag] : [])], { editing: opts.tagEdit ?? null, file: "automations/release-vote/automation.yaml" })}
     ${opts.lastError ? alert("The trigger's last attempt failed.", "event source exited 1: lists.example.org answered 503. It will try again in 15 min.", "warn") : ""}
     <div class="two">
       <div class="stack">
@@ -69,6 +73,7 @@ function scriptDetail() {
   return html`
     ${dhead(html`${checkPill("pass")}${tag("manual")}`, html`${btn("Check health", { icon: "pulse", kbd: "h" })}${btn("Run", { kind: "primary", icon: "play", kbd: "r" })}`, { href: "#", label: "Automations" })}
     ${head("Example script", ["started by hand", "command executor", html`<span class="mono">~/Hangar/automations/example-script</span>`], "A script automation that runs offline, to see the whole flow (result, items, a draft) without an agent.")}
+    ${tagLine(AUTOMATIONS[3].tags)}
     <div class="two"><div class="stack">
       ${card({ icon: "logs", title: "Steps", body: html`<div class="empty-line">No steps; the command does the work: <span class="mono">sh ./run.sh</span></div>` })}
       ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["succeeded", "Example script", "manual", "closed_with_open_items", "1d"]]) })}
@@ -85,6 +90,7 @@ function digestDetail() {
   return html`
     ${dhead(html`${checkPill("fail")}${tag("schedule")}`, html`${btn("Check health", { icon: "pulse", kbd: "h" })}${btn("Pause", { icon: "pause" })}${btn("Run", { kind: "primary", icon: "play", kbd: "r" })}`, { href: "#", label: "Automations" })}
     ${head("Weekly PR digest", [AUTOMATIONS[2].detail, `next ${AUTOMATIONS[2].next}`, "claude executor", html`<span class="mono">~/Hangar/automations/pr-digest</span>`], "Every Monday: my open PRs, reviews waiting on me, and what changed on the ones I follow.")}
+    ${tagLine(AUTOMATIONS[2].tags)}
     ${alert("Runs are blocked until the failing checks pass.", html`<div>Connector: github: gh auth status: You are not logged into any GitHub hosts. Fix: <code>gh auth login</code></div>`, "bad", btn("Check again", { icon: "refresh", cls: "sm" }))}
     <div class="two"><div class="stack">
       ${card({ icon: "pulse", title: "Health", aside: "checked 13:58", body: html`<div class="checks">${checkRow("pass", "Executor: claude", "executor", "claude 2.3.1")}${checkRow("fail", "Connector: github", "connector", "gh auth status: You are not logged into any GitHub hosts.", "gh auth login")}${checkRow("pass", "Skill: summarize-thread", "skill", "present")}</div>` })}
@@ -108,7 +114,16 @@ function page(sel, opts = {}) {
 view("automations", {
   label: "Automations", icon: "bot", summary: "Each automation with everything it links: skills, knowledge, guidelines, connectors, permissions, health, runs.",
   states: {
-    list: { label: "List, nothing selected", covers: ["GET /automations", "health rings"], render: () => page("", { kb: "release-vote" }) },
+    list: { label: "List, nothing selected", covers: ["GET /automations", "health rings", "tag strip"], render: () => page("", { kb: "release-vote" }) },
+    "tag-filter": { label: "Filtered by #lumen", covers: ["?tag=lumen", "selected tag is violet", "Clear"], render: () => page("", { tags: ["lumen"] }) },
+    "tag-filter-two": { label: "Filtered by two tags (both must match)", sel: true, covers: ["?tag=lumen&tag=release", "selection kept"], render: () => page("release-vote", { tags: ["lumen", "release"] }) },
+    "tag-filter-none": { label: "No automation has both tags", covers: ["empty with Clear"], render: () => page("", { tags: ["lumen", "github"] }) },
+    "tag-search": { label: "Typing #tag in the filter box", covers: ["#air narrows to the tag"], render: () => page("", { tags: ["lumen"], q: "#air" }) },
+    "tag-add": { label: "Add a tag (# or the button)", sel: true, covers: ["suggestions from every Build tag", "counts"], render: () => page("release-vote", { tagEdit: "" }) },
+    "tag-typing": { label: "Typing a tag: match and create", sel: true, covers: ["filter suggestions", "Create #…"], render: () => page("release-vote", { tagEdit: "ma" }) },
+    "tag-new": { label: "A brand-new tag", sel: true, covers: ["no match → Create"], render: () => page("release-vote", { tagEdit: "rc" }) },
+    "tag-saved": { label: "Tag saved; the editor stays open for the next", sel: true, covers: ["PUT /automations/:id/tags", "toast names the file"], render: () => { page("release-vote", { autos: AUTOMATIONS.map((a) => (a.id === "release-vote" ? { ...a, tags: [...a.tags, "rc"] } : a)), extraTag: "rc", tagEdit: "" }); toasts([[html`Tagged <b>#rc</b> · saved to automations/release-vote/automation.yaml`]]); } },
+    "tag-error": { label: "Saving failed; the text stays to retry", sel: true, covers: ["file not writable", "nothing changed"], render: () => { page("release-vote", { tagEdit: "rc" }); toasts([["Couldn’t save the tags: permission denied writing automations/release-vote/automation.yaml. Nothing was changed.", "bad"]]); } },
     event: { label: "Event automation (VOTE)", sel: true, covers: ["steps", "skills / knowledge / guidelines", "connectors", "permissions", "capabilities", "health", "cases"], render: () => page("release-vote") },
     confinement: { label: "What Claude may do, expanded", sel: true, covers: ["allow / deny rules", "add_dirs"], render: () => page("release-vote", { confinement: true }) },
     runbook: { label: "Runbook expanded", sel: true, render: () => page("release-vote", { runbook: true }) },

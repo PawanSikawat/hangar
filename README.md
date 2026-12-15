@@ -13,6 +13,8 @@ UI work follows "mockups first, then build". Draw the page and its states here, 
 | `console/index.html` | The shell one screen renders into: `index.html?view=<page>&state=<state>&theme=dark\|light`. |
 | `console/views/` | One file per page (`items.js`, `inbox.js`, …) registering its states. |
 | `console/mock.js` | The shell (sidebar, top bar, status line), the page registry and the overlays (dialogs, toasts, palette). |
+| `console/proposed.css` | Styles for designs that are not built yet. When a design is built, they move into the app's `views.css` and are deleted here. |
+| `console/tags.js` | Static drawings of the app's interactive tag pieces (filter strip, tag editor). |
 | `console/data.js` | The sample world every page draws from: four automations and their runs, items and drafts. |
 | `console/components.js`, `styles.css`, `views.css`, `md.js` | **Copies** of the app's design system, made by `sync.sh`. Mockups use the real components, so a mockup and the build share markup and CSS. |
 | `console/render.mjs` | Renders every page × state × theme to `console/shots/` (split pages also at 1000 px) and writes `shots/manifest.json` for the viewer. |

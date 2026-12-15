@@ -14,6 +14,10 @@ view("shell", {
       label: "Go to… with a query", covers: ["automations", "runs", "skills", "knowledge"],
       render: (c) => { under(c); palette("vote", [["Automations", "bot", "Lumen release vote", "event · release-vote"], ["Runs", "runs", "[VOTE] Release Lumen 3.2.0 from 3.2.0rc2", "running · 14m ago"], ["Runs", "runs", "[VOTE] Release Lumen Providers 2026-12-10", "succeeded · 4d ago"], ["Guidelines", "compass", "Vote format", "local to release-vote"], ["Action items", "todo", "Wait for the [RESULT] of the 3.2.0 vote", "optional · someone"]]); },
     },
+    "palette-tag": {
+      label: "Go to… #lumen, everything with a tag", covers: ["#tag matches tags across Build"],
+      render: (c) => { under(c); palette("#lumen", [["Automations", "bot", "Lumen release vote", "#lumen #team #release"], ["Automations", "bot", "Lumen discussions", "#lumen"], ["Skills", "book", "RC verification", "global · #lumen #release"], ["Skills", "book", "Provider package checks", "local to release-vote · #lumen #release"], ["Guidelines", "compass", "Lumen naming", "global · #lumen #writing"], ["Knowledge", "layers", "Lumen repository", "#lumen #code"], ["Knowledge", "layers", "Lumen dev list", "#lumen #mail"]]); },
+    },
     "palette-none": { label: "Go to… nothing matches", render: (c) => { under(c); palette("kubernetes", []); document.querySelector(".pal .pl").innerHTML = '<div class="empty"><b>Nothing matches.</b><span>Try an automation, an item or a page name.</span></div>'; } },
     capture: {
       label: "Quick capture (c)", covers: ["POST /items/capture", "⌘↵ saves"],

@@ -1,5 +1,6 @@
-import { view, layout, top, html, ic, join, row, dhead, head, card, empty, tag, lnk, meta, skelRows, skelDetail } from "../mock.js";
+import { view, layout, top, html, ic, join, input, row, dhead, head, card, empty, tag, lnk, meta, skelRows, skelDetail } from "../mock.js";
 import { SKILLS, GUIDELINES } from "../data.js";
+import { tagBar, tagLine, withTags } from "../tags.js";
 
 const TEXT = {
   skill: ["Skills", "book", "How to do a task. Global skills are shared; local skills belong to one automation (in its skills/ folder). Each is a Claude Code skill, copied into every run that links it.", "Add skills/<id>/SKILL.md to your Hangar home."],
@@ -10,24 +11,26 @@ const BODY = {
   "vote-format": html`<p>A vote reply has three parts, in this order:</p><ol><li><b>The vote</b> on its own line: <code>+1 (non-binding)</code>.</li><li><b>What was checked</b>, as a short list.</li><li><b>On what</b>: OS, architecture, Python version.</li></ol><blockquote>Never explain a +1 at length. A -1 states the failing check and the exact output.</blockquote>`,
 };
 
-function listPane(kind, sel, docs) {
-  return html`<div class="rows">${docs.length ? docs.map((d) => row(ic(TEXT[kind][1], "i ri"), html`<a href="#">${d.name}</a>`, "", meta([d.local ? `local to ${d.auto}` : "global", d.desc]), { on: d.id === sel, id: d.id }))
+function listPane(kind, sel, all, tags = []) {
+  const docs = withTags(all, tags);
+  return html`<div class="list-top">${input("", { ph: "Filter by name or #tag", icon: "search", type: "search" })}${tagBar(all, tags)}</div><div class="rows">${docs.length ? docs.map((d) => row(ic(TEXT[kind][1], "i ri"), html`<a href="#">${d.name}</a>`, "", meta([d.local ? `local to ${d.auto}` : "global", ...(d.tags || []).map((t) => `#${t}`), d.desc]), { on: d.id === sel, id: d.id }))
     : empty(`No ${kind}s yet.`, "", { icon: TEXT[kind][1] })}</div>`;
 }
 
-export function docsPage(kind, sel, { docs = null, loading = false } = {}) {
+export function docsPage(kind, sel, { docs = null, loading = false, tags = [], tagEdit = null } = {}) {
   const all = docs ?? (kind === "skill" ? SKILLS : GUIDELINES);
   const [title, icon, lede] = TEXT[kind];
   const d = all.find((x) => x.id === sel);
   top(d ? ["Build", title, d.name] : ["Build", title]);
   const { list, detail } = layout("split", { sel: !!d || loading });
   if (loading) { list(html`<div class="rows">${skelRows(4)}</div>`); detail(skelDetail(2)); return; }
-  list(listPane(kind, sel, all));
+  list(listPane(kind, sel, all, tags));
   if (!d) { detail(html`${head(title, [], lede)}${empty(all.length ? `Select a ${kind}` : `No ${kind}s yet`, all.length ? "" : TEXT[kind][3], { icon })}`); return; }
   const path = d.local ? `~/Hangar/automations/${d.auto}/${kind}s/${d.id}${kind === "skill" ? "/SKILL.md" : ".md"}` : `~/Hangar/${kind}s/${d.id}${kind === "skill" ? "/SKILL.md" : ".md"}`;
   detail(html`
     ${dhead(tag(d.local ? `local to ${d.auto}` : "global"), "", { href: "#", label: title })}
     ${head(d.name, [html`<span class="mono">${path}</span>`, html`<span>used by ${join(d.used.map((a) => lnk(a, "#")), ", ")}</span>`], d.desc)}
+    ${tagLine(d.tags || [], { editing: tagEdit, file: path.replace("~/Hangar/", "") })}
     ${card({ icon, title: kind === "skill" ? "SKILL.md" : "Guideline", body: html`<div class="md">${BODY[d.id] || html`<p>${d.desc}</p><ul><li>Lead with the point.</li><li>Name the thing; avoid “this” without a noun.</li><li>No sign-offs, no AI disclaimers.</li></ul>`}</div>` })}`);
 }
 
@@ -39,5 +42,7 @@ view("skills", {
     local: { label: "Local skill", sel: true, render: () => docsPage("skill", "provider-checks") },
     empty: { label: "Empty", render: () => docsPage("skill", "", { docs: [] }) },
     loading: { label: "Loading", sel: true, render: () => docsPage("skill", "", { loading: true }) },
+    "tag-filter": { label: "Filtered by #release", covers: ["tag strip", "?tag=release"], render: () => docsPage("skill", "", { tags: ["release"] }) },
+    "tag-add": { label: "Tagging a local skill", sel: true, covers: ["front matter tags", "PUT /skills/:id/tags?automation="], render: () => docsPage("skill", "provider-checks", { tagEdit: "" }) },
   },
 });

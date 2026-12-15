@@ -32,6 +32,15 @@ Tabs: Mine, Claude, Waiting, All open, Resolved. Priority stats filter; search a
 
 Filters: All, Active, Needs attention, Failed. A run shows its status and closure, timing and cost, the error (failed) or the failing preflight (blocked), summary, case, findings, action items, drafts, inputs and event, the prompt sent (folded), and the live transcript. Cancel or retry. A case lists the runs on one thread and its items, and says when a matching message closed it. `GET /runs`, `/runs/:id`, `/runs/:id/transcript`, `/runs/:id/prompt`, `POST /runs/:id/cancel`, `POST /runs/:id/retry`, `GET /cases/:id`.
 
+## Tags (every Build page)
+
+Automations, skills, guidelines and knowledge packs carry tags. The tags live in their definition files: `tags:` in `automation.yaml` and `knowledge.yaml`, and `tags:` in the front matter of `SKILL.md` and guideline files.
+
+- **Filter:** each Build list has a filter box and a strip of the page's tags with counts. Selected tags are violet and combine (an item must have all of them). The filter is in the URL (`?tag=a&tag=b`). Typing `#air` in the box narrows by tag.
+- **Edit:** the tag line on a definition shows its tags. Click one to filter by it; × removes it. `#`, or "Add tag", opens an input with suggestions from every Build tag. `↵` adds, `esc` cancels, and `⌫` on an empty input removes the last tag. Hangar rewrites only the `tags:` line of the file, then reloads. A save that fails leaves the file unchanged.
+- **Go to…:** `#tag` finds everything with that tag, across all four kinds.
+- Endpoints: `GET /tags`, and `PUT /automations/:id/tags`, `/skills/:id/tags[?automation=]`, `/guidelines/:id/tags[?automation=]`, `/knowledge/:id/tags`, each with body `{tags: [...]}`.
+
 ## Automations
 
 A list with health rings. The detail shows the trigger (and a schedule's next time), executor, steps, runbook, rules for findings, recent runs, active cases, health with fixes, skills, knowledge, guidelines (global or local), connectors with the tools each level grants, permissions per action, capabilities, and what Claude may do (allow and deny rules, reachable folders). A definition that cannot load shows its error and a hint. Run (with an inputs dialog), check health, poll now, pause and resume. `GET /automations`, `/automations/:id`, `POST /automations/:id/runs|health|poll|pause`. Keys: `j k`, `r` run, `h` check health.

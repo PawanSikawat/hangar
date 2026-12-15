@@ -3,7 +3,7 @@
 // shows ("14m"); nothing here is real.
 
 export const AUTOMATIONS = [
-  { id: "release-vote", name: "Lumen release vote", trigger: "event", detail: "polls python3 bin/team-list-events.py every 15 min, matching title ~ /^\\[VOTE\\]/", executor: "claude", health: "pass", last: "14m", tags: ["lumen", "team"] },
+  { id: "release-vote", name: "Lumen release vote", trigger: "event", detail: "polls python3 bin/team-list-events.py every 15 min, matching title ~ /^\\[VOTE\\]/", executor: "claude", health: "pass", last: "14m", tags: ["lumen", "team", "release"] },
   { id: "lumen-discuss", name: "Lumen discussions", trigger: "event", detail: "polls python3 bin/team-list-events.py every 15 min, matching title ~ /^\\[DISCUSS\\]/", executor: "claude", health: "warn", last: "2h", tags: ["lumen"] },
   { id: "pr-digest", name: "Weekly PR digest", trigger: "schedule", detail: "cron 0 9 * * MON, missed ticks: latest", next: "in 6d 21h", executor: "claude", health: "fail", last: "3h", tags: ["github"] },
   { id: "example-script", name: "Example script", trigger: "manual", detail: "started by hand", executor: "command", health: "pass", last: "1d", tags: ["example"] },
@@ -45,18 +45,18 @@ export const DRAFTS = [
 ];
 
 export const SKILLS = [
-  { id: "rc-verification", name: "RC verification", local: false, desc: "Verify a release candidate: signatures, checksums, licences, a clean build and the smoke tests.", used: ["release-vote"] },
-  { id: "summarize-thread", name: "Summarize a thread", local: false, desc: "Summarize a mailing-list or GitHub thread: positions, open questions, who decides.", used: ["lumen-discuss", "pr-digest"] },
-  { id: "provider-checks", name: "Provider package checks", local: true, auto: "release-vote", desc: "Extra checks for provider releases: changelog entries and min-version bumps.", used: ["release-vote"] },
+  { id: "rc-verification", name: "RC verification", local: false, desc: "Verify a release candidate: signatures, checksums, licences, a clean build and the smoke tests.", used: ["release-vote"], tags: ["lumen", "release"] },
+  { id: "summarize-thread", name: "Summarize a thread", local: false, desc: "Summarize a mailing-list or GitHub thread: positions, open questions, who decides.", used: ["lumen-discuss", "pr-digest"], tags: ["mail"] },
+  { id: "provider-checks", name: "Provider package checks", local: true, auto: "release-vote", desc: "Extra checks for provider releases: changelog entries and min-version bumps.", used: ["release-vote"], tags: ["lumen", "release"] },
 ];
 export const GUIDELINES = [
-  { id: "public-voice", name: "Public voice", local: false, desc: "How anything written in my name reads: plain, specific, no AI notes, no hedging.", used: ["release-vote", "lumen-discuss"] },
-  { id: "lumen-naming", name: "Lumen naming", local: false, desc: "Use Lumen core's names for concepts; never invent new ones.", used: ["lumen-discuss"] },
-  { id: "vote-format", name: "Vote format", local: true, auto: "release-vote", desc: "A vote reply states the vote, what was checked and on what, in that order.", used: ["release-vote"] },
-  { id: "briefing", name: "Briefing", local: true, auto: "lumen-discuss", desc: "A briefing leads with the decision being asked for, then the trade-offs.", used: ["lumen-discuss"] },
+  { id: "public-voice", name: "Public voice", local: false, desc: "How anything written in my name reads: plain, specific, no AI notes, no hedging.", used: ["release-vote", "lumen-discuss"], tags: ["writing"] },
+  { id: "lumen-naming", name: "Lumen naming", local: false, desc: "Use Lumen core's names for concepts; never invent new ones.", used: ["lumen-discuss"], tags: ["lumen", "writing"] },
+  { id: "vote-format", name: "Vote format", local: true, auto: "release-vote", desc: "A vote reply states the vote, what was checked and on what, in that order.", used: ["release-vote"], tags: ["release", "writing"] },
+  { id: "briefing", name: "Briefing", local: true, auto: "lumen-discuss", desc: "A briefing leads with the decision being asked for, then the trade-offs.", used: ["lumen-discuss"], tags: ["writing"] },
 ];
 export const KNOWLEDGE = [
-  { id: "lumen-repo", name: "Lumen repository", trust: "high", sources: 1, fresh: "6h", stale: false, used: ["release-vote", "lumen-discuss"] },
-  { id: "rc-history", name: "RC verification history", trust: "high", sources: 2, fresh: "4d", stale: false, used: ["release-vote"] },
-  { id: "lumen-dev-list", name: "Lumen dev list", trust: "medium", sources: 1, fresh: "3d", stale: true, used: ["lumen-discuss"], error: "fetch https://lists.example.org/… timed out after 30 s" },
+  { id: "lumen-repo", name: "Lumen repository", trust: "high", sources: 1, fresh: "6h", stale: false, used: ["release-vote", "lumen-discuss"], tags: ["lumen", "code"] },
+  { id: "rc-history", name: "RC verification history", trust: "high", sources: 2, fresh: "4d", stale: false, used: ["release-vote"], tags: ["release"] },
+  { id: "lumen-dev-list", name: "Lumen dev list", trust: "medium", sources: 1, fresh: "3d", stale: true, used: ["lumen-discuss"], tags: ["lumen", "mail"], error: "fetch https://lists.example.org/… timed out after 30 s" },
 ];
