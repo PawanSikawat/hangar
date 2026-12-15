@@ -1,8 +1,8 @@
 import { view, layout, top, html, raw, alert, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, pill, lnk, meta, runRing, keys, dialog, dialogActions, toasts } from "../mock.js";
 import { DRAFTS, RUNS } from "../data.js";
 
-const TONE = { pending: "warn", sent: "ok", approved: "info", rejected: "", failed: "bad" };
-const RING = { pending: "queued", sent: "succeeded", failed: "failed", rejected: "cancelled", approved: "running" };
+const TONE = { pending: "warn", sent: "ok", approved: "info", rejected: "", failed: "bad", superseded: "" };
+const RING = { pending: "queued", sent: "succeeded", failed: "failed", rejected: "cancelled", approved: "running", superseded: "cancelled" };
 
 const BODY = `Thanks for writing this up.
 
@@ -34,11 +34,11 @@ function detailFor(d) {
       pending ? html`${btn("Reject", { icon: "x", kbd: "r" })}${btn(manual ? "Copy & approve" : "Approve & send", { kind: "primary", icon: "check", kbd: "a" })}` : "",
       { href: "#", label: "Inbox" })}
     ${head(d.subject, [lnk(run.title, "#"), lnk(d.auto, "#"), html`proposed ${d.age} ago`])}
-    ${d.status === "failed" ? alert("The action failed.", "gh exited 1: HTTP 403, Resource not accessible by personal access token. A required action item was added to fix it.", "bad") : alert("Why:", rationale)}
+    ${d.status === "failed" ? alert("The action failed.", "gh exited 1: HTTP 403, Resource not accessible by personal access token. A required action item was added to fix it.", "bad") : d.status === "superseded" ? alert("Replaced by a newer draft.", html`A later run of ${d.auto} drafted this reply again before anyone decided, so only ${lnk("the newer draft", "#")} can be sent.`) : alert("Why:", rationale)}
     ${card({ title: pending ? "Text (edit before approving)" : "Text", right: btn("Copy", { icon: "copy", cls: "sm" }), body: pending
       ? html`<div class="pad"><div class="form one" style="padding:0">${d.kind === "command" ? html`<div class="field"><label>Target</label>${input("example/lumen#4711", { name: "target" })}</div>` : ""}<div class="field"><label>Subject</label>${input(d.subject, { name: "subject" })}</div><div class="field"><label>Body</label><textarea class="draft-body" name="body">${body}</textarea></div></div></div>`
       : html`<div class="draft-text">${body}</div>` })}
-    ${card({ title: "Decision", body: grid(3, [kv("Policy", "approve"), kv("Decided", pending ? "—" : `${d.age} ago`), kv("Outcome", d.status === "sent" ? "copied; sent by hand" : d.status === "failed" ? "exit 1" : d.status === "rejected" ? "rejected: already voted on the thread" : "—")]) })}`;
+    ${card({ title: "Decision", body: grid(3, [kv("Policy", "approve"), kv("Decided", pending ? "—" : `${d.age} ago`), kv("Outcome", d.status === "sent" ? "copied; sent by hand" : d.status === "failed" ? "exit 1" : d.status === "rejected" ? "rejected: already voted on the thread" : d.status === "superseded" ? "superseded by a newer draft" : "—")]) })}`;
 }
 
 function page(show, sel, opts = {}) {
@@ -58,6 +58,7 @@ view("inbox", {
     reject: { label: "Reject dialog", sel: true, covers: ["POST /drafts/:id/reject", "reason"], render: () => { page("pending", "d1"); dialog("Reject this draft?", html`<div>The automation is not told; the rejection is recorded.</div>${input("Already said this on the thread", { name: "reason", ph: "Why (optional)" })}`, dialogActions("Reject", { kind: "danger" }), { icon: "x" }); } },
     approved: { label: "Approved, next draft opens", sel: true, covers: ["toast", "moves to the next pending"], render: () => { page("pending", "d2"); toasts([["Approved; the text is on your clipboard"]]); } },
     decided: { label: "Decided tab · sent", sel: true, render: () => page("decided", "d3") },
+    superseded: { label: "Decided tab · superseded by a newer draft", sel: true, covers: ["one pending version per reply", "link to the newer draft"], render: () => page("decided", "d6") },
     failed: { label: "Decided tab · action failed", sel: true, covers: ["failed outcome", "required fix item"], render: () => page("decided", "d4") },
     empty: { label: "Empty", badges: { inbox: 0 }, render: () => page("pending", "", { empty: true }) },
     loading: { label: "Loading", render: () => { top(["Work", "Inbox"]); const { list: L, detail: D } = layout("split"); L(html`<div class="rows">${skelRows(4)}</div>`); D(""); } },

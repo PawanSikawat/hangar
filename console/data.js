@@ -41,6 +41,7 @@ export const DRAFTS = [
   { id: "d2", status: "pending", action: "github-comment", actionName: "Comment on a GitHub PR", kind: "command", subject: "Comment on example/lumen#4711", run: "r2", auto: "lumen-discuss", age: "2h" },
   { id: "d3", status: "sent", action: "dev-list-reply", actionName: "Reply on the dev list", kind: "manual", subject: "Re: [VOTE] Release Lumen Providers 2026-12-10", run: "r6", auto: "release-vote", age: "4d" },
   { id: "d4", status: "failed", action: "github-comment", actionName: "Comment on a GitHub PR", kind: "command", subject: "Comment on example/lumen#58102", run: "r6", auto: "release-vote", age: "4d" },
+  { id: "d6", status: "superseded", action: "dev-list-reply", actionName: "Reply on the dev list", kind: "manual", subject: "Re: [VOTE] Release Lumen Providers 2026-12-10", run: "r5", auto: "release-vote", age: "5d" },
   { id: "d5", status: "rejected", action: "dev-list-reply", actionName: "Reply on the dev list", kind: "manual", subject: "Re: [VOTE] Release Lumen Providers 2026-12-03", run: "r8", auto: "release-vote", age: "1w" },
 ];
 

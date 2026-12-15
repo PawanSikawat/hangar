@@ -2,7 +2,7 @@ import { view, layout, top, html, alert, input, row, dhead, head, card, kv, grid
 import { KNOWLEDGE } from "../data.js";
 import { tagBar, tagLine, withTags } from "../tags.js";
 
-const LEDE = "Deep, changing context an automation can consult: a codebase, a project's principles, notes. Sources are read-only to agents. Git sources can refresh on a schedule.";
+const LEDE = "Deep, changing context an automation can consult: a codebase, a project's principles, notes. Sources are read-only to agents, unless an automation grants the folder write itself. Git sources can refresh on a schedule.";
 const SOURCES = {
   "lumen-repo": [["git", "~/lumen", true]],
   "rc-history": [["folder", "~/rc-checks", true], ["file", "~/rc-checks/NOTES.md", true]],
