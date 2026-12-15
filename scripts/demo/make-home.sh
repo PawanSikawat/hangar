@@ -73,6 +73,7 @@ cat > skills/rc-verification/SKILL.md <<'EOF'
 ---
 name: rc-verification
 description: Verify a release candidate - signatures, checksums, licences, a clean build and the smoke tests.
+tags: [lumen, release]
 ---
 # RC verification
 
@@ -94,6 +95,7 @@ cat > skills/summarize-thread/SKILL.md <<'EOF'
 ---
 name: summarize-thread
 description: Summarize a mailing-list or GitHub thread - positions, open questions, who decides.
+tags: [mail]
 ---
 1. Read every message in order.
 2. List each participant's position in one line.
@@ -103,6 +105,7 @@ cat > automations/release-vote/skills/provider-checks/SKILL.md <<'EOF'
 ---
 name: provider-checks
 description: Extra checks for provider releases - changelog entries and min-version bumps.
+tags: [lumen, release]
 ---
 - Every provider in the vote has a changelog entry for this version.
 - Min-version bumps are called out in the vote email.
@@ -111,6 +114,7 @@ cat > guidelines/public-voice.md <<'EOF'
 ---
 name: Public voice
 description: How anything written in my name reads - plain, specific, no AI notes, no hedging.
+tags: [writing]
 ---
 - Lead with the point.
 - Name the thing; avoid "this" without a noun.
@@ -120,6 +124,7 @@ cat > guidelines/lumen-naming.md <<'EOF'
 ---
 name: Lumen naming
 description: Use Lumen core's names for concepts; never invent new ones.
+tags: [lumen, writing]
 ---
 Use the names Lumen core uses (expand, partial, map, zip) in the language's casing.
 EOF
@@ -127,6 +132,7 @@ cat > automations/release-vote/guidelines/vote-format.md <<'EOF'
 ---
 name: Vote format
 description: A vote reply states the vote, what was checked and on what, in that order.
+tags: [release, writing]
 ---
 1. **The vote** on its own line: `+1 (non-binding)`.
 2. **What was checked**, as a short list.
@@ -138,6 +144,7 @@ cat > automations/lumen-discuss/guidelines/briefing.md <<'EOF'
 ---
 name: Briefing
 description: A briefing leads with the decision being asked for, then the trade-offs.
+tags: [writing]
 ---
 Lead with the decision being asked for. Then the trade-offs, then what I should say, if anything.
 EOF
@@ -148,6 +155,7 @@ cat > knowledge/lumen-repo/knowledge.yaml <<'EOF'
 name: Lumen repository
 description: The example/lumen checkout - code, docs and ADRs.
 purpose: ground answers in the code
+tags: [lumen, code]
 sources:
   - { type: dir, path: src }
 trust: high
@@ -158,6 +166,7 @@ cat > knowledge/rc-history/knowledge.yaml <<'EOF'
 name: RC verification history
 description: Earlier RC checks, their scripts and the known issues.
 purpose: what was decided before
+tags: [release]
 sources:
   - { type: dir, path: notes }
 trust: high
@@ -166,6 +175,7 @@ cat > knowledge/lumen-dev-list/knowledge.yaml <<'EOF'
 name: Lumen dev list
 description: The public archive of dev@lumen.example.org.
 purpose: past decisions and discussions
+tags: [lumen, mail]
 sources:
   - { type: url, url: "https://lists.example.org/list.html?dev@lumen.example.org" }
 trust: medium
@@ -182,7 +192,7 @@ EOF
 cat > automations/release-vote/automation.yaml <<'EOF'
 name: Lumen release vote
 description: Tests each [VOTE] release candidate on dev@lumen.example.org, drafts my vote and follows the thread until its [RESULT].
-tags: [lumen, team]
+tags: [lumen, team, release]
 trigger:
   type: event
   source: { type: command, command: [python3, ../../bin/events.py, release-vote], interval_secs: 30 }

@@ -16,3 +16,8 @@ pub fn from_str<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Error> 
 pub fn to_string<T: serde::Serialize>(value: &T) -> Result<String, Error> {
     serde_norway::to_string(value)
 }
+
+/// Convert an already-parsed YAML value into `T`.
+pub fn from_value<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Error> {
+    serde_norway::from_value(value)
+}

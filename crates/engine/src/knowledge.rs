@@ -74,6 +74,7 @@ mod tests {
                 refresh: None,
                 max_staleness_hours: None,
                 trust: Default::default(),
+                tags: vec![],
             },
         }
     }

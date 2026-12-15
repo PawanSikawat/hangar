@@ -15,6 +15,7 @@
 
 pub mod bus;
 pub mod confinement;
+pub mod definitions;
 pub mod drafts;
 mod engine;
 pub mod error;

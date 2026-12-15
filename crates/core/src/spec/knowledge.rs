@@ -29,6 +29,9 @@ pub struct KnowledgeSpec {
     pub max_staleness_hours: Option<u64>,
     #[serde(default)]
     pub trust: Trust,
+    /// Labels for finding and filtering packs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl KnowledgeSpec {

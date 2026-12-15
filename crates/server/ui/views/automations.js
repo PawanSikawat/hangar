@@ -11,6 +11,7 @@ import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { md } from "../md.js";
 import { fmtIn } from "../utils.js";
+import { tagQuery, filterDefs, renderFilterBar, noMatch, wireNoMatch, tagLine, tagHref } from "../tags.js";
 
 const POLICY_TONE = { auto: "warn", approve: "ok", never: "" };
 
@@ -19,16 +20,26 @@ export async function renderAutomations(host, params) {
   let p = params;
   let autos = [];
 
-  list.innerHTML = v(html`<div class="rows"></div><div class="keys"><span><kbd>j</kbd><kbd>k</kbd>move</span><span><kbd>r</kbd>run</span><span><kbd>h</kbd>check health</span></div>`);
+  list.innerHTML = v(html`<div class="list-top"></div><div class="rows"></div><div class="keys"><span><kbd>j</kbd><kbd>k</kbd>move</span><span><kbd>r</kbd>run</span><span><kbd>h</kbd>check health</span><span><kbd>#</kbd>tag</span></div>`);
+  const topEl = list.querySelector(".list-top");
   const rowsEl = list.querySelector(".rows");
+  let tagEditor = null;
 
   async function refresh() {
     autos = await api("/automations");
+    const f = tagQuery(p.query);
+    renderFilterBar(topEl, autos, f);
     if (!autos.length) {
       patch(rowsEl, empty("No automations yet.", "", { icon: "bot" }));
       return;
     }
-    patch(rowsEl, autos.map((a) => row(
+    const shown = filterDefs(autos, f, (a) => `${a.name} ${a.id} ${a.description || ""} ${a.trigger.kind}`);
+    if (!shown.length) {
+      patch(rowsEl, noMatch(f, "bot"));
+      wireNoMatch(rowsEl);
+      return;
+    }
+    patch(rowsEl, shown.map((a) => row(
       checkRing(a.broken ? "fail" : a.health || "skip"),
       html`<a href="${hashFor(`#/automations/${a.id}`, p.query)}">${a.name}</a>`,
       a.last_run ? ago(a.last_run.created_at) : "",
@@ -96,6 +107,7 @@ export async function renderAutomations(host, params) {
         html`${btn("Check health", { icon: "pulse", data: { health: "1" }, kbd: "h" })}${a.trigger.kind === "event" ? btn("Poll now", { icon: "refresh", data: { poll: "1" } }) : ""}${a.trigger.kind !== "manual" ? btn(a.state.paused ? "Resume" : "Pause", { icon: a.state.paused ? "play" : "pause", data: { pause: "1" } }) : ""}${btn("Run", { kind: "primary", icon: "play", data: { run: "1" }, kbd: "r" })}`,
         { href: hashFor("#/automations", p.query), label: "Automations" })}
       ${head(a.name, facts, a.description)}
+      <div class="tagline-host"></div>
       ${report && report.status === "fail" ? alert("Runs are blocked until the failing checks pass.", failingChecks(report.checks), "bad", btn("Check again", { icon: "refresh", cls: "sm", data: { health: "1" } })) : ""}
       ${a.problems.length ? alert(`${a.problems.length} problem(s) in the definition`, html`${a.problems.map((x) => html`<div>${ticks(x.message)} <span class="muted">(${x.file})</span></div>`)}`, "bad") : ""}
       ${a.state.last_error ? alert("The trigger's last attempt failed.", ticks(a.state.last_error), "warn") : ""}
@@ -124,6 +136,13 @@ export async function renderAutomations(host, params) {
       </div>`);
     detail.querySelector("[data-run]").onclick = () => startRun(a);
     detail.querySelectorAll("[data-health]").forEach((b) => (b.onclick = () => checkHealth(a.id)));
+    tagEditor = tagLine(detail.querySelector(".tagline-host"), {
+      tags: a.tags,
+      endpoint: `/automations/${a.id}/tags`,
+      filterHref: tagHref("#/automations"),
+      file: `automations/${a.id}/automation.yaml`,
+      onSaved: (tags) => { a.tags = tags; refresh(); },
+    });
     detail.querySelector("[data-poll]")?.addEventListener("click", async () => {
       try { const runs = await post(`/automations/${a.id}/poll`); toast(runs.length ? `${runs.length} new run(s)` : "No new events", "info"); } catch (e) { toast(e.message, "bad"); }
     });
@@ -139,6 +158,7 @@ export async function renderAutomations(host, params) {
     selectPane(!!p.id);
     if (!p.id) {
       current = null;
+      tagEditor = null;
       detail.innerHTML = v(autos.length
         ? empty("Select an automation", "You will see its trigger, steps, linked skills, knowledge and guidelines, what it may do, its health and its runs.", { icon: "bot" })
         : empty("Nothing here yet.", "An automation is a folder: automations/<id>/automation.yaml, with an optional runbook, skills/ and guidelines/. Run hangar init to start from two examples.", { icon: "bot" }));
@@ -160,6 +180,7 @@ export async function renderAutomations(host, params) {
     return id && id !== current?.id ? autos.find((x) => x.id === id) : current;
   };
   const stopKeys = pageKeys({
+    "#": () => tagEditor?.edit(),
     r: async () => {
       const t = target();
       if (!t) return;

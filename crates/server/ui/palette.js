@@ -28,12 +28,13 @@ async function fetchAll() {
     safe(api("/skills")), safe(api("/knowledge")), safe(api("/guidelines")),
   ]);
   const out = [];
-  for (const a of autos) out.push({ group: "Automations", icon: "bot", title: a.name, meta: `${a.trigger.kind} · ${a.id}`, keys: `${a.id} ${a.tags.join(" ")}`, go: `#/automations/${a.id}` });
+  const hashes = (tags = []) => tags.map((t) => `#${t}`).join(" ");
+  for (const a of autos) out.push({ group: "Automations", icon: "bot", title: a.name, meta: [a.trigger.kind, hashes(a.tags)].filter(Boolean).join(" · "), keys: `${a.id} ${hashes(a.tags)}`, go: `#/automations/${a.id}` });
   for (const i of todo) out.push({ group: "Action items", icon: "todo", title: i.title, meta: `${label(i.priority)} · ${i.owner}`, keys: i.tags.join(" "), go: `#/items/${i.id}` });
   for (const r of runs) out.push({ group: "Runs", icon: "runs", title: r.title, meta: `${label(r.status)} · ${fmtAge(r.created_at)} ago`, keys: r.automation_id, go: `#/runs/${r.id}` });
-  for (const s of skills) out.push({ group: "Skills", icon: "book", title: s.name, meta: s.local ? `local to ${s.automation}` : "global", keys: s.id, go: s.local ? `#/skills/${s.id}?automation=${s.automation}` : `#/skills/${s.id}` });
-  for (const k of knowledge) out.push({ group: "Knowledge", icon: "layers", title: k.name, meta: k.id, keys: k.purpose, go: `#/knowledge/${k.id}` });
-  for (const g of guidelines) out.push({ group: "Guidelines", icon: "compass", title: g.name, meta: g.local ? `local to ${g.automation}` : "global", keys: g.id, go: g.local ? `#/guidelines/${g.id}?automation=${g.automation}` : `#/guidelines/${g.id}` });
+  for (const s of skills) out.push({ group: "Skills", icon: "book", title: s.name, meta: [s.local ? `local to ${s.automation}` : "global", hashes(s.tags)].filter(Boolean).join(" · "), keys: `${s.id} ${hashes(s.tags)}`, go: s.local ? `#/skills/${s.id}?automation=${s.automation}` : `#/skills/${s.id}` });
+  for (const k of knowledge) out.push({ group: "Knowledge", icon: "layers", title: k.name, meta: [k.id, hashes(k.tags)].filter(Boolean).join(" · "), keys: `${k.purpose} ${hashes(k.tags)}`, go: `#/knowledge/${k.id}` });
+  for (const g of guidelines) out.push({ group: "Guidelines", icon: "compass", title: g.name, meta: [g.local ? `local to ${g.automation}` : "global", hashes(g.tags)].filter(Boolean).join(" · "), keys: `${g.id} ${hashes(g.tags)}`, go: g.local ? `#/guidelines/${g.id}?automation=${g.automation}` : `#/guidelines/${g.id}` });
   cache = out;
   cacheAt = Date.now();
   return out;

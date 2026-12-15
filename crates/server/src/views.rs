@@ -136,6 +136,7 @@ pub struct DocBrief {
     pub description: String,
     pub local: bool,
     pub automation: Option<String>,
+    pub tags: Vec<String>,
 }
 
 impl From<&Doc> for DocBrief {
@@ -144,7 +145,14 @@ impl From<&Doc> for DocBrief {
             Scope::Local { automation } => Some(automation.clone()),
             Scope::Global => None,
         };
-        Self { id: d.id.clone(), name: d.name.clone(), description: d.description.clone(), local: d.is_local(), automation }
+        Self {
+            id: d.id.clone(),
+            name: d.name.clone(),
+            description: d.description.clone(),
+            local: d.is_local(),
+            automation,
+            tags: d.tags.clone(),
+        }
     }
 }
 
@@ -302,6 +310,7 @@ pub struct KnowledgeView {
     pub last_fresh: Option<DateTime<Utc>>,
     pub stale: bool,
     pub used_by: Vec<String>,
+    pub tags: Vec<String>,
 }
 
 pub fn knowledge_view(reg: &Registry, k: &Knowledge, state: KnowledgeState) -> KnowledgeView {
@@ -337,6 +346,7 @@ pub fn knowledge_view(reg: &Registry, k: &Knowledge, state: KnowledgeState) -> K
         last_fresh,
         stale,
         used_by: reg.used_by("knowledge", &k.id).into_iter().map(String::from).collect(),
+        tags: k.spec.tags.clone(),
     }
 }
 

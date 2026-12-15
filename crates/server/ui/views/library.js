@@ -6,7 +6,14 @@ import { html, v, ic, join, row, dhead, head, card, kv, grid, btn, empty, alert,
 
 /** "release-vote, pr-digest" as links to the automations. */
 const autoLinks = (ids) => join(ids.map((a) => lnk(a, `#/automations/${a}`)), ", ");
-import { layout, load, patch, ago, at, toast } from "../page.js";
+import { layout, load, patch, ago, at, toast, hashFor, pageKeys } from "../page.js";
+import { tagQuery, filterDefs, renderFilterBar, noMatch, wireNoMatch, tagLine, tagHref } from "../tags.js";
+
+/** The list filter to carry into links, so opening an item keeps it. */
+const keep = (query) => ({ tag: query.getAll("tag"), q: query.get("q") || "" });
+const KEYS = html`<div class="keys"><span><kbd>j</kbd><kbd>k</kbd>move</span><span><kbd>/</kbd>filter</span><span><kbd>#</kbd>tag</span></div>`;
+/** Whether the user is typing in the detail pane (a live reload must not redraw it then). */
+const busy = (detail) => !!document.activeElement && detail.contains(document.activeElement);
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { md } from "../md.js";
@@ -23,19 +30,30 @@ export async function renderDocs(host, params, kind) {
   let docs = [];
   const plural = `${kind}s`;
   const [title, lede] = TITLES[kind];
-  const href = (d) => (d.local ? `#/${plural}/${d.id}?automation=${d.automation}` : `#/${plural}/${d.id}`);
+  const icon = kind === "skill" ? "book" : "compass";
+  const href = (d) => hashFor(`#/${plural}/${d.id}`, { ...keep(p.query), automation: d.local ? d.automation : "" });
+  let tagEditor = null;
 
-  list.innerHTML = v(html`<div class="rows"></div>`);
+  list.innerHTML = v(html`<div class="list-top"></div><div class="rows"></div>${KEYS}`);
+  const topEl = list.querySelector(".list-top");
   const rowsEl = list.querySelector(".rows");
 
   async function refresh() {
     docs = await api(`/${plural}`);
+    const f = tagQuery(p.query);
+    renderFilterBar(topEl, docs, f);
     if (!docs.length) {
-      patch(rowsEl, empty(`No ${plural} yet.`, "", { icon: kind === "skill" ? "book" : "compass" }));
+      patch(rowsEl, empty(`No ${plural} yet.`, "", { icon }));
+      return;
+    }
+    const shown = filterDefs(docs, f);
+    if (!shown.length) {
+      patch(rowsEl, noMatch(f, icon));
+      wireNoMatch(rowsEl);
       return;
     }
     const sel = p.id ? `${p.id}@${p.query.get("automation") || ""}` : "";
-    patch(rowsEl, docs.map((d) => row(ic(kind === "skill" ? "book" : "compass", "i ri"), html`<a href="${href(d)}">${d.name}</a>`, "", meta([d.local ? `local to ${d.automation}` : "global", d.description]), { on: `${d.id}@${d.automation || ""}` === sel, id: `${d.id}@${d.automation || ""}` })));
+    patch(rowsEl, shown.map((d) => row(ic(icon, "i ri"), html`<a href="${href(d)}">${d.name}</a>`, "", meta([d.local ? `local to ${d.automation}` : "global", ...d.tags.map((t) => `#${t}`), d.description]), { on: `${d.id}@${d.automation || ""}` === sel, id: `${d.id}@${d.automation || ""}` })));
   }
 
   rowsEl.addEventListener("click", (e) => {
@@ -48,6 +66,7 @@ export async function renderDocs(host, params, kind) {
   async function showDetail() {
     selectPane(!!p.id);
     if (!p.id) {
+      tagEditor = null;
       setCrumbs(["Build", title]);
       detail.innerHTML = v(html`${head(title, [], lede)}${docs.length ? empty(`Select a ${kind}`, "", { icon: kind === "skill" ? "book" : "compass" }) : empty(`No ${plural} yet`, kind === "skill" ? "Add skills/<id>/SKILL.md to your Hangar home, or skills/ inside an automation for a local one." : "Add guidelines/<id>.md to your Hangar home, or guidelines/ inside an automation for a local one.", { icon: kind === "skill" ? "book" : "compass" })}`);
       return;
@@ -59,14 +78,23 @@ export async function renderDocs(host, params, kind) {
     detail.innerHTML = v(html`
       ${dhead(html`${tag(d.local ? `local to ${d.automation}` : "global")}`, "", { href: `#/${plural}`, label: title })}
       ${head(d.name, [html`<span class="mono">${d.path}</span>`, d.used_by.length ? html`<span>used by ${autoLinks(d.used_by)}</span>` : "not used by any automation"], d.description)}
-      ${card({ icon: kind === "skill" ? "book" : "compass", title: kind === "skill" ? "SKILL.md" : "Guideline", body: html`<div class="md">${md(d.body)}</div>` })}`);
+      <div class="tagline-host"></div>
+      ${card({ icon, title: kind === "skill" ? "SKILL.md" : "Guideline", body: html`<div class="md">${md(d.body)}</div>` })}`);
+    tagEditor = tagLine(detail.querySelector(".tagline-host"), {
+      tags: d.tags,
+      endpoint: `/${plural}/${d.id}/tags${owner ? `?automation=${owner}` : ""}`,
+      filterHref: tagHref(`#/${plural}`),
+      file: d.path,
+      onSaved: () => refresh(),
+    });
   }
 
   rowsEl.innerHTML = v(skelRows(4));
   await load(rowsEl, refresh, { what: plural });
   await showDetail();
-  const stop = onChange(["registry"], async () => { await refresh(); await showDetail(); });
-  return { async update(next) { p = next; await refresh(); await showDetail(); }, teardown: stop };
+  const stop = onChange(["registry"], async () => { await refresh(); if (!busy(detail)) await showDetail(); });
+  const stopKeys = pageKeys({ "#": () => tagEditor?.edit() });
+  return { async update(next) { p = next; await refresh(); await showDetail(); }, teardown() { stop(); stopKeys(); } };
 }
 
 /** Knowledge packs: sources, freshness, who uses them, refresh. */
@@ -74,23 +102,35 @@ export async function renderKnowledge(host, params) {
   const { list, detail, select: selectPane } = layout(host, "split");
   let p = params;
   let packs = [];
-  list.innerHTML = v(html`<div class="rows"></div>`);
+  let tagEditor = null;
+  const href = (id) => hashFor(`#/knowledge/${id}`, keep(p.query));
+  list.innerHTML = v(html`<div class="list-top"></div><div class="rows"></div>${KEYS}`);
+  const topEl = list.querySelector(".list-top");
   const rowsEl = list.querySelector(".rows");
 
   async function refresh() {
     packs = await api("/knowledge");
+    const f = tagQuery(p.query);
+    renderFilterBar(topEl, packs, f);
     if (!packs.length) {
       patch(rowsEl, empty("No knowledge packs yet.", "", { icon: "layers" }));
       return;
     }
-    patch(rowsEl, packs.map((k) => row(checkRing(k.state.error ? "warn" : k.stale ? "warn" : k.sources.some((s) => s.exists === false) ? "fail" : "pass"),
-      html`<a href="#/knowledge/${k.id}">${k.name}</a>`, k.last_fresh ? ago(k.last_fresh) : "", meta([`trust ${k.trust}`, `${k.sources.length} source(s)`, k.stale ? "stale" : "", k.used_by.length ? `used by ${k.used_by.length}` : "unused"]), { on: k.id === p.id, id: k.id })));
+    const shown = filterDefs(packs, f, (k) => `${k.name} ${k.id} ${k.description} ${k.purpose}`);
+    if (!shown.length) {
+      patch(rowsEl, noMatch(f, "layers"));
+      wireNoMatch(rowsEl);
+      return;
+    }
+    patch(rowsEl, shown.map((k) => row(checkRing(k.state.error ? "warn" : k.stale ? "warn" : k.sources.some((s) => s.exists === false) ? "fail" : "pass"),
+      html`<a href="${href(k.id)}">${k.name}</a>`, k.last_fresh ? ago(k.last_fresh) : "", meta([`trust ${k.trust}`, `${k.sources.length} source(s)`, k.stale ? "stale" : "", k.used_by.length ? `used by ${k.used_by.length}` : "unused", ...k.tags.map((t) => `#${t}`)]), { on: k.id === p.id, id: k.id })));
   }
-  rowsEl.addEventListener("click", (e) => { const r = e.target.closest(".row"); if (r && !e.target.closest("a")) location.hash = `#/knowledge/${r.dataset.id}`; });
+  rowsEl.addEventListener("click", (e) => { const r = e.target.closest(".row"); if (r && !e.target.closest("a")) location.hash = href(r.dataset.id); });
 
   async function showDetail() {
     selectPane(!!p.id);
     if (!p.id) {
+      tagEditor = null;
       setCrumbs(["Build", "Knowledge"]);
       detail.innerHTML = v(html`${head("Knowledge", [], "Deep, changing context an automation can consult: a codebase, a project's principles, notes. Sources are read-only to agents. Git sources can refresh on a schedule; distilling notes from them is an automation's job.")}${packs.length ? empty("Select a knowledge pack", "", { icon: "layers" }) : empty("No knowledge packs yet", "Add knowledge/<id>/knowledge.yaml naming its sources: git clones, folders, files or URLs.", { icon: "layers" })}`);
       return;
@@ -101,11 +141,19 @@ export async function renderKnowledge(host, params) {
     detail.innerHTML = v(html`
       ${dhead(html`${k.sources.some((x) => x.exists === false) ? pill("source missing", "bad") : !k.last_fresh ? pill("never refreshed") : pill(k.stale ? "stale" : "fresh", k.stale ? "warn" : "ok")}${tag(`trust ${k.trust}`)}`, btn("Refresh now", { icon: "refresh", data: { refresh: "1" } }), { href: "#/knowledge", label: "Knowledge" })}
       ${head(k.name, [k.last_fresh ? html`fresh as of ${at(k.last_fresh)}` : "never refreshed", k.refresh ? html`refreshes on <span class="mono">${k.refresh}</span>` : "no refresh schedule", k.max_staleness_hours ? `stale after ${k.max_staleness_hours} h` : ""], k.purpose || k.description)}
+      <div class="tagline-host"></div>
       ${k.state.error ? alert("The last refresh failed.", ticks(k.state.error), "warn") : ""}
       ${k.sources.some((x) => x.exists === false) ? alert("A source is missing.", "Automations that link this pack fail their health check until it is back.", "bad") : ""}
       ${card({ icon: "folder", title: "Sources", body: tbl(["Kind", "Where", "Present"], k.sources.map((s) => [s.kind, html`<span class="mono">${s.path || s.label}</span>`, s.exists == null ? "—" : s.exists ? html`<span class="ok">yes</span>` : html`<span class="bad">missing</span>`])) })}
       ${card({ icon: "bot", title: "Used by", body: k.used_by.length ? html`<div class="pad chipset">${k.used_by.map((a) => lnk(a, `#/automations/${a}`))}</div>` : html`<div class="empty-line">No automation links it yet.</div>` })}
       ${card({ title: "Refresh history", body: grid(3, [kv("Last attempt", k.state.last_attempt_at ? at(k.state.last_attempt_at) : "—"), kv("Last success", k.state.refreshed_at ? at(k.state.refreshed_at) : "—"), kv("Description", k.description || "—")]) })}`);
+    tagEditor = tagLine(detail.querySelector(".tagline-host"), {
+      tags: k.tags,
+      endpoint: `/knowledge/${k.id}/tags`,
+      filterHref: tagHref("#/knowledge"),
+      file: `knowledge/${k.id}/knowledge.yaml`,
+      onSaved: () => refresh(),
+    });
     detail.querySelector("[data-refresh]").onclick = async () => {
       toast("Refreshing…", "info");
       try { const r = await post(`/knowledge/${k.id}/refresh`); toast(r.detail); } catch (e) { toast(e.message, "bad"); }
@@ -116,8 +164,9 @@ export async function renderKnowledge(host, params) {
   rowsEl.innerHTML = v(skelRows(3));
   await load(rowsEl, refresh, { what: "knowledge" });
   await showDetail();
-  const stop = onChange(["knowledge", "registry"], async () => { await refresh(); await showDetail(); });
-  return { async update(next) { p = next; await refresh(); await showDetail(); }, teardown: stop };
+  const stop = onChange(["knowledge", "registry"], async () => { await refresh(); if (!busy(detail)) await showDetail(); });
+  const stopKeys = pageKeys({ "#": () => tagEditor?.edit() });
+  return { async update(next) { p = next; await refresh(); await showDetail(); }, teardown() { stop(); stopKeys(); } };
 }
 
 /** Connectors: what each access level grants, and who uses them. */

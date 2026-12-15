@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use hangar_core::enums::*;
 use hangar_core::model::{ItemPatch, Run};
+use hangar_engine::definitions::TagTarget;
 use hangar_engine::executor::{ExecError, ExecOutput, Executors, ScriptedExecutor};
 use hangar_engine::items::NewItem;
 use hangar_engine::notify::RecordingNotifier;
@@ -348,4 +349,39 @@ async fn interrupted_runs_are_recovered_as_failed_and_open() {
     assert_eq!(h.engine.recover().await.expect("recovers"), 1);
     r = h.engine.store().list_runs(Default::default()).await.expect("runs");
     assert_eq!((r[0].status, r[0].closure), (RunStatus::Failed, Closure::Open));
+}
+
+#[tokio::test]
+async fn tags_are_written_into_the_definition_files() {
+    let h = harness(|r| {
+        write(r, "guidelines/voice.md", "# Voice\n\nPlain words.\n");
+        write(
+            r,
+            "knowledge/notes/knowledge.yaml",
+            "name: Notes\n# kept\nsources: [{ type: url, url: \"https://example.org\" }]\ntags: [old]\n",
+        );
+    });
+    let e = &h.engine;
+    let root = e.layout().root().to_path_buf();
+    let read = |p: &str| std::fs::read_to_string(root.join(p)).expect("read");
+
+    // An automation without tags gets them after its name; the registry sees them.
+    let saved = e.set_tags(&TagTarget::Automation("vote".into()), vec!["#Lumen".into(), "rc".into()]).await.expect("tags");
+    assert_eq!(saved, ["lumen", "rc"]);
+    assert!(read("automations/vote/automation.yaml").starts_with("name: Vote\ntags: [lumen, rc]\ninputs:"));
+    assert_eq!(e.registry().automations["vote"].spec.tags, ["lumen", "rc"]);
+
+    // A guideline without front matter gets some; the body is untouched.
+    e.set_tags(&TagTarget::Guideline { id: "voice".into(), automation: None }, vec!["writing".into()]).await.expect("tags");
+    assert_eq!(read("guidelines/voice.md"), "---\ntags: [writing]\n---\n# Voice\n\nPlain words.\n");
+    assert_eq!(e.registry().guidelines["voice"].tags, ["writing"]);
+
+    // A knowledge pack's tags are replaced in place; comments stay.
+    e.set_tags(&TagTarget::Knowledge("notes".into()), vec![]).await.expect("cleared");
+    assert_eq!(read("knowledge/notes/knowledge.yaml"), "name: Notes\n# kept\nsources: [{ type: url, url: \"https://example.org\" }]\n");
+
+    // Bad input and unknown definitions change nothing.
+    assert!(matches!(e.set_tags(&TagTarget::Automation("vote".into()), vec!["two words".into()]).await, Err(EngineError::Invalid(_))));
+    assert!(matches!(e.set_tags(&TagTarget::Skill { id: "nope".into(), automation: None }, vec![]).await, Err(EngineError::NotFound(_))));
+    assert_eq!(e.registry().automations["vote"].spec.tags, ["lumen", "rc"]);
 }

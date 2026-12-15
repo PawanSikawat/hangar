@@ -8,7 +8,7 @@ mod runs;
 mod system;
 
 use axum::Router;
-use axum::routing::{get, patch, post};
+use axum::routing::{get, patch, post, put};
 use hangar_engine::Engine;
 
 pub fn routes() -> Router<Engine> {
@@ -28,14 +28,19 @@ pub fn routes() -> Router<Engine> {
         .route("/automations/{id}/health", post(automations::health))
         .route("/automations/{id}/pause", post(automations::pause))
         .route("/automations/{id}/poll", post(automations::poll))
+        .route("/automations/{id}/tags", put(library::set_automation_tags))
         // library: skills, guidelines, knowledge, connectors, actions
         .route("/skills", get(library::skills))
         .route("/skills/{id}", get(library::skill))
+        .route("/skills/{id}/tags", put(library::set_skill_tags))
         .route("/guidelines", get(library::guidelines))
         .route("/guidelines/{id}", get(library::guideline))
+        .route("/guidelines/{id}/tags", put(library::set_guideline_tags))
         .route("/knowledge", get(library::knowledge_list))
         .route("/knowledge/{id}", get(library::knowledge))
         .route("/knowledge/{id}/refresh", post(library::refresh_knowledge))
+        .route("/knowledge/{id}/tags", put(library::set_knowledge_tags))
+        .route("/tags", get(library::tags))
         .route("/connectors", get(library::connectors))
         .route("/actions", get(library::actions))
         // runs and cases

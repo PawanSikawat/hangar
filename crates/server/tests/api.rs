@@ -224,3 +224,26 @@ async fn the_ui_is_served_and_unknown_api_routes_are_404() {
     let (s, _) = a.send("GET", "/api/nope", None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn tags_are_set_on_definitions_and_counted() {
+    let app = app();
+    let (s, v) = app.send("PUT", "/api/automations/vote/tags", Some(json!({ "tags": ["#Lumen", "rc"] }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["tags"], json!(["lumen", "rc"]));
+    let (s, _) = app.send("PUT", "/api/guidelines/format/tags?automation=vote", Some(json!({ "tags": ["lumen"] }))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = app.send("PUT", "/api/knowledge/notes/tags", Some(json!({ "tags": ["lumen"] }))).await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (_, tags) = app.send("GET", "/api/tags", None).await;
+    assert_eq!(tags[0], json!({ "tag": "lumen", "automations": 1, "skills": 0, "guidelines": 1, "knowledge": 1, "total": 3 }));
+    let (_, guidelines) = app.send("GET", "/api/guidelines", None).await;
+    let format = guidelines.as_array().expect("list").iter().find(|g| g["id"] == "format").expect("format").clone();
+    assert_eq!(format["tags"], json!(["lumen"]));
+
+    let (s, _) = app.send("PUT", "/api/skills/verify/tags", Some(json!({ "tags": ["not ok"] }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, _) = app.send("PUT", "/api/skills/missing/tags", Some(json!({ "tags": [] }))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}

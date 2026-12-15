@@ -42,6 +42,8 @@ pub struct Doc {
     pub scope: Scope,
     pub name: String,
     pub description: String,
+    /// Labels for finding and filtering, from the front matter's `tags`.
+    pub tags: Vec<String>,
     pub body: String,
     /// The file (for a skill, `SKILL.md`).
     pub path: PathBuf,
@@ -55,7 +57,13 @@ impl Doc {
         let body = body.trim().to_string();
         let name = field("name").filter(|n| !n.is_empty()).or_else(|| first_heading(&body)).unwrap_or_else(|| id.to_string());
         let description = field("description").unwrap_or_else(|| first_paragraph(&body));
-        Ok(Doc { id: id.to_string(), kind, scope, name, description, body, path })
+        let tags = match front.as_ref().and_then(|f| f.get("tags")) {
+            None => Vec::new(),
+            Some(v) => crate::model::normalize_tags(
+                yaml::from_value::<Vec<String>>(v.clone()).map_err(|_| "front matter: `tags` must be a list of words".to_string())?,
+            ),
+        };
+        Ok(Doc { id: id.to_string(), kind, scope, name, description, tags, body, path })
     }
 
     pub fn is_local(&self) -> bool {
@@ -96,6 +104,14 @@ mod tests {
 
     fn parse(text: &str) -> Result<Doc, String> {
         Doc::parse("my-doc", DocKind::Skill, Scope::Global, PathBuf::from("x"), text)
+    }
+
+    #[test]
+    fn front_matter_tags_are_normalized() {
+        let d = parse("---\nname: X\ntags: [\"#Writing\", writing, release]\n---\nBody").expect("parses");
+        assert_eq!(d.tags, ["writing", "release"]);
+        assert!(parse("---\ntags: {a: 1}\n---\nBody").is_err());
+        assert!(parse("Body").expect("parses").tags.is_empty());
     }
 
     #[test]

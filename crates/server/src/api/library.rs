@@ -1,10 +1,13 @@
 //! The library: skills, guidelines, knowledge, connectors and actions.
 
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use hangar_core::spec::Doc;
 use hangar_engine::Engine;
-use serde::Deserialize;
+use hangar_engine::definitions::TagTarget;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::ApiError;
@@ -104,4 +107,78 @@ pub async fn connectors(State(e): State<Engine>) -> Json<Vec<ConnectorView>> {
 pub async fn actions(State(e): State<Engine>) -> Json<Vec<ActionView>> {
     let reg = e.registry();
     Json(reg.actions.iter().map(|(id, a)| views::action_view(&reg, id, a)).collect())
+}
+
+// ---- tags ---------------------------------------------------------------------------
+
+/// The body of every `PUT …/tags`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TagsBody {
+    tags: Vec<String>,
+}
+
+/// One tag and how many definitions of each kind carry it.
+#[derive(Serialize, Default)]
+pub struct TagCount {
+    tag: String,
+    automations: usize,
+    skills: usize,
+    guidelines: usize,
+    knowledge: usize,
+    total: usize,
+}
+
+/// Every tag used under Build, most used first.
+pub async fn tags(State(e): State<Engine>) -> Json<Vec<TagCount>> {
+    let reg = e.registry();
+    let mut counts: BTreeMap<String, TagCount> = BTreeMap::new();
+    let mut add = |tags: &[String], field: fn(&mut TagCount) -> &mut usize| {
+        for t in tags {
+            let c = counts.entry(t.clone()).or_insert_with(|| TagCount { tag: t.clone(), ..Default::default() });
+            *field(c) += 1;
+            c.total += 1;
+        }
+    };
+    for a in reg.automations.values() {
+        add(&a.spec.tags, |c| &mut c.automations);
+        a.local_skills.values().for_each(|d| add(&d.tags, |c| &mut c.skills));
+        a.local_guidelines.values().for_each(|d| add(&d.tags, |c| &mut c.guidelines));
+    }
+    reg.skills.values().for_each(|d| add(&d.tags, |c| &mut c.skills));
+    reg.guidelines.values().for_each(|d| add(&d.tags, |c| &mut c.guidelines));
+    reg.knowledge.values().for_each(|k| add(&k.spec.tags, |c| &mut c.knowledge));
+    let mut out: Vec<TagCount> = counts.into_values().collect();
+    out.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.tag.cmp(&b.tag)));
+    Json(out)
+}
+
+async fn set_tags(e: &Engine, target: TagTarget, body: TagsBody) -> ApiResult<Value> {
+    Ok(Json(json!({ "tags": e.set_tags(&target, body.tags).await? })))
+}
+
+pub async fn set_skill_tags(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    Query(o): Query<Owner>,
+    Json(b): Json<TagsBody>,
+) -> ApiResult<Value> {
+    set_tags(&e, TagTarget::Skill { id, automation: o.automation }, b).await
+}
+
+pub async fn set_guideline_tags(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    Query(o): Query<Owner>,
+    Json(b): Json<TagsBody>,
+) -> ApiResult<Value> {
+    set_tags(&e, TagTarget::Guideline { id, automation: o.automation }, b).await
+}
+
+pub async fn set_knowledge_tags(State(e): State<Engine>, Path(id): Path<String>, Json(b): Json<TagsBody>) -> ApiResult<Value> {
+    set_tags(&e, TagTarget::Knowledge(id), b).await
+}
+
+pub async fn set_automation_tags(State(e): State<Engine>, Path(id): Path<String>, Json(b): Json<TagsBody>) -> ApiResult<Value> {
+    set_tags(&e, TagTarget::Automation(id), b).await
 }

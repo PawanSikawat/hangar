@@ -149,6 +149,7 @@ sources:
 refresh: "0 2 * * *"                   # when to refresh (cron)
 max_staleness_hours: 24                # older than this, health warns
 trust: high                            # high | medium | low
+tags: [code]                           # for finding and filtering in the app
 ```
 
 Source paths are given to agents read-only. Set `pull: false` for a working clone you change by hand.
@@ -161,11 +162,16 @@ Markdown, with optional front matter:
 ---
 name: Verify signatures
 description: How to check .asc files against KEYS.
+tags: [release]
 ---
 Steps…
 ```
 
 Without front matter, the first `# heading` is the name and the first paragraph the description. A skill's whole folder (scripts, references) is copied into each run that uses it.
+
+## Tags
+
+Automations, skills, guidelines and knowledge packs take `tags`, a list of words made of letters, digits, `-`, `_`, `.` or `/` (Hangar lowercases them and drops a leading `#`). Every Build page can be filtered by tag, and "Go to…" finds `#tag`. Tags can be edited in the app: it rewrites only the `tags:` line of the file (adding front matter to a Markdown file that has none), and the rest of the file, including its comments, stays as it was.
 
 ## hangar.yaml
 

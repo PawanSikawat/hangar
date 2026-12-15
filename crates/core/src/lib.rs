@@ -22,6 +22,7 @@ pub mod registry;
 pub mod result;
 pub mod slug;
 pub mod spec;
+pub mod tag_edit;
 pub mod yaml;
 
 pub use enums::UnknownVariant;
