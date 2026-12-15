@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::enums::AccessLevel;
+use crate::enums::{AccessLevel, PathAccess};
 use crate::layout::{self, Layout};
 use crate::slug;
 use crate::spec::action::ActionsFile;
@@ -218,6 +218,22 @@ impl Registry {
             if let Some(rb) = &a.spec.runbook {
                 if a.runbook.is_none() {
                     push(format!("runbook `{rb}` was not found in the automation folder"));
+                }
+            }
+            // Agents never reach Hangar itself: a grant covering the home would
+            // deny runs their own workspace (read) or let an agent rewrite its
+            // own definition and permissions (write).
+            let home = self.layout.root();
+            for (raw, access) in &a.spec.capabilities.paths {
+                let path = crate::paths::resolve(raw, &a.dir);
+                if home.starts_with(&path) {
+                    push(format!(
+                        "capabilities.paths: `{raw}` contains this Hangar home, where runs keep their workspaces and Hangar its definitions; grant narrower folders (inside the home, read-only)"
+                    ));
+                } else if *access == PathAccess::Write && path.starts_with(home) {
+                    push(format!(
+                        "capabilities.paths: `{raw}` is inside this Hangar home, where an agent may only read; with `write` it could change definitions, including its own permissions"
+                    ));
                 }
             }
         }
@@ -561,6 +577,28 @@ mod tests {
         }
         // Still loaded: links are reported, not fatal.
         assert!(reg.automations.contains_key("vote"));
+    }
+
+    #[test]
+    fn path_grants_never_reach_hangar_itself() {
+        let t = home();
+        let r = t.path();
+        let root = r.display();
+        let parent = r.parent().expect("parent").display().to_string();
+        write(
+            r,
+            "automations/tour/automation.yaml",
+            &format!(
+                "name: Tour\ncapabilities:\n  paths:\n    {root}: read\n    {parent}: read\n    {root}/automations: write\n    {root}/skills: read\n"
+            ),
+        );
+        let reg = Registry::load(r);
+        let messages: Vec<&str> = reg.problems_for("automation", "tour").iter().map(|p| p.message.as_str()).collect();
+        assert_eq!(messages.len(), 3, "{messages:#?}");
+        assert!(messages.iter().filter(|m| m.contains("contains this Hangar home")).count() == 2);
+        assert!(messages.iter().any(|m| m.contains("/automations` is inside this Hangar home")));
+        // Reading a definition folder is fine.
+        assert!(!messages.iter().any(|m| m.contains("/skills`")));
     }
 
     #[test]

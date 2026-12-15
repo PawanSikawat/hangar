@@ -86,6 +86,8 @@ health:                                # extra preflight checks
     warn_only: true                    # a failure warns instead of blocking
 ```
 
+Path grants never reach Hangar itself. A grant that contains the Hangar home (such as `~` or `~/Hangar`) is a definition problem: as a read grant it would deny runs their own workspace under `runs/`, and as a write grant it would let an agent change Hangar. Inside the home only reads are allowed, such as `~/Hangar/skills: read`, because a write grant there could let an agent rewrite its own permissions. A definition problem fails the automation's health check, which blocks its runs.
+
 ### Events and cases
 
 An event source prints JSON objects, one per line:

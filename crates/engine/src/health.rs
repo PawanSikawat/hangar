@@ -321,6 +321,8 @@ mod tests {
     #[tokio::test]
     async fn declared_capabilities_become_checks() {
         let t = tempfile::tempdir().expect("tempdir");
+        // A writable folder outside the home (agents never write inside it).
+        let work = tempfile::tempdir().expect("tempdir");
         let w = |rel: &str, text: &str| {
             let p = t.path().join(rel);
             fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
@@ -335,7 +337,7 @@ mod tests {
             "automations/a/automation.yaml",
             &format!(
                 "name: A\nexecutor: {{ type: command, command: [sh, -c, 'true'] }}\nknowledge: [notes]\ncapabilities:\n  tools: [sh, no-such-tool-xyz]\n  paths: {{ {}: write, /nope/nope: read }}\n  connectors: {{ ok: read, bad: read, unchecked: read }}\nhealth:\n  - {{ name: Soft, command: [\"false\"], warn_only: true }}\n",
-                t.path().display()
+                work.path().display()
             ),
         );
         let reg = Registry::load(t.path());
@@ -347,7 +349,7 @@ mod tests {
         assert_eq!(status("tool:sh"), Some(CheckStatus::Pass));
         assert_eq!(status("tool:no-such-tool-xyz"), Some(CheckStatus::Fail));
         assert_eq!(status("path:/nope/nope"), Some(CheckStatus::Fail));
-        assert_eq!(status(&format!("path:{}", t.path().display())), Some(CheckStatus::Pass));
+        assert_eq!(status(&format!("path:{}", work.path().display())), Some(CheckStatus::Pass));
         assert_eq!(status("connector:ok"), Some(CheckStatus::Pass));
         assert_eq!(status("connector:bad"), Some(CheckStatus::Fail));
         assert_eq!(status("connector:unchecked"), Some(CheckStatus::Skip));
