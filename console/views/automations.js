@@ -41,6 +41,23 @@ const VOTE_COMPAT = [
   ["fail", "Antigravity", "blocked: your Antigravity settings would widen every run (see AI tools)"],
 ];
 
+/** Recent events: what Hangar did with each, and "Run on this" for the ones it did not run. */
+function eventsCard() {
+  const did = { seeded: ["skipped on first poll", ""], ran: ["opened a case", "ok"], follow_up: ["follow-up run", "info"], ignored: ["did not match", ""], closed: ["closed its case", "ok"] };
+  const rows = [
+    ["14:31", "Re: [VOTE] Release Lumen Python Client 3.4.1 from 3.4.1rc1", "seeded"],
+    ["06:59", "Re: [VOTE] Release Lumen Python Client 3.4.1 from 3.4.1rc1", "seeded"],
+    ["yesterday 23:47", "[VOTE] Release Lumen Python Client 3.4.1 from 3.4.1rc1", "seeded"],
+    ["yesterday 18:12", "[VOTE] AIP-117: Per-Run Task Field Values", "ran"],
+    ["2 Dec", "[RESULT] [VOTE] Release Lumen Providers 2026-12-01", "closed"],
+  ];
+  return card({
+    icon: "inbox", title: "Recent events", aside: "the last 14 days of dev@",
+    body: tbl(["When", "Event", "What Hangar did", ""], rows.map(([when, t, d]) => [when, t, pill(did[d][0], did[d][1]), d === "seeded" || d === "ignored" ? btn("Run on this", { cls: "sm", icon: "play" }) : lnk(d === "closed" ? "the case" : "the run", "#")])),
+    note: "On its first poll Hangar remembers what is already in the archive without running it. Run on this opens a case as if the mail were new, so later replies are followed.",
+  });
+}
+
 /** The Lifecycle card: what one case is, when it is done, what happens in between. */
 function lifecycleCard(kind = "case") {
   if (kind === "none") {
@@ -57,6 +74,7 @@ function lifecycleCard(kind = "case") {
       kv("Closes on", html`a message with title ~ <span class="mono">/\\[RESULT\\]|\\[CANCEL/</span>, or a run that finds it done`),
       kv("New messages", "a follow-up run that sees what earlier runs did"),
       kv("Open too long", "after 14 days, an action item for you"),
+      kv("Deadlines", "a reminder and a required item 6 h before one (remind_before_hours)"),
     ]),
     note: "Every run is told when its case is done, so a follow-up can close it (\"the vote was cancelled\") with its reason.",
   });
@@ -91,6 +109,7 @@ function voteDetail(opts = {}) {
       <div class="stack">
         ${card({ icon: "logs", title: "Steps", tag: VOTE_STEPS.length, body: html`<div class="steplist">${VOTE_STEPS.map(([t, d]) => html`<div class="st-i"><b>${t}</b><p>${d}</p></div>`)}</div>` })}
         ${lifecycleCard(opts.lifecycle || "case")}
+        ${opts.events ? eventsCard() : ""}
         ${fold("Runbook", "runbook.md", html`<div class="md"><h2>Before voting</h2><ul><li>Only vote on what was verified on this machine.</li><li>Binding votes are for PMC members; mine is non-binding.</li></ul></div>`, !!opts.runbook)}
         ${card({ icon: "alert", title: "When it finds something", body: tbl(["When", "Then"], [["a required check fails", "draft a -1 for approval with the failing output, and a required item"], ["a licence or NOTICE gap", "a recommended item for Claude to open a follow-up PR"], ["something only I can judge", "a required item for me, with how to check it"]]) })}
         ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["running", "[VOTE] Release Lumen 3.2.0 from 3.2.0rc2", "event", "", "14m"], ["succeeded", "Re: [VOTE] Release Lumen Providers 2026-12-10", "follow up", "closed", "3d"], ["succeeded", "[VOTE] Release Lumen Providers 2026-12-10", "event", "closed", "4d"]]) })}
@@ -102,6 +121,7 @@ function voteDetail(opts = {}) {
           ${checkRow("pass", "Path: ~/rc-checks", "path", "exists, writable")}
           ${checkRow("pass", "Knowledge: rc-history", "knowledge", "fresh (4d, limit 30d)")}
           ${checkRow("skip", "Connector: gmail", "connector", "account connectors can only be checked from inside Claude")}
+          ${opts.events ? html`<div class="check-row">${checkRing("warn")}<span class="lab">Connector hosts<small>connector</small></span><span class="det">github needs api.github.com, which this automation does not grant: gh cannot reach GitHub from a run. ${btn("Add host", { cls: "sm", icon: "plus" })}</span></div>` : ""}
           ${checkRow("pass", "Event source: python3", "event", "bin/team-list-events.py ran in 0.8 s")}</div>` })}
       </div>
       <div class="stack">
@@ -205,6 +225,7 @@ view("automations", {
     "tag-error": { label: "Saving failed; the text stays to retry", sel: true, covers: ["file not writable", "nothing changed"], render: () => { page("release-vote", { tagEdit: "rc" }); toasts([["Couldn’t save the tags: permission denied writing automations/release-vote/automation.yaml. Nothing was changed.", "bad"]]); } },
     event: { label: "Event automation (VOTE)", sel: true, covers: ["steps", "skills / knowledge / guidelines", "connectors", "permissions", "capabilities", "health", "cases"], render: () => page("release-vote") },
     confinement: { label: "What Claude may do, expanded", sel: true, covers: ["allow / deny rules", "add_dirs"], render: () => page("release-vote", { confinement: true }) },
+    events: { label: "Recent events, run on a skipped one", sel: true, covers: ["GET /automations/:id/events", "POST …/events/:eid/run", "connector hosts warning"], render: () => page("release-vote", { events: true }) },
     "no-lifecycle": { label: "No lifecycle described", sel: true, covers: ["health warning", "what to add"], render: () => page("release-vote", { lifecycle: "none" }) },
     runbook: { label: "Runbook expanded", sel: true, render: () => page("release-vote", { runbook: true }) },
     unhealthy: { label: "Schedule, failing health", sel: true, covers: ["blocked runs", "remedy"], render: () => page("pr-digest") },

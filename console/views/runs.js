@@ -1,6 +1,6 @@
 import {
   view, layout, top, html, v, row, tabs, dhead, head, card, btn, empty, alert, skelRows, skelDetail, tbl, code, pill, lnk, meta, label,
-  runRing, runPill, closurePill, pri, own, itemStatus, fold, toasts,
+  runRing, runPill, closurePill, pri, own, itemStatus, fold, toasts, checkRing, grid, kv, dialog, dialogActions, field, input, check,
 } from "../mock.js";
 import { RUNS } from "../data.js";
 
@@ -42,6 +42,50 @@ const TX_DONE = [
   ["done", "res", "success · 31 turns · $1.84 · 1 permission denial", false],
 ];
 
+const crow = (st, lab, det, right = "") => html`<div class="check-row">${checkRing(st)}<span class="lab">${lab}</span><span class="det">${det}${right ? html` ${right}` : ""}</span></div>`;
+
+const STEPS_VOTE = [
+  ["pass", "Read the vote thread", "3 binding +1, closes Thu 17 Dec 18:00 UTC"],
+  ["pass", "Plan from the previous run", "reused client-3.4.1rc1/ from this morning"],
+  ["warn", "release checks", "SHA512 and signatures re-run; RAT not re-run (no Java runtime)"],
+  ["skip", "Install, database and runtime checks", "skipped: unchanged since this morning's run"],
+  ["pass", "Compare with known issues and report", "#4712 is known issue 11"],
+  ["pass", "Draft the vote", "+1 (non-binding), waiting in the Inbox"],
+];
+
+/** The Overview card: outcome, steps, what it missed, warnings, errors, context. */
+function overview({ refused = true } = {}) {
+  return card({
+    icon: "info", title: "Overview", aside: "from the result and the transcript",
+    body: html`${grid(4, [
+      kv("Outcome", pill("succeeded with gaps", "warn"), "4 of 6 steps done, 1 partial, 1 skipped"),
+      kv("Cost", "$2.26", "50 turns · 6m 12s"),
+      kv("Knowledge read", html`<span class="mono">lumen-repo @ 60ace4c</span>`, html`<span class="mono">rc-verification @ d41f…</span> (folder)`),
+      kv("Deadline", "Thu 17 Dec 18:00 UTC", "vote closes · reminder 6 h before"),
+    ])}
+    <div class="checks">
+      ${STEPS_VOTE.map(([st, t, d]) => crow(st, t, d))}
+      ${crow("warn", "Missed", "RAT was not re-run today; the draft says it comes from this morning's run")}
+      ${refused ? crow("warn", "Warnings", html`6 commands refused, 3 causes · ${lnk("see below", "#")}`) : ""}
+      ${crow("fail", "Errors", "2 tool calls failed: svn could not resolve dist.example.org; java found no runtime")}
+    </div>`,
+  });
+}
+
+/** Refused commands, grouped by cause, each with what fixes it. */
+function refusedCard() {
+  const row = (st, cause, n, example, fix) => html`<div class="check-row">${checkRing(st)}<span class="lab">${cause}<small>${n}</small></span><span class="det"><span class="mono">${example}</span><br>${fix}</span></div>`;
+  return card({
+    icon: "shield", title: "Refused commands", tag: 6,
+    body: html`<div class="checks">
+      ${row("warn", "Program not granted: bash", "2 commands", "bash scripts/recheck_release.sh", btn("Add bash to tools", { cls: "sm", icon: "plus" }))}
+      ${row("warn", "Host not granted: api.github.com", "1 command", "gh pr view 4712", btn("Add host api.github.com", { cls: "sm", icon: "plus" }))}
+      ${row("skip", "Shell loop or variable", "3 commands", "for a in svn/rc/*.asc; do gpg --verify …", html`<span class="muted">Not allowed inline: put it in a script and run it with bash. Your rc-verification skill says so.</span>`)}
+    </div>`,
+    note: "A fix adds the grant to automation.yaml after you see the change. Each one widens what this automation may do.",
+  });
+}
+
 function runDetail(r, { prompt = false } = {}) {
   const active = ["queued", "running"].includes(r.status);
   const codex = r.auto === "lumen-discuss";
@@ -54,8 +98,11 @@ function runDetail(r, { prompt = false } = {}) {
       : r.status === "blocked" ? [[pri("required"), lnk("Fix health check: GitHub login", "#"), own("me"), itemStatus("open")]]
         : r.id === "r1" ? [[pri("optional"), lnk("Wait for the [RESULT] of the 3.2.0 vote", "#"), own("someone"), itemStatus("blocked")]] : [];
   return html`
-    ${dhead(html`${runPill(r.status)}${active ? "" : closurePill(r.closure)}`, active ? btn("Cancel", { icon: "x" }) : btn("Retry", { icon: "refresh" }), { href: "#", label: "Runs" })}
+    ${dhead(html`${runPill(r.status)}${active ? "" : closurePill(r.closure)}`, active ? btn("Cancel", { icon: "x" }) : html`${btn("Re-run…", { icon: "refresh" })}${btn("Retry", { icon: "refresh" })}`, { href: "#", label: "Runs" })}
     ${head(r.title, facts)}
+    ${r.deadlineSoon ? alert("Deadline in 5 h: the vote closes Thu 17 Dec 18:00 UTC.", html`Your vote draft is still waiting in the Inbox. ${lnk("Open it", "#")}`, "warn") : ""}
+    ${r.overview ? overview({ refused: r.refused }) : ""}
+    ${r.refused ? refusedCard() : ""}
     ${r.status === "failed" ? alert("The run failed.", "Claude stopped after 48 turns: it reached its budget (max_budget_usd)", "bad") : ""}
     ${r.status === "blocked" ? alert("Blocked before it started.", "Preflight checks failed: GitHub login (You are not logged into any GitHub hosts.)", "warn") : ""}
     ${r.id === "r2" ? card({ icon: "info", title: "Summary", body: html`<div class="md"><p>The proposal deprecates SubDAGs in 3.3 and removes them in 4.0. Consensus so far is positive (4 × +1, no objections). Two gaps: the warning does not name the TaskGroup equivalent per argument, and the new check misses positional calls.</p><p>Drafted a reply for the list and a review comment on #4711.</p></div>` })
@@ -74,7 +121,8 @@ function page(show, sel, opts = {}) {
   top(r ? ["Work", "Runs", r.title] : ["Work", "Runs"]);
   const { list, detail } = layout("split", { sel: !!r });
   list(listPane(show, sel, opts.runs));
-  detail(r ? runDetail(r, opts) : empty("Select a run", "Its summary, findings, action items, drafts and transcript are shown here.", { icon: "runs" }));
+  const shown = r && (opts.overview || opts.refused || opts.deadlineSoon) ? { ...r, overview: opts.overview, refused: opts.refused, deadlineSoon: opts.deadlineSoon } : r;
+  detail(shown ? runDetail(shown, opts) : empty("Select a run", "Its summary, findings, action items, drafts and transcript are shown here.", { icon: "runs" }));
 }
 
 view("runs", {
@@ -87,6 +135,20 @@ view("runs", {
     blocked: { label: "Blocked by a health check", sel: true, covers: ["preflight", "fix item"], render: () => page("failed", "r3") },
     prompt: { label: "Prompt sent, expanded", sel: true, covers: ["GET /runs/:id/prompt"], render: () => page("all", "r2", { prompt: true }) },
     attention: { label: "Needs attention", render: () => page("open", "") },
+    overview: { label: "Overview: steps, missed, warnings, errors", sel: true, covers: ["result.steps", "knowledge versions", "deadline", "refused commands by cause"], render: () => page("all", "r2", { overview: true, refused: true }) },
+    "fix-confirm": {
+      label: "One-click fix: add a program", sel: true, covers: ["PUT /automations/:id/capabilities", "the change shown first"],
+      render: () => { page("all", "r2", { overview: true, refused: true }); dialog("Add bash to release-vote?", html`<div class="stack"><span>This changes <span class="mono">automations/release-vote/automation.yaml</span>:</span>${code("   tools: [uv, uvx, gpg, git, svn, python3, curl, …]\n+  tools: [uv, uvx, gpg, git, svn, python3, bash, curl, …]", { lang: "diff" })}<span class="muted">bash can start any program; this automation already has python3, so its program list is already advisory. Writes and hosts stay confined by the sandbox.</span></div>`, dialogActions("Add bash", { icon: "plus" }), { icon: "shield" }); },
+    },
+    rerun: {
+      label: "Re-run only what is needed", sel: true, covers: ["POST /runs/:id/rerun", "steps preselected from their state", "note", "cost cap"],
+      render: () => { page("all", "r2", { overview: true }); dialog("Re-run Lumen release vote", html`<div class="form one" style="padding:0">
+        <div class="field"><label>Steps to run</label><div class="stack">${STEPS_VOTE.map(([st, t]) => check(html`${t} <span class="muted">(${st === "pass" ? "done" : st === "warn" ? "partial" : st === "skip" ? "skipped" : "failed"})</span>`, st === "warn" || st === "skip" || st === "fail"))}</div></div>
+        ${field("Note for this run", input("RAT only: put the Homebrew JDK on PATH first", { ph: "What to do differently" }))}
+        ${field("Cost cap for this run", input("1.00", { ph: "dollars" }), { help: "Claude Code only. The automation's own cap is $25." })}
+        <span class="muted">It continues the same case, can read the previous run's workspace, and records which steps it re-ran.</span></div>`, dialogActions("Re-run", { icon: "refresh" }), { icon: "refresh" }); },
+    },
+    "deadline-soon": { label: "Deadline approaching", sel: true, covers: ["remind_before_hours", "notification + required item"], render: () => page("all", "r2", { overview: true, deadlineSoon: true }) },
     retried: { label: "Retry started", sel: true, render: () => { page("failed", "r4"); toasts([["Retrying", "info", "Open"]]); } },
     empty: { label: "Empty", badges: { runs: 0 }, render: () => page("all", "", { runs: [] }) },
     loading: { label: "Loading", sel: true, render: () => { top(["Work", "Runs"]); const { list, detail } = layout("split", { sel: true }); list(html`<div class="rows">${skelRows(6)}</div>`); detail(skelDetail(3)); } },

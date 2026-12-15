@@ -9,7 +9,8 @@ const SOURCES = {
   "lumen-dev-list": [["url", "https://lists.example.org/list.html?dev@lumen.example.org", null]],
 };
 
-function page(sel, { packs = KNOWLEDGE, missing = false, refreshed = false, tags = [], tagEdit = null } = {}) {
+function page(sel, opts = {}) {
+  const { packs = KNOWLEDGE, missing = false, refreshed = false, tags = [], tagEdit = null } = opts;
   const shown = withTags(packs, tags);
   const k = packs.find((x) => x.id === sel);
   top(k ? ["Build", "Knowledge", k.name] : ["Build", "Knowledge"]);
@@ -27,6 +28,7 @@ function page(sel, { packs = KNOWLEDGE, missing = false, refreshed = false, tags
     ${missing ? alert("A source is missing.", "Automations that link this pack fail their health check until it is back.", "bad") : ""}
     ${card({ icon: "folder", title: "Sources", body: tbl(["Kind", "Where", "Present"], sources) })}
     ${card({ icon: "bot", title: "Used by", body: html`<div class="pad chipset">${k.used.map((a) => lnk(a, "#"))}</div>` })}
+    ${opts.versions ? card({ icon: "layers", title: "Versions", aside: "the last 7; runs record the one they read", body: tbl(["Version", "Since", "Read by"], [[html`<span class="mono">60ace4c</span> ${pill("current", "ok")}`, "2026-12-15 08:00", "3 runs"], [html`<span class="mono">9b1e0d2</span>`, "2026-12-14 08:00", "1 run"], [html`<span class="mono">4f77a10</span>`, "2026-12-13 08:00", "—"]]) }) : ""}
     ${card({ title: "Refresh history", body: grid(3, [kv("Last attempt", at(k.error ? "2026-12-15 08:00" : "2026-12-15 08:00")), kv("Last success", at(k.stale ? "2026-12-12 09:00" : "2026-12-15 08:00")), kv("Purpose", k.id === "lumen-repo" ? "ground answers in the code" : "what was decided before")]) })}`);
   if (refreshed) toasts([["Pulled 14 new commits"]]);
 }
@@ -41,6 +43,7 @@ view("knowledge", {
     refreshed: { label: "Refreshed", sel: true, render: () => page("lumen-repo", { refreshed: true }) },
     empty: { label: "Empty", render: () => page("", { packs: [] }) },
     "tag-filter": { label: "Filtered by #lumen", covers: ["tag strip"], render: () => page("lumen-repo", { tags: ["lumen"] }) },
+    versions: { label: "Versions read by runs", sel: true, covers: ["knowledge version ids", "last 7 kept"], render: () => page("lumen-repo", { versions: true }) },
     "tag-add": { label: "Tagging a pack", sel: true, covers: ["knowledge.yaml tags", "PUT /knowledge/:id/tags"], render: () => page("rc-history", { tagEdit: "" }) },
   },
 });
