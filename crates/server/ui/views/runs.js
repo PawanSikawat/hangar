@@ -4,9 +4,9 @@
 import { api, post } from "../api.js";
 import {
   html, raw, v, row, tabs, dhead, head, card, btn, empty, alert, skelRows, skelDetail, tbl, code, pill, lnk, label, meta,
-  runRing, runPill, closurePill, pri, own, itemStatus, ticks,
+  runRing, runPill, closurePill, pri, own, itemStatus, ticks, checkRing, field, input,
 } from "../components.js";
-import { layout, load, patch, hashFor, ago, at, toast } from "../page.js";
+import { layout, load, patch, hashFor, ago, at, toast, dialog } from "../page.js";
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { fmtDuration, usd } from "../utils.js";
@@ -87,6 +87,10 @@ export async function renderRuns(host, params) {
   };
 }
 
+const TOOL_NAME = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" };
+/** 62700 → "62.7k". */
+const fmtTokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
+
 /** The run detail, shared by the runs page and deep links. */
 function renderRun(el, r, { back, keepTranscript = null }) {
   setCrumbs(["Work", { label: "Runs", href: "#/runs" }, r.title]);
@@ -94,9 +98,10 @@ function renderRun(el, r, { back, keepTranscript = null }) {
   const facts = [
     lnk(r.automation_id, `#/automations/${r.automation_id}`),
     `${label(r.trigger)} run`,
+    r.agent ? `${TOOL_NAME[r.agent] || r.agent}${r.model ? ` · ${r.model}` : ""}` : "",
     html`started ${ago(r.created_at, " ago")}`,
     r.status === "blocked" || !r.started_at ? (r.status === "queued" ? "waiting for a slot" : r.status === "blocked" ? "did not start" : "") : active ? `running for ${fmtDuration(r.started_at, null)}` : `took ${fmtDuration(r.started_at, r.finished_at)}`,
-    r.cost_usd != null ? usd(r.cost_usd) : "",
+    r.cost_usd != null ? usd(r.cost_usd) : r.tokens != null ? `${fmtTokens(r.tokens)} tokens` : "",
   ];
   const items = r.items.map((i) => ({ cells: [pri(i.priority), lnk(i.title, `#/items/${i.id}`), own(i.owner), itemStatus(i.status)], href: `#/items/${i.id}` }));
   const drafts = r.drafts.map((d) => ({ cells: [d.subject || d.action, d.action, pill(label(d.status), d.status === "pending" ? "warn" : d.status === "sent" ? "ok" : d.status === "failed" ? "bad" : ""), d.outcome || ""], href: `#/inbox/${d.id}` }));
@@ -146,12 +151,12 @@ function describe(line) {
   const t = line.type;
   if (t === "system") {
     if (NOISE.has(line.subtype)) return null;
-    if (line.subtype === "init") return ["start", "", `${line.model || "Claude"} · ${(line.tools || []).length} tools available`, false];
+    if (line.subtype === "init") return ["start", "", line.agent ? `${line.agent}${line.model ? ` · ${line.model}` : ""}` : `${line.model || "Claude"} · ${(line.tools || []).length} tools available`, false];
     return null;
   }
   if (t === "assistant") {
     const parts = (line.message?.content || []).map((c) => {
-      if (c.type === "text") return ["Claude", "", c.text, false];
+      if (c.type === "text") return [line.agent || "Claude", "", c.text, false];
       if (c.type === "tool_use") return ["tool", "tool", toolSummary(c.name, c.input), true];
       if (c.type === "thinking") return null;
       return null;
@@ -165,7 +170,7 @@ function describe(line) {
     });
     return parts.length ? parts : null;
   }
-  if (t === "result") return ["done", line.is_error ? "err" : "res", `${label(line.subtype || "")}${line.num_turns ? ` · ${line.num_turns} turns` : ""}${line.total_cost_usd != null ? ` · ${usd(line.total_cost_usd)}` : ""}${(line.permission_denials || []).length ? ` · ${line.permission_denials.length} tool call(s) denied` : ""}`, false];
+  if (t === "result") return ["done", line.is_error ? "err" : "res", `${label(line.subtype || "")}${line.num_turns ? ` · ${line.num_turns} turns` : ""}${line.total_cost_usd != null ? ` · ${usd(line.total_cost_usd)}` : ""}${line.tokens != null ? ` · ${fmtTokens(line.tokens)} tokens` : ""}${(line.permission_denials || []).length ? ` · ${line.permission_denials.length} tool call(s) denied` : ""}`, false];
   if (t === "rate_limit_event") return null;
   return ["event", "", JSON.stringify(line).slice(0, 300), true];
 }
@@ -202,6 +207,32 @@ function streamTranscript(el, runId) {
 
 // ---- cases --------------------------------------------------------------------------
 
+const CLOSED_BY = { event: "a matching message", run: "a run that found it done", me: "you" };
+
+/** Where a case stands in its automation's lifecycle. */
+function caseLifecycle(c) {
+  const l = c.lifecycle;
+  const row = (st, lab, det) => html`<div class="check-row">${checkRing(st)}<span class="lab">${lab}</span><span class="det">${det}</span></div>`;
+  const first = c.runs[c.runs.length - 1] || c.runs[0];
+  const follow = c.runs.filter((r) => r.trigger === "follow_up").length;
+  const closed = c.status === "closed";
+  const stale = c.items.find((i) => i.tags.includes("hangar") && i.title.startsWith("Check on a case open") && !["done", "dropped"].includes(i.status));
+  const rows = [
+    row("pass", "Opened", html`${first ? html`by ${lnk(first.title, `#/runs/${first.id}`)} · ` : ""}${ago(c.created_at, " ago")}`),
+    row(follow ? "pass" : "skip", "Follow-ups", follow ? `${follow} follow-up run(s), each with what earlier runs did` : l === "single" ? "none: each run is its own case" : "none yet"),
+  ];
+  if (l && l !== "single") rows.push(row(closed ? "pass" : stale ? "warn" : "skip", "Done when", html`${l.done_when}${stale && !closed ? html` · <span class="warn">open longer than its ${l.stale_after_days} days</span>` : ""}`));
+  if (!l) rows.push(row("warn", "Done when", html`not described: ${lnk(`${c.automation_id} has no lifecycle`, `#/automations/${c.automation_id}`)}`));
+  if (closed && c.closed) {
+    const by = CLOSED_BY[c.closed.by] || c.closed.by;
+    const run = c.closed.run_id ? html` · ${lnk("the run", `#/runs/${c.closed.run_id}`)}` : "";
+    rows.push(row("pass", "Closed", html`${ago(c.closed.at, " ago")} by ${by}: “${c.closed.reason}”${run}`));
+  } else if (closed) {
+    rows.push(row("pass", "Closed", "closed"));
+  }
+  return { card: card({ icon: "case", title: "Lifecycle", aside: lnk(`${c.automation_id}'s lifecycle`, `#/automations/${c.automation_id}`), body: html`<div class="checks">${rows}</div>` }), stale };
+}
+
 export async function renderCase(host, params) {
   const { detail } = layout(host, "canvas");
   const draw = async () => {
@@ -210,11 +241,33 @@ export async function renderCase(host, params) {
     setCrumbs(["Work", { label: "Runs", href: "#/runs" }, c.title]);
     const runs = c.runs.map((r) => ({ cells: [runPill(r.status), lnk(r.title, `#/runs/${r.id}`), label(r.trigger), at(r.created_at), r.summary || r.error || ""], href: `#/runs/${r.id}` }));
     const items = c.items.map((i) => ({ cells: [pri(i.priority), lnk(i.title, `#/items/${i.id}`), own(i.owner), itemStatus(i.status)], href: `#/items/${i.id}` }));
+    const life = caseLifecycle(c);
+    const closed = c.status === "closed";
+    const action = closed ? btn("Reopen", { icon: "refresh", cls: "sm", data: { reopen: "1" } }) : btn("Close case", { icon: "check", cls: "sm", data: { close: "1" } });
     detail.innerHTML = v(html`
-      ${head(c.title, [pill(c.status, c.status === "active" ? "info" : ""), lnk(c.automation_id, `#/automations/${c.automation_id}`), c.url ? lnk("source", c.url) : "", html`opened ${ago(c.created_at, " ago")}`], "A case follows one thread (a mailing-list thread, a PR) across runs: each follow-up run sees what earlier runs did.")}
-      ${c.status === "closed" ? alert("This case is closed.", "Later messages on its thread are ignored.", "ok") : ""}
+      ${head(c.title, [pill(c.status, c.status === "active" ? "info" : ""), lnk(c.automation_id, `#/automations/${c.automation_id}`), c.url ? lnk("source", c.url) : "", html`opened ${ago(c.created_at, " ago")}`, action], "A case follows one piece of work (a thread, a PR) across runs, from the message that opens it until its lifecycle says it is done.")}
+      ${closed ? alert("This case is closed.", "Later messages on its thread are ignored. Reopen it to follow them again.", "ok") : ""}
+      ${life.stale && !closed ? alert("Open longer than its lifecycle expects.", "An action item asks you to check on it: close it, or let it run.", "warn") : ""}
+      ${life.card}
       ${card({ icon: "runs", title: "Runs", tag: runs.length, body: tbl(["Status", "Run", "Trigger", ["Started", "nw"], "Summary"], runs) })}
       ${card({ icon: "todo", title: "Action items", tag: items.length || "", body: items.length ? tbl(["Priority", "Item", "Owner", "Status"], items) : html`<div class="empty-line">None.</div>` })}`);
+    detail.querySelector("[data-close]")?.addEventListener("click", async () => {
+      const r = await dialog("Close this case?", html`<div class="form one" style="padding:0">${field("Why is it done?", input("", { name: "reason", ph: "One line, kept with the case" }), { req: true, help: "Later messages on the thread are ignored until you reopen it." })}</div>`,
+        html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Close case", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "case" });
+      if (!r || r.act !== "yes") return;
+      try {
+        await post(`/cases/${c.id}/close`, { reason: r.values.reason || "" });
+        toast("Case closed", "ok");
+      } catch (e) { toast(`Not closed: ${e.message}`, "bad"); }
+      draw();
+    });
+    detail.querySelector("[data-reopen]")?.addEventListener("click", async () => {
+      try {
+        await post(`/cases/${c.id}/reopen`);
+        toast("Case reopened: later messages are followed again", "ok");
+      } catch (e) { toast(e.message, "bad"); }
+      draw();
+    });
   };
   await draw();
   return onChange(["case", "run", "item"], draw, 500);

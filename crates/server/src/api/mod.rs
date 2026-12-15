@@ -1,5 +1,6 @@
 //! `/api` routes, one module per area.
 
+mod agents;
 mod automations;
 mod drafts;
 mod items;
@@ -22,6 +23,10 @@ pub fn routes() -> Router<Engine> {
         .route("/reload", post(system::reload))
         .route("/pause", post(system::pause_all))
         // automations
+        .route("/agents", get(agents::list))
+        .route("/agents/default", put(agents::set_default))
+        .route("/agents/{id}", put(agents::set_defaults))
+        .route("/agents/{id}/verify", post(agents::verify))
         .route("/automations", get(automations::list))
         .route("/automations/{id}", get(automations::detail))
         .route("/automations/{id}/runs", post(automations::start))
@@ -29,6 +34,7 @@ pub fn routes() -> Router<Engine> {
         .route("/automations/{id}/pause", post(automations::pause))
         .route("/automations/{id}/poll", post(automations::poll))
         .route("/automations/{id}/tags", put(library::set_automation_tags))
+        .route("/automations/{id}/agent", put(automations::set_agent))
         // library: skills, guidelines, knowledge, connectors, actions
         .route("/skills", get(library::skills))
         .route("/skills/{id}", get(library::skill))
@@ -41,6 +47,9 @@ pub fn routes() -> Router<Engine> {
         .route("/knowledge/{id}/refresh", post(library::refresh_knowledge))
         .route("/knowledge/{id}/tags", put(library::set_knowledge_tags))
         .route("/tags", get(library::tags))
+        .route("/catalog", get(library::catalog))
+        .route("/describe", post(library::describe))
+        .route("/describe/keep", post(library::keep_description))
         .route("/connectors", get(library::connectors))
         .route("/actions", get(library::actions))
         // runs and cases
@@ -52,6 +61,8 @@ pub fn routes() -> Router<Engine> {
         .route("/runs/{id}/retry", post(runs::retry))
         .route("/cases", get(runs::cases))
         .route("/cases/{id}", get(runs::case))
+        .route("/cases/{id}/close", post(runs::close_case))
+        .route("/cases/{id}/reopen", post(runs::reopen_case))
         // action items
         .route("/items", get(items::list).post(items::create))
         .route("/items/tags", get(items::tags))

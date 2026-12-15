@@ -2,8 +2,9 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use hangar_core::enums::{CaseStatus, Closure, RunStatus};
+use hangar_core::enums::{CaseCloser, CaseStatus, Closure, RunStatus};
 use hangar_core::model::{ActionItem, Case, Draft, Run};
+use hangar_core::spec::automation::LifecycleSpec;
 use hangar_engine::Engine;
 use hangar_engine::workspace::{self, RunDir};
 use hangar_store::{CaseFilter, DraftFilter, ItemFilter, RunFilter};
@@ -105,11 +106,29 @@ pub struct CaseDetail {
     case: Case,
     runs: Vec<Run>,
     items: Vec<ActionItem>,
+    /// The automation's lifecycle: what one case is and when it is done.
+    lifecycle: Option<LifecycleSpec>,
 }
 
 pub async fn case(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<CaseDetail> {
     let case = e.store().get_case(&id).await?;
     let runs = e.case_runs(&case).await?;
     let items = e.store().list_items(ItemFilter { case_id: Some(id), ..Default::default() }).await?;
-    Ok(Json(CaseDetail { case, runs, items }))
+    let lifecycle = e.registry().automations.get(&case.automation_id).and_then(|a| a.spec.lifecycle.clone());
+    Ok(Json(CaseDetail { case, runs, items, lifecycle }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseBody {
+    reason: String,
+}
+
+/// Close a case by hand, with why it is done.
+pub async fn close_case(State(e): State<Engine>, Path(id): Path<String>, Json(b): Json<CloseBody>) -> ApiResult<Case> {
+    Ok(Json(e.close_case(&id, CaseCloser::Me, &b.reason, None).await?))
+}
+
+pub async fn reopen_case(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Case> {
+    Ok(Json(e.reopen_case(&id).await?))
 }

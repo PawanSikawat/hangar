@@ -30,7 +30,7 @@ Format facts come from the binary: `hangar docs guidelines`.
 ```markdown
 ---
 name: <Readable name>
-description: <one line: what it governs>
+description: <what it governs and where it helps; Hangar writes one if you leave it out>
 tags: [<topic>, ...]
 ---
 - <rule>

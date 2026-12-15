@@ -52,14 +52,14 @@ impl Executor for CommandExecutor {
             Err(e) => return Err(ExecError::Failed(format!("cannot read {RESULT_FILE}: {e}"))),
         };
         let text = out.stdout.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default().to_string();
-        Ok(ExecOutput { structured, text, cost_usd: None, denials: vec![] })
+        Ok(ExecOutput { structured, text, ..ExecOutput::default() })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::confinement::Confinement;
+    use crate::confinement::Grants;
     use std::time::Duration;
 
     fn req(dir: &std::path::Path, script: &str) -> ExecRequest {
@@ -69,11 +69,11 @@ mod tests {
             run_dir: dir.to_path_buf(),
             prompt: "the prompt".into(),
             system_prompt: String::new(),
-            confinement: Confinement::default(),
+            grants: Grants::default(),
             schema: Value::Null,
             timeout: Duration::from_secs(5),
             spec: ExecutorSpec::Command { command: vec!["sh".into(), "-c".into(), script.into()] },
-            claude_binary: String::new(),
+            binary: String::new(),
             env: Default::default(),
             no_tools: false,
         }

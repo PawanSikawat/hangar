@@ -32,6 +32,16 @@ pub struct RunResult {
     pub findings: Vec<Finding>,
     pub action_items: Vec<ProposedItem>,
     pub drafts: Vec<ProposedDraft>,
+    /// For a run on a case: whether its lifecycle's "done when" is now met.
+    pub case: Option<CaseVerdict>,
+}
+
+/// A run's verdict on its case.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseVerdict {
+    pub done: bool,
+    #[serde(default)]
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,7 +97,7 @@ impl RunResult {
 }
 
 /// Text inside a leading/trailing ``` fence, or the text itself.
-fn strip_fence(text: &str) -> &str {
+pub fn strip_fence(text: &str) -> &str {
     let t = text.trim();
     let Some(inner) = t.strip_prefix("```") else { return t };
     let inner = inner.split_once('\n').map_or(inner, |(_, rest)| rest);
@@ -133,6 +143,11 @@ pub fn run_result_schema() -> Value {
                     "prompt": { "type": "string", "description": "A ready-to-run prompt, for items Claude can do." }
                 }
             }},
+            "case": {
+                "type": "object", "required": ["done", "reason"], "additionalProperties": false,
+                "description": "Only for a run on a case: whether the case is now done by its lifecycle's \"done when\", and why in one line.",
+                "properties": { "done": { "type": "boolean" }, "reason": { "type": "string" } }
+            },
             "drafts": { "type": "array", "items": {
                 "type": "object", "required": ["action", "body"], "additionalProperties": false,
                 "properties": {

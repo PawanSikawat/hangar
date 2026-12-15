@@ -12,7 +12,7 @@
 // the number of failed steps or pages with JavaScript errors.
 
 import { spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -154,16 +154,78 @@ await step("runs-failed", async () => { await go(`#/runs/${await runId(/uv works
 await step("runs-blocked", async () => { await go(`#/runs/${await runId(/Weekly PR digest/)}?show=failed`); await shoot("runs-blocked"); });
 await step("runs-attention", async () => { await go("#/runs?show=open"); await shoot("runs-attention"); });
 
-await step("cases-closed", async () => { await go(`#/cases/${await id("/cases", (c) => /Providers/.test(c.title))}`); await shoot("cases-closed"); });
-await step("cases-active", async () => { await go(`#/cases/${await id("/cases", (c) => /3\.2\.0rc2/.test(c.title))}`); await shoot("cases-active"); });
+await step("cases-closed", async () => {
+  await go(`#/cases/${await id("/cases", (c) => /Providers/.test(c.title))}`);
+  await expect(() => b.eval("document.body.textContent.includes('by a matching message')"), "who closed it is shown");
+  await shoot("cases-closed");
+});
+await step("cases-active", async () => {
+  await go(`#/cases/${await id("/cases", (c) => /3\.2\.0rc2/.test(c.title))}`);
+  await expect(() => b.eval("document.body.textContent.includes('Done when')"), "the lifecycle is shown");
+  await shoot("cases-active");
+});
+await step("cases-close-dialog", async () => {
+  await b.click("[data-close]");
+  await b.until("document.querySelector('.dialog input[name=reason]')");
+  await b.type("Superseded by the 3.2.1 vote", ".dialog input[name=reason]");
+  await shoot("cases-close-dialog");
+  await b.click('.dialog [data-act="yes"]');
+  await b.until("document.body.textContent.includes('by you')", 8000);
+  await shoot("cases-closed-by-you");
+  await b.click("[data-reopen]");
+  await b.until("document.querySelector('[data-close]')", 8000);
+});
 
 await step("automations-list", async () => { await go("#/automations"); await shoot("automations-list"); });
 await step("automations-event", async () => { await go("#/automations/release-vote"); await shoot("automations-event"); });
-await step("automations-confinement", async () => { await b.click("details.fold summary", "What Claude may do"); await shoot("automations-confinement"); });
+await step("automations-confinement", async () => { await b.click("details.fold summary", "What the AI tool may do"); await expect(() => b.eval("document.body.textContent.includes('Hosts its sandbox allows')"), "the sandbox hosts are listed"); await shoot("automations-confinement"); });
 await step("automations-paused", async () => { await b.click("[data-pause]"); await sleep(400); await shoot("automations-paused"); await b.click("[data-pause]"); });
 await step("automations-unhealthy", async () => { await go("#/automations/pr-digest"); await shoot("automations-unhealthy"); });
 await step("automations-command", async () => { await go("#/automations/example-script"); await shoot("automations-command"); });
 await step("automations-run-dialog", async () => { await b.key("r"); await b.until("document.querySelector('.dialog')"); await shoot("automations-run-dialog"); await b.click('.dialog [data-act="yes"]'); await b.until("document.querySelector('.toast')"); await shoot("automations-started"); });
+await step("automations-agent-filter", async () => {
+  await go("#/automations?agent=Codex");
+  await expect(() => b.eval("document.querySelectorAll('#view .list .row').length === 1"), "only the Codex automation is listed");
+  await shoot("automations-agent-filter");
+});
+await step("automations-codex", async () => {
+  await go("#/automations/lumen-discuss");
+  await expect(() => b.eval("document.querySelector('#tool-card select').value === 'codex'"), "the AI tool card shows Codex");
+  await shoot("automations-codex");
+});
+await step("automations-codex-confinement", async () => { await b.click("details.fold summary", "What the AI tool may do"); await expect(() => b.eval("document.body.textContent.includes('exclude_slash_tmp')"), "Codex's sandbox flags are shown"); await shoot("automations-codex-confinement"); });
+await step("automations-run-with", async () => {
+  await b.click("[data-runwith]");
+  await b.until("document.querySelector('.dialog select[name=agent]')");
+  await b.eval("(() => { const s = document.querySelector('.dialog select[name=agent]'); s.value = 'claude'; s.dispatchEvent(new Event('change')); })()");
+  await sleep(200);
+  await shoot("automations-run-with");
+  await b.key("Escape");
+});
+await step("automations-tool-change-blocked", async () => {
+  await go("#/automations/release-vote");
+  await b.eval("(() => { const s = document.querySelector('#tool-card select'); s.value = 'codex'; s.dispatchEvent(new Event('change')); })()");
+  await b.until("document.querySelector('.toast.bad')", 8000);
+  await expect(() => b.eval("document.querySelector('#tool-card select').value === 'claude'"), "the select goes back");
+  await shoot("automations-tool-change-blocked");
+  // The refused change is the point of this step.
+  b.problems.splice(0, b.problems.length, ...b.problems.filter((x) => !/\/agent\b/.test(x)));
+});
+await step("automations-lifecycle", async () => {
+  await go("#/automations/release-vote");
+  await expect(() => b.eval("document.body.textContent.includes('a release vote thread on dev@')"), "the lifecycle card");
+  await shoot("automations-lifecycle");
+});
+await step("automations-no-lifecycle", async () => {
+  mkdirSync(join(home, "automations/sketch"), { recursive: true });
+  writeFileSync(join(home, "automations/sketch/automation.yaml"), "name: Sketch\ndescription: A half-written automation, to show a missing lifecycle.\n");
+  await api("POST", "/reload");
+  await go("#/automations/sketch");
+  await expect(() => b.eval("document.body.textContent.includes('not described')"), "the lifecycle warning");
+  await shoot("automations-no-lifecycle");
+  rmSync(join(home, "automations/sketch"), { recursive: true });
+  await api("POST", "/reload");
+});
 await step("automations-broken", async () => { await go("#/automations/release-notes"); await sleep(400); await shoot("automations-broken"); });
 
 // ---- tags (Build pages) ----
@@ -232,7 +294,16 @@ await step("knowledge-tag-add", async () => { await go("#/knowledge/rc-history")
 await step("shell-palette-tag", async () => { await go("#/overview"); await b.key("k", 4); await b.type("#lumen"); await sleep(300); await shoot("shell-palette-tag"); await b.key("Escape"); });
 
 await step("skills-index", async () => { await go("#/skills"); await shoot("skills-index"); });
-await step("skills-global", async () => { await go("#/skills/rc-verification"); await shoot("skills-global"); });
+await step("skills-global", async () => {
+  await go("#/skills/rc-verification");
+  await expect(() => b.eval("document.body.textContent.includes('Written by you')"), "your description is marked as yours");
+  await shoot("skills-global");
+});
+await step("guidelines-desc-generated", async () => {
+  await go("#/guidelines/lumen-naming");
+  await expect(() => b.eval("document.body.textContent.includes('Described by Claude Code')"), "the demo's tool described it");
+  await shoot("guidelines-desc-generated");
+});
 await step("skills-local", async () => { await go("#/skills/provider-checks?automation=release-vote"); await shoot("skills-local"); });
 await step("guidelines-index", async () => { await go("#/guidelines"); await shoot("guidelines-index"); });
 await step("guidelines-local", async () => { await go("#/guidelines/vote-format?automation=release-vote"); await shoot("guidelines-local"); });
@@ -247,6 +318,20 @@ await step("audit-drafts", async () => { await go("#/audit?subject=draft:"); awa
 await step("settings-default", async () => { await go("#/settings"); await shoot("settings-default"); });
 await step("settings-paused", async () => { await b.click('input[name="pause"]'); await b.until("!document.getElementById('sys-banner').hidden"); await shoot("settings-paused"); await go("#/overview"); await shoot("overview-paused"); await b.click("#resume-all"); });
 await step("overview-after", async () => { await go("#/overview"); await shoot("overview-after"); });
+await step("agents-default", async () => {
+  await go("#/agents");
+  await expect(() => b.eval("document.querySelectorAll('#view .card').length === 3"), "three AI tools");
+  await expect(() => b.eval("document.body.textContent.includes('not installed')"), "Antigravity is not installed in the demo");
+  await shoot("agents-default");
+});
+// Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,
+// and blocks it from then on.
+await step("agents-verify-failed", async () => {
+  await b.click('[data-verify="codex"]');
+  await b.until("document.querySelector('.toast.bad')", 30000);
+  await expect(() => b.eval("document.body.textContent.includes('A write outside the run folder succeeded')"), "the failed check is named");
+  await shoot("agents-verify-failed");
+});
 
 b.close();
 server.kill();

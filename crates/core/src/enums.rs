@@ -159,6 +159,38 @@ str_enum! {
 }
 
 str_enum! {
+    /// Whether Hangar writes missing descriptions with the default AI tool.
+    #[derive(Default)]
+    pub enum DescribeMode {
+        #[default]
+        Auto => "auto",
+        Off => "off",
+    }
+}
+
+str_enum! {
+    /// Who wrote a definition's description, as Hangar last saw it.
+    pub enum DescSource {
+        /// Hangar, with the default AI tool, from the file.
+        Generated => "generated",
+        /// The owner (Hangar never changes it).
+        Yours => "yours",
+    }
+}
+
+str_enum! {
+    /// What closed a case.
+    pub enum CaseCloser {
+        /// An event matching the lifecycle's `close` rules.
+        Event => "event",
+        /// A run that found the case done (its result's `case.done`).
+        Run => "run",
+        /// The owner, from the app.
+        Me => "me",
+    }
+}
+
+str_enum! {
     pub enum CaseStatus {
         Active => "active",
         Closed => "closed",
@@ -190,6 +222,43 @@ str_enum! {
         Automation => "automation",
         /// Someone else; I am waiting on them.
         Someone => "someone",
+    }
+}
+
+str_enum! {
+    /// An AI tool that carries out runs.
+    #[derive(PartialOrd, Ord, Default)]
+    pub enum Agent {
+        #[default]
+        Claude => "claude",
+        Codex => "codex",
+        Antigravity => "antigravity",
+    }
+}
+
+impl Agent {
+    /// The name people know it by.
+    pub fn name(self) -> &'static str {
+        match self {
+            Agent::Claude => "Claude Code",
+            Agent::Codex => "Codex",
+            Agent::Antigravity => "Antigravity",
+        }
+    }
+
+    /// The program it is started with, unless `hangar.yaml` says otherwise.
+    pub fn default_binary(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+            Agent::Antigravity => "agy",
+        }
+    }
+
+    /// Reasoning-effort levels it accepts (the same five for all three, checked
+    /// against each tool's own help on 2026-12-15).
+    pub fn efforts(self) -> &'static [&'static str] {
+        &["low", "medium", "high", "xhigh", "max"]
     }
 }
 

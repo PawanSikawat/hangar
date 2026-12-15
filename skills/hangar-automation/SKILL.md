@@ -38,16 +38,24 @@ never from memory: run `hangar docs automation` (and `hangar docs home`,
   items with owners, drafts of outward messages)
 - **Trigger**: started by hand (`manual`), on a clock (`schedule`, cron), or by
   new things somewhere (`event`: a command that prints one JSON object per
-  line with `id`, `case`, `title`, `url`; `match` filters new cases,
-  `closes_case` ends one). One thread = one case; replies become follow-ups.
+  line with `id`, `case`, `title`, `url`; `match` filters new cases). One
+  thread = one case; replies become follow-ups.
+- **Lifecycle**: what one case is, when it is done (`done_when`; a message
+  pattern in `close` when one says so), what new events on an open case do
+  (`on_update`), and after how many quiet days you want to be asked
+  (`stale_after_days`). One-shot jobs: `lifecycle: single`. Ask about replies
+  and feedback explicitly; they are what a first draft forgets.
 - **Inputs**: what varies between runs (a PR, an RC version)? Declare them
   with descriptions and defaults; event runs get the event instead.
 - **What it reads and runs**: connectors (and the lowest level that works),
   local programs, folders, hosts.
 - **What it may do outward**: which actions in `actions.yaml`, and for each:
   `auto`, `approve` or `never`.
-- **Executor and budget**: `claude` with model/effort/`max_budget_usd`, and a
-  `timeout_secs`; or `command` for a script that writes `result.json`.
+- **AI tool and budget**: leave `executor` out for the home's default tool, or
+  `claude` / `codex` / `antigravity` with model and effort (`max_budget_usd`
+  is Claude only), and a `timeout_secs`; or `command` for a script that writes
+  `result.json`. Connectors and limited tools need Claude Code (`hangar docs
+  automation`, "AI tools").
 
 ## Step 2: least privilege, always
 
@@ -58,7 +66,8 @@ never from memory: run `hangar docs automation` (and `hangar docs home`,
 - **Tools**: name each program; for risky ones, allow only subcommands
   (`{ name: gh, allow: [pr view, pr diff] }`), never a bare shell.
 - **Connectors**: the lowest level (`read` before `draft` before `write`).
-- **Network**: only the hosts the job fetches from.
+- **Network**: only the hosts the job fetches from (each AI tool's sandbox
+  enforces the list); `network: any` only when it truly needs the open web.
 - **Permissions**: `default: approve`. `auto` only for internal, reversible
   actions. `never` for anything irreversible or public that the automation
   should not even propose (for example a `-1` vote or a public comment).
@@ -67,7 +76,9 @@ never from memory: run `hangar docs automation` (and `hangar docs home`,
 
 ## Step 3: write it
 
-- `name`, a one-sentence `description`, and `tags`.
+- `name`, a `description` that says what it is for and where it helps (not
+  what its steps are), and `tags`. Without one, Hangar writes one.
+- A `lifecycle` (Step 1).
 - `steps`: 3–7 short, checkable steps, each with `instructions` that say what
   to produce, not how to think. Long procedures go in `runbook.md`
   (`runbook: runbook.md`) or a skill.

@@ -30,7 +30,8 @@ struct App {
 fn app() -> App {
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
-    write(r, "hangar.yaml", "claude_binary: sh\n");
+    // Codex and Antigravity point nowhere, so tests never start the real tools.
+    write(r, "hangar.yaml", "claude_binary: sh\nagents:\n  codex: { binary: no-codex-here }\n  antigravity: { binary: no-agy-here }\n");
     write(r, "actions.yaml", "reply:\n  name: Reply\n  type: manual\n");
     write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels: { read: [mcp__gmail__search] }\n");
     write(r, "skills/verify/SKILL.md", "---\nname: Verify\ndescription: Check signatures.\n---\nSteps.");
@@ -245,5 +246,85 @@ async fn tags_are_set_on_definitions_and_counted() {
     let (s, _) = app.send("PUT", "/api/skills/verify/tags", Some(json!({ "tags": ["not ok"] }))).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     let (s, _) = app.send("PUT", "/api/skills/missing/tags", Some(json!({ "tags": [] }))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn ai_tools_are_listed_chosen_per_automation_and_per_run() {
+    let a = app();
+    write(a._home.path(), "automations/plain/automation.yaml", "name: Plain\ncapabilities: { network: [pypi.org] }\n");
+    a.send("POST", "/api/reload", None).await;
+
+    let tools = a.get("/api/agents").await;
+    let ids: Vec<&str> = tools.as_array().expect("array").iter().filter_map(|t| t["id"].as_str()).collect();
+    assert_eq!(ids, ["claude", "codex", "antigravity"]);
+    assert_eq!(tools[0]["default"], true);
+    assert!(tools[0]["used_by"].as_array().expect("used").iter().any(|u| u == "vote"));
+    assert!(tools[1]["enforce"].as_array().expect("rows").iter().any(|r| r["id"] == "programs" && r["status"] == "warn"));
+
+    // The automation's card lists every tool, with why one cannot run it.
+    let d = a.get("/api/automations/vote").await;
+    assert_eq!((d["agent"].as_str(), d["executor_default"].as_bool()), (Some("claude"), Some(true)));
+    let codex = d["tools"].as_array().expect("tools").iter().find(|t| t["id"] == "codex").expect("codex").clone();
+    assert_eq!(codex["compatible"], false);
+    assert!(codex["reasons"][0].as_str().is_some_and(|r| r.contains("gmail")));
+    assert_eq!(d["confinement"]["agent"], "claude");
+
+    // Changing the tool rewrites the file; an incompatible one is refused.
+    let (s, v) = a.send("PUT", "/api/automations/vote/agent", Some(json!({ "agent": "codex" }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let (s, v) = a.send("PUT", "/api/automations/plain/agent", Some(json!({ "agent": "codex", "effort": "low" }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let text = std::fs::read_to_string(a._home.path().join("automations/plain/automation.yaml")).expect("read");
+    assert!(text.contains("executor: { type: codex, effort: low }"), "{text}");
+    let d = a.get("/api/automations/plain").await;
+    assert_eq!(d["confinement"]["agent"], "codex");
+    assert!(d["confinement"]["flags"].as_array().expect("flags").iter().any(|f| f == "sandbox_workspace_write.exclude_slash_tmp=true"));
+    assert_eq!(d["confinement"]["hosts"], json!(["pypi.org"]));
+
+    // "Run with": refused for a tool that cannot confine it, recorded on the run otherwise.
+    let (s, _) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "agent": "antigravity" }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, run) = a.send("POST", "/api/automations/plain/runs", Some(json!({ "agent": "claude", "model": "haiku" }))).await;
+    assert_eq!(s, StatusCode::OK, "{run}");
+    assert_eq!((run["agent"].as_str(), run["model"].as_str()), (Some("claude"), Some("haiku")));
+
+    // The default tool and a tool's defaults live in hangar.yaml.
+    let (s, v) = a.send("PUT", "/api/agents/default", Some(json!({ "agent": "codex" }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "vote relies on the default and needs Claude: {v}");
+    let (s, v) = a.send("PUT", "/api/agents/codex", Some(json!({ "model": "gpt-x", "effort": "medium" }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(a.get("/api/agents").await[1]["model"], "gpt-x");
+    let (s, _) = a.send("PUT", "/api/agents/cursor", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn cases_close_and_reopen_and_the_catalog_lists_everything() {
+    let a = app();
+    write(
+        a._home.path(),
+        "automations/pr/automation.yaml",
+        "name: PR\ndescription: Reviews pull requests.\ntrigger: { type: event, source: { type: command, command: [cat, e.jsonl] } }\nlifecycle: { case: one pull request, done_when: it is merged }\n",
+    );
+    a.send("POST", "/api/reload", None).await;
+    let (s, run) = a.send("POST", "/api/automations/pr/runs", None).await;
+    assert_eq!(s, StatusCode::OK, "{run}");
+
+    let catalog = a.get("/api/catalog").await;
+    let pr = catalog.as_array().expect("array").iter().find(|c| c["id"] == "pr").expect("pr").clone();
+    assert_eq!(pr["kind"], "automation");
+    assert_eq!(pr["description"], "Reviews pull requests.");
+    assert_eq!(pr["lifecycle"], "one case is one pull request; done when it is merged");
+    let verify = catalog.as_array().expect("array").iter().find(|c| c["id"] == "verify").expect("skill").clone();
+    assert_eq!((verify["kind"].as_str(), verify["used_by"][0].as_str()), (Some("skill"), Some("vote")));
+
+    let d = a.get("/api/skills/verify").await;
+    assert_eq!(d["description_status"]["state"], "yours", "{d}");
+    let (s, _) = a.send("POST", "/api/describe/keep", Some(json!({ "kind": "skill", "id": "verify" }))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = a.send("POST", "/api/describe", Some(json!({ "kind": "spell", "id": "x" }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = a.send("POST", "/api/cases/nope/close", Some(json!({ "reason": "done" }))).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }

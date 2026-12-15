@@ -6,7 +6,9 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use hangar_core::spec::Doc;
 use hangar_engine::Engine;
+use hangar_engine::catalog::CatalogEntry;
 use hangar_engine::definitions::TagTarget;
+use hangar_engine::describe::DescStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -51,18 +53,31 @@ fn find_doc<'a>(reg: &'a hangar_core::Registry, kind: &str, id: &str, owner: Opt
     }
 }
 
-pub async fn skill(State(e): State<Engine>, Path(id): Path<String>, Query(o): Query<Owner>) -> ApiResult<DocDetail> {
-    let reg = e.registry();
-    find_doc(&reg, "skill", &id, o.automation.as_deref())
-        .map(|d| Json(views::doc_detail(&reg, d)))
-        .ok_or_else(|| ApiError::not_found(format!("skill {id} not found")))
+/// A definition's view with where its description stands.
+#[derive(Serialize)]
+pub struct WithDesc<T: Serialize> {
+    #[serde(flatten)]
+    view: T,
+    description_status: Option<DescStatus>,
 }
 
-pub async fn guideline(State(e): State<Engine>, Path(id): Path<String>, Query(o): Query<Owner>) -> ApiResult<DocDetail> {
+pub(crate) async fn with_desc<T: Serialize>(e: &Engine, target: &TagTarget, view: T) -> WithDesc<T> {
+    WithDesc { view, description_status: e.description_statuses().await.remove(&target.key()) }
+}
+
+pub async fn skill(State(e): State<Engine>, Path(id): Path<String>, Query(o): Query<Owner>) -> ApiResult<WithDesc<DocDetail>> {
     let reg = e.registry();
-    find_doc(&reg, "guideline", &id, o.automation.as_deref())
-        .map(|d| Json(views::doc_detail(&reg, d)))
-        .ok_or_else(|| ApiError::not_found(format!("guideline {id} not found")))
+    let d = find_doc(&reg, "skill", &id, o.automation.as_deref()).ok_or_else(|| ApiError::not_found(format!("skill {id} not found")))?;
+    let view = views::doc_detail(&reg, d);
+    Ok(Json(with_desc(&e, &TagTarget::Skill { id, automation: o.automation }, view).await))
+}
+
+pub async fn guideline(State(e): State<Engine>, Path(id): Path<String>, Query(o): Query<Owner>) -> ApiResult<WithDesc<DocDetail>> {
+    let reg = e.registry();
+    let d = find_doc(&reg, "guideline", &id, o.automation.as_deref())
+        .ok_or_else(|| ApiError::not_found(format!("guideline {id} not found")))?;
+    let view = views::doc_detail(&reg, d);
+    Ok(Json(with_desc(&e, &TagTarget::Guideline { id, automation: o.automation }, view).await))
 }
 
 pub async fn knowledge_list(State(e): State<Engine>) -> ApiResult<Vec<KnowledgeView>> {
@@ -75,11 +90,51 @@ pub async fn knowledge_list(State(e): State<Engine>) -> ApiResult<Vec<KnowledgeV
     Ok(Json(out))
 }
 
-pub async fn knowledge(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<KnowledgeView> {
+pub async fn knowledge(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<WithDesc<KnowledgeView>> {
     let reg = e.registry();
     let k = reg.knowledge.get(&id).ok_or_else(|| ApiError::not_found(format!("knowledge {id} not found")))?;
     let state = e.store().knowledge_state(&id).await?;
-    Ok(Json(views::knowledge_view(&reg, k, state)))
+    let view = views::knowledge_view(&reg, k, state);
+    Ok(Json(with_desc(&e, &TagTarget::Knowledge(id), view).await))
+}
+
+/// Which definition a describe request is about.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DescTarget {
+    kind: String,
+    id: String,
+    #[serde(default)]
+    automation: Option<String>,
+}
+
+impl DescTarget {
+    fn target(self) -> Result<TagTarget, ApiError> {
+        Ok(match self.kind.as_str() {
+            "automation" => TagTarget::Automation(self.id),
+            "skill" => TagTarget::Skill { id: self.id, automation: self.automation },
+            "guideline" => TagTarget::Guideline { id: self.id, automation: self.automation },
+            "knowledge" => TagTarget::Knowledge(self.id),
+            other => return Err(ApiError::bad_request(format!("unknown kind `{other}`"))),
+        })
+    }
+}
+
+/// "Describe again" / "Describe it for me": the default AI tool writes it now.
+pub async fn describe(State(e): State<Engine>, Json(b): Json<DescTarget>) -> ApiResult<Value> {
+    let d = e.describe(&b.target()?).await?;
+    Ok(Json(json!({ "description": d })))
+}
+
+/// "Keep mine": your description still fits the changed file.
+pub async fn keep_description(State(e): State<Engine>, Json(b): Json<DescTarget>) -> ApiResult<Value> {
+    e.keep_description(&b.target()?).await?;
+    Ok(Json(json!({ "kept": true })))
+}
+
+/// Every definition with what it is for.
+pub async fn catalog(State(e): State<Engine>) -> Json<Vec<CatalogEntry>> {
+    Json(e.catalog().await)
 }
 
 pub async fn refresh_knowledge(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Value> {

@@ -17,6 +17,7 @@ const busy = (detail) => !!document.activeElement && detail.contains(document.ac
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { md } from "../md.js";
+import { descLine } from "../describe.js";
 
 const TITLES = {
   skill: ["Skills", "How to do a task. Global skills are shared; local skills belong to one automation (in its skills/ folder). Each is a Claude Code skill, copied into every run that links it."],
@@ -78,8 +79,10 @@ export async function renderDocs(host, params, kind) {
     detail.innerHTML = v(html`
       ${dhead(html`${tag(d.local ? `local to ${d.automation}` : "global")}`, "", { href: `#/${plural}`, label: title })}
       ${head(d.name, [html`<span class="mono">${d.path}</span>`, d.used_by.length ? html`<span>used by ${autoLinks(d.used_by)}</span>` : "not used by any automation"], d.description)}
+      <div class="descline-host"></div>
       <div class="tagline-host"></div>
       ${card({ icon, title: kind === "skill" ? "SKILL.md" : "Guideline", body: html`<div class="md">${md(d.body)}</div>` })}`);
+    descLine(detail.querySelector(".descline-host"), d.description_status, { kind, id: d.id, automation: owner || null }, { onChange: () => showDetail() });
     tagEditor = tagLine(detail.querySelector(".tagline-host"), {
       tags: d.tags,
       endpoint: `/${plural}/${d.id}/tags${owner ? `?automation=${owner}` : ""}`,
@@ -92,7 +95,7 @@ export async function renderDocs(host, params, kind) {
   rowsEl.innerHTML = v(skelRows(4));
   await load(rowsEl, refresh, { what: plural });
   await showDetail();
-  const stop = onChange(["registry"], async () => { await refresh(); if (!busy(detail)) await showDetail(); });
+  const stop = onChange(["registry", "description"], async () => { await refresh(); if (!busy(detail)) await showDetail(); });
   const stopKeys = pageKeys({ "#": () => tagEditor?.edit() });
   return { async update(next) { p = next; await refresh(); await showDetail(); }, teardown() { stop(); stopKeys(); } };
 }
@@ -140,13 +143,15 @@ export async function renderKnowledge(host, params) {
     setCrumbs(["Build", { label: "Knowledge", href: "#/knowledge" }, k.name]);
     detail.innerHTML = v(html`
       ${dhead(html`${k.sources.some((x) => x.exists === false) ? pill("source missing", "bad") : !k.last_fresh ? pill("never refreshed") : pill(k.stale ? "stale" : "fresh", k.stale ? "warn" : "ok")}${tag(`trust ${k.trust}`)}`, btn("Refresh now", { icon: "refresh", data: { refresh: "1" } }), { href: "#/knowledge", label: "Knowledge" })}
-      ${head(k.name, [k.last_fresh ? html`fresh as of ${at(k.last_fresh)}` : "never refreshed", k.refresh ? html`refreshes on <span class="mono">${k.refresh}</span>` : "no refresh schedule", k.max_staleness_hours ? `stale after ${k.max_staleness_hours} h` : ""], k.purpose || k.description)}
+      ${head(k.name, [k.last_fresh ? html`fresh as of ${at(k.last_fresh)}` : "never refreshed", k.refresh ? html`refreshes on <span class="mono">${k.refresh}</span>` : "no refresh schedule", k.max_staleness_hours ? `stale after ${k.max_staleness_hours} h` : ""], k.description || k.purpose)}
+      <div class="descline-host"></div>
       <div class="tagline-host"></div>
       ${k.state.error ? alert("The last refresh failed.", ticks(k.state.error), "warn") : ""}
       ${k.sources.some((x) => x.exists === false) ? alert("A source is missing.", "Automations that link this pack fail their health check until it is back.", "bad") : ""}
       ${card({ icon: "folder", title: "Sources", body: tbl(["Kind", "Where", "Present"], k.sources.map((s) => [s.kind, html`<span class="mono">${s.path || s.label}</span>`, s.exists == null ? "—" : s.exists ? html`<span class="ok">yes</span>` : html`<span class="bad">missing</span>`])) })}
       ${card({ icon: "bot", title: "Used by", body: k.used_by.length ? html`<div class="pad chipset">${k.used_by.map((a) => lnk(a, `#/automations/${a}`))}</div>` : html`<div class="empty-line">No automation links it yet.</div>` })}
-      ${card({ title: "Refresh history", body: grid(3, [kv("Last attempt", k.state.last_attempt_at ? at(k.state.last_attempt_at) : "—"), kv("Last success", k.state.refreshed_at ? at(k.state.refreshed_at) : "—"), kv("Description", k.description || "—")]) })}`);
+      ${card({ title: "Refresh history", body: grid(3, [kv("Last attempt", k.state.last_attempt_at ? at(k.state.last_attempt_at) : "—"), kv("Last success", k.state.refreshed_at ? at(k.state.refreshed_at) : "—"), kv("Purpose", k.purpose || "—")]) })}`);
+    descLine(detail.querySelector(".descline-host"), k.description_status, { kind: "knowledge", id: k.id }, { onChange: () => showDetail() });
     tagEditor = tagLine(detail.querySelector(".tagline-host"), {
       tags: k.tags,
       endpoint: `/knowledge/${k.id}/tags`,
@@ -164,7 +169,7 @@ export async function renderKnowledge(host, params) {
   rowsEl.innerHTML = v(skelRows(3));
   await load(rowsEl, refresh, { what: "knowledge" });
   await showDetail();
-  const stop = onChange(["knowledge", "registry"], async () => { await refresh(); if (!busy(detail)) await showDetail(); });
+  const stop = onChange(["knowledge", "registry", "description"], async () => { await refresh(); if (!busy(detail)) await showDetail(); });
   const stopKeys = pageKeys({ "#": () => tagEditor?.edit() });
   return { async update(next) { p = next; await refresh(); await showDetail(); }, teardown() { stop(); stopKeys(); } };
 }

@@ -1,111 +1,132 @@
-//! Turn an automation's capabilities into what Claude Code may do.
+//! What a run may do, independent of the AI tool that runs it.
 //!
-//! This is where "permissions are hard, guidelines are soft" is enforced:
-//! anything not granted here is denied by Claude Code itself, whatever the
-//! prompt says. The output is a Claude Code settings object (`permissions.allow`
-//! / `permissions.deny`) plus the directories the run may access.
+//! This is where "permissions are hard, guidelines are soft" starts: an
+//! automation's capabilities (plus its knowledge packs and connectors) become a
+//! [`Grants`] plan. Each executor then turns the plan into its tool's own
+//! controls (Claude Code permission rules and sandbox, Codex sandbox flags,
+//! Antigravity settings), so the rules are decided once and enforced by the
+//! tool, whatever the prompt says.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use hangar_core::enums::PathAccess;
 use hangar_core::registry::Resolved;
-use serde_json::{Value, json};
+use hangar_core::spec::knowledge::SourceSpec;
 
-/// Claude Code tools every run may use: reading, searching, planning, skills.
-/// File access is still limited to the run's directories.
-pub const ALWAYS_ALLOWED: &[&str] = &["Read", "Glob", "Grep", "TodoWrite", "Skill"];
+/// Hosts a run may reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Network {
+    /// Only these (empty: no network at all).
+    Hosts(BTreeSet<String>),
+    /// Anywhere (`network: any`).
+    Any,
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        Network::Hosts(BTreeSet::new())
+    }
+}
+
+/// A program the run may start: any subcommand when `allow` is empty.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Program {
+    pub name: String,
+    pub allow: Vec<String>,
+}
 
 /// What a run may do.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Confinement {
-    pub allow: BTreeSet<String>,
-    pub deny: BTreeSet<String>,
-    /// Directories beyond the run's workspace.
-    pub add_dirs: Vec<PathBuf>,
+pub struct Grants {
+    /// Programs, the read-only baseline first.
+    pub programs: Vec<Program>,
+    /// Folders beyond the run's workspace. Knowledge sources are always `read`.
+    pub dirs: Vec<(PathBuf, PathAccess)>,
+    pub network: Network,
+    /// Connector tool rules (Claude Code tool names or `Bash(…)` rules).
+    pub connector_tools: BTreeSet<String>,
 }
 
-impl Confinement {
-    /// The `--settings` JSON for Claude Code.
-    pub fn settings_json(&self) -> Value {
-        json!({ "permissions": { "allow": self.allow, "deny": self.deny } })
+impl Grants {
+    /// Folders the run may write, beyond its workspace.
+    pub fn writable(&self) -> impl Iterator<Item = &PathBuf> {
+        self.dirs.iter().filter(|(_, a)| *a == PathAccess::Write).map(|(p, _)| p)
+    }
+
+    /// Folders the run may only read.
+    pub fn read_only(&self) -> impl Iterator<Item = &PathBuf> {
+        self.dirs.iter().filter(|(_, a)| *a == PathAccess::Read).map(|(p, _)| p)
+    }
+
+    fn add_dir(&mut self, path: PathBuf, access: PathAccess) {
+        match self.dirs.iter_mut().find(|(p, _)| *p == path) {
+            // Read wins: a knowledge source stays read-only even if also granted.
+            Some((_, a)) => {
+                if access == PathAccess::Read {
+                    *a = PathAccess::Read;
+                }
+            }
+            None => self.dirs.push((path, access)),
+        }
+    }
+
+    fn add_host(&mut self, host: &str) {
+        if let Network::Hosts(h) = &mut self.network {
+            h.insert(host.to_string());
+        }
     }
 }
 
-/// A shell program's permission rules (`Bash(gpg)`, `Bash(gpg *)`, or one per
-/// allowed subcommand prefix).
-fn bash_rules(name: &str, allow: &[String]) -> Vec<String> {
-    if allow.is_empty() {
-        vec![format!("Bash({name})"), format!("Bash({name} *)")]
-    } else {
-        allow.iter().map(|sub| format!("Bash({name} {} *)", sub.trim())).collect()
-    }
+/// The host part of a URL.
+fn host_of(url: &str) -> Option<&str> {
+    let rest = url.split("://").nth(1)?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    let host = host.rsplit('@').next()?.split(':').next()?;
+    (!host.is_empty()).then_some(host)
 }
 
-/// An absolute-path permission pattern (`//abs/path/**`).
-fn path_pattern(path: &Path) -> String {
-    format!("/{}/**", path.display())
-}
-
-/// Confinement for a resolved automation. `base` resolves relative paths;
-/// `baseline` is the read-only shell programs every run gets.
-pub fn confine(r: &Resolved<'_>, baseline: &[String]) -> Confinement {
+/// The plan for a resolved automation. `baseline` is the read-only shell
+/// programs every run gets.
+pub fn grants(r: &Resolved<'_>, baseline: &[String]) -> Grants {
     let caps = &r.automation.spec.capabilities;
-    let mut c = Confinement::default();
-    c.allow.extend(ALWAYS_ALLOWED.iter().map(|t| (*t).to_string()));
-    // Writing is confined to the workspace and granted paths by Claude Code's
-    // working-directory rules; read-only paths are denied explicitly below.
-    c.allow.insert("Edit".into());
-    c.allow.insert("Write".into());
+    let mut g = Grants { network: if caps.network.is_any() { Network::Any } else { Network::default() }, ..Grants::default() };
     for t in baseline {
-        c.allow.extend(bash_rules(t, &[]));
+        g.programs.push(Program { name: t.clone(), allow: vec![] });
     }
     for tool in &caps.tools {
-        c.allow.extend(bash_rules(tool.name(), tool.allow()));
+        g.programs.push(Program { name: tool.name().to_string(), allow: tool.allow().iter().map(|s| s.trim().to_string()).collect() });
     }
-    for host in &caps.network {
-        c.allow.insert(format!("WebFetch(domain:{host})"));
+    for host in caps.network.hosts() {
+        g.add_host(host);
     }
     for grant in &r.connectors {
-        c.allow.extend(grant.tools.iter().cloned());
+        g.connector_tools.extend(grant.tools.iter().cloned());
     }
-    let base = &r.automation.dir;
     for (raw, access) in &caps.paths {
-        let p = hangar_core::paths::resolve(raw, base);
-        if *access == PathAccess::Read {
-            c.deny.insert(format!("Edit({})", path_pattern(&p)));
-            c.deny.insert(format!("Write({})", path_pattern(&p)));
-        }
-        c.add_dirs.push(p);
+        g.add_dir(hangar_core::paths::resolve(raw, &r.automation.dir), *access);
     }
     for k in &r.knowledge {
         for src in &k.spec.sources {
             if let Some(path) = src.path() {
-                let p = hangar_core::paths::resolve(path, &k.dir);
-                c.deny.insert(format!("Edit({})", path_pattern(&p)));
-                c.deny.insert(format!("Write({})", path_pattern(&p)));
-                if !c.add_dirs.contains(&p) {
-                    c.add_dirs.push(p);
-                }
-            } else if let hangar_core::spec::knowledge::SourceSpec::Url { url } = src {
-                if let Some(host) = url.split("://").nth(1).and_then(|r| r.split('/').next()) {
-                    c.allow.insert(format!("WebFetch(domain:{host})"));
+                g.add_dir(hangar_core::paths::resolve(path, &k.dir), PathAccess::Read);
+            } else if let SourceSpec::Url { url } = src {
+                if let Some(host) = host_of(url) {
+                    g.add_host(host);
                 }
             }
         }
     }
-    // An explicit deny always wins over an allow, so never deny what is granted.
-    c.deny.retain(|d| !c.allow.contains(d));
-    c
+    g
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use hangar_core::Registry;
     use std::fs;
 
-    fn registry(automation: &str) -> (tempfile::TempDir, Registry) {
+    pub(crate) fn registry(automation: &str) -> (tempfile::TempDir, Registry) {
         let t = tempfile::tempdir().expect("tempdir");
         let w = |rel: &str, text: &str| {
             let p = t.path().join(rel);
@@ -124,40 +145,35 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_become_permission_rules() {
+    fn capabilities_become_a_plan() {
         let (_t, reg) = registry(
-            "name: A\nknowledge: [repo]\ncapabilities:\n  connectors: { gmail: read }\n  tools: [gpg, { name: gh, allow: [pr view, api] }]\n  paths: { /work: write, /ref: read }\n  network: [pypi.org]\n",
+            "name: A\nknowledge: [repo]\ncapabilities:\n  connectors: { gmail: read }\n  tools: [gpg, { name: gh, allow: [pr view, api] }]\n  paths: { /work: write, /ref: read, /src/repo: write }\n  network: [pypi.org]\n",
         );
-        let c = confine(&reg.resolve("a").expect("resolves"), &["ls".into()]);
-        for rule in [
-            "Read",
-            "Skill",
-            "Bash(ls *)",
-            "Bash(gpg)",
-            "Bash(gpg *)",
-            "Bash(gh pr view *)",
-            "Bash(gh api *)",
-            "WebFetch(domain:pypi.org)",
-            "WebFetch(domain:docs.example.org)",
-            "mcp__gmail__search",
-        ] {
-            assert!(c.allow.contains(rule), "missing {rule}: {:?}", c.allow);
-        }
-        assert!(!c.allow.contains("mcp__gmail__send"), "write level was not granted");
-        assert!(!c.allow.contains("Bash(gh *)"), "gh is limited to its subcommands");
-        assert!(c.deny.contains("Edit(//ref/**)") && c.deny.contains("Write(//src/repo/**)"));
-        assert!(!c.deny.iter().any(|d| d.contains("/work")));
-        assert_eq!(c.add_dirs, [PathBuf::from("/ref"), PathBuf::from("/work"), PathBuf::from("/src/repo")]);
-        let s = c.settings_json();
-        assert!(s["permissions"]["allow"].as_array().is_some_and(|a| !a.is_empty()));
+        let g = grants(&reg.resolve("a").expect("resolves"), &["ls".into()]);
+        assert_eq!(g.programs[0], Program { name: "ls".into(), allow: vec![] });
+        assert!(g.programs.contains(&Program { name: "gh".into(), allow: vec!["pr view".into(), "api".into()] }));
+        assert_eq!(g.network, Network::Hosts(["pypi.org".to_string(), "docs.example.org".to_string()].into()));
+        assert_eq!(g.connector_tools, ["mcp__gmail__search".to_string()].into(), "the write level was not granted");
+        assert_eq!(g.writable().collect::<Vec<_>>(), [&PathBuf::from("/work")]);
+        assert_eq!(
+            g.read_only().collect::<Vec<_>>(),
+            [&PathBuf::from("/ref"), &PathBuf::from("/src/repo")],
+            "a knowledge source stays read-only even when granted write"
+        );
     }
 
     #[test]
-    fn an_automation_with_no_capabilities_gets_only_the_basics() {
+    fn network_any_is_kept_and_hosts_parse_from_urls() {
+        let (_t, reg) = registry("name: A\nknowledge: [repo]\ncapabilities: { network: any }\n");
+        assert_eq!(grants(&reg.resolve("a").expect("resolves"), &[]).network, Network::Any);
+        assert_eq!(host_of("https://user@h.org:8443/x?y"), Some("h.org"));
+        assert_eq!(host_of("nope"), None);
+    }
+
+    #[test]
+    fn an_automation_with_no_capabilities_gets_nothing() {
         let (_t, reg) = registry("name: A\n");
-        let c = confine(&reg.resolve("a").expect("resolves"), &[]);
-        let expected: BTreeSet<String> = ALWAYS_ALLOWED.iter().chain(&["Edit", "Write"]).map(|s| (*s).to_string()).collect();
-        assert_eq!(c.allow, expected);
-        assert!(c.deny.is_empty() && c.add_dirs.is_empty());
+        let g = grants(&reg.resolve("a").expect("resolves"), &[]);
+        assert_eq!(g, Grants::default());
     }
 }

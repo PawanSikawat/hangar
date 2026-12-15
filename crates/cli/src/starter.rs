@@ -22,6 +22,8 @@ pub const FILES: &[(&str, &str)] = starter_files![
     "automations/example-script/run.sh",
     "automations/example-review/automation.yaml",
     "automations/example-review/guidelines/review-tone.md",
+    "automations/hangar-tour/automation.yaml",
+    "automations/hangar-tour/guidelines/tour-style.md",
 ];
 
 /// Write every starter file that does not exist yet. Returns what was written.
@@ -62,10 +64,19 @@ mod tests {
         write(t.path()).expect("writes");
         let reg = hangar_core::Registry::load(t.path());
         assert!(reg.problems.is_empty(), "{:#?}", reg.problems);
-        assert_eq!(reg.automations.len(), 2);
+        assert_eq!(reg.automations.len(), 3);
         let review = reg.resolve("example-review").expect("resolves");
         assert!(review.missing.is_empty());
         assert_eq!(review.guidelines.len(), 2);
+        // The tour reads the home itself, through grants relative to its folder.
+        let tour = reg.resolve("hangar-tour").expect("resolves");
+        assert!(tour.missing.is_empty());
+        let grants = hangar_engine::confinement::grants(&tour, &[]);
+        assert!(grants.read_only().any(|p| p.ends_with("skills")), "{:?}", grants.dirs);
+        assert_eq!(grants.writable().count(), 0, "the tour only reads");
+        for a in reg.automations.values() {
+            assert!(a.spec.lifecycle.is_some(), "{} describes its lifecycle", a.id);
+        }
     }
 
     #[tokio::test]

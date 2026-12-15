@@ -10,11 +10,13 @@
 | Rewriting part of a definition file (tags) | `crates/core/src/tag_edit.rs` (pure text edits), `crates/engine/src/definitions.rs` (write, reload, undo) |
 | Runtime records | `crates/store/src/` (one file per table; migrations in `schema.rs`) |
 | Starting, running, ingesting a run | `crates/engine/src/runner.rs`; executors in `executor/` |
-| What an agent may do | `crates/engine/src/confinement.rs` |
-| Triggers, events, cases, knowledge refresh | `crates/engine/src/triggers.rs` |
+| What an agent may do | `crates/engine/src/confinement.rs` (the tool-neutral plan); each tool's controls in `executor/{claude,codex,antigravity}.rs`; which tool can run what in `crates/core/src/compat.rs` |
+| AI tools: detection, Verify safety, preflight | `crates/engine/src/agents.rs`; editing `executor:` and `hangar.yaml` in `definitions.rs` |
+| Triggers, events, cases, knowledge refresh | `crates/engine/src/triggers.rs`; closing, reopening and stalled cases (the lifecycle) in `cases.rs` |
+| Descriptions (who wrote them, writing missing ones) and the catalog | `crates/engine/src/describe.rs`, `catalog.rs`; records in `crates/store/src/descriptions.rs` |
 | Health checks | `crates/engine/src/health.rs` |
 | HTTP routes | `crates/server/src/api/mod.rs` (one module per area); view shapes in `views.rs` |
-| CLI commands | `crates/cli/src/main.rs`; the demo (`hangar test`) in `demo.rs` + `crates/cli/demo/`, its offline Claude in `fake_claude.rs`; `hangar docs`/`skills` in `docs.rs` |
+| CLI commands | `crates/cli/src/main.rs`; the demo (`hangar test`) in `demo.rs` + `crates/cli/demo/`, its offline Claude and Codex in `fake_agent.rs`; `hangar docs`/`skills` in `docs.rs` |
 | Skills shipped to users | `skills/<name>/SKILL.md` (embedded in the binary) |
 
 ## Invariants that are easy to break
@@ -23,3 +25,5 @@
 - Every enum has one spelling across YAML, JSON and SQLite (`str_enum!` in `core/src/enums.rs`).
 - A registry reload clears and then recomputes health in the background; only definition files trigger a reload (`registry::fingerprint`).
 - Crash recovery (`Engine::recover`) runs only in `hangar serve`, before anything starts; never after work has begun in the same process.
+- Descriptions are written only by engines built with `auto_describe(true)` (`hangar serve`, the served demo), never by tests or one-off commands; a description you wrote is never changed.
+- The demo's fake tools pick a scenario from the run's title (the prompt's first `# ` line), never from the whole prompt.

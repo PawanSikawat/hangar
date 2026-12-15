@@ -9,6 +9,7 @@
 mod audit;
 mod cases;
 mod codec;
+mod descriptions;
 mod drafts;
 mod items;
 mod runs;
@@ -22,6 +23,7 @@ use rusqlite::Connection;
 
 pub use audit::AuditFilter;
 pub use cases::CaseFilter;
+pub use descriptions::DescRecord;
 pub use drafts::DraftFilter;
 pub use items::ItemFilter;
 pub use runs::RunFilter;

@@ -36,14 +36,23 @@ start_run ─► queued ─► (a slot frees) ─► running ─► preflight he
 
 ## Confinement
 
-`hangar_engine::confinement` turns an automation's capabilities into Claude Code permission rules, and the executor runs Claude with:
+`hangar_engine::confinement` turns an automation's capabilities (plus its knowledge sources and connectors) into a tool-neutral `Grants` plan: programs, folders with read or write access, hosts (or any), connector tools. Each AI tool's executor turns the plan into that tool's own controls:
 
-- `--permission-mode dontAsk`: anything not pre-approved is denied rather than prompted for.
-- `--settings {"permissions": {"allow": […], "deny": […]}}`: the rules, and
-- `--setting-sources project`: your own user-level allow-lists cannot widen them.
-- `--add-dir` for each granted path and knowledge source; read-only paths also get explicit `Edit`/`Write` deny rules.
+- **Claude Code** (`executor/claude.rs`): `--permission-mode dontAsk`, `--setting-sources project` (your own allow-lists cannot widen a run), `--settings` with allow/deny rules and the OS sandbox (`sandbox.enabled`, no unsandboxed fallback, `network.allowedDomains`), and `--add-dir` per granted folder; read-only folders get `Edit`/`Write` deny rules, which the sandbox applies to shell commands too.
+- **Codex** (`executor/codex.rs`): `codex exec` in its `workspace-write` sandbox with `/tmp` excluded, write grants as `--add-dir`, the network proxy's domain list, `--ignore-user-config --ignore-rules`, and a strict `--output-schema`.
+- **Antigravity** (`executor/antigravity.rs`): `agy -p --sandbox` with `read_file`/`write_file`/`read_url` rules in `--settings`, `toolPermission: proceed-in-sandbox` and a pinned mode; never `command(…)` rules, which run outside the sandbox.
 
-What a run may do: read and search its directories, use skills, edit its workspace and granted write paths, run the listed programs (and the baseline read-only ones), fetch the listed hosts, and use the connector tools up to the granted level. Claude Code also allows its own built-in set of read-only commands (such as `whoami`); writing, network access and connector tools are limited to what is listed. Outward actions are never in an agent's reach; they run only through approved drafts.
+Codex and Antigravity cannot limit programs, so `hangar_core::compat` keeps automations with connectors or limited tools on Claude Code. Before any run, `Engine::agent_preflight` checks that the tool can confine the automation, is installed, and passed "Verify safety" for its installed version (`hangar_engine::agents`: a probe run whose files Hangar checks itself).
+
+Each tool's transcript is rewritten into Claude Code's `stream-json` shape (`executor/transcript.rs`), so the run page reads one format; the tool's own lines stay in `transcript.raw.jsonl`. Outward actions are never in an agent's reach; they run only through approved drafts.
+
+## Cases and lifecycles
+
+An automation's `lifecycle:` says what one case is and when it is done. `triggers.rs` opens cases from events and routes follow-ups (or ignores them, `on_update: ignore`); `cases.rs` closes a case (a matching event, a run whose result says `case.done`, or the owner with a reason), reopens it, and gives a stalled case one "check on it" item (checked every 15 minutes by the scheduler). `lifecycle: single` closes a run's case when the run ends.
+
+## Descriptions and the catalog
+
+`describe.rs` keeps every definition's description honest: it records who wrote it and a hash of the file without it (`descriptions` table). In `hangar serve`, after each reload, missing descriptions and ones Hangar wrote for older content are (re)written by the default AI tool with no tools, and saved into the file through the same atomic, undo-on-break edit as tags. `catalog.rs` lists every definition with its description, users and (for automations) trigger, tool and lifecycle.
 
 ## Triggers
 

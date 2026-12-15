@@ -6,13 +6,14 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use hangar_core::Problem;
+use hangar_core::enums::Agent;
 use hangar_core::enums::{AccessLevel, CheckStatus, Policy, Trust};
 use hangar_core::model::{Case, HealthReport, Run};
 use hangar_core::registry::{Automation, Knowledge, Registry};
 use hangar_core::spec::automation::{EventSourceSpec, TriggerSpec};
 use hangar_core::spec::doc::Scope;
 use hangar_core::spec::{ActionKind, AutomationSpec, CheckSpec, Doc};
-use hangar_engine::confinement::confine;
+use hangar_engine::confinement::{Network, grants};
 use hangar_store::{KnowledgeState, TriggerState};
 use serde::Serialize;
 
@@ -69,7 +70,15 @@ pub struct AutomationSummary {
     pub enabled: bool,
     pub tags: Vec<String>,
     pub trigger: TriggerView,
+    /// `claude`, `codex`, `antigravity` or `command`.
     pub executor: &'static str,
+    /// The AI tool, with the model and effort it runs with (its own, else the
+    /// tool's default from `hangar.yaml`).
+    pub agent: Option<Agent>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// No `executor:` in the file: it follows the home's default tool.
+    pub executor_default: bool,
     pub state: TriggerState,
     pub health: Option<CheckStatus>,
     pub problems: usize,
@@ -85,6 +94,7 @@ pub fn automation_summary(
     health: Option<&HealthReport>,
     last_run: Option<&Run>,
 ) -> AutomationSummary {
+    let exec = reg.settings.complete(&reg.executor_of(&a.spec));
     AutomationSummary {
         id: a.id.clone(),
         name: a.spec.name.clone(),
@@ -92,7 +102,11 @@ pub fn automation_summary(
         enabled: a.spec.enabled,
         tags: a.spec.tags.clone(),
         trigger: trigger_view(&a.spec.trigger),
-        executor: a.spec.executor.kind(),
+        executor: exec.kind(),
+        agent: exec.agent(),
+        model: exec.model().map(String::from),
+        effort: exec.effort().map(String::from),
+        executor_default: a.spec.executor.is_none(),
         state,
         health: health.map(|h| h.status),
         problems: reg.problems_for("automation", &a.id).len(),
@@ -118,7 +132,11 @@ pub fn broken_automations(reg: &Registry) -> Vec<AutomationSummary> {
             enabled: false,
             tags: vec![],
             trigger: TriggerView { kind: "manual", detail: "not loaded".into(), next: None },
-            executor: "claude",
+            executor: "unknown",
+            agent: None,
+            model: None,
+            effort: None,
+            executor_default: false,
             state: TriggerState::default(),
             health: Some(CheckStatus::Fail),
             problems: reg.problems_for("automation", &id).len(),
@@ -200,9 +218,89 @@ pub struct KnowledgeBrief {
 
 #[derive(Debug, Serialize)]
 pub struct ConfinementView {
+    /// The tool the controls are for (`None` for a command executor).
+    pub agent: Option<Agent>,
+    /// The tool's own allow and deny rules (Claude Code, Antigravity).
     pub allow: Vec<String>,
     pub deny: Vec<String>,
+    /// Folders beyond the workspace.
     pub add_dirs: Vec<String>,
+    /// Hosts the sandbox allows; `any_host` for `network: any`.
+    pub hosts: Vec<String>,
+    pub any_host: bool,
+    /// Codex: the sandbox flags it is started with.
+    pub flags: Vec<String>,
+}
+
+/// Each AI tool, for the automation's tool card and "Run with".
+#[derive(Debug, Serialize)]
+pub struct ToolChoice {
+    pub id: Agent,
+    pub name: &'static str,
+    /// The tool it runs on now.
+    pub current: bool,
+    /// Whether the tool can confine this automation, and why not.
+    pub compatible: bool,
+    pub reasons: Vec<String>,
+    /// Installed, safety-checked and not blocked; otherwise why.
+    pub ready: bool,
+    pub blockers: Vec<String>,
+}
+
+/// What the automation's AI tool is told to allow, in that tool's terms.
+pub fn confinement_view(r: &hangar_core::registry::Resolved<'_>, settings: &hangar_core::spec::Settings) -> ConfinementView {
+    let g = grants(r, &settings.baseline_tools);
+    let spec = settings.complete(&r.executor);
+    let strs =
+        |v: &serde_json::Value| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    let (allow, deny, flags) = match spec.agent() {
+        Some(Agent::Claude) => {
+            let s = hangar_engine::executor::claude_settings(&g);
+            (strs(&s["permissions"]["allow"]), strs(&s["permissions"]["deny"]), vec![])
+        }
+        Some(Agent::Antigravity) => {
+            let s = hangar_engine::executor::antigravity_settings(&g, false);
+            (strs(&s["permissions"]["allow"]), vec![], vec!["--sandbox".into(), "--mode accept-edits".into()])
+        }
+        Some(Agent::Codex) => {
+            let req = hangar_engine::executor::ExecRequest {
+                run_id: String::new(),
+                workdir: "<workspace>".into(),
+                run_dir: "<run>".into(),
+                prompt: String::new(),
+                system_prompt: String::new(),
+                grants: g.clone(),
+                schema: serde_json::Value::Null,
+                timeout: std::time::Duration::from_secs(1),
+                spec: spec.clone(),
+                binary: String::new(),
+                env: Default::default(),
+                no_tools: false,
+            };
+            let args = hangar_engine::executor::codex_args(&req, std::path::Path::new("<schema>"), std::path::Path::new("<last>"));
+            let flags = args
+                .windows(2)
+                .filter(|w| matches!(w[0].as_str(), "-c" | "--sandbox" | "--add-dir"))
+                .map(|w| if w[0] == "-c" { w[1].clone() } else { format!("{} {}", w[0], w[1]) })
+                .chain(args.iter().filter(|a| a.starts_with("--ignore")).cloned())
+                .collect();
+            (vec![], vec![], flags)
+        }
+        None => (vec![], vec![], vec![]),
+    };
+    let (hosts, any_host) = match &g.network {
+        Network::Any => (vec![], true),
+        Network::Hosts(h) => (h.iter().cloned().collect(), false),
+    };
+    ConfinementView {
+        agent: spec.agent(),
+        allow,
+        deny,
+        add_dirs: g.dirs.iter().map(|(p, _)| p.display().to_string()).collect(),
+        hosts,
+        any_host,
+        flags,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -218,6 +316,8 @@ pub struct AutomationDetail {
     pub connectors: Vec<ConnectorGrantView>,
     pub actions: Vec<ActionGrantView>,
     pub confinement: ConfinementView,
+    /// Each AI tool: can it run this automation, and is it ready to.
+    pub tools: Vec<ToolChoice>,
     pub problems: Vec<Problem>,
     pub missing: Vec<String>,
     pub health_report: Option<HealthReport>,
@@ -238,10 +338,11 @@ pub fn automation_detail(
     health: Option<HealthReport>,
     runs: Vec<Run>,
     cases: Vec<Case>,
+    tools: Vec<ToolChoice>,
 ) -> Option<AutomationDetail> {
     let r = reg.resolve(&summary.id)?;
     let a = r.automation;
-    let c = confine(&r, &reg.settings.baseline_tools);
+    let confinement = confinement_view(&r, &reg.settings);
     Some(AutomationDetail {
         dir: reg.layout.relative(&a.dir),
         spec: a.spec.clone(),
@@ -274,11 +375,8 @@ pub fn automation_detail(
                 policy: a.spec.permissions.policy_for(id),
             })
             .collect(),
-        confinement: ConfinementView {
-            allow: c.allow.into_iter().collect(),
-            deny: c.deny.into_iter().collect(),
-            add_dirs: c.add_dirs.iter().map(|p| p.display().to_string()).collect(),
-        },
+        confinement,
+        tools,
         problems: reg.problems_for("automation", &a.id).into_iter().cloned().collect(),
         missing: r.missing.clone(),
         health_report: health,

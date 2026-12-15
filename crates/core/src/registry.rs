@@ -14,6 +14,7 @@ use crate::enums::{AccessLevel, PathAccess};
 use crate::layout::{self, Layout};
 use crate::slug;
 use crate::spec::action::ActionsFile;
+use crate::spec::automation::ExecutorSpec;
 use crate::spec::connector::ConnectorsFile;
 use crate::spec::doc::Scope;
 use crate::spec::{ActionSpec, AutomationSpec, ConnectorSpec, Doc, DocKind, KnowledgeSpec, Settings};
@@ -66,6 +67,8 @@ pub struct ConnectorGrant<'a> {
 #[derive(Debug)]
 pub struct Resolved<'a> {
     pub automation: &'a Automation,
+    /// What runs it: its own `executor:`, or the home's default AI tool.
+    pub executor: ExecutorSpec,
     /// Local skills first, then the global ones it lists.
     pub skills: Vec<&'a Doc>,
     pub guidelines: Vec<&'a Doc>,
@@ -164,7 +167,12 @@ impl Registry {
                 ConnectorGrant { id: cid, level: *level, spec: c, tools: c.map(|c| c.tools_for(*level)).unwrap_or_default() }
             })
             .collect();
-        Some(Resolved { automation, skills, guidelines, knowledge, connectors, missing })
+        Some(Resolved { automation, executor: self.executor_of(spec), skills, guidelines, knowledge, connectors, missing })
+    }
+
+    /// An automation's executor: its own, or the home's default AI tool.
+    pub fn executor_of(&self, spec: &AutomationSpec) -> ExecutorSpec {
+        spec.executor.clone().unwrap_or_else(|| self.settings.default_executor())
     }
 
     /// Problems that concern one definition.
@@ -201,6 +209,12 @@ impl Registry {
             if let Some(r) = self.resolve(&a.id) {
                 for m in &r.missing {
                     push(format!("links to `{m}`, which does not exist"));
+                }
+                if let Some(agent) = r.executor.agent() {
+                    let how = if a.spec.executor.is_some() { "runs on" } else { "has no `executor:`, so it runs on the default," };
+                    for why in crate::compat::incompatibilities(&r, agent) {
+                        push(format!("{how} {}, which cannot run it: it {why}", agent.name()));
+                    }
                 }
                 for g in &r.connectors {
                     if let Some(max) = g.spec.and_then(ConnectorSpec::max_level) {

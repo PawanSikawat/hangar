@@ -16,9 +16,12 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use chrono::Utc;
-use hangar_core::enums::{Closure, DraftStatus, ItemStatus, Owner, Policy, Priority, RunStatus, TriageState, TriggerKind};
+use hangar_core::enums::{
+    Agent, CaseCloser, Closure, DraftStatus, ItemStatus, Owner, Policy, Priority, RunStatus, TriageState, TriggerKind,
+};
 use hangar_core::model::{ActionItem, Case, Draft, Run, Triage, new_id, normalize_tags};
 use hangar_core::result::{Outcome, RunResult, parse_due, run_result_schema};
+use hangar_core::spec::automation::{ExecutorSpec, LifecycleSpec};
 use hangar_store::RunFilter;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
@@ -43,12 +46,25 @@ pub struct StartRun {
     pub retry_of: Option<String>,
     /// Who started it, for the audit log.
     pub actor: String,
+    /// "Run with": another AI tool (and model) for this run only.
+    pub agent: Option<Agent>,
+    pub model: Option<String>,
 }
 
 impl StartRun {
     /// A manual run with these inputs.
     pub fn manual(inputs: Map<String, Value>) -> Self {
-        Self { trigger: TriggerKind::Manual, inputs, event: None, case_id: None, title: None, retry_of: None, actor: "me".into() }
+        Self {
+            trigger: TriggerKind::Manual,
+            inputs,
+            event: None,
+            case_id: None,
+            title: None,
+            retry_of: None,
+            actor: "me".into(),
+            agent: None,
+            model: None,
+        }
     }
 }
 
@@ -59,6 +75,18 @@ impl Engine {
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         let inputs = resolve_inputs(&a.spec.inputs, req.inputs)?;
         let title = req.title.unwrap_or_else(|| default_title(&a.spec.name, &inputs));
+        let declared = reg.executor_of(&a.spec);
+        if req.agent.is_some() || req.model.is_some() {
+            if declared.agent().is_none() {
+                return Err(EngineError::Invalid("this automation runs a command, not an AI tool".into()));
+            }
+            if let (Some(agent), Some(r)) = (req.agent, reg.resolve(automation_id)) {
+                if let Some(why) = hangar_core::compat::incompatibilities(&r, agent).first() {
+                    return Err(EngineError::Invalid(format!("{} cannot run this automation: it {why}", agent.name())));
+                }
+            }
+        }
+        let spec = reg.settings.complete(&run_with(&declared, req.agent, req.model.clone()));
         let run = Run {
             id: new_id(),
             automation_id: automation_id.to_string(),
@@ -73,6 +101,9 @@ impl Engine {
             event: req.event,
             findings: vec![],
             cost_usd: None,
+            agent: spec.agent(),
+            model: spec.model().map(String::from),
+            tokens: None,
             created_at: Utc::now(),
             started_at: None,
             finished_at: None,
@@ -82,7 +113,7 @@ impl Engine {
             &req.actor,
             "run.queued",
             format!("run:{}", run.id),
-            json!({ "automation": automation_id, "trigger": run.trigger, "retry_of": req.retry_of }),
+            json!({ "automation": automation_id, "trigger": run.trigger, "retry_of": req.retry_of, "agent": run.agent, "model": run.model }),
         )
         .await;
         self.inner.bus.publish("run", Some(&run.id));
@@ -116,6 +147,8 @@ impl Engine {
             title: Some(old.title.clone()),
             retry_of: Some(old.id.clone()),
             actor: "me".into(),
+            agent: None,
+            model: None,
         };
         self.start_run(&old.automation_id, req).await
     }
@@ -161,7 +194,16 @@ impl Engine {
         self.audit("hangar", "run.started", format!("run:{run_id}"), json!({})).await;
 
         let report = self.automation_health(&run.automation_id).await;
-        let blocking: Vec<_> = report.blocking().cloned().collect();
+        let declared = self.registry().automations.get(&run.automation_id).map(|a| self.registry().executor_of(&a.spec));
+        let mut blocking: Vec<_> = report.blocking().cloned().collect();
+        if declared.as_ref().and_then(ExecutorSpec::agent) != run.agent {
+            // "Run with" another tool: its readiness replaces the automation's own.
+            blocking.retain(|c| c.category != "agent");
+            let reg = self.registry();
+            if let (Some(r), Some(agent)) = (reg.resolve(&run.automation_id), run.agent) {
+                blocking.extend(self.agent_preflight(&r, &ExecutorSpec::for_agent(agent, None, None)).await);
+            }
+        }
         if !blocking.is_empty() {
             run.status = RunStatus::Blocked;
             run.error = Some(format!(
@@ -211,11 +253,12 @@ impl Engine {
         let reg = self.registry();
         let r = reg.resolve(&run.automation_id).ok_or_else(|| ExecError::Failed("the automation no longer exists".into()))?;
         let spec = &r.automation.spec;
+        let exec_spec = reg.settings.complete(&run_with(&r.executor, run.agent, run.model.clone()));
         let executor = self
             .inner
             .executors
-            .get(spec.executor.kind())
-            .ok_or_else(|| ExecError::Spawn(format!("no executor of type `{}`", spec.executor.kind())))?;
+            .get(exec_spec.kind())
+            .ok_or_else(|| ExecError::Spawn(format!("no executor of type `{}`", exec_spec.kind())))?;
 
         let case = match &run.case_id {
             Some(id) => self.inner.store.get_case(id).await.ok(),
@@ -255,11 +298,11 @@ impl Engine {
             run_dir: dir.root.clone(),
             prompt: task,
             system_prompt: system,
-            confinement: crate::confinement::confine(&r, &reg.settings.baseline_tools),
+            grants: crate::confinement::grants(&r, &reg.settings.baseline_tools),
             schema: run_result_schema(),
             timeout: Duration::from_secs(spec.timeout_secs()),
-            spec: spec.executor.clone(),
-            claude_binary: reg.settings.claude_binary.clone(),
+            binary: exec_spec.agent().map(|a| reg.settings.binary(a)).unwrap_or_default(),
+            spec: exec_spec,
             env,
             no_tools: false,
         };
@@ -288,6 +331,7 @@ impl Engine {
     /// Turn the executor's output into the run's summary, items and drafts.
     async fn ingest(&self, run: &mut Run, out: ExecOutput, _dir: &RunDir) {
         run.cost_usd = out.cost_usd;
+        run.tokens = out.tokens;
         let result = match out.structured {
             Some(v) => match serde_json::from_value::<RunResult>(v) {
                 Ok(r) => r,
@@ -304,6 +348,14 @@ impl Engine {
         run.status = if result.outcome == Outcome::Failed { RunStatus::Failed } else { RunStatus::Succeeded };
         if result.outcome == Outcome::Failed {
             run.error = Some(if result.summary.is_empty() { "The agent reported that it failed.".into() } else { result.summary.clone() });
+        }
+        if let (Some(case_id), Some(v)) = (&run.case_id, &result.case) {
+            if v.done && run.status == RunStatus::Succeeded {
+                let reason = if v.reason.trim().is_empty() { "the run found it done" } else { v.reason.as_str() };
+                if let Err(e) = self.close_case(case_id, CaseCloser::Run, reason, Some(run.id.clone())).await {
+                    tracing::warn!("could not close case {case_id}: {e}");
+                }
+            }
         }
 
         let now = Utc::now();
@@ -452,6 +504,13 @@ impl Engine {
 
     async fn finish(&self, mut run: Run) {
         run.finished_at = Some(Utc::now());
+        // `lifecycle: single`: each run is its own case, done when the run ends.
+        let single = self.registry().automations.get(&run.automation_id).is_some_and(|a| a.spec.lifecycle == Some(LifecycleSpec::Single));
+        if let (true, Some(case_id), true) = (single, &run.case_id, run.status.is_terminal()) {
+            let _ = self
+                .close_case(case_id, CaseCloser::Run, &format!("the run {} (lifecycle: single)", run.status), Some(run.id.clone()))
+                .await;
+        }
         if let Ok(items) =
             self.inner.store.list_items(hangar_store::ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await
         {
@@ -513,6 +572,16 @@ fn engine_item(run: &Run, title: String, how: Option<String>) -> ActionItem {
         created_at: now,
         updated_at: now,
         resolved_at: None,
+    }
+}
+
+/// The executor for a run: the automation's own, or "Run with" another tool
+/// and/or model. A new tool keeps the automation's effort but not its model.
+fn run_with(declared: &ExecutorSpec, agent: Option<Agent>, model: Option<String>) -> ExecutorSpec {
+    match (declared.agent(), agent) {
+        (Some(own), Some(other)) if own != other => ExecutorSpec::for_agent(other, model, declared.effort().map(String::from)),
+        (Some(_), _) if model.is_some() => declared.with_model(model),
+        _ => declared.clone(),
     }
 }
 

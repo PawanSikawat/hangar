@@ -5,7 +5,7 @@ A local-first control plane for your agentic automations, running on your Mac.
 Every automation you build lives in Hangar. You can open any one and see everything it is made of: when it runs, the steps it follows, the skills, knowledge and guidelines it uses, what it may touch, and what it may do without asking you. Hangar runs it, checks its health, follows up when a thread gets a reply, and collects the action items and drafts it produces.
 
 ```text
-trigger ──► run ──► Claude Code (confined) ──► result
+trigger ──► run ──► AI tool (confined) ──► result
 (schedule,                                      ├─ summary and findings
  event,                                         ├─ action items ──► Action items (yours, Claude's, waiting on others)
  by hand)                                       └─ drafts ────────► Inbox ──► approve / reject ──► outward action
@@ -14,7 +14,7 @@ trigger ──► run ──► Claude Code (confined) ──► result
 ## Principles
 
 - **Local first.** Your definitions are plain files in a folder you own (`~/Hangar` by default); runtime records live in one SQLite file next to them. Nothing is uploaded anywhere. This repository holds only the app.
-- **Permissions are hard, guidelines are soft.** Guidelines go into the agent's prompt. Anything that must never happen is a permission that Claude Code enforces: an automation can only use the tools, paths, hosts and connector levels it declares.
+- **Permissions are hard, guidelines are soft.** Guidelines go into the agent's prompt. Anything that must never happen is a permission the AI tool enforces (Claude Code, Codex or Antigravity, each in its own sandbox): an automation can only use the tools, paths, hosts and connector levels it declares, and a tool that cannot enforce them does not get the run.
 - **Nothing outward without a decision.** Agents never send, post or vote. They propose drafts, and each automation's permissions decide whether a draft runs on its own (`auto`), waits for you (`approve`) or is refused (`never`). Every decision is in the audit log, with the exact text.
 - **Few clicks.** Keyboard-first lists, editing in place, one-key status changes, quick capture from anywhere (`c`), and Claude triaging new action items for you.
 
@@ -44,7 +44,7 @@ Download a release binary (macOS on Apple silicon or Intel, Linux x86_64). While
 gh release download -R pecsorabs/hangar -p install.sh && sh install.sh    # read it first; installs to ~/.local/bin
 ```
 
-`install.sh` picks the binary for your machine, checks its SHA-256, and installs it (`HANGAR_VERSION=v0.2.0` for a specific release, `HANGAR_INSTALL_DIR` for another folder). From source: `cargo install --git https://github.com/pecsorabs/hangar hangar`, or `cargo build --release` in a clone. Runs need [Claude Code](https://claude.com/claude-code) signed in (`claude` on your `PATH`); the demo below does not.
+`install.sh` picks the binary for your machine, checks its SHA-256, and installs it (`HANGAR_VERSION=v0.2.0` for a specific release, `HANGAR_INSTALL_DIR` for another folder). From source: `cargo install --git https://github.com/pecsorabs/hangar hangar`, or `cargo build --release` in a clone. Runs need an AI tool signed in: [Claude Code](https://claude.com/claude-code) (`claude`), [Codex](https://github.com/openai/codex) (`codex`) or Antigravity (`agy`). Each must pass `hangar verify <tool>` (or Verify safety on the AI tools page) once per installed version before it runs anything. The demo below needs none of them.
 
 ## Try it: `hangar test`
 
@@ -52,7 +52,7 @@ gh release download -R pecsorabs/hangar -p install.sh && sh install.sh    # read
 hangar test        # a demo home with sample data, served at http://127.0.0.1:7879 and opened in your browser
 ```
 
-It creates a demo home in a new temporary folder and plays a whole story through the real engine: mailing-list events become runs and cases, a reply becomes a follow-up, a `[RESULT]` closes a case, one run fails, one is blocked by a health check, one keeps running, drafts wait in the inbox and Claude triages a captured item. It is offline and free: the demo's `claude` is a built-in fake, and your real Hangar is untouched. `--dir` picks the folder, `--listen` the address, `--no-open` keeps the browser closed, and `--no-serve` seeds and exits.
+It creates a demo home in a new temporary folder and plays a whole story through the real engine: mailing-list events become runs and cases, a reply becomes a follow-up, a `[RESULT]` closes a case, one run fails, one is blocked by a health check, one keeps running, drafts wait in the inbox and Claude triages a captured item. It is offline and free: the demo's `claude` and `codex` are built-in fakes, and your real Hangar is untouched. `--dir` picks the folder, `--listen` the address, `--no-open` keeps the browser closed, and `--no-serve` seeds and exits.
 
 ## Quick start
 
@@ -62,20 +62,22 @@ hangar check           # validate definitions and run every health check
 hangar serve --open    # the app, at http://127.0.0.1:7878
 ```
 
-The example `example-script` automation runs offline and shows the whole flow: a summary, action items and a draft in the inbox. `example-review` uses Claude to review a GitHub PR.
+The example `example-script` automation runs offline and shows the whole flow: a summary, action items and a draft in the inbox. `example-review` uses Claude to review a GitHub PR. `hangar-tour` runs on your default AI tool over your own home, read-only: it suggests tags and drafts a note to self, so a first run is safe and cheap.
 
 Other commands:
 
 ```sh
 hangar run <automation> -i name=value   # run one automation in the foreground
 hangar docs [topic]                     # the format of automations, skills, knowledge, … for this version
+hangar verify [tool]                    # what each AI tool enforces; with a tool, its safety check
+hangar catalog [--json]                 # every definition with what it is for (to see what to reuse)
 hangar skills install                   # Claude Code skills for writing definitions (into ~/.claude/skills)
 HANGAR_HOME=/path/to/home hangar serve  # use another home
 ```
 
 ## Writing definitions with Claude
 
-`hangar skills install` adds four Claude Code skills: `hangar-automation`, `hangar-skill`, `hangar-guideline` and `hangar-knowledge`. Ask Claude Code to "write a Hangar automation that …" and it follows the procedure: pin down the job, grant the least it needs, write the files, validate with `hangar check`, and try one cheap run. The skills hold only procedure; every format detail comes from `hangar docs`, so they stay in step with your binary.
+`hangar skills install` adds five Claude Code skills: `hangar-design`, `hangar-automation`, `hangar-skill`, `hangar-guideline` and `hangar-knowledge`. Describe a job you repeat ("every release vote, I check the RC and vote; then people reply") and `hangar-design` maps it onto Hangar, reuses what your home already has (from `hangar catalog`), asks about the parts people forget (replies, feedback, when it is done), and writes or edits the files. Ask for "a Hangar automation that …" and `hangar-automation` follows the procedure: pin down the job, grant the least it needs, write the files, validate with `hangar check`, and try one cheap run. The skills hold only procedure; every format detail comes from `hangar docs`, so they stay in step with your binary.
 
 ## Using the app
 
@@ -103,7 +105,7 @@ Everywhere: `⌘K` go to anything, `c` capture an action item, `j` / `k` move, `
 
 ## Status
 
-Built and tested: definitions and validation, the scheduler (cron and event sources with cases and follow-ups), the Claude and command executors with confinement, preflight health checks, the inbox and outward actions, action items with triage, knowledge refresh, the audit log, the web UI and the CLI.
+Built and tested: definitions and validation, the scheduler (cron and event sources with cases and follow-ups), the Claude Code, Codex, Antigravity and command executors with per-tool confinement and a safety check, preflight health checks, the inbox and outward actions, action items with triage, knowledge refresh, the audit log, the web UI and the CLI.
 
 Not built yet: export and import of automations, storage providers (Notion, Confluence), and a native macOS wrapper (menu bar, global capture hotkey).
 

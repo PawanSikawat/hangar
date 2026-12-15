@@ -4,9 +4,11 @@
 import { api, post } from "../api.js";
 import {
   html, raw, v, row, dhead, head, card, btn, input, empty, alert, skelRows, skelDetail, tbl, pill, tag, lnk, label, meta, chip,
-  checkRing, checkPill, runPill, field, checkRows, failingChecks, ticks,
+  checkRing, checkPill, runPill, field, checkRows, failingChecks, ticks, select, code, grid, kv,
 } from "../components.js";
-import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys } from "../page.js";
+import { descLine } from "../describe.js";
+import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, setQuery } from "../page.js";
+import { put } from "../api.js";
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { md } from "../md.js";
@@ -14,6 +16,72 @@ import { fmtIn } from "../utils.js";
 import { tagQuery, filterDefs, renderFilterBar, noMatch, wireNoMatch, tagLine, tagHref } from "../tags.js";
 
 const POLICY_TONE = { auto: "warn", approve: "ok", never: "" };
+const AGENT_NAME = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" };
+/** The tool an automation runs on, as people say it. */
+const agentOf = (a) => (a.broken ? "" : AGENT_NAME[a.agent] || (a.executor === "command" ? "script" : a.executor));
+const FOLD = raw('<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>');
+
+/** The "AI tool" strip: which tool each automation runs on, as a filter (`?agent=`). */
+function agentBar(list, selected) {
+  const n = new Map();
+  for (const a of list) if (!a.broken) n.set(agentOf(a), (n.get(agentOf(a)) || 0) + 1);
+  if (n.size < 2 && !selected) return "";
+  return html`<div class="tagbar" data-agentbar="1"><span class="tb-l">AI tool</span>${[...n].map(([name, c]) => html`<button type="button" class="tagf${selected === name ? " on" : ""}" data-agentf="${name}" aria-pressed="${String(selected === name)}">${name}<span class="n">${c}</span></button>`)}${selected ? html`<button type="button" class="tb-clear" data-agentclear="1">Clear</button>` : ""}</div>`;
+}
+
+/** One row of the AI tool card: can this tool run the automation, and is it ready to. */
+function toolRow(t) {
+  const [st, why] = !t.compatible
+    ? ["fail", `cannot run it: it ${t.reasons[0]}`]
+    : !t.ready
+      ? [t.current ? "fail" : "warn", t.blockers[0] || "not ready"]
+      : t.current ? ["pass", "runs it now"] : ["pass", "can run it"];
+  return html`<div class="check-row">${checkRing(st)}<span class="lab">${t.name}</span><span class="det">${ticks(why)}${t.compatible && !t.ready ? html` · ${lnk("AI tools", "#/agents")}` : ""}</span></div>`;
+}
+
+/** The Lifecycle card: what one case is, when it is done, what happens in between. */
+function lifecycleCard(a) {
+  const l = a.spec.lifecycle;
+  const event = a.trigger.kind === "event";
+  if (!l) {
+    const example = event
+      ? "lifecycle:\n  case: one release vote thread\n  done_when: the [RESULT] mail arrives\n  close: { title: '\\[RESULT\\]' }\n  on_update: follow_up\n  stale_after_days: 14"
+      : "lifecycle: single";
+    return card({ icon: "case", title: "Lifecycle", aside: html`<span class="warn">not described</span>`, body: html`<div class="pad stack"><span class="muted">Hangar cannot tell what one case of this automation is, or when it is done, so open cases never close on their own and nobody notices one that stalls. Add a <code>lifecycle:</code> block (the hangar-design skill asks you the questions).</span>${code(example, { lang: "yaml" })}</div>` });
+  }
+  if (l === "single") {
+    return card({ icon: "case", title: "Lifecycle", aside: "single run", body: html`<div class="pad"><span class="muted">Each run is its own piece of work and is done when the run ends; action items it leaves stay open until you resolve them.</span></div>` });
+  }
+  const close = Object.entries(l.close && Object.keys(l.close).length ? l.close : a.spec.trigger.closes_case || {});
+  return card({
+    icon: "case", title: "Lifecycle",
+    body: grid(2, [
+      kv("One case", l.case),
+      kv("Done when", l.done_when),
+      kv("Closes on", html`${close.length ? html`a message with ${close.map(([f, re], i) => html`${i ? " and " : ""}${f} ~ <span class="mono">/${re}/</span>`)}, or ` : ""}a run that finds it done`),
+      kv("New messages", l.on_update === "ignore" ? "nothing (recorded as seen)" : "a follow-up run that sees what earlier runs did"),
+      kv("Open too long", l.stale_after_days ? `after ${l.stale_after_days} days, an action item for you` : "no limit"),
+    ]),
+    note: "Every run is told when its case is done, so a follow-up can close it with its reason.",
+  });
+}
+
+/** What the automation's tool is told to allow, in its own terms. */
+function confinementFold(a) {
+  const c = a.confinement;
+  const chips = (title, xs) => xs.length ? html`<div><small class="muted">${title}</small><div class="chipset" style="margin-top:6px">${xs.map((t) => chip(t, "mono"))}</div></div>` : "";
+  const hosts = c.any_host ? ["any host (network: any)"] : c.hosts.length ? c.hosts : ["none"];
+  const name = AGENT_NAME[c.agent] || "the command";
+  const words = {
+    claude: "Anything else is denied by Claude Code (permission mode dontAsk), except the read-only commands Claude Code itself treats as safe (such as whoami). Every shell command runs in its OS sandbox: writes only to the run folder and write grants, network only to the hosts above.",
+    codex: "Codex runs every command in its OS sandbox: writes only to the run folder and the writable folders above (/tmp excluded), network only to the hosts above. It cannot limit which programs run, and most of the disk is readable. Your own Codex config and rules are ignored.",
+    antigravity: "Antigravity runs every command in its terminal sandbox: read_file folders are mounted read-only, write_file folders read-write, and only read_url hosts are reachable. Hangar never gives it command(…) rules, which would run outside the sandbox.",
+  }[c.agent] || "A command executor runs as you, unconfined; it is your own script.";
+  const summary = c.agent === "codex" ? `enforced by Codex's sandbox · ${c.flags.length} flags` : c.agent ? `enforced by ${name} · ${c.allow.length} allowed · ${c.deny.length} denied` : "not confined";
+  return html`<details class="card fold"><summary class="h">${FOLD}<b>What the AI tool may do</b><span class="muted">${summary}</span></summary>
+    <div class="pad stack">${chips(c.agent === "antigravity" ? "Rules (this run only)" : "Allowed tools and rules", c.allow)}${chips("Sandbox flags", c.flags)}${c.agent ? chips("Hosts its sandbox allows", hosts) : ""}${chips("Denied", c.deny)}${chips("Folders beyond the run", c.add_dirs)}
+    <span class="muted">${words}</span></div></details>`;
+}
 
 export async function renderAutomations(host, params) {
   const { list, detail, select: selectPane } = layout(host, "split");
@@ -33,7 +101,15 @@ export async function renderAutomations(host, params) {
       patch(rowsEl, empty("No automations yet.", "", { icon: "bot" }));
       return;
     }
-    const shown = filterDefs(autos, f, (a) => `${a.name} ${a.id} ${a.description || ""} ${a.trigger.kind}`);
+    const agent = p.query.get("agent") || "";
+    const bar = document.createElement("div");
+    bar.innerHTML = v(agentBar(autos, agent));
+    topEl.querySelector("[data-agentbar]")?.remove();
+    // Between the search box and the tag strip, like the mockup.
+    if (bar.firstElementChild) topEl.insertBefore(bar.firstElementChild, topEl.querySelector("[data-tagstrip]"));
+    topEl.querySelectorAll("[data-agentf]").forEach((b) => (b.onclick = () => setQuery({ agent: b.dataset.agentf === agent ? "" : b.dataset.agentf })));
+    topEl.querySelector("[data-agentclear]")?.addEventListener("click", () => setQuery({ agent: "" }));
+    const shown = filterDefs(autos, f, (a) => `${a.name} ${a.id} ${a.description || ""} ${a.trigger.kind}`).filter((a) => !agent || agentOf(a) === agent);
     if (!shown.length) {
       patch(rowsEl, noMatch(f, "bot"));
       wireNoMatch(rowsEl);
@@ -43,7 +119,7 @@ export async function renderAutomations(host, params) {
       checkRing(a.broken ? "fail" : a.health || "skip"),
       html`<a href="${hashFor(`#/automations/${a.id}`, p.query)}">${a.name}</a>`,
       a.last_run ? ago(a.last_run.created_at) : "",
-      meta([a.broken ? "cannot load" : a.trigger.kind, a.state.paused ? "paused" : "", !a.enabled && !a.broken ? "disabled" : "", a.problems ? `${a.problems} problem(s)` : "", ...a.tags.map((t) => `#${t}`)]),
+      meta([a.broken ? "cannot load" : a.trigger.kind, agentOf(a), a.state.paused ? "paused" : "", !a.enabled && !a.broken ? "disabled" : "", a.problems ? `${a.problems} problem(s)` : "", ...a.tags.map((t) => `#${t}`)]),
       { on: a.id === p.id, id: a.id },
     )));
   }
@@ -53,17 +129,42 @@ export async function renderAutomations(host, params) {
     if (r && !e.target.closest("a")) location.hash = hashFor(`#/automations/${r.dataset.id}`, p.query);
   });
 
-  async function startRun(a) {
+  /** Start a run; `choose` asks which AI tool and model to run it with. */
+  async function startRun(a, { choose = false } = {}) {
     const inputs = a.spec?.inputs || [];
     let values = {};
-    if (inputs.length) {
-      const r = await dialog(`Run ${a.name}`, html`<div class="form one" style="padding:0">${inputs.map((i) => field(i.name, input(i.default || "", { name: i.name, ph: i.description || "" }), { req: i.required, help: i.description, code: true }))}</div>`,
-        html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Run", { kind: "primary", icon: "play", data: { act: "yes" } })}`, { icon: "play" });
+    let body = {};
+    const canChoose = choose && a.agent && (a.tools || []).length;
+    if (inputs.length || canChoose) {
+      const agents = canChoose ? await api("/agents").catch(() => []) : [];
+      const models = (id) => [["", `the tool's default${(agents.find((x) => x.id === id) || {}).model ? ` (${agents.find((x) => x.id === id).model})` : ""}`], ...((agents.find((x) => x.id === id) || {}).models || []).map((m) => [m, m])];
+      const opts = (a.tools || []).map((t) => [t.id, `${t.name}${t.current ? " (its tool)" : ""}${!t.compatible ? ": cannot run it" : !t.ready ? ": not ready" : ""}`]);
+      const toolField = canChoose ? html`${field("Run with", select(opts, a.agent, { name: "agent" }), { help: `Only this run; the automation keeps ${AGENT_NAME[a.agent]}. The run page records which tool ran it.` })}${field("Model", select(models(a.agent), "", { name: "model" }))}<div class="run-with-why"></div>` : "";
+      const r = await dialog(`Run ${a.name}`, html`<div class="form one" style="padding:0">${toolField}${inputs.map((i) => field(i.name, input(i.default || "", { name: i.name, ph: i.description || "" }), { req: i.required, help: i.description, code: true }))}</div>`,
+        html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Run", { kind: "primary", icon: "play", data: { act: "yes" } })}`, {
+          icon: "play",
+          onOpen: (d) => {
+            const tool = d.querySelector('select[name="agent"]');
+            if (!tool) return;
+            const sync = () => {
+              const t = a.tools.find((x) => x.id === tool.value);
+              d.querySelector('select[name="model"]').closest(".select").outerHTML = v(select(models(tool.value), "", { name: "model" }));
+              const why = !t ? "" : !t.compatible ? `${t.name} cannot run this automation: it ${t.reasons[0]}` : !t.ready ? `${t.name} is not ready: ${t.blockers[0]}` : "";
+              d.querySelector(".run-with-why").innerHTML = why ? v(alert(why, "", "bad")) : "";
+              const go = d.querySelector('[data-act="yes"]');
+              go.disabled = !!why;
+              go.classList.toggle("dis", !!why);
+            };
+            tool.onchange = sync;
+          },
+        });
       if (!r || r.act !== "yes") return;
-      values = Object.fromEntries(Object.entries(r.values).filter(([, x]) => x !== ""));
+      const { agent, model, ...rest } = r.values;
+      values = Object.fromEntries(Object.entries(rest).filter(([, x]) => x !== ""));
+      if (canChoose) body = { agent: agent === a.agent ? null : agent, model: model || null };
     }
     try {
-      const run = await post(`/automations/${a.id}/runs`, { inputs: values });
+      const run = await post(`/automations/${a.id}/runs`, { inputs: values, ...body });
       toast("Run started", "ok", { href: `#/runs/${run.id}`, label: "Watch it" });
     } catch (e) {
       toast(e.message, "bad");
@@ -84,7 +185,8 @@ export async function renderAutomations(host, params) {
     const facts = [
       a.trigger.detail,
       a.trigger.next ? html`next ${fmtIn(a.trigger.next)}` : "",
-      `${a.executor} executor`,
+      a.agent ? `${AGENT_NAME[a.agent]}${a.model ? ` · ${a.model}` : ""}${a.effort ? ` · ${a.effort} effort` : ""}${a.executor_default ? " (the default tool)" : ""}` : "command executor",
+      caps.network === "any" ? html`<span class="warn">unrestricted network</span>` : "",
       a.state.paused ? html`<span class="warn">paused</span>` : "",
       !a.enabled ? html`<span class="warn">disabled</span>` : "",
       a.state.last_polled_at ? html`polled ${ago(a.state.last_polled_at, " ago")}` : "",
@@ -96,17 +198,18 @@ export async function renderAutomations(host, params) {
     const capRows = [
       ...caps.tools.map((t) => ["tool", typeof t === "string" ? t : `${t.name} (${t.allow.join(", ")})`]),
       ...Object.entries(caps.paths).map(([path, acc]) => [`path · ${acc}`, path]),
-      ...caps.network.map((h) => ["network", h]),
+      ...(caps.network === "any" ? [["network", "any host (network: any)"]] : caps.network.map((h) => ["network", h])),
     ];
     const checks = report ? checkRows(report.checks) : html`<div class="empty-line">Not checked yet.</div>`;
     const active = (r) => r.status === "running" || r.status === "queued";
     const runs = a.runs.map((r) => ({ cells: [runPill(r.status), html`${lnk(r.title, `#/runs/${r.id}`)}<span class="sub2">${label(r.trigger)}${active(r) || r.closure === "closed" ? "" : ` · ${label(r.closure)}`}</span>`, ago(r.created_at)], href: `#/runs/${r.id}` }));
-    const steps = s.steps.length ? html`<div class="steplist">${s.steps.map((st) => html`<div class="st-i"><b>${st.title}</b>${st.instructions ? html`<p>${st.instructions}</p>` : ""}</div>`)}</div>` : s.executor.type === "command" ? html`<div class="empty-line">No steps; the command does the work: <span class="mono">${(s.executor.command || []).join(" ")}</span></div>` : html`<div class="empty-line">No steps; ${a.runbook ? "the runbook guides the agent" : "the description is the whole task"}.</div>`;
+    const steps = s.steps.length ? html`<div class="steplist">${s.steps.map((st) => html`<div class="st-i"><b>${st.title}</b>${st.instructions ? html`<p>${st.instructions}</p>` : ""}</div>`)}</div>` : s.executor?.type === "command" ? html`<div class="empty-line">No steps; the command does the work: <span class="mono">${(s.executor.command || []).join(" ")}</span></div>` : html`<div class="empty-line">No steps; ${a.runbook ? "the runbook guides the agent" : "the description is the whole task"}.</div>`;
     detail.innerHTML = v(html`
       ${dhead(html`${checkPill(report ? report.status : a.health || "skip")}${tag(a.trigger.kind)}`,
-        html`${btn("Check health", { icon: "pulse", data: { health: "1" }, kbd: "h" })}${a.trigger.kind === "event" ? btn("Poll now", { icon: "refresh", data: { poll: "1" } }) : ""}${a.trigger.kind !== "manual" ? btn(a.state.paused ? "Resume" : "Pause", { icon: a.state.paused ? "play" : "pause", data: { pause: "1" } }) : ""}${btn("Run", { kind: "primary", icon: "play", data: { run: "1" }, kbd: "r" })}`,
+        html`${btn("Check health", { icon: "pulse", data: { health: "1" }, kbd: "h" })}${a.trigger.kind === "event" ? btn("Poll now", { icon: "refresh", data: { poll: "1" } }) : ""}${a.trigger.kind !== "manual" ? btn(a.state.paused ? "Resume" : "Pause", { icon: a.state.paused ? "play" : "pause", data: { pause: "1" } }) : ""}${a.agent ? btn("Run with…", { icon: "sparkle", data: { runwith: "1" } }) : ""}${btn("Run", { kind: "primary", icon: "play", data: { run: "1" }, kbd: "r" })}`,
         { href: hashFor("#/automations", p.query), label: "Automations" })}
       ${head(a.name, facts, a.description)}
+      <div class="descline-host"></div>
       <div class="tagline-host"></div>
       ${report && report.status === "fail" ? alert("Runs are blocked until the failing checks pass.", failingChecks(report.checks), "bad", btn("Check again", { icon: "refresh", cls: "sm", data: { health: "1" } })) : ""}
       ${a.problems.length ? alert(`${a.problems.length} problem(s) in the definition`, html`${a.problems.map((x) => html`<div>${ticks(x.message)} <span class="muted">(${x.file})</span></div>`)}`, "bad") : ""}
@@ -114,6 +217,7 @@ export async function renderAutomations(host, params) {
       <div class="two">
         <div class="stack">
           ${card({ icon: "logs", title: "Steps", tag: s.steps.length || "", body: steps })}
+          ${lifecycleCard(a)}
           ${a.runbook ? html`<details class="card fold"><summary class="h">${raw('<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>')}<b>Runbook</b><span class="muted">${s.runbook}</span></summary><div class="md">${md(a.runbook)}</div></details>` : ""}
           ${s.on_finding.length ? card({ icon: "alert", title: "When it finds something", body: tbl(["When", "Then"], s.on_finding.map((f) => [f.when, f.then])) }) : ""}
           ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", hashFor("#/runs", { automation: a.id })), body: runs.length ? tbl(["Status", "Run", ["Started", "nw"]], runs) : html`<div class="empty-line">Never run.</div>` })}
@@ -121,21 +225,37 @@ export async function renderAutomations(host, params) {
           ${card({ icon: "pulse", title: "Health", aside: report ? `checked ${report.checked_at ? new Date(report.checked_at).toLocaleTimeString() : ""}` : "", body: checks })}
         </div>
         <div class="stack">
+          ${a.agent ? card({
+            icon: "sparkle", title: "AI tool", id: "tool-card",
+            right: select(a.tools.map((t) => [t.id, t.name]), a.agent, { name: "agent", cls: "sm" }),
+            body: html`<div class="checks">${[...a.tools].sort((x, y) => Number(y.current) - Number(x.current)).map(toolRow)}</div>`,
+            note: `Changing the tool rewrites executor in automation.yaml${a.executor_default ? " (today it has none and follows the default tool)" : ""}. One run can use another tool: Run with…`,
+          }) : ""}
           ${card({ icon: "book", title: "Skills", tag: a.skills.length || "", body: docRows(a.skills, "skill") })}
           ${card({ icon: "layers", title: "Knowledge", tag: a.knowledge.length || "", body: a.knowledge.length ? html`<div class="links">${a.knowledge.map((k) => html`<a class="link-row" href="#/knowledge/${k.id}"><b>${k.name}</b>${tag(`trust ${k.trust}`)}<span class="d">${k.purpose}</span></a>`)}</div>` : html`<div class="empty-line">None linked.</div>` })}
           ${card({ icon: "compass", title: "Guidelines", tag: a.guidelines.length || "", body: docRows(a.guidelines, "guideline") })}
           ${card({ icon: "plug", title: "Connectors", tag: a.connectors.length || "", body: connectors })}
           ${card({ icon: "send", title: "Permissions", aside: `default: ${s.permissions.default}`, body: a.actions.length ? actions : html`<div class="empty-line">No actions defined in actions.yaml.</div>`, note: "auto runs without asking · approve waits in the inbox · never is refused" })}
           ${card({ icon: "shield", title: "Capabilities", tag: capRows.length || "", body: capRows.length ? tbl(["Kind", "Grant"], capRows.map(([k, x]) => [k, html`<span class="mono">${x}</span>`])) : html`<div class="empty-line">Nothing beyond reading its workspace.</div>` })}
-          <details class="card fold"><summary class="h">${raw('<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>')}<b>What Claude may do</b><span class="muted">${a.confinement.allow.length} allowed · ${a.confinement.deny.length} denied</span></summary>
-            <div class="pad stack"><div><small class="muted">Allowed tools and rules</small><div class="chipset" style="margin-top:6px">${a.confinement.allow.map((t) => chip(t, "mono"))}</div></div>
-            ${a.confinement.deny.length ? html`<div><small class="muted">Denied</small><div class="chipset" style="margin-top:6px">${a.confinement.deny.map((t) => chip(t, "mono"))}</div></div>` : ""}
-            ${a.confinement.add_dirs.length ? html`<div><small class="muted">Directories it can reach</small><div class="chipset" style="margin-top:6px">${a.confinement.add_dirs.map((t) => chip(t, "mono"))}</div></div>` : ""}
-            <span class="muted">Anything else is denied by Claude Code (permission mode dontAsk), except the read-only commands Claude Code itself treats as safe (such as <code>whoami</code>). Writing, network access and connector tools are only what is listed.</span></div></details>
+          ${confinementFold(a)}
         </div>
       </div>`);
     detail.querySelector("[data-run]").onclick = () => startRun(a);
+    detail.querySelector("[data-runwith]")?.addEventListener("click", () => startRun(a, { choose: true }));
+    detail.querySelector('#tool-card select[name="agent"]')?.addEventListener("change", async (e) => {
+      const to = e.target.value;
+      try {
+        await put(`/automations/${a.id}/agent`, { agent: to });
+        toast(`${a.name} now runs on ${AGENT_NAME[to]} · saved to ${a.dir}/automation.yaml`, "ok");
+      } catch (err) {
+        e.target.value = a.agent;
+        toast(`Not switched: ${err.message}. automation.yaml is unchanged.`, "bad");
+      }
+      showDetail();
+      refresh();
+    });
     detail.querySelectorAll("[data-health]").forEach((b) => (b.onclick = () => checkHealth(a.id)));
+    descLine(detail.querySelector(".descline-host"), a.description_status, { kind: "automation", id: a.id }, { onChange: () => showDetail() });
     tagEditor = tagLine(detail.querySelector(".tagline-host"), {
       tags: a.tags,
       endpoint: `/automations/${a.id}/tags`,
@@ -192,7 +312,7 @@ export async function renderAutomations(host, params) {
   rowsEl.innerHTML = v(skelRows(4));
   await load(rowsEl, refresh, { what: "automations" });
   await showDetail();
-  const stop = onChange(["run", "registry", "health", "trigger", "case"], async (c) => {
+  const stop = onChange(["run", "registry", "health", "trigger", "case", "description"], async (c) => {
     await refresh();
     const isBroken = autos.some((x) => x.id === p.id && x.broken);
     if (p.id && !isBroken && !(document.activeElement && detail.contains(document.activeElement))) {

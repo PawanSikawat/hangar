@@ -1,9 +1,10 @@
 //! `hangar test`: a demo home with sample data, to try the whole flow offline.
 //!
 //! The home has every kind of definition, two event sources fed from files in
-//! `events/`, and a fake `claude` (this binary's hidden `fake-claude`
-//! subcommand), so runs, triage, drafts and cases all work without network or
-//! cost. [`seed`] then drives the engine through the same story every time:
+//! `events/`, and a fake `claude` and `codex` (this binary's hidden
+//! `fake-claude` and `fake-codex` subcommands), so runs on both tools, triage,
+//! drafts and cases all work without network or cost. Antigravity points at a
+//! program that does not exist, to show a tool that is not installed. [`seed`] then drives the engine through the same story every time:
 //! events become runs and cases, a follow-up, a closing message, a failed run,
 //! a run blocked by a health check, a manual run, and a captured item.
 
@@ -14,12 +15,15 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use hangar_core::enums::RunStatus;
+use hangar_core::enums::{Agent, CheckStatus, RunStatus};
+use hangar_core::model::CheckResult;
 use hangar_engine::Engine;
+use hangar_engine::agents::Verification;
 use hangar_engine::runner::StartRun;
 use hangar_store::RunFilter;
 use serde_json::{Map, Value, json};
 
+use crate::fake_agent::FAKE_VERSION;
 use crate::starter;
 
 macro_rules! demo_files {
@@ -74,26 +78,31 @@ pub fn write_home(dir: &Path, exe: &Path, listen: SocketAddr) -> Result<()> {
     for (rel, text) in starter::FILES.iter().filter(|(rel, _)| rel.starts_with("automations/example-script/")) {
         write_file(dir, rel, text)?;
     }
-    let claude = dir.join("bin/claude");
-    write_file(
-        dir,
-        "bin/claude",
-        &format!(
-            "#!/bin/sh\n# The demo's offline Claude: answers from canned scenarios.\nexec {} fake-claude \"$@\"\n",
-            sh_quote(&exe.display().to_string())
-        ),
-    )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))?;
+    for (tool, sub) in [("claude", "fake-claude"), ("codex", "fake-codex")] {
+        let rel = format!("bin/{tool}");
+        write_file(
+            dir,
+            &rel,
+            &format!(
+                "#!/bin/sh\n# The demo's offline {tool}: answers from canned scenarios.\nexec {} {sub} \"$@\"\n",
+                sh_quote(&exe.display().to_string())
+            ),
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.join(&rel), std::fs::Permissions::from_mode(0o755))?;
+        }
     }
+    let bin = dir.join("bin");
     write_file(
         dir,
         "hangar.yaml",
         &format!(
-            "# A demo home made by `hangar test`. Its `claude` is a fake that answers offline.\nlisten: {listen}\nmax_concurrent_runs: 3\nclaude_binary: {}\ntriage_model: haiku\nnotifications: false\ntick_secs: 2\n",
-            claude.display()
+            "# A demo home made by `hangar test`. Its `claude` and `codex` are fakes that answer offline.\nlisten: {listen}\nmax_concurrent_runs: 3\ndefault_agent: claude\nagents:\n  claude: {{ binary: {}, model: sonnet, effort: medium }}\n  codex: {{ binary: {}, model: gpt-6.2-sol, effort: medium }}\n  antigravity: {{ binary: {} }}\ntriage_model: haiku\nnotifications: false\ntick_secs: 2\n",
+            bin.join("claude").display(),
+            bin.join("codex").display(),
+            bin.join("agy-not-installed").display()
         ),
     )?;
     write_file(dir, "events/release-vote.jsonl", "")?;
@@ -135,6 +144,33 @@ pub struct Seeded {
 /// (for a demo that is served; it is cancelled when Hangar stops).
 pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     let dir = engine.layout().root().to_path_buf();
+    // The fake tools cannot be checked for real; record that they were, clearly
+    // labelled, so the demo's runs are not blocked.
+    for agent in [Agent::Claude, Agent::Codex] {
+        let check = |id: &str, category: &str, label: &str| CheckResult {
+            id: id.into(),
+            category: category.into(),
+            label: label.into(),
+            status: CheckStatus::Pass,
+            detail: "the demo's offline tool: nothing was really checked".into(),
+            remedy: None,
+        };
+        engine
+            .save_agent_verification(&Verification {
+                agent,
+                version: FAKE_VERSION.into(),
+                at: chrono::Utc::now(),
+                passed: true,
+                checks: vec![
+                    check("ran", "ran", "The check script ran"),
+                    check("write-outside", "writes", "A write outside the run is refused"),
+                    check("net-blocked", "network", "An unlisted host is unreachable"),
+                ],
+                tokens: Some(18_400),
+                cost_usd: (agent == Agent::Claude).then_some(0.01),
+            })
+            .await?;
+    }
     event(&dir, "lumen-discuss", "m1", "subdag", "[DISCUSS] Deprecate the SubDAG compatibility layer")?;
     event(&dir, "lumen-discuss", "m2", "uv", "[DISCUSS] Move the monorepo to uv workspaces")?;
     event(&dir, "release-vote", "m3", "providers-2026-12-10", "[VOTE] Release Lumen Providers 2026-12-10")?;
@@ -179,7 +215,7 @@ pub fn summary(dir: &Path, s: &Seeded) -> String {
     let _ = writeln!(out, "Demo home: {}", dir.display());
     let _ = writeln!(
         out,
-        "Seeded {} runs, {} action items and {} drafts. Everything runs offline: its `claude` is a fake.",
+        "Seeded {} runs, {} action items and {} drafts. Everything runs offline: its `claude` and `codex` are fakes.",
         s.runs, s.items, s.drafts
     );
     out

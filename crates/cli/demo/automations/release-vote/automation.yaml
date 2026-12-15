@@ -5,7 +5,6 @@ trigger:
   type: event
   source: { type: command, command: [cat, ../../events/release-vote.jsonl], interval_secs: 30 }
   match: { title: '^\[VOTE\]' }
-  closes_case: { title: '\[RESULT\]' }
   first_poll: run
 executor: { type: claude, effort: high, max_budget_usd: 25 }
 steps:
@@ -24,3 +23,9 @@ permissions: { default: approve, dev-list-reply: approve, github-comment: never 
 on_finding:
   - { when: a required check fails, then: "draft a -1 for approval with the failing output, and a required item" }
   - { when: a licence or NOTICE gap, then: a recommended item for Claude to open a follow-up PR }
+lifecycle:
+  case: a release vote thread on dev@
+  done_when: the [RESULT] mail arrives, or the vote is cancelled
+  close: { title: '\[RESULT\]|\[CANCEL' }
+  on_update: follow_up
+  stale_after_days: 14

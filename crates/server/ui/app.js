@@ -18,6 +18,7 @@ import { renderDocs, renderKnowledge, renderConnectors, renderActions } from "./
 import { renderHealth } from "./views/health.js";
 import { renderAudit } from "./views/audit.js";
 import { renderSettings } from "./views/settings.js";
+import { renderAgents } from "./views/agents.js";
 
 route("#/overview", renderOverview);
 route("#/inbox", renderInbox, { group: "inbox" });
@@ -39,6 +40,7 @@ route("#/connectors", renderConnectors);
 route("#/actions", renderActions);
 route("#/health", renderHealth);
 route("#/audit", renderAudit);
+route("#/agents", renderAgents);
 route("#/settings", renderSettings);
 
 await installShell();

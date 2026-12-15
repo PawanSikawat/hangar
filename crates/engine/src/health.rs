@@ -5,13 +5,14 @@
 //!
 //! | Declared | Check |
 //! |---|---|
-//! | `executor` | the Claude binary / the command can be found |
+//! | `executor` (command) | the program can be found (AI tools: see `crate::agents`) |
 //! | `trigger` (event) | the event source program can be found |
 //! | `capabilities.tools` | each program is on `PATH` (remedy: `brew install`) |
 //! | `capabilities.paths` | each path exists (and is writable when granted `write`) |
 //! | `capabilities.connectors` | the connector's own `check` passes |
 //! | `knowledge` | sources exist and are fresh enough |
 //! | `health` | each extra command passes |
+//! | `lifecycle` | it is described (a warning when missing) |
 //!
 //! A `fail` blocks runs; `warn` and `skip` do not.
 
@@ -24,7 +25,7 @@ use hangar_core::enums::{CheckStatus, PathAccess};
 use hangar_core::model::{CheckResult, HealthReport};
 use hangar_core::registry::Registry;
 use hangar_core::spec::CheckSpec;
-use hangar_core::spec::automation::{EventSourceSpec, ExecutorSpec, TriggerSpec};
+use hangar_core::spec::automation::{EventSourceSpec, ExecutorSpec, LifecycleSpec, TriggerSpec};
 use hangar_store::Store;
 
 use crate::{knowledge, process};
@@ -105,20 +106,40 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str) -> HealthReport
         ));
     }
 
-    checks.push(match &spec.executor {
-        ExecutorSpec::Claude { .. } => program_check(
+    checks.push(match &spec.lifecycle {
+        None => result(
+            "lifecycle".into(),
+            "lifecycle",
+            "Lifecycle",
+            CheckStatus::Warn,
+            "not described: Hangar cannot tell what one case is or when it is done",
+            Some("Add `lifecycle:` (case, done_when) or `lifecycle: single`; see `hangar docs automation`".into()),
+        ),
+        Some(LifecycleSpec::Single) => {
+            result("lifecycle".into(), "lifecycle", "Lifecycle", CheckStatus::Pass, "each run is its own case", None)
+        }
+        Some(LifecycleSpec::Case(l)) => result(
+            "lifecycle".into(),
+            "lifecycle",
+            "Lifecycle",
+            CheckStatus::Pass,
+            format!("done when {}", l.done_when.trim().trim_end_matches('.')),
+            None,
+        ),
+    });
+    // An AI tool's readiness (installed, verified, able to run this) is added
+    // by the engine, which knows the tools; see `Engine::automation_health`.
+    if let Some(ExecutorSpec::Command { command }) = &spec.executor {
+        let program = command.first().map(String::as_str).unwrap_or_default();
+        checks.push(program_check(
             "executor".into(),
             "executor",
-            "Claude Code".into(),
-            &reg.settings.claude_binary,
+            format!("Executor: {program}"),
+            program,
             &a.dir,
-            "Install Claude Code: https://claude.com/claude-code".into(),
-        ),
-        ExecutorSpec::Command { command } => {
-            let program = command.first().map(String::as_str).unwrap_or_default();
-            program_check("executor".into(), "executor", format!("Executor: {program}"), program, &a.dir, "Fix `executor.command`".into())
-        }
-    });
+            "Fix `executor.command`".into(),
+        ));
+    }
 
     if let TriggerSpec::Event { source: EventSourceSpec::Command { command, .. }, .. } = &spec.trigger {
         let program = command.first().map(String::as_str).unwrap_or_default();
@@ -254,16 +275,10 @@ async fn knowledge_checks(k: &hangar_core::registry::Knowledge, store: &Store) -
     out
 }
 
-/// App-wide checks: the executor, disk space and definition problems.
+/// App-wide checks: disk space and definition problems (the engine adds the
+/// default AI tool's readiness).
 pub async fn app(reg: &Registry) -> HealthReport {
-    let mut checks = vec![program_check(
-        "claude".into(),
-        "executor",
-        "Claude Code".into(),
-        &reg.settings.claude_binary,
-        reg.layout.root(),
-        "Install Claude Code: https://claude.com/claude-code".into(),
-    )];
+    let mut checks = Vec::new();
     checks.push(match free_disk_gb(reg.layout.root()).await {
         Some(gb) if gb < reg.settings.min_free_disk_gb as f64 => {
             result("disk".into(), "disk", "Free disk", CheckStatus::Warn, format!("{gb:.1} GB free"), Some("Free some disk space".into()))

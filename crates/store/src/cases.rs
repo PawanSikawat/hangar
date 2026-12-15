@@ -5,7 +5,7 @@ use hangar_core::model::Case;
 use rusqlite::types::Value as Sql;
 use rusqlite::{OptionalExtension, Row, params, params_from_iter};
 
-use crate::codec::vocab;
+use crate::codec::{json_opt, to_json, vocab};
 use crate::{Result, Store, StoreError};
 
 #[derive(Debug, Clone, Default)]
@@ -15,7 +15,7 @@ pub struct CaseFilter {
     pub limit: Option<usize>,
 }
 
-const COLUMNS: &str = "id, automation_id, key, title, url, status, created_at, updated_at";
+const COLUMNS: &str = "id, automation_id, key, title, url, status, created_at, updated_at, closed";
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<Case> {
     Ok(Case {
@@ -27,6 +27,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Case> {
         status: vocab(r, "status")?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
+        closed: json_opt(r, "closed")?,
     })
 }
 
@@ -35,9 +36,9 @@ impl Store {
         self.call(move |c| {
             c.execute(
                 &format!(
-                    "INSERT INTO cases ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    "INSERT INTO cases ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                      ON CONFLICT(id) DO UPDATE SET title = excluded.title, url = excluded.url,
-                       status = excluded.status, updated_at = excluded.updated_at"
+                       status = excluded.status, updated_at = excluded.updated_at, closed = excluded.closed"
                 ),
                 params![
                     case.id,
@@ -47,7 +48,8 @@ impl Store {
                     case.url,
                     case.status.as_str(),
                     case.created_at,
-                    case.updated_at
+                    case.updated_at,
+                    case.closed.as_ref().map(to_json),
                 ],
             )?;
             Ok(())

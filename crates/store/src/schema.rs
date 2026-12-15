@@ -121,6 +121,27 @@ const MIGRATIONS: &[&str] = &[
         value TEXT NOT NULL
     );
     "#,
+    // 2: which AI tool ran a run, with which model, and the tokens it used
+    r#"
+    ALTER TABLE runs ADD COLUMN agent TEXT;
+    ALTER TABLE runs ADD COLUMN model TEXT;
+    ALTER TABLE runs ADD COLUMN tokens INTEGER;
+    "#,
+    // 3: who closed a case, when and why
+    r#"
+    ALTER TABLE cases ADD COLUMN closed TEXT;
+    "#,
+    // 4: who wrote each definition's description, and for which content
+    r#"
+    CREATE TABLE descriptions (
+        subject      TEXT PRIMARY KEY,
+        source       TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        written_at   TEXT NOT NULL,
+        error        TEXT,
+        attempted_at TEXT
+    );
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

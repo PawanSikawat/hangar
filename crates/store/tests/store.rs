@@ -21,6 +21,9 @@ fn run(automation: &str, status: RunStatus) -> Run {
         event: None,
         findings: vec![],
         cost_usd: None,
+        agent: None,
+        model: None,
+        tokens: None,
         created_at: Utc::now(),
         started_at: None,
         finished_at: None,
@@ -63,8 +66,11 @@ async fn runs_round_trip_and_filter() {
 
     a.status = RunStatus::Succeeded;
     a.summary = Some("done".into());
+    a.agent = Some(hangar_core::enums::Agent::Codex);
+    a.model = Some("gpt-x".into());
+    a.tokens = Some(62_700);
     s.save_run(a.clone()).await.expect("update");
-    assert_eq!(s.get_run(&a.id).await.expect("get").summary.as_deref(), Some("done"));
+    assert_eq!(s.get_run(&a.id).await.expect("get"), a, "tool, model and tokens are kept");
 
     let vote = s.list_runs(RunFilter { automation_id: Some("vote".into()), ..Default::default() }).await.expect("list");
     assert_eq!(vote.len(), 1);
@@ -131,6 +137,7 @@ async fn cases_are_unique_per_automation_and_key() {
         status: CaseStatus::Active,
         created_at: now,
         updated_at: now,
+        closed: None,
     };
     s.save_case(c.clone()).await.expect("save");
     assert_eq!(s.find_case("vote", "thread-1").await.expect("find"), Some(c.clone()));
@@ -220,4 +227,57 @@ fn tempfile_dir() -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("hangar-store-test-{}", new_id()));
     std::fs::create_dir_all(&d).expect("mkdir");
     d
+}
+
+#[tokio::test]
+async fn app_values_round_trip() {
+    let s = Store::in_memory().expect("store");
+    assert_eq!(s.app_value("verify:codex").await.expect("get"), None);
+    let v = serde_json::json!({ "version": "1.0", "passed": true });
+    s.set_app_value("verify:codex", &v).await.expect("set");
+    assert_eq!(s.app_value("verify:codex").await.expect("get"), Some(v));
+}
+
+#[tokio::test]
+async fn description_records_round_trip() {
+    let s = Store::in_memory().expect("store");
+    assert_eq!(s.description("skill:a").await.expect("get"), None);
+    let mut d = hangar_store::DescRecord {
+        subject: "skill:a@vote".into(),
+        source: hangar_core::enums::DescSource::Generated,
+        content_hash: "h1".into(),
+        written_at: Utc::now(),
+        error: None,
+        attempted_at: None,
+    };
+    s.save_description(d.clone()).await.expect("save");
+    d.source = hangar_core::enums::DescSource::Yours;
+    d.content_hash = "h2".into();
+    s.save_description(d.clone()).await.expect("update");
+    assert_eq!(s.description("skill:a@vote").await.expect("get"), Some(d.clone()));
+    assert_eq!(s.descriptions().await.expect("list"), vec![d]);
+}
+
+#[tokio::test]
+async fn a_case_keeps_who_closed_it() {
+    let s = Store::in_memory().expect("store");
+    let now = Utc::now();
+    let c = Case {
+        id: new_id(),
+        automation_id: "pr".into(),
+        key: "7".into(),
+        title: "PR 7".into(),
+        url: None,
+        status: CaseStatus::Closed,
+        created_at: now,
+        updated_at: now,
+        closed: Some(hangar_core::model::CaseClosed {
+            at: now,
+            by: hangar_core::enums::CaseCloser::Run,
+            reason: "merged".into(),
+            run_id: Some("r".into()),
+        }),
+    };
+    s.save_case(c.clone()).await.expect("save");
+    assert_eq!(s.get_case(&c.id).await.expect("get"), c);
 }

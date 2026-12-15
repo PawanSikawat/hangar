@@ -1,5 +1,6 @@
-//! Rewrite only the `tags:` entry of a definition file, leaving every other
-//! line, comment and blank line as it was.
+//! Rewrite only one top-level entry of a definition file (`tags:`,
+//! `executor:`, `default_agent:` …), leaving every other line, comment and
+//! blank line as it was.
 //!
 //! Definitions are hand-written files, so the UI must not round-trip them
 //! through a YAML serializer (which would drop comments and reorder keys).
@@ -38,11 +39,16 @@ fn is_continuation(line: &str) -> bool {
     line.starts_with(' ') || line.starts_with('\t') || line.starts_with('-') || line.trim().is_empty()
 }
 
-/// Set the top-level `tags:` of a YAML document. `tags` must already be clean.
-pub fn set_yaml_tags(src: &str, tags: &[String]) -> String {
+/// Set (or, with `None`, remove) the top-level `key:` entry, replacing its
+/// whole value whether written in flow or block form. `entry` is the full
+/// replacement text (one or more lines, starting with `key:`). A new entry goes
+/// after the first of `after` that exists (and its continuation lines), else at
+/// the end of the document.
+pub fn set_top_entry(src: &str, key: &str, entry: Option<&str>, after: &[&str]) -> String {
     let had_newline = src.ends_with('\n');
     let mut lines: Vec<String> = src.lines().map(String::from).collect();
-    if let Some(start) = lines.iter().position(|l| is_top_key(l, "tags")) {
+    let new_lines: Vec<String> = entry.map(|e| e.lines().map(String::from).collect()).unwrap_or_default();
+    if let Some(start) = lines.iter().position(|l| is_top_key(l, key)) {
         // The entry runs until the next line that is not part of its value;
         // trailing blank lines stay where they were.
         let mut end = start + 1;
@@ -52,21 +58,21 @@ pub fn set_yaml_tags(src: &str, tags: &[String]) -> String {
         while end > start + 1 && lines[end - 1].trim().is_empty() {
             end -= 1;
         }
-        if tags.is_empty() {
-            lines.drain(start..end);
-        } else {
-            lines.splice(start..end, [tags_line(tags)]);
-        }
-    } else if !tags.is_empty() {
-        // After `name:` (and any continuation of it), else at the top.
-        let at = lines.iter().position(|l| is_top_key(l, "name")).map_or(0, |i| {
+        lines.splice(start..end, new_lines);
+    } else if !new_lines.is_empty() {
+        let anchor = after.iter().find_map(|k| lines.iter().position(|l| is_top_key(l, k)));
+        let at = anchor.map_or(lines.len(), |i| {
             let mut j = i + 1;
-            while j < lines.len() && (lines[j].starts_with(' ') || lines[j].starts_with('\t')) {
+            while j < lines.len() && (lines[j].starts_with(' ') || lines[j].starts_with('\t') || lines[j].starts_with('-')) {
                 j += 1;
             }
             j
         });
-        lines.insert(at, tags_line(tags));
+        // At the end, never after trailing blank lines.
+        let at = if anchor.is_none() { lines.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1).min(at) } else { at };
+        for (i, l) in new_lines.into_iter().enumerate() {
+            lines.insert(at + i, l);
+        }
     }
     let mut out = lines.join("\n");
     if had_newline || src.is_empty() {
@@ -75,20 +81,54 @@ pub fn set_yaml_tags(src: &str, tags: &[String]) -> String {
     out
 }
 
-/// Set `tags:` in a Markdown document's front matter, adding front matter if
-/// it has none (and there are tags to write).
-pub fn set_front_matter_tags(text: &str, tags: &[String]) -> Result<String, String> {
-    let Some(rest) = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")) else {
-        if tags.is_empty() {
-            return Ok(text.to_string());
+/// Set the top-level `tags:` of a YAML document. `tags` must already be clean.
+/// A file without tags gets them after its `name:` line (else at the top).
+pub fn set_yaml_tags(src: &str, tags: &[String]) -> String {
+    let line = (!tags.is_empty()).then(|| tags_line(tags));
+    if line.is_some() && !src.lines().any(|l| is_top_key(l, "tags")) && !src.lines().any(|l| is_top_key(l, "name")) {
+        let had_newline = src.ends_with('\n') || src.is_empty();
+        let mut out = format!("{}\n{src}", line.unwrap_or_default());
+        if !had_newline {
+            out.truncate(out.trim_end_matches('\n').len());
         }
-        return Ok(format!("---\n{}\n---\n{text}", tags_line(tags)));
+        return out;
+    }
+    set_top_entry(src, "tags", line.as_deref(), &["name"])
+}
+
+/// Set (or remove) a top-level entry in a Markdown document's front matter,
+/// adding front matter if it has none (and there is something to write).
+pub fn set_front_matter_entry(text: &str, key: &str, entry: Option<&str>, after: &[&str]) -> Result<String, String> {
+    let Some(rest) = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")) else {
+        return Ok(match entry {
+            Some(e) => format!("---\n{e}\n---\n{text}"),
+            None => text.to_string(),
+        });
     };
     let end = rest.find("\n---").ok_or("front matter starts with `---` but never closes")?;
     let front = &rest[..=end]; // keep the newline that ends the last front-matter line
-    let after = &rest[end + 1..];
-    let front = set_yaml_tags(front, tags);
-    Ok(format!("---\n{front}{after}"))
+    let after_text = &rest[end + 1..];
+    let front = set_top_entry(front, key, entry, after);
+    Ok(format!("---\n{front}{after_text}"))
+}
+
+/// Set `tags:` in a Markdown document's front matter, adding front matter if
+/// it has none (and there are tags to write).
+pub fn set_front_matter_tags(text: &str, tags: &[String]) -> Result<String, String> {
+    let line = (!tags.is_empty()).then(|| tags_line(tags));
+    set_front_matter_entry(text, "tags", line.as_deref(), &["name"])
+}
+
+/// A one-line YAML entry `key: value`, quoted when the value needs it.
+pub fn scalar_entry(key: &str, value: &str) -> String {
+    let v = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let plain = !v.is_empty()
+        && !v.starts_with(|c: char| "!&*-?[]{}|>'\"%@`#,".contains(c))
+        && !v.contains(": ")
+        && !v.contains(" #")
+        && !v.ends_with(':')
+        && !matches!(v.to_ascii_lowercase().as_str(), "true" | "false" | "null" | "yes" | "no" | "~");
+    if plain { format!("{key}: {v}") } else { format!("{key}: {}", serde_json::to_string(&v).unwrap_or_default()) }
 }
 
 #[cfg(test)]
@@ -150,5 +190,47 @@ mod tests {
         assert_eq!(set_front_matter_tags("# Body\n", &t(&["a"])).expect("ok"), "---\ntags: [a]\n---\n# Body\n");
         assert_eq!(set_front_matter_tags("# Body\n", &[]).expect("ok"), "# Body\n");
         assert!(set_front_matter_tags("---\nname: x\n", &t(&["a"])).is_err());
+    }
+
+    #[test]
+    fn any_top_entry_can_be_replaced_added_or_removed() {
+        let src = "name: A\n# the tool\nexecutor:\n  type: claude\n  effort: high\nsteps: []\n";
+        assert_eq!(
+            set_top_entry(src, "executor", Some("executor: { type: codex }"), &[]),
+            "name: A\n# the tool\nexecutor: { type: codex }\nsteps: []\n"
+        );
+        assert_eq!(set_top_entry(src, "executor", None, &[]), "name: A\n# the tool\nsteps: []\n");
+        let src = "name: A\ntrigger:\n  type: manual\nsteps: []\n";
+        assert_eq!(
+            set_top_entry(src, "executor", Some("executor: { type: codex }"), &["trigger", "name"]),
+            "name: A\ntrigger:\n  type: manual\nexecutor: { type: codex }\nsteps: []\n"
+        );
+        assert_eq!(
+            set_top_entry("listen: x\n\n", "default_agent", Some("default_agent: codex"), &[]),
+            "listen: x\ndefault_agent: codex\n\n"
+        );
+        assert_eq!(set_top_entry("", "default_agent", Some("default_agent: codex"), &[]), "default_agent: codex\n");
+        let multi = "agents:\n  codex: { model: m }\n";
+        assert_eq!(
+            set_top_entry("listen: x\nagents:\n  claude: {}\n# end\n", "agents", Some(multi.trim_end()), &[]),
+            "listen: x\nagents:\n  codex: { model: m }\n# end\n"
+        );
+    }
+
+    #[test]
+    fn front_matter_entries_and_scalars() {
+        let doc = "---\nname: A\ndescription: old\n---\nBody\n";
+        assert_eq!(
+            set_front_matter_entry(doc, "description", Some("description: new"), &["name"]).expect("ok"),
+            "---\nname: A\ndescription: new\n---\nBody\n"
+        );
+        assert_eq!(set_front_matter_entry(doc, "description", None, &[]).expect("ok"), "---\nname: A\n---\nBody\n");
+        assert_eq!(
+            set_front_matter_entry("Body\n", "description", Some("description: x"), &[]).expect("ok"),
+            "---\ndescription: x\n---\nBody\n"
+        );
+        assert_eq!(scalar_entry("description", "Use it  to vote."), "description: Use it to vote.");
+        assert_eq!(scalar_entry("description", "Votes: on RCs"), "description: \"Votes: on RCs\"");
+        assert_eq!(scalar_entry("description", "[VOTE] threads"), "description: \"[VOTE] threads\"");
     }
 }

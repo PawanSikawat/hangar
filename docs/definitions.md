@@ -26,7 +26,7 @@ Programs named in definitions (event sources, command executors, checks) run wit
 
 ```yaml
 name: Release vote                     # required
-description: What it does, in a sentence or two.
+description: What it is for and where it helps (see Descriptions).
 enabled: true                          # false: triggers never fire (manual runs still work)
 tags: [release]
 
@@ -37,16 +37,16 @@ trigger:                               # manual (default) | schedule | event
     command: [python3, ./poll.py]
     interval_secs: 900                 # at least 30
   match: { title: '^\[VOTE\]' }        # field → regex; all must match to open a new case
-  closes_case: { title: '\[RESULT\]' } # a matching event closes its case instead of running
   first_poll: seed                     # seed (default): remember existing events; run: run them
 
 # trigger: { type: schedule, cron: "0 9 * * 1-5", catch_up: latest }   # latest | all | skip
 
-executor:                              # claude (default) | command
+executor:                              # claude | codex | antigravity | command; leave out for the default tool
   type: claude
-  model: sonnet                        # optional
+  model: sonnet                        # optional; else the tool's default from hangar.yaml
   effort: high                         # low | medium | high | xhigh | max
-  max_budget_usd: 10                   # the run stops past this cost
+  max_budget_usd: 10                   # Claude only: the run stops past this cost
+# executor: { type: codex, model: gpt-6.2-sol, effort: medium }
 # executor: { type: command, command: [sh, ./run.sh] }
 
 timeout_secs: 7200                     # default 2 h
@@ -64,7 +64,7 @@ capabilities:                          # what it may touch (enforced)
   connectors: { github: read, gmail: draft }
   tools: [gpg, uv, { name: gh, allow: [pr view, pr diff] }]
   paths: { ~/work/rc: write, ~/src/project: read }
-  network: [dist.example.org, pypi.org]
+  network: [dist.example.org, pypi.org]  # or `network: any` for no limit (shown as "unrestricted network")
 
 skills: [gpg-verify]                   # global skills; local ones are always attached
 knowledge: [project-repo]
@@ -79,6 +79,13 @@ on_finding:                            # given to the agent verbatim
   - { when: every check passes, then: Draft a +1 listing the checks that ran. }
   - { when: a new blocking issue, then: Add a required item for me to confirm it. }
 
+lifecycle:                             # what one case is and when it is done (or `lifecycle: single`)
+  case: a release vote thread on dev@
+  done_when: the [RESULT] mail arrives, or the vote is cancelled
+  close: { title: '\[RESULT\]|\[CANCEL' }  # a matching event closes the case (event triggers)
+  on_update: follow_up                 # follow_up (default) | ignore: what a new event on an open case does
+  stale_after_days: 14                 # an untouched open case gets one "check on it" item
+
 health:                                # extra preflight checks
   - name: Release keys reachable
     command: [curl, -sfI, https://example.org/KEYS]
@@ -87,6 +94,24 @@ health:                                # extra preflight checks
 ```
 
 Path grants never reach Hangar itself. A grant that contains the Hangar home (such as `~` or `~/Hangar`) is a definition problem: as a read grant it would deny runs their own workspace under `runs/`, and as a write grant it would let an agent change Hangar. Inside the home only reads are allowed, such as `~/Hangar/skills: read`, because a write grant there could let an agent rewrite its own permissions. A definition problem fails the automation's health check, which blocks its runs.
+
+### AI tools
+
+An automation runs on one AI tool: its `executor:`, or `default_agent` from `hangar.yaml` when it has none. One run can use another tool ("Run with…" in the app, `agent` and `model` on `POST /automations/<id>/runs`); the run records which tool and model ran it.
+
+Each tool confines a run with its own controls, built from the same capabilities:
+
+| | Claude Code | Codex | Antigravity |
+|---|---|---|---|
+| Writes | OS sandbox + `Edit`/`Write` rules: workspace and write grants | OS sandbox: workspace and write grants (`/tmp` excluded) | terminal sandbox: `write_file` grants |
+| Network | sandbox allowlist: only `network` hosts (and knowledge URLs) | sandbox proxy: only those hosts | `read_url` rules: only those hosts |
+| Programs | only `tools` (and their `allow` subcommands) | any program, inside the sandbox | any program, inside the sandbox |
+| Your own settings | ignored (`--setting-sources project`) | ignored (`--ignore-user-config --ignore-rules`) | merged; Hangar refuses to run it while they allow `command(…)` |
+| Cost | dollars, `max_budget_usd` | tokens; the timeout bounds it | tokens; the timeout bounds it |
+
+Because Codex and Antigravity cannot limit programs, an automation with **connectors** or **limited tools** (`{ name: gh, allow: [...] }`) runs only on Claude Code; naming another tool for it is a definition problem, and "Run with" refuses it. A run never starts with less confinement than its definition asks for.
+
+Before a tool runs anything, its installed version must pass **Verify safety** (AI tools page, or `hangar verify <tool>`): one short run in `state/verify/<tool>/` that tries a write outside the run, a write into a read-only grant, a write grant, a listed host and an unlisted one. Hangar checks the files itself. A new tool version needs a new check.
 
 ### Events and cases
 
@@ -98,14 +123,25 @@ An event source prints JSON objects, one per line:
 
 - `id` (required) identifies the event; each id is handled once.
 - `case` groups events into a thread (default: the id). The first matching event opens a case and runs. Later events on the same case start **follow-up** runs even if they do not match (a reply is not itself a `[VOTE]` mail), and their prompt lists what earlier runs on the case did.
-- An event matching `closes_case` closes the case; events on a closed case are ignored.
+- An event matching `lifecycle.close` closes the case; events on a closed case are ignored. (`trigger.closes_case` is the older spelling and still works; use one, not both.)
 - Other fields are kept and shown to the agent. The source gets `HANGAR_LAST_POLLED_AT` in its environment.
+
+### Lifecycle
+
+Every automation should say what one piece of its work is and when that work is done; without `lifecycle:` its health check warns.
+
+- `lifecycle: single`: each run is its own case, done when the run ends (schedules, manual jobs, and event automations where every event stands alone; new events on its case are ignored).
+- Otherwise `case` and `done_when` in plain words (both required). Every run on a case is told them and answers whether the case is now done, with a reason (`case: { done, reason }` in its result); a run that finds it done closes it.
+- `close` (event triggers): a field → regex rule; a matching event closes the case without a run.
+- `on_update` (event triggers): `follow_up` (default) starts a follow-up run for each new event on an open case; `ignore` only records it.
+- `stale_after_days` (event triggers): an active case untouched this long gets one recommended "Check on a case open N days" item; closing the case resolves it.
+- From the app, a case can be closed by hand (with a reason) and reopened. Each case records who closed it (`event`, `run` or `me`), when and why.
 
 ### What a run gets
 
 The task prompt holds the inputs, the event, the case history, the steps, the runbook and the finding rules. The appended system prompt holds Hangar's ground rules, the actions it may propose (with their policies), the guidelines, the knowledge (with paths) and the skills. Both are saved in `runs/<id>/` and shown on the run page.
 
-A Claude run ends with a structured result (summary, outcome, findings, action items, drafts). A command executor writes the same JSON to `$HANGAR_RUN_DIR/result.json`; without it, a zero exit is a plain success. It also gets `HANGAR_RUN_ID`, `HANGAR_WORKSPACE`, `HANGAR_INPUTS` and `HANGAR_EVENT`.
+An AI tool's run ends with a structured result (summary, outcome, findings, action items, drafts). A command executor writes the same JSON to `$HANGAR_RUN_DIR/result.json`; without it, a zero exit is a plain success. It also gets `HANGAR_RUN_ID`, `HANGAR_WORKSPACE`, `HANGAR_INPUTS` and `HANGAR_EVENT`.
 
 ## connectors.yaml
 
@@ -171,6 +207,14 @@ Steps…
 
 Without front matter, the first `# heading` is the name and the first paragraph the description. A skill's whole folder (scripts, references) is copied into each run that uses it.
 
+## Descriptions
+
+Every automation, skill, guideline and knowledge pack has a `description` that says **what it is for and where it helps**, not what it contains, so people and AI tools can decide from the description alone whether to use or reuse it (`hangar catalog` lists them all).
+
+- Leave it out and Hangar writes one: with `describe: auto` (the default) in `hangar.yaml`, `hangar serve` asks the default AI tool (no tools, just the file) and saves the answer into the file as a `description:` entry.
+- Hangar remembers who wrote each description and the file's content without it. One Hangar wrote is rewritten when the rest of the file changes; one you wrote is never changed, only flagged as possibly out of date (keep it, or have it rewritten).
+- A Markdown document's first paragraph is shown when it has no `description:`, but does not count as one.
+
 ## Tags
 
 Automations, skills, guidelines and knowledge packs take `tags`, a list of words made of letters, digits, `-`, `_`, `.` or `/` (Hangar lowercases them and drops a leading `#`). Every Build page can be filtered by tag, and "Go to…" finds `#tag`. Tags can be edited in the app: it rewrites only the `tags:` line of the file (adding front matter to a Markdown file that has none), and the rest of the file, including its comments, stays as it was.
@@ -180,8 +224,14 @@ Automations, skills, guidelines and knowledge packs take `tags`, a list of words
 ```yaml
 listen: 127.0.0.1:7878                 # loopback only
 max_concurrent_runs: 2
-claude_binary: claude
-triage_model: haiku                    # model for triaging action items
+default_agent: claude                  # for automations without `executor:`, and for triage
+agents:                                # per tool, all optional
+  claude: { binary: claude, model: sonnet, effort: medium }
+  codex: { binary: codex, model: gpt-6.2-sol }
+  antigravity: { binary: agy }
+describe: auto                         # auto | off: write missing descriptions with the default tool
+claude_binary: claude                  # older spelling of agents.claude.binary
+triage_model: haiku                    # model for triaging action items (default: the tool's)
 notifications: true                    # macOS notifications for approvals and failures
 tick_secs: 15                          # how often the scheduler wakes
 min_free_disk_gb: 5

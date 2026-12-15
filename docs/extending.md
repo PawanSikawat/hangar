@@ -17,10 +17,10 @@ Hangar is built so that new kinds of things plug in at one well-defined seam eac
 
 ### A new executor
 
-1. Implement `hangar_engine::executor::Executor` (one async `execute` returning `ExecOutput { structured, text, cost_usd, denials }`). Stream transcript lines to the `LineSink`.
-2. Add an `ExecutorSpec` variant in `hangar-core/src/spec/automation.rs` (tagged by `type`, `deny_unknown_fields`, with `validate`).
-3. Register it in `Executors::default()` under that type name.
-4. Add its preflight check to `hangar_engine::health::automation` (the `executor` match).
+1. Implement `hangar_engine::executor::Executor` (one async `execute` returning `ExecOutput { structured, text, cost_usd, tokens, denials }`). Stream transcript lines to the `LineSink`, in the shapes of `executor::transcript`, and keep the tool's own lines in `transcript.raw.jsonl`.
+2. Add an `ExecutorSpec` variant in `hangar-core/src/spec/automation.rs` (tagged by `type`, `deny_unknown_fields`, with `validate`). A new AI tool also gets an `Agent` variant (`core/src/enums.rs`).
+3. Turn `ExecRequest.grants` into the tool's own controls, and say in `hangar_core::compat` what it cannot enforce, and in `agents::enforcement` how it enforces the rest.
+4. Register it in `Executors::default()` under that type name; return `true` from `needs_verification` so it runs only after "Verify safety" passed. Add its detection (version, sign-in, models) to `agents::detect` and an offline fake to `crates/cli/src/fake_agent.rs` for the demo.
 
 Tests use `ScriptedExecutor`, which returns queued answers and records requests.
 

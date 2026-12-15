@@ -22,10 +22,10 @@ jobs:
     name: Format, lints, tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -41,10 +41,10 @@ jobs:
     name: UI walkthrough
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -52,7 +52,7 @@ jobs:
             target
           key: rust-release-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: rust-release-${{ runner.os }}-
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
       - run: cargo build --release --locked -p hangar
@@ -60,7 +60,7 @@ jobs:
         run: CHROME="$(command -v google-chrome || command -v google-chrome-stable)" node scripts/ui-walk.mjs --out "$RUNNER_TEMP/walk"
       - name: Keep the screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ui-walk-screens
           path: ${{ runner.temp }}/walk

@@ -17,6 +17,17 @@ where
         .map_err(|e: hangar_core::UnknownVariant| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))
 }
 
+/// Read a nullable vocabulary column.
+pub(crate) fn vocab_opt<E>(row: &Row<'_>, col: &str) -> rusqlite::Result<Option<E>>
+where
+    E: FromStr<Err = hangar_core::UnknownVariant>,
+{
+    let Some(s) = row.get::<_, Option<String>>(col)? else { return Ok(None) };
+    s.parse()
+        .map(Some)
+        .map_err(|e: hangar_core::UnknownVariant| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))
+}
+
 /// Read a JSON column into `T`.
 pub(crate) fn json<T: DeserializeOwned>(row: &Row<'_>, col: &str) -> rusqlite::Result<T> {
     let s: String = row.get(col)?;

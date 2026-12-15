@@ -37,6 +37,18 @@ pub(crate) struct Inner {
     pub health: RwLock<BTreeMap<String, HealthReport>>,
     /// Event sources being polled right now (never two polls of one source at once).
     pub polling: Mutex<HashSet<String>>,
+    /// Whether this engine writes missing descriptions in the background.
+    pub auto_describe: bool,
+    pub describe_running: std::sync::atomic::AtomicBool,
+    pub describe_again: std::sync::atomic::AtomicBool,
+    /// The definition whose description is being written now (its key).
+    pub describing: Mutex<Option<String>>,
+    /// When the scheduler last looked for stalled cases.
+    pub stale_checked: Mutex<Option<std::time::Instant>>,
+    /// AI tools whose safety check is running.
+    pub verifying: Mutex<HashSet<hangar_core::enums::Agent>>,
+    /// What [`crate::agents::detect`] found, and when.
+    pub detected: Mutex<HashMap<hangar_core::enums::Agent, (std::time::Instant, crate::agents::AgentInfo)>>,
 }
 
 /// Configures an [`Engine`].
@@ -46,6 +58,7 @@ pub struct EngineBuilder {
     store: Option<Store>,
     executors: Executors,
     notifier: Option<Arc<dyn Notifier>>,
+    auto_describe: bool,
 }
 
 impl EngineBuilder {
@@ -62,6 +75,13 @@ impl EngineBuilder {
 
     pub fn notifier(mut self, notifier: Arc<dyn Notifier>) -> Self {
         self.notifier = Some(notifier);
+        self
+    }
+
+    /// Write missing descriptions in the background after each reload (for
+    /// `hangar serve`; off by default so tools and tests never spend on it).
+    pub fn auto_describe(mut self, on: bool) -> Self {
+        self.auto_describe = on;
         self
     }
 
@@ -90,6 +110,13 @@ impl EngineBuilder {
                 slots,
                 health: RwLock::new(BTreeMap::new()),
                 polling: Mutex::new(HashSet::new()),
+                auto_describe: self.auto_describe,
+                describe_running: std::sync::atomic::AtomicBool::new(false),
+                describe_again: std::sync::atomic::AtomicBool::new(false),
+                describing: Mutex::new(None),
+                stale_checked: Mutex::new(None),
+                verifying: Mutex::new(HashSet::new()),
+                detected: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -97,7 +124,7 @@ impl EngineBuilder {
 
 impl Engine {
     pub fn builder(home: impl Into<PathBuf>) -> EngineBuilder {
-        EngineBuilder { home: home.into(), store: None, executors: Executors::default(), notifier: None }
+        EngineBuilder { home: home.into(), store: None, executors: Executors::default(), notifier: None, auto_describe: false }
     }
 
     /// The definitions as last loaded.
@@ -116,6 +143,7 @@ impl Engine {
         }
         self.inner.bus.publish("registry", None);
         self.refresh_health_in_background();
+        self.describe_in_background();
         fresh
     }
 
@@ -179,22 +207,82 @@ impl Engine {
     /// Compute (and cache) one automation's health.
     pub async fn automation_health(&self, id: &str) -> HealthReport {
         let reg = self.registry();
-        let report = crate::health::automation(&reg, &self.inner.store, id).await;
+        let report = self.full_automation_health(&reg, id).await;
         self.cache_health(&report);
         report
+    }
+
+    /// The derived checks plus whether its AI tool can run it right now.
+    async fn full_automation_health(&self, reg: &Registry, id: &str) -> HealthReport {
+        let report = crate::health::automation(reg, &self.inner.store, id).await;
+        let Some(r) = reg.resolve(id) else { return report };
+        let Some(agent) = r.executor.agent() else { return report };
+        let mut checks = report.checks;
+        let blockers = self.agent_preflight(&r, &r.executor).await;
+        if blockers.is_empty() {
+            let version = match self.agent_verification(agent).await {
+                Some(v) => format!("{} {} · verified {}", agent.name(), v.version, v.at.format("%Y-%m-%d")),
+                None => format!("{} ready", agent.name()),
+            };
+            checks.insert(
+                0,
+                hangar_core::model::CheckResult {
+                    id: "agent".into(),
+                    category: "agent".into(),
+                    label: agent.name().into(),
+                    status: hangar_core::enums::CheckStatus::Pass,
+                    detail: version,
+                    remedy: None,
+                },
+            );
+        } else {
+            for (i, b) in blockers.into_iter().enumerate() {
+                checks.insert(i, b);
+            }
+        }
+        HealthReport::new(report.subject, checks)
     }
 
     /// Compute (and cache) the app's health and every automation's.
     pub async fn health_all(&self) -> Vec<HealthReport> {
         let reg = self.registry();
-        let mut reports = vec![crate::health::app(&reg).await];
+        let mut reports = vec![self.app_health(&reg).await];
         let ids: Vec<String> = reg.automations.keys().cloned().collect();
-        let autos = futures::future::join_all(ids.iter().map(|id| crate::health::automation(&reg, &self.inner.store, id))).await;
+        let autos = futures::future::join_all(ids.iter().map(|id| self.full_automation_health(&reg, id))).await;
         reports.extend(autos);
         for r in &reports {
             self.cache_health(r);
         }
         reports
+    }
+
+    /// App-wide checks, with the default AI tool's readiness.
+    async fn app_health(&self, reg: &Registry) -> HealthReport {
+        let report = crate::health::app(reg).await;
+        let agent = reg.settings.default_agent;
+        let blockers = self.agent_ready(agent).await;
+        let check = match blockers.first() {
+            None => hangar_core::model::CheckResult {
+                id: "agent".into(),
+                category: "agent".into(),
+                label: format!("Default AI tool: {}", agent.name()),
+                status: hangar_core::enums::CheckStatus::Pass,
+                detail: "ready".into(),
+                remedy: None,
+            },
+            Some(b) => hangar_core::model::CheckResult {
+                label: format!("Default AI tool: {}", agent.name()),
+                status: if b.id == "agent:installed" {
+                    hangar_core::enums::CheckStatus::Fail
+                } else {
+                    hangar_core::enums::CheckStatus::Warn
+                },
+                ..b.clone()
+            },
+        };
+        let mut checks = report.checks;
+        checks.insert(0, check);
+        HealthReport::new(report.subject, checks)
     }
 
     /// Fail runs interrupted by a restart and attach an investigate item to each.

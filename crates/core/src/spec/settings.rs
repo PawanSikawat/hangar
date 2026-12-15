@@ -1,7 +1,12 @@
 //! `hangar.yaml`: app-wide settings. Every field has a default, so the file is
 //! optional.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+
+use crate::enums::Agent;
+use crate::spec::automation::ExecutorSpec;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -10,9 +15,16 @@ pub struct Settings {
     pub listen: String,
     /// Runs executing at once, across all automations.
     pub max_concurrent_runs: usize,
-    /// The Claude Code binary.
+    /// The AI tool for automations without an `executor:` and for triage.
+    pub default_agent: Agent,
+    /// Per-tool binary and default model and effort.
+    pub agents: BTreeMap<Agent, AgentSettings>,
+    /// Write missing descriptions (and refresh the ones Hangar wrote when a
+    /// file changes) with the default AI tool.
+    pub describe: crate::enums::DescribeMode,
+    /// The Claude Code binary (older spelling of `agents.claude.binary`).
     pub claude_binary: String,
-    /// Model for triaging action items (Claude's default when unset).
+    /// Model for triaging action items (the default agent's model when unset).
     pub triage_model: Option<String>,
     /// macOS notifications for approvals and failed runs.
     pub notifications: bool,
@@ -34,6 +46,9 @@ impl Default for Settings {
         Self {
             listen: "127.0.0.1:7878".into(),
             max_concurrent_runs: 2,
+            default_agent: Agent::Claude,
+            agents: BTreeMap::new(),
+            describe: crate::enums::DescribeMode::Auto,
             claude_binary: "claude".into(),
             triage_model: None,
             notifications: true,
@@ -62,8 +77,62 @@ impl Settings {
         if self.claude_binary.trim().is_empty() {
             p.push("`claude_binary` is empty".into());
         }
+        for (agent, a) in &self.agents {
+            if a.binary.as_deref().is_some_and(|b| b.trim().is_empty()) {
+                p.push(format!("`agents.{agent}.binary` is empty"));
+            }
+            if let Some(e) = &a.effort {
+                if !agent.efforts().contains(&e.as_str()) {
+                    p.push(format!("`agents.{agent}.effort`: unknown effort `{e}` ({})", agent.efforts().join(", ")));
+                }
+            }
+        }
         p
     }
+
+    /// The program an AI tool is started with.
+    pub fn binary(&self, agent: Agent) -> String {
+        if let Some(b) = self.agents.get(&agent).and_then(|a| a.binary.clone()) {
+            return b;
+        }
+        match agent {
+            Agent::Claude => self.claude_binary.clone(),
+            other => other.default_binary().into(),
+        }
+    }
+
+    /// The tool's default model and effort from `agents:`.
+    pub fn agent(&self, agent: Agent) -> AgentSettings {
+        self.agents.get(&agent).cloned().unwrap_or_default()
+    }
+
+    /// The executor for an automation that names none: the default agent.
+    pub fn default_executor(&self) -> ExecutorSpec {
+        ExecutorSpec::for_agent(self.default_agent, None, None)
+    }
+
+    /// `spec` with the tool's default model and effort filled in.
+    pub fn complete(&self, spec: &ExecutorSpec) -> ExecutorSpec {
+        match spec.agent() {
+            Some(a) => {
+                let d = self.agent(a);
+                spec.with_defaults(d.model.as_deref(), d.effort.as_deref())
+            }
+            None => spec.clone(),
+        }
+    }
+}
+
+/// One AI tool's settings in `hangar.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 #[cfg(test)]
@@ -76,6 +145,24 @@ mod tests {
         let s: Settings = yaml::from_str("{}").expect("parses");
         assert_eq!(s, Settings::default());
         assert!(s.validate().is_empty());
+    }
+
+    #[test]
+    fn agents_have_binaries_defaults_and_a_default_tool() {
+        let s: Settings = yaml::from_str(
+            "default_agent: codex\nclaude_binary: /opt/claude\nagents:\n  codex: { model: gpt-x, effort: high }\n  antigravity: { binary: /bin/agy2 }\n",
+        )
+        .expect("parses");
+        assert!(s.validate().is_empty(), "{:?}", s.validate());
+        assert_eq!(s.binary(Agent::Claude), "/opt/claude");
+        assert_eq!(s.binary(Agent::Codex), "codex");
+        assert_eq!(s.binary(Agent::Antigravity), "/bin/agy2");
+        assert_eq!(s.default_executor(), ExecutorSpec::Codex { model: None, effort: None });
+        let done = s.complete(&ExecutorSpec::Codex { model: None, effort: Some("low".into()) });
+        assert_eq!(done, ExecutorSpec::Codex { model: Some("gpt-x".into()), effort: Some("low".into()) });
+        let bad: Settings = yaml::from_str("agents:\n  codex: { effort: huge }\n").expect("parses");
+        assert_eq!(bad.validate().len(), 1);
+        assert!(yaml::from_str::<Settings>("agents:\n  cursor: {}\n").is_err(), "unknown tools are refused");
     }
 
     #[test]

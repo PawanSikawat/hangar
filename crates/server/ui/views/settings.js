@@ -1,9 +1,11 @@
 // Settings: where Hangar keeps things, its settings, and the app-wide switches.
 
 import { api, post } from "../api.js";
-import { html, v, head, card, kv, grid, btn, toggle, skelDetail, code, tbl } from "../components.js";
+import { html, v, head, card, kv, grid, btn, toggle, skelDetail, code, tbl, lnk } from "../components.js";
 import { layout, load, toast } from "../page.js";
 import { refreshBadges } from "../shell.js";
+
+const TOOLS = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" };
 
 const LAYOUT = [
   ["hangar.yaml", "these settings"],
@@ -26,11 +28,11 @@ export async function renderSettings(host) {
       ${head("Settings", [html`<span class="mono">${meta.home}</span>`, `v${meta.version}`], "Hangar is local-first: definitions are files in this folder (keep it in a local git repository if you like), and everything it records stays on this machine.")}
       ${card({ icon: "settings", title: "Switches", body: html`<div class="pad stack">${toggle("Pause every schedule and event source (manual runs still work)", overview.paused_all, { name: "pause" })}</div>`, right: btn("Reload definitions", { icon: "refresh", cls: "sm", data: { reload: "1" } }) })}
       ${card({ icon: "server", title: "hangar.yaml", aside: "edit the file to change these", body: grid(4, [
-        kv("Listens on", html`<span class="mono">${s.listen}</span>`), kv("Runs at once", s.max_concurrent_runs), kv("Claude binary", html`<span class="mono">${s.claude_binary}</span>`), kv("Triage model", s.triage_model || "Claude's default"),
+        kv("Listens on", html`<span class="mono">${s.listen}</span>`), kv("Runs at once", s.max_concurrent_runs), kv("AI tools", html`${TOOLS[s.default_agent] || s.default_agent} (default) · ${lnk("manage", "#/agents")}`), kv("Triage", `${TOOLS[s.default_agent] || s.default_agent} · ${s.triage_model || (s.agents?.[s.default_agent] || {}).model || "its default model"}`),
         kv("Notifications", s.notifications ? "on" : "off"), kv("Scheduler tick", `${s.tick_secs} s`), kv("Disk warning below", `${s.min_free_disk_gb} GB`), kv("Shell tools every run gets", s.baseline_tools.join(", ")),
       ]) })}
       ${card({ icon: "folder", title: "Where things live", body: tbl(["Path", "Holds"], LAYOUT.map(([p, h]) => [html`<span class="mono">${p}</span>`, h])) })}
-      ${card({ icon: "terminal", title: "From the terminal", body: html`<div class="pad">${code("hangar serve --open      # this app\nhangar check             # validate definitions and run every health check\nhangar run <automation> -i name=value\nhangar init              # add the example definitions (keeps your files)", { lang: "text" })}</div>` })}`);
+      ${card({ icon: "terminal", title: "From the terminal", body: html`<div class="pad">${code("hangar serve --open      # this app\nhangar check             # validate definitions and run every health check\nhangar verify [tool]     # what each AI tool enforces; check one on this machine\nhangar run <automation> -i name=value\nhangar init              # add the example definitions (keeps your files)", { lang: "text" })}</div>` })}`);
     detail.querySelector('input[name="pause"]').onchange = async (e) => {
       await post("/pause", { paused: e.target.checked });
       toast(e.target.checked ? "Everything paused" : "Resumed", e.target.checked ? "warn" : "ok");

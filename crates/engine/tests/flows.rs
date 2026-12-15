@@ -272,7 +272,10 @@ async fn events_open_cases_follow_up_and_close() {
     assert!(prompt.contains("Earlier runs on this case"), "{prompt}");
 
     assert!(e.handle_event("thread", json!({"id": "m4", "case": "m1", "title": "[RESULT] [VOTE] 1.0"})).await.expect("routes").is_none());
-    assert_eq!(e.store().get_case(&case.id).await.expect("case").status, CaseStatus::Closed);
+    let closed = e.store().get_case(&case.id).await.expect("case");
+    assert_eq!(closed.status, CaseStatus::Closed);
+    let how = closed.closed.expect("closed info");
+    assert_eq!((how.by, how.reason.as_str()), (CaseCloser::Event, "[RESULT] [VOTE] 1.0"));
     assert!(e.handle_event("thread", json!({"id": "m5", "case": "m1", "title": "late reply"})).await.expect("routes").is_none());
 }
 
@@ -341,6 +344,9 @@ async fn interrupted_runs_are_recovered_as_failed_and_open() {
         event: None,
         findings: vec![],
         cost_usd: None,
+        agent: None,
+        model: None,
+        tokens: None,
         created_at: chrono::Utc::now(),
         started_at: None,
         finished_at: None,
@@ -384,4 +390,268 @@ async fn tags_are_written_into_the_definition_files() {
     assert!(matches!(e.set_tags(&TagTarget::Automation("vote".into()), vec!["two words".into()]).await, Err(EngineError::Invalid(_))));
     assert!(matches!(e.set_tags(&TagTarget::Skill { id: "nope".into(), automation: None }, vec![]).await, Err(EngineError::NotFound(_))));
     assert_eq!(e.registry().automations["vote"].spec.tags, ["lumen", "rc"]);
+}
+
+#[tokio::test]
+async fn ai_tools_run_only_after_a_safety_check_and_run_with_picks_another() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\nagents:\n  codex: { binary: sh, model: gpt-default }\n");
+    write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__gmail__search]\n");
+    write(r, "automations/plain/automation.yaml", "name: Plain\nexecutor: { type: claude, effort: high }\n");
+    write(r, "automations/mail/automation.yaml", "name: Mail\ncapabilities: { connectors: { gmail: read } }\n");
+    let claude = ScriptedExecutor::new();
+    let mut codex = ScriptedExecutor::new();
+    codex.needs_verification = true;
+    let engine = Engine::builder(r)
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(claude.clone())).with("codex", Arc::new(codex.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .build()
+        .expect("engine");
+
+    // A tool that cannot confine the automation is refused before queueing.
+    let with = |agent: Agent| StartRun { agent: Some(agent), ..StartRun::manual(Map::new()) };
+    let err = engine.start_run("mail", with(Agent::Codex)).await.expect_err("Gmail is Claude-only");
+    assert!(err.to_string().contains("gmail"), "{err}");
+
+    // Run with Codex: blocked until its current version passed the safety check.
+    let run = settle(&engine, &engine.start_run("plain", with(Agent::Codex)).await.expect("queues").id).await;
+    assert_eq!(run.status, RunStatus::Blocked);
+    assert_eq!((run.agent, run.model.as_deref()), (Some(Agent::Codex), Some("gpt-default")));
+    assert!(run.error.as_deref().is_some_and(|e| e.contains("safety check")), "{:?}", run.error);
+    assert!(codex.requests().is_empty(), "nothing ran");
+
+    let version = hangar_engine::agents::version(&which::which("sh").expect("sh")).await.expect("a version");
+    let passed = hangar_engine::agents::Verification {
+        agent: Agent::Codex,
+        version,
+        at: chrono::Utc::now(),
+        passed: true,
+        checks: vec![],
+        tokens: None,
+        cost_usd: None,
+    };
+    engine.save_agent_verification(&passed).await.expect("saved");
+    codex.push(Ok(ExecOutput { structured: Some(json!({"summary": "ok"})), tokens: Some(1234), ..Default::default() }));
+    let run = settle(&engine, &engine.start_run("plain", with(Agent::Codex)).await.expect("queues").id).await;
+    assert_eq!(run.status, RunStatus::Succeeded, "{:?}", run.error);
+    assert_eq!((run.agent, run.tokens), (Some(Agent::Codex), Some(1234)));
+    let req = codex.requests().pop().expect("codex ran it");
+    assert_eq!(req.binary, "sh");
+    assert_eq!((req.spec.model(), req.spec.effort()), (Some("gpt-default"), Some("high")), "the automation's effort is kept");
+
+    // Its own tool needs no override and keeps its settings.
+    let run = settle(&engine, &engine.start_run("plain", StartRun::manual(Map::new())).await.expect("queues").id).await;
+    assert_eq!((run.status, run.agent), (RunStatus::Succeeded, Some(Agent::Claude)));
+}
+
+#[tokio::test]
+async fn a_default_tool_that_cannot_run_an_automation_is_a_definition_problem() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", "default_agent: codex\n");
+    write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__gmail__search]\n");
+    write(r, "automations/mail/automation.yaml", "name: Mail\ncapabilities: { connectors: { gmail: read } }\n");
+    let reg = hangar_core::Registry::load(r);
+    let p = reg.problems_for("automation", "mail");
+    assert_eq!(p.len(), 1, "{p:#?}");
+    assert!(p[0].message.contains("default") && p[0].message.contains("Codex"), "{}", p[0].message);
+}
+
+#[tokio::test]
+async fn the_ai_tool_is_changed_in_the_files_and_refused_when_it_cannot_confine() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", "# my settings\nlisten: 127.0.0.1:7878\n");
+    write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__gmail__search]\n");
+    write(r, "automations/plain/automation.yaml", "name: Plain\n# why claude\nexecutor:\n  type: claude\n  max_budget_usd: 2\nsteps: []\n");
+    write(r, "automations/mail/automation.yaml", "name: Mail\ncapabilities: { connectors: { gmail: read } }\n");
+    let engine = Engine::builder(r).store(Store::in_memory().expect("store")).build().expect("engine");
+    let read = |rel: &str| std::fs::read_to_string(r.join(rel)).expect("read");
+
+    let spec = engine.set_automation_agent("plain", Agent::Codex, Some("gpt-x".into()), Some("high".into())).await.expect("changes");
+    assert_eq!(spec.kind(), "codex");
+    assert_eq!(
+        read("automations/plain/automation.yaml"),
+        "name: Plain\n# why claude\nexecutor: { type: codex, model: gpt-x, effort: high }\nsteps: []\n"
+    );
+    engine.set_automation_agent("plain", Agent::Claude, None, None).await.expect("back");
+    assert!(read("automations/plain/automation.yaml").contains("executor: { type: claude }"));
+    assert!(engine.set_automation_agent("plain", Agent::Codex, None, Some("huge".into())).await.is_err());
+
+    let before = read("automations/mail/automation.yaml");
+    let err = engine.set_automation_agent("mail", Agent::Antigravity, None, None).await.expect_err("Gmail is Claude-only");
+    assert!(err.to_string().contains("gmail"), "{err}");
+    assert_eq!(read("automations/mail/automation.yaml"), before, "the file is untouched");
+
+    // The default may not strand an automation that relies on it.
+    let err = engine.set_default_agent(Agent::Codex).await.expect_err("mail needs Claude");
+    assert!(err.to_string().contains("mail"), "{err}");
+    std::fs::write(
+        r.join("automations/mail/automation.yaml"),
+        "name: Mail\nexecutor: { type: claude }\ncapabilities: { connectors: { gmail: read } }\n",
+    )
+    .expect("pin");
+    engine.reload();
+    engine.set_default_agent(Agent::Codex).await.expect("now fine");
+    assert_eq!(engine.registry().settings.default_agent, Agent::Codex);
+    engine.set_agent_defaults(Agent::Codex, Some("gpt-y".into()), Some("low".into())).await.expect("defaults");
+    assert_eq!(
+        read("hangar.yaml"),
+        "# my settings\nlisten: 127.0.0.1:7878\ndefault_agent: codex\nagents:\n  codex: { model: gpt-y, effort: low }\n"
+    );
+    assert_eq!(engine.registry().settings.agent(Agent::Codex).model.as_deref(), Some("gpt-y"));
+    engine.set_agent_defaults(Agent::Codex, None, None).await.expect("cleared");
+    assert!(!read("hangar.yaml").contains("agents:"));
+}
+
+/// An event automation with a lifecycle: `ev` is its event file.
+fn lifecycle_harness(lifecycle: &str) -> Harness {
+    let lifecycle = lifecycle.to_string();
+    harness(move |r| {
+        write(
+            r,
+            "automations/pr/automation.yaml",
+            &format!(
+                "name: PR\ntrigger:\n  type: event\n  source: {{ type: command, command: [cat, ev.jsonl] }}\n  match: {{ title: '^PR' }}\n{lifecycle}"
+            ),
+        );
+    })
+}
+
+#[tokio::test]
+async fn a_run_that_finds_its_case_done_closes_it_with_its_reason() {
+    let h = lifecycle_harness("lifecycle:\n  case: one pull request\n  done_when: it is merged or closed\n");
+    let e = &h.engine;
+    h.exec.push_json(json!({ "summary": "reviewed", "case": { "done": false, "reason": "waiting for review" } }));
+    let first = e.handle_event("pr", json!({"id": "1", "case": "pr-7", "title": "PR #7"})).await.expect("routes").expect("runs");
+    let first = settle(e, &first.id).await;
+    let case_id = first.case_id.clone().expect("case");
+    assert_eq!(e.store().get_case(&case_id).await.expect("case").status, CaseStatus::Active, "not done yet");
+    assert!(h.exec.requests()[0].prompt.contains("It is done when it is merged or closed"));
+
+    h.exec.push_json(json!({ "summary": "merged", "case": { "done": true, "reason": "PR #7 was merged" } }));
+    let follow = e.handle_event("pr", json!({"id": "2", "case": "pr-7", "title": "merged"})).await.expect("routes").expect("runs");
+    let follow = settle(e, &follow.id).await;
+    let c = e.store().get_case(&case_id).await.expect("case");
+    let how = c.closed.expect("closed");
+    assert_eq!(
+        (c.status, how.by, how.reason.as_str(), how.run_id.as_deref()),
+        (CaseStatus::Closed, CaseCloser::Run, "PR #7 was merged", Some(follow.id.as_str()))
+    );
+
+    // The owner reopens it, then closes it again with a reason (required).
+    e.reopen_case(&case_id).await.expect("reopens");
+    assert!(matches!(e.close_case(&case_id, CaseCloser::Me, " ", None).await, Err(EngineError::Invalid(_))));
+    let c = e.close_case(&case_id, CaseCloser::Me, "superseded by #8", None).await.expect("closes");
+    assert_eq!(c.closed.map(|x| (x.by, x.reason)), Some((CaseCloser::Me, "superseded by #8".to_string())));
+    assert!(matches!(e.close_case(&case_id, CaseCloser::Me, "again", None).await, Err(EngineError::Conflict(_))));
+}
+
+#[tokio::test]
+async fn single_lifecycles_close_with_the_run_and_ignore_later_events() {
+    let h = lifecycle_harness("lifecycle: single\n");
+    let e = &h.engine;
+    let run = e.handle_event("pr", json!({"id": "1", "case": "pr-7", "title": "PR #7"})).await.expect("routes").expect("runs");
+    let run = settle(e, &run.id).await;
+    let c = e.store().get_case(run.case_id.as_deref().expect("case")).await.expect("case");
+    assert_eq!(c.status, CaseStatus::Closed);
+    assert_eq!(c.closed.map(|x| x.by), Some(CaseCloser::Run));
+    assert!(e.handle_event("pr", json!({"id": "2", "case": "pr-7", "title": "reply"})).await.expect("routes").is_none());
+}
+
+#[tokio::test]
+async fn a_stalled_case_gets_one_check_on_item_which_closing_resolves() {
+    let h =
+        lifecycle_harness("lifecycle:\n  case: one pull request\n  done_when: it is merged\n  on_update: ignore\n  stale_after_days: 3\n");
+    let e = &h.engine;
+    let run = e.handle_event("pr", json!({"id": "1", "case": "pr-7", "title": "PR #7"})).await.expect("routes").expect("runs");
+    let run = settle(e, &run.id).await;
+    let case_id = run.case_id.clone().expect("case");
+    assert!(
+        e.handle_event("pr", json!({"id": "2", "case": "pr-7", "title": "reply"})).await.expect("routes").is_none(),
+        "on_update: ignore"
+    );
+    assert_eq!(e.check_stale_cases().await, 0, "fresh cases are fine");
+
+    let mut c = e.store().get_case(&case_id).await.expect("case");
+    c.updated_at = chrono::Utc::now() - chrono::Duration::days(5);
+    e.store().save_case(c).await.expect("backdated");
+    assert_eq!(e.check_stale_cases().await, 1);
+    assert_eq!(e.check_stale_cases().await, 0, "never a second item");
+    let stale =
+        |items: Vec<hangar_core::model::ActionItem>| items.into_iter().find(|i| i.title.starts_with("Check on a case open 5 days: PR #7"));
+    let item = stale(e.store().list_items(ItemFilter { case_id: Some(case_id.clone()), ..Default::default() }).await.expect("items"))
+        .expect("the item");
+    assert_eq!((item.status, item.priority), (ItemStatus::Open, Priority::Recommended));
+
+    e.close_case(&case_id, CaseCloser::Me, "merged by hand", None).await.expect("closes");
+    let item =
+        stale(e.store().list_items(ItemFilter { case_id: Some(case_id), ..Default::default() }).await.expect("items")).expect("the item");
+    assert_eq!(item.status, ItemStatus::Done, "closing resolves the check-on item");
+}
+
+#[tokio::test]
+async fn descriptions_are_written_kept_up_to_date_and_yours_are_never_changed() {
+    use hangar_engine::definitions::TagTarget;
+    use hangar_engine::describe::DescState;
+    let h = harness(|r| {
+        write(r, "skills/sign/SKILL.md", "---\nname: Sign\n---\nHow to check a signature.\n");
+        write(
+            r,
+            "automations/vote/automation.yaml",
+            "name: Vote\ndescription: Test RCs.\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve, log: auto, vote-minus-one: never }\n",
+        );
+    });
+    let e = &h.engine;
+    let home = h._home.path().to_path_buf();
+    let skill = TagTarget::Skill { id: "sign".into(), automation: None };
+    let vote = TagTarget::Automation("vote".into());
+    let state =
+        |m: &std::collections::HashMap<String, hangar_engine::describe::DescStatus>, t: &TagTarget| m.get(&t.key()).map(|s| s.state);
+    assert_eq!(state(&e.description_statuses().await, &skill), Some(DescState::Missing));
+
+    h.exec.push_json(json!({ "description": "Checks release signatures before a vote, so a bad artefact is caught early." }));
+    assert_eq!(e.describe_pending().await, 1, "only the skill had none");
+    let text = std::fs::read_to_string(home.join("skills/sign/SKILL.md")).expect("read");
+    assert_eq!(
+        text,
+        "---\nname: Sign\ndescription: Checks release signatures before a vote, so a bad artefact is caught early.\n---\nHow to check a signature.\n"
+    );
+    assert!(h.exec.requests().last().expect("asked").no_tools, "describing uses no tools");
+    let st = e.description_statuses().await;
+    assert_eq!((state(&st, &skill), state(&st, &vote)), (Some(DescState::Generated), Some(DescState::Yours)));
+
+    // The skill changes: Hangar's description is rewritten; the owner's is only flagged.
+    std::fs::write(home.join("skills/sign/SKILL.md"), text.replace("How to check a signature.", "How to check signatures and checksums."))
+        .expect("edit");
+    std::fs::write(home.join("automations/vote/automation.yaml"), "name: Vote\ndescription: Test RCs.\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve, log: auto, vote-minus-one: never }\nsteps: [{ title: New step }]\n").expect("edit");
+    e.reload();
+    let st = e.description_statuses().await;
+    assert_eq!((state(&st, &skill), state(&st, &vote)), (Some(DescState::Updating), Some(DescState::YoursStale)));
+    h.exec.push_json(json!({ "description": "Checks signatures and checksums of a release." }));
+    assert_eq!(e.describe_pending().await, 1);
+    assert!(
+        std::fs::read_to_string(home.join("skills/sign/SKILL.md"))
+            .expect("read")
+            .contains("description: Checks signatures and checksums of a release.")
+    );
+    assert!(
+        std::fs::read_to_string(home.join("automations/vote/automation.yaml")).expect("read").contains("description: Test RCs."),
+        "yours is untouched"
+    );
+    e.keep_description(&vote).await.expect("keeps");
+    assert_eq!(state(&e.description_statuses().await, &vote), Some(DescState::Yours));
+
+    // A failed answer is recorded, not retried at once, and shown.
+    write(&home, "guidelines/tone.md", "# Tone\n\nBe brief.\n");
+    e.reload();
+    h.exec.push(Err(ExecError::Failed("quota reached".into())));
+    assert_eq!(e.describe_pending().await, 0);
+    let tone = TagTarget::Guideline { id: "tone".into(), automation: None };
+    let st = e.description_statuses().await;
+    assert_eq!(state(&st, &tone), Some(DescState::Failed));
+    assert!(st[&tone.key()].error.as_deref().is_some_and(|x| x.contains("quota")));
+    assert_eq!(e.describe_pending().await, 0, "not retried within the hour");
 }

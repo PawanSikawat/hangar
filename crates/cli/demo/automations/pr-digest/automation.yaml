@@ -10,3 +10,4 @@ health:
   - name: GitHub login
     command: [sh, -c, "echo 'You are not logged into any GitHub hosts.'; exit 1"]
     remedy: gh auth login
+lifecycle: single

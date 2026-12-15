@@ -14,6 +14,7 @@
 //! The crate is pure: apart from reading the definition files it performs no I/O.
 
 pub mod closure;
+pub mod compat;
 pub mod enums;
 pub mod layout;
 pub mod model;

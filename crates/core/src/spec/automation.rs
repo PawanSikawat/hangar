@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::{CheckSpec, check_regex, parse_cron};
-use crate::enums::{AccessLevel, CatchUp, PathAccess, Policy};
+use crate::enums::{AccessLevel, Agent, CatchUp, PathAccess, Policy};
 use crate::slug;
 
 /// The default time a run may take before it is stopped.
@@ -27,8 +27,9 @@ pub struct AutomationSpec {
     pub tags: Vec<String>,
     #[serde(default)]
     pub trigger: TriggerSpec,
-    #[serde(default)]
-    pub executor: ExecutorSpec,
+    /// Leave out to use the home's default AI tool (`default_agent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<ExecutorSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     /// Parameters a manual run asks for.
@@ -59,6 +60,9 @@ pub struct AutomationSpec {
     /// Extra preflight checks beyond the ones derived from capabilities.
     #[serde(default)]
     pub health: Vec<CheckSpec>,
+    /// What one case of work is, when it is done, and what happens in between.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<LifecycleSpec>,
 }
 
 fn enabled_default() -> bool {
@@ -81,7 +85,9 @@ impl AutomationSpec {
             p.push("`timeout_secs` must be above 0".into());
         }
         self.trigger.validate(&mut p);
-        self.executor.validate(&mut p);
+        if let Some(e) = &self.executor {
+            e.validate(&mut p);
+        }
         let mut seen = std::collections::BTreeSet::new();
         for input in &self.inputs {
             if !seen.insert(input.name.as_str()) {
@@ -112,7 +118,122 @@ impl AutomationSpec {
                 p.push(format!("on_finding[{i}]: `when` and `then` are both required"));
             }
         }
+        if let Some(l) = &self.lifecycle {
+            l.validate(&self.trigger, &mut p);
+        }
         p
+    }
+
+    /// Field → regex rules whose matching event closes its case:
+    /// `lifecycle.close`, or the older `trigger.closes_case`.
+    pub fn close_rules(&self) -> &BTreeMap<String, String> {
+        match (&self.lifecycle, &self.trigger) {
+            (Some(LifecycleSpec::Case(c)), _) if !c.close.is_empty() => &c.close,
+            (_, TriggerSpec::Event { closes_case, .. }) => closes_case,
+            _ => &EMPTY_RULES,
+        }
+    }
+
+    /// What a new event on an open case does.
+    pub fn on_update(&self) -> OnUpdate {
+        match &self.lifecycle {
+            Some(LifecycleSpec::Case(c)) => c.on_update,
+            Some(LifecycleSpec::Single) => OnUpdate::Ignore,
+            None => OnUpdate::FollowUp,
+        }
+    }
+}
+
+static EMPTY_RULES: BTreeMap<String, String> = BTreeMap::new();
+
+crate::str_enum! {
+    /// What a new event on an open case does.
+    #[derive(Default)]
+    pub enum OnUpdate {
+        /// Start a follow-up run that sees what earlier runs did.
+        #[default]
+        FollowUp => "follow_up",
+        /// Nothing (the event is only recorded as seen).
+        Ignore => "ignore",
+    }
+}
+
+/// When one piece of work is done. `single`: each run is its own case, done
+/// when the run ends. Otherwise a case opened by an event, followed across
+/// runs until it is done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LifecycleSpec {
+    Single,
+    Case(CaseLifecycle),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaseLifecycle {
+    /// What one case is, in plain words ("a release vote thread on dev@").
+    pub case: String,
+    /// When it is done, in plain words. Every run is told this, and may close
+    /// the case with a reason when it finds it done.
+    pub done_when: String,
+    /// Field → regex: a matching event closes the case (event triggers).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub close: BTreeMap<String, String>,
+    #[serde(default)]
+    pub on_update: OnUpdate,
+    /// An active case untouched this long gets one "check on it" action item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_after_days: Option<u32>,
+}
+
+impl Serialize for LifecycleSpec {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            LifecycleSpec::Single => s.serialize_str("single"),
+            LifecycleSpec::Case(c) => c.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LifecycleSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_norway::Value::deserialize(d)?;
+        match &v {
+            serde_norway::Value::String(w) if w == "single" => Ok(LifecycleSpec::Single),
+            serde_norway::Value::String(w) => {
+                Err(serde::de::Error::custom(format!("`lifecycle: {w}`: use `single`, or a block with case and done_when")))
+            }
+            _ => CaseLifecycle::deserialize(v).map(LifecycleSpec::Case).map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+impl LifecycleSpec {
+    fn validate(&self, trigger: &TriggerSpec, p: &mut Vec<String>) {
+        let LifecycleSpec::Case(c) = self else { return };
+        if c.case.trim().is_empty() || c.done_when.trim().is_empty() {
+            p.push("lifecycle: `case` and `done_when` are both required (or `lifecycle: single`)".into());
+        }
+        for (field, re) in &c.close {
+            check_regex(&format!("lifecycle.close.{field}"), re, p);
+        }
+        if c.stale_after_days == Some(0) {
+            p.push("lifecycle: `stale_after_days` must be above 0".into());
+        }
+        match trigger {
+            TriggerSpec::Event { closes_case, .. } => {
+                if !closes_case.is_empty() && !c.close.is_empty() {
+                    p.push("lifecycle.close and trigger.closes_case both say when a case closes; keep lifecycle.close".into());
+                }
+            }
+            _ => {
+                if !c.close.is_empty() || c.on_update != OnUpdate::FollowUp || c.stale_after_days.is_some() {
+                    p.push(format!(
+                        "lifecycle: `close`, `on_update` and `stale_after_days` need an event trigger (cases are opened by events); a {} automation uses `lifecycle: single`",
+                        trigger.kind()
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -225,7 +346,7 @@ impl EventSourceSpec {
     }
 }
 
-/// What carries out a run.
+/// What carries out a run: an AI tool, or a program.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExecutorSpec {
@@ -239,6 +360,20 @@ pub enum ExecutorSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_budget_usd: Option<f64>,
     },
+    /// OpenAI Codex (`codex exec`), in its workspace-write sandbox.
+    Codex {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
+    /// Google Antigravity (`agy -p`), in its terminal sandbox.
+    Antigravity {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
     /// A program. It gets the prompt on stdin and `HANGAR_RUN_DIR` in its
     /// environment, and reports its result by writing `result.json` there.
     Command { command: Vec<String> },
@@ -246,34 +381,101 @@ pub enum ExecutorSpec {
 
 impl Default for ExecutorSpec {
     fn default() -> Self {
-        ExecutorSpec::Claude { model: None, effort: None, max_budget_usd: None }
+        ExecutorSpec::for_agent(Agent::Claude, None, None)
     }
 }
 
 impl ExecutorSpec {
-    pub fn kind(&self) -> &'static str {
-        match self {
-            ExecutorSpec::Claude { .. } => "claude",
-            ExecutorSpec::Command { .. } => "command",
+    /// An AI tool with an optional model and effort.
+    pub fn for_agent(agent: Agent, model: Option<String>, effort: Option<String>) -> Self {
+        match agent {
+            Agent::Claude => ExecutorSpec::Claude { model, effort, max_budget_usd: None },
+            Agent::Codex => ExecutorSpec::Codex { model, effort },
+            Agent::Antigravity => ExecutorSpec::Antigravity { model, effort },
         }
     }
 
-    fn validate(&self, p: &mut Vec<String>) {
+    pub fn kind(&self) -> &'static str {
         match self {
-            ExecutorSpec::Claude { max_budget_usd, effort, .. } => {
-                if max_budget_usd.is_some_and(|b| b <= 0.0 || !b.is_finite()) {
-                    p.push("executor: `max_budget_usd` must be a positive number".into());
-                }
-                if let Some(e) = effort {
-                    if !["low", "medium", "high", "xhigh", "max"].contains(&e.as_str()) {
-                        p.push(format!("executor: unknown effort `{e}` (low, medium, high, xhigh, max)"));
-                    }
-                }
+            ExecutorSpec::Command { .. } => "command",
+            other => other.agent().map(Agent::as_str).unwrap_or("command"),
+        }
+    }
+
+    /// The AI tool, or `None` for a command.
+    pub fn agent(&self) -> Option<Agent> {
+        match self {
+            ExecutorSpec::Claude { .. } => Some(Agent::Claude),
+            ExecutorSpec::Codex { .. } => Some(Agent::Codex),
+            ExecutorSpec::Antigravity { .. } => Some(Agent::Antigravity),
+            ExecutorSpec::Command { .. } => None,
+        }
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        match self {
+            ExecutorSpec::Claude { model, .. } | ExecutorSpec::Codex { model, .. } | ExecutorSpec::Antigravity { model, .. } => {
+                model.as_deref()
             }
-            ExecutorSpec::Command { command } => {
-                if command.first().is_none_or(|c| c.trim().is_empty()) {
-                    p.push("executor: `command` needs a program".into());
-                }
+            ExecutorSpec::Command { .. } => None,
+        }
+    }
+
+    pub fn effort(&self) -> Option<&str> {
+        match self {
+            ExecutorSpec::Claude { effort, .. } | ExecutorSpec::Codex { effort, .. } | ExecutorSpec::Antigravity { effort, .. } => {
+                effort.as_deref()
+            }
+            ExecutorSpec::Command { .. } => None,
+        }
+    }
+
+    /// The same tool with `model` and `effort` filled from `defaults` where the
+    /// definition leaves them out.
+    pub fn with_defaults(&self, model: Option<&str>, effort: Option<&str>) -> Self {
+        let Some(agent) = self.agent() else { return self.clone() };
+        let budget = match self {
+            ExecutorSpec::Claude { max_budget_usd, .. } => *max_budget_usd,
+            _ => None,
+        };
+        let mut out = ExecutorSpec::for_agent(agent, self.model().or(model).map(String::from), self.effort().or(effort).map(String::from));
+        if let ExecutorSpec::Claude { max_budget_usd, .. } = &mut out {
+            *max_budget_usd = budget;
+        }
+        out
+    }
+
+    /// The same executor with another model (the budget and effort kept).
+    pub fn with_model(&self, model: Option<String>) -> Self {
+        let mut out = self.clone();
+        match &mut out {
+            ExecutorSpec::Claude { model: m, .. } | ExecutorSpec::Codex { model: m, .. } | ExecutorSpec::Antigravity { model: m, .. } => {
+                *m = model
+            }
+            ExecutorSpec::Command { .. } => {}
+        }
+        out
+    }
+
+    fn validate(&self, p: &mut Vec<String>) {
+        if let ExecutorSpec::Claude { max_budget_usd: Some(b), .. } = self {
+            if *b <= 0.0 || !b.is_finite() {
+                p.push("executor: `max_budget_usd` must be a positive number".into());
+            }
+        }
+        if let (Some(agent), Some(e)) = (self.agent(), self.effort()) {
+            if !agent.efforts().contains(&e) {
+                p.push(format!("executor: {} has no effort `{e}` ({})", agent.name(), agent.efforts().join(", ")));
+            }
+        }
+        if let Some(m) = self.model() {
+            if m.trim().is_empty() || m.contains(char::is_whitespace) {
+                p.push(format!("executor: `{m}` is not a model name"));
+            }
+        }
+        if let ExecutorSpec::Command { command } = self {
+            if command.first().is_none_or(|c| c.trim().is_empty()) {
+                p.push("executor: `command` needs a program".into());
             }
         }
     }
@@ -312,9 +514,62 @@ pub struct CapabilitiesSpec {
     /// Local path → access.
     #[serde(default)]
     pub paths: BTreeMap<String, PathAccess>,
-    /// Hosts the agent may fetch from.
+    /// Hosts the agent may reach, or `any`.
     #[serde(default)]
-    pub network: Vec<String>,
+    pub network: NetworkSpec,
+}
+
+/// Network access: a list of hosts (each AI tool's sandbox allows only those),
+/// or `any`, written out so unrestricted access is always a visible choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkSpec {
+    Hosts(Vec<String>),
+    Any,
+}
+
+impl Default for NetworkSpec {
+    fn default() -> Self {
+        NetworkSpec::Hosts(Vec::new())
+    }
+}
+
+impl NetworkSpec {
+    /// The listed hosts (empty for `any`).
+    pub fn hosts(&self) -> &[String] {
+        match self {
+            NetworkSpec::Hosts(h) => h,
+            NetworkSpec::Any => &[],
+        }
+    }
+
+    pub fn is_any(&self) -> bool {
+        matches!(self, NetworkSpec::Any)
+    }
+}
+
+impl Serialize for NetworkSpec {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            NetworkSpec::Hosts(h) => h.serialize(s),
+            NetworkSpec::Any => s.serialize_str("any"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NetworkSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Hosts(Vec<String>),
+            Word(String),
+        }
+        match Raw::deserialize(d) {
+            Ok(Raw::Hosts(h)) => Ok(NetworkSpec::Hosts(h)),
+            Ok(Raw::Word(w)) if w == "any" => Ok(NetworkSpec::Any),
+            _ => Err(serde::de::Error::custom("`network` is a list of hosts, or `any`")),
+        }
+    }
 }
 
 impl CapabilitiesSpec {
@@ -335,7 +590,7 @@ impl CapabilitiesSpec {
                 p.push("capabilities.paths: empty path".into());
             }
         }
-        for host in &self.network {
+        for host in self.network.hosts() {
             if host.is_empty() || host.contains("://") || host.contains('/') {
                 p.push(format!("capabilities.network: `{host}` should be a host name like `example.org`"));
             }
@@ -446,7 +701,7 @@ health:
     fn a_minimal_spec_defaults_to_a_manual_claude_run() {
         let spec: AutomationSpec = yaml::from_str("name: Tiny").expect("parses");
         assert_eq!(spec.trigger, TriggerSpec::Manual);
-        assert_eq!(spec.executor.kind(), "claude");
+        assert_eq!(spec.executor, None, "the home's default AI tool runs it");
         assert_eq!(spec.timeout_secs(), DEFAULT_TIMEOUT_SECS);
     }
 
@@ -476,6 +731,62 @@ inputs: [{ name: a }, { name: a }]
         for needle in ["name", "cron", "executor", "skills", "network", "tools", "twice"] {
             assert!(problems.iter().any(|p| p.contains(needle)), "missing {needle}: {problems:?}");
         }
+    }
+
+    #[test]
+    fn executors_name_a_tool_with_its_own_options() {
+        let spec: AutomationSpec = yaml::from_str("name: x\nexecutor: { type: codex, model: gpt-x, effort: high }").expect("parses");
+        let e = spec.executor.expect("set");
+        assert_eq!((e.kind(), e.agent(), e.model(), e.effort()), ("codex", Some(Agent::Codex), Some("gpt-x"), Some("high")));
+        let err = yaml::from_str::<AutomationSpec>("name: x\nexecutor: { type: codex, max_budget_usd: 3 }").expect_err("Claude only");
+        assert!(err.to_string().contains("max_budget_usd"), "{err}");
+        let spec: AutomationSpec = yaml::from_str("name: x\nexecutor: { type: antigravity, effort: huge }").expect("parses");
+        assert!(spec.validate().iter().any(|p| p.contains("huge")));
+    }
+
+    #[test]
+    fn network_is_hosts_or_any() {
+        let spec: AutomationSpec = yaml::from_str("name: x\ncapabilities: { network: any }").expect("parses");
+        assert!(spec.capabilities.network.is_any());
+        let spec: AutomationSpec = yaml::from_str("name: x\ncapabilities: { network: [a.org] }").expect("parses");
+        assert_eq!(spec.capabilities.network.hosts(), ["a.org"]);
+        assert!(yaml::from_str::<AutomationSpec>("name: x\ncapabilities: { network: everything }").is_err());
+        assert_eq!(serde_json::to_value(NetworkSpec::Any).expect("json"), serde_json::json!("any"));
+    }
+
+    #[test]
+    fn a_lifecycle_is_single_or_a_case_with_its_rules() {
+        let spec: AutomationSpec = yaml::from_str("name: x\nlifecycle: single").expect("parses");
+        assert_eq!(spec.lifecycle, Some(LifecycleSpec::Single));
+        assert_eq!(spec.on_update(), OnUpdate::Ignore);
+        let spec: AutomationSpec = yaml::from_str(
+            "name: x\ntrigger: { type: event, source: { type: command, command: [a] } }\nlifecycle:\n  case: a thread\n  done_when: the result\n  close: { title: '^\\[RESULT' }\n  stale_after_days: 14\n",
+        )
+        .expect("parses");
+        assert!(spec.validate().is_empty(), "{:?}", spec.validate());
+        assert_eq!(spec.close_rules().get("title").map(String::as_str), Some("^\\[RESULT"));
+        assert_eq!(spec.on_update(), OnUpdate::FollowUp);
+        assert!(yaml::from_str::<AutomationSpec>("name: x\nlifecycle: forever").is_err());
+        assert!(yaml::from_str::<AutomationSpec>("name: x\nlifecycle: { case: a, done_when: b, typo: 1 }").is_err());
+    }
+
+    #[test]
+    fn lifecycle_rules_that_need_events_are_refused_elsewhere() {
+        let spec: AutomationSpec =
+            yaml::from_str("name: x\nlifecycle: { case: a PR, done_when: merged, close: { title: x }, stale_after_days: 0 }")
+                .expect("parses");
+        let p = spec.validate();
+        assert!(p.iter().any(|m| m.contains("need an event trigger")), "{p:?}");
+        assert!(p.iter().any(|m| m.contains("stale_after_days")), "{p:?}");
+        let spec: AutomationSpec = yaml::from_str(
+            "name: x\ntrigger: { type: event, source: { type: command, command: [a] }, closes_case: { title: a } }\nlifecycle: { case: c, done_when: d, close: { title: b } }",
+        )
+        .expect("parses");
+        assert!(spec.validate().iter().any(|m| m.contains("both say")));
+        let spec: AutomationSpec =
+            yaml::from_str("name: x\ntrigger: { type: event, source: { type: command, command: [a] }, closes_case: { title: a } }")
+                .expect("parses");
+        assert_eq!(spec.close_rules().len(), 1, "closes_case still works");
     }
 
     #[test]

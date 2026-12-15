@@ -1,0 +1,430 @@
+//! Descriptions: every automation, skill, guideline and knowledge pack says
+//! what it is for and where it helps, so people (and AI tools choosing what
+//! to reuse) can judge it from the description alone.
+//!
+//! - A definition without a description gets one, written by the default AI
+//!   tool from the file (no tools, structured answer) and saved into the file
+//!   as a `description:` entry, like any edit from the app.
+//! - Hangar remembers who wrote each description and a hash of the file
+//!   without it ([`hangar_store::DescRecord`]). A description Hangar wrote is
+//!   rewritten only when the rest of the file changes; one you wrote is never
+//!   changed, only flagged as possibly stale.
+//! - It runs in the background in `hangar serve` (and the demo) after every
+//!   reload, one definition at a time; `describe: off` in `hangar.yaml` stops it.
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use chrono::Utc;
+use hangar_core::enums::{DescSource, DescribeMode};
+use hangar_core::spec::automation::ExecutorSpec;
+use hangar_core::tag_edit::{scalar_entry, set_front_matter_entry, set_top_entry};
+use hangar_store::DescRecord;
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::definitions::TagTarget;
+use crate::executor::ExecRequest;
+use crate::{Engine, EngineError, Result};
+
+/// How long a failed attempt is left alone before trying the same content again.
+const RETRY_AFTER: chrono::Duration = chrono::Duration::hours(1);
+/// The longest description kept.
+const MAX_LEN: usize = 400;
+
+/// Where a definition's description stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DescState {
+    /// Written by Hangar for the current file.
+    Generated,
+    /// Written by Hangar; the file changed and it is being (or will be) rewritten.
+    Updating,
+    /// Written by you; Hangar never changes it.
+    Yours,
+    /// Written by you, and the file changed since.
+    YoursStale,
+    /// None yet; Hangar is writing (or will write) one.
+    Missing,
+    /// None, and no AI tool is ready (or `describe: off`).
+    NoTool,
+    /// Writing one failed; see `error`.
+    Failed,
+}
+
+/// A description's state for the app.
+#[derive(Debug, Clone, Serialize)]
+pub struct DescStatus {
+    pub state: DescState,
+    pub written_at: Option<chrono::DateTime<Utc>>,
+    pub error: Option<String>,
+}
+
+/// FNV-1a, stable across Rust versions (the hash is stored).
+fn fnv(text: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// The file without its description, hashed.
+pub fn content_hash(text: &str, front_matter: bool) -> String {
+    let without = if front_matter {
+        set_front_matter_entry(text, "description", None, &[]).unwrap_or_else(|_| text.to_string())
+    } else {
+        set_top_entry(text, "description", None, &[])
+    };
+    fnv(without.trim_end())
+}
+
+/// The description written in the file itself (a Markdown document's first
+/// paragraph does not count).
+pub fn written_description(text: &str, front_matter: bool) -> Option<String> {
+    let yaml = if front_matter {
+        let rest = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n"))?;
+        &rest[..rest.find("\n---")?]
+    } else {
+        text
+    };
+    let v: hangar_core::yaml::Value = hangar_core::yaml::from_str(yaml).ok()?;
+    let d = v.get("description")?.as_str()?.trim().to_string();
+    (!d.is_empty()).then_some(d)
+}
+
+/// The state, from the facts. Pure, so every case can be tested.
+fn state_of(written: bool, rec: Option<&DescRecord>, hash: &str, writing: bool, can_write: bool) -> DescState {
+    let failed_now = rec.is_some_and(|r| r.error.is_some() && r.content_hash == hash);
+    match (written, rec) {
+        (false, _) if writing => DescState::Missing,
+        (false, _) if failed_now => DescState::Failed,
+        (false, _) if !can_write => DescState::NoTool,
+        (false, _) => DescState::Missing,
+        (true, None) => DescState::Yours,
+        (true, Some(r)) if r.source == DescSource::Yours => {
+            if r.content_hash == hash {
+                DescState::Yours
+            } else {
+                DescState::YoursStale
+            }
+        }
+        (true, Some(r)) if r.content_hash == hash && r.error.is_none() => DescState::Generated,
+        (true, Some(_)) if writing || (can_write && !failed_now) => DescState::Updating,
+        (true, Some(_)) if failed_now => DescState::Failed,
+        (true, Some(_)) => DescState::Generated,
+    }
+}
+
+/// Clean an AI tool's answer: one line, trimmed, not too long.
+fn clean(answer: &str) -> Option<String> {
+    let one = answer.split_whitespace().collect::<Vec<_>>().join(" ");
+    let one = one.trim_matches(|c| c == '"' || c == '\'').trim().to_string();
+    if one.is_empty() {
+        return None;
+    }
+    Some(if one.chars().count() > MAX_LEN { format!("{}…", one.chars().take(MAX_LEN - 1).collect::<String>().trim_end()) } else { one })
+}
+
+const SYSTEM: &str = "You write one-line catalog descriptions of Hangar definitions, so people and AI tools can decide from the description alone whether a definition fits a job. You have no tools; everything you need is in the message.";
+
+fn prompt(kind: &str, rel: &str, text: &str) -> String {
+    let what = match kind {
+        "automation" => "an automation: a recurring job Hangar runs on a trigger",
+        "skill" => "a skill: how to do one task, used by automations",
+        "guideline" => "a guideline: how an agent must behave, put into its system prompt",
+        _ => "a knowledge pack: a source of context automations can read",
+    };
+    let text: String = text.chars().take(16_000).collect();
+    format!(
+        "Write the description of this Hangar definition, {what}.\n\n\
+         - One or two sentences, at most 280 characters.\n\
+         - Say what it is for, what problem it solves and where it helps, so someone can tell whether to use or reuse it.\n\
+         - Do not list its steps, contents, files or settings, and do not start with \"This {kind}\".\n\
+         - Plain words, no marketing.\n\n\
+         File `{rel}`:\n\n```\n{text}\n```\n\nAnswer as JSON: {{\"description\": \"…\"}}."
+    )
+}
+
+impl Engine {
+    /// Whether descriptions may be written now: `describe: auto` and the
+    /// default AI tool ready.
+    async fn can_describe(&self) -> bool {
+        let reg = self.registry();
+        reg.settings.describe == DescribeMode::Auto && self.agent_ready(reg.settings.default_agent).await.is_empty()
+    }
+
+    fn writing(&self) -> Option<String> {
+        self.inner.describing.lock().ok().and_then(|w| w.clone())
+    }
+
+    /// Every definition's description state, by [`TagTarget::key`].
+    pub async fn description_statuses(&self) -> HashMap<String, DescStatus> {
+        let reg = self.registry();
+        let records: HashMap<String, DescRecord> =
+            self.inner.store.descriptions().await.unwrap_or_default().into_iter().map(|r| (r.subject.clone(), r)).collect();
+        let can = self.can_describe().await;
+        let writing = self.writing();
+        let mut out = HashMap::new();
+        for t in TagTarget::all(&reg) {
+            let Ok((path, fm)) = t.file(&reg) else { continue };
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let key = t.key();
+            let rec = records.get(&key);
+            let state =
+                state_of(written_description(&text, fm).is_some(), rec, &content_hash(&text, fm), writing.as_deref() == Some(&key), can);
+            out.insert(key, DescStatus { state, written_at: rec.map(|r| r.written_at), error: rec.and_then(|r| r.error.clone()) });
+        }
+        out
+    }
+
+    /// Start [`Engine::describe_pending`] in the background, when this engine
+    /// writes descriptions (`hangar serve`). A call while it runs makes it go
+    /// round once more.
+    pub fn describe_in_background(&self) {
+        if !self.inner.auto_describe {
+            return;
+        }
+        self.inner.describe_again.store(true, Ordering::SeqCst);
+        if self.inner.describe_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.inner.describe_running.store(false, Ordering::SeqCst);
+            return;
+        };
+        let engine = self.clone();
+        rt.spawn(async move {
+            while engine.inner.describe_again.swap(false, Ordering::SeqCst) {
+                engine.describe_pending().await;
+            }
+            engine.inner.describe_running.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// Adopt descriptions you wrote, and write the missing or outdated ones
+    /// Hangar owns. Returns how many it wrote.
+    pub async fn describe_pending(&self) -> usize {
+        let reg = self.registry();
+        let can = self.can_describe().await;
+        let mut wrote = 0;
+        for t in TagTarget::all(&reg) {
+            let Ok((path, fm)) = t.file(&reg) else { continue };
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let key = t.key();
+            let hash = content_hash(&text, fm);
+            let rec = self.inner.store.description(&key).await.ok().flatten();
+            let written = written_description(&text, fm).is_some();
+            let recently_failed = rec.as_ref().is_some_and(|r| {
+                r.error.is_some() && r.content_hash == hash && r.attempted_at.is_some_and(|a| Utc::now() - a < RETRY_AFTER)
+            });
+            let needed = match (&rec, written) {
+                (None, true) => {
+                    let adopt = DescRecord {
+                        subject: key.clone(),
+                        source: DescSource::Yours,
+                        content_hash: hash,
+                        written_at: Utc::now(),
+                        error: None,
+                        attempted_at: None,
+                    };
+                    let _ = self.inner.store.save_description(adopt).await;
+                    false
+                }
+                (_, false) => true,
+                (Some(r), true) => r.source == DescSource::Generated && r.content_hash != hash,
+            };
+            if needed && can && !recently_failed {
+                match self.describe(&t).await {
+                    Ok(_) => wrote += 1,
+                    Err(e) => tracing::warn!("could not describe {key}: {e}"),
+                }
+            }
+        }
+        wrote
+    }
+
+    /// Write (or rewrite) a definition's description now, with the default AI
+    /// tool. Also what "Describe again" does, even for one you wrote.
+    pub async fn describe(&self, t: &TagTarget) -> Result<String> {
+        let reg = self.registry();
+        let (path, fm) = t.file(&reg)?;
+        let key = t.key();
+        let agent = reg.settings.default_agent;
+        if let Some(b) = self.agent_ready(agent).await.first() {
+            return Err(EngineError::Invalid(format!("{}: {}", b.detail, b.remedy.clone().unwrap_or_default())));
+        }
+        let executor =
+            self.inner.executors.get(agent.as_str()).ok_or_else(|| EngineError::Invalid(format!("no executor for {}", agent.name())))?;
+        let text = std::fs::read_to_string(&path)?;
+        let rel = self.layout().relative(&path);
+        if let Ok(mut w) = self.inner.describing.lock() {
+            *w = Some(key.clone());
+        }
+        self.inner.bus.publish("description", Some(&key));
+        let dir = std::env::temp_dir();
+        let req = ExecRequest {
+            run_id: format!("describe-{key}"),
+            workdir: dir.clone(),
+            run_dir: dir,
+            prompt: prompt(t.kind(), &rel, &text),
+            system_prompt: SYSTEM.into(),
+            grants: Default::default(),
+            schema: json!({ "type": "object", "required": ["description"], "additionalProperties": false, "properties": { "description": { "type": "string" } } }),
+            timeout: Duration::from_secs(180),
+            spec: reg.settings.complete(&ExecutorSpec::for_agent(agent, reg.settings.triage_model.clone(), Some("low".into()))),
+            binary: reg.settings.binary(agent),
+            env: Default::default(),
+            no_tools: true,
+        };
+        let answer = executor.execute(req, CancellationToken::new(), Box::new(|_| {})).await;
+        let described = match answer {
+            Ok(out) => {
+                let raw = out
+                    .structured
+                    .as_ref()
+                    .and_then(|v| v.get("description"))
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .unwrap_or(out.text);
+                clean(&raw).ok_or_else(|| "the answer had no description".to_string())
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        let outcome = match described {
+            Ok(d) => {
+                let entry = scalar_entry("description", &d);
+                let edit = |t: &str| -> Result<String> {
+                    if fm {
+                        set_front_matter_entry(t, "description", Some(&entry), &["name"]).map_err(EngineError::Invalid)
+                    } else {
+                        Ok(set_top_entry(t, "description", Some(&entry), &["name"]))
+                    }
+                };
+                match self.edit_definition(&path, edit, "this description").await {
+                    Ok(_) => {
+                        let now = std::fs::read_to_string(&path).unwrap_or_default();
+                        let rec = DescRecord {
+                            subject: key.clone(),
+                            source: DescSource::Generated,
+                            content_hash: content_hash(&now, fm),
+                            written_at: Utc::now(),
+                            error: None,
+                            attempted_at: Some(Utc::now()),
+                        };
+                        let _ = self.inner.store.save_description(rec).await;
+                        self.audit("hangar", "definition.described", t.key(), json!({ "file": rel, "by": agent })).await;
+                        Ok(d)
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = &outcome {
+            let prev = self.inner.store.description(&key).await.ok().flatten();
+            let rec = DescRecord {
+                subject: key.clone(),
+                source: prev.as_ref().map_or(DescSource::Generated, |p| p.source),
+                content_hash: content_hash(&text, fm),
+                written_at: prev.as_ref().map_or_else(Utc::now, |p| p.written_at),
+                error: Some(e.clone()),
+                attempted_at: Some(Utc::now()),
+            };
+            let _ = self.inner.store.save_description(rec).await;
+        }
+        if let Ok(mut w) = self.inner.describing.lock() {
+            *w = None;
+        }
+        self.inner.bus.publish("description", Some(&key));
+        outcome.map_err(EngineError::Invalid)
+    }
+
+    /// "Keep mine": your description still fits the changed file.
+    pub async fn keep_description(&self, t: &TagTarget) -> Result<()> {
+        let reg = self.registry();
+        let (path, fm) = t.file(&reg)?;
+        let text = std::fs::read_to_string(&path)?;
+        if written_description(&text, fm).is_none() {
+            return Err(EngineError::Invalid("there is no description in the file to keep".into()));
+        }
+        let rec = DescRecord {
+            subject: t.key(),
+            source: DescSource::Yours,
+            content_hash: content_hash(&text, fm),
+            written_at: Utc::now(),
+            error: None,
+            attempted_at: None,
+        };
+        self.inner.store.save_description(rec).await?;
+        self.audit("me", "definition.description_kept", t.key(), json!({})).await;
+        self.inner.bus.publish("description", Some(&t.key()));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(source: DescSource, hash: &str, error: Option<&str>) -> DescRecord {
+        DescRecord {
+            subject: "s".into(),
+            source,
+            content_hash: hash.into(),
+            written_at: Utc::now(),
+            error: error.map(String::from),
+            attempted_at: None,
+        }
+    }
+
+    #[test]
+    fn the_hash_ignores_the_description_only() {
+        let a = content_hash("name: A\ndescription: one\nsteps: []\n", false);
+        assert_eq!(a, content_hash("name: A\ndescription: two\nsteps: []\n", false));
+        assert_eq!(a, content_hash("name: A\nsteps: []\n", false));
+        assert_ne!(a, content_hash("name: A\nsteps: [x]\n", false));
+        let d = content_hash("---\nname: S\ndescription: one\n---\nBody\n", true);
+        assert_eq!(d, content_hash("---\nname: S\n---\nBody\n", true));
+        assert_ne!(d, content_hash("---\nname: S\n---\nOther body\n", true));
+    }
+
+    #[test]
+    fn only_a_description_in_the_file_counts() {
+        assert_eq!(written_description("name: A\ndescription: For votes.\n", false).as_deref(), Some("For votes."));
+        assert_eq!(written_description("name: A\n", false), None);
+        assert_eq!(written_description("---\ndescription: x\n---\nbody", true).as_deref(), Some("x"));
+        assert_eq!(written_description("# Title\n\nFirst paragraph.", true), None, "a first paragraph is not a description");
+    }
+
+    #[test]
+    fn states_follow_who_wrote_it_and_whether_the_file_changed() {
+        use DescState::*;
+        let g = rec(DescSource::Generated, "h", None);
+        let y = rec(DescSource::Yours, "h", None);
+        assert_eq!(state_of(true, Some(&g), "h", false, true), Generated);
+        assert_eq!(state_of(true, Some(&g), "h2", false, true), Updating);
+        assert_eq!(state_of(true, Some(&y), "h", false, true), Yours);
+        assert_eq!(state_of(true, Some(&y), "h2", false, true), YoursStale);
+        assert_eq!(state_of(true, None, "h", false, true), Yours, "found in the file: yours");
+        assert_eq!(state_of(false, None, "h", false, true), Missing);
+        assert_eq!(state_of(false, None, "h", true, false), Missing, "being written");
+        assert_eq!(state_of(false, None, "h", false, false), NoTool);
+        assert_eq!(state_of(false, Some(&rec(DescSource::Generated, "h", Some("quota"))), "h", false, true), Failed);
+        assert_eq!(
+            state_of(false, Some(&rec(DescSource::Generated, "old", Some("quota"))), "h", false, true),
+            Missing,
+            "changed since: try again"
+        );
+    }
+
+    #[test]
+    fn answers_are_cleaned_to_one_line() {
+        assert_eq!(clean("  \"Votes on\n release  candidates.\" ").as_deref(), Some("Votes on release candidates."));
+        assert_eq!(clean("   "), None);
+        assert_eq!(clean(&"x".repeat(500)).map(|s| s.chars().count()), Some(MAX_LEN));
+    }
+}

@@ -34,6 +34,16 @@ pub struct Run {
     pub event: Option<Value>,
     pub findings: Vec<crate::result::Finding>,
     pub cost_usd: Option<f64>,
+    /// The AI tool that ran it (`None` for a command executor or a run that
+    /// never started).
+    #[serde(default)]
+    pub agent: Option<crate::enums::Agent>,
+    /// The model the tool was asked to use, when one was set.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Tokens used (input + output), for tools that report usage rather than cost.
+    #[serde(default)]
+    pub tokens: Option<u64>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
@@ -52,6 +62,21 @@ pub struct Case {
     pub status: CaseStatus,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// How it was closed, when it is closed.
+    #[serde(default)]
+    pub closed: Option<CaseClosed>,
+}
+
+/// Who closed a case, when and why.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaseClosed {
+    pub at: DateTime<Utc>,
+    pub by: crate::enums::CaseCloser,
+    /// The closing event's title, the run's reason, or the owner's.
+    pub reason: String,
+    /// The run that closed it (`by: run`).
+    #[serde(default)]
+    pub run_id: Option<String>,
 }
 
 /// Something someone has to do: from a run, or captured by hand.

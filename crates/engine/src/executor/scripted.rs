@@ -15,6 +15,8 @@ pub struct ScriptedExecutor {
     requests: Arc<Mutex<Vec<ExecRequest>>>,
     /// How long each call takes (to test cancellation and concurrency).
     pub delay: Option<std::time::Duration>,
+    /// Act like a real AI tool: runs need a passed safety check.
+    pub needs_verification: bool,
 }
 
 impl ScriptedExecutor {
@@ -43,6 +45,10 @@ impl ScriptedExecutor {
 
 #[async_trait]
 impl Executor for ScriptedExecutor {
+    fn needs_verification(&self) -> bool {
+        self.needs_verification
+    }
+
     async fn execute(&self, req: ExecRequest, cancel: CancellationToken, mut on_line: LineSink) -> Result<ExecOutput, ExecError> {
         if let Ok(mut r) = self.requests.lock() {
             r.push(req);

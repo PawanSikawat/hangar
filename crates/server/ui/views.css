@@ -145,3 +145,10 @@ td .sub2 { display: block; color: var(--muted); font-size: var(--fs-sm); }
 .tag-edit .pop .mi.on { background: var(--sel-fill); color: var(--sel-ink); }
 .tag-edit .pop .mlab { padding: 6px 10px 2px; color: var(--faint); font-size: var(--fs-xs); }
 .tagline .hint { flex-basis: 100%; color: var(--faint); font-size: var(--fs-xs); }
+
+/* ---- descriptions: who wrote it, and whether it matches the file ---- */
+.descline { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; color: var(--muted); font-size: var(--fs-sm); }
+.descline svg.i { width: 13px; height: 13px; color: var(--sel-ink); }
+.descline.warn { color: var(--warn); }
+.descline.warn svg.i { color: var(--warn); }
+.descline .btn { height: 22px; }

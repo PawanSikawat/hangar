@@ -2,6 +2,7 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
+use hangar_core::enums::Agent;
 use hangar_core::enums::CaseStatus;
 use hangar_core::model::{HealthReport, Run};
 use hangar_engine::Engine;
@@ -32,26 +33,64 @@ pub async fn list(State(e): State<Engine>) -> ApiResult<Vec<AutomationSummary>> 
     Ok(Json(out))
 }
 
-pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<AutomationDetail> {
+pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<super::library::WithDesc<AutomationDetail>> {
     let s = summary(&e, &id).await?;
     let runs = e.store().list_runs(RunFilter { automation_id: Some(id.clone()), limit: Some(25), ..Default::default() }).await?;
     let cases =
         e.store().list_cases(CaseFilter { automation_id: Some(id.clone()), status: Some(CaseStatus::Active), limit: Some(50) }).await?;
     let health = e.cached_health(&format!("automation:{id}"));
-    views::automation_detail(&e.registry(), s, health, runs, cases)
-        .map(Json)
-        .ok_or_else(|| ApiError::not_found(format!("automation {id} not found")))
+    let reg = e.registry();
+    let mut tools = Vec::new();
+    if let Some(r) = reg.resolve(&id) {
+        for agent in Agent::ALL {
+            let cannot = hangar_core::compat::incompatibilities(&r, *agent);
+            let blockers = if cannot.is_empty() { e.agent_ready(*agent).await } else { vec![] };
+            tools.push(views::ToolChoice {
+                id: *agent,
+                name: agent.name(),
+                current: r.executor.agent() == Some(*agent),
+                compatible: cannot.is_empty(),
+                reasons: cannot,
+                ready: blockers.is_empty(),
+                blockers: blockers.into_iter().map(|b| b.detail).collect(),
+            });
+        }
+    }
+    let view = views::automation_detail(&reg, s, health, runs, cases, tools)
+        .ok_or_else(|| ApiError::not_found(format!("automation {id} not found")))?;
+    Ok(Json(super::library::with_desc(&e, &hangar_engine::definitions::TagTarget::Automation(id), view).await))
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct StartBody {
     inputs: Map<String, Value>,
+    /// "Run with": another AI tool and/or model for this run only.
+    agent: Option<Agent>,
+    model: Option<String>,
 }
 
 pub async fn start(State(e): State<Engine>, Path(id): Path<String>, body: Option<Json<StartBody>>) -> ApiResult<Run> {
-    let inputs = body.map(|b| b.0.inputs).unwrap_or_default();
-    Ok(Json(e.start_run(&id, StartRun::manual(inputs)).await?))
+    let b = body.map(|b| b.0).unwrap_or_default();
+    let model = b.model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    let req = StartRun { agent: b.agent, model, ..StartRun::manual(b.inputs) };
+    Ok(Json(e.start_run(&id, req).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentBody {
+    agent: Agent,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+/// Change the automation's AI tool (rewrites its `executor:` entry).
+pub async fn set_agent(State(e): State<Engine>, Path(id): Path<String>, Json(b): Json<AgentBody>) -> ApiResult<Value> {
+    let spec = e.set_automation_agent(&id, b.agent, b.model, b.effort).await?;
+    Ok(Json(json!({ "agent": spec.agent(), "model": spec.model(), "effort": spec.effort() })))
 }
 
 pub async fn health(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<HealthReport> {

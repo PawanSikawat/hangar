@@ -1,9 +1,14 @@
-//! Claude Code, headless (`claude -p`), confined to the run's capabilities.
+//! Claude Code, headless (`claude -p`), confined to the run's grants.
 //!
 //! - The prompt goes on stdin; guidelines and context go in the appended system prompt.
-//! - `--settings` carries the permission rules from [`crate::confinement`], and
-//!   `--setting-sources project` keeps the user's own allow-lists from widening them.
+//! - `--settings` carries permission rules and the sandbox built from the
+//!   [`Grants`], and `--setting-sources project` keeps the user's own
+//!   allow-lists from widening them.
 //! - `--permission-mode dontAsk` denies anything not pre-approved.
+//! - The OS sandbox (`sandbox.enabled`, no unsandboxed fallback) confines every
+//!   shell command: writes only to the workspace and write grants (read-only
+//!   grants are denied by the `Edit`/`Write` deny rules, which the sandbox also
+//!   applies), and network only to `sandbox.network.allowedDomains`.
 //! - `--json-schema` makes the final answer structured; it arrives as
 //!   `structured_output` on the stream's `result` event.
 
@@ -11,14 +16,64 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use hangar_core::spec::automation::ExecutorSpec;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::{ExecError, ExecOutput, ExecRequest, Executor, LineSink};
+use crate::confinement::{Grants, Network};
 use crate::process;
+
+/// Claude Code tools every run may use: reading, searching, planning, skills.
+/// File access is still limited to the run's directories.
+pub const ALWAYS_ALLOWED: &[&str] = &["Read", "Glob", "Grep", "TodoWrite", "Skill", "Edit", "Write"];
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClaudeExecutor;
+
+/// A shell program's permission rules (`Bash(gpg)`, `Bash(gpg *)`, or one per
+/// allowed subcommand prefix).
+fn bash_rules(name: &str, allow: &[String]) -> Vec<String> {
+    if allow.is_empty() {
+        vec![format!("Bash({name})"), format!("Bash({name} *)")]
+    } else {
+        allow.iter().map(|sub| format!("Bash({name} {sub} *)")).collect()
+    }
+}
+
+/// An absolute-path permission pattern (`//abs/path/**`).
+fn path_pattern(path: &Path) -> String {
+    format!("/{}/**", path.display())
+}
+
+/// The `--settings` JSON: permission rules and the sandbox.
+pub fn settings_json(g: &Grants) -> Value {
+    let mut allow: std::collections::BTreeSet<String> = ALWAYS_ALLOWED.iter().map(|t| (*t).to_string()).collect();
+    for p in &g.programs {
+        allow.extend(bash_rules(&p.name, &p.allow));
+    }
+    allow.extend(g.connector_tools.iter().cloned());
+    let domains: Vec<String> = match &g.network {
+        Network::Any => vec!["*".into()],
+        Network::Hosts(h) => h.iter().cloned().collect(),
+    };
+    for d in &domains {
+        allow.insert(format!("WebFetch(domain:{d})"));
+    }
+    let mut deny = std::collections::BTreeSet::new();
+    for p in g.read_only() {
+        deny.insert(format!("Edit({})", path_pattern(p)));
+        deny.insert(format!("Write({})", path_pattern(p)));
+    }
+    json!({
+        "permissions": { "allow": allow, "deny": deny },
+        "sandbox": {
+            "enabled": true,
+            "autoAllowBashIfSandboxed": false,
+            "allowUnsandboxedCommands": false,
+            "network": { "allowedDomains": domains },
+        },
+    })
+}
 
 /// The arguments for `claude`. Pure, so the confinement can be tested.
 pub fn build_args(req: &ExecRequest) -> Vec<String> {
@@ -45,8 +100,8 @@ pub fn build_args(req: &ExecRequest) -> Vec<String> {
         a.push(String::new());
     } else {
         a.push("--settings".into());
-        a.push(req.confinement.settings_json().to_string());
-        for d in &req.confinement.add_dirs {
+        a.push(settings_json(&req.grants).to_string());
+        for (d, _) in &req.grants.dirs {
             a.push("--add-dir".into());
             a.push(d.display().to_string());
         }
@@ -85,6 +140,11 @@ impl StreamState {
         };
         let text = r.get("result").and_then(Value::as_str).unwrap_or_default().to_string();
         let cost_usd = r.get("total_cost_usd").and_then(Value::as_f64);
+        let tokens = r.get("usage").and_then(|u| {
+            let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+            let total = n("input_tokens") + n("output_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
+            (total > 0).then_some(total)
+        });
         let denials = r
             .get("permission_denials")
             .and_then(Value::as_array)
@@ -97,16 +157,20 @@ impl StreamState {
             return Err(ExecError::Failed(format!("Claude stopped{turns}: {}{detail}", stop_reason(subtype))));
         }
         let structured = r.get("structured_output").filter(|v| !v.is_null()).cloned();
-        Ok(ExecOutput { structured, text, cost_usd, denials })
+        Ok(ExecOutput { structured, text, cost_usd, tokens, denials })
     }
 }
 
 #[async_trait]
 impl Executor for ClaudeExecutor {
+    fn needs_verification(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, req: ExecRequest, cancel: CancellationToken, mut on_line: LineSink) -> Result<ExecOutput, ExecError> {
-        let program = Path::new(&req.claude_binary);
-        let program = process::locate(program)
-            .ok_or_else(|| ExecError::Spawn(format!("`{}` was not found; install Claude Code", req.claude_binary)))?;
+        let program = Path::new(&req.binary);
+        let program =
+            process::locate(program).ok_or_else(|| ExecError::Spawn(format!("`{}` was not found; install Claude Code", req.binary)))?;
         let spec = process::Spec {
             program,
             args: build_args(&req),
@@ -145,24 +209,25 @@ fn stop_reason(subtype: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::confinement::Confinement;
+    use crate::confinement::Program;
+    use hangar_core::enums::PathAccess;
     use std::time::Duration;
 
     fn req() -> ExecRequest {
-        let mut c = Confinement::default();
-        c.allow.insert("Read".into());
-        c.add_dirs.push("/work".into());
+        let mut g = Grants::default();
+        g.programs.push(Program { name: "gpg".into(), allow: vec![] });
+        g.dirs.push(("/work".into(), PathAccess::Write));
         ExecRequest {
             run_id: "r".into(),
             workdir: "/tmp".into(),
             run_dir: "/tmp".into(),
             prompt: "p".into(),
             system_prompt: "sys".into(),
-            confinement: c,
+            grants: g,
             schema: serde_json::json!({"type": "object"}),
             timeout: Duration::from_secs(1),
             spec: ExecutorSpec::Claude { model: Some("sonnet".into()), effort: None, max_budget_usd: Some(2.5) },
-            claude_binary: "claude".into(),
+            binary: "claude".into(),
             env: Default::default(),
             no_tools: false,
         }
@@ -180,8 +245,32 @@ mod tests {
         assert_eq!(after(&a, "--add-dir"), Some("/work"));
         assert_eq!(after(&a, "--model"), Some("sonnet"));
         assert_eq!(after(&a, "--max-budget-usd"), Some("2.5"));
-        assert!(after(&a, "--settings").is_some_and(|s| s.contains("\"Read\"")));
+        assert!(after(&a, "--settings").is_some_and(|s| s.contains("\"Bash(gpg *)\"")));
         assert!(!a.contains(&"--tools".to_string()));
+    }
+
+    #[test]
+    fn grants_become_rules_and_a_sandbox() {
+        let mut g = Grants::default();
+        g.programs.push(Program { name: "gh".into(), allow: vec!["pr view".into()] });
+        g.dirs.push(("/ref".into(), PathAccess::Read));
+        g.dirs.push(("/work".into(), PathAccess::Write));
+        g.connector_tools.insert("mcp__gmail__search".into());
+        g.network = Network::Hosts(["pypi.org".to_string()].into());
+        let s = settings_json(&g);
+        let allow: Vec<&str> = s["permissions"]["allow"].as_array().expect("allow").iter().filter_map(Value::as_str).collect();
+        for rule in ["Read", "Edit", "Bash(gh pr view *)", "mcp__gmail__search", "WebFetch(domain:pypi.org)"] {
+            assert!(allow.contains(&rule), "missing {rule}: {allow:?}");
+        }
+        assert!(!allow.contains(&"Bash(gh *)"), "gh is limited to its subcommands");
+        assert_eq!(s["permissions"]["deny"], json!(["Edit(//ref/**)", "Write(//ref/**)"]));
+        assert_eq!(s["sandbox"]["enabled"], true);
+        assert_eq!(s["sandbox"]["allowUnsandboxedCommands"], false);
+        assert_eq!(s["sandbox"]["autoAllowBashIfSandboxed"], false);
+        assert_eq!(s["sandbox"]["network"]["allowedDomains"], json!(["pypi.org"]));
+        g.network = Network::Any;
+        assert_eq!(settings_json(&g)["sandbox"]["network"]["allowedDomains"], json!(["*"]));
+        assert_eq!(settings_json(&Grants::default())["sandbox"]["network"]["allowedDomains"], json!([]), "no hosts, no network");
     }
 
     #[test]
@@ -206,9 +295,10 @@ mod tests {
         let out = finish(&[
             r#"{"type":"system","subtype":"init"}"#,
             "not json",
-            r#"{"type":"result","subtype":"success","is_error":false,"result":"done","total_cost_usd":0.12,"structured_output":{"summary":"s"},"permission_denials":[{"tool_name":"Bash"}]}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"done","total_cost_usd":0.12,"usage":{"input_tokens":10,"output_tokens":5},"structured_output":{"summary":"s"},"permission_denials":[{"tool_name":"Bash"}]}"#,
         ])
         .expect("ok");
+        assert_eq!(out.tokens, Some(15));
         assert_eq!(out.structured, Some(serde_json::json!({"summary": "s"})));
         assert_eq!(out.cost_usd, Some(0.12));
         assert_eq!(out.denials, ["Bash"]);

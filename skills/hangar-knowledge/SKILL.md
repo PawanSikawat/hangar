@@ -29,7 +29,8 @@ Format facts come from the binary: `hangar docs knowledge`.
 
 ## Step 2: write it
 
-- `name`, `description`, and a `purpose` that says *when* an agent should
+- `name`, a `description` that says what the pack is for and where it helps
+  (Hangar writes one if you leave it out), and a `purpose` that says *when* an agent should
   consult it ("before giving an opinion on a design change").
 - `trust`: `high` for a source of truth (the code), `medium` for discussion,
   `low` for notes that may be wrong. Agents weigh it accordingly.

@@ -1,7 +1,11 @@
 # Hangar settings. Every field is optional; these are the defaults.
 listen: 127.0.0.1:7878
 max_concurrent_runs: 2
-claude_binary: claude
+default_agent: claude          # claude | codex | antigravity: automations without `executor:`, and triage
+# agents:                      # per AI tool: binary, default model and effort
+#   claude: { model: sonnet, effort: medium }
+#   codex: { model: gpt-6.2-sol }
+describe: auto                 # write missing descriptions with the default AI tool (or `off`)
 # triage_model: haiku
 notifications: true
 tick_secs: 15

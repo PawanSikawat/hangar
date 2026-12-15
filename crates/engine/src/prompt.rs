@@ -126,6 +126,14 @@ pub fn task_prompt(r: &Resolved<'_>, run: &Run, case: Option<&Case>, history: &[
                 );
             }
         }
+        if let Some(hangar_core::spec::automation::LifecycleSpec::Case(l)) = &spec.lifecycle {
+            let _ = writeln!(
+                s,
+                "\nOne case is {}. It is done when {}. If this run finds that true, set `case` in your result to `{{ \"done\": true, \"reason\": \"<one line>\" }}` and Hangar closes the case; otherwise `{{ \"done\": false, \"reason\": \"<what is still open>\" }}`.",
+                l.case.trim().trim_end_matches('.'),
+                l.done_when.trim().trim_end_matches('.')
+            );
+        }
     }
     if !spec.steps.is_empty() {
         s.push_str("\n## Steps\n");
@@ -198,7 +206,7 @@ mod tests {
         w("knowledge/repo/knowledge.yaml", "name: Repo\npurpose: How the code works.\nsources: [{ type: dir, path: /src }]\n");
         w(
             "automations/vote/automation.yaml",
-            "name: Vote\ndescription: Test RCs.\nguidelines: [voice]\nskills: [verify]\nknowledge: [repo]\nsteps:\n  - { title: Check sigs, instructions: \"Use gpg.\\nAll files.\" }\non_finding:\n  - { when: no issues, then: draft a +1 }\nrunbook: runbook.md\n",
+            "name: Vote\ndescription: Test RCs.\nguidelines: [voice]\nskills: [verify]\nknowledge: [repo]\nsteps:\n  - { title: Check sigs, instructions: \"Use gpg.\\nAll files.\" }\non_finding:\n  - { when: no issues, then: draft a +1 }\nrunbook: runbook.md\ntrigger: { type: event, source: { type: command, command: [cat, e.jsonl] } }\nlifecycle: { case: a vote thread, done_when: \"the [RESULT] mail arrives.\" }\n",
         );
         w("automations/vote/runbook.md", "The long runbook.");
         let reg = Registry::load(t.path());
@@ -221,6 +229,9 @@ mod tests {
             event: Some(serde_json::json!({"id": "m1", "title": "[VOTE] 1.0rc1"})),
             findings: vec![],
             cost_usd: None,
+            agent: None,
+            model: None,
+            tokens: None,
             created_at: Utc::now(),
             started_at: None,
             finished_at: None,
@@ -261,6 +272,7 @@ mod tests {
             status: hangar_core::enums::CaseStatus::Active,
             created_at: now,
             updated_at: now,
+            closed: None,
         };
         let current = run("r2", "");
         let history = vec![current.clone(), run("r1", "Verified; drafted +1.")];
@@ -280,5 +292,6 @@ mod tests {
             assert!(s.contains(needle), "missing {needle:?} in:\n{s}");
         }
         assert!(!s.contains("r2 ("), "the current run is not history");
+        assert!(s.contains("One case is a vote thread. It is done when the [RESULT] mail arrives. If this run finds that true"), "{s}");
     }
 }

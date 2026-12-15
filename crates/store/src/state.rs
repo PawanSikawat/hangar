@@ -123,4 +123,27 @@ impl Store {
         })
         .await
     }
+
+    /// A JSON value kept under `key` (for small records such as AI tool
+    /// verifications); `None` when unset.
+    pub async fn app_value(&self, key: &str) -> Result<Option<serde_json::Value>> {
+        let key = key.to_string();
+        self.call(move |c| {
+            let raw = c.query_row("SELECT value FROM app_state WHERE key = ?", [&key], |r| r.get::<_, String>(0)).optional()?;
+            Ok(raw.and_then(|v| serde_json::from_str(&v).ok()))
+        })
+        .await
+    }
+
+    pub async fn set_app_value(&self, key: &str, value: &serde_json::Value) -> Result<()> {
+        let (key, value) = (key.to_string(), value.to_string());
+        self.call(move |c| {
+            c.execute(
+                "INSERT INTO app_state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+            Ok(())
+        })
+        .await
+    }
 }

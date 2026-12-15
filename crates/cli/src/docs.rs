@@ -12,12 +12,13 @@ const DEFINITIONS: &str = include_str!("../../../docs/definitions.md");
 /// Topic → the `## ` heading of its section in the reference.
 const TOPICS: &[(&str, &str, &str)] = &[
     ("home", "", "the layout of a Hangar home and the rules every file follows"),
-    ("automation", "automation.yaml", "an automation: trigger, executor, steps, capabilities, permissions, health"),
+    ("automation", "automation.yaml", "an automation: trigger, AI tool, steps, capabilities, permissions, lifecycle, health"),
     ("connectors", "connectors.yaml", "services and the tools each access level grants"),
     ("actions", "actions.yaml", "outward actions an approved draft can carry out"),
     ("knowledge", "knowledge.yaml", "knowledge packs: sources, trust, refresh"),
     ("skills", "Skills and guidelines", "skills and guidelines (Markdown with front matter)"),
     ("guidelines", "Skills and guidelines", "skills and guidelines (Markdown with front matter)"),
+    ("descriptions", "Descriptions", "what every definition is for, and who writes it"),
     ("tags", "Tags", "tags on automations, skills, guidelines and knowledge"),
     ("settings", "hangar.yaml", "the app's settings"),
 ];
@@ -61,7 +62,7 @@ macro_rules! skills {
 }
 
 /// `(name, SKILL.md)` of every skill this binary ships.
-pub const SKILLS: &[(&str, &str)] = skills!["hangar-automation", "hangar-skill", "hangar-guideline", "hangar-knowledge"];
+pub const SKILLS: &[(&str, &str)] = skills!["hangar-design", "hangar-automation", "hangar-skill", "hangar-guideline", "hangar-knowledge"];
 
 /// The one-line description from a skill's front matter.
 pub fn skill_description(text: &str) -> String {
@@ -80,16 +81,36 @@ pub fn skill_description(text: &str) -> String {
 
 /// Write the skills into `dir` (`<dir>/<name>/SKILL.md`). An existing skill is
 /// replaced only with `force`. Returns `(name, written)` per skill.
+/// The file beside an installed `SKILL.md` that records what was installed, so
+/// an untouched copy can be updated while an edited one is kept.
+const INSTALLED_MARK: &str = ".hangar-installed";
+
+/// FNV-1a of a skill's text (stable across Rust versions; it is stored).
+fn text_hash(text: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
 pub fn install_skills(dir: &Path, force: bool) -> Result<Vec<(&'static str, bool)>> {
     let mut out = Vec::new();
     for (name, text) in SKILLS {
-        let path = dir.join(name).join("SKILL.md");
-        if path.exists() && !force && std::fs::read_to_string(&path).is_ok_and(|t| t != *text) {
-            out.push((*name, false));
-            continue;
+        let folder = dir.join(name);
+        let path = folder.join("SKILL.md");
+        if let (Ok(now), false) = (std::fs::read_to_string(&path), force) {
+            let installed = std::fs::read_to_string(folder.join(INSTALLED_MARK)).ok();
+            let untouched = now == *text || installed.is_some_and(|h| h.trim() == text_hash(&now));
+            if !untouched {
+                out.push((*name, false));
+                continue;
+            }
         }
-        std::fs::create_dir_all(path.parent().context("a skill has a folder")?)?;
+        std::fs::create_dir_all(&folder)?;
         std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
+        std::fs::write(folder.join(INSTALLED_MARK), format!("{}\n", text_hash(text)))?;
         out.push((*name, true));
     }
     Ok(out)
@@ -110,6 +131,25 @@ mod tests {
             }
         }
         assert!(section(Some("nope")).is_err());
+    }
+
+    #[test]
+    fn untouched_installs_are_updated_and_edited_ones_kept() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let first = install_skills(t.path(), false).expect("installs");
+        assert!(first.iter().all(|(_, w)| *w));
+        let (name, text) = SKILLS[0];
+        let path = t.path().join(name).join("SKILL.md");
+        // An older version that Hangar installed (recorded): updated.
+        std::fs::write(&path, "old text").expect("write");
+        std::fs::write(t.path().join(name).join(INSTALLED_MARK), text_hash("old text")).expect("mark");
+        assert!(install_skills(t.path(), false).expect("installs").iter().all(|(_, w)| *w));
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), text);
+        // Edited by the user: kept unless forced.
+        std::fs::write(&path, "my edits").expect("write");
+        let again = install_skills(t.path(), false).expect("installs");
+        assert!(again.iter().any(|(n, w)| *n == name && !*w));
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "my edits");
     }
 
     #[test]

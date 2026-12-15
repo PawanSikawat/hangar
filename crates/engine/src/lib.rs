@@ -13,9 +13,13 @@
 //! | [`health`] | health checks derived from definitions |
 //! | [`overview`] | the counts the overview and sidebar show |
 
+pub mod agents;
 pub mod bus;
+pub mod cases;
+pub mod catalog;
 pub mod confinement;
 pub mod definitions;
+pub mod describe;
 pub mod drafts;
 mod engine;
 pub mod error;

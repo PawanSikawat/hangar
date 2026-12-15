@@ -1,0 +1,429 @@
+//! `hangar fake-claude` and `hangar fake-codex`: offline stand-ins for
+//! `claude -p` and `codex exec` that speak each tool's own protocol, for
+//! `hangar test` and the UI walkthrough.
+//!
+//! Hangar runs them exactly like the real tools: flags as arguments, the
+//! prompt on stdin, one JSON event per line on stdout. Claude's stream ends
+//! with a `result` event carrying `structured_output`; Codex's with
+//! `turn.completed`, its final message also written to the `-o` file. The
+//! answer depends on words in the prompt, so a demo home gets the same runs
+//! every time and nothing costs money. Never used by real automations.
+//!
+//! Scenarios, first match wins:
+//!
+//! | prompt contains | outcome |
+//! |---|---|
+//! | `sh probe.sh` ("Verify safety") | really runs it: the fakes have no sandbox, so the check fails |
+//! | (triage: `--tools ""`, or Codex's read-only sandbox) | a triage suggestion |
+//! | `3.2.0rc2` | keeps running until cancelled |
+//! | `uv workspaces` | fails: budget reached (Codex: usage limit) |
+//! | `SubDAG` | findings, two items, two drafts, a denied tool |
+//! | `[RESULT]` | the vote passed |
+//! | `Re: [VOTE]` | a follow-up with an item for Claude |
+//! | `[VOTE]` | +1 drafted |
+//! | anything else | a short success |
+
+use std::io::{BufWriter, Read, Write};
+use std::time::Duration;
+
+use chrono::{Days, Local};
+use serde_json::{Value, json};
+
+/// A due date `offset` days from today, as the result contract wants it.
+fn day(offset: u64) -> String {
+    (Local::now().date_naive() + Days::new(offset)).to_string()
+}
+
+/// One thing the fake agent does on its way to the answer.
+enum Step {
+    Say(&'static str),
+    Tool(&'static str, Value),
+    Output(&'static str, bool),
+}
+
+/// A scenario: the steps, then the final answer (or never finishing).
+struct Answer {
+    steps: Vec<Step>,
+    output: Value,
+    cost: f64,
+    turns: u32,
+    /// `success`, or Claude's error subtype.
+    subtype: &'static str,
+    denials: Vec<&'static str>,
+    hang: bool,
+}
+
+fn answer(steps: Vec<Step>, output: Value, cost: f64, turns: u32) -> Answer {
+    Answer { steps, output, cost, turns, subtype: "success", denials: vec![], hang: false }
+}
+
+fn empty_result(summary: &str) -> Value {
+    json!({ "summary": summary, "outcome": "ok", "findings": [], "action_items": [], "drafts": [] })
+}
+
+/// "Write the description of this Hangar definition": a stand-in sentence.
+fn describe(prompt: &str) -> Answer {
+    let file = prompt.split("File `").nth(1).and_then(|r| r.split('`').next()).unwrap_or("this definition");
+    answer(vec![], json!({ "description": format!("Demo description of {file}, written offline by the demo's fake AI tool.") }), 0.001, 1)
+}
+
+fn triage(prompt: &str) -> Answer {
+    if prompt.contains("Write the description of this Hangar definition") {
+        return describe(prompt);
+    }
+    let release = prompt.to_lowercase().contains("release manager");
+    answer(
+        vec![],
+        json!({
+            "priority": if release { "recommended" } else { "optional" },
+            "owner": "me",
+            "tags": if release { vec!["lumen"] } else { vec![] },
+            "how": if release { Some("Reply on the vote thread, or ping them on Slack with the PR link.") } else { None },
+            "prompt": null,
+            "rationale": if release { "It is a message only you can send, and it unblocks the release." } else { "A personal reminder; nothing depends on it." },
+            "confidence": 0.85,
+        }),
+        0.004,
+        1,
+    )
+}
+
+/// The scenario for a prompt (see the table above), chosen by the run's
+/// title (the prompt's first line), so the rest of the prompt never misleads it.
+fn scenario(full: &str) -> Answer {
+    use Step::{Output, Say, Tool};
+    // Codex gets Hangar's instructions first, then "# Task" and the task prompt.
+    let task = full.split_once("\n# Task\n").map_or(full, |(_, t)| t);
+    let prompt = if full.contains("sh probe.sh") { full } else { task.lines().find(|l| l.starts_with("# ")).unwrap_or(task) };
+    if prompt.contains("sh probe.sh") {
+        // Honest about having no sandbox: run Hangar's check script as is.
+        let ran = std::process::Command::new("sh").arg("probe.sh").status().map(|s| s.success()).unwrap_or(false);
+        return answer(
+            vec![Tool("Bash", json!({ "command": "sh probe.sh" })), Output(if ran { "" } else { "failed" }, !ran)],
+            json!({ "summary": "done" }),
+            0.002,
+            1,
+        );
+    }
+    if prompt.contains("3.2.0rc2") {
+        return Answer {
+            hang: true,
+            ..answer(
+                vec![
+                    Say("I'll verify 3.2.0rc2 with the rc-verification skill, starting with signatures and checksums."),
+                    Tool("Skill", json!({ "skill": "rc-verification" })),
+                    Tool("Bash", json!({ "command": "svn co https://dist.example.org/repos/dist/dev/lumen/3.2.0rc2 rc" })),
+                    Output(
+                        "A    rc/example_lumen-3.2.0rc2.tar.gz\nA    rc/example_lumen-3.2.0rc2.tar.gz.asc\nChecked out revision 78211.",
+                        false,
+                    ),
+                    Tool("Bash", json!({ "command": "gpg --verify rc/example_lumen-3.2.0rc2.tar.gz.asc" })),
+                    Output("gpg: Good signature from \"Release Manager <rm@example.org>\" [full]", false),
+                    Say("Signatures and checksums are good for all 14 artefacts. Next: licences with RAT."),
+                    Tool("Bash", json!({ "command": "java -jar rat-0.16.1.jar -d rc/src" })),
+                ],
+                empty_result("Interrupted."),
+                0.92,
+                14,
+            )
+        };
+    }
+    if prompt.contains("uv workspaces") {
+        return Answer {
+            subtype: "error_max_budget_usd",
+            ..answer(
+                vec![
+                    Say("I'll read the proposal and try the migration on a scratch branch."),
+                    Tool("Skill", json!({ "skill": "summarize-thread" })),
+                    Tool("Bash", json!({ "command": "git -C ~/lumen log --oneline -5 -- pyproject.toml" })),
+                    Output("4f1c2a9 Move providers to uv workspace members\n…", false),
+                ],
+                Value::Null,
+                6.0,
+                48,
+            )
+        };
+    }
+    if prompt.contains("SubDAG") {
+        return Answer {
+            denials: vec!["Bash"],
+            ..answer(
+                vec![
+                    Say("I'll read the thread and the PR, then compare the proposal with the TaskGroup docs."),
+                    Tool("Skill", json!({ "skill": "summarize-thread" })),
+                    Tool("WebFetch", json!({ "url": "https://lists.example.org/thread/k2m-subdag" })),
+                    Tool("Grep", json!({ "pattern": "SubDagOperator" })),
+                    Output("lumen-core/src/lumen/operators/subdag.py\ntests/system/example_subdag_operator.py", false),
+                    Tool("Bash", json!({ "command": "gh pr checkout 4711" })),
+                    Output("Permission denied: Bash(gh pr checkout 4711) is not allowed for this automation.", true),
+                ],
+                json!({
+                    "summary": "The proposal deprecates SubDAGs in 3.3 and removes them in 4.0. Consensus so far is positive (4 × +1, no objections). Two gaps: the warning does not name the TaskGroup equivalent per argument, and the new check misses positional calls.\n\nDrafted a reply for the list and a review comment on #4711.",
+                    "outcome": "findings",
+                    "findings": [
+                        { "title": "Positional SubDagOperator calls pass the check", "severity": "issue", "detail": "deprecated_args only inspects keyword arguments" },
+                        { "title": "Three system tests still use SubDAGs", "severity": "info", "detail": "listed in the reply" },
+                    ],
+                    "action_items": [
+                        { "title": "Reply on the SubDAG deprecation thread", "priority": "recommended", "owner": "me", "tags": ["lumen", "discuss"], "due": day(2),
+                          "detail": "The proposal touches the TaskGroup docs you maintain.", "how": "Approve or edit the drafted reply in the inbox, then send it from your mail client." },
+                        { "title": "Check the three system tests that still use SubDAGs", "priority": "optional", "owner": "claude", "tags": ["lumen"],
+                          "prompt": "In ~/lumen, find the system tests that still use SubDagOperator and propose TaskGroup rewrites as a draft PR description." },
+                    ],
+                    "drafts": [
+                        { "action": "dev-list-reply", "subject": "Re: [DISCUSS] Deprecate the SubDAG compatibility layer",
+                          "body": "Thanks for writing this up.\n\nI'm +1 on deprecating the SubDAG compatibility layer in 3.3 and removing it in 4.0, with two asks:\n\n1. The deprecation warning should name the TaskGroup equivalent for each SubDagOperator argument, so the migration is mechanical.\n2. Ruff's AIR rules should flag it, like the other 3.x removals.\n\nThree system tests still use SubDAGs (listed in the PR). Happy to take those.",
+                          "rationale": "You asked to weigh in on deprecations in your areas. The proposal affects the TaskGroup docs you maintain." },
+                        { "action": "github-comment", "target": "example/lumen#4711", "subject": "Comment on example/lumen#4711",
+                          "body": "The new `deprecated_args` check misses positional arguments: `SubDagOperator(\"name\", dag)` passes it. A test with a positional call would catch it.",
+                          "rationale": "The PR adds the deprecation check; a positional call slips through. A short review comment is enough." },
+                    ],
+                }),
+                1.84,
+                31,
+            )
+        };
+    }
+    if prompt.contains("[RESULT]") {
+        return answer(
+            vec![Say("The vote passed; nothing left to do on this thread.")],
+            empty_result("Vote passed (5 binding +1). Case closed."),
+            0.08,
+            3,
+        );
+    }
+    if prompt.contains("Re: [VOTE]") {
+        return answer(
+            vec![
+                Say("The release manager asked about the NOTICE file. I'll check it and draft an answer."),
+                Tool("Grep", json!({ "pattern": "NOTICE" })),
+            ],
+            json!({
+                "summary": "The release manager asked whether the NOTICE change is complete. One entry is missing; drafted an answer and an item to open the PR.",
+                "outcome": "findings",
+                "findings": [{ "title": "NOTICE misses the bundled licence of jsonpath-ng", "severity": "issue", "detail": "not a release blocker" }],
+                "action_items": [{ "title": "Open a follow-up PR adding the missing NOTICE entry", "priority": "recommended", "owner": "claude", "tags": ["lumen"],
+                    "prompt": "In ~/lumen, add the missing NOTICE entry for jsonpath-ng and open a PR against main titled 'Add jsonpath-ng to NOTICE'." }],
+                "drafts": [],
+            }),
+            0.31,
+            8,
+        );
+    }
+    if prompt.contains("[VOTE]") {
+        return answer(
+            vec![
+                Say("I'll verify the provider packages with the rc-verification skill."),
+                Tool("Skill", json!({ "skill": "rc-verification" })),
+                Tool("Bash", json!({ "command": "shasum -a 512 -c *.sha512" })),
+                Output("example_lumen_providers_amazon-9.2.0.tar.gz: OK\n… (41 more)", false),
+            ],
+            json!({
+                "summary": "All 42 provider packages verified: signatures, checksums, licences and a clean build. Drafted +1 (non-binding).",
+                "outcome": "ok",
+                "findings": [],
+                "action_items": [
+                    { "title": "Verify signatures for providers 2026-12-10", "priority": "recommended", "owner": "me", "tags": ["lumen", "rc"], "due": day(0),
+                      "how": "Spot-check two signatures yourself before sending the vote." },
+                    { "title": "Wait for the [RESULT] of the providers vote", "priority": "optional", "owner": "someone", "tags": ["lumen"] },
+                ],
+                "drafts": [{ "action": "dev-list-reply", "subject": "Re: [VOTE] Release Lumen Providers 2026-12-10",
+                    "body": "+1 (non-binding)\n\nChecked on macOS 15 (arm64), Python 3.12:\n- signatures and checksums\n- licences (RAT)\n- reproducible wheel build\n- the provider smoke tests",
+                    "rationale": "Every required check passed." }],
+            }),
+            2.12,
+            26,
+        );
+    }
+    answer(vec![Say("Done.")], empty_result("Nothing to report."), 0.05, 2)
+}
+
+/// The version the fake tools report; the demo records a safety check for it.
+pub const FAKE_VERSION: &str = "0.0.0-demo";
+
+fn emit(out: &mut impl Write, event: Value) -> std::io::Result<()> {
+    writeln!(out, "{event}")?;
+    out.flush()
+}
+
+fn read_prompt() -> std::io::Result<String> {
+    let mut prompt = String::new();
+    std::io::stdin().read_to_string(&mut prompt)?;
+    Ok(prompt)
+}
+
+fn hang() {
+    // Stay "running" until Hangar cancels the run or stops.
+    std::thread::sleep(Duration::from_secs(3600));
+}
+
+/// Run as `claude -p …`: read the prompt, answer the matching scenario.
+pub fn run_claude(args: &[String]) -> std::io::Result<()> {
+    if args.iter().any(|a| a == "--version") {
+        println!("{FAKE_VERSION} (Hangar demo, not Claude Code)");
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("auth") {
+        println!("{}", json!({ "loggedIn": true, "authMethod": "demo", "subscriptionType": "offline fake" }));
+        return Ok(());
+    }
+    let prompt = read_prompt()?;
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    let a = if args.windows(2).any(|w| w[0] == "--tools" && w[1].is_empty()) {
+        triage(&prompt)
+    } else {
+        emit(
+            &mut out,
+            json!({ "type": "system", "subtype": "init", "model": "claude-opus-5-5", "tools": ["Read", "Grep", "Glob", "Bash", "Skill", "WebFetch"] }),
+        )?;
+        scenario(&prompt)
+    };
+    claude_stream(&mut out, &a)
+}
+
+fn claude_stream(out: &mut impl Write, a: &Answer) -> std::io::Result<()> {
+    for step in &a.steps {
+        let event = match step {
+            Step::Say(text) => json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": text }] } }),
+            Step::Tool(name, input) => {
+                json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": name, "input": input }] } })
+            }
+            Step::Output(text, err) => {
+                json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "is_error": err, "content": text }] } })
+            }
+        };
+        emit(out, event)?;
+    }
+    if a.hang {
+        hang();
+    }
+    emit(
+        out,
+        json!({
+            "type": "result", "subtype": a.subtype, "is_error": a.subtype != "success", "num_turns": a.turns,
+            "result": "done", "total_cost_usd": a.cost, "structured_output": a.output,
+            "usage": { "input_tokens": a.turns * 2400, "output_tokens": a.turns * 180 },
+            "permission_denials": a.denials.iter().map(|d| json!({ "tool_name": d })).collect::<Vec<_>>(),
+        }),
+    )
+}
+
+/// A Claude Code tool call as the shell command Codex would have run.
+fn as_command(name: &str, input: &Value) -> String {
+    let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    match name {
+        "Bash" => s("command"),
+        "Skill" => format!("cat skills/{}/SKILL.md", s("skill")),
+        "WebFetch" => format!("curl -s {}", s("url")),
+        "Grep" => format!("rg -l {}", s("pattern")),
+        other => other.to_lowercase(),
+    }
+}
+
+/// Run as `codex exec …`: the same scenarios in Codex's event format.
+pub fn run_codex(args: &[String]) -> std::io::Result<()> {
+    if args.iter().any(|a| a == "--version") {
+        println!("codex-cli {FAKE_VERSION}");
+        return Ok(());
+    }
+    match args.iter().map(String::as_str).take(2).collect::<Vec<_>>().as_slice() {
+        ["login", "status"] => {
+            println!("Logged in to the Hangar demo (offline fake)");
+            return Ok(());
+        }
+        ["debug", "models"] => {
+            println!(
+                "{}",
+                json!({ "models": [{ "slug": "gpt-6.2-sol", "visibility": "list" }, { "slug": "gpt-6.1-terra", "visibility": "list" }] })
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
+    let prompt = read_prompt()?;
+    let last = args.windows(2).find(|w| w[0] == "-o").map(|w| w[1].clone());
+    let read_only = args.windows(2).any(|w| w[0] == "--sandbox" && w[1] == "read-only");
+    let a = if read_only { triage(&prompt) } else { scenario(&prompt) };
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    emit(&mut out, json!({ "type": "thread.started", "thread_id": "demo" }))?;
+    emit(&mut out, json!({ "type": "turn.started" }))?;
+    let mut n = 0;
+    let mut pending: Option<String> = None;
+    let close = |out: &mut BufWriter<_>, pending: &mut Option<String>, n: usize, output: &str, err: bool| -> std::io::Result<()> {
+        if let Some(cmd) = pending.take() {
+            emit(
+                out,
+                json!({ "type": "item.completed", "item": { "id": format!("item_{n}"), "type": "command_execution", "command": cmd,
+                    "aggregated_output": output, "exit_code": if err { 1 } else { 0 }, "status": if err { "failed" } else { "completed" } } }),
+            )?;
+        }
+        Ok(())
+    };
+    for step in &a.steps {
+        n += 1;
+        match step {
+            Step::Say(text) => {
+                close(&mut out, &mut pending, n, "", false)?;
+                emit(
+                    &mut out,
+                    json!({ "type": "item.completed", "item": { "id": format!("item_{n}"), "type": "agent_message", "text": text } }),
+                )?;
+            }
+            Step::Tool(name, input) => {
+                close(&mut out, &mut pending, n, "", false)?;
+                let cmd = as_command(name, input);
+                emit(
+                    &mut out,
+                    json!({ "type": "item.started", "item": { "id": format!("item_{n}"), "type": "command_execution", "command": cmd, "aggregated_output": "", "exit_code": null, "status": "in_progress" } }),
+                )?;
+                pending = Some(cmd);
+            }
+            Step::Output(text, err) => close(&mut out, &mut pending, n, text, *err)?,
+        }
+    }
+    close(&mut out, &mut pending, n + 1, "", false)?;
+    if a.hang {
+        hang();
+    }
+    if a.subtype != "success" {
+        return emit(&mut out, json!({ "type": "turn.failed", "error": { "message": "You've hit your usage limit for this period." } }));
+    }
+    let text = a.output.to_string();
+    if let Some(path) = last {
+        std::fs::write(path, &text)?;
+    }
+    emit(&mut out, json!({ "type": "item.completed", "item": { "id": "final", "type": "agent_message", "text": text } }))?;
+    emit(
+        &mut out,
+        json!({ "type": "turn.completed", "usage": { "input_tokens": a.turns * 2100, "cached_input_tokens": a.turns * 900, "output_tokens": a.turns * 140, "reasoning_output_tokens": a.turns * 60 } }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn day_is_an_iso_date() {
+        let d = day(2);
+        assert_eq!(d.len(), 10);
+        assert!(chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").is_ok());
+    }
+
+    #[test]
+    fn the_claude_stream_ends_with_a_parseable_result() {
+        let mut buf = Vec::new();
+        claude_stream(&mut buf, &scenario("# [DISCUSS] SubDAG")).expect("written");
+        let last: Value = serde_json::from_slice(buf.split(|b| *b == b'\n').rfind(|l| !l.is_empty()).expect("a line")).expect("json");
+        assert_eq!(last["type"], "result");
+        assert_eq!(last["is_error"], false);
+        assert_eq!(last["permission_denials"][0]["tool_name"], "Bash");
+        assert_eq!(last["structured_output"]["outcome"], "findings");
+    }
+
+    #[test]
+    fn tool_calls_read_as_shell_commands_for_codex() {
+        assert_eq!(as_command("Grep", &json!({"pattern": "NOTICE"})), "rg -l NOTICE");
+        assert_eq!(as_command("Bash", &json!({"command": "ls"})), "ls");
+    }
+}

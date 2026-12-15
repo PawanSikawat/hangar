@@ -3,7 +3,7 @@
 
 mod demo;
 mod docs;
-mod fake_claude;
+mod fake_agent;
 mod starter;
 
 use std::net::SocketAddr;
@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use hangar_core::enums::CheckStatus;
+use hangar_core::enums::{Agent, CheckStatus};
 use hangar_engine::Engine;
 use hangar_engine::runner::StartRun;
 use serde_json::{Map, Value};
@@ -42,6 +42,20 @@ enum Command {
     Init,
     /// Validate the definitions and run every health check.
     Check,
+    /// Show the AI tools and what each enforces; with a tool, run its safety
+    /// check (one short run in a scratch folder, about a cent).
+    Verify {
+        /// claude, codex or antigravity.
+        #[arg(value_parser = parse_agent)]
+        tool: Option<Agent>,
+    },
+    /// List every automation, skill, guideline and knowledge pack with what it
+    /// is for, to see what can be reused.
+    Catalog {
+        /// Print JSON (for AI tools and scripts).
+        #[arg(long)]
+        json: bool,
+    },
     /// Run one automation in the foreground and print its result.
     Run {
         automation: String,
@@ -81,6 +95,12 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// The demo's offline stand-in for `codex exec` (used by `hangar test`).
+    #[command(hide = true)]
+    FakeCodex {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -96,6 +116,10 @@ enum SkillsCommand {
         #[arg(long)]
         force: bool,
     },
+}
+
+fn parse_agent(s: &str) -> Result<Agent, String> {
+    s.parse().map_err(|e: hangar_core::UnknownVariant| e.to_string())
 }
 
 fn parse_input(s: &str) -> Result<(String, String), String> {
@@ -114,16 +138,19 @@ async fn main() -> Result<()> {
         Command::Serve { listen, open } => serve(home, listen, open).await,
         Command::Init => init(&home),
         Command::Check => check(home).await,
+        Command::Verify { tool } => verify(home, tool).await,
+        Command::Catalog { json } => catalog(home, json).await,
         Command::Run { automation, inputs } => run(home, &automation, inputs).await,
         Command::Test { dir, listen, no_open, no_serve } => test(dir, listen, !no_open, !no_serve).await,
         Command::Docs { topic } => print_docs(topic.as_deref()),
         Command::Skills { command } => skills(command),
-        Command::FakeClaude { args } => Ok(fake_claude::run(&args)?),
+        Command::FakeClaude { args } => Ok(fake_agent::run_claude(&args)?),
+        Command::FakeCodex { args } => Ok(fake_agent::run_codex(&args)?),
     }
 }
 
 async fn serve(home: PathBuf, listen: Option<SocketAddr>, open: bool) -> Result<()> {
-    let engine = Engine::builder(&home).build().with_context(|| format!("cannot open {}", home.display()))?;
+    let engine = Engine::builder(&home).auto_describe(true).build().with_context(|| format!("cannot open {}", home.display()))?;
     let addr = match listen {
         Some(a) => a,
         None => engine.registry().settings.listen.parse().context("`listen` in hangar.yaml is not a valid address")?,
@@ -146,6 +173,7 @@ async fn start(engine: Engine, addr: SocketAddr, open: bool) -> Result<()> {
         tracing::warn!("{}: {}", p.file, p.message);
     }
     engine.spawn_scheduler();
+    engine.describe_in_background();
     let checker = engine.clone();
     tokio::spawn(async move {
         checker.health_all().await;
@@ -175,7 +203,7 @@ async fn test(dir: Option<PathBuf>, listen: SocketAddr, open: bool, serve: bool)
     };
     let exe = std::env::current_exe().context("cannot find this hangar binary")?;
     demo::write_home(&dir, &exe, listen)?;
-    let engine = Engine::builder(&dir).build().with_context(|| format!("cannot open {}", dir.display()))?;
+    let engine = Engine::builder(&dir).auto_describe(serve).build().with_context(|| format!("cannot open {}", dir.display()))?;
     println!("Seeding the demo…");
     let seeded = demo::seed(&engine, serve).await?;
     print!("{}", demo::summary(&dir, &seeded));
@@ -277,6 +305,97 @@ async fn check(home: PathBuf) -> Result<()> {
     if worst == CheckStatus::Fail || !reg.problems.is_empty() {
         std::process::exit(1);
     }
+    Ok(())
+}
+
+async fn catalog(home: PathBuf, json: bool) -> Result<()> {
+    let engine = Engine::builder(&home).build()?;
+    let entries = engine.catalog().await;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+        return Ok(());
+    }
+    let mut kind = "";
+    for e in &entries {
+        if e.kind != kind {
+            kind = e.kind;
+            let heading = match kind {
+                "automation" => "Automations",
+                "skill" => "Skills",
+                "guideline" => "Guidelines",
+                _ => "Knowledge packs",
+            };
+            println!("\n{heading}");
+        }
+        let id = match &e.automation {
+            Some(a) => format!("{} (local to {a})", e.id),
+            None => e.id.clone(),
+        };
+        let desc = if e.description.is_empty() { "(no description yet)" } else { e.description.as_str() };
+        println!("  {id}: {desc}");
+        let mut facts: Vec<String> = Vec::new();
+        if let (Some(t), Some(a)) = (e.trigger, &e.agent) {
+            facts.push(format!("{t} · {a}"));
+        }
+        if let Some(l) = &e.lifecycle {
+            facts.push(format!("lifecycle: {l}"));
+        }
+        if !e.used_by.is_empty() && e.automation.is_none() {
+            facts.push(format!("used by {}", e.used_by.join(", ")));
+        }
+        if !e.tags.is_empty() {
+            facts.push(e.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" "));
+        }
+        if !facts.is_empty() {
+            println!("      {}", facts.join(" · "));
+        }
+    }
+    Ok(())
+}
+
+async fn verify(home: PathBuf, tool: Option<Agent>) -> Result<()> {
+    let engine = Engine::builder(&home).build()?;
+    if let Some(agent) = tool {
+        println!("Verifying {} (one short run in {}) …", agent.name(), home.join("state/verify").join(agent.as_str()).display());
+        let v = engine.verify_agent(agent).await?;
+        for c in &v.checks {
+            let mark = match c.status {
+                CheckStatus::Pass => "✓",
+                CheckStatus::Skip => "–",
+                CheckStatus::Warn => "!",
+                CheckStatus::Fail => "✗",
+            };
+            println!("  {mark} {}: {}", c.label, c.detail);
+        }
+        println!(
+            "{} {}: {}",
+            agent.name(),
+            v.version,
+            if v.passed { "passed" } else { "FAILED; Hangar will not run it until this passes" }
+        );
+        if !v.passed {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    for s in engine.agent_statuses(true).await {
+        let default = if s.default { " (default)" } else { "" };
+        let version = s.info.version.as_deref().unwrap_or("-");
+        println!("\n{}{default}: {} · version {version}", s.name, s.status.replace('_', " "));
+        if let Some(p) = &s.problem {
+            println!("  {p}");
+        }
+        for r in &s.enforce {
+            let mark = match r.status {
+                CheckStatus::Pass => "✓",
+                CheckStatus::Skip => "–",
+                CheckStatus::Warn => "!",
+                CheckStatus::Fail => "✗",
+            };
+            println!("  {mark} {}: {}", r.label, r.how);
+        }
+    }
+    println!("\nRun `hangar verify <tool>` to check one on this machine.");
     Ok(())
 }
 

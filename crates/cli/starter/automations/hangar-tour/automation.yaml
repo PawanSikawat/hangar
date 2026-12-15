@@ -1,0 +1,36 @@
+name: Hangar tour
+description: Try Hangar end to end on your own home. An AI tool reads your definitions (read-only), suggests tags for anything untagged and drafts a short note to self, so you see a run, items and a draft without risk.
+tags: [example]
+trigger: { type: manual }
+# No executor: it runs on your default AI tool (hangar.yaml `default_agent`).
+timeout_secs: 600
+inputs:
+  - { name: focus, default: everything, description: "What to look at: everything, skills, guidelines, knowledge or automations" }
+steps:
+  - title: Read the definitions
+    instructions: |
+      The Hangar home is two folders up from this automation ($HANGAR_AUTOMATION_DIR/../..).
+      Read only automations/*/automation.yaml, skills/*/SKILL.md, guidelines/*.md and
+      knowledge/*/knowledge.yaml there (never state/ or runs/). An automation can also keep
+      local skills and guidelines in its own folder. List files with `find` or `ls`, and respect
+      the `focus` input.
+  - title: Suggest tags
+    instructions: |
+      For each definition with no `tags`, propose one optional action item owned by claude:
+      title "Tag <kind> <id>", the 1-3 tags you suggest and why in `detail`, and a `prompt`
+      a person can paste. At most 4 such items.
+  - title: Note to self
+    instructions: Propose one `note-to-self` draft with a 3-5 line summary of what is in this Hangar home.
+guidelines: [public-voice]
+capabilities:
+  paths:
+    ../../automations: read
+    ../../skills: read
+    ../../guidelines: read
+    ../../knowledge: read
+permissions:
+  default: never
+  note-to-self: approve
+on_finding:
+  - { when: a definition fails to parse or links something missing, then: "a recommended item for me, naming the file and the problem" }
+lifecycle: single

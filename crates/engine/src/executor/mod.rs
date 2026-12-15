@@ -1,12 +1,20 @@
 //! Executors carry out a run (or a triage) and return structured output.
 //!
-//! An executor is chosen by the automation's `executor.type`. New kinds plug in
-//! by implementing [`Executor`] and registering under their type name in
-//! [`Executors`].
+//! An executor is chosen by the automation's `executor.type` (or a run's "Run
+//! with" choice). New kinds plug in by implementing [`Executor`] and
+//! registering under their type name in [`Executors`].
+//!
+//! The AI tools (Claude Code, Codex, Antigravity) each turn the same
+//! [`Grants`] plan into their own controls, and write their transcript in one
+//! shape (Claude Code's `stream-json` lines, see [`transcript`]) with the tool's
+//! own output kept beside it in `transcript.raw.jsonl`.
 
+mod antigravity;
 mod claude;
+mod codex;
 mod command;
 mod scripted;
+pub mod transcript;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
@@ -19,11 +27,13 @@ use hangar_core::spec::automation::ExecutorSpec;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-pub use claude::{ClaudeExecutor, build_args as claude_args};
+pub use antigravity::{AntigravityExecutor, build_args as antigravity_args, settings_json as antigravity_settings};
+pub use claude::{ClaudeExecutor, build_args as claude_args, settings_json as claude_settings};
+pub use codex::{CodexExecutor, build_args as codex_args};
 pub use command::CommandExecutor;
 pub use scripted::ScriptedExecutor;
 
-use crate::confinement::Confinement;
+use crate::confinement::Grants;
 
 /// Everything an executor needs for one job.
 #[derive(Debug, Clone)]
@@ -35,12 +45,14 @@ pub struct ExecRequest {
     pub run_dir: PathBuf,
     pub prompt: String,
     pub system_prompt: String,
-    pub confinement: Confinement,
+    pub grants: Grants,
     /// JSON Schema the structured output must match.
     pub schema: Value,
     pub timeout: Duration,
+    /// The executor with its model and effort filled from `hangar.yaml`.
     pub spec: ExecutorSpec,
-    pub claude_binary: String,
+    /// The AI tool's program (unused by the command executor).
+    pub binary: String,
     pub env: BTreeMap<String, String>,
     /// No tools at all (triage only reasons over the text it is given).
     pub no_tools: bool,
@@ -54,6 +66,8 @@ pub struct ExecOutput {
     /// Free text (the final message, or program output).
     pub text: String,
     pub cost_usd: Option<f64>,
+    /// Input + output tokens, for tools that report usage rather than cost.
+    pub tokens: Option<u64>,
     /// Tools the agent tried to use but was not allowed to.
     pub denials: Vec<String>,
 }
@@ -76,6 +90,12 @@ pub type LineSink = Box<dyn FnMut(&str) + Send>;
 #[async_trait]
 pub trait Executor: Send + Sync + Debug {
     async fn execute(&self, req: ExecRequest, cancel: CancellationToken, on_line: LineSink) -> Result<ExecOutput, ExecError>;
+
+    /// Whether a run may start only after this tool's current version passed
+    /// "Verify safety" (true for the real AI tools).
+    fn needs_verification(&self) -> bool {
+        false
+    }
 }
 
 /// Executors by type name.
@@ -88,6 +108,8 @@ impl Default for Executors {
     fn default() -> Self {
         let mut by_kind: HashMap<String, Arc<dyn Executor>> = HashMap::new();
         by_kind.insert("claude".into(), Arc::new(ClaudeExecutor));
+        by_kind.insert("codex".into(), Arc::new(CodexExecutor));
+        by_kind.insert("antigravity".into(), Arc::new(AntigravityExecutor));
         by_kind.insert("command".into(), Arc::new(CommandExecutor));
         Self { by_kind }
     }
@@ -103,4 +125,10 @@ impl Executors {
     pub fn get(&self, kind: &str) -> Option<Arc<dyn Executor>> {
         self.by_kind.get(kind).cloned()
     }
+}
+
+/// A final message as JSON (a fenced block is accepted), for tools that return
+/// their structured answer as text.
+pub(crate) fn parse_json(text: &str) -> Option<Value> {
+    serde_json::from_str(hangar_core::result::strip_fence(text.trim())).ok().filter(Value::is_object)
 }

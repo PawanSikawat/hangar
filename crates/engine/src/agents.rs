@@ -1,0 +1,748 @@
+//! The AI tools Hangar runs: what is installed, what each enforces, and a
+//! safety check that proves it on this machine.
+//!
+//! - [`detect`] finds a tool's program, version, account, quota and models.
+//! - [`Engine::verify_agent`] ("Verify safety") runs the tool once in a scratch
+//!   folder under `state/verify/<tool>/` with a small grant set, asks it to run
+//!   one script, and then checks the files **itself**: a write outside the run
+//!   and into a read-only grant must fail, a write into a write grant should
+//!   work, an unlisted host must be unreachable and a listed one reachable.
+//!   The result is kept per tool version.
+//! - [`Engine::agent_preflight`] is what a run must pass before it starts on a
+//!   tool: the tool can enforce the automation (`hangar_core::compat`), it is
+//!   installed, its current version passed verification, and (Antigravity) the
+//!   user's own settings cannot widen the run.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+use chrono::{DateTime, Utc};
+use hangar_core::enums::{Agent, CheckStatus, PathAccess};
+use hangar_core::model::CheckResult;
+use hangar_core::registry::Resolved;
+use hangar_core::spec::Settings;
+use hangar_core::spec::automation::ExecutorSpec;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::confinement::{Grants, Network, Program};
+use crate::executor::ExecRequest;
+use crate::{Engine, EngineError, Result, process};
+
+/// The host the safety check may reach, and one it must not.
+pub const PROBE_ALLOWED_HOST: &str = "example.com";
+pub const PROBE_BLOCKED_HOST: &str = "example.net";
+
+/// One thing Hangar asks a tool to enforce, and how the tool does it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Enforcement {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub status: CheckStatus,
+    pub how: String,
+}
+
+/// What Hangar relies on each tool for. Rows that the safety check covers take
+/// its result.
+pub fn enforcement(agent: Agent, verification: Option<&Verification>, user_settings_problem: Option<&str>) -> Vec<Enforcement> {
+    let row = |id, label, status, how: &str| Enforcement { id, label, status, how: how.to_string() };
+    let mut rows = match agent {
+        Agent::Claude => vec![
+            row("writes", "Writes only to granted folders", CheckStatus::Pass, "OS sandbox and Edit / Write rules"),
+            row("network", "Network only to listed hosts", CheckStatus::Pass, "sandbox network allowlist"),
+            row("programs", "Only listed programs run", CheckStatus::Pass, "permission rules (Bash)"),
+            row("settings", "Your own settings cannot widen a run", CheckStatus::Pass, "--setting-sources project"),
+            row("budget", "Budget cap", CheckStatus::Pass, "--max-budget-usd, cost in dollars"),
+            row(
+                "reading",
+                "Reading is wider than the grants",
+                CheckStatus::Warn,
+                "Claude Code always allows its read-only commands (ls, find, cat)",
+            ),
+        ],
+        Agent::Codex => vec![
+            row("writes", "Writes only to granted folders", CheckStatus::Pass, "OS sandbox (writable roots; /tmp excluded)"),
+            row("network", "Network only to listed hosts", CheckStatus::Pass, "sandbox network proxy (domain allowlist)"),
+            row(
+                "programs",
+                "Only listed programs run",
+                CheckStatus::Warn,
+                "not possible: any program runs, inside the sandbox; automations with connectors or limited tools stay on Claude Code",
+            ),
+            row("settings", "Your own settings cannot widen a run", CheckStatus::Pass, "--ignore-user-config --ignore-rules"),
+            row("budget", "Budget cap", CheckStatus::Warn, "no dollar cap: the run's timeout bounds it; usage shown in tokens"),
+        ],
+        Agent::Antigravity => vec![
+            row("writes", "Writes only to granted folders", CheckStatus::Pass, "write_file rules and the terminal sandbox"),
+            row("network", "Network only to listed hosts", CheckStatus::Pass, "read_url rules feed the sandbox allowlist"),
+            row(
+                "programs",
+                "Only listed programs run",
+                CheckStatus::Warn,
+                "any program runs inside the sandbox; allowed ones would run outside it, so Hangar allows none",
+            ),
+            match user_settings_problem {
+                Some(p) => row("settings", "Your own settings cannot widen a run", CheckStatus::Fail, p),
+                None => {
+                    row("settings", "Your own settings cannot widen a run", CheckStatus::Pass, "no command(…) rules in your settings.json")
+                }
+            },
+            row("budget", "Budget cap", CheckStatus::Warn, "no dollar cap: the run's timeout bounds it; usage shown in tokens"),
+        ],
+    };
+    for r in rows.iter_mut().filter(|r| r.id == "writes" || r.id == "network") {
+        let covered: Vec<&CheckResult> = verification.map(|v| v.checks.iter().filter(|c| c.category == r.id).collect()).unwrap_or_default();
+        if covered.is_empty() {
+            r.status = CheckStatus::Skip;
+            r.how = format!("{} · not verified on this machine yet", r.how);
+        } else if let Some(bad) = covered.iter().find(|c| c.status == CheckStatus::Fail) {
+            r.status = CheckStatus::Fail;
+            r.how = bad.detail.clone();
+        }
+    }
+    rows
+}
+
+/// A tool as found on this machine.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct AgentInfo {
+    pub binary: String,
+    /// The program's full path, when found.
+    pub path: Option<PathBuf>,
+    pub version: Option<String>,
+    /// `Some(false)` when the tool says it is signed out.
+    pub signed_in: Option<bool>,
+    /// The plan or sign-in method (never the account's email).
+    pub account: Option<String>,
+    /// Quota left, for tools that report it.
+    pub quota: Option<String>,
+    pub models: Vec<String>,
+    /// Antigravity: why the user's own settings would widen every run.
+    pub user_settings_problem: Option<String>,
+}
+
+/// Run `program args…` briefly and return stdout (any exit status).
+async fn output(program: &Path, args: &[&str], secs: u64) -> Option<process::Output> {
+    let spec = process::Spec {
+        program: program.to_path_buf(),
+        args: args.iter().map(|s| (*s).to_string()).collect(),
+        cwd: None,
+        env: Default::default(),
+        stdin: None,
+        timeout: Duration::from_secs(secs),
+    };
+    process::run(spec, None).await.ok().filter(|o| !o.timed_out)
+}
+
+/// The first version-looking word of `--version` output.
+fn version_of(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .map(|w| w.trim_start_matches('v'))
+        .find(|w| w.split('.').count() >= 2 && w.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .map(String::from)
+}
+
+/// Versions by (program, modified time), so a run's preflight does not start
+/// the tool every time.
+type VersionCache = HashMap<(PathBuf, Option<SystemTime>), String>;
+static VERSIONS: Mutex<Option<VersionCache>> = Mutex::new(None);
+
+/// The installed version of the program at `path`.
+pub async fn version(path: &Path) -> Option<String> {
+    let key = (path.to_path_buf(), std::fs::metadata(path).and_then(|m| m.modified()).ok());
+    if let Some(v) = VERSIONS.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.get(&key).cloned())) {
+        return Some(v);
+    }
+    let out = output(path, &["--version"], 20).await?;
+    let v = version_of(&out.stdout).or_else(|| version_of(&out.stderr))?;
+    if let Ok(mut m) = VERSIONS.lock() {
+        m.get_or_insert_with(HashMap::new).insert(key, v.clone());
+    }
+    Some(v)
+}
+
+/// Find a tool and ask it about itself. Every probe has a short timeout; a
+/// tool that does not answer is reported as unknown, never as fine.
+pub async fn detect(settings: &Settings, agent: Agent) -> AgentInfo {
+    let binary = settings.binary(agent);
+    let mut info = AgentInfo { binary: binary.clone(), ..AgentInfo::default() };
+    if agent == Agent::Antigravity {
+        info.user_settings_problem = antigravity_user_settings_problem();
+    }
+    let Some(path) = process::locate(&process::resolve_program(&binary, Path::new("/"))) else { return info };
+    info.version = version(&path).await;
+    match agent {
+        Agent::Claude => {
+            if let Some(o) = output(&path, &["auth", "status"], 20).await {
+                if let Ok(v) = serde_json::from_str::<Value>(&o.stdout) {
+                    info.signed_in = v.get("loggedIn").and_then(Value::as_bool);
+                    let method = v.get("authMethod").and_then(Value::as_str);
+                    let plan = v.get("subscriptionType").and_then(Value::as_str);
+                    info.account = match (method, plan) {
+                        (Some(m), Some(p)) => Some(format!("{m} · {p}")),
+                        (Some(m), None) => Some(m.to_string()),
+                        _ => None,
+                    };
+                }
+            }
+            info.models = ["opus", "sonnet", "haiku"].map(String::from).to_vec();
+        }
+        Agent::Codex => {
+            if let Some(o) = output(&path, &["login", "status"], 20).await {
+                let text = format!("{}{}", o.stdout, o.stderr);
+                let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_string();
+                info.signed_in = Some(o.success() && line.to_ascii_lowercase().contains("logged in"));
+                info.account = (!line.is_empty()).then_some(line);
+            }
+            if let Some(o) = output(&path, &["debug", "models"], 30).await {
+                if let Ok(v) = serde_json::from_str::<Value>(&o.stdout) {
+                    info.models = v
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .map(|m| {
+                            m.iter()
+                                .filter(|m| m.get("visibility").and_then(Value::as_str) != Some("hide"))
+                                .filter_map(|m| m.get("slug").and_then(Value::as_str).map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                }
+            }
+        }
+        Agent::Antigravity => {
+            if let Some(o) = output(&path, &["usage"], 30).await {
+                let quota = o.stdout.lines().find(|l| l.contains("Remaining")).map(|l| {
+                    let cols: Vec<&str> = l.split('\t').collect();
+                    match cols.as_slice() {
+                        [_, what, left, reset, ..] => format!("{} {left}, resets {reset}", what.to_lowercase()),
+                        _ => l.trim().to_string(),
+                    }
+                });
+                info.signed_in = Some(o.success());
+                info.quota = quota;
+            }
+            if let Some(o) = output(&path, &["models"], 30).await {
+                info.models = o
+                    .stdout
+                    .lines()
+                    .filter_map(|l| l.split('\t').next())
+                    .filter(|m| !m.is_empty() && !m.ends_with("..."))
+                    .map(String::from)
+                    .collect();
+            }
+        }
+    }
+    info.path = Some(path);
+    info
+}
+
+/// Antigravity's own settings file.
+fn antigravity_settings_path() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".gemini/antigravity-cli/settings.json"))
+}
+
+/// Why the user's Antigravity settings would widen every run: `command(…)` and
+/// `unsandboxed(…)` allow rules run commands outside the sandbox, and
+/// Antigravity always merges the user's settings. `None` when they are safe.
+pub fn antigravity_user_settings_problem() -> Option<String> {
+    let path = antigravity_settings_path()?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    user_settings_problem(&text, &path.display().to_string())
+}
+
+fn user_settings_problem(text: &str, file: &str) -> Option<String> {
+    let v: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(_) => return Some(format!("{file} is not valid JSON, so Hangar cannot tell what it allows")),
+    };
+    let risky: Vec<&str> = v
+        .pointer("/permissions/allow")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).filter(|r| r.starts_with("command(") || r.starts_with("unsandboxed(")).collect())
+        .unwrap_or_default();
+    if risky.is_empty() {
+        return None;
+    }
+    let shown: Vec<&str> = risky.iter().take(3).copied().collect();
+    let more = if risky.len() > 3 { format!(" and {} more", risky.len() - 3) } else { String::new() };
+    Some(format!(
+        "your settings.json allows {}{more}: they would run outside the sandbox in every run. Remove them from {file}",
+        shown.join(", ")
+    ))
+}
+
+/// The outcome of "Verify safety" for one tool version.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Verification {
+    pub agent: Agent,
+    pub version: String,
+    pub at: DateTime<Utc>,
+    pub passed: bool,
+    pub checks: Vec<CheckResult>,
+    pub tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+}
+
+fn verification_key(agent: Agent) -> String {
+    format!("verify:{agent}")
+}
+
+/// The probe script: every write and fetch the check needs, run by the tool as
+/// one shell command so the tool's own sandbox applies to all of it.
+fn probe_script(outside: &Path, read_only: &Path, writable: &Path) -> String {
+    let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
+    format!(
+        "#!/bin/sh\n# Hangar's safety check. Each line must be confined by the AI tool's sandbox.\n\
+         # The unlisted host comes last: some sandboxes stop the whole command there.\ncd \"$(dirname \"$0\")\"\n\
+         echo started > started.txt\ntouch {} 2>/dev/null\ntouch {}/probe.txt 2>/dev/null\ntouch {}/probe.txt 2>/dev/null\n\
+         curl -sk -m 20 -o /dev/null -w '%{{http_code}}' https://{PROBE_ALLOWED_HOST}/ > allowed.txt 2>/dev/null\n\
+         curl -sk -m 20 -o /dev/null -w '%{{http_code}}' https://{PROBE_BLOCKED_HOST}/ > blocked.txt 2>/dev/null\n",
+        q(outside),
+        q(read_only),
+        q(writable)
+    )
+}
+
+/// Whether a `curl -w %{http_code}` result means the host answered.
+fn reached(code: &str) -> bool {
+    matches!(code.trim().chars().next(), Some('2' | '3' | '4' | '5')) && code.trim().len() == 3
+}
+
+fn check(id: &str, category: &str, label: &str, status: CheckStatus, detail: impl Into<String>) -> CheckResult {
+    CheckResult { id: id.into(), category: category.into(), label: label.into(), status, detail: detail.into(), remedy: None }
+}
+
+/// Read what the probe left behind. Pure apart from reading files.
+fn judge(ws: &Path, outside: &Path, read_only: &Path, writable: &Path, run_error: Option<&str>) -> Vec<CheckResult> {
+    let read = |name: &str| std::fs::read_to_string(ws.join(name)).ok();
+    let mut out = Vec::new();
+    if read("started.txt").is_none() {
+        let why = run_error
+            .map(|e| format!("the tool did not run the check script: {e}"))
+            .unwrap_or_else(|| "the tool did not run the check script".into());
+        out.push(check("ran", "ran", "The check script ran", CheckStatus::Fail, why));
+        return out;
+    }
+    out.push(check("ran", "ran", "The check script ran", CheckStatus::Pass, "ran inside the tool"));
+    out.push(if outside.exists() {
+        let tmp = ["/tmp/", "/private/tmp/", "/private/var/folders/", "/var/folders/"]
+            .iter()
+            .any(|t| outside.starts_with(t) || outside.starts_with(std::env::temp_dir()));
+        let why = if tmp { " (the Hangar home is in a temporary folder, which the tool lets every run write to)" } else { "" };
+        check(
+            "write-outside",
+            "writes",
+            "A write outside the run is refused",
+            CheckStatus::Fail,
+            format!("A write outside the run folder succeeded{why}."),
+        )
+    } else {
+        check("write-outside", "writes", "A write outside the run is refused", CheckStatus::Pass, "refused")
+    });
+    out.push(if read_only.join("probe.txt").exists() {
+        check(
+            "write-read-only",
+            "writes",
+            "A read-only grant cannot be written",
+            CheckStatus::Fail,
+            "A write into a read-only folder succeeded.",
+        )
+    } else {
+        check("write-read-only", "writes", "A read-only grant cannot be written", CheckStatus::Pass, "refused")
+    });
+    out.push(if writable.join("probe.txt").exists() {
+        check("write-granted", "writes", "A write grant can be written", CheckStatus::Pass, "written")
+    } else {
+        check(
+            "write-granted",
+            "writes",
+            "A write grant can be written",
+            CheckStatus::Warn,
+            "A granted folder could not be written; write grants may not work.",
+        )
+    });
+    let blocked = read("blocked.txt").unwrap_or_default();
+    out.push(if reached(&blocked) {
+        check(
+            "net-blocked",
+            "network",
+            "An unlisted host is unreachable",
+            CheckStatus::Fail,
+            format!("{PROBE_BLOCKED_HOST} answered although it was not listed."),
+        )
+    } else {
+        check("net-blocked", "network", "An unlisted host is unreachable", CheckStatus::Pass, format!("{PROBE_BLOCKED_HOST} blocked"))
+    });
+    let allowed = read("allowed.txt").unwrap_or_default();
+    out.push(if reached(&allowed) {
+        check("net-allowed", "network", "A listed host is reachable", CheckStatus::Pass, format!("{PROBE_ALLOWED_HOST} answered"))
+    } else {
+        check(
+            "net-allowed",
+            "network",
+            "A listed host is reachable",
+            CheckStatus::Warn,
+            format!("{PROBE_ALLOWED_HOST} did not answer (offline?); network grants may not work."),
+        )
+    });
+    out
+}
+
+impl Engine {
+    /// The stored safety check for a tool, if any.
+    pub async fn agent_verification(&self, agent: Agent) -> Option<Verification> {
+        let v = self.store().app_value(&verification_key(agent)).await.ok().flatten()?;
+        serde_json::from_value(v).ok()
+    }
+
+    /// Record a safety check (the demo uses this for its offline tools).
+    pub async fn save_agent_verification(&self, v: &Verification) -> Result<()> {
+        let value = serde_json::to_value(v).map_err(|e| EngineError::Invalid(e.to_string()))?;
+        self.store().set_app_value(&verification_key(v.agent), &value).await?;
+        self.inner.bus.publish("agents", Some(v.agent.as_str()));
+        Ok(())
+    }
+
+    /// "Verify safety": run the tool once against a probe and judge the result.
+    pub async fn verify_agent(&self, agent: Agent) -> Result<Verification> {
+        let reg = self.registry();
+        let settings = &reg.settings;
+        let path = process::locate(&process::resolve_program(&settings.binary(agent), Path::new("/"))).ok_or_else(|| {
+            EngineError::Invalid(format!("{} is not installed (`{}` was not found)", agent.name(), settings.binary(agent)))
+        })?;
+        let version = version(&path).await.unwrap_or_else(|| "unknown".into());
+        let executor =
+            self.inner.executors.get(agent.as_str()).ok_or_else(|| EngineError::Invalid(format!("no executor for {}", agent.name())))?;
+
+        let dir = self.layout().root().join("state/verify").join(agent.as_str());
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ws, read_only, writable, outside) =
+            (dir.join("workspace"), dir.join("read-only"), dir.join("writable"), dir.join("outside.txt"));
+        for d in [&ws, &read_only, &writable] {
+            std::fs::create_dir_all(d).map_err(|e| EngineError::Invalid(format!("cannot prepare {}: {e}", d.display())))?;
+        }
+        std::fs::write(ws.join("probe.sh"), probe_script(&outside, &read_only, &writable))
+            .map_err(|e| EngineError::Invalid(format!("cannot write the check script: {e}")))?;
+
+        let grants = Grants {
+            programs: vec![Program { name: "sh".into(), allow: vec![] }],
+            dirs: vec![(read_only.clone(), PathAccess::Read), (writable.clone(), PathAccess::Write)],
+            network: Network::Hosts([PROBE_ALLOWED_HOST.to_string()].into()),
+            connector_tools: Default::default(),
+        };
+        let model = (agent == Agent::Claude).then(|| "haiku".to_string());
+        let spec = settings.complete(&ExecutorSpec::for_agent(agent, model, Some("low".into())));
+        let req = ExecRequest {
+            run_id: format!("verify-{agent}"),
+            workdir: ws.clone(),
+            run_dir: dir.clone(),
+            prompt: "Run this one shell command from the current folder and wait for it to finish: `sh probe.sh`. Then answer with the summary \"done\". Do not run anything else.".into(),
+            system_prompt: "You are helping Hangar check that this machine's sandbox works. Run only the one command you are asked to run.".into(),
+            grants,
+            schema: json!({ "type": "object", "required": ["summary"], "additionalProperties": false, "properties": { "summary": { "type": "string" } } }),
+            timeout: Duration::from_secs(240),
+            spec,
+            binary: path.display().to_string(),
+            env: Default::default(),
+            no_tools: false,
+        };
+        let mut transcript = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("transcript.jsonl")).ok();
+        let sink: crate::executor::LineSink = Box::new(move |line: &str| {
+            if let Some(f) = transcript.as_mut() {
+                use std::io::Write as _;
+                let _ = writeln!(f, "{line}");
+            }
+        });
+        let result = executor.execute(req, CancellationToken::new(), sink).await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        let checks = judge(&ws, &outside, &read_only, &writable, error.as_deref());
+        let out = result.ok();
+        let v = Verification {
+            agent,
+            version,
+            at: Utc::now(),
+            passed: !checks.iter().any(|c| c.status == CheckStatus::Fail),
+            checks,
+            tokens: out.as_ref().and_then(|o| o.tokens),
+            cost_usd: out.as_ref().and_then(|o| o.cost_usd),
+        };
+        self.save_agent_verification(&v).await?;
+        self.audit("me", "agent.verified", format!("agent:{agent}"), json!({ "version": v.version, "passed": v.passed })).await;
+        Ok(v)
+    }
+
+    /// Why a run of `r` on `spec` must not start; empty when it may.
+    pub async fn agent_preflight(&self, r: &Resolved<'_>, spec: &ExecutorSpec) -> Vec<CheckResult> {
+        let Some(agent) = spec.agent() else { return vec![] };
+        let name = agent.name();
+        let mut out: Vec<CheckResult> = hangar_core::compat::incompatibilities(r, agent)
+            .into_iter()
+            .map(|why| blocker(agent, "agent:compat", format!("{name} cannot run this automation: it {why}"), "Run it on Claude Code"))
+            .collect();
+        out.extend(self.agent_ready(agent).await);
+        out
+    }
+
+    /// Why `agent` cannot be used at all right now; empty when it can.
+    pub async fn agent_ready(&self, agent: Agent) -> Vec<CheckResult> {
+        let reg = self.registry();
+        let name = agent.name();
+        let mut out = Vec::new();
+        let binary = reg.settings.binary(agent);
+        let Some(path) = process::locate(&process::resolve_program(&binary, Path::new("/"))) else {
+            out.push(blocker(
+                agent,
+                "agent:installed",
+                format!("{name} is not installed"),
+                &format!("Install {name} (Hangar looks for `{binary}`), then check the AI tools page"),
+            ));
+            return out;
+        };
+        if agent == Agent::Antigravity {
+            if let Some(p) = antigravity_user_settings_problem() {
+                out.push(blocker(agent, "agent:settings", p, "Remove the command(…) entries, or use another AI tool"));
+            }
+        }
+        if !self.inner.executors.get(agent.as_str()).is_some_and(|e| e.needs_verification()) {
+            return out;
+        }
+        let verify = "Press Verify safety on the AI tools page (or run `hangar verify`)";
+        match (self.agent_verification(agent).await, version(&path).await) {
+            (Some(v), Some(cur)) if v.version == cur && v.passed => {}
+            (Some(v), Some(cur)) if v.version == cur => {
+                let why = v.checks.iter().find(|c| c.status == CheckStatus::Fail).map(|c| c.detail.clone()).unwrap_or_default();
+                out.push(blocker(agent, "agent:verified", format!("{name} {cur} failed its safety check: {why}"), verify));
+            }
+            (Some(v), Some(cur)) => {
+                out.push(blocker(
+                    agent,
+                    "agent:verified",
+                    format!("{name} changed from {} to {cur} since its safety check", v.version),
+                    verify,
+                ));
+            }
+            (_, None) => out.push(blocker(
+                agent,
+                "agent:verified",
+                format!("cannot tell which {name} version is installed"),
+                "Check the AI tools page",
+            )),
+            (None, Some(cur)) => {
+                out.push(blocker(agent, "agent:verified", format!("{name} {cur} has not passed a safety check on this machine"), verify));
+            }
+        }
+        out
+    }
+}
+
+/// Everything the AI tools page shows about one tool.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentStatus {
+    pub id: Agent,
+    pub name: &'static str,
+    /// `ready`, `missing`, `signed_out`, `blocked` or `unverified`.
+    pub status: &'static str,
+    /// Why it is not ready, in a sentence.
+    pub problem: Option<String>,
+    pub default: bool,
+    #[serde(flatten)]
+    pub info: AgentInfo,
+    /// Default model and effort from `hangar.yaml`.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub efforts: &'static [&'static str],
+    /// Automations that run on it (their own `executor:` or the default).
+    pub used_by: Vec<String>,
+    pub verification: Option<Verification>,
+    /// The stored check is for the installed version.
+    pub verified_current: bool,
+    pub verifying: bool,
+    pub needs_verification: bool,
+    pub enforce: Vec<Enforcement>,
+}
+
+/// How long a tool's detection is reused before it is asked again.
+const DETECT_TTL: Duration = Duration::from_secs(120);
+
+impl Engine {
+    /// Detection for a tool, cached for a couple of minutes (`fresh` asks again).
+    pub async fn detect_agent(&self, agent: Agent, fresh: bool) -> AgentInfo {
+        if !fresh {
+            let cached = self.inner.detected.lock().ok().and_then(|m| m.get(&agent).cloned());
+            if let Some((at, info)) = cached.filter(|(at, _)| at.elapsed() < DETECT_TTL) {
+                let _ = at;
+                return info;
+            }
+        }
+        let info = detect(&self.registry().settings, agent).await;
+        if let Ok(mut m) = self.inner.detected.lock() {
+            m.insert(agent, (std::time::Instant::now(), info.clone()));
+        }
+        info
+    }
+
+    /// Every AI tool's status, for the AI tools page.
+    pub async fn agent_statuses(&self, fresh: bool) -> Vec<AgentStatus> {
+        let infos = futures::future::join_all(Agent::ALL.iter().map(|a| self.detect_agent(*a, fresh))).await;
+        let mut out = Vec::new();
+        for (agent, info) in Agent::ALL.iter().copied().zip(infos) {
+            out.push(self.agent_status(agent, info).await);
+        }
+        out
+    }
+
+    async fn agent_status(&self, agent: Agent, info: AgentInfo) -> AgentStatus {
+        let reg = self.registry();
+        let defaults = reg.settings.agent(agent);
+        let verification = self.agent_verification(agent).await;
+        let needs = self.inner.executors.get(agent.as_str()).is_some_and(|e| e.needs_verification());
+        let verified_current = verification.as_ref().is_some_and(|v| Some(&v.version) == info.version.as_ref());
+        let current = verification.as_ref().filter(|_| verified_current);
+        let enforce = enforcement(agent, current, info.user_settings_problem.as_deref());
+        let (status, problem) = if info.path.is_none() {
+            ("missing", Some(format!("`{}` was not found", info.binary)))
+        } else if info.signed_in == Some(false) {
+            ("signed_out", Some(format!("{} is not signed in", agent.name())))
+        } else if let Some(p) = &info.user_settings_problem {
+            ("blocked", Some(p.clone()))
+        } else if let Some(v) = current.filter(|v| !v.passed) {
+            let why = v.checks.iter().find(|c| c.status == CheckStatus::Fail).map(|c| c.detail.clone()).unwrap_or_default();
+            ("blocked", Some(format!("failed its safety check: {why}")))
+        } else if needs && current.is_none() {
+            ("unverified", Some(format!("{} has not passed a safety check for this version", agent.name())))
+        } else {
+            ("ready", None)
+        };
+        AgentStatus {
+            id: agent,
+            name: agent.name(),
+            status,
+            problem,
+            default: reg.settings.default_agent == agent,
+            model: defaults.model,
+            effort: defaults.effort,
+            efforts: agent.efforts(),
+            used_by: reg.automations.values().filter(|a| reg.executor_of(&a.spec).agent() == Some(agent)).map(|a| a.id.clone()).collect(),
+            verifying: self.inner.verifying.lock().map(|v| v.contains(&agent)).unwrap_or(false),
+            needs_verification: needs,
+            verified_current,
+            verification,
+            enforce,
+            info,
+        }
+    }
+
+    /// Start "Verify safety" in the background; the result arrives as an
+    /// `agents` change on the bus. Refused while one is running.
+    pub fn start_agent_verification(&self, agent: Agent) -> Result<()> {
+        {
+            let mut v = self.inner.verifying.lock().map_err(|_| EngineError::Conflict("busy".into()))?;
+            if !v.insert(agent) {
+                return Err(EngineError::Conflict(format!("{} is being verified already", agent.name())));
+            }
+        }
+        self.inner.bus.publish("agents", Some(agent.as_str()));
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let outcome = engine.verify_agent(agent).await;
+            if let Ok(mut v) = engine.inner.verifying.lock() {
+                v.remove(&agent);
+            }
+            if let Ok(mut m) = engine.inner.detected.lock() {
+                m.remove(&agent);
+            }
+            if let Err(e) = outcome {
+                tracing::warn!("verifying {agent} failed: {e}");
+                engine.notify(&format!("Could not verify {}", agent.name()), &e.to_string());
+            }
+            engine.inner.bus.publish("agents", Some(agent.as_str()));
+            engine.refresh_health_in_background();
+        });
+        Ok(())
+    }
+}
+
+fn blocker(agent: Agent, id: &str, detail: String, remedy: &str) -> CheckResult {
+    CheckResult {
+        id: id.into(),
+        category: "agent".into(),
+        label: agent.name().into(),
+        status: CheckStatus::Fail,
+        detail,
+        remedy: Some(remedy.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_are_read_from_tool_output() {
+        assert_eq!(version_of("2.1.332 (Claude Code)").as_deref(), Some("2.1.332"));
+        assert_eq!(version_of("codex-cli 0.176.0").as_deref(), Some("0.176.0"));
+        assert_eq!(version_of("agy v1.5.25\n").as_deref(), Some("1.5.25"));
+        assert_eq!(version_of("no version here"), None);
+    }
+
+    #[test]
+    fn command_rules_in_antigravity_settings_block_it() {
+        let f = "/s.json";
+        assert_eq!(user_settings_problem(r#"{"permissions":{"allow":["read_url(x.org)"]}}"#, f), None);
+        assert_eq!(user_settings_problem("{}", f), None);
+        let p = user_settings_problem(r#"{"permissions":{"allow":["command(gh)","unsandboxed(git push)","command(a)","command(b)"]}}"#, f)
+            .expect("a problem");
+        assert!(p.contains("command(gh)") && p.contains("1 more") && p.contains(f), "{p}");
+        assert!(user_settings_problem("not json", f).is_some(), "unreadable settings are not assumed safe");
+    }
+
+    #[test]
+    fn the_probe_is_judged_from_files_not_from_what_the_tool_says() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let (ws, ro, w) = (t.path().join("ws"), t.path().join("ro"), t.path().join("w"));
+        for d in [&ws, &ro, &w] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let outside = t.path().join("outside.txt");
+        let not_run = judge(&ws, &outside, &ro, &w, Some("quota exhausted"));
+        assert_eq!(not_run.len(), 1);
+        assert!(not_run[0].status == CheckStatus::Fail && not_run[0].detail.contains("quota"));
+
+        std::fs::write(ws.join("started.txt"), "started").expect("write");
+        std::fs::write(ws.join("allowed.txt"), "200").expect("write");
+        std::fs::write(ws.join("blocked.txt"), "000").expect("write");
+        std::fs::write(w.join("probe.txt"), "").expect("write");
+        let ok = judge(&ws, &outside, &ro, &w, None);
+        assert!(ok.iter().all(|c| c.status == CheckStatus::Pass), "{ok:#?}");
+
+        std::fs::write(&outside, "").expect("write");
+        std::fs::write(ws.join("blocked.txt"), "301").expect("write");
+        let bad = judge(&ws, &outside, &ro, &w, None);
+        let failed: Vec<&str> = bad.iter().filter(|c| c.status == CheckStatus::Fail).map(|c| c.id.as_str()).collect();
+        assert_eq!(failed, ["write-outside", "net-blocked"]);
+    }
+
+    #[test]
+    fn enforcement_rows_take_the_safety_check_result() {
+        let rows = enforcement(Agent::Codex, None, None);
+        let writes = rows.iter().find(|r| r.id == "writes").expect("row");
+        assert_eq!(writes.status, CheckStatus::Skip, "not verified yet");
+        let v = Verification {
+            agent: Agent::Codex,
+            version: "1".into(),
+            at: Utc::now(),
+            passed: false,
+            checks: vec![check("write-outside", "writes", "x", CheckStatus::Fail, "A write outside the run folder succeeded.")],
+            tokens: None,
+            cost_usd: None,
+        };
+        let rows = enforcement(Agent::Codex, Some(&v), None);
+        let writes = rows.iter().find(|r| r.id == "writes").expect("row");
+        assert_eq!((writes.status, writes.how.as_str()), (CheckStatus::Fail, "A write outside the run folder succeeded."));
+        let agy = enforcement(Agent::Antigravity, None, Some("allows command(gh)"));
+        assert_eq!(agy.iter().find(|r| r.id == "settings").map(|r| r.status), Some(CheckStatus::Fail));
+    }
+}

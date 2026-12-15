@@ -8,9 +8,9 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Local, TimeZone, Utc};
-use hangar_core::enums::{CaseStatus, CatchUp, TriggerKind};
+use hangar_core::enums::{CaseCloser, CaseStatus, CatchUp, TriggerKind};
 use hangar_core::model::{Case, Run, new_id};
-use hangar_core::spec::automation::{EventSourceSpec, FirstPoll, TriggerSpec};
+use hangar_core::spec::automation::{EventSourceSpec, FirstPoll, OnUpdate, TriggerSpec};
 use hangar_core::spec::parse_cron;
 use hangar_store::TriggerState;
 use regex::Regex;
@@ -21,6 +21,8 @@ use crate::{Engine, EngineError, Result, knowledge, process};
 
 /// How long one poll of an event source may take.
 const POLL_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often the scheduler looks for stalled cases.
+const STALE_EVERY: Duration = Duration::from_secs(15 * 60);
 /// The most runs one schedule fires to catch up (`catch_up: all`).
 pub const MAX_CATCH_UP: usize = 10;
 
@@ -114,6 +116,16 @@ impl Engine {
         self.reload_if_changed();
         if self.inner.store.paused_all().await.unwrap_or(false) {
             return;
+        }
+        let stale_due = self.inner.stale_checked.lock().map(|mut t| {
+            let due = t.is_none_or(|at| at.elapsed() >= STALE_EVERY);
+            if due {
+                *t = Some(std::time::Instant::now());
+            }
+            due
+        });
+        if stale_due.unwrap_or(false) {
+            self.check_stale_cases().await;
         }
         let reg = self.registry();
         let now = Utc::now();
@@ -244,27 +256,27 @@ impl Engine {
     pub async fn handle_event(&self, id: &str, event: Value) -> Result<Option<Run>> {
         let reg = self.registry();
         let a = reg.automations.get(id).ok_or_else(|| EngineError::NotFound(format!("automation {id}")))?;
-        let TriggerSpec::Event { matches: rules, closes_case, .. } = &a.spec.trigger else {
+        let TriggerSpec::Event { matches: rules, .. } = &a.spec.trigger else {
             return Err(EngineError::Invalid(format!("{id} has no event trigger")));
         };
         let key = field(&event, "case").or_else(|| field(&event, "id")).unwrap_or_default();
         let existing = self.inner.store.find_case(id, &key).await?;
         let now = Utc::now();
 
-        if !closes_case.is_empty() && matches(&event, closes_case) {
-            if let Some(mut c) = existing.filter(|c| c.status == CaseStatus::Active) {
-                c.status = CaseStatus::Closed;
-                c.updated_at = now;
-                self.inner.store.save_case(c.clone()).await?;
-                self.audit("hangar", "case.closed", format!("case:{}", c.id), json!({ "event": event.get("id") })).await;
-                self.inner.bus.publish("case", Some(&c.id));
+        let close = a.spec.close_rules();
+        if !close.is_empty() && matches(&event, close) {
+            if let Some(c) = existing.filter(|c| c.status == CaseStatus::Active) {
+                let reason = field(&event, "title").or_else(|| field(&event, "id")).unwrap_or_default();
+                self.close_case(&c.id, CaseCloser::Event, &reason, None).await?;
             }
             return Ok(None);
         }
         // Follow-ups on an existing case are routed even when they do not match
-        // (a reply to a vote thread is not itself a [VOTE] mail).
+        // (a reply to a vote thread is not itself a [VOTE] mail), unless the
+        // lifecycle says new events on an open case do nothing.
         let trigger = match &existing {
             Some(c) if c.status == CaseStatus::Closed => return Ok(None),
+            Some(_) if a.spec.on_update() == OnUpdate::Ignore => return Ok(None),
             Some(_) => TriggerKind::FollowUp,
             None if matches(&event, rules) => TriggerKind::Event,
             None => return Ok(None),
@@ -285,6 +297,7 @@ impl Engine {
                     status: CaseStatus::Active,
                     created_at: now,
                     updated_at: now,
+                    closed: None,
                 };
                 self.inner.store.save_case(c.clone()).await?;
                 self.audit("hangar", "case.opened", format!("case:{}", c.id), json!({ "automation": id })).await;
@@ -304,6 +317,8 @@ impl Engine {
             title: Some(title),
             retry_of: None,
             actor: "hangar".into(),
+            agent: None,
+            model: None,
         };
         Ok(Some(self.start_run(id, req).await?))
     }

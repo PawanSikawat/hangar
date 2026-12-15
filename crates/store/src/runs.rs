@@ -6,7 +6,7 @@ use hangar_core::model::Run;
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 
-use crate::codec::{json, json_opt, placeholders, to_json, vocab};
+use crate::codec::{json, json_opt, placeholders, to_json, vocab, vocab_opt};
 use crate::{Result, Store, StoreError};
 
 /// Which runs to list. Empty fields match everything.
@@ -19,7 +19,7 @@ pub struct RunFilter {
     pub limit: Option<usize>,
 }
 
-const COLUMNS: &str = "id, automation_id, case_id, trigger, title, status, closure, summary, error, inputs, event, findings, cost_usd, created_at, started_at, finished_at";
+const COLUMNS: &str = "id, automation_id, case_id, trigger, title, status, closure, summary, error, inputs, event, findings, cost_usd, created_at, started_at, finished_at, agent, model, tokens";
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
@@ -39,6 +39,9 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Run> {
         created_at: r.get("created_at")?,
         started_at: r.get("started_at")?,
         finished_at: r.get("finished_at")?,
+        agent: vocab_opt(r, "agent")?,
+        model: r.get("model")?,
+        tokens: r.get::<_, Option<i64>>("tokens")?.and_then(|t| u64::try_from(t).ok()),
     })
 }
 
@@ -49,11 +52,12 @@ pub(crate) fn get(c: &Connection, id: &str) -> rusqlite::Result<Option<Run>> {
 pub(crate) fn save(c: &Connection, run: &Run) -> rusqlite::Result<()> {
     c.execute(
         &format!(
-            "INSERT INTO runs ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            "INSERT INTO runs ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET
                case_id = excluded.case_id, title = excluded.title, status = excluded.status,
                closure = excluded.closure, summary = excluded.summary, error = excluded.error,
                findings = excluded.findings, cost_usd = excluded.cost_usd,
+               agent = excluded.agent, model = excluded.model, tokens = excluded.tokens,
                started_at = excluded.started_at, finished_at = excluded.finished_at"
         ),
         params![
@@ -73,6 +77,9 @@ pub(crate) fn save(c: &Connection, run: &Run) -> rusqlite::Result<()> {
             run.created_at,
             run.started_at,
             run.finished_at,
+            run.agent.map(|a| a.as_str()),
+            run.model,
+            run.tokens.and_then(|t| i64::try_from(t).ok()),
         ],
     )?;
     Ok(())

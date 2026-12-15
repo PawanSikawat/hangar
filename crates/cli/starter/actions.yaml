@@ -1,5 +1,10 @@
 # Outward actions an approved draft can carry out. Automations only propose
 # drafts; their `permissions` decide auto / approve / never.
+note-to-self:
+  name: Note to self
+  description: A note you keep; approving it marks it done.
+  type: manual
+
 reply-by-hand:
   name: Reply by hand
   description: You send it yourself; approving marks it as sent.

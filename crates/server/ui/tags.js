@@ -49,7 +49,7 @@ function counts(list) {
 /** The filter box and the strip of this page's tags (selected ones violet). */
 export function filterBar(list, { tags, q }) {
   const strip = counts(list);
-  return html`${input(q, { ph: "Filter by name or #tag", icon: "search", name: "q", type: "search" })}${strip.length ? html`<div class="tagbar"><span class="tb-l">Tags</span>${strip.map(([t, n]) => html`<button type="button" class="tagf${tags.includes(t) ? " on" : ""}" data-tagf="${t}" aria-pressed="${String(tags.includes(t))}" title="${tags.includes(t) ? "Remove this filter" : `Show only #${t}`}">#${t}<span class="n">${n}</span></button>`)}${tags.length ? html`<button type="button" class="tb-clear" data-tagclear="1">Clear</button>` : ""}</div>` : ""}`;
+  return html`${input(q, { ph: "Filter by name or #tag", icon: "search", name: "q", type: "search" })}${strip.length ? html`<div class="tagbar" data-tagstrip="1"><span class="tb-l">Tags</span>${strip.map(([t, n]) => html`<button type="button" class="tagf${tags.includes(t) ? " on" : ""}" data-tagf="${t}" aria-pressed="${String(tags.includes(t))}" title="${tags.includes(t) ? "Remove this filter" : `Show only #${t}`}">#${t}<span class="n">${n}</span></button>`)}${tags.length ? html`<button type="button" class="tb-clear" data-tagclear="1">Clear</button>` : ""}</div>` : ""}`;
 }
 
 /** Wire a filter bar rendered into `el`. */
@@ -70,8 +70,8 @@ export function renderFilterBar(el, list, f) {
   const fresh = document.createElement("div");
   fresh.innerHTML = v(filterBar(list, f));
   if (el.contains(document.activeElement) && el.querySelector('input[name="q"]')) {
-    const now = el.querySelector(".tagbar");
-    const next = fresh.querySelector(".tagbar");
+    const now = el.querySelector("[data-tagstrip]");
+    const next = fresh.querySelector("[data-tagstrip]");
     if (now && next) now.replaceWith(next);
     else if (next) el.appendChild(next);
     else now?.remove();

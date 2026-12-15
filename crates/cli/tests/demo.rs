@@ -3,7 +3,7 @@
 
 use std::process::Command;
 
-use hangar_core::enums::{CaseStatus, DraftStatus, RunStatus};
+use hangar_core::enums::{Agent, CaseStatus, DraftStatus, RunStatus};
 use hangar_engine::Engine;
 use hangar_store::{CaseFilter, DraftFilter, RunFilter};
 
@@ -24,6 +24,19 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     assert_eq!(status("Follow-up: Re: [VOTE]"), Some(RunStatus::Succeeded));
     assert_eq!(status("Weekly PR digest"), Some(RunStatus::Blocked));
     assert_eq!(status("Example script"), Some(RunStatus::Succeeded));
+
+    // The discussion runs on Codex (through the real Codex adapter, against the
+    // fake), the vote on Claude Code.
+    let subdag = runs.iter().find(|r| r.title.contains("SubDAG")).expect("the SubDAG run");
+    assert_eq!((subdag.agent, subdag.model.as_deref()), (Some(Agent::Codex), Some("gpt-6.2-sol")));
+    assert!(subdag.tokens.is_some_and(|t| t > 0) && subdag.cost_usd.is_none(), "Codex reports tokens, not dollars");
+    let uv = runs.iter().find(|r| r.title.contains("uv workspaces")).expect("the uv run");
+    assert!(uv.error.as_deref().is_some_and(|e| e.contains("Codex stopped")), "{:?}", uv.error);
+    let vote = runs.iter().find(|r| r.title.starts_with("[VOTE] Release Lumen Providers")).expect("the vote run");
+    assert_eq!(vote.agent, Some(Agent::Claude));
+    assert!(vote.cost_usd.is_some());
+    let raw = dir.join("runs").join(&subdag.id).join("transcript.raw.jsonl");
+    assert!(std::fs::read_to_string(raw).expect("raw transcript").contains("turn.completed"), "Codex's own events are kept");
 
     let cases = store.list_cases(CaseFilter::default()).await.expect("cases");
     assert!(cases.iter().any(|c| c.title.contains("Providers") && c.status == CaseStatus::Closed), "the [RESULT] closes the vote's case");

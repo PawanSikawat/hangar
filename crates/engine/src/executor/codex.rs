@@ -1,0 +1,389 @@
+//! Codex, headless (`codex exec`), in its workspace-write sandbox.
+//!
+//! - The prompt (Hangar's instructions, then the task) goes on stdin.
+//! - `--ignore-user-config --ignore-rules` keep the user's own config and
+//!   exec-policy rules from widening a run; `approval_policy=never` makes
+//!   anything needing escalation fail instead of asking.
+//! - `--sandbox workspace-write` lets commands write only to the workspace and
+//!   `--add-dir` write grants; `/tmp` and `$TMPDIR` are excluded so runs cannot
+//!   leave files for each other. Reading is not limited.
+//! - Network is off, on through the sandbox proxy for listed hosts only, or on
+//!   for `network: any`.
+//! - Codex cannot limit which programs run (any program runs, inside the
+//!   sandbox), so automations that rely on that are refused before they start
+//!   (see `hangar_core::compat`).
+//! - `--output-schema` takes a strict schema (every property required, optional
+//!   ones nullable); nulls are dropped from the answer before it is read.
+
+use std::path::Path;
+
+use async_trait::async_trait;
+use serde_json::{Map, Value};
+use tokio_util::sync::CancellationToken;
+
+use super::transcript::{self, RAW_FILE};
+use super::{ExecError, ExecOutput, ExecRequest, Executor, LineSink};
+use crate::confinement::Network;
+use crate::process;
+
+const AGENT: &str = "Codex";
+/// The strict schema and the final message, in the run directory.
+const SCHEMA_FILE: &str = "codex-schema.json";
+const LAST_FILE: &str = "codex-last-message.json";
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CodexExecutor;
+
+/// A TOML string literal.
+fn toml_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// The arguments for `codex`. Pure, so the confinement can be tested.
+pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Vec<String> {
+    let mut a: Vec<String> =
+        ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules"].map(String::from).to_vec();
+    let mut c = |kv: String| {
+        a.push("-c".into());
+        a.push(kv);
+    };
+    c("approval_policy=\"never\"".into());
+    c("sandbox_workspace_write.exclude_slash_tmp=true".into());
+    c("sandbox_workspace_write.exclude_tmpdir_env_var=true".into());
+    let net = if req.no_tools { &Network::default() } else { &req.grants.network };
+    match net {
+        Network::Any => c("sandbox_workspace_write.network_access=true".into()),
+        Network::Hosts(h) if h.is_empty() => c("sandbox_workspace_write.network_access=false".into()),
+        Network::Hosts(h) => {
+            c("sandbox_workspace_write.network_access=true".into());
+            c("features.network_proxy.enabled=true".into());
+            let domains: Vec<String> = h.iter().map(|d| format!("{} = \"allow\"", toml_str(d))).collect();
+            c(format!("features.network_proxy.domains={{ {} }}", domains.join(", ")));
+        }
+    }
+    if let Some(e) = req.spec.effort() {
+        c(format!("model_reasoning_effort={}", toml_str(e)));
+    }
+    a.extend(["--sandbox".into(), if req.no_tools { "read-only" } else { "workspace-write" }.into()]);
+    if let Some(m) = req.spec.model() {
+        a.extend(["-m".into(), m.into()]);
+    }
+    a.extend(["--output-schema".into(), schema_file.display().to_string(), "-o".into(), last_file.display().to_string()]);
+    a.extend(["-C".into(), req.workdir.display().to_string()]);
+    if !req.no_tools {
+        for d in req.grants.writable() {
+            a.extend(["--add-dir".into(), d.display().to_string()]);
+        }
+    }
+    a.push("-".into());
+    a
+}
+
+/// The prompt on stdin: Codex has no separate system prompt.
+pub(crate) fn combined_prompt(req: &ExecRequest) -> String {
+    format!("# Instructions from Hangar (always follow these)\n\n{}\n\n# Task\n\n{}", req.system_prompt, req.prompt)
+}
+
+/// `schema` in OpenAI's strict form: every object closed, every property
+/// required, and the ones that were optional made nullable.
+pub(crate) fn strict_schema(schema: &Value) -> Value {
+    let mut s = schema.clone();
+    strictify(&mut s);
+    s
+}
+
+fn strictify(v: &mut Value) {
+    let Some(obj) = v.as_object_mut() else { return };
+    if let Some(items) = obj.get_mut("items") {
+        strictify(items);
+    }
+    let Some(props) = obj.get("properties").and_then(Value::as_object).cloned() else { return };
+    let required: Vec<String> = obj
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|r| r.iter().filter_map(Value::as_str).map(String::from).collect())
+        .unwrap_or_default();
+    let mut out = Map::new();
+    for (k, mut p) in props {
+        strictify(&mut p);
+        if !required.contains(&k) {
+            nullable(&mut p);
+        }
+        out.insert(k, p);
+    }
+    obj.insert("required".into(), Value::Array(out.keys().cloned().map(Value::String).collect()));
+    obj.insert("additionalProperties".into(), Value::Bool(false));
+    obj.insert("properties".into(), Value::Object(out));
+}
+
+fn nullable(p: &mut Value) {
+    let Some(o) = p.as_object_mut() else { return };
+    match o.get("type").cloned() {
+        Some(Value::String(t)) => {
+            o.insert("type".into(), Value::Array(vec![Value::String(t), Value::String("null".into())]));
+        }
+        Some(_) => {}
+        None => {
+            if let Some(Value::Array(e)) = o.get_mut("enum") {
+                e.push(Value::Null);
+            }
+        }
+    }
+}
+
+/// Remove `null` members (what strict mode sends for "not given").
+pub(crate) fn drop_nulls(v: Value) -> Value {
+    match v {
+        Value::Object(o) => Value::Object(o.into_iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k, drop_nulls(v))).collect()),
+        Value::Array(a) => Value::Array(a.into_iter().map(drop_nulls).collect()),
+        other => other,
+    }
+}
+
+/// What the event stream told us, line by line.
+#[derive(Debug, Default)]
+struct StreamState {
+    tokens: Option<u64>,
+    last_text: String,
+    failure: Option<String>,
+    completed: bool,
+}
+
+impl StreamState {
+    /// Read one Codex event; returns the transcript lines it becomes.
+    fn observe(&mut self, line: &str) -> Vec<Value> {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
+        let s = |p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or_default();
+        match s("/type") {
+            "item.started" if s("/item/type") == "command_execution" => {
+                vec![transcript::tool_use(AGENT, "Shell", serde_json::json!({ "command": s("/item/command") }))]
+            }
+            "item.completed" => match s("/item/type") {
+                "agent_message" => {
+                    self.last_text = s("/item/text").to_string();
+                    vec![transcript::text(AGENT, s("/item/text"))]
+                }
+                "command_execution" => {
+                    let failed = v.pointer("/item/exit_code").and_then(Value::as_i64).is_none_or(|c| c != 0);
+                    vec![transcript::tool_result(s("/item/aggregated_output"), failed)]
+                }
+                "file_change" => vec![transcript::tool_use(AGENT, "Edit", v.pointer("/item").cloned().unwrap_or_default())],
+                "error" => vec![transcript::tool_result(s("/item/message"), true)],
+                _ => vec![],
+            },
+            "turn.completed" => {
+                self.completed = true;
+                let n = |k: &str| v.pointer(&format!("/usage/{k}")).and_then(Value::as_u64).unwrap_or(0);
+                let total = n("input_tokens") + n("output_tokens") + n("reasoning_output_tokens");
+                self.tokens = Some(self.tokens.unwrap_or(0) + total);
+                vec![]
+            }
+            "turn.failed" => {
+                self.failure = Some(s("/error/message").to_string());
+                vec![]
+            }
+            "error" => {
+                self.failure = Some(s("/message").to_string());
+                vec![]
+            }
+            _ => vec![],
+        }
+    }
+
+    fn finish(self, out: &process::Output, last: Option<String>) -> Result<ExecOutput, ExecError> {
+        if let Some(f) = self.failure.filter(|f| !f.is_empty()) {
+            return Err(ExecError::Failed(format!("Codex stopped: {f}")));
+        }
+        if !self.completed {
+            return Err(ExecError::Failed(format!("Codex ended without finishing its turn ({})", out.summary())));
+        }
+        let text = last.unwrap_or(self.last_text);
+        let structured = super::parse_json(&text).map(drop_nulls);
+        Ok(ExecOutput { structured, text, cost_usd: None, tokens: self.tokens, denials: vec![] })
+    }
+}
+
+#[async_trait]
+impl Executor for CodexExecutor {
+    fn needs_verification(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, req: ExecRequest, cancel: CancellationToken, mut on_line: LineSink) -> Result<ExecOutput, ExecError> {
+        let program = process::locate(Path::new(&req.binary))
+            .ok_or_else(|| ExecError::Spawn(format!("`{}` was not found; install Codex", req.binary)))?;
+        let schema_file = req.run_dir.join(SCHEMA_FILE);
+        let last_file = req.run_dir.join(LAST_FILE);
+        std::fs::write(&schema_file, strict_schema(&req.schema).to_string())
+            .map_err(|e| ExecError::Spawn(format!("cannot write {SCHEMA_FILE}: {e}")))?;
+        let _ = std::fs::remove_file(&last_file);
+        let spec = process::Spec {
+            program,
+            args: build_args(&req, &schema_file, &last_file),
+            cwd: Some(req.workdir.clone()),
+            env: req.env.clone(),
+            stdin: Some(combined_prompt(&req)),
+            timeout: req.timeout,
+        };
+        let mut raw = std::fs::OpenOptions::new().create(true).append(true).open(req.run_dir.join(RAW_FILE)).ok();
+        let mut state = StreamState::default();
+        on_line(&transcript::init(AGENT, req.spec.model()).to_string());
+        let out = process::run_streaming(spec, Some(&cancel), |line| {
+            if let Some(f) = raw.as_mut() {
+                use std::io::Write as _;
+                let _ = writeln!(f, "{line}");
+            }
+            for l in state.observe(line) {
+                on_line(&l.to_string());
+            }
+        })
+        .await
+        .map_err(|e| ExecError::Spawn(e.to_string()))?;
+        if out.timed_out {
+            return Err(ExecError::TimedOut);
+        }
+        if out.cancelled {
+            return Err(ExecError::Cancelled);
+        }
+        let last = std::fs::read_to_string(&last_file).ok().filter(|t| !t.trim().is_empty());
+        let result = state.finish(&out, last);
+        on_line(&transcript::result(AGENT, result.is_ok(), "error", result.as_ref().ok().and_then(|o| o.tokens)).to_string());
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::confinement::Grants;
+    use hangar_core::enums::PathAccess;
+    use hangar_core::spec::automation::ExecutorSpec;
+    use serde_json::json;
+    use std::time::Duration;
+
+    pub(crate) fn req(grants: Grants) -> ExecRequest {
+        ExecRequest {
+            run_id: "r".into(),
+            workdir: "/runs/r/workspace".into(),
+            run_dir: "/runs/r".into(),
+            prompt: "task".into(),
+            system_prompt: "rules".into(),
+            grants,
+            schema: json!({"type": "object"}),
+            timeout: Duration::from_secs(1),
+            spec: ExecutorSpec::Codex { model: Some("gpt-x".into()), effort: Some("high".into()) },
+            binary: "codex".into(),
+            env: Default::default(),
+            no_tools: false,
+        }
+    }
+
+    fn args(g: Grants) -> Vec<String> {
+        build_args(&req(g), Path::new("/runs/r/s.json"), Path::new("/runs/r/l.json"))
+    }
+
+    fn after<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
+        args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].as_str()).collect()
+    }
+
+    #[test]
+    fn the_sandbox_covers_writes_tmp_and_the_users_config() {
+        let mut g = Grants::default();
+        g.dirs.push(("/work".into(), PathAccess::Write));
+        g.dirs.push(("/ref".into(), PathAccess::Read));
+        let a = args(g);
+        for flag in ["--ignore-user-config", "--ignore-rules", "--ephemeral"] {
+            assert!(a.contains(&flag.to_string()), "{flag}");
+        }
+        assert_eq!(after(&a, "--sandbox"), ["workspace-write"]);
+        assert_eq!(after(&a, "--add-dir"), ["/work"], "only write grants become writable roots");
+        let c = after(&a, "-c");
+        for kv in [
+            "approval_policy=\"never\"",
+            "sandbox_workspace_write.exclude_slash_tmp=true",
+            "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+            "sandbox_workspace_write.network_access=false",
+            "model_reasoning_effort=\"high\"",
+        ] {
+            assert!(c.contains(&kv), "missing {kv}: {c:?}");
+        }
+        assert_eq!(after(&a, "-m"), ["gpt-x"]);
+        assert_eq!(after(&a, "-C"), ["/runs/r/workspace"]);
+        assert_eq!(a.last().map(String::as_str), Some("-"));
+    }
+
+    #[test]
+    fn network_is_off_listed_hosts_or_any() {
+        let mut g = Grants { network: Network::Hosts(["a.org".to_string(), "b.org".to_string()].into()), ..Grants::default() };
+        let c = args(g.clone());
+        let c = after(&c, "-c");
+        assert!(c.contains(&"sandbox_workspace_write.network_access=true"));
+        assert!(c.contains(&"features.network_proxy.enabled=true"));
+        assert!(c.contains(&"features.network_proxy.domains={ \"a.org\" = \"allow\", \"b.org\" = \"allow\" }"), "{c:?}");
+        g.network = Network::Any;
+        let a = args(g);
+        let c = after(&a, "-c");
+        assert!(c.contains(&"sandbox_workspace_write.network_access=true"));
+        assert!(!c.iter().any(|kv| kv.starts_with("features.network_proxy")), "any host: no proxy");
+    }
+
+    #[test]
+    fn triage_runs_read_only_without_network() {
+        let mut r = req(Grants { network: Network::Any, ..Grants::default() });
+        r.no_tools = true;
+        let a = build_args(&r, Path::new("/s"), Path::new("/l"));
+        assert_eq!(after(&a, "--sandbox"), ["read-only"]);
+        assert!(after(&a, "-c").contains(&"sandbox_workspace_write.network_access=false"));
+    }
+
+    #[test]
+    fn strict_schemas_require_everything_and_null_means_absent() {
+        let s = strict_schema(&json!({
+            "type": "object", "required": ["a"],
+            "properties": { "a": { "type": "string" }, "b": { "type": "string" }, "c": { "enum": ["x"] },
+                "list": { "type": "array", "items": { "type": "object", "required": [], "properties": { "d": { "type": "integer" } } } } }
+        }));
+        assert_eq!(s["required"], json!(["a", "b", "c", "list"]));
+        assert_eq!(s["additionalProperties"], false);
+        assert_eq!(s["properties"]["a"]["type"], "string");
+        assert_eq!(s["properties"]["b"]["type"], json!(["string", "null"]));
+        assert_eq!(s["properties"]["c"]["enum"], json!(["x", null]));
+        assert_eq!(s["properties"]["list"]["items"]["required"], json!(["d"]));
+        assert_eq!(s["properties"]["list"]["items"]["properties"]["d"]["type"], json!(["integer", "null"]));
+        assert_eq!(drop_nulls(json!({"a": "x", "b": null, "l": [{"d": null}]})), json!({"a": "x", "l": [{}]}));
+        // Hangar's own result schema converts cleanly.
+        let run = strict_schema(&hangar_core::result::run_result_schema());
+        assert_eq!(run["properties"]["action_items"]["items"]["properties"]["due"]["type"], json!(["string", "null"]));
+    }
+
+    #[test]
+    fn events_become_transcript_lines_and_usage() {
+        let mut s = StreamState::default();
+        let lines: Vec<Value> = [
+            r#"{"type":"thread.started","thread_id":"t"}"#,
+            r#"{"type":"item.started","item":{"id":"1","type":"command_execution","command":"ls","aggregated_output":"","exit_code":null,"status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"id":"1","type":"command_execution","command":"ls","aggregated_output":"a\n","exit_code":0,"status":"completed"}}"#,
+            r#"{"type":"item.completed","item":{"id":"2","type":"agent_message","text":"{\"summary\":\"s\",\"x\":null}"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":50,"output_tokens":7,"reasoning_output_tokens":3}}"#,
+        ]
+        .iter()
+        .flat_map(|l| s.observe(l))
+        .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["message"]["content"][0]["input"]["command"], "ls");
+        assert_eq!(lines[1]["message"]["content"][0]["is_error"], false);
+        let ok = process::Output { code: Some(0), stdout: String::new(), stderr: String::new(), timed_out: false, cancelled: false };
+        let out = s.finish(&ok, None).expect("ok");
+        assert_eq!(out.tokens, Some(110));
+        assert_eq!(out.structured, Some(json!({"summary": "s"})));
+    }
+
+    #[test]
+    fn a_failed_or_unfinished_turn_is_a_failure() {
+        let ok = process::Output { code: Some(1), stdout: String::new(), stderr: "boom".into(), timed_out: false, cancelled: false };
+        let mut s = StreamState::default();
+        s.observe(r#"{"type":"turn.failed","error":{"message":"quota reached"}}"#);
+        assert_eq!(s.finish(&ok, None).expect_err("fails"), ExecError::Failed("Codex stopped: quota reached".into()));
+        assert!(StreamState::default().finish(&ok, None).is_err());
+    }
+}

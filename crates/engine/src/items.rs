@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::confinement::Confinement;
+use crate::confinement::Grants;
 use crate::executor::ExecRequest;
 use crate::prompt;
 use crate::{Engine, EngineError, Result};
@@ -166,6 +166,7 @@ impl Engine {
             None => None,
         };
         let reg = self.registry();
+        let agent = reg.settings.default_agent;
         let dir = std::env::temp_dir();
         let req = ExecRequest {
             run_id: format!("triage-{id}"),
@@ -173,17 +174,19 @@ impl Engine {
             run_dir: dir,
             prompt: prompt::triage_prompt(&item, context.as_deref(), Utc::now().date_naive()),
             system_prompt: prompt::TRIAGE_SYSTEM.into(),
-            confinement: Confinement::default(),
+            grants: Grants::default(),
             schema: triage_schema(),
             timeout: TRIAGE_TIMEOUT,
-            spec: ExecutorSpec::Claude { model: reg.settings.triage_model.clone(), effort: Some("low".into()), max_budget_usd: None },
-            claude_binary: reg.settings.claude_binary.clone(),
+            spec: reg.settings.complete(&ExecutorSpec::for_agent(agent, reg.settings.triage_model.clone(), Some("low".into()))),
+            binary: reg.settings.binary(agent),
             env: Default::default(),
             no_tools: true,
         };
-        let outcome = match self.inner.executors.get("claude") {
-            Some(ex) => ex.execute(req, CancellationToken::new(), Box::new(|_| {})).await.map_err(|e| e.to_string()),
-            None => Err("no Claude executor".into()),
+        let blockers = self.agent_ready(agent).await;
+        let outcome = match (self.inner.executors.get(agent.as_str()), blockers.first()) {
+            (_, Some(b)) => Err(format!("{}: {}", b.detail, b.remedy.clone().unwrap_or_default())),
+            (Some(ex), None) => ex.execute(req, CancellationToken::new(), Box::new(|_| {})).await.map_err(|e| e.to_string()),
+            (None, None) => Err(format!("no executor for {}", agent.name())),
         };
         let suggestion = outcome.and_then(|out| match out.structured {
             Some(v) => serde_json::from_value::<TriageSuggestion>(v).map_err(|e| format!("unexpected triage answer: {e}")),

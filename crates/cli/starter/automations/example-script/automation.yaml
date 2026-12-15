@@ -7,3 +7,4 @@ inputs:
   - { name: topic, description: What to write about, default: hangar }
 permissions:
   default: approve
+lifecycle: single
