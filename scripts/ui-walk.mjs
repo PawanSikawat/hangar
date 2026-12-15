@@ -7,13 +7,12 @@
 //   cargo build --release
 //   node scripts/ui-walk.mjs --out /tmp/walk [--bin target/release/hangar] [--only items,inbox]
 //
-// It builds a fresh demo home (scripts/demo/make-home.sh: a fake `claude`, so it
-// is offline, free and repeatable), serves it on 127.0.0.1:7879, seeds runs
-// through the API, then walks. Exit status: the number of failed steps or pages
-// with JavaScript errors.
+// It starts `hangar test` (a demo home with a fake, offline `claude`, seeded
+// with the same story every time) on 127.0.0.1:7879, then walks. Exit status:
+// the number of failed steps or pages with JavaScript errors.
 
-import { spawn, execFileSync } from "node:child_process";
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,51 +26,21 @@ const bin = resolve(opt("bin", join(repo, "target/release/hangar")));
 const only = opt("only", "") ? opt("only", "").split(",") : null;
 mkdirSync(out, { recursive: true });
 
-// ---- a demo home, served ----------------------------------------------------------------
+// ---- the demo, served ------------------------------------------------------------------
 const home = join(mkdtempSync(join(tmpdir(), "hangar-walk-")), "home");
-execFileSync(join(repo, "scripts/demo/make-home.sh"), [home], { stdio: "inherit" });
 const base = "http://127.0.0.1:7879";
-const server = spawn(bin, ["serve"], { env: { ...process.env, HANGAR_HOME: home }, stdio: ["ignore", "ignore", "inherit"] });
+const server = spawn(bin, ["test", "--dir", home, "--listen", "127.0.0.1:7879", "--no-open"], { stdio: ["ignore", "inherit", "inherit"] });
 process.on("exit", () => server.kill());
-for (let i = 0; i < 100; i++) { try { await fetch(`${base}/api/meta`); break; } catch { await sleep(100); } }
+let up = false;
+for (let i = 0; i < 300 && !up; i++) { try { await fetch(`${base}/api/meta`); up = true; } catch { await sleep(100); } }
+if (!up) throw new Error("`hangar test` did not start serving within 30 s");
+await sleep(800); // the first health checks
 
 const api = async (method, path, body) => {
   const r = await fetch(`${base}/api${path}`, { method, headers: { "content-type": "application/json", "x-hangar": "1" }, body: body ? JSON.stringify(body) : undefined });
   if (!r.ok) throw new Error(`${method} ${path}: ${r.status} ${await r.text()}`);
   return r.json();
 };
-const event = (auto, id, kase, title) => appendFileSync(join(home, "events", `${auto}.jsonl`), `${JSON.stringify({ id, case: kase, title, url: `https://lists.example.org/thread/${id}` })}\n`);
-/** Wait until no run is queued or running, except ones whose title matches `keep`. */
-async function quiet(keep = /3\.2\.0rc2/) {
-  for (let i = 0; i < 150; i++) {
-    const busy = (await api("GET", "/runs?status=queued,running")).filter((r) => !keep.test(r.title));
-    if (!busy.length) return;
-    await sleep(200);
-  }
-  throw new Error("runs did not finish");
-}
-
-// ---- seed: the same world as the mockups -----------------------------------------------------
-event("lumen-discuss", "m1", "subdag", "[DISCUSS] Deprecate the SubDAG compatibility layer");
-event("lumen-discuss", "m2", "uv", "[DISCUSS] Move the monorepo to uv workspaces");
-event("release-vote", "m3", "providers-2026-12-10", "[VOTE] Release Lumen Providers 2026-12-10");
-await api("POST", "/automations/lumen-discuss/poll");
-await api("POST", "/automations/release-vote/poll");
-await quiet();
-event("release-vote", "m4", "providers-2026-12-10", "Re: [VOTE] Release Lumen Providers 2026-12-10");
-await api("POST", "/automations/release-vote/poll");
-await quiet();
-event("release-vote", "m5", "providers-2026-12-10", "[RESULT] [VOTE] Release Lumen Providers 2026-12-10");
-await api("POST", "/automations/release-vote/poll");
-await quiet();
-await api("POST", "/automations/example-script/runs", { inputs: { topic: "hangar" } });
-await api("POST", "/automations/pr-digest/runs", { inputs: {} }).catch(() => {});
-await quiet();
-event("release-vote", "m6", "3.2.0rc2", "[VOTE] Release Lumen 3.2.0 from 3.2.0rc2");
-await api("POST", "/automations/release-vote/poll");
-await api("POST", "/knowledge/lumen-repo/refresh");
-await api("POST", "/health");
-await sleep(800);
 
 // ---- the walk ------------------------------------------------------------------------------
 const b = await launch({ width: 1440, height: 900 });
@@ -174,7 +143,11 @@ await step("inbox-failed", async () => { await go(`#/inbox/${await draftId(/^Com
 await step("inbox-decided", async () => { await go(`#/inbox/${await draftId(/^Re: \[VOTE\] Release Lumen Providers/)}?show=decided`); await shoot("inbox-decided"); });
 
 await step("runs-list", async () => { await go("#/runs"); await shoot("runs-list"); });
-await step("runs-running", async () => { await go(`#/runs/${await runId(/3\.2\.0rc2/)}`); await shoot("runs-running"); });
+await step("runs-running", async () => {
+  await go(`#/runs/${await runId(/3\.2\.0rc2/)}`);
+  await expect(async () => (await api("GET", `/runs/${await runId(/3\.2\.0rc2/)}`)).status === "running", "the demo's long run is still running");
+  await shoot("runs-running");
+});
 await step("runs-succeeded", async () => { await go(`#/runs/${await runId(/SubDAG/)}`); await shoot("runs-succeeded"); });
 await step("runs-prompt", async () => { await b.click("#prompt-fold summary"); await b.until("document.querySelector('#prompt-body .code')"); await shoot("runs-prompt"); });
 await step("runs-failed", async () => { await go(`#/runs/${await runId(/uv workspaces/)}?show=failed`); await shoot("runs-failed"); });

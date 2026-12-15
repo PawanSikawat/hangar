@@ -1,0 +1,40 @@
+//! `hangar test` end to end: the built binary writes a demo home, its fake
+//! `claude` answers every run offline, and the seeded story is all there.
+
+use std::process::Command;
+
+use hangar_core::enums::{CaseStatus, DraftStatus, RunStatus};
+use hangar_engine::Engine;
+use hangar_store::{CaseFilter, DraftFilter, RunFilter};
+
+#[tokio::test]
+async fn hangar_test_seeds_the_whole_story_offline() {
+    let t = tempfile::tempdir().expect("tempdir");
+    let dir = t.path().join("demo");
+    let out = Command::new(env!("CARGO_BIN_EXE_hangar")).args(["test", "--no-serve", "--dir"]).arg(&dir).output().expect("runs");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Seeded 6 runs"));
+
+    let engine = Engine::builder(&dir).build().expect("opens the demo home");
+    let store = engine.store();
+    let runs = store.list_runs(RunFilter::default()).await.expect("runs");
+    let status = |needle: &str| runs.iter().find(|r| r.title.contains(needle)).map(|r| r.status);
+    assert_eq!(status("SubDAG"), Some(RunStatus::Succeeded));
+    assert_eq!(status("uv workspaces"), Some(RunStatus::Failed));
+    assert_eq!(status("Follow-up: Re: [VOTE]"), Some(RunStatus::Succeeded));
+    assert_eq!(status("Weekly PR digest"), Some(RunStatus::Blocked));
+    assert_eq!(status("Example script"), Some(RunStatus::Succeeded));
+
+    let cases = store.list_cases(CaseFilter::default()).await.expect("cases");
+    assert!(cases.iter().any(|c| c.title.contains("Providers") && c.status == CaseStatus::Closed), "the [RESULT] closes the vote's case");
+
+    let drafts = store.list_drafts(DraftFilter::default()).await.expect("drafts");
+    assert_eq!(drafts.iter().filter(|d| d.status == DraftStatus::Pending).count(), 4);
+
+    let items = store.list_items(Default::default()).await.expect("items");
+    assert!(items.iter().any(|i| i.title.contains("NOTICE fix is merged")), "the captured item is there");
+
+    // A second run into the same folder is refused rather than mixing homes.
+    let again = Command::new(env!("CARGO_BIN_EXE_hangar")).args(["test", "--no-serve", "--dir"]).arg(&dir).output().expect("runs");
+    assert!(!again.status.success());
+}

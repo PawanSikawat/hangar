@@ -8,7 +8,7 @@
 | `hangar-store` | Runtime records in SQLite: runs, cases, action items, drafts, the audit log, trigger and knowledge state | core |
 | `hangar-engine` | Behaviour: runs, executors, confinement, prompts, health checks, the scheduler, drafts and actions, items and triage, the change bus | core, store |
 | `hangar-server` | The HTTP API, server-sent events, the embedded web UI, the localhost guard | core, store, engine |
-| `hangar` (cli) | `serve`, `init`, `check`, `run`; the starter home | all |
+| `hangar` (cli) | `serve`, `init`, `check`, `run`, `test` (the offline demo, with a built-in fake `claude`), `docs` and `skills` (reference text and authoring skills built into the binary); the starter and demo homes | all |
 
 The dependency direction is strict: core is pure (no I/O apart from reading definitions), the store knows nothing of behaviour, the server only adapts HTTP to the engine. The CLI and the server are two front ends on the same `Engine`.
 

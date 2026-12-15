@@ -1,0 +1,6 @@
+name: Design notes
+description: Notes that used to live in a folder that is gone.
+purpose: shows a missing source
+sources:
+  - { type: dir, path: does-not-exist }
+trust: low

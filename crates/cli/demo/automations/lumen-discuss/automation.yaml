@@ -1,0 +1,18 @@
+name: Lumen discussions
+description: Writes a critical briefing for each [DISCUSS] thread, and drafts a reply when the topic is in my areas.
+tags: [lumen]
+trigger:
+  type: event
+  source: { type: command, command: [cat, ../../events/lumen-discuss.jsonl], interval_secs: 30 }
+  match: { title: '^\[DISCUSS\]' }
+  first_poll: run
+executor: { type: claude, effort: medium, max_budget_usd: 6 }
+steps:
+  - { title: Read the thread and any linked PR }
+  - { title: Brief me, instructions: Lead with the decision being asked for. }
+skills: [summarize-thread]
+knowledge: [lumen-repo, lumen-dev-list]
+guidelines: [public-voice, lumen-naming, briefing]
+capabilities:
+  connectors: { github: read }
+permissions: { default: approve }

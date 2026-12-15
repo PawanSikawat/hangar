@@ -1,0 +1,13 @@
+dev-list-reply:
+  name: Reply on the dev list
+  description: You send it from your mail client; approving copies the text.
+  type: manual
+github-comment:
+  name: Comment on a GitHub PR
+  description: Posts the body as a PR comment with gh. (In this demo it always fails, to show a failed action.)
+  type: command
+  command: [sh, -c, "echo 'gh: HTTP 403: Resource not accessible by personal access token' >&2; exit 1", "{target}"]
+reply-by-hand:
+  name: Reply by hand
+  description: Anything you carry out yourself.
+  type: manual

@@ -1,0 +1,99 @@
+---
+name: hangar-automation
+description: >-
+  Use when creating or changing a Hangar automation: turning a recurring job
+  ("vote on every release candidate", "brief me on each [DISCUSS] thread",
+  "weekly PR digest") into an automations/<id>/automation.yaml with the right
+  trigger (manual, schedule, event), steps, linked skills, knowledge and
+  guidelines, least-privilege capabilities, per-action permissions, finding
+  rules and health checks; then validating it with `hangar check` and trying
+  it with a cheap run.
+---
+
+# Writing a Hangar automation
+
+An automation is a folder in the Hangar home: `automations/<id>/automation.yaml`,
+plus optional `runbook.md`, local `skills/` and local `guidelines/`. Hangar runs
+it on its trigger, confines what the agent may touch, and turns its result into
+findings, action items and drafts. Nothing outward happens without the
+automation's permission for that action.
+
+This skill is procedure. **Every format fact comes from the installed binary**,
+never from memory: run `hangar docs automation` (and `hangar docs home`,
+`hangar docs connectors`, `hangar docs actions`) before writing YAML.
+
+## Step 0: find the binary and the home
+
+1. `hangar --version`. If it is missing, stop and say how to install it
+   (the repository's `install.sh`, or `cargo install --git <repo> hangar`).
+2. The home is `$HANGAR_HOME`, else `~/Hangar`. If it does not exist, offer
+   `hangar init` (it writes examples and keeps existing files).
+3. Read what is already there before adding anything: `ls automations skills
+   guidelines knowledge`, `connectors.yaml`, `actions.yaml`. Reuse a global
+   skill, guideline or knowledge pack instead of writing a near-copy.
+
+## Step 1: pin down the job (ask only what you cannot infer)
+
+- **Outcome**: what does a good run leave behind? (a summary, findings, action
+  items with owners, drafts of outward messages)
+- **Trigger**: started by hand (`manual`), on a clock (`schedule`, cron), or by
+  new things somewhere (`event`: a command that prints one JSON object per
+  line with `id`, `case`, `title`, `url`; `match` filters new cases,
+  `closes_case` ends one). One thread = one case; replies become follow-ups.
+- **Inputs**: what varies between runs (a PR, an RC version)? Declare them
+  with descriptions and defaults; event runs get the event instead.
+- **What it reads and runs**: connectors (and the lowest level that works),
+  local programs, folders, hosts.
+- **What it may do outward**: which actions in `actions.yaml`, and for each:
+  `auto`, `approve` or `never`.
+- **Executor and budget**: `claude` with model/effort/`max_budget_usd`, and a
+  `timeout_secs`; or `command` for a script that writes `result.json`.
+
+## Step 2: least privilege, always
+
+- **Paths**: grant only the folders the job needs. `write` only for a work
+  folder. Never a grant that contains the Hangar home, and never `write`
+  inside it (Hangar refuses both: the agent could change its own
+  permissions). Read definitions folders (`~/Hangar/skills: read`) if needed.
+- **Tools**: name each program; for risky ones, allow only subcommands
+  (`{ name: gh, allow: [pr view, pr diff] }`), never a bare shell.
+- **Connectors**: the lowest level (`read` before `draft` before `write`).
+- **Network**: only the hosts the job fetches from.
+- **Permissions**: `default: approve`. `auto` only for internal, reversible
+  actions. `never` for anything irreversible or public that the automation
+  should not even propose (for example a `-1` vote or a public comment).
+- **Knowledge** sources are read-only to agents; keep big context there,
+  not in the prompt.
+
+## Step 3: write it
+
+- `name`, a one-sentence `description`, and `tags`.
+- `steps`: 3–7 short, checkable steps, each with `instructions` that say what
+  to produce, not how to think. Long procedures go in `runbook.md`
+  (`runbook: runbook.md`) or a skill.
+- `on_finding`: one rule per kind of outcome (`when` → `then`), saying which
+  item (priority, owner) or which draft to propose.
+- `health`: a check for anything the run cannot work without (a login, a
+  service), with a `remedy` that is a command when it can be.
+- Link `skills`, `knowledge`, `guidelines` by id; local ones (in the
+  automation's folder) are attached automatically.
+- YAML traps: quote a value containing `: `, or use a `>` block; quote
+  regexes (`match: { title: '^\[VOTE\]' }`).
+
+## Step 4: validate, then try it cheaply
+
+1. `hangar check`: no problem may mention the new file, and its health must
+   not fail. Fix and re-run until clean.
+2. Try one run with a small budget (lower `max_budget_usd`, a cheaper
+   `model`) via `hangar run <id> -i name=value`, or the Run button in the app.
+3. Read the run page: the transcript (did it use the skill? any permission
+   denials?), findings, items and drafts. Tighten the steps, guidelines or
+   grants, then raise the budget back.
+
+## Done means
+
+- `hangar check` is clean for the automation.
+- One run produced the expected kind of result, and every denial in it is
+  understood (either the grant was missing on purpose, or it was added).
+- The report to the user names the file, the trigger, what it may do outward
+  and with which policy, and what the test run cost.

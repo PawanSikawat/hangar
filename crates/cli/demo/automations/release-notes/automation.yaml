@@ -1,0 +1,4 @@
+name: Release notes
+description: Notes: drafted from merged PRs
+trigger: { type: manual }
+executor: { type: claude }

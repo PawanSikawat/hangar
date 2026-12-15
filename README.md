@@ -36,15 +36,30 @@ trigger ──► run ──► Claude Code (confined) ──► result
 
 A run's **closure** follows from its items: it stays `open` while a required item is unresolved, becomes `closed_with_open_items` when only recommended items remain, and is `closed` otherwise. Failed and blocked runs get a required "investigate" item, so they never silently disappear.
 
-## Quick start
+## Install
 
-Requirements: Rust 1.85+, and [Claude Code](https://claude.com/claude-code) signed in (`claude` on your `PATH`).
+Download a release binary (macOS on Apple silicon or Intel, Linux x86_64). While the repository is private this needs the [GitHub CLI](https://cli.github.com) signed in with access to it:
 
 ```sh
-cargo build --release
-./target/release/hangar init            # example definitions in ~/Hangar (keeps existing files)
-./target/release/hangar check           # validate definitions and run every health check
-./target/release/hangar serve --open    # the app, at http://127.0.0.1:7878
+gh release download -R pecsorabs/hangar -p install.sh && sh install.sh    # read it first; installs to ~/.local/bin
+```
+
+`install.sh` picks the binary for your machine, checks its SHA-256, and installs it (`HANGAR_VERSION=v0.2.0` for a specific release, `HANGAR_INSTALL_DIR` for another folder). From source: `cargo install --git https://github.com/pecsorabs/hangar hangar`, or `cargo build --release` in a clone. Runs need [Claude Code](https://claude.com/claude-code) signed in (`claude` on your `PATH`); the demo below does not.
+
+## Try it: `hangar test`
+
+```sh
+hangar test        # a demo home with sample data, served at http://127.0.0.1:7879 and opened in your browser
+```
+
+It creates a demo home in a new temporary folder and plays a whole story through the real engine: mailing-list events become runs and cases, a reply becomes a follow-up, a `[RESULT]` closes a case, one run fails, one is blocked by a health check, one keeps running, drafts wait in the inbox and Claude triages a captured item. It is offline and free: the demo's `claude` is a built-in fake, and your real Hangar is untouched. `--dir` picks the folder, `--listen` the address, `--no-open` keeps the browser closed, and `--no-serve` seeds and exits.
+
+## Quick start
+
+```sh
+hangar init            # example definitions in ~/Hangar (keeps existing files)
+hangar check           # validate definitions and run every health check
+hangar serve --open    # the app, at http://127.0.0.1:7878
 ```
 
 The example `example-script` automation runs offline and shows the whole flow: a summary, action items and a draft in the inbox. `example-review` uses Claude to review a GitHub PR.
@@ -53,8 +68,14 @@ Other commands:
 
 ```sh
 hangar run <automation> -i name=value   # run one automation in the foreground
+hangar docs [topic]                     # the format of automations, skills, knowledge, … for this version
+hangar skills install                   # Claude Code skills for writing definitions (into ~/.claude/skills)
 HANGAR_HOME=/path/to/home hangar serve  # use another home
 ```
+
+## Writing definitions with Claude
+
+`hangar skills install` adds four Claude Code skills: `hangar-automation`, `hangar-skill`, `hangar-guideline` and `hangar-knowledge`. Ask Claude Code to "write a Hangar automation that …" and it follows the procedure: pin down the job, grant the least it needs, write the files, validate with `hangar check`, and try one cheap run. The skills hold only procedure; every format detail comes from `hangar docs`, so they stay in step with your binary.
 
 ## Using the app
 
@@ -78,6 +99,7 @@ Everywhere: `⌘K` go to anything, `c` capture an action item, `j` / `k` move, `
 - [Architecture](docs/architecture.md): crates, the run lifecycle, confinement, storage, the API.
 - [Extending Hangar](docs/extending.md): new executors, event sources, actions, health checks and pages.
 - [UI design rules](docs/design.md): the design system the web UI follows.
+- [Releasing](docs/releasing.md): CI, cutting a release, installing.
 
 ## Status
 
@@ -95,6 +117,6 @@ node scripts/ui-smoke.mjs --base http://127.0.0.1:7878 overview items runs   # J
 cargo build --release && node scripts/ui-walk.mjs --out /tmp/walk            # every screen, driven like a person
 ```
 
-`scripts/ui-walk.mjs` builds a demo home (`scripts/demo/make-home.sh`: an offline fake `claude`, event files and every kind of definition), serves it, seeds runs, and walks through every screen with clicks and keys. It checks that shortcuts act on the right item, fails on any JavaScript error, and saves each screen in both themes (and 1000 px wide), named like the mockups on the `designs` branch.
+`scripts/ui-walk.mjs` starts `hangar test` and walks through every screen with clicks and keys. It checks that shortcuts act on the right item and that edits land in the definition files, fails on any JavaScript error, and saves each screen in both themes (and 1000 px wide), named like the mockups on the `designs` branch. CI runs all of the above on every push; tagging `vX.Y.Z` publishes a release ([docs/releasing.md](docs/releasing.md)). Working rules for contributors and agents are in [CLAUDE.md](CLAUDE.md).
 
 In debug builds the UI is served from `crates/server/ui/` on every request: edit, refresh, no rebuild.

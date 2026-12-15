@@ -1,0 +1,206 @@
+//! `hangar test`: a demo home with sample data, to try the whole flow offline.
+//!
+//! The home has every kind of definition, two event sources fed from files in
+//! `events/`, and a fake `claude` (this binary's hidden `fake-claude`
+//! subcommand), so runs, triage, drafts and cases all work without network or
+//! cost. [`seed`] then drives the engine through the same story every time:
+//! events become runs and cases, a follow-up, a closing message, a failed run,
+//! a run blocked by a health check, a manual run, and a captured item.
+
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use hangar_core::enums::RunStatus;
+use hangar_engine::Engine;
+use hangar_engine::runner::StartRun;
+use hangar_store::RunFilter;
+use serde_json::{Map, Value, json};
+
+use crate::starter;
+
+macro_rules! demo_files {
+    ($($path:literal),+ $(,)?) => {
+        &[$(($path, include_str!(concat!("../demo/", $path)))),+]
+    };
+}
+
+/// `(relative path, contents)` of every fixed demo file.
+const FILES: &[(&str, &str)] = demo_files![
+    "actions.yaml",
+    "connectors.yaml",
+    "automations/lumen-discuss/automation.yaml",
+    "automations/lumen-discuss/guidelines/briefing.md",
+    "automations/release-vote/automation.yaml",
+    "automations/release-vote/guidelines/vote-format.md",
+    "automations/release-vote/skills/provider-checks/SKILL.md",
+    "automations/pr-digest/automation.yaml",
+    "automations/release-notes/automation.yaml",
+    "guidelines/lumen-naming.md",
+    "guidelines/public-voice.md",
+    "knowledge/lumen-dev-list/knowledge.yaml",
+    "knowledge/lumen-repo/knowledge.yaml",
+    "knowledge/lumen-repo/src/README.md",
+    "knowledge/design-notes/knowledge.yaml",
+    "knowledge/rc-history/knowledge.yaml",
+    "knowledge/rc-history/notes/KNOWN_ISSUES.md",
+    "skills/rc-verification/SKILL.md",
+    "skills/summarize-thread/SKILL.md",
+];
+
+/// Quote a path for a POSIX shell.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+fn write_file(dir: &Path, rel: &str, text: &str) -> Result<()> {
+    let path = dir.join(rel);
+    std::fs::create_dir_all(path.parent().context("a file has a parent folder")?)?;
+    std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// Write the demo home into `dir`, which must be missing or empty. `exe` is
+/// this binary (the fake `claude` runs it); `listen` goes into `hangar.yaml`.
+pub fn write_home(dir: &Path, exe: &Path, listen: SocketAddr) -> Result<()> {
+    if dir.exists() && std::fs::read_dir(dir)?.next().is_some() {
+        bail!("{} is not empty; pick a new folder (or leave out --dir)", dir.display());
+    }
+    for (rel, text) in FILES {
+        write_file(dir, rel, text)?;
+    }
+    for (rel, text) in starter::FILES.iter().filter(|(rel, _)| rel.starts_with("automations/example-script/")) {
+        write_file(dir, rel, text)?;
+    }
+    let claude = dir.join("bin/claude");
+    write_file(
+        dir,
+        "bin/claude",
+        &format!(
+            "#!/bin/sh\n# The demo's offline Claude: answers from canned scenarios.\nexec {} fake-claude \"$@\"\n",
+            sh_quote(&exe.display().to_string())
+        ),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))?;
+    }
+    write_file(
+        dir,
+        "hangar.yaml",
+        &format!(
+            "# A demo home made by `hangar test`. Its `claude` is a fake that answers offline.\nlisten: {listen}\nmax_concurrent_runs: 3\nclaude_binary: {}\ntriage_model: haiku\nnotifications: false\ntick_secs: 2\n",
+            claude.display()
+        ),
+    )?;
+    write_file(dir, "events/release-vote.jsonl", "")?;
+    write_file(dir, "events/lumen-discuss.jsonl", "")?;
+    Ok(())
+}
+
+/// Append one event to an automation's event file.
+fn event(dir: &Path, automation: &str, id: &str, case: &str, title: &str) -> Result<()> {
+    let line = json!({ "id": id, "case": case, "title": title, "url": format!("https://lists.example.org/thread/{id}") });
+    let path = dir.join("events").join(format!("{automation}.jsonl"));
+    let mut f = std::fs::OpenOptions::new().append(true).open(&path).with_context(|| format!("cannot open {}", path.display()))?;
+    writeln!(f, "{line}")?;
+    Ok(())
+}
+
+/// Wait until no run is queued or running, except the ones `keep` matches.
+async fn quiet(engine: &Engine, keep: &str) -> Result<()> {
+    for _ in 0..300 {
+        let busy =
+            engine.store().list_runs(RunFilter { statuses: vec![RunStatus::Queued, RunStatus::Running], ..Default::default() }).await?;
+        if busy.iter().all(|r| !keep.is_empty() && r.title.contains(keep)) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    bail!("the demo runs did not finish within 30 s")
+}
+
+/// What [`seed`] made, for the summary line.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Seeded {
+    pub runs: usize,
+    pub items: usize,
+    pub drafts: usize,
+}
+
+/// Drive the demo story. `with_running` also starts a run that stays running
+/// (for a demo that is served; it is cancelled when Hangar stops).
+pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
+    let dir = engine.layout().root().to_path_buf();
+    event(&dir, "lumen-discuss", "m1", "subdag", "[DISCUSS] Deprecate the SubDAG compatibility layer")?;
+    event(&dir, "lumen-discuss", "m2", "uv", "[DISCUSS] Move the monorepo to uv workspaces")?;
+    event(&dir, "release-vote", "m3", "providers-2026-12-10", "[VOTE] Release Lumen Providers 2026-12-10")?;
+    engine.poll("lumen-discuss").await?;
+    engine.poll("release-vote").await?;
+    quiet(engine, "").await?;
+    event(&dir, "release-vote", "m4", "providers-2026-12-10", "Re: [VOTE] Release Lumen Providers 2026-12-10")?;
+    engine.poll("release-vote").await?;
+    quiet(engine, "").await?;
+    event(&dir, "release-vote", "m5", "providers-2026-12-10", "[RESULT] [VOTE] Release Lumen Providers 2026-12-10")?;
+    engine.poll("release-vote").await?;
+    quiet(engine, "").await?;
+
+    let mut inputs = Map::new();
+    inputs.insert("topic".into(), Value::String("hangar".into()));
+    engine.start_run("example-script", StartRun::manual(inputs)).await?;
+    // Blocked by its failing health check, on purpose.
+    engine.start_run("pr-digest", StartRun::manual(Map::new())).await?;
+    quiet(engine, "").await?;
+
+    engine.capture_item("Tell the release manager the NOTICE fix is merged, by Friday").await?;
+    engine.refresh_knowledge("lumen-repo").await?;
+    if with_running {
+        event(&dir, "release-vote", "m6", "3.2.0rc2", "[VOTE] Release Lumen 3.2.0 from 3.2.0rc2")?;
+        engine.poll("release-vote").await?;
+    }
+    // Let triage of the captured item land.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    engine.health_all().await;
+
+    let store = engine.store();
+    Ok(Seeded {
+        runs: store.list_runs(RunFilter::default()).await?.len(),
+        items: store.list_items(Default::default()).await?.len(),
+        drafts: store.list_drafts(Default::default()).await?.len(),
+    })
+}
+
+/// A short description of the demo for the terminal.
+pub fn summary(dir: &Path, s: &Seeded) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Demo home: {}", dir.display());
+    let _ = writeln!(
+        out,
+        "Seeded {} runs, {} action items and {} drafts. Everything runs offline: its `claude` is a fake.",
+        s.runs, s.items, s.drafts
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_quoting_survives_quotes_and_spaces() {
+        assert_eq!(sh_quote("/a b/c"), "'/a b/c'");
+        assert_eq!(sh_quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn the_demo_home_refuses_a_folder_with_files() {
+        let t = tempfile::tempdir().expect("tempdir");
+        std::fs::write(t.path().join("x"), "keep me").expect("write");
+        let addr: SocketAddr = "127.0.0.1:7879".parse().expect("addr");
+        assert!(write_home(t.path(), Path::new("/bin/hangar"), addr).is_err());
+        assert_eq!(std::fs::read_to_string(t.path().join("x")).expect("read"), "keep me");
+    }
+}

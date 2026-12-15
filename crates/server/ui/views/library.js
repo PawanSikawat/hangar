@@ -132,7 +132,7 @@ export async function renderKnowledge(host, params) {
     if (!p.id) {
       tagEditor = null;
       setCrumbs(["Build", "Knowledge"]);
-      detail.innerHTML = v(html`${head("Knowledge", [], "Deep, changing context an automation can consult: a codebase, a project's principles, notes. Sources are read-only to agents. Git sources can refresh on a schedule; distilling notes from them is an automation's job.")}${packs.length ? empty("Select a knowledge pack", "", { icon: "layers" }) : empty("No knowledge packs yet", "Add knowledge/<id>/knowledge.yaml naming its sources: git clones, folders, files or URLs.", { icon: "layers" })}`);
+      detail.innerHTML = v(html`${head("Knowledge", [], "Deep, changing context an automation can consult: a codebase, a project's principles, notes. Sources are read-only to agents. Git sources can refresh on a schedule; distilling notes from them is an automation's job.")}${packs.length ? empty("Select a knowledge pack", "", { icon: "layers" }) : empty("No knowledge packs yet", "Add knowledge/<id>/knowledge.yaml naming its sources: git clones, folders or URLs.", { icon: "layers" })}`);
       return;
     }
     const k = await load(detail, () => api(`/knowledge/${p.id}`), { skel: skelDetail(2), what: "this knowledge pack" });

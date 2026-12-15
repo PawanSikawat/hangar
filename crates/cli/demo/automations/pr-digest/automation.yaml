@@ -1,0 +1,12 @@
+name: Weekly PR digest
+description: "Every Monday: my open PRs, reviews waiting on me, and what changed on the ones I follow."
+tags: [github]
+trigger: { type: schedule, cron: "0 9 * * MON" }
+executor: { type: claude, effort: low, max_budget_usd: 2 }
+skills: [summarize-thread]
+capabilities:
+  connectors: { github: read }
+health:
+  - name: GitHub login
+    command: [sh, -c, "echo 'You are not logged into any GitHub hosts.'; exit 1"]
+    remedy: gh auth login

@@ -1,0 +1,26 @@
+name: Lumen release vote
+description: Tests each [VOTE] release candidate on dev@lumen.example.org, drafts my vote and follows the thread until its [RESULT].
+tags: [lumen, team, release]
+trigger:
+  type: event
+  source: { type: command, command: [cat, ../../events/release-vote.jsonl], interval_secs: 30 }
+  match: { title: '^\[VOTE\]' }
+  closes_case: { title: '\[RESULT\]' }
+  first_poll: run
+executor: { type: claude, effort: high, max_budget_usd: 25 }
+steps:
+  - { title: Read the thread, instructions: "Find the RC version, the artefact URL and the deadline in the [VOTE] message." }
+  - { title: Verify the release, instructions: "Use the rc-verification skill: signatures, checksums, licences, a clean build, the smoke tests." }
+  - { title: Check against history, instructions: Compare with the last three RCs in the rc-history knowledge pack. }
+  - { title: Draft the vote, instructions: "Draft a reply in the vote-format guideline. +1 only if every required check passed." }
+skills: [rc-verification, provider-checks]
+knowledge: [lumen-repo, rc-history]
+guidelines: [public-voice, vote-format]
+capabilities:
+  connectors: { github: read, gmail: read }
+  tools: [gpg, git, python3, shasum, tar]
+  network: [dist.example.org, downloads.example.org]
+permissions: { default: approve, dev-list-reply: approve, github-comment: never }
+on_finding:
+  - { when: a required check fails, then: "draft a -1 for approval with the failing output, and a required item" }
+  - { when: a licence or NOTICE gap, then: a recommended item for Claude to open a follow-up PR }

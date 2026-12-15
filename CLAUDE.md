@@ -1,24 +1,78 @@
-# Working on Hangar
+# CLAUDE.md
+
+Hangar is a local-first control plane for personal agentic automations: a Rust
+workspace (`core`, `store`, `engine`, `server`, `cli`) that runs automations
+defined as plain files in a home folder (`~/Hangar`), confines what each agent
+may touch, and turns runs into findings, action items and drafts that a person
+approves. The UI is vanilla ES modules embedded in the binary.
+
+This file holds the **always-on rules**. Situational detail is in the on-demand
+reference files below; read the matching one when its trigger applies.
+
+## Reference files (`.claude/rules/`, read on demand)
+
+| File | Read when… |
+|---|---|
+| `.claude/rules/architecture.md` | you need to know which crate or module holds something, how a run flows, or where a new kind of thing plugs in. |
+| `.claude/rules/security.md` | touching confinement, path or network grants, permissions, drafts and actions, the server guard, or anything an agent could use to reach outside its job. |
+| `.claude/rules/ui.md` | changing anything under `crates/server/ui/`, the mockups on the `designs` branch, or the UI walkthrough. |
+| `.claude/rules/releasing.md` | cutting a release, changing CI, the release workflow, `install.sh`, or `hangar test`. |
+
+User docs live in `docs/` (`definitions.md`, `architecture.md`, `extending.md`, `design.md`, `releasing.md`).
+
+## Primary goal: Hangar can be trusted blindly
+
+An automation must never do anything its owner did not allow. Every decision ranks in this order:
+
+1. **Nothing leaves without permission.** Outward actions go through drafts and the automation's per-action policy (`auto`, `approve`, `never`). A change that could let an agent act outward, widen its own grants, or reach Hangar itself is a bug of the worst class.
+2. **Definitions are the source of truth.** They are the owner's hand-written files. Edits from the app change only the part edited, are written atomically, and are undone if the file would no longer load.
+3. **Failures are loud and attributable.** A run that cannot do its job is `failed` or `blocked` with a reason and a required action item, never a silent success.
+4. Then speed, polish and new features.
+
+When a choice trades the first three against convenience, the first three win. Do not hand the owner a safety-versus-convenience choice when a safe-by-construction option exists; take it and say so.
+
+## Code quality standard
+
+- Rust: no `unsafe`, no `unwrap`/`expect` outside tests, typed errors (`EngineError`, `StoreError`, `ApiError`), clippy clean with `-D warnings`. Small modules with a doc comment saying what they own.
+- UI: markup only through `components.js` (`html\`…\``, which escapes); page CSS in `views.css` with tokens only; no new dependency or build step.
+- Every behaviour has a test at the lowest layer that can show it (unit in the module, flows in `crates/engine/tests`, HTTP in `crates/server/tests`, the binary in `crates/cli/tests`). A changed assertion is a red flag: justify it or investigate the code.
+- Think through failure modes: an empty event source, a definition that fails to load, a run killed mid-way, two edits racing, a disk that is full.
+- When you touch code that falls below this standard, fix it rather than flag it; call out anything large enough to need a conversation.
+
+## Always complete a picked feature
+
+A feature is done when its whole surface is: engine, API, UI (mockups first), docs (`docs/` and `hangar docs` text), the starter or demo home if it shows there, tests, and the walkthrough. No "known limitation" notes and no carving obvious edges into follow-ups. If scope is about to be cut, even by the owner, say what is being left out and why it matters before going on.
 
 ## UI changes: mockups first (hard rule)
 
-Every UI design or change starts with mockups on the `designs` branch, before any code in `crates/server/ui/`. This includes small changes: a field, a filter, a dialog.
-
-1. In the `designs` worktree, run `console/sync.sh` so the mockups use the current components.
-2. Draw every state the change touches in `console/views/<page>.js`: default, selected, dialogs, empty, error and narrow width.
-3. Run `node console/render.mjs --views <pages>` and review both themes and the 1000 px shots.
-4. Commit the mockups to `designs`, then build the change on `main` to match them.
-5. Extend `scripts/ui-walk.mjs` with the new states. Run it and compare its screenshots with the mockups of the same name.
+Every UI design or change starts with mockups on the `designs` branch, before any code in `crates/server/ui/`, including small ones (a field, a filter, a dialog). Details and the checklist: `.claude/rules/ui.md`.
 
 ## Checks before a change is done
 
 ```sh
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
-cargo build --release && node scripts/ui-walk.mjs --out /tmp/walk
+cargo build --release && node scripts/ui-walk.mjs --out /tmp/walk     # any UI or flow change
 ```
 
-## Conventions
+CI runs the same on every push (`.github/workflows/ci.yml`).
 
-- Definitions are files in the Hangar home and are the source of truth. The UI edits them in place, changing only the part being edited, and the engine reloads them.
-- Markup goes through `components.js` (`html\`…\``). Page CSS goes in `views.css`, using tokens only.
-- Commits: the owner commits. Never add co-author trailers.
+## Commits and GitHub
+
+- **The owner commits and pushes.** Stage the work, run the hooks (`pre-commit run`), and hand over the exact `git commit` and `git push` commands. Never commit yourself.
+- No co-author trailers and no "Generated with" lines in commits or PR bodies.
+- Push as `pecsorabs`: `git -c credential.helper= -c 'credential.https://github.com.helper=!/opt/homebrew/bin/gh auth git-credential' -c 'credential.https://github.com.username=pecsorabs' push …`.
+- Never commit secrets or personal information; the `personal-info` hook reads its patterns from outside the repo. Sample data uses neutral names and paths.
+
+## Self-learning
+
+When the owner states something fundamental about how Hangar should work or how code here should be written, add it here at once (if always-on) or to the matching `.claude/rules/` file (if situational), so it never has to be said twice.
+
+## Keeping docs in step
+
+| When you change… | update… |
+|---|---|
+| a definition field or format | `docs/definitions.md` (it is also what `hangar docs` prints), the starter (`crates/cli/starter/`), the demo (`crates/cli/demo/`) if it shows there |
+| a crate, module or extension point | `docs/architecture.md`, `docs/extending.md`, `.claude/rules/architecture.md` |
+| the UI | the mockups on `designs`, `docs/design.md`, the walkthrough |
+| a CLI command | `README.md`, and `skills/` if a skill relies on it |
+| the release process or CI | `docs/releasing.md`, `.claude/rules/releasing.md` |

@@ -1,0 +1,9 @@
+name: Lumen repository
+description: The example/lumen checkout - code, docs and ADRs.
+purpose: ground answers in the code
+tags: [lumen, code]
+sources:
+  - { type: dir, path: src }
+trust: high
+refresh: "0 */6 * * *"
+max_staleness_hours: 48

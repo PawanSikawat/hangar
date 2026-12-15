@@ -1,0 +1,7 @@
+name: Lumen dev list
+description: The public archive of dev@lumen.example.org.
+purpose: past decisions and discussions
+tags: [lumen, mail]
+sources:
+  - { type: url, url: "https://lists.example.org/list.html?dev@lumen.example.org" }
+trust: medium

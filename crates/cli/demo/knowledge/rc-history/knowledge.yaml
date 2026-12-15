@@ -1,0 +1,7 @@
+name: RC verification history
+description: Earlier RC checks, their scripts and the known issues.
+purpose: what was decided before
+tags: [release]
+sources:
+  - { type: dir, path: notes }
+trust: high
