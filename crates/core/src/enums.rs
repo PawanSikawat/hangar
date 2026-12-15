@@ -302,6 +302,9 @@ str_enum! {
         /// The outward action ran successfully.
         Sent => "sent",
         Failed => "failed",
+        /// Replaced by a newer draft for the same action and target before
+        /// anyone decided on it (its `outcome` names the newer one).
+        Superseded => "superseded",
     }
 }
 

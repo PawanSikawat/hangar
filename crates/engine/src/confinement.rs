@@ -41,7 +41,8 @@ pub struct Program {
 pub struct Grants {
     /// Programs, the read-only baseline first.
     pub programs: Vec<Program>,
-    /// Folders beyond the run's workspace. Knowledge sources are always `read`.
+    /// Folders beyond the run's workspace. Knowledge sources are `read` unless
+    /// the automation grants the same folder `write` itself.
     pub dirs: Vec<(PathBuf, PathAccess)>,
     pub network: Network,
     /// Connector tool rules (Claude Code tool names or `Bash(…)` rules).
@@ -59,15 +60,13 @@ impl Grants {
         self.dirs.iter().filter(|(_, a)| *a == PathAccess::Read).map(|(p, _)| p)
     }
 
+    /// Add a folder. The automation's own `paths` grants come first and win:
+    /// a knowledge source the same automation explicitly grants `write` (its
+    /// verification notes, say) stays writable; any other knowledge source is
+    /// read-only.
     fn add_dir(&mut self, path: PathBuf, access: PathAccess) {
-        match self.dirs.iter_mut().find(|(p, _)| *p == path) {
-            // Read wins: a knowledge source stays read-only even if also granted.
-            Some((_, a)) => {
-                if access == PathAccess::Read {
-                    *a = PathAccess::Read;
-                }
-            }
-            None => self.dirs.push((path, access)),
+        if !self.dirs.iter().any(|(p, _)| *p == path) {
+            self.dirs.push((path, access));
         }
     }
 
@@ -154,12 +153,20 @@ pub(crate) mod tests {
         assert!(g.programs.contains(&Program { name: "gh".into(), allow: vec!["pr view".into(), "api".into()] }));
         assert_eq!(g.network, Network::Hosts(["pypi.org".to_string(), "docs.example.org".to_string()].into()));
         assert_eq!(g.connector_tools, ["mcp__gmail__search".to_string()].into(), "the write level was not granted");
-        assert_eq!(g.writable().collect::<Vec<_>>(), [&PathBuf::from("/work")]);
         assert_eq!(
-            g.read_only().collect::<Vec<_>>(),
-            [&PathBuf::from("/ref"), &PathBuf::from("/src/repo")],
-            "a knowledge source stays read-only even when granted write"
+            g.writable().collect::<Vec<_>>(),
+            [&PathBuf::from("/src/repo"), &PathBuf::from("/work")],
+            "the automation's own write grant wins over its knowledge source"
         );
+        assert_eq!(g.read_only().collect::<Vec<_>>(), [&PathBuf::from("/ref")]);
+    }
+
+    #[test]
+    fn knowledge_sources_are_read_only_unless_granted_write() {
+        let (_t, reg) = registry("name: A\nknowledge: [repo]\n");
+        let g = grants(&reg.resolve("a").expect("resolves"), &[]);
+        assert_eq!(g.read_only().collect::<Vec<_>>(), [&PathBuf::from("/src/repo")]);
+        assert_eq!(g.writable().count(), 0);
     }
 
     #[test]

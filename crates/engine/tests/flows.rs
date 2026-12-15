@@ -452,6 +452,9 @@ async fn ai_tools_run_only_after_a_safety_check_and_run_with_picks_another() {
     assert_eq!((run.agent, run.tokens), (Some(Agent::Codex), Some(1234)));
     let req = codex.requests().pop().expect("codex ran it");
     assert_eq!(req.binary, fake);
+    let tmp = std::path::PathBuf::from(&req.env["TMPDIR"]);
+    assert_eq!(tmp, req.workdir.join(".tmp"), "temp files stay inside the run's workspace");
+    assert!(tmp.is_dir());
     assert_eq!((req.spec.model(), req.spec.effort()), (Some("gpt-default"), Some("high")), "the automation's effort is kept");
 
     // Its own tool needs no override and keeps its settings.
@@ -667,4 +670,31 @@ async fn descriptions_are_written_kept_up_to_date_and_yours_are_never_changed() 
     assert_eq!(state(&st, &tone), Some(DescState::Failed));
     assert!(st[&tone.key()].error.as_deref().is_some_and(|x| x.contains("quota")));
     assert_eq!(e.describe_pending().await, 0, "not retried within the hour");
+}
+
+#[tokio::test]
+async fn a_newer_draft_of_the_same_reply_supersedes_the_older_one() {
+    let h = harness(|_| {});
+    let reply = |body: &str| json!({ "summary": "s", "drafts": [{ "action": "reply", "target": "https://lists/t1", "subject": "Re: vote", "body": body }] });
+    h.exec.push_json(reply("+1, first pass"));
+    let first = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    h.exec.push_json(reply("+1, re-checked"));
+    let second = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    let all = h.engine.store().list_drafts(DraftFilter::default()).await.expect("drafts");
+    let of = |run: &str| all.iter().find(|d| d.run_id == run).expect("draft").clone();
+    let (old, new) = (of(&first.id), of(&second.id));
+    assert_eq!((old.status, new.status), (DraftStatus::Superseded, DraftStatus::Pending));
+    assert!(old.outcome.as_deref().is_some_and(|o| o.contains(&new.id)), "{:?}", old.outcome);
+    assert!(
+        matches!(h.engine.approve_draft(&old.id, Default::default()).await, Err(EngineError::Conflict(_))),
+        "an old version cannot be sent"
+    );
+
+    // A different target is a different message.
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "target": "https://lists/t2", "body": "other thread" }] }));
+    settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    let pending =
+        h.engine.store().list_drafts(DraftFilter { statuses: vec![DraftStatus::Pending], ..Default::default() }).await.expect("drafts");
+    assert_eq!(pending.len(), 2);
+    assert_eq!(h.engine.tidy_pending_drafts().await, 0, "nothing left to tidy");
 }

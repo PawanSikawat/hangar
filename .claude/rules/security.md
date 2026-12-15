@@ -6,6 +6,8 @@
 
 - `confinement.rs` turns capabilities into a tool-neutral `Grants` plan; each executor (`executor/claude.rs`, `codex.rs`, `antigravity.rs`) turns it into its tool's controls. Claude Code: `--permission-mode dontAsk`, `--setting-sources project`, allow/deny rules, and the OS sandbox (`sandbox.enabled`, no unsandboxed fallback, `network.allowedDomains`). Codex: `workspace-write` sandbox with `/tmp` excluded, the network proxy's domain list, `--ignore-user-config --ignore-rules`. Antigravity: `read_file`/`write_file`/`read_url` rules in `--settings`, never `command(…)`.
 - Codex and Antigravity cannot limit programs, so connectors and limited tool grants are Claude-only (`hangar_core::compat`); a run is refused rather than run with less confinement.
+- The program allowlist is only as strong as its weakest entry: an interpreter, a shell, `awk`, `xargs` or `env` can start anything. Baseline programs must never include one; an automation that grants one gets a health warning (`health::INTERPRETERS`), and its real limits are the sandbox's write folders and hosts.
+- Knowledge sources are read-only unless the same automation grants the folder `write` in `paths` (the explicit grant wins; `confinement::Grants::add_dir`).
 - An AI tool runs only after its installed version passed "Verify safety" (`agents.rs`): Hangar judges the probe's files itself, never the tool's answer.
 - Outward actions only happen through drafts and the per-action policy. A draft leaves `pending` exactly once (atomic update).
 - The server accepts only loopback `Host` headers, and every non-GET needs `X-Hangar: 1`.

@@ -292,6 +292,13 @@ impl Engine {
         if let Some(e) = &run.event {
             env.insert("HANGAR_EVENT".into(), e.to_string());
         }
+        // Temporary files go inside the run's own workspace, the one place
+        // every tool's sandbox lets it write (and never shared between runs).
+        let tmp = workdir.join(".tmp");
+        std::fs::create_dir_all(&tmp).map_err(|e| ExecError::Spawn(format!("cannot prepare the run's temp folder: {e}")))?;
+        for k in ["TMPDIR", "TMP", "TEMP"] {
+            env.insert(k.into(), tmp.display().to_string());
+        }
         let req = ExecRequest {
             run_id: run.id.clone(),
             workdir,
@@ -441,6 +448,9 @@ impl Engine {
             if let Err(e) = self.inner.store.save_draft(d.clone()).await {
                 tracing::warn!("could not save a draft: {e}");
                 continue;
+            }
+            if d.status != DraftStatus::Rejected {
+                self.supersede_older(&d).await;
             }
             self.audit(
                 &run.automation_id,

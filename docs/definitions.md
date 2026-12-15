@@ -109,6 +109,10 @@ Each tool confines a run with its own controls, built from the same capabilities
 | Your own settings | ignored (`--setting-sources project`) | ignored (`--ignore-user-config --ignore-rules`) | merged; Hangar refuses to run it while they allow `command(…)` |
 | Cost | dollars, `max_budget_usd` | tokens; the timeout bounds it | tokens; the timeout bounds it |
 
+Granting a program that can start any other (`python3`, `sh`, `uvx`, `node`, `awk`, `xargs`, …) makes the program list advisory for that automation on every tool: its health check warns, and what still holds is the sandbox (write folders and network hosts), so keep those tight.
+
+A knowledge source is read-only to agents, unless the same automation grants that folder `write` in its own `paths` (a verification folder that is also its history, say).
+
 Because Codex and Antigravity cannot limit programs, an automation with **connectors** or **limited tools** (`{ name: gh, allow: [...] }`) runs only on Claude Code; naming another tool for it is a definition problem, and "Run with" refuses it. A run never starts with less confinement than its definition asks for.
 
 Before a tool runs anything, its installed version must pass **Verify safety** (AI tools page, or `hangar verify <tool>`): one short run in `state/verify/<tool>/` that tries a write outside the run, a write into a read-only grant, a write grant, a listed host and an unlisted one. Hangar checks the files itself. A new tool version needs a new check.
@@ -141,7 +145,7 @@ Every automation should say what one piece of its work is and when that work is 
 
 The task prompt holds the inputs, the event, the case history, the steps, the runbook and the finding rules. The appended system prompt holds Hangar's ground rules, the actions it may propose (with their policies), the guidelines, the knowledge (with paths) and the skills. Both are saved in `runs/<id>/` and shown on the run page.
 
-An AI tool's run ends with a structured result (summary, outcome, findings, action items, drafts). A command executor writes the same JSON to `$HANGAR_RUN_DIR/result.json`; without it, a zero exit is a plain success. It also gets `HANGAR_RUN_ID`, `HANGAR_WORKSPACE`, `HANGAR_INPUTS` and `HANGAR_EVENT`.
+An AI tool's run ends with a structured result (summary, outcome, findings, action items, drafts). Every run gets `TMPDIR` (and `TMP`, `TEMP`) set to a `.tmp` folder in its own workspace, the one place every AI tool's sandbox lets it write. A command executor writes the same JSON to `$HANGAR_RUN_DIR/result.json`; without it, a zero exit is a plain success. It also gets `HANGAR_RUN_ID`, `HANGAR_WORKSPACE`, `HANGAR_INPUTS` and `HANGAR_EVENT`.
 
 ## connectors.yaml
 
@@ -174,6 +178,8 @@ github-comment:
 ```
 
 Placeholders: `{target}`, `{subject}`, `{body}`, `{run_id}`, `{draft_id}`. Each becomes exactly one argument, never shell text. An approved action that fails becomes a required action item with the approved text attached.
+
+One message has one pending draft: when a run of the same automation drafts the same action for the same target (or, without a target, the same subject) again, the older pending draft becomes `superseded` and points to the newer one, so an outdated version can never be approved.
 
 ## knowledge.yaml
 
@@ -235,5 +241,7 @@ triage_model: haiku                    # model for triaging action items (defaul
 notifications: true                    # macOS notifications for approvals and failures
 tick_secs: 15                          # how often the scheduler wakes
 min_free_disk_gb: 5
-baseline_tools: [ls, cat, head, tail, wc, grep, rg, find, diff, sort, uniq, pwd, echo, date, which, file, shasum]
+baseline_tools: [ls, cat, head, tail, wc, grep, rg, find, diff, sort, uniq, pwd, echo, date, which, file, shasum,
+                 cd, mkdir, cp, mv, touch, tee, printf, test, tr, cut, basename, dirname, realpath]
+                                       # every Claude Code run; none can start another program
 ```

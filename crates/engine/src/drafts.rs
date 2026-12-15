@@ -29,7 +29,65 @@ pub struct DraftEdit {
     pub target: Option<String>,
 }
 
+/// What makes two drafts the same message: one automation, one action, one
+/// target (or, without a target, one subject). `None` when there is neither.
+pub(crate) fn same_message(d: &Draft) -> Option<(String, String, String)> {
+    let to = d.target.as_deref().filter(|t| !t.trim().is_empty()).map(|t| format!("target:{}", t.trim()));
+    let to = to.or_else(|| d.subject.as_deref().filter(|s| !s.trim().is_empty()).map(|s| format!("subject:{}", s.trim())))?;
+    Some((d.automation_id.clone(), d.action.clone(), to))
+}
+
 impl Engine {
+    /// Mark older pending drafts of the same message as superseded by `newer`,
+    /// so the inbox never holds two versions of one reply. Each is moved out of
+    /// `pending` atomically: one being approved at this moment is left alone.
+    pub(crate) async fn supersede_older(&self, newer: &Draft) -> usize {
+        let Some(key) = same_message(newer) else { return 0 };
+        let pending =
+            self.inner.store.list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Pending], ..Default::default() }).await;
+        let mut n = 0;
+        for old in pending.unwrap_or_default() {
+            if old.id == newer.id || old.created_at > newer.created_at || same_message(&old).as_ref() != Some(&key) {
+                continue;
+            }
+            if !self.inner.store.transition_draft(&old.id, DraftStatus::Pending, DraftStatus::Superseded).await.unwrap_or(false) {
+                continue;
+            }
+            let mut d = old.clone();
+            d.status = DraftStatus::Superseded;
+            d.decided_at = Some(Utc::now());
+            d.outcome = Some(format!("Replaced by a newer draft ({}) from run {}.", newer.id, newer.run_id));
+            let _ = self.inner.store.save_draft(d).await;
+            self.audit("hangar", "draft.superseded", format!("draft:{}", old.id), json!({ "by": newer.id })).await;
+            self.inner.bus.publish("draft", Some(&old.id));
+            n += 1;
+        }
+        n
+    }
+
+    /// Supersede duplicate pending drafts left from before this rule existed:
+    /// per message, only the newest stays pending. Runs at startup.
+    pub async fn tidy_pending_drafts(&self) -> usize {
+        let mut pending = self
+            .inner
+            .store
+            .list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Pending], ..Default::default() })
+            .await
+            .unwrap_or_default();
+        pending.sort_by_key(|d| std::cmp::Reverse(d.created_at));
+        let mut seen = std::collections::HashSet::new();
+        let mut n = 0;
+        for d in &pending {
+            if let Some(k) = same_message(d) {
+                if !seen.insert(k) {
+                    continue;
+                }
+                n += self.supersede_older(d).await;
+            }
+        }
+        n
+    }
+
     /// Approve a pending draft (optionally edited) and carry out its action.
     pub async fn approve_draft(&self, id: &str, edit: DraftEdit) -> Result<Draft> {
         if edit.body.as_deref().is_some_and(|b| b.trim().is_empty()) {

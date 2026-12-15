@@ -5,10 +5,10 @@
 // the `designs` branch (<view>-<state>-<theme>.png) so the two can be compared.
 //
 //   cargo build --release
-//   node scripts/ui-walk.mjs --out /tmp/walk [--bin target/release/hangar] [--only items,inbox]
+//   node scripts/ui-walk.mjs --out /tmp/walk [--bin target/release/hangar] [--only items,inbox] [--port 7879]
 //
 // It starts `hangar test` (a demo home with a fake, offline `claude`, seeded
-// with the same story every time) on 127.0.0.1:7879, then walks. Exit status:
+// with the same story every time) on 127.0.0.1:7879 (or --port), then walks. Exit status:
 // the number of failed steps or pages with JavaScript errors.
 
 import { spawn } from "node:child_process";
@@ -28,8 +28,12 @@ mkdirSync(out, { recursive: true });
 
 // ---- the demo, served ------------------------------------------------------------------
 const home = join(mkdtempSync(join(tmpdir(), "hangar-walk-")), "home");
-const base = "http://127.0.0.1:7879";
-const server = spawn(bin, ["test", "--dir", home, "--listen", "127.0.0.1:7879", "--no-open"], { stdio: ["ignore", "inherit", "inherit"] });
+const port = opt("port", "7879");
+const base = `http://127.0.0.1:${port}`;
+// Never walk someone else's Hangar: the port must be free before we start ours.
+const taken = await fetch(`${base}/api/meta`).then(() => true, () => false);
+if (taken) throw new Error(`port ${port} is already serving something (a demo you started?); pass --port <free port>`);
+const server = spawn(bin, ["test", "--dir", home, "--listen", `127.0.0.1:${port}`, "--no-open"], { stdio: ["ignore", "inherit", "inherit"] });
 process.on("exit", () => server.kill());
 let up = false;
 for (let i = 0; i < 300 && !up; i++) { try { await fetch(`${base}/api/meta`); up = true; } catch { await sleep(100); } }
@@ -226,6 +230,14 @@ await step("automations-no-lifecycle", async () => {
   await shoot("automations-no-lifecycle");
   rmSync(join(home, "automations/sketch"), { recursive: true });
   await api("POST", "/reload");
+});
+await step("inbox-superseded", async () => {
+  // The run-dialog step ran the example script again: its new draft replaced the first.
+  const old = await id("/drafts?limit=100", (d) => d.status === "superseded");
+  if (!old) throw new Error("expected a superseded draft after running the example script twice");
+  await go(`#/inbox/${old}?show=decided`);
+  await expect(() => b.eval("document.body.textContent.includes('Replaced by a newer draft')"), "the superseded note");
+  await shoot("inbox-superseded");
 });
 await step("automations-broken", async () => { await go("#/automations/release-notes"); await sleep(400); await shoot("automations-broken"); });
 

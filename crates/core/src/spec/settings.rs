@@ -32,14 +32,21 @@ pub struct Settings {
     pub tick_secs: u64,
     /// Below this much free disk space in the home, health warns.
     pub min_free_disk_gb: u64,
-    /// Read-only shell programs every Claude run may use, on top of an
-    /// automation's own `tools`.
+    /// Shell programs every Claude Code run may use, on top of an
+    /// automation's own `tools`: reading, plus basic file handling whose writes
+    /// the sandbox keeps inside the run's folders. None of them can start
+    /// another program.
     pub baseline_tools: Vec<String>,
 }
 
 /// The default read-only shell programs.
-pub const BASELINE_TOOLS: &[&str] =
-    &["ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "diff", "sort", "uniq", "pwd", "echo", "date", "which", "file", "shasum"];
+/// The default baseline programs. Never add one that can start another
+/// program (`awk`, `sed`, `xargs`, `env`, a shell or an interpreter): that would
+/// undo the automation's list of allowed programs.
+pub const BASELINE_TOOLS: &[&str] = &[
+    "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "diff", "sort", "uniq", "pwd", "echo", "date", "which", "file", "shasum",
+    "cd", "mkdir", "cp", "mv", "touch", "tee", "printf", "test", "tr", "cut", "basename", "dirname", "realpath",
+];
 
 impl Default for Settings {
     fn default() -> Self {

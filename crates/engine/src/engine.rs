@@ -287,6 +287,10 @@ impl Engine {
 
     /// Fail runs interrupted by a restart and attach an investigate item to each.
     pub async fn recover(&self) -> crate::Result<usize> {
+        let tidied = self.tidy_pending_drafts().await;
+        if tidied > 0 {
+            tracing::info!("{tidied} older duplicate draft(s) marked superseded");
+        }
         let runs = self.inner.store.fail_interrupted_runs().await?;
         for run in &runs {
             self.attach_failure_item(run, run.error.as_deref().unwrap_or("interrupted")).await;

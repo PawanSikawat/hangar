@@ -30,6 +30,13 @@ use hangar_store::Store;
 
 use crate::{knowledge, process};
 
+/// Programs that can start any other program (interpreters, shells, package
+/// runners). Granting one makes an automation's program list advisory.
+pub const INTERPRETERS: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "python", "python3", "node", "deno", "bun", "ruby", "perl", "php", "lua", "uv", "uvx", "npx", "pipx",
+    "java", "awk", "gawk", "sed", "xargs", "env", "make", "docker", "podman",
+];
+
 fn result(
     id: String,
     category: &str,
@@ -106,6 +113,23 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str) -> HealthReport
         ));
     }
 
+    // A general-purpose interpreter can start any program, so for this
+    // automation "only listed programs run" no longer holds; the sandbox
+    // (writes, hosts) still does. Say so rather than imply otherwise.
+    let open: Vec<&str> = spec.capabilities.tools.iter().map(|t| t.name()).filter(|n| INTERPRETERS.contains(n)).collect();
+    if !open.is_empty() {
+        checks.push(result(
+            "programs".into(),
+            "capabilities",
+            "Programs",
+            CheckStatus::Warn,
+            format!(
+                "{} can start any program, so the list of programs is not a limit for this automation; writes and network stay confined by the sandbox",
+                open.join(", ")
+            ),
+            Some("Keep its network hosts and write folders tight; drop the interpreter if the job does not need it".into()),
+        ));
+    }
     checks.push(match &spec.lifecycle {
         None => result(
             "lifecycle".into(),
@@ -370,6 +394,9 @@ mod tests {
         assert_eq!(status("connector:unchecked"), Some(CheckStatus::Skip));
         assert_eq!(status("knowledge:notes:/definitely/missing"), Some(CheckStatus::Fail));
         assert_eq!(status("custom:0"), Some(CheckStatus::Warn));
+        let programs = report.checks.iter().find(|c| c.id == "programs").expect("sh is an interpreter");
+        assert_eq!(programs.status, CheckStatus::Warn);
+        assert!(programs.detail.starts_with("sh can start any program"), "{}", programs.detail);
         assert_eq!(report.status, CheckStatus::Fail);
         let tool = report.checks.iter().find(|c| c.id == "tool:no-such-tool-xyz").expect("present");
         assert_eq!(tool.remedy.as_deref(), Some("brew install no-such-tool-xyz"));

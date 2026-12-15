@@ -11,6 +11,12 @@ import { copyText } from "../utils.js";
 
 const STATUS_TONE = { pending: "warn", sent: "ok", approved: "info", rejected: "", failed: "bad" };
 
+/** A draft replaced by a newer one: link to the newer draft named in its outcome. */
+function supersededNote(d) {
+  const newer = /\(([0-9a-f]{20,})\)/.exec(d.outcome || "")?.[1];
+  return alert("Replaced by a newer draft.", html`A later run of ${d.automation_id} drafted this reply again before anyone decided, so only ${newer ? lnk("the newer draft", `#/inbox/${newer}`) : "the newer draft"} can be sent.`);
+}
+
 export async function renderInbox(host, params) {
   const { list, detail, select: selectPane } = layout(host, "split");
   let p = params;
@@ -91,7 +97,7 @@ export async function renderInbox(host, params) {
         pending ? html`${btn("Reject", { icon: "x", data: { reject: "1" }, kbd: "r" })}${btn(manual ? "Copy & approve" : "Approve & send", { kind: "primary", icon: "check", data: { approve: "1" }, kbd: "a" })}` : "",
         { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(d.subject || d.action_name || d.action, [lnk(d.run_title || "the run", `#/runs/${d.run_id}`), lnk(d.automation_id, `#/automations/${d.automation_id}`), html`proposed ${ago(d.created_at, " ago")}`])}
-      ${d.status === "failed" ? alert("The action failed.", html`${ticks(String(d.outcome || "").replace(/([^.!?])$/, "$1."))} A required action item was added to fix it.`, "bad") : d.rationale ? alert("Why:", d.rationale) : ""}
+      ${d.status === "failed" ? alert("The action failed.", html`${ticks(String(d.outcome || "").replace(/([^.!?])$/, "$1."))} A required action item was added to fix it.`, "bad") : d.status === "superseded" ? supersededNote(d) : d.rationale ? alert("Why:", d.rationale) : ""}
       ${card({ title: pending ? "Text (edit before approving)" : "Text", right: btn("Copy", { icon: "copy", cls: "sm", data: { copy: d.body } }), body: pending
         ? html`<div class="pad"><div class="form one" style="padding:0">${d.target != null ? html`<div class="field"><label>Target</label>${input(d.target || "", { name: "target" })}</div>` : ""}${d.subject != null ? html`<div class="field"><label>Subject</label>${input(d.subject || "", { name: "subject" })}</div>` : ""}<textarea class="draft-body" name="body">${d.body}</textarea></div></div>`
         : html`<div class="draft-text">${d.body}</div>` })}
