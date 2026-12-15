@@ -87,6 +87,34 @@ pub struct AgentBody {
     effort: Option<String>,
 }
 
+/// What Hangar did with the automation's most recent events.
+pub async fn events(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Vec<hangar_core::model::EventRecord>> {
+    if !e.registry().automations.contains_key(&id) {
+        return Err(ApiError::not_found(format!("automation {id} not found")));
+    }
+    Ok(Json(e.store().list_events(&id, 30).await?))
+}
+
+/// "Run on this": run an event Hangar saw but did not run.
+pub async fn run_event(State(e): State<Engine>, Path((id, eid)): Path<(String, String)>) -> ApiResult<Run> {
+    Ok(Json(e.run_event(&id, &eid).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantBody {
+    kind: hangar_engine::definitions::GrantKind,
+    value: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// A one-click fix: grant one more program or host (`dry_run` shows the change).
+pub async fn grant(State(e): State<Engine>, Path(id): Path<String>, Json(b): Json<GrantBody>) -> ApiResult<Value> {
+    let (diff, file) = e.add_grant(&id, b.kind, &b.value, b.dry_run).await?;
+    Ok(Json(json!({ "diff": diff, "file": file, "applied": !b.dry_run })))
+}
+
 /// Change the automation's AI tool (rewrites its `executor:` entry).
 pub async fn set_agent(State(e): State<Engine>, Path(id): Path<String>, Json(b): Json<AgentBody>) -> ApiResult<Value> {
     let spec = e.set_automation_agent(&id, b.agent, b.model, b.effort).await?;

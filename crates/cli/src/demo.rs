@@ -173,6 +173,7 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     }
     event(&dir, "lumen-discuss", "m1", "subdag", "[DISCUSS] Deprecate the SubDAG compatibility layer")?;
     event(&dir, "lumen-discuss", "m2", "uv", "[DISCUSS] Move the monorepo to uv workspaces")?;
+    event(&dir, "release-vote", "m0", "lazy-archive", "[LAZY CONSENSUS] Archive the unused client repositories")?;
     event(&dir, "release-vote", "m3", "providers-2026-12-10", "[VOTE] Release Lumen Providers 2026-12-10")?;
     engine.poll("lumen-discuss").await?;
     engine.poll("release-vote").await?;

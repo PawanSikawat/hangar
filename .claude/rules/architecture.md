@@ -13,6 +13,7 @@
 | What an agent may do | `crates/engine/src/confinement.rs` (the tool-neutral plan); each tool's controls in `executor/{claude,codex,antigravity}.rs`; which tool can run what in `crates/core/src/compat.rs` |
 | AI tools: detection, Verify safety, preflight | `crates/engine/src/agents.rs`; editing `executor:` and `hangar.yaml` in `definitions.rs` |
 | Triggers, events, cases, knowledge refresh | `crates/engine/src/triggers.rs`; closing, reopening and stalled cases (the lifecycle) in `cases.rs` |
+| Run overview, refused commands by cause, one-click grants, re-runs, deadlines, event records | `crates/engine/src/overview_run.rs`, `definitions.rs` (`add_grant`), `runner.rs` (`rerun`), `cases.rs` (`check_deadlines`), `triggers.rs` (`run_event`) |
 | Descriptions (who wrote them, writing missing ones) and the catalog | `crates/engine/src/describe.rs`, `catalog.rs`; records in `crates/store/src/descriptions.rs` |
 | Health checks | `crates/engine/src/health.rs` |
 | HTTP routes | `crates/server/src/api/mod.rs` (one module per area); view shapes in `views.rs` |
@@ -26,4 +27,5 @@
 - A registry reload clears and then recomputes health in the background; only definition files trigger a reload (`registry::fingerprint`).
 - Crash recovery (`Engine::recover`) runs only in `hangar serve`, before anything starts; never after work has begun in the same process.
 - Descriptions are written only by engines built with `auto_describe(true)` (`hangar serve`, the served demo), never by tests or one-off commands; a description you wrote is never changed.
+- All Hangar tabs share one live connection (`ui/live.js`: a Web Lock picks the tab that holds the EventSource, a BroadcastChannel passes events on). Never open an EventSource elsewhere.
 - The demo's fake tools pick a scenario from the run's title (the prompt's first `# ` line), never from the whole prompt.

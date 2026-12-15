@@ -179,6 +179,24 @@ str_enum! {
 }
 
 str_enum! {
+    /// What Hangar did with an event.
+    pub enum EventOutcome {
+        /// Already in the source on the first poll: remembered, not run.
+        Seeded => "seeded",
+        /// Opened a case and started a run.
+        Ran => "ran",
+        /// Started a follow-up run on its open case.
+        FollowUp => "follow_up",
+        /// Matched nothing and belonged to no open case.
+        Ignored => "ignored",
+        /// Closed its case (matched the lifecycle's `close`).
+        Closed => "closed",
+        /// Its case is closed, or the lifecycle ignores updates.
+        Skipped => "skipped",
+    }
+}
+
+str_enum! {
     /// What closed a case.
     pub enum CaseCloser {
         /// An event matching the lifecycle's `close` rules.

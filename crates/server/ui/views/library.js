@@ -150,6 +150,11 @@ export async function renderKnowledge(host, params) {
       ${k.sources.some((x) => x.exists === false) ? alert("A source is missing.", "Automations that link this pack fail their health check until it is back.", "bad") : ""}
       ${card({ icon: "folder", title: "Sources", body: tbl(["Kind", "Where", "Present"], k.sources.map((s) => [s.kind, html`<span class="mono">${s.path || s.label}</span>`, s.exists == null ? "—" : s.exists ? html`<span class="ok">yes</span>` : html`<span class="bad">missing</span>`])) })}
       ${card({ icon: "bot", title: "Used by", body: k.used_by.length ? html`<div class="pad chipset">${k.used_by.map((a) => lnk(a, `#/automations/${a}`))}</div>` : html`<div class="empty-line">No automation links it yet.</div>` })}
+      ${k.state.versions?.length ? card({ icon: "layers", title: "Versions", aside: "the last 7; runs record the one they read", body: tbl(["Version", "Since", "Read by"], k.state.versions.map((x) => [
+        html`<span class="mono">${x.version}</span>${x.version === k.state.version ? html` ${pill("current", "ok")}` : ""}`,
+        at(x.since),
+        k.read_by?.[x.version] ? `${k.read_by[x.version]} run(s)` : "—",
+      ])) }) : ""}
       ${card({ title: "Refresh history", body: grid(3, [kv("Last attempt", k.state.last_attempt_at ? at(k.state.last_attempt_at) : "—"), kv("Last success", k.state.refreshed_at ? at(k.state.refreshed_at) : "—"), kv("Purpose", k.purpose || "—")]) })}`);
     descLine(detail.querySelector(".descline-host"), k.description_status, { kind: "knowledge", id: k.id }, { onChange: () => showDetail() });
     tagEditor = tagLine(detail.querySelector(".tagline-host"), {

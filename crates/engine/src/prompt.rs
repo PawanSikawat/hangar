@@ -90,6 +90,35 @@ pub fn system_prompt(r: &Resolved<'_>, actions: &[OfferedAction<'_>]) -> String 
 }
 
 /// The task prompt for one run.
+/// What a re-run is told about the run it continues.
+pub fn rerun_section(prev: &Run, focus: &[String], prev_workspace: &Path) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "\n## This is a re-run\n\nIt continues run `{}` ({}, {}). That run's workspace is readable at `{}`; reuse its work.",
+        prev.id,
+        prev.created_at.format("%Y-%m-%d %H:%M UTC"),
+        prev.status,
+        prev_workspace.display()
+    );
+    if let Some(sum) = prev.summary.as_deref().or(prev.error.as_deref()) {
+        let _ = writeln!(s, "\nIts summary: {}", sum.trim());
+    }
+    if !prev.steps.is_empty() {
+        s.push_str("\nHow its steps went:\n");
+        for st in &prev.steps {
+            let note = if st.note.trim().is_empty() { String::new() } else { format!(": {}", st.note.trim()) };
+            let _ = writeln!(s, "- {} ({}){note}", st.title, st.status);
+        }
+    }
+    if focus.is_empty() {
+        s.push_str("\nDo every step again.\n");
+    } else {
+        let _ = writeln!(s, "\nDo only these steps now: {}. Report the others as `skipped` with \"not re-run\".", focus.join("; "));
+    }
+    s
+}
+
 pub fn task_prompt(r: &Resolved<'_>, run: &Run, case: Option<&Case>, history: &[Run], workdir: &Path) -> String {
     let spec = &r.automation.spec;
     let mut s = String::new();
@@ -145,6 +174,11 @@ pub fn task_prompt(r: &Resolved<'_>, run: &Run, case: Option<&Case>, history: &[
                 }
             }
         }
+        s.push_str("\nReport how each step went in `steps` of your result, in this order and with these titles: `done`, `partial`, `failed` or `skipped`, with a note unless it is done.\n");
+    }
+    s.push_str("If the work has a deadline (a vote closes, a review is due), report it in `deadline` with its time zone.\n");
+    if let Some(note) = run.context.note.as_deref().filter(|n| !n.trim().is_empty()) {
+        let _ = writeln!(s, "\n## Note from the owner for this run\n\n{}", note.trim());
     }
     if let Some(rb) = &r.automation.runbook {
         let _ = writeln!(s, "\n## Runbook\n\n{}", rb.trim());
@@ -232,6 +266,9 @@ mod tests {
             agent: None,
             model: None,
             tokens: None,
+            steps: vec![],
+            deadline: None,
+            context: Default::default(),
             created_at: Utc::now(),
             started_at: None,
             finished_at: None,
@@ -273,6 +310,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             closed: None,
+            deadline: None,
         };
         let current = run("r2", "");
         let history = vec![current.clone(), run("r1", "Verified; drafted +1.")];

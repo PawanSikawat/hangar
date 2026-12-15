@@ -34,6 +34,39 @@ pub struct RunResult {
     pub drafts: Vec<ProposedDraft>,
     /// For a run on a case: whether its lifecycle's "done when" is now met.
     pub case: Option<CaseVerdict>,
+    /// How each of the automation's steps went, in order.
+    pub steps: Vec<StepReport>,
+    /// A deadline the work must meet (a vote closing, a review due).
+    pub deadline: Option<DeadlineReport>,
+}
+
+crate::str_enum! {
+    /// How one step of a run went.
+    pub enum StepStatus {
+        Done => "done",
+        /// Some of it was done; `note` says what is missing.
+        Partial => "partial",
+        Failed => "failed",
+        /// Deliberately not done this time (unchanged, out of scope, a re-run).
+        Skipped => "skipped",
+    }
+}
+
+/// One step as the agent reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepReport {
+    pub title: String,
+    pub status: StepStatus,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// A deadline as the agent reports it: `at` is an RFC 3339 time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadlineReport {
+    pub at: String,
+    #[serde(default)]
+    pub what: String,
 }
 
 /// A run's verdict on its case.
@@ -114,6 +147,7 @@ pub fn run_result_schema() -> Value {
     let owners: Vec<&str> = Owner::ALL.iter().map(|o| o.as_str()).collect();
     let severities: Vec<&str> = Severity::ALL.iter().map(|s| s.as_str()).collect();
     let outcomes: Vec<&str> = Outcome::ALL.iter().map(|o| o.as_str()).collect();
+    let step_statuses: Vec<&str> = StepStatus::ALL.iter().map(|o| o.as_str()).collect();
     json!({
         "type": "object",
         "required": ["summary", "outcome", "findings", "action_items", "drafts"],
@@ -143,6 +177,19 @@ pub fn run_result_schema() -> Value {
                     "prompt": { "type": "string", "description": "A ready-to-run prompt, for items Claude can do." }
                 }
             }},
+            "steps": { "type": "array", "description": "One entry per step of the automation, in order: how it went and, unless done, why.", "items": {
+                "type": "object", "required": ["title", "status"], "additionalProperties": false,
+                "properties": {
+                    "title": { "type": "string" },
+                    "status": { "enum": enum_values(&step_statuses) },
+                    "note": { "type": "string" }
+                }
+            }},
+            "deadline": {
+                "type": "object", "required": ["at", "what"], "additionalProperties": false,
+                "description": "Only when the work has a deadline (a vote closes, a review is due): when, as RFC 3339 with a time zone, and what happens then.",
+                "properties": { "at": { "type": "string" }, "what": { "type": "string" } }
+            },
             "case": {
                 "type": "object", "required": ["done", "reason"], "additionalProperties": false,
                 "description": "Only for a run on a case: whether the case is now done by its lifecycle's \"done when\", and why in one line.",

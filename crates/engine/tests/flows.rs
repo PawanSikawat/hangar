@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use hangar_core::enums::*;
 use hangar_core::model::{ItemPatch, Run};
-use hangar_engine::definitions::TagTarget;
+use hangar_engine::definitions::{GrantKind, TagTarget};
 use hangar_engine::executor::{ExecError, ExecOutput, Executors, ScriptedExecutor};
 use hangar_engine::items::NewItem;
 use hangar_engine::notify::RecordingNotifier;
@@ -347,6 +347,9 @@ async fn interrupted_runs_are_recovered_as_failed_and_open() {
         agent: None,
         model: None,
         tokens: None,
+        steps: vec![],
+        deadline: None,
+        context: Default::default(),
         created_at: chrono::Utc::now(),
         started_at: None,
         finished_at: None,
@@ -697,4 +700,153 @@ async fn a_newer_draft_of_the_same_reply_supersedes_the_older_one() {
         h.engine.store().list_drafts(DraftFilter { statuses: vec![DraftStatus::Pending], ..Default::default() }).await.expect("drafts");
     assert_eq!(pending.len(), 2);
     assert_eq!(h.engine.tidy_pending_drafts().await, 0, "nothing left to tidy");
+}
+
+#[tokio::test]
+async fn seen_events_are_recorded_and_a_skipped_one_can_be_run() {
+    let h = harness(|r| {
+        write(r, "automations/thread/events.jsonl", "{\"id\":\"old\",\"case\":\"t1\",\"title\":\"[VOTE] 0.9\"}\n");
+        write(
+            r,
+            "automations/thread/automation.yaml",
+            "name: Thread\ntrigger:\n  type: event\n  source: { type: command, command: [cat, events.jsonl] }\n  match: { title: '^\\[VOTE\\]' }\nlifecycle: { case: a thread, done_when: the result is out }\n",
+        );
+    });
+    let e = &h.engine;
+    assert!(e.poll("thread").await.expect("polls").is_empty(), "the first poll only remembers");
+    let events = e.store().list_events("thread", 10).await.expect("events");
+    assert_eq!((events.len(), events[0].outcome), (1, EventOutcome::Seeded));
+    assert_eq!(events[0].title.as_deref(), Some("[VOTE] 0.9"));
+
+    // Run on the remembered one: a case opens as if it were new.
+    let run = settle(e, &e.run_event("thread", "old").await.expect("runs").id).await;
+    assert_eq!(run.trigger, TriggerKind::Event);
+    let rec = e.store().get_event("thread", "old").await.expect("event");
+    assert_eq!((rec.outcome, rec.run_id.as_deref()), (EventOutcome::Ran, Some(run.id.as_str())));
+
+    // Later events record what happened to them.
+    assert!(e.handle_event("thread", json!({"id": "x", "title": "[DISCUSS] other"})).await.expect("routes").is_none());
+    assert_eq!(e.store().get_event("thread", "x").await.expect("event").outcome, EventOutcome::Ignored);
+    let follow =
+        e.handle_event("thread", json!({"id": "r1", "case": "t1", "title": "Re: [VOTE] 0.9"})).await.expect("routes").expect("runs");
+    settle(e, &follow.id).await;
+    assert_eq!(e.store().get_event("thread", "r1").await.expect("event").outcome, EventOutcome::FollowUp);
+    assert!(e.run_event("thread", "nope").await.is_err());
+
+    // An event remembered before contents were kept gets them on the next poll.
+    assert!(e.store().mark_event_seen("thread", "bare").await.expect("seen"));
+    assert!(e.run_event("thread", "bare").await.is_err(), "no content yet");
+    write(h._home.path(), "automations/thread/events.jsonl", "{\"id\":\"bare\",\"case\":\"t9\",\"title\":\"[VOTE] 2.0\"}\n");
+    e.poll("thread").await.expect("polls");
+    let bare = e.store().get_event("thread", "bare").await.expect("event");
+    assert_eq!((bare.outcome, bare.title.as_deref()), (EventOutcome::Seeded, Some("[VOTE] 2.0")));
+    settle(e, &e.run_event("thread", "bare").await.expect("now it runs").id).await;
+}
+
+#[tokio::test]
+async fn a_rerun_continues_the_case_with_its_focus_note_and_cap() {
+    let h = harness(|r| {
+        write(
+            r,
+            "knowledge/notes/knowledge.yaml",
+            &format!("name: Notes\nsources: [{{ type: dir, path: {} }}]\n", r.join("notes").display()),
+        );
+        write(r, "notes/a.md", "one");
+        write(
+            r,
+            "automations/check/automation.yaml",
+            "name: Check\nexecutor: { type: claude, max_budget_usd: 9 }\nknowledge: [notes]\nsteps: [{ title: Fetch }, { title: Verify }, { title: Draft }]\nremind_before_hours: 2\n",
+        );
+    });
+    let e = &h.engine;
+    h.exec.push_json(json!({
+        "summary": "partly",
+        "steps": [{ "title": "Fetch", "status": "done" }, { "title": "Verify", "status": "partial", "note": "no Java" }, { "title": "Draft", "status": "done" }],
+        "deadline": { "at": "2030-01-01T18:00:00Z", "what": "the vote closes" }
+    }));
+    let first = settle(e, &e.start_run("check", StartRun::manual(Map::new())).await.expect("starts").id).await;
+    assert_eq!(first.steps.len(), 3);
+    assert_eq!(first.steps[1].status, hangar_core::result::StepStatus::Partial);
+    assert_eq!(first.deadline.as_ref().map(|d| d.what.as_str()), Some("the vote closes"));
+    assert_eq!(first.context.knowledge.len(), 1);
+    let v1 = first.context.knowledge[0].version.clone().expect("a folder version");
+    let ks = e.store().knowledge_state("notes").await.expect("state");
+    assert_eq!(ks.version.as_deref(), Some(v1.as_str()));
+    assert!(h.exec.requests()[0].prompt.contains("Report how each step went in `steps`"));
+
+    assert!(e.rerun(&first.id, vec!["Nope".into()], None, None).await.is_err(), "unknown steps are refused");
+    write(h._home.path(), "notes/b.md", "two");
+    let again =
+        settle(e, &e.rerun(&first.id, vec!["Verify".into()], Some("put the JDK on PATH".into()), Some(1.5)).await.expect("reruns").id)
+            .await;
+    assert_eq!(again.context.rerun_of.as_deref(), Some(first.id.as_str()));
+    assert_eq!(again.context.focus, ["Verify"]);
+    let req = h.exec.requests().pop().expect("ran");
+    assert!(
+        req.prompt.contains("This is a re-run")
+            && req.prompt.contains("Do only these steps now: Verify")
+            && req.prompt.contains("put the JDK on PATH")
+    );
+    assert!(req.prompt.contains("Verify (partial): no Java"), "the earlier step states are passed on");
+    assert!(
+        matches!(req.spec, hangar_core::spec::automation::ExecutorSpec::Claude { max_budget_usd: Some(b), .. } if (b - 1.5).abs() < 1e-9)
+    );
+    let prev_ws = e.layout().run_dir(&first.id).join("workspace");
+    assert!(req.grants.read_only().any(|p| *p == prev_ws), "the earlier workspace is readable");
+    let v2 = again.context.knowledge[0].version.clone().expect("version");
+    assert_ne!(v1, v2, "the run records the knowledge as it read it");
+    assert_eq!(e.store().knowledge_state("notes").await.expect("state").versions.len(), 2);
+}
+
+#[tokio::test]
+async fn an_unfinished_run_near_its_deadline_gets_one_reminder() {
+    let h = harness(|r| {
+        write(
+            r,
+            "automations/vote/automation.yaml",
+            "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\nremind_before_hours: 3\n",
+        );
+    });
+    let e = &h.engine;
+    let at = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    h.exec.push_json(json!({ "summary": "s", "deadline": { "at": at, "what": "the vote closes" }, "drafts": [{ "action": "reply", "target": "t", "body": "+1" }] }));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    assert!(run.deadline.is_some());
+    assert_eq!(e.check_deadlines().await, 1, "a draft is still waiting");
+    assert_eq!(e.check_deadlines().await, 0, "only once per deadline");
+    let items = e.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("items");
+    let item = items.iter().find(|i| i.title.starts_with("Deadline in")).expect("the reminder");
+    assert_eq!(item.priority, Priority::Required);
+    assert!(item.detail.contains("1 draft(s) waiting"), "{}", item.detail);
+    assert!(h.notes.sent.lock().expect("lock").iter().any(|(t, _)| t.contains("the vote closes")));
+
+    // Far from its deadline: nothing yet.
+    let later = (chrono::Utc::now() + chrono::Duration::hours(30)).to_rfc3339();
+    h.exec.push_json(json!({ "summary": "s", "deadline": { "at": later, "what": "later" }, "drafts": [{ "action": "reply", "target": "t2", "body": "x" }] }));
+    settle(e, &e.start_run("vote", StartRun::manual(inputs("2"))).await.expect("starts").id).await;
+    assert_eq!(e.check_deadlines().await, 0);
+}
+
+#[tokio::test]
+async fn a_refused_program_or_host_is_granted_in_one_click() {
+    let h = harness(|r| {
+        write(
+            r,
+            "automations/vote/automation.yaml",
+            "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\ncapabilities:\n  tools: [git]\n",
+        );
+    });
+    let e = &h.engine;
+    let file = h._home.path().join("automations/vote/automation.yaml");
+    let before = std::fs::read_to_string(&file).expect("read");
+    let (diff, rel) = e.add_grant("vote", GrantKind::Tool, "bash", true).await.expect("dry run");
+    assert_eq!((diff.as_str(), rel.as_str()), ("-   tools: [git]\n+   tools: [git, bash]", "automations/vote/automation.yaml"));
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), before, "a dry run changes nothing");
+    e.add_grant("vote", GrantKind::Tool, "bash", false).await.expect("grants");
+    e.add_grant("vote", GrantKind::Host, "api.github.com", false).await.expect("grants");
+    let caps = &e.registry().automations["vote"].spec.capabilities;
+    assert_eq!(caps.tools.iter().map(|t| t.name()).collect::<Vec<_>>(), ["git", "bash"]);
+    assert_eq!(caps.network.hosts(), ["api.github.com"]);
+    assert!(e.add_grant("vote", GrantKind::Host, "https://x.org/a", false).await.is_err());
+    assert!(e.add_grant("vote", GrantKind::Tool, "bash", false).await.is_err(), "already granted");
 }

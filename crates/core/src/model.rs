@@ -44,6 +44,15 @@ pub struct Run {
     /// Tokens used (input + output), for tools that report usage rather than cost.
     #[serde(default)]
     pub tokens: Option<u64>,
+    /// How each step went, as the agent reported it.
+    #[serde(default)]
+    pub steps: Vec<crate::result::StepReport>,
+    /// A deadline the run reported for its work.
+    #[serde(default)]
+    pub deadline: Option<Deadline>,
+    /// What the run was given: knowledge versions, and for a re-run what it re-ran.
+    #[serde(default)]
+    pub context: RunContext,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
@@ -65,6 +74,53 @@ pub struct Case {
     /// How it was closed, when it is closed.
     #[serde(default)]
     pub closed: Option<CaseClosed>,
+    /// The latest deadline a run reported for this case.
+    #[serde(default)]
+    pub deadline: Option<Deadline>,
+}
+
+/// When something must be done by, and what happens then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deadline {
+    pub at: DateTime<Utc>,
+    pub what: String,
+}
+
+/// A knowledge pack as a run read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeRef {
+    pub id: String,
+    /// The git commit, or a hash of the folder; `None` for URL-only packs.
+    pub version: Option<String>,
+}
+
+/// What a run was given beyond its definition.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunContext {
+    pub knowledge: Vec<KnowledgeRef>,
+    /// The run this one re-runs (same case, its workspace readable).
+    pub rerun_of: Option<String>,
+    /// The steps a re-run was asked to do (empty: all).
+    pub focus: Vec<String>,
+    /// The owner's note for this run.
+    pub note: Option<String>,
+    /// A cost cap for this run only (Claude Code).
+    pub max_budget_usd: Option<f64>,
+}
+
+/// What Hangar did with one event from an event source.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventRecord {
+    pub automation_id: String,
+    pub event_id: String,
+    pub seen_at: DateTime<Utc>,
+    pub outcome: crate::enums::EventOutcome,
+    pub title: Option<String>,
+    pub case_id: Option<String>,
+    pub run_id: Option<String>,
+    /// The event as the source printed it (kept so it can be run later).
+    pub event: Option<Value>,
 }
 
 /// Who closed a case, when and why.

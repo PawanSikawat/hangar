@@ -405,6 +405,8 @@ pub struct KnowledgeView {
     pub refresh: Option<String>,
     pub max_staleness_hours: Option<u64>,
     pub state: KnowledgeState,
+    /// Recent runs that read each remembered version (detail view only).
+    pub read_by: BTreeMap<String, usize>,
     pub last_fresh: Option<DateTime<Utc>>,
     pub stale: bool,
     pub used_by: Vec<String>,
@@ -419,6 +421,7 @@ pub fn knowledge_view(reg: &Registry, k: &Knowledge, state: KnowledgeState) -> K
         _ => false,
     };
     KnowledgeView {
+        read_by: BTreeMap::new(),
         id: k.id.clone(),
         name: k.spec.name.clone(),
         description: k.spec.description.clone(),

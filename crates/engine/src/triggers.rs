@@ -8,8 +8,8 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Local, TimeZone, Utc};
-use hangar_core::enums::{CaseCloser, CaseStatus, CatchUp, TriggerKind};
-use hangar_core::model::{Case, Run, new_id};
+use hangar_core::enums::{CaseCloser, CaseStatus, CatchUp, EventOutcome, TriggerKind};
+use hangar_core::model::{Case, EventRecord, Run, new_id};
 use hangar_core::spec::automation::{EventSourceSpec, FirstPoll, OnUpdate, TriggerSpec};
 use hangar_core::spec::parse_cron;
 use hangar_store::TriggerState;
@@ -126,6 +126,7 @@ impl Engine {
         });
         if stale_due.unwrap_or(false) {
             self.check_stale_cases().await;
+            self.check_deadlines().await;
         }
         let reg = self.registry();
         let now = Utc::now();
@@ -238,7 +239,13 @@ impl Engine {
         let mut started_runs = Vec::new();
         for event in events {
             let event_id = field(&event, "id").unwrap_or_default();
-            if !self.inner.store.mark_event_seen(id, &event_id).await? || seeding {
+            if !self.inner.store.mark_event_seen(id, &event_id).await? {
+                // Seen before contents were kept: keep it now, so it can be run.
+                let _ = self.inner.store.backfill_event(id, &event_id, field(&event, "title"), &event).await;
+                continue;
+            }
+            if seeding {
+                self.record_event(id, &event, EventOutcome::Seeded, None, None).await;
                 continue;
             }
             if let Some(run) = self.handle_event(id, event).await? {
@@ -254,6 +261,44 @@ impl Engine {
 
     /// Route one event: close its case, follow up on it, or start a new case.
     pub async fn handle_event(&self, id: &str, event: Value) -> Result<Option<Run>> {
+        let (outcome, case_id, run) = self.route_event(id, event.clone(), false).await?;
+        self.record_event(id, &event, outcome, case_id, run.as_ref().map(|r| r.id.clone())).await;
+        Ok(run)
+    }
+
+    /// "Run on this": start a run for an event Hangar saw but did not run
+    /// (remembered on the first poll, or matching nothing). It opens a case as
+    /// if the event were new, or follows up on its open case.
+    pub async fn run_event(&self, id: &str, event_id: &str) -> Result<Run> {
+        let rec = self.inner.store.get_event(id, event_id).await?;
+        let event =
+            rec.event.ok_or_else(|| EngineError::Invalid("Hangar did not keep this event's content, so it cannot run it".into()))?;
+        let (outcome, case_id, run) = self.route_event(id, event.clone(), true).await?;
+        let run = run.ok_or_else(|| EngineError::Conflict("its case is closed; reopen the case to follow it again".into()))?;
+        self.record_event(id, &event, outcome, case_id, Some(run.id.clone())).await;
+        self.audit("me", "event.run", format!("automation:{id}"), json!({ "event": event_id, "run": run.id })).await;
+        Ok(run)
+    }
+
+    /// Remember what happened to an event. Never fails the caller.
+    async fn record_event(&self, id: &str, event: &Value, outcome: EventOutcome, case_id: Option<String>, run_id: Option<String>) {
+        let rec = EventRecord {
+            automation_id: id.to_string(),
+            event_id: field(event, "id").unwrap_or_default(),
+            seen_at: Utc::now(),
+            outcome,
+            title: field(event, "title"),
+            case_id,
+            run_id,
+            event: Some(event.clone()),
+        };
+        if let Err(e) = self.inner.store.record_event(rec).await {
+            tracing::warn!("could not record an event of {id}: {e}");
+        }
+    }
+
+    /// Route one event; `force` runs it even when it matches nothing.
+    async fn route_event(&self, id: &str, event: Value, force: bool) -> Result<(EventOutcome, Option<String>, Option<Run>)> {
         let reg = self.registry();
         let a = reg.automations.get(id).ok_or_else(|| EngineError::NotFound(format!("automation {id}")))?;
         let TriggerSpec::Event { matches: rules, .. } = &a.spec.trigger else {
@@ -264,22 +309,25 @@ impl Engine {
         let now = Utc::now();
 
         let close = a.spec.close_rules();
-        if !close.is_empty() && matches(&event, close) {
+        if !force && !close.is_empty() && matches(&event, close) {
+            let case_id = existing.as_ref().map(|c| c.id.clone());
             if let Some(c) = existing.filter(|c| c.status == CaseStatus::Active) {
                 let reason = field(&event, "title").or_else(|| field(&event, "id")).unwrap_or_default();
                 self.close_case(&c.id, CaseCloser::Event, &reason, None).await?;
+                return Ok((EventOutcome::Closed, case_id, None));
             }
-            return Ok(None);
+            return Ok((EventOutcome::Skipped, case_id, None));
         }
         // Follow-ups on an existing case are routed even when they do not match
         // (a reply to a vote thread is not itself a [VOTE] mail), unless the
         // lifecycle says new events on an open case do nothing.
+        let case_id = existing.as_ref().map(|c| c.id.clone());
         let trigger = match &existing {
-            Some(c) if c.status == CaseStatus::Closed => return Ok(None),
-            Some(_) if a.spec.on_update() == OnUpdate::Ignore => return Ok(None),
+            Some(c) if c.status == CaseStatus::Closed => return Ok((EventOutcome::Skipped, case_id, None)),
+            Some(_) if !force && a.spec.on_update() == OnUpdate::Ignore => return Ok((EventOutcome::Skipped, case_id, None)),
             Some(_) => TriggerKind::FollowUp,
-            None if matches(&event, rules) => TriggerKind::Event,
-            None => return Ok(None),
+            None if force || matches(&event, rules) => TriggerKind::Event,
+            None => return Ok((EventOutcome::Ignored, None, None)),
         };
         let case = match existing {
             Some(mut c) => {
@@ -298,6 +346,7 @@ impl Engine {
                     created_at: now,
                     updated_at: now,
                     closed: None,
+                    deadline: None,
                 };
                 self.inner.store.save_case(c.clone()).await?;
                 self.audit("hangar", "case.opened", format!("case:{}", c.id), json!({ "automation": id })).await;
@@ -309,18 +358,17 @@ impl Engine {
             TriggerKind::FollowUp => format!("Follow-up: {}", field(&event, "title").unwrap_or_else(|| case.title.clone())),
             _ => case.title.clone(),
         };
+        let outcome = if trigger == TriggerKind::FollowUp { EventOutcome::FollowUp } else { EventOutcome::Ran };
         let req = StartRun {
             trigger,
-            inputs: Map::new(),
             event: Some(event),
             case_id: Some(case.id.clone()),
             title: Some(title),
-            retry_of: None,
             actor: "hangar".into(),
-            agent: None,
-            model: None,
+            ..StartRun::manual(Map::new())
         };
-        Ok(Some(self.start_run(id, req).await?))
+        let run = self.start_run(id, req).await?;
+        Ok((outcome, Some(case.id), Some(run)))
     }
 
     /// Refresh a knowledge pack's sources now.
@@ -335,6 +383,9 @@ impl Engine {
             Ok(_) => {
                 state.refreshed_at = Some(now);
                 state.error = None;
+                if let Some(v) = knowledge::version(k).await {
+                    state.observe(&v, now);
+                }
             }
             Err(e) => state.error = Some(e.clone()),
         }

@@ -35,6 +35,9 @@ pub fn routes() -> Router<Engine> {
         .route("/automations/{id}/poll", post(automations::poll))
         .route("/automations/{id}/tags", put(library::set_automation_tags))
         .route("/automations/{id}/agent", put(automations::set_agent))
+        .route("/automations/{id}/events", get(automations::events))
+        .route("/automations/{id}/events/{eid}/run", post(automations::run_event))
+        .route("/automations/{id}/grants", post(automations::grant))
         // library: skills, guidelines, knowledge, connectors, actions
         .route("/skills", get(library::skills))
         .route("/skills/{id}", get(library::skill))
@@ -59,6 +62,8 @@ pub fn routes() -> Router<Engine> {
         .route("/runs/{id}/prompt", get(runs::prompt))
         .route("/runs/{id}/cancel", post(runs::cancel))
         .route("/runs/{id}/retry", post(runs::retry))
+        .route("/runs/{id}/rerun", post(runs::rerun))
+        .route("/runs/{id}/overview", get(runs::overview))
         .route("/cases", get(runs::cases))
         .route("/cases/{id}", get(runs::case))
         .route("/cases/{id}/close", post(runs::close_case))

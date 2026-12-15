@@ -1,11 +1,19 @@
 // Live updates. The server sends `{kind, id}` whenever a record changes; views
 // subscribe to the kinds they show and refetch (debounced), so the screen stays
 // current without polling.
+//
+// All Hangar tabs share one connection: browsers allow only six per address,
+// and a tab holding one each would leave new tabs stuck loading. One tab (the
+// holder of the "hangar-live" Web Lock) keeps the EventSource open and passes
+// every message to the others over a BroadcastChannel; when that tab closes,
+// another takes the lock and the connection over.
 
 const handlers = new Set();
 let source = null;
+let started = false;
 let connected = false;
 const statusListeners = new Set();
+const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("hangar-live") : null;
 
 function emit(change) {
   for (const h of handlers) {
@@ -13,15 +21,40 @@ function emit(change) {
   }
 }
 
-export function startLive() {
-  if (source) return;
+/** Open the one connection (in the tab that leads) and pass messages on. */
+function lead() {
   source = new EventSource("/api/events");
   source.addEventListener("change", (e) => {
-    try { emit(JSON.parse(e.data)); } catch { /* ignore malformed */ }
+    try {
+      const change = JSON.parse(e.data);
+      emit(change);
+      channel?.postMessage({ change });
+    } catch { /* ignore malformed */ }
   });
-  source.addEventListener("resync", () => emit({ kind: "*", id: null }));
-  source.onopen = () => setConnected(true);
-  source.onerror = () => setConnected(false);
+  source.addEventListener("resync", () => { emit({ kind: "*", id: null }); channel?.postMessage({ change: { kind: "*", id: null } }); });
+  source.onopen = () => { setConnected(true); channel?.postMessage({ connected: true }); };
+  source.onerror = () => { setConnected(false); channel?.postMessage({ connected: false }); };
+}
+
+export function startLive() {
+  if (started) return;
+  started = true;
+  if (!channel || !navigator.locks) { lead(); return; }
+  channel.onmessage = (e) => {
+    if (e.data?.hello) {
+      // A new tab asks how things stand; only the leader answers.
+      if (source) channel.postMessage({ connected });
+      return;
+    }
+    if (source) return; // the leader hears the server itself
+    if (e.data?.change) emit(e.data.change);
+    if (typeof e.data?.connected === "boolean") setConnected(e.data.connected);
+  };
+  // Followers learn the current state from the leader.
+  channel.postMessage({ hello: true });
+  // Hold the lock for as long as this tab lives; the request resolves only when
+  // the current leader goes away.
+  navigator.locks.request("hangar-live", () => new Promise(() => lead()));
 }
 
 function setConnected(v) {

@@ -119,6 +119,104 @@ pub fn set_front_matter_tags(text: &str, tags: &[String]) -> Result<String, Stri
     set_front_matter_entry(text, "tags", line.as_deref(), &["name"])
 }
 
+/// Add `value` to the list `capabilities.<key>` (`tools` or `network`),
+/// keeping the rest of the file as it is. A list written inline (`[a, b]`) gets
+/// `, value`; a block list gets a new `- value` line; a missing list or
+/// `capabilities:` block is added. Fails when `capabilities` is written inline
+/// (`capabilities: { … }`), when the value is already there, or for
+/// `network: any`.
+pub fn add_capability(src: &str, key: &str, value: &str) -> Result<String, String> {
+    let had_newline = src.ends_with('\n');
+    let mut lines: Vec<String> = src.lines().map(String::from).collect();
+    let indent_of = |l: &str| l.len() - l.trim_start().len();
+    let finish = |lines: Vec<String>| {
+        let mut out = lines.join("\n");
+        if had_newline || src.is_empty() {
+            out.push('\n');
+        }
+        out
+    };
+    let Some(start) = lines.iter().position(|l| is_top_key(l, "capabilities")) else {
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+        lines.push("capabilities:".into());
+        lines.push(format!("  {key}: [{value}]"));
+        return Ok(finish(lines));
+    };
+    let rest = lines[start]["capabilities:".len()..].split('#').next().unwrap_or_default().trim().to_string();
+    if !rest.is_empty() {
+        return Err("capabilities is written inline (`capabilities: { … }`); add it there by hand".into());
+    }
+    let mut end = start + 1;
+    while end < lines.len() && is_continuation(&lines[end]) {
+        end += 1;
+    }
+    while end > start + 1 && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    let child_indent =
+        lines[start + 1..end].iter().find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).map_or(2, |l| indent_of(l));
+    let pad = " ".repeat(child_indent);
+    let found = (start + 1..end).find(|&i| indent_of(&lines[i]) == child_indent && is_top_key(lines[i].trim_start(), key));
+    let Some(at) = found else {
+        lines.insert(end, format!("{pad}{key}: [{value}]"));
+        return Ok(finish(lines));
+    };
+    let line = lines[at].clone();
+    let after = line.trim_start()[key.len() + 1..].split(" #").next().unwrap_or_default().trim().to_string();
+    if after == "any" {
+        return Err(format!("{key} is already `any`"));
+    }
+    if let Some(inner) = after.strip_prefix('[').and_then(|a| a.strip_suffix(']')) {
+        let items: Vec<String> =
+            inner.split(',').map(|x| x.trim().trim_matches(|c| c == '"' || c == '\'').to_string()).filter(|x| !x.is_empty()).collect();
+        if items.iter().any(|x| x == value) {
+            return Err(format!("`{value}` is already in {key}"));
+        }
+        let close = line.rfind(']').ok_or("the list has no closing `]`")?;
+        let sep = if items.is_empty() { "" } else { ", " };
+        lines[at] = format!("{}{sep}{value}{}", &line[..close], &line[close..]);
+        return Ok(finish(lines));
+    }
+    if !after.is_empty() {
+        return Err(format!("{key} is not a list"));
+    }
+    // A block list: `- item` lines indented deeper than the key.
+    let mut last = at;
+    let mut item_indent = child_indent + 2;
+    for (i, l) in lines.iter().enumerate().take(end).skip(at + 1) {
+        if l.trim().is_empty() {
+            continue;
+        }
+        if indent_of(l) <= child_indent {
+            break;
+        }
+        if l.trim_start().starts_with("- ") {
+            item_indent = indent_of(l);
+            let item = l.trim_start()[2..].split(" #").next().unwrap_or_default().trim().trim_matches(|c| c == '"' || c == '\'');
+            if item == value {
+                return Err(format!("`{value}` is already in {key}"));
+            }
+        }
+        last = i;
+    }
+    lines.insert(last + 1, format!("{}- {value}", " ".repeat(item_indent)));
+    Ok(finish(lines))
+}
+
+/// The lines that differ between two texts, as `-`/`+` lines (for showing a
+/// one-line edit before it is made).
+pub fn line_diff(old: &str, new: &str) -> String {
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suf = a[pre..].iter().rev().zip(b[pre..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let mut out = Vec::new();
+    out.extend(a[pre..a.len() - suf].iter().map(|l| format!("- {l}")));
+    out.extend(b[pre..b.len() - suf].iter().map(|l| format!("+ {l}")));
+    out.join("\n")
+}
+
 /// A one-line YAML entry `key: value`, quoted when the value needs it.
 pub fn scalar_entry(key: &str, value: &str) -> String {
     let v = value.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -232,5 +330,29 @@ mod tests {
         assert_eq!(scalar_entry("description", "Use it  to vote."), "description: Use it to vote.");
         assert_eq!(scalar_entry("description", "Votes: on RCs"), "description: \"Votes: on RCs\"");
         assert_eq!(scalar_entry("description", "[VOTE] threads"), "description: \"[VOTE] threads\"");
+    }
+
+    #[test]
+    fn capabilities_grow_one_entry_at_a_time() {
+        let flow = "name: A\ncapabilities:\n  tools: [git, gpg]  # programs\n  network: [pypi.org]\nsteps: []\n";
+        assert_eq!(
+            add_capability(flow, "tools", "bash").expect("adds"),
+            "name: A\ncapabilities:\n  tools: [git, gpg, bash]  # programs\n  network: [pypi.org]\nsteps: []\n"
+        );
+        assert!(add_capability(flow, "tools", "git").is_err(), "already there");
+        let block = "capabilities:\n    tools:\n      - git\n    paths: { /w: write }\n";
+        assert_eq!(
+            add_capability(block, "tools", "bash").expect("adds"),
+            "capabilities:\n    tools:\n      - git\n      - bash\n    paths: { /w: write }\n"
+        );
+        assert_eq!(
+            add_capability(block, "network", "api.github.com").expect("adds"),
+            "capabilities:\n    tools:\n      - git\n    paths: { /w: write }\n    network: [api.github.com]\n"
+        );
+        assert_eq!(add_capability("name: A\n\n", "network", "x.org").expect("adds"), "name: A\ncapabilities:\n  network: [x.org]\n");
+        assert!(add_capability("capabilities: { tools: [a] }\n", "tools", "b").is_err(), "inline is left to the owner");
+        assert!(add_capability("capabilities:\n  network: any\n", "network", "x.org").is_err());
+        assert_eq!(add_capability("capabilities:\n  tools: []\n", "tools", "git").expect("adds"), "capabilities:\n  tools: [git]\n");
+        assert_eq!(line_diff("a\nb\nc\n", "a\nB\nc\n"), "- b\n+ B");
     }
 }

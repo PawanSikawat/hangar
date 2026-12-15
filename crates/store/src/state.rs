@@ -5,6 +5,9 @@ use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
+use hangar_core::enums::EventOutcome;
+use hangar_core::model::EventRecord;
+
 use crate::{Result, Store};
 
 /// Where an automation's trigger stands.
@@ -22,6 +25,34 @@ pub struct KnowledgeState {
     pub refreshed_at: Option<DateTime<Utc>>,
     pub last_attempt_at: Option<DateTime<Utc>>,
     pub error: Option<String>,
+    /// The pack's current version (a git commit, or a hash of a folder).
+    pub version: Option<String>,
+    /// The last versions seen, newest first (at most [`KEEP_VERSIONS`]).
+    pub versions: Vec<KnowledgeVersion>,
+}
+
+/// How many knowledge versions are remembered.
+pub const KEEP_VERSIONS: usize = 7;
+
+/// One version of a knowledge pack and when Hangar first saw it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KnowledgeVersion {
+    pub version: String,
+    pub since: DateTime<Utc>,
+}
+
+impl KnowledgeState {
+    /// Record `version` as current; a new one goes on top of the history.
+    pub fn observe(&mut self, version: &str, now: DateTime<Utc>) -> bool {
+        if self.version.as_deref() == Some(version) {
+            return false;
+        }
+        self.version = Some(version.to_string());
+        self.versions.retain(|v| v.version != version);
+        self.versions.insert(0, KnowledgeVersion { version: version.to_string(), since: now });
+        self.versions.truncate(KEEP_VERSIONS);
+        true
+    }
 }
 
 /// The app-wide pause switch's key.
@@ -70,6 +101,78 @@ impl Store {
         .await
     }
 
+    /// Record what happened to a seen event (and the event itself).
+    pub async fn record_event(&self, rec: EventRecord) -> Result<()> {
+        self.call(move |c| {
+            c.execute(
+                "INSERT INTO seen_events (automation_id, event_id, seen_at, outcome, title, case_id, run_id, event)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(automation_id, event_id) DO UPDATE SET outcome = excluded.outcome, title = excluded.title,
+                   case_id = excluded.case_id, run_id = excluded.run_id, event = coalesce(excluded.event, seen_events.event)",
+                params![
+                    rec.automation_id,
+                    rec.event_id,
+                    rec.seen_at,
+                    rec.outcome.as_str(),
+                    rec.title,
+                    rec.case_id,
+                    rec.run_id,
+                    rec.event.as_ref().map(|e| e.to_string())
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Keep the content of an event seen before contents were stored, so it
+    /// can still be run later. Changes nothing for events that have it.
+    pub async fn backfill_event(
+        &self,
+        automation_id: &str,
+        event_id: &str,
+        title: Option<String>,
+        event: &serde_json::Value,
+    ) -> Result<()> {
+        let (a, e, ev) = (automation_id.to_string(), event_id.to_string(), event.to_string());
+        self.call(move |c| {
+            c.execute(
+                "UPDATE seen_events SET event = ?3, title = coalesce(title, ?4) WHERE automation_id = ?1 AND event_id = ?2 AND event IS NULL",
+                params![a, e, ev, title],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// An automation's most recently seen events, newest first.
+    pub async fn list_events(&self, automation_id: &str, limit: usize) -> Result<Vec<EventRecord>> {
+        let a = automation_id.to_string();
+        self.call(move |c| {
+            let mut st = c.prepare(
+                "SELECT automation_id, event_id, seen_at, outcome, title, case_id, run_id, event FROM seen_events
+                 WHERE automation_id = ?1 ORDER BY seen_at DESC, rowid DESC LIMIT ?2",
+            )?;
+            let rows = st.query_map(params![a, limit as i64], event_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn get_event(&self, automation_id: &str, event_id: &str) -> Result<EventRecord> {
+        let (a, e) = (automation_id.to_string(), event_id.to_string());
+        self.call(move |c| {
+            c.query_row(
+                "SELECT automation_id, event_id, seen_at, outcome, title, case_id, run_id, event FROM seen_events WHERE automation_id = ?1 AND event_id = ?2",
+                params![a, e],
+                event_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| crate::StoreError::NotFound(format!("event {e}")))
+        })
+        .await
+    }
+
     /// Whether an automation has ever seen an event (the first poll seeds the
     /// cursor instead of starting a run for every historical event).
     pub async fn has_seen_events(&self, automation_id: &str) -> Result<bool> {
@@ -80,9 +183,19 @@ impl Store {
     pub async fn knowledge_state(&self, knowledge_id: &str) -> Result<KnowledgeState> {
         let id = knowledge_id.to_string();
         self.call(move |c| {
-            Ok(c.query_row("SELECT refreshed_at, last_attempt_at, error FROM knowledge_state WHERE knowledge_id = ?", [&id], |r| {
-                Ok(KnowledgeState { refreshed_at: r.get(0)?, last_attempt_at: r.get(1)?, error: r.get(2)? })
-            })
+            Ok(c.query_row(
+                "SELECT refreshed_at, last_attempt_at, error, version, versions FROM knowledge_state WHERE knowledge_id = ?",
+                [&id],
+                |r| {
+                    Ok(KnowledgeState {
+                        refreshed_at: r.get(0)?,
+                        last_attempt_at: r.get(1)?,
+                        error: r.get(2)?,
+                        version: r.get(3)?,
+                        versions: r.get::<_, Option<String>>(4)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default(),
+                    })
+                },
+            )
             .optional()?
             .unwrap_or_default())
         })
@@ -93,10 +206,11 @@ impl Store {
         let id = knowledge_id.to_string();
         self.call(move |c| {
             c.execute(
-                "INSERT INTO knowledge_state (knowledge_id, refreshed_at, last_attempt_at, error) VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO knowledge_state (knowledge_id, refreshed_at, last_attempt_at, error, version, versions) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(knowledge_id) DO UPDATE SET refreshed_at = excluded.refreshed_at,
-                   last_attempt_at = excluded.last_attempt_at, error = excluded.error",
-                params![id, s.refreshed_at, s.last_attempt_at, s.error],
+                   last_attempt_at = excluded.last_attempt_at, error = excluded.error,
+                   version = excluded.version, versions = excluded.versions",
+                params![id, s.refreshed_at, s.last_attempt_at, s.error, s.version, serde_json::to_string(&s.versions).unwrap_or_default()],
             )?;
             Ok(())
         })
@@ -146,4 +260,18 @@ impl Store {
         })
         .await
     }
+}
+
+fn event_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
+    Ok(EventRecord {
+        automation_id: r.get(0)?,
+        event_id: r.get(1)?,
+        seen_at: r.get(2)?,
+        // Events seen before outcomes were recorded were the first poll's.
+        outcome: r.get::<_, Option<String>>(3)?.and_then(|o| o.parse().ok()).unwrap_or(EventOutcome::Seeded),
+        title: r.get(4)?,
+        case_id: r.get(5)?,
+        run_id: r.get(6)?,
+        event: r.get::<_, Option<String>>(7)?.and_then(|e| serde_json::from_str(&e).ok()),
+    })
 }

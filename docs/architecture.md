@@ -50,6 +50,10 @@ Each tool's transcript is rewritten into Claude Code's `stream-json` shape (`exe
 
 An automation's `lifecycle:` says what one case is and when it is done. `triggers.rs` opens cases from events and routes follow-ups (or ignores them, `on_update: ignore`); `cases.rs` closes a case (a matching event, a run whose result says `case.done`, or the owner with a reason), reopens it, and gives a stalled case one "check on it" item (checked every 15 minutes by the scheduler). `lifecycle: single` closes a run's case when the run ends.
 
+## Run overviews, re-runs, deadlines and events
+
+`overview_run.rs` builds a run's overview from its record and transcript: step states, what it missed, warnings, errors, and refused commands grouped by cause (`Cause`) with a one-click `Fix` where one exists; `definitions::add_grant` makes that fix (a dry run first) with the usual atomic, undo-on-break edit. `Engine::rerun` continues a run on its case with a focus, a note and a cost cap, giving the agent the earlier run's step states and read access to its workspace. `cases::check_deadlines` (with the stalled-case check, every 15 minutes) reminds about reported deadlines whose work is unfinished. `triggers.rs` records what happened to each event (`EventRecord`), and `Engine::run_event` runs a remembered one. Each run records the knowledge versions it read (`knowledge::version`).
+
 ## Descriptions and the catalog
 
 `describe.rs` keeps every definition's description honest: it records who wrote it and a hash of the file without it (`descriptions` table). In `hangar serve`, after each reload, missing descriptions and ones Hangar wrote for older content are (re)written by the default AI tool with no tools, and saved into the file through the same atomic, undo-on-break edit as tags. `catalog.rs` lists every definition with its description, users and (for automations) trigger, tool and lifecycle.

@@ -27,7 +27,7 @@ pub use descriptions::DescRecord;
 pub use drafts::DraftFilter;
 pub use items::ItemFilter;
 pub use runs::RunFilter;
-pub use state::{KnowledgeState, TriggerState};
+pub use state::{KEEP_VERSIONS, KnowledgeState, KnowledgeVersion, TriggerState};
 
 /// A store operation that failed.
 #[derive(Debug, thiserror::Error)]

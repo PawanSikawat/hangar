@@ -154,6 +154,26 @@ await step("runs-running", async () => {
 });
 await step("runs-succeeded", async () => { await go(`#/runs/${await runId(/SubDAG/)}`); await shoot("runs-succeeded"); });
 await step("runs-prompt", async () => { await b.click("#prompt-fold summary"); await b.until("document.querySelector('#prompt-body .code')"); await shoot("runs-prompt"); });
+await step("runs-overview", async () => {
+  await go(`#/runs/${await runId(/^\[VOTE\] Release Lumen Providers/)}`);
+  await expect(() => b.eval("document.body.textContent.includes('Program not granted: bash')"), "refused commands grouped by cause");
+  await expect(() => b.eval("document.body.textContent.includes('only the last two RCs')"), "a partial step with its note");
+  await shoot("runs-overview");
+});
+await step("runs-fix-confirm", async () => {
+  await b.click("[data-fix]");
+  await b.until("document.querySelector('.dialog')");
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('tools:')"), "the change is shown first");
+  await shoot("runs-fix-confirm");
+  await b.key("Escape");
+});
+await step("runs-rerun", async () => {
+  await b.click("[data-rerun]");
+  await b.until("document.querySelector('.dialog input[name=note]')");
+  await expect(() => b.eval("document.querySelectorAll('.dialog input[type=checkbox]:checked').length === 1"), "only the partial step is preselected");
+  await shoot("runs-rerun");
+  await b.key("Escape");
+});
 await step("runs-failed", async () => { await go(`#/runs/${await runId(/uv workspaces/)}?show=failed`); await shoot("runs-failed"); });
 await step("runs-blocked", async () => { await go(`#/runs/${await runId(/Weekly PR digest/)}?show=failed`); await shoot("runs-blocked"); });
 await step("runs-attention", async () => { await go("#/runs?show=open"); await shoot("runs-attention"); });
@@ -238,6 +258,19 @@ await step("inbox-superseded", async () => {
   await go(`#/inbox/${old}?show=decided`);
   await expect(() => b.eval("document.body.textContent.includes('Replaced by a newer draft')"), "the superseded note");
   await shoot("inbox-superseded");
+});
+await step("automations-events", async () => {
+  await go("#/automations/release-vote");
+  await b.until("document.querySelector('[data-runevent]')", 8000);
+  await expect(() => b.eval("document.body.textContent.includes('cannot reach its service')"), "the connector host warning");
+  await shoot("automations-events");
+  await b.click("[data-runevent]");
+  await b.until("document.querySelector('.toast')", 8000);
+});
+await step("knowledge-versions", async () => {
+  await go("#/knowledge/lumen-repo");
+  await expect(() => b.eval("document.body.textContent.includes('Versions')"), "the versions card");
+  await shoot("knowledge-versions");
 });
 await step("automations-broken", async () => { await go("#/automations/release-notes"); await sleep(400); await shoot("automations-broken"); });
 

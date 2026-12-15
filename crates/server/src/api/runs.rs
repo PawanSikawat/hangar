@@ -89,6 +89,26 @@ pub async fn retry(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult
     Ok(Json(e.retry_run(&id).await?))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct RerunBody {
+    /// Step titles to do again (empty: all).
+    steps: Vec<String>,
+    note: Option<String>,
+    max_budget_usd: Option<f64>,
+}
+
+/// "Re-run…": continue a run on the same case, doing only the chosen steps.
+pub async fn rerun(State(e): State<Engine>, Path(id): Path<String>, body: Option<Json<RerunBody>>) -> ApiResult<Run> {
+    let b = body.map(|b| b.0).unwrap_or_default();
+    Ok(Json(e.rerun(&id, b.steps, b.note, b.max_budget_usd).await?))
+}
+
+/// The run's Overview card: steps, what it missed, warnings, errors, refused commands.
+pub async fn overview(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::overview_run::RunOverview> {
+    Ok(Json(e.run_overview(&id).await?))
+}
+
 #[derive(Deserialize)]
 pub struct CaseQuery {
     automation: Option<String>,

@@ -86,6 +86,8 @@ lifecycle:                             # what one case is and when it is done (o
   on_update: follow_up                 # follow_up (default) | ignore: what a new event on an open case does
   stale_after_days: 14                 # an untouched open case gets one "check on it" item
 
+remind_before_hours: 6                 # a reported deadline gets a reminder this long before (default 6)
+
 health:                                # extra preflight checks
   - name: Release keys reachable
     command: [curl, -sfI, https://example.org/KEYS]
@@ -141,6 +143,15 @@ Every automation should say what one piece of its work is and when that work is 
 - `stale_after_days` (event triggers): an active case untouched this long gets one recommended "Check on a case open N days" item; closing the case resolves it.
 - From the app, a case can be closed by hand (with a reason) and reopened. Each case records who closed it (`event`, `run` or `me`), when and why.
 
+### Runs: steps, deadlines, re-runs and events
+
+- **Steps.** A run reports how each step went (`done`, `partial`, `failed` or `skipped`, with a note). The run page's Overview shows them with what it missed, its warnings and errors, the knowledge versions it read, and the commands its AI tool refused, grouped by cause.
+- **Refused commands.** A program or a host the automation does not grant can be added in one click from the run page: the change to `automation.yaml` is shown first and made only when you confirm. Other causes (shell loops, programs called by path, writes outside the grants) come with advice.
+- **Re-run…** continues a finished run on the same case: you choose the steps (the ones not done are preselected), add a note, and for Claude Code set a cost cap for that run only. The re-run reads the earlier run's workspace and is told how its steps went.
+- **Deadlines.** A run can report a deadline (`deadline: { at, what }`, such as a vote closing); it is kept on the run and its case. When the work is still unfinished `remind_before_hours` before it (a draft not approved, a required item open, the latest run failed, blocked or running, or the automation paused), Hangar notifies you once and adds a required item due at the deadline.
+- **Events.** Hangar records what it did with every event: remembered on the first poll, ran, follow-up, did not match, closed its case, or skipped. The automation page lists them; **Run on this** runs a remembered or unmatched one as if it were new (opening a case, so later replies are followed).
+- **Knowledge versions.** Each run records the version of every knowledge pack it read (the git commit, or a hash of a folder's files), and each pack remembers its last 7 versions.
+
 ### What a run gets
 
 The task prompt holds the inputs, the event, the case history, the steps, the runbook and the finding rules. The appended system prompt holds Hangar's ground rules, the actions it may propose (with their policies), the guidelines, the knowledge (with paths) and the skills. Both are saved in `runs/<id>/` and shown on the run page.
@@ -153,15 +164,16 @@ An AI tool's run ends with a structured result (summary, outcome, findings, acti
 github:
   name: GitHub
   levels:                              # read < draft < write < destructive, cumulative
-    read: ["Bash(gh pr view *)", "Bash(gh api *)"]
+    read: ["Bash(gh pr view *)", "Bash(gh api -X GET *)"]   # `gh api *` would also allow POST
     write: ["Bash(gh pr comment *)"]
+  hosts: [api.github.com]              # hosts its tools reach; an automation granting it without them gets a warning
   check:                               # without one, health reports "unverified"
     name: gh is signed in
     command: [gh, auth, status]
     remedy: Run `gh auth login`.
 ```
 
-Level entries are Claude Code tool names (`mcp__server__tool`) or permission rules (`Bash(cmd *)`).
+Level entries are Claude Code tool names (`mcp__server__tool`) or permission rules (`Bash(cmd *)`). A read level must not allow writes: limit generic commands such as `gh api` to GET.
 
 ## actions.yaml
 

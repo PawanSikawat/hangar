@@ -94,7 +94,16 @@ pub async fn knowledge(State(e): State<Engine>, Path(id): Path<String>) -> ApiRe
     let reg = e.registry();
     let k = reg.knowledge.get(&id).ok_or_else(|| ApiError::not_found(format!("knowledge {id} not found")))?;
     let state = e.store().knowledge_state(&id).await?;
-    let view = views::knowledge_view(&reg, k, state);
+    let mut view = views::knowledge_view(&reg, k, state);
+    // How many recent runs read each remembered version.
+    let runs = e.store().list_runs(hangar_store::RunFilter { limit: Some(300), ..Default::default() }).await?;
+    for v in &view.state.versions {
+        let n = runs
+            .iter()
+            .filter(|r| r.context.knowledge.iter().any(|kr| kr.id == id && kr.version.as_deref() == Some(v.version.as_str())))
+            .count();
+        view.read_by.insert(v.version.clone(), n);
+    }
     Ok(Json(with_desc(&e, &TagTarget::Knowledge(id), view).await))
 }
 

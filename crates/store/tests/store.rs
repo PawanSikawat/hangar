@@ -24,6 +24,9 @@ fn run(automation: &str, status: RunStatus) -> Run {
         agent: None,
         model: None,
         tokens: None,
+        steps: vec![],
+        deadline: None,
+        context: Default::default(),
         created_at: Utc::now(),
         started_at: None,
         finished_at: None,
@@ -138,6 +141,7 @@ async fn cases_are_unique_per_automation_and_key() {
         created_at: now,
         updated_at: now,
         closed: None,
+        deadline: None,
     };
     s.save_case(c.clone()).await.expect("save");
     assert_eq!(s.find_case("vote", "thread-1").await.expect("find"), Some(c.clone()));
@@ -277,7 +281,41 @@ async fn a_case_keeps_who_closed_it() {
             reason: "merged".into(),
             run_id: Some("r".into()),
         }),
+        deadline: Some(hangar_core::model::Deadline { at: now, what: "the vote closes".into() }),
     };
     s.save_case(c.clone()).await.expect("save");
     assert_eq!(s.get_case(&c.id).await.expect("get"), c);
+}
+
+#[tokio::test]
+async fn event_records_and_knowledge_versions_round_trip() {
+    let s = Store::in_memory().expect("store");
+    assert!(s.mark_event_seen("vote", "m1").await.expect("seen"));
+    let rec = hangar_core::model::EventRecord {
+        automation_id: "vote".into(),
+        event_id: "m1".into(),
+        seen_at: Utc::now(),
+        outcome: hangar_core::enums::EventOutcome::Seeded,
+        title: Some("[VOTE] 1.0".into()),
+        case_id: None,
+        run_id: None,
+        event: Some(serde_json::json!({ "id": "m1", "title": "[VOTE] 1.0" })),
+    };
+    s.record_event(rec.clone()).await.expect("record");
+    let got = s.get_event("vote", "m1").await.expect("get");
+    assert_eq!((got.outcome, got.event.clone()), (rec.outcome, rec.event.clone()));
+    // An older seen row without an outcome reads as remembered on the first poll.
+    assert!(s.mark_event_seen("vote", "m0").await.expect("seen"));
+    assert_eq!(s.get_event("vote", "m0").await.expect("get").outcome, hangar_core::enums::EventOutcome::Seeded);
+    assert_eq!(s.list_events("vote", 10).await.expect("list").len(), 2);
+
+    let mut k = hangar_store::KnowledgeState::default();
+    let now = Utc::now();
+    for i in 0..9 {
+        assert!(k.observe(&format!("v{i}"), now));
+    }
+    assert!(!k.observe("v8", now), "the same version is not new");
+    assert_eq!((k.version.as_deref(), k.versions.len(), k.versions[0].version.as_str()), (Some("v8"), hangar_store::KEEP_VERSIONS, "v8"));
+    s.set_knowledge_state("repo", k.clone()).await.expect("save");
+    assert_eq!(s.knowledge_state("repo").await.expect("get"), k);
 }

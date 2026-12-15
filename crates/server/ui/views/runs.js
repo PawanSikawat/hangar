@@ -4,13 +4,14 @@
 import { api, post } from "../api.js";
 import {
   html, raw, v, row, tabs, dhead, head, card, btn, empty, alert, skelRows, skelDetail, tbl, code, pill, lnk, label, meta,
-  runRing, runPill, closurePill, pri, own, itemStatus, ticks, checkRing, field, input,
+  runRing, runPill, closurePill, pri, own, itemStatus, ticks, checkRing, field, input, grid, kv, check,
 } from "../components.js";
 import { layout, load, patch, hashFor, ago, at, toast, dialog } from "../page.js";
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { fmtDuration, usd } from "../utils.js";
 import { md } from "../md.js";
+import { applyGrant } from "../grants.js";
 
 const FILTERS = [
   ["All", "all", ""],
@@ -91,6 +92,67 @@ const TOOL_NAME = { claude: "Claude Code", codex: "Codex", antigravity: "Antigra
 /** 62700 → "62.7k". */
 const fmtTokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
 
+const STEP_RING = { done: "pass", partial: "warn", failed: "fail", skipped: "skip" };
+const crow = (st, lab, det) => html`<div class="check-row">${checkRing(st)}<span class="lab">${lab}</span><span class="det">${det}</span></div>`;
+const when = (iso) => new Date(iso).toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+const hoursLeft = (iso) => Math.round((new Date(iso) - Date.now()) / 36e5);
+
+/** The Overview card: outcome, steps, what it missed, warnings, errors, context. */
+function overviewCard(r, o) {
+  const done = o.steps.filter((s) => s.status === "done").length;
+  const outcome = r.status !== "succeeded" ? pill(label(r.status), r.status === "failed" ? "bad" : "warn") : o.missed.length ? pill("succeeded with gaps", "warn") : pill("succeeded", "ok");
+  const counts = o.steps.length ? ["partial", "failed", "skipped"].map((k) => [k, o.steps.filter((s) => s.status === k).length]).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`) : [];
+  const deadline = o.deadline || r.case?.deadline;
+  const refusedN = o.refused.reduce((n, g) => n + g.count, 0);
+  return card({
+    icon: "info", title: "Overview", aside: o.rerun_of ? html`re-run of ${lnk("an earlier run", `#/runs/${o.rerun_of}`)}${o.focus.length ? ` · only ${o.focus.join(", ")}` : ""}` : "from the result and the transcript",
+    body: html`${grid(4, [
+      kv("Outcome", outcome, o.steps.length ? `${done} of ${o.steps.length} steps done${counts.length ? `, ${counts.join(", ")}` : ""}` : "no step report"),
+      kv("Cost", r.cost_usd != null ? usd(r.cost_usd) : r.tokens != null ? `${fmtTokens(r.tokens)} tokens` : "—", `${o.tool_calls} tool call(s)`),
+      kv("Knowledge read", o.knowledge.length ? html`${o.knowledge.map((k, i) => html`${i ? html`<br>` : ""}<span class="mono">${k.id} @ ${k.version ? k.version.slice(0, 12) : "no version"}</span>`)}` : "none"),
+      kv("Deadline", deadline ? when(deadline.at) : "none reported", deadline ? `${deadline.what || "deadline"}${hoursLeft(deadline.at) > 0 ? ` · in ${hoursLeft(deadline.at)} h` : " · passed"}` : ""),
+    ])}
+    <div class="checks">
+      ${o.steps.map((s) => crow(STEP_RING[s.status] || "skip", s.title, s.note || label(s.status)))}
+      ${o.missed.length ? crow("warn", "Missed", o.missed.join(" · ")) : ""}
+      ${refusedN ? crow("warn", "Warnings", `${o.warnings.join(" · ")} · see Refused commands below`) : o.warnings.length ? crow("warn", "Warnings", o.warnings.join(" · ")) : ""}
+      ${o.errors.length ? crow("fail", "Errors", html`${o.errors.map((e, i) => html`${i ? html`<br>` : ""}${ticks(e)}`)}`) : ""}
+      ${!o.missed.length && !o.warnings.length && !o.errors.length && r.status === "succeeded" ? crow("pass", "Clean", "every step done, nothing refused, no errors") : ""}
+    </div>`,
+  });
+}
+
+/** Refused commands grouped by cause, with a one-click fix where one exists. */
+function refusedCard(o) {
+  if (!o.refused.length) return "";
+  return card({
+    icon: "shield", title: "Refused commands", tag: o.refused.reduce((n, g) => n + g.count, 0), id: "refused-card",
+    body: html`<div class="checks">${o.refused.map((g, i) => html`<div class="check-row">${checkRing(g.fix ? "warn" : "skip")}<span class="lab">${g.label}<small>${g.count} command(s)</small></span><span class="det">${g.examples.map((x, j) => html`${j ? html`<br>` : ""}<span class="mono">${x}</span>`)}<br>${g.fix ? btn(g.fix.kind === "tool" ? `Add ${g.fix.value} to tools` : `Add host ${g.fix.value}`, { cls: "sm", icon: "plus", data: { fix: String(i) } }) : html`<span class="muted">${g.advice}</span>`}</span></div>`)}</div>`,
+    note: "A fix adds the grant to automation.yaml after you see the change. Each one widens what this automation may do.",
+  });
+}
+
+/** "Re-run…": choose steps (failed, partial and skipped ones preselected), a note and a cost cap. */
+async function rerunDialog(r, o) {
+  const a = await api(`/automations/${r.automation_id}`).catch(() => null);
+  const titles = (a?.spec?.steps || []).map((s) => s.title);
+  const state = Object.fromEntries(o.steps.map((s) => [s.title, s.status]));
+  const claude = (a?.agent || r.agent) === "claude";
+  const body = html`<div class="form one" style="padding:0">
+    ${titles.length ? html`<div class="field"><label>Steps to run</label><div class="stack">${titles.map((t, i) => check(html`${t}${state[t] ? html` <span class="muted">(${state[t]})</span>` : ""}`, !state[t] || state[t] !== "done", { name: `step${i}` }))}</div></div>` : html`<span class="muted">This automation has no steps; the whole job runs again.</span>`}
+    ${field("Note for this run", input("", { name: "note", ph: "What to do differently" }))}
+    ${claude ? field("Cost cap for this run", input("", { name: "cap", ph: "dollars, e.g. 1.00" }), { help: "Claude Code only; empty keeps the automation's own cap." }) : ""}
+    <span class="muted">It continues the same case, can read the previous run's workspace, and records which steps it re-ran.</span></div>`;
+  const res = await dialog(`Re-run ${a?.name || r.automation_id}`, body, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Re-run", { kind: "primary", icon: "refresh", data: { act: "yes" } })}`, { icon: "refresh" });
+  if (!res || res.act !== "yes") return;
+  const steps = titles.filter((_, i) => res.values[`step${i}`]);
+  const cap = parseFloat(res.values.cap || "");
+  try {
+    const n = await post(`/runs/${r.id}/rerun`, { steps: steps.length === titles.length ? [] : steps, note: res.values.note || null, max_budget_usd: Number.isFinite(cap) ? cap : null });
+    toast("Re-run started", "ok", { href: `#/runs/${n.id}`, label: "Open" });
+  } catch (e) { toast(e.message, "bad"); }
+}
+
 /** The run detail, shared by the runs page and deep links. */
 function renderRun(el, r, { back, keepTranscript = null }) {
   setCrumbs(["Work", { label: "Runs", href: "#/runs" }, r.title]);
@@ -108,8 +170,10 @@ function renderRun(el, r, { back, keepTranscript = null }) {
   const findings = r.findings.map((f) => [pill(f.severity, f.severity === "blocker" ? "bad" : f.severity === "issue" ? "warn" : ""), f.title, f.detail || ""]);
   el.innerHTML = v(html`
     ${dhead(html`${runPill(r.status)}${r.status !== "queued" && r.status !== "running" ? closurePill(r.closure) : ""}`,
-      html`${active ? btn("Cancel", { icon: "x", data: { cancel: "1" } }) : btn("Retry", { icon: "refresh", data: { retry: "1" } })}`, back)}
+      html`${active ? btn("Cancel", { icon: "x", data: { cancel: "1" } }) : html`${btn("Re-run…", { icon: "refresh", data: { rerun: "1" } })}${btn("Retry", { icon: "refresh", data: { retry: "1" } })}`}`, back)}
     ${head(r.title, facts)}
+    <div id="deadline-slot"></div>
+    <div id="ov-slot"></div>
     ${r.error ? alert(r.status === "blocked" ? "Blocked before it started." : "The run failed.", ticks(r.error), r.status === "blocked" ? "warn" : "bad") : ""}
     ${r.summary ? card({ icon: "info", title: "Summary", body: html`<div class="md">${md(r.summary)}</div>` }) : active ? card({ title: "Summary", body: html`<div class="empty-line">Running… the transcript below updates live.</div>` }) : ""}
     ${r.case ? card({ icon: "case", title: "Case", aside: r.case.title, right: html`${pill(r.case.status, r.case.status === "active" ? "info" : "")}${lnk("open the case", `#/cases/${r.case.id}`)}` }) : ""}
@@ -133,6 +197,21 @@ function renderRun(el, r, { back, keepTranscript = null }) {
   el.querySelector("[data-retry]")?.addEventListener("click", async () => {
     try { const n = await post(`/runs/${r.id}/retry`); toast("Retrying", "info", { href: `#/runs/${n.id}`, label: "Open" }); } catch (e) { toast(e.message, "bad"); }
   });
+  // The overview reads the transcript, so it arrives after the page.
+  if (active || r.status === "queued") return;
+  api(`/runs/${r.id}/overview`).then((o) => {
+    const slot = el.querySelector("#ov-slot");
+    if (!slot) return;
+    slot.innerHTML = v(html`${overviewCard(r, o)}${refusedCard(o)}`);
+    slot.querySelectorAll("[data-fix]").forEach((b) => (b.onclick = () => applyGrant(r.automation_id, o.refused[Number(b.dataset.fix)].fix)));
+    el.querySelector("[data-rerun]")?.addEventListener("click", () => rerunDialog(r, o));
+    const deadline = o.deadline || r.case?.deadline;
+    const pendingDrafts = r.drafts.filter((d) => d.status === "pending").length;
+    const left = deadline ? hoursLeft(deadline.at) : null;
+    if (deadline && left > 0 && left <= 24 && (pendingDrafts || r.items.some((i) => i.priority === "required" && !["done", "dropped"].includes(i.status)))) {
+      el.querySelector("#deadline-slot").innerHTML = v(alert(`Deadline in ${left} h: ${deadline.what || "the deadline"}, ${when(deadline.at)}.`, pendingDrafts ? html`${pendingDrafts} draft(s) still waiting. ${lnk("Open the inbox", "#/inbox")}` : "Required items are still open.", "warn"));
+    }
+  }).catch(() => {});
 }
 
 // ---- transcript -------------------------------------------------------------------

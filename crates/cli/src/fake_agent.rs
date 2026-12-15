@@ -49,7 +49,8 @@ struct Answer {
     turns: u32,
     /// `success`, or Claude's error subtype.
     subtype: &'static str,
-    denials: Vec<&'static str>,
+    /// Refused tool calls: the tool and its command.
+    denials: Vec<(&'static str, &'static str)>,
     hang: bool,
 }
 
@@ -146,7 +147,7 @@ fn scenario(full: &str) -> Answer {
     }
     if prompt.contains("SubDAG") {
         return Answer {
-            denials: vec!["Bash"],
+            denials: vec![("Bash", "gh pr checkout 4711")],
             ..answer(
                 vec![
                     Say("I'll read the thread and the PR, then compare the proposal with the TaskGroup docs."),
@@ -211,7 +212,7 @@ fn scenario(full: &str) -> Answer {
         );
     }
     if prompt.contains("[VOTE]") {
-        return answer(
+        let mut a = answer(
             vec![
                 Say("I'll verify the provider packages with the rc-verification skill."),
                 Tool("Skill", json!({ "skill": "rc-verification" })),
@@ -234,6 +235,20 @@ fn scenario(full: &str) -> Answer {
             2.12,
             26,
         );
+        if let Some(o) = a.output.as_object_mut() {
+            o.insert(
+                "steps".into(),
+                json!([
+                    { "title": "Read the thread", "status": "done" },
+                    { "title": "Verify the release", "status": "done" },
+                    { "title": "Check against history", "status": "partial", "note": "only the last two RCs were in rc-history" },
+                    { "title": "Draft the vote", "status": "done" },
+                ]),
+            );
+            o.insert("deadline".into(), json!({ "at": format!("{}T18:00:00Z", day(3)), "what": "the vote closes" }));
+        }
+        a.denials = vec![("Bash", "bash scripts/recheck_release.sh")];
+        return a;
     }
     answer(vec![Say("Done.")], empty_result("Nothing to report."), 0.05, 2)
 }
@@ -303,7 +318,7 @@ fn claude_stream(out: &mut impl Write, a: &Answer) -> std::io::Result<()> {
             "type": "result", "subtype": a.subtype, "is_error": a.subtype != "success", "num_turns": a.turns,
             "result": "done", "total_cost_usd": a.cost, "structured_output": a.output,
             "usage": { "input_tokens": a.turns * 2400, "output_tokens": a.turns * 180 },
-            "permission_denials": a.denials.iter().map(|d| json!({ "tool_name": d })).collect::<Vec<_>>(),
+            "permission_denials": a.denials.iter().map(|(t, c)| json!({ "tool_name": t, "tool_input": { "command": c } })).collect::<Vec<_>>(),
         }),
     )
 }

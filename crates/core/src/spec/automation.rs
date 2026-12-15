@@ -63,7 +63,14 @@ pub struct AutomationSpec {
     /// What one case of work is, when it is done, and what happens in between.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<LifecycleSpec>,
+    /// How long before a reported deadline an unfinished case or run gets a
+    /// reminder (a notification and a required item). Default 6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind_before_hours: Option<u32>,
 }
+
+/// The reminder lead time when an automation sets none.
+pub const DEFAULT_REMIND_BEFORE_HOURS: u32 = 6;
 
 fn enabled_default() -> bool {
     true
@@ -121,7 +128,14 @@ impl AutomationSpec {
         if let Some(l) = &self.lifecycle {
             l.validate(&self.trigger, &mut p);
         }
+        if self.remind_before_hours == Some(0) {
+            p.push("`remind_before_hours` must be above 0".into());
+        }
         p
+    }
+
+    pub fn remind_before_hours(&self) -> u32 {
+        self.remind_before_hours.unwrap_or(DEFAULT_REMIND_BEFORE_HOURS)
     }
 
     /// Field → regex rules whose matching event closes its case:

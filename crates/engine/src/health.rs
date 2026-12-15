@@ -9,7 +9,7 @@
 //! | `trigger` (event) | the event source program can be found |
 //! | `capabilities.tools` | each program is on `PATH` (remedy: `brew install`) |
 //! | `capabilities.paths` | each path exists (and is writable when granted `write`) |
-//! | `capabilities.connectors` | the connector's own `check` passes |
+//! | `capabilities.connectors` | the connector's own `check` passes; its `hosts` are granted |
 //! | `knowledge` | sources exist and are fresh enough |
 //! | `health` | each extra command passes |
 //! | `lifecycle` | it is described (a warning when missing) |
@@ -225,6 +225,24 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str) -> HealthReport
             )),
         }
     }
+    // A connector's tools need its hosts; without them they fail in the sandbox.
+    for g in &r.connectors {
+        let Some(c) = g.spec else { continue };
+        if spec.capabilities.network.is_any() {
+            continue;
+        }
+        let granted = spec.capabilities.network.hosts();
+        for h in c.hosts.iter().filter(|h| !granted.contains(h)) {
+            checks.push(result(
+                format!("connector-host:{h}"),
+                "connector",
+                format!("{}: host {h}", c.name),
+                CheckStatus::Warn,
+                format!("{} needs {h}, which this automation does not grant, so its tools cannot reach it from a run", c.name),
+                Some(format!("Add {h} to capabilities.network")),
+            ));
+        }
+    }
     let connector_results = join_all(pending.iter().map(|(id, label, c)| {
         let c = CheckSpec { name: label.clone(), ..c.clone() };
         let base = reg.layout.root().to_path_buf();
@@ -369,7 +387,7 @@ mod tests {
         };
         w(
             "connectors.yaml",
-            "ok:\n  name: Ok\n  levels: { read: [a] }\n  check: { name: x, command: [\"true\"] }\nbad:\n  name: Bad\n  levels: { read: [a] }\n  check: { name: x, command: [\"false\"], remedy: Log in }\nunchecked:\n  name: Unchecked\n  levels: { read: [a] }\n",
+            "ok:\n  name: Ok\n  levels: { read: [a] }\n  check: { name: x, command: [\"true\"] }\nbad:\n  name: Bad\n  levels: { read: [a] }\n  check: { name: x, command: [\"false\"], remedy: Log in }\nunchecked:\n  name: Unchecked\n  levels: { read: [a] }\n  hosts: [api.example.com]\n",
         );
         w("knowledge/notes/knowledge.yaml", "name: Notes\nsources: [{ type: dir, path: /definitely/missing }]\n");
         w(
@@ -392,6 +410,7 @@ mod tests {
         assert_eq!(status("connector:ok"), Some(CheckStatus::Pass));
         assert_eq!(status("connector:bad"), Some(CheckStatus::Fail));
         assert_eq!(status("connector:unchecked"), Some(CheckStatus::Skip));
+        assert_eq!(status("connector-host:api.example.com"), Some(CheckStatus::Warn), "its host is not granted");
         assert_eq!(status("knowledge:notes:/definitely/missing"), Some(CheckStatus::Fail));
         assert_eq!(status("custom:0"), Some(CheckStatus::Warn));
         let programs = report.checks.iter().find(|c| c.id == "programs").expect("sh is an interpreter");

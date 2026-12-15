@@ -15,7 +15,7 @@ pub struct CaseFilter {
     pub limit: Option<usize>,
 }
 
-const COLUMNS: &str = "id, automation_id, key, title, url, status, created_at, updated_at, closed";
+const COLUMNS: &str = "id, automation_id, key, title, url, status, created_at, updated_at, closed, deadline";
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<Case> {
     Ok(Case {
@@ -28,6 +28,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Case> {
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
         closed: json_opt(r, "closed")?,
+        deadline: json_opt(r, "deadline")?,
     })
 }
 
@@ -36,9 +37,10 @@ impl Store {
         self.call(move |c| {
             c.execute(
                 &format!(
-                    "INSERT INTO cases ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    "INSERT INTO cases ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                      ON CONFLICT(id) DO UPDATE SET title = excluded.title, url = excluded.url,
-                       status = excluded.status, updated_at = excluded.updated_at, closed = excluded.closed"
+                       status = excluded.status, updated_at = excluded.updated_at, closed = excluded.closed,
+                       deadline = excluded.deadline"
                 ),
                 params![
                     case.id,
@@ -50,6 +52,7 @@ impl Store {
                     case.created_at,
                     case.updated_at,
                     case.closed.as_ref().map(to_json),
+                    case.deadline.as_ref().map(to_json),
                 ],
             )?;
             Ok(())

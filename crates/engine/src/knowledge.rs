@@ -44,6 +44,84 @@ pub async fn refresh(k: &Knowledge) -> Result<String, String> {
     Ok(if done.is_empty() { "nothing to refresh".into() } else { done.join("; ") })
 }
 
+/// The most files a folder version looks at (beyond that it is "large").
+const VERSION_FILE_LIMIT: usize = 20_000;
+
+/// A pack's version: each path source's (the git commit, or a hash of the
+/// folder's file names, sizes and times), joined. `None` for URL-only packs.
+/// Cheap enough to take at the start of every run.
+pub async fn version(k: &Knowledge) -> Option<String> {
+    let mut parts = Vec::new();
+    for s in &k.spec.sources {
+        let Some(p) = s.path() else { continue };
+        let dir = hangar_core::paths::resolve(p, &k.dir);
+        let part = match s {
+            SourceSpec::Git { .. } => git_head(&dir).await.or_else(|| folder_hash(&dir)),
+            _ => folder_hash(&dir),
+        };
+        parts.push(part.unwrap_or_else(|| "missing".into()));
+    }
+    match parts.len() {
+        0 => None,
+        1 => parts.pop(),
+        _ => Some(fnv(&parts.join("+"))[..12].to_string()),
+    }
+}
+
+async fn git_head(dir: &Path) -> Option<String> {
+    let spec = process::Spec {
+        program: "git".into(),
+        args: ["-C", &dir.display().to_string(), "rev-parse", "--short=12", "HEAD"].iter().map(|s| (*s).to_string()).collect(),
+        cwd: None,
+        env: Default::default(),
+        stdin: None,
+        timeout: Duration::from_secs(10),
+    };
+    let out = process::run(spec, None).await.ok().filter(|o| o.success())?;
+    let head = out.stdout.trim().to_string();
+    (!head.is_empty()).then_some(head)
+}
+
+/// A hash of every file's relative path, size and modification time.
+fn folder_hash(dir: &Path) -> Option<String> {
+    if !dir.exists() {
+        return None;
+    }
+    let mut entries = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.is_dir() {
+                if path.file_name().is_some_and(|n| n == ".git") {
+                    continue;
+                }
+                stack.push(path);
+            } else {
+                let rel = path.strip_prefix(dir).map(|r| r.display().to_string()).unwrap_or_default();
+                let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+                entries.push(format!("{rel}\t{}\t{mtime}", meta.len()));
+                if entries.len() > VERSION_FILE_LIMIT {
+                    return Some(format!("large-{}", &fnv(&entries.join("\n"))[..8]));
+                }
+            }
+        }
+    }
+    entries.sort();
+    Some(fnv(&entries.join("\n"))[..12].to_string())
+}
+
+fn fnv(text: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
 async fn git_pull(dir: &Path) -> Result<String, String> {
     let spec = process::Spec {
         program: "git".into(),
@@ -60,6 +138,19 @@ async fn git_pull(dir: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn folder_versions_change_with_the_files_and_url_packs_have_none() {
+        let t = tempfile::tempdir().expect("tempdir");
+        std::fs::write(t.path().join("a.md"), "one").expect("write");
+        let k = pack(t.path(), vec![SourceSpec::Dir { path: t.path().display().to_string() }]);
+        let v1 = version(&k).await.expect("a version");
+        assert_eq!(version(&k).await.as_deref(), Some(v1.as_str()), "stable");
+        std::fs::write(t.path().join("b.md"), "two").expect("write");
+        assert_ne!(version(&k).await.expect("a version"), v1);
+        let url = pack(t.path(), vec![SourceSpec::Url { url: "https://x.org".into() }]);
+        assert_eq!(version(&url).await, None);
+    }
     use hangar_core::spec::KnowledgeSpec;
 
     fn pack(dir: &Path, sources: Vec<SourceSpec>) -> Knowledge {

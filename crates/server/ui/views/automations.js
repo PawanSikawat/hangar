@@ -7,6 +7,7 @@ import {
   checkRing, checkPill, runPill, field, checkRows, failingChecks, ticks, select, code, grid, kv,
 } from "../components.js";
 import { descLine } from "../describe.js";
+import { applyGrant } from "../grants.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, setQuery } from "../page.js";
 import { put } from "../api.js";
 import { onChange } from "../live.js";
@@ -61,8 +62,34 @@ function lifecycleCard(a) {
       kv("Closes on", html`${close.length ? html`a message with ${close.map(([f, re], i) => html`${i ? " and " : ""}${f} ~ <span class="mono">/${re}/</span>`)}, or ` : ""}a run that finds it done`),
       kv("New messages", l.on_update === "ignore" ? "nothing (recorded as seen)" : "a follow-up run that sees what earlier runs did"),
       kv("Open too long", l.stale_after_days ? `after ${l.stale_after_days} days, an action item for you` : "no limit"),
+      kv("Deadlines", `a reminder and a required item ${a.spec.remind_before_hours || 6} h before one (remind_before_hours)`),
     ]),
     note: "Every run is told when its case is done, so a follow-up can close it with its reason.",
+  });
+}
+
+const EVENT_DID = { seeded: ["skipped on first poll", ""], ran: ["opened a case", "ok"], follow_up: ["follow-up run", "info"], ignored: ["did not match", ""], closed: ["closed its case", "ok"], skipped: ["case closed or ignored", ""] };
+
+/** Connector hosts the automation does not grant, each with an Add host fix. */
+function hostFixes(report) {
+  const missing = (report?.checks || []).filter((c) => c.id.startsWith("connector-host:") && c.status !== "pass");
+  if (!missing.length) return "";
+  return alert("A connector cannot reach its service from a run.", html`${missing.map((c) => html`<div>${c.detail}. ${btn(`Add host ${c.id.slice("connector-host:".length)}`, { cls: "sm", icon: "plus", data: { addhost: c.id.slice("connector-host:".length) } })}</div>`)}`, "warn");
+}
+
+/** Recent events: what Hangar did with each, and "Run on this" for the ones it did not run. */
+function eventsCard(events) {
+  if (!events.length) return card({ icon: "inbox", title: "Recent events", body: html`<div class="empty-line">No events seen yet.</div>` });
+  return card({
+    icon: "inbox", title: "Recent events", aside: `the last ${events.length}`,
+    body: tbl(["When", "Event", "What Hangar did", ""], events.map((e) => [
+      ago(e.seen_at),
+      e.title || e.event_id,
+      pill(...(EVENT_DID[e.outcome] || [e.outcome, ""])),
+      ["seeded", "ignored"].includes(e.outcome) && e.event ? btn("Run on this", { cls: "sm", icon: "play", data: { runevent: e.event_id } })
+        : e.run_id ? lnk("the run", `#/runs/${e.run_id}`) : e.case_id ? lnk("the case", `#/cases/${e.case_id}`) : "",
+    ])),
+    note: "On its first poll Hangar remembers what is already there without running it. Run on this opens a case as if the event were new, so later replies are followed.",
   });
 }
 
@@ -218,10 +245,12 @@ export async function renderAutomations(host, params) {
         <div class="stack">
           ${card({ icon: "logs", title: "Steps", tag: s.steps.length || "", body: steps })}
           ${lifecycleCard(a)}
+          ${a.trigger.kind === "event" ? html`<div id="events-slot"></div>` : ""}
           ${a.runbook ? html`<details class="card fold"><summary class="h">${raw('<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>')}<b>Runbook</b><span class="muted">${s.runbook}</span></summary><div class="md">${md(a.runbook)}</div></details>` : ""}
           ${s.on_finding.length ? card({ icon: "alert", title: "When it finds something", body: tbl(["When", "Then"], s.on_finding.map((f) => [f.when, f.then])) }) : ""}
           ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", hashFor("#/runs", { automation: a.id })), body: runs.length ? tbl(["Status", "Run", ["Started", "nw"]], runs) : html`<div class="empty-line">Never run.</div>` })}
           ${a.cases.length ? card({ icon: "case", title: "Active cases", tag: a.cases.length, body: tbl(["Case", "Updated"], a.cases.map((c) => ({ cells: [lnk(c.title, `#/cases/${c.id}`), ago(c.updated_at)], href: `#/cases/${c.id}` }))) }) : ""}
+          ${hostFixes(report)}
           ${card({ icon: "pulse", title: "Health", aside: report ? `checked ${report.checked_at ? new Date(report.checked_at).toLocaleTimeString() : ""}` : "", body: checks })}
         </div>
         <div class="stack">
@@ -256,6 +285,22 @@ export async function renderAutomations(host, params) {
     });
     detail.querySelectorAll("[data-health]").forEach((b) => (b.onclick = () => checkHealth(a.id)));
     descLine(detail.querySelector(".descline-host"), a.description_status, { kind: "automation", id: a.id }, { onChange: () => showDetail() });
+    detail.querySelectorAll("[data-addhost]").forEach((b) => (b.onclick = async () => {
+      if (await applyGrant(a.id, { kind: "host", value: b.dataset.addhost, warning: `Every program a run may start can then reach ${b.dataset.addhost}.` })) { await post(`/automations/${a.id}/health`).catch(() => {}); showDetail(); }
+    }));
+    const evSlot = detail.querySelector("#events-slot");
+    if (evSlot) {
+      api(`/automations/${a.id}/events`).then((events) => {
+        evSlot.innerHTML = v(eventsCard(events));
+        evSlot.querySelectorAll("[data-runevent]").forEach((b) => (b.onclick = async () => {
+          b.disabled = true;
+          try {
+            const run = await post(`/automations/${a.id}/events/${encodeURIComponent(b.dataset.runevent)}/run`);
+            toast("Run started on that event", "ok", { href: `#/runs/${run.id}`, label: "Watch it" });
+          } catch (e) { toast(e.message, "bad"); b.disabled = false; }
+        }));
+      }).catch(() => {});
+    }
     tagEditor = tagLine(detail.querySelector(".tagline-host"), {
       tags: a.tags,
       endpoint: `/automations/${a.id}/tags`,

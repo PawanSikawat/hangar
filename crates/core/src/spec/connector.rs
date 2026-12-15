@@ -36,6 +36,10 @@ pub struct ConnectorSpec {
     /// How to tell the connector works. Without one, health reports "unverified".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<CheckSpec>,
+    /// Hosts its tools reach (`api.github.com` for gh). An automation that
+    /// grants the connector without them gets a health warning.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
 }
 
 impl ConnectorSpec {

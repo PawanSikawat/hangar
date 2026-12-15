@@ -17,6 +17,29 @@ use crate::{Engine, EngineError, Result};
 
 /// The title of the item a stalled case gets starts with this.
 pub const STALE_PREFIX: &str = "Check on a case open";
+/// The title of a deadline reminder starts with this.
+pub const DEADLINE_PREFIX: &str = "Deadline";
+
+/// A case (or a run without one) with a deadline: case, run, automation, title, deadline.
+type DeadlineTarget = (Option<String>, Option<String>, String, String, hangar_core::model::Deadline);
+
+/// What is still unfinished about some work, in words; empty when nothing is.
+fn unfinished(drafts: usize, required: usize, failed: usize, paused: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if drafts > 0 {
+        out.push(format!("{drafts} draft(s) waiting for your approval"));
+    }
+    if required > 0 {
+        out.push(format!("{required} required item(s) still open"));
+    }
+    if failed > 0 {
+        out.push(format!("{failed} run(s) failed, blocked or still running"));
+    }
+    if paused {
+        out.push("the automation is paused".into());
+    }
+    out
+}
 
 impl Engine {
     /// Close a case. The owner must give a reason; an event or a run that
@@ -124,5 +147,129 @@ impl Engine {
             }
         }
         created
+    }
+
+    /// Remind about deadlines: a case or run whose reported deadline is
+    /// within its automation's `remind_before_hours` and whose work is not
+    /// finished (a draft not sent, a required item open, a run failed, blocked
+    /// or stuck, the automation paused) gets one notification and one
+    /// required item due at the deadline.
+    pub async fn check_deadlines(&self) -> usize {
+        let reg = self.registry();
+        let now = Utc::now();
+        let mut made = 0;
+        // Cases first; then runs that are not on a case.
+        let cases = self
+            .inner
+            .store
+            .list_cases(CaseFilter { automation_id: None, status: Some(CaseStatus::Active), limit: None })
+            .await
+            .unwrap_or_default();
+        let runs = self.inner.store.list_runs(hangar_store::RunFilter { limit: Some(300), ..Default::default() }).await.unwrap_or_default();
+        let mut targets: Vec<DeadlineTarget> = Vec::new();
+        for c in cases {
+            if let Some(d) = c.deadline.clone() {
+                targets.push((Some(c.id.clone()), None, c.automation_id.clone(), c.title.clone(), d));
+            }
+        }
+        for r in &runs {
+            if let (None, Some(d)) = (&r.case_id, r.deadline.clone()) {
+                targets.push((None, Some(r.id.clone()), r.automation_id.clone(), r.title.clone(), d));
+            }
+        }
+        for (case_id, run_id, automation_id, title, deadline) in targets {
+            let Some(a) = reg.automations.get(&automation_id) else { continue };
+            let lead = chrono::Duration::hours(i64::from(a.spec.remind_before_hours()));
+            if now < deadline.at - lead || now > deadline.at {
+                continue;
+            }
+            let f = ItemFilter {
+                case_id: case_id.clone(),
+                run_id: if case_id.is_some() { None } else { run_id.clone() },
+                ..Default::default()
+            };
+            let items = self.inner.store.list_items(f).await.unwrap_or_default();
+            let already = items.iter().any(|i| {
+                i.tags.iter().any(|t| t == ENGINE_TAG) && i.title.starts_with(DEADLINE_PREFIX) && i.due == Some(deadline.at.date_naive())
+            });
+            if already {
+                continue;
+            }
+            let mine: Vec<&hangar_core::model::Run> = runs
+                .iter()
+                .filter(|r| match (&case_id, &run_id) {
+                    (Some(c), _) => r.case_id.as_deref() == Some(c),
+                    (None, Some(id)) => &r.id == id,
+                    _ => false,
+                })
+                .collect();
+            let run_ids: Vec<&str> = mine.iter().map(|r| r.id.as_str()).collect();
+            let drafts = self
+                .inner
+                .store
+                .list_drafts(hangar_store::DraftFilter { statuses: vec![hangar_core::enums::DraftStatus::Pending], ..Default::default() })
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|d| run_ids.contains(&d.run_id.as_str()))
+                .count();
+            let required = items.iter().filter(|i| i.priority == Priority::Required && !i.status.is_resolved()).count();
+            // Only the latest run counts: an earlier failure a re-run fixed is done.
+            let failed = mine
+                .iter()
+                .max_by_key(|r| r.created_at)
+                .filter(|r| {
+                    matches!(
+                        r.status,
+                        hangar_core::enums::RunStatus::Failed
+                            | hangar_core::enums::RunStatus::Blocked
+                            | hangar_core::enums::RunStatus::Running
+                    )
+                })
+                .map_or(0, |_| 1);
+            let paused = self.inner.store.trigger_state(&automation_id).await.map(|s| s.paused).unwrap_or(false);
+            let open = unfinished(drafts, required, failed, paused);
+            if open.is_empty() {
+                continue;
+            }
+            let hours = (deadline.at - now).num_minutes().max(0) / 60;
+            let left = if hours >= 1 { format!("{hours} h") } else { "under an hour".into() };
+            let what = if deadline.what.is_empty() { "the deadline".to_string() } else { deadline.what.clone() };
+            let item = ActionItem {
+                id: new_id(),
+                run_id: run_id.clone().or_else(|| mine.iter().max_by_key(|r| r.created_at).map(|r| r.id.clone())),
+                case_id: case_id.clone(),
+                automation_id: Some(automation_id.clone()),
+                title: format!("{DEADLINE_PREFIX} in {left}: {what} ({title})"),
+                detail: format!("Due {}. Still open: {}.", deadline.at.format("%a %d %b %H:%M UTC"), open.join("; ")),
+                priority: Priority::Required,
+                owner: Owner::Me,
+                status: ItemStatus::Open,
+                tags: vec![ENGINE_TAG.into()],
+                due: Some(deadline.at.date_naive()),
+                source_url: None,
+                how: Some("Finish what is listed (approve the draft, resolve the items, re-run a failed run), or drop this if the deadline no longer matters.".into()),
+                prompt: None,
+                blocked_on: None,
+                drop_reason: None,
+                triage: Triage { state: TriageState::None, ..Triage::default() },
+                created_at: now,
+                updated_at: now,
+                resolved_at: None,
+            };
+            if self.inner.store.save_items(vec![item.clone()]).await.is_ok() {
+                made += 1;
+                self.notify(&format!("{DEADLINE_PREFIX} in {left}: {what}"), &format!("{title}: {}", open.join("; ")));
+                self.audit(
+                    "hangar",
+                    "deadline.reminded",
+                    case_id.map_or_else(|| format!("run:{}", run_id.unwrap_or_default()), |c| format!("case:{c}")),
+                    json!({ "at": deadline.at, "open": open }),
+                )
+                .await;
+                self.inner.bus.publish("item", Some(&item.id));
+            }
+        }
+        made
     }
 }

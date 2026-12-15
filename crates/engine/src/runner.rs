@@ -19,7 +19,7 @@ use chrono::Utc;
 use hangar_core::enums::{
     Agent, CaseCloser, Closure, DraftStatus, ItemStatus, Owner, Policy, Priority, RunStatus, TriageState, TriggerKind,
 };
-use hangar_core::model::{ActionItem, Case, Draft, Run, Triage, new_id, normalize_tags};
+use hangar_core::model::{ActionItem, Case, Draft, Run, RunContext, Triage, new_id, normalize_tags};
 use hangar_core::result::{Outcome, RunResult, parse_due, run_result_schema};
 use hangar_core::spec::automation::{ExecutorSpec, LifecycleSpec};
 use hangar_store::RunFilter;
@@ -49,6 +49,9 @@ pub struct StartRun {
     /// "Run with": another AI tool (and model) for this run only.
     pub agent: Option<Agent>,
     pub model: Option<String>,
+    /// A re-run's focus, note and cost cap (knowledge versions are filled in
+    /// when the run starts).
+    pub context: RunContext,
 }
 
 impl StartRun {
@@ -64,6 +67,7 @@ impl StartRun {
             actor: "me".into(),
             agent: None,
             model: None,
+            context: RunContext::default(),
         }
     }
 }
@@ -104,6 +108,9 @@ impl Engine {
             agent: spec.agent(),
             model: spec.model().map(String::from),
             tokens: None,
+            steps: vec![],
+            deadline: None,
+            context: req.context.clone(),
             created_at: Utc::now(),
             started_at: None,
             finished_at: None,
@@ -133,6 +140,66 @@ impl Engine {
         Ok(run)
     }
 
+    /// Note which version of each knowledge pack this run reads, and keep the
+    /// packs' version history current.
+    async fn record_knowledge(&self, run: &mut Run) {
+        let reg = self.registry();
+        let Some(r) = reg.resolve(&run.automation_id) else { return };
+        let now = Utc::now();
+        let mut refs = Vec::new();
+        for k in &r.knowledge {
+            let version = crate::knowledge::version(k).await;
+            if let Some(v) = &version {
+                if let Ok(mut st) = self.inner.store.knowledge_state(&k.id).await {
+                    if st.observe(v, now) {
+                        let _ = self.inner.store.set_knowledge_state(&k.id, st).await;
+                    }
+                }
+            }
+            refs.push(hangar_core::model::KnowledgeRef { id: k.id.clone(), version });
+        }
+        run.context.knowledge = refs;
+        let _ = self.save_run(run).await;
+    }
+
+    /// "Re-run…": continue `run_id` on the same case, doing only `focus`
+    /// (step titles; empty for all), with an optional note and cost cap.
+    pub async fn rerun(&self, run_id: &str, focus: Vec<String>, note: Option<String>, max_budget_usd: Option<f64>) -> Result<Run> {
+        let old = self.inner.store.get_run(run_id).await?;
+        if !old.status.is_terminal() {
+            return Err(EngineError::Conflict("the run is still in progress".into()));
+        }
+        if max_budget_usd.is_some_and(|b| b <= 0.0 || !b.is_finite()) {
+            return Err(EngineError::Invalid("the cost cap must be a positive number of dollars".into()));
+        }
+        let reg = self.registry();
+        let a =
+            reg.automations.get(&old.automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {}", old.automation_id)))?;
+        let known: Vec<&str> = a.spec.steps.iter().map(|s| s.title.as_str()).collect();
+        if let Some(bad) = focus.iter().find(|f| !known.contains(&f.as_str())) {
+            return Err(EngineError::Invalid(format!("`{bad}` is not a step of {}", a.spec.name)));
+        }
+        let req = StartRun {
+            trigger: TriggerKind::Retry,
+            inputs: old.inputs.as_object().cloned().unwrap_or_default(),
+            event: old.event.clone(),
+            case_id: old.case_id.clone(),
+            title: Some(format!("Re-run: {}", old.title.trim_start_matches("Re-run: "))),
+            retry_of: Some(old.id.clone()),
+            actor: "me".into(),
+            agent: old.agent,
+            model: old.model.clone(),
+            context: RunContext {
+                rerun_of: Some(old.id.clone()),
+                focus,
+                note: note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
+                max_budget_usd,
+                ..RunContext::default()
+            },
+        };
+        self.start_run(&old.automation_id, req).await
+    }
+
     /// Start a new run with the same inputs and event as `run_id`.
     pub async fn retry_run(&self, run_id: &str) -> Result<Run> {
         let old = self.inner.store.get_run(run_id).await?;
@@ -149,6 +216,7 @@ impl Engine {
             actor: "me".into(),
             agent: None,
             model: None,
+            context: RunContext::default(),
         };
         self.start_run(&old.automation_id, req).await
     }
@@ -224,6 +292,7 @@ impl Engine {
             return self.finish(run).await;
         }
 
+        self.record_knowledge(&mut run).await;
         match self.invoke(&run, cancel).await {
             Ok((out, dir)) => self.ingest(&mut run, out, &dir).await,
             Err(ExecError::Cancelled) => {
@@ -253,7 +322,10 @@ impl Engine {
         let reg = self.registry();
         let r = reg.resolve(&run.automation_id).ok_or_else(|| ExecError::Failed("the automation no longer exists".into()))?;
         let spec = &r.automation.spec;
-        let exec_spec = reg.settings.complete(&run_with(&r.executor, run.agent, run.model.clone()));
+        let mut exec_spec = reg.settings.complete(&run_with(&r.executor, run.agent, run.model.clone()));
+        if let (ExecutorSpec::Claude { max_budget_usd, .. }, Some(cap)) = (&mut exec_spec, run.context.max_budget_usd) {
+            *max_budget_usd = Some(cap);
+        }
         let executor = self
             .inner
             .executors
@@ -282,7 +354,14 @@ impl Engine {
         let dir = RunDir::new(self.inner.layout.run_dir(&run.id));
         let workdir = dir.workspace();
         let system = prompt::system_prompt(&r, &actions);
-        let task = prompt::task_prompt(&r, run, case.as_ref(), &history, &workdir);
+        let mut task = prompt::task_prompt(&r, run, case.as_ref(), &history, &workdir);
+        let previous = match &run.context.rerun_of {
+            Some(prev) => self.inner.store.get_run(prev).await.ok(),
+            None => None,
+        };
+        if let Some(prev) = &previous {
+            task.push_str(&prompt::rerun_section(prev, &run.context.focus, &self.inner.layout.run_dir(&prev.id).join("workspace")));
+        }
         dir.prepare(&r, &task, &system).map_err(|e| ExecError::Spawn(format!("cannot prepare the run directory: {e}")))?;
 
         let mut env = BTreeMap::new();
@@ -305,7 +384,14 @@ impl Engine {
             run_dir: dir.root.clone(),
             prompt: task,
             system_prompt: system,
-            grants: crate::confinement::grants(&r, &reg.settings.baseline_tools),
+            grants: {
+                let mut g = crate::confinement::grants(&r, &reg.settings.baseline_tools);
+                if let Some(prev) = &previous {
+                    // A re-run reads what the run it continues left behind.
+                    g.dirs.push((self.inner.layout.run_dir(&prev.id).join("workspace"), hangar_core::enums::PathAccess::Read));
+                }
+                g
+            },
             schema: run_result_schema(),
             timeout: Duration::from_secs(spec.timeout_secs()),
             binary: exec_spec.agent().map(|a| reg.settings.binary(a)).unwrap_or_default(),
@@ -352,6 +438,22 @@ impl Engine {
         };
         run.summary = Some(result.summary.clone()).filter(|s| !s.trim().is_empty());
         run.findings = result.findings.clone();
+        run.steps = result.steps.clone();
+        if let Some(d) = &result.deadline {
+            match chrono::DateTime::parse_from_rfc3339(d.at.trim()) {
+                Ok(at) => {
+                    let deadline = hangar_core::model::Deadline { at: at.with_timezone(&Utc), what: d.what.trim().to_string() };
+                    if let Some(case_id) = &run.case_id {
+                        if let Ok(mut c) = self.inner.store.get_case(case_id).await {
+                            c.deadline = Some(deadline.clone());
+                            let _ = self.inner.store.save_case(c).await;
+                        }
+                    }
+                    run.deadline = Some(deadline);
+                }
+                Err(e) => tracing::warn!("run {} reported a deadline that is not RFC 3339 ({}): {e}", run.id, d.at),
+            }
+        }
         run.status = if result.outcome == Outcome::Failed { RunStatus::Failed } else { RunStatus::Succeeded };
         if result.outcome == Outcome::Failed {
             run.error = Some(if result.summary.is_empty() { "The agent reported that it failed.".into() } else { result.summary.clone() });

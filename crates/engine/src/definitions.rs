@@ -15,7 +15,7 @@ use hangar_core::registry::{Automation, Registry};
 use hangar_core::spec::Doc;
 use hangar_core::spec::automation::ExecutorSpec;
 use hangar_core::spec::settings::AgentSettings;
-use hangar_core::tag_edit::{clean_tags, set_front_matter_tags, set_top_entry, set_yaml_tags};
+use hangar_core::tag_edit::{add_capability, clean_tags, line_diff, set_front_matter_tags, set_top_entry, set_yaml_tags};
 use serde_json::json;
 
 use crate::{Engine, EngineError, Result};
@@ -117,6 +117,16 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("{}.hangar-tmp", path.extension().and_then(|e| e.to_str()).unwrap_or("txt")));
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path)
+}
+
+/// What a one-click fix adds to an automation's capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantKind {
+    /// A program, to `capabilities.tools`.
+    Tool,
+    /// A host, to `capabilities.network`.
+    Host,
 }
 
 /// A YAML scalar, quoted when it is not a plain word.
@@ -304,6 +314,43 @@ impl Engine {
         )
         .await;
         Ok(saved)
+    }
+
+    /// Grant an automation one more program (`tools`) or host (`network`): a
+    /// one-click fix for a refused command. `dry_run` only returns the change.
+    /// Returns the changed lines and the file.
+    pub async fn add_grant(&self, id: &str, kind: GrantKind, value: &str, dry_run: bool) -> Result<(String, String)> {
+        let value = value.trim();
+        let ok = match kind {
+            GrantKind::Tool => !value.is_empty() && !value.contains(char::is_whitespace) && !value.contains('/'),
+            GrantKind::Host => {
+                !value.is_empty()
+                    && !value.contains("://")
+                    && !value.contains('/')
+                    && !value.contains(char::is_whitespace)
+                    && value != "any"
+            }
+        };
+        if !ok {
+            return Err(EngineError::Invalid(format!(
+                "`{value}` is not a {}",
+                if kind == GrantKind::Tool { "program name" } else { "host name" }
+            )));
+        }
+        let reg = self.registry();
+        let a = reg.automations.get(id).ok_or_else(|| EngineError::NotFound(format!("automation {id}")))?;
+        let path = a.dir.join(layout::AUTOMATION_FILE);
+        let rel = self.layout().relative(&path);
+        let original = std::fs::read_to_string(&path)?;
+        let key = if kind == GrantKind::Tool { "tools" } else { "network" };
+        let edited = add_capability(&original, key, value).map_err(|e| EngineError::Invalid(format!("{rel}: {e}")))?;
+        let diff = line_diff(&original, &edited);
+        if dry_run {
+            return Ok((diff, rel));
+        }
+        self.edit_definition(&path, |t| add_capability(t, key, value).map_err(EngineError::Invalid), &format!("{key} {value}")).await?;
+        self.audit("me", "definition.granted", format!("automation:{id}"), json!({ "kind": key, "value": value, "file": rel })).await;
+        Ok((diff, rel))
     }
 
     /// Replace a definition's tags. Returns the tags as saved (cleaned). Returns the tags as saved (cleaned).

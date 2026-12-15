@@ -328,3 +328,46 @@ async fn cases_close_and_reopen_and_the_catalog_lists_everything() {
     let (s, _) = a.send("POST", "/api/cases/nope/close", Some(json!({ "reason": "done" }))).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn overviews_reruns_grants_and_events_over_http() {
+    let a = app();
+    write(
+        a._home.path(),
+        "automations/plain/automation.yaml",
+        "name: Plain\nsteps: [{ title: One }, { title: Two }]\ncapabilities:\n  tools: [git]\n",
+    );
+    a.send("POST", "/api/reload", None).await;
+    a.exec.push_json(json!({ "summary": "s", "steps": [{ "title": "One", "status": "done" }, { "title": "Two", "status": "failed", "note": "no java" }] }));
+    let (_, run) = a.send("POST", "/api/automations/plain/runs", None).await;
+    let id = run["id"].as_str().expect("id").to_string();
+    for _ in 0..200 {
+        if a.get(&format!("/api/runs/{id}")).await["status"] == "succeeded" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let ov = a.get(&format!("/api/runs/{id}/overview")).await;
+    assert_eq!(ov["missed"][0], "Two (failed): no java");
+    assert_eq!(ov["steps"].as_array().map(Vec::len), Some(2));
+
+    let (s, rerun) = a.send("POST", &format!("/api/runs/{id}/rerun"), Some(json!({ "steps": ["Two"], "note": "try again" }))).await;
+    assert_eq!(s, StatusCode::OK, "{rerun}");
+    assert_eq!(rerun["context"]["focus"], json!(["Two"]));
+
+    let (s, dry) = a.send("POST", "/api/automations/plain/grants", Some(json!({ "kind": "tool", "value": "bash", "dry_run": true }))).await;
+    assert_eq!(s, StatusCode::OK, "{dry}");
+    assert_eq!(dry["diff"], "-   tools: [git]\n+   tools: [git, bash]");
+    assert_eq!(dry["applied"], false);
+    let (s, _) = a.send("POST", "/api/automations/plain/grants", Some(json!({ "kind": "host", "value": "api.github.com" }))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        std::fs::read_to_string(a._home.path().join("automations/plain/automation.yaml"))
+            .expect("read")
+            .contains("network: [api.github.com]")
+    );
+
+    assert_eq!(a.get("/api/automations/plain/events").await, json!([]));
+    let (s, _) = a.send("POST", "/api/automations/plain/events/nope/run", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}

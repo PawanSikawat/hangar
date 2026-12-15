@@ -142,6 +142,21 @@ const MIGRATIONS: &[&str] = &[
         attempted_at TEXT
     );
     "#,
+    // 5: run step states, deadlines and context; what happened to each event;
+    // knowledge versions
+    r#"
+    ALTER TABLE runs ADD COLUMN steps TEXT;
+    ALTER TABLE runs ADD COLUMN deadline TEXT;
+    ALTER TABLE runs ADD COLUMN context TEXT;
+    ALTER TABLE cases ADD COLUMN deadline TEXT;
+    ALTER TABLE seen_events ADD COLUMN outcome TEXT;
+    ALTER TABLE seen_events ADD COLUMN title TEXT;
+    ALTER TABLE seen_events ADD COLUMN case_id TEXT;
+    ALTER TABLE seen_events ADD COLUMN run_id TEXT;
+    ALTER TABLE seen_events ADD COLUMN event TEXT;
+    ALTER TABLE knowledge_state ADD COLUMN version TEXT;
+    ALTER TABLE knowledge_state ADD COLUMN versions TEXT;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
