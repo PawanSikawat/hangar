@@ -136,7 +136,7 @@ impl Engine {
             run_id: Some(d.run_id.clone()),
             case_id,
             automation_id: Some(d.automation_id.clone()),
-            title: format!("Outward action `{}` failed: {msg}", d.action),
+            title: format!("Outward action {} failed: {msg}", d.action),
             detail: d.body.clone(),
             priority: Priority::Required,
             owner: Owner::Me,

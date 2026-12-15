@@ -426,30 +426,46 @@ fn yaml_hint(message: &str) -> String {
     }
 }
 
-/// A fingerprint of every definition file (path, size, modification time).
-/// Runtime directories and hidden entries are ignored.
+/// A fingerprint of every definition file (path, size, modification time): the
+/// root YAML files, everything under `automations/`, `skills/` and
+/// `guidelines/`, and each pack's `knowledge.yaml`. Nothing else in the home
+/// (runtime data, knowledge sources, helper scripts, event files) can trigger a
+/// reload.
 pub fn fingerprint(root: &Path) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let mut stack = vec![root.to_path_buf()];
+    fn stat(path: PathBuf, files: &mut Vec<(PathBuf, u64, Option<std::time::Duration>)>) {
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+        {
+            let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            files.push((path, meta.len(), mtime));
+        }
+    }
     let mut files = Vec::new();
+    for f in [layout::SETTINGS_FILE, layout::CONNECTORS_FILE, layout::ACTIONS_FILE] {
+        stat(root.join(f), &mut files);
+    }
+    let mut stack: Vec<PathBuf> =
+        [layout::AUTOMATIONS_DIR, layout::SKILLS_DIR, layout::GUIDELINES_DIR].iter().map(|d| root.join(d)).collect();
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for e in rd.filter_map(Result::ok) {
-            let path = e.path();
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || (dir == root && layout::RUNTIME_DIRS.contains(&name.as_str())) {
+            if e.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
-            let Ok(meta) = e.metadata() else { continue };
-            if meta.is_dir() {
-                stack.push(path);
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(e.path());
             } else {
-                let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-                files.push((path, meta.len(), mtime));
+                stat(e.path(), &mut files);
             }
         }
     }
+    if let Ok(rd) = std::fs::read_dir(root.join(layout::KNOWLEDGE_DIR)) {
+        for e in rd.filter_map(Result::ok) {
+            stat(e.path().join(layout::KNOWLEDGE_FILE), &mut files);
+        }
+    }
     files.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
     files.hash(&mut hasher);
     hasher.finish()
 }
@@ -554,7 +570,15 @@ mod tests {
         write(t.path(), "runs/r1/transcript.jsonl", "{}");
         write(t.path(), "state/hangar.db", "x");
         assert_eq!(before, fingerprint(t.path()));
+        // Knowledge sources, event files and helper scripts are not definitions.
+        write(t.path(), "knowledge/notes/src/a.md", "content");
+        write(t.path(), "events/vote.jsonl", "{}");
+        write(t.path(), "bin/tool.py", "print()");
+        assert_eq!(before, fingerprint(t.path()));
         write(t.path(), "guidelines/new.md", "# New");
-        assert_ne!(before, fingerprint(t.path()));
+        let after_guideline = fingerprint(t.path());
+        assert_ne!(before, after_guideline);
+        write(t.path(), "knowledge/notes/knowledge.yaml", "name: Notes");
+        assert_ne!(after_guideline, fingerprint(t.path()));
     }
 }

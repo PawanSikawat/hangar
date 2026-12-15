@@ -4,7 +4,7 @@
 import { api, post } from "../api.js";
 import {
   html, raw, v, row, tabs, dhead, head, card, btn, empty, alert, skelRows, skelDetail, tbl, code, pill, lnk, label, meta,
-  runRing, runPill, closurePill, pri, own, itemStatus,
+  runRing, runPill, closurePill, pri, own, itemStatus, ticks,
 } from "../components.js";
 import { layout, load, patch, hashFor, ago, at, toast } from "../page.js";
 import { onChange } from "../live.js";
@@ -95,7 +95,7 @@ function renderRun(el, r, { back, keepTranscript = null }) {
     lnk(r.automation_id, `#/automations/${r.automation_id}`),
     `${label(r.trigger)} run`,
     html`started ${ago(r.created_at, " ago")}`,
-    r.started_at ? `took ${fmtDuration(r.started_at, r.finished_at)}` : "",
+    r.status === "blocked" || !r.started_at ? (r.status === "queued" ? "waiting for a slot" : r.status === "blocked" ? "did not start" : "") : active ? `running for ${fmtDuration(r.started_at, null)}` : `took ${fmtDuration(r.started_at, r.finished_at)}`,
     r.cost_usd != null ? usd(r.cost_usd) : "",
   ];
   const items = r.items.map((i) => ({ cells: [pri(i.priority), lnk(i.title, `#/items/${i.id}`), own(i.owner), itemStatus(i.status)], href: `#/items/${i.id}` }));
@@ -105,7 +105,7 @@ function renderRun(el, r, { back, keepTranscript = null }) {
     ${dhead(html`${runPill(r.status)}${r.status !== "queued" && r.status !== "running" ? closurePill(r.closure) : ""}`,
       html`${active ? btn("Cancel", { icon: "x", data: { cancel: "1" } }) : btn("Retry", { icon: "refresh", data: { retry: "1" } })}`, back)}
     ${head(r.title, facts)}
-    ${r.error ? alert(r.status === "blocked" ? "Blocked before it started." : "The run failed.", r.error, r.status === "blocked" ? "warn" : "bad") : ""}
+    ${r.error ? alert(r.status === "blocked" ? "Blocked before it started." : "The run failed.", ticks(r.error), r.status === "blocked" ? "warn" : "bad") : ""}
     ${r.summary ? card({ icon: "info", title: "Summary", body: html`<div class="md">${md(r.summary)}</div>` }) : active ? card({ title: "Summary", body: html`<div class="empty-line">Running… the transcript below updates live.</div>` }) : ""}
     ${r.case ? card({ icon: "case", title: "Case", aside: r.case.title, right: html`${pill(r.case.status, r.case.status === "active" ? "info" : "")}${lnk("open the case", `#/cases/${r.case.id}`)}` }) : ""}
     ${findings.length ? card({ icon: "alert", title: "Findings", tag: findings.length, body: tbl(["Severity", "Finding", "Detail"], findings) }) : ""}
@@ -113,10 +113,10 @@ function renderRun(el, r, { back, keepTranscript = null }) {
     ${drafts.length ? card({ icon: "send", title: "Drafts", tag: drafts.length, body: tbl(["Draft", "Action", "Status", "Outcome"], drafts) }) : ""}
     ${(Object.keys(r.inputs || {}).length || r.event) ? card({ title: "Inputs and event", body: html`<div class="pad">${code(JSON.stringify({ inputs: r.inputs, event: r.event ?? undefined }, null, 2), { lang: "json" })}</div>` }) : ""}
     <details class="card fold" id="prompt-fold"><summary class="h">${raw('<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>')}<b>Prompt sent</b><span class="muted">the task and the appended system prompt</span></summary><div class="pad" id="prompt-body"><span class="muted">Loading…</span></div></details>
-    ${card({ icon: "terminal", title: "Transcript", aside: active ? "live" : "", body: html`<div class="tx" id="tx-slot"></div>` })}`);
+    ${card({ icon: "terminal", title: "Transcript", aside: active ? "live" : "", body: r.status === "blocked" ? html`<div class="empty-line">The run never started, so there is no transcript.</div>` : html`<div class="tx" id="tx-slot"></div>` })}`);
   const slot = el.querySelector("#tx-slot");
-  if (keepTranscript) slot.replaceWith(keepTranscript);
-  else { slot.id = "tx"; }
+  if (slot && keepTranscript) slot.replaceWith(keepTranscript);
+  else if (slot) slot.id = "tx";
   el.querySelector("#prompt-fold").addEventListener("toggle", async (e) => {
     if (!e.target.open) return;
     const pr = await api(`/runs/${r.id}/prompt`).catch(() => null);
@@ -212,7 +212,8 @@ export async function renderCase(host, params) {
     const items = c.items.map((i) => ({ cells: [pri(i.priority), lnk(i.title, `#/items/${i.id}`), own(i.owner), itemStatus(i.status)], href: `#/items/${i.id}` }));
     detail.innerHTML = v(html`
       ${head(c.title, [pill(c.status, c.status === "active" ? "info" : ""), lnk(c.automation_id, `#/automations/${c.automation_id}`), c.url ? lnk("source", c.url) : "", html`opened ${ago(c.created_at, " ago")}`], "A case follows one thread (a mailing-list thread, a PR) across runs: each follow-up run sees what earlier runs did.")}
-      ${card({ icon: "runs", title: "Runs", tag: runs.length, body: tbl(["Status", "Run", "Trigger", "Started", "Summary"], runs) })}
+      ${c.status === "closed" ? alert("This case is closed.", "Later messages on its thread are ignored.", "ok") : ""}
+      ${card({ icon: "runs", title: "Runs", tag: runs.length, body: tbl(["Status", "Run", "Trigger", ["Started", "nw"], "Summary"], runs) })}
       ${card({ icon: "todo", title: "Action items", tag: items.length || "", body: items.length ? tbl(["Priority", "Item", "Owner", "Status"], items) : html`<div class="empty-line">None.</div>` })}`);
   };
   await draw();

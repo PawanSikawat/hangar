@@ -115,7 +115,20 @@ impl Engine {
             h.clear();
         }
         self.inner.bus.publish("registry", None);
+        self.refresh_health_in_background();
         fresh
+    }
+
+    /// Recompute every health report without holding up the caller, so pages
+    /// show real health instead of "unchecked". Outside a Tokio runtime (some
+    /// tests) it does nothing; health is then computed on demand.
+    pub fn refresh_health_in_background(&self) {
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let engine = self.clone();
+            rt.spawn(async move {
+                engine.health_all().await;
+            });
+        }
     }
 
     /// Reload only when a definition file changed. Returns whether it did.

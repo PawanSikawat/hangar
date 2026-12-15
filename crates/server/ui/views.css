@@ -106,3 +106,15 @@ a.tile:hover { border-color: var(--line); background: var(--panel-2); }
 /* segmented controls never break inside a word */
 .seg span { white-space: nowrap; }
 .chipset .input { width: 120px; height: 26px; }
+
+/* table cells that must stay on one line (dates, ages, short statuses) */
+td.nw, th.nw { white-space: nowrap; }
+/* a muted second line under a table cell's main text */
+td .sub2 { display: block; color: var(--muted); font-size: var(--fs-sm); }
+
+/* dropped items: a muted cross instead of the done check */
+.row.item.dropped .lead-btn { background: var(--line-strong); border-color: var(--line-strong); color: var(--panel); }
+
+/* health checks inside a half-width column stack their detail under the label */
+.two .check-row { grid-template-columns: 18px minmax(0, 1fr); }
+.two .check-row .det, .two .check-row .fix { grid-column: 2; }

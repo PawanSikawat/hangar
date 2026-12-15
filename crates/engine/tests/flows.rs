@@ -173,7 +173,9 @@ async fn a_failed_run_stays_open_until_a_retry_succeeds() {
     assert_eq!(first.status, RunStatus::Failed);
     assert_eq!(first.closure, Closure::Open);
     let items = h.engine.store().list_items(ItemFilter { run_id: Some(first.id.clone()), ..Default::default() }).await.expect("items");
-    assert!(items[0].title.contains("network down"));
+    // The item names the run; the error is its detail.
+    assert_eq!(items[0].title, format!("Investigate failed run: {}", first.title));
+    assert_eq!(items[0].detail, "network down");
 
     h.exec.push_json(json!({ "summary": "ok" }));
     let retry = settle(&h.engine, &h.engine.retry_run(&first.id).await.expect("retries").id).await;

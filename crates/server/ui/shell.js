@@ -47,7 +47,7 @@ function renderSide() {
     <a class="ws" href="#/overview" title="Hangar">${LOGO}<div><b>Hangar</b><span id="home-path">local</span></div></a>
     <button type="button" class="find" id="find">${ic("search")}<span>Go to…</span><kbd>⌘K</kbd></button>
     ${groups}
-    <div class="foot"><span id="conn"><span class="dot"></span>live</span><button type="button" class="btn sm" id="capture-btn" title="Capture an action item (c)">${ic("plus")}Capture<kbd>c</kbd></button></div>`);
+    <div class="foot"><span id="conn"><span class="dot"></span><span class="lbl">live</span></span><button type="button" class="btn sm" id="capture-btn" title="Capture an action item (c)">${ic("plus")}<span class="lbl">Capture</span><kbd>c</kbd></button></div>`);
   side.querySelector("#find").onclick = () => openPalette();
   side.querySelector("#capture-btn").onclick = () => capture();
   side.querySelectorAll(".grp h6").forEach((h) => {
@@ -166,7 +166,8 @@ export async function installShell() {
   document.getElementById("copy-link").onclick = async () => { await copyText(location.href); toast("Link copied"); };
   onConnection((ok) => {
     const c = document.getElementById("conn");
-    c.innerHTML = v(html`<span class="${ok ? "dot" : "dot bad"}"></span>${ok ? "live" : "reconnecting"}`);
+    c.innerHTML = v(html`<span class="${ok ? "dot" : "dot bad"}"></span><span class="lbl">${ok ? "live" : "reconnecting"}</span>`);
+    c.title = ok ? "Live updates connected" : "Reconnecting to Hangar…";
   });
   configurePalette({
     pages: NAV.flatMap(([group, items]) => items.map(([, icon, label, hash]) => ({ group: "Pages", icon, title: label, meta: group, go: hash }))),

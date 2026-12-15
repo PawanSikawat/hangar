@@ -170,7 +170,10 @@ impl Engine {
             ));
             let items = blocking
                 .iter()
-                .map(|c| engine_item(&run, format!("Fix health check: {} — {}", c.label, c.detail), c.remedy.clone()))
+                .map(|c| ActionItem {
+                    detail: c.detail.clone(),
+                    ..engine_item(&run, format!("Fix health check: {}", c.label), c.remedy.clone())
+                })
                 .collect();
             if let Err(e) = self.inner.store.save_items(items).await {
                 tracing::warn!("could not save items: {e}");
@@ -410,11 +413,14 @@ impl Engine {
 
     /// A required "investigate" item for a failed run.
     pub(crate) async fn attach_failure_item(&self, run: &Run, error: &str) {
-        let item = engine_item(
-            run,
-            format!("Investigate failed run: {}", first_line(error)),
-            Some("Open the run's transcript, fix the cause, then retry the run.".into()),
-        );
+        let item = ActionItem {
+            detail: error.to_string(),
+            ..engine_item(
+                run,
+                format!("Investigate failed run: {}", first_line(&run.title)),
+                Some("Open the run's transcript, fix the cause, then retry the run.".into()),
+            )
+        };
         if let Err(e) = self.inner.store.save_item(item).await {
             tracing::warn!("could not save an item: {e}");
         }

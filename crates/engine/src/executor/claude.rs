@@ -92,8 +92,9 @@ impl StreamState {
             .unwrap_or_default();
         if r.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
             let subtype = r.get("subtype").and_then(Value::as_str).unwrap_or("error");
-            let why = if text.is_empty() { subtype.replace('_', " ") } else { text };
-            return Err(ExecError::Failed(format!("Claude stopped: {why}")));
+            let turns = r.get("num_turns").and_then(Value::as_u64).map(|n| format!(" after {n} turns")).unwrap_or_default();
+            let detail = if text.is_empty() || text == "done" { String::new() } else { format!(" ({text})") };
+            return Err(ExecError::Failed(format!("Claude stopped{turns}: {}{detail}", stop_reason(subtype))));
         }
         let structured = r.get("structured_output").filter(|v| !v.is_null()).cloned();
         Ok(ExecOutput { structured, text, cost_usd, denials })
@@ -128,6 +129,16 @@ impl Executor for ClaudeExecutor {
             return Err(ExecError::Cancelled);
         }
         state.finish(&out)
+    }
+}
+
+/// Why Claude Code ended a run with an error, from the result's `subtype`.
+fn stop_reason(subtype: &str) -> String {
+    match subtype {
+        "error_max_budget_usd" => "it reached its budget (max_budget_usd)".into(),
+        "error_max_turns" => "it reached its turn limit".into(),
+        "error_during_execution" => "an error during execution".into(),
+        other => other.replace('_', " "),
     }
 }
 
@@ -206,7 +217,10 @@ mod tests {
     #[test]
     fn an_error_result_or_none_at_all_is_a_failure() {
         let e = finish(&[r#"{"type":"result","subtype":"error_max_budget_usd","is_error":true}"#]).expect_err("fails");
-        assert_eq!(e, ExecError::Failed("Claude stopped: error max budget usd".into()));
+        assert_eq!(e, ExecError::Failed("Claude stopped: it reached its budget (max_budget_usd)".into()));
+        let e = finish(&[r#"{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":40,"result":"out of turns"}"#])
+            .expect_err("fails");
+        assert_eq!(e, ExecError::Failed("Claude stopped after 40 turns: it reached its turn limit (out of turns)".into()));
         assert!(finish(&[]).is_err());
     }
 }

@@ -6,7 +6,7 @@
 import { api, patchJson, post, del } from "../api.js";
 import {
   html, raw, ic, v, row, stats, tabs, dhead, head, card, kv, grid, btn, ibtn, input, select, empty, skelRows, skelDetail,
-  pri, own, itemStatus, cp, lnk, label, PRIORITIES, OWNERS, ITEM_STATUSES, meta, chip,
+  pri, own, itemStatus, cp, lnk, label, PRIORITIES, OWNERS, ITEM_STATUSES, meta, chip, ticks,
 } from "../components.js";
 import { layout, load, patch, setQuery, hashFor, ago, dialog, confirmAction, toast, pageKeys, currentRow } from "../page.js";
 import { onChange } from "../live.js";
@@ -66,7 +66,7 @@ export async function renderItems(host, params) {
 
   function rowFor(i) {
     const resolved = i.status === "done" || i.status === "dropped";
-    const lead = html`<button type="button" class="lead-btn" data-done="${i.id}" title="${resolved ? "Reopen" : "Mark done (d)"}" aria-label="${resolved ? "Reopen" : "Mark done"}">${ic("check")}</button>`;
+    const lead = html`<button type="button" class="lead-btn" data-done="${i.id}" title="${resolved ? "Reopen" : "Mark done (d)"}" aria-label="${resolved ? "Reopen" : "Mark done"}">${ic(i.status === "dropped" ? "x" : "check")}</button>`;
     const due = i.due ? fmtDue(i.due) : "";
     const facts = [
       pri(i.priority),
@@ -76,14 +76,17 @@ export async function renderItems(host, params) {
       ...i.tags.slice(0, 3).map((t) => `#${t}`),
     ];
     const r = row(lead, raw(`<a href="${itemHref(i.id)}">${v(i.title)}</a>`), due ? html`<span class="${due.includes("late") ? "bad" : ""}">${due}</span>` : ago(i.created_at), meta(facts.filter(Boolean)), { on: i.id === p.id, id: i.id });
-    return raw(v(r).replace('class="row', `class="row item${resolved ? " done" : ""}`));
+    return raw(v(r).replace('class="row', `class="row item${resolved ? " done" : ""}${i.status === "dropped" ? " dropped" : ""}`));
   }
 
   function renderRows() {
     if (!items.length) {
       const t = tab()[1];
       const msg = { mine: "Nothing on your plate.", claude: "Nothing waiting for Claude.", waiting: "Not waiting on anyone.", open: "No open action items.", resolved: "Nothing resolved yet." }[t];
-      patch(rowsEl, empty(msg, t === "resolved" ? "" : "Capture one with c, or let an automation propose them.", { icon: "todo" }));
+      const filtered = ["q", "tag", "priority"].some((k) => p.query.get(k));
+      patch(rowsEl, filtered
+        ? empty("No items match.", "Clear the search or the filter.", { icon: "todo" })
+        : empty(msg, t === "resolved" ? "" : "Capture one with c, or let an automation propose them.", { icon: "todo" }));
       return;
     }
     patch(rowsEl, items.map(rowFor));
@@ -164,7 +167,7 @@ export async function renderItems(host, params) {
     const triage = it.triage || {};
     const triageNote = triage.state === "pending" ? html`<span class="muted">Claude is triaging…</span>`
       : triage.state === "done" ? html`<span class="muted">Triaged by Claude${triage.confidence != null ? ` (${Math.round(triage.confidence * 100)}% sure)` : ""}: ${triage.rationale || ""}</span>`
-      : triage.state === "failed" ? html`<span class="bad">Triage failed: ${triage.error || ""}</span>` : "";
+      : triage.state === "failed" ? html`<span class="bad">Triage failed: ${ticks(triage.error || "")}</span>` : "";
     const claudeCmd = it.prompt ? `claude ${JSON.stringify(it.prompt)}` : "";
     detail.innerHTML = v(html`
       ${dhead(html`<span class="chipset">${btn("Edit", { icon: "edit", cls: "sm", data: { edit: "1" }, kbd: "e" })}${btn("Triage", { icon: "sparkle", cls: "sm", data: { triage: "1" }, kbd: "t" })}</span>`,

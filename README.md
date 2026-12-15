@@ -92,6 +92,9 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 pre-commit install                      # secret, private-key and personal-info checks
 node scripts/ui-smoke.mjs --base http://127.0.0.1:7878 overview items runs   # JS errors + screenshots
+cargo build --release && node scripts/ui-walk.mjs --out /tmp/walk            # every screen, driven like a person
 ```
+
+`scripts/ui-walk.mjs` builds a demo home (`scripts/demo/make-home.sh`: an offline fake `claude`, event files and every kind of definition), serves it, seeds runs, and walks through every screen with clicks and keys. It checks that shortcuts act on the right item, fails on any JavaScript error, and saves each screen in both themes (and 1000 px wide), named like the mockups on the `designs` branch.
 
 In debug builds the UI is served from `crates/server/ui/` on every request: edit, refresh, no rebuild.

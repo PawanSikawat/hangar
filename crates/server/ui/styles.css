@@ -429,6 +429,9 @@ td .mono { font-size: var(--fs-sm); }
   .nav { justify-content: center; padding: 8px 0; position: relative; }
   .nav .n { position: absolute; top: 1px; right: 2px; font-size: 9.5px; padding: 0 4px; }
   .side .foot { justify-content: center; padding: 10px 0; }
+  .side .foot { flex-direction: column; gap: 10px; }
+  .side .foot .lbl, .side .foot kbd { display: none; }
+  .side .foot .btn { padding: 0 8px; }
   .body { grid-template-columns: 1fr; }
   .body .detail { display: none; }
   .body.has-sel .list { display: none; }

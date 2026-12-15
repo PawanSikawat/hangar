@@ -4,12 +4,13 @@
 import { api, post } from "../api.js";
 import {
   html, raw, v, row, dhead, head, card, btn, input, empty, alert, skelRows, skelDetail, tbl, pill, tag, lnk, label, meta, chip,
-  checkRing, checkPill, runPill, closurePill, field,
+  checkRing, checkPill, runPill, field, checkRows, failingChecks, ticks,
 } from "../components.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys } from "../page.js";
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { md } from "../md.js";
+import { fmtIn } from "../utils.js";
 
 const POLICY_TONE = { auto: "warn", approve: "ok", never: "" };
 
@@ -24,7 +25,7 @@ export async function renderAutomations(host, params) {
   async function refresh() {
     autos = await api("/automations");
     if (!autos.length) {
-      patch(rowsEl, empty("No automations yet.", "Create a folder under automations/ in your Hangar home with an automation.yaml, or run `hangar init` for examples.", { icon: "bot" }));
+      patch(rowsEl, empty("No automations yet.", "", { icon: "bot" }));
       return;
     }
     patch(rowsEl, autos.map((a) => row(
@@ -71,6 +72,7 @@ export async function renderAutomations(host, params) {
     const report = a.health_report;
     const facts = [
       a.trigger.detail,
+      a.trigger.next ? html`next ${fmtIn(a.trigger.next)}` : "",
       `${a.executor} executor`,
       a.state.paused ? html`<span class="warn">paused</span>` : "",
       !a.enabled ? html`<span class="warn">disabled</span>` : "",
@@ -85,22 +87,24 @@ export async function renderAutomations(host, params) {
       ...Object.entries(caps.paths).map(([path, acc]) => [`path · ${acc}`, path]),
       ...caps.network.map((h) => ["network", h]),
     ];
-    const checks = report ? html`<div class="checks">${report.checks.map((c) => html`<div class="check-row">${checkRing(c.status)}<span class="lab">${c.label}<small>${c.category}</small></span><span class="det">${c.detail}</span>${c.remedy && c.status !== "pass" ? html`<span class="fix">Fix: <code>${c.remedy}</code></span>` : ""}</div>`)}</div>` : html`<div class="empty-line">Not checked yet.</div>`;
-    const runs = a.runs.map((r) => ({ cells: [runPill(r.status), lnk(r.title, `#/runs/${r.id}`), label(r.trigger), r.status === "running" || r.status === "queued" ? "" : closurePill(r.closure), ago(r.created_at)], href: `#/runs/${r.id}` }));
-    const steps = s.steps.length ? html`<div class="steplist">${s.steps.map((st) => html`<div class="st-i"><b>${st.title}</b>${st.instructions ? html`<p>${st.instructions}</p>` : ""}</div>`)}</div>` : html`<div class="empty-line">No steps; the runbook${a.runbook ? "" : " (none)"} guides the agent.</div>`;
+    const checks = report ? checkRows(report.checks) : html`<div class="empty-line">Not checked yet.</div>`;
+    const active = (r) => r.status === "running" || r.status === "queued";
+    const runs = a.runs.map((r) => ({ cells: [runPill(r.status), html`${lnk(r.title, `#/runs/${r.id}`)}<span class="sub2">${label(r.trigger)}${active(r) || r.closure === "closed" ? "" : ` · ${label(r.closure)}`}</span>`, ago(r.created_at)], href: `#/runs/${r.id}` }));
+    const steps = s.steps.length ? html`<div class="steplist">${s.steps.map((st) => html`<div class="st-i"><b>${st.title}</b>${st.instructions ? html`<p>${st.instructions}</p>` : ""}</div>`)}</div>` : s.executor.type === "command" ? html`<div class="empty-line">No steps; the command does the work: <span class="mono">${(s.executor.command || []).join(" ")}</span></div>` : html`<div class="empty-line">No steps; ${a.runbook ? "the runbook guides the agent" : "the description is the whole task"}.</div>`;
     detail.innerHTML = v(html`
       ${dhead(html`${checkPill(report ? report.status : a.health || "skip")}${tag(a.trigger.kind)}`,
         html`${btn("Check health", { icon: "pulse", data: { health: "1" }, kbd: "h" })}${a.trigger.kind === "event" ? btn("Poll now", { icon: "refresh", data: { poll: "1" } }) : ""}${a.trigger.kind !== "manual" ? btn(a.state.paused ? "Resume" : "Pause", { icon: a.state.paused ? "play" : "pause", data: { pause: "1" } }) : ""}${btn("Run", { kind: "primary", icon: "play", data: { run: "1" }, kbd: "r" })}`,
         { href: hashFor("#/automations", p.query), label: "Automations" })}
       ${head(a.name, facts, a.description)}
-      ${a.problems.length ? alert(`${a.problems.length} problem(s) in the definition`, html`${a.problems.map((x) => html`<div>${x.message} <span class="muted">(${x.file})</span></div>`)}`, "bad") : ""}
-      ${a.state.last_error ? alert("The trigger's last attempt failed.", a.state.last_error, "warn") : ""}
+      ${report && report.status === "fail" ? alert("Runs are blocked until the failing checks pass.", failingChecks(report.checks), "bad", btn("Check again", { icon: "refresh", cls: "sm", data: { health: "1" } })) : ""}
+      ${a.problems.length ? alert(`${a.problems.length} problem(s) in the definition`, html`${a.problems.map((x) => html`<div>${ticks(x.message)} <span class="muted">(${x.file})</span></div>`)}`, "bad") : ""}
+      ${a.state.last_error ? alert("The trigger's last attempt failed.", ticks(a.state.last_error), "warn") : ""}
       <div class="two">
         <div class="stack">
           ${card({ icon: "logs", title: "Steps", tag: s.steps.length || "", body: steps })}
           ${a.runbook ? html`<details class="card fold"><summary class="h">${raw('<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>')}<b>Runbook</b><span class="muted">${s.runbook}</span></summary><div class="md">${md(a.runbook)}</div></details>` : ""}
           ${s.on_finding.length ? card({ icon: "alert", title: "When it finds something", body: tbl(["When", "Then"], s.on_finding.map((f) => [f.when, f.then])) }) : ""}
-          ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", hashFor("#/runs", { automation: a.id })), body: runs.length ? tbl(["Status", "Run", "Trigger", "Closure", "Started"], runs) : html`<div class="empty-line">Never run.</div>` })}
+          ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", hashFor("#/runs", { automation: a.id })), body: runs.length ? tbl(["Status", "Run", ["Started", "nw"]], runs) : html`<div class="empty-line">Never run.</div>` })}
           ${a.cases.length ? card({ icon: "case", title: "Active cases", tag: a.cases.length, body: tbl(["Case", "Updated"], a.cases.map((c) => ({ cells: [lnk(c.title, `#/cases/${c.id}`), ago(c.updated_at)], href: `#/cases/${c.id}` }))) }) : ""}
           ${card({ icon: "pulse", title: "Health", aside: report ? `checked ${report.checked_at ? new Date(report.checked_at).toLocaleTimeString() : ""}` : "", body: checks })}
         </div>
@@ -119,7 +123,7 @@ export async function renderAutomations(host, params) {
         </div>
       </div>`);
     detail.querySelector("[data-run]").onclick = () => startRun(a);
-    detail.querySelector("[data-health]").onclick = () => checkHealth(a.id);
+    detail.querySelectorAll("[data-health]").forEach((b) => (b.onclick = () => checkHealth(a.id)));
     detail.querySelector("[data-poll]")?.addEventListener("click", async () => {
       try { const runs = await post(`/automations/${a.id}/poll`); toast(runs.length ? `${runs.length} new run(s)` : "No new events", "info"); } catch (e) { toast(e.message, "bad"); }
     });
@@ -135,13 +139,16 @@ export async function renderAutomations(host, params) {
     selectPane(!!p.id);
     if (!p.id) {
       current = null;
-      detail.innerHTML = v(empty("Select an automation", "You will see its trigger, steps, linked skills, knowledge and guidelines, what it may do, its health and its runs.", { icon: "bot" }));
+      detail.innerHTML = v(autos.length
+        ? empty("Select an automation", "You will see its trigger, steps, linked skills, knowledge and guidelines, what it may do, its health and its runs.", { icon: "bot" })
+        : empty("Nothing here yet.", "An automation is a folder: automations/<id>/automation.yaml, with an optional runbook, skills/ and guidelines/. Run hangar init to start from two examples.", { icon: "bot" }));
       return;
     }
     const broken = autos.find((x) => x.id === p.id && x.broken);
     if (broken) {
+      setCrumbs(["Build", { label: "Automations", href: "#/automations" }, p.id]);
       const h = await post(`/automations/${p.id}/health`).catch(() => null);
-      detail.innerHTML = v(html`${head(p.id, ["cannot load"])}${alert("This automation's definition cannot be loaded.", h ? html`${h.checks.map((c) => html`<div>${c.detail} <span class="muted">${c.remedy || ""}</span></div>`)}` : "", "bad")}`);
+      detail.innerHTML = v(html`${head(p.id, ["cannot load"])}${alert("This automation's definition cannot be loaded.", h ? html`${h.checks.map((c) => html`<div>${ticks(c.detail)}${c.remedy ? html` <span class="muted">${ticks(c.remedy)}</span>` : ""}</div>`)}` : "", "bad")}`);
       return;
     }
     const a = await load(detail, () => api(`/automations/${p.id}`), { skel: skelDetail(4), what: "this automation" });
@@ -166,7 +173,8 @@ export async function renderAutomations(host, params) {
   await showDetail();
   const stop = onChange(["run", "registry", "health", "trigger", "case"], async (c) => {
     await refresh();
-    if (p.id && !(document.activeElement && detail.contains(document.activeElement))) {
+    const isBroken = autos.some((x) => x.id === p.id && x.broken);
+    if (p.id && !isBroken && !(document.activeElement && detail.contains(document.activeElement))) {
       const open = [...detail.querySelectorAll("details[open]")].map((d) => d.querySelector("b")?.textContent);
       const a = await api(`/automations/${p.id}`).catch(() => null);
       if (a) {

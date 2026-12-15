@@ -19,14 +19,20 @@ use serde::Serialize;
 #[derive(Debug, Serialize)]
 pub struct TriggerView {
     pub kind: &'static str,
-    /// A human sentence: "every weekday at 09:00 (cron 0 9 * * 1-5)".
+    /// Plain text for people: "cron 0 9 * * MON, missed ticks: latest".
     pub detail: String,
+    /// When a schedule fires next (local time zone); `None` for other triggers.
+    pub next: Option<DateTime<Utc>>,
 }
 
 pub fn trigger_view(t: &TriggerSpec) -> TriggerView {
+    let next = match t {
+        TriggerSpec::Schedule { cron, .. } => hangar_engine::triggers::next_fire(cron, Utc::now()),
+        _ => None,
+    };
     let detail = match t {
         TriggerSpec::Manual => "started by hand".to_string(),
-        TriggerSpec::Schedule { cron, catch_up } => format!("cron `{cron}` (missed ticks: {catch_up})"),
+        TriggerSpec::Schedule { cron, catch_up } => format!("cron {cron}, missed ticks: {catch_up}"),
         TriggerSpec::Event { source: EventSourceSpec::Command { command, interval_secs }, matches, .. } => {
             let every = if interval_secs % 60 == 0 { format!("{} min", interval_secs / 60) } else { format!("{interval_secs} s") };
             let filter = if matches.is_empty() {
@@ -34,10 +40,10 @@ pub fn trigger_view(t: &TriggerSpec) -> TriggerView {
             } else {
                 format!(", matching {}", matches.iter().map(|(k, v)| format!("{k} ~ /{v}/")).collect::<Vec<_>>().join(", "))
             };
-            format!("polls `{}` every {every}{filter}", command.join(" "))
+            format!("polls {} every {every}{filter}", command.join(" "))
         }
     };
-    TriggerView { kind: t.kind(), detail }
+    TriggerView { kind: t.kind(), detail, next }
 }
 
 #[derive(Debug, Serialize)]
@@ -111,7 +117,7 @@ pub fn broken_automations(reg: &Registry) -> Vec<AutomationSummary> {
             description: String::new(),
             enabled: false,
             tags: vec![],
-            trigger: TriggerView { kind: "manual", detail: "not loaded".into() },
+            trigger: TriggerView { kind: "manual", detail: "not loaded".into(), next: None },
             executor: "claude",
             state: TriggerState::default(),
             health: Some(CheckStatus::Fail),

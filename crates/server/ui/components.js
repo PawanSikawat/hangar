@@ -330,4 +330,19 @@ export const closurePill = (c) => pill({ open: "open", closed: "closed", closed_
 const CHECK_TONE = { pass: "ok", warn: "warn", fail: "bad", skip: "" };
 /** A health-check status ring. */
 export const checkRing = (s) => ring(CHECK_TONE[s] || "", s === "skip" ? "hollow" : "");
+/** Engine text with `names` in backticks, rendered with <code> for them. */
+export const ticks = (s) => raw(esc(s).replace(/`([^`]+)`/g, "<code>$1</code>"));
+/** A check's fix. Prose ("Run `gh auth login`.", "See the …") keeps its own
+ *  `code` marks; a bare command ("gh auth login": starts lowercase, one line)
+ *  reads as code. */
+export const remedy = (r) => {
+  const s = String(r);
+  return s.includes("`") || !/^[a-z.~/]/.test(s) || s.includes("\n") ? ticks(s) : html`<code>${s}</code>`;
+};
+/** Health-check rows: ring, label and category, detail, and the fix when not passing. */
+export const checkRows = (checks) =>
+  html`<div class="checks">${checks.map((c) => html`<div class="check-row">${checkRing(c.status)}<span class="lab">${c.label}<small>${c.category}</small></span><span class="det">${ticks(c.detail)}</span>${c.remedy && c.status !== "pass" ? html`<span class="fix">Fix: ${remedy(c.remedy)}</span>` : ""}</div>`)}</div>`;
+/** One line per failing check, for alerts. */
+export const failingChecks = (checks) =>
+  html`${checks.filter((c) => c.status === "fail").map((c) => html`<div>${c.label}: ${ticks(c.detail)}${c.remedy ? html` Fix: ${remedy(c.remedy)}` : ""}</div>`)}`;
 export const checkPill = (s) => pill(s === "pass" ? "healthy" : s === "fail" ? "failing" : s === "warn" ? "warning" : "unchecked", CHECK_TONE[s] || "");

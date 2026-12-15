@@ -53,6 +53,13 @@ async function dispatch(container, force = false) {
   const { path, query } = parseHash();
   const hit = match(path, query);
   if (!force && hit && hit.r.group && active && active.group === hit.r.group && active.update) {
+    if ((hit.params.id || "") !== active.id) {
+      // A different item is open: shortcuts act on it (not on a row the
+      // keyboard highlighted earlier), and its detail starts at the top.
+      container.querySelectorAll(".row.kb").forEach((r) => r.classList.remove("kb"));
+      container.querySelector(".detail")?.scrollTo(0, 0);
+      active.id = hit.params.id || "";
+    }
     active.update(hit.params);
     return;
   }
@@ -85,7 +92,7 @@ async function dispatch(container, force = false) {
       return;
     }
     teardown = stop;
-    if (td && typeof td === "object" && td.update) active = { group: r.group, update: td.update };
+    if (td && typeof td === "object" && td.update) active = { group: r.group, update: td.update, id: params.id || "" };
     return;
   }
   document.getElementById("view").className = "body canvas";

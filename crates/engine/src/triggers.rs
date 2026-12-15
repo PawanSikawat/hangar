@@ -29,6 +29,17 @@ pub fn due_runs(schedule: &cron::Schedule, last: DateTime<Utc>, now: DateTime<Ut
     due_runs_in(&Local, schedule, last, now, catch_up)
 }
 
+/// When the schedule `cron` next fires after `now`, in local time; `None` if
+/// the expression is invalid or never fires again.
+pub fn next_fire(cron: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    next_fire_in(&Local, cron, now)
+}
+
+/// [`next_fire`] in a given time zone.
+pub fn next_fire_in<Z: TimeZone>(tz: &Z, cron: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    parse_cron(cron).ok()?.after(&now.with_timezone(tz)).next().map(|t| t.with_timezone(&Utc))
+}
+
 /// [`due_runs`] in a given time zone.
 pub fn due_runs_in<Z: TimeZone>(tz: &Z, schedule: &cron::Schedule, last: DateTime<Utc>, now: DateTime<Utc>, catch_up: CatchUp) -> usize {
     let ticks: Vec<DateTime<Utc>> =
@@ -88,6 +99,8 @@ impl Engine {
     pub fn spawn_scheduler(&self) -> tokio::task::JoinHandle<()> {
         let engine = self.clone();
         tokio::spawn(async move {
+            // Health is shown everywhere; have it ready instead of "unchecked".
+            engine.refresh_health_in_background();
             loop {
                 engine.tick().await;
                 let secs = engine.registry().settings.tick_secs;
@@ -364,6 +377,15 @@ mod tests {
         assert_eq!(due_runs_in(&Utc, &s, last, last + chrono::Duration::minutes(31), CatchUp::Skip), 1);
         assert_eq!(due_runs_in(&Utc, &s, last, last + chrono::Duration::minutes(10), CatchUp::All), 0);
         assert_eq!(due_runs_in(&Utc, &s, last, last + chrono::Duration::days(3), CatchUp::All), MAX_CATCH_UP);
+    }
+
+    #[test]
+    fn next_fire_is_the_first_tick_after_now() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 15, 10, 30, 0).single().expect("valid date"); // a Tuesday
+        let monday_nine = Utc.with_ymd_and_hms(2026, 12, 21, 9, 0, 0).single().expect("valid date");
+        assert_eq!(next_fire_in(&Utc, "0 9 * * MON", now), Some(monday_nine));
+        assert_eq!(next_fire_in(&Utc, "0 * * * *", now), Some(now + chrono::Duration::minutes(30)));
+        assert_eq!(next_fire_in(&Utc, "not a cron", now), None);
     }
 
     #[test]

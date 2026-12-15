@@ -36,4 +36,9 @@ At 1100 px and below, the sidebar becomes icons and a split page shows one pane 
 
 ## Checking a change
 
-Run `node scripts/ui-smoke.mjs` over every affected route. It opens each one in headless Chrome in both themes, fails on any JavaScript error or a page stuck loading, and saves screenshots to look at.
+Mockups come first. Every page and state is drawn on the `designs` branch (`console/`), with this design system's own components. See that branch's README for how to render and review them.
+
+Then check the change in the app:
+
+- `node scripts/ui-smoke.mjs` over every affected route. It opens each route in headless Chrome in both themes, fails on any JavaScript error or a page stuck loading, and saves screenshots.
+- `node scripts/ui-walk.mjs` walks the whole app against an offline demo home, the way a person uses it. It saves every screen under the same name as its mockup, so the two can be compared side by side.

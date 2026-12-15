@@ -12,6 +12,17 @@ export function fmtAge(iso, now = Date.now()) {
   return `${Math.floor(s / (86400 * 7))}w`;
 }
 
+/** How far ahead a future instant is: `in 40s`, `in 12m`, `in 3h`, `in 6d 21h`. */
+export function fmtIn(iso, now = Date.now()) {
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return "";
+  const s = Math.max(0, Math.round((t - now) / 1000));
+  if (s < 60) return `in ${s}s`;
+  if (s < 3600) return `in ${Math.floor(s / 60)}m`;
+  if (s < 86400) return `in ${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
+  return `in ${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
+}
+
 /** An instant in local time: `2026-12-15 14:05`. */
 export function formatTs(iso) {
   const d = new Date(iso);

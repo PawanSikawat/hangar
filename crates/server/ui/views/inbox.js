@@ -3,7 +3,7 @@
 // permissions say `auto`). Edit the text, then approve (a) or reject (r).
 
 import { api, post } from "../api.js";
-import { html, v, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, skelDetail, pill, lnk, label, meta, runRing } from "../components.js";
+import { html, v, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, skelDetail, pill, lnk, label, meta, runRing, alert, ticks } from "../components.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys } from "../page.js";
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
@@ -26,7 +26,7 @@ export async function renderInbox(host, params) {
     drafts = await api(`/drafts?status=${status}&limit=300`);
     patch(top, tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], showing(), "", { hrefFor: (s) => hashFor("#/inbox", { show: s }) }));
     if (!drafts.length) {
-      patch(rowsEl, empty(showing() === "pending" ? "Nothing waiting for approval." : "No decisions yet.", showing() === "pending" ? "Automations propose drafts here; you approve or reject them." : "", { icon: "inbox" }));
+      patch(rowsEl, empty(showing() === "pending" ? "Nothing waiting for approval." : "No decisions yet.", "", { icon: "inbox" }));
       return;
     }
     patch(rowsEl, drafts.map((d) => row(
@@ -78,7 +78,9 @@ export async function renderInbox(host, params) {
 
   function renderDetail(d) {
     if (!d) {
-      detail.innerHTML = v(empty("Select a draft", "Its full text, where it goes and why the automation proposed it are shown here.", { icon: "inbox" }));
+      detail.innerHTML = v(drafts.length
+        ? empty("Select a draft", "Its full text, where it goes and why the automation proposed it are shown here.", { icon: "inbox" })
+        : empty(showing() === "pending" ? "Nothing to decide." : "Nothing decided yet.", "When an automation proposes an email or a comment, it waits here until you approve or reject it.", { icon: "inbox" }));
       return;
     }
     setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, d.subject || d.action_name || d.action]);
@@ -89,7 +91,7 @@ export async function renderInbox(host, params) {
         pending ? html`${btn("Reject", { icon: "x", data: { reject: "1" }, kbd: "r" })}${btn(manual ? "Copy & approve" : "Approve & send", { kind: "primary", icon: "check", data: { approve: "1" }, kbd: "a" })}` : "",
         { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(d.subject || d.action_name || d.action, [lnk(d.run_title || "the run", `#/runs/${d.run_id}`), lnk(d.automation_id, `#/automations/${d.automation_id}`), html`proposed ${ago(d.created_at, " ago")}`])}
-      ${d.rationale ? html`<div class="alert">${d.rationale}</div>` : ""}
+      ${d.status === "failed" ? alert("The action failed.", html`${ticks(String(d.outcome || "").replace(/([^.!?])$/, "$1."))} A required action item was added to fix it.`, "bad") : d.rationale ? alert("Why:", d.rationale) : ""}
       ${card({ title: pending ? "Text (edit before approving)" : "Text", right: btn("Copy", { icon: "copy", cls: "sm", data: { copy: d.body } }), body: pending
         ? html`<div class="pad"><div class="form one" style="padding:0">${d.target != null ? html`<div class="field"><label>Target</label>${input(d.target || "", { name: "target" })}</div>` : ""}${d.subject != null ? html`<div class="field"><label>Subject</label>${input(d.subject || "", { name: "subject" })}</div>` : ""}<textarea class="draft-body" name="body">${d.body}</textarea></div></div>`
         : html`<div class="draft-text">${d.body}</div>` })}
