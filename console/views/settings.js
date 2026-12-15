@@ -1,4 +1,4 @@
-import { view, layout, top, html, head, card, kv, grid, btn, toggle, code, tbl, toasts } from "../mock.js";
+import { view, layout, top, html, head, card, kv, grid, btn, toggle, code, tbl, toasts, lnk } from "../mock.js";
 
 const LAYOUT = [
   ["hangar.yaml", "these settings"],
@@ -18,7 +18,7 @@ function page({ paused = false, reloaded = false } = {}) {
     ${head("Settings", [html`<span class="mono">~/Hangar</span>`, "v0.1.0"], "Hangar is local-first: definitions are files in this folder (keep it in a local git repository if you like), and everything it records stays on this machine.")}
     ${card({ icon: "settings", title: "Switches", right: btn("Reload definitions", { icon: "refresh", cls: "sm" }), body: html`<div class="pad stack">${toggle("Pause every schedule and event source (manual runs still work)", paused)}</div>` })}
     ${card({ icon: "server", title: "hangar.yaml", aside: "edit the file to change these", body: grid(4, [
-      kv("Listens on", html`<span class="mono">127.0.0.1:7878</span>`), kv("Runs at once", 2), kv("Claude binary", html`<span class="mono">claude</span>`), kv("Triage model", "haiku"),
+      kv("Listens on", html`<span class="mono">127.0.0.1:7878</span>`), kv("Runs at once", 2), kv("AI tools", html`Claude Code (default), Codex · ${lnk("manage", "#")}`), kv("Triage", "Claude Code · haiku"),
       kv("Notifications", "on"), kv("Scheduler tick", "15 s"), kv("Disk warning below", "10 GB"), kv("Shell tools every run gets", "ls, cat, head, tail, wc, grep, find, diff, jq"),
     ]) })}
     ${card({ icon: "folder", title: "Where things live", body: tbl(["Path", "Holds"], LAYOUT.map(([p, h]) => [html`<span class="mono">${p}</span>`, h])) })}

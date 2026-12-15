@@ -1,19 +1,65 @@
 import {
   view, layout, top, html, raw, v, row, dhead, head, card, btn, input, empty, alert, skelRows, skelDetail, tbl, pill, tag, lnk, meta, chip,
-  checkRing, checkPill, runPill, closurePill, field, keys, fold, dialog, dialogActions, toasts,
+  checkRing, checkPill, runPill, closurePill, field, keys, fold, dialog, dialogActions, toasts, select, code, grid, kv,
 } from "../mock.js";
 import { AUTOMATIONS } from "../data.js";
 import { tagBar, tagLine, withTags } from "../tags.js";
 
-function listPane(sel, { autos = AUTOMATIONS, broken = false, kb = "", tags = [], q = "" } = {}) {
+function listPane(sel, { autos = AUTOMATIONS, broken = false, kb = "", tags = [], q = "", agent = "" } = {}) {
   const all = broken ? [...autos, { id: "release-notes", name: "release-notes", broken: true, health: "fail", tags: [], last: "" }] : autos;
-  const shown = withTags(all, tags);
-  return html`<div class="list-top">${input(q, { ph: "Filter by name or #tag", icon: "search", type: "search" })}${tagBar(all, tags)}</div>
+  const shown = withTags(all, tags).filter((a) => !agent || agentOf(a) === agent);
+  return html`<div class="list-top">${input(q, { ph: "Filter by name or #tag", icon: "search", type: "search" })}${agentBar(all, agent)}${tagBar(all, tags)}</div>
   <div class="rows">${shown.length ? shown.map((a) => {
-    const r = row(checkRing(a.broken ? "fail" : a.health), html`<a href="#">${a.name}</a>`, a.last, meta([a.broken ? "cannot load" : a.trigger, a.paused ? "paused" : "", ...a.tags.map((t) => `#${t}`)]), { on: a.id === sel, id: a.id });
+    const r = row(checkRing(a.broken ? "fail" : a.health), html`<a href="#">${a.name}</a>`, a.last, meta([a.broken ? "cannot load" : a.trigger, a.broken ? "" : agentOf(a), a.paused ? "paused" : "", ...a.tags.map((t) => `#${t}`)]), { on: a.id === sel, id: a.id });
     return a.id === kb ? raw(v(r).replace('class="row', 'class="row kb')) : r;
   }) : tags.length ? empty(`Nothing tagged ${tags.map((t) => `#${t}`).join(" and ")}.`, "Remove a tag from the filter.", { icon: "bot", btns: btn("Clear the filter", { cls: "sm" }) }) : empty("No automations yet.", "", { icon: "bot" })}</div>
   ${keys([["j k", "move"], ["r", "run"], ["h", "check health"], ["#", "tag"]])}`;
+}
+
+const AGENT_NAME = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity", command: "script" };
+const agentOf = (a) => AGENT_NAME[a.agent || a.executor] || a.executor;
+
+/** The "AI tool" strip: which tool each automation runs on, as a filter. */
+function agentBar(list, selected) {
+  const n = new Map();
+  for (const a of list) if (!a.broken) n.set(agentOf(a), (n.get(agentOf(a)) || 0) + 1);
+  return html`<div class="tagbar"><span class="tb-l">AI tool</span>${[...n].map(([name, c]) => html`<button type="button" class="tagf${selected === name ? " on" : ""}">${name}<span class="n">${c}</span></button>`)}${selected ? html`<button type="button" class="tb-clear">Clear</button>` : ""}</div>`;
+}
+
+/** The AI tool card: what it runs on, and which tools could run it. */
+function toolCard(name, model, effort, compat) {
+  return card({
+    icon: "sparkle", title: "AI tool",
+    right: select(["Claude Code", "Codex", "Antigravity"], name, { cls: "sm" }),
+    body: html`<div class="checks">${compat.map(([st, tool, why]) => html`<div class="check-row">${checkRing(st)}<span class="lab">${tool}</span><span class="det">${why}</span></div>`)}</div>`,
+    note: "Changing the tool rewrites executor in automation.yaml. One run can use another tool from Run ▸ Run with.",
+  });
+}
+const VOTE_COMPAT = [
+  ["pass", "Claude Code", "runs it now; enforces every grant"],
+  ["fail", "Codex", "needs the Gmail connector, which only Claude Code has"],
+  ["fail", "Antigravity", "blocked: your Antigravity settings would widen every run (see AI tools)"],
+];
+
+/** The Lifecycle card: what one case is, when it is done, what happens in between. */
+function lifecycleCard(kind = "case") {
+  if (kind === "none") {
+    return card({ icon: "case", title: "Lifecycle", aside: html`<span class="warn">not described</span>`, body: html`<div class="pad stack"><span class="muted">Hangar cannot tell what one case of this automation is, or when it is done, so open cases never close on their own and nobody notices one that stalls. Add a <code>lifecycle:</code> block (the hangar-design skill asks you the questions).</span>${code("lifecycle:\n  case: a release vote thread on dev@\n  done_when: the [RESULT] mail arrives, or the vote is cancelled\n  close: { title: '\\[RESULT\\]|\\[CANCEL' }\n  on_update: follow_up\n  stale_after_days: 14", { lang: "yaml" })}</div>` });
+  }
+  if (kind === "single") {
+    return card({ icon: "case", title: "Lifecycle", aside: "single run", body: html`<div class="pad"><span class="muted">Each run is its own piece of work and is done when the run ends; action items it leaves stay open until you resolve them.</span></div>` });
+  }
+  return card({
+    icon: "case", title: "Lifecycle",
+    body: grid(2, [
+      kv("One case", "a release vote thread on dev@"),
+      kv("Done when", "the [RESULT] mail arrives, or the vote is cancelled"),
+      kv("Closes on", html`a message with title ~ <span class="mono">/\\[RESULT\\]|\\[CANCEL/</span>, or a run that finds it done`),
+      kv("New messages", "a follow-up run that sees what earlier runs did"),
+      kv("Open too long", "after 14 days, an action item for you"),
+    ]),
+    note: "Every run is told when its case is done, so a follow-up can close it (\"the vote was cancelled\") with its reason.",
+  });
 }
 
 const runsTable = (rows) => tbl(["Status", "Run", ["Started", "nw"]], rows.map(([st, title, trig, closure, age]) => [runPill(st), html`${lnk(title, "#")}<span class="sub2">${trig}${closure && closure !== "closed" ? ` · ${closure.replace(/_/g, " ")}` : ""}</span>`, age]));
@@ -31,7 +77,7 @@ const VOTE_STEPS = [
 function voteDetail(opts = {}) {
   const paused = !!opts.paused;
   const facts = [
-    AUTOMATIONS[0].detail, "claude executor", paused ? html`<span class="warn">paused</span>` : "", "polled 3m ago", html`<span class="mono">~/Hangar/automations/release-vote</span>`,
+    AUTOMATIONS[0].detail, "Claude Code · opus · high effort", opts.netAny ? html`<span class="warn">unrestricted network</span>` : "", paused ? html`<span class="warn">paused</span>` : "", "polled 3m ago", html`<span class="mono">~/Hangar/automations/release-vote</span>`,
   ];
   const tools = ["uv", "uvx", "gpg", "git", "svn", "python3", "curl", "shasum", "tar", "java", "psql", "sqlite3"];
   return html`
@@ -44,6 +90,7 @@ function voteDetail(opts = {}) {
     <div class="two">
       <div class="stack">
         ${card({ icon: "logs", title: "Steps", tag: VOTE_STEPS.length, body: html`<div class="steplist">${VOTE_STEPS.map(([t, d]) => html`<div class="st-i"><b>${t}</b><p>${d}</p></div>`)}</div>` })}
+        ${lifecycleCard(opts.lifecycle || "case")}
         ${fold("Runbook", "runbook.md", html`<div class="md"><h2>Before voting</h2><ul><li>Only vote on what was verified on this machine.</li><li>Binding votes are for PMC members; mine is non-binding.</li></ul></div>`, !!opts.runbook)}
         ${card({ icon: "alert", title: "When it finds something", body: tbl(["When", "Then"], [["a required check fails", "draft a -1 for approval with the failing output, and a required item"], ["a licence or NOTICE gap", "a recommended item for Claude to open a follow-up PR"], ["something only I can judge", "a required item for me, with how to check it"]]) })}
         ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["running", "[VOTE] Release Lumen 3.2.0 from 3.2.0rc2", "event", "", "14m"], ["succeeded", "Re: [VOTE] Release Lumen Providers 2026-12-10", "follow up", "closed", "3d"], ["succeeded", "[VOTE] Release Lumen Providers 2026-12-10", "event", "closed", "4d"]]) })}
@@ -58,13 +105,44 @@ function voteDetail(opts = {}) {
           ${checkRow("pass", "Event source: python3", "event", "bin/team-list-events.py ran in 0.8 s")}</div>` })}
       </div>
       <div class="stack">
+        ${toolCard("Claude Code", "opus", "high", VOTE_COMPAT)}
         ${card({ icon: "book", title: "Skills", tag: 2, body: html`<div class="links">${docRow("RC verification", false, "Verify a release candidate: signatures, checksums, licences, a clean build and the smoke tests.")}${docRow("Provider package checks", true, "Extra checks for provider releases: changelog entries and min-version bumps.")}</div>` })}
         ${card({ icon: "layers", title: "Knowledge", tag: 2, body: html`<div class="links"><a class="link-row" href="#"><b>Lumen repository</b>${tag("trust high")}<div class="d">ground answers in the code</div></a><a class="link-row" href="#"><b>RC verification history</b>${tag("trust high")}<div class="d">what was decided before</div></a></div>` })}
         ${card({ icon: "compass", title: "Guidelines", tag: 2, body: html`<div class="links">${docRow("Public voice", false, "How anything written in my name reads: plain, specific, no AI notes, no hedging.")}${docRow("Vote format", true, "A vote reply states the vote, what was checked and on what, in that order.")}</div>` })}
         ${card({ icon: "plug", title: "Connectors", tag: 2, body: html`<div class="links"><div class="link-row"><b>GitHub</b>${pill("read")}<div class="tools">${["Bash(gh pr view *)", "Bash(gh api repos/*)"].map((t) => chip(t, "mono"))}</div></div><div class="link-row"><b>Gmail</b>${pill("read")}<div class="tools">${["mcp__claude_ai_Gmail__search_threads", "mcp__claude_ai_Gmail__get_thread"].map((t) => chip(t, "mono"))}</div></div></div>` })}
         ${card({ icon: "send", title: "Permissions", aside: "default: approve", body: tbl(["Action", "Kind", "Policy"], [[lnk("Reply on the dev list", "#"), "manual", pill("approve", "ok")], [lnk("Comment on a GitHub PR", "#"), "command", pill("never")]]), note: "auto runs without asking · approve waits in the Inbox · never refuses the draft." })}
-        ${card({ icon: "shield", title: "Capabilities", tag: tools.length + 3, body: tbl(["Kind", "Grant"], [...tools.map((t) => ["tool", html`<span class="mono">${t}</span>`]), ["path · write", html`<span class="mono">~/rc-checks</span>`], ["network", html`<span class="mono">dist.example.org</span>`], ["network", html`<span class="mono">downloads.example.org</span>`]]) })}
-        ${fold("What Claude may do", "41 allowed · 4 denied · 1 directory", html`<div class="pad stack"><div><small class="muted">Allowed tools and rules</small><div class="chipset" style="margin-top:6px">${["Read", "Glob", "Grep", "Skill", "Edit", "Write", "Bash(gpg *)", "Bash(svn *)", "Bash(java *)", "WebFetch(domain:dist.example.org)", "…"].map((t) => chip(t, "mono"))}</div></div><div><small class="muted">Denied</small><div class="chipset" style="margin-top:6px">${["Edit(//~/lumen/**)", "Write(//~/lumen/**)"].map((t) => chip(t, "mono"))}</div></div><div><small class="muted">Directories it can reach</small><div class="chipset" style="margin-top:6px">${chip("~/rc-checks", "mono")}</div></div><span class="muted">Anything else is denied by Claude Code (permission mode dontAsk), except the read-only commands Claude Code itself treats as safe (such as <code>whoami</code>).</span></div>`, !!opts.confinement)}
+        ${card({ icon: "shield", title: "Capabilities", tag: tools.length + 3, body: tbl(["Kind", "Grant"], [...tools.map((t) => ["tool", html`<span class="mono">${t}</span>`]), ["path · write", html`<span class="mono">~/rc-checks</span>`], ...(opts.netAny ? [["network", html`<span class="warn">any host</span> <span class="muted">(network: any)</span>`]] : [["network", html`<span class="mono">dist.example.org</span>`], ["network", html`<span class="mono">downloads.example.org</span>`]])]) })}
+        ${fold("What the AI tool may do", "enforced by Claude Code · 41 allowed · 4 denied · 1 directory", html`<div class="pad stack"><div><small class="muted">Allowed tools and rules</small><div class="chipset" style="margin-top:6px">${["Read", "Skill", "Edit", "Write", "Bash(gpg *)", "Bash(svn *)", "Bash(java *)", "…"].map((t) => chip(t, "mono"))}</div></div><div><small class="muted">Hosts its sandbox allows</small><div class="chipset" style="margin-top:6px">${(opts.netAny ? ["any host (network: any)"] : ["dist.example.org", "downloads.example.org"]).map((t) => chip(t, "mono"))}</div></div><div><small class="muted">Denied</small><div class="chipset" style="margin-top:6px">${["Edit(//~/lumen/**)", "Write(//~/lumen/**)"].map((t) => chip(t, "mono"))}</div></div><div><small class="muted">Directories it can reach</small><div class="chipset" style="margin-top:6px">${chip("~/rc-checks", "mono")}</div></div><span class="muted">Anything else is denied by Claude Code (permission mode dontAsk), except the read-only commands Claude Code itself treats as safe (such as <code>whoami</code>). Every shell command runs in its OS sandbox: writes only to the run folder and write grants, network only to the hosts above.</span></div>`, !!opts.confinement)}
+      </div>
+    </div>`;
+}
+
+function discussDetail(opts = {}) {
+  const facts = [AUTOMATIONS[1].detail, "Codex · gpt-5.5 · medium effort", "polled 4m ago", html`<span class="mono">~/Hangar/automations/lumen-discuss</span>`];
+  return html`
+    ${dhead(html`${checkPill("warn")}${tag("event")}`,
+      html`${btn("Check health", { icon: "pulse", kbd: "h" })}${btn("Poll now", { icon: "refresh" })}${btn("Pause", { icon: "pause" })}${btn("Run", { kind: "primary", icon: "play", kbd: "r" })}`,
+      { href: "#", label: "Automations" })}
+    ${head("Lumen discussions", facts, "Writes a critical briefing for each [DISCUSS] thread, and drafts a reply when the topic is in my areas.")}
+    ${tagLine(AUTOMATIONS[1].tags)}
+    <div class="two">
+      <div class="stack">
+        ${card({ icon: "logs", title: "Steps", tag: 2, body: html`<div class="steplist"><div class="st-i"><b>Read the thread and any linked PR</b></div><div class="st-i"><b>Brief me</b><p>Lead with the decision being asked for.</p></div></div>` })}
+        ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["succeeded", "[DISCUSS] Deprecate the SubDAG compatibility layer", "event", "open", "2h"], ["failed", "[DISCUSS] Move the monorepo to uv workspaces", "event", "open", "5h"]]) })}
+      </div>
+      <div class="stack">
+        ${toolCard("Codex", "gpt-5.5", "medium", [
+          ["pass", "Codex", "runs it now; network limited to the listed hosts by its sandbox"],
+          ["pass", "Claude Code", "can run it; network limited by its sandbox"],
+          ["fail", "Antigravity", "blocked: your Antigravity settings would widen every run (see AI tools)"],
+        ])}
+        ${card({ icon: "shield", title: "Capabilities", tag: 2, body: tbl(["Kind", "Grant"], [["tool", html`<span class="mono">git</span>`], ["network", html`<span class="mono">lists.example.org</span>`]]) })}
+        ${fold("What the AI tool may do", "enforced by Codex's sandbox", html`<div class="checks">
+          <div class="check-row">${checkRing("pass")}<span class="lab">Writes</span><span class="det">only its run folder (OS sandbox; /tmp excluded)</span></div>
+          <div class="check-row">${checkRing("pass")}<span class="lab">Network</span><span class="det">only <span class="mono">lists.example.org</span> (sandbox proxy)</span></div>
+          <div class="check-row">${checkRing("warn")}<span class="lab">Programs</span><span class="det">any program, inside the sandbox; Codex cannot limit programs</span></div>
+          <div class="check-row">${checkRing("warn")}<span class="lab">Reading</span><span class="det">most of the disk is readable; secrets folders such as ~/.ssh are not</span></div>
+          <div class="check-row">${checkRing("pass")}<span class="lab">Your Codex settings</span><span class="det">ignored for this run (--ignore-user-config --ignore-rules)</span></div></div>`, !!opts.confinement)}
       </div>
     </div>`;
 }
@@ -76,6 +154,7 @@ function scriptDetail() {
     ${tagLine(AUTOMATIONS[3].tags)}
     <div class="two"><div class="stack">
       ${card({ icon: "logs", title: "Steps", body: html`<div class="empty-line">No steps; the command does the work: <span class="mono">sh ./run.sh</span></div>` })}
+      ${lifecycleCard("single")}
       ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["succeeded", "Example script", "manual", "closed_with_open_items", "1d"]]) })}
       ${card({ icon: "pulse", title: "Health", aside: "checked 13:58", body: html`<div class="checks">${checkRow("pass", "Executor: sh", "executor", "/bin/sh")}</div>` })}
     </div><div class="stack">
@@ -108,7 +187,7 @@ function page(sel, opts = {}) {
   list(listPane(sel, opts));
   if (!sel) detail(opts.autos && !opts.autos.length ? empty("Nothing here yet.", "An automation is a folder: automations/<id>/automation.yaml, with an optional runbook, skills/ and guidelines/. Run hangar init to start from two examples.", { icon: "bot" }) : empty("Select an automation", "You will see its trigger, steps, linked skills, knowledge and guidelines, what it may do, its health and its runs.", { icon: "bot" }));
   else if (sel === "release-notes") detail(html`${head("release-notes", ["cannot load", html`<span class="mono">~/Hangar/automations/release-notes/automation.yaml</span>`])}${alert("This automation's definition cannot be loaded.", html`<div>line 9, column 14: mapping values are not allowed here</div><div class="muted">A value containing “: ” needs quotes, or a folded block (&gt;).</div>`, "bad")}`);
-  else detail(sel === "example-script" ? scriptDetail() : sel === "pr-digest" ? digestDetail() : voteDetail(opts));
+  else detail(sel === "example-script" ? scriptDetail() : sel === "pr-digest" ? digestDetail() : sel === "lumen-discuss" ? discussDetail(opts) : voteDetail(opts));
 }
 
 view("automations", {
@@ -126,11 +205,30 @@ view("automations", {
     "tag-error": { label: "Saving failed; the text stays to retry", sel: true, covers: ["file not writable", "nothing changed"], render: () => { page("release-vote", { tagEdit: "rc" }); toasts([["Couldn’t save the tags: permission denied writing automations/release-vote/automation.yaml. Nothing was changed.", "bad"]]); } },
     event: { label: "Event automation (VOTE)", sel: true, covers: ["steps", "skills / knowledge / guidelines", "connectors", "permissions", "capabilities", "health", "cases"], render: () => page("release-vote") },
     confinement: { label: "What Claude may do, expanded", sel: true, covers: ["allow / deny rules", "add_dirs"], render: () => page("release-vote", { confinement: true }) },
+    "no-lifecycle": { label: "No lifecycle described", sel: true, covers: ["health warning", "what to add"], render: () => page("release-vote", { lifecycle: "none" }) },
     runbook: { label: "Runbook expanded", sel: true, render: () => page("release-vote", { runbook: true }) },
     unhealthy: { label: "Schedule, failing health", sel: true, covers: ["blocked runs", "remedy"], render: () => page("pr-digest") },
     command: { label: "Command automation", sel: true, covers: ["empty linked sections"], render: () => page("example-script") },
     paused: { label: "Paused, trigger error", sel: true, render: () => page("release-vote", { paused: true, lastError: true, autos: AUTOMATIONS.map((a) => (a.id === "release-vote" ? { ...a, paused: true } : a)) }) },
     broken: { label: "Cannot load", sel: true, covers: ["YAML error with a hint"], render: () => page("release-notes", { broken: true }) },
+    "agent-filter": { label: "Filtered by AI tool (Codex)", covers: ["?agent=codex"], render: () => page("", { agent: "Codex" }) },
+    codex: { label: "An automation on Codex", sel: true, covers: ["AI tool card", "works with", "sandbox-enforced network"], render: () => page("lumen-discuss") },
+    "codex-confinement": { label: "What Codex may do, expanded", sel: true, covers: ["per-tool enforcement, in words"], render: () => page("lumen-discuss", { confinement: true }) },
+    "network-any": { label: "Unrestricted network, chosen explicitly", sel: true, covers: ["network: any", "warning on the facts line"], render: () => page("release-vote", { netAny: true, confinement: true }) },
+    "tool-change-blocked": {
+      label: "Switching to a tool that cannot run it", sel: true, covers: ["definition problem", "nothing saved"],
+      render: () => { page("release-vote"); toasts([["Not switched: Codex cannot run Lumen release vote (it needs the Gmail connector, which only Claude Code has). automation.yaml is unchanged.", "bad"]]); },
+    },
+    "run-with": {
+      label: "Run with another AI tool, once", sel: true, covers: ["POST /automations/:id/runs {agent}", "incompatible tools disabled, with the reason"],
+      render: () => {
+        page("lumen-discuss");
+        dialog("Run Lumen discussions", html`<div class="form one" style="padding:0">
+          ${field("Run with", select([["codex", "Codex · gpt-5.5 (its tool)"], ["claude", "Claude Code · sonnet"], ["antigravity", "Antigravity: blocked by your settings"]], "claude"), { help: "Only this run; the automation keeps Codex. The run page records which tool ran it." })}
+          ${field("Model", select(["sonnet", "opus", "haiku"], "sonnet"))}
+        </div>`, dialogActions("Run", { icon: "play" }), { icon: "play" });
+      },
+    },
     "run-dialog": { label: "Run with inputs", sel: true, covers: ["POST /automations/:id/runs"], render: () => { page("example-script"); dialog("Run Example script", html`<div class="form one" style="padding:0">${field("topic", input("hangar", { ph: "What to write about" }), { help: "What to write about" })}</div>`, dialogActions("Run", { icon: "play" }), { icon: "play" }); } },
     started: { label: "Run started", sel: true, render: () => { page("release-vote"); toasts([["Run started", "ok", "Watch it"]]); } },
     empty: { label: "No automations", badges: { automations: 0, health: 0 }, render: () => page("", { autos: [] }) },

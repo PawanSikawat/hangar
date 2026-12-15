@@ -44,7 +44,10 @@ const TX_DONE = [
 
 function runDetail(r, { prompt = false } = {}) {
   const active = ["queued", "running"].includes(r.status);
-  const facts = [lnk(r.auto, "#"), `${label(r.trigger)} run`, `started ${r.age} ago`, active ? "running for 14m 02s" : r.status === "blocked" ? "did not start" : "took 6m 41s", active ? "$0.92 so far" : r.status === "blocked" ? "" : "$1.84"];
+  const codex = r.auto === "lumen-discuss";
+  const tool = codex ? "Codex · gpt-5.5" : r.auto === "example-script" ? "script" : "Claude Code · opus";
+  const usage = codex ? "62.7k tokens" : active ? "$0.92 so far" : "$1.84";
+  const facts = [lnk(r.auto, "#"), `${label(r.trigger)} run`, tool, `started ${r.age} ago`, active ? "running for 14m 02s" : r.status === "blocked" ? "did not start" : "took 6m 41s", r.status === "blocked" ? "" : usage];
   const items = r.id === "r2"
     ? [[pri("recommended"), lnk("Reply on the SubDAG deprecation thread", "#"), own("me"), itemStatus("open")], [pri("optional"), lnk("Review: deny rule blocked gh pr checkout", "#"), own("me"), itemStatus("open")]]
     : r.status === "failed" ? [[pri("required"), lnk(`Investigate failed run: ${r.title}`, "#"), own("me"), itemStatus("in_progress")]]

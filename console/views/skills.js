@@ -1,6 +1,7 @@
 import { view, layout, top, html, ic, join, input, row, dhead, head, card, empty, tag, lnk, meta, skelRows, skelDetail } from "../mock.js";
 import { SKILLS, GUIDELINES } from "../data.js";
 import { tagBar, tagLine, withTags } from "../tags.js";
+import { descLine } from "../describe.js";
 
 const TEXT = {
   skill: ["Skills", "book", "How to do a task. Global skills are shared; local skills belong to one automation (in its skills/ folder). Each is a Claude Code skill, copied into every run that links it.", "Add skills/<id>/SKILL.md to your Hangar home."],
@@ -17,7 +18,7 @@ function listPane(kind, sel, all, tags = []) {
     : empty(`No ${kind}s yet.`, "", { icon: TEXT[kind][1] })}</div>`;
 }
 
-export function docsPage(kind, sel, { docs = null, loading = false, tags = [], tagEdit = null } = {}) {
+export function docsPage(kind, sel, { docs = null, loading = false, tags = [], tagEdit = null, desc = "generated", descText = null } = {}) {
   const all = docs ?? (kind === "skill" ? SKILLS : GUIDELINES);
   const [title, icon, lede] = TEXT[kind];
   const d = all.find((x) => x.id === sel);
@@ -29,7 +30,8 @@ export function docsPage(kind, sel, { docs = null, loading = false, tags = [], t
   const path = d.local ? `~/Hangar/automations/${d.auto}/${kind}s/${d.id}${kind === "skill" ? "/SKILL.md" : ".md"}` : `~/Hangar/${kind}s/${d.id}${kind === "skill" ? "/SKILL.md" : ".md"}`;
   detail(html`
     ${dhead(tag(d.local ? `local to ${d.auto}` : "global"), "", { href: "#", label: title })}
-    ${head(d.name, [html`<span class="mono">${path}</span>`, html`<span>used by ${join(d.used.map((a) => lnk(a, "#")), ", ")}</span>`], d.desc)}
+    ${head(d.name, [html`<span class="mono">${path}</span>`, html`<span>used by ${join(d.used.map((a) => lnk(a, "#")), ", ")}</span>`], descText ?? d.desc)}
+    ${descLine(desc)}
     ${tagLine(d.tags || [], { editing: tagEdit, file: path.replace("~/Hangar/", "") })}
     ${card({ icon, title: kind === "skill" ? "SKILL.md" : "Guideline", body: html`<div class="md">${BODY[d.id] || html`<p>${d.desc}</p><ul><li>Lead with the point.</li><li>Name the thing; avoid “this” without a noun.</li><li>No sign-offs, no AI disclaimers.</li></ul>`}</div>` })}`);
 }
@@ -43,6 +45,12 @@ view("skills", {
     empty: { label: "Empty", render: () => docsPage("skill", "", { docs: [] }) },
     loading: { label: "Loading", sel: true, render: () => docsPage("skill", "", { loading: true }) },
     "tag-filter": { label: "Filtered by #release", covers: ["tag strip", "?tag=release"], render: () => docsPage("skill", "", { tags: ["release"] }) },
+    "desc-yours": { label: "Description written by you", sel: true, covers: ["never overwritten"], render: () => docsPage("skill", "rc-verification", { desc: "yours" }) },
+    "desc-updating": { label: "File changed: description updating", sel: true, covers: ["regenerated on content change"], render: () => docsPage("skill", "rc-verification", { desc: "updating" }) },
+    "desc-stale": { label: "Your description may be stale", sel: true, covers: ["Describe it for me", "Keep mine"], render: () => docsPage("skill", "rc-verification", { desc: "yours-stale" }) },
+    "desc-missing": { label: "No description yet: being written", sel: true, render: () => docsPage("skill", "provider-checks", { desc: "missing", descText: "" }) },
+    "desc-failed": { label: "Writing one failed", sel: true, covers: ["error shown", "Try again"], render: () => docsPage("skill", "provider-checks", { desc: "failed", descText: "" }) },
+    "desc-no-tool": { label: "No description, no AI tool ready", sel: true, render: () => docsPage("skill", "provider-checks", { desc: "no-tool", descText: "" }) },
     "tag-add": { label: "Tagging a local skill", sel: true, covers: ["front matter tags", "PUT /skills/:id/tags?automation="], render: () => docsPage("skill", "provider-checks", { tagEdit: "" }) },
   },
 });

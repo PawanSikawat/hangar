@@ -41,6 +41,16 @@ Automations, skills, guidelines and knowledge packs carry tags. The tags live in
 - **Go to…:** `#tag` finds everything with that tag, across all four kinds.
 - Endpoints: `GET /tags`, and `PUT /automations/:id/tags`, `/skills/:id/tags[?automation=]`, `/guidelines/:id/tags[?automation=]`, `/knowledge/:id/tags`, each with body `{tags: [...]}`.
 
+## AI tools
+
+Claude Code, Codex and Antigravity. Each card shows: installed or not, version, account, default model and effort, which automations use it, and what Hangar can enforce with it (writes, hosts, programs, isolation from your own settings, budget), each with the mechanism. **Verify safety** runs a one-cent probe in a scratch folder (a write outside it, a listed host, an unlisted host); Hangar checks the files itself rather than trusting the tool's report. Codex and Antigravity must pass it, for their installed version, before they run. **Make default** sets the tool new automations and triage use. Antigravity is blocked while your own settings allow commands outside its sandbox. Endpoints: `GET /agents`, `POST /agents/:id/verify`, `PUT /agents/default`.
+
+Per automation: `executor: { type: claude | codex | antigravity, model, effort }`. The automation page shows which tools could run it and why not; switching to one that cannot is refused and the file is left as it was (`PUT /automations/:id/agent`). One run can use another tool (`POST /automations/:id/runs {agent, model}`); the run records the tool, model, and cost in dollars or tokens. `network:` lists hosts (enforced per tool) or says `any` (shown as "unrestricted network").
+
+## Descriptions
+
+Every automation, skill, guideline and knowledge pack has a description saying what it is for and when it helps, not what it contains, so people and AI tools can judge relevance without opening it. When one is missing, the default AI tool writes it into the file. Hangar rewrites a description it wrote only when the file's content changes. A description you wrote is never changed; if the file changes later, the page says it may be stale and offers "Describe it for me" or "Keep mine". `hangar catalog` (and `GET /catalog`) lists every definition with its description and tags.
+
 ## Automations
 
 A list with health rings. The detail shows the trigger (and a schedule's next time), executor, steps, runbook, rules for findings, recent runs, active cases, health with fixes, skills, knowledge, guidelines (global or local), connectors with the tools each level grants, permissions per action, capabilities, and what Claude may do (allow and deny rules, reachable folders). A definition that cannot load shows its error and a hint. Run (with an inputs dialog), check health, poll now, pause and resume. `GET /automations`, `/automations/:id`, `POST /automations/:id/runs|health|poll|pause`. Keys: `j k`, `r` run, `h` check health.
@@ -64,3 +74,11 @@ An append-only record, filtered by subject kind (drafts, runs, items, triggers, 
 ## Settings
 
 Pause every trigger, reload definitions, the values in `hangar.yaml`, where things live, and the CLI commands. `GET /meta`, `POST /pause`, `POST /reload`.
+
+## Lifecycle
+
+- Every automation says what one case is and when it is done: `lifecycle:` (`case`, `done_when`, `close`, `on_update`, `stale_after_days`), or `lifecycle: single` (each run is its own case).
+- Automation page: a Lifecycle card (or a warning with the block to add when it is missing; health warns).
+- Case page: Opened → Follow-ups → Done when → Closed (by a matching message, by a run that found it done, or by you with a reason). Close case (reason required) and Reopen.
+- Each run is told when its case is done; a run can close its case with a reason.
+- A case open longer than `stale_after_days` gets one "check on" action item.

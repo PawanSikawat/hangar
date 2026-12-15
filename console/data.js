@@ -3,9 +3,9 @@
 // shows ("14m"); nothing here is real.
 
 export const AUTOMATIONS = [
-  { id: "release-vote", name: "Lumen release vote", trigger: "event", detail: "polls python3 bin/team-list-events.py every 15 min, matching title ~ /^\\[VOTE\\]/", executor: "claude", health: "pass", last: "14m", tags: ["lumen", "team", "release"] },
-  { id: "lumen-discuss", name: "Lumen discussions", trigger: "event", detail: "polls python3 bin/team-list-events.py every 15 min, matching title ~ /^\\[DISCUSS\\]/", executor: "claude", health: "warn", last: "2h", tags: ["lumen"] },
-  { id: "pr-digest", name: "Weekly PR digest", trigger: "schedule", detail: "cron 0 9 * * MON, missed ticks: latest", next: "in 6d 21h", executor: "claude", health: "fail", last: "3h", tags: ["github"] },
+  { id: "release-vote", name: "Lumen release vote", trigger: "event", detail: "polls python3 bin/team-list-events.py every 15 min, matching title ~ /^\\[VOTE\\]/", executor: "claude", agent: "claude", model: "opus", effort: "high", health: "pass", last: "14m", tags: ["lumen", "team", "release"] },
+  { id: "lumen-discuss", name: "Lumen discussions", trigger: "event", detail: "polls python3 bin/team-list-events.py every 15 min, matching title ~ /^\\[DISCUSS\\]/", executor: "codex", agent: "codex", model: "gpt-5.5", effort: "medium", health: "warn", last: "2h", tags: ["lumen"] },
+  { id: "pr-digest", name: "Weekly PR digest", trigger: "schedule", detail: "cron 0 9 * * MON, missed ticks: latest", next: "in 6d 21h", executor: "claude", agent: "claude", model: "sonnet", effort: "low", health: "fail", last: "3h", tags: ["github"] },
   { id: "example-script", name: "Example script", trigger: "manual", detail: "started by hand", executor: "command", health: "pass", last: "1d", tags: ["example"] },
 ];
 
@@ -59,4 +59,46 @@ export const KNOWLEDGE = [
   { id: "lumen-repo", name: "Lumen repository", trust: "high", sources: 1, fresh: "6h", stale: false, used: ["release-vote", "lumen-discuss"], tags: ["lumen", "code"] },
   { id: "rc-history", name: "RC verification history", trust: "high", sources: 2, fresh: "4d", stale: false, used: ["release-vote"], tags: ["release"] },
   { id: "lumen-dev-list", name: "Lumen dev list", trust: "medium", sources: 1, fresh: "3d", stale: true, used: ["lumen-discuss"], tags: ["lumen", "mail"], error: "fetch https://lists.example.org/… timed out after 30 s" },
+];
+
+// The AI tools Hangar can run, and what it can enforce with each (verified on
+// this machine by "Verify safety"; the cells name the mechanism).
+export const AGENTS = [
+  {
+    id: "claude", name: "Claude Code", binary: "/opt/homebrew/bin/claude", version: "2.3.1", status: "ready", signedIn: "signed in (Claude Max)",
+    models: ["opus", "sonnet", "haiku"], model: "sonnet", effort: "medium", default: true, used: ["release-vote", "pr-digest"],
+    verified: "today 11:58",
+    enforce: [
+      ["pass", "Writes only to granted folders", "OS sandbox and Edit / Write rules"],
+      ["pass", "Network only to listed hosts", "sandbox network allowlist"],
+      ["pass", "Only listed programs run", "permission rules (Bash)"],
+      ["pass", "Your own settings cannot widen a run", "--setting-sources project"],
+      ["pass", "Budget cap", "--max-budget-usd, cost in dollars"],
+      ["warn", "Reading is wider than the grants", "Claude Code always allows its read-only commands (ls, find, cat)"],
+    ],
+  },
+  {
+    id: "codex", name: "Codex", binary: "/opt/homebrew/bin/codex", version: "0.176.0", status: "ready", signedIn: "signed in (ChatGPT)",
+    models: ["gpt-5.5", "gpt-5.5-mini"], model: "gpt-5.5", effort: "medium", default: false, used: ["lumen-discuss"],
+    verified: "today 11:35",
+    enforce: [
+      ["pass", "Writes only to granted folders", "OS sandbox (writable roots; /tmp excluded)"],
+      ["pass", "Network only to listed hosts", "sandbox network proxy (domain allowlist)"],
+      ["warn", "Only listed programs run", "not possible: any program runs, inside the sandbox; automations with connectors or limited tools stay on Claude Code"],
+      ["pass", "Your own settings cannot widen a run", "--ignore-user-config --ignore-rules"],
+      ["warn", "Budget cap", "no dollar cap: the run's timeout bounds it; usage shown in tokens"],
+    ],
+  },
+  {
+    id: "antigravity", name: "Antigravity", binary: "/opt/homebrew/bin/agy", version: "1.5.25", status: "blocked", signedIn: "signed in · quota reached, resets in 48h",
+    models: ["gemini-3-pro", "gemini-3-flash"], model: "gemini-3-pro", effort: "medium", default: false, used: [],
+    verified: "",
+    enforce: [
+      ["pass", "Writes only to granted folders", "write_file rules and the terminal sandbox"],
+      ["pass", "Network only to listed hosts", "read_url rules feed the sandbox allowlist"],
+      ["warn", "Only listed programs run", "any program runs inside the sandbox; allowed ones would run outside it, so Hangar allows none"],
+      ["fail", "Your own settings cannot widen a run", "your settings.json allows command(gh), command(echo), command(rtk): they would run outside the sandbox in every run"],
+      ["warn", "Budget cap", "no dollar cap: the run's timeout bounds it; usage shown in tokens"],
+    ],
+  },
 ];

@@ -12,7 +12,7 @@ export * from "./components.js";
 /** Every page file; the gallery and the renderer load them all. */
 export const VIEW_FILES = [
   "overview", "inbox", "items", "runs", "cases", "automations", "skills", "guidelines", "knowledge",
-  "connectors", "actions", "health", "audit", "settings", "shell", "system",
+  "connectors", "actions", "health", "audit", "agents", "settings", "shell", "system", "brand",
 ];
 
 export const VIEWS = {};
@@ -48,7 +48,7 @@ export const NAV = [
     ["health", "pulse", "Health", "health"],
     ["audit", "audit", "Audit log"],
   ]],
-  ["App", [["settings", "settings", "Settings"]]],
+  ["App", [["agents", "sparkle", "AI tools"], ["settings", "settings", "Settings"]]],
 ];
 /** Sidebar counts for the sample data; a state can override them with `badges`. */
 const BADGES = { inbox: 2, items: 6, runs: 1, automations: 4, health: 1 };
