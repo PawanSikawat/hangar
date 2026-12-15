@@ -17,7 +17,7 @@ function page(sel, { packs = KNOWLEDGE, missing = false, refreshed = false, tags
   list(html`<div class="list-top">${input("", { ph: "Filter by name or #tag", icon: "search", type: "search" })}${tagBar(packs, tags)}</div><div class="rows">${shown.length ? shown.map((p) => row(checkRing(p.error || p.stale ? "warn" : missing && p.id === sel ? "fail" : "pass"), html`<a href="#">${p.name}</a>`, p.fresh,
     meta([`trust ${p.trust}`, `${p.sources} source${p.sources > 1 ? "s" : ""}`, p.stale ? "stale" : "", `used by ${p.used.length}`, ...(p.tags || []).map((t) => `#${t}`)]), { on: p.id === sel, id: p.id }))
     : empty("No knowledge packs yet.", "", { icon: "layers" })}</div>`);
-  if (!k) { detail(html`${head("Knowledge", [], LEDE)}${empty(packs.length ? "Select a knowledge pack" : "No knowledge packs yet", packs.length ? "" : "Add knowledge/<id>/knowledge.yaml naming its sources: git clones, folders, files or URLs.", { icon: "layers" })}`); return; }
+  if (!k) { detail(html`${head("Knowledge", [], LEDE)}${empty(packs.length ? "Select a knowledge pack" : "No knowledge packs yet", packs.length ? "" : "Add knowledge/<id>/knowledge.yaml naming its sources: git clones, folders or URLs.", { icon: "layers" })}`); return; }
   const sources = SOURCES[k.id].map(([kind, where, ok], i) => [kind, html`<span class="mono">${where}</span>`, missing && i === 0 ? html`<span class="bad">missing</span>` : ok == null ? "—" : html`<span class="ok">yes</span>`]);
   detail(html`
     ${dhead(html`${pill(k.stale ? "stale" : "fresh", k.stale ? "warn" : "ok")}${tag(`trust ${k.trust}`)}`, btn("Refresh now", { icon: "refresh" }), { href: "#", label: "Knowledge" })}
