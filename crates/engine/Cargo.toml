@@ -1,0 +1,31 @@
+[package]
+name = "hangar-engine"
+description = "Hangar's engine: runs automations, checks health, fires triggers, handles approvals and action items"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+cron.workspace = true
+futures.workspace = true
+hangar-core.workspace = true
+hangar-store.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+which.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

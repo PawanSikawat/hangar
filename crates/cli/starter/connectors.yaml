@@ -1,0 +1,20 @@
+# Services automations may use. Each access level lists the Claude Code tools
+# (or permission rules) it grants; levels are cumulative.
+github:
+  name: GitHub
+  description: The gh CLI, signed in as you.
+  levels:
+    read: ["Bash(gh pr view *)", "Bash(gh pr diff *)", "Bash(gh issue view *)", "Bash(gh search *)", "Bash(gh api *)"]
+    write: ["Bash(gh pr comment *)", "Bash(gh issue comment *)"]
+  check:
+    name: gh is signed in
+    command: [gh, auth, status]
+    remedy: Run `gh auth login`.
+
+gmail:
+  name: Gmail
+  description: The Gmail connector of your Claude account.
+  levels:
+    read: [mcp__claude_ai_Gmail__search_threads, mcp__claude_ai_Gmail__get_thread, mcp__claude_ai_Gmail__get_message]
+    draft: [mcp__claude_ai_Gmail__create_draft, mcp__claude_ai_Gmail__update_draft]
+    write: [mcp__claude_ai_Gmail__send_message, mcp__claude_ai_Gmail__reply]

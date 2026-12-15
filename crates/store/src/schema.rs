@@ -1,0 +1,149 @@
+//! Schema migrations, tracked with SQLite's `user_version`.
+//!
+//! Migrations are append-only: never edit a shipped one, add the next.
+
+use rusqlite::Connection;
+
+const MIGRATIONS: &[&str] = &[
+    // 1: initial schema
+    r#"
+    CREATE TABLE cases (
+        id            TEXT PRIMARY KEY,
+        automation_id TEXT NOT NULL,
+        key           TEXT NOT NULL,
+        title         TEXT NOT NULL,
+        url           TEXT,
+        status        TEXT NOT NULL,
+        created_at    TEXT NOT NULL,
+        updated_at    TEXT NOT NULL,
+        UNIQUE (automation_id, key)
+    );
+
+    CREATE TABLE runs (
+        id            TEXT PRIMARY KEY,
+        automation_id TEXT NOT NULL,
+        case_id       TEXT REFERENCES cases(id) ON DELETE SET NULL,
+        trigger       TEXT NOT NULL,
+        title         TEXT NOT NULL,
+        status        TEXT NOT NULL,
+        closure       TEXT NOT NULL,
+        summary       TEXT,
+        error         TEXT,
+        inputs        TEXT NOT NULL,
+        event         TEXT,
+        findings      TEXT NOT NULL,
+        cost_usd      REAL,
+        created_at    TEXT NOT NULL,
+        started_at    TEXT,
+        finished_at   TEXT
+    );
+    CREATE INDEX runs_by_automation ON runs (automation_id, created_at DESC);
+    CREATE INDEX runs_by_status ON runs (status);
+    CREATE INDEX runs_by_case ON runs (case_id);
+
+    CREATE TABLE action_items (
+        id            TEXT PRIMARY KEY,
+        run_id        TEXT REFERENCES runs(id) ON DELETE SET NULL,
+        case_id       TEXT REFERENCES cases(id) ON DELETE SET NULL,
+        automation_id TEXT,
+        title         TEXT NOT NULL,
+        detail        TEXT NOT NULL,
+        priority      TEXT NOT NULL,
+        owner         TEXT NOT NULL,
+        status        TEXT NOT NULL,
+        tags          TEXT NOT NULL,
+        due           TEXT,
+        source_url    TEXT,
+        how           TEXT,
+        prompt        TEXT,
+        blocked_on    TEXT,
+        drop_reason   TEXT,
+        triage        TEXT NOT NULL,
+        created_at    TEXT NOT NULL,
+        updated_at    TEXT NOT NULL,
+        resolved_at   TEXT
+    );
+    CREATE INDEX items_by_run ON action_items (run_id);
+    CREATE INDEX items_by_status ON action_items (status, priority);
+
+    CREATE TABLE drafts (
+        id            TEXT PRIMARY KEY,
+        run_id        TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        automation_id TEXT NOT NULL,
+        action        TEXT NOT NULL,
+        target        TEXT,
+        subject       TEXT,
+        body          TEXT NOT NULL,
+        rationale     TEXT,
+        policy        TEXT NOT NULL,
+        status        TEXT NOT NULL,
+        outcome       TEXT,
+        created_at    TEXT NOT NULL,
+        decided_at    TEXT
+    );
+    CREATE INDEX drafts_by_status ON drafts (status, created_at);
+
+    CREATE TABLE audit (
+        id      TEXT PRIMARY KEY,
+        at      TEXT NOT NULL,
+        actor   TEXT NOT NULL,
+        action  TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        detail  TEXT NOT NULL
+    );
+    CREATE INDEX audit_by_time ON audit (at DESC);
+    CREATE INDEX audit_by_subject ON audit (subject);
+
+    CREATE TABLE trigger_state (
+        automation_id TEXT PRIMARY KEY,
+        last_fired_at TEXT,
+        last_polled_at TEXT,
+        last_error    TEXT,
+        paused        INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE seen_events (
+        automation_id TEXT NOT NULL,
+        event_id      TEXT NOT NULL,
+        seen_at       TEXT NOT NULL,
+        PRIMARY KEY (automation_id, event_id)
+    );
+
+    CREATE TABLE knowledge_state (
+        knowledge_id  TEXT PRIMARY KEY,
+        refreshed_at  TEXT,
+        last_attempt_at TEXT,
+        error         TEXT
+    );
+
+    CREATE TABLE app_state (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    "#,
+];
+
+pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
+    let current: usize = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?.try_into().unwrap_or(0);
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrating_twice_is_a_no_op() {
+        let mut c = Connection::open_in_memory().expect("open");
+        migrate(&mut c).expect("first");
+        migrate(&mut c).expect("second");
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
+        assert_eq!(v as usize, MIGRATIONS.len());
+    }
+}

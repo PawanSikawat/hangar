@@ -1,0 +1,191 @@
+// The shell: grouped sidebar with counts, top bar (crumbs, page chips, theme,
+// link), status line, quick capture and the global shortcuts.
+//
+// The sidebar is data: add a page by adding a row to NAV and a route in app.js.
+
+import { api, post } from "./api.js";
+import { html, raw, ic, v, join } from "./components.js";
+import { openPalette, configurePalette } from "./palette.js";
+import { dialog, toast, globalKeys } from "./page.js";
+import { navigate } from "./router.js";
+import { onConnection } from "./live.js";
+import { copyText, pref } from "./utils.js";
+
+// [group, [[key, icon, label, hash, badge?]]]
+export const NAV = [
+  ["Work", [
+    ["overview", "home", "Overview", "#/overview"],
+    ["inbox", "inbox", "Inbox", "#/inbox", "inbox"],
+    ["items", "todo", "Action items", "#/items", "items_mine"],
+    ["runs", "runs", "Runs", "#/runs", "runs_active"],
+  ]],
+  ["Build", [
+    ["automations", "bot", "Automations", "#/automations", "automations"],
+    ["skills", "book", "Skills", "#/skills"],
+    ["knowledge", "layers", "Knowledge", "#/knowledge"],
+    ["guidelines", "compass", "Guidelines", "#/guidelines"],
+  ]],
+  ["Govern", [
+    ["connectors", "plug", "Connectors", "#/connectors"],
+    ["actions", "send", "Actions", "#/actions"],
+    ["health", "pulse", "Health", "#/health", "automations_unhealthy"],
+    ["audit", "audit", "Audit log", "#/audit"],
+  ]],
+  ["App", [
+    ["settings", "settings", "Settings", "#/settings"],
+  ]],
+];
+
+const LOGO = raw('<svg class="logo" viewBox="0 0 32 32" width="30" height="30" aria-hidden="true"><rect class="tile" width="32" height="32" rx="8"/><path class="mk" d="M7 23V15a9 9 0 0 1 18 0v8" fill="none" stroke-width="2.4" stroke-linecap="round"/><path class="mk" d="M12 23v-5h8v5" fill="none" stroke-width="2.4" stroke-linejoin="round"/><path class="mk" d="M5 23h22" stroke-width="2.4" stroke-linecap="round"/></svg>');
+
+function renderSide() {
+  const collapsed = new Set(pref.get("nav.collapsed", []));
+  const groups = NAV.map(([g, items]) => html`<div class="grp${collapsed.has(g) ? " closed" : ""}" data-group="${g}"><h6 role="button" tabindex="0" aria-expanded="${String(!collapsed.has(g))}">${g} ${ic("chev")}</h6>${items.map(([key, i, label, hash]) =>
+    html`<a class="nav" id="nav-${key}" href="${hash}" data-route="${hash}" title="${label}">${ic(i)}<span class="lbl">${label}</span><span class="n" hidden></span></a>`)}</div>`);
+  const side = document.getElementById("side");
+  side.innerHTML = v(html`
+    <a class="ws" href="#/overview" title="Hangar">${LOGO}<div><b>Hangar</b><span id="home-path">local</span></div></a>
+    <button type="button" class="find" id="find">${ic("search")}<span>Go to…</span><kbd>⌘K</kbd></button>
+    ${groups}
+    <div class="foot"><span id="conn"><span class="dot"></span>live</span><button type="button" class="btn sm" id="capture-btn" title="Capture an action item (c)">${ic("plus")}Capture<kbd>c</kbd></button></div>`);
+  side.querySelector("#find").onclick = () => openPalette();
+  side.querySelector("#capture-btn").onclick = () => capture();
+  side.querySelectorAll(".grp h6").forEach((h) => {
+    const toggle = () => {
+      const grp = h.parentElement;
+      const closed = !grp.classList.contains("closed");
+      grp.classList.toggle("closed", closed);
+      h.setAttribute("aria-expanded", String(!closed));
+      const set = new Set(pref.get("nav.collapsed", []));
+      if (closed) set.add(grp.dataset.group); else set.delete(grp.dataset.group);
+      pref.set("nav.collapsed", [...set]);
+    };
+    h.onclick = toggle;
+    h.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } };
+  });
+}
+
+function entryFor(path) {
+  const top = "#/" + (path.split("/")[1] || "overview");
+  for (const [group, items] of NAV) for (const [key, , label, hash] of items) if (hash === top) return { group, key, label, hash };
+  return null;
+}
+
+/** Follow the route: active nav item, default crumbs and title, clear page chips. */
+export function syncShell() {
+  const h = location.hash || "#/overview";
+  const path = h.split("?")[0];
+  const entry = entryFor(path);
+  document.querySelectorAll(".nav[data-route]").forEach((a) => {
+    const on = !!entry && a.dataset.route === entry.hash;
+    a.classList.toggle("on", on);
+    if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  });
+  setCrumbs(entry ? [entry.group, entry.label] : ["Not found"]);
+  setContext("");
+}
+
+/** Top-bar crumbs: strings or `{label, href}`; the last is bold. */
+export function setCrumbs(parts) {
+  const el = document.getElementById("crumb");
+  const n = parts.length;
+  el.innerHTML = v(join(parts.map((p, i) => {
+    const label = typeof p === "string" ? p : p.label;
+    if (i === n - 1) return html`<b title="${label}">${label}</b>`;
+    return p.href ? html`<a href="${p.href}">${label}</a><span class="faint">/</span>` : html`${label}<span class="faint">/</span>`;
+  }), " "));
+  const last = parts[n - 1];
+  document.title = `${typeof last === "string" ? last : last.label} · Hangar`;
+}
+
+/** Page chips at the right of the top bar. */
+export function setContext(markup) {
+  document.getElementById("ctx").innerHTML = v(markup || "");
+}
+
+/** Sidebar counts from the overview endpoint. */
+export async function refreshBadges() {
+  let o;
+  try { o = await api("/overview"); } catch { return; }
+  for (const [, items] of NAV) {
+    for (const [key, , , , field] of items) {
+      const el = document.querySelector(`#nav-${key} .n`);
+      if (!el || !field) continue;
+      const n = o[field] || 0;
+      el.hidden = !n;
+      el.textContent = String(n);
+      el.classList.toggle("hot", (key === "inbox" || key === "health") && n > 0);
+    }
+  }
+  const banner = document.getElementById("sys-banner");
+  banner.hidden = !o.paused_all;
+  if (o.paused_all) {
+    banner.innerHTML = v(html`<div class="alert warn paused-banner">${ic("pause")}<div><b>Everything is paused.</b> Schedules and event sources will not fire; manual runs still work.</div><button type="button" class="btn sm" id="resume-all">${ic("play")}Resume</button></div>`);
+    banner.querySelector("#resume-all").onclick = async () => { await post("/pause", { paused: false }); refreshBadges(); toast("Resumed"); };
+  }
+}
+
+/** Quick capture: free text becomes an action item that Claude triages. */
+export async function capture(prefill = "") {
+  const r = await dialog(
+    "Capture an action item",
+    html`<div class="capture"><textarea name="text" placeholder="Tell Sam the brief is ready, by Friday" spellcheck="true">${prefill}</textarea></div><div class="muted">The first line is the title; anything after is detail. Claude suggests the owner, priority, tags and steps. <kbd>⌘↵</kbd> to save.</div>`,
+    html`<button type="button" class="btn quiet" data-act="cancel">Cancel</button><button type="button" class="btn primary" data-act="save">Capture</button>`,
+    {
+      icon: "plus",
+      onOpen: (el) => el.querySelector("textarea").addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); el.querySelector('[data-act="save"]').click(); }
+      }),
+    },
+  );
+  if (!r || r.act !== "save" || !r.values.text.trim()) return;
+  try {
+    const item = await post("/items/capture", { text: r.values.text });
+    toast("Captured; Claude is triaging it", "ok", { href: `#/items/${item.id}`, label: "Open" });
+  } catch (e) {
+    toast(`Couldn’t capture: ${e.message}`, "bad");
+  }
+}
+
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t;
+  pref.set("theme", t);
+}
+
+export async function installShell() {
+  renderSide();
+  applyTheme(pref.get("theme", "auto"));
+  document.getElementById("theme-toggle").innerHTML = v(ic("theme"));
+  document.getElementById("theme-toggle").onclick = () => {
+    const order = ["auto", "light", "dark"];
+    const next = order[(order.indexOf(document.documentElement.dataset.theme) + 1) % order.length];
+    applyTheme(next);
+    toast(`Theme: ${next}`, "info");
+  };
+  document.getElementById("copy-link").innerHTML = v(ic("link"));
+  document.getElementById("copy-link").onclick = async () => { await copyText(location.href); toast("Link copied"); };
+  onConnection((ok) => {
+    const c = document.getElementById("conn");
+    c.innerHTML = v(html`<span class="${ok ? "dot" : "dot bad"}"></span>${ok ? "live" : "reconnecting"}`);
+  });
+  configurePalette({
+    pages: NAV.flatMap(([group, items]) => items.map(([, icon, label, hash]) => ({ group: "Pages", icon, title: label, meta: group, go: hash }))),
+    actions: [
+      { group: "Actions", icon: "plus", title: "Capture an action item", meta: "c", run: () => capture() },
+      { group: "Actions", icon: "pause", title: "Pause every trigger", run: async () => { await post("/pause", { paused: true }); refreshBadges(); toast("Paused", "warn"); } },
+      { group: "Actions", icon: "play", title: "Resume every trigger", run: async () => { await post("/pause", { paused: false }); refreshBadges(); toast("Resumed"); } },
+      { group: "Actions", icon: "refresh", title: "Reload definitions from disk", run: async () => { const r = await post("/reload"); toast(`Reloaded: ${r.automations} automation(s), ${r.problems.length} problem(s)`, r.problems.length ? "warn" : "ok"); } },
+      { group: "Actions", icon: "pulse", title: "Re-run every health check", run: () => navigate("#/health?recheck=1") },
+    ],
+  });
+  globalKeys({
+    c: () => capture(),
+    g: () => openPalette(),
+    "?": () => toast("j/k move · ↵ open · c capture · ⌘K go to · on items: d done, s status, 1–3 priority, x drop, t triage", "info"),
+  });
+  try {
+    const meta = await api("/meta");
+    document.getElementById("home-path").textContent = meta.home.replace(/^\/Users\/[^/]+/, "~");
+    document.getElementById("status").innerHTML = v(html`<span>${meta.home}</span><span>v${meta.version}</span>`);
+  } catch { /* offline: the page still renders */ }
+}

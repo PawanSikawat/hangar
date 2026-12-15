@@ -1,0 +1,160 @@
+//! Drafts and outward actions.
+//!
+//! A draft is decided exactly once (the store moves it from `pending`
+//! atomically), and an approved draft is carried out by its action from
+//! `actions.yaml`, never by the agent. Every step is audited with the final text.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use chrono::Utc;
+use hangar_core::enums::{DraftStatus, ItemStatus, Owner, Priority};
+use hangar_core::model::{ActionItem, Draft, Triage, new_id};
+use hangar_core::spec::action::{ActionKind, DraftField, render_arg};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::process;
+use crate::{Engine, EngineError, Result};
+
+/// The default time a command action may take.
+const ACTION_TIMEOUT_SECS: u64 = 120;
+
+/// Edits the owner makes while approving.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DraftEdit {
+    pub body: Option<String>,
+    pub subject: Option<String>,
+    pub target: Option<String>,
+}
+
+impl Engine {
+    /// Approve a pending draft (optionally edited) and carry out its action.
+    pub async fn approve_draft(&self, id: &str, edit: DraftEdit) -> Result<Draft> {
+        if edit.body.as_deref().is_some_and(|b| b.trim().is_empty()) {
+            return Err(EngineError::Invalid("the body cannot be empty".into()));
+        }
+        // Claim the decision first so a draft is never acted on twice.
+        if !self.inner.store.transition_draft(id, DraftStatus::Pending, DraftStatus::Approved).await? {
+            let d = self.inner.store.get_draft(id).await?;
+            return Err(EngineError::Conflict(format!("the draft is already {}", d.status)));
+        }
+        let mut d = self.inner.store.get_draft(id).await?;
+        if let Some(b) = edit.body {
+            d.body = b;
+        }
+        if let Some(s) = edit.subject {
+            d.subject = Some(s).filter(|s| !s.trim().is_empty());
+        }
+        if let Some(t) = edit.target {
+            d.target = Some(t).filter(|t| !t.trim().is_empty());
+        }
+        self.inner.store.save_draft(d.clone()).await?;
+        self.audit(
+            "me",
+            "draft.approved",
+            format!("draft:{id}"),
+            json!({ "action": d.action, "target": d.target, "subject": d.subject, "body": d.body }),
+        )
+        .await;
+        Ok(self.carry_out(d, "me").await)
+    }
+
+    pub async fn reject_draft(&self, id: &str, reason: Option<String>) -> Result<Draft> {
+        if !self.inner.store.transition_draft(id, DraftStatus::Pending, DraftStatus::Rejected).await? {
+            let d = self.inner.store.get_draft(id).await?;
+            return Err(EngineError::Conflict(format!("the draft is already {}", d.status)));
+        }
+        let mut d = self.inner.store.get_draft(id).await?;
+        d.outcome = reason.filter(|r| !r.trim().is_empty()).map(|r| format!("Rejected: {r}"));
+        self.inner.store.save_draft(d.clone()).await?;
+        self.audit("me", "draft.rejected", format!("draft:{id}"), json!({ "reason": d.outcome })).await;
+        self.inner.bus.publish("draft", Some(id));
+        Ok(d)
+    }
+
+    /// Carry out an approved draft's action and record what happened.
+    pub(crate) async fn carry_out(&self, mut d: Draft, actor: &str) -> Draft {
+        let reg = self.registry();
+        let outcome: std::result::Result<String, String> = match reg.actions.get(&d.action).map(|a| &a.kind) {
+            None => Err(format!("`{}` is no longer an action in actions.yaml", d.action)),
+            Some(ActionKind::Manual) => Ok("Marked as carried out by hand.".into()),
+            Some(ActionKind::Command { command, stdin, timeout_secs }) => {
+                let values: BTreeMap<&str, String> = [
+                    ("target", d.target.clone().unwrap_or_default()),
+                    ("subject", d.subject.clone().unwrap_or_default()),
+                    ("body", d.body.clone()),
+                    ("run_id", d.run_id.clone()),
+                    ("draft_id", d.id.clone()),
+                ]
+                .into();
+                let argv: Vec<String> = command.iter().map(|a| render_arg(a, &values)).collect();
+                match process::Spec::from_argv(&argv, reg.layout.root(), Duration::from_secs(timeout_secs.unwrap_or(ACTION_TIMEOUT_SECS))) {
+                    Err(e) => Err(e),
+                    Ok(mut spec) => {
+                        spec.stdin = stdin.map(|f| match f {
+                            DraftField::Body => d.body.clone(),
+                            DraftField::Subject => d.subject.clone().unwrap_or_default(),
+                            DraftField::Target => d.target.clone().unwrap_or_default(),
+                        });
+                        match process::run(spec, None).await {
+                            Ok(out) if out.success() => Ok(out.stdout.trim().lines().last().unwrap_or("done").to_string()),
+                            Ok(out) => Err(out.summary()),
+                            Err(e) => Err(format!("could not run the action: {e}")),
+                        }
+                    }
+                }
+            }
+        };
+        match outcome {
+            Ok(msg) => {
+                d.status = DraftStatus::Sent;
+                d.outcome = Some(msg);
+                self.audit(actor, "draft.sent", format!("draft:{}", d.id), json!({ "action": d.action, "outcome": d.outcome })).await;
+            }
+            Err(msg) => {
+                d.status = DraftStatus::Failed;
+                d.outcome = Some(msg.clone());
+                self.audit(actor, "draft.failed", format!("draft:{}", d.id), json!({ "action": d.action, "error": msg })).await;
+                self.follow_up_failed_action(&d, &msg).await;
+                self.notify("An approved action failed", &msg);
+            }
+        }
+        if let Err(e) = self.inner.store.save_draft(d.clone()).await {
+            tracing::warn!("could not save a draft: {e}");
+        }
+        self.inner.bus.publish("draft", Some(&d.id));
+        d
+    }
+
+    async fn follow_up_failed_action(&self, d: &Draft, msg: &str) {
+        let now = Utc::now();
+        let case_id = self.inner.store.get_run(&d.run_id).await.ok().and_then(|r| r.case_id);
+        let item = ActionItem {
+            id: new_id(),
+            run_id: Some(d.run_id.clone()),
+            case_id,
+            automation_id: Some(d.automation_id.clone()),
+            title: format!("Outward action `{}` failed: {msg}", d.action),
+            detail: d.body.clone(),
+            priority: Priority::Required,
+            owner: Owner::Me,
+            status: ItemStatus::Open,
+            tags: vec![crate::runner::ENGINE_TAG.into()],
+            due: None,
+            source_url: None,
+            how: Some("Carry it out by hand (the approved text is in the detail), or fix the action and retry.".into()),
+            prompt: None,
+            blocked_on: None,
+            drop_reason: None,
+            triage: Triage::default(),
+            created_at: now,
+            updated_at: now,
+            resolved_at: None,
+        };
+        if self.inner.store.save_item(item).await.is_ok() {
+            self.refresh_closure(&d.run_id).await;
+        }
+    }
+}

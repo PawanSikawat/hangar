@@ -1,0 +1,570 @@
+//! The run lifecycle.
+//!
+//! ```text
+//! start_run ─► queued ─► (slot free) ─► running ─► preflight health
+//!                                         │            │ fail ─► blocked (+ "fix" items)
+//!                                         │            ▼
+//!                                         │        executor ─► ingest result ─► succeeded | failed
+//!                                         └─ cancel ─────────────────────────► cancelled
+//! ```
+//!
+//! Every terminal run gets its closure derived from its action items. Failed and
+//! blocked runs get a required item, so they stay open until someone looks.
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::time::Duration;
+
+use chrono::Utc;
+use hangar_core::enums::{Closure, DraftStatus, ItemStatus, Owner, Policy, Priority, RunStatus, TriageState, TriggerKind};
+use hangar_core::model::{ActionItem, Case, Draft, Run, Triage, new_id, normalize_tags};
+use hangar_core::result::{Outcome, RunResult, parse_due, run_result_schema};
+use hangar_store::RunFilter;
+use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::executor::{ExecError, ExecOutput, ExecRequest};
+use crate::prompt::{self, OfferedAction};
+use crate::workspace::RunDir;
+use crate::{Engine, EngineError, Result};
+
+/// Tag on items the engine creates itself (failures, blocked checks).
+pub const ENGINE_TAG: &str = "hangar";
+
+/// How a run is being started.
+#[derive(Debug, Clone)]
+pub struct StartRun {
+    pub trigger: TriggerKind,
+    pub inputs: Map<String, Value>,
+    pub event: Option<Value>,
+    pub case_id: Option<String>,
+    pub title: Option<String>,
+    /// The run this one retries; its engine-created items close when this succeeds.
+    pub retry_of: Option<String>,
+    /// Who started it, for the audit log.
+    pub actor: String,
+}
+
+impl StartRun {
+    /// A manual run with these inputs.
+    pub fn manual(inputs: Map<String, Value>) -> Self {
+        Self { trigger: TriggerKind::Manual, inputs, event: None, case_id: None, title: None, retry_of: None, actor: "me".into() }
+    }
+}
+
+impl Engine {
+    /// Queue a run. Returns at once; the run executes in the background.
+    pub async fn start_run(&self, automation_id: &str, req: StartRun) -> Result<Run> {
+        let reg = self.registry();
+        let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
+        let inputs = resolve_inputs(&a.spec.inputs, req.inputs)?;
+        let title = req.title.unwrap_or_else(|| default_title(&a.spec.name, &inputs));
+        let run = Run {
+            id: new_id(),
+            automation_id: automation_id.to_string(),
+            case_id: req.case_id,
+            trigger: req.trigger,
+            title,
+            status: RunStatus::Queued,
+            closure: Closure::Open,
+            summary: None,
+            error: None,
+            inputs: Value::Object(inputs),
+            event: req.event,
+            findings: vec![],
+            cost_usd: None,
+            created_at: Utc::now(),
+            started_at: None,
+            finished_at: None,
+        };
+        self.inner.store.save_run(run.clone()).await?;
+        self.audit(
+            &req.actor,
+            "run.queued",
+            format!("run:{}", run.id),
+            json!({ "automation": automation_id, "trigger": run.trigger, "retry_of": req.retry_of }),
+        )
+        .await;
+        self.inner.bus.publish("run", Some(&run.id));
+
+        let token = CancellationToken::new();
+        if let Ok(mut active) = self.inner.active.lock() {
+            active.insert(run.id.clone(), token.clone());
+        }
+        let engine = self.clone();
+        let id = run.id.clone();
+        tokio::spawn(async move {
+            engine.execute(&id, token, req.retry_of).await;
+            if let Ok(mut active) = engine.inner.active.lock() {
+                active.remove(&id);
+            }
+        });
+        Ok(run)
+    }
+
+    /// Start a new run with the same inputs and event as `run_id`.
+    pub async fn retry_run(&self, run_id: &str) -> Result<Run> {
+        let old = self.inner.store.get_run(run_id).await?;
+        if !old.status.is_terminal() {
+            return Err(EngineError::Conflict("the run is still in progress".into()));
+        }
+        let req = StartRun {
+            trigger: TriggerKind::Retry,
+            inputs: old.inputs.as_object().cloned().unwrap_or_default(),
+            event: old.event.clone(),
+            case_id: old.case_id.clone(),
+            title: Some(old.title.clone()),
+            retry_of: Some(old.id.clone()),
+            actor: "me".into(),
+        };
+        self.start_run(&old.automation_id, req).await
+    }
+
+    /// Stop a queued or running run.
+    pub async fn cancel_run(&self, run_id: &str) -> Result<()> {
+        let token = self.inner.active.lock().ok().and_then(|a| a.get(run_id).cloned());
+        match token {
+            Some(t) => {
+                t.cancel();
+                self.audit("me", "run.cancel_requested", format!("run:{run_id}"), json!({})).await;
+                Ok(())
+            }
+            None => {
+                let run = self.inner.store.get_run(run_id).await?;
+                Err(EngineError::Conflict(format!("the run is already {}", run.status)))
+            }
+        }
+    }
+
+    /// Whether a run is queued or executing in this process.
+    pub fn is_active(&self, run_id: &str) -> bool {
+        self.inner.active.lock().map(|a| a.contains_key(run_id)).unwrap_or(false)
+    }
+
+    async fn execute(&self, run_id: &str, cancel: CancellationToken, retry_of: Option<String>) {
+        let slots = std::sync::Arc::clone(&self.inner.slots);
+        let permit = tokio::select! {
+            p = slots.acquire_owned() => p.ok(),
+            () = cancel.cancelled() => None,
+        };
+        let Ok(mut run) = self.inner.store.get_run(run_id).await else { return };
+        if permit.is_none() {
+            run.status = RunStatus::Cancelled;
+            run.error = Some("Cancelled before it started.".into());
+            return self.finish(run).await;
+        }
+        run.status = RunStatus::Running;
+        run.started_at = Some(Utc::now());
+        if self.save_run(&run).await.is_err() {
+            return;
+        }
+        self.audit("hangar", "run.started", format!("run:{run_id}"), json!({})).await;
+
+        let report = self.automation_health(&run.automation_id).await;
+        let blocking: Vec<_> = report.blocking().cloned().collect();
+        if !blocking.is_empty() {
+            run.status = RunStatus::Blocked;
+            run.error = Some(format!(
+                "Preflight checks failed: {}",
+                blocking.iter().map(|c| format!("{} ({})", c.label, c.detail)).collect::<Vec<_>>().join("; ")
+            ));
+            let items = blocking
+                .iter()
+                .map(|c| engine_item(&run, format!("Fix health check: {} — {}", c.label, c.detail), c.remedy.clone()))
+                .collect();
+            if let Err(e) = self.inner.store.save_items(items).await {
+                tracing::warn!("could not save items: {e}");
+            }
+            self.notify(&format!("Blocked: {}", run.title), "Preflight checks failed; see the run for fixes.");
+            return self.finish(run).await;
+        }
+
+        match self.invoke(&run, cancel).await {
+            Ok((out, dir)) => self.ingest(&mut run, out, &dir).await,
+            Err(ExecError::Cancelled) => {
+                run.status = RunStatus::Cancelled;
+                run.error = Some("Cancelled.".into());
+            }
+            Err(e) => {
+                run.status = RunStatus::Failed;
+                run.error = Some(e.to_string());
+            }
+        }
+        if run.status == RunStatus::Failed {
+            self.attach_failure_item(&run, run.error.as_deref().unwrap_or("unknown error")).await;
+            self.notify(&format!("Failed: {}", run.title), run.error.as_deref().unwrap_or(""));
+        }
+        if run.status == RunStatus::Succeeded {
+            if let Some(old) = retry_of {
+                self.resolve_engine_items(&old).await;
+            }
+        }
+        drop(permit);
+        self.finish(run).await;
+    }
+
+    /// Build the request and call the executor.
+    async fn invoke(&self, run: &Run, cancel: CancellationToken) -> std::result::Result<(ExecOutput, RunDir), ExecError> {
+        let reg = self.registry();
+        let r = reg.resolve(&run.automation_id).ok_or_else(|| ExecError::Failed("the automation no longer exists".into()))?;
+        let spec = &r.automation.spec;
+        let executor = self
+            .inner
+            .executors
+            .get(spec.executor.kind())
+            .ok_or_else(|| ExecError::Spawn(format!("no executor of type `{}`", spec.executor.kind())))?;
+
+        let case = match &run.case_id {
+            Some(id) => self.inner.store.get_case(id).await.ok(),
+            None => None,
+        };
+        let history = match &run.case_id {
+            Some(id) => self
+                .inner
+                .store
+                .list_runs(RunFilter { case_id: Some(id.clone()), limit: Some(20), ..Default::default() })
+                .await
+                .unwrap_or_default(),
+            None => vec![],
+        };
+        let actions: Vec<OfferedAction<'_>> = reg
+            .actions
+            .iter()
+            .map(|(id, a)| OfferedAction { id, spec: a, policy: spec.permissions.policy_for(id) })
+            .filter(|o| o.policy != Policy::Never)
+            .collect();
+        let dir = RunDir::new(self.inner.layout.run_dir(&run.id));
+        let workdir = dir.workspace();
+        let system = prompt::system_prompt(&r, &actions);
+        let task = prompt::task_prompt(&r, run, case.as_ref(), &history, &workdir);
+        dir.prepare(&r, &task, &system).map_err(|e| ExecError::Spawn(format!("cannot prepare the run directory: {e}")))?;
+
+        let mut env = BTreeMap::new();
+        env.insert("HANGAR_AUTOMATION".into(), run.automation_id.clone());
+        env.insert("HANGAR_AUTOMATION_DIR".into(), r.automation.dir.display().to_string());
+        env.insert("HANGAR_INPUTS".into(), run.inputs.to_string());
+        if let Some(e) = &run.event {
+            env.insert("HANGAR_EVENT".into(), e.to_string());
+        }
+        let req = ExecRequest {
+            run_id: run.id.clone(),
+            workdir,
+            run_dir: dir.root.clone(),
+            prompt: task,
+            system_prompt: system,
+            confinement: crate::confinement::confine(&r, &reg.settings.baseline_tools),
+            schema: run_result_schema(),
+            timeout: Duration::from_secs(spec.timeout_secs()),
+            spec: spec.executor.clone(),
+            claude_binary: reg.settings.claude_binary.clone(),
+            env,
+            no_tools: false,
+        };
+        let sink = self.transcript_sink(&run.id, &dir);
+        let out = executor.execute(req, cancel, sink).await?;
+        Ok((out, dir))
+    }
+
+    /// Append each transcript line to the run's file and nudge live views.
+    fn transcript_sink(&self, run_id: &str, dir: &RunDir) -> crate::executor::LineSink {
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.transcript()).ok();
+        let bus = self.inner.bus.clone();
+        let id = run_id.to_string();
+        let mut last_nudge = std::time::Instant::now() - Duration::from_secs(10);
+        Box::new(move |line: &str| {
+            if let Some(f) = file.as_mut() {
+                let _ = writeln!(f, "{line}");
+            }
+            if last_nudge.elapsed() > Duration::from_millis(500) {
+                bus.publish("transcript", Some(&id));
+                last_nudge = std::time::Instant::now();
+            }
+        })
+    }
+
+    /// Turn the executor's output into the run's summary, items and drafts.
+    async fn ingest(&self, run: &mut Run, out: ExecOutput, _dir: &RunDir) {
+        run.cost_usd = out.cost_usd;
+        let result = match out.structured {
+            Some(v) => match serde_json::from_value::<RunResult>(v) {
+                Ok(r) => r,
+                Err(e) => {
+                    run.status = RunStatus::Failed;
+                    run.error = Some(format!("The result did not match Hangar's contract: {e}"));
+                    return;
+                }
+            },
+            None => RunResult { summary: out.text.clone(), ..RunResult::default() },
+        };
+        run.summary = Some(result.summary.clone()).filter(|s| !s.trim().is_empty());
+        run.findings = result.findings.clone();
+        run.status = if result.outcome == Outcome::Failed { RunStatus::Failed } else { RunStatus::Succeeded };
+        if result.outcome == Outcome::Failed {
+            run.error = Some(if result.summary.is_empty() { "The agent reported that it failed.".into() } else { result.summary.clone() });
+        }
+
+        let now = Utc::now();
+        let mut items: Vec<ActionItem> = result
+            .action_items
+            .into_iter()
+            .filter(|p| !p.title.trim().is_empty())
+            .map(|p| ActionItem {
+                id: new_id(),
+                run_id: Some(run.id.clone()),
+                case_id: run.case_id.clone(),
+                automation_id: Some(run.automation_id.clone()),
+                title: p.title.trim().to_string(),
+                detail: p.detail,
+                priority: p.priority,
+                owner: p.owner,
+                status: ItemStatus::Open,
+                tags: normalize_tags(p.tags),
+                due: parse_due(p.due.as_deref()),
+                source_url: p.source_url,
+                how: p.how,
+                prompt: p.prompt,
+                blocked_on: None,
+                drop_reason: None,
+                triage: Triage::default(),
+                created_at: now,
+                updated_at: now,
+                resolved_at: None,
+            })
+            .collect();
+        if !out.denials.is_empty() {
+            let mut tools: Vec<String> = out.denials.clone();
+            tools.sort();
+            tools.dedup();
+            let mut i = engine_item(
+                run,
+                format!("Review tools the agent was denied: {}", tools.join(", ")),
+                Some("If the automation needs them, add them to its `capabilities`.".into()),
+            );
+            i.priority = Priority::Optional;
+            items.push(i);
+        }
+        if let Err(e) = self.inner.store.save_items(items).await {
+            tracing::warn!("could not save items: {e}");
+        }
+
+        let reg = self.registry();
+        let permissions = reg.automations.get(&run.automation_id).map(|a| a.spec.permissions.clone()).unwrap_or_default();
+        for p in result.drafts {
+            let known = reg.actions.contains_key(&p.action);
+            let policy = if known { permissions.policy_for(&p.action) } else { Policy::Never };
+            let mut d = Draft {
+                id: new_id(),
+                run_id: run.id.clone(),
+                automation_id: run.automation_id.clone(),
+                action: p.action.clone(),
+                target: p.target,
+                subject: p.subject,
+                body: p.body,
+                rationale: p.rationale,
+                policy,
+                status: DraftStatus::Pending,
+                outcome: None,
+                created_at: now,
+                decided_at: None,
+            };
+            match policy {
+                Policy::Never => {
+                    d.status = DraftStatus::Rejected;
+                    d.decided_at = Some(now);
+                    d.outcome = Some(if known {
+                        "Refused by the automation's permissions.".into()
+                    } else {
+                        format!("`{}` is not an action in actions.yaml.", p.action)
+                    });
+                }
+                Policy::Auto => {
+                    d.status = DraftStatus::Approved;
+                    d.decided_at = Some(now);
+                }
+                Policy::Approve => {}
+            }
+            if let Err(e) = self.inner.store.save_draft(d.clone()).await {
+                tracing::warn!("could not save a draft: {e}");
+                continue;
+            }
+            self.audit(
+                &run.automation_id,
+                "draft.proposed",
+                format!("draft:{}", d.id),
+                json!({ "action": d.action, "policy": policy, "status": d.status }),
+            )
+            .await;
+            self.inner.bus.publish("draft", Some(&d.id));
+            match policy {
+                Policy::Auto => {
+                    self.carry_out(d, &run.automation_id).await;
+                }
+                Policy::Approve => self.notify(
+                    &format!("Approval needed: {}", run.title),
+                    &format!("{} draft for `{}`", d.subject.as_deref().unwrap_or("A"), d.action),
+                ),
+                Policy::Never => {}
+            }
+        }
+    }
+
+    /// A required "investigate" item for a failed run.
+    pub(crate) async fn attach_failure_item(&self, run: &Run, error: &str) {
+        let item = engine_item(
+            run,
+            format!("Investigate failed run: {}", first_line(error)),
+            Some("Open the run's transcript, fix the cause, then retry the run.".into()),
+        );
+        if let Err(e) = self.inner.store.save_item(item).await {
+            tracing::warn!("could not save an item: {e}");
+        }
+    }
+
+    /// Close the engine-created items of a run that a retry has now fixed.
+    async fn resolve_engine_items(&self, run_id: &str) {
+        let items = self
+            .inner
+            .store
+            .list_items(hangar_store::ItemFilter { run_id: Some(run_id.to_string()), tag: Some(ENGINE_TAG.into()), ..Default::default() })
+            .await
+            .unwrap_or_default();
+        let now = Utc::now();
+        let fixed: Vec<ActionItem> = items
+            .into_iter()
+            .filter(|i| !i.status.is_resolved())
+            .map(|mut i| {
+                i.status = ItemStatus::Done;
+                i.resolved_at = Some(now);
+                i.updated_at = now;
+                i
+            })
+            .collect();
+        if !fixed.is_empty() && self.inner.store.save_items(fixed).await.is_ok() {
+            self.refresh_closure(run_id).await;
+        }
+    }
+
+    async fn finish(&self, mut run: Run) {
+        run.finished_at = Some(Utc::now());
+        if let Ok(items) =
+            self.inner.store.list_items(hangar_store::ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await
+        {
+            run.closure = hangar_core::closure::run_closure(run.status, items.iter().map(|i| (i.priority, i.status)));
+        }
+        let _ = self.save_run(&run).await;
+        self.audit("hangar", "run.finished", format!("run:{}", run.id), json!({ "status": run.status, "cost_usd": run.cost_usd })).await;
+        self.inner.bus.publish("item", None);
+    }
+
+    pub(crate) async fn save_run(&self, run: &Run) -> Result<()> {
+        self.inner.store.save_run(run.clone()).await?;
+        self.inner.bus.publish("run", Some(&run.id));
+        Ok(())
+    }
+
+    /// Re-derive a run's closure after one of its items changed.
+    pub(crate) async fn refresh_closure(&self, run_id: &str) {
+        let Ok(mut run) = self.inner.store.get_run(run_id).await else { return };
+        let Ok(items) =
+            self.inner.store.list_items(hangar_store::ItemFilter { run_id: Some(run_id.to_string()), ..Default::default() }).await
+        else {
+            return;
+        };
+        let closure = hangar_core::closure::run_closure(run.status, items.iter().map(|i| (i.priority, i.status)));
+        if closure != run.closure {
+            run.closure = closure;
+            let _ = self.save_run(&run).await;
+        }
+    }
+
+    /// Runs and the case they belong to, newest first (for the case view).
+    pub async fn case_runs(&self, case: &Case) -> Result<Vec<Run>> {
+        Ok(self.inner.store.list_runs(RunFilter { case_id: Some(case.id.clone()), ..Default::default() }).await?)
+    }
+}
+
+/// An item the engine itself creates for a run.
+fn engine_item(run: &Run, title: String, how: Option<String>) -> ActionItem {
+    let now = Utc::now();
+    ActionItem {
+        id: new_id(),
+        run_id: Some(run.id.clone()),
+        case_id: run.case_id.clone(),
+        automation_id: Some(run.automation_id.clone()),
+        title,
+        detail: String::new(),
+        priority: Priority::Required,
+        owner: Owner::Me,
+        status: ItemStatus::Open,
+        tags: vec![ENGINE_TAG.into()],
+        due: None,
+        source_url: None,
+        how,
+        prompt: None,
+        blocked_on: None,
+        drop_reason: None,
+        triage: Triage { state: TriageState::None, ..Triage::default() },
+        created_at: now,
+        updated_at: now,
+        resolved_at: None,
+    }
+}
+
+fn first_line(s: &str) -> String {
+    let line = s.lines().find(|l| !l.trim().is_empty()).unwrap_or(s).trim();
+    if line.chars().count() > 160 { format!("{}…", line.chars().take(159).collect::<String>()) } else { line.to_string() }
+}
+
+/// Check inputs against the declared ones, filling defaults.
+fn resolve_inputs(declared: &[hangar_core::spec::automation::InputSpec], mut given: Map<String, Value>) -> Result<Map<String, Value>> {
+    if let Some(unknown) = given.keys().find(|k| !declared.iter().any(|d| &d.name == *k)) {
+        return Err(EngineError::Invalid(format!("unknown input `{unknown}`")));
+    }
+    for d in declared {
+        let present = given.get(&d.name).is_some_and(|v| !(v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())));
+        if !present {
+            match &d.default {
+                Some(def) => {
+                    given.insert(d.name.clone(), Value::String(def.clone()));
+                }
+                None if d.required => return Err(EngineError::Invalid(format!("input `{}` is required", d.name))),
+                None => {
+                    given.remove(&d.name);
+                }
+            }
+        }
+    }
+    Ok(given)
+}
+
+fn default_title(name: &str, inputs: &Map<String, Value>) -> String {
+    let parts: Vec<String> =
+        inputs.values().filter_map(|v| v.as_str().map(String::from).or_else(|| (!v.is_null()).then(|| v.to_string()))).collect();
+    if parts.is_empty() { name.to_string() } else { format!("{name}: {}", parts.join(", ")) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hangar_core::spec::automation::InputSpec;
+
+    fn input(name: &str, required: bool, default: Option<&str>) -> InputSpec {
+        InputSpec { name: name.into(), description: String::new(), required, default: default.map(String::from) }
+    }
+
+    #[test]
+    fn inputs_are_checked_and_defaulted() {
+        let declared = [input("rc", true, None), input("python", false, Some("3.12")), input("note", false, None)];
+        let ok = resolve_inputs(&declared, json!({"rc": "1.0rc1", "note": ""}).as_object().cloned().unwrap_or_default()).expect("valid");
+        assert_eq!(Value::Object(ok), json!({"rc": "1.0rc1", "python": "3.12"}));
+        assert!(resolve_inputs(&declared, Map::new()).is_err());
+        assert!(resolve_inputs(&declared, json!({"rc": "x", "bogus": 1}).as_object().cloned().unwrap_or_default()).is_err());
+    }
+
+    #[test]
+    fn titles_and_first_lines() {
+        assert_eq!(default_title("Vote", &Map::new()), "Vote");
+        assert_eq!(default_title("Vote", json!({"rc": "1.0rc1"}).as_object().expect("object")), "Vote: 1.0rc1");
+        assert_eq!(first_line("\n  boom\nmore"), "boom");
+    }
+}

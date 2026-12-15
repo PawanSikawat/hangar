@@ -1,0 +1,371 @@
+//! Health checks: can an automation run right now?
+//!
+//! Most checks are derived from what an automation declares, so they never
+//! drift from the definition:
+//!
+//! | Declared | Check |
+//! |---|---|
+//! | `executor` | the Claude binary / the command can be found |
+//! | `trigger` (event) | the event source program can be found |
+//! | `capabilities.tools` | each program is on `PATH` (remedy: `brew install`) |
+//! | `capabilities.paths` | each path exists (and is writable when granted `write`) |
+//! | `capabilities.connectors` | the connector's own `check` passes |
+//! | `knowledge` | sources exist and are fresh enough |
+//! | `health` | each extra command passes |
+//!
+//! A `fail` blocks runs; `warn` and `skip` do not.
+
+use std::path::Path;
+use std::time::Duration;
+
+use chrono::Utc;
+use futures::future::join_all;
+use hangar_core::enums::{CheckStatus, PathAccess};
+use hangar_core::model::{CheckResult, HealthReport};
+use hangar_core::registry::Registry;
+use hangar_core::spec::CheckSpec;
+use hangar_core::spec::automation::{EventSourceSpec, ExecutorSpec, TriggerSpec};
+use hangar_store::Store;
+
+use crate::{knowledge, process};
+
+fn result(
+    id: String,
+    category: &str,
+    label: impl Into<String>,
+    status: CheckStatus,
+    detail: impl Into<String>,
+    remedy: Option<String>,
+) -> CheckResult {
+    CheckResult { id, category: category.into(), label: label.into(), status, detail: detail.into(), remedy }
+}
+
+/// Run a command check.
+async fn command_check(id: String, category: &str, spec: &CheckSpec, base: &Path) -> CheckResult {
+    let status_on_fail = if spec.warn_only { CheckStatus::Warn } else { CheckStatus::Fail };
+    let run = match process::Spec::from_argv(&spec.command, base, Duration::from_secs(spec.timeout_secs())) {
+        Ok(s) => process::run(s, None).await,
+        Err(e) => return result(id, category, &spec.name, status_on_fail, e, spec.remedy.clone()),
+    };
+    match run {
+        Ok(out) if out.success() => result(id, category, &spec.name, CheckStatus::Pass, "passed", None),
+        Ok(out) => result(id, category, &spec.name, status_on_fail, out.summary(), spec.remedy.clone()),
+        Err(e) => result(id, category, &spec.name, status_on_fail, format!("could not run: {e}"), spec.remedy.clone()),
+    }
+}
+
+fn program_check(id: String, category: &str, label: String, program: &str, base: &Path, remedy: String) -> CheckResult {
+    match process::locate(&process::resolve_program(program, base)) {
+        Some(path) => result(id, category, label, CheckStatus::Pass, path.display().to_string(), None),
+        None => result(id, category, label, CheckStatus::Fail, format!("`{program}` was not found"), Some(remedy)),
+    }
+}
+
+/// Every check for one automation.
+pub async fn automation(reg: &Registry, store: &Store, id: &str) -> HealthReport {
+    let subject = format!("automation:{id}");
+    let Some(r) = reg.resolve(id) else {
+        let checks = reg
+            .problems_for("automation", id)
+            .into_iter()
+            .map(|p| {
+                result(
+                    "definition".into(),
+                    "definition",
+                    "Definition",
+                    CheckStatus::Fail,
+                    p.message.clone(),
+                    Some(format!("Fix {}", p.file)),
+                )
+            })
+            .collect::<Vec<_>>();
+        let checks = if checks.is_empty() {
+            vec![result("definition".into(), "definition", "Definition", CheckStatus::Fail, "no such automation", None)]
+        } else {
+            checks
+        };
+        return HealthReport::new(subject, checks);
+    };
+    let a = r.automation;
+    let spec = &a.spec;
+    let mut checks = Vec::new();
+
+    let problems = reg.problems_for("automation", id);
+    if problems.is_empty() {
+        checks.push(result("definition".into(), "definition", "Definition", CheckStatus::Pass, "valid", None));
+    }
+    for (i, p) in problems.iter().enumerate() {
+        checks.push(result(
+            format!("definition:{i}"),
+            "definition",
+            "Definition",
+            CheckStatus::Fail,
+            p.message.clone(),
+            Some(format!("Fix {}", p.file)),
+        ));
+    }
+
+    checks.push(match &spec.executor {
+        ExecutorSpec::Claude { .. } => program_check(
+            "executor".into(),
+            "executor",
+            "Claude Code".into(),
+            &reg.settings.claude_binary,
+            &a.dir,
+            "Install Claude Code: https://claude.com/claude-code".into(),
+        ),
+        ExecutorSpec::Command { command } => {
+            let program = command.first().map(String::as_str).unwrap_or_default();
+            program_check("executor".into(), "executor", format!("Executor: {program}"), program, &a.dir, "Fix `executor.command`".into())
+        }
+    });
+
+    if let TriggerSpec::Event { source: EventSourceSpec::Command { command, .. }, .. } = &spec.trigger {
+        let program = command.first().map(String::as_str).unwrap_or_default();
+        checks.push(program_check(
+            "trigger".into(),
+            "trigger",
+            format!("Event source: {program}"),
+            program,
+            &a.dir,
+            "Fix `trigger.source.command`".into(),
+        ));
+    }
+
+    for tool in &spec.capabilities.tools {
+        let name = tool.name();
+        checks.push(program_check(format!("tool:{name}"), "tool", name.to_string(), name, &a.dir, format!("brew install {name}")));
+    }
+
+    for (raw, access) in &spec.capabilities.paths {
+        let p = hangar_core::paths::resolve(raw, &a.dir);
+        let id = format!("path:{raw}");
+        checks.push(match std::fs::metadata(&p) {
+            Err(_) => result(
+                id,
+                "path",
+                raw.clone(),
+                CheckStatus::Fail,
+                format!("{} does not exist", p.display()),
+                Some(format!("mkdir -p {}", p.display())),
+            ),
+            Ok(m) if *access == PathAccess::Write && m.permissions().readonly() => {
+                result(id, "path", raw.clone(), CheckStatus::Fail, "not writable", Some(format!("chmod u+w {}", p.display())))
+            }
+            Ok(_) => result(id, "path", raw.clone(), CheckStatus::Pass, format!("{access} access"), None),
+        });
+    }
+
+    let mut pending = Vec::new();
+    for g in &r.connectors {
+        let id = format!("connector:{}", g.id);
+        let label = g.spec.map_or_else(|| g.id.to_string(), |s| s.name.clone());
+        match g.spec.and_then(|s| s.check.as_ref()) {
+            Some(c) => pending.push((id, label, c.clone())),
+            None if g.spec.is_none() => checks.push(result(
+                id,
+                "connector",
+                label,
+                CheckStatus::Fail,
+                "not defined in connectors.yaml",
+                Some("Add it to connectors.yaml".into()),
+            )),
+            None => checks.push(result(
+                id,
+                "connector",
+                label,
+                CheckStatus::Skip,
+                format!("{} access; no check defined, so it is unverified", g.level),
+                None,
+            )),
+        }
+    }
+    let connector_results = join_all(pending.iter().map(|(id, label, c)| {
+        let c = CheckSpec { name: label.clone(), ..c.clone() };
+        let base = reg.layout.root().to_path_buf();
+        async move { command_check(id.clone(), "connector", &c, &base).await }
+    }))
+    .await;
+    checks.extend(connector_results);
+
+    for k in &r.knowledge {
+        checks.extend(knowledge_checks(k, store).await);
+    }
+
+    let custom = join_all(spec.health.iter().enumerate().map(|(i, c)| command_check(format!("custom:{i}"), "custom", c, &a.dir))).await;
+    checks.extend(custom);
+
+    HealthReport::new(subject, checks)
+}
+
+async fn knowledge_checks(k: &hangar_core::registry::Knowledge, store: &Store) -> Vec<CheckResult> {
+    let mut out = Vec::new();
+    for s in &k.spec.sources {
+        if let Some(p) = s.path() {
+            let path = hangar_core::paths::resolve(p, &k.dir);
+            if !path.exists() {
+                out.push(result(
+                    format!("knowledge:{}:{p}", k.id),
+                    "knowledge",
+                    k.spec.name.clone(),
+                    CheckStatus::Fail,
+                    format!("{} does not exist", path.display()),
+                    Some("Clone or create it, or fix the path".into()),
+                ));
+            }
+        }
+    }
+    let state = store.knowledge_state(&k.id).await.unwrap_or_default();
+    let id = format!("knowledge:{}", k.id);
+    let fresh = knowledge::last_fresh(k, &state);
+    out.push(match (k.spec.max_staleness_hours, fresh) {
+        (_, _) if state.error.is_some() => result(
+            id,
+            "knowledge",
+            k.spec.name.clone(),
+            CheckStatus::Warn,
+            format!("last refresh failed: {}", state.error.unwrap_or_default()),
+            Some("Refresh it from the Knowledge page".into()),
+        ),
+        (Some(max), Some(at)) if Utc::now() - at > chrono::Duration::hours(max as i64) => {
+            let hours = (Utc::now() - at).num_hours();
+            result(
+                id,
+                "knowledge",
+                k.spec.name.clone(),
+                CheckStatus::Warn,
+                format!("{hours} h old (limit {max} h)"),
+                Some("Refresh it from the Knowledge page".into()),
+            )
+        }
+        (Some(_), None) => result(
+            id,
+            "knowledge",
+            k.spec.name.clone(),
+            CheckStatus::Warn,
+            "never refreshed",
+            Some("Refresh it from the Knowledge page".into()),
+        ),
+        (_, Some(at)) => {
+            result(id, "knowledge", k.spec.name.clone(), CheckStatus::Pass, format!("fresh as of {}", at.format("%Y-%m-%d %H:%M")), None)
+        }
+        (None, None) => result(id, "knowledge", k.spec.name.clone(), CheckStatus::Pass, "no freshness limit", None),
+    });
+    out
+}
+
+/// App-wide checks: the executor, disk space and definition problems.
+pub async fn app(reg: &Registry) -> HealthReport {
+    let mut checks = vec![program_check(
+        "claude".into(),
+        "executor",
+        "Claude Code".into(),
+        &reg.settings.claude_binary,
+        reg.layout.root(),
+        "Install Claude Code: https://claude.com/claude-code".into(),
+    )];
+    checks.push(match free_disk_gb(reg.layout.root()).await {
+        Some(gb) if gb < reg.settings.min_free_disk_gb as f64 => {
+            result("disk".into(), "disk", "Free disk", CheckStatus::Warn, format!("{gb:.1} GB free"), Some("Free some disk space".into()))
+        }
+        Some(gb) => result("disk".into(), "disk", "Free disk", CheckStatus::Pass, format!("{gb:.1} GB free"), None),
+        None => result("disk".into(), "disk", "Free disk", CheckStatus::Skip, "could not measure", None),
+    });
+    let n = reg.problems.len();
+    checks.push(if n == 0 {
+        result("definitions".into(), "definition", "Definitions", CheckStatus::Pass, "every definition is valid", None)
+    } else {
+        result(
+            "definitions".into(),
+            "definition",
+            "Definitions",
+            CheckStatus::Warn,
+            format!("{n} problem(s) in the definitions"),
+            Some("See the problems list on the Health page".into()),
+        )
+    });
+    HealthReport::new("app", checks)
+}
+
+/// Free space on the filesystem holding `path`, in GB (`df -Pk`).
+async fn free_disk_gb(path: &Path) -> Option<f64> {
+    let probe = path.ancestors().find(|p| p.exists())?;
+    let spec = process::Spec {
+        program: "df".into(),
+        args: vec!["-Pk".into(), probe.display().to_string()],
+        cwd: None,
+        env: Default::default(),
+        stdin: None,
+        timeout: Duration::from_secs(5),
+    };
+    let out = process::run(spec, None).await.ok()?;
+    parse_df_available_kb(&out.stdout).map(|kb| kb as f64 / 1024.0 / 1024.0)
+}
+
+fn parse_df_available_kb(text: &str) -> Option<u64> {
+    text.lines().nth(1)?.split_whitespace().nth(3)?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn df_output_parses() {
+        let text = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1 971350180 600000000 300000000 67% /\n";
+        assert_eq!(parse_df_available_kb(text), Some(300_000_000));
+        assert_eq!(parse_df_available_kb("garbage"), None);
+    }
+
+    #[tokio::test]
+    async fn declared_capabilities_become_checks() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let w = |rel: &str, text: &str| {
+            let p = t.path().join(rel);
+            fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            fs::write(p, text).expect("write");
+        };
+        w(
+            "connectors.yaml",
+            "ok:\n  name: Ok\n  levels: { read: [a] }\n  check: { name: x, command: [\"true\"] }\nbad:\n  name: Bad\n  levels: { read: [a] }\n  check: { name: x, command: [\"false\"], remedy: Log in }\nunchecked:\n  name: Unchecked\n  levels: { read: [a] }\n",
+        );
+        w("knowledge/notes/knowledge.yaml", "name: Notes\nsources: [{ type: dir, path: /definitely/missing }]\n");
+        w(
+            "automations/a/automation.yaml",
+            &format!(
+                "name: A\nexecutor: {{ type: command, command: [sh, -c, 'true'] }}\nknowledge: [notes]\ncapabilities:\n  tools: [sh, no-such-tool-xyz]\n  paths: {{ {}: write, /nope/nope: read }}\n  connectors: {{ ok: read, bad: read, unchecked: read }}\nhealth:\n  - {{ name: Soft, command: [\"false\"], warn_only: true }}\n",
+                t.path().display()
+            ),
+        );
+        let reg = Registry::load(t.path());
+        assert!(reg.problems.is_empty(), "{:#?}", reg.problems);
+        let store = Store::in_memory().expect("store");
+        let report = automation(&reg, &store, "a").await;
+        let status = |id: &str| report.checks.iter().find(|c| c.id == id).map(|c| c.status);
+        assert_eq!(status("executor"), Some(CheckStatus::Pass));
+        assert_eq!(status("tool:sh"), Some(CheckStatus::Pass));
+        assert_eq!(status("tool:no-such-tool-xyz"), Some(CheckStatus::Fail));
+        assert_eq!(status("path:/nope/nope"), Some(CheckStatus::Fail));
+        assert_eq!(status(&format!("path:{}", t.path().display())), Some(CheckStatus::Pass));
+        assert_eq!(status("connector:ok"), Some(CheckStatus::Pass));
+        assert_eq!(status("connector:bad"), Some(CheckStatus::Fail));
+        assert_eq!(status("connector:unchecked"), Some(CheckStatus::Skip));
+        assert_eq!(status("knowledge:notes:/definitely/missing"), Some(CheckStatus::Fail));
+        assert_eq!(status("custom:0"), Some(CheckStatus::Warn));
+        assert_eq!(report.status, CheckStatus::Fail);
+        let tool = report.checks.iter().find(|c| c.id == "tool:no-such-tool-xyz").expect("present");
+        assert_eq!(tool.remedy.as_deref(), Some("brew install no-such-tool-xyz"));
+    }
+
+    #[tokio::test]
+    async fn an_unloadable_automation_reports_its_problems() {
+        let t = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(t.path().join("automations/x")).expect("mkdir");
+        fs::write(t.path().join("automations/x/automation.yaml"), "name: [").expect("write");
+        let reg = Registry::load(t.path());
+        let report = automation(&reg, &Store::in_memory().expect("store"), "x").await;
+        assert_eq!(report.status, CheckStatus::Fail);
+        assert!(report.checks[0].remedy.as_deref().is_some_and(|r| r.contains("automation.yaml")));
+    }
+}

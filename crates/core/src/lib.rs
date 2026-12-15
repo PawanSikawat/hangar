@@ -1,0 +1,28 @@
+//! Hangar's domain model.
+//!
+//! Hangar keeps two kinds of data, and this crate owns the shape of both:
+//!
+//! - **Definitions** ([`spec`]) are files the user writes and versions: automations,
+//!   skills, guidelines, knowledge packs, connectors, outward actions and settings.
+//!   [`registry::Registry`] loads a Hangar home directory into memory, validates it
+//!   and resolves the links between definitions. Problems never abort a load; they
+//!   are collected so the app can show them.
+//! - **Runtime records** ([`model`]) are what running automations produce: runs,
+//!   cases, action items, drafts awaiting approval and the audit log. They live in
+//!   the store (`hangar-store`).
+//!
+//! The crate is pure: apart from reading the definition files it performs no I/O.
+
+pub mod closure;
+pub mod enums;
+pub mod layout;
+pub mod model;
+pub mod paths;
+pub mod registry;
+pub mod result;
+pub mod slug;
+pub mod spec;
+pub mod yaml;
+
+pub use enums::UnknownVariant;
+pub use registry::{Problem, Registry};

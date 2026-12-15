@@ -1,0 +1,142 @@
+//! Runs.
+
+use chrono::Utc;
+use hangar_core::enums::{Closure, RunStatus};
+use hangar_core::model::Run;
+use rusqlite::types::Value as Sql;
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
+
+use crate::codec::{json, json_opt, placeholders, to_json, vocab};
+use crate::{Result, Store, StoreError};
+
+/// Which runs to list. Empty fields match everything.
+#[derive(Debug, Clone, Default)]
+pub struct RunFilter {
+    pub automation_id: Option<String>,
+    pub case_id: Option<String>,
+    pub statuses: Vec<RunStatus>,
+    pub closures: Vec<Closure>,
+    pub limit: Option<usize>,
+}
+
+const COLUMNS: &str = "id, automation_id, case_id, trigger, title, status, closure, summary, error, inputs, event, findings, cost_usd, created_at, started_at, finished_at";
+
+fn from_row(r: &Row<'_>) -> rusqlite::Result<Run> {
+    Ok(Run {
+        id: r.get("id")?,
+        automation_id: r.get("automation_id")?,
+        case_id: r.get("case_id")?,
+        trigger: vocab(r, "trigger")?,
+        title: r.get("title")?,
+        status: vocab(r, "status")?,
+        closure: vocab(r, "closure")?,
+        summary: r.get("summary")?,
+        error: r.get("error")?,
+        inputs: json(r, "inputs")?,
+        event: json_opt(r, "event")?,
+        findings: json(r, "findings")?,
+        cost_usd: r.get("cost_usd")?,
+        created_at: r.get("created_at")?,
+        started_at: r.get("started_at")?,
+        finished_at: r.get("finished_at")?,
+    })
+}
+
+pub(crate) fn get(c: &Connection, id: &str) -> rusqlite::Result<Option<Run>> {
+    c.query_row(&format!("SELECT {COLUMNS} FROM runs WHERE id = ?"), [id], from_row).optional()
+}
+
+pub(crate) fn save(c: &Connection, run: &Run) -> rusqlite::Result<()> {
+    c.execute(
+        &format!(
+            "INSERT INTO runs ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(id) DO UPDATE SET
+               case_id = excluded.case_id, title = excluded.title, status = excluded.status,
+               closure = excluded.closure, summary = excluded.summary, error = excluded.error,
+               findings = excluded.findings, cost_usd = excluded.cost_usd,
+               started_at = excluded.started_at, finished_at = excluded.finished_at"
+        ),
+        params![
+            run.id,
+            run.automation_id,
+            run.case_id,
+            run.trigger.as_str(),
+            run.title,
+            run.status.as_str(),
+            run.closure.as_str(),
+            run.summary,
+            run.error,
+            to_json(&run.inputs),
+            run.event.as_ref().map(to_json),
+            to_json(&run.findings),
+            run.cost_usd,
+            run.created_at,
+            run.started_at,
+            run.finished_at,
+        ],
+    )?;
+    Ok(())
+}
+
+impl Store {
+    pub async fn save_run(&self, run: Run) -> Result<()> {
+        self.call(move |c| Ok(save(c, &run)?)).await
+    }
+
+    pub async fn get_run(&self, id: &str) -> Result<Run> {
+        let id = id.to_string();
+        self.call(move |c| get(c, &id)?.ok_or_else(|| StoreError::NotFound(format!("run {id}")))).await
+    }
+
+    pub async fn list_runs(&self, f: RunFilter) -> Result<Vec<Run>> {
+        self.call(move |c| {
+            let mut sql = format!("SELECT {COLUMNS} FROM runs WHERE 1 = 1");
+            let mut args: Vec<Sql> = Vec::new();
+            if let Some(a) = f.automation_id {
+                sql.push_str(" AND automation_id = ?");
+                args.push(Sql::Text(a));
+            }
+            if let Some(cid) = f.case_id {
+                sql.push_str(" AND case_id = ?");
+                args.push(Sql::Text(cid));
+            }
+            if !f.statuses.is_empty() {
+                sql.push_str(&format!(" AND status IN ({})", placeholders(f.statuses.len())));
+                args.extend(f.statuses.iter().map(|s| Sql::Text(s.as_str().into())));
+            }
+            if !f.closures.is_empty() {
+                sql.push_str(&format!(" AND closure IN ({})", placeholders(f.closures.len())));
+                args.extend(f.closures.iter().map(|s| Sql::Text(s.as_str().into())));
+            }
+            sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
+            args.push(Sql::Integer(f.limit.unwrap_or(200).min(5000) as i64));
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(args), from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Mark runs that were queued or running when the app stopped as failed.
+    /// Returns them so the engine can attach "investigate" items.
+    pub async fn fail_interrupted_runs(&self) -> Result<Vec<Run>> {
+        self.call(|c| {
+            let tx = c.transaction()?;
+            let mut out = Vec::new();
+            {
+                let mut stmt = tx.prepare(&format!("SELECT {COLUMNS} FROM runs WHERE status IN ('queued', 'running')"))?;
+                let runs = stmt.query_map([], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+                for mut run in runs {
+                    run.status = RunStatus::Failed;
+                    run.error = Some("Hangar stopped while this run was in progress.".into());
+                    run.finished_at = Some(Utc::now());
+                    save(&tx, &run)?;
+                    out.push(run);
+                }
+            }
+            tx.commit()?;
+            Ok(out)
+        })
+        .await
+    }
+}

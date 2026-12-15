@@ -1,0 +1,246 @@
+//! The contracts between Hangar and an executor.
+//!
+//! A run ends with a [`RunResult`]: a summary, findings, proposed action items
+//! and proposed drafts. Claude returns it as structured output (validated
+//! against [`run_result_schema`]); a command executor writes it to
+//! `result.json`. [`TriageSuggestion`] is the same idea for triaging one
+//! action item.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::enums::{Owner, Priority, Severity};
+
+crate::str_enum! {
+    /// The agent's own verdict on the run.
+    #[derive(Default)]
+    pub enum Outcome {
+        #[default]
+        Ok => "ok",
+        /// Finished, and found something that needs attention.
+        Findings => "findings",
+        /// Could not do the job.
+        Failed => "failed",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RunResult {
+    pub summary: String,
+    pub outcome: Outcome,
+    pub findings: Vec<Finding>,
+    pub action_items: Vec<ProposedItem>,
+    pub drafts: Vec<ProposedDraft>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Finding {
+    pub title: String,
+    #[serde(default)]
+    pub severity: Severity,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProposedItem {
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub priority: Priority,
+    #[serde(default)]
+    pub owner: Owner,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// `YYYY-MM-DD`.
+    #[serde(default)]
+    pub due: Option<String>,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub how: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProposedDraft {
+    /// An action id from `actions.yaml`.
+    pub action: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub subject: Option<String>,
+    pub body: String,
+    #[serde(default)]
+    pub rationale: Option<String>,
+}
+
+impl RunResult {
+    /// Parse a result from JSON text, tolerating a fenced ```json block around it.
+    pub fn parse(text: &str) -> Result<RunResult, String> {
+        let body = strip_fence(text);
+        serde_json::from_str(body).map_err(|e| format!("the run result is not valid: {e}"))
+    }
+}
+
+/// Text inside a leading/trailing ``` fence, or the text itself.
+fn strip_fence(text: &str) -> &str {
+    let t = text.trim();
+    let Some(inner) = t.strip_prefix("```") else { return t };
+    let inner = inner.split_once('\n').map_or(inner, |(_, rest)| rest);
+    inner.strip_suffix("```").unwrap_or(inner).trim()
+}
+
+fn enum_values(all: &[&str]) -> Value {
+    json!(all)
+}
+
+/// JSON Schema for [`RunResult`], given to Claude as `--json-schema`.
+pub fn run_result_schema() -> Value {
+    let priorities: Vec<&str> = Priority::ALL.iter().map(|p| p.as_str()).collect();
+    let owners: Vec<&str> = Owner::ALL.iter().map(|o| o.as_str()).collect();
+    let severities: Vec<&str> = Severity::ALL.iter().map(|s| s.as_str()).collect();
+    let outcomes: Vec<&str> = Outcome::ALL.iter().map(|o| o.as_str()).collect();
+    json!({
+        "type": "object",
+        "required": ["summary", "outcome", "findings", "action_items", "drafts"],
+        "additionalProperties": false,
+        "properties": {
+            "summary": { "type": "string", "description": "What was done and what was found, in a few sentences." },
+            "outcome": { "enum": enum_values(&outcomes) },
+            "findings": { "type": "array", "items": {
+                "type": "object", "required": ["title", "severity"], "additionalProperties": false,
+                "properties": {
+                    "title": { "type": "string" },
+                    "severity": { "enum": enum_values(&severities) },
+                    "detail": { "type": "string" }
+                }
+            }},
+            "action_items": { "type": "array", "items": {
+                "type": "object", "required": ["title", "priority", "owner"], "additionalProperties": false,
+                "properties": {
+                    "title": { "type": "string" },
+                    "detail": { "type": "string" },
+                    "priority": { "enum": enum_values(&priorities) },
+                    "owner": { "enum": enum_values(&owners) },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "due": { "type": "string", "description": "YYYY-MM-DD" },
+                    "source_url": { "type": "string" },
+                    "how": { "type": "string", "description": "Concrete steps, for items a person does." },
+                    "prompt": { "type": "string", "description": "A ready-to-run prompt, for items Claude can do." }
+                }
+            }},
+            "drafts": { "type": "array", "items": {
+                "type": "object", "required": ["action", "body"], "additionalProperties": false,
+                "properties": {
+                    "action": { "type": "string", "description": "An action id this automation may use." },
+                    "target": { "type": "string" },
+                    "subject": { "type": "string" },
+                    "body": { "type": "string" },
+                    "rationale": { "type": "string" }
+                }
+            }}
+        }
+    })
+}
+
+/// Claude's suggestion for one action item.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriageSuggestion {
+    /// A cleaner title, when the captured text was rough.
+    #[serde(default)]
+    pub title: Option<String>,
+    pub priority: Priority,
+    pub owner: Owner,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub due: Option<String>,
+    #[serde(default)]
+    pub how: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    pub rationale: String,
+    /// 0.0–1.0.
+    pub confidence: f64,
+}
+
+impl TriageSuggestion {
+    pub fn parse(text: &str) -> Result<TriageSuggestion, String> {
+        serde_json::from_str(strip_fence(text)).map_err(|e| format!("the triage result is not valid: {e}"))
+    }
+}
+
+/// JSON Schema for [`TriageSuggestion`].
+pub fn triage_schema() -> Value {
+    let priorities: Vec<&str> = Priority::ALL.iter().map(|p| p.as_str()).collect();
+    let owners: Vec<&str> = Owner::ALL.iter().map(|o| o.as_str()).collect();
+    json!({
+        "type": "object",
+        "required": ["priority", "owner", "rationale", "confidence"],
+        "additionalProperties": false,
+        "properties": {
+            "title": { "type": "string" },
+            "priority": { "enum": enum_values(&priorities) },
+            "owner": { "enum": enum_values(&owners) },
+            "tags": { "type": "array", "items": { "type": "string" } },
+            "due": { "type": "string", "description": "YYYY-MM-DD, only when the text implies a date" },
+            "how": { "type": "string" },
+            "prompt": { "type": "string" },
+            "rationale": { "type": "string", "description": "One sentence." },
+            "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+        }
+    })
+}
+
+/// Parse a `YYYY-MM-DD` date leniently (`None` for anything else).
+pub fn parse_due(s: Option<&str>) -> Option<chrono::NaiveDate> {
+    s.and_then(|d| chrono::NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_result_parses_with_defaults() {
+        let r = RunResult::parse(
+            r#"{"summary":"ok","outcome":"findings","action_items":[{"title":"Backport #1","priority":"recommended","owner":"me"}],"drafts":[{"action":"reply","body":"+1"}]}"#,
+        )
+        .expect("parses");
+        assert_eq!(r.outcome, Outcome::Findings);
+        assert!(r.findings.is_empty());
+        assert_eq!(r.action_items[0].priority, Priority::Recommended);
+        assert_eq!(r.drafts[0].action, "reply");
+    }
+
+    #[test]
+    fn fenced_json_is_accepted() {
+        let r = RunResult::parse("```json\n{\"summary\":\"x\"}\n```").expect("parses");
+        assert_eq!(r.summary, "x");
+    }
+
+    #[test]
+    fn bad_vocabulary_is_rejected() {
+        assert!(RunResult::parse(r#"{"action_items":[{"title":"x","priority":"urgent"}]}"#).is_err());
+    }
+
+    #[test]
+    fn schemas_list_every_vocabulary_value() {
+        let s = run_result_schema().to_string();
+        for v in ["required", "recommended", "optional", "someone", "blocker", "findings"] {
+            assert!(s.contains(v), "{v}");
+        }
+        let t = TriageSuggestion::parse(r#"{"priority":"optional","owner":"claude","rationale":"r","confidence":0.8}"#).expect("parses");
+        assert_eq!(t.owner, Owner::Claude);
+    }
+
+    #[test]
+    fn due_dates_parse_leniently() {
+        assert_eq!(parse_due(Some("2026-12-18")).map(|d| d.to_string()), Some("2026-12-18".into()));
+        assert_eq!(parse_due(Some("Friday")), None);
+    }
+}

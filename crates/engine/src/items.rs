@@ -1,0 +1,308 @@
+//! Action items: create, edit, capture and triage.
+//!
+//! Every change goes through here so that the audit log, the run's closure and
+//! live views stay in step with the item.
+
+use std::time::Duration;
+
+use chrono::Utc;
+use hangar_core::enums::{ItemStatus, Owner, Priority, TriageState};
+use hangar_core::model::{ActionItem, ItemPatch, Triage, new_id, normalize_tags};
+use hangar_core::result::{TriageSuggestion, parse_due, triage_schema};
+use hangar_core::spec::automation::ExecutorSpec;
+use serde::Deserialize;
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+use crate::confinement::Confinement;
+use crate::executor::ExecRequest;
+use crate::prompt;
+use crate::{Engine, EngineError, Result};
+
+/// How long a triage may take.
+const TRIAGE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// A new item, as entered by hand.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NewItem {
+    pub title: String,
+    pub detail: String,
+    pub priority: Option<Priority>,
+    pub owner: Option<Owner>,
+    pub tags: Vec<String>,
+    pub due: Option<chrono::NaiveDate>,
+    pub source_url: Option<String>,
+    pub how: Option<String>,
+    pub prompt: Option<String>,
+    pub run_id: Option<String>,
+    /// Ask Claude to fill in owner, priority, tags and steps.
+    pub triage: bool,
+}
+
+impl Engine {
+    /// Create an item. With `triage`, Claude fills in what was left unset.
+    pub async fn create_item(&self, n: NewItem) -> Result<ActionItem> {
+        let title = n.title.trim().to_string();
+        if title.is_empty() {
+            return Err(EngineError::Invalid("an item needs a title".into()));
+        }
+        let (automation_id, case_id) = match &n.run_id {
+            Some(r) => {
+                let run = self.inner.store.get_run(r).await?;
+                (Some(run.automation_id), run.case_id)
+            }
+            None => (None, None),
+        };
+        let now = Utc::now();
+        let item = ActionItem {
+            id: new_id(),
+            run_id: n.run_id,
+            case_id,
+            automation_id,
+            title,
+            detail: n.detail,
+            priority: n.priority.unwrap_or_default(),
+            owner: n.owner.unwrap_or_default(),
+            status: ItemStatus::Open,
+            tags: normalize_tags(n.tags),
+            due: n.due,
+            source_url: n.source_url.filter(|s| !s.trim().is_empty()),
+            how: n.how.filter(|s| !s.trim().is_empty()),
+            prompt: n.prompt.filter(|s| !s.trim().is_empty()),
+            blocked_on: None,
+            drop_reason: None,
+            triage: Triage { state: if n.triage { TriageState::Pending } else { TriageState::None }, ..Triage::default() },
+            created_at: now,
+            updated_at: now,
+            resolved_at: None,
+        };
+        self.inner.store.save_item(item.clone()).await?;
+        self.audit("me", "item.created", format!("item:{}", item.id), json!({ "title": item.title })).await;
+        self.changed(&item).await;
+        if n.triage {
+            self.spawn_triage(&item.id);
+        }
+        Ok(item)
+    }
+
+    /// Quick capture: free text becomes an item that Claude triages.
+    pub async fn capture_item(&self, text: &str) -> Result<ActionItem> {
+        let text = text.trim();
+        let (title, detail) = match text.split_once('\n') {
+            Some((t, d)) => (t.trim().to_string(), d.trim().to_string()),
+            None => (text.to_string(), String::new()),
+        };
+        self.create_item(NewItem { title, detail, triage: true, ..NewItem::default() }).await
+    }
+
+    /// Change an item.
+    pub async fn patch_item(&self, id: &str, patch: ItemPatch) -> Result<ActionItem> {
+        let mut item = self.inner.store.get_item(id).await?;
+        let before = (item.status, item.priority, item.owner);
+        // The owner deciding while Claude is still triaging wins over Claude.
+        if item.triage.state == TriageState::Pending && (patch.priority.is_some() || patch.owner.is_some() || patch.title.is_some()) {
+            item.triage.state = TriageState::None;
+        }
+        patch.apply(&mut item, Utc::now()).map_err(EngineError::Invalid)?;
+        self.inner.store.save_item(item.clone()).await?;
+        let after = (item.status, item.priority, item.owner);
+        if before != after {
+            self.audit(
+                "me",
+                "item.updated",
+                format!("item:{id}"),
+                json!({ "status": item.status, "priority": item.priority, "owner": item.owner, "drop_reason": item.drop_reason }),
+            )
+            .await;
+        }
+        self.changed(&item).await;
+        Ok(item)
+    }
+
+    /// Apply one patch to many items; stops at the first that cannot change.
+    pub async fn patch_items(&self, ids: &[String], patch: ItemPatch) -> Result<Vec<ActionItem>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(self.patch_item(id, patch.clone()).await?);
+        }
+        Ok(out)
+    }
+
+    pub async fn delete_item(&self, id: &str) -> Result<()> {
+        let item = self.inner.store.get_item(id).await?;
+        self.inner.store.delete_item(id).await?;
+        self.audit("me", "item.deleted", format!("item:{id}"), json!({ "title": item.title })).await;
+        self.changed(&item).await;
+        Ok(())
+    }
+
+    /// Ask Claude to triage an item again.
+    pub async fn retriage_item(&self, id: &str) -> Result<ActionItem> {
+        let mut item = self.inner.store.get_item(id).await?;
+        item.triage = Triage { state: TriageState::Pending, ..Triage::default() };
+        self.inner.store.save_item(item.clone()).await?;
+        self.changed(&item).await;
+        self.spawn_triage(id);
+        Ok(item)
+    }
+
+    fn spawn_triage(&self, id: &str) {
+        let engine = self.clone();
+        let id = id.to_string();
+        tokio::spawn(async move { engine.triage(&id).await });
+    }
+
+    async fn triage(&self, id: &str) {
+        let Ok(item) = self.inner.store.get_item(id).await else { return };
+        let context = match &item.run_id {
+            Some(r) => self
+                .inner
+                .store
+                .get_run(r)
+                .await
+                .ok()
+                .map(|run| format!("From the run \"{}\": {}", run.title, run.summary.unwrap_or_default())),
+            None => None,
+        };
+        let reg = self.registry();
+        let dir = std::env::temp_dir();
+        let req = ExecRequest {
+            run_id: format!("triage-{id}"),
+            workdir: dir.clone(),
+            run_dir: dir,
+            prompt: prompt::triage_prompt(&item, context.as_deref(), Utc::now().date_naive()),
+            system_prompt: prompt::TRIAGE_SYSTEM.into(),
+            confinement: Confinement::default(),
+            schema: triage_schema(),
+            timeout: TRIAGE_TIMEOUT,
+            spec: ExecutorSpec::Claude { model: reg.settings.triage_model.clone(), effort: Some("low".into()), max_budget_usd: None },
+            claude_binary: reg.settings.claude_binary.clone(),
+            env: Default::default(),
+            no_tools: true,
+        };
+        let outcome = match self.inner.executors.get("claude") {
+            Some(ex) => ex.execute(req, CancellationToken::new(), Box::new(|_| {})).await.map_err(|e| e.to_string()),
+            None => Err("no Claude executor".into()),
+        };
+        let suggestion = outcome.and_then(|out| match out.structured {
+            Some(v) => serde_json::from_value::<TriageSuggestion>(v).map_err(|e| format!("unexpected triage answer: {e}")),
+            None => TriageSuggestion::parse(&out.text),
+        });
+        // Re-read: the owner may have edited the item while Claude was thinking.
+        let Ok(mut item) = self.inner.store.get_item(id).await else { return };
+        match suggestion {
+            Ok(s) => apply_suggestion(&mut item, s),
+            Err(e) => item.triage = Triage { state: TriageState::Failed, error: Some(e), ..Triage::default() },
+        }
+        item.updated_at = Utc::now();
+        if self.inner.store.save_item(item.clone()).await.is_ok() {
+            self.changed(&item).await;
+        }
+    }
+
+    /// After an item changed: re-derive its run's closure and nudge views.
+    async fn changed(&self, item: &ActionItem) {
+        if let Some(r) = &item.run_id {
+            self.refresh_closure(r).await;
+        }
+        self.inner.bus.publish("item", Some(&item.id));
+    }
+}
+
+/// Fill an item from Claude's suggestion without overwriting what the owner set.
+fn apply_suggestion(item: &mut ActionItem, s: TriageSuggestion) {
+    let untouched = item.triage.state == TriageState::Pending;
+    if let Some(t) = s.title.filter(|t| !t.trim().is_empty()) {
+        if untouched {
+            item.title = t.trim().to_string();
+        }
+    }
+    if untouched {
+        item.priority = s.priority;
+        item.owner = s.owner;
+    }
+    let mut tags = item.tags.clone();
+    tags.extend(s.tags);
+    item.tags = normalize_tags(tags);
+    if item.due.is_none() {
+        item.due = parse_due(s.due.as_deref());
+    }
+    if item.how.is_none() {
+        item.how = s.how.filter(|h| !h.trim().is_empty());
+    }
+    if item.prompt.is_none() {
+        item.prompt = s.prompt.filter(|p| !p.trim().is_empty());
+    }
+    item.triage =
+        Triage { state: TriageState::Done, rationale: Some(s.rationale), confidence: Some(s.confidence.clamp(0.0, 1.0)), error: None };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item() -> ActionItem {
+        let now = Utc::now();
+        ActionItem {
+            id: "i".into(),
+            run_id: None,
+            case_id: None,
+            automation_id: None,
+            title: "tell sam brief ready".into(),
+            detail: String::new(),
+            priority: Priority::Recommended,
+            owner: Owner::Me,
+            status: ItemStatus::Open,
+            tags: vec!["brief".into()],
+            due: None,
+            source_url: None,
+            how: Some("mine".into()),
+            prompt: None,
+            blocked_on: None,
+            drop_reason: None,
+            triage: Triage { state: TriageState::Pending, ..Triage::default() },
+            created_at: now,
+            updated_at: now,
+            resolved_at: None,
+        }
+    }
+
+    fn suggestion() -> TriageSuggestion {
+        TriageSuggestion {
+            title: Some("Tell Sam the brief is ready".into()),
+            priority: Priority::Required,
+            owner: Owner::Me,
+            tags: vec!["Launch".into(), "brief".into()],
+            due: Some("2026-12-18".into()),
+            how: Some("theirs".into()),
+            prompt: Some("p".into()),
+            rationale: "Deadline Friday.".into(),
+            confidence: 1.7,
+        }
+    }
+
+    #[test]
+    fn a_suggestion_fills_gaps_but_keeps_what_the_owner_wrote() {
+        let mut i = item();
+        apply_suggestion(&mut i, suggestion());
+        assert_eq!(i.title, "Tell Sam the brief is ready");
+        assert_eq!(i.priority, Priority::Required);
+        assert_eq!(i.tags, ["brief", "launch"]);
+        assert_eq!(i.how.as_deref(), Some("mine"));
+        assert_eq!(i.prompt.as_deref(), Some("p"));
+        assert_eq!(i.due.map(|d| d.to_string()).as_deref(), Some("2026-12-18"));
+        assert_eq!(i.triage.state, TriageState::Done);
+        assert_eq!(i.triage.confidence, Some(1.0));
+    }
+
+    #[test]
+    fn a_retriage_of_an_item_the_owner_already_shaped_keeps_title_owner_and_priority() {
+        let mut i = item();
+        i.triage.state = TriageState::Done;
+        i.priority = Priority::Optional;
+        apply_suggestion(&mut i, suggestion());
+        assert_eq!(i.priority, Priority::Optional);
+        assert_eq!(i.title, "tell sam brief ready");
+    }
+}

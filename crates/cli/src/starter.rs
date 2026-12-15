@@ -1,0 +1,91 @@
+//! The starter home `hangar init` writes: generic examples of every kind of
+//! definition, so a new home loads cleanly and shows the whole flow.
+
+use std::path::Path;
+
+macro_rules! starter_files {
+    ($($path:literal),+ $(,)?) => {
+        &[$(($path, include_str!(concat!("../starter/", $path)))),+]
+    };
+}
+
+/// `(relative path, contents)` of every starter file.
+pub const FILES: &[(&str, &str)] = starter_files![
+    "hangar.yaml",
+    "connectors.yaml",
+    "actions.yaml",
+    "guidelines/public-voice.md",
+    "skills/summarize-thread/SKILL.md",
+    "knowledge/example-notes/knowledge.yaml",
+    "knowledge/example-notes/notes/README.md",
+    "automations/example-script/automation.yaml",
+    "automations/example-script/run.sh",
+    "automations/example-review/automation.yaml",
+    "automations/example-review/guidelines/review-tone.md",
+];
+
+/// Write every starter file that does not exist yet. Returns what was written.
+pub fn write(home: &Path) -> std::io::Result<Vec<String>> {
+    let mut written = Vec::new();
+    for (rel, text) in FILES {
+        let path = home.join(rel);
+        if path.exists() {
+            continue;
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, text)?;
+        written.push((*rel).to_string());
+    }
+    Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hangar_engine::Engine;
+    use hangar_engine::runner::StartRun;
+
+    #[test]
+    fn writing_twice_keeps_existing_files() {
+        let t = tempfile::tempdir().expect("tempdir");
+        assert_eq!(write(t.path()).expect("writes").len(), FILES.len());
+        std::fs::write(t.path().join("hangar.yaml"), "tick_secs: 30\n").expect("edit");
+        assert!(write(t.path()).expect("writes").is_empty());
+        assert_eq!(std::fs::read_to_string(t.path().join("hangar.yaml")).expect("read"), "tick_secs: 30\n");
+    }
+
+    #[test]
+    fn the_starter_home_loads_without_problems() {
+        let t = tempfile::tempdir().expect("tempdir");
+        write(t.path()).expect("writes");
+        let reg = hangar_core::Registry::load(t.path());
+        assert!(reg.problems.is_empty(), "{:#?}", reg.problems);
+        assert_eq!(reg.automations.len(), 2);
+        let review = reg.resolve("example-review").expect("resolves");
+        assert!(review.missing.is_empty());
+        assert_eq!(review.guidelines.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_example_script_runs_end_to_end_offline() {
+        let t = tempfile::tempdir().expect("tempdir");
+        write(t.path()).expect("writes");
+        std::fs::write(t.path().join("hangar.yaml"), "notifications: false\n").expect("settings");
+        let engine = Engine::builder(t.path()).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
+        let run = engine.start_run("example-script", StartRun::manual(Default::default())).await.expect("starts");
+        let run = loop {
+            let r = engine.store().get_run(&run.id).await.expect("run");
+            if r.status.is_terminal() && !engine.is_active(&r.id) {
+                break r;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(run.status, hangar_core::enums::RunStatus::Succeeded, "{:?}", run.error);
+        assert_eq!(run.summary.as_deref(), Some("Looked at hangar. Everything is in order."));
+        assert_eq!(run.closure, hangar_core::enums::Closure::ClosedWithOpenItems);
+        let drafts = engine.store().list_drafts(Default::default()).await.expect("drafts");
+        assert_eq!(drafts[0].status, hangar_core::enums::DraftStatus::Pending);
+    }
+}

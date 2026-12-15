@@ -1,0 +1,8 @@
+# Hangar settings. Every field is optional; these are the defaults.
+listen: 127.0.0.1:7878
+max_concurrent_runs: 2
+claude_binary: claude
+# triage_model: haiku
+notifications: true
+tick_secs: 15
+min_free_disk_gb: 5

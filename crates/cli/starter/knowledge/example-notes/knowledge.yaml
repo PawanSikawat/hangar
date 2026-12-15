@@ -1,0 +1,7 @@
+name: Example notes
+description: A folder of notes automations can consult.
+purpose: Background an agent should read before giving opinions.
+sources:
+  - { type: dir, path: notes }
+trust: high
+max_staleness_hours: 720

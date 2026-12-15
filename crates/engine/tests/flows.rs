@@ -1,0 +1,349 @@
+//! End-to-end engine flows with a scripted executor and a temporary home.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hangar_core::enums::*;
+use hangar_core::model::{ItemPatch, Run};
+use hangar_engine::executor::{ExecError, ExecOutput, Executors, ScriptedExecutor};
+use hangar_engine::items::NewItem;
+use hangar_engine::notify::RecordingNotifier;
+use hangar_engine::runner::StartRun;
+use hangar_engine::{Engine, EngineError};
+use hangar_store::{DraftFilter, ItemFilter, Store};
+use serde_json::{Map, json};
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+    std::fs::write(p, text).expect("write");
+}
+
+struct Harness {
+    _home: tempfile::TempDir,
+    engine: Engine,
+    exec: ScriptedExecutor,
+    notes: RecordingNotifier,
+}
+
+fn harness(extra: impl FnOnce(&Path)) -> Harness {
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(
+        r,
+        "actions.yaml",
+        "reply:\n  name: Reply\n  type: manual\nlog:\n  name: Log\n  type: command\n  command: [sh, -c, 'cat >> \"$0\"; echo logged', '{target}']\n  stdin: body\nvote-minus-one:\n  name: Vote -1\n  type: manual\n",
+    );
+    write(
+        r,
+        "automations/vote/automation.yaml",
+        "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve, log: auto, vote-minus-one: never }\n",
+    );
+    extra(r);
+    let exec = ScriptedExecutor::new();
+    let notes = RecordingNotifier::default();
+    let engine = Engine::builder(r)
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(notes.clone()))
+        .build()
+        .expect("engine");
+    assert!(engine.registry().problems.is_empty(), "{:#?}", engine.registry().problems);
+    Harness { _home: home, engine, exec, notes }
+}
+
+async fn settle(e: &Engine, id: &str) -> Run {
+    for _ in 0..400 {
+        let r = e.store().get_run(id).await.expect("run");
+        if r.status.is_terminal() && !e.is_active(id) {
+            return r;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("run {id} did not finish");
+}
+
+fn inputs(rc: &str) -> Map<String, serde_json::Value> {
+    json!({ "rc": rc }).as_object().cloned().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_run_ingests_items_and_applies_draft_policies() {
+    let h = harness(|_| {});
+    let log = h._home.path().join("sent.log");
+    h.exec.push_json(json!({
+        "summary": "Checked 1.0rc1; one regression.",
+        "outcome": "findings",
+        "findings": [{ "title": "lineage import fails", "severity": "issue" }],
+        "action_items": [
+            { "title": "Ask for a backport", "priority": "recommended", "owner": "me", "tags": ["Backport"] },
+            { "title": "Tidy notes", "priority": "optional", "owner": "claude", "prompt": "Tidy the notes" }
+        ],
+        "drafts": [
+            { "action": "reply", "subject": "Re: [VOTE]", "body": "+1 (non-binding)" },
+            { "action": "log", "target": log.display().to_string(), "body": "auto-logged" },
+            { "action": "vote-minus-one", "body": "-1" },
+            { "action": "tweet", "body": "nope" }
+        ]
+    }));
+    let run = h.engine.start_run("vote", StartRun::manual(inputs("1.0rc1"))).await.expect("starts");
+    assert_eq!(run.title, "Vote: 1.0rc1");
+    let run = settle(&h.engine, &run.id).await;
+    assert_eq!(run.status, RunStatus::Succeeded);
+    assert_eq!(run.summary.as_deref(), Some("Checked 1.0rc1; one regression."));
+    assert_eq!(run.findings.len(), 1);
+    assert_eq!(run.closure, Closure::ClosedWithOpenItems, "a recommended item is open");
+
+    let req = &h.exec.requests()[0];
+    assert!(req.prompt.contains("- rc: 1.0rc1"));
+    assert!(req.system_prompt.contains("`reply`") && !req.system_prompt.contains("`vote-minus-one`"));
+
+    let items = h.engine.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("items");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].tags, ["backport"]);
+
+    let drafts = h.engine.store().list_drafts(DraftFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("drafts");
+    let by_action = |a: &str| drafts.iter().find(|d| d.action == a).expect("draft").clone();
+    assert_eq!(by_action("reply").status, DraftStatus::Pending);
+    assert_eq!(by_action("log").status, DraftStatus::Sent);
+    assert_eq!(by_action("log").outcome.as_deref(), Some("logged"));
+    assert_eq!(std::fs::read_to_string(&log).expect("log written"), "auto-logged");
+    assert_eq!(by_action("vote-minus-one").status, DraftStatus::Rejected);
+    assert!(by_action("tweet").outcome.as_deref().is_some_and(|o| o.contains("not an action")));
+    assert!(h.notes.sent.lock().expect("lock").iter().any(|(t, _)| t.starts_with("Approval needed")));
+
+    // Approve the pending reply with an edit; it can only be decided once.
+    let reply = by_action("reply");
+    let sent = h
+        .engine
+        .approve_draft(
+            &reply.id,
+            hangar_engine::drafts::DraftEdit { body: Some("+1 (non-binding), checked sigs".into()), ..Default::default() },
+        )
+        .await
+        .expect("approves");
+    assert_eq!(sent.status, DraftStatus::Sent);
+    assert_eq!(sent.body, "+1 (non-binding), checked sigs");
+    assert!(matches!(h.engine.approve_draft(&reply.id, Default::default()).await, Err(EngineError::Conflict(_))));
+    assert!(matches!(h.engine.reject_draft(&reply.id, None).await, Err(EngineError::Conflict(_))));
+
+    // Resolving the recommended item closes the run.
+    let backport = items.iter().find(|i| i.priority == Priority::Recommended).expect("item");
+    h.engine
+        .patch_item(&backport.id, serde_json::from_value::<ItemPatch>(json!({"status": "done"})).expect("patch"))
+        .await
+        .expect("patches");
+    assert_eq!(h.engine.store().get_run(&run.id).await.expect("run").closure, Closure::Closed);
+
+    let audit = h.engine.store().list_audit(Default::default()).await.expect("audit");
+    for action in ["run.queued", "run.started", "run.finished", "draft.proposed", "draft.approved", "draft.sent", "item.updated"] {
+        assert!(audit.iter().any(|a| a.action == action), "no {action} in the audit log");
+    }
+}
+
+#[tokio::test]
+async fn inputs_are_validated_before_queueing() {
+    let h = harness(|_| {});
+    assert!(matches!(h.engine.start_run("vote", StartRun::manual(Map::new())).await, Err(EngineError::Invalid(_))));
+    assert!(matches!(h.engine.start_run("ghost", StartRun::manual(Map::new())).await, Err(EngineError::NotFound(_))));
+}
+
+#[tokio::test]
+async fn failing_preflight_blocks_the_run_with_fix_items() {
+    let h = harness(|r| {
+        write(r, "automations/needs/automation.yaml", "name: Needs\ncapabilities: { tools: [definitely-not-installed-xyz] }\n")
+    });
+    let run = h.engine.start_run("needs", StartRun::manual(Map::new())).await.expect("starts");
+    let run = settle(&h.engine, &run.id).await;
+    assert_eq!(run.status, RunStatus::Blocked);
+    assert_eq!(run.closure, Closure::Open);
+    assert!(h.exec.requests().is_empty(), "nothing executes when preflight fails");
+    let items = h.engine.store().list_items(ItemFilter { run_id: Some(run.id), ..Default::default() }).await.expect("items");
+    assert_eq!(items[0].priority, Priority::Required);
+    assert_eq!(items[0].how.as_deref(), Some("brew install definitely-not-installed-xyz"));
+}
+
+#[tokio::test]
+async fn a_failed_run_stays_open_until_a_retry_succeeds() {
+    let h = harness(|_| {});
+    h.exec.push(Err(ExecError::Failed("network down".into())));
+    let first = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    assert_eq!(first.status, RunStatus::Failed);
+    assert_eq!(first.closure, Closure::Open);
+    let items = h.engine.store().list_items(ItemFilter { run_id: Some(first.id.clone()), ..Default::default() }).await.expect("items");
+    assert!(items[0].title.contains("network down"));
+
+    h.exec.push_json(json!({ "summary": "ok" }));
+    let retry = settle(&h.engine, &h.engine.retry_run(&first.id).await.expect("retries").id).await;
+    assert_eq!(retry.status, RunStatus::Succeeded);
+    assert_eq!(retry.trigger, TriggerKind::Retry);
+    assert_eq!(h.engine.store().get_run(&first.id).await.expect("run").closure, Closure::Closed);
+}
+
+#[tokio::test]
+async fn an_agent_reporting_failure_or_breaking_the_contract_fails_the_run() {
+    let h = harness(|_| {});
+    h.exec.push_json(json!({ "summary": "Could not download the RC.", "outcome": "failed" }));
+    let r = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    assert_eq!((r.status, r.error.as_deref()), (RunStatus::Failed, Some("Could not download the RC.")));
+
+    h.exec.push_json(json!({ "action_items": [{ "title": "x", "priority": "urgent" }] }));
+    let r = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    assert!(r.error.as_deref().is_some_and(|e| e.contains("contract")));
+}
+
+#[tokio::test]
+async fn denied_tools_become_an_optional_review_item() {
+    let h = harness(|_| {});
+    h.exec.push(Ok(ExecOutput {
+        structured: Some(json!({"summary": "ok"})),
+        denials: vec!["WebFetch".into(), "WebFetch".into()],
+        ..Default::default()
+    }));
+    let r = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    let items = h.engine.store().list_items(ItemFilter { run_id: Some(r.id), ..Default::default() }).await.expect("items");
+    assert_eq!(items[0].title, "Review tools the agent was denied: WebFetch");
+    assert_eq!(items[0].priority, Priority::Optional);
+}
+
+#[tokio::test]
+async fn cancelling_stops_a_running_run() {
+    let mut h = harness(|_| {});
+    h.exec.delay = Some(Duration::from_secs(30));
+    h.engine = Engine::builder(h._home.path())
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(h.exec.clone())))
+        .notifier(Arc::new(h.notes.clone()))
+        .build()
+        .expect("engine");
+    let run = h.engine.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts");
+    for _ in 0..100 {
+        if !h.exec.requests().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.engine.cancel_run(&run.id).await.expect("cancels");
+    let run = settle(&h.engine, &run.id).await;
+    assert_eq!(run.status, RunStatus::Cancelled);
+    assert!(matches!(h.engine.cancel_run(&run.id).await, Err(EngineError::Conflict(_))));
+}
+
+#[tokio::test]
+async fn events_open_cases_follow_up_and_close() {
+    let h = harness(|r| {
+        write(r, "automations/thread/poll.sh", "#!/bin/sh\ncat \"$(dirname \"$0\")/events.jsonl\"\n");
+        write(r, "automations/thread/events.jsonl", "{\"id\":\"old\",\"title\":\"[VOTE] 0.9\"}\n");
+        write(
+            r,
+            "automations/thread/automation.yaml",
+            "name: Thread\ntrigger:\n  type: event\n  source: { type: command, command: [sh, ./poll.sh] }\n  match: { title: '^\\[VOTE\\]' }\n  closes_case: { title: '^\\[RESULT\\]' }\n",
+        );
+    });
+    let e = &h.engine;
+    // The first poll only seeds: historical events do not start runs.
+    assert!(e.poll("thread").await.expect("polls").is_empty());
+    assert_eq!(e.store().trigger_state("thread").await.expect("state").last_error, None);
+
+    write(
+        h._home.path(),
+        "automations/thread/events.jsonl",
+        "{\"id\":\"old\",\"title\":\"[VOTE] 0.9\"}\n{\"id\":\"m1\",\"title\":\"[VOTE] 1.0\",\"url\":\"https://lists/m1\"}\n{\"id\":\"m2\",\"title\":\"[DISCUSS] other\"}\n",
+    );
+    let runs = e.poll("thread").await.expect("polls");
+    assert_eq!(runs.len(), 1, "only the new matching event runs");
+    let first = settle(e, &runs[0].id).await;
+    assert_eq!(first.trigger, TriggerKind::Event);
+    let case = e.store().get_case(first.case_id.as_deref().expect("case")).await.expect("case");
+    assert_eq!((case.title.as_str(), case.url.as_deref()), ("[VOTE] 1.0", Some("https://lists/m1")));
+
+    let follow =
+        e.handle_event("thread", json!({"id": "m3", "case": "m1", "title": "Re: [VOTE] 1.0"})).await.expect("routes").expect("runs");
+    let follow = settle(e, &follow.id).await;
+    assert_eq!(follow.trigger, TriggerKind::FollowUp);
+    assert_eq!(follow.case_id, first.case_id);
+    let requests = h.exec.requests();
+    let prompt = &requests.last().expect("request").prompt;
+    assert!(prompt.contains("Earlier runs on this case"), "{prompt}");
+
+    assert!(e.handle_event("thread", json!({"id": "m4", "case": "m1", "title": "[RESULT] [VOTE] 1.0"})).await.expect("routes").is_none());
+    assert_eq!(e.store().get_case(&case.id).await.expect("case").status, CaseStatus::Closed);
+    assert!(e.handle_event("thread", json!({"id": "m5", "case": "m1", "title": "late reply"})).await.expect("routes").is_none());
+}
+
+#[tokio::test]
+async fn captured_items_are_triaged_without_overriding_the_owner() {
+    let h = harness(|_| {});
+    h.exec.push_json(json!({ "title": "Tell Sam the brief is ready", "priority": "required", "owner": "me", "tags": ["launch"], "how": "1. Message Sam", "rationale": "Deadline.", "confidence": 0.8 }));
+    let item = h.engine.capture_item("tell sam brief ready\nbefore friday").await.expect("captures");
+    assert_eq!(item.triage.state, TriageState::Pending);
+    assert_eq!(item.detail, "before friday");
+    let mut done = item.clone();
+    for _ in 0..200 {
+        done = h.engine.store().get_item(&item.id).await.expect("item");
+        if done.triage.state != TriageState::Pending {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(done.triage.state, TriageState::Done);
+    assert_eq!(done.title, "Tell Sam the brief is ready");
+    assert_eq!(done.priority, Priority::Required);
+    assert_eq!(done.how.as_deref(), Some("1. Message Sam"));
+    let req = h.exec.requests().last().cloned().expect("request");
+    assert!(req.no_tools && req.prompt.contains("tell sam brief ready"));
+
+    // Manual items with no triage stay as entered.
+    let manual = h
+        .engine
+        .create_item(NewItem { title: "Book travel".into(), priority: Some(Priority::Optional), ..Default::default() })
+        .await
+        .expect("creates");
+    assert_eq!(manual.triage.state, TriageState::None);
+    assert!(matches!(h.engine.create_item(NewItem::default()).await, Err(EngineError::Invalid(_))));
+}
+
+#[tokio::test]
+async fn schedules_start_counting_when_first_seen_and_pauses_hold_them() {
+    let h = harness(|r| write(r, "automations/daily/automation.yaml", "name: Daily\ntrigger: { type: schedule, cron: '* * * * *' }\n"));
+    let e = &h.engine;
+    e.tick().await;
+    let st = e.store().trigger_state("daily").await.expect("state");
+    assert!(st.last_fired_at.is_some(), "the first tick records a starting point");
+    assert!(e.store().list_runs(Default::default()).await.expect("runs").is_empty());
+    e.set_paused("daily", true).await.expect("pauses");
+    assert!(e.store().trigger_state("daily").await.expect("state").paused);
+    e.set_paused_all(true).await.expect("pauses all");
+    assert!(e.overview().await.expect("overview").paused_all);
+}
+
+#[tokio::test]
+async fn interrupted_runs_are_recovered_as_failed_and_open() {
+    let h = harness(|_| {});
+    let mut r = h.engine.store().list_runs(Default::default()).await.expect("runs");
+    assert!(r.is_empty());
+    let run = hangar_core::model::Run {
+        id: hangar_core::model::new_id(),
+        automation_id: "vote".into(),
+        case_id: None,
+        trigger: TriggerKind::Manual,
+        title: "t".into(),
+        status: RunStatus::Running,
+        closure: Closure::Open,
+        summary: None,
+        error: None,
+        inputs: json!({}),
+        event: None,
+        findings: vec![],
+        cost_usd: None,
+        created_at: chrono::Utc::now(),
+        started_at: None,
+        finished_at: None,
+    };
+    h.engine.store().save_run(run.clone()).await.expect("save");
+    assert_eq!(h.engine.recover().await.expect("recovers"), 1);
+    r = h.engine.store().list_runs(Default::default()).await.expect("runs");
+    assert_eq!((r[0].status, r[0].closure), (RunStatus::Failed, Closure::Open));
+}

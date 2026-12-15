@@ -1,0 +1,221 @@
+// Runs: every execution of an automation, its result, what it produced, and
+// the full transcript. Cases (threads of related runs) open from here too.
+
+import { api, post } from "../api.js";
+import {
+  html, raw, v, row, tabs, dhead, head, card, btn, empty, alert, skelRows, skelDetail, tbl, code, pill, lnk, label, meta,
+  runRing, runPill, closurePill, pri, own, itemStatus,
+} from "../components.js";
+import { layout, load, patch, hashFor, ago, at, toast } from "../page.js";
+import { onChange } from "../live.js";
+import { setCrumbs } from "../shell.js";
+import { fmtDuration, usd } from "../utils.js";
+import { md } from "../md.js";
+
+const FILTERS = [
+  ["All", "all", ""],
+  ["Active", "active", "status=queued,running"],
+  ["Needs attention", "open", "closure=open&status=succeeded,failed,blocked,cancelled"],
+  ["Failed", "failed", "status=failed,blocked"],
+];
+
+export async function renderRuns(host, params) {
+  const { list, detail, select: selectPane } = layout(host, "split");
+  let p = params;
+  let runs = [];
+  let stopTranscript = null;
+  const filter = () => FILTERS.find((f) => f[1] === (p.query.get("show") || "all")) || FILTERS[0];
+
+  list.innerHTML = v(html`<div class="list-top"></div><div class="rows"></div>`);
+  const top = list.querySelector(".list-top");
+  const rowsEl = list.querySelector(".rows");
+
+  async function refresh() {
+    const q = new URLSearchParams(filter()[2]);
+    if (p.query.get("automation")) q.set("automation", p.query.get("automation"));
+    q.set("limit", "300");
+    runs = await api(`/runs?${q}`);
+    patch(top, tabs(FILTERS.map(([l, key]) => [l, null, key]), filter()[1], "", { hrefFor: (key) => hashFor("#/runs", { show: key, automation: p.query.get("automation") || "" }) }));
+    if (!runs.length) {
+      patch(rowsEl, empty("No runs here.", "Start one from an automation's page.", { icon: "runs" }));
+      return;
+    }
+    patch(rowsEl, runs.map((r) => row(runRing(r.status), html`<a href="${hashFor(`#/runs/${r.id}`, p.query)}">${r.title}</a>`, ago(r.created_at),
+      meta([label(r.status), r.automation_id, label(r.trigger), r.status !== "queued" && r.status !== "running" && r.closure !== "closed" ? label(r.closure) : ""]), { on: r.id === p.id, id: r.id })));
+  }
+
+  rowsEl.addEventListener("click", (e) => {
+    const r = e.target.closest(".row");
+    if (r && !e.target.closest("a")) location.hash = hashFor(`#/runs/${r.dataset.id}`, p.query);
+  });
+
+  async function showDetail() {
+    if (stopTranscript) { stopTranscript(); stopTranscript = null; }
+    selectPane(!!p.id);
+    if (!p.id) {
+      detail.innerHTML = v(empty("Select a run", "Its summary, findings, action items, drafts and transcript are shown here.", { icon: "runs" }));
+      return;
+    }
+    const r = await load(detail, () => api(`/runs/${p.id}`), { skel: skelDetail(3), what: "this run" });
+    if (!r) return;
+    renderRun(detail, r, { back: { href: hashFor("#/runs", p.query), label: "Runs" } });
+    stopTranscript = streamTranscript(detail.querySelector("#tx"), r.id);
+  }
+
+  rowsEl.innerHTML = v(skelRows(6));
+  await load(rowsEl, refresh, { what: "runs" });
+  await showDetail();
+  const stop = onChange(["run", "item", "draft"], async (c) => {
+    await refresh();
+    if (p.id && c && (c.id === p.id || c.kind !== "run")) {
+      try {
+        const r = await api(`/runs/${p.id}`);
+        const open = [...detail.querySelectorAll("details[open]")].map((d) => d.id);
+        const tx = detail.querySelector("#tx");
+        renderRun(detail, r, { back: { href: hashFor("#/runs", p.query), label: "Runs" }, keepTranscript: tx });
+        open.forEach((id) => { const d = detail.querySelector(`#${id}`); if (d) d.open = true; });
+      } catch { /* gone */ }
+    }
+  }, 400);
+  return {
+    async update(next) {
+      p = next;
+      await refresh();
+      await showDetail();
+    },
+    teardown() { stop(); if (stopTranscript) stopTranscript(); },
+  };
+}
+
+/** The run detail, shared by the runs page and deep links. */
+function renderRun(el, r, { back, keepTranscript = null }) {
+  setCrumbs(["Work", { label: "Runs", href: "#/runs" }, r.title]);
+  const active = r.active;
+  const facts = [
+    lnk(r.automation_id, `#/automations/${r.automation_id}`),
+    `${label(r.trigger)} run`,
+    html`started ${ago(r.created_at, " ago")}`,
+    r.started_at ? `took ${fmtDuration(r.started_at, r.finished_at)}` : "",
+    r.cost_usd != null ? usd(r.cost_usd) : "",
+  ];
+  const items = r.items.map((i) => ({ cells: [pri(i.priority), lnk(i.title, `#/items/${i.id}`), own(i.owner), itemStatus(i.status)], href: `#/items/${i.id}` }));
+  const drafts = r.drafts.map((d) => ({ cells: [d.subject || d.action, d.action, pill(label(d.status), d.status === "pending" ? "warn" : d.status === "sent" ? "ok" : d.status === "failed" ? "bad" : ""), d.outcome || ""], href: `#/inbox/${d.id}` }));
+  const findings = r.findings.map((f) => [pill(f.severity, f.severity === "blocker" ? "bad" : f.severity === "issue" ? "warn" : ""), f.title, f.detail || ""]);
+  el.innerHTML = v(html`
+    ${dhead(html`${runPill(r.status)}${r.status !== "queued" && r.status !== "running" ? closurePill(r.closure) : ""}`,
+      html`${active ? btn("Cancel", { icon: "x", data: { cancel: "1" } }) : btn("Retry", { icon: "refresh", data: { retry: "1" } })}`, back)}
+    ${head(r.title, facts)}
+    ${r.error ? alert(r.status === "blocked" ? "Blocked before it started." : "The run failed.", r.error, r.status === "blocked" ? "warn" : "bad") : ""}
+    ${r.summary ? card({ icon: "info", title: "Summary", body: html`<div class="md">${md(r.summary)}</div>` }) : active ? card({ title: "Summary", body: html`<div class="empty-line">Running… the transcript below updates live.</div>` }) : ""}
+    ${r.case ? card({ icon: "case", title: "Case", aside: r.case.title, right: html`${pill(r.case.status, r.case.status === "active" ? "info" : "")}${lnk("open the case", `#/cases/${r.case.id}`)}` }) : ""}
+    ${findings.length ? card({ icon: "alert", title: "Findings", tag: findings.length, body: tbl(["Severity", "Finding", "Detail"], findings) }) : ""}
+    ${card({ icon: "todo", title: "Action items", tag: items.length || "", body: items.length ? tbl(["Priority", "Item", "Owner", "Status"], items) : html`<div class="empty-line">No action items.</div>`, note: r.closure === "open" && !active ? "The run stays open until every required item is done or dropped." : "" })}
+    ${drafts.length ? card({ icon: "send", title: "Drafts", tag: drafts.length, body: tbl(["Draft", "Action", "Status", "Outcome"], drafts) }) : ""}
+    ${(Object.keys(r.inputs || {}).length || r.event) ? card({ title: "Inputs and event", body: html`<div class="pad">${code(JSON.stringify({ inputs: r.inputs, event: r.event ?? undefined }, null, 2), { lang: "json" })}</div>` }) : ""}
+    <details class="card fold" id="prompt-fold"><summary class="h">${raw('<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>')}<b>Prompt sent</b><span class="muted">the task and the appended system prompt</span></summary><div class="pad" id="prompt-body"><span class="muted">Loading…</span></div></details>
+    ${card({ icon: "terminal", title: "Transcript", aside: active ? "live" : "", body: html`<div class="tx" id="tx-slot"></div>` })}`);
+  const slot = el.querySelector("#tx-slot");
+  if (keepTranscript) slot.replaceWith(keepTranscript);
+  else { slot.id = "tx"; }
+  el.querySelector("#prompt-fold").addEventListener("toggle", async (e) => {
+    if (!e.target.open) return;
+    const pr = await api(`/runs/${r.id}/prompt`).catch(() => null);
+    el.querySelector("#prompt-body").innerHTML = v(pr && pr.prompt ? html`<div class="stack">${code(pr.prompt, { lang: "text" })}${code(pr.system_prompt || "", { lang: "text" })}<span class="muted">Workspace: <span class="mono">${pr.workspace}</span></span></div>` : html`<span class="muted">No prompt was recorded (the run never reached its executor).</span>`);
+  });
+  el.querySelector("[data-cancel]")?.addEventListener("click", async () => {
+    try { await post(`/runs/${r.id}/cancel`); toast("Cancelling", "info"); } catch (e) { toast(e.message, "bad"); }
+  });
+  el.querySelector("[data-retry]")?.addEventListener("click", async () => {
+    try { const n = await post(`/runs/${r.id}/retry`); toast("Retrying", "info", { href: `#/runs/${n.id}`, label: "Open" }); } catch (e) { toast(e.message, "bad"); }
+  });
+}
+
+// ---- transcript -------------------------------------------------------------------
+
+const NOISE = new Set(["hook_started", "hook_response", "commands_changed", "status"]);
+const clip = (s, n = 600) => (s.length > n ? html`${s.slice(0, n)}<span class="clip">… (${s.length - n} more characters)</span>` : s);
+
+function toolSummary(name, input = {}) {
+  const pick = input.command || input.file_path || input.path || input.pattern || input.url || input.skill || input.query || input.description;
+  return pick ? `${name}: ${pick}` : name;
+}
+
+/** One transcript line as `[kind, class, text, mono]`, or null to skip it. */
+function describe(line) {
+  if (typeof line === "string") return ["output", "", line, true];
+  const t = line.type;
+  if (t === "system") {
+    if (NOISE.has(line.subtype)) return null;
+    if (line.subtype === "init") return ["start", "", `${line.model || "Claude"} · ${(line.tools || []).length} tools available`, false];
+    return null;
+  }
+  if (t === "assistant") {
+    const parts = (line.message?.content || []).map((c) => {
+      if (c.type === "text") return ["Claude", "", c.text, false];
+      if (c.type === "tool_use") return ["tool", "tool", toolSummary(c.name, c.input), true];
+      if (c.type === "thinking") return null;
+      return null;
+    }).filter(Boolean);
+    return parts.length ? parts : null;
+  }
+  if (t === "user") {
+    const parts = (line.message?.content || []).filter((c) => c.type === "tool_result").map((c) => {
+      const text = typeof c.content === "string" ? c.content : (c.content || []).map((x) => x.text || "").join("\n");
+      return [c.is_error ? "error" : "result", c.is_error ? "err" : "res", text, true];
+    });
+    return parts.length ? parts : null;
+  }
+  if (t === "result") return ["done", line.is_error ? "err" : "res", `${label(line.subtype || "")}${line.num_turns ? ` · ${line.num_turns} turns` : ""}${line.total_cost_usd != null ? ` · ${usd(line.total_cost_usd)}` : ""}${(line.permission_denials || []).length ? ` · ${line.permission_denials.length} tool call(s) denied` : ""}`, false];
+  if (t === "rate_limit_event") return null;
+  return ["event", "", JSON.stringify(line).slice(0, 300), true];
+}
+
+function lineHtml(line) {
+  const d = describe(line);
+  if (!d) return "";
+  const rows = Array.isArray(d[0]) ? d : [d];
+  return rows.map(([k, c, text, mono]) => v(html`<div class="ln"><span class="k ${c}">${k}</span><span class="v${mono ? " mono" : ""}">${clip(String(text))}</span></div>`)).join("");
+}
+
+/** Load the transcript and keep appending as the run writes it. */
+function streamTranscript(el, runId) {
+  if (!el) return () => {};
+  let next = 0;
+  let busy = false;
+  const pull = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const t = await api(`/runs/${runId}/transcript?from=${next}`);
+      if (next === 0 && !t.lines.length) el.innerHTML = v(html`<div class="empty-line">Nothing yet.</div>`);
+      if (t.lines.length) {
+        if (next === 0) el.innerHTML = "";
+        el.insertAdjacentHTML("beforeend", t.lines.map(lineHtml).join(""));
+      }
+      next = t.next;
+    } catch { /* try again on the next change */ }
+    busy = false;
+  };
+  pull();
+  return onChange(["transcript", "run"], (c) => { if (!c || !c.id || c.id === runId) pull(); }, 300);
+}
+
+// ---- cases --------------------------------------------------------------------------
+
+export async function renderCase(host, params) {
+  const { detail } = layout(host, "canvas");
+  const draw = async () => {
+    const c = await load(detail, () => api(`/cases/${params.id}`), { skel: skelDetail(2), what: "this case" });
+    if (!c) return;
+    setCrumbs(["Work", { label: "Runs", href: "#/runs" }, c.title]);
+    const runs = c.runs.map((r) => ({ cells: [runPill(r.status), lnk(r.title, `#/runs/${r.id}`), label(r.trigger), at(r.created_at), r.summary || r.error || ""], href: `#/runs/${r.id}` }));
+    const items = c.items.map((i) => ({ cells: [pri(i.priority), lnk(i.title, `#/items/${i.id}`), own(i.owner), itemStatus(i.status)], href: `#/items/${i.id}` }));
+    detail.innerHTML = v(html`
+      ${head(c.title, [pill(c.status, c.status === "active" ? "info" : ""), lnk(c.automation_id, `#/automations/${c.automation_id}`), c.url ? lnk("source", c.url) : "", html`opened ${ago(c.created_at, " ago")}`], "A case follows one thread (a mailing-list thread, a PR) across runs: each follow-up run sees what earlier runs did.")}
+      ${card({ icon: "runs", title: "Runs", tag: runs.length, body: tbl(["Status", "Run", "Trigger", "Started", "Summary"], runs) })}
+      ${card({ icon: "todo", title: "Action items", tag: items.length || "", body: items.length ? tbl(["Priority", "Item", "Owner", "Status"], items) : html`<div class="empty-line">None.</div>` })}`);
+  };
+  await draw();
+  return onChange(["case", "run", "item"], draw, 500);
+}
+

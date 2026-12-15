@@ -1,0 +1,560 @@
+//! Load a Hangar home into memory, validate it and resolve links.
+//!
+//! Loading never fails as a whole: a definition that cannot be read or parsed is
+//! left out and reported as a [`Problem`], so one broken file never hides the
+//! rest. A missing home directory loads as an empty registry.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::enums::AccessLevel;
+use crate::layout::{self, Layout};
+use crate::slug;
+use crate::spec::action::ActionsFile;
+use crate::spec::connector::ConnectorsFile;
+use crate::spec::doc::Scope;
+use crate::spec::{ActionSpec, AutomationSpec, ConnectorSpec, Doc, DocKind, KnowledgeSpec, Settings};
+use crate::yaml;
+
+/// Something wrong with a definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Problem {
+    /// The file, relative to the home.
+    pub file: String,
+    /// The kind of definition (`automation`, `skill`, …), when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<&'static str>,
+    /// Its id, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub message: String,
+}
+
+/// A loaded automation and the documents it owns.
+#[derive(Debug, Clone)]
+pub struct Automation {
+    pub id: String,
+    pub dir: PathBuf,
+    pub spec: AutomationSpec,
+    pub local_skills: BTreeMap<String, Doc>,
+    pub local_guidelines: BTreeMap<String, Doc>,
+    /// The runbook file's text, when `runbook:` names one that exists.
+    pub runbook: Option<String>,
+}
+
+/// A loaded knowledge pack.
+#[derive(Debug, Clone)]
+pub struct Knowledge {
+    pub id: String,
+    pub dir: PathBuf,
+    pub spec: KnowledgeSpec,
+}
+
+/// One connector as granted to an automation.
+#[derive(Debug, Clone)]
+pub struct ConnectorGrant<'a> {
+    pub id: &'a str,
+    pub level: AccessLevel,
+    pub spec: Option<&'a ConnectorSpec>,
+    pub tools: BTreeSet<String>,
+}
+
+/// An automation with every link followed.
+#[derive(Debug)]
+pub struct Resolved<'a> {
+    pub automation: &'a Automation,
+    /// Local skills first, then the global ones it lists.
+    pub skills: Vec<&'a Doc>,
+    pub guidelines: Vec<&'a Doc>,
+    pub knowledge: Vec<&'a Knowledge>,
+    pub connectors: Vec<ConnectorGrant<'a>>,
+    /// Links that point nowhere (`skill:x`, `knowledge:y`, …).
+    pub missing: Vec<String>,
+}
+
+/// Every definition in one home.
+#[derive(Debug, Clone)]
+pub struct Registry {
+    pub layout: Layout,
+    pub settings: Settings,
+    pub automations: BTreeMap<String, Automation>,
+    pub skills: BTreeMap<String, Doc>,
+    pub guidelines: BTreeMap<String, Doc>,
+    pub knowledge: BTreeMap<String, Knowledge>,
+    pub connectors: BTreeMap<String, ConnectorSpec>,
+    pub actions: BTreeMap<String, ActionSpec>,
+    pub problems: Vec<Problem>,
+    /// Changes whenever a definition file changes; see [`fingerprint`].
+    pub fingerprint: u64,
+}
+
+impl Registry {
+    /// Load the home at `root`.
+    pub fn load(root: impl Into<PathBuf>) -> Registry {
+        let layout = Layout::new(root);
+        let mut l = Loader { layout: layout.clone(), problems: Vec::new() };
+        let settings = l.settings();
+        let connectors = l.map_file::<ConnectorsFile, _>(&layout.connectors(), "connector", |c: &ConnectorSpec| c.validate());
+        let actions = l.map_file::<ActionsFile, _>(&layout.actions(), "action", |a: &ActionSpec| a.validate());
+        let skills = l.skills(&layout.skills(), Scope::Global);
+        let guidelines = l.guidelines(&layout.guidelines(), Scope::Global);
+        let knowledge = l.knowledge();
+        let automations = l.automations();
+        let mut reg = Registry {
+            fingerprint: fingerprint(layout.root()),
+            layout,
+            settings,
+            automations,
+            skills,
+            guidelines,
+            knowledge,
+            connectors,
+            actions,
+            problems: l.problems,
+        };
+        reg.check_links();
+        reg
+    }
+
+    /// Follow an automation's links.
+    pub fn resolve(&self, id: &str) -> Option<Resolved<'_>> {
+        let automation = self.automations.get(id)?;
+        let spec = &automation.spec;
+        let mut missing = Vec::new();
+
+        let mut skills: Vec<&Doc> = automation.local_skills.values().collect();
+        for sid in &spec.skills {
+            if automation.local_skills.contains_key(sid) {
+                continue;
+            }
+            match self.skills.get(sid) {
+                Some(d) => skills.push(d),
+                None => missing.push(format!("skill:{sid}")),
+            }
+        }
+        let mut guidelines: Vec<&Doc> = automation.local_guidelines.values().collect();
+        for gid in &spec.guidelines {
+            if automation.local_guidelines.contains_key(gid) {
+                continue;
+            }
+            match self.guidelines.get(gid) {
+                Some(d) => guidelines.push(d),
+                None => missing.push(format!("guideline:{gid}")),
+            }
+        }
+        let mut knowledge = Vec::new();
+        for kid in &spec.knowledge {
+            match self.knowledge.get(kid) {
+                Some(k) => knowledge.push(k),
+                None => missing.push(format!("knowledge:{kid}")),
+            }
+        }
+        let connectors = spec
+            .capabilities
+            .connectors
+            .iter()
+            .map(|(cid, level)| {
+                let c = self.connectors.get(cid);
+                if c.is_none() {
+                    missing.push(format!("connector:{cid}"));
+                }
+                ConnectorGrant { id: cid, level: *level, spec: c, tools: c.map(|c| c.tools_for(*level)).unwrap_or_default() }
+            })
+            .collect();
+        Some(Resolved { automation, skills, guidelines, knowledge, connectors, missing })
+    }
+
+    /// Problems that concern one definition.
+    pub fn problems_for(&self, kind: &str, id: &str) -> Vec<&Problem> {
+        self.problems.iter().filter(|p| p.kind == Some(kind) && p.id.as_deref() == Some(id)).collect()
+    }
+
+    /// Automations that link a global skill, guideline, knowledge pack, connector or action.
+    pub fn used_by(&self, kind: &str, id: &str) -> Vec<&str> {
+        self.automations
+            .values()
+            .filter(|a| {
+                let s = &a.spec;
+                match kind {
+                    "skill" => s.skills.iter().any(|x| x == id) && !a.local_skills.contains_key(id),
+                    "guideline" => s.guidelines.iter().any(|x| x == id) && !a.local_guidelines.contains_key(id),
+                    "knowledge" => s.knowledge.iter().any(|x| x == id),
+                    "connector" => s.capabilities.connectors.contains_key(id),
+                    "action" => s.permissions.actions.contains_key(id),
+                    _ => false,
+                }
+            })
+            .map(|a| a.id.as_str())
+            .collect()
+    }
+
+    fn check_links(&mut self) {
+        let mut found = Vec::new();
+        for a in self.automations.values() {
+            let file = self.layout.relative(&a.dir.join(layout::AUTOMATION_FILE));
+            let mut push = |message: String| {
+                found.push(Problem { file: file.clone(), kind: Some("automation"), id: Some(a.id.clone()), message });
+            };
+            if let Some(r) = self.resolve(&a.id) {
+                for m in &r.missing {
+                    push(format!("links to `{m}`, which does not exist"));
+                }
+                for g in &r.connectors {
+                    if let Some(max) = g.spec.and_then(ConnectorSpec::max_level) {
+                        if g.level > max {
+                            push(format!("asks for `{}` on connector `{}`, which goes up to `{max}`", g.level, g.id));
+                        }
+                    }
+                }
+            }
+            for action in a.spec.permissions.actions.keys() {
+                if !self.actions.contains_key(action) {
+                    push(format!("permissions name action `{action}`, which is not in actions.yaml"));
+                }
+            }
+            if let Some(rb) = &a.spec.runbook {
+                if a.runbook.is_none() {
+                    push(format!("runbook `{rb}` was not found in the automation folder"));
+                }
+            }
+        }
+        self.problems.extend(found);
+    }
+}
+
+struct Loader {
+    layout: Layout,
+    problems: Vec<Problem>,
+}
+
+impl Loader {
+    fn problem(&mut self, path: &Path, kind: Option<&'static str>, id: Option<&str>, message: impl Into<String>) {
+        self.problems.push(Problem { file: self.layout.relative(path), kind, id: id.map(String::from), message: message.into() });
+    }
+
+    fn read(&mut self, path: &Path, kind: Option<&'static str>, id: Option<&str>) -> Option<String> {
+        match std::fs::read_to_string(path) {
+            Ok(t) => Some(t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                self.problem(path, kind, id, format!("cannot read: {e}"));
+                None
+            }
+        }
+    }
+
+    fn settings(&mut self) -> Settings {
+        let path = self.layout.settings();
+        let Some(text) = self.read(&path, Some("settings"), None) else { return Settings::default() };
+        match yaml::from_str::<Option<Settings>>(&text) {
+            Ok(s) => {
+                let s = s.unwrap_or_default();
+                for m in s.validate() {
+                    self.problem(&path, Some("settings"), None, m);
+                }
+                s
+            }
+            Err(e) => {
+                self.problem(&path, Some("settings"), None, e.to_string());
+                Settings::default()
+            }
+        }
+    }
+
+    /// A file holding `id → spec`. Bad ids and invalid entries are dropped and reported.
+    fn map_file<F, T>(&mut self, path: &Path, kind: &'static str, validate: impl Fn(&T) -> Vec<String>) -> BTreeMap<String, T>
+    where
+        F: serde::de::DeserializeOwned + IntoIterator<Item = (String, T)>,
+    {
+        let Some(text) = self.read(path, Some(kind), None) else { return BTreeMap::new() };
+        let parsed = match yaml::from_str::<Option<F>>(&text) {
+            Ok(m) => m,
+            Err(e) => {
+                self.problem(path, Some(kind), None, yaml_hint(&e.to_string()));
+                return BTreeMap::new();
+            }
+        };
+        let mut out = BTreeMap::new();
+        for (id, spec) in parsed.into_iter().flatten() {
+            if let Err(e) = slug::validate(&id) {
+                self.problem(path, Some(kind), Some(&id), e);
+                continue;
+            }
+            let problems = validate(&spec);
+            if problems.is_empty() {
+                out.insert(id, spec);
+            } else {
+                for m in problems {
+                    self.problem(path, Some(kind), Some(&id), m);
+                }
+            }
+        }
+        out
+    }
+
+    fn skills(&mut self, dir: &Path, scope: Scope) -> BTreeMap<String, Doc> {
+        let mut out = BTreeMap::new();
+        for (id, sub) in self.subdirs(dir, "skill") {
+            let path = sub.join(layout::SKILL_FILE);
+            let Some(text) = self.read(&path, Some("skill"), Some(&id)) else {
+                self.problem(&sub, Some("skill"), Some(&id), format!("has no {}", layout::SKILL_FILE));
+                continue;
+            };
+            match Doc::parse(&id, DocKind::Skill, scope.clone(), path.clone(), &text) {
+                Ok(d) => {
+                    out.insert(id, d);
+                }
+                Err(e) => self.problem(&path, Some("skill"), Some(&id), e),
+            }
+        }
+        out
+    }
+
+    fn guidelines(&mut self, dir: &Path, scope: Scope) -> BTreeMap<String, Doc> {
+        let mut out = BTreeMap::new();
+        for path in self.entries(dir).into_iter().filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "md")) {
+            let id = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Err(e) = slug::validate(&id) {
+                self.problem(&path, Some("guideline"), None, e);
+                continue;
+            }
+            let Some(text) = self.read(&path, Some("guideline"), Some(&id)) else { continue };
+            match Doc::parse(&id, DocKind::Guideline, scope.clone(), path.clone(), &text) {
+                Ok(d) => {
+                    out.insert(id, d);
+                }
+                Err(e) => self.problem(&path, Some("guideline"), Some(&id), e),
+            }
+        }
+        out
+    }
+
+    fn knowledge(&mut self) -> BTreeMap<String, Knowledge> {
+        let mut out = BTreeMap::new();
+        for (id, dir) in self.subdirs(&self.layout.knowledge(), "knowledge") {
+            let path = dir.join(layout::KNOWLEDGE_FILE);
+            let Some(text) = self.read(&path, Some("knowledge"), Some(&id)) else {
+                self.problem(&dir, Some("knowledge"), Some(&id), format!("has no {}", layout::KNOWLEDGE_FILE));
+                continue;
+            };
+            match yaml::from_str::<KnowledgeSpec>(&text) {
+                Ok(spec) => {
+                    let problems = spec.validate();
+                    if problems.is_empty() {
+                        out.insert(id.clone(), Knowledge { id, dir, spec });
+                    } else {
+                        for m in problems {
+                            self.problem(&path, Some("knowledge"), Some(&id), m);
+                        }
+                    }
+                }
+                Err(e) => self.problem(&path, Some("knowledge"), Some(&id), yaml_hint(&e.to_string())),
+            }
+        }
+        out
+    }
+
+    fn automations(&mut self) -> BTreeMap<String, Automation> {
+        let mut out = BTreeMap::new();
+        for (id, dir) in self.subdirs(&self.layout.automations(), "automation") {
+            let path = dir.join(layout::AUTOMATION_FILE);
+            let Some(text) = self.read(&path, Some("automation"), Some(&id)) else {
+                self.problem(&dir, Some("automation"), Some(&id), format!("has no {}", layout::AUTOMATION_FILE));
+                continue;
+            };
+            let spec = match yaml::from_str::<AutomationSpec>(&text) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.problem(&path, Some("automation"), Some(&id), yaml_hint(&e.to_string()));
+                    continue;
+                }
+            };
+            let problems = spec.validate();
+            if !problems.is_empty() {
+                for m in problems {
+                    self.problem(&path, Some("automation"), Some(&id), m);
+                }
+                continue;
+            }
+            let local = Scope::Local { automation: id.clone() };
+            let local_skills = self.skills(&dir.join(layout::SKILLS_DIR), local.clone());
+            let local_guidelines = self.guidelines(&dir.join(layout::GUIDELINES_DIR), local);
+            let runbook = spec.runbook.as_deref().and_then(|rb| std::fs::read_to_string(dir.join(rb)).ok());
+            out.insert(id.clone(), Automation { id, dir, spec, local_skills, local_guidelines, runbook });
+        }
+        out
+    }
+
+    /// Sorted directory entries; a missing directory is empty.
+    fn entries(&mut self, dir: &Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = match std::fs::read_dir(dir) {
+            Ok(rd) => rd.filter_map(Result::ok).map(|e| e.path()).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                self.problem(dir, None, None, format!("cannot list: {e}"));
+                Vec::new()
+            }
+        };
+        out.retain(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')));
+        out.sort();
+        out
+    }
+
+    /// Subdirectories named by valid ids.
+    fn subdirs(&mut self, dir: &Path, kind: &'static str) -> Vec<(String, PathBuf)> {
+        let mut out = Vec::new();
+        for p in self.entries(dir).into_iter().filter(|p| p.is_dir()) {
+            let id = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match slug::validate(&id) {
+                Ok(()) => out.push((id, p)),
+                Err(e) => self.problem(&p, Some(kind), None, e),
+            }
+        }
+        out
+    }
+}
+
+/// Add a fix to YAML errors whose cause is not obvious from the parser's message.
+fn yaml_hint(message: &str) -> String {
+    if message.contains("mapping values are not allowed") {
+        format!("{message} (a value containing \": \" must be quoted, or written as a `>` or `|` block)")
+    } else {
+        message.to_string()
+    }
+}
+
+/// A fingerprint of every definition file (path, size, modification time).
+/// Runtime directories and hidden entries are ignored.
+pub fn fingerprint(root: &Path) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut files = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.filter_map(Result::ok) {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || (dir == root && layout::RUNTIME_DIRS.contains(&name.as_str())) {
+                continue;
+            }
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.is_dir() {
+                stack.push(path);
+            } else {
+                let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                files.push((path, meta.len(), mtime));
+            }
+        }
+    }
+    files.sort();
+    files.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn write(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().expect("has parent")).expect("mkdir");
+        fs::write(p, text).expect("write");
+    }
+
+    fn home() -> tempfile::TempDir {
+        let t = tempfile::tempdir().expect("tempdir");
+        let r = t.path();
+        write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [search]\n    draft: [draft]\n");
+        write(r, "actions.yaml", "reply:\n  name: Reply\n  type: manual\n");
+        write(r, "skills/verify/SKILL.md", "---\nname: Verify\ndescription: Check sigs.\n---\nSteps.");
+        write(r, "guidelines/voice.md", "# Voice\n\nBe direct.");
+        write(r, "knowledge/repo/knowledge.yaml", "name: Repo\nsources: [{ type: dir, path: /tmp }]\n");
+        write(
+            r,
+            "automations/vote/automation.yaml",
+            "name: Vote\nskills: [verify]\nguidelines: [voice]\nknowledge: [repo]\ncapabilities: { connectors: { gmail: draft } }\npermissions: { reply: approve }\nrunbook: runbook.md\n",
+        );
+        write(r, "automations/vote/runbook.md", "Do the thing.");
+        write(r, "automations/vote/skills/local-one/SKILL.md", "# Local\n\nOnly here.");
+        write(r, "automations/vote/guidelines/vote-format.md", "# Format\n\n+1 (non-binding).");
+        t
+    }
+
+    #[test]
+    fn a_clean_home_loads_without_problems() {
+        let t = home();
+        let reg = Registry::load(t.path());
+        assert!(reg.problems.is_empty(), "{:#?}", reg.problems);
+        let a = &reg.automations["vote"];
+        assert_eq!(a.runbook.as_deref(), Some("Do the thing."));
+        let r = reg.resolve("vote").expect("resolves");
+        assert_eq!(r.skills.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["local-one", "verify"]);
+        assert!(r.skills[0].is_local() && !r.skills[1].is_local());
+        assert_eq!(r.guidelines.len(), 2);
+        assert_eq!(r.knowledge[0].id, "repo");
+        assert_eq!(r.connectors[0].tools, BTreeSet::from(["search".into(), "draft".into()]));
+        assert!(r.missing.is_empty());
+        assert_eq!(reg.used_by("skill", "verify"), ["vote"]);
+        assert_eq!(reg.used_by("connector", "gmail"), ["vote"]);
+    }
+
+    #[test]
+    fn a_missing_home_is_empty_not_an_error() {
+        let reg = Registry::load("/nonexistent/hangar-home");
+        assert!(reg.automations.is_empty() && reg.problems.is_empty());
+        assert_eq!(reg.settings, Settings::default());
+    }
+
+    #[test]
+    fn broken_definitions_are_reported_and_the_rest_still_loads() {
+        let t = home();
+        let r = t.path();
+        write(r, "automations/broken/automation.yaml", "name: [oops");
+        write(r, "automations/colon/automation.yaml", "name: x\ndescription: see: this\n");
+        write(r, "automations/invalid/automation.yaml", "name: x\ntrigger: { type: schedule, cron: never }");
+        write(r, "automations/Bad Name/automation.yaml", "name: x");
+        fs::create_dir_all(r.join("automations/empty")).expect("mkdir");
+        write(r, "skills/nofile/README.md", "x");
+        let reg = Registry::load(r);
+        assert!(reg.automations.contains_key("vote"));
+        assert_eq!(reg.automations.len(), 1);
+        assert!(reg.problems_for("automation", "colon")[0].message.contains("must be quoted"));
+        for id in ["broken", "invalid", "empty", "colon"] {
+            assert!(!reg.problems_for("automation", id).is_empty(), "{id}: {:#?}", reg.problems);
+        }
+        assert!(reg.problems.iter().any(|p| p.file.contains("Bad Name")));
+        assert!(!reg.problems_for("skill", "nofile").is_empty());
+    }
+
+    #[test]
+    fn dangling_links_and_excess_levels_are_reported() {
+        let t = home();
+        write(
+            t.path(),
+            "automations/vote/automation.yaml",
+            "name: Vote\nskills: [ghost]\nknowledge: [nope]\ncapabilities: { connectors: { gmail: write, slack: read } }\npermissions: { tweet: auto }\nrunbook: missing.md\n",
+        );
+        let reg = Registry::load(t.path());
+        let msgs: Vec<_> = reg.problems_for("automation", "vote").iter().map(|p| p.message.clone()).collect();
+        for needle in ["skill:ghost", "knowledge:nope", "connector:slack", "goes up to `draft`", "tweet", "missing.md"] {
+            assert!(msgs.iter().any(|m| m.contains(needle)), "missing {needle}: {msgs:#?}");
+        }
+        // Still loaded: links are reported, not fatal.
+        assert!(reg.automations.contains_key("vote"));
+    }
+
+    #[test]
+    fn fingerprint_changes_with_definitions_but_not_runtime_data() {
+        let t = home();
+        let before = fingerprint(t.path());
+        write(t.path(), "runs/r1/transcript.jsonl", "{}");
+        write(t.path(), "state/hangar.db", "x");
+        assert_eq!(before, fingerprint(t.path()));
+        write(t.path(), "guidelines/new.md", "# New");
+        assert_ne!(before, fingerprint(t.path()));
+    }
+}

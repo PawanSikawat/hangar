@@ -1,0 +1,42 @@
+# --- User content never belongs in this repo -------------------------------
+# Hangar is local-first: automations, configs, knowledge, runs, cases,
+# action items and audit logs live in the local data directory, not here.
+/data/
+/runs/
+/state/
+/local/
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+
+# --- Secrets ----------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+credentials*.json
+token*.json
+.claude/settings.local.json
+
+# --- OS / editors -------------------------------------------------------------
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# --- Build / tooling ----------------------------------------------------------
+/target/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+node_modules/
+dist/
+build/
+*.log

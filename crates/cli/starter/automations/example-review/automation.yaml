@@ -1,0 +1,26 @@
+name: Example review
+description: Claude reads a GitHub PR and drafts review questions for you to approve.
+tags: [example, github]
+trigger: { type: manual }
+executor: { type: claude, effort: medium, max_budget_usd: 2 }
+timeout_secs: 1800
+inputs:
+  - { name: pr, required: true, description: PR URL or owner/repo#number }
+steps:
+  - title: Read the PR
+    instructions: Use `gh pr view` and `gh pr diff` for the PR in the `pr` input.
+  - title: Review
+    instructions: Look for correctness problems first, then missing tests. Use the summarize-thread skill for long discussions.
+  - title: Draft
+    instructions: Propose review questions as one `github-comment` draft whose target is the PR.
+skills: [summarize-thread]
+knowledge: [example-notes]
+guidelines: [public-voice]
+capabilities:
+  connectors: { github: read }
+permissions:
+  default: approve
+  github-comment: approve
+on_finding:
+  - { when: nothing worth raising, then: Propose no draft; say so in the summary. }
+  - { when: a correctness problem, then: Add a required action item for yourself to double-check it before approving the draft. }

@@ -1,0 +1,370 @@
+//! Runtime records: what running automations produce. Persisted by `hangar-store`,
+//! served by the API as JSON with exactly these field names.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::enums::{
+    CaseStatus, CheckStatus, Closure, DraftStatus, ItemStatus, Owner, Policy, Priority, RunStatus, TriageState, TriggerKind,
+};
+
+/// A new, time-ordered id.
+pub fn new_id() -> String {
+    uuid::Uuid::now_v7().simple().to_string()
+}
+
+/// One execution of an automation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Run {
+    pub id: String,
+    pub automation_id: String,
+    pub case_id: Option<String>,
+    pub trigger: TriggerKind,
+    pub title: String,
+    pub status: RunStatus,
+    /// Derived from the run's action items; see [`crate::closure`].
+    pub closure: Closure,
+    /// The agent's summary once finished, or why it failed.
+    pub summary: Option<String>,
+    pub error: Option<String>,
+    /// Manual-run inputs.
+    pub inputs: Value,
+    /// The event that started it, for event and follow-up runs.
+    pub event: Option<Value>,
+    pub findings: Vec<crate::result::Finding>,
+    pub cost_usd: Option<f64>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// A thread of related runs (one mailing-list thread, one PR), so follow-ups
+/// see what happened before.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Case {
+    pub id: String,
+    pub automation_id: String,
+    /// The source's key for the thread (unique per automation).
+    pub key: String,
+    pub title: String,
+    pub url: Option<String>,
+    pub status: CaseStatus,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Something someone has to do: from a run, or captured by hand.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionItem {
+    pub id: String,
+    pub run_id: Option<String>,
+    pub case_id: Option<String>,
+    pub automation_id: Option<String>,
+    pub title: String,
+    pub detail: String,
+    pub priority: Priority,
+    pub owner: Owner,
+    pub status: ItemStatus,
+    pub tags: Vec<String>,
+    pub due: Option<chrono::NaiveDate>,
+    pub source_url: Option<String>,
+    /// How to do it (for items I own).
+    pub how: Option<String>,
+    /// A ready-to-run Claude prompt (for items Claude can do).
+    pub prompt: Option<String>,
+    pub blocked_on: Option<String>,
+    pub drop_reason: Option<String>,
+    pub triage: Triage,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
+/// Claude's suggestion for an item, and how sure it was.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Triage {
+    pub state: TriageState,
+    pub rationale: Option<String>,
+    /// 0.0–1.0.
+    pub confidence: Option<f64>,
+    pub error: Option<String>,
+}
+
+/// Fields of an action item that can be changed after creation. `None` leaves a
+/// field alone; for nullable fields `Some(None)` clears it.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemPatch {
+    pub title: Option<String>,
+    pub detail: Option<String>,
+    pub priority: Option<Priority>,
+    pub owner: Option<Owner>,
+    pub status: Option<ItemStatus>,
+    pub tags: Option<Vec<String>>,
+    #[serde(default, with = "double_option")]
+    pub due: Option<Option<chrono::NaiveDate>>,
+    #[serde(default, with = "double_option")]
+    pub source_url: Option<Option<String>>,
+    #[serde(default, with = "double_option")]
+    pub how: Option<Option<String>>,
+    #[serde(default, with = "double_option")]
+    pub prompt: Option<Option<String>>,
+    #[serde(default, with = "double_option")]
+    pub blocked_on: Option<Option<String>>,
+    #[serde(default, with = "double_option")]
+    pub drop_reason: Option<Option<String>>,
+}
+
+impl ItemPatch {
+    /// Apply to `item`; refuses changes that would leave it inconsistent.
+    pub fn apply(self, item: &mut ActionItem, now: DateTime<Utc>) -> Result<(), String> {
+        if let Some(t) = self.title {
+            if t.trim().is_empty() {
+                return Err("title cannot be empty".into());
+            }
+            item.title = t.trim().to_string();
+        }
+        if let Some(d) = self.detail {
+            item.detail = d;
+        }
+        if let Some(p) = self.priority {
+            item.priority = p;
+        }
+        if let Some(o) = self.owner {
+            item.owner = o;
+        }
+        if let Some(t) = self.tags {
+            item.tags = normalize_tags(t);
+        }
+        if let Some(d) = self.due {
+            item.due = d;
+        }
+        for (field, value) in [
+            (&mut item.source_url, self.source_url),
+            (&mut item.how, self.how),
+            (&mut item.prompt, self.prompt),
+            (&mut item.blocked_on, self.blocked_on),
+            (&mut item.drop_reason, self.drop_reason),
+        ] {
+            if let Some(v) = value {
+                *field = v.filter(|s| !s.trim().is_empty());
+            }
+        }
+        if let Some(s) = self.status {
+            if s == ItemStatus::Dropped && item.drop_reason.is_none() {
+                return Err("dropping an item needs a reason".into());
+            }
+            if s != item.status {
+                item.resolved_at = s.is_resolved().then_some(now);
+            }
+            item.status = s;
+        }
+        if item.status != ItemStatus::Blocked {
+            item.blocked_on = None;
+        }
+        item.updated_at = now;
+        Ok(())
+    }
+}
+
+/// Lowercase, trimmed, de-duplicated tags in first-seen order.
+pub fn normalize_tags(tags: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in tags {
+        let t = t.trim().trim_start_matches('#').to_lowercase();
+        if !t.is_empty() && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Serde helper distinguishing "absent" from "null" for patch fields.
+mod double_option {
+    use serde::{Deserialize, Deserializer};
+
+    pub fn deserialize<'de, T, D>(d: D) -> Result<Option<Option<T>>, D::Error>
+    where
+        T: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        Option::<T>::deserialize(d).map(Some)
+    }
+}
+
+/// An outward action an automation proposed, waiting for (or past) a decision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Draft {
+    pub id: String,
+    pub run_id: String,
+    pub automation_id: String,
+    /// The action in `actions.yaml` that carries it out.
+    pub action: String,
+    pub target: Option<String>,
+    pub subject: Option<String>,
+    pub body: String,
+    /// Why the agent proposed it.
+    pub rationale: Option<String>,
+    pub policy: Policy,
+    pub status: DraftStatus,
+    /// What happened when the action ran (output or error).
+    pub outcome: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub decided_at: Option<DateTime<Utc>>,
+}
+
+/// One entry in the audit log: every outward action, decision and state change
+/// worth explaining later.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: String,
+    pub at: DateTime<Utc>,
+    /// `me`, `hangar` or an automation id.
+    pub actor: String,
+    /// A dotted verb: `draft.approved`, `run.started`, `item.status`.
+    pub action: String,
+    /// `<kind>:<id>` of what it concerns.
+    pub subject: String,
+    pub detail: Value,
+}
+
+impl AuditEntry {
+    pub fn new(actor: impl Into<String>, action: impl Into<String>, subject: impl Into<String>, detail: Value) -> Self {
+        Self { id: new_id(), at: Utc::now(), actor: actor.into(), action: action.into(), subject: subject.into(), detail }
+    }
+}
+
+/// One health check's result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckResult {
+    /// Stable within an automation: `tool:gpg`, `connector:gmail`, `custom:0`.
+    pub id: String,
+    pub category: String,
+    pub label: String,
+    pub status: CheckStatus,
+    pub detail: String,
+    pub remedy: Option<String>,
+}
+
+/// Every check for one automation (or for the app itself).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HealthReport {
+    pub subject: String,
+    pub status: CheckStatus,
+    pub checks: Vec<CheckResult>,
+    pub checked_at: DateTime<Utc>,
+}
+
+impl HealthReport {
+    pub fn new(subject: impl Into<String>, checks: Vec<CheckResult>) -> Self {
+        // A skipped check (nothing to verify) never hides the others' verdict.
+        let status = checks.iter().map(|c| c.status).filter(|s| *s != CheckStatus::Skip).max().unwrap_or(if checks.is_empty() {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Skip
+        });
+        Self { subject: subject.into(), status, checks, checked_at: Utc::now() }
+    }
+
+    /// Checks that stop a run from starting.
+    pub fn blocking(&self) -> impl Iterator<Item = &CheckResult> {
+        self.checks.iter().filter(|c| c.status == CheckStatus::Fail)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item() -> ActionItem {
+        let now = Utc::now();
+        ActionItem {
+            id: new_id(),
+            run_id: None,
+            case_id: None,
+            automation_id: None,
+            title: "Tell Sam".into(),
+            detail: String::new(),
+            priority: Priority::Recommended,
+            owner: Owner::Me,
+            status: ItemStatus::Open,
+            tags: vec![],
+            due: None,
+            source_url: None,
+            how: None,
+            prompt: None,
+            blocked_on: None,
+            drop_reason: None,
+            triage: Triage::default(),
+            created_at: now,
+            updated_at: now,
+            resolved_at: None,
+        }
+    }
+
+    fn patch(json: &str) -> ItemPatch {
+        serde_json::from_str(json).expect("patch parses")
+    }
+
+    #[test]
+    fn ids_sort_by_creation_time() {
+        let a = new_id();
+        let b = new_id();
+        assert!(a < b);
+        assert_eq!(a.len(), 32);
+    }
+
+    #[test]
+    fn dropping_needs_a_reason() {
+        let mut i = item();
+        assert!(patch(r#"{"status":"dropped"}"#).apply(&mut i, Utc::now()).is_err());
+        patch(r#"{"status":"dropped","drop_reason":"reported elsewhere"}"#).apply(&mut i, Utc::now()).expect("applies");
+        assert_eq!(i.status, ItemStatus::Dropped);
+        assert!(i.resolved_at.is_some());
+    }
+
+    #[test]
+    fn reopening_clears_resolution_and_unblocking_clears_blocked_on() {
+        let mut i = item();
+        patch(r#"{"status":"blocked","blocked_on":"maintainer reply"}"#).apply(&mut i, Utc::now()).expect("applies");
+        assert_eq!(i.blocked_on.as_deref(), Some("maintainer reply"));
+        patch(r#"{"status":"done"}"#).apply(&mut i, Utc::now()).expect("applies");
+        assert!(i.resolved_at.is_some() && i.blocked_on.is_none());
+        patch(r#"{"status":"open"}"#).apply(&mut i, Utc::now()).expect("applies");
+        assert!(i.resolved_at.is_none());
+    }
+
+    #[test]
+    fn null_clears_and_absent_keeps() {
+        let mut i = item();
+        i.how = Some("steps".into());
+        i.prompt = Some("prompt".into());
+        patch(r#"{"how":null}"#).apply(&mut i, Utc::now()).expect("applies");
+        assert!(i.how.is_none());
+        assert_eq!(i.prompt.as_deref(), Some("prompt"));
+    }
+
+    #[test]
+    fn patches_reject_unknown_fields_and_empty_titles() {
+        assert!(serde_json::from_str::<ItemPatch>(r#"{"stauts":"done"}"#).is_err());
+        assert!(patch(r#"{"title":"  "}"#).apply(&mut item(), Utc::now()).is_err());
+    }
+
+    #[test]
+    fn tags_are_normalized() {
+        assert_eq!(normalize_tags(vec![" PR ".into(), "#pr".into(), "".into(), "Backport".into()]), ["pr", "backport"]);
+    }
+
+    #[test]
+    fn health_status_is_the_worst_check() {
+        let check =
+            |status| CheckResult { id: "x".into(), category: "c".into(), label: "l".into(), status, detail: String::new(), remedy: None };
+        let r = HealthReport::new("a", vec![check(CheckStatus::Pass), check(CheckStatus::Warn)]);
+        assert_eq!(r.status, CheckStatus::Warn);
+        assert_eq!(r.blocking().count(), 0);
+        assert_eq!(HealthReport::new("a", vec![]).status, CheckStatus::Pass);
+        assert_eq!(HealthReport::new("a", vec![check(CheckStatus::Pass), check(CheckStatus::Skip)]).status, CheckStatus::Pass);
+        assert_eq!(HealthReport::new("a", vec![check(CheckStatus::Skip)]).status, CheckStatus::Skip);
+    }
+}

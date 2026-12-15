@@ -1,0 +1,46 @@
+// Settings: where Hangar keeps things, its settings, and the app-wide switches.
+
+import { api, post } from "../api.js";
+import { html, v, head, card, kv, grid, btn, toggle, skelDetail, code, tbl } from "../components.js";
+import { layout, load, toast } from "../page.js";
+import { refreshBadges } from "../shell.js";
+
+const LAYOUT = [
+  ["hangar.yaml", "these settings"],
+  ["connectors.yaml", "services and what each access level grants"],
+  ["actions.yaml", "outward actions an approved draft can run"],
+  ["automations/<id>/automation.yaml", "an automation (+ runbook, local skills/ and guidelines/)"],
+  ["skills/<id>/SKILL.md", "global skills"],
+  ["guidelines/<id>.md", "global guidelines"],
+  ["knowledge/<id>/knowledge.yaml", "knowledge packs"],
+  ["state/hangar.db", "runs, items, drafts, audit (never edit by hand)"],
+  ["runs/<run-id>/", "each run's prompt, transcript and workspace"],
+];
+
+export async function renderSettings(host) {
+  const { detail } = layout(host, "canvas");
+  const draw = async () => {
+    const [meta, overview] = await Promise.all([api("/meta"), api("/overview")]);
+    const s = meta.settings;
+    detail.innerHTML = v(html`
+      ${head("Settings", [html`<span class="mono">${meta.home}</span>`, `v${meta.version}`], "Hangar is local-first: definitions are files in this folder (keep it in a local git repository if you like), and everything it records stays on this machine.")}
+      ${card({ icon: "settings", title: "Switches", body: html`<div class="pad stack">${toggle("Pause every schedule and event source (manual runs still work)", overview.paused_all, { name: "pause" })}</div>`, right: btn("Reload definitions", { icon: "refresh", cls: "sm", data: { reload: "1" } }) })}
+      ${card({ icon: "server", title: "hangar.yaml", aside: "edit the file to change these", body: grid(4, [
+        kv("Listens on", html`<span class="mono">${s.listen}</span>`), kv("Runs at once", s.max_concurrent_runs), kv("Claude binary", html`<span class="mono">${s.claude_binary}</span>`), kv("Triage model", s.triage_model || "Claude's default"),
+        kv("Notifications", s.notifications ? "on" : "off"), kv("Scheduler tick", `${s.tick_secs} s`), kv("Disk warning below", `${s.min_free_disk_gb} GB`), kv("Shell tools every run gets", s.baseline_tools.join(", ")),
+      ]) })}
+      ${card({ icon: "folder", title: "Where things live", body: tbl(["Path", "Holds"], LAYOUT.map(([p, h]) => [html`<span class="mono">${p}</span>`, h])) })}
+      ${card({ icon: "terminal", title: "From the terminal", body: html`<div class="pad">${code("hangar serve --open      # this app\nhangar check             # validate definitions and run every health check\nhangar run <automation> -i name=value\nhangar init              # add the example definitions (keeps your files)", { lang: "text" })}</div>` })}`);
+    detail.querySelector('input[name="pause"]').onchange = async (e) => {
+      await post("/pause", { paused: e.target.checked });
+      toast(e.target.checked ? "Everything paused" : "Resumed", e.target.checked ? "warn" : "ok");
+      refreshBadges();
+      draw();
+    };
+    detail.querySelector("[data-reload]").onclick = async () => {
+      const r = await post("/reload");
+      toast(`Reloaded: ${r.automations} automation(s), ${r.problems.length} problem(s)`, r.problems.length ? "warn" : "ok");
+    };
+  };
+  await load(detail, draw, { skel: skelDetail(3), what: "settings" });
+}

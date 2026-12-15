@@ -1,0 +1,97 @@
+# Hangar
+
+A local-first control plane for your agentic automations, running on your Mac.
+
+Every automation you build lives in Hangar. You can open any one and see everything it is made of: when it runs, the steps it follows, the skills, knowledge and guidelines it uses, what it may touch, and what it may do without asking you. Hangar runs it, checks its health, follows up when a thread gets a reply, and collects the action items and drafts it produces.
+
+```text
+trigger ──► run ──► Claude Code (confined) ──► result
+(schedule,                                      ├─ summary and findings
+ event,                                         ├─ action items ──► Action items (yours, Claude's, waiting on others)
+ by hand)                                       └─ drafts ────────► Inbox ──► approve / reject ──► outward action
+```
+
+## Principles
+
+- **Local first.** Your definitions are plain files in a folder you own (`~/Hangar` by default); runtime records live in one SQLite file next to them. Nothing is uploaded anywhere. This repository holds only the app.
+- **Permissions are hard, guidelines are soft.** Guidelines go into the agent's prompt. Anything that must never happen is a permission that Claude Code enforces: an automation can only use the tools, paths, hosts and connector levels it declares.
+- **Nothing outward without a decision.** Agents never send, post or vote. They propose drafts, and each automation's permissions decide whether a draft runs on its own (`auto`), waits for you (`approve`) or is refused (`never`). Every decision is in the audit log, with the exact text.
+- **Few clicks.** Keyboard-first lists, editing in place, one-key status changes, quick capture from anywhere (`c`), and Claude triaging new action items for you.
+
+## Concepts
+
+| Concept | What it is | Where it lives |
+|---|---|---|
+| **Automation** | A trigger, steps, an executor, capabilities, linked skills, knowledge and guidelines, permissions, and rules for findings | `automations/<id>/automation.yaml` |
+| **Trigger** | `manual`, `schedule` (cron) or `event` (a program that reports new events) | in the automation |
+| **Skill** | How to do a task. Global skills are shared; local skills belong to one automation. Each is a Claude Code skill. | `skills/<id>/SKILL.md`, `automations/<id>/skills/<id>/SKILL.md` |
+| **Knowledge** | Deep, changing context (a codebase, notes, a mailing list), read-only to agents, with freshness tracking | `knowledge/<id>/knowledge.yaml` |
+| **Guideline** | How an automation must behave (tone, format, conventions) | `guidelines/<id>.md`, `automations/<id>/guidelines/<id>.md` |
+| **Connector** | A service (GitHub, Gmail…) and the tools each access level grants (`read` < `draft` < `write` < `destructive`) | `connectors.yaml` |
+| **Action** | An outward action an approved draft carries out: by hand (`manual`) or by a program (`command`) | `actions.yaml` |
+| **Run** | One execution: its prompt, transcript, result, items and drafts | `state/hangar.db`, `runs/<id>/` |
+| **Case** | A thread of related runs (one mailing-list thread, one PR); follow-up runs see what earlier runs did | `state/hangar.db` |
+| **Action item** | Something to do: priority `required` / `recommended` / `optional`; owner `me` / `claude` / `automation` / `someone`; status `open` → `in_progress` / `blocked` → `done` / `dropped` | `state/hangar.db` |
+| **Health check** | Derived from what an automation declares (executor, tools, paths, connectors, knowledge) plus extra checks; a failure blocks runs and comes with a fix | computed |
+
+A run's **closure** follows from its items: it stays `open` while a required item is unresolved, becomes `closed_with_open_items` when only recommended items remain, and is `closed` otherwise. Failed and blocked runs get a required "investigate" item, so they never silently disappear.
+
+## Quick start
+
+Requirements: Rust 1.85+, and [Claude Code](https://claude.com/claude-code) signed in (`claude` on your `PATH`).
+
+```sh
+cargo build --release
+./target/release/hangar init            # example definitions in ~/Hangar (keeps existing files)
+./target/release/hangar check           # validate definitions and run every health check
+./target/release/hangar serve --open    # the app, at http://127.0.0.1:7878
+```
+
+The example `example-script` automation runs offline and shows the whole flow: a summary, action items and a draft in the inbox. `example-review` uses Claude to review a GitHub PR.
+
+Other commands:
+
+```sh
+hangar run <automation> -i name=value   # run one automation in the foreground
+HANGAR_HOME=/path/to/home hangar serve  # use another home
+```
+
+## Using the app
+
+| Page | For |
+|---|---|
+| Overview | What needs you now: approvals, your items, runs needing attention |
+| Inbox | Drafts waiting for approval. Edit the text, then `a` approve or `r` reject |
+| Action items | Tabs for mine / Claude / waiting / all open / resolved. `d` done, `s` next status, `1` `2` `3` priority, `x` drop (with a reason), `b` blocked, `t` re-triage, `e` edit, `o` open the source |
+| Runs | Every run with its summary, findings, items, drafts, prompt and live transcript; retry or cancel |
+| Automations | Everything one automation links and may do, its health, runs and active cases; `r` run, `h` check health |
+| Skills, Knowledge, Guidelines | The library, with who uses what; refresh knowledge |
+| Connectors, Actions | What each access level grants; each automation's policy per action |
+| Health | Every check, with its fix |
+| Audit log | Every run, decision and change |
+
+Everywhere: `⌘K` go to anything, `c` capture an action item, `j` / `k` move, `↵` open, `/` search, `?` shortcuts.
+
+## Documentation
+
+- [Writing definitions](docs/definitions.md): every field of every file, with examples.
+- [Architecture](docs/architecture.md): crates, the run lifecycle, confinement, storage, the API.
+- [Extending Hangar](docs/extending.md): new executors, event sources, actions, health checks and pages.
+- [UI design rules](docs/design.md): the design system the web UI follows.
+
+## Status
+
+Built and tested: definitions and validation, the scheduler (cron and event sources with cases and follow-ups), the Claude and command executors with confinement, preflight health checks, the inbox and outward actions, action items with triage, knowledge refresh, the audit log, the web UI and the CLI.
+
+Not built yet: export and import of automations, storage providers (Notion, Confluence), and a native macOS wrapper (menu bar, global capture hotkey).
+
+## Development
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+pre-commit install                      # secret, private-key and personal-info checks
+node scripts/ui-smoke.mjs --base http://127.0.0.1:7878 overview items runs   # JS errors + screenshots
+```
+
+In debug builds the UI is served from `crates/server/ui/` on every request: edit, refresh, no rebuild.

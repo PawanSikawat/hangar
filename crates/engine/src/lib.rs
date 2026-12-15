@@ -1,0 +1,36 @@
+//! Hangar's engine: the service layer both the HTTP server and the CLI use.
+//!
+//! [`Engine`] owns the loaded definitions, the store, the executors and the
+//! change bus. Each area of behaviour lives in its own module as an
+//! `impl Engine` block:
+//!
+//! | Module | Does |
+//! |---|---|
+//! | [`runner`] | starts, executes, cancels and retries runs; ingests results |
+//! | [`items`] | creates, edits and triages action items; derives run closure |
+//! | [`drafts`] | approves and rejects drafts; carries out outward actions |
+//! | [`triggers`] | the scheduler: schedules, event polling, knowledge refresh |
+//! | [`health`] | health checks derived from definitions |
+//! | [`overview`] | the counts the overview and sidebar show |
+
+pub mod bus;
+pub mod confinement;
+pub mod drafts;
+mod engine;
+pub mod error;
+pub mod executor;
+pub mod health;
+pub mod items;
+pub mod knowledge;
+pub mod notify;
+pub mod overview;
+pub mod process;
+pub mod prompt;
+pub mod runner;
+pub mod triggers;
+pub mod workspace;
+
+pub use engine::{Engine, EngineBuilder};
+pub use error::EngineError;
+
+pub type Result<T> = std::result::Result<T, EngineError>;

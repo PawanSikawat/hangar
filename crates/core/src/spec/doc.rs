@@ -1,0 +1,131 @@
+//! Markdown documents with optional YAML front matter: skills and guidelines.
+//!
+//! A skill is a `SKILL.md` in its own folder (the Claude Code layout, so a Hangar
+//! skill is also a Claude Code skill). A guideline is a single `<id>.md` file.
+//! Both may start with front matter:
+//!
+//! ```markdown
+//! ---
+//! name: Verify release signatures
+//! description: How to check .asc signatures against the KEYS file.
+//! ---
+//! Body…
+//! ```
+
+use std::path::PathBuf;
+
+use serde::Serialize;
+
+use crate::yaml;
+
+crate::str_enum! {
+    pub enum DocKind {
+        Skill => "skill",
+        Guideline => "guideline",
+    }
+}
+
+/// Where a document lives: shared by every automation, or owned by one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum Scope {
+    Global,
+    Local { automation: String },
+}
+
+/// A loaded skill or guideline.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Doc {
+    pub id: String,
+    pub kind: DocKind,
+    #[serde(flatten)]
+    pub scope: Scope,
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    /// The file (for a skill, `SKILL.md`).
+    pub path: PathBuf,
+}
+
+impl Doc {
+    /// Parse a document. `id` names it when the front matter has no `name`.
+    pub fn parse(id: &str, kind: DocKind, scope: Scope, path: PathBuf, text: &str) -> Result<Doc, String> {
+        let (front, body) = split_front_matter(text)?;
+        let field = |key: &str| front.as_ref().and_then(|f| f.get(key)).and_then(|v| v.as_str()).map(str::trim).map(String::from);
+        let body = body.trim().to_string();
+        let name = field("name").filter(|n| !n.is_empty()).or_else(|| first_heading(&body)).unwrap_or_else(|| id.to_string());
+        let description = field("description").unwrap_or_else(|| first_paragraph(&body));
+        Ok(Doc { id: id.to_string(), kind, scope, name, description, body, path })
+    }
+
+    pub fn is_local(&self) -> bool {
+        matches!(self.scope, Scope::Local { .. })
+    }
+}
+
+/// Split `---` front matter from the body. Text without front matter is all body.
+fn split_front_matter(text: &str) -> Result<(Option<yaml::Value>, &str), String> {
+    let Some(rest) = text.strip_prefix("---").filter(|r| r.starts_with('\n') || r.starts_with("\r\n")) else {
+        return Ok((None, text));
+    };
+    let Some(end) = rest.find("\n---") else {
+        return Err("front matter starts with `---` but never closes".into());
+    };
+    let front: yaml::Value = yaml::from_str(&rest[..end]).map_err(|e| format!("front matter: {e}"))?;
+    let after = &rest[end + 4..];
+    let body = after.split_once('\n').map_or("", |(_, b)| b);
+    Ok((Some(front), body))
+}
+
+fn first_heading(body: &str) -> Option<String> {
+    body.lines().find_map(|l| l.strip_prefix("# ")).map(|h| h.trim().to_string())
+}
+
+fn first_paragraph(body: &str) -> String {
+    body.split("\n\n")
+        .map(str::trim)
+        .find(|p| !p.is_empty() && !p.starts_with('#'))
+        .map(|p| p.lines().collect::<Vec<_>>().join(" "))
+        .map(|p| if p.chars().count() > 200 { format!("{}…", p.chars().take(199).collect::<String>()) } else { p })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<Doc, String> {
+        Doc::parse("my-doc", DocKind::Skill, Scope::Global, PathBuf::from("x"), text)
+    }
+
+    #[test]
+    fn front_matter_names_the_document() {
+        let d = parse("---\nname: Verify\ndescription: Checks sigs.\nallowed-tools: Bash\n---\n# Title\n\nBody.").expect("parses");
+        assert_eq!(d.name, "Verify");
+        assert_eq!(d.description, "Checks sigs.");
+        assert_eq!(d.body, "# Title\n\nBody.");
+    }
+
+    #[test]
+    fn without_front_matter_the_heading_and_first_paragraph_are_used() {
+        let d = parse("# Public voice\n\nWrite like an engineer.\nNo filler.\n\nMore.").expect("parses");
+        assert_eq!(d.name, "Public voice");
+        assert_eq!(d.description, "Write like an engineer. No filler.");
+    }
+
+    #[test]
+    fn without_any_title_the_id_is_the_name() {
+        assert_eq!(parse("just text").expect("parses").name, "my-doc");
+    }
+
+    #[test]
+    fn unclosed_front_matter_is_an_error() {
+        assert!(parse("---\nname: x\nbody").is_err());
+    }
+
+    #[test]
+    fn a_horizontal_rule_is_not_front_matter() {
+        let d = parse("---x\nbody").expect("parses");
+        assert_eq!(d.body, "---x\nbody");
+    }
+}

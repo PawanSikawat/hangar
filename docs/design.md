@@ -1,0 +1,39 @@
+# UI design rules
+
+The web UI (`crates/server/ui/`) is plain JavaScript modules with no build step. Its design system follows the faucet console's (structure, components, page shapes), with Hangar's own colours.
+
+## Principles
+
+- **Quiet surfaces, one accent.** Violet means *selected*, *active* or *the primary action*, nothing else. Status colours (`ok`, `warn`, `bad`, `info`) mean status, nothing else. The vocabulary chips have fixed colours: priority `required` red, `recommended` amber, `optional` grey.
+- **Sans for language, mono for code.** Labels, names and numbers are sans. Mono only for literal code: commands, paths, tool names, ids.
+- **Every name goes somewhere.** An automation, run, item, draft, skill or knowledge pack shown anywhere links to its page.
+- **Every state is designed.** Empty states say what to do next; loading shows a skeleton shaped like the content; errors are a quiet alert with Retry.
+- **The URL is the state.** Tabs, filters and selection live in the hash, so every screen is linkable and Back works.
+- **Few clicks.** Anything done often has a single key, shown next to its button (`kbd`) or in the list footer. Fields edit in place; dialogs only for what needs a sentence (a drop reason, a block reason, a run's inputs).
+
+## Tokens
+
+All colours, sizes, spaces and radii are custom properties in `styles.css`. Dark is the default; light (`data-theme="light"`, or `auto` with a light OS) redefines the same names. Nothing outside the token blocks uses a literal colour.
+
+| Group | Tokens |
+|---|---|
+| Surfaces | `--bg` → `--chrome` → `--panel` → `--panel-2`, `--hover`, `--pill` |
+| Lines | `--line-soft`, `--line`, `--line-strong` |
+| Text | `--text`, `--text-2`, `--muted`, `--faint` |
+| Status | `--ok`, `--warn`, `--bad`, `--info` |
+| Selection | `--accent`, `--accent-hover`, `--accent-ink`, `--sel-fill`, `--sel-line`, `--sel-ink`, `--sel-badge` |
+
+## Page shapes
+
+- **Split** for anything you browse: a list (tabs, stats, search, rows, key hints) beside a detail (header with actions, title and facts, cards).
+- **Canvas** for overviews, reports and settings.
+
+At 1100 px and below, the sidebar becomes icons and a split page shows one pane at a time.
+
+## Components
+
+`components.js` has one function per component (`row`, `card`, `tbl`, `stats`, `tabs`, `dhead`, `head`, `kv`, `grid`, `btn`, `ibtn`, `input`, `select`, `pill`, `chip`, `tag`, `alert`, `empty`, skeletons, `code`, `menu`), plus Hangar's vocabulary chips (`pri`, `own`, `itemStatus`, `runPill`, `closurePill`, `checkRing`). Every argument is escaped unless it is markup from `html\`…\``; never build markup by concatenating strings with data in them. Page-level CSS goes in `views.css`, using tokens only.
+
+## Checking a change
+
+Run `node scripts/ui-smoke.mjs` over every affected route. It opens each one in headless Chrome in both themes, fails on any JavaScript error or a page stuck loading, and saves screenshots to look at.

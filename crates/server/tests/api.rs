@@ -1,0 +1,226 @@
+//! The HTTP API against a temporary home and a scripted executor.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use hangar_engine::Engine;
+use hangar_engine::executor::{Executors, ScriptedExecutor};
+use hangar_engine::notify::RecordingNotifier;
+use hangar_store::Store;
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+    std::fs::write(p, text).expect("write");
+}
+
+struct App {
+    _home: tempfile::TempDir,
+    router: Router,
+    exec: ScriptedExecutor,
+}
+
+fn app() -> App {
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", "claude_binary: sh\n");
+    write(r, "actions.yaml", "reply:\n  name: Reply\n  type: manual\n");
+    write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels: { read: [mcp__gmail__search] }\n");
+    write(r, "skills/verify/SKILL.md", "---\nname: Verify\ndescription: Check signatures.\n---\nSteps.");
+    write(r, "guidelines/voice.md", "# Voice\n\nNo filler.");
+    write(r, "knowledge/notes/knowledge.yaml", "name: Notes\npurpose: Background.\nsources: [{ type: url, url: https://example.org }]\n");
+    write(
+        r,
+        "automations/vote/automation.yaml",
+        "name: Vote\ndescription: Test RCs.\nskills: [verify]\nguidelines: [voice]\nknowledge: [notes]\ncapabilities: { connectors: { gmail: read } }\n",
+    );
+    write(r, "automations/vote/guidelines/format.md", "# Format\n\n+1 (non-binding).");
+    write(r, "automations/broken/automation.yaml", "name: [");
+    let exec = ScriptedExecutor::new();
+    let engine = Engine::builder(r)
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .build()
+        .expect("engine");
+    App { router: hangar_server::router(engine), exec, _home: home }
+}
+
+impl App {
+    async fn send(&self, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(uri).header("host", "127.0.0.1:7878");
+        if method != "GET" {
+            req = req.header("x-hangar", "1");
+        }
+        let req = match body {
+            Some(b) => req.header("content-type", "application/json").body(Body::from(b.to_string())),
+            None => req.body(Body::empty()),
+        }
+        .expect("request");
+        let res = self.router.clone().oneshot(req).await.expect("response");
+        let status = res.status();
+        let bytes = res.into_body().collect().await.expect("body").to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn get(&self, uri: &str) -> Value {
+        let (s, v) = self.send("GET", uri, None).await;
+        assert_eq!(s, StatusCode::OK, "GET {uri}: {v}");
+        v
+    }
+}
+
+#[tokio::test]
+async fn requests_from_other_hosts_or_without_the_header_are_refused() {
+    let a = app();
+    let req = |host: &str, method: &str, header: bool| {
+        let mut b = Request::builder().method(method).uri("/api/reload").header("host", host);
+        if header {
+            b = b.header("x-hangar", "1");
+        }
+        b.body(Body::empty()).expect("request")
+    };
+    let status = |r: Request<Body>| async { a.router.clone().oneshot(r).await.expect("response").status() };
+    assert_eq!(status(req("evil.example:7878", "GET", true)).await, StatusCode::FORBIDDEN);
+    assert_eq!(status(req("localhost:7878", "POST", false)).await, StatusCode::FORBIDDEN);
+    assert_eq!(status(req("localhost:7878", "POST", true)).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn automations_show_everything_linked_and_broken_ones_still_list() {
+    let a = app();
+    let list = a.get("/api/automations").await;
+    let ids: Vec<&str> = list.as_array().expect("array").iter().filter_map(|x| x["id"].as_str()).collect();
+    assert_eq!(ids, ["vote", "broken"]);
+    assert_eq!(list[1]["broken"], true);
+
+    let d = a.get("/api/automations/vote").await;
+    assert_eq!(d["skills"][0]["id"], "verify");
+    assert_eq!(d["guidelines"].as_array().map(Vec::len), Some(2));
+    assert_eq!(d["guidelines"][0]["local"], true);
+    assert_eq!(d["knowledge"][0]["name"], "Notes");
+    assert_eq!(d["connectors"][0]["tools"][0], "mcp__gmail__search");
+    assert_eq!(d["actions"][0]["policy"], "approve");
+    assert!(d["confinement"]["allow"].as_array().expect("allow").iter().any(|t| t == "WebFetch(domain:example.org)"));
+    assert_eq!(d["trigger"]["kind"], "manual");
+
+    let (s, _) = a.send("GET", "/api/automations/nope", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let skill = a.get("/api/skills/verify").await;
+    assert_eq!((skill["body"].as_str(), skill["used_by"][0].as_str()), (Some("Steps."), Some("vote")));
+    let local = a.get("/api/guidelines/format?automation=vote").await;
+    assert_eq!(local["local"], true);
+    assert_eq!(a.get("/api/knowledge").await[0]["used_by"][0], "vote");
+    assert_eq!(a.get("/api/connectors").await[0]["used_by"][0], "vote");
+    assert_eq!(a.get("/api/actions").await[0]["policies"]["vote"], "approve");
+}
+
+#[tokio::test]
+async fn a_manual_run_and_its_draft_flow_through_the_api() {
+    let a = app();
+    a.exec.push_json(json!({
+        "summary": "All good.",
+        "outcome": "ok",
+        "action_items": [{ "title": "Thank the RM", "priority": "optional", "owner": "me" }],
+        "drafts": [{ "action": "reply", "body": "+1" }]
+    }));
+    let (s, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
+    assert_eq!(s, StatusCode::OK, "{run}");
+    let id = run["id"].as_str().expect("id").to_string();
+    let mut detail = Value::Null;
+    for _ in 0..300 {
+        detail = a.get(&format!("/api/runs/{id}")).await;
+        if detail["status"] == "succeeded" && detail["active"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(detail["status"], "succeeded");
+    assert_eq!(detail["closure"], "closed", "only an optional item is open");
+    assert_eq!(detail["items"][0]["title"], "Thank the RM");
+    let t = a.get(&format!("/api/runs/{id}/transcript")).await;
+    assert_eq!(t["next"], 1);
+    assert!(a.get(&format!("/api/runs/{id}/prompt")).await["system_prompt"].as_str().is_some_and(|s| s.contains("No filler.")));
+
+    let inbox = a.get("/api/drafts?status=pending").await;
+    assert_eq!(inbox[0]["run_title"], "Vote");
+    assert_eq!(inbox[0]["action_kind"], "manual");
+    let draft = inbox[0]["id"].as_str().expect("id");
+    let (s, d) = a.send("POST", &format!("/api/drafts/{draft}/approve"), Some(json!({ "body": "+1 (non-binding)" }))).await;
+    assert_eq!((s, d["status"].as_str()), (StatusCode::OK, Some("sent")));
+    let (s, _) = a.send("POST", &format!("/api/drafts/{draft}/reject"), None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    let (s, _) = a.send("POST", &format!("/api/runs/{id}/cancel"), None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let overview = a.get("/api/overview").await;
+    assert_eq!(overview["inbox"], 0);
+    assert!(a.get("/api/audit?subject=draft:").await.as_array().is_some_and(|x| x.len() >= 3));
+}
+
+#[tokio::test]
+async fn items_are_created_filtered_edited_in_bulk_and_deleted() {
+    let a = app();
+    let (s, first) = a.send("POST", "/api/items", Some(json!({ "title": "Book travel", "priority": "optional", "tags": ["Trip"] }))).await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    let (_, second) =
+        a.send("POST", "/api/items", Some(json!({ "title": "Ask for backport", "priority": "required", "owner": "someone" }))).await;
+    let (s, _) = a.send("POST", "/api/items", Some(json!({ "title": "" }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, _) = a.send("POST", "/api/items", Some(json!({ "title": "x", "bogus": 1 }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let required = a.get("/api/items?priority=required").await;
+    assert_eq!(required.as_array().map(Vec::len), Some(1));
+    assert_eq!(a.get("/api/items?tag=trip").await[0]["title"], "Book travel");
+    assert_eq!(a.get("/api/items?q=BACKPORT").await[0]["owner"], "someone");
+    let (s, _) = a.send("GET", "/api/items?priority=urgent", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let id1 = first["id"].as_str().expect("id");
+    let id2 = second["id"].as_str().expect("id");
+    let (s, _) = a.send("PATCH", &format!("/api/items/{id1}"), Some(json!({ "status": "dropped" }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "dropping needs a reason");
+    let (s, done) = a.send("POST", "/api/items/bulk", Some(json!({ "ids": [id1, id2], "patch": { "status": "done" } }))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(done.as_array().expect("array").iter().all(|i| i["status"] == "done"));
+    assert_eq!(a.get("/api/items/tags").await, json!([]));
+
+    let (s, _) = a.send("DELETE", &format!("/api/items/{id1}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = a.send("GET", &format!("/api/items/{id1}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn health_reports_cover_the_app_and_every_automation() {
+    let a = app();
+    let h = a.get("/api/health").await;
+    let subjects: Vec<&str> = h["reports"].as_array().expect("array").iter().filter_map(|r| r["subject"].as_str()).collect();
+    assert_eq!(subjects, ["app", "automation:vote"]);
+    assert!(h["problems"].as_array().is_some_and(|p| p.iter().any(|x| x["id"] == "broken")));
+    let (s, r) = a.send("POST", "/api/automations/vote/health", None).await;
+    assert_eq!((s, r["subject"].as_str()), (StatusCode::OK, Some("automation:vote")));
+}
+
+#[tokio::test]
+async fn the_ui_is_served_and_unknown_api_routes_are_404() {
+    let a = app();
+    let res = a
+        .router
+        .clone()
+        .oneshot(Request::builder().uri("/").header("host", "localhost").body(Body::empty()).expect("req"))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(res.headers()["content-type"].to_str().unwrap_or_default().starts_with("text/html"));
+    let (s, _) = a.send("GET", "/api/nope", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}

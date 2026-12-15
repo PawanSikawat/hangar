@@ -1,0 +1,386 @@
+//! The scheduler: schedules, event sources and knowledge refresh.
+//!
+//! One loop wakes every `tick_secs`. Each tick it reloads changed definitions,
+//! fires due schedules, polls due event sources (each at most once at a time) and
+//! refreshes due knowledge packs. Nothing fires while everything is paused, and a
+//! paused or disabled automation never fires (manual runs still work).
+
+use std::time::Duration;
+
+use chrono::{DateTime, Local, TimeZone, Utc};
+use hangar_core::enums::{CaseStatus, CatchUp, TriggerKind};
+use hangar_core::model::{Case, Run, new_id};
+use hangar_core::spec::automation::{EventSourceSpec, FirstPoll, TriggerSpec};
+use hangar_core::spec::parse_cron;
+use hangar_store::TriggerState;
+use regex::Regex;
+use serde_json::{Map, Value, json};
+
+use crate::runner::StartRun;
+use crate::{Engine, EngineError, Result, knowledge, process};
+
+/// How long one poll of an event source may take.
+const POLL_TIMEOUT: Duration = Duration::from_secs(120);
+/// The most runs one schedule fires to catch up (`catch_up: all`).
+pub const MAX_CATCH_UP: usize = 10;
+
+/// How many runs a schedule owes between `last` and `now`, in local time.
+pub fn due_runs(schedule: &cron::Schedule, last: DateTime<Utc>, now: DateTime<Utc>, catch_up: CatchUp) -> usize {
+    due_runs_in(&Local, schedule, last, now, catch_up)
+}
+
+/// [`due_runs`] in a given time zone.
+pub fn due_runs_in<Z: TimeZone>(tz: &Z, schedule: &cron::Schedule, last: DateTime<Utc>, now: DateTime<Utc>, catch_up: CatchUp) -> usize {
+    let ticks: Vec<DateTime<Utc>> =
+        schedule.after(&last.with_timezone(tz)).map(|t| t.with_timezone(&Utc)).take_while(|t| *t <= now).take(MAX_CATCH_UP + 1).collect();
+    match (ticks.last(), catch_up) {
+        (None, _) => 0,
+        (Some(_), CatchUp::All) => ticks.len().min(MAX_CATCH_UP),
+        (Some(_), CatchUp::Latest) => 1,
+        // Only a tick that just happened counts; older ones are skipped.
+        (Some(latest), CatchUp::Skip) => usize::from(now - *latest < chrono::Duration::minutes(2)),
+    }
+}
+
+/// Whether `event` satisfies every `field → regex` rule. Missing fields fail.
+pub fn matches(event: &Value, rules: &std::collections::BTreeMap<String, String>) -> bool {
+    rules.iter().all(|(field, pattern)| {
+        let Ok(re) = Regex::new(pattern) else { return false };
+        match event.get(field) {
+            Some(Value::String(s)) => re.is_match(s),
+            Some(Value::Null) | None => false,
+            Some(other) => re.is_match(&other.to_string()),
+        }
+    })
+}
+
+/// Parse an event source's output: one JSON object per line, each with an `id`.
+pub fn parse_events(stdout: &str) -> (Vec<Value>, Vec<String>) {
+    let mut events = Vec::new();
+    let mut problems = Vec::new();
+    for (n, line) in stdout.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+        match serde_json::from_str::<Value>(line) {
+            Ok(Value::Object(mut o)) => match o.get("id").cloned() {
+                Some(Value::String(s)) if !s.is_empty() => events.push(Value::Object(o)),
+                Some(Value::Number(n)) => {
+                    o.insert("id".into(), Value::String(n.to_string()));
+                    events.push(Value::Object(o));
+                }
+                _ => problems.push(format!("line {}: no `id`", n + 1)),
+            },
+            Ok(_) => problems.push(format!("line {}: not a JSON object", n + 1)),
+            Err(e) => problems.push(format!("line {}: {e}", n + 1)),
+        }
+    }
+    (events, problems)
+}
+
+fn field(event: &Value, key: &str) -> Option<String> {
+    match event.get(key)? {
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+impl Engine {
+    /// Run the scheduler until the process exits.
+    pub fn spawn_scheduler(&self) -> tokio::task::JoinHandle<()> {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            loop {
+                engine.tick().await;
+                let secs = engine.registry().settings.tick_secs;
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+            }
+        })
+    }
+
+    /// One pass of the scheduler.
+    pub async fn tick(&self) {
+        self.reload_if_changed();
+        if self.inner.store.paused_all().await.unwrap_or(false) {
+            return;
+        }
+        let reg = self.registry();
+        let now = Utc::now();
+        for a in reg.automations.values().filter(|a| a.spec.enabled) {
+            let state = self.inner.store.trigger_state(&a.id).await.unwrap_or_default();
+            if state.paused {
+                continue;
+            }
+            match &a.spec.trigger {
+                TriggerSpec::Manual => {}
+                TriggerSpec::Schedule { cron, catch_up } => self.tick_schedule(&a.id, cron, *catch_up, state, now).await,
+                TriggerSpec::Event { source, .. } => {
+                    let due = state.last_polled_at.is_none_or(|t| now - t >= chrono::Duration::seconds(source.interval_secs() as i64));
+                    if due {
+                        self.spawn_poll(&a.id);
+                    }
+                }
+            }
+        }
+        for k in reg.knowledge.values() {
+            let Some(cron) = &k.spec.refresh else { continue };
+            let Ok(schedule) = parse_cron(cron) else { continue };
+            let state = self.inner.store.knowledge_state(&k.id).await.unwrap_or_default();
+            let Some(last) = state.last_attempt_at else {
+                // Start counting from now; the first refresh happens at the next tick of the cron.
+                let _ =
+                    self.inner.store.set_knowledge_state(&k.id, hangar_store::KnowledgeState { last_attempt_at: Some(now), ..state }).await;
+                continue;
+            };
+            if due_runs(&schedule, last, now, CatchUp::Latest) > 0 {
+                let engine = self.clone();
+                let id = k.id.clone();
+                tokio::spawn(async move {
+                    let _ = engine.refresh_knowledge(&id).await;
+                });
+            }
+        }
+    }
+
+    async fn tick_schedule(&self, id: &str, cron: &str, catch_up: CatchUp, mut state: TriggerState, now: DateTime<Utc>) {
+        let Ok(schedule) = parse_cron(cron) else { return };
+        let Some(last) = state.last_fired_at else {
+            state.last_fired_at = Some(now);
+            let _ = self.inner.store.set_trigger_state(id, state).await;
+            return;
+        };
+        let n = due_runs(&schedule, last, now, catch_up);
+        state.last_fired_at = Some(now);
+        let _ = self.inner.store.set_trigger_state(id, state).await;
+        for _ in 0..n {
+            let req = StartRun { trigger: TriggerKind::Schedule, actor: "hangar".into(), ..StartRun::manual(Map::new()) };
+            if let Err(e) = self.start_run(id, req).await {
+                tracing::warn!("scheduled run of {id} failed to start: {e}");
+            }
+        }
+    }
+
+    fn spawn_poll(&self, id: &str) {
+        let claimed = self.inner.polling.lock().map(|mut p| p.insert(id.to_string())).unwrap_or(false);
+        if !claimed {
+            return;
+        }
+        let engine = self.clone();
+        let id = id.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = engine.poll(&id).await {
+                tracing::warn!("polling {id} failed: {e}");
+            }
+            if let Ok(mut p) = engine.inner.polling.lock() {
+                p.remove(&id);
+            }
+        });
+    }
+
+    /// Poll an automation's event source once. Returns the runs it started.
+    pub async fn poll(&self, id: &str) -> Result<Vec<Run>> {
+        let reg = self.registry();
+        let a = reg.automations.get(id).ok_or_else(|| EngineError::NotFound(format!("automation {id}")))?;
+        let TriggerSpec::Event { source: EventSourceSpec::Command { command, .. }, first_poll, .. } = &a.spec.trigger else {
+            return Err(EngineError::Invalid(format!("{id} has no event trigger")));
+        };
+        let mut state = self.inner.store.trigger_state(id).await?;
+        let mut spec = process::Spec::from_argv(command, &a.dir, POLL_TIMEOUT).map_err(EngineError::Invalid)?;
+        spec.env.insert("HANGAR_AUTOMATION".into(), id.to_string());
+        if let Some(t) = state.last_polled_at {
+            spec.env.insert("HANGAR_LAST_POLLED_AT".into(), t.to_rfc3339());
+        }
+        let started = Utc::now();
+        let out = process::run(spec, None).await;
+        state.last_polled_at = Some(started);
+        let out = match out {
+            Ok(o) if o.success() => o,
+            Ok(o) => {
+                state.last_error = Some(format!("the event source failed: {}", o.summary()));
+                self.inner.store.set_trigger_state(id, state).await?;
+                self.inner.bus.publish("trigger", Some(id));
+                return Ok(vec![]);
+            }
+            Err(e) => {
+                state.last_error = Some(format!("could not run the event source: {e}"));
+                self.inner.store.set_trigger_state(id, state).await?;
+                self.inner.bus.publish("trigger", Some(id));
+                return Ok(vec![]);
+            }
+        };
+        let (events, problems) = parse_events(&out.stdout);
+        state.last_error = (!problems.is_empty()).then(|| format!("ignored output: {}", problems.join("; ")));
+        let seeding = *first_poll == FirstPoll::Seed && !self.inner.store.has_seen_events(id).await?;
+        self.inner.store.set_trigger_state(id, state).await?;
+        let mut started_runs = Vec::new();
+        for event in events {
+            let event_id = field(&event, "id").unwrap_or_default();
+            if !self.inner.store.mark_event_seen(id, &event_id).await? || seeding {
+                continue;
+            }
+            if let Some(run) = self.handle_event(id, event).await? {
+                started_runs.push(run);
+            }
+        }
+        if seeding {
+            self.audit("hangar", "trigger.seeded", format!("automation:{id}"), json!({})).await;
+        }
+        self.inner.bus.publish("trigger", Some(id));
+        Ok(started_runs)
+    }
+
+    /// Route one event: close its case, follow up on it, or start a new case.
+    pub async fn handle_event(&self, id: &str, event: Value) -> Result<Option<Run>> {
+        let reg = self.registry();
+        let a = reg.automations.get(id).ok_or_else(|| EngineError::NotFound(format!("automation {id}")))?;
+        let TriggerSpec::Event { matches: rules, closes_case, .. } = &a.spec.trigger else {
+            return Err(EngineError::Invalid(format!("{id} has no event trigger")));
+        };
+        let key = field(&event, "case").or_else(|| field(&event, "id")).unwrap_or_default();
+        let existing = self.inner.store.find_case(id, &key).await?;
+        let now = Utc::now();
+
+        if !closes_case.is_empty() && matches(&event, closes_case) {
+            if let Some(mut c) = existing.filter(|c| c.status == CaseStatus::Active) {
+                c.status = CaseStatus::Closed;
+                c.updated_at = now;
+                self.inner.store.save_case(c.clone()).await?;
+                self.audit("hangar", "case.closed", format!("case:{}", c.id), json!({ "event": event.get("id") })).await;
+                self.inner.bus.publish("case", Some(&c.id));
+            }
+            return Ok(None);
+        }
+        // Follow-ups on an existing case are routed even when they do not match
+        // (a reply to a vote thread is not itself a [VOTE] mail).
+        let trigger = match &existing {
+            Some(c) if c.status == CaseStatus::Closed => return Ok(None),
+            Some(_) => TriggerKind::FollowUp,
+            None if matches(&event, rules) => TriggerKind::Event,
+            None => return Ok(None),
+        };
+        let case = match existing {
+            Some(mut c) => {
+                c.updated_at = now;
+                self.inner.store.save_case(c.clone()).await?;
+                c
+            }
+            None => {
+                let c = Case {
+                    id: new_id(),
+                    automation_id: id.to_string(),
+                    key,
+                    title: field(&event, "title").unwrap_or_else(|| a.spec.name.clone()),
+                    url: field(&event, "url"),
+                    status: CaseStatus::Active,
+                    created_at: now,
+                    updated_at: now,
+                };
+                self.inner.store.save_case(c.clone()).await?;
+                self.audit("hangar", "case.opened", format!("case:{}", c.id), json!({ "automation": id })).await;
+                c
+            }
+        };
+        self.inner.bus.publish("case", Some(&case.id));
+        let title = match trigger {
+            TriggerKind::FollowUp => format!("Follow-up: {}", field(&event, "title").unwrap_or_else(|| case.title.clone())),
+            _ => case.title.clone(),
+        };
+        let req = StartRun {
+            trigger,
+            inputs: Map::new(),
+            event: Some(event),
+            case_id: Some(case.id.clone()),
+            title: Some(title),
+            retry_of: None,
+            actor: "hangar".into(),
+        };
+        Ok(Some(self.start_run(id, req).await?))
+    }
+
+    /// Refresh a knowledge pack's sources now.
+    pub async fn refresh_knowledge(&self, id: &str) -> Result<String> {
+        let reg = self.registry();
+        let k = reg.knowledge.get(id).ok_or_else(|| EngineError::NotFound(format!("knowledge {id}")))?;
+        let now = Utc::now();
+        let mut state = self.inner.store.knowledge_state(id).await?;
+        state.last_attempt_at = Some(now);
+        let res = knowledge::refresh(k).await;
+        match &res {
+            Ok(_) => {
+                state.refreshed_at = Some(now);
+                state.error = None;
+            }
+            Err(e) => state.error = Some(e.clone()),
+        }
+        self.inner.store.set_knowledge_state(id, state).await?;
+        self.audit(
+            "hangar",
+            "knowledge.refreshed",
+            format!("knowledge:{id}"),
+            json!({ "ok": res.is_ok(), "detail": res.clone().unwrap_or_else(|e| e) }),
+        )
+        .await;
+        self.inner.bus.publish("knowledge", Some(id));
+        res.map_err(EngineError::Io)
+    }
+
+    /// Pause or resume one automation's trigger.
+    pub async fn set_paused(&self, id: &str, paused: bool) -> Result<()> {
+        if !self.registry().automations.contains_key(id) {
+            return Err(EngineError::NotFound(format!("automation {id}")));
+        }
+        let mut s = self.inner.store.trigger_state(id).await?;
+        s.paused = paused;
+        self.inner.store.set_trigger_state(id, s).await?;
+        self.audit("me", if paused { "trigger.paused" } else { "trigger.resumed" }, format!("automation:{id}"), json!({})).await;
+        self.inner.bus.publish("trigger", Some(id));
+        Ok(())
+    }
+
+    /// The app-wide kill switch.
+    pub async fn set_paused_all(&self, paused: bool) -> Result<()> {
+        self.inner.store.set_paused_all(paused).await?;
+        self.audit("me", if paused { "app.paused" } else { "app.resumed" }, "app:hangar".into(), json!({})).await;
+        self.inner.bus.publish("trigger", None);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hourly() -> cron::Schedule {
+        parse_cron("0 * * * *").expect("valid")
+    }
+
+    #[test]
+    fn schedules_owe_runs_per_catch_up_policy() {
+        let s = hourly();
+        let last = Utc.with_ymd_and_hms(2026, 1, 1, 0, 30, 0).single().expect("valid date");
+        let now = last + chrono::Duration::hours(3);
+        assert_eq!(due_runs_in(&Utc, &s, last, now, CatchUp::All), 3);
+        assert_eq!(due_runs_in(&Utc, &s, last, now, CatchUp::Latest), 1);
+        // The latest tick was 30 minutes ago: too old to count when skipping.
+        assert_eq!(due_runs_in(&Utc, &s, last, now, CatchUp::Skip), 0);
+        assert_eq!(due_runs_in(&Utc, &s, last, last + chrono::Duration::minutes(31), CatchUp::Skip), 1);
+        assert_eq!(due_runs_in(&Utc, &s, last, last + chrono::Duration::minutes(10), CatchUp::All), 0);
+        assert_eq!(due_runs_in(&Utc, &s, last, last + chrono::Duration::days(3), CatchUp::All), MAX_CATCH_UP);
+    }
+
+    #[test]
+    fn events_need_every_rule_to_match() {
+        let rules = [("title".to_string(), r"^\[VOTE\]".to_string()), ("list".to_string(), "dev".to_string())].into();
+        assert!(matches(&json!({"title": "[VOTE] 1.0", "list": "dev@x"}), &rules));
+        assert!(!matches(&json!({"title": "[DISCUSS] x", "list": "dev"}), &rules));
+        assert!(!matches(&json!({"title": "[VOTE] 1.0"}), &rules));
+        assert!(matches(&json!({"n": 5}), &[("n".to_string(), "^5$".to_string())].into()));
+        assert!(matches(&json!({}), &Default::default()));
+    }
+
+    #[test]
+    fn event_output_parses_line_by_line() {
+        let (events, problems) = parse_events("{\"id\":\"a\",\"title\":\"x\"}\n\n{\"id\":7}\nnot json\n[1]\n{\"title\":\"no id\"}\n");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["id"], "7");
+        assert_eq!(problems.len(), 3);
+    }
+}

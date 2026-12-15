@@ -1,0 +1,96 @@
+//! Cases: threads of related runs.
+
+use hangar_core::enums::CaseStatus;
+use hangar_core::model::Case;
+use rusqlite::types::Value as Sql;
+use rusqlite::{OptionalExtension, Row, params, params_from_iter};
+
+use crate::codec::vocab;
+use crate::{Result, Store, StoreError};
+
+#[derive(Debug, Clone, Default)]
+pub struct CaseFilter {
+    pub automation_id: Option<String>,
+    pub status: Option<CaseStatus>,
+    pub limit: Option<usize>,
+}
+
+const COLUMNS: &str = "id, automation_id, key, title, url, status, created_at, updated_at";
+
+fn from_row(r: &Row<'_>) -> rusqlite::Result<Case> {
+    Ok(Case {
+        id: r.get("id")?,
+        automation_id: r.get("automation_id")?,
+        key: r.get("key")?,
+        title: r.get("title")?,
+        url: r.get("url")?,
+        status: vocab(r, "status")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
+    })
+}
+
+impl Store {
+    pub async fn save_case(&self, case: Case) -> Result<()> {
+        self.call(move |c| {
+            c.execute(
+                &format!(
+                    "INSERT INTO cases ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(id) DO UPDATE SET title = excluded.title, url = excluded.url,
+                       status = excluded.status, updated_at = excluded.updated_at"
+                ),
+                params![
+                    case.id,
+                    case.automation_id,
+                    case.key,
+                    case.title,
+                    case.url,
+                    case.status.as_str(),
+                    case.created_at,
+                    case.updated_at
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_case(&self, id: &str) -> Result<Case> {
+        let id = id.to_string();
+        self.call(move |c| {
+            c.query_row(&format!("SELECT {COLUMNS} FROM cases WHERE id = ?"), [&id], from_row)
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(format!("case {id}")))
+        })
+        .await
+    }
+
+    /// The case an automation keeps for a source key, if any.
+    pub async fn find_case(&self, automation_id: &str, key: &str) -> Result<Option<Case>> {
+        let (a, k) = (automation_id.to_string(), key.to_string());
+        self.call(move |c| {
+            Ok(c.query_row(&format!("SELECT {COLUMNS} FROM cases WHERE automation_id = ? AND key = ?"), [&a, &k], from_row).optional()?)
+        })
+        .await
+    }
+
+    pub async fn list_cases(&self, f: CaseFilter) -> Result<Vec<Case>> {
+        self.call(move |c| {
+            let mut sql = format!("SELECT {COLUMNS} FROM cases WHERE 1 = 1");
+            let mut args: Vec<Sql> = Vec::new();
+            if let Some(a) = f.automation_id {
+                sql.push_str(" AND automation_id = ?");
+                args.push(Sql::Text(a));
+            }
+            if let Some(s) = f.status {
+                sql.push_str(" AND status = ?");
+                args.push(Sql::Text(s.as_str().into()));
+            }
+            sql.push_str(" ORDER BY updated_at DESC LIMIT ?");
+            args.push(Sql::Integer(f.limit.unwrap_or(200).min(5000) as i64));
+            let mut stmt = c.prepare(&sql)?;
+            Ok(stmt.query_map(params_from_iter(args), from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+}

@@ -1,0 +1,113 @@
+//! Drafts: proposed outward actions.
+
+use hangar_core::enums::DraftStatus;
+use hangar_core::model::Draft;
+use rusqlite::types::Value as Sql;
+use rusqlite::{OptionalExtension, Row, params, params_from_iter};
+
+use crate::codec::{placeholders, vocab};
+use crate::{Result, Store, StoreError};
+
+#[derive(Debug, Clone, Default)]
+pub struct DraftFilter {
+    pub statuses: Vec<DraftStatus>,
+    pub run_id: Option<String>,
+    pub limit: Option<usize>,
+}
+
+const COLUMNS: &str =
+    "id, run_id, automation_id, action, target, subject, body, rationale, policy, status, outcome, created_at, decided_at";
+
+fn from_row(r: &Row<'_>) -> rusqlite::Result<Draft> {
+    Ok(Draft {
+        id: r.get("id")?,
+        run_id: r.get("run_id")?,
+        automation_id: r.get("automation_id")?,
+        action: r.get("action")?,
+        target: r.get("target")?,
+        subject: r.get("subject")?,
+        body: r.get("body")?,
+        rationale: r.get("rationale")?,
+        policy: vocab(r, "policy")?,
+        status: vocab(r, "status")?,
+        outcome: r.get("outcome")?,
+        created_at: r.get("created_at")?,
+        decided_at: r.get("decided_at")?,
+    })
+}
+
+impl Store {
+    pub async fn save_draft(&self, d: Draft) -> Result<()> {
+        self.call(move |c| {
+            c.execute(
+                &format!(
+                    "INSERT INTO drafts ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                     ON CONFLICT(id) DO UPDATE SET target = excluded.target, subject = excluded.subject,
+                       body = excluded.body, status = excluded.status, outcome = excluded.outcome,
+                       decided_at = excluded.decided_at"
+                ),
+                params![
+                    d.id,
+                    d.run_id,
+                    d.automation_id,
+                    d.action,
+                    d.target,
+                    d.subject,
+                    d.body,
+                    d.rationale,
+                    d.policy.as_str(),
+                    d.status.as_str(),
+                    d.outcome,
+                    d.created_at,
+                    d.decided_at
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_draft(&self, id: &str) -> Result<Draft> {
+        let id = id.to_string();
+        self.call(move |c| {
+            c.query_row(&format!("SELECT {COLUMNS} FROM drafts WHERE id = ?"), [&id], from_row)
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(format!("draft {id}")))
+        })
+        .await
+    }
+
+    /// Atomically move a draft from `from` to `to`. Returns false when it was not
+    /// in `from` (someone else decided first), so a draft is never acted on twice.
+    pub async fn transition_draft(&self, id: &str, from: DraftStatus, to: DraftStatus) -> Result<bool> {
+        let id = id.to_string();
+        self.call(move |c| {
+            let n = c.execute(
+                "UPDATE drafts SET status = ?1, decided_at = COALESCE(decided_at, ?2) WHERE id = ?3 AND status = ?4",
+                params![to.as_str(), chrono::Utc::now(), id, from.as_str()],
+            )?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    pub async fn list_drafts(&self, f: DraftFilter) -> Result<Vec<Draft>> {
+        self.call(move |c| {
+            let mut sql = format!("SELECT {COLUMNS} FROM drafts WHERE 1 = 1");
+            let mut args: Vec<Sql> = Vec::new();
+            if !f.statuses.is_empty() {
+                sql.push_str(&format!(" AND status IN ({})", placeholders(f.statuses.len())));
+                args.extend(f.statuses.iter().map(|s| Sql::Text(s.as_str().into())));
+            }
+            if let Some(r) = f.run_id {
+                sql.push_str(" AND run_id = ?");
+                args.push(Sql::Text(r));
+            }
+            sql.push_str(" ORDER BY created_at DESC LIMIT ?");
+            args.push(Sql::Integer(f.limit.unwrap_or(200).min(5000) as i64));
+            let mut stmt = c.prepare(&sql)?;
+            Ok(stmt.query_map(params_from_iter(args), from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+}

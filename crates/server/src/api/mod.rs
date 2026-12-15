@@ -1,0 +1,74 @@
+//! `/api` routes, one module per area.
+
+mod automations;
+mod drafts;
+mod items;
+mod library;
+mod runs;
+mod system;
+
+use axum::Router;
+use axum::routing::{get, patch, post};
+use hangar_engine::Engine;
+
+pub fn routes() -> Router<Engine> {
+    Router::new()
+        // system
+        .route("/meta", get(system::meta))
+        .route("/overview", get(system::overview))
+        .route("/events", get(system::events))
+        .route("/health", get(system::health).post(system::recheck_health))
+        .route("/audit", get(system::audit))
+        .route("/reload", post(system::reload))
+        .route("/pause", post(system::pause_all))
+        // automations
+        .route("/automations", get(automations::list))
+        .route("/automations/{id}", get(automations::detail))
+        .route("/automations/{id}/runs", post(automations::start))
+        .route("/automations/{id}/health", post(automations::health))
+        .route("/automations/{id}/pause", post(automations::pause))
+        .route("/automations/{id}/poll", post(automations::poll))
+        // library: skills, guidelines, knowledge, connectors, actions
+        .route("/skills", get(library::skills))
+        .route("/skills/{id}", get(library::skill))
+        .route("/guidelines", get(library::guidelines))
+        .route("/guidelines/{id}", get(library::guideline))
+        .route("/knowledge", get(library::knowledge_list))
+        .route("/knowledge/{id}", get(library::knowledge))
+        .route("/knowledge/{id}/refresh", post(library::refresh_knowledge))
+        .route("/connectors", get(library::connectors))
+        .route("/actions", get(library::actions))
+        // runs and cases
+        .route("/runs", get(runs::list))
+        .route("/runs/{id}", get(runs::detail))
+        .route("/runs/{id}/transcript", get(runs::transcript))
+        .route("/runs/{id}/prompt", get(runs::prompt))
+        .route("/runs/{id}/cancel", post(runs::cancel))
+        .route("/runs/{id}/retry", post(runs::retry))
+        .route("/cases", get(runs::cases))
+        .route("/cases/{id}", get(runs::case))
+        // action items
+        .route("/items", get(items::list).post(items::create))
+        .route("/items/tags", get(items::tags))
+        .route("/items/capture", post(items::capture))
+        .route("/items/bulk", post(items::bulk))
+        .route("/items/{id}", patch(items::update).delete(items::delete).get(items::get))
+        .route("/items/{id}/triage", post(items::triage))
+        // drafts (the inbox)
+        .route("/drafts", get(drafts::list))
+        .route("/drafts/{id}/approve", post(drafts::approve))
+        .route("/drafts/{id}/reject", post(drafts::reject))
+}
+
+/// Split a comma-separated query value and parse each part.
+pub(crate) fn parse_list<T: std::str::FromStr>(raw: Option<&str>) -> Result<Vec<T>, crate::ApiError>
+where
+    T::Err: std::fmt::Display,
+{
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<T>().map_err(|e| crate::ApiError::bad_request(e.to_string())))
+        .collect()
+}

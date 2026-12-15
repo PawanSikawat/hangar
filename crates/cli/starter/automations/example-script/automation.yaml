@@ -1,0 +1,9 @@
+name: Example script
+description: A script automation that runs offline, to see the whole flow (result, items, a draft) without an agent.
+tags: [example]
+trigger: { type: manual }
+executor: { type: command, command: [sh, ./run.sh] }
+inputs:
+  - { name: topic, description: What to write about, default: hangar }
+permissions:
+  default: approve

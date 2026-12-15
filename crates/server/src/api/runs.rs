@@ -1,0 +1,115 @@
+//! Runs and cases.
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use hangar_core::enums::{CaseStatus, Closure, RunStatus};
+use hangar_core::model::{ActionItem, Case, Draft, Run};
+use hangar_engine::Engine;
+use hangar_engine::workspace::{self, RunDir};
+use hangar_store::{CaseFilter, DraftFilter, ItemFilter, RunFilter};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::parse_list;
+use crate::error::ApiResult;
+
+#[derive(Deserialize)]
+pub struct RunQuery {
+    automation: Option<String>,
+    case: Option<String>,
+    status: Option<String>,
+    closure: Option<String>,
+    limit: Option<usize>,
+}
+
+pub async fn list(State(e): State<Engine>, Query(q): Query<RunQuery>) -> ApiResult<Vec<Run>> {
+    let f = RunFilter {
+        automation_id: q.automation,
+        case_id: q.case,
+        statuses: parse_list::<RunStatus>(q.status.as_deref())?,
+        closures: parse_list::<Closure>(q.closure.as_deref())?,
+        limit: q.limit,
+    };
+    Ok(Json(e.store().list_runs(f).await?))
+}
+
+#[derive(Serialize)]
+pub struct RunDetail {
+    #[serde(flatten)]
+    run: Run,
+    active: bool,
+    items: Vec<ActionItem>,
+    drafts: Vec<Draft>,
+    case: Option<Case>,
+}
+
+pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<RunDetail> {
+    let run = e.store().get_run(&id).await?;
+    let items = e.store().list_items(ItemFilter { run_id: Some(id.clone()), ..Default::default() }).await?;
+    let drafts = e.store().list_drafts(DraftFilter { run_id: Some(id.clone()), ..Default::default() }).await?;
+    let case = match &run.case_id {
+        Some(c) => e.store().get_case(c).await.ok(),
+        None => None,
+    };
+    Ok(Json(RunDetail { active: e.is_active(&id), run, items, drafts, case }))
+}
+
+#[derive(Deserialize)]
+pub struct TranscriptQuery {
+    from: Option<usize>,
+}
+
+/// Transcript lines from `from` on (parsed JSON where possible), and the next offset.
+pub async fn transcript(State(e): State<Engine>, Path(id): Path<String>, Query(q): Query<TranscriptQuery>) -> ApiResult<Value> {
+    e.store().get_run(&id).await?;
+    let dir = RunDir::new(e.layout().run_dir(&id));
+    let (lines, next) =
+        workspace::read_transcript(&dir.transcript(), q.from.unwrap_or(0), 2000).map_err(hangar_engine::EngineError::from)?;
+    let lines: Vec<Value> = lines.into_iter().map(|l| serde_json::from_str(&l).unwrap_or(Value::String(l))).collect();
+    Ok(Json(json!({ "lines": lines, "next": next })))
+}
+
+/// The prompts as they were sent.
+pub async fn prompt(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Value> {
+    e.store().get_run(&id).await?;
+    let root = e.layout().run_dir(&id);
+    let read = |f: &str| std::fs::read_to_string(root.join(f)).ok();
+    Ok(Json(
+        json!({ "prompt": read(workspace::PROMPT_FILE), "system_prompt": read(workspace::SYSTEM_PROMPT_FILE), "workspace": root.join(workspace::WORKSPACE_DIR).display().to_string() }),
+    ))
+}
+
+pub async fn cancel(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Value> {
+    e.cancel_run(&id).await?;
+    Ok(Json(json!({ "cancelling": true })))
+}
+
+pub async fn retry(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Run> {
+    Ok(Json(e.retry_run(&id).await?))
+}
+
+#[derive(Deserialize)]
+pub struct CaseQuery {
+    automation: Option<String>,
+    status: Option<CaseStatus>,
+    limit: Option<usize>,
+}
+
+pub async fn cases(State(e): State<Engine>, Query(q): Query<CaseQuery>) -> ApiResult<Vec<Case>> {
+    Ok(Json(e.store().list_cases(CaseFilter { automation_id: q.automation, status: q.status, limit: q.limit }).await?))
+}
+
+#[derive(Serialize)]
+pub struct CaseDetail {
+    #[serde(flatten)]
+    case: Case,
+    runs: Vec<Run>,
+    items: Vec<ActionItem>,
+}
+
+pub async fn case(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<CaseDetail> {
+    let case = e.store().get_case(&id).await?;
+    let runs = e.case_runs(&case).await?;
+    let items = e.store().list_items(ItemFilter { case_id: Some(id), ..Default::default() }).await?;
+    Ok(Json(CaseDetail { case, runs, items }))
+}
