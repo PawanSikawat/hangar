@@ -190,7 +190,7 @@ await step("automations-agent-filter", async () => {
 });
 await step("automations-codex", async () => {
   await go("#/automations/lumen-discuss");
-  await expect(() => b.eval("document.querySelector('#tool-card select').value === 'codex'"), "the AI tool card shows Codex");
+  await expect(() => b.eval("document.querySelector('#tool-card select')?.value === 'codex'"), "the AI tool card shows Codex");
   await shoot("automations-codex");
 });
 await step("automations-codex-confinement", async () => { await b.click("details.fold summary", "What the AI tool may do"); await expect(() => b.eval("document.body.textContent.includes('exclude_slash_tmp')"), "Codex's sandbox flags are shown"); await shoot("automations-codex-confinement"); });
@@ -204,9 +204,10 @@ await step("automations-run-with", async () => {
 });
 await step("automations-tool-change-blocked", async () => {
   await go("#/automations/release-vote");
+  await b.until("document.querySelector('#tool-card select')");
   await b.eval("(() => { const s = document.querySelector('#tool-card select'); s.value = 'codex'; s.dispatchEvent(new Event('change')); })()");
   await b.until("document.querySelector('.toast.bad')", 8000);
-  await expect(() => b.eval("document.querySelector('#tool-card select').value === 'claude'"), "the select goes back");
+  await expect(() => b.eval("document.querySelector('#tool-card select')?.value === 'claude'"), "the select goes back");
   await shoot("automations-tool-change-blocked");
   // The refused change is the point of this step.
   b.problems.splice(0, b.problems.length, ...b.problems.filter((x) => !/\/agent\b/.test(x)));

@@ -396,7 +396,19 @@ async fn tags_are_written_into_the_definition_files() {
 async fn ai_tools_run_only_after_a_safety_check_and_run_with_picks_another() {
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
-    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\nagents:\n  codex: { binary: sh, model: gpt-default }\n");
+    // A stand-in Codex that reports a version on every platform.
+    write(r, "bin/codex", "#!/bin/sh\necho codex-cli 9.9.9\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(r.join("bin/codex"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let fake = r.join("bin/codex").display().to_string();
+    write(
+        r,
+        "hangar.yaml",
+        &format!("notifications: false\nclaude_binary: sh\nagents:\n  codex: {{ binary: '{fake}', model: gpt-default }}\n"),
+    );
     write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__gmail__search]\n");
     write(r, "automations/plain/automation.yaml", "name: Plain\nexecutor: { type: claude, effort: high }\n");
     write(r, "automations/mail/automation.yaml", "name: Mail\ncapabilities: { connectors: { gmail: read } }\n");
@@ -422,7 +434,8 @@ async fn ai_tools_run_only_after_a_safety_check_and_run_with_picks_another() {
     assert!(run.error.as_deref().is_some_and(|e| e.contains("safety check")), "{:?}", run.error);
     assert!(codex.requests().is_empty(), "nothing ran");
 
-    let version = hangar_engine::agents::version(&which::which("sh").expect("sh")).await.expect("a version");
+    let version = hangar_engine::agents::version(std::path::Path::new(&fake)).await.expect("a version");
+    assert_eq!(version, "9.9.9");
     let passed = hangar_engine::agents::Verification {
         agent: Agent::Codex,
         version,
@@ -438,7 +451,7 @@ async fn ai_tools_run_only_after_a_safety_check_and_run_with_picks_another() {
     assert_eq!(run.status, RunStatus::Succeeded, "{:?}", run.error);
     assert_eq!((run.agent, run.tokens), (Some(Agent::Codex), Some(1234)));
     let req = codex.requests().pop().expect("codex ran it");
-    assert_eq!(req.binary, "sh");
+    assert_eq!(req.binary, fake);
     assert_eq!((req.spec.model(), req.spec.effort()), (Some("gpt-default"), Some("high")), "the automation's effort is kept");
 
     // Its own tool needs no override and keeps its settings.
