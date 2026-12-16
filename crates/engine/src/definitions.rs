@@ -111,12 +111,35 @@ fn find_doc<'a>(
     }
 }
 
-/// Write `text` to `path` through a temporary file, so a crash never leaves
-/// half a definition behind.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("{}.hangar-tmp", path.extension().and_then(|e| e.to_str()).unwrap_or("txt")));
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+/// Write `text` to `path` through a new temporary file, so a crash never
+/// leaves half a definition behind, but only if the file still holds
+/// `expected` (the owner may have saved it in an editor meanwhile). A
+/// symlinked definition is written where it points, with its permissions.
+fn write_atomic(path: &Path, text: &str, expected: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let current = match std::fs::read_to_string(&target) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    if current != expected {
+        return Err(std::io::Error::other("the file changed on disk meanwhile; nothing was written"));
+    }
+    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("definition");
+    let tmp = target.with_file_name(format!(".{name}.{}.hangar-tmp", hangar_core::model::new_id()));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let written = f.write_all(text.as_bytes()).and_then(|()| f.sync_all());
+    if let Ok(meta) = std::fs::metadata(&target) {
+        let _ = std::fs::set_permissions(&tmp, meta.permissions());
+    }
+    match written.and_then(|()| std::fs::rename(&tmp, &target)) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 /// What a one-click fix adds to an automation's capabilities.
@@ -181,9 +204,31 @@ fn agents_entry(agents: &BTreeMap<Agent, AgentSettings>) -> Option<String> {
 }
 
 /// A model name as typed: trimmed, `None` when empty.
-fn clean_model(model: Option<String>) -> Result<Option<String>> {
+/// A program name: letters, digits, `.`, `_`, `+`, `-`; not an option.
+fn is_program_name(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 64 && !v.starts_with(['-', '.']) && v.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
+}
+
+/// A host name (`pypi.org`, `files.pythonhosted.org`), optionally with one
+/// leading `*.` for its subdomains; never `*` alone or a bare word.
+fn is_host_name(v: &str) -> bool {
+    let name = v.strip_prefix("*.").unwrap_or(v);
+    let labels: Vec<&str> = name.split('.').collect();
+    labels.len() >= 2
+        && name.len() <= 253
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+/// A model name: one word that cannot be taken for an option.
+pub(crate) fn clean_model(model: Option<String>) -> Result<Option<String>> {
     let Some(m) = model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()) else { return Ok(None) };
-    if m.contains(char::is_whitespace) || m.len() > 80 {
+    if m.contains(char::is_whitespace) || m.len() > 80 || m.starts_with('-') {
         return Err(EngineError::Invalid(format!("`{m}` is not a model name")));
     }
     Ok(Some(m))
@@ -211,11 +256,14 @@ impl Engine {
         };
         let edited = edit(&original)?;
         if edited != original {
-            write_atomic(path, &edited).map_err(io)?;
+            write_atomic(path, &edited, &original).map_err(io)?;
             let after = self.reload();
-            let count = |reg: &Registry| reg.problems.iter().filter(|p| p.file == rel).count();
-            if count(&after) > count(&before) {
-                write_atomic(path, &original).map_err(io)?;
+            // Undone if the file has any problem it did not have before (not
+            // just more of them: one new problem can replace an old one).
+            let problems = |reg: &Registry| reg.problems.iter().filter(|p| p.file == rel).map(|p| p.message.clone()).collect::<Vec<_>>();
+            let old = problems(&before);
+            if problems(&after).iter().any(|p| !old.contains(p)) {
+                write_atomic(path, &original, &edited).map_err(io)?;
                 self.reload();
                 let why = after.problems.iter().find(|p| p.file == rel).map(|p| format!(": {}", p.message)).unwrap_or_default();
                 return Err(EngineError::Invalid(format!("{rel} would not load with {what}{why}, so nothing was changed")));
@@ -321,15 +369,11 @@ impl Engine {
     /// Returns the changed lines and the file.
     pub async fn add_grant(&self, id: &str, kind: GrantKind, value: &str, dry_run: bool) -> Result<(String, String)> {
         let value = value.trim();
+        // Exactly one plain name: no wildcard, list or YAML syntax can make one
+        // click grant more than the one program or host the owner saw.
         let ok = match kind {
-            GrantKind::Tool => !value.is_empty() && !value.contains(char::is_whitespace) && !value.contains('/'),
-            GrantKind::Host => {
-                !value.is_empty()
-                    && !value.contains("://")
-                    && !value.contains('/')
-                    && !value.contains(char::is_whitespace)
-                    && value != "any"
-            }
+            GrantKind::Tool => is_program_name(value),
+            GrantKind::Host => is_host_name(value),
         };
         if !ok {
             return Err(EngineError::Invalid(format!(

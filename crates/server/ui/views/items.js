@@ -6,7 +6,7 @@
 import { api, patchJson, post, del } from "../api.js";
 import {
   html, raw, ic, v, row, stats, tabs, dhead, head, card, kv, grid, btn, ibtn, input, select, empty, skelRows, skelDetail,
-  pri, own, itemStatus, cp, lnk, label, PRIORITIES, OWNERS, ITEM_STATUSES, meta, chip, ticks,
+  pri, own, itemStatus, cp, lnk, label, PRIORITIES, OWNERS, ITEM_STATUSES, meta, chip, ticks, safeHref,
 } from "../components.js";
 import { layout, load, patch, setQuery, hashFor, ago, dialog, confirmAction, toast, pageKeys, currentRow } from "../page.js";
 import { onChange } from "../live.js";
@@ -231,7 +231,7 @@ export async function renderItems(host, params) {
     x: () => { const it = target(); if (it) drop(it); },
     t: () => { const it = target(); if (it) retriage(it); },
     e: () => { const it = target(); if (it) edit(it); },
-    o: () => { const it = target(); if (it && it.source_url) window.open(it.source_url, "_blank"); },
+    o: () => { const it = target(); const u = it && safeHref(it.source_url); if (u && u !== "#") window.open(u, "_blank", "noopener"); },
     b: () => { const it = target(); if (it) setStatus(it, "blocked"); },
   });
 

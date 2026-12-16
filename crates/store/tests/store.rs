@@ -181,6 +181,14 @@ async fn drafts_are_decided_exactly_once() {
     assert!(got.decided_at.is_some());
     let pending = s.list_drafts(DraftFilter { statuses: vec![DraftStatus::Pending], ..Default::default() }).await.expect("list");
     assert!(pending.is_empty());
+    // A save after a claim never undoes a decision that landed in between.
+    let mut edited = got.clone();
+    edited.body = "edited".into();
+    assert!(!s.update_draft(edited.clone(), DraftStatus::Sending).await.expect("update"), "it is approved, not sending");
+    assert_eq!(s.get_draft(&d.id).await.expect("get").body, d.body);
+    edited.status = DraftStatus::Sent;
+    assert!(s.update_draft(edited, DraftStatus::Approved).await.expect("update"));
+    assert_eq!(s.get_draft(&d.id).await.expect("get").status, DraftStatus::Sent);
 }
 
 #[tokio::test]
@@ -321,4 +329,15 @@ async fn event_records_and_knowledge_versions_round_trip() {
     assert_eq!((k.version.as_deref(), k.versions.len(), k.versions[0].version.as_str()), (Some("v8"), hangar_store::KEEP_VERSIONS, "v8"));
     s.set_knowledge_state("repo", k.clone()).await.expect("save");
     assert_eq!(s.knowledge_state("repo").await.expect("get"), k);
+}
+
+#[test]
+fn the_state_folder_and_database_are_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let t = tempfile::tempdir().expect("tempdir");
+    let db = t.path().join("state/hangar.db");
+    let _store = hangar_store::Store::open(&db).expect("opens");
+    let mode = |p: &std::path::Path| std::fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
+    assert_eq!(mode(&t.path().join("state")), 0o700);
+    assert_eq!(mode(&db), 0o600);
 }

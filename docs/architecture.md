@@ -38,8 +38,8 @@ start_run ─► queued ─► (a slot frees) ─► running ─► preflight he
 
 `hangar_engine::confinement` turns an automation's capabilities (plus its knowledge sources and connectors) into a tool-neutral `Grants` plan: programs, folders with read or write access, hosts (or any), connector tools. Each AI tool's executor turns the plan into that tool's own controls:
 
-- **Claude Code** (`executor/claude.rs`): `--permission-mode dontAsk`, `--setting-sources project` (your own allow-lists cannot widen a run), `--settings` with allow/deny rules and the OS sandbox (`sandbox.enabled`, no unsandboxed fallback, `network.allowedDomains`), and `--add-dir` per granted folder; read-only folders get `Edit`/`Write` deny rules, which the sandbox applies to shell commands too.
-- **Codex** (`executor/codex.rs`): `codex exec` in its `workspace-write` sandbox with `/tmp` excluded, write grants as `--add-dir`, the network proxy's domain list, `--ignore-user-config --ignore-rules`, and a strict `--output-schema`.
+- **Claude Code** (`executor/claude.rs`): `--permission-mode dontAsk`, `--setting-sources project` (your own allow-lists cannot widen a run), `--settings` with allow/deny rules and the OS sandbox (`sandbox.enabled`, no unsandboxed fallback, `network.allowedDomains`), and `--add-dir` per granted folder. File tools are allowed only by path (`Edit(//workspace/**)` and write grants; the workspace's `.claude/` is denied); read-only folders get `Edit` deny rules, which the sandbox applies to shell commands too.
+- **Codex** (`executor/codex.rs`): `codex exec` in its `workspace-write` sandbox with `/tmp` excluded, write grants as `--add-dir`, the network proxy's domain list (`"*"` for `network: any`: the proxy is what keeps loopback out), `--ignore-user-config --ignore-rules`, and a strict `--output-schema`.
 - **Antigravity** (`executor/antigravity.rs`): `agy -p --sandbox` with `read_file`/`write_file`/`read_url` rules in `--settings`, `toolPermission: proceed-in-sandbox` and a pinned mode; never `command(…)` rules, which run outside the sandbox.
 
 Codex and Antigravity cannot limit programs, so `hangar_core::compat` keeps automations with connectors or limited tools on Claude Code. Before any run, `Engine::agent_preflight` checks that the tool can confine the automation, is installed, and passed "Verify safety" for its installed version (`hangar_engine::agents`: a probe run whose files Hangar checks itself).
@@ -74,7 +74,7 @@ A draft moves out of `pending` exactly once (an atomic `UPDATE … WHERE status 
 
 ## The API
 
-JSON under `/api`, plus `GET /api/events` (server-sent `{kind, id}` change notifications that the UI uses to refetch). The guard in `crates/server/src/guard.rs` keeps it local: only loopback `Host` headers are accepted (against DNS rebinding), and every changing request must carry `X-Hangar: 1` (a custom header a cross-site page cannot send without a CORS preflight, which is never answered).
+JSON under `/api`, plus `GET /api/events` (server-sent `{kind, id}` change notifications that the UI uses to refetch). The guard in `crates/server/src/guard.rs` keeps it local: only loopback `Host` headers are accepted (against DNS rebinding), every changing request must carry `X-Hangar: 1` (a custom header a cross-site page cannot send without a CORS preflight, which is never answered), and every response carries a content security policy (only the app's own scripts, no framing) with `X-Frame-Options: DENY`, `nosniff` and `no-referrer`. The header is not a secret: any local process that reaches loopback could use the API, which is why runs never reach loopback (see Confinement and Verify safety).
 
 | Area | Routes |
 |---|---|
@@ -92,4 +92,5 @@ JSON under `/api`, plus `GET /api/events` (server-sent `{kind, id}` change notif
 - `hangar-engine`: unit tests (process, confinement, executors, prompts, health, schedules) and `tests/flows.rs`, the end-to-end flows with a scripted executor.
 - `hangar-server`: `tests/api.rs`, the API through the router (guard, automations, runs and drafts, items, health, UI).
 - `hangar`: the starter home loads cleanly and its script example runs end to end offline.
-- UI: `scripts/ui-smoke.mjs` opens routes in headless Chrome in both themes and fails on any JS error.
+- UI: `scripts/ui-smoke.mjs` opens routes in headless Chrome in both themes and fails on any JS error; `scripts/ui-walk.mjs` drives the demo in headless Chrome through every view and state, in both themes, and fails on any JS error.
+- End to end: `scripts/scenarios.mjs` runs ten scenarios against the release binary (CLI, definition checks, the server guard, the approver over stdio, runs and cancel, events and cases, draft policies, agent deliveries, a crash in the undo window, and a real delivery when `HANGAR_SCENARIO_MAIL` is set).

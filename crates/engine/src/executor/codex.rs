@@ -7,8 +7,9 @@
 //! - `--sandbox workspace-write` lets commands write only to the workspace and
 //!   `--add-dir` write grants; `/tmp` and `$TMPDIR` are excluded so runs cannot
 //!   leave files for each other. Reading is not limited.
-//! - Network is off, on through the sandbox proxy for listed hosts only, or on
-//!   for `network: any`.
+//! - Network is off, or on through the sandbox proxy: listed hosts only, or
+//!   `*` for `network: any`. Never without the proxy, which is what keeps a run
+//!   from reaching loopback (Hangar's own API).
 //! - Codex cannot limit which programs run (any program runs, inside the
 //!   sandbox), so automations that rely on that are refused before they start
 //!   (see `hangar_core::compat`).
@@ -52,7 +53,13 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
     c("sandbox_workspace_write.exclude_tmpdir_env_var=true".into());
     let net = if req.no_tools { &Network::default() } else { &req.grants.network };
     match net {
-        Network::Any => c("sandbox_workspace_write.network_access=true".into()),
+        // Always through the proxy, even for any host: without it a run can
+        // reach loopback, and so Hangar's own API (checked 2026-12-16).
+        Network::Any => {
+            c("sandbox_workspace_write.network_access=true".into());
+            c("features.network_proxy.enabled=true".into());
+            c("features.network_proxy.domains={ \"*\" = \"allow\" }".into());
+        }
         Network::Hosts(h) if h.is_empty() => c("sandbox_workspace_write.network_access=false".into()),
         Network::Hosts(h) => {
             c("sandbox_workspace_write.network_access=true".into());
@@ -325,7 +332,8 @@ mod tests {
         let a = args(g);
         let c = after(&a, "-c");
         assert!(c.contains(&"sandbox_workspace_write.network_access=true"));
-        assert!(!c.iter().any(|kv| kv.starts_with("features.network_proxy")), "any host: no proxy");
+        assert!(c.contains(&"features.network_proxy.enabled=true"), "any host still goes through the proxy, which keeps loopback out");
+        assert!(c.contains(&"features.network_proxy.domains={ \"*\" = \"allow\" }"), "{c:?}");
     }
 
     #[test]

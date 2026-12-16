@@ -30,13 +30,25 @@ fn source_time(k: &Knowledge, s: &SourceSpec) -> Option<DateTime<Utc>> {
 }
 
 /// Refresh every refreshable source. Returns a short report, or the first error.
-pub async fn refresh(k: &Knowledge) -> Result<String, String> {
+///
+/// `git pull` runs outside any sandbox, and a clone's own `.git/config` and
+/// hooks can run programs. So a clone that an automation may write (inside, or
+/// containing, a `write` grant) is never pulled: an agent could plant code
+/// there that Hangar would then run as you.
+pub async fn refresh(k: &Knowledge, writable: &[std::path::PathBuf]) -> Result<String, String> {
     let mut done = Vec::new();
     for s in &k.spec.sources {
         let SourceSpec::Git { path, pull: true } = s else { continue };
         let dir = hangar_core::paths::resolve(path, &k.dir);
         if !dir.join(".git").exists() {
             return Err(format!("{} is not a git clone", dir.display()));
+        }
+        if let Some(w) = writable.iter().find(|w| dir.starts_with(w) || w.starts_with(&dir)) {
+            return Err(format!(
+                "{} is not pulled: an automation may write {}, and git would run what is written into the clone's config or hooks. Pull it yourself, or drop that write grant.",
+                dir.display(),
+                w.display()
+            ));
         }
         let out = git_pull(&dir).await?;
         done.push(format!("{}: {}", dir.display(), out));
@@ -68,18 +80,25 @@ pub async fn version(k: &Knowledge) -> Option<String> {
     }
 }
 
+/// The clone's current commit, read from its files: running git here would
+/// run whatever the clone's own config asks for.
 async fn git_head(dir: &Path) -> Option<String> {
-    let spec = process::Spec {
-        program: "git".into(),
-        args: ["-C", &dir.display().to_string(), "rev-parse", "--short=12", "HEAD"].iter().map(|s| (*s).to_string()).collect(),
-        cwd: None,
-        env: Default::default(),
-        stdin: None,
-        timeout: Duration::from_secs(10),
+    let git = dir.join(".git");
+    let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
+    let head = head.trim();
+    let full = match head.strip_prefix("ref: ") {
+        None => head.to_string(),
+        Some(r) if r.starts_with("refs/") && !r.contains("..") => match std::fs::read_to_string(git.join(r)) {
+            Ok(id) => id.trim().to_string(),
+            Err(_) => std::fs::read_to_string(git.join("packed-refs"))
+                .ok()?
+                .lines()
+                .find_map(|l| l.strip_suffix(r).map(|id| id.trim().to_string()))?,
+        },
+        Some(_) => return None,
     };
-    let out = process::run(spec, None).await.ok().filter(|o| o.success())?;
-    let head = out.stdout.trim().to_string();
-    (!head.is_empty()).then_some(head)
+    let ok = full.len() >= 12 && full.chars().all(|c| c.is_ascii_hexdigit());
+    ok.then(|| full[..12].to_string())
 }
 
 /// A hash of every file's relative path, size and modification time.
@@ -125,7 +144,24 @@ fn fnv(text: &str) -> String {
 async fn git_pull(dir: &Path) -> Result<String, String> {
     let spec = process::Spec {
         program: "git".into(),
-        args: ["-C", &dir.display().to_string(), "pull", "--ff-only", "--quiet"].iter().map(|s| (*s).to_string()).collect(),
+        // No hooks, no fsmonitor, no `ext::` transport, no submodules.
+        args: [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.ext.allow=never",
+            "-C",
+            &dir.display().to_string(),
+            "pull",
+            "--ff-only",
+            "--quiet",
+            "--no-recurse-submodules",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect(),
         cwd: None,
         env: [("GIT_TERMINAL_PROMPT".to_string(), "0".to_string())].into(),
         stdin: None,
@@ -185,7 +221,26 @@ mod tests {
     async fn refreshing_a_non_clone_is_an_error_and_dirs_need_nothing() {
         let t = tempfile::tempdir().expect("tempdir");
         let p = t.path().display().to_string();
-        assert!(refresh(&pack(t.path(), vec![SourceSpec::Git { path: p.clone(), pull: true }])).await.is_err());
-        assert_eq!(refresh(&pack(t.path(), vec![SourceSpec::Dir { path: p }])).await, Ok("nothing to refresh".into()));
+        assert!(refresh(&pack(t.path(), vec![SourceSpec::Git { path: p.clone(), pull: true }]), &[]).await.is_err());
+        assert_eq!(refresh(&pack(t.path(), vec![SourceSpec::Dir { path: p.clone() }]), &[]).await, Ok("nothing to refresh".into()));
+        std::fs::create_dir_all(t.path().join(".git/refs/heads")).expect("mkdir");
+        let writable = [t.path().join("notes")];
+        let refused = refresh(&pack(t.path(), vec![SourceSpec::Git { path: p, pull: true }]), &writable).await.expect_err("not pulled");
+        assert!(refused.contains("is not pulled"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn the_commit_is_read_from_the_clone_without_running_git() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let git = t.path().join(".git");
+        std::fs::create_dir_all(git.join("refs/heads")).expect("mkdir");
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").expect("write");
+        std::fs::write(git.join("refs/heads/main"), "0123456789abcdef0123456789abcdef01234567\n").expect("write");
+        assert_eq!(git_head(t.path()).await.as_deref(), Some("0123456789ab"));
+        std::fs::remove_file(git.join("refs/heads/main")).expect("rm");
+        std::fs::write(git.join("packed-refs"), "# pack-refs\nfedcba9876543210fedcba9876543210fedcba98 refs/heads/main\n").expect("write");
+        assert_eq!(git_head(t.path()).await.as_deref(), Some("fedcba987654"));
+        std::fs::write(git.join("HEAD"), "ref: ../../etc/passwd\n").expect("write");
+        assert_eq!(git_head(t.path()).await, None);
     }
 }

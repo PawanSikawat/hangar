@@ -277,13 +277,21 @@ impl Engine {
         // Reading back only makes sense for something sent.
         let verify = a.verify.filter(|_| mode == Deliver::Send);
         let reads: Vec<String> = a.find.iter().cloned().chain(verify.map(String::from)).collect();
+        // Only the reads are pre-allowed. The outward tool has no rule, so every
+        // call to it asks the approver, whatever the connector's own setting.
         let mut grants = Grants::default();
         grants.connector_tools.extend(reads.iter().cloned());
-        grants.connector_tools.insert(tool.to_string());
         // What the person approved: the approver lets exactly this through.
         let (expect, approvals) = (dir.join("expect.json"), dir.join("approvals.jsonl"));
         let html = a.html.map(|field| crate::approver::HtmlBody { field: field.to_string(), value: crate::approver::render_html(&d.body) });
-        let approved = crate::approver::Expect { tool: tool.to_string(), body: d.body.clone(), find: reads, html: html.clone() };
+        let seen = format!("{}\n{}", d.target.as_deref().unwrap_or_default(), a.instructions);
+        let approved = crate::approver::Expect {
+            tool: tool.to_string(),
+            body: d.body.clone(),
+            find: reads,
+            html: html.clone(),
+            recipients: crate::approver::emails(&seen),
+        };
         std::fs::write(&expect, serde_json::to_vec(&approved).unwrap_or_default())
             .map_err(|e| Failure::nothing_sent(format!("cannot record what was approved: {e}")))?;
         let program = std::env::current_exe().map_err(|e| Failure::nothing_sent(format!("cannot find the hangar program: {e}")))?;
@@ -314,11 +322,12 @@ impl Engine {
         let out = executor.execute(req, CancellationToken::new(), sink).await;
         let transcript = std::fs::read_to_string(&path).unwrap_or_default();
         let (calls, error, output) = tool_calls(&transcript, tool);
+        let answered = error.is_some() || output.is_some();
         let said = out.as_ref().ok().and_then(|o| o.structured.clone()).unwrap_or_default();
         let reference = said.get("reference").and_then(Value::as_str).filter(|r| !r.is_empty()).map(String::from).or(output);
         let refused = crate::approver::read_log(&approvals).into_iter().find(|l| !l.allowed && l.tool_name == tool).and_then(|l| l.reason);
         let outcome = classify(
-            Seen { calls, error, hangar_refused: refused, run_error: out.err().map(|e| e.to_string()), reference },
+            Seen { calls, answered, error, hangar_refused: refused, run_error: out.err().map(|e| e.to_string()), reference },
             tool,
             &connector,
             mode,
@@ -336,6 +345,8 @@ impl Engine {
 struct Seen {
     /// Calls of the tool in the transcript, and its first error.
     calls: usize,
+    /// Whether the call came back (a result or an error) before the run ended.
+    answered: bool,
     error: Option<String>,
     /// Why Hangar's approver said no, if it did.
     hangar_refused: Option<String>,
@@ -347,13 +358,22 @@ struct Seen {
 
 /// What the transcript says happened.
 fn classify(seen: Seen, tool: &str, connector: &str, mode: Deliver) -> std::result::Result<String, Failure> {
-    let Seen { calls, error, hangar_refused, run_error, reference } = seen;
+    let Seen { calls, answered, error, hangar_refused, run_error, reference } = seen;
     let done = if mode == Deliver::Send { format!("Sent through {connector}") } else { format!("Draft created in {connector}") };
     match (calls, error) {
         (0, _) => Err(Failure::nothing_sent(match run_error {
             Some(e) => format!("{connector} was not reached: {e}. Nothing was sent."),
             None => format!("{connector} was not reached: the delivery never called {tool}. Nothing was sent."),
         })),
+        // Called, but the run ended before the answer came back: it may or may
+        // not have gone out, so it is never reported as sent nor sent again.
+        (1, None) if !answered => Err(Failure {
+            message: format!(
+                "{tool} was called but the delivery ended before {connector} answered{}; check {connector} to see whether it went out before doing anything else.",
+                run_error.map(|e| format!(" ({e})")).unwrap_or_default()
+            ),
+            nothing_sent: false,
+        }),
         (1, None) => Ok(match reference {
             Some(r) => format!("{done}: {r}"),
             None => format!("{done}."),
@@ -439,7 +459,7 @@ mod tests {
     fn refusals_say_who_refused() {
         let c = |calls, err: Option<&str>, hangar: Option<&str>, tool: &str| {
             classify(
-                Seen { calls, error: err.map(String::from), hangar_refused: hangar.map(String::from), ..Seen::default() },
+                Seen { calls, answered: true, error: err.map(String::from), hangar_refused: hangar.map(String::from), ..Seen::default() },
                 tool,
                 "Gmail",
                 Deliver::Send,
@@ -470,5 +490,13 @@ mod tests {
         assert!(c(0, None, None, "mcp__g__reply").expect_err("fails").nothing_sent);
         assert!(!c(2, None, None, "mcp__g__reply").expect_err("fails").nothing_sent, "a duplicate may have gone out");
         assert_eq!(c(1, None, None, "mcp__g__reply"), Ok("Sent through Gmail.".into()));
+        let cut_off = classify(
+            Seen { calls: 1, answered: false, run_error: Some("timed out".into()), ..Seen::default() },
+            "mcp__g__reply",
+            "Gmail",
+            Deliver::Send,
+        )
+        .expect_err("not known to be sent");
+        assert!(!cut_off.nothing_sent && cut_off.message.contains("before Gmail answered"), "{}", cut_off.message);
     }
 }

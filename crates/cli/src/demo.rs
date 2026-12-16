@@ -72,6 +72,9 @@ pub fn write_home(dir: &Path, exe: &Path, listen: SocketAddr) -> Result<()> {
     if dir.exists() && std::fs::read_dir(dir)?.next().is_some() {
         bail!("{} is not empty; pick a new folder (or leave out --dir)", dir.display());
     }
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("{} is a symlink; pick a real folder", dir.display());
+    }
     for (rel, text) in FILES {
         write_file(dir, rel, text)?;
     }
@@ -159,6 +162,7 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
             .save_agent_verification(&Verification {
                 agent,
                 version: FAKE_VERSION.into(),
+                probe: hangar_engine::agents::PROBE,
                 at: chrono::Utc::now(),
                 passed: true,
                 checks: vec![

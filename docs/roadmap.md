@@ -1,0 +1,200 @@
+# Roadmap
+
+Where Hangar goes next, and the principles that decide how. Each entry says
+what it is, why it matters for "Hangar can be trusted blindly", and where it
+plugs in. Picking one up means building its whole surface (CLAUDE.md, "Always
+complete a picked feature"), mockups first for anything visible.
+
+## The lesson of the 2026-12-16 security review
+
+Every serious finding had the same shape: **a guarantee that was assumed, not
+checked.**
+
+- Claude Code's `Write` tool was assumed to be limited by the sandbox. It is not.
+- Codex's `network: any` was assumed to leave loopback closed. It did not.
+- A delivery's approver was assumed to see every send. It only saw sends from
+  connectors set to "Needs approval".
+- Links were escaped, and escaping was assumed to make them safe. A
+  `javascript:` URL survives escaping.
+
+The fixes are in. The principles below exist so the next guarantee is checked
+before anything relies on it.
+
+## Principles (also in CLAUDE.md)
+
+1. **Verify, never assume, what a tool enforces.** A confinement claim needs a
+   dated, empirical fact in `.claude/rules/security.md` and a probe line in
+   Verify safety that Hangar judges itself.
+2. **Scope every rule.** No bare allow rule for a tool that takes a path, a host
+   or a program. Prefer the tool's own validation over a blanket rule that
+   skips it.
+3. **Outside text is data.** Anything from an agent, an event, a connector or a
+   file is validated at the engine boundary into a typed value, is escaped in
+   the UI, and is fenced and labelled in prompts. Escaping is not validation.
+4. **One gate per outward call, checked against what the owner saw**: the text,
+   the recipients and the count.
+5. **Hangar never runs or loads anything an agent can write**: a clone's git
+   config, a workspace's `.claude/`, a shared temp folder.
+6. **Decisions are compare-and-set.** Never read-modify-write a status.
+
+## Five ideas
+
+### 1. Action contracts
+
+A declarative `contract:` on each action in `actions.yaml`:
+
+- allowed recipients or repos;
+- link domains the text may contain;
+- a maximum length;
+- required phrases, such as `(non-binding)`;
+- forbidden ones.
+
+Hangar checks a draft against its contract when the run proposes it, so a
+violation is refused and never reaches the Inbox. The approver checks the
+contract again on the outward call.
+
+This generalises today's recipient pin. It turns "the owner approves
+everything" into "the owner approves what is left after the machine-checkable
+rules". That also makes `auto` safe enough to use.
+
+Plugs into `core/spec/action.rs`, `runner.rs` (ingest) and `approver.rs`.
+
+### 2. Injection tripwires and quarantine
+
+Some signals that a run is being steered:
+
+- a denied attempt to reach the home, loopback or another run;
+- a refused outward tool;
+- a draft to an address that is not in the case;
+- outside text asking the agent to change its task. The ground rules already
+  tell the agent to report this as a finding.
+
+On a signal, Hangar pauses the automation, flags the case "possible prompt
+injection", and shows the outside text that came before it. The owner resumes
+once they have looked.
+
+This makes failure loud and attributable (rule 3 of the primary goal) for the
+attack this app is most exposed to.
+
+Plugs into `overview_run.rs` (refused-command causes), `cases.rs` and the
+health check.
+
+### 3. Evals and shadow mode
+
+Golden events per automation live in `automations/<id>/evals/*.json`. Each
+holds an event and the properties its result must have: an outcome, a finding
+that is or is not there, a draft to an address, a phrase.
+
+`hangar eval <id>` replays them on the fake or the real tool and diffs the
+results against the last accepted baseline. Changing a skill, a guideline or a
+model version runs the evals before the change goes live.
+
+A new automation starts in shadow mode for its first N runs. Its drafts are
+never `auto`, and they are labelled as shadow drafts.
+
+Plugs into `fake_agent.rs`, `runner.rs`, the CLI, and a "Shadow" pill on the
+automation.
+
+### 4. Learning from the owner's decisions
+
+Every edit the owner makes to a draft before approving it, and every rejection
+reason, is a signal. Hangar collects them per automation. After a few, it
+proposes a guideline or skill diff, for example "votes always say which OS was
+used". The diff goes through the same atomic, undo-on-break edit as tags.
+
+The automation page shows an "approved as written" rate. It is the measure of
+whether an automation can be trusted with less review.
+
+Plugs into `drafts.rs`, `describe.rs` (writing proposals with the default tool)
+and `definitions.rs`.
+
+### 5. Budgets and a cost ledger
+
+Runs already record `cost_usd` and tokens. The plan:
+
+- per-run, per-automation and monthly caps in `hangar.yaml` and `automation.yaml`;
+- preflight refuses a run once the month's budget is spent, with a required
+  item, instead of a surprise bill;
+- the overview shows spend by automation and by tool.
+
+Plugs into `runner.rs` (preflight), `overview.rs` and a settings field.
+
+## Five splits
+
+### 1. A confinement crate
+
+Split the security-critical half of `hangar-engine` into `hangar-confine`:
+
+- `confinement.rs`
+- `executor/*`
+- `process.rs`
+- the Verify-safety probe
+- `approver.rs`
+
+It depends on `core` only, never on the store. It is small enough to review
+line by line, and it has its own rule: every guarantee it makes has a probe and
+a test. Orchestration (runs, cases, drafts, triggers) stays in the engine.
+
+### 2. Decide vs. do in deliveries
+
+Today the delivery agent searches for the thread itself, reading outside text,
+and the approver then pins what it sends.
+
+The split: the run resolves everything the delivery needs (thread id, message
+id, recipients) into the draft, where the owner sees it. The delivery then has
+no find tools and reads nothing from outside. Where an outbox has an API Hangar
+can call directly (`gh`, a mail API), delivery needs no LLM at all.
+
+This removes the last place where outside text can steer an outward call.
+
+### 3. Trusted vs. outside text in the types
+
+An `Outside<String>` newtype marks everything that comes from an agent, an
+event, a connector or a file:
+
+- only validators turn it into typed values: `WebUrl`, `Address`,
+  `ProgramName`, `HostName`;
+- the prompt builder renders it fenced and labelled;
+- the API marks it, so the UI can show its source.
+
+This review's class of bugs (an unvalidated `source_url`, a grant value, a
+model name) becomes a compile error instead of a review finding.
+
+### 4. The agent's environment vs. the owner's
+
+Agents read with the owner's rights. Shell reads are wider than grants, and the
+whole environment is inherited.
+
+The split has three parts:
+
+- **An environment allowlist** for children.
+- **A read denylist in the sandbox**: `~/.ssh`, `~/.aws`, `state/`, other runs.
+  It must keep what granted tools need, such as `gh`'s own token file.
+- **A secret broker**: a granted program gets its credential through a wrapper
+  at call time, never through the agent's environment.
+
+Exfiltration then needs a granted host and a secret the run never held.
+
+### 5. The owner's authority vs. loopback reachability
+
+Today, anything that reaches loopback can drive the API. Runs are kept off
+loopback, and Verify safety proves it per tool version.
+
+Defence in depth: decisions (approve, send, grant, pause) need a per-install
+capability that is delivered out of band:
+
+- a `hangar open` link that sets an HttpOnly, `SameSite=Strict` cookie;
+- its hash is kept in `state/`, unreadable by runs once split 4 lands.
+
+The audit log also becomes hash-chained, so a decision cannot be rewritten
+after the fact.
+
+## Not now (known, on purpose)
+
+- Knowledge packs and event commands are owner-written and run outside the
+  sandbox. They are trusted like any program you install.
+- `permissions.default` applies to every action in `actions.yaml`. An injected
+  run can therefore fill the Inbox with drafts for any action, though never send
+  them under the default `approve`. Action contracts (idea 1) narrow this.
+- Release artifacts are checked by checksum only. Build attestations
+  (`gh attestation verify` in `install.sh`) come with the first public release.

@@ -58,7 +58,7 @@ impl Engine {
             d.status = DraftStatus::Superseded;
             d.decided_at = Some(Utc::now());
             d.outcome = Some(format!("Replaced by a newer draft ({}) from run {}.", newer.id, newer.run_id));
-            let _ = self.inner.store.save_draft(d).await;
+            let _ = self.inner.store.update_draft(d, DraftStatus::Superseded).await;
             self.audit("hangar", "draft.superseded", format!("draft:{}", old.id), json!({ "by": newer.id })).await;
             self.inner.bus.publish("draft", Some(&old.id));
             n += 1;
@@ -132,7 +132,10 @@ impl Engine {
         if undo > 0 {
             let at = Utc::now() + chrono::Duration::seconds(undo as i64);
             d.send_at = Some(at);
-            self.inner.store.save_draft(d.clone()).await?;
+            d.status = next;
+            if !self.inner.store.update_draft(d.clone(), next).await? {
+                return Err(EngineError::Conflict("the draft changed while it was being approved; open it again".into()));
+            }
             self.audit(
                 "me",
                 "draft.sending",
@@ -144,7 +147,10 @@ impl Engine {
             self.send_after_undo_window(id.to_string(), Duration::from_secs(undo));
             return Ok(d);
         }
-        self.inner.store.save_draft(d.clone()).await?;
+        d.status = next;
+        if !self.inner.store.update_draft(d.clone(), next).await? {
+            return Err(EngineError::Conflict("the draft changed while it was being approved; open it again".into()));
+        }
         self.audit(
             "me",
             "draft.approved",
@@ -211,7 +217,7 @@ impl Engine {
         d.decided_at = None;
         d.send_at = None;
         d.nothing_sent = false;
-        self.inner.store.save_draft(d.clone()).await?;
+        self.inner.store.update_draft(d.clone(), DraftStatus::Pending).await?;
         self.close_failure_items(&d, ItemStatus::Dropped, "The draft went back to the Inbox; nothing was sent.").await;
         self.audit("me", "draft.reopened", format!("draft:{id}"), json!({ "failure": failure })).await;
         self.inner.bus.publish("draft", Some(id));
@@ -236,7 +242,7 @@ impl Engine {
         let failure = d.outcome.replace("Sent by hand.".into());
         d.nothing_sent = false;
         d.decided_at = Some(Utc::now());
-        self.inner.store.save_draft(d.clone()).await?;
+        self.inner.store.update_draft(d.clone(), DraftStatus::Sent).await?;
         self.close_failure_items(&d, ItemStatus::Done, "Sent by hand.").await;
         self.audit("me", "draft.sent", format!("draft:{id}"), json!({ "by_hand": true, "failure": failure, "body": d.body })).await;
         self.inner.bus.publish("draft", Some(id));
@@ -278,7 +284,7 @@ impl Engine {
         let mut d = self.inner.store.get_draft(id).await?;
         d.send_at = None;
         d.decided_at = None;
-        self.inner.store.save_draft(d.clone()).await?;
+        self.inner.store.update_draft(d.clone(), DraftStatus::Pending).await?;
         self.audit("me", "draft.undone", format!("draft:{id}"), json!({})).await;
         self.inner.bus.publish("draft", Some(id));
         Ok(d)
@@ -301,7 +307,7 @@ impl Engine {
                 d.send_at = None;
                 d.decided_at = None;
                 d.outcome = Some("Hangar stopped during the undo window; nothing was sent. Send it again when ready.".into());
-                let _ = self.inner.store.save_draft(d).await;
+                let _ = self.inner.store.update_draft(d, DraftStatus::Pending).await;
                 n += 1;
             }
         }
@@ -315,7 +321,7 @@ impl Engine {
         }
         let mut d = self.inner.store.get_draft(id).await?;
         d.outcome = reason.filter(|r| !r.trim().is_empty()).map(|r| format!("Rejected: {r}"));
-        self.inner.store.save_draft(d.clone()).await?;
+        self.inner.store.update_draft(d.clone(), DraftStatus::Rejected).await?;
         self.audit("me", "draft.rejected", format!("draft:{id}"), json!({ "reason": d.outcome })).await;
         self.inner.bus.publish("draft", Some(id));
         Ok(d)
@@ -349,10 +355,12 @@ impl Engine {
                     ("draft_id", d.id.clone()),
                 ]
                 .into();
-                let argv: Vec<String> = command.iter().map(|a| render_arg(a, &values)).collect();
                 let failed = |message: String| Failure { message, nothing_sent: false };
-                match process::Spec::from_argv(&argv, reg.layout.root(), Duration::from_secs(timeout_secs.unwrap_or(ACTION_TIMEOUT_SECS))) {
-                    Err(e) => Err(failed(e)),
+                let argv: std::result::Result<Vec<String>, String> = command.iter().map(|a| render_arg(a, &values)).collect();
+                match argv.and_then(|argv| {
+                    process::Spec::from_argv(&argv, reg.layout.root(), Duration::from_secs(timeout_secs.unwrap_or(ACTION_TIMEOUT_SECS)))
+                }) {
+                    Err(e) => Err(Failure { message: format!("{e}. Nothing was run."), nothing_sent: true }),
                     Ok(mut spec) => {
                         spec.stdin = stdin.map(|f| match f {
                             DraftField::Body => d.body.clone(),
@@ -394,7 +402,8 @@ impl Engine {
                 self.notify("An approved action failed", &msg);
             }
         }
-        if let Err(e) = self.inner.store.save_draft(d.clone()).await {
+        // Only an approved draft is carried out; nothing else may have moved it.
+        if let Err(e) = self.inner.store.update_draft(d.clone(), DraftStatus::Approved).await {
             tracing::warn!("could not save a draft: {e}");
         }
         self.inner.bus.publish("draft", Some(&d.id));

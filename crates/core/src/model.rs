@@ -221,6 +221,12 @@ impl ItemPatch {
         if let Some(d) = self.due {
             item.due = d;
         }
+        if let Some(Some(u)) = &self.source_url
+            && !u.trim().is_empty()
+            && web_url(u).is_none()
+        {
+            return Err("the source link must start with http:// or https://".into());
+        }
         for (field, value) in [
             (&mut item.source_url, self.source_url),
             (&mut item.how, self.how),
@@ -247,6 +253,18 @@ impl ItemPatch {
         item.updated_at = now;
         Ok(())
     }
+}
+
+/// A link the app may open: `http` or `https` only, without spaces or control
+/// characters. Anything else (`javascript:`, `data:`, `file:`) is `None`, so an
+/// agent or an event cannot plant a link that runs script in Hangar's page.
+pub fn web_url(s: &str) -> Option<String> {
+    let s = s.trim();
+    let lower = s.to_ascii_lowercase();
+    let ok = (lower.starts_with("https://") || lower.starts_with("http://"))
+        && s.len() > "http://".len()
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control());
+    ok.then(|| s.to_string())
 }
 
 /// Lowercase, trimmed, de-duplicated tags in first-seen order.

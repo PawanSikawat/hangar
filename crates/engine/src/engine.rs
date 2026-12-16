@@ -90,7 +90,11 @@ impl EngineBuilder {
         let registry = Registry::load(layout.root());
         let store = match self.store {
             Some(s) => s,
-            None => Store::open(&layout.db())?,
+            None => {
+                // Runs keep prompts, transcripts and workspaces: private, like state/.
+                let _ = hangar_store::private_dir(&layout.runs());
+                Store::open(&layout.db())?
+            }
         };
         let notifier: Arc<dyn Notifier> = match self.notifier {
             Some(n) => n,
@@ -175,6 +179,15 @@ impl Engine {
 
     pub fn bus(&self) -> &Bus {
         &self.inner.bus
+    }
+
+    /// A fresh private folder for a one-off tool call (triage, descriptions)
+    /// under `state/scratch/`, never the shared system temp folder, where
+    /// another process could have planted settings or symlinks.
+    pub(crate) fn scratch_dir(&self, name: &str) -> std::path::PathBuf {
+        let dir = self.layout().root().join("state/scratch").join(format!("{name}-{}", hangar_core::model::new_id()));
+        let _ = hangar_store::private_dir(&dir);
+        dir
     }
 
     pub fn layout(&self) -> &Layout {

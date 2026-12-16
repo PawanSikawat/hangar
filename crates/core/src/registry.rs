@@ -230,7 +230,9 @@ impl Registry {
                 }
             }
             if let Some(rb) = &a.spec.runbook {
-                if a.runbook.is_none() {
+                if !crate::paths::within(&a.dir.join(rb), &a.dir) {
+                    push(format!("runbook `{rb}` must be a file inside the automation folder"));
+                } else if a.runbook.is_none() {
                     push(format!("runbook `{rb}` was not found in the automation folder"));
                 }
             }
@@ -239,12 +241,14 @@ impl Registry {
             // own definition and permissions (write).
             let home = self.layout.root();
             for (raw, access) in &a.spec.capabilities.paths {
+                // Compared on real paths: `..`, symlinks and letter case must
+                // not walk a grant into the home.
                 let path = crate::paths::resolve(raw, &a.dir);
-                if home.starts_with(&path) {
+                if crate::paths::within(home, &path) {
                     push(format!(
                         "capabilities.paths: `{raw}` contains this Hangar home, where runs keep their workspaces and Hangar its definitions; grant narrower folders (inside the home, read-only)"
                     ));
-                } else if *access == PathAccess::Write && path.starts_with(home) {
+                } else if *access == PathAccess::Write && crate::paths::within(&path, home) {
                     push(format!(
                         "capabilities.paths: `{raw}` is inside this Hangar home, where an agent may only read; with `write` it could change definitions, including its own permissions"
                     ));
@@ -429,7 +433,11 @@ impl Loader {
             let local = Scope::Local { automation: id.clone() };
             let local_skills = self.skills(&dir.join(layout::SKILLS_DIR), local.clone());
             let local_guidelines = self.guidelines(&dir.join(layout::GUIDELINES_DIR), local);
-            let runbook = spec.runbook.as_deref().and_then(|rb| std::fs::read_to_string(dir.join(rb)).ok());
+            let runbook = spec
+                .runbook
+                .as_deref()
+                .filter(|rb| crate::paths::within(&dir.join(rb), &dir))
+                .and_then(|rb| std::fs::read_to_string(dir.join(rb)).ok());
             out.insert(id.clone(), Automation { id, dir, spec, local_skills, local_guidelines, runbook });
         }
         out

@@ -19,7 +19,7 @@ use chrono::Utc;
 use hangar_core::enums::{
     Agent, CaseCloser, Closure, DraftStatus, ItemStatus, Owner, Policy, Priority, RunStatus, TriageState, TriggerKind,
 };
-use hangar_core::model::{ActionItem, Case, Draft, Run, RunContext, Triage, new_id, normalize_tags};
+use hangar_core::model::{ActionItem, Case, Draft, Run, RunContext, Triage, new_id, normalize_tags, web_url};
 use hangar_core::result::{Outcome, RunResult, parse_due, run_result_schema};
 use hangar_core::spec::automation::{ExecutorSpec, LifecycleSpec};
 use hangar_store::RunFilter;
@@ -74,7 +74,8 @@ impl StartRun {
 
 impl Engine {
     /// Queue a run. Returns at once; the run executes in the background.
-    pub async fn start_run(&self, automation_id: &str, req: StartRun) -> Result<Run> {
+    pub async fn start_run(&self, automation_id: &str, mut req: StartRun) -> Result<Run> {
+        req.model = crate::definitions::clean_model(req.model.take())?;
         let reg = self.registry();
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         let inputs = resolve_inputs(&a.spec.inputs, req.inputs)?;
@@ -483,9 +484,11 @@ impl Engine {
                 priority: p.priority,
                 owner: p.owner,
                 status: ItemStatus::Open,
-                tags: normalize_tags(p.tags),
+                // `hangar` marks items Hangar made itself (they are resolved on
+                // a retry); an agent cannot claim it.
+                tags: normalize_tags(p.tags).into_iter().filter(|t| t != ENGINE_TAG).collect(),
                 due: parse_due(p.due.as_deref()),
-                source_url: p.source_url,
+                source_url: p.source_url.as_deref().and_then(web_url),
                 how: p.how,
                 prompt: p.prompt,
                 blocked_on: None,

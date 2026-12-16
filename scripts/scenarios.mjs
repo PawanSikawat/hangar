@@ -182,7 +182,7 @@ await scenario(4, "Approver: speaks MCP, approves only the approved text, once",
   mkdirSync(dir, { recursive: true });
   const body = "+1, see https://github.com/x/y/issues/1\n\nSam";
   const html = '<div dir="auto">+1, see https://github.com/x/y/issues/1<br><br>Sam</div>';
-  writeFileSync(join(dir, "expect.json"), JSON.stringify({ tool: "mcp__g__reply", body, find: ["mcp__g__search"], html: { field: "htmlBody", value: html } }));
+  writeFileSync(join(dir, "expect.json"), JSON.stringify({ tool: "mcp__g__reply", body, find: ["mcp__g__search"], html: { field: "htmlBody", value: html }, recipients: ["dev@example.org"] }));
   const p = spawn(HANGAR, ["approve-mcp", join(dir, "expect.json"), join(dir, "approvals.jsonl")], { stdio: ["pipe", "pipe", "pipe"] });
   let buf = ""; const waiting = new Map();
   p.stdout.on("data", (d) => { buf += d; let i; while ((i = buf.indexOf("\n")) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); try { const m = JSON.parse(line); waiting.get(m.id)?.(m); } catch {} } });
@@ -200,11 +200,12 @@ await scenario(4, "Approver: speaks MCP, approves only the approved text, once",
     check((await ask("mcp__g__reply", { messageId: "m", htmlBody: html.replace("issues/1", "issues/2") })).behavior === "deny", "a changed link is denied");
     check((await ask("mcp__g__reply", { messageId: "m", htmlBody: html, attachments: [{ content: "eA==" }] })).behavior === "deny", "attachments are denied");
     check((await ask("mcp__g__reply", { messageId: "m", htmlBody: html, body: "x".repeat(300) })).behavior === "deny", "a stray long plain body is denied");
+    check((await ask("mcp__g__reply", { messageId: "m", to: ["dev@example.org"], bcc: ["x@evil.example"], htmlBody: html })).behavior === "deny", "an address the owner did not see is denied");
     const ok = await ask("mcp__g__reply", { messageId: "m", to: ["dev@example.org"], htmlBody: html });
     check(ok.behavior === "allow" && ok.updatedInput?.htmlBody === html, "the approved HTML is allowed, input unchanged", JSON.stringify(ok));
     check((await ask("mcp__g__reply", { messageId: "m", htmlBody: html })).behavior === "deny", "a second send is denied");
     const log = readFileSync(join(dir, "approvals.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    check(log.length === 7 && log.filter((l) => l.allowed).length === 2, "every question is logged (2 allowed: find + send)", JSON.stringify(log.map((l) => l.allowed)));
+    check(log.length === 8 && log.filter((l) => l.allowed).length === 2, "every question is logged (2 allowed: find + send)", JSON.stringify(log.map((l) => l.allowed)));
   } finally { p.kill(); }
 });
 

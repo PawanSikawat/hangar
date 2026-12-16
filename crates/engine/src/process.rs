@@ -89,6 +89,27 @@ pub async fn run(spec: Spec, cancel: Option<&CancellationToken>) -> std::io::Res
     run_streaming(spec, cancel, |_| {}).await
 }
 
+/// Kills a child's whole process group (the agent and everything it started,
+/// such as a background shell command) unless the child was seen to exit.
+struct Group(Option<u32>);
+
+impl Group {
+    fn kill(&mut self) {
+        if let Some(pid) = self.0.take() {
+            // Before the leader is reaped its pid cannot be reused; after a
+            // normal exit the group id stays taken while any member lives.
+            let _ =
+                std::process::Command::new("kill").args(["-KILL", &format!("-{pid}")]).stderr(Stdio::null()).stdout(Stdio::null()).status();
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 /// Run to completion, calling `on_line` for each stdout line as it arrives.
 pub async fn run_streaming(
     spec: Spec,
@@ -101,11 +122,14 @@ pub async fn run_streaming(
         .stdin(if spec.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .kill_on_drop(true)
+        // Its own process group, so a stop reaches what it started too.
+        .process_group(0);
     if let Some(cwd) = &spec.cwd {
         cmd.current_dir(cwd);
     }
     let mut child = cmd.spawn()?;
+    let mut group = Group(child.id());
 
     if let (Some(text), Some(mut stdin)) = (spec.stdin, child.stdin.take()) {
         tokio::spawn(async move {
@@ -148,12 +172,20 @@ pub async fn run_streaming(
         () = cancel.cancelled() => cancelled = true,
     }
     let code = if timed_out || cancelled {
+        group.kill();
         let _ = child.kill().await;
         None
     } else {
         tokio::select! {
-            status = child.wait() => status?.code(),
+            status = child.wait() => {
+                let code = status?.code();
+                // Exited by itself; anything it left running in the background
+                // goes with it.
+                group.kill();
+                code
+            }
             () = tokio::time::sleep(Duration::from_secs(5)) => {
+                group.kill();
                 let _ = child.kill().await;
                 None
             }
@@ -213,6 +245,19 @@ mod tests {
         });
         let out = run(sh("sleep 5", 10_000), Some(&token)).await.expect("runs");
         assert!(out.cancelled);
+    }
+
+    #[tokio::test]
+    async fn a_stop_also_ends_what_the_program_started() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let pidfile = t.path().join("bg.pid");
+        let script = format!("sleep 30 >/dev/null 2>&1 & echo $! > '{}'; sleep 30", pidfile.display());
+        let out = run(sh(&script, 300), None).await.expect("runs");
+        assert!(out.timed_out);
+        let pid = std::fs::read_to_string(&pidfile).expect("pid").trim().to_string();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let alive = std::process::Command::new("kill").args(["-0", &pid]).stderr(Stdio::null()).status().expect("kill").success();
+        assert!(!alive, "the background sleep was left running");
     }
 
     #[test]

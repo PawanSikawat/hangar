@@ -72,6 +72,33 @@ impl Store {
         .await
     }
 
+    /// Save a draft's fields only while its status is still `expected`, the
+    /// state the caller moved it into. A decision that lands in between (an
+    /// Undo, a Send now) is never overwritten. Returns whether it was saved.
+    pub async fn update_draft(&self, d: Draft, expected: DraftStatus) -> Result<bool> {
+        self.call(move |c| {
+            let n = c.execute(
+                "UPDATE drafts SET target = ?1, subject = ?2, body = ?3, status = ?4, outcome = ?5, decided_at = ?6, send_at = ?7,
+                   nothing_sent = ?8, changed = ?9 WHERE id = ?10 AND status = ?11",
+                params![
+                    d.target,
+                    d.subject,
+                    d.body,
+                    d.status.as_str(),
+                    d.outcome,
+                    d.decided_at,
+                    d.send_at,
+                    d.nothing_sent,
+                    (!d.changed.is_empty()).then(|| serde_json::to_string(&d.changed).unwrap_or_default()),
+                    d.id,
+                    expected.as_str()
+                ],
+            )?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
     pub async fn get_draft(&self, id: &str) -> Result<Draft> {
         let id = id.to_string();
         self.call(move |c| {

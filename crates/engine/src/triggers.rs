@@ -341,7 +341,7 @@ impl Engine {
                     automation_id: id.to_string(),
                     key,
                     title: field(&event, "title").unwrap_or_else(|| a.spec.name.clone()),
-                    url: field(&event, "url"),
+                    url: field(&event, "url").as_deref().and_then(hangar_core::model::web_url),
                     status: CaseStatus::Active,
                     created_at: now,
                     updated_at: now,
@@ -378,7 +378,20 @@ impl Engine {
         let now = Utc::now();
         let mut state = self.inner.store.knowledge_state(id).await?;
         state.last_attempt_at = Some(now);
-        let res = knowledge::refresh(k).await;
+        let writable: Vec<std::path::PathBuf> = reg
+            .automations
+            .values()
+            .flat_map(|a| {
+                a.spec
+                    .capabilities
+                    .paths
+                    .iter()
+                    .filter(|(_, access)| **access == hangar_core::enums::PathAccess::Write)
+                    .map(|(raw, _)| hangar_core::paths::resolve(raw, &a.dir))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let res = knowledge::refresh(k, &writable).await;
         match &res {
             Ok(_) => {
                 state.refreshed_at = Some(now);

@@ -265,7 +265,8 @@ impl Engine {
             *w = Some(key.clone());
         }
         self.inner.bus.publish("description", Some(&key));
-        let dir = std::env::temp_dir();
+        let dir = self.scratch_dir("describe");
+        let scratch = dir.clone();
         let req = ExecRequest {
             run_id: format!("describe-{key}"),
             workdir: dir.clone(),
@@ -282,6 +283,7 @@ impl Engine {
             approver: None,
         };
         let answer = executor.execute(req, CancellationToken::new(), Box::new(|_| {})).await;
+        let _ = std::fs::remove_dir_all(&scratch);
         let described = match answer {
             Ok(out) => {
                 let raw = out

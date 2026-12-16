@@ -102,13 +102,15 @@ pub fn grants(r: &Resolved<'_>, baseline: &[String]) -> Grants {
     for grant in &r.connectors {
         g.connector_tools.extend(grant.tools.iter().cloned());
     }
+    // Real paths, so the tool is handed exactly the folder the registry
+    // checked (not a `..` or a symlink it would resolve on its own).
     for (raw, access) in &caps.paths {
-        g.add_dir(hangar_core::paths::resolve(raw, &r.automation.dir), *access);
+        g.add_dir(hangar_core::paths::real(&hangar_core::paths::resolve(raw, &r.automation.dir)), *access);
     }
     for k in &r.knowledge {
         for src in &k.spec.sources {
             if let Some(path) = src.path() {
-                g.add_dir(hangar_core::paths::resolve(path, &k.dir), PathAccess::Read);
+                g.add_dir(hangar_core::paths::real(&hangar_core::paths::resolve(path, &k.dir)), PathAccess::Read);
             } else if let SourceSpec::Url { url } = src {
                 if let Some(host) = host_of(url) {
                     g.add_host(host);

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use hangar_core::enums::{ItemStatus, Owner, Priority, TriageState};
-use hangar_core::model::{ActionItem, ItemPatch, Triage, new_id, normalize_tags};
+use hangar_core::model::{ActionItem, ItemPatch, Triage, new_id, normalize_tags, web_url};
 use hangar_core::result::{TriageSuggestion, parse_due, triage_schema};
 use hangar_core::spec::automation::ExecutorSpec;
 use serde::Deserialize;
@@ -47,6 +47,10 @@ impl Engine {
         if title.is_empty() {
             return Err(EngineError::Invalid("an item needs a title".into()));
         }
+        let source_url = match n.source_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(u) => Some(web_url(u).ok_or_else(|| EngineError::Invalid("the source link must start with http:// or https://".into()))?),
+        };
         let (automation_id, case_id) = match &n.run_id {
             Some(r) => {
                 let run = self.inner.store.get_run(r).await?;
@@ -67,7 +71,7 @@ impl Engine {
             status: ItemStatus::Open,
             tags: normalize_tags(n.tags),
             due: n.due,
-            source_url: n.source_url.filter(|s| !s.trim().is_empty()),
+            source_url,
             how: n.how.filter(|s| !s.trim().is_empty()),
             prompt: n.prompt.filter(|s| !s.trim().is_empty()),
             blocked_on: None,
@@ -167,7 +171,8 @@ impl Engine {
         };
         let reg = self.registry();
         let agent = reg.settings.default_agent;
-        let dir = std::env::temp_dir();
+        let dir = self.scratch_dir("triage");
+        let scratch = dir.clone();
         let req = ExecRequest {
             run_id: format!("triage-{id}"),
             workdir: dir.clone(),
@@ -189,6 +194,7 @@ impl Engine {
             (Some(ex), None) => ex.execute(req, CancellationToken::new(), Box::new(|_| {})).await.map_err(|e| e.to_string()),
             (None, None) => Err(format!("no executor for {}", agent.name())),
         };
+        let _ = std::fs::remove_dir_all(&scratch);
         let suggestion = outcome.and_then(|out| match out.structured {
             Some(v) => serde_json::from_value::<TriageSuggestion>(v).map_err(|e| format!("unexpected triage answer: {e}")),
             None => TriageSuggestion::parse(&out.text),

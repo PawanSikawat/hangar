@@ -24,8 +24,17 @@ use crate::confinement::{Grants, Network};
 use crate::process;
 
 /// Claude Code tools every run may use: reading, searching, planning, skills.
-/// File access is still limited to the run's directories.
-pub const ALWAYS_ALLOWED: &[&str] = &["Read", "Glob", "Grep", "TodoWrite", "Skill", "Edit", "Write"];
+/// Editing and writing files is allowed only inside the run's own folders
+/// (`Edit(…)` rules, which cover every file-writing tool): a bare `Edit` or
+/// `Write` rule would let the agent write anywhere, its own definition
+/// included, because those tools run outside the sandbox (checked 2026-12-16).
+pub const ALWAYS_ALLOWED: &[&str] = &["Read", "Glob", "Grep", "TodoWrite", "Skill"];
+
+/// Programs Claude Code allows by itself in their read-only forms, refusing the
+/// flags that start other programs (`find -exec`, `rg --pre`,
+/// `sort --compress-program`). An explicit `Bash(rg *)` rule would skip that
+/// check, so Hangar never writes a blanket rule for them (checked 2026-12-16).
+pub const CLAUDE_CHECKS_ITSELF: &[&str] = &["find", "rg", "sort"];
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClaudeExecutor;
@@ -34,20 +43,30 @@ pub struct ClaudeExecutor;
 /// allowed subcommand prefix).
 fn bash_rules(name: &str, allow: &[String]) -> Vec<String> {
     if allow.is_empty() {
+        if CLAUDE_CHECKS_ITSELF.contains(&name) {
+            return vec![];
+        }
         vec![format!("Bash({name})"), format!("Bash({name} *)")]
     } else {
         allow.iter().map(|sub| format!("Bash({name} {sub} *)")).collect()
     }
 }
 
-/// An absolute-path permission pattern (`//abs/path/**`).
+/// An absolute-path permission pattern (`//abs/path/**`), on the real path so
+/// it matches what Claude Code resolves (`/tmp` is `/private/tmp` on macOS).
 fn path_pattern(path: &Path) -> String {
-    format!("/{}/**", path.display())
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    format!("/{}/**", real.display())
 }
 
-/// The `--settings` JSON: permission rules and the sandbox.
-pub fn settings_json(g: &Grants) -> Value {
+/// The `--settings` JSON: permission rules and the sandbox. `workdir` is the
+/// run's own folder, the only place (with write grants) it may write files.
+pub fn settings_json(g: &Grants, workdir: &Path) -> Value {
     let mut allow: std::collections::BTreeSet<String> = ALWAYS_ALLOWED.iter().map(|t| (*t).to_string()).collect();
+    allow.insert(format!("Edit({})", path_pattern(workdir)));
+    for p in g.writable() {
+        allow.insert(format!("Edit({})", path_pattern(p)));
+    }
     for p in &g.programs {
         allow.extend(bash_rules(&p.name, &p.allow));
     }
@@ -59,10 +78,13 @@ pub fn settings_json(g: &Grants) -> Value {
     for d in &domains {
         allow.insert(format!("WebFetch(domain:{d})"));
     }
+    // Deny wins over allow, and the sandbox applies `Edit` denials to shell
+    // commands too. `.claude/` in the workspace would let the agent plant a
+    // skill or settings that a later run (a re-run reads this workspace) loads.
     let mut deny = std::collections::BTreeSet::new();
+    deny.insert(format!("Edit({})", path_pattern(&workdir.join(".claude"))));
     for p in g.read_only() {
         deny.insert(format!("Edit({})", path_pattern(p)));
-        deny.insert(format!("Write({})", path_pattern(p)));
     }
     json!({
         "permissions": { "allow": allow, "deny": deny },
@@ -120,7 +142,7 @@ pub fn build_args(req: &ExecRequest) -> Vec<String> {
         a.push(String::new());
     } else {
         a.push("--settings".into());
-        a.push(settings_json(&req.grants).to_string());
+        a.push(settings_json(&req.grants, &req.workdir).to_string());
         for (d, _) in &req.grants.dirs {
             a.push("--add-dir".into());
             a.push(d.display().to_string());
@@ -278,20 +300,34 @@ mod tests {
         g.dirs.push(("/work".into(), PathAccess::Write));
         g.connector_tools.insert("mcp__gmail__search".into());
         g.network = Network::Hosts(["pypi.org".to_string()].into());
-        let s = settings_json(&g);
+        g.programs.push(Program { name: "rg".into(), allow: vec![] });
+        g.programs.push(Program { name: "gpg".into(), allow: vec![] });
+        let s = settings_json(&g, Path::new("/runs/r1/workspace"));
         let allow: Vec<&str> = s["permissions"]["allow"].as_array().expect("allow").iter().filter_map(Value::as_str).collect();
-        for rule in ["Read", "Edit", "Bash(gh pr view *)", "mcp__gmail__search", "WebFetch(domain:pypi.org)"] {
+        for rule in [
+            "Read",
+            "Edit(//runs/r1/workspace/**)",
+            "Edit(//work/**)",
+            "Bash(gh pr view *)",
+            "Bash(gpg *)",
+            "mcp__gmail__search",
+            "WebFetch(domain:pypi.org)",
+        ] {
             assert!(allow.contains(&rule), "missing {rule}: {allow:?}");
         }
         assert!(!allow.contains(&"Bash(gh *)"), "gh is limited to its subcommands");
-        assert_eq!(s["permissions"]["deny"], json!(["Edit(//ref/**)", "Write(//ref/**)"]));
+        for unscoped in ["Edit", "Write", "Bash(rg *)", "Bash(rg)"] {
+            assert!(!allow.contains(&unscoped), "{unscoped} would reach past the run's folders: {allow:?}");
+        }
+        assert_eq!(s["permissions"]["deny"], json!(["Edit(//ref/**)", "Edit(//runs/r1/workspace/.claude/**)"]));
         assert_eq!(s["sandbox"]["enabled"], true);
         assert_eq!(s["sandbox"]["allowUnsandboxedCommands"], false);
         assert_eq!(s["sandbox"]["autoAllowBashIfSandboxed"], false);
         assert_eq!(s["sandbox"]["network"]["allowedDomains"], json!(["pypi.org"]));
         g.network = Network::Any;
-        assert_eq!(settings_json(&g)["sandbox"]["network"]["allowedDomains"], json!(["*"]));
-        assert_eq!(settings_json(&Grants::default())["sandbox"]["network"]["allowedDomains"], json!([]), "no hosts, no network");
+        let w = Path::new("/w");
+        assert_eq!(settings_json(&g, w)["sandbox"]["network"]["allowedDomains"], json!(["*"]));
+        assert_eq!(settings_json(&Grants::default(), w)["sandbox"]["network"]["allowedDomains"], json!([]), "no hosts, no network");
     }
 
     #[test]

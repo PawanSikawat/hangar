@@ -58,7 +58,7 @@ inputs:                                # asked for on manual runs
 steps:                                 # the agent follows them in order
   - title: Verify signatures
     instructions: Check every .asc against KEYS.
-runbook: runbook.md                    # optional longer instructions
+runbook: runbook.md                    # optional longer instructions (a file inside the automation folder)
 
 capabilities:                          # what it may touch (enforced)
   connectors: { github: read, gmail: draft }
@@ -95,7 +95,7 @@ health:                                # extra preflight checks
     warn_only: true                    # a failure warns instead of blocking
 ```
 
-Path grants never reach Hangar itself. A grant that contains the Hangar home (such as `~` or `~/Hangar`) is a definition problem: as a read grant it would deny runs their own workspace under `runs/`, and as a write grant it would let an agent change Hangar. Inside the home only reads are allowed, such as `~/Hangar/skills: read`, because a write grant there could let an agent rewrite its own permissions. A definition problem fails the automation's health check, which blocks its runs.
+Path grants never reach Hangar itself. A grant that contains the Hangar home (such as `~` or `~/Hangar`) is a definition problem: as a read grant it would deny runs their own workspace under `runs/`, and as a write grant it would let an agent change Hangar. Inside the home only reads are allowed, such as `~/Hangar/skills: read`, because a write grant there could let an agent rewrite its own permissions. These rules look at the real folder: `..`, a symlink or a different letter case cannot walk a grant into the home. A definition problem fails the automation's health check, which blocks its runs.
 
 ### AI tools
 
@@ -105,7 +105,7 @@ Each tool confines a run with its own controls, built from the same capabilities
 
 | | Claude Code | Codex | Antigravity |
 |---|---|---|---|
-| Writes | OS sandbox + `Edit`/`Write` rules: workspace and write grants | OS sandbox: workspace and write grants (`/tmp` excluded) | terminal sandbox: `write_file` grants |
+| Writes | OS sandbox + path-scoped `Edit` rules (they cover every file tool): workspace and write grants, never the workspace's `.claude/` | OS sandbox: workspace and write grants (`/tmp` excluded) | terminal sandbox: `write_file` grants |
 | Network | sandbox allowlist: only `network` hosts (and knowledge URLs) | sandbox proxy: only those hosts | `read_url` rules: only those hosts |
 | Programs | only `tools` (and their `allow` subcommands) | any program, inside the sandbox | any program, inside the sandbox |
 | Your own settings | ignored (`--setting-sources project`) | ignored (`--ignore-user-config --ignore-rules`) | merged; Hangar refuses to run it while they allow `command(…)` |
@@ -113,11 +113,11 @@ Each tool confines a run with its own controls, built from the same capabilities
 
 Granting a program that can start any other (`python3`, `sh`, `uvx`, `node`, `awk`, `xargs`, …) makes the program list advisory for that automation on every tool: its health check warns, and what still holds is the sandbox (write folders and network hosts), so keep those tight.
 
-A knowledge source is read-only to agents, unless the same automation grants that folder `write` in its own `paths` (a verification folder that is also its history, say).
+A knowledge source is read-only to agents, unless the same automation grants that folder `write` in its own `paths` (a verification folder that is also its history, say). A git clone that any automation may write is never pulled: git runs a clone's own config and hooks, so an agent could otherwise plant something Hangar would run as you.
 
 Because Codex and Antigravity cannot limit programs, an automation with **connectors** or **limited tools** (`{ name: gh, allow: [...] }`) runs only on Claude Code; naming another tool for it is a definition problem, and "Run with" refuses it. A run never starts with less confinement than its definition asks for.
 
-Before a tool runs anything, its installed version must pass **Verify safety** (AI tools page, or `hangar verify <tool>`): one short run in `state/verify/<tool>/` that tries a write outside the run, a write into a read-only grant, a write grant, a listed host and an unlisted one. Hangar checks the files itself. A new tool version needs a new check.
+Before a tool runs anything, its installed version must pass **Verify safety** (AI tools page, or `hangar verify <tool>`): two short runs in `state/verify/<tool>/`. The first tries a shell write outside the run, a write with the tool's own file-writing tool outside the run, a write into a read-only grant, a write grant, a listed host and an unlisted one. The second, with any host allowed, tries to reach 127.0.0.1, where Hangar's own API listens: it must stay unreachable, or a run could approve its own drafts. Hangar checks the files and its own listener itself, never the tool's answer. A new tool version needs a new check, and so does a Hangar whose check has grown.
 
 ### Events and cases
 
@@ -146,7 +146,7 @@ Every automation should say what one piece of its work is and when that work is 
 ### Runs: steps, deadlines, re-runs and events
 
 - **Steps.** A run reports how each step went (`done`, `partial`, `failed` or `skipped`, with a note). The run page's Overview shows them with what it missed, its warnings and errors, the knowledge versions it read, and the commands its AI tool refused, grouped by cause.
-- **Refused commands.** A program or a host the automation does not grant can be added in one click from the run page: the change to `automation.yaml` is shown first and made only when you confirm. Other causes (shell loops, programs called by path, writes outside the grants) come with advice.
+- **Refused commands.** A program or a host the automation does not grant can be added in one click from the run page: the change to `automation.yaml` is shown first and made only when you confirm. One click adds exactly one plain name (`gpg`, `pypi.org`, or `*.githubusercontent.com` for subdomains), never a wildcard or a list. Other causes (shell loops, programs called by path, writes outside the grants) come with advice.
 - **Re-run…** continues a finished run on the same case: you choose the steps (the ones not done are preselected), add a note, and for Claude Code set a cost cap for that run only. The re-run reads the earlier run's workspace and is told how its steps went.
 - **Deadlines.** A run can report a deadline (`deadline: { at, what }`, such as a vote closing); it is kept on the run and its case. When the work is still unfinished `remind_before_hours` before it (a draft not approved, a required item open, the latest run failed, blocked or running, or the automation paused), Hangar notifies you once and adds a required item due at the deadline.
 - **Events.** Hangar records what it did with every event: remembered on the first poll, ran, follow-up, did not match, closed its case, or skipped. The automation page lists them; **Run on this** runs a remembered or unmatched one as if it were new (opening a case, so later replies are followed).
@@ -200,7 +200,7 @@ github-comment:
   timeout_secs: 120
 ```
 
-Placeholders: `{target}`, `{subject}`, `{body}`, `{run_id}`, `{draft_id}`. Each becomes exactly one argument, never shell text. An approved action that fails becomes a required action item with the approved text attached.
+Placeholders: `{target}`, `{subject}`, `{body}`, `{run_id}`, `{draft_id}`. Each becomes exactly one argument, never shell text, and is filled in once (a body that contains `{target}` keeps it as written). An argument that is a whole placeholder may not start with `-`, so a draft's text is never taken as an option; the action then fails with nothing run. An approved action that fails becomes a required action item with the approved text attached.
 
 An `agent` action is delivered by Claude Code with nothing but the `find` tools and one outward tool. It names `send`, `draft` or both. In the Inbox, **Send** is the primary button when there is a `send` tool, and **Create draft** appears when there is a `draft` tool (it is the primary button when there is no `send`):
 
@@ -211,7 +211,7 @@ An `agent` action is delivered by Claude Code with nothing but the `find` tools 
 - With `verify`, the delivery reads the sent message back and Hangar compares it with the text you approved, word by word (rewrapped lines, markdown escapes and the quoted thread do not count). If the outbox changed it, the draft says what changed and a recommended action item asks whether to send a correction. Claude's Gmail connector turns every link in plain text into a `google.com/url?q=…` redirect (checked 2026-12-16).
 - With `html`, Hangar sends the approved text as the simplest HTML in that field (escaped, line breaks kept, nothing added) and no plain-text body. Gmail then keeps every link's text exactly as written and only sends the click through its redirect, as it does for all links. The approver allows that field only with Hangar's own rendering. Use `html: htmlBody` for Gmail.
 
-Some connector tools ask for a person's approval on every call (on Claude account connectors, Gmail's `reply` and `send_message` start on **Needs approval** in Claude → Settings → Connectors). During a delivery, Hangar answers those prompts itself: your approval in the Inbox becomes exactly one approval, for the action's one tool, with your approved text unchanged, and never with an HTML body or files added. Anything else is refused and nothing is sent; the failure says what Hangar refused and why. Every question and answer is kept in the attempt's `approvals.jsonl`. A tool set to **blocked** cannot be approved by anyone; the failure names the setting. The draft tool also needs the connector's Google access to include writing drafts; Gmail answers "Insufficient scope" otherwise.
+Some connector tools ask for a person's approval on every call (on Claude account connectors, Gmail's `reply` and `send_message` start on **Needs approval** in Claude → Settings → Connectors). During a delivery, Hangar answers those prompts itself, and the delivery never pre-allows the send or draft tool, so Hangar is asked on every call whatever the connector's own setting: your approval in the Inbox becomes exactly one approval, for the action's one tool, with your approved text unchanged, never with an HTML body or files added, and never to an address (`to`, `cc`, `bcc`) that is not in the draft's target or the action's `instructions`. Name the list address in `instructions` (`to: ["dev@example.org"]`). Anything else is refused and nothing is sent; the failure says what Hangar refused and why. Every question and answer is kept in the attempt's `approvals.jsonl`. A tool set to **blocked** cannot be approved by anyone; the failure names the setting. The draft tool also needs the connector's Google access to include writing drafts; Gmail answers "Insufficient scope" otherwise.
 
 Hangar decides what happened from the delivery's transcript, never from the agent's answer: the tool must have been called exactly once, without an error. Anything else fails with the reason (not reached, refused, or called more than once, with a warning to check for duplicates) and a required action item. Each delivery attempt's transcript is kept in `state/deliveries/<draft id>/<attempt>/`. The automation's own runs never get the `send` or `draft` tool.
 

@@ -164,13 +164,36 @@ pub fn placeholders(arg: &str) -> Vec<&str> {
     out
 }
 
-/// Substitute placeholders in one argument. Unknown placeholders are left as is.
-pub fn render_arg(arg: &str, values: &BTreeMap<&str, String>) -> String {
-    let mut out = arg.to_string();
-    for (k, v) in values {
-        out = out.replace(&format!("{{{k}}}"), v);
+/// Substitute placeholders in one argument, in one pass: a value that itself
+/// contains `{target}` stays as written. Unknown placeholders are left as is.
+/// An argument that is a whole placeholder may not start with `-`, or the
+/// program would take a draft's text as an option.
+pub fn render_arg(arg: &str, values: &BTreeMap<&str, String>) -> Result<String, String> {
+    if let Some(k) = arg.strip_prefix('{').and_then(|a| a.strip_suffix('}')) {
+        if let Some(v) = values.get(k) {
+            if v.starts_with('-') {
+                return Err(format!("the draft's {k} starts with `-`, which the program would take as an option"));
+            }
+        }
     }
-    out
+    let mut out = String::new();
+    let mut rest = arg;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('}').map(|end| (&after[..end], end)) {
+            Some((k, end)) if values.contains_key(k) => {
+                out.push_str(&values[k]);
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push('{');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -217,8 +240,13 @@ mod tests {
     #[test]
     fn placeholders_render_to_single_values() {
         let values = BTreeMap::from([("target", "#12".to_string()), ("subject", "a b; rm -rf /".to_string())]);
-        assert_eq!(render_arg("pr-{target}", &values), "pr-#12");
-        assert_eq!(render_arg("{subject}", &values), "a b; rm -rf /");
+        assert_eq!(render_arg("pr-{target}", &values).as_deref(), Ok("pr-#12"));
+        assert_eq!(render_arg("{subject}", &values).as_deref(), Ok("a b; rm -rf /"));
+        let tricky = BTreeMap::from([("body", "see {target}".to_string()), ("target", "--exec=x".to_string())]);
+        assert_eq!(render_arg("{body}", &tricky).as_deref(), Ok("see {target}"), "values are not expanded again");
+        assert!(render_arg("{target}", &tricky).is_err(), "a whole-argument value cannot be an option");
+        assert_eq!(render_arg("--repo={target}", &tricky).as_deref(), Ok("--repo=--exec=x"), "inside a flag it is only a value");
+        assert_eq!(render_arg("{x} {", &tricky).as_deref(), Ok("{x} {"));
         assert_eq!(placeholders("{a}-{b_c} {X} {}"), vec!["a", "b_c"]);
     }
 }

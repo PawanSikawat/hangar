@@ -18,7 +18,7 @@ reference files below; read the matching one when its trigger applies.
 | `.claude/rules/ui.md` | changing anything under `crates/server/ui/`, the mockups on the `designs` branch, or the UI walkthrough. |
 | `.claude/rules/releasing.md` | cutting a release, changing CI, the release workflow, `install.sh`, or `hangar test`. |
 
-User docs live in `docs/` (`definitions.md`, `architecture.md`, `extending.md`, `design.md`, `releasing.md`).
+User docs live in `docs/` (`definitions.md`, `architecture.md`, `extending.md`, `design.md`, `releasing.md`). Where Hangar goes next, and why, is `docs/roadmap.md`: check it before starting a feature, and keep it current when one lands or a new idea is agreed.
 
 ## Primary goal: Hangar can be trusted blindly
 
@@ -30,6 +30,17 @@ An automation must never do anything its owner did not allow. Every decision ran
 4. Then speed, polish and new features.
 
 When a choice trades the first three against convenience, the first three win. Do not hand the owner a safety-versus-convenience choice when a safe-by-construction option exists; take it and say so.
+
+## Security engineering rules
+
+The 2026-12-16 review found that every serious hole was a guarantee assumed instead of checked (`docs/roadmap.md`). So:
+
+1. **Verify, never assume, what an AI tool enforces.** Test it for real (a throwaway `claude -p` / `codex exec` with the exact flags), record the dated fact in `.claude/rules/security.md`, and add a line to Verify safety that Hangar judges itself.
+2. **Scope every rule.** No bare allow rule for a tool that takes a path, host or program; prefer a tool's own validation to a blanket rule that skips it.
+3. **Outside text is data.** Anything from an agent, event, connector or file is validated at the engine boundary into a narrow form (an `http(s)` link, a plain name), escaped in the UI, fenced and labelled in prompts. Escaping is not validation.
+4. **One gate per outward call**, checked against what the owner saw: text, recipients, count.
+5. **Never run or load anything an agent can write** (a clone's git config, a workspace's `.claude/`, a shared temp folder).
+6. **Decisions are compare-and-set.** Never read-modify-write a status.
 
 ## Code quality standard
 
@@ -75,3 +86,5 @@ When the owner states something fundamental about how Hangar should work or how 
 | the UI | the mockups on `designs`, `docs/design.md`, the walkthrough |
 | a CLI command | `README.md`, and `skills/` if a skill relies on it |
 | the release process or CI | `docs/releasing.md`, `.claude/rules/releasing.md` |
+| what a tool or the sandbox enforces | `.claude/rules/security.md` (dated fact), Verify safety (`agents.rs`), `docs/definitions.md` |
+| a roadmap item (started, landed, dropped) | `docs/roadmap.md` |

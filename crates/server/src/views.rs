@@ -255,7 +255,7 @@ pub fn confinement_view(r: &hangar_core::registry::Resolved<'_>, settings: &hang
         |v: &serde_json::Value| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     let (allow, deny, flags) = match spec.agent() {
         Some(Agent::Claude) => {
-            let s = hangar_engine::executor::claude_settings(&g);
+            let s = hangar_engine::executor::claude_settings(&g, std::path::Path::new("<workspace>"));
             (strs(&s["permissions"]["allow"]), strs(&s["permissions"]["deny"]), vec![])
         }
         Some(Agent::Antigravity) => {

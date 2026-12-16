@@ -182,6 +182,10 @@ async fn items_are_created_filtered_edited_in_bulk_and_deleted() {
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     let (s, _) = a.send("POST", "/api/items", Some(json!({ "title": "x", "bogus": 1 }))).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    for bad in ["javascript:alert(1)", " JavaScript:alert(1)", "data:text/html,x", "file:///etc/passwd"] {
+        let (s, v) = a.send("POST", "/api/items", Some(json!({ "title": "x", "source_url": bad }))).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {v}");
+    }
 
     let required = a.get("/api/items?priority=required").await;
     assert_eq!(required.as_array().map(Vec::len), Some(1));
@@ -227,6 +231,11 @@ async fn the_ui_is_served_and_unknown_api_routes_are_404() {
         .expect("res");
     assert_eq!(res.status(), StatusCode::OK);
     assert!(res.headers()["content-type"].to_str().unwrap_or_default().starts_with("text/html"));
+    let h = res.headers();
+    assert_eq!(h["x-frame-options"], "DENY", "no framing (clickjacking)");
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    let csp = h["content-security-policy"].to_str().unwrap_or_default();
+    assert!(csp.contains("script-src 'self'") && !csp.contains("unsafe-eval") && csp.contains("frame-ancestors 'none'"), "{csp}");
     let (s, _) = a.send("GET", "/api/nope", None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }

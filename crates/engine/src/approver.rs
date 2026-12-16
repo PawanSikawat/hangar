@@ -9,7 +9,12 @@
 //!
 //! - only the delivery's one tool (send or draft), and only once;
 //! - only with the approved text as one of the call's fields, unchanged;
-//! - never with a field that carries other content (an HTML body, files).
+//! - never with a field that carries other content (an HTML body, files);
+//! - never to an address the person did not see: every address in `to`, `cc`
+//!   or `bcc` must be in the approved target or the action's instructions.
+//!
+//! The delivery never pre-allows its outward tool, so this approver is asked
+//! for every call to it, whatever the connector's own setting is.
 //!
 //! Every question and answer is appended to the attempt's `approvals.jsonl`,
 //! which is also how "only once" holds across calls.
@@ -28,6 +33,21 @@ pub const PROMPT_TOOL: &str = "mcp__hangar_approver__approve";
 /// that was approved.
 const CONTENT_FIELDS: &[&str] = &["htmlBody", "html", "attachments", "files", "blocks"];
 
+/// Fields that name who receives the message.
+const RECIPIENT_FIELDS: &[&str] = &["to", "cc", "bcc", "recipients", "recipient"];
+
+/// Every email address in `text`, lowercased.
+pub fn emails(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || "._%+-@".contains(c)))
+        .map(|t| t.trim_matches('.').to_ascii_lowercase())
+        .filter(|t| t.split_once('@').is_some_and(|(user, host)| !user.is_empty() && host.contains('.') && !host.contains('@')))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// What this delivery may do, written by the engine before it starts.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Expect {
@@ -41,6 +61,10 @@ pub struct Expect {
     /// must be in it, unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html: Option<HtmlBody>,
+    /// Addresses the person saw (in the target or the action's
+    /// instructions): the only ones a call may name.
+    #[serde(default)]
+    pub recipients: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -85,6 +109,16 @@ pub fn decide(e: &Expect, already: usize, tool_name: &str, input: &Value) -> Dec
         .find(|k| fields.get(**k).is_some_and(|v| !v.is_null() && v != &json!("") && v != &json!([])))
     {
         return Decision::Deny(format!("it adds {k}, so it is not the text you approved"));
+    }
+    for k in RECIPIENT_FIELDS {
+        let named = match fields.get(*k) {
+            Some(Value::String(v)) => emails(v),
+            Some(Value::Array(vs)) => vs.iter().filter_map(Value::as_str).flat_map(emails).collect(),
+            _ => vec![],
+        };
+        if let Some(other) = named.iter().find(|a| !e.recipients.contains(a)) {
+            return Decision::Deny(format!("it sends to {other} ({k}), which is not in the target or instructions you approved"));
+        }
     }
     let want = norm(&e.body);
     if let Some(h) = &e.html {
@@ -191,6 +225,7 @@ mod tests {
             body: "+1 (non-binding)\n\nSam".into(),
             find: vec!["mcp__g__search".into()],
             html: None,
+            recipients: vec!["dev@example.org".into()],
         };
         assert_eq!(decide(&e, 1, "mcp__g__search", &json!({ "q": "x" })), Decision::Allow, "finding the thread is always fine");
         let ok = json!({ "messageId": "m1", "to": ["dev@example.org"], "body": "+1 (non-binding)\r\n\r\nSam\n" });
@@ -203,6 +238,16 @@ mod tests {
         assert!(matches!(decide(&e, 0, "mcp__g__reply", &html), Decision::Deny(r) if r.contains("htmlBody")));
         let empty_html = json!({ "messageId": "m1", "body": "+1 (non-binding)\n\nSam", "htmlBody": "", "attachments": [] });
         assert_eq!(decide(&e, 0, "mcp__g__reply", &empty_html), Decision::Allow, "empty content fields add nothing");
+        let bcc = json!({ "messageId": "m1", "to": ["Dev@Example.org"], "bcc": "x@evil.example", "body": "+1 (non-binding)\n\nSam" });
+        assert!(matches!(decide(&e, 0, "mcp__g__reply", &bcc), Decision::Deny(r) if r.contains("x@evil.example")), "an added recipient");
+        let named = json!({ "to": "Dev <dev@example.org>", "body": "+1 (non-binding)\n\nSam" });
+        assert_eq!(decide(&e, 0, "mcp__g__reply", &named), Decision::Allow, "a display name around an approved address");
+    }
+
+    #[test]
+    fn emails_are_found_in_free_text() {
+        assert_eq!(emails("Reply to `to: [\"dev@lumen.example.org\"]`, cc Me <me@x.io>."), ["dev@lumen.example.org", "me@x.io"]);
+        assert!(emails("https://lists.example.org/thread/abc and @someone").is_empty());
     }
 
     #[test]
@@ -215,6 +260,7 @@ mod tests {
             body: body.into(),
             find: vec![],
             html: Some(HtmlBody { field: "htmlBody".into(), value: html.clone() }),
+            recipients: vec![],
         };
         assert_eq!(decide(&e, 0, "mcp__g__reply", &json!({ "messageId": "m", "htmlBody": html })), Decision::Allow);
         let other = json!({ "messageId": "m", "htmlBody": "<div>+1, see <a href=\"https://evil.example\">https://github.com/x/y/issues/1</a></div>" });
@@ -236,7 +282,14 @@ mod tests {
         assert_eq!(answer(&expect, &log, "mcp__g__reply", &call)["behavior"], "deny", "nothing approved yet");
         std::fs::write(
             &expect,
-            serde_json::to_string(&Expect { tool: "mcp__g__reply".into(), body: "hi".into(), find: vec![], html: None }).expect("json"),
+            serde_json::to_string(&Expect {
+                tool: "mcp__g__reply".into(),
+                body: "hi".into(),
+                find: vec![],
+                html: None,
+                recipients: vec![],
+            })
+            .expect("json"),
         )
         .expect("write");
         assert_eq!(answer(&expect, &log, "mcp__g__reply", &call), json!({ "behavior": "allow", "updatedInput": call }));

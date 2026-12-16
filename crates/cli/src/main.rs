@@ -7,6 +7,7 @@ mod fake_agent;
 mod starter;
 
 use std::net::SocketAddr;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -204,8 +205,11 @@ async fn test(dir: Option<PathBuf>, listen: SocketAddr, open: bool, serve: bool)
     let dir = match dir {
         Some(d) => d,
         None => {
-            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
-            std::env::temp_dir().join(format!("hangar-test-{stamp}"))
+            // A new folder only this user can open, named unpredictably and
+            // created here (never one that someone else made first).
+            let d = std::env::temp_dir().join(format!("hangar-test-{}", hangar_core::model::new_id()));
+            std::fs::DirBuilder::new().mode(0o700).create(&d).with_context(|| format!("cannot create {}", d.display()))?;
+            d
         }
     };
     let exe = std::env::current_exe().context("cannot find this hangar binary")?;

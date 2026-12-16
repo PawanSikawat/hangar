@@ -51,18 +51,29 @@ impl RunDir {
     }
 }
 
-/// Copy a directory tree (files and subdirectories; symlinks are followed).
+/// Copy a directory tree (files and subdirectories; symlinks are followed,
+/// but a folder already being copied is skipped, so a symlink loop ends).
 fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+    copy_tree(src, dst, &mut Vec::new())
+}
+
+fn copy_tree(src: &Path, dst: &Path, open: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
+    let real = std::fs::canonicalize(src)?;
+    if open.contains(&real) {
+        return Ok(());
+    }
+    open.push(real);
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let to = dst.join(entry.file_name());
         if entry.path().is_dir() {
-            copy_dir(&entry.path(), &to)?;
+            copy_tree(&entry.path(), &to, open)?;
         } else {
             std::fs::copy(entry.path(), to)?;
         }
     }
+    open.pop();
     Ok(())
 }
 
@@ -91,12 +102,14 @@ mod tests {
         fs::create_dir_all(home.join("skills/verify/scripts")).expect("mkdir");
         fs::write(home.join("skills/verify/SKILL.md"), "# Verify\n\nx").expect("write");
         fs::write(home.join("skills/verify/scripts/check.sh"), "echo hi").expect("write");
+        std::os::unix::fs::symlink(home.join("skills/verify"), home.join("skills/verify/scripts/loop")).expect("symlink");
         fs::create_dir_all(home.join("automations/a")).expect("mkdir");
         fs::write(home.join("automations/a/automation.yaml"), "name: A\nskills: [verify]").expect("write");
         let reg = Registry::load(&home);
         let rd = RunDir::new(t.path().join("runs/r1"));
         rd.prepare(&reg.resolve("a").expect("resolves"), "task", "system").expect("prepares");
         assert!(rd.workspace().join(".claude/skills/verify/scripts/check.sh").is_file());
+        assert!(!rd.workspace().join(".claude/skills/verify/scripts/loop/scripts").exists(), "a symlink loop is not followed");
         assert_eq!(fs::read_to_string(rd.root.join(PROMPT_FILE)).expect("read"), "task");
     }
 

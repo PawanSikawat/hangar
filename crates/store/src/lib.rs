@@ -46,6 +46,23 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+/// Create `dir` (and its parents) and make it private to this user (0700).
+/// Drafts, transcripts and prompts hold mail and work in progress; a folder
+/// readable by other accounts on the machine would leak them.
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir_all(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
+/// Make an existing file private to this user (0600).
+fn private_file(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    if path.exists() {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
 /// The handle every part of the app shares. Cheap to clone.
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -56,9 +73,13 @@ impl Store {
     /// Open (creating if needed) the database at `path` and bring its schema up to date.
     pub fn open(path: &Path) -> Result<Store> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            private_dir(dir)?;
         }
-        Self::init(Connection::open(path)?)
+        let store = Self::init(Connection::open(path)?)?;
+        for suffix in ["", "-wal", "-shm"] {
+            private_file(Path::new(&format!("{}{suffix}", path.display())));
+        }
+        Ok(store)
     }
 
     /// A private in-memory database, for tests.

@@ -443,12 +443,17 @@ async fn ai_tools_run_only_after_a_safety_check_and_run_with_picks_another() {
     let passed = hangar_engine::agents::Verification {
         agent: Agent::Codex,
         version,
+        probe: hangar_engine::agents::PROBE,
         at: chrono::Utc::now(),
         passed: true,
         checks: vec![],
         tokens: None,
         cost_usd: None,
     };
+    // A pass from an older, smaller safety check does not count.
+    engine.save_agent_verification(&hangar_engine::agents::Verification { probe: 1, ..passed.clone() }).await.expect("saved");
+    let blocked = engine.agent_ready(Agent::Codex).await;
+    assert!(blocked.iter().any(|b| b.detail.contains("gained new checks")), "{blocked:?}");
     engine.save_agent_verification(&passed).await.expect("saved");
     codex.push(Ok(ExecOutput { structured: Some(json!({"summary": "ok"})), tokens: Some(1234), ..Default::default() }));
     let run = settle(&engine, &engine.start_run("plain", with(Agent::Codex)).await.expect("queues").id).await;
@@ -849,6 +854,20 @@ async fn a_refused_program_or_host_is_granted_in_one_click() {
     assert_eq!(caps.tools.iter().map(|t| t.name()).collect::<Vec<_>>(), ["git", "bash"]);
     assert_eq!(caps.network.hosts(), ["api.github.com"]);
     assert!(e.add_grant("vote", GrantKind::Host, "https://x.org/a", false).await.is_err());
+    // One click adds exactly one plain name: no wildcards, lists or YAML.
+    for (kind, bad) in [
+        (GrantKind::Tool, "git,sh"),
+        (GrantKind::Tool, "*"),
+        (GrantKind::Tool, "-rf"),
+        (GrantKind::Tool, "{name: x}"),
+        (GrantKind::Host, "*"),
+        (GrantKind::Host, "*.com"),
+        (GrantKind::Host, "a.org,b.org"),
+        (GrantKind::Host, "localhost"),
+    ] {
+        assert!(e.add_grant("vote", kind, bad, true).await.is_err(), "{bad}");
+    }
+    assert!(e.add_grant("vote", GrantKind::Host, "*.githubusercontent.com", true).await.is_ok(), "one leading *. is a subdomain grant");
     assert!(e.add_grant("vote", GrantKind::Tool, "bash", false).await.is_err(), "already granted");
 }
 
@@ -897,8 +916,8 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
     let req = h.exec.requests().pop().expect("a delivery run");
     assert_eq!(
         req.grants.connector_tools,
-        ["mcp__g__draft".to_string(), "mcp__g__search".to_string()].into(),
-        "only the find tools and the one outward tool"
+        ["mcp__g__search".to_string()].into(),
+        "only the find tools: the outward tool asks the approver on every call"
     );
     assert!(req.grants.programs.is_empty() && req.grants.dirs.is_empty());
     assert!(req.prompt.contains("+1"));
@@ -911,7 +930,8 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
             tool: "mcp__g__draft".into(),
             body: "+1".into(),
             find: vec!["mcp__g__search".into()],
-            html: None
+            html: None,
+            recipients: vec![]
         }
     );
 
