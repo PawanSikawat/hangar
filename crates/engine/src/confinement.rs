@@ -36,6 +36,32 @@ pub struct Program {
     pub allow: Vec<String>,
 }
 
+/// Something no run may read: a file or folder (and everything in it), or an
+/// absolute pattern where `*` is one path segment and `**` any depth.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DenyRead {
+    Path(PathBuf),
+    Pattern(String),
+}
+
+/// Which of Hangar's environment variables the tool gets.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EnvPlan {
+    /// `hangar.yaml` `pass_env`.
+    pub pass: Vec<String>,
+    /// Hangar's environment to filter; `None` is the real one. Verify safety
+    /// sets it to add canaries that must not get through.
+    pub parent: Option<Vec<(String, String)>>,
+}
+
+impl EnvPlan {
+    /// The environment the tool starts with.
+    pub fn for_tool(&self, agent: hangar_core::enums::Agent) -> Vec<(String, String)> {
+        let parent: Vec<(String, String)> = self.parent.clone().unwrap_or_else(|| std::env::vars().collect());
+        hangar_core::secrets::tool_env(agent, &parent, &self.pass)
+    }
+}
+
 /// What a run may do.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Grants {
@@ -47,6 +73,10 @@ pub struct Grants {
     pub network: Network,
     /// Connector tool rules (Claude Code tool names or `Bash(…)` rules).
     pub connector_tools: BTreeSet<String>,
+    /// What it may never read, whatever else it may (`denials`).
+    pub deny_read: Vec<DenyRead>,
+    /// Which of Hangar's environment variables reach the tool.
+    pub env: EnvPlan,
 }
 
 impl Grants {
@@ -75,6 +105,52 @@ impl Grants {
             h.insert(host.to_string());
         }
     }
+}
+
+/// What no run may read: every secret path (`hangar_core::secrets`) except
+/// the ones this automation names exactly in `capabilities.secrets`, Hangar's
+/// state, other runs' records and finished workspaces, and other runs still
+/// working in `live/`. `own_live` is the run's own folder there, if any.
+pub fn denials(
+    home: &std::path::Path,
+    settings: &hangar_core::spec::Settings,
+    allowed: &[String],
+    own_live: Option<&std::path::Path>,
+) -> Vec<DenyRead> {
+    use hangar_core::paths::real;
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    let allowed: Vec<PathBuf> = allowed.iter().map(|a| real(&hangar_core::paths::resolve(a, &home_dir))).collect();
+    let mut out: Vec<DenyRead> = hangar_core::secrets::secret_paths(&home_dir, &env, &settings.secret_paths_extra)
+        .into_iter()
+        .map(|p| real(&p))
+        .filter(|p| !allowed.contains(p))
+        .map(DenyRead::Path)
+        .collect();
+    let root = real(home);
+    out.push(DenyRead::Path(root.join("state")));
+    for pattern in [
+        "runs/*/workspace/**",
+        "runs/*/transcript*.jsonl",
+        "runs/*/prompt.md",
+        "runs/*/system-prompt.md",
+        "runs/*/event.json",
+        "runs/*/codex-*.json",
+    ] {
+        out.push(DenyRead::Pattern(root.join(pattern).display().to_string()));
+    }
+    let own = own_live.map(real);
+    if let Ok(entries) = std::fs::read_dir(root.join("live")) {
+        for e in entries.flatten() {
+            let p = real(&e.path());
+            if Some(&p) != own.as_ref() {
+                out.push(DenyRead::Path(p));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The host part of a URL.
@@ -184,5 +260,37 @@ pub(crate) mod tests {
         let (_t, reg) = registry("name: A\n");
         let g = grants(&reg.resolve("a").expect("resolves"), &[]);
         assert_eq!(g, Grants::default());
+    }
+}
+
+#[cfg(test)]
+mod denial_tests {
+    use super::*;
+    use hangar_core::paths::real;
+
+    #[test]
+    fn secrets_are_denied_unless_named_exactly_and_other_runs_always() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let home = t.path();
+        for d in ["live/r1", "live/r2", "state"] {
+            std::fs::create_dir_all(home.join(d)).expect("mkdir");
+        }
+        let settings = hangar_core::spec::Settings { secret_paths_extra: vec!["~/notes/private".into()], ..Default::default() };
+        let user = std::env::var_os("HOME").map(PathBuf::from).expect("HOME");
+        let paths =
+            |d: &[DenyRead]| d.iter().filter_map(|x| if let DenyRead::Path(p) = x { Some(p.clone()) } else { None }).collect::<Vec<_>>();
+
+        let d = denials(home, &settings, &[], Some(&home.join("live/r1")));
+        let p = paths(&d);
+        for want in [real(&user.join(".ssh")), real(&user.join("notes/private")), real(&home.join("state")), real(&home.join("live/r2"))] {
+            assert!(p.contains(&want), "missing {}", want.display());
+        }
+        assert!(!p.contains(&real(&home.join("live/r1"))), "its own folder");
+        assert!(d.contains(&DenyRead::Pattern(real(home).join("runs/*/workspace/**").display().to_string())), "finished workspaces");
+
+        // Only an exact `secrets` entry lifts a denial; a grant that contains it does nothing here.
+        let lifted = paths(&denials(home, &settings, &["~/.ssh".into(), "~".into()], None));
+        assert!(!lifted.contains(&real(&user.join(".ssh"))));
+        assert!(lifted.contains(&real(&user.join(".aws"))), "`~` lifts nothing");
     }
 }

@@ -86,6 +86,29 @@ pub fn settings_json(g: &Grants, workdir: &Path) -> Value {
     for p in g.read_only() {
         deny.insert(format!("Edit({})", path_pattern(p)));
     }
+    // What it may never read. The sandbox applies `Read` denials to every
+    // command at OS level, patterns included (checked 2026-12-16).
+    for d in &g.deny_read {
+        match d {
+            crate::confinement::DenyRead::Path(p) => {
+                let real = hangar_core::paths::real(p);
+                deny.insert(format!("Read(/{})", real.display()));
+                deny.insert(format!("Read(/{}/**)", real.display()));
+            }
+            crate::confinement::DenyRead::Pattern(p) => {
+                deny.insert(format!("Read(/{p})"));
+            }
+        }
+    }
+    // The keychain is reachable inside Claude Code's sandbox (it always
+    // allows `com.apple.SecurityServer`), so the commands that read
+    // credentials from it, or from a tool's store, are refused by name.
+    if !g.deny_read.is_empty() {
+        for c in hangar_core::secrets::CREDENTIAL_COMMANDS {
+            deny.insert(format!("Bash({c})"));
+            deny.insert(format!("Bash({c} *)"));
+        }
+    }
     json!({
         "permissions": { "allow": allow, "deny": deny },
         "sandbox": {
@@ -217,6 +240,7 @@ impl Executor for ClaudeExecutor {
             program,
             args: build_args(&req),
             cwd: Some(req.workdir.clone()),
+            clear_env: Some(req.grants.env.for_tool(hangar_core::enums::Agent::Claude)),
             env: req.env.clone(),
             stdin: Some(req.prompt.clone()),
             timeout: req.timeout,
@@ -320,6 +344,22 @@ mod tests {
             assert!(!allow.contains(&unscoped), "{unscoped} would reach past the run's folders: {allow:?}");
         }
         assert_eq!(s["permissions"]["deny"], json!(["Edit(//ref/**)", "Edit(//runs/r1/workspace/.claude/**)"]));
+        g.deny_read = vec![
+            crate::confinement::DenyRead::Path("/h/.ssh".into()),
+            crate::confinement::DenyRead::Pattern("/home/runs/*/workspace/**".into()),
+        ];
+        let deny: Vec<String> =
+            serde_json::from_value(settings_json(&g, Path::new("/runs/r1/workspace"))["permissions"]["deny"].clone()).expect("list");
+        for rule in [
+            "Read(//h/.ssh)",
+            "Read(//h/.ssh/**)",
+            "Read(//home/runs/*/workspace/**)",
+            "Bash(security *)",
+            "Bash(git credential *)",
+            "Bash(gh auth token)",
+        ] {
+            assert!(deny.contains(&rule.to_string()), "missing {rule}: {deny:?}");
+        }
         assert_eq!(s["sandbox"]["enabled"], true);
         assert_eq!(s["sandbox"]["allowUnsandboxedCommands"], false);
         assert_eq!(s["sandbox"]["autoAllowBashIfSandboxed"], false);

@@ -190,6 +190,16 @@ impl Engine {
         dir
     }
 
+    /// `g` with what every AI-tool run gets regardless of its job: the read
+    /// denials (secret paths, Hangar's state, other runs) and the environment
+    /// rules (`confinement::denials`, `EnvPlan`).
+    pub(crate) fn confined(&self, mut g: crate::confinement::Grants) -> crate::confinement::Grants {
+        let reg = self.registry();
+        g.deny_read = crate::confinement::denials(self.layout().root(), &reg.settings, &[], None);
+        g.env.pass = reg.settings.pass_env.clone();
+        g
+    }
+
     pub fn layout(&self) -> &Layout {
         &self.inner.layout
     }
@@ -311,6 +321,15 @@ impl Engine {
         let tidied = self.tidy_pending_drafts().await;
         if tidied > 0 {
             tracing::info!("{tidied} older duplicate draft(s) marked superseded");
+        }
+        // Workspaces a stop left in `live/` move into their runs' records.
+        if let Ok(entries) = std::fs::read_dir(self.inner.layout.live()) {
+            for e in entries.flatten() {
+                let id = e.file_name().to_string_lossy().to_string();
+                if let Err(err) = crate::workspace::RunDir::settle(&e.path(), &self.inner.layout.run_dir(&id)) {
+                    tracing::warn!("could not move live/{id} into its run's records: {err}");
+                }
+            }
         }
         let runs = self.inner.store.fail_interrupted_runs().await?;
         for run in &runs {

@@ -396,7 +396,7 @@ impl Engine {
             run_dir: dir.clone(),
             prompt: prompt(a, d, tool, mode, html.as_ref(), &pass_to),
             system_prompt: "You deliver one message that a person has already approved, exactly as written. You never change the text and never send anything else.".into(),
-            grants,
+            grants: self.confined(grants),
             schema: json!({ "type": "object", "required": ["delivered", "reference", "error"], "additionalProperties": false,
                 "properties": { "delivered": { "type": "boolean" }, "reference": { "type": "string" }, "error": { "type": "string" } } }),
             timeout: Duration::from_secs(300),

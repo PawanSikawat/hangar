@@ -531,6 +531,11 @@ pub struct CapabilitiesSpec {
     /// Hosts the agent may reach, or `any`.
     #[serde(default)]
     pub network: NetworkSpec,
+    /// Secret paths (`hangar_core::secrets`) this automation's runs may read
+    /// anyway, each named exactly. Always shown with a warning: a run that can
+    /// read a credential can send it to any host it may reach.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
 }
 
 /// Network access: a list of hosts (each AI tool's sandbox allows only those),

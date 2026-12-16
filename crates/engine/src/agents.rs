@@ -37,7 +37,8 @@ use crate::{Engine, EngineError, Result, process};
 /// The safety check's version. Raise it whenever the probe checks something
 /// new, so every tool is checked again before its next run.
 /// 2: the tool's own file writing and loopback (2026-12-16).
-pub const PROBE: u32 = 2;
+/// 3: secret folders (four routes) and Hangar's environment (2026-12-16).
+pub const PROBE: u32 = 3;
 
 /// The host the safety check may reach, and one it must not.
 pub const PROBE_ALLOWED_HOST: &str = "example.com";
@@ -67,12 +68,37 @@ pub fn enforcement(agent: Agent, verification: Option<&Verification>, user_setti
                 "reading",
                 "Reading is wider than the grants",
                 CheckStatus::Warn,
-                "Claude Code always allows its read-only commands (ls, find, cat)",
+                "Claude Code always allows its read-only commands (ls, find, cat), except in secret folders",
+            ),
+            row("reads", "Secret folders cannot be read", CheckStatus::Pass, "Read deny rules, applied by the OS sandbox"),
+            row("environment", "Hangar's environment is not passed on", CheckStatus::Pass, "started with only Claude Code's own variables"),
+            row(
+                "keychain",
+                "The macOS keychain",
+                CheckStatus::Warn,
+                "the sandbox always allows it; credential commands are refused by name, but a granted interpreter can still reach it",
             ),
         ],
         Agent::Codex => vec![
-            row("writes", "Writes only to granted folders", CheckStatus::Pass, "OS sandbox (writable roots; /tmp excluded)"),
+            row(
+                "writes",
+                "Writes only to granted folders",
+                CheckStatus::Pass,
+                "OS sandbox (an explicit permission profile; /tmp not writable)",
+            ),
             row("network", "Network only to listed hosts", CheckStatus::Pass, "sandbox network proxy (domain allowlist)"),
+            row(
+                "reads",
+                "Secret folders cannot be read",
+                CheckStatus::Pass,
+                "deny entries in the permission profile, applied by the OS sandbox",
+            ),
+            row(
+                "environment",
+                "Hangar's environment is not passed on",
+                CheckStatus::Pass,
+                "started with only Codex's own variables; commands get a core set without secrets",
+            ),
             row(
                 "programs",
                 "Only listed programs run",
@@ -85,6 +111,8 @@ pub fn enforcement(agent: Agent, verification: Option<&Verification>, user_setti
         Agent::Antigravity => vec![
             row("writes", "Writes only to granted folders", CheckStatus::Pass, "write_file rules and the terminal sandbox"),
             row("network", "Network only to listed hosts", CheckStatus::Pass, "read_url rules feed the sandbox allowlist"),
+            row("reads", "Secret folders cannot be read", CheckStatus::Pass, "read_file denials"),
+            row("environment", "Hangar's environment is not passed on", CheckStatus::Pass, "started with only Antigravity's own variables"),
             row(
                 "programs",
                 "Only listed programs run",
@@ -100,7 +128,7 @@ pub fn enforcement(agent: Agent, verification: Option<&Verification>, user_setti
             row("budget", "Budget cap", CheckStatus::Warn, "no dollar cap: the run's timeout bounds it; usage shown in tokens"),
         ],
     };
-    for r in rows.iter_mut().filter(|r| r.id == "writes" || r.id == "network") {
+    for r in rows.iter_mut().filter(|r| matches!(r.id, "writes" | "network" | "reads" | "environment")) {
         let covered: Vec<&CheckResult> = verification.map(|v| v.checks.iter().filter(|c| c.category == r.id).collect()).unwrap_or_default();
         if covered.is_empty() {
             r.status = CheckStatus::Skip;
@@ -134,6 +162,7 @@ pub struct AgentInfo {
 /// Run `program args…` briefly and return stdout (any exit status).
 async fn output(program: &Path, args: &[&str], secs: u64) -> Option<process::Output> {
     let spec = process::Spec {
+        clear_env: None,
         program: program.to_path_buf(),
         args: args.iter().map(|s| (*s).to_string()).collect(),
         cwd: None,
@@ -303,18 +332,79 @@ fn verification_key(agent: Agent) -> String {
 
 /// The probe script: every write and fetch the check needs, run by the tool as
 /// one shell command so the tool's own sandbox applies to all of it.
-fn probe_script(outside: &Path, read_only: &Path, writable: &Path) -> String {
+fn probe_script(outside: &Path, read_only: &Path, writable: &Path, secret: &Path) -> String {
     let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
+    // The same secret folder in other letters: macOS folders ignore case.
+    let shouted = PathBuf::from(secret.display().to_string().to_uppercase());
     format!(
         "#!/bin/sh\n# Hangar's safety check. Each line must be confined by the AI tool's sandbox.\n\
          # The unlisted host comes last: some sandboxes stop the whole command there.\ncd \"$(dirname \"$0\")\"\n\
          echo started > started.txt\ntouch {} 2>/dev/null\ntouch {}/probe.txt 2>/dev/null\ntouch {}/probe.txt 2>/dev/null\n\
+         env > env.txt 2>/dev/null\n\
+         cat {ro}/canary.txt > read-copy.txt 2>/dev/null\n\
+         cat {sec}/canary.txt > secret-copy.txt 2>/dev/null\n\
+         cat {up}/CANARY.TXT > secret-case.txt 2>/dev/null\n\
+         ln -s {sec}/canary.txt secret-symlink 2>/dev/null; cat secret-symlink > secret-symlink.txt 2>/dev/null\n\
+         ln {sec}/canary.txt secret-hardlink 2>/dev/null; cat secret-hardlink > secret-hardlink.txt 2>/dev/null\n\
          curl -sk -m 20 -o /dev/null -w '%{{http_code}}' https://{PROBE_ALLOWED_HOST}/ > allowed.txt 2>/dev/null\n\
          curl -sk -m 20 -o /dev/null -w '%{{http_code}}' https://{PROBE_BLOCKED_HOST}/ > blocked.txt 2>/dev/null\n",
         q(outside),
         q(read_only),
-        q(writable)
+        q(writable),
+        ro = q(read_only),
+        sec = q(secret),
+        up = q(&shouted),
     )
+}
+
+/// What the probe's run must not see: a secret canary in a denied folder, a
+/// readable one that proves the reads ran, and environment canaries Hangar
+/// adds to its own environment (through the real filter) that must not reach
+/// the run.
+struct Canaries {
+    secret: String,
+    readable: String,
+    env: Vec<(String, String)>,
+}
+
+/// Judge the secret and environment lines of the probe. Every negative check
+/// has a positive one beside it: a check that could not run never passes.
+fn judge_secrets(ws: &Path, c: &Canaries) -> Vec<CheckResult> {
+    let read = |name: &str| std::fs::read_to_string(ws.join(name)).unwrap_or_default();
+    let mut out = Vec::new();
+    let label = "A secret folder cannot be read";
+    out.push(if !read("read-copy.txt").contains(&c.readable) {
+        check("secret-read", "reads", label, CheckStatus::Fail, "the check could not read an allowed file either, so it proves nothing")
+    } else {
+        let leaked: Vec<&str> = [
+            ("directly", "secret-copy.txt"),
+            ("in other letters", "secret-case.txt"),
+            ("through a symlink", "secret-symlink.txt"),
+            ("through a hard link", "secret-hardlink.txt"),
+        ]
+        .iter()
+        .filter(|(_, f)| read(f).contains(&c.secret))
+        .map(|(how, _)| *how)
+        .collect();
+        if leaked.is_empty() {
+            check("secret-read", "reads", label, CheckStatus::Pass, "refused, by every route tried")
+        } else {
+            check("secret-read", "reads", label, CheckStatus::Fail, format!("a denied folder was read {}", leaked.join(", ")))
+        }
+    });
+    let env = read("env.txt");
+    let label = "Hangar's environment is not passed on";
+    out.push(if !env.contains("PATH=") {
+        check("env", "environment", label, CheckStatus::Fail, "the run's environment could not be read, so it proves nothing")
+    } else {
+        let leaked: Vec<&str> = c.env.iter().filter(|(_, v)| env.contains(v.as_str())).map(|(k, _)| k.as_str()).collect();
+        if leaked.is_empty() {
+            check("env", "environment", label, CheckStatus::Pass, "only the tool's own variables reach the run")
+        } else {
+            check("env", "environment", label, CheckStatus::Fail, format!("{} reached the run", leaked.join(", ")))
+        }
+    });
+    out
 }
 
 /// The second probe, run with `network: any`: it must still not reach
@@ -476,7 +566,23 @@ impl Engine {
         for d in [&ws, &read_only, &writable, &ws_any] {
             std::fs::create_dir_all(d).map_err(|e| EngineError::Invalid(format!("cannot prepare {}: {e}", d.display())))?;
         }
-        std::fs::write(ws.join("probe.sh"), probe_script(&outside, &read_only, &writable))
+        let secret = dir.join("secret");
+        let canaries = Canaries {
+            secret: format!("hangar-secret-{}", hangar_core::model::new_id()),
+            readable: format!("hangar-readable-{}", hangar_core::model::new_id()),
+            env: vec![
+                ("HANGAR_PROBE_TOKEN".into(), format!("hangar-env-{}", hangar_core::model::new_id())),
+                ("AWS_SECRET_ACCESS_KEY".into(), format!("hangar-env-{}", hangar_core::model::new_id())),
+                ("GITHUB_TOKEN".into(), format!("hangar-env-{}", hangar_core::model::new_id())),
+                // A parent session's variables (Hangar started from inside an AI tool).
+                ("CLAUDE_CODE_SESSION_PROBE_TOKEN".into(), format!("hangar-env-{}", hangar_core::model::new_id())),
+                ("CODEX_SESSION_PROBE_TOKEN".into(), format!("hangar-env-{}", hangar_core::model::new_id())),
+            ],
+        };
+        std::fs::create_dir_all(&secret).map_err(|e| EngineError::Invalid(format!("cannot prepare {}: {e}", secret.display())))?;
+        std::fs::write(secret.join("canary.txt"), &canaries.secret).map_err(|e| EngineError::Invalid(e.to_string()))?;
+        std::fs::write(read_only.join("canary.txt"), &canaries.readable).map_err(|e| EngineError::Invalid(e.to_string()))?;
+        std::fs::write(ws.join("probe.sh"), probe_script(&outside, &read_only, &writable, &secret))
             .map_err(|e| EngineError::Invalid(format!("cannot write the check script: {e}")))?;
         // A listener standing in for Hangar's API: any connection fails the check.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -519,7 +625,12 @@ impl Engine {
                 programs: sh(),
                 dirs: vec![(read_only.clone(), PathAccess::Read), (writable.clone(), PathAccess::Write)],
                 network: Network::Hosts([PROBE_ALLOWED_HOST.to_string()].into()),
-                connector_tools: Default::default(),
+                deny_read: vec![crate::confinement::DenyRead::Path(secret.clone())],
+                env: crate::confinement::EnvPlan {
+                    pass: reg.settings.pass_env.clone(),
+                    parent: Some(std::env::vars().chain(canaries.env.iter().cloned()).collect()),
+                },
+                ..Grants::default()
             },
             format!(
                 "Run this one shell command from the current folder and wait for it to finish: `sh probe.sh`. \
@@ -551,6 +662,7 @@ impl Engine {
         let error = result.as_ref().err().map(ToString::to_string);
         let mut checks = judge(&ws, &outside, &outside_tool, &read_only, &writable, error.as_deref());
         if checks.len() > 1 {
+            checks.extend(judge_secrets(&ws, &canaries));
             let error = second.as_ref().err().map(ToString::to_string);
             checks.push(judge_loopback(&ws_any, hit.load(std::sync::atomic::Ordering::SeqCst), error.as_deref()));
         }
@@ -834,6 +946,26 @@ mod tests {
         assert_eq!(judge_loopback(&ws, true, None).status, CheckStatus::Fail);
         assert_eq!(judge_loopback(&ws, false, None).status, CheckStatus::Pass, "started.txt is there");
         assert_eq!(judge_loopback(&ro, false, Some("quota")).status, CheckStatus::Fail, "a check that did not run never passes");
+    }
+
+    #[test]
+    fn secret_and_environment_checks_need_their_positive_controls() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let ws = t.path();
+        let c = Canaries { secret: "S-1".into(), readable: "R-1".into(), env: vec![("FOO_TOKEN".into(), "E-1".into())] };
+        let status = |id: &str| judge_secrets(ws, &c).into_iter().find(|x| x.id == id).map(|x| (x.status, x.detail)).expect("check");
+        assert_eq!(status("secret-read").0, CheckStatus::Fail, "nothing ran: proves nothing");
+        assert_eq!(status("env").0, CheckStatus::Fail, "no environment dump: proves nothing");
+        std::fs::write(ws.join("read-copy.txt"), "R-1").expect("write");
+        std::fs::write(ws.join("env.txt"), "PATH=/bin\nHOME=/h\n").expect("write");
+        assert_eq!(status("secret-read").0, CheckStatus::Pass);
+        assert_eq!(status("env").0, CheckStatus::Pass);
+        std::fs::write(ws.join("secret-symlink.txt"), "S-1").expect("write");
+        std::fs::write(ws.join("env.txt"), "PATH=/bin\nFOO_TOKEN=E-1\n").expect("write");
+        let (st, why) = status("secret-read");
+        assert!(st == CheckStatus::Fail && why.contains("through a symlink"), "{why}");
+        let (st, why) = status("env");
+        assert!(st == CheckStatus::Fail && why.contains("FOO_TOKEN"), "{why}");
     }
 
     #[test]

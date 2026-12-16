@@ -179,7 +179,7 @@ impl Engine {
             run_dir: dir,
             prompt: prompt::triage_prompt(&item, context.as_deref(), Utc::now().date_naive()),
             system_prompt: prompt::TRIAGE_SYSTEM.into(),
-            grants: Grants::default(),
+            grants: self.confined(Grants::default()),
             schema: triage_schema(),
             timeout: TRIAGE_TIMEOUT,
             spec: reg.settings.complete(&ExecutorSpec::for_agent(agent, reg.settings.triage_model.clone(), Some("low".into()))),

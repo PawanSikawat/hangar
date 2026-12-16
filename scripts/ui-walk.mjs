@@ -331,7 +331,7 @@ await step("cases-close-dialog", async () => {
 
 await step("automations-list", async () => { await go("#/automations"); await shoot("automations-list"); });
 await step("automations-event", async () => { await go("#/automations/release-vote"); await shoot("automations-event"); });
-await step("automations-confinement", async () => { await b.click("details.fold summary", "What the AI tool may do"); await expect(() => b.eval("document.body.textContent.includes('Hosts its sandbox allows')"), "the sandbox hosts are listed"); await shoot("automations-confinement"); });
+await step("automations-confinement", async () => { await b.click("details.fold summary", "What the AI tool may do"); await expect(() => b.eval("document.body.textContent.includes('Hosts its sandbox allows') && document.body.textContent.includes('Never readable') && document.body.textContent.includes('~/.aws')"), "the sandbox hosts and the secret folders are listed"); await shoot("automations-confinement"); });
 await step("automations-paused", async () => { await b.click("[data-pause]"); await sleep(400); await shoot("automations-paused"); await b.click("[data-pause]"); });
 await step("automations-unhealthy", async () => { await go("#/automations/pr-digest"); await shoot("automations-unhealthy"); });
 await step("automations-command", async () => { await go("#/automations/example-script"); await shoot("automations-command"); });
@@ -346,7 +346,7 @@ await step("automations-codex", async () => {
   await expect(() => b.eval("document.querySelector('#tool-card select')?.value === 'codex'"), "the AI tool card shows Codex");
   await shoot("automations-codex");
 });
-await step("automations-codex-confinement", async () => { await b.click("details.fold summary", "What the AI tool may do"); await expect(() => b.eval("document.body.textContent.includes('exclude_slash_tmp')"), "Codex's sandbox flags are shown"); await shoot("automations-codex-confinement"); });
+await step("automations-codex-confinement", async () => { await b.click("details.fold summary", "What the AI tool may do"); await expect(() => b.eval("document.body.textContent.includes('default_permissions') && document.body.textContent.includes('Never readable')"), "Codex's permission profile and the secret folders are shown"); await shoot("automations-codex-confinement"); });
 await step("automations-run-with", async () => {
   await b.click("[data-runwith]");
   await b.until("document.querySelector('.dialog select[name=agent]')");
@@ -501,6 +501,7 @@ await step("agents-default", async () => {
   await go("#/agents");
   await expect(() => b.eval("document.querySelectorAll('#view .card').length === 3"), "three AI tools");
   await expect(() => b.eval("document.body.textContent.includes('not installed')"), "Antigravity is not installed in the demo");
+  await expect(() => b.eval("document.body.textContent.includes('Secret folders cannot be read') && document.body.textContent.includes('The macOS keychain')"), "the read and keychain rows");
   await shoot("agents-default");
 });
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,

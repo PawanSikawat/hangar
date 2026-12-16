@@ -463,7 +463,8 @@ async fn ai_tools_run_only_after_a_safety_check_and_run_with_picks_another() {
     assert_eq!(req.binary, fake);
     let tmp = std::path::PathBuf::from(&req.env["TMPDIR"]);
     assert_eq!(tmp, req.workdir.join(".tmp"), "temp files stay inside the run's workspace");
-    assert!(tmp.is_dir());
+    assert!(req.workdir.starts_with(engine.layout().live()), "it worked in live/");
+    assert!(engine.layout().run_dir(&run.id).join("workspace/.tmp").is_dir(), "and its folder moved into its records when it ended");
     assert_eq!((req.spec.model(), req.spec.effort()), (Some("gpt-default"), Some("high")), "the automation's effort is kept");
 
     // Its own tool needs no override and keeps its settings.
@@ -797,8 +798,15 @@ async fn a_rerun_continues_the_case_with_its_focus_note_and_cap() {
     assert!(
         matches!(req.spec, hangar_core::spec::automation::ExecutorSpec::Claude { max_budget_usd: Some(b), .. } if (b - 1.5).abs() < 1e-9)
     );
-    let prev_ws = e.layout().run_dir(&first.id).join("workspace");
-    assert!(req.grants.read_only().any(|p| *p == prev_ws), "the earlier workspace is readable");
+    assert!(req.prompt.contains(&req.workdir.join("previous").display().to_string()), "the re-run is told where its copy is");
+    assert!(e.layout().run_dir(&again.id).join("workspace/previous/.claude").is_dir(), "a copy of the earlier workspace, not a read grant");
+    assert!(
+        req.grants
+            .deny_read
+            .iter()
+            .any(|d| matches!(d, hangar_engine::confinement::DenyRead::Pattern(p) if p.ends_with("runs/*/workspace/**"))),
+        "finished workspaces, the earlier one included, are denied"
+    );
     let v2 = again.context.knowledge[0].version.clone().expect("version");
     assert_ne!(v1, v2, "the run records the knowledge as it read it");
     assert_eq!(e.store().knowledge_state("notes").await.expect("state").versions.len(), 2);

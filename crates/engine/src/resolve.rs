@@ -178,7 +178,7 @@ impl Engine {
                 "Call `{verify}` exactly once with messageId `{message_id}` and messageFormat `MINIMAL`. Do nothing else, then answer with the summary \"done\"."
             ),
             system_prompt: "You read one message's details for Hangar. Call only the one tool you are asked to, once.".into(),
-            grants,
+            grants: self.confined(grants),
             schema: json!({ "type": "object", "required": ["summary"], "additionalProperties": false, "properties": { "summary": { "type": "string" } } }),
             timeout: Duration::from_secs(120),
             spec: reg.settings.complete(&ExecutorSpec::Claude {

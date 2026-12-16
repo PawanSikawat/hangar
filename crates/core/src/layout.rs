@@ -93,6 +93,15 @@ impl Layout {
     pub fn run_dir(&self, run_id: &str) -> PathBuf {
         self.runs().join(run_id)
     }
+    /// Where runs work while they are running (`live/<run id>`); a run's
+    /// folder moves to `runs/<run id>/workspace` when it ends, where no other
+    /// run can read it.
+    pub fn live(&self) -> PathBuf {
+        self.root.join("live")
+    }
+    pub fn live_dir(&self, run_id: &str) -> PathBuf {
+        self.live().join(run_id)
+    }
     /// A path relative to the home, for messages.
     pub fn relative(&self, path: &Path) -> String {
         path.strip_prefix(&self.root).unwrap_or(path).display().to_string()

@@ -143,6 +143,7 @@ fn fnv(text: &str) -> String {
 
 async fn git_pull(dir: &Path) -> Result<String, String> {
     let spec = process::Spec {
+        clear_env: None,
         program: "git".into(),
         // No hooks, no fsmonitor, no `ext::` transport, no submodules.
         args: [

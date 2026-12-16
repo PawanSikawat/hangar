@@ -53,6 +53,10 @@ pub struct Spec {
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub env: BTreeMap<String, String>,
+    /// AI tools: start from an empty environment with only these variables
+    /// (`hangar_core::secrets::tool_env`), then `env`. `None` (the owner's
+    /// own programs) inherits Hangar's environment.
+    pub clear_env: Option<Vec<(String, String)>>,
     pub stdin: Option<String>,
     pub timeout: Duration,
 }
@@ -66,6 +70,7 @@ impl Spec {
             program: resolve_program(program, base),
             args: args.to_vec(),
             cwd: Some(base.to_path_buf()),
+            clear_env: None,
             env: BTreeMap::new(),
             stdin: None,
             timeout,
@@ -117,6 +122,9 @@ pub async fn run_streaming(
     mut on_line: impl FnMut(&str) + Send,
 ) -> std::io::Result<Output> {
     let mut cmd = Command::new(&spec.program);
+    if let Some(passed) = &spec.clear_env {
+        cmd.env_clear().envs(passed.iter().map(|(k, v)| (k, v)));
+    }
     cmd.args(&spec.args)
         .envs(&spec.env)
         .stdin(if spec.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -204,6 +212,7 @@ mod tests {
             program: "sh".into(),
             args: vec!["-c".into(), script.into()],
             cwd: None,
+            clear_env: None,
             env: BTreeMap::new(),
             stdin: None,
             timeout: Duration::from_millis(timeout_ms),
@@ -245,6 +254,19 @@ mod tests {
         });
         let out = run(sh("sleep 5", 10_000), Some(&token)).await.expect("runs");
         assert!(out.cancelled);
+    }
+
+    #[tokio::test]
+    async fn an_ai_tool_starts_from_only_the_variables_it_is_given() {
+        assert!(std::env::vars().any(|(k, _)| k.starts_with("CARGO")), "cargo sets these for tests");
+        let mut spec = sh("env", 5_000);
+        spec.clear_env = Some(vec![("KEEP_ME".into(), "1".into()), ("PATH".into(), std::env::var("PATH").unwrap_or_default())]);
+        spec.env.insert("HANGAR_RUN".into(), "r1".into());
+        let out = run(spec, None).await.expect("runs");
+        assert!(out.stdout.contains("KEEP_ME=1") && out.stdout.contains("HANGAR_RUN=r1"), "{}", out.stdout);
+        assert!(!out.stdout.contains("CARGO"), "Hangar's own environment is not passed on: {}", out.stdout);
+        let inherited = run(sh("env", 5_000), None).await.expect("runs");
+        assert!(inherited.stdout.contains("CARGO"), "the owner's own programs still inherit it");
     }
 
     #[tokio::test]

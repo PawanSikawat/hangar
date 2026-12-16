@@ -101,12 +101,14 @@ function confinementFold(a) {
   const name = AGENT_NAME[c.agent] || "the command";
   const words = {
     claude: "Anything else is denied by Claude Code (permission mode dontAsk), except the read-only commands Claude Code itself treats as safe (such as whoami). Every shell command runs in its OS sandbox: writes only to the run folder and write grants, network only to the hosts above.",
-    codex: "Codex runs every command in its OS sandbox: writes only to the run folder and the writable folders above (/tmp excluded), network only to the hosts above. It cannot limit which programs run, and most of the disk is readable. Your own Codex config and rules are ignored.",
+    codex: "Codex runs every command in its OS sandbox, through an explicit permission profile: writes only to the run folder and the writable folders above (/tmp is not writable), no reads of the folders listed as never readable, network only to the hosts above. It cannot limit which programs run. Your own Codex config and rules are ignored.",
     antigravity: "Antigravity runs every command in its terminal sandbox: read_file folders are mounted read-only, write_file folders read-write, and only read_url hosts are reachable. Hangar never gives it command(…) rules, which would run outside the sandbox.",
   }[c.agent] || "A command executor runs as you, unconfined; it is your own script.";
   const summary = c.agent === "codex" ? `enforced by Codex's sandbox · ${c.flags.length} flags` : c.agent ? `enforced by ${name} · ${c.allow.length} allowed · ${c.deny.length} denied` : "not confined";
   return html`<details class="card fold"><summary class="h">${FOLD}<b>What the AI tool may do</b><span class="muted">${summary}</span></summary>
     <div class="pad stack">${chips(c.agent === "antigravity" ? "Rules (this run only)" : "Allowed tools and rules", c.allow)}${chips("Sandbox flags", c.flags)}${c.agent ? chips("Hosts its sandbox allows", hosts) : ""}${chips("Denied", c.deny)}${chips("Folders beyond the run", c.add_dirs)}
+    ${c.agent && c.unreadable.length ? chips("Never readable (secret folders, Hangar's state, other runs)", [...c.unreadable.slice(0, 8), ...(c.unreadable.length > 8 ? [`+ ${c.unreadable.length - 8} more`] : [])]) : ""}
+    ${c.secrets.length ? html`<div><small class="warn">Readable anyway (capabilities.secrets)</small><div class="chipset" style="margin-top:6px">${c.secrets.map((t) => chip(t, "mono warn"))}</div><div class="muted" style="margin-top:4px">A run that can read a credential can send it to any host it may reach. A Hangar-run tool avoids this.</div></div>` : ""}
     <span class="muted">${words}</span></div></details>`;
 }
 

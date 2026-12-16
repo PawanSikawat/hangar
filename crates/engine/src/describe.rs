@@ -273,7 +273,7 @@ impl Engine {
             run_dir: dir,
             prompt: prompt(t.kind(), &rel, &text),
             system_prompt: SYSTEM.into(),
-            grants: Default::default(),
+            grants: self.confined(Default::default()),
             schema: json!({ "type": "object", "required": ["description"], "additionalProperties": false, "properties": { "description": { "type": "string" } } }),
             timeout: Duration::from_secs(180),
             spec: reg.settings.complete(&ExecutorSpec::for_agent(agent, reg.settings.triage_model.clone(), Some("low".into()))),

@@ -230,6 +230,11 @@ pub struct ConfinementView {
     pub any_host: bool,
     /// Codex: the sandbox flags it is started with.
     pub flags: Vec<String>,
+    /// What no run may read (secret folders, Hangar's state, other runs), as
+    /// a person reads them.
+    pub unreadable: Vec<String>,
+    /// Secret paths this automation's runs may read anyway (`capabilities.secrets`).
+    pub secrets: Vec<String>,
 }
 
 /// Each AI tool, for the automation's tool card and "Run with".
@@ -248,7 +253,28 @@ pub struct ToolChoice {
 }
 
 /// What the automation's AI tool is told to allow, in that tool's terms.
-pub fn confinement_view(r: &hangar_core::registry::Resolved<'_>, settings: &hangar_core::spec::Settings) -> ConfinementView {
+/// A denial as a person reads it: `~/…` for the user's files, and Hangar's
+/// own records by name.
+fn unreadable_label(d: &hangar_engine::confinement::DenyRead, home: &std::path::Path) -> String {
+    use hangar_engine::confinement::DenyRead;
+    let user = std::env::var_os("HOME").map(|h| hangar_core::paths::real(std::path::Path::new(&h))).unwrap_or_default();
+    let hangar = hangar_core::paths::real(home);
+    match d {
+        DenyRead::Pattern(_) => "other runs' records and workspaces".into(),
+        DenyRead::Path(p) if p.starts_with(hangar.join("live")) => "other runs' records and workspaces".into(),
+        DenyRead::Path(p) if p.starts_with(&hangar) => format!("Hangar's {}/", p.strip_prefix(&hangar).unwrap_or(p).display()),
+        DenyRead::Path(p) => match p.strip_prefix(&user) {
+            Ok(rel) => format!("~/{}", rel.display()),
+            Err(_) => p.display().to_string(),
+        },
+    }
+}
+
+pub fn confinement_view(
+    r: &hangar_core::registry::Resolved<'_>,
+    settings: &hangar_core::spec::Settings,
+    home: &std::path::Path,
+) -> ConfinementView {
     let g = grants(r, &settings.baseline_tools);
     let spec = settings.complete(&r.executor);
     let strs =
@@ -293,7 +319,14 @@ pub fn confinement_view(r: &hangar_core::registry::Resolved<'_>, settings: &hang
         Network::Any => (vec![], true),
         Network::Hosts(h) => (h.iter().cloned().collect(), false),
     };
+    let mut unreadable: Vec<String> = hangar_engine::confinement::denials(home, settings, &r.automation.spec.capabilities.secrets, None)
+        .iter()
+        .map(|d| unreadable_label(d, home))
+        .collect();
+    unreadable.dedup();
     ConfinementView {
+        unreadable,
+        secrets: r.automation.spec.capabilities.secrets.clone(),
         agent: spec.agent(),
         allow,
         deny,
@@ -344,7 +377,7 @@ pub fn automation_detail(
 ) -> Option<AutomationDetail> {
     let r = reg.resolve(&summary.id)?;
     let a = r.automation;
-    let confinement = confinement_view(&r, &reg.settings);
+    let confinement = confinement_view(&r, &reg.settings, reg.layout.root());
     Some(AutomationDetail {
         dir: reg.layout.relative(&a.dir),
         spec: a.spec.clone(),

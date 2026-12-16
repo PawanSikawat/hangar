@@ -45,8 +45,16 @@ pub fn settings_json(g: &Grants, no_tools: bool) -> Value {
             Network::Hosts(h) => allow.extend(h.iter().map(|d| format!("read_url({d})"))),
         }
     }
+    let deny: Vec<String> = g
+        .deny_read
+        .iter()
+        .map(|d| match d {
+            crate::confinement::DenyRead::Path(p) => format!("read_file({})", hangar_core::paths::real(p).display()),
+            crate::confinement::DenyRead::Pattern(p) => format!("read_file({p})"),
+        })
+        .collect();
     json!({
-        "permissions": { "allow": allow, "ask": [], "deny": [] },
+        "permissions": { "allow": allow, "ask": [], "deny": deny },
         "enableTerminalSandbox": true,
         "toolPermission": "proceed-in-sandbox",
         "allowNonWorkspaceAccess": !no_tools && !g.dirs.is_empty(),
@@ -167,6 +175,7 @@ impl Executor for AntigravityExecutor {
             program,
             args: build_args(&req),
             cwd: Some(req.workdir.clone()),
+            clear_env: Some(req.grants.env.for_tool(hangar_core::enums::Agent::Antigravity)),
             env: req.env.clone(),
             stdin: None,
             timeout: req.timeout + std::time::Duration::from_secs(30),

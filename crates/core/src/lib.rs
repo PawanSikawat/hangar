@@ -23,6 +23,7 @@ pub mod names;
 pub mod paths;
 pub mod registry;
 pub mod result;
+pub mod secrets;
 pub mod slug;
 pub mod spec;
 pub mod tag_edit;

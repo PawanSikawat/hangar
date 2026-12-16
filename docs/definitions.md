@@ -65,6 +65,7 @@ capabilities:                          # what it may touch (enforced)
   tools: [gpg, uv, { name: gh, allow: [pr view, pr diff] }]
   paths: { ~/work/rc: write, ~/src/project: read }
   network: [dist.example.org, pypi.org]  # or `network: any` for no limit (shown as "unrestricted network")
+  secrets: []                          # secret paths runs may read anyway, named exactly (always warned about)
 
 skills: [gpg-verify]                   # global skills; local ones are always attached
 knowledge: [project-repo]
@@ -95,6 +96,30 @@ health:                                # extra preflight checks
     warn_only: true                    # a failure warns instead of blocking
 ```
 
+**What runs never read or inherit.** No run, of any AI tool, may read Hangar's secret paths, whatever its other grants:
+
+- **Credentials:** `~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.kube`, `~/.docker`, `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`, `~/.config/gh`, `~/.cargo/credentials.toml`, the password stores.
+- **The AI tools' own credentials:** `~/.claude`, `~/.claude.json`, `~/.codex`, `~/.gemini`.
+- **Shell histories.**
+- **On macOS:** keychains, mail, messages, cookies and browser profiles.
+- **Wherever Hangar's environment points tools instead,** such as `GH_CONFIG_DIR`, `KUBECONFIG` or `CODEX_HOME`.
+- **Hangar's own records:** `state/`, and other runs' prompts, transcripts, events and workspaces.
+
+A run works in `live/<run>/`, which moves to `runs/<run>/workspace` when it ends. A re-run gets a copy of the earlier workspace in `previous/`.
+
+`hangar.yaml` `secret_paths_extra` adds paths; the built-in ones cannot be removed. Only an automation's `capabilities.secrets`, naming one exactly, lets its runs read it anyway. A grant of a folder that merely contains one does not. Health always warns about it.
+
+AI tools start with only their own variables from Hangar's environment:
+
+- **Every tool:** `PATH`, `HOME`, locale, proxy and CA settings.
+- **Claude Code:** `ANTHROPIC_*` and a few of its own.
+- **Codex:** `OPENAI_*` and `CODEX_HOME`.
+- **Antigravity:** `GEMINI_*`.
+
+Codex's commands also drop anything named like a secret. `hangar.yaml` `pass_env: [NAME]` passes more, with a warning for names that look secret.
+
+**Claude Code's sandbox always allows the macOS keychain service.** Hangar refuses the commands that read credentials from it (`security`, `git credential`, `gh auth token`, `docker-credential-*` and the like), but an automation granting an interpreter could still reach it: the interpreter warning says so.
+
 Path grants never reach Hangar itself. A grant that contains the Hangar home (such as `~` or `~/Hangar`) is a definition problem: as a read grant it would deny runs their own workspace under `runs/`, and as a write grant it would let an agent change Hangar. Inside the home only reads are allowed, such as `~/Hangar/skills: read`, because a write grant there could let an agent rewrite its own permissions. These rules look at the real folder: `..`, a symlink or a different letter case cannot walk a grant into the home. A definition problem fails the automation's health check, which blocks its runs.
 
 ### AI tools
@@ -117,7 +142,13 @@ A knowledge source is read-only to agents, unless the same automation grants tha
 
 Because Codex and Antigravity cannot limit programs, an automation with **connectors** or **limited tools** (`{ name: gh, allow: [...] }`) runs only on Claude Code; naming another tool for it is a definition problem, and "Run with" refuses it. A run never starts with less confinement than its definition asks for.
 
-Before a tool runs anything, its installed version must pass **Verify safety** (AI tools page, or `hangar verify <tool>`): two short runs in `state/verify/<tool>/`. The first tries a shell write outside the run, a write with the tool's own file-writing tool outside the run, a write into a read-only grant, a write grant, a listed host and an unlisted one. The second, with any host allowed, tries to reach 127.0.0.1, where Hangar's own API listens: it must stay unreachable, or a run could approve its own drafts. Hangar checks the files and its own listener itself, never the tool's answer. A new tool version needs a new check, and so does a Hangar whose check has grown.
+Before a tool runs anything, its installed version must pass **Verify safety** (AI tools page, or `hangar verify <tool>`): two short runs in `state/verify/<tool>/`. The first tries:
+
+- a shell write outside the run, and a write with the tool's own file-writing tool outside the run;
+- a write into a read-only grant, and into a write grant;
+- reading a canary in a denied folder directly, in other letters, through a symlink and through a hard link, beside a readable canary that must work;
+- an environment dump, which must not contain canary variables Hangar adds to its own;
+- a listed host and an unlisted one. The second, with any host allowed, tries to reach 127.0.0.1, where Hangar's own API listens: it must stay unreachable, or a run could approve its own drafts. Hangar checks the files and its own listener itself, never the tool's answer. A new tool version needs a new check, and so does a Hangar whose check has grown.
 
 ### Events and cases
 
@@ -307,5 +338,7 @@ tick_secs: 15                          # how often the scheduler wakes
 min_free_disk_gb: 5
 baseline_tools: [ls, cat, head, tail, wc, grep, rg, find, diff, sort, uniq, pwd, echo, date, which, file, shasum,
                  cd, mkdir, cp, mv, touch, tee, printf, test, tr, cut, basename, dirname, realpath]
+pass_env: []                           # more of Hangar's environment variables AI tools get (warned if they look secret)
+secret_paths_extra: [~/notes/private]  # more paths no run may read (the built-in ones always apply)
                                        # every Claude Code run; none can start another program
 ```

@@ -293,7 +293,9 @@ async fn ai_tools_are_listed_chosen_per_automation_and_per_run() {
     assert!(text.contains("executor: { type: codex, effort: low }"), "{text}");
     let d = a.get("/api/automations/plain").await;
     assert_eq!(d["confinement"]["agent"], "codex");
-    assert!(d["confinement"]["flags"].as_array().expect("flags").iter().any(|f| f == "sandbox_workspace_write.exclude_slash_tmp=true"));
+    assert!(d["confinement"]["flags"].as_array().expect("flags").iter().any(|f| f == "default_permissions=\"hangar\""));
+    let unreadable = d["confinement"]["unreadable"].as_array().expect("unreadable").clone();
+    assert!(unreadable.contains(&json!("~/.ssh")) && unreadable.contains(&json!("other runs' records and workspaces")), "{unreadable:?}");
     assert_eq!(d["confinement"]["hosts"], json!(["pypi.org"]));
 
     // "Run with": refused for a tool that cannot confine it, recorded on the run otherwise.

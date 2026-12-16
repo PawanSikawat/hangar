@@ -4,9 +4,13 @@
 //! - `--ignore-user-config --ignore-rules` keep the user's own config and
 //!   exec-policy rules from widening a run; `approval_policy=never` makes
 //!   anything needing escalation fail instead of asking.
-//! - `--sandbox workspace-write` lets commands write only to the workspace and
-//!   `--add-dir` write grants; `/tmp` and `$TMPDIR` are excluded so runs cannot
-//!   leave files for each other. Reading is not limited.
+//! - An explicit permission profile (`default_permissions`): everything is
+//!   readable except the run's denials (secret paths, Hangar's state, other
+//!   runs), which the OS enforces; only the workspace and write grants are
+//!   writable (so `/tmp` and `$TMPDIR` are not). Never a profile that extends a
+//!   built-in one: `:workspace` silently allows writes outside and any host.
+//! - Commands get `shell_environment_policy` `core` without secret-looking
+//!   names, and the tool itself starts from a cleared environment.
 //! - Network is off, or on through the sandbox proxy: listed hosts only, or
 //!   `*` for `network: any`. Never without the proxy, which is what keeps a run
 //!   from reaching loopback (Hangar's own API).
@@ -24,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::transcript::{self, RAW_FILE};
 use super::{ExecError, ExecOutput, ExecRequest, Executor, LineSink};
-use crate::confinement::Network;
+use crate::confinement::{DenyRead, Network};
 use crate::process;
 
 const AGENT: &str = "Codex";
@@ -41,6 +45,14 @@ fn toml_str(s: &str) -> String {
 }
 
 /// The arguments for `codex`. Pure, so the confinement can be tested.
+/// Hangar's permission profile name in the run's config.
+const PROFILE: &str = "hangar";
+
+/// A path as the OS sees it (`/tmp` is `/private/tmp` on macOS).
+fn real(p: &Path) -> String {
+    hangar_core::paths::real(p).display().to_string()
+}
+
 pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Vec<String> {
     let mut a: Vec<String> =
         ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules"].map(String::from).to_vec();
@@ -49,39 +61,59 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
         a.push(kv);
     };
     c("approval_policy=\"never\"".into());
-    c("sandbox_workspace_write.exclude_slash_tmp=true".into());
-    c("sandbox_workspace_write.exclude_tmpdir_env_var=true".into());
+    // An explicit permission profile, never one that extends a built-in:
+    // `extends = ":workspace"` lets commands write outside the run and reach
+    // any host (checked 2026-12-16). Everything is readable except what is
+    // denied; only the workspace and write grants are writable.
+    let mut fs: Vec<String> = vec![format!("{} = \"read\"", toml_str("/"))];
+    if !req.no_tools {
+        fs.push(format!("{} = \"write\"", toml_str(&real(&req.workdir))));
+        for d in req.grants.writable() {
+            fs.push(format!("{} = \"write\"", toml_str(&real(d))));
+        }
+    }
+    for d in &req.grants.deny_read {
+        let key = match d {
+            DenyRead::Path(p) => real(p),
+            DenyRead::Pattern(p) => p.clone(),
+        };
+        fs.push(format!("{} = \"deny\"", toml_str(&key)));
+    }
+    c(format!("default_permissions={}", toml_str(PROFILE)));
+    c(format!("permissions.{PROFILE}.filesystem={{ {} }}", fs.join(", ")));
     let net = if req.no_tools { &Network::default() } else { &req.grants.network };
-    match net {
-        // Always through the proxy, even for any host: without it a run can
-        // reach loopback, and so Hangar's own API (checked 2026-12-16).
-        Network::Any => {
-            c("sandbox_workspace_write.network_access=true".into());
+    let domains = match net {
+        Network::Any => Some(vec!["*".to_string()]),
+        Network::Hosts(h) if h.is_empty() => None,
+        Network::Hosts(h) => Some(h.iter().cloned().collect()),
+    };
+    match domains {
+        // Always through the proxy, even for any host: it is what keeps
+        // loopback, and so Hangar's own API, out (checked 2026-12-16).
+        Some(d) => {
+            let list: Vec<String> = d.iter().map(|d| format!("{} = \"allow\"", toml_str(d))).collect();
+            c(format!("permissions.{PROFILE}.network={{ enabled = true, mode = \"limited\", domains = {{ {} }} }}", list.join(", ")));
             c("features.network_proxy.enabled=true".into());
-            c("features.network_proxy.domains={ \"*\" = \"allow\" }".into());
+            c(format!("features.network_proxy.domains={{ {} }}", list.join(", ")));
         }
-        Network::Hosts(h) if h.is_empty() => c("sandbox_workspace_write.network_access=false".into()),
-        Network::Hosts(h) => {
-            c("sandbox_workspace_write.network_access=true".into());
-            c("features.network_proxy.enabled=true".into());
-            let domains: Vec<String> = h.iter().map(|d| format!("{} = \"allow\"", toml_str(d))).collect();
-            c(format!("features.network_proxy.domains={{ {} }}", domains.join(", ")));
-        }
+        None => c(format!("permissions.{PROFILE}.network={{ enabled = false }}")),
+    }
+    // Commands get a core environment without anything named like a secret
+    // (Codex's own key included), plus the run's own variables.
+    c("shell_environment_policy.inherit=\"core\"".into());
+    c("shell_environment_policy.ignore_default_excludes=false".into());
+    if !req.env.is_empty() {
+        let set: Vec<String> = req.env.iter().map(|(k, v)| format!("{} = {}", toml_str(k), toml_str(v))).collect();
+        c(format!("shell_environment_policy.set={{ {} }}", set.join(", ")));
     }
     if let Some(e) = req.spec.effort() {
         c(format!("model_reasoning_effort={}", toml_str(e)));
     }
-    a.extend(["--sandbox".into(), if req.no_tools { "read-only" } else { "workspace-write" }.into()]);
     if let Some(m) = req.spec.model() {
         a.extend(["-m".into(), m.into()]);
     }
     a.extend(["--output-schema".into(), schema_file.display().to_string(), "-o".into(), last_file.display().to_string()]);
     a.extend(["-C".into(), req.workdir.display().to_string()]);
-    if !req.no_tools {
-        for d in req.grants.writable() {
-            a.extend(["--add-dir".into(), d.display().to_string()]);
-        }
-    }
     a.push("-".into());
     a
 }
@@ -228,6 +260,7 @@ impl Executor for CodexExecutor {
             program,
             args: build_args(&req, &schema_file, &last_file),
             cwd: Some(req.workdir.clone()),
+            clear_env: Some(req.grants.env.for_tool(hangar_core::enums::Agent::Codex)),
             env: req.env.clone(),
             stdin: Some(combined_prompt(&req)),
             timeout: req.timeout,
@@ -295,54 +328,59 @@ mod tests {
     }
 
     #[test]
-    fn the_sandbox_covers_writes_tmp_and_the_users_config() {
+    fn an_explicit_profile_covers_writes_reads_and_the_users_config() {
         let mut g = Grants::default();
         g.dirs.push(("/work".into(), PathAccess::Write));
         g.dirs.push(("/ref".into(), PathAccess::Read));
+        g.deny_read.push(DenyRead::Path("/h/.ssh".into()));
+        g.deny_read.push(DenyRead::Pattern("/home/runs/*/workspace/**".into()));
         let a = args(g);
         for flag in ["--ignore-user-config", "--ignore-rules", "--ephemeral"] {
             assert!(a.contains(&flag.to_string()), "{flag}");
         }
-        assert_eq!(after(&a, "--sandbox"), ["workspace-write"]);
-        assert_eq!(after(&a, "--add-dir"), ["/work"], "only write grants become writable roots");
+        assert!(after(&a, "--sandbox").is_empty() && after(&a, "--add-dir").is_empty(), "a profile, never the workspace-write sandbox");
         let c = after(&a, "-c");
         for kv in [
             "approval_policy=\"never\"",
-            "sandbox_workspace_write.exclude_slash_tmp=true",
-            "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-            "sandbox_workspace_write.network_access=false",
+            "default_permissions=\"hangar\"",
+            "permissions.hangar.filesystem={ \"/\" = \"read\", \"/runs/r/workspace\" = \"write\", \"/work\" = \"write\", \"/h/.ssh\" = \"deny\", \"/home/runs/*/workspace/**\" = \"deny\" }",
+            "permissions.hangar.network={ enabled = false }",
+            "shell_environment_policy.inherit=\"core\"",
+            "shell_environment_policy.ignore_default_excludes=false",
             "model_reasoning_effort=\"high\"",
         ] {
             assert!(c.contains(&kv), "missing {kv}: {c:?}");
         }
+        assert!(!c.iter().any(|kv| kv.contains("extends")), "never extends a built-in profile");
+        assert!(!c.iter().any(|kv| kv.starts_with("sandbox_workspace_write")));
         assert_eq!(after(&a, "-m"), ["gpt-x"]);
         assert_eq!(after(&a, "-C"), ["/runs/r/workspace"]);
         assert_eq!(a.last().map(String::as_str), Some("-"));
     }
 
     #[test]
-    fn network_is_off_listed_hosts_or_any() {
+    fn network_is_off_listed_hosts_or_any_and_always_through_the_proxy() {
         let mut g = Grants { network: Network::Hosts(["a.org".to_string(), "b.org".to_string()].into()), ..Grants::default() };
         let c = args(g.clone());
         let c = after(&c, "-c");
-        assert!(c.contains(&"sandbox_workspace_write.network_access=true"));
+        assert!(c.contains(&"permissions.hangar.network={ enabled = true, mode = \"limited\", domains = { \"a.org\" = \"allow\", \"b.org\" = \"allow\" } }"), "{c:?}");
         assert!(c.contains(&"features.network_proxy.enabled=true"));
         assert!(c.contains(&"features.network_proxy.domains={ \"a.org\" = \"allow\", \"b.org\" = \"allow\" }"), "{c:?}");
         g.network = Network::Any;
         let a = args(g);
         let c = after(&a, "-c");
-        assert!(c.contains(&"sandbox_workspace_write.network_access=true"));
         assert!(c.contains(&"features.network_proxy.enabled=true"), "any host still goes through the proxy, which keeps loopback out");
         assert!(c.contains(&"features.network_proxy.domains={ \"*\" = \"allow\" }"), "{c:?}");
     }
 
     #[test]
-    fn triage_runs_read_only_without_network() {
-        let mut r = req(Grants { network: Network::Any, ..Grants::default() });
+    fn triage_writes_nothing_and_has_no_network_but_keeps_the_denials() {
+        let mut r = req(Grants { network: Network::Any, deny_read: vec![DenyRead::Path("/h/.ssh".into())], ..Grants::default() });
         r.no_tools = true;
         let a = build_args(&r, Path::new("/s"), Path::new("/l"));
-        assert_eq!(after(&a, "--sandbox"), ["read-only"]);
-        assert!(after(&a, "-c").contains(&"sandbox_workspace_write.network_access=false"));
+        let c = after(&a, "-c");
+        assert!(c.contains(&"permissions.hangar.filesystem={ \"/\" = \"read\", \"/h/.ssh\" = \"deny\" }"), "{c:?}");
+        assert!(c.contains(&"permissions.hangar.network={ enabled = false }"));
     }
 
     #[test]

@@ -356,8 +356,20 @@ impl Engine {
             .map(|(id, a)| OfferedAction { id, spec: a, policy: spec.permissions.policy_for(id) })
             .filter(|o| o.policy != Policy::Never && o.spec.contract.as_ref().is_none_or(|c| c.allows(&run.automation_id)))
             .collect();
-        let dir = RunDir::new(self.inner.layout.run_dir(&run.id));
+        // It works in `live/<id>` and moves into `runs/<id>/workspace` when it
+        // ends, where no other run can read it.
+        let live = self.inner.layout.live_dir(&run.id);
+        let dir = RunDir::live(self.inner.layout.run_dir(&run.id), live.clone());
         let workdir = dir.workspace();
+        let denials =
+            crate::confinement::denials(self.inner.layout.root(), &reg.settings, &r.automation.spec.capabilities.secrets, Some(&live));
+        let secrets: Vec<std::path::PathBuf> = denials
+            .iter()
+            .filter_map(|d| match d {
+                crate::confinement::DenyRead::Path(p) => Some(p.clone()),
+                crate::confinement::DenyRead::Pattern(_) => None,
+            })
+            .collect();
         let system = prompt::system_prompt(&r, &actions);
         let mut task = prompt::task_prompt(&r, run, case.as_ref(), &history, &workdir);
         let previous = match &run.context.rerun_of {
@@ -365,9 +377,18 @@ impl Engine {
             None => None,
         };
         if let Some(prev) = &previous {
-            task.push_str(&prompt::rerun_section(prev, &run.context.focus, &self.inner.layout.run_dir(&prev.id).join("workspace")));
+            task.push_str(&prompt::rerun_section(prev, &run.context.focus, &workdir.join("previous")));
         }
-        dir.prepare(&r, &task, &system).map_err(|e| ExecError::Spawn(format!("cannot prepare the run directory: {e}")))?;
+        dir.prepare(&r, &task, &system, &secrets).map_err(|e| ExecError::Spawn(format!("cannot prepare the run directory: {e}")))?;
+        if let Some(prev) = &previous {
+            // A re-run gets a copy of what the run it continues left behind
+            // (finished workspaces are denied to every run).
+            let earlier = self.inner.layout.run_dir(&prev.id).join(crate::workspace::WORKSPACE_DIR);
+            if earlier.exists() {
+                crate::workspace::copy_dir(&earlier, &workdir.join("previous"), &secrets)
+                    .map_err(|e| ExecError::Spawn(format!("cannot copy the earlier run's workspace: {e}")))?;
+            }
+        }
 
         let mut env = BTreeMap::new();
         env.insert("HANGAR_AUTOMATION".into(), run.automation_id.clone());
@@ -399,10 +420,8 @@ impl Engine {
             system_prompt: system,
             grants: {
                 let mut g = crate::confinement::grants(&r, &reg.settings.baseline_tools);
-                if let Some(prev) = &previous {
-                    // A re-run reads what the run it continues left behind.
-                    g.dirs.push((self.inner.layout.run_dir(&prev.id).join("workspace"), hangar_core::enums::PathAccess::Read));
-                }
+                g.deny_read = denials;
+                g.env.pass = reg.settings.pass_env.clone();
                 g
             },
             schema: run_result_schema(),
@@ -673,6 +692,9 @@ impl Engine {
 
     async fn finish(&self, mut run: Run) {
         run.finished_at = Some(Utc::now());
+        if let Err(e) = RunDir::settle(&self.inner.layout.live_dir(&run.id), &self.inner.layout.run_dir(&run.id)) {
+            tracing::warn!("could not move run {}'s workspace into its records: {e}", run.id);
+        }
         // `lifecycle: single`: each run is its own case, done when the run ends.
         let single = self.registry().automations.get(&run.automation_id).is_some_and(|a| a.spec.lifecycle == Some(LifecycleSpec::Single));
         if let (true, Some(case_id), true) = (single, &run.case_id, run.status.is_terminal()) {

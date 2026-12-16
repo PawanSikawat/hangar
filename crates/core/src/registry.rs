@@ -236,6 +236,23 @@ impl Registry {
                     push(format!("runbook `{rb}` was not found in the automation folder"));
                 }
             }
+            // `secrets` lifts a denial only for a secret path, named exactly.
+            if !a.spec.capabilities.secrets.is_empty() {
+                let home_dir = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+                let env: Vec<(String, String)> = std::env::vars().collect();
+                let known: Vec<std::path::PathBuf> = crate::secrets::secret_paths(&home_dir, &env, &self.settings.secret_paths_extra)
+                    .iter()
+                    .map(|p| crate::paths::real(p))
+                    .collect();
+                for s in &a.spec.capabilities.secrets {
+                    let p = crate::paths::real(&crate::paths::resolve(s, &home_dir));
+                    if !known.contains(&p) {
+                        push(format!(
+                            "capabilities.secrets: `{s}` is not one of Hangar's secret paths (`hangar docs settings`); name one exactly"
+                        ));
+                    }
+                }
+            }
             // Agents never reach Hangar itself: a grant covering the home would
             // deny runs their own workspace (read) or let an agent rewrite its
             // own definition and permissions (write).

@@ -19,45 +19,70 @@ pub const SYSTEM_PROMPT_FILE: &str = "system-prompt.md";
 pub const TRANSCRIPT_FILE: &str = "transcript.jsonl";
 pub const WORKSPACE_DIR: &str = "workspace";
 
-/// Paths of one run's directory.
+/// Paths of one run's directory: its records in `root`, and the folder it
+/// works in (`live/<id>` while it runs, `root/workspace` once it ended).
 #[derive(Debug, Clone)]
 pub struct RunDir {
     pub root: PathBuf,
+    work: PathBuf,
 }
 
 impl RunDir {
+    /// A run's folder as it is once the run ended.
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        let work = root.join(WORKSPACE_DIR);
+        Self { root, work }
+    }
+    /// A running run: it works in `live`, outside `runs/`, so finished runs'
+    /// workspaces can be denied to it by one pattern.
+    pub fn live(root: PathBuf, live: PathBuf) -> Self {
+        Self { root, work: live }
     }
     pub fn workspace(&self) -> PathBuf {
-        self.root.join(WORKSPACE_DIR)
+        self.work.clone()
     }
     pub fn transcript(&self) -> PathBuf {
         self.root.join(TRANSCRIPT_FILE)
     }
 
-    /// Create the directory, snapshot the skills and record the prompts.
-    pub fn prepare(&self, r: &Resolved<'_>, prompt: &str, system_prompt: &str) -> std::io::Result<()> {
+    /// Create the directory, snapshot the skills and record the prompts. A
+    /// symlink into a secret path is never followed into the workspace.
+    pub fn prepare(&self, r: &Resolved<'_>, prompt: &str, system_prompt: &str, secrets: &[PathBuf]) -> std::io::Result<()> {
         let skills = self.workspace().join(".claude").join("skills");
+        hangar_store::private_dir(&self.root)?;
         std::fs::create_dir_all(&skills)?;
         for skill in &r.skills {
             if let Some(src) = skill.path.parent() {
-                copy_dir(src, &skills.join(&skill.id))?;
+                copy_dir(src, &skills.join(&skill.id), secrets)?;
             }
         }
         std::fs::write(self.root.join(PROMPT_FILE), prompt)?;
         std::fs::write(self.root.join(SYSTEM_PROMPT_FILE), system_prompt)?;
         Ok(())
     }
+
+    /// Move a finished run's folder from `live/` into its records.
+    pub fn settle(live: &Path, root: &Path) -> std::io::Result<()> {
+        if !live.exists() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(root)?;
+        let dest = root.join(WORKSPACE_DIR);
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest)?;
+        }
+        std::fs::rename(live, dest)
+    }
 }
 
 /// Copy a directory tree (files and subdirectories; symlinks are followed,
-/// but a folder already being copied is skipped, so a symlink loop ends).
-fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
-    copy_tree(src, dst, &mut Vec::new())
+/// but a folder already being copied is skipped, so a symlink loop ends, and
+/// one whose real path is inside a secret path is skipped).
+pub(crate) fn copy_dir(src: &Path, dst: &Path, secrets: &[PathBuf]) -> std::io::Result<()> {
+    copy_tree(src, dst, &mut Vec::new(), secrets)
 }
 
-fn copy_tree(src: &Path, dst: &Path, open: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
+fn copy_tree(src: &Path, dst: &Path, open: &mut Vec<std::path::PathBuf>, secrets: &[PathBuf]) -> std::io::Result<()> {
     let real = std::fs::canonicalize(src)?;
     if open.contains(&real) {
         return Ok(());
@@ -67,8 +92,14 @@ fn copy_tree(src: &Path, dst: &Path, open: &mut Vec<std::path::PathBuf>) -> std:
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let to = dst.join(entry.file_name());
+        if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+            let target = std::fs::canonicalize(entry.path()).unwrap_or_else(|_| entry.path());
+            if secrets.iter().any(|s| hangar_core::paths::within(&target, s)) {
+                continue;
+            }
+        }
         if entry.path().is_dir() {
-            copy_tree(&entry.path(), &to, open)?;
+            copy_tree(&entry.path(), &to, open, secrets)?;
         } else {
             std::fs::copy(entry.path(), to)?;
         }
@@ -107,7 +138,12 @@ mod tests {
         fs::write(home.join("automations/a/automation.yaml"), "name: A\nskills: [verify]").expect("write");
         let reg = Registry::load(&home);
         let rd = RunDir::new(t.path().join("runs/r1"));
-        rd.prepare(&reg.resolve("a").expect("resolves"), "task", "system").expect("prepares");
+        let secret = t.path().join("secret");
+        fs::create_dir_all(&secret).expect("mkdir");
+        fs::write(secret.join("token"), "s3cret").expect("write");
+        std::os::unix::fs::symlink(secret.join("token"), home.join("skills/verify/scripts/token")).expect("symlink");
+        rd.prepare(&reg.resolve("a").expect("resolves"), "task", "system", &[secret]).expect("prepares");
+        assert!(!rd.workspace().join(".claude/skills/verify/scripts/token").exists(), "a symlink into a secret path is not copied");
         assert!(rd.workspace().join(".claude/skills/verify/scripts/check.sh").is_file());
         assert!(!rd.workspace().join(".claude/skills/verify/scripts/loop/scripts").exists(), "a symlink loop is not followed");
         assert_eq!(fs::read_to_string(rd.root.join(PROMPT_FILE)).expect("read"), "task");

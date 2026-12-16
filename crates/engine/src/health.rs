@@ -174,10 +174,21 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str) -> HealthReport
             "Programs",
             CheckStatus::Warn,
             format!(
-                "{} can start any program, so the list of programs is not a limit for this automation; writes and network stay confined by the sandbox",
+                "{} can start any program, so the list of programs is not a limit for this automation; writes, network and the secret folders stay confined by the sandbox, but on Claude Code it could read the macOS keychain through a credential helper",
                 open.join(", ")
             ),
             Some("Keep its network hosts and write folders tight; drop the interpreter if the job does not need it".into()),
+        ));
+    }
+    // Secrets this automation's runs may read anyway: always loud.
+    for secret in &spec.capabilities.secrets {
+        checks.push(result(
+            format!("secret:{secret}"),
+            "capabilities",
+            format!("Secret readable: {secret}"),
+            CheckStatus::Warn,
+            format!("runs may read {secret}, and could send what is in it to any host they may reach"),
+            Some("Drop it from capabilities.secrets unless the job needs it; a Hangar-run tool (#16) avoids it".into()),
         ));
     }
     checks.push(match &spec.lifecycle {
@@ -393,6 +404,17 @@ pub async fn app(reg: &Registry) -> HealthReport {
         Some(gb) => result("disk".into(), "disk", "Free disk", CheckStatus::Pass, format!("{gb:.1} GB free"), None),
         None => result("disk".into(), "disk", "Free disk", CheckStatus::Skip, "could not measure", None),
     });
+    let passed: Vec<&str> = reg.settings.pass_env.iter().map(String::as_str).filter(|v| hangar_core::secrets::looks_secret(v)).collect();
+    if !passed.is_empty() {
+        checks.push(result(
+            "pass-env".into(),
+            "settings",
+            "Variables passed to AI tools",
+            CheckStatus::Warn,
+            format!("pass_env gives every AI tool {}, which look like secrets; an agent can read them", passed.join(", ")),
+            Some("Pass only what the tools need, from hangar.yaml".into()),
+        ));
+    }
     let n = reg.problems.len();
     checks.push(if n == 0 {
         result("definitions".into(), "definition", "Definitions", CheckStatus::Pass, "every definition is valid", None)
@@ -413,6 +435,7 @@ pub async fn app(reg: &Registry) -> HealthReport {
 async fn free_disk_gb(path: &Path) -> Option<f64> {
     let probe = path.ancestors().find(|p| p.exists())?;
     let spec = process::Spec {
+        clear_env: None,
         program: "df".into(),
         args: vec!["-Pk".into(), probe.display().to_string()],
         cwd: None,

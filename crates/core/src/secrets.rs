@@ -1,0 +1,257 @@
+//! What an AI tool's run must never read or inherit: credential files and
+//! folders, mail and browser data, and Hangar's own records; and which of
+//! Hangar's environment variables a tool gets at all.
+//!
+//! Every path here is denied to runs by the tool's own sandbox (Claude Code
+//! `Read` deny rules, a Codex permission profile, Antigravity `read_file`
+//! denials), which applies at OS level to every command the agent starts
+//! (checked 2026-12-16). Only an exact per-automation `capabilities.secrets`
+//! entry lifts one; no other grant does.
+
+use std::path::{Path, PathBuf};
+
+use crate::enums::Agent;
+
+/// Built-in secret paths, relative to the home folder. They cannot be removed;
+/// `hangar.yaml` `secret_paths_extra` adds more.
+pub const SECRET_PATHS: &[&str] = &[
+    // cloud, containers, clusters
+    ".ssh",
+    ".aws",
+    ".azure",
+    ".config/gcloud",
+    ".kube",
+    ".docker",
+    ".oci",
+    ".config/doctl",
+    ".databrickscfg",
+    ".terraform.d",
+    ".config/astro",
+    // git, package managers, forges
+    ".gnupg/private-keys-v1.d",
+    ".netrc",
+    ".git-credentials",
+    ".config/git/credentials",
+    ".npmrc",
+    ".pypirc",
+    ".config/pip",
+    ".cargo/credentials.toml",
+    ".cargo/credentials",
+    ".m2/settings.xml",
+    ".gradle/gradle.properties",
+    ".config/gh",
+    ".config/hub",
+    ".config/glab-cli",
+    // password stores and tokens
+    ".password-store",
+    ".vault-token",
+    ".config/op",
+    // AI tools' own credentials and histories
+    ".claude",
+    ".claude.json",
+    ".codex",
+    ".gemini",
+    ".config/antigravity",
+    // shell histories
+    ".zsh_history",
+    ".bash_history",
+    ".zsh_sessions",
+    ".python_history",
+    ".node_repl_history",
+    ".psql_history",
+    // macOS keychains, mail, messages, browsers and chat apps
+    "Library/Keychains",
+    "Library/Cookies",
+    "Library/Mail",
+    "Library/Messages",
+    "Library/Safari",
+    "Library/Group Containers",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Firefox",
+    "Library/Application Support/Slack",
+    "Library/Application Support/1Password",
+    "Library/Application Support/Code",
+    "Library/Application Support/Cursor",
+];
+
+/// Variables that point a tool at its credentials somewhere else: the place
+/// they name is a secret path too (with the file or folder to add, if any).
+pub const SECRET_LOCATIONS: &[(&str, &str)] = &[
+    ("CLAUDE_CONFIG_DIR", ""),
+    ("CODEX_HOME", ""),
+    ("GH_CONFIG_DIR", ""),
+    ("AWS_SHARED_CREDENTIALS_FILE", ""),
+    ("AWS_CONFIG_FILE", ""),
+    ("KUBECONFIG", ""),
+    ("DOCKER_CONFIG", ""),
+    ("GNUPGHOME", "private-keys-v1.d"),
+    ("CARGO_HOME", "credentials.toml"),
+    ("XDG_CONFIG_HOME", "gh"),
+    ("XDG_CONFIG_HOME", "gcloud"),
+    ("XDG_CONFIG_HOME", "op"),
+];
+
+/// Commands that read credentials from the keychain or a tool's store (on
+/// Claude Code the sandbox cannot stop the keychain itself, so these are
+/// refused by name).
+pub const CREDENTIAL_COMMANDS: &[&str] = &[
+    "security",
+    "git credential",
+    "git credential-osxkeychain",
+    "git-credential-osxkeychain",
+    "gh auth token",
+    "gh auth status",
+    "op",
+    "docker-credential-osxkeychain",
+    "docker-credential-desktop",
+    "aws configure export-credentials",
+    "gcloud auth print-access-token",
+    "gcloud auth print-identity-token",
+];
+
+/// Every secret path for a home folder: the built-ins, the places Hangar's
+/// environment points tools at, and the owner's extras (`~/…` expanded).
+pub fn secret_paths(home_dir: &Path, env: &[(String, String)], extra: &[String]) -> Vec<PathBuf> {
+    let at = |p: &str| match p.strip_prefix("~/") {
+        Some(rest) => home_dir.join(rest),
+        None if p == "~" => home_dir.to_path_buf(),
+        None => crate::paths::resolve(p, home_dir),
+    };
+    let mut out: Vec<PathBuf> = SECRET_PATHS.iter().map(|p| home_dir.join(p)).collect();
+    for (var, sub) in SECRET_LOCATIONS {
+        if let Some((_, v)) = env.iter().find(|(k, v)| k == var && !v.trim().is_empty()) {
+            // KUBECONFIG may list several files.
+            for part in v.split(':').filter(|p| !p.is_empty()) {
+                let base = at(part);
+                out.push(if sub.is_empty() { base } else { base.join(sub) });
+            }
+        }
+    }
+    out.extend(extra.iter().map(|p| at(p)));
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Variables from Hangar's environment every AI tool gets.
+const BASE_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "TERM",
+    "TZ",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "__CF_USER_TEXT_ENCODING",
+];
+
+/// Variables one tool gets: its API settings by prefix, and its own
+/// configuration by exact name, never another tool's. Not `CLAUDE_*` or
+/// `CODEX_*` as a whole: a tool started from inside another session inherits
+/// that session's variables (tokens to its sockets among them), which a run
+/// must never see (found 2026-12-16).
+pub fn tool_vars(agent: Agent) -> (&'static [&'static str], &'static [&'static str]) {
+    match agent {
+        Agent::Claude => (
+            &["LC_", "ANTHROPIC_"],
+            &[
+                "CLAUDE_CONFIG_DIR",
+                "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_VERTEX",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+            ],
+        ),
+        Agent::Codex => (&["LC_", "OPENAI_"], &["CODEX_HOME"]),
+        Agent::Antigravity => (&["LC_", "GEMINI_"], &["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"]),
+    }
+}
+
+/// The environment an AI tool starts with: only the allowed variables from
+/// `parent` (Hangar's own), plus the owner's `pass_env`.
+pub fn tool_env(agent: Agent, parent: &[(String, String)], pass_env: &[String]) -> Vec<(String, String)> {
+    let (prefixes, names) = tool_vars(agent);
+    parent
+        .iter()
+        .filter(|(k, _)| {
+            BASE_ENV.contains(&k.as_str())
+                || names.contains(&k.as_str())
+                || prefixes.iter().any(|p| k.starts_with(p))
+                || pass_env.contains(k)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether a variable name looks like it holds a secret.
+pub fn looks_secret(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH"].iter().any(|w| n.contains(w))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn each_tool_gets_its_own_configuration_and_nothing_else() {
+        let parent = env(&[
+            ("PATH", "/bin"),
+            ("HOME", "/h"),
+            ("ANTHROPIC_API_KEY", "a"),
+            ("OPENAI_API_KEY", "o"),
+            ("AWS_SECRET_ACCESS_KEY", "s"),
+            ("GITHUB_TOKEN", "g"),
+            ("SSH_AUTH_SOCK", "/tmp/agent"),
+            ("XDG_RUNTIME_DIR", "/run/user/1"),
+            ("CLAUDE_CODE_MESSAGING_TOKEN", "t"),
+            ("CODEX_SANDBOX_NETWORK_DISABLED", "1"),
+            ("MY_VAR", "m"),
+        ]);
+        let names = |agent, pass: &[String]| tool_env(agent, &parent, pass).into_iter().map(|(k, _)| k).collect::<Vec<_>>();
+        assert_eq!(names(Agent::Claude, &[]), ["PATH", "HOME", "ANTHROPIC_API_KEY"]);
+        assert_eq!(names(Agent::Codex, &[]), ["PATH", "HOME", "OPENAI_API_KEY"]);
+        assert_eq!(names(Agent::Claude, &["MY_VAR".into()]), ["PATH", "HOME", "ANTHROPIC_API_KEY", "MY_VAR"]);
+        assert!(looks_secret("GITHUB_TOKEN") && looks_secret("db_password") && !looks_secret("MY_VAR"));
+    }
+
+    #[test]
+    fn secret_paths_include_where_the_environment_points() {
+        let h = Path::new("/h");
+        let paths = secret_paths(
+            h,
+            &env(&[
+                ("GH_CONFIG_DIR", "/elsewhere/gh"),
+                ("KUBECONFIG", "/a/k1:/b/k2"),
+                ("CARGO_HOME", "~/x/cargo"),
+                ("XDG_CONFIG_HOME", "/cfg"),
+            ]),
+            &["~/notes/private".into()],
+        );
+        for p in
+            ["/h/.ssh", "/h/.claude.json", "/elsewhere/gh", "/a/k1", "/b/k2", "/h/x/cargo/credentials.toml", "/cfg/gh", "/h/notes/private"]
+        {
+            assert!(paths.contains(&PathBuf::from(p)), "missing {p}");
+        }
+    }
+}

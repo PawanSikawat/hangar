@@ -37,6 +37,12 @@ pub struct Settings {
     /// the sandbox keeps inside the run's folders. None of them can start
     /// another program.
     pub baseline_tools: Vec<String>,
+    /// Variables from Hangar's environment an AI tool also gets, beyond the
+    /// built-in list (`crate::secrets`): everything else is never passed on.
+    pub pass_env: Vec<String>,
+    /// Folders and files no run may read, on top of the built-in ones
+    /// (`crate::secrets::SECRET_PATHS`), which cannot be removed.
+    pub secret_paths_extra: Vec<String>,
 }
 
 /// The default read-only shell programs.
@@ -62,6 +68,8 @@ impl Default for Settings {
             tick_secs: 15,
             min_free_disk_gb: 5,
             baseline_tools: BASELINE_TOOLS.iter().map(|t| (*t).to_string()).collect(),
+            pass_env: vec![],
+            secret_paths_extra: vec![],
         }
     }
 }
@@ -71,6 +79,11 @@ impl Settings {
         let mut p = Vec::new();
         if self.max_concurrent_runs == 0 {
             p.push("`max_concurrent_runs` must be at least 1".into());
+        }
+        for v in &self.pass_env {
+            if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                p.push(format!("`pass_env`: `{v}` is not a variable name"));
+            }
         }
         if !(1..=3600).contains(&self.tick_secs) {
             p.push("`tick_secs` must be between 1 and 3600".into());
