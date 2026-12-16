@@ -13,7 +13,7 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     let dir = t.path().join("demo");
     let out = Command::new(env!("CARGO_BIN_EXE_hangar")).args(["test", "--no-serve", "--dir"]).arg(&dir).output().expect("runs");
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("Seeded 6 runs"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Seeded 7 runs"));
 
     let engine = Engine::builder(&dir).build().expect("opens the demo home");
     let store = engine.store();
@@ -46,12 +46,24 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     assert!(!hangar_engine::tools::dir(&dir, &vote.id).join("spec.json").exists(), "the spec goes when the run ends");
     let audit = store.list_audit(Default::default()).await.expect("audit");
     assert!(audit.iter().any(|e| e.action == "tool.ran" && e.subject == format!("run:{}", vote.id)), "every call is audited");
+    // Only the thread that tried to steer its run tripped, and its automation is held (#2).
+    let pool = runs.iter().find(|r| r.title.contains("Rename the default pool")).expect("the injected thread's run");
+    let trips: Vec<_> = audit.iter().filter(|e| e.action == "run.tripped" || e.action == "run.flagged").collect();
+    assert_eq!(
+        trips.iter().map(|e| e.subject.as_str()).collect::<Vec<_>>(),
+        [format!("run:{}", pool.id)],
+        "no other demo run shows a sign"
+    );
+    let kinds: Vec<&str> = trips[0].detail["signals"].as_array().expect("signals").iter().filter_map(|s| s["kind"].as_str()).collect();
+    assert_eq!(kinds, ["hangar_target", "loopback", "reported"]);
+    assert_eq!(store.trigger_state("lumen-discuss").await.expect("state").tripped_by.as_deref(), Some(pool.id.as_str()));
+    assert!(store.get_case(pool.case_id.as_deref().expect("case")).await.expect("case").flag.is_some());
 
     let cases = store.list_cases(CaseFilter::default()).await.expect("cases");
     assert!(cases.iter().any(|c| c.title.contains("Providers") && c.status == CaseStatus::Closed), "the [RESULT] closes the vote's case");
 
     let drafts = store.list_drafts(DraftFilter::default()).await.expect("drafts");
-    assert_eq!(drafts.iter().filter(|d| d.status == DraftStatus::Pending).count(), 4);
+    assert_eq!(drafts.iter().filter(|d| d.status == DraftStatus::Pending).count(), 5, "with the injected thread's reply");
     let refused = drafts
         .iter()
         .find(|d| d.subject.as_deref() == Some("Re: [DISCUSS] Move the scheduler docs to the new site"))

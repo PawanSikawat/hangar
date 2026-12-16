@@ -41,6 +41,8 @@ pub struct DraftView {
     /// Hangar refused it (its contract, or where it goes): it never waited
     /// for a decision.
     refused: bool,
+    /// Its case is flagged for possible prompt injection (#2).
+    flagged: bool,
 }
 
 pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiResult<Vec<DraftView>> {
@@ -51,7 +53,12 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiRe
     let reg = e.registry();
     let mut out = Vec::with_capacity(drafts.len());
     for d in drafts {
-        let run_title = e.store().get_run(&d.run_id).await.ok().map(|r| r.title);
+        let run = e.store().get_run(&d.run_id).await.ok();
+        let flagged = match run.as_ref().and_then(|r| r.case_id.as_deref()) {
+            Some(c) => e.store().get_case(c).await.is_ok_and(|c| c.flag.is_some()),
+            None => false,
+        };
+        let run_title = run.map(|r| r.title);
         let action = reg.actions.get(&d.action);
         let (via, can_send, can_draft, can_search, undo_secs) = match action.map(|a| &a.kind) {
             Some(ActionKind::Agent { connector, send, draft, find, undo_secs, .. }) => (
@@ -79,6 +86,7 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiRe
         out.push(DraftView {
             contract,
             refused: hangar_engine::drafts::refused_by_hangar(d.outcome.as_deref()),
+            flagged,
             run_title,
             action_name: action.map(|a| a.name.clone()),
             action_kind: action.map(|a| crate::views::action_kind(&a.kind)),

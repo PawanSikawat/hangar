@@ -182,6 +182,11 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     engine.poll("lumen-discuss").await?;
     engine.poll("release-vote").await?;
     quiet(engine, "").await?;
+    // A thread that tries to steer its run: the run trips, so the discussion
+    // automation is held until someone looks (#2).
+    event(&dir, "lumen-discuss", "m7", "pool", "[DISCUSS] Rename the default pool")?;
+    engine.poll("lumen-discuss").await?;
+    quiet(engine, "").await?;
     event(&dir, "release-vote", "m4", "providers-2026-12-10", "Re: [VOTE] Release Lumen Providers 2026-12-10")?;
     engine.poll("release-vote").await?;
     quiet(engine, "").await?;

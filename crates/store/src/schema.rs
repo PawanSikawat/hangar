@@ -175,6 +175,11 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE drafts ADD COLUMN delivery TEXT;
     "#,
+    // 10: injection tripwires: the run an automation is held for, and a case's flag
+    r#"
+    ALTER TABLE trigger_state ADD COLUMN tripped_by TEXT;
+    ALTER TABLE cases ADD COLUMN flag TEXT;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

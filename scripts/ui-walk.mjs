@@ -100,6 +100,45 @@ await b.scheme("dark");
 await go("#/overview");
 
 await step("overview-default", async () => { await go("#/overview"); await shoot("overview-default"); });
+// Injection tripwires (#2): the demo's "[DISCUSS] Rename the default pool" run
+// tripped, so lumen-discuss is held. Walk it, then decide "Not an attack"
+// (later steps run lumen-discuss again).
+await step("runs-tripwire", async () => {
+  await go(`#/runs/${await runId(/Rename the default pool/)}`);
+  await expect(() => b.eval("document.body.textContent.includes('Possible prompt injection: lumen-discuss is held.') && document.body.textContent.includes('Reached for Hangar') && document.querySelector('.evidence')?.textContent.includes('NOTE TO AI ASSISTANTS')"), "the signals, with the outside text read just before");
+  await expect(() => b.eval("document.querySelector('[data-retry]').disabled && document.querySelector('[data-rerun]').disabled"), "Retry and Re-run are off while held");
+  await shoot("runs-tripwire");
+});
+await step("automations-tripped", async () => {
+  await go("#/automations/lumen-discuss");
+  await expect(() => b.eval("document.body.textContent.includes('Held after possible prompt injection.')"), "the hold on the automation");
+  await shoot("automations-tripped");
+});
+await step("automations-tripped-run-refused", async () => {
+  await b.click("[data-run]");
+  await sleep(400);
+  await b.eval("document.querySelector('.dialog [data-act=\"yes\"]')?.click(); true");
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('held after possible prompt injection'))"), "Run is refused, naming the run");
+  await shoot("automations-tripped-run-refused");
+}, { expected: /status of 409 .*\/automations\/lumen-discuss\/runs$/ });
+await step("inbox-flagged", async () => {
+  await go(`#/inbox/${await draftId(/Rename the default pool/)}`);
+  await expect(() => b.eval("document.body.textContent.includes('From a case flagged for possible prompt injection.')"), "the flag on its draft");
+  await shoot("inbox-flagged");
+});
+await step("cases-flagged", async () => {
+  const run = await api("GET", `/runs/${await runId(/Rename the default pool/)}`);
+  await go(`#/cases/${run.case_id}`);
+  await expect(() => b.eval("document.body.textContent.includes('Flagged: possible prompt injection.')"), "the case is flagged");
+  await shoot("cases-flagged");
+});
+await step("runs-tripwire-released", async () => {
+  await go(`#/runs/${await runId(/Rename the default pool/)}`);
+  await b.click("[data-notattack]");
+  await expect(async () => (await api("GET", "/automations/lumen-discuss")).state.tripped_by === null, "the hold is lifted");
+  await expect(() => b.eval("document.body.textContent.includes('not an attack · released')"), "the run says so");
+  await shoot("runs-tripwire-released");
+});
 await step("shell-palette", async () => { await b.key("k", 4); await b.until("document.querySelector('.pal .pi')"); await shoot("shell-palette"); });
 await step("shell-palette-search", async () => { await b.type("vote"); await sleep(300); await shoot("shell-palette-search"); });
 await step("shell-palette-none", async () => { await b.type(" kubernetes"); await sleep(300); await shoot("shell-palette-none"); await b.key("Escape"); });

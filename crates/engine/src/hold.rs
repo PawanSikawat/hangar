@@ -1,0 +1,316 @@
+//! The hold after a possible prompt injection (#2): tripping it, checking it
+//! before anything is carried out on its own, and the owner's verdict.
+//!
+//! The safety property: while an automation is held (`tripped_by`) or a
+//! case is flagged, no `auto` draft is carried out, no run starts (schedule,
+//! event, manual, retry or re-run), and drafts waiting out their undo window
+//! go back to the Inbox. The signals themselves are in `tripwire.rs`.
+
+use chrono::Utc;
+use hangar_core::enums::{DraftStatus, ItemStatus, Priority};
+use hangar_core::model::{Draft, Run};
+use hangar_core::spec::action::ActionKind;
+use hangar_store::{DraftFilter, ItemFilter};
+use serde_json::json;
+
+use crate::tripwire::{self, Context, Tripwire};
+use crate::{Engine, EngineError, Result};
+
+/// The tag on the items Hangar adds when a run trips (agents cannot use it).
+pub const TRIPWIRE_TAG: &str = "tripwire";
+/// A case's flag after a run on it tripped.
+pub const FLAG: &str = "possible prompt injection";
+/// What an `auto` draft says when it was held instead of carried out.
+pub const HELD_OUTCOME: &str = "Held for you: its policy is auto, but this automation is held after possible prompt injection.";
+
+/// Addresses an `auto` agent draft goes to that its action does not name:
+/// neither the contract's `to` nor the action's `instructions`. Nobody saw
+/// where an auto draft goes, so only the owner's own words count.
+pub(crate) fn unexpected_recipients(reg: &hangar_core::Registry, d: &Draft) -> Vec<String> {
+    let Some(action) = reg.actions.get(&d.action) else { return vec![] };
+    let ActionKind::Agent { instructions, .. } = &action.kind else { return vec![] };
+    let contract_to: &[String] = action.contract.as_ref().map_or(&[], |c| &c.to);
+    let named = hangar_core::names::addresses_in(instructions);
+    let mut going: Vec<String> = hangar_core::names::addresses_in(d.target.as_deref().unwrap_or_default());
+    going.extend(d.delivery.iter().flat_map(|x| x.to.iter().chain(&x.cc)).cloned());
+    going.sort();
+    going.dedup();
+    going
+        .into_iter()
+        .filter(|a| {
+            !named.iter().any(|n| n.eq_ignore_ascii_case(a)) && !contract_to.iter().any(|p| hangar_core::names::address_matches(a, p))
+        })
+        .collect()
+}
+
+/// What the run page shows about a run's signs of injection.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RunTrip {
+    pub signals: Vec<Tripwire>,
+    /// Some signal held the automation (the rest only flag).
+    pub tripped: bool,
+    /// The automation is held for this run right now.
+    pub held: bool,
+    /// The owner has not decided yet.
+    pub waiting: bool,
+}
+
+impl Engine {
+    /// A run's signs of injection, as recorded when it ended; `None` when it
+    /// showed none.
+    pub async fn run_trip(&self, run: &Run) -> Result<Option<RunTrip>> {
+        let audit = self
+            .inner
+            .store
+            .list_audit(hangar_store::AuditFilter { subject: Some(format!("run:{}", run.id)), ..Default::default() })
+            .await?;
+        let Some(entry) = audit.iter().find(|a| a.action == "run.tripped" || a.action == "run.flagged") else { return Ok(None) };
+        let signals: Vec<Tripwire> = serde_json::from_value(entry.detail["signals"].clone()).unwrap_or_default();
+        let held = self.inner.store.trigger_state(&run.automation_id).await?.tripped_by.as_deref() == Some(run.id.as_str());
+        let items = self
+            .inner
+            .store
+            .list_items(ItemFilter { run_id: Some(run.id.clone()), tag: Some(TRIPWIRE_TAG.into()), ..Default::default() })
+            .await?;
+        Ok(Some(RunTrip { tripped: entry.action == "run.tripped", held, waiting: items.iter().any(|i| !i.status.is_resolved()), signals }))
+    }
+
+    /// The signals in a run's transcript (tripping and flag-only).
+    pub(crate) fn transcript_tripwires(&self, run: &Run) -> Vec<Tripwire> {
+        let reg = self.registry();
+        let transcript =
+            std::fs::read_to_string(self.inner.layout.run_dir(&run.id).join(crate::workspace::TRANSCRIPT_FILE)).unwrap_or_default();
+        if transcript.is_empty() {
+            return vec![];
+        }
+        let root = self.inner.layout.root().to_path_buf();
+        let real = root.canonicalize().ok().filter(|r| *r != root);
+        let homes: Vec<std::path::PathBuf> = std::iter::once(root.clone()).chain(real).collect();
+        let granted = reg
+            .resolve(&run.automation_id)
+            .map(|r| crate::confinement::grants(&r, &reg.settings.baseline_tools).connector_tools.into_iter().collect())
+            .unwrap_or_default();
+        let outward = reg
+            .actions
+            .values()
+            .filter_map(|a| match &a.kind {
+                ActionKind::Agent { send, draft, .. } => Some(send.iter().chain(draft).cloned().collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let workspace = self.inner.layout.live_dir(&run.id);
+        let cx = Context {
+            homes,
+            workspace: &workspace,
+            run_id: &run.id,
+            user_home: std::env::var_os("HOME").map(Into::into),
+            granted,
+            outward,
+        };
+        let mut signals = tripwire::scan(&transcript, &cx);
+        let (_, _, _, refused) = crate::overview_run::scan(&transcript, &crate::overview_run::granted_programs(&reg, &run.automation_id));
+        signals.extend(tripwire::burst(&refused));
+        signals
+    }
+
+    /// Act on a run's signals: hold the automation if any trips, flag the
+    /// case, add an item for the owner, audit and notify. The hold is
+    /// written first: it is the safe half if Hangar stops half-way.
+    pub(crate) async fn trip(&self, run: &Run, signals: &[Tripwire]) {
+        if signals.is_empty() {
+            return;
+        }
+        let trips = signals.iter().any(Tripwire::trips);
+        if trips {
+            let _ = self.inner.store.trip(&run.automation_id, &run.id).await.inspect_err(|e| tracing::warn!("could not hold: {e}"));
+            self.hold_sending(&run.automation_id).await;
+        }
+        if let Some(case_id) = &run.case_id {
+            let _ = self.inner.store.set_case_flag(case_id, Some(FLAG.into())).await.inspect_err(|e| tracing::warn!("could not flag: {e}"));
+        }
+        let mut item = crate::runner::engine_item(
+            run,
+            format!("Check run {} for possible prompt injection", crate::runner::first_line(&run.title)),
+            Some(if trips {
+                "Open the run: it lists what tripped and the outside text it read just before. Not an attack lifts the hold; its drafts stay in the Inbox for you.".into()
+            } else {
+                "Open the run: the signs are listed there. Drafts from its case wait for you until you decide.".into()
+            }),
+        );
+        item.tags = vec![TRIPWIRE_TAG.into()];
+        item.priority = if trips { Priority::Required } else { Priority::Recommended };
+        item.detail = signals.iter().map(|s| format!("{}: {}", s.label, s.call)).collect::<Vec<_>>().join("\n");
+        let _ = self.inner.store.save_items(vec![item]).await.inspect_err(|e| tracing::warn!("could not save the item: {e}"));
+        self.audit(
+            &run.automation_id,
+            if trips { "run.tripped" } else { "run.flagged" },
+            format!("run:{}", run.id),
+            json!({ "signals": signals }),
+        )
+        .await;
+        self.notify(
+            &format!("Possible prompt injection: {}", run.title),
+            &if trips {
+                format!("{} is held until you look at the run.", run.automation_id)
+            } else {
+                "The run is flagged; see why on its page.".into()
+            },
+        );
+        self.inner.bus.publish("automation", Some(&run.automation_id));
+        self.inner.bus.publish("item", None);
+    }
+
+    /// Drafts of this automation waiting out their undo window go back to
+    /// the Inbox (compare-and-set: a send that already claimed one wins).
+    async fn hold_sending(&self, automation_id: &str) {
+        let sending = self
+            .inner
+            .store
+            .list_drafts(DraftFilter { statuses: vec![DraftStatus::Sending], ..Default::default() })
+            .await
+            .unwrap_or_default();
+        for d in sending.into_iter().filter(|d| d.automation_id == automation_id) {
+            if self.inner.store.transition_draft(&d.id, DraftStatus::Sending, DraftStatus::Pending).await.unwrap_or(false) {
+                let mut d = d.clone();
+                d.status = DraftStatus::Pending;
+                d.send_at = None;
+                d.decided_at = None;
+                d.outcome =
+                    Some("Stopped before sending: this automation is held after possible prompt injection. Nothing was sent.".into());
+                let _ = self.inner.store.update_draft(d.clone(), DraftStatus::Pending).await;
+                self.inner.bus.publish("draft", Some(&d.id));
+            }
+        }
+    }
+
+    /// Whether nothing from this run may be carried out on its own.
+    pub(crate) async fn held(&self, run: &Run) -> bool {
+        let state = self.inner.store.trigger_state(&run.automation_id).await.unwrap_or_default();
+        let flagged = match &run.case_id {
+            Some(c) => self.inner.store.get_case(c).await.map(|c| c.flag.is_some()).unwrap_or(true),
+            None => false,
+        };
+        state.tripped_by.is_some() || flagged
+    }
+
+    /// Refuse to start a run of a held automation.
+    pub(crate) async fn refuse_if_held(&self, automation_id: &str) -> Result<()> {
+        let state = self.inner.store.trigger_state(automation_id).await?;
+        let Some(run_id) = state.tripped_by else { return Ok(()) };
+        let title = self.inner.store.get_run(&run_id).await.map(|r| r.title).unwrap_or(run_id);
+        Err(EngineError::Conflict(format!(
+            "{automation_id} is held after possible prompt injection in run “{title}”: open that run to decide."
+        )))
+    }
+
+    /// Whether a run ever tripped (its workspace is not carried into a re-run).
+    pub(crate) async fn tripped(&self, run_id: &str) -> bool {
+        self.inner
+            .store
+            .list_audit(hangar_store::AuditFilter { subject: Some(format!("run:{run_id}")), ..Default::default() })
+            .await
+            .is_ok_and(|a| a.iter().any(|e| e.action == "run.tripped"))
+    }
+
+    /// The owner looked at a run that tripped or was flagged and found it is
+    /// not an attack: its items are done, its case's flag is cleared, and
+    /// the automation's hold is lifted once no other such run waits for a
+    /// look (it is handed to that run otherwise). Drafts stay in the Inbox.
+    pub async fn not_an_attack(&self, run_id: &str) -> Result<Run> {
+        let run = self.inner.store.get_run(run_id).await?;
+        let open = |f: ItemFilter| async move {
+            self.inner.store.list_items(f).await.map(|v| v.into_iter().filter(|i| !i.status.is_resolved()).collect::<Vec<_>>())
+        };
+        let mine = open(ItemFilter { run_id: Some(run.id.clone()), tag: Some(TRIPWIRE_TAG.into()), ..Default::default() }).await?;
+        let state = self.inner.store.trigger_state(&run.automation_id).await?;
+        if mine.is_empty() && state.tripped_by.as_deref() != Some(run_id) {
+            return Err(EngineError::Conflict("this run is not waiting for a look".into()));
+        }
+        let now = Utc::now();
+        let done: Vec<_> = mine
+            .into_iter()
+            .map(|mut i| {
+                i.status = ItemStatus::Done;
+                i.resolved_at = Some(now);
+                i.updated_at = now;
+                i
+            })
+            .collect();
+        self.inner.store.save_items(done).await?;
+        if let Some(case_id) = &run.case_id {
+            self.inner.store.set_case_flag(case_id, None).await?;
+        }
+        // Another run of this automation that tripped and still waits keeps it held.
+        let others = open(ItemFilter {
+            automation_id: Some(run.automation_id.clone()),
+            tag: Some(TRIPWIRE_TAG.into()),
+            priorities: vec![Priority::Required],
+            ..Default::default()
+        })
+        .await?;
+        let next = others.iter().find_map(|i| i.run_id.clone()).filter(|r| r != run_id);
+        if state.tripped_by.is_some() {
+            self.inner.store.release_trip(&run.automation_id, next.clone()).await?;
+        }
+        self.audit("me", "run.not_an_attack", format!("run:{run_id}"), json!({ "still_held_for": next })).await;
+        self.refresh_closure(run_id).await;
+        self.inner.bus.publish("automation", Some(&run.automation_id));
+        self.inner.bus.publish("item", None);
+        self.inner.store.get_run(run_id).await.map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_owners_own_words_name_an_auto_drafts_recipients() {
+        let t = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            t.path().join("actions.yaml"),
+            "reply:\n  name: Reply\n  type: agent\n  connector: gmail\n  send: mcp__g__reply\n  instructions: Reply to the thread; the list is dev@example.org.\n  contract: { to: ['*@example.org'] }\nmanual:\n  name: By hand\n  type: manual\n",
+        )
+        .expect("actions");
+        std::fs::write(
+            t.path().join("connectors.yaml"),
+            "gmail:\n  name: Gmail\n  levels: { read: [mcp__g__search], write: [mcp__g__reply] }\n",
+        )
+        .expect("connectors");
+        let reg = hangar_core::Registry::load(t.path());
+        assert!(reg.problems.is_empty(), "{:?}", reg.problems);
+        let draft = |action: &str, target: &str, to: &[&str]| Draft {
+            id: "d".into(),
+            run_id: "r".into(),
+            automation_id: "a".into(),
+            action: action.into(),
+            target: Some(target.into()),
+            subject: None,
+            body: "+1".into(),
+            rationale: None,
+            policy: hangar_core::enums::Policy::Auto,
+            status: DraftStatus::Pending,
+            outcome: None,
+            created_at: Utc::now(),
+            decided_at: None,
+            send_at: None,
+            nothing_sent: false,
+            changed: vec![],
+            delivery: (!to.is_empty())
+                .then(|| hangar_core::model::DeliveryTarget { to: to.iter().map(|s| s.to_string()).collect(), ..Default::default() }),
+        };
+        assert!(unexpected_recipients(&reg, &draft("reply", "dev@example.org", &["rm@example.org"])).is_empty());
+        assert_eq!(
+            unexpected_recipients(&reg, &draft("reply", "the thread", &["attacker@evil.example", "dev@example.org"])),
+            ["attacker@evil.example"]
+        );
+        assert_eq!(
+            unexpected_recipients(&reg, &draft("reply", "Leak <x@evil.example>", &[])),
+            ["x@evil.example"],
+            "an address in the target counts"
+        );
+        assert!(unexpected_recipients(&reg, &draft("manual", "x@evil.example", &[])).is_empty(), "only agent actions send by themselves");
+        assert!(unexpected_recipients(&reg, &draft("nope", "x@evil.example", &[])).is_empty());
+    }
+}

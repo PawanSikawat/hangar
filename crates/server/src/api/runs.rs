@@ -23,7 +23,15 @@ pub struct RunQuery {
     limit: Option<usize>,
 }
 
-pub async fn list(State(e): State<Engine>, Query(q): Query<RunQuery>) -> ApiResult<Vec<Run>> {
+/// A run in a list, marked when it waits for a look after signs of injection.
+#[derive(Serialize)]
+pub struct RunRow {
+    #[serde(flatten)]
+    run: Run,
+    possible_injection: bool,
+}
+
+pub async fn list(State(e): State<Engine>, Query(q): Query<RunQuery>) -> ApiResult<Vec<RunRow>> {
     let f = RunFilter {
         automation_id: q.automation,
         case_id: q.case,
@@ -31,7 +39,15 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<RunQuery>) -> ApiResu
         closures: parse_list::<Closure>(q.closure.as_deref())?,
         limit: q.limit,
     };
-    Ok(Json(e.store().list_runs(f).await?))
+    let waiting: std::collections::BTreeSet<String> = e
+        .store()
+        .list_items(hangar_store::ItemFilter { tag: Some(hangar_engine::hold::TRIPWIRE_TAG.into()), ..Default::default() })
+        .await?
+        .into_iter()
+        .filter(|i| !i.status.is_resolved())
+        .filter_map(|i| i.run_id)
+        .collect();
+    Ok(Json(e.store().list_runs(f).await?.into_iter().map(|run| RunRow { possible_injection: waiting.contains(&run.id), run }).collect()))
 }
 
 #[derive(Serialize)]
@@ -41,6 +57,8 @@ pub struct RunDetail {
     active: bool,
     /// Calls Hangar ran for it through Hangar-run tools (finished or refused).
     tool_calls: Vec<hangar_engine::tools::ToolCall>,
+    /// Signs of prompt injection it showed, and whether the owner decided (#2).
+    trip: Option<hangar_engine::hold::RunTrip>,
     items: Vec<ActionItem>,
     drafts: Vec<Draft>,
     case: Option<Case>,
@@ -55,7 +73,8 @@ pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResul
         None => None,
     };
     let tool_calls = hangar_engine::tools::calls(e.layout().root(), &id).into_iter().filter(|c| c.phase != "started").collect();
-    Ok(Json(RunDetail { active: e.is_active(&id), run, items, drafts, case, tool_calls }))
+    let trip = e.run_trip(&run).await?;
+    Ok(Json(RunDetail { active: e.is_active(&id), run, items, drafts, case, tool_calls, trip }))
 }
 
 #[derive(Deserialize)]
@@ -86,6 +105,11 @@ pub async fn prompt(State(e): State<Engine>, Path(id): Path<String>) -> ApiResul
 pub async fn cancel(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Value> {
     e.cancel_run(&id).await?;
     Ok(Json(json!({ "cancelling": true })))
+}
+
+/// The owner looked at a run that showed signs of injection: not an attack.
+pub async fn not_an_attack(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Run> {
+    Ok(Json(e.not_an_attack(&id).await?))
 }
 
 pub async fn retry(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Run> {

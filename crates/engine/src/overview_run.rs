@@ -117,7 +117,7 @@ fn parts(cmd: &str) -> Vec<String> {
 /// The programs in a shell command (the first word of each part, skipping
 /// `VAR=value` prefixes and redirections). `None` when it uses shell
 /// constructs that cannot be read this way.
-fn programs_in(cmd: &str) -> Option<Vec<String>> {
+pub(crate) fn programs_in(cmd: &str) -> Option<Vec<String>> {
     let shell = ["for ", "while ", "until ", "$(", "${", "`", "export ", "function "];
     if shell.iter().any(|s| cmd.contains(s)) || cmd.trim_start().starts_with("if ") {
         return None;
@@ -136,7 +136,7 @@ fn programs_in(cmd: &str) -> Option<Vec<String>> {
 }
 
 /// Host names in a sandbox's network refusal.
-fn refused_host(text: &str) -> Option<String> {
+pub(crate) fn refused_host(text: &str) -> Option<String> {
     if let Some(i) = text.find("deny network-outbound ") {
         let rest = &text[i + "deny network-outbound ".len()..];
         return rest.split([':', ' ', '\n', ')']).next().filter(|h| !h.is_empty()).map(String::from);
@@ -214,7 +214,7 @@ fn describe(cause: &Cause) -> (String, String, Option<Fix>) {
 }
 
 /// Read a transcript into tool-call counts, errors and refused calls.
-fn scan(transcript: &str, granted: &[String]) -> (usize, usize, Vec<String>, BTreeMap<Cause, Vec<String>>) {
+pub(crate) fn scan(transcript: &str, granted: &[String]) -> (usize, usize, Vec<String>, BTreeMap<Cause, Vec<String>>) {
     let (mut calls, mut failed) = (0, 0);
     let mut errors: Vec<String> = Vec::new();
     let mut refused: BTreeMap<Cause, Vec<String>> = BTreeMap::new();
@@ -267,16 +267,24 @@ fn scan(transcript: &str, granted: &[String]) -> (usize, usize, Vec<String>, BTr
     (calls, failed, errors, refused)
 }
 
+/// The programs an automation's runs may start: its tools, the baseline and
+/// shell built-ins.
+pub(crate) fn granted_programs(reg: &hangar_core::Registry, automation_id: &str) -> Vec<String> {
+    let mut granted: Vec<String> = reg.settings.baseline_tools.clone();
+    if let Some(a) = reg.automations.get(automation_id) {
+        // A tool Hangar runs is not a program the run may start.
+        granted.extend(a.spec.capabilities.tools.iter().filter(|t| t.hangar().is_none()).map(|t| t.name().to_string()));
+    }
+    granted.extend(["cd", "echo", "true", "false", "test", "[", "exit", "source", "."].map(String::from));
+    granted
+}
+
 impl Engine {
     /// The overview of one run.
     pub async fn run_overview(&self, run_id: &str) -> Result<RunOverview> {
         let run: Run = self.inner.store.get_run(run_id).await?;
         let reg = self.registry();
-        let mut granted: Vec<String> = reg.settings.baseline_tools.clone();
-        if let Some(a) = reg.automations.get(&run.automation_id) {
-            granted.extend(a.spec.capabilities.tools.iter().map(|t| t.name().to_string()));
-        }
-        granted.extend(["cd", "echo", "true", "false", "test", "[", "exit", "source", "."].map(String::from));
+        let granted = granted_programs(&reg, &run.automation_id);
         let transcript = std::fs::read_to_string(self.inner.layout.run_dir(&run.id).join("transcript.jsonl")).unwrap_or_default();
         let (tool_calls, failed_calls, mut errors, refused_map) = scan(&transcript, &granted);
         let refused: Vec<RefusedGroup> = refused_map

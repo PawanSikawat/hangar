@@ -101,7 +101,7 @@ export async function renderInbox(host, params) {
       runRing(RING[d.status] || "cancelled"),
       html`<a href="${hashFor(`#/inbox/${d.id}`, p.query)}">${d.subject || d.action_name || d.action}</a>`,
       ago(d.created_at),
-      meta([d.action_name || d.action, d.run_title || d.automation_id, d.status === "failed" && d.nothing_sent ? "failed · nothing sent" : d.status !== "pending" ? label(d.status) : ""]),
+      meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.action_name || d.action, d.run_title || d.automation_id, d.status === "failed" && d.nothing_sent ? "failed · nothing sent" : d.status !== "pending" ? label(d.status) : ""]),
       { on: d.id === p.id, id: d.id },
     )));
   }
@@ -247,6 +247,7 @@ export async function renderInbox(host, params) {
     detail.innerHTML = v(html`
       ${dhead(html`${pill(d.refused ? "refused" : label(d.status), d.refused ? "bad" : STATUS_TONE[d.status])}<span class="muted">${d.action_name || d.action} · ${how}</span>`, actions, { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(d.subject || d.action_name || d.action, [lnk(d.run_title || "the run", `#/runs/${d.run_id}`), lnk(d.automation_id, `#/automations/${d.automation_id}`), html`proposed ${ago(d.created_at, " ago")}`, ...whereLine(d)])}
+      ${d.flagged ? alert("From a case flagged for possible prompt injection.", html`${/^Held for you/.test(d.outcome || "") ? "Its action's policy is auto, but Hangar held it: " : ""}the run that wrote it ${lnk("tripped a check", `#/runs/${d.run_id}`)} after reading outside text. Read every word and where it goes before sending; the run may have been steered.`, "bad") : ""}
       ${status}
       ${card({ title: pending ? "Text (edit before approving)" : "Text", right: btn("Copy", { icon: "copy", cls: "sm", data: { copy: d.body } }), body: pending
         ? html`<div class="pad"><div class="form one" style="padding:0">${d.target != null && !d.delivery?.message_id ? html`<div class="field"><label>Target</label>${input(d.target || "", { name: "target" })}</div>` : ""}${d.subject != null ? html`<div class="field"><label>Subject</label>${input(d.subject || "", { name: "subject" })}</div>` : ""}<textarea class="draft-body" name="body">${d.body}</textarea></div></div>`

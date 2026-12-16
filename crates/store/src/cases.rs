@@ -16,6 +16,8 @@ pub struct CaseFilter {
 }
 
 const COLUMNS: &str = "id, automation_id, key, title, url, status, created_at, updated_at, closed, deadline";
+/// What is read: the saved columns plus the flag, which only `set_case_flag` writes.
+const READ: &str = "id, automation_id, key, title, url, status, created_at, updated_at, closed, deadline, flag";
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<Case> {
     Ok(Case {
@@ -29,10 +31,21 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Case> {
         updated_at: r.get("updated_at")?,
         closed: json_opt(r, "closed")?,
         deadline: json_opt(r, "deadline")?,
+        flag: r.get("flag")?,
     })
 }
 
 impl Store {
+    /// Flag a case (or clear its flag with `None`), atomically.
+    pub async fn set_case_flag(&self, case_id: &str, flag: Option<String>) -> Result<()> {
+        let id = case_id.to_string();
+        self.call(move |c| {
+            c.execute("UPDATE cases SET flag = ?2 WHERE id = ?1", params![id, flag])?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn save_case(&self, case: Case) -> Result<()> {
         self.call(move |c| {
             c.execute(
@@ -63,7 +76,7 @@ impl Store {
     pub async fn get_case(&self, id: &str) -> Result<Case> {
         let id = id.to_string();
         self.call(move |c| {
-            c.query_row(&format!("SELECT {COLUMNS} FROM cases WHERE id = ?"), [&id], from_row)
+            c.query_row(&format!("SELECT {READ} FROM cases WHERE id = ?"), [&id], from_row)
                 .optional()?
                 .ok_or_else(|| StoreError::NotFound(format!("case {id}")))
         })
@@ -74,14 +87,14 @@ impl Store {
     pub async fn find_case(&self, automation_id: &str, key: &str) -> Result<Option<Case>> {
         let (a, k) = (automation_id.to_string(), key.to_string());
         self.call(move |c| {
-            Ok(c.query_row(&format!("SELECT {COLUMNS} FROM cases WHERE automation_id = ? AND key = ?"), [&a, &k], from_row).optional()?)
+            Ok(c.query_row(&format!("SELECT {READ} FROM cases WHERE automation_id = ? AND key = ?"), [&a, &k], from_row).optional()?)
         })
         .await
     }
 
     pub async fn list_cases(&self, f: CaseFilter) -> Result<Vec<Case>> {
         self.call(move |c| {
-            let mut sql = format!("SELECT {COLUMNS} FROM cases WHERE 1 = 1");
+            let mut sql = format!("SELECT {READ} FROM cases WHERE 1 = 1");
             let mut args: Vec<Sql> = Vec::new();
             if let Some(a) = f.automation_id {
                 sql.push_str(" AND automation_id = ?");

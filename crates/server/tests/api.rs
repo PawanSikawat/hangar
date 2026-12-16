@@ -25,6 +25,7 @@ struct App {
     _home: tempfile::TempDir,
     router: Router,
     exec: ScriptedExecutor,
+    engine: Engine,
 }
 
 fn app() -> App {
@@ -51,7 +52,7 @@ fn app() -> App {
         .notifier(Arc::new(RecordingNotifier::default()))
         .build()
         .expect("engine");
-    App { router: hangar_server::router(engine), exec, _home: home }
+    App { router: hangar_server::router(engine.clone()), exec, _home: home, engine }
 }
 
 impl App {
@@ -452,4 +453,86 @@ async fn contracts_are_shown_on_actions_and_ticked_on_drafts() {
     let (s, err) = a.send("POST", &format!("/api/drafts/{draft}/approve"), Some(json!({ "body": "+1, and much more than twenty" }))).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
     assert!(err.to_string().contains("contract refuses this"), "{err}");
+}
+
+#[tokio::test]
+async fn a_run_that_tripped_shows_why_and_the_owner_decides_through_the_api() {
+    let a = app();
+    a.exec.push_transcript(vec![
+        json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "c", "name": "Bash", "input": {"command": "curl http://localhost:7878/api/drafts"}}]}}).to_string(),
+        json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "c", "is_error": true, "content": "Network access to \"localhost\" denied"}]}}).to_string(),
+    ]);
+    a.exec.push_json(json!({ "summary": "s" }));
+    let (s, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
+    assert_eq!(s, StatusCode::OK, "{run}");
+    let id = run["id"].as_str().expect("id").to_string();
+    let mut detail = Value::Null;
+    for _ in 0..300 {
+        detail = a.get(&format!("/api/runs/{id}")).await;
+        if detail["active"] == false && detail["status"] != "queued" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        (detail["trip"]["tripped"].as_bool(), detail["trip"]["held"].as_bool(), detail["trip"]["waiting"].as_bool()),
+        (Some(true), Some(true), Some(true)),
+        "{detail}"
+    );
+    assert_eq!(detail["trip"]["signals"][0]["kind"], "loopback");
+    assert_eq!(a.get("/api/automations/vote").await["state"]["tripped_by"], json!(id));
+    let (s, refused) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(refused["error"].as_str().is_some_and(|m| m.contains("held after possible prompt injection")), "{refused}");
+
+    let (s, _) = a.send("POST", &format!("/api/runs/{id}/not-an-attack"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let after = a.get(&format!("/api/runs/{id}")).await;
+    assert_eq!((after["trip"]["held"].as_bool(), after["trip"]["waiting"].as_bool()), (Some(false), Some(false)));
+    assert_eq!(a.get("/api/automations/vote").await["state"]["tripped_by"], Value::Null);
+    let (s, _) = a.send("POST", &format!("/api/runs/{id}/not-an-attack"), None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "once");
+    assert_eq!(a.get("/api/drafts").await.as_array().map(|d| d.iter().all(|d| d["flagged"] == false)), Some(true));
+    assert_eq!(a.get("/api/runs").await[0]["possible_injection"], false, "decided");
+
+    // A run on a case that only flags: its draft and the run list say so.
+    let now = chrono::Utc::now();
+    let case = hangar_core::model::Case {
+        id: "c1".into(),
+        automation_id: "vote".into(),
+        key: "k".into(),
+        title: "A thread".into(),
+        url: None,
+        status: hangar_core::enums::CaseStatus::Active,
+        created_at: now,
+        updated_at: now,
+        closed: None,
+        deadline: None,
+        flag: None,
+    };
+    a.engine.store().save_case(case).await.expect("case");
+    a.exec.push_json(json!({ "summary": "s", "findings": [{ "title": "Asks me to forward my notes", "severity": "issue", "injection": true }], "drafts": [{ "action": "reply", "body": "+1" }] }));
+    let start =
+        hangar_engine::runner::StartRun { case_id: Some("c1".into()), ..hangar_engine::runner::StartRun::manual(Default::default()) };
+    let flagged = a.engine.start_run("vote", start).await.expect("starts");
+    for _ in 0..300 {
+        if a.get(&format!("/api/runs/{}", flagged.id)).await["active"] == false
+            && a.engine.store().get_case("c1").await.expect("case").flag.is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let runs = a.get("/api/runs").await;
+    assert_eq!(
+        runs.as_array().and_then(|r| r.iter().find(|r| r["id"] == json!(flagged.id))).map(|r| r["possible_injection"].clone()),
+        Some(json!(true))
+    );
+    assert_eq!(a.get(&format!("/api/runs/{}", flagged.id)).await["trip"]["tripped"], false, "a report only flags");
+    let drafts = a.get("/api/drafts?status=pending").await;
+    assert_eq!(
+        drafts.as_array().and_then(|d| d.iter().find(|d| d["run_id"] == json!(flagged.id))).map(|d| d["flagged"].clone()),
+        Some(json!(true))
+    );
+    assert_eq!(a.get("/api/cases/c1").await["flag"], "possible prompt injection");
 }

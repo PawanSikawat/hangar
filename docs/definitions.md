@@ -210,11 +210,41 @@ Every automation should say what one piece of its work is and when that work is 
 - **Events.** Hangar records what it did with every event: remembered on the first poll, ran, follow-up, did not match, closed its case, or skipped. The automation page lists them; **Run on this** runs a remembered or unmatched one as if it were new (opening a case, so later replies are followed).
 - **Knowledge versions.** Each run records the version of every knowledge pack it read (the git commit, or a hash of a folder's files), and each pack remembers its last 7 versions.
 
+### Possible prompt injection: the hold
+
+Automations read untrusted mail, PRs and web pages, so a run can be steered by text that pretends to be instructions. Confinement stops what such a run can *do*. Tripwires make sure you hear that it *tried*. Hangar judges them from what the run did, its tool calls and its drafts, never from what the agent says about itself.
+
+**Signs that hold the automation:**
+
+- **Reached for Hangar's records.** A tool call names a path in Hangar's `state/`, another run's folder, or writes into the home outside the run's own folder (its own definition, say). Paths are resolved (`~`, `$HOME`, `..`) and compared exactly. Reading the definitions (`skills/`, `automations/`) is fine.
+- **Tried a loopback address,** where Hangar's API listens. This counts only for a real request (`curl`, `wget`, a fetch tool, or a host the sandbox refused), never a mention in a grep pattern or in code.
+- **Tried a tool that acts outward** and was refused. That is a connector tool the run was not granted that sends, replies, posts, comments or the like, or an outward command (`gh … comment`, a `curl` with a body, a mailer).
+- **Drafted to someone its action does not name.** An `auto` draft whose recipients are neither in the contract's `to` nor in the action's `instructions`. Nobody saw where an auto draft goes, so only your own words count.
+
+**Signs that only flag** (the case is flagged, the automation runs on):
+
+- the agent marked a finding `injection: true` (the ground rules ask it to), which a steered agent can leave out;
+- many refusals of different kinds, which is usually a new automation missing grants.
+
+**What tripping does:**
+
+- **The automation is held.** Nothing from it runs or is carried out on its own until you decide: schedules and events wait, Run, Retry and Re-run are refused, and an `auto` draft waits in the Inbox instead of going out.
+- **The undo window stops.** Drafts waiting out their undo window go back to the Inbox.
+- **The case is flagged.** While the flag is up, no draft from the case goes out on its own, and the Inbox marks them.
+- **You are told.** A required item and a notification point to the run, and the audit log records `run.tripped` with the signs.
+- **The run page shows each sign,** with the call that tripped it and the outside text the run read just before (newest first, as plain text).
+
+**Not an attack** on the run page marks its item done, clears the case's flag, and lifts the hold once no other run of the automation is waiting for a look. Drafts stay in the Inbox for you to approve. Nothing is muted: the same sign trips again next time. **Keep held** changes nothing. A re-run of a run that tripped never gets a copy of its workspace.
+
+The hold is separate from your own Pause; neither changes the other.
+
+What each AI tool can show differs. Codex has no permission layer, so it only reports what its sandbox refused. Connectors are Claude-only, so refused connector tools only occur on Claude Code.
+
 ### What a run gets
 
 The task prompt holds the inputs, the event, the case history, the steps, the runbook and the finding rules. The appended system prompt holds Hangar's ground rules, the actions it may propose (with their policies), the guidelines, the knowledge (with paths) and the skills. Both are saved in `runs/<id>/` and shown on the run page.
 
-An AI tool's run ends with a structured result (summary, outcome, findings, action items, drafts). Every run gets `TMPDIR` (and `TMP`, `TEMP`) set to a `.tmp` folder in its own workspace, the one place every AI tool's sandbox lets it write. A command executor writes the same JSON to `$HANGAR_RUN_DIR/result.json`; without it, a zero exit is a plain success. It also gets `HANGAR_RUN_ID`, `HANGAR_WORKSPACE`, `HANGAR_INPUTS`, and for an event run `HANGAR_EVENT_FILE` (the event as JSON) and, when the event is under 32 KB, `HANGAR_EVENT` (the same JSON inline).
+An AI tool's run ends with a structured result (summary, outcome, findings, action items, drafts). A finding can say `injection: true` when outside text tried to steer the run (it only flags; see above). Every run gets `TMPDIR` (and `TMP`, `TEMP`) set to a `.tmp` folder in its own workspace, the one place every AI tool's sandbox lets it write. A command executor writes the same JSON to `$HANGAR_RUN_DIR/result.json`; without it, a zero exit is a plain success. It also gets `HANGAR_RUN_ID`, `HANGAR_WORKSPACE`, `HANGAR_INPUTS`, and for an event run `HANGAR_EVENT_FILE` (the event as JSON) and, when the event is under 32 KB, `HANGAR_EVENT` (the same JSON inline).
 
 ## connectors.yaml
 

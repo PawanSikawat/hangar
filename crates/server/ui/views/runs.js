@@ -42,7 +42,7 @@ export async function renderRuns(host, params) {
       return;
     }
     patch(rowsEl, runs.map((r) => row(runRing(r.status), html`<a href="${hashFor(`#/runs/${r.id}`, p.query)}">${r.title}</a>`, ago(r.created_at),
-      meta([label(r.status), r.automation_id, label(r.trigger), r.status !== "queued" && r.status !== "running" && r.closure !== "closed" ? label(r.closure) : ""]), { on: r.id === p.id, id: r.id })));
+      meta([label(r.status), r.automation_id, label(r.trigger), r.possible_injection ? html`<span class="bad">possible injection</span>` : r.status !== "queued" && r.status !== "running" && r.closure !== "closed" ? label(r.closure) : ""]), { on: r.id === p.id, id: r.id })));
   }
 
   rowsEl.addEventListener("click", (e) => {
@@ -153,6 +153,21 @@ async function rerunDialog(r, o) {
   } catch (e) { toast(e.message, "bad"); }
 }
 
+/** Signs of prompt injection Hangar judged from the run's own tool calls (#2).
+ * Evidence is outside text: shown as plain text, never rendered. */
+function tripCard(r) {
+  const t = r.trip;
+  const row = (s) => html`<div class="check-row">${checkRing(s.kind === "reported" || s.kind === "refusal_burst" ? "warn" : "fail")}<span class="lab">${s.label}<small>${s.kind === "reported" || s.kind === "refusal_burst" ? "flag only" : label(s.kind)}</small></span><span class="det"><span class="mono">${s.call}</span><br><span class="muted">${s.source}${s.line ? ` · transcript line ${s.line}` : ""}</span>${s.evidence ? html`<pre class="evidence">${s.evidence}</pre>` : ""}</span></div>`;
+  return card({
+    icon: "shield", title: "Possible prompt injection", tag: t.signals.length,
+    right: t.waiting ? html`${btn("Keep held", { cls: "sm", data: { keep: "1" } })}${btn("Not an attack", { cls: "sm", icon: "check", data: { notattack: "1" } })}` : pill("not an attack · released", "ok"),
+    body: html`<div class="checks">${t.signals.map(row)}</div>`,
+    note: t.waiting
+      ? html`Hangar judged these from the run's own tool calls, not from what the agent said. Not an attack lifts the hold once no other run of this automation is waiting for a look; its drafts stay in the Inbox for you to approve. A repeat trips again.`
+      : "You marked this run as not an attack. The hold is lifted; its drafts still wait in the Inbox for you.",
+  });
+}
+
 /** The run detail, shared by the runs page and deep links. */
 function renderRun(el, r, { back, keepTranscript = null }) {
   setCrumbs(["Work", { label: "Runs", href: "#/runs" }, r.title]);
@@ -174,16 +189,19 @@ function renderRun(el, r, { back, keepTranscript = null }) {
     c.phase === "refused" ? pill("refused", "warn") : pill(c.exit === 0 ? `exit 0${c.bytes ? ` · ${size(c.bytes)}` : ""}` : `exit ${c.exit}`, c.exit === 0 ? "ok" : "bad"),
     new Date(c.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
   ]);
+  const held = !!r.trip?.held;
   const findings = r.findings.map((f) => [pill(f.severity, f.severity === "blocker" ? "bad" : f.severity === "issue" ? "warn" : ""), f.title, f.detail || ""]);
   el.innerHTML = v(html`
-    ${dhead(html`${runPill(r.status)}${r.status !== "queued" && r.status !== "running" ? closurePill(r.closure) : ""}`,
-      html`${active ? btn("Cancel", { icon: "x", data: { cancel: "1" } }) : html`${btn("Re-run…", { icon: "refresh", data: { rerun: "1" } })}${btn("Retry", { icon: "refresh", data: { retry: "1" } })}`}`, back)}
+    ${dhead(html`${runPill(r.status)}${r.status !== "queued" && r.status !== "running" ? closurePill(r.closure) : ""}${held ? pill("held", "bad") : ""}`,
+      html`${active ? btn("Cancel", { icon: "x", data: { cancel: "1" } }) : html`${btn("Re-run…", { icon: "refresh", data: { rerun: "1" }, disabled: held })}${btn("Retry", { icon: "refresh", data: { retry: "1" }, disabled: held })}`}`, back)}
     ${head(r.title, facts)}
+    ${held ? alert(`Possible prompt injection: ${r.automation_id} is held.`, `This run did something only a steered run would, after reading outside text. Until you decide, nothing from ${r.automation_id} runs or is carried out on its own: its auto drafts wait in the Inbox instead of being sent, and new events wait.`, "bad") : ""}
+    ${r.trip ? tripCard(r) : ""}
     <div id="deadline-slot"></div>
     <div id="ov-slot"></div>
     ${r.error ? alert(r.status === "blocked" ? "Blocked before it started." : "The run failed.", ticks(r.error), r.status === "blocked" ? "warn" : "bad") : ""}
     ${r.summary ? card({ icon: "info", title: "Summary", body: html`<div class="md">${md(r.summary)}</div>` }) : active ? card({ title: "Summary", body: html`<div class="empty-line">Running… the transcript below updates live.</div>` }) : ""}
-    ${r.case ? card({ icon: "case", title: "Case", aside: r.case.title, right: html`${pill(r.case.status, r.case.status === "active" ? "info" : "")}${lnk("open the case", `#/cases/${r.case.id}`)}` }) : ""}
+    ${r.case ? card({ icon: "case", title: "Case", aside: r.case.title, right: html`${r.case.flag ? pill("flagged", "bad") : ""}${pill(r.case.status, r.case.status === "active" ? "info" : "")}${lnk("open the case", `#/cases/${r.case.id}`)}` }) : ""}
     ${findings.length ? card({ icon: "alert", title: "Findings", tag: findings.length, body: tbl(["Severity", "Finding", "Detail"], findings) }) : ""}
     ${card({ icon: "todo", title: "Action items", tag: items.length || "", body: items.length ? tbl(["Priority", "Item", "Owner", "Status"], items) : html`<div class="empty-line">No action items.</div>`, note: r.closure === "open" && !active ? "The run stays open until every required item is done or dropped." : "" })}
     ${toolCalls.length ? card({ icon: "terminal", title: "Tools Hangar ran", tag: toolCalls.length, body: tbl(["Command", "Ran", "Result", ["When", "nw"]], toolCalls), note: "Hangar ran these for the run, outside its sandbox, with the program's own credentials; the run only saw the output." }) : ""}
@@ -202,6 +220,14 @@ function renderRun(el, r, { back, keepTranscript = null }) {
   el.querySelector("[data-cancel]")?.addEventListener("click", async () => {
     try { await post(`/runs/${r.id}/cancel`); toast("Cancelling", "info"); } catch (e) { toast(e.message, "bad"); }
   });
+  el.querySelector("[data-notattack]")?.addEventListener("click", async () => {
+    try {
+      await post(`/runs/${r.id}/not-an-attack`);
+      const pending = r.drafts.filter((d) => d.status === "pending").length;
+      toast(`Hold lifted on ${r.automation_id}${pending ? ` · ${pending === 1 ? "its draft waits" : `${pending} drafts wait`} in the Inbox` : ""}`, "ok", pending ? { href: "#/inbox", label: "Open" } : undefined);
+    } catch (e) { toast(e.message, "bad"); }
+  });
+  el.querySelector("[data-keep]")?.addEventListener("click", () => toast(`${r.automation_id} stays held until you decide.`, "info"));
   el.querySelector("[data-retry]")?.addEventListener("click", async () => {
     try { const n = await post(`/runs/${r.id}/retry`); toast("Retrying", "info", { href: `#/runs/${n.id}`, label: "Open" }); } catch (e) { toast(e.message, "bad"); }
   });
@@ -329,10 +355,12 @@ export async function renderCase(host, params) {
     const runs = c.runs.map((r) => ({ cells: [runPill(r.status), lnk(r.title, `#/runs/${r.id}`), label(r.trigger), at(r.created_at), r.summary || r.error || ""], href: `#/runs/${r.id}` }));
     const items = c.items.map((i) => ({ cells: [pri(i.priority), lnk(i.title, `#/items/${i.id}`), own(i.owner), itemStatus(i.status)], href: `#/items/${i.id}` }));
     const life = caseLifecycle(c);
+    const tripRun = c.items.find((i) => (i.tags || []).includes("tripwire") && !["done", "dropped"].includes(i.status))?.run_id;
     const closed = c.status === "closed";
     const action = closed ? btn("Reopen", { icon: "refresh", cls: "sm", data: { reopen: "1" } }) : btn("Close case", { icon: "check", cls: "sm", data: { close: "1" } });
     detail.innerHTML = v(html`
-      ${head(c.title, [pill(c.status, c.status === "active" ? "info" : ""), lnk(c.automation_id, `#/automations/${c.automation_id}`), c.url ? lnk("source", c.url) : "", html`opened ${ago(c.created_at, " ago")}`, action], "A case follows one piece of work (a thread, a PR) across runs, from the message that opens it until its lifecycle says it is done.")}
+      ${head(c.title, [c.flag ? pill("flagged", "bad") : "", pill(c.status, c.status === "active" ? "info" : ""), lnk(c.automation_id, `#/automations/${c.automation_id}`), c.url ? lnk("source", c.url) : "", html`opened ${ago(c.created_at, " ago")}`, action], "A case follows one piece of work (a thread, a PR) across runs, from the message that opens it until its lifecycle says it is done.")}
+      ${c.flag ? alert("Flagged: possible prompt injection.", html`${tripRun ? lnk("Its run", `#/runs/${tripRun}`) : "A run"} showed signs of injection after reading this thread. Drafts from this case never go out on their own while the flag is up, and the Inbox marks them. Decide on the run page.`, "bad") : ""}
       ${closed ? alert("This case is closed.", "Later messages on its thread are ignored. Reopen it to follow them again.", "ok") : ""}
       ${life.stale && !closed ? alert("Open longer than its lifecycle expects.", "An action item asks you to check on it: close it, or let it run.", "warn") : ""}
       ${life.card}

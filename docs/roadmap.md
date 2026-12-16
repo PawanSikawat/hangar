@@ -61,7 +61,7 @@ rules". That also makes `auto` safe enough to use.
 
 Plugs into `core/spec/action.rs`, `runner.rs` (ingest) and `approver.rs`.
 
-### 2. Injection tripwires and quarantine (#2)
+### 2. Injection tripwires and quarantine (#2, done)
 
 Some signals that a run is being steered:
 
@@ -78,8 +78,16 @@ once they have looked.
 This makes failure loud and attributable (rule 3 of the primary goal) for the
 attack this app is most exposed to.
 
-Plugs into `overview_run.rs` (refused-command causes), `cases.rs` and the
-health check.
+What landed, after an adversarial review of the first design: the core is a
+**hold**, not a pause. While an automation is held or a case is flagged, nothing
+from it is carried out on its own: no auto draft, no run of any kind, and sends
+in their undo window go back to the Inbox. Signals are judged from tool calls
+and drafts (`tripwire.rs`): Hangar's records, loopback, a refused outward tool,
+and an auto draft to someone its action does not name. The agent's own report
+and a burst of refusals only flag. Refused drafts (`never`, a contract) are
+already loud, so they are not signals. There is no lasting suppression:
+"Not an attack" lifts the hold, and a repeat trips again. `hold.rs` holds the
+engine side.
 
 ### 3. Evals and shadow mode (#3)
 

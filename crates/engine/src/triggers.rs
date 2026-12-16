@@ -132,7 +132,9 @@ impl Engine {
         let now = Utc::now();
         for a in reg.automations.values().filter(|a| a.spec.enabled) {
             let state = self.inner.store.trigger_state(&a.id).await.unwrap_or_default();
-            if state.paused {
+            // Paused by the owner, or held after possible prompt injection:
+            // nothing is polled or fired, so events wait at their source.
+            if state.paused || state.tripped_by.is_some() {
                 continue;
             }
             match &a.spec.trigger {
@@ -205,6 +207,8 @@ impl Engine {
     pub async fn poll(&self, id: &str) -> Result<Vec<Run>> {
         let reg = self.registry();
         let a = reg.automations.get(id).ok_or_else(|| EngineError::NotFound(format!("automation {id}")))?;
+        // Held after possible prompt injection: events wait at their source.
+        self.refuse_if_held(id).await?;
         let TriggerSpec::Event { source: EventSourceSpec::Command { command, .. }, first_poll, .. } = &a.spec.trigger else {
             return Err(EngineError::Invalid(format!("{id} has no event trigger")));
         };
@@ -347,6 +351,7 @@ impl Engine {
                     updated_at: now,
                     closed: None,
                     deadline: None,
+                    flag: None,
                 };
                 self.inner.store.save_case(c.clone()).await?;
                 self.audit("hangar", "case.opened", format!("case:{}", c.id), json!({ "automation": id })).await;

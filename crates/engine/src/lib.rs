@@ -27,6 +27,7 @@ mod engine;
 pub mod error;
 pub mod executor;
 pub mod health;
+pub mod hold;
 pub mod items;
 pub mod knowledge;
 pub mod notify;
@@ -38,6 +39,7 @@ pub mod resolve;
 pub mod runner;
 pub mod tools;
 pub mod triggers;
+pub mod tripwire;
 pub mod workspace;
 
 pub use engine::{Engine, EngineBuilder};

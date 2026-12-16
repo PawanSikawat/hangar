@@ -17,6 +17,10 @@ pub struct TriggerState {
     pub last_polled_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub paused: bool,
+    /// The run this automation is held for after a possible prompt
+    /// injection. Separate from `paused` (the owner's own switch); changed
+    /// only through `Store::trip` and `Store::release_trip`.
+    pub tripped_by: Option<String>,
 }
 
 /// When a knowledge pack was last refreshed.
@@ -63,9 +67,17 @@ impl Store {
         let id = automation_id.to_string();
         self.call(move |c| {
             Ok(c.query_row(
-                "SELECT last_fired_at, last_polled_at, last_error, paused FROM trigger_state WHERE automation_id = ?",
+                "SELECT last_fired_at, last_polled_at, last_error, paused, tripped_by FROM trigger_state WHERE automation_id = ?",
                 [&id],
-                |r| Ok(TriggerState { last_fired_at: r.get(0)?, last_polled_at: r.get(1)?, last_error: r.get(2)?, paused: r.get(3)? }),
+                |r| {
+                    Ok(TriggerState {
+                        last_fired_at: r.get(0)?,
+                        last_polled_at: r.get(1)?,
+                        last_error: r.get(2)?,
+                        paused: r.get(3)?,
+                        tripped_by: r.get(4)?,
+                    })
+                },
             )
             .optional()?
             .unwrap_or_default())
@@ -83,6 +95,33 @@ impl Store {
                    last_polled_at = excluded.last_polled_at, last_error = excluded.last_error, paused = excluded.paused",
                 params![id, s.last_fired_at, s.last_polled_at, s.last_error, s.paused],
             )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Hold an automation for `run_id`, atomically. An automation already
+    /// held stays held for its first run. Returns the run it is held for.
+    pub async fn trip(&self, automation_id: &str, run_id: &str) -> Result<String> {
+        let (a, r) = (automation_id.to_string(), run_id.to_string());
+        self.call(move |c| {
+            c.execute(
+                "INSERT INTO trigger_state (automation_id, paused, tripped_by) VALUES (?1, 0, ?2)
+                 ON CONFLICT(automation_id) DO UPDATE SET tripped_by = coalesce(trigger_state.tripped_by, excluded.tripped_by)",
+                params![a, r],
+            )?;
+            Ok(c.query_row("SELECT tripped_by FROM trigger_state WHERE automation_id = ?", [&a], |row| row.get::<_, Option<String>>(0))?
+                .unwrap_or(r))
+        })
+        .await
+    }
+
+    /// Release an automation's hold, or hand it to `next` (another run still
+    /// waiting for a look), atomically.
+    pub async fn release_trip(&self, automation_id: &str, next: Option<String>) -> Result<()> {
+        let a = automation_id.to_string();
+        self.call(move |c| {
+            c.execute("UPDATE trigger_state SET tripped_by = ?2 WHERE automation_id = ?1", params![a, next])?;
             Ok(())
         })
         .await

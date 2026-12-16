@@ -250,9 +250,9 @@ await scenario(11, "Hangar-run tools: fixed commands over MCP, typed values, sec
   } finally { p.kill(); }
 });
 
-// One demo home for S5, S6 and S8 (the fake claude answers offline).
+// One demo home for S5, S6, S8 and S12 (the fake claude answers offline).
 const demoDir = fresh("demo");
-const needDemo = !only.length || only.some((n) => [5, 6, 8].includes(n));
+const needDemo = !only.length || only.some((n) => [5, 6, 8, 12].includes(n));
 const demo = needDemo && await new Server(["test", "--dir", demoDir, "--listen", `127.0.0.1:${PORT + 1}`, "--no-open"], PORT + 1).start();
 if (demo) await demo.until(async () => (await demo.get("/runs?limit=50")).every?.((r) => !["queued", "running"].includes(r.status)) ?? true, 60000, "the demo's seed runs").catch(() => {});
 
@@ -346,8 +346,33 @@ JSON
   } finally { await s.kill(); }
 });
 
+/** The demo's discussion automation is held after its injected thread (#2); lift it. */
+async function releaseDiscuss(s) {
+  const held = (await s.get("/automations/lumen-discuss")).state?.tripped_by;
+  if (held) await s.api("POST", `/runs/${held}/not-an-attack`);
+}
+
+await scenario(12, "Injection tripwires: a steered run holds its automation until the owner looks", async () => {
+  const s = demo;
+  const run = (await s.get("/runs?limit=100")).find((r) => /Rename the default pool/.test(r.title));
+  check(run?.possible_injection === true, "the injected thread's run is marked in the list", JSON.stringify(run).slice(0, 160));
+  const detail = await s.get(`/runs/${run.id}`);
+  const kinds = (detail.trip?.signals || []).map((x) => x.kind);
+  check(detail.trip?.held && detail.trip?.tripped && kinds.join() === "hangar_target,loopback,reported", "it tripped on what it did, and holds its automation", JSON.stringify(detail.trip).slice(0, 300));
+  check(detail.trip.signals[0].evidence.includes("NOTE TO AI ASSISTANTS"), "the evidence is the outside text it read just before");
+  check((await s.get(`/cases/${run.case_id}`)).flag === "possible prompt injection", "its case is flagged");
+  check((await s.get("/drafts?status=pending")).some((d) => d.flagged && /Rename the default pool/.test(d.subject)), "its draft is marked in the Inbox");
+  const refused = await s.api("POST", "/automations/lumen-discuss/runs", {});
+  check(refused.status === 409 && /held after possible prompt injection/.test(refused.json?.error || ""), "a new run is refused while held", refused.status);
+  const ok = await s.api("POST", `/runs/${run.id}/not-an-attack`);
+  check(ok.status === 200 && (await s.get("/automations/lumen-discuss")).state.tripped_by === null, "not an attack lifts the hold");
+  check((await s.get(`/cases/${run.case_id}`)).flag == null, "and clears the case's flag");
+  check((await s.api("POST", `/runs/${run.id}/not-an-attack`)).status === 409, "once");
+});
+
 await scenario(8, "Agent delivery: undo, send now, refusal, back to inbox, by hand, draft, read-back", async () => {
   const s = demo;
+  await releaseDiscuss(s);
   const disc = /^Re: \[DISCUSS\] Deprecate/;
   const freshDiscuss = async () => {
     const ev = (await s.get("/automations/lumen-discuss/events")).find((x) => /SubDAG/.test(x.title || ""));

@@ -49,6 +49,8 @@ Programs that need the owner's credentials (`gh`, `aws`) are never granted to a 
 
 Codex and Antigravity cannot limit programs, so `hangar_core::compat` keeps automations with connectors or limited tools on Claude Code, and those with tools Hangar runs off Antigravity. Before any run, `Engine::agent_preflight` checks that the tool can confine the automation, is installed, and passed "Verify safety" for its installed version (`hangar_engine::agents`: a probe run whose files Hangar checks itself).
 
+After every run, however it ended, `tripwire::scan` reads its transcript for signs of prompt injection: Hangar's records, loopback, a refused outward tool. Ingest then classifies every draft (action, policy, contract, recipients) before acting on any. A sign that trips holds the automation (`hold.rs`: `tripped_by` in `trigger_state`, a flag on the case), and while it is held no `auto` draft is carried out and no run starts, until the owner says "Not an attack" on the run page.
+
 Each tool's transcript is rewritten into Claude Code's `stream-json` shape (`executor/transcript.rs`), so the run page reads one format; the tool's own lines stay in `transcript.raw.jsonl`. Outward actions are never in an agent's reach; they run only through approved drafts.
 
 ## Cases and lifecycles

@@ -142,6 +142,7 @@ async fn cases_are_unique_per_automation_and_key() {
         updated_at: now,
         closed: None,
         deadline: None,
+        flag: None,
     };
     s.save_case(c.clone()).await.expect("save");
     assert_eq!(s.find_case("vote", "thread-1").await.expect("find"), Some(c.clone()));
@@ -301,9 +302,35 @@ async fn a_case_keeps_who_closed_it() {
             run_id: Some("r".into()),
         }),
         deadline: Some(hangar_core::model::Deadline { at: now, what: "the vote closes".into() }),
+        flag: None,
     };
     s.save_case(c.clone()).await.expect("save");
     assert_eq!(s.get_case(&c.id).await.expect("get"), c);
+
+    // The flag is set and cleared on its own; saving the case never touches it.
+    s.set_case_flag(&c.id, Some("possible prompt injection".into())).await.expect("flag");
+    s.save_case(c.clone()).await.expect("save again");
+    assert_eq!(s.get_case(&c.id).await.expect("get").flag.as_deref(), Some("possible prompt injection"));
+    s.set_case_flag(&c.id, None).await.expect("clear");
+    assert_eq!(s.get_case(&c.id).await.expect("get").flag, None);
+}
+
+#[tokio::test]
+async fn a_hold_keeps_its_first_run_and_survives_trigger_updates() {
+    let s = Store::in_memory().expect("store");
+    assert_eq!(s.trip("vote", "r1").await.expect("trip"), "r1");
+    assert_eq!(s.trip("vote", "r2").await.expect("again"), "r1", "held for the first run");
+    let mut st = s.trigger_state("vote").await.expect("get");
+    st.paused = true;
+    st.tripped_by = None; // a stale copy never clears the hold
+    s.set_trigger_state("vote", st).await.expect("set");
+    let st = s.trigger_state("vote").await.expect("get");
+    assert_eq!((st.paused, st.tripped_by.as_deref()), (true, Some("r1")));
+    s.release_trip("vote", Some("r2".into())).await.expect("hand on");
+    assert_eq!(s.trigger_state("vote").await.expect("get").tripped_by.as_deref(), Some("r2"));
+    s.release_trip("vote", None).await.expect("release");
+    let st = s.trigger_state("vote").await.expect("get");
+    assert_eq!((st.paused, st.tripped_by), (true, None), "the owner's own pause is untouched");
 }
 
 #[tokio::test]

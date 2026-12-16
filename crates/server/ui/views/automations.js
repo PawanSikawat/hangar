@@ -148,7 +148,7 @@ export async function renderAutomations(host, params) {
       checkRing(a.broken ? "fail" : a.health || "skip"),
       html`<a href="${hashFor(`#/automations/${a.id}`, p.query)}">${a.name}</a>`,
       a.last_run ? ago(a.last_run.created_at) : "",
-      meta([a.broken ? "cannot load" : a.trigger.kind, agentOf(a), a.state.paused ? "paused" : "", !a.enabled && !a.broken ? "disabled" : "", a.problems ? `${a.problems} problem(s)` : "", ...a.tags.map((t) => `#${t}`)]),
+      meta([a.broken ? "cannot load" : a.trigger.kind, agentOf(a), a.state.tripped_by ? html`<span class="bad">held</span>` : a.state.paused ? "paused" : "", !a.enabled && !a.broken ? "disabled" : "", a.problems ? `${a.problems} problem(s)` : "", ...a.tags.map((t) => `#${t}`)]),
       { on: a.id === p.id, id: a.id },
     )));
   }
@@ -216,6 +216,7 @@ export async function renderAutomations(host, params) {
       a.trigger.next ? html`next ${fmtIn(a.trigger.next)}` : "",
       a.agent ? `${AGENT_NAME[a.agent]}${a.model ? ` · ${a.model}` : ""}${a.effort ? ` · ${a.effort} effort` : ""}${a.executor_default ? " (the default tool)" : ""}` : "command executor",
       caps.network === "any" ? html`<span class="warn">unrestricted network</span>` : "",
+      a.state.tripped_by ? html`<span class="bad">held</span>` : "",
       a.state.paused ? html`<span class="warn">paused</span>` : "",
       !a.enabled ? html`<span class="warn">disabled</span>` : "",
       a.state.last_polled_at ? html`polled ${ago(a.state.last_polled_at, " ago")}` : "",
@@ -245,6 +246,7 @@ export async function renderAutomations(host, params) {
       <div class="tagline-host"></div>
       ${report && report.status === "fail" ? alert("Runs are blocked until the failing checks pass.", failingChecks(report.checks), "bad", btn("Check again", { icon: "refresh", cls: "sm", data: { health: "1" } })) : ""}
       ${a.problems.length ? alert(`${a.problems.length} problem(s) in the definition`, html`${a.problems.map((x) => html`<div>${ticks(x.message)} <span class="muted">(${x.file})</span></div>`)}`, "bad") : ""}
+      ${a.state.tripped_by ? alert("Held after possible prompt injection.", html`Run ${lnk(a.runs.find((r) => r.id === a.state.tripped_by)?.title || "that tripped", `#/runs/${a.state.tripped_by}`)} did something only a steered run would, after reading outside text. Until you decide on that run, nothing from this automation runs or is carried out on its own: new events wait, Run and Retry are refused, and auto drafts wait in the Inbox. Your own Pause is separate and unchanged.`, "bad") : ""}
       ${a.state.last_error ? alert("The trigger's last attempt failed.", ticks(a.state.last_error), "warn") : ""}
       <div class="two">
         <div class="stack">

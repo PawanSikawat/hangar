@@ -77,6 +77,11 @@ pub struct Case {
     /// The latest deadline a run reported for this case.
     #[serde(default)]
     pub deadline: Option<Deadline>,
+    /// Set when a run on this case tripped a prompt-injection check: while
+    /// it is set, nothing from the case is carried out on its own. Changed
+    /// only through `Store::set_case_flag`, never by saving the case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag: Option<String>,
 }
 
 /// When something must be done by, and what happens then.

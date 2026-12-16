@@ -27,7 +27,9 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::executor::{ExecError, ExecOutput, ExecRequest};
+use crate::hold::{HELD_OUTCOME, TRIPWIRE_TAG, unexpected_recipients};
 use crate::prompt::{self, OfferedAction};
+use crate::tripwire::{Kind as TripKind, Tripwire};
 use crate::workspace::RunDir;
 use crate::{Engine, EngineError, Result};
 
@@ -82,6 +84,7 @@ impl Engine {
         req.model = crate::definitions::clean_model(req.model.take())?;
         let reg = self.registry();
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
+        self.refuse_if_held(automation_id).await?;
         let inputs = resolve_inputs(&a.spec.inputs, req.inputs)?;
         let title = req.title.unwrap_or_else(|| default_title(&a.spec.name, &inputs));
         let declared = reg.executor_of(&a.spec);
@@ -298,15 +301,20 @@ impl Engine {
         }
 
         self.record_knowledge(&mut run).await;
-        match self.invoke(&run, cancel).await {
-            Ok((out, dir)) => self.ingest(&mut run, out, &dir).await,
+        let invoked = self.invoke(&run, cancel).await;
+        // Signs of injection are read from what the run did, however it ended (#2).
+        let signals = self.transcript_tripwires(&run);
+        match invoked {
+            Ok((out, dir)) => self.ingest(&mut run, out, &dir, signals).await,
             Err(ExecError::Cancelled) => {
                 run.status = RunStatus::Cancelled;
                 run.error = Some("Cancelled.".into());
+                self.trip(&run, &signals).await;
             }
             Err(e) => {
                 run.status = RunStatus::Failed;
                 run.error = Some(e.to_string());
+                self.trip(&run, &signals).await;
             }
         }
         if run.status == RunStatus::Failed {
@@ -384,7 +392,8 @@ impl Engine {
             // A re-run gets a copy of what the run it continues left behind
             // (finished workspaces are denied to every run).
             let earlier = self.inner.layout.run_dir(&prev.id).join(crate::workspace::WORKSPACE_DIR);
-            if earlier.exists() {
+            // Never from a run that tripped: a planted file would carry over.
+            if earlier.exists() && !self.tripped(&prev.id).await {
                 crate::workspace::copy_dir(&earlier, &workdir.join("previous"), &secrets)
                     .map_err(|e| ExecError::Spawn(format!("cannot copy the earlier run's workspace: {e}")))?;
             }
@@ -461,7 +470,7 @@ impl Engine {
     }
 
     /// Turn the executor's output into the run's summary, items and drafts.
-    async fn ingest(&self, run: &mut Run, out: ExecOutput, _dir: &RunDir) {
+    async fn ingest(&self, run: &mut Run, out: ExecOutput, _dir: &RunDir, mut signals: Vec<Tripwire>) {
         run.cost_usd = out.cost_usd;
         run.tokens = out.tokens;
         let result = match out.structured {
@@ -470,6 +479,7 @@ impl Engine {
                 Err(e) => {
                     run.status = RunStatus::Failed;
                     run.error = Some(format!("The result did not match Hangar's contract: {e}"));
+                    self.trip(run, &signals).await;
                     return;
                 }
             },
@@ -523,7 +533,7 @@ impl Engine {
                 status: ItemStatus::Open,
                 // `hangar` marks items Hangar made itself (they are resolved on
                 // a retry); an agent cannot claim it.
-                tags: normalize_tags(p.tags).into_iter().filter(|t| t != ENGINE_TAG).collect(),
+                tags: normalize_tags(p.tags).into_iter().filter(|t| t != ENGINE_TAG && t != TRIPWIRE_TAG).collect(),
                 due: parse_due(p.due.as_deref()),
                 source_url: p.source_url.as_deref().and_then(web_url),
                 how: p.how,
@@ -554,6 +564,7 @@ impl Engine {
 
         let reg = self.registry();
         let permissions = reg.automations.get(&run.automation_id).map(|a| a.spec.permissions.clone()).unwrap_or_default();
+        let mut classified: Vec<(Draft, Policy, Vec<String>, bool)> = Vec::new();
         for p in result.drafts {
             let known = reg.actions.contains_key(&p.action);
             let policy = if known { permissions.policy_for(&p.action) } else { Policy::Never };
@@ -611,11 +622,42 @@ impl Engine {
                         format!("`{}` is not an action in actions.yaml.", p.action)
                     });
                 }
-                Policy::Auto => {
-                    d.status = DraftStatus::Approved;
-                    d.decided_at = Some(now);
+                Policy::Auto | Policy::Approve => {}
+            }
+            classified.push((d, policy, broken, refused));
+        }
+
+        // Tripwires (#2): what the transcript showed, what the run reported,
+        // and auto drafts going to people their action does not name.
+        signals.extend(
+            result
+                .findings
+                .iter()
+                .filter(|f| f.injection == Some(true))
+                .map(|f| Tripwire::new(TripKind::Reported, f.title.clone(), "a finding the run marked as injection")),
+        );
+        for (d, policy, _, refused) in &classified {
+            if *policy == Policy::Auto && !refused {
+                for to in unexpected_recipients(&reg, d) {
+                    signals.push(Tripwire::new(
+                        TripKind::UnexpectedRecipient,
+                        format!("{} to {to}", d.action),
+                        "an auto draft: nobody saw where it goes",
+                    ));
                 }
-                Policy::Approve => {}
+            }
+        }
+        self.trip(run, &signals).await;
+        // Held by this run or an earlier one, or a flagged case: nothing is
+        // carried out on its own.
+        let held = self.held(run).await;
+        for (mut d, policy, broken, refused) in classified {
+            let auto = policy == Policy::Auto && !refused;
+            if auto && held {
+                d.outcome = Some(HELD_OUTCOME.into());
+            } else if auto {
+                d.status = DraftStatus::Approved;
+                d.decided_at = Some(now);
             }
             if let Err(e) = self.inner.store.save_draft(d.clone()).await {
                 tracing::warn!("could not save a draft: {e}");
@@ -634,7 +676,7 @@ impl Engine {
             self.inner.bus.publish("draft", Some(&d.id));
             match policy {
                 _ if refused => {}
-                Policy::Auto => {
+                Policy::Auto if !held => {
                     // An outbox that can only draft gets a draft, never a failure.
                     let draft_only = matches!(
                         self.registry().actions.get(&d.action).map(|a| &a.kind),
@@ -643,7 +685,7 @@ impl Engine {
                     let mode = if draft_only { crate::deliver::Deliver::Draft } else { crate::deliver::Deliver::Send };
                     self.carry_out(d, &run.automation_id, mode).await;
                 }
-                Policy::Approve => {
+                Policy::Approve | Policy::Auto => {
                     if d.delivery.as_ref().is_some_and(hangar_core::model::DeliveryTarget::checking) {
                         self.spawn_resolve(&d.id);
                     }
@@ -751,7 +793,7 @@ impl Engine {
 }
 
 /// An item the engine itself creates for a run.
-fn engine_item(run: &Run, title: String, how: Option<String>) -> ActionItem {
+pub(crate) fn engine_item(run: &Run, title: String, how: Option<String>) -> ActionItem {
     let now = Utc::now();
     ActionItem {
         id: new_id(),
@@ -787,7 +829,7 @@ fn run_with(declared: &ExecutorSpec, agent: Option<Agent>, model: Option<String>
     }
 }
 
-fn first_line(s: &str) -> String {
+pub(crate) fn first_line(s: &str) -> String {
     let line = s.lines().find(|l| !l.trim().is_empty()).unwrap_or(s).trim();
     if line.chars().count() > 160 { format!("{}…", line.chars().take(159).collect::<String>()) } else { line.to_string() }
 }

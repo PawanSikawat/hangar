@@ -62,6 +62,7 @@ pub fn routes() -> Router<Engine> {
         .route("/runs/{id}/prompt", get(runs::prompt))
         .route("/runs/{id}/cancel", post(runs::cancel))
         .route("/runs/{id}/retry", post(runs::retry))
+        .route("/runs/{id}/not-an-attack", post(runs::not_an_attack))
         .route("/runs/{id}/rerun", post(runs::rerun))
         .route("/runs/{id}/overview", get(runs::overview))
         .route("/cases", get(runs::cases))

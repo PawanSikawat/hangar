@@ -156,3 +156,6 @@ td .sub2 { display: block; color: var(--muted); font-size: var(--fs-sm); }
 .descline.warn { color: var(--warn); }
 .descline.warn svg.i { color: var(--warn); }
 .descline .btn { height: 22px; }
+
+/* Outside text a run read before a tripwire (#2): plain text, bounded, never rendered. */
+.evidence { margin: var(--sp-2) 0 0; padding: var(--sp-2) var(--sp-3); font: var(--fs-sm)/1.5 var(--mono); color: var(--text-2); background: var(--panel-2); border: 1px solid var(--line-soft); border-left: 2px solid var(--bad); border-radius: var(--r-sm); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12em; overflow: auto; }
