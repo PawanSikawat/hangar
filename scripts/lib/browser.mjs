@@ -26,13 +26,20 @@ const KEYS = {
 
 export async function launch({ width = 1440, height = 1000, chrome = CHROME } = {}) {
   const port = 9300 + Math.floor(Math.random() * 600);
-  const proc = spawn(chrome, ["--headless=new", "--disable-gpu", "--hide-scrollbars", `--remote-debugging-port=${port}`, `--user-data-dir=${mkdtempSync(join(tmpdir(), "hangar-chrome-"))}`, "about:blank"], { stdio: "ignore" });
+  // CI runners (Ubuntu 24.04) restrict the user namespaces Chrome's sandbox needs.
+  const sandbox = process.env.CI ? ["--no-sandbox"] : [];
+  const proc = spawn(chrome, ["--headless=new", "--disable-gpu", "--hide-scrollbars", ...sandbox, `--remote-debugging-port=${port}`, `--user-data-dir=${mkdtempSync(join(tmpdir(), "hangar-chrome-"))}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+  let stderr = "";
+  proc.stderr.on("data", (d) => { stderr = (stderr + d).slice(-2000); });
+  let exited = null;
+  proc.once("exit", (code) => { exited = code; });
   let wsUrl;
-  for (let i = 0; i < 80 && !wsUrl; i++) {
+  // A cold start on a CI runner can take well over the usual second.
+  for (let i = 0; i < 300 && !wsUrl && exited === null; i++) {
     try { wsUrl = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === "page")?.webSocketDebuggerUrl; } catch { /* starting */ }
     if (!wsUrl) await sleep(100);
   }
-  if (!wsUrl) { proc.kill(); throw new Error("Chrome did not start"); }
+  if (!wsUrl) { proc.kill(); throw new Error(`Chrome did not start (${chrome}${exited !== null ? `, exited ${exited}` : ", no answer in 30 s"}): ${stderr.trim().split("\n").slice(-5).join(" | ")}`); }
   const ws = new WebSocket(wsUrl);
   await new Promise((r) => ws.addEventListener("open", r, { once: true }));
 
