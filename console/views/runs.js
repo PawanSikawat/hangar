@@ -1,6 +1,7 @@
 import {
   view, layout, top, html, v, row, tabs, dhead, head, card, btn, empty, alert, skelRows, skelDetail, tbl, code, pill, lnk, meta, label,
   runRing, runPill, closurePill, pri, own, itemStatus, fold, toasts, checkRing, grid, kv, dialog, dialogActions, field, input, check,
+  diff,
 } from "../mock.js";
 import { RUNS } from "../data.js";
 
@@ -104,7 +105,15 @@ function tripCard({ released = false } = {}) {
   });
 }
 
-function runDetail(r, { prompt = false, released = false } = {}) {
+/** #14 self-healing: a run stopped by one of its own limits, and the one setting that did it. */
+const STOPS = {
+  timeout: ["Timed out after 2 h.", html`It ran into its time limit (<span class="mono">timeout_secs</span>, the 2-hour default). If the work is slow rather than stuck, give it more time.`, ["Raise its timeout to 4 h…", "raise"]],
+  own: ["Stopped at its run cap: $5.00.", html`Claude Code stopped when this run had spent its own cap (<span class="mono">executor.max_budget_usd</span> in automations/release-vote/automation.yaml).`, ["Raise its run cap to $7.50…", "raise"]],
+  per_run: ["Stopped at the home's per-run cap: $5.00.", html`Every Claude Code run stops there. To allow more, raise <span class="mono">budget.per_run_usd</span> in hangar.yaml; it applies to every automation, so Hangar does not change it for you.`, null],
+  month: ["Stopped at what this month left: $0.40.", html`release-vote has spent $29.60 of its $30.00 this month (<span class="mono">budget.monthly_usd</span>). It runs again on 1 January, or when you raise the monthly budget.`, null],
+};
+
+function runDetail(r, { prompt = false, released = false, stop = "" } = {}) {
   const active = ["queued", "running"].includes(r.status);
   const codex = r.auto === "lumen-discuss";
   const tool = codex ? "Codex · gpt-5.5" : r.auto === "example-script" ? "script" : "Claude Code · opus";
@@ -125,7 +134,7 @@ function runDetail(r, { prompt = false, released = false } = {}) {
     ${r.deadlineSoon ? alert("Deadline in 5 h: the vote closes Thu 17 Dec 18:00 UTC.", html`Your vote draft is still waiting in the Inbox. ${lnk("Open it", "#")}`, "warn") : ""}
     ${r.overview ? overview({ refused: r.refused }) : ""}
     ${r.refused ? refusedCard() : ""}
-    ${r.status === "failed" ? alert("The run failed.", "Claude stopped after 48 turns: it reached its budget (max_budget_usd)", "bad") : ""}
+    ${r.status === "failed" && stop ? alert(STOPS[stop][0], STOPS[stop][1], "bad", STOPS[stop][2] ? btn(STOPS[stop][2][0], { cls: "sm", icon: "plus" }) : "") : r.status === "failed" ? alert("The run failed.", "Claude stopped after 48 turns: it reached its budget (max_budget_usd)", "bad") : ""}
     ${r.status === "blocked" ? alert("Blocked before it started.", "Preflight checks failed: GitHub login (You are not logged into any GitHub hosts.)", "warn") : ""}
     ${r.id === "r2" ? card({ icon: "info", title: "Summary", body: html`<div class="md"><p>The proposal deprecates SubDAGs in 3.3 and removes them in 4.0. Consensus so far is positive (4 × +1, no objections). Two gaps: the warning does not name the TaskGroup equivalent per argument, and the new check misses positional calls.</p><p>Drafted a reply for the list and a review comment on #4711.</p></div>` })
       : active ? card({ title: "Summary", body: html`<div class="empty-line">Running… the transcript below updates live.</div>` }) : ""}
@@ -156,6 +165,12 @@ view("runs", {
     list: { label: "All runs", covers: ["GET /runs", "status rings", "closure in meta"], render: () => page("all", "") },
     running: { label: "Running, live transcript", sel: true, covers: ["SSE transcript", "Cancel"], render: () => page("all", "r1") },
     succeeded: { label: "Succeeded with findings, items, drafts", sel: true, covers: ["summary", "case", "findings", "items", "tools", "drafts", "event"], tall: true, render: () => page("all", "r2") },
+    "stopped-timeout": { label: "Timed out: raise its timeout (one click, the exact change shown)", sel: true, covers: ["Run.stop = timeout (structured)", "double, at most 4 h"], render: () => page("all", "r4", { stop: "timeout" }) },
+    "stopped-budget": { label: "Stopped at its own run cap: raise it", sel: true, covers: ["Run.stop = budget, source own", "by half, never above the home's per-run cap"], render: () => page("all", "r4", { stop: "own" }) },
+    "stopped-home-cap": { label: "Stopped at the home's per-run cap: no button, the file named", sel: true, covers: ["source per_run", "home-wide settings stay deliberate edits"], render: () => page("all", "r4", { stop: "per_run" }) },
+    "stopped-month": { label: "Stopped at what the month left", sel: true, covers: ["source month"], render: () => page("all", "r4", { stop: "month" }) },
+    "raise-confirm": { label: "Raising a limit: the exact one-line change first", sel: true, covers: ["POST /runs/:id/raise {dry_run}", "field-level edit", "audited"], render: () => { page("all", "r4", { stop: "timeout" }); dialog("Raise lumen-discuss's timeout?", html`<div>Hangar changes one line in <span class="mono">automations/lumen-discuss/automation.yaml</span>:</div>${diff([["+", "timeout_secs: 14400"]])}<div class="muted">It has no <span class="mono">timeout_secs</span> now, so the 2-hour default applies; this adds the line.</div><div class="muted">Codex has no dollar cap, so a longer timeout also allows more spend; the monthly budget still applies. If runs keep timing out, the work may be stuck rather than slow.</div>`, dialogActions("Raise to 4 h", { icon: "plus" }), { icon: "plus" }); } },
+    raised: { label: "Raised: the file changed, audited", sel: true, render: () => { page("all", "r4", { stop: "timeout" }); toasts([[html`Timeout raised to 4 h · saved to automations/lumen-discuss/automation.yaml`, "ok", "Retry"]]); } },
     eval: { label: "An eval run (#3): opened from the Evals card", sel: true, covers: ["eval pill", "Retry and Re-run off", "nothing acted on", "not in the Runs list"], render: () => page("all", "r6", { eval: true }) },
     tripwire: { label: "Tripped: possible prompt injection, automation held", sel: true, tall: true, covers: ["signals judged from tool calls", "evidence as plain text", "held pill", "auto draft held", "Not an attack / Keep held"], render: () => page("all", "r9") },
     "tripwire-released": { label: "Not an attack: hold lifted, draft still waits", sel: true, covers: ["POST /runs/:id/tripwire {verdict}", "item done", "flag cleared"], render: () => { page("all", "r9", { released: true }); toasts([["Hold lifted on lumen-discuss · its draft waits in the Inbox", "ok", "Open"]]); } },
