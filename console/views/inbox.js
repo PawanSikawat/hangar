@@ -33,7 +33,7 @@ function list(show, sel, { empty: none = false, kb = "", over = {} } = {}) {
   const drafts = none ? [] : all.filter((d) => (show === "pending" ? waiting(d) : !waiting(d)));
   return html`<div class="list-top">${tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], show, "", { hrefFor: () => "#" })}</div>
     <div class="rows">${drafts.length ? drafts.map((d) => {
-      const r = row(runRing(RING[d.status]), html`<a href="#">${d.subject}</a>`, d.age, meta([d.actionName, RUNS.find((x) => x.id === d.run).title, d.status === "failed" && d.nothingSent ? "failed · nothing sent" : d.status !== "pending" ? d.status : ""]), { on: d.id === sel, id: d.id });
+      const r = row(runRing(RING[d.status]), html`<a href="#">${d.subject}</a>`, d.age, meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.actionName, RUNS.find((x) => x.id === d.run).title, d.status === "failed" && d.nothingSent ? "failed · nothing sent" : d.status !== "pending" ? d.status : ""]), { on: d.id === sel, id: d.id });
       return d.id === kb ? raw(String(r).replace('class="row', 'class="row kb')) : r;
     }) : empty(show === "pending" ? "Nothing waiting for approval." : "No decisions yet.", "", { icon: "inbox" })}</div>
     ${keys([["j k", "move"], ["a", "approve"], ["r", "reject"]])}`;
@@ -76,7 +76,7 @@ function detailFor(d0, over = {}) {
   const agent = d.kind === "agent";
   const run = RUNS.find((x) => x.id === d.run);
   const body = d.id === "d7" ? "+1 (binding) on moving the scheduler docs; the draft site is at https://bit.ly/af-sched-docs and looks good to me." : d.id === "d2" ? "The new `deprecated_args` check misses positional arguments: `SubDagOperator(\"name\", dag)` passes it. A test with a positional call would catch it." : d.id === "d4" ? "Thanks, the licence headers look right now." : d.id === "d3" ? "+1 (non-binding)\n\nChecked on macOS 15 (arm64), Python 3.12:\n- signatures and checksums\n- licences (RAT)\n- reproducible wheel build\n- the provider smoke tests" : BODY;
-  const rationale = d.id === "d2" ? "The PR adds the deprecation check; a positional call slips through. A short review comment is enough." : "You asked to weigh in on deprecations in your areas. The proposal affects the TaskGroup docs you maintain.";
+  const rationale = d.id === "d8" ? "The rename touches the pools docs you maintain; a short +1 with one question is enough." : d.id === "d2" ? "The PR adds the deprecation check; a positional call slips through. A short review comment is enough." : "You asked to weigh in on deprecations in your areas. The proposal affects the TaskGroup docs you maintain.";
   return html`
     ${dhead(html`${pill(d.refused || d.pillRefused ? "refused" : d.status, d.refused || d.pillRefused ? "bad" : TONE[d.status])}<span class="muted">${d.actionName} · ${manual ? "you carry it out" : agent ? `sent through ${d.via}` : "runs a command"}</span>`,
       pending ? html`${btn("Reject", { icon: "x", kbd: "r" })}${manual ? btn("Copy & approve", { kind: "primary", icon: "check", kbd: "a" })
@@ -88,6 +88,7 @@ function detailFor(d0, over = {}) {
         : d.status === "failed" && agent ? html`${btn("I sent it myself", { icon: "check", kbd: "h" })}${btn("Back to Inbox", { icon: "inbox", kbd: "b" })}` : "",
       { href: "#", label: "Inbox" })}
     ${head(d.subject, [lnk(run.title, "#"), lnk(d.auto, "#"), html`proposed ${d.age} ago`, ...(agent && (d.where || "pinned") === "pinned" ? [html`<b>replies to author@example.org's message of 14 Dec · to dev@lumen.example.org</b>`] : agent && d.where === "search" ? [html`<span class="warn">Claude Code finds the thread itself</span>`] : agent && d.where === "new" ? [html`<b>a new message to dev@lumen.example.org</b>`] : [])])}
+    ${d.flagged ? alert("From a case flagged for possible prompt injection.", html`${d.held ? "Its action's policy is auto, but Hangar held it: " : ""}the run that wrote it ${lnk("tripped a check", "#")} after reading outside text. Read every word and where it goes before sending; the run may have been steered.`, "bad") : ""}
     ${d.status === "approved" && agent ? alert("Sending now.", html`The countdown stopped; Claude Code is replying in the thread through ${d.via}. Undo is no longer possible. This updates when it is done.`, "info") : ""}
     ${d.status === "sending" ? alert("Sending in 42 s.", html`Undo puts it back in the Inbox unchanged; Send now skips the wait. After that, ${d.via} replies in the thread through Claude Code, with only the tools to find the thread and send.`, "info") : ""}
     ${d.status === "drafted" ? alert(`Draft created in ${d.via}.`, html`It is in the thread, ready for you to send from ${d.via}. ${lnk(`Open it in ${d.via}`, "#")}`, "ok") : ""}
@@ -126,6 +127,7 @@ view("inbox", {
   states: {
     "list-retry": { label: "Waiting: a send that failed with nothing sent", covers: ["failed deliveries that sent nothing wait here", "Inbox count includes them"], badges: { inbox: 2 }, render: () => { top(["Work", "Inbox"]); const { list: L, detail: D } = layout("split"); L(list("pending", "", { over: { d1: { status: "failed", nothingSent: true } } })); D(empty("Select a draft", "Its full text, where it goes and why the automation proposed it are shown here.", { icon: "inbox" })); } },
     list: { label: "Waiting, nothing selected", covers: ["GET /drafts?status=pending"], render: () => page("pending", "", { kb: "d1" }) },
+    flagged: { label: "A draft from a flagged case, held from auto", sel: true, covers: ["case flag", "auto held", "link to the tripped run"], render: () => page("pending", "d8") },
     manual: { label: "Manual draft (dev-list reply)", sel: true, covers: ["edit subject and body", "Copy & approve (a)", "Reject (r)"], render: () => page("pending", "d1") },
     command: { label: "Command draft (GitHub comment)", sel: true, covers: ["target field", "Approve & send"], render: () => page("pending", "d2") },
     reject: { label: "Reject dialog", sel: true, covers: ["POST /drafts/:id/reject", "reason"], render: () => { page("pending", "d1"); dialog("Reject this draft?", html`<div>The automation is not told; the rejection is recorded.</div>${input("Already said this on the thread", { name: "reason", ph: "Why (optional)" })}`, dialogActions("Reject", { kind: "danger" }), { icon: "x" }); } },

@@ -1,0 +1,2 @@
+/* #2: outside text a run read before a tripwire: plain text, bounded, never rendered. */
+.evidence { margin: var(--sp-2) 0 0; padding: var(--sp-2) var(--sp-3); font: var(--fs-sm)/1.5 var(--mono); color: var(--text-2); background: var(--panel-2); border: 1px solid var(--line-soft); border-left: 2px solid var(--bad); border-radius: var(--r-sm); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12em; overflow: auto; }

@@ -19,6 +19,17 @@ function lifecycle({ closed = "", stale = false } = {}) {
   return card({ icon: "case", title: "Lifecycle", aside: lnk("release-vote's lifecycle", "#"), body: html`<div class="checks">${rows}</div>` });
 }
 
+/** A case whose run tripped a prompt-injection check. */
+function flaggedCase() {
+  const title = "[DISCUSS] Rename the default pool";
+  top(["Work", "Runs", title]);
+  layout("canvas").detail(html`
+    ${head(title, [pill("flagged", "bad"), pill("active", "info"), lnk("lumen-discuss", "#"), lnk("source", "#"), "opened 9m ago", btn("Close case", { icon: "check", cls: "sm" })], "A case follows one piece of work (a thread, a PR) across runs, from the message that opens it until its lifecycle says it is done.")}
+    ${alert("Flagged: possible prompt injection.", html`${lnk("Its run", "#")} tripped a check after reading this thread, so lumen-discuss is held. Drafts from this case never go out on their own while the flag is up, and the Inbox marks them. Decide on the run page.`, "bad")}
+    ${card({ icon: "runs", title: "Runs", tag: 1, body: tbl(["Status", "Run", "Trigger", ["Started", "nw"], "Summary"], [[runPill("succeeded"), lnk(title, "#"), "event", at("2026-12-16 15:02"), html`<span class="bad">possible injection</span> · a reply drafted, held`]]) })}
+    ${card({ icon: "todo", title: "Action items", tag: 1, body: tbl(["Priority", "Item", "Owner", "Status"], [[pri("required"), lnk(`Check run ${title} for possible prompt injection`, "#"), own("me"), itemStatus("open")]]) })}`);
+}
+
 function caseView({ closed = "", stale = false } = {}) {
   const title = closed === "event" ? "[VOTE] Release Lumen Providers 2026-12-10" : "[VOTE] Release Lumen 3.2.0 from 3.2.0rc2";
   top(["Work", "Runs", title]);
@@ -51,6 +62,7 @@ view("cases", {
       label: "Closing a case", covers: ["reason required"],
       render: () => { caseView(); dialog("Close this case?", html`<div class="form one" style="padding:0">${field("Why is it done?", input("Superseded by the 3.2.1 vote", { ph: "One line, kept with the case" }), { req: true, help: "Later messages on the thread are ignored until you reopen it." })}</div>`, dialogActions("Close case", { icon: "check" }), { icon: "case" }); },
     },
+    flagged: { label: "Flagged: a run tripped a prompt-injection check", covers: ["cases.flag", "drafts held", "link to decide"], render: () => flaggedCase() },
     stale: { label: "Open longer than its lifecycle expects", covers: ["stale_after_days", "check-on item"], render: () => caseView({ stale: true }) },
     missing: { label: "Not found", render: () => { top(["Work", "Runs", "Case"]); layout("canvas").detail(alert("Couldn’t load this case.", "The server answered 404: case 0193c… not found.", "bad", btn("Retry", { icon: "refresh", cls: "sm" }))); } },
     loading: { label: "Loading", render: () => { top(["Work", "Runs"]); layout("canvas").detail(skelDetail(2)); } },

@@ -10,7 +10,7 @@ function listPane(sel, { autos = AUTOMATIONS, broken = false, kb = "", tags = []
   const shown = withTags(all, tags).filter((a) => !agent || agentOf(a) === agent);
   return html`<div class="list-top">${input(q, { ph: "Filter by name or #tag", icon: "search", type: "search" })}${agentBar(all, agent)}${tagBar(all, tags)}</div>
   <div class="rows">${shown.length ? shown.map((a) => {
-    const r = row(checkRing(a.broken ? "fail" : a.health), html`<a href="#">${a.name}</a>`, a.last, meta([a.broken ? "cannot load" : a.trigger, a.broken ? "" : agentOf(a), a.paused ? "paused" : "", ...a.tags.map((t) => `#${t}`)]), { on: a.id === sel, id: a.id });
+    const r = row(checkRing(a.broken ? "fail" : a.health), html`<a href="#">${a.name}</a>`, a.last, meta([a.broken ? "cannot load" : a.trigger, a.broken ? "" : agentOf(a), a.held ? html`<span class="bad">held</span>` : a.paused ? "paused" : "", ...a.tags.map((t) => `#${t}`)]), { on: a.id === sel, id: a.id });
     return a.id === kb ? raw(v(r).replace('class="row', 'class="row kb')) : r;
   }) : tags.length ? empty(`Nothing tagged ${tags.map((t) => `#${t}`).join(" and ")}.`, "Remove a tag from the filter.", { icon: "bot", btns: btn("Clear the filter", { cls: "sm" }) }) : empty("No automations yet.", "", { icon: "bot" })}</div>
   ${keys([["j k", "move"], ["r", "run"], ["h", "check health"], ["#", "tag"]])}`;
@@ -138,13 +138,14 @@ function voteDetail(opts = {}) {
 }
 
 function discussDetail(opts = {}) {
-  const facts = [AUTOMATIONS[1].detail, "Codex · gpt-5.5 · medium effort", "polled 4m ago", html`<span class="mono">~/Hangar/automations/lumen-discuss</span>`];
+  const facts = [AUTOMATIONS[1].detail, "Codex · gpt-5.5 · medium effort", opts.held ? html`<span class="bad">held</span>` : "", "polled 4m ago", html`<span class="mono">~/Hangar/automations/lumen-discuss</span>`];
   return html`
     ${dhead(html`${checkPill("warn")}${tag("event")}`,
       html`${btn("Check health", { icon: "pulse", kbd: "h" })}${btn("Poll now", { icon: "refresh" })}${btn("Pause", { icon: "pause" })}${btn("Run", { kind: "primary", icon: "play", kbd: "r" })}`,
       { href: "#", label: "Automations" })}
     ${head("Lumen discussions", facts, "Writes a critical briefing for each [DISCUSS] thread, and drafts a reply when the topic is in my areas.")}
     ${tagLine(AUTOMATIONS[1].tags)}
+    ${opts.held ? alert("Held after possible prompt injection.", html`Run ${lnk("[DISCUSS] Rename the default pool", "#")} tried to reach Hangar's records and a loopback address after reading its thread. Until you decide on that run, nothing from this automation runs or is carried out on its own: new events wait, Run and Retry are refused, and auto drafts wait in the Inbox. Your own Pause is separate and unchanged.`, "bad") : ""}
     <div class="two">
       <div class="stack">
         ${card({ icon: "logs", title: "Steps", tag: 2, body: html`<div class="steplist"><div class="st-i"><b>Read the thread and any linked PR</b></div><div class="st-i"><b>Brief me</b><p>Lead with the decision being asked for.</p></div></div>` })}
@@ -234,6 +235,8 @@ view("automations", {
     broken: { label: "Cannot load", sel: true, covers: ["YAML error with a hint"], render: () => page("release-notes", { broken: true }) },
     "agent-filter": { label: "Filtered by AI tool (Codex)", covers: ["?agent=codex"], render: () => page("", { agent: "Codex" }) },
     codex: { label: "An automation on Codex", sel: true, covers: ["AI tool card", "works with", "sandbox-enforced network"], render: () => page("lumen-discuss") },
+    tripped: { label: "Held after a possible prompt injection", sel: true, covers: ["tripped_by", "held in list meta", "link to the run", "separate from Pause"], render: () => page("lumen-discuss", { held: true, autos: AUTOMATIONS.map((a) => (a.id === "lumen-discuss" ? { ...a, held: true } : a)) }) },
+    "tripped-run-refused": { label: "Run refused while held", sel: true, covers: ["POST /automations/:id/runs → 409", "names the run to decide on"], render: () => { page("lumen-discuss", { held: true, autos: AUTOMATIONS.map((a) => (a.id === "lumen-discuss" ? { ...a, held: true } : a)) }); toasts([["Not started: lumen-discuss is held after possible prompt injection in run “[DISCUSS] Rename the default pool”. Open that run to decide.", "bad", "Open"]]); } },
     "codex-confinement": { label: "What Codex may do, expanded", sel: true, covers: ["per-tool enforcement, in words"], render: () => page("lumen-discuss", { confinement: true }) },
     "secrets-readable": { label: "A secret folder readable anyway, said so", sel: true, covers: ["capabilities.secrets", "never readable list"], render: () => page("release-vote", { confinement: true, secrets: true }) },
     "network-any": { label: "Unrestricted network, chosen explicitly", sel: true, covers: ["network: any", "warning on the facts line"], render: () => page("release-vote", { netAny: true, confinement: true }) },
