@@ -171,6 +171,10 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE drafts ADD COLUMN changed TEXT;
     "#,
+    // 9: where an agent action's message goes, and what Hangar read about it (JSON)
+    r#"
+    ALTER TABLE drafts ADD COLUMN delivery TEXT;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

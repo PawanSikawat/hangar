@@ -55,6 +55,13 @@ pub fn system_prompt(r: &Resolved<'_>, actions: &[OfferedAction<'_>]) -> String 
             Policy::Never => "refused; do not propose it",
         };
         let _ = writeln!(s, "- `{}`: {} ({policy}). {}", a.id, a.spec.name, a.spec.description.trim());
+        if let hangar_core::spec::action::ActionKind::Agent { find, .. } = &a.spec.kind {
+            let _ = writeln!(
+                s,
+                "  Fill its `delivery` with `to` (and `cc`), and for a reply the outbox's own `message_id` of the message you reply to (and its `thread_id`), read with the connector's tools during this run: Hangar checks that message and the delivery reads no mail.{}",
+                if find.is_empty() { "" } else { " Without a `message_id`, the delivery searches mail for the thread." }
+            );
+        }
         if let Some(c) = &a.spec.contract {
             let _ = writeln!(s, "  Its contract (Hangar refuses a draft that breaks it): {}.", c.describe().join("; "));
         }

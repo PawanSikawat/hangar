@@ -51,6 +51,8 @@ pub struct DraftText<'a> {
     pub target: Option<&'a str>,
     pub subject: Option<&'a str>,
     pub body: &'a str,
+    /// Addresses the run named for delivery (`to` and `cc`).
+    pub recipients: &'a [String],
 }
 
 /// One rule, and what broke it (`None`: it passes).
@@ -189,8 +191,11 @@ impl Rule<'_> {
         match self {
             Rule::OnlyFor(_) => (!c.allows(d.automation)).then(|| format!("proposed by {}", d.automation)),
             Rule::To(patterns) => {
-                let outside: Vec<String> =
-                    addresses_in(target).into_iter().filter(|a| !patterns.iter().any(|p| address_matches(a, p))).collect();
+                let mut named = addresses_in(target);
+                named.extend(d.recipients.iter().map(|a| a.to_ascii_lowercase()));
+                named.sort();
+                named.dedup();
+                let outside: Vec<String> = named.into_iter().filter(|a| !patterns.iter().any(|p| address_matches(a, p))).collect();
                 (!outside.is_empty()).then(|| format!("names {}", outside.join(", ")))
             }
             Rule::Targets(patterns) => {
@@ -296,7 +301,15 @@ mod tests {
     }
 
     fn draft<'a>(automation: &'a str, target: &'a str, subject: &'a str, body: &'a str) -> DraftText<'a> {
-        DraftText { automation, target: Some(target), subject: Some(subject), body }
+        DraftText { automation, target: Some(target), subject: Some(subject), body, recipients: &[] }
+    }
+
+    #[test]
+    fn named_recipients_count_for_to() {
+        let c = spec("to: ['*@example.org']");
+        let cc = ["dev@example.org".to_string(), "x@evil.example".to_string()];
+        let d = DraftText { automation: "a", target: None, subject: None, body: "hi", recipients: &cc };
+        assert_eq!(c.violations(&d), ["recipients only *@example.org (names x@evil.example)"]);
     }
 
     #[test]

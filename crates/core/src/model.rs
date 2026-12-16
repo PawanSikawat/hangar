@@ -321,6 +321,107 @@ pub struct Draft {
     /// Sent, but the read-back differs from the approved text: what changed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed: Vec<TextChange>,
+    /// Agent actions: the message the run named to reply to and who it goes
+    /// to, and what Hangar read about that message itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<DeliveryTarget>,
+}
+
+/// Where an agent action's message goes, named by the run that proposed it
+/// (ids in the outbox's own terms), so the delivery reads no mail. Hangar
+/// checks the ids itself before the draft can be sent ([`ResolvedMessage`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cc: Vec<String>,
+    /// What Hangar read about the message itself (never the run's word).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<ResolvedMessage>,
+    /// Why Hangar could not read it (the draft may still be sent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unchecked: Option<String>,
+}
+
+/// The message a reply goes to, as the outbox returned it to Hangar.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedMessage {
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub sender: String,
+    #[serde(default)]
+    pub to: Vec<String>,
+    #[serde(default)]
+    pub cc: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// An id in an outbox's own terms: one plain token.
+pub fn is_outbox_id(v: &str) -> bool {
+    (1..=128).contains(&v.len()) && v.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+impl DeliveryTarget {
+    /// Nothing named (Codex reports absent fields as nulls, dropped to this).
+    pub fn is_empty(&self) -> bool {
+        self.message_id.is_none() && self.thread_id.is_none() && self.to.is_empty() && self.cc.is_empty()
+    }
+
+    /// It names a message or thread: the delivery gets no tools to read mail.
+    pub fn pinned(&self) -> bool {
+        self.message_id.is_some() || self.thread_id.is_some()
+    }
+
+    /// Named, but Hangar has not finished reading it yet.
+    pub fn checking(&self) -> bool {
+        self.message_id.is_some() && self.resolved.is_none() && self.unchecked.is_none()
+    }
+
+    /// Whether what the run named can be used, and the addresses lowercased.
+    pub fn validate(mut self) -> Result<DeliveryTarget, String> {
+        for (name, id) in [("message_id", &self.message_id), ("thread_id", &self.thread_id)] {
+            if let Some(v) = id
+                && !is_outbox_id(v)
+            {
+                return Err(format!("`{name}` is not one plain id"));
+            }
+        }
+        for list in [&mut self.to, &mut self.cc] {
+            for a in list.iter_mut() {
+                *a = crate::names::parse_address(a).ok_or_else(|| format!("`{a}` is not a plain address"))?;
+            }
+        }
+        if self.pinned() && self.to.is_empty() {
+            return Err("it names a message to reply to but not who it goes to (`to`)".into());
+        }
+        if self.thread_id.is_some() && self.message_id.is_none() {
+            return Err("it names a thread but not the message to reply to (`message_id`)".into());
+        }
+        self.resolved = None;
+        self.unchecked = None;
+        Ok(self)
+    }
+
+    /// Everyone on the message it replies to (sender, to, cc), lowercased.
+    pub fn participants(&self) -> Vec<String> {
+        let Some(r) = &self.resolved else { return vec![] };
+        let mut out: Vec<String> =
+            std::iter::once(&r.sender).chain(&r.to).chain(&r.cc).filter_map(|a| crate::names::parse_address(a)).collect();
+        out.sort();
+        out.dedup();
+        out
+    }
 }
 
 /// One place where the sent text differs from the approved text.

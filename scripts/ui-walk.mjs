@@ -145,6 +145,17 @@ await step("inbox-send-agent", async () => {
   await expect(() => b.eval("!!document.querySelector('[data-mkdraft]') && document.querySelector('[data-approve]').textContent.includes('Send')"), "Send, and Create draft for an outbox that has drafts");
   await shoot("inbox-send-agent");
 });
+await step("inbox-delivery-pinned", async () => {
+  await b.until("document.body.textContent.includes('replies to “[DISCUSS] Deprecate the SubDAG compatibility layer”')", 10000);
+  await expect(() => b.eval("document.body.textContent.includes('Hangar read it itself') && !!document.querySelector('[data-approve]')"), "where it goes, as Hangar read it; Send once checked");
+  await shoot("inbox-delivery-pinned");
+});
+await step("inbox-delivery-search", async () => {
+  await go(`#/inbox/${await draftId(/^Re: \[VOTE\] Release Lumen Providers/)}`);
+  await expect(() => b.eval("document.body.textContent.includes('Claude Code searches your mail to find it')"), "no message named: it searches");
+  await shoot("inbox-delivery-search");
+  await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Deprecate/)}`);
+});
 await step("inbox-contract", async () => {
   await expect(() => b.eval("document.querySelectorAll('.checks.rules .check-row').length === 4 && document.body.textContent.includes('all 4 rules pass')"), "the contract card ticks every rule");
   await shoot("inbox-contract");

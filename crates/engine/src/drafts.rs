@@ -30,10 +30,12 @@ pub struct DraftEdit {
     pub target: Option<String>,
 }
 
-/// What makes two drafts the same message: one automation, one action, one
-/// target (or, without a target, one subject). `None` when there is neither.
+/// What makes two drafts the same message: one automation, one action, and
+/// the message it replies to (or one target, or one subject). `None` when
+/// there is none of them.
 pub(crate) fn same_message(d: &Draft) -> Option<(String, String, String)> {
-    let to = d.target.as_deref().filter(|t| !t.trim().is_empty()).map(|t| format!("target:{}", t.trim()));
+    let message = d.delivery.as_ref().and_then(|x| x.message_id.as_deref()).map(|m| format!("message:{m}"));
+    let to = message.or_else(|| d.target.as_deref().filter(|t| !t.trim().is_empty()).map(|t| format!("target:{}", t.trim())));
     let to = to.or_else(|| d.subject.as_deref().filter(|s| !s.trim().is_empty()).map(|s| format!("subject:{}", s.trim())))?;
     Some((d.automation_id.clone(), d.action.clone(), to))
 }
@@ -42,11 +44,13 @@ pub(crate) fn same_message(d: &Draft) -> Option<(String, String, String)> {
 /// is unknown, or the draft passes.
 pub(crate) fn contract_violations(reg: &hangar_core::Registry, d: &Draft) -> Vec<String> {
     let Some(c) = reg.actions.get(&d.action).and_then(|a| a.contract.as_ref()) else { return vec![] };
+    let named: Vec<String> = d.delivery.iter().flat_map(|x| x.to.iter().chain(&x.cc)).cloned().collect();
     c.violations(&hangar_core::contract::DraftText {
         automation: &d.automation_id,
         target: d.target.as_deref(),
         subject: d.subject.as_deref(),
         body: &d.body,
+        recipients: &named,
     })
 }
 
@@ -55,9 +59,10 @@ pub(crate) fn contract_outcome(broken: &[String]) -> String {
     format!("Refused by the action's contract: {}. Nothing was sent.", broken.join("; "))
 }
 
-/// Whether an outcome is a contract refusal (the UI shows it as "refused").
-pub fn refused_by_contract(outcome: Option<&str>) -> bool {
-    outcome.is_some_and(|o| o.starts_with("Refused by the action's contract"))
+/// Whether an outcome is a refusal by Hangar (a contract, or where it goes):
+/// the draft never waited for a decision. The UI shows it as "refused".
+pub fn refused_by_hangar(outcome: Option<&str>) -> bool {
+    outcome.is_some_and(|o| o.starts_with("Refused"))
 }
 
 impl Engine {
@@ -146,6 +151,14 @@ impl Engine {
         }
         if let Some(t) = &edit.target {
             edited.target = Some(t.clone()).filter(|t| !t.trim().is_empty());
+        }
+        if current.delivery.as_ref().is_some_and(hangar_core::model::DeliveryTarget::checking) {
+            return Err(EngineError::Conflict("Hangar is still checking where this goes; try again in a moment".into()));
+        }
+        if let Some(m) = current.delivery.as_ref().filter(|x| x.pinned()).and_then(|x| x.message_id.as_deref())
+            && edited.target != current.target
+        {
+            return Err(EngineError::Invalid(format!("the target is fixed: this draft replies to message {m}, which Hangar checked")));
         }
         let broken = contract_violations(&reg, &edited);
         if !broken.is_empty() {
@@ -374,8 +387,26 @@ impl Engine {
         // The last check before anything runs: the contract may have been
         // tightened since the draft was proposed or approved.
         let broken = contract_violations(&reg, &d);
+        // An `auto` draft goes out without anyone looking: where it goes is
+        // checked here first, as the Inbox would have.
+        let mut misdirected = None;
+        if d.delivery.as_ref().is_some_and(hangar_core::model::DeliveryTarget::checking) {
+            match self.check_delivery(&d).await {
+                crate::resolve::Checked::Fine(t) | crate::resolve::Checked::Unchecked(t) => d.delivery = Some(t),
+                crate::resolve::Checked::Refused(t, why) => {
+                    d.delivery = Some(t);
+                    misdirected = Some(why);
+                }
+            }
+            if let Some(t) = &d.delivery {
+                let _ = self.inner.store.set_delivery(&d.id, t).await;
+            }
+        }
         let outcome: std::result::Result<Delivered, Failure> = match reg.actions.get(&d.action).map(|a| (a.name.as_str(), &a.kind)) {
             _ if !broken.is_empty() => Err(Failure { message: contract_outcome(&broken), nothing_sent: true }),
+            _ if misdirected.is_some() => {
+                Err(Failure { message: format!("Refused: {}. Nothing was sent.", misdirected.unwrap_or_default()), nothing_sent: true })
+            }
             None => Err(Failure { message: format!("`{}` is no longer an action in actions.yaml", d.action), nothing_sent: true }),
             Some((_, ActionKind::Manual)) => Ok(String::from("Marked as carried out by hand.").into()),
             Some((name, ActionKind::Agent { connector, send, draft, find, verify, html, instructions, .. })) => {

@@ -549,15 +549,31 @@ impl Engine {
                 send_at: None,
                 nothing_sent: false,
                 changed: vec![],
+                delivery: None,
             };
-            // The action's contract first: a draft that breaks it is refused
+            // Where an agent action's message goes: named by the run, checked
+            // by Hangar before it can be sent (`resolve.rs`).
+            let mut refusal: Option<String> = None;
+            let find = match reg.actions.get(&p.action).map(|a| &a.kind) {
+                Some(hangar_core::spec::action::ActionKind::Agent { find, .. }) => Some(!find.is_empty()),
+                _ => None,
+            };
+            // Without ids, an action with `find` tools searches mail for the
+            // thread (the Inbox says so); one without them sends a new message.
+            if let (Some(_), Some(t)) = (find, p.delivery.and_then(|x| x.into_target())) {
+                match t.validate() {
+                    Ok(t) => d.delivery = Some(t),
+                    Err(e) => refusal = Some(format!("Refused: its delivery details are not valid: {e}. Nothing was sent.")),
+                }
+            }
+            // The action's contract next: a draft that breaks it is refused
             // whatever the policy, so `auto` never carries it out.
             let broken = if known { crate::drafts::contract_violations(&reg, &d) } else { vec![] };
-            let refused = !broken.is_empty();
+            let refused = refusal.is_some() || !broken.is_empty();
             if refused {
                 d.status = DraftStatus::Rejected;
                 d.decided_at = Some(now);
-                d.outcome = Some(crate::drafts::contract_outcome(&broken));
+                d.outcome = Some(refusal.unwrap_or_else(|| crate::drafts::contract_outcome(&broken)));
             }
             match policy {
                 _ if refused => {}
@@ -587,7 +603,7 @@ impl Engine {
                 &run.automation_id,
                 "draft.proposed",
                 format!("draft:{}", d.id),
-                json!({ "action": d.action, "policy": policy, "status": d.status, "contract": broken }),
+                json!({ "action": d.action, "policy": policy, "status": d.status, "contract": broken, "delivery": d.delivery }),
             )
             .await;
             self.inner.bus.publish("draft", Some(&d.id));
@@ -602,10 +618,15 @@ impl Engine {
                     let mode = if draft_only { crate::deliver::Deliver::Draft } else { crate::deliver::Deliver::Send };
                     self.carry_out(d, &run.automation_id, mode).await;
                 }
-                Policy::Approve => self.notify(
-                    &format!("Approval needed: {}", run.title),
-                    &format!("{} draft for `{}`", d.subject.as_deref().unwrap_or("A"), d.action),
-                ),
+                Policy::Approve => {
+                    if d.delivery.as_ref().is_some_and(hangar_core::model::DeliveryTarget::checking) {
+                        self.spawn_resolve(&d.id);
+                    }
+                    self.notify(
+                        &format!("Approval needed: {}", run.title),
+                        &format!("{} draft for `{}`", d.subject.as_deref().unwrap_or("A"), d.action),
+                    )
+                }
                 Policy::Never => {}
             }
         }

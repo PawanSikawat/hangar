@@ -14,6 +14,7 @@
 //! | prompt contains | outcome |
 //! |---|---|
 //! | `sh probe.sh` ("Verify safety") | really runs it: the fakes have no sandbox, so the check fails |
+//! | `messageFormat `MINIMAL`` (Hangar checking where a reply goes) | the demo mailbox's one message, or "not found" |
 //! | (triage: `--tools ""`, or Codex's read-only sandbox) | a triage suggestion |
 //! | `3.2.0rc2` | keeps running until cancelled |
 //! | `uv workspaces` | fails: budget reached (Codex: usage limit) |
@@ -174,6 +175,7 @@ fn scenario(full: &str) -> Answer {
                     ],
                     "drafts": [
                         { "action": "dev-list-reply", "subject": "Re: [DISCUSS] Deprecate the SubDAG compatibility layer",
+                          "delivery": { "message_id": DEMO_MESSAGE, "to": ["dev@lumen.example.org"] },
                           "body": "Thanks for writing this up.\n\nI'm +1 on deprecating the SubDAG compatibility layer in 3.3 and removing it in 4.0, with two asks:\n\n1. The deprecation warning should name the TaskGroup equivalent for each SubDagOperator argument, so the migration is mechanical.\n2. Ruff's AIR rules should flag it, like the other 3.x removals.\n\nThree system tests still use SubDAGs (listed in the PR). Happy to take those.",
                           "rationale": "You asked to weigh in on deprecations in your areas. The proposal affects the TaskGroup docs you maintain." },
                         { "action": "dev-list-reply", "subject": "Re: [DISCUSS] Move the scheduler docs to the new site",
@@ -291,6 +293,9 @@ pub fn run_claude(args: &[String]) -> std::io::Result<()> {
     if prompt.contains("Deliver this approved message") {
         return deliver(&mut out, &prompt, args);
     }
+    if prompt.contains("messageFormat `MINIMAL`") {
+        return read_message(&mut out, &prompt);
+    }
     let a = if args.windows(2).any(|w| w[0] == "--tools" && w[1].is_empty()) {
         triage(&prompt)
     } else {
@@ -330,6 +335,39 @@ fn claude_stream(out: &mut impl Write, a: &Answer) -> std::io::Result<()> {
     )
 }
 
+/// Hangar checking where a reply goes: the demo's mailbox has one message a
+/// run replies to (the SubDAG thread); any other id is not there.
+fn read_message(out: &mut impl Write, prompt: &str) -> std::io::Result<()> {
+    let tool = prompt.split("Call `").nth(1).and_then(|r| r.split('`').next()).unwrap_or("unknown");
+    let id = prompt.split("messageId `").nth(1).and_then(|r| r.split('`').next()).unwrap_or_default();
+    emit(
+        out,
+        json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "read-1", "name": tool, "input": { "messageId": id, "messageFormat": "MINIMAL" } }] } }),
+    )?;
+    let found = id == DEMO_MESSAGE;
+    let content = if found {
+        json!({ "id": id, "threadId": "demo-thread-subdag", "subject": "[DISCUSS] Deprecate the SubDAG compatibility layer",
+                "sender": "Author <author@example.org>", "toRecipients": ["dev@lumen.example.org"],
+                "date": (chrono::Utc::now() - chrono::Duration::hours(3)).to_rfc3339(),
+                "viewUrl": "https://mail.google.com/mail/#all/demo-thread-subdag", "snippet": "(offline demo)" })
+        .to_string()
+    } else {
+        "Requested entity was not found.".to_string()
+    };
+    emit(
+        out,
+        json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "read-1", "is_error": !found, "content": content }] } }),
+    )?;
+    emit(
+        out,
+        json!({ "type": "result", "subtype": "success", "is_error": false, "num_turns": 2, "result": "done", "total_cost_usd": 0.001,
+            "structured_output": { "summary": "done" } }),
+    )
+}
+
+/// The demo mailbox's one message a run replies to by id.
+const DEMO_MESSAGE: &str = "demo-msg-subdag";
+
 /// "Deliver this approved message": call the named tool once with the
 /// approved text, asking Hangar's approver first when the delivery names one,
 /// as Claude Code does for a tool that needs approval. The approver's own
@@ -347,9 +385,11 @@ fn deliver(out: &mut impl Write, prompt: &str, args: &[String]) -> std::io::Resu
         let value = r.split("-----\n").nth(1)?.split("\n-----").next()?;
         Some((field.to_string(), value.to_string()))
     });
+    // The message the run named, when the prompt pins one.
+    let message = prompt.split("It replies to message `").nth(1).and_then(|r| r.split('`').next()).unwrap_or("demo-thread-1");
     let mut input = match &html {
-        Some((field, value)) => json!({ "messageId": "demo-thread-1", field.as_str(): value }),
-        None => json!({ "messageId": "demo-thread-1", "body": body }),
+        Some((field, value)) => json!({ "messageId": message, field.as_str(): value }),
+        None => json!({ "messageId": message, "body": body }),
     };
     // As told: when the action's contract names recipients, pass them as `to`.
     if let Some(to) = prompt.lines().find_map(|l| l.strip_prefix("Pass `to` explicitly, exactly: ")) {

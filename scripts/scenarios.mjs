@@ -401,6 +401,15 @@ own-mail:
   html: htmlBody
   instructions: Send a new message to ["${PERSONAL}"] (no cc or bcc) with the Subject as given, includeSignature false.
   undo_secs: 3
+own-reply:
+  name: Reply to my own test mail
+  type: agent
+  connector: gmail
+  send: mcp__claude_ai_Gmail__reply
+  verify: mcp__claude_ai_Gmail__get_message
+  html: htmlBody
+  instructions: Reply in the thread, includeSignature false.
+  undo_secs: 3
 `);
   mkdirSync(join(home, "automations/mail-test"), { recursive: true });
   writeFileSync(join(home, "automations/mail-test/automation.yaml"), `name: Mail test
@@ -438,6 +447,37 @@ JSON
     const calls = (transcript.match(/"name":"mcp__claude_ai_Gmail__send_message"/g) || []).length;
     check(calls === 1, "the transcript shows one send call", calls);
     console.log(`    S10 outcome: ${done.outcome}`);
+
+    // A reply to that message, named by id: Hangar reads it itself first, then the delivery has no tools to read mail.
+    const sent = /\b([0-9a-f]{16})\b/.exec(done.outcome || "")?.[1];
+    check(!!sent, "the sent message's id is in the outcome", done.outcome);
+    mkdirSync(join(home, "automations/reply-test"), { recursive: true });
+    writeFileSync(join(home, "automations/reply-test/automation.yaml"), `name: Reply test
+description: Replies to the scenario's own test mail, by its id.
+trigger: { type: manual }
+executor: { type: command, command: [sh, ./run.sh] }
+lifecycle: single
+permissions: { default: approve }
+`);
+    writeFileSync(join(home, "automations/reply-test/run.sh"), `#!/bin/sh
+cat > "$HANGAR_RUN_DIR/result.json" <<'JSON'
+{ "summary": "one reply", "outcome": "ok",
+  "drafts": [ { "action": "own-reply", "subject": "Re: Hangar scenario 10 (end to end)", "body": "Scenario 10, part 2: a reply to the message above, by its id. Hangar read the message itself before this could be sent.",
+    "delivery": { "message_id": "${sent}", "to": ["${PERSONAL}"] } } ] }
+JSON
+`);
+    await s.api("POST", "/reload", null);
+    const run2 = await s.api("POST", "/automations/reply-test/runs", {});
+    await runDone(s, run2.json.id);
+    const r = await s.until(async () => { const x = (await s.get("/drafts?limit=50")).find((y) => y.action === "own-reply"); return x && (x.status !== "pending" || x.delivery?.resolved || x.delivery?.unchecked) && x; }, 180000, "Hangar's check of the message");
+    check(r.status === "pending" && r.delivery?.resolved?.subject === "Hangar scenario 10 (end to end)", "Hangar read the message it replies to (subject, sender, recipients)", JSON.stringify(r.delivery));
+    await s.api("POST", `/drafts/${r.id}/approve`, { mode: "send" });
+    const replied = await s.until(async () => { const x = (await s.get("/drafts?limit=50")).find((y) => y.id === r.id); return ["sent", "failed"].includes(x.status) && x; }, 240000, "the real reply");
+    check(replied.status === "sent", "replied through Gmail, pinned to that message", `${replied.status}: ${replied.outcome}`);
+    const att2 = readdirSync(join(home, "state/deliveries", r.id));
+    const tx2 = readFileSync(join(home, "state/deliveries", r.id, att2[0], "transcript.jsonl"), "utf8");
+    check(!/search_threads|get_thread/.test(tx2), "the reply's delivery never read mail", "");
+    console.log(`    S10 reply: ${replied.outcome}`);
   } finally { await s.kill(); rmSync(home, { recursive: true, force: true }); }
 }, { skip: PERSONAL ? "" : "set HANGAR_SCENARIO_MAIL to your own address to run it" });
 

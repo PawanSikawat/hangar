@@ -33,10 +33,13 @@ pub struct DraftView {
     via: Option<String>,
     can_send: bool,
     can_draft: bool,
+    /// Agent actions: it has tools to search mail for the thread.
+    can_search: bool,
     undo_secs: Option<u64>,
     /// The action's contract, each rule against the draft's current text.
     contract: Vec<hangar_core::contract::RuleCheck>,
-    /// Its contract refused it: it never waited for a decision.
+    /// Hangar refused it (its contract, or where it goes): it never waited
+    /// for a decision.
     refused: bool,
 }
 
@@ -50,15 +53,17 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiRe
     for d in drafts {
         let run_title = e.store().get_run(&d.run_id).await.ok().map(|r| r.title);
         let action = reg.actions.get(&d.action);
-        let (via, can_send, can_draft, undo_secs) = match action.map(|a| &a.kind) {
-            Some(ActionKind::Agent { connector, send, draft, undo_secs, .. }) => (
+        let (via, can_send, can_draft, can_search, undo_secs) = match action.map(|a| &a.kind) {
+            Some(ActionKind::Agent { connector, send, draft, find, undo_secs, .. }) => (
                 Some(reg.connectors.get(connector).map_or_else(|| connector.clone(), |c| c.name.clone())),
                 send.is_some(),
                 draft.is_some(),
+                !find.is_empty(),
                 Some(*undo_secs),
             ),
-            _ => (None, true, false, None),
+            _ => (None, true, false, false, None),
         };
+        let named: Vec<String> = d.delivery.iter().flat_map(|x| x.to.iter().chain(&x.cc)).cloned().collect();
         let contract = action
             .and_then(|a| a.contract.as_ref())
             .map(|c| {
@@ -67,18 +72,20 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiRe
                     target: d.target.as_deref(),
                     subject: d.subject.as_deref(),
                     body: &d.body,
+                    recipients: &named,
                 })
             })
             .unwrap_or_default();
         out.push(DraftView {
             contract,
-            refused: hangar_engine::drafts::refused_by_contract(d.outcome.as_deref()),
+            refused: hangar_engine::drafts::refused_by_hangar(d.outcome.as_deref()),
             run_title,
             action_name: action.map(|a| a.name.clone()),
             action_kind: action.map(|a| crate::views::action_kind(&a.kind)),
             via,
             can_send,
             can_draft,
+            can_search,
             undo_secs,
             draft: d,
         });

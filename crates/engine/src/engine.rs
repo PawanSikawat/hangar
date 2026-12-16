@@ -304,6 +304,10 @@ impl Engine {
         if restored > 0 {
             tracing::warn!("{restored} draft(s) were in their undo window when Hangar stopped; they are back in the Inbox, unsent");
         }
+        let checks = self.resume_delivery_checks().await;
+        if checks > 0 {
+            tracing::info!("checking where {checks} draft(s) go again; a stop interrupted it");
+        }
         let tidied = self.tidy_pending_drafts().await;
         if tidied > 0 {
             tracing::info!("{tidied} older duplicate draft(s) marked superseded");

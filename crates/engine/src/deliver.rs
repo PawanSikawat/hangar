@@ -67,7 +67,7 @@ impl From<String> for Delivered {
 }
 
 /// The full text of `tool`'s first successful result.
-fn tool_output(transcript: &str, tool: &str) -> Option<String> {
+pub(crate) fn tool_output(transcript: &str, tool: &str) -> Option<String> {
     let mut ids = Vec::new();
     for line in transcript.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
@@ -237,7 +237,7 @@ pub fn claude_ai_tool(tool: &str) -> Option<&str> {
 }
 
 /// How many times `tool` was called in a transcript, and the first error it returned.
-fn tool_calls(transcript: &str, tool: &str) -> (usize, Option<String>, Option<String>) {
+pub(crate) fn tool_calls(transcript: &str, tool: &str) -> (usize, Option<String>, Option<String>) {
     let mut ids = Vec::new();
     let (mut error, mut output) = (None, None);
     for line in transcript.lines() {
@@ -271,7 +271,15 @@ fn tool_calls(transcript: &str, tool: &str) -> (usize, Option<String>, Option<St
 
 fn prompt(a: &AgentAction<'_>, d: &Draft, tool: &str, mode: Deliver, html: Option<&crate::approver::HtmlBody>, to: &[String]) -> String {
     let what = if mode == Deliver::Send { "send it" } else { "create it as a draft (do not send)" };
-    let find = if a.find.is_empty() {
+    let pinned = d.delivery.as_ref().filter(|x| x.pinned());
+    let find = if let Some(x) = pinned {
+        let thread = x.thread_id.as_deref().map(|t| format!(" in thread `{t}`")).unwrap_or_default();
+        let cc = if x.cc.is_empty() { String::new() } else { format!(", and `cc` exactly: {}", x.cc.join(", ")) };
+        format!(
+            " It replies to message `{}`{thread}: pass that id (and the thread id, where the tool takes one) to `{tool}` exactly as given{cc}. Do not search: you have no tools to read mail.",
+            x.message_id.as_deref().unwrap_or_default()
+        )
+    } else if a.find.is_empty() {
         String::new()
     } else {
         format!(" Use {} only to find where it goes.", a.find.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(", "))
@@ -329,7 +337,11 @@ impl Engine {
         std::fs::create_dir_all(&ws).map_err(|e| Failure::nothing_sent(format!("cannot prepare the delivery folder: {e}")))?;
         // Reading back only makes sense for something sent.
         let verify = a.verify.filter(|_| mode == Deliver::Send);
-        let reads: Vec<String> = a.find.iter().cloned().chain(verify.map(String::from)).collect();
+        // A reply to the message the run named (and Hangar checked) gets no
+        // tools to read mail: it never sees the thread.
+        let pinned = d.delivery.clone().filter(|x| x.pinned());
+        let find: &[String] = if pinned.is_some() { &[] } else { a.find };
+        let reads: Vec<String> = find.iter().cloned().chain(verify.map(String::from)).collect();
         // Only the reads are pre-allowed. The outward tool has no rule, so every
         // call to it asks the approver, whatever the connector's own setting.
         let mut grants = Grants::default();
@@ -351,7 +363,19 @@ impl Engine {
                 contract_to.join(", ")
             )));
         }
-        let pinned: Vec<String> = if contract_to.is_empty() { vec![] } else { recipients.clone() };
+        // Named by the run and checked by Hangar: exactly those people.
+        // A new message to people the run named: exactly those.
+        let named_to = d.delivery.clone().filter(|x| !x.pinned() && !x.to.is_empty());
+        let (recipients, cc, ids) = match pinned.as_ref().or(named_to.as_ref()) {
+            Some(x) => (
+                x.to.clone(),
+                x.cc.clone(),
+                x.message_id.clone().map(|m| crate::approver::PinnedIds { message_id: m, thread_id: x.thread_id.clone() }),
+            ),
+            None => (recipients, vec![], None),
+        };
+        let named = pinned.is_some() || named_to.is_some();
+        let pass_to: Vec<String> = if contract_to.is_empty() && !named { vec![] } else { recipients.clone() };
         let approved = crate::approver::Expect {
             tool: tool.to_string(),
             body: d.body.clone(),
@@ -359,7 +383,9 @@ impl Engine {
             html: html.clone(),
             recipients,
             subject: d.subject.clone(),
-            require_recipients: !contract_to.is_empty(),
+            require_recipients: !contract_to.is_empty() || named,
+            ids,
+            cc,
         };
         std::fs::write(&expect, serde_json::to_vec(&approved).unwrap_or_default())
             .map_err(|e| Failure::nothing_sent(format!("cannot record what was approved: {e}")))?;
@@ -368,7 +394,7 @@ impl Engine {
             run_id: format!("deliver-{}", d.id),
             workdir: ws,
             run_dir: dir.clone(),
-            prompt: prompt(a, d, tool, mode, html.as_ref(), &pinned),
+            prompt: prompt(a, d, tool, mode, html.as_ref(), &pass_to),
             system_prompt: "You deliver one message that a person has already approved, exactly as written. You never change the text and never send anything else.".into(),
             grants,
             schema: json!({ "type": "object", "required": ["delivered", "reference", "error"], "additionalProperties": false,

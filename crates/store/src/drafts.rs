@@ -15,7 +15,7 @@ pub struct DraftFilter {
     pub limit: Option<usize>,
 }
 
-const COLUMNS: &str = "id, run_id, automation_id, action, target, subject, body, rationale, policy, status, outcome, created_at, decided_at, send_at, nothing_sent, changed";
+const COLUMNS: &str = "id, run_id, automation_id, action, target, subject, body, rationale, policy, status, outcome, created_at, decided_at, send_at, nothing_sent, changed, delivery";
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<Draft> {
     Ok(Draft {
@@ -35,6 +35,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Draft> {
         send_at: r.get("send_at")?,
         nothing_sent: r.get("nothing_sent")?,
         changed: r.get::<_, Option<String>>("changed")?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+        delivery: r.get::<_, Option<String>>("delivery")?.and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -43,7 +44,7 @@ impl Store {
         self.call(move |c| {
             c.execute(
                 &format!(
-                    "INSERT INTO drafts ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                    "INSERT INTO drafts ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                      ON CONFLICT(id) DO UPDATE SET target = excluded.target, subject = excluded.subject,
                        body = excluded.body, status = excluded.status, outcome = excluded.outcome,
                        decided_at = excluded.decided_at, send_at = excluded.send_at, nothing_sent = excluded.nothing_sent, changed = excluded.changed"
@@ -64,9 +65,21 @@ impl Store {
                     d.decided_at,
                     d.send_at,
                     d.nothing_sent,
-                    (!d.changed.is_empty()).then(|| serde_json::to_string(&d.changed).unwrap_or_default())
+                    (!d.changed.is_empty()).then(|| serde_json::to_string(&d.changed).unwrap_or_default()),
+                    d.delivery.as_ref().map(|x| serde_json::to_string(x).unwrap_or_default())
                 ],
             )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Record what Hangar read about where a draft goes. The only writer of
+    /// `delivery` after the draft is proposed: `update_draft` never touches it.
+    pub async fn set_delivery(&self, id: &str, delivery: &hangar_core::model::DeliveryTarget) -> Result<()> {
+        let (id, json) = (id.to_string(), serde_json::to_string(delivery).unwrap_or_default());
+        self.call(move |c| {
+            c.execute("UPDATE drafts SET delivery = ?1 WHERE id = ?2", params![json, id])?;
             Ok(())
         })
         .await

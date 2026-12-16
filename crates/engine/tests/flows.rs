@@ -890,7 +890,7 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
         write(
             r,
             "actions.yaml",
-            "reply:\n  name: Reply on the list\n  type: agent\n  connector: gmail\n  find: [mcp__g__search]\n  send: mcp__g__reply\n  verify: mcp__g__get\n  draft: mcp__g__draft\n  undo_secs: 1\nonly-draft:\n  name: Draft only\n  type: agent\n  connector: gmail\n  draft: mcp__g__draft\nlog:\n  name: Log\n  type: command\n  command: [sh, -c, 'cat > /dev/null; echo ok']\n  stdin: body\n",
+            "reply:\n  name: Reply on the list\n  type: agent\n  connector: gmail\n  find: [mcp__g__search]\n  send: mcp__g__reply\n  verify: mcp__g__get\n  draft: mcp__g__draft\n  undo_secs: 1\nonly-draft:\n  name: Draft only\n  type: agent\n  connector: gmail\n  find: [mcp__g__search]\n  draft: mcp__g__draft\nlog:\n  name: Log\n  type: command\n  command: [sh, -c, 'cat > /dev/null; echo ok']\n  stdin: body\n",
         );
         write(
             r,
@@ -933,7 +933,9 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
             html: None,
             recipients: vec![],
             subject: Some("Re: [VOTE] 1.0".into()),
-            require_recipients: false
+            require_recipients: false,
+            ids: None,
+            cc: vec![]
         }
     );
 
@@ -1151,11 +1153,11 @@ async fn contracts_refuse_drafts_at_every_checkpoint_whatever_the_policy() {
 async fn a_contract_tightened_during_the_undo_window_stops_the_send_and_pins_recipients() {
     let actions = |contract: &str| {
         format!(
-            "reply:\n  name: Reply\n  type: agent\n  connector: gmail\n  send: mcp__g__reply\n  undo_secs: 60\n  instructions: Reply on the thread to dev@example.org.\n  contract: {contract}\n"
+            "reply:\n  name: Reply\n  type: agent\n  connector: gmail\n  find: [mcp__g__search]\n  send: mcp__g__reply\n  undo_secs: 60\n  instructions: Reply on the thread to dev@example.org.\n  contract: {contract}\n"
         )
     };
     let h = harness(|r| {
-        write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    write: [mcp__g__reply]\n");
+        write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search]\n    write: [mcp__g__reply]\n");
         write(r, "actions.yaml", &actions("{ to: [dev@example.org] }"));
         write(
             r,
@@ -1206,4 +1208,143 @@ async fn a_contract_tightened_during_the_undo_window_stops_the_send_and_pins_rec
     e.send_now(&d.id).await.expect("claims");
     let done = e.store().get_draft(&d.id).await.expect("draft");
     assert!(done.outcome.as_deref().is_some_and(|o| o.contains("nobody it may go to")), "{:?}", done.outcome);
+}
+
+#[tokio::test]
+async fn a_reply_to_a_named_message_is_checked_by_hangar_and_delivered_without_reading_mail() {
+    let h = harness(|r| {
+        write(
+            r,
+            "connectors.yaml",
+            "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search, mcp__g__get]\n    write: [mcp__g__reply]\n",
+        );
+        write(
+            r,
+            "actions.yaml",
+            "reply:\n  name: Reply\n  type: agent\n  connector: gmail\n  find: [mcp__g__search]\n  send: mcp__g__reply\n  verify: mcp__g__get\n  undo_secs: 60\n",
+        );
+        write(
+            r,
+            "automations/vote/automation.yaml",
+            "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\n",
+        );
+    });
+    let e = &h.engine;
+    let message = |to: &str| {
+        json!({ "id": "m1", "threadId": "t1", "subject": "[VOTE] 1.0", "sender": "RM <rm@example.org>", "toRecipients": [to], "viewUrl": "https://mail.example.org/m1" })
+            .to_string()
+    };
+    // Run, then Hangar's own read of the named message (the run's transcript comes first).
+    let propose = |rc: &str, delivery: serde_json::Value, read: Vec<String>| {
+        h.exec.push_transcript(vec![]);
+        h.exec.push_transcript(read);
+        h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "subject": "Re: [VOTE] 1.0", "body": format!("+1 {rc}"), "delivery": delivery }] }));
+        let rc = rc.to_string();
+        async move {
+            let run = settle(e, &e.start_run("vote", StartRun::manual(inputs(&rc))).await.expect("starts").id).await;
+            let id = e.store().list_drafts(DraftFilter { run_id: Some(run.id), ..Default::default() }).await.expect("drafts").remove(0).id;
+            for _ in 0..100 {
+                let d = e.store().get_draft(&id).await.expect("draft");
+                let checking = d.delivery.as_ref().is_some_and(|x| x.checking());
+                if (d.status == DraftStatus::Pending && !checking) || (d.status != DraftStatus::Pending && d.outcome.is_some()) {
+                    return d;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("never checked: {:?}", e.store().get_draft(&id).await.expect("draft"));
+        }
+    };
+
+    // Named and checked: what Hangar read is kept for the Inbox.
+    let d =
+        propose("1", json!({ "message_id": "m1", "to": ["dev@example.org"] }), called("mcp__g__get", &message("dev@example.org"), false))
+            .await;
+    assert_eq!(d.status, DraftStatus::Pending);
+    let x = d.delivery.clone().expect("delivery");
+    let read = x.resolved.clone().expect("read by Hangar");
+    assert_eq!(
+        (read.subject.as_str(), x.thread_id.as_deref(), read.url.as_deref()),
+        ("[VOTE] 1.0", Some("t1"), Some("https://mail.example.org/m1"))
+    );
+    let check = h.exec.requests().pop().expect("the check");
+    assert_eq!(check.grants.connector_tools, ["mcp__g__get".to_string()].into(), "only the read tool");
+    assert!(check.prompt.contains("messageId `m1`") && check.prompt.contains("MINIMAL"));
+
+    // Delivered with no tools to read mail, pinned to that message and those people.
+    e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sending");
+    h.exec.push_transcript(vec![]);
+    e.send_now(&d.id).await.expect("sends now");
+    let req = h.exec.requests().pop().expect("the delivery");
+    assert_eq!(req.grants.connector_tools, ["mcp__g__get".to_string()].into(), "no find tools: only the read-back of what it sent");
+    assert!(req.prompt.contains("It replies to message `m1` in thread `t1`") && req.prompt.contains("Do not search"), "{}", req.prompt);
+    let expect: hangar_engine::approver::Expect =
+        serde_json::from_slice(&std::fs::read(&req.approver.expect("approver").expect).expect("expect.json")).expect("json");
+    assert_eq!(expect.ids, Some(hangar_engine::approver::PinnedIds { message_id: "m1".into(), thread_id: Some("t1".into()) }));
+    assert_eq!((expect.recipients, expect.require_recipients), (vec!["dev@example.org".to_string()], true));
+
+    // A recipient who is not on that message: refused, from what Hangar read.
+    let d =
+        propose("2", json!({ "message_id": "m1", "to": ["x@evil.example"] }), called("mcp__g__get", &message("dev@example.org"), false))
+            .await;
+    assert_eq!(d.status, DraftStatus::Rejected);
+    assert!(d.outcome.as_deref().is_some_and(|o| o.contains("x@evil.example, who is not on the message")), "{:?}", d.outcome);
+
+    // A message the outbox does not have: refused.
+    let d = propose(
+        "3",
+        json!({ "message_id": "m9", "to": ["dev@example.org"] }),
+        called("mcp__g__get", "Requested entity was not found.", true),
+    )
+    .await;
+    assert!(d.outcome.as_deref().is_some_and(|o| o.contains("which Gmail does not have")), "{:?}", d.outcome);
+
+    // Invalid details are refused at once; nothing is read.
+    h.exec.push_transcript(vec![]);
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "body": "+1 4", "delivery": { "message_id": "m1" } }] }));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("4"))).await.expect("starts").id).await;
+    let d = e.store().list_drafts(DraftFilter { run_id: Some(run.id), ..Default::default() }).await.expect("drafts").remove(0);
+    assert!(d.outcome.as_deref().is_some_and(|o| o.contains("not who it goes to")), "{:?}", d.outcome);
+
+    // While it is being checked, it cannot be sent, and its target is fixed.
+    let d =
+        propose("5", json!({ "message_id": "m1", "to": ["dev@example.org"] }), called("mcp__g__get", &message("dev@example.org"), false))
+            .await;
+    let mut checking = d.delivery.clone().expect("delivery");
+    checking.resolved = None;
+    checking.unchecked = None;
+    e.store().set_delivery(&d.id, &checking).await.expect("set");
+    assert!(matches!(e.decide_draft(&d.id, Default::default(), Deliver::Send).await, Err(EngineError::Conflict(_))));
+    let mut x = checking;
+    x.unchecked = Some("connector down".into());
+    e.store().set_delivery(&d.id, &x).await.expect("set");
+    let edit = hangar_engine::drafts::DraftEdit { target: Some("another thread".into()), ..Default::default() };
+    assert!(matches!(e.decide_draft(&d.id, edit, Deliver::Send).await, Err(EngineError::Invalid(m)) if m.contains("target is fixed")));
+}
+
+#[tokio::test]
+async fn a_new_message_needs_no_ids_and_goes_only_to_the_people_named() {
+    let h = harness(|r| {
+        write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    write: [mcp__g__send]\n");
+        write(r, "actions.yaml", "mail:\n  name: Mail\n  type: agent\n  connector: gmail\n  send: mcp__g__send\n  undo_secs: 60\n");
+        write(
+            r,
+            "automations/vote/automation.yaml",
+            "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\n",
+        );
+    });
+    let e = &h.engine;
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "mail", "subject": "Hello", "body": "hi", "delivery": { "to": ["Me <me@example.org>"] } }] }));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    let d = e.store().list_drafts(DraftFilter { run_id: Some(run.id), ..Default::default() }).await.expect("drafts").remove(0);
+    assert_eq!(d.status, DraftStatus::Pending, "no message to reply to, no search: a new message");
+    assert_eq!(d.delivery.as_ref().map(|x| x.to.clone()), Some(vec!["me@example.org".to_string()]));
+    e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sending");
+    h.exec.push_transcript(vec![]);
+    e.send_now(&d.id).await.expect("sends now");
+    let req = h.exec.requests().pop().expect("the delivery");
+    assert!(req.grants.connector_tools.is_empty(), "nothing to read");
+    assert!(req.prompt.contains("Pass `to` explicitly, exactly: me@example.org."), "{}", req.prompt);
+    let expect: hangar_engine::approver::Expect =
+        serde_json::from_slice(&std::fs::read(&req.approver.expect("approver").expect).expect("expect.json")).expect("json");
+    assert_eq!((expect.recipients, expect.require_recipients, expect.ids), (vec!["me@example.org".to_string()], true, None));
 }

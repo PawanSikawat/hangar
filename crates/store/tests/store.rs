@@ -172,6 +172,7 @@ async fn drafts_are_decided_exactly_once() {
         send_at: None,
         nothing_sent: false,
         changed: vec![],
+        delivery: None,
     };
     s.save_draft(d.clone()).await.expect("save");
     assert!(s.transition_draft(&d.id, DraftStatus::Pending, DraftStatus::Approved).await.expect("first"));
@@ -187,8 +188,15 @@ async fn drafts_are_decided_exactly_once() {
     assert!(!s.update_draft(edited.clone(), DraftStatus::Sending).await.expect("update"), "it is approved, not sending");
     assert_eq!(s.get_draft(&d.id).await.expect("get").body, d.body);
     edited.status = DraftStatus::Sent;
-    assert!(s.update_draft(edited, DraftStatus::Approved).await.expect("update"));
+    assert!(s.update_draft(edited.clone(), DraftStatus::Approved).await.expect("update"));
     assert_eq!(s.get_draft(&d.id).await.expect("get").status, DraftStatus::Sent);
+
+    // Where it goes is written only by set_delivery, never by update_draft.
+    let target = DeliveryTarget { message_id: Some("m1".into()), to: vec!["dev@example.org".into()], ..Default::default() };
+    s.set_delivery(&d.id, &target).await.expect("set");
+    edited.delivery = Some(DeliveryTarget { message_id: Some("other".into()), ..Default::default() });
+    s.update_draft(edited, DraftStatus::Sent).await.expect("update");
+    assert_eq!(s.get_draft(&d.id).await.expect("get").delivery, Some(target));
 }
 
 #[tokio::test]

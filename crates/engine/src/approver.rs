@@ -63,6 +63,34 @@ pub struct Expect {
     /// checked).
     #[serde(default)]
     pub require_recipients: bool,
+    /// The message (and thread) the run named and Hangar checked: every id
+    /// field of the call must be exactly these, and one must be there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ids: Option<PinnedIds>,
+    /// With `ids`: the only addresses allowed in `cc` (`to` fields use
+    /// `recipients`; `bcc` none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cc: Vec<String>,
+}
+
+/// The message a reply must go to.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PinnedIds {
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+}
+
+/// What an id field of a call names: a thread, a message, or neither.
+fn id_kind(field: &str) -> Option<&'static str> {
+    let n = field.to_ascii_lowercase().replace('_', "");
+    if n.contains("threadid") {
+        Some("thread")
+    } else if n.contains("messageid") || n == "inreplyto" || n == "references" {
+        Some("message")
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -115,6 +143,26 @@ pub fn decide(e: &Expect, already: usize, tool_name: &str, input: &Value) -> Dec
     if fields.get("replyAll").is_some_and(|v| v == &json!(true)) {
         return Decision::Deny("it replies to everyone on the thread (replyAll), not only the addresses you saw".into());
     }
+    if let Some(ids) = &e.ids {
+        let mut pinned = 0;
+        for (k, v) in fields {
+            let Some(kind) = id_kind(k) else { continue };
+            let Some(v) = v.as_str().filter(|v| !v.is_empty()) else {
+                if v.is_null() {
+                    continue;
+                }
+                return Decision::Deny(format!("its {k} is not one id"));
+            };
+            let want = if kind == "thread" { ids.thread_id.as_deref() } else { Some(ids.message_id.as_str()) };
+            if want != Some(v) {
+                return Decision::Deny(format!("its {k} names another {kind} ({v}) than the one you approved replying to"));
+            }
+            pinned += 1;
+        }
+        if pinned == 0 {
+            return Decision::Deny("it does not name the message you approved replying to, so it would start a new thread".into());
+        }
+    }
     let mut named = 0;
     for k in RECIPIENT_FIELDS {
         let Some(value) = fields.get(*k) else { continue };
@@ -137,7 +185,12 @@ pub fn decide(e: &Expect, already: usize, tool_name: &str, input: &Value) -> Dec
             let Some(address) = hangar_core::names::parse_address(v) else {
                 return Decision::Deny(format!("its {k} has `{v}`, which is not a plain address"));
             };
-            if !e.recipients.contains(&address) {
+            let allowed = match (e.ids.is_some(), *k) {
+                (true, "cc") => &e.cc,
+                (true, "bcc") => return Decision::Deny(format!("it adds {address} as bcc, which nobody approved")),
+                _ => &e.recipients,
+            };
+            if !allowed.contains(&address) {
                 return Decision::Deny(format!(
                     "it sends to {address} ({k}), which is not in the target, instructions or contract you approved"
                 ));
@@ -267,6 +320,8 @@ mod tests {
             recipients: vec!["dev@example.org".into()],
             subject: None,
             require_recipients: false,
+            ids: None,
+            cc: vec![],
         };
         assert_eq!(decide(&e, 1, "mcp__g__search", &json!({ "q": "x" })), Decision::Allow, "finding the thread is always fine");
         let ok = json!({ "messageId": "m1", "to": ["dev@example.org"], "body": "+1 (non-binding)\r\n\r\nSam\n" });
@@ -286,6 +341,42 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_reply_goes_to_that_message_and_those_people_only() {
+        let e = Expect {
+            tool: "mcp__g__send".into(),
+            body: "hi".into(),
+            find: vec![],
+            html: None,
+            recipients: vec!["dev@example.org".into()],
+            subject: None,
+            require_recipients: true,
+            ids: Some(PinnedIds { message_id: "m1".into(), thread_id: Some("t1".into()) }),
+            cc: vec!["me@example.org".into()],
+        };
+        let call = |extra: Value| {
+            let mut c = json!({ "body": "hi", "to": ["dev@example.org"] });
+            c.as_object_mut().expect("object").extend(extra.as_object().cloned().unwrap_or_default());
+            decide(&e, 0, "mcp__g__send", &c)
+        };
+        assert_eq!(call(json!({ "messageId": "m1" })), Decision::Allow);
+        assert_eq!(call(json!({ "replyToMessageId": "m1", "replyThreadId": "t1", "cc": "me@example.org" })), Decision::Allow);
+        for (bad, why) in [
+            (json!({ "replyThreadId": "t9", "replyToMessageId": "m1" }), "another thread"),
+            (json!({ "messageId": "m2" }), "another message"),
+            (json!({ "messageId": "M1" }), "another message"),
+            (json!({}), "new thread"),
+            (json!({ "messageId": "m1", "cc": "dev@example.org, x@example.org" }), "dev@example.org"),
+            (json!({ "messageId": "m1", "bcc": "me@example.org" }), "bcc"),
+            (json!({ "messageId": "m1", "to": "me@example.org" }), "me@example.org"),
+        ] {
+            match call(bad.clone()) {
+                Decision::Deny(r) => assert!(r.contains(why), "{bad}: {r}"),
+                Decision::Allow => panic!("allowed {bad}"),
+            }
+        }
+    }
+
+    #[test]
     fn whole_thread_stored_drafts_strange_recipients_and_subjects_are_refused() {
         let e = Expect {
             tool: "mcp__g__send".into(),
@@ -295,6 +386,8 @@ mod tests {
             recipients: vec!["dev@example.org".into()],
             subject: Some("Re: [VOTE] 1.0".into()),
             require_recipients: true,
+            ids: None,
+            cc: vec![],
         };
         let deny = |call: Value, why: &str| match decide(&e, 0, "mcp__g__send", &call) {
             Decision::Deny(r) => assert!(r.contains(why), "{r}"),
@@ -326,6 +419,8 @@ mod tests {
             recipients: vec![],
             subject: None,
             require_recipients: false,
+            ids: None,
+            cc: vec![],
         };
         assert_eq!(decide(&e, 0, "mcp__g__reply", &json!({ "messageId": "m", "htmlBody": html })), Decision::Allow);
         let other = json!({ "messageId": "m", "htmlBody": "<div>+1, see <a href=\"https://evil.example\">https://github.com/x/y/issues/1</a></div>" });
@@ -354,6 +449,8 @@ mod tests {
                 html: None,
                 subject: None,
                 require_recipients: false,
+                ids: None,
+                cc: vec![],
                 recipients: vec![],
             })
             .expect("json"),

@@ -17,6 +17,7 @@
 | Descriptions (who wrote them, writing missing ones) and the catalog | `crates/engine/src/describe.rs`, `catalog.rs`; records in `crates/store/src/descriptions.rs` |
 | Delivering an approved draft through an agent action (Send, Create draft, Undo window) | `crates/engine/src/deliver.rs`, `drafts.rs` (`decide_draft`, `send_now`, `undo_send`, `reopen_draft`, `sent_by_hand`, `restore_sending_drafts`); Hangar answering the delivery's permission prompts in `approver.rs` (`hangar approve-mcp`) |
 | Action contracts (what any draft for an action may contain), name and address rules | `crates/core/src/contract.rs`, `crates/core/src/names.rs`; checked in `runner.rs` (ingest), `drafts.rs` (`decide_draft`, `carry_out`, `contract_violations`) and `approver.rs` |
+| Where an agent reply goes (the run names it, Hangar reads it before Send) | `crates/core/src/model.rs` (`DeliveryTarget`, `ResolvedMessage`), `crates/engine/src/resolve.rs`; delivery and approver pinning in `deliver.rs`, `approver.rs` |
 | Health checks | `crates/engine/src/health.rs` |
 | HTTP routes | `crates/server/src/api/mod.rs` (one module per area); view shapes in `views.rs` |
 | CLI commands | `crates/cli/src/main.rs`; the demo (`hangar test`) in `demo.rs` + `crates/cli/demo/`, its offline Claude and Codex in `fake_agent.rs`; `hangar docs`/`skills` in `docs.rs` |

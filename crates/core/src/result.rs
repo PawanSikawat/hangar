@@ -119,6 +119,37 @@ pub struct ProposedDraft {
     pub body: String,
     #[serde(default)]
     pub rationale: Option<String>,
+    /// Agent actions: the message it replies to and who it goes to.
+    #[serde(default)]
+    pub delivery: Option<ProposedDelivery>,
+}
+
+/// What a run names about where an agent action's message goes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedDelivery {
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub to: Option<Vec<String>>,
+    #[serde(default)]
+    pub cc: Option<Vec<String>>,
+}
+
+impl ProposedDelivery {
+    /// As a draft's delivery; `None` when it names nothing.
+    pub fn into_target(self) -> Option<crate::model::DeliveryTarget> {
+        let blank = |v: Option<String>| v.filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string());
+        let t = crate::model::DeliveryTarget {
+            message_id: blank(self.message_id),
+            thread_id: blank(self.thread_id),
+            to: self.to.unwrap_or_default().into_iter().filter(|s| !s.trim().is_empty()).collect(),
+            cc: self.cc.unwrap_or_default().into_iter().filter(|s| !s.trim().is_empty()).collect(),
+            ..Default::default()
+        };
+        (!t.is_empty()).then_some(t)
+    }
 }
 
 impl RunResult {
@@ -202,7 +233,17 @@ pub fn run_result_schema() -> Value {
                     "target": { "type": "string" },
                     "subject": { "type": "string" },
                     "body": { "type": "string" },
-                    "rationale": { "type": "string" }
+                    "rationale": { "type": "string" },
+                    "delivery": {
+                        "type": "object", "additionalProperties": false,
+                        "description": "For an agent action: the outbox's own id of the message this replies to (and its thread), and who it goes to. Hangar checks them before it can be sent.",
+                        "properties": {
+                            "message_id": { "type": "string" },
+                            "thread_id": { "type": "string" },
+                            "to": { "type": "array", "items": { "type": "string" } },
+                            "cc": { "type": "array", "items": { "type": "string" } }
+                        }
+                    }
                 }
             }}
         }

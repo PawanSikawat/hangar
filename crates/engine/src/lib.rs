@@ -34,6 +34,7 @@ pub mod overview;
 pub mod overview_run;
 pub mod process;
 pub mod prompt;
+pub mod resolve;
 pub mod runner;
 pub mod triggers;
 pub mod workspace;

@@ -224,7 +224,7 @@ It is checked four times: when a run proposes the draft (one that breaks it is *
 
 Placeholders: `{target}`, `{subject}`, `{body}`, `{run_id}`, `{draft_id}`. Each becomes exactly one argument, never shell text, and is filled in once (a body that contains `{target}` keeps it as written). An argument that is a whole placeholder may not start with `-`, so a draft's text is never taken as an option; the action then fails with nothing run. An approved action that fails becomes a required action item with the approved text attached.
 
-An `agent` action is delivered by Claude Code with nothing but the `find` tools and one outward tool. It names `send`, `draft` or both. In the Inbox, **Send** is the primary button when there is a `send` tool, and **Create draft** appears when there is a `draft` tool (it is the primary button when there is no `send`):
+An `agent` action is delivered by Claude Code with one outward tool, and at most the `find` tools to locate the thread. It names `send`, `draft` or both. In the Inbox, **Send** is the primary button when there is a `send` tool, and **Create draft** appears when there is a `draft` tool (it is the primary button when there is no `send`):
 
 - **Send** puts the draft in `sending` for `undo_secs`. In that window, **Undo** puts it back in the Inbox unchanged and **Send now** sends at once. After the window it is sent with the `send` tool and becomes `sent`. If Hangar stops during the window, nothing is sent: the draft is pending again at the next start.
 - **Create draft** calls the `draft` tool at once (nothing leaves) and the draft becomes `drafted`; you send it from the outbox yourself. An automation whose policy for a draft-only action is `auto` creates the draft.
@@ -237,7 +237,13 @@ Some connector tools ask for a person's approval on every call (on Claude accoun
 
 Hangar decides what happened from the delivery's transcript, never from the agent's answer: the tool must have been called exactly once, without an error. Anything else fails with the reason (not reached, refused, or called more than once, with a warning to check for duplicates) and a required action item. Each delivery attempt's transcript is kept in `state/deliveries/<draft id>/<attempt>/`. The automation's own runs never get the `send` or `draft` tool.
 
-One message has one pending draft: when a run of the same automation drafts the same action for the same target (or, without a target, the same subject) again, the older pending draft becomes `superseded` and points to the newer one, so an outdated version can never be approved.
+**Where it goes.** A run can name where an agent action's message goes in the draft's `delivery`: `to` (and `cc`), and for a reply the outbox's own `message_id` of the message it replies to (and its `thread_id`), read with the connector's tools during the run. Runs are told to.
+
+- **A reply to a named message.** Before it can be sent, Hangar reads that message itself: a short Claude Code run with only the action's `verify` tool, asking for the message by id in its smallest format (no body), and Hangar reads the tool's own answer, never the agent's. The Inbox then shows the subject, sender, date and a link, who was on that message, and who the reply goes to; Send waits the few seconds this takes. The draft is **refused** when the message does not exist, is in another thread than the run said, or when a recipient is neither on that message nor allowed by the contract. If it cannot be read (no `verify` tool, a connector error), the draft says "not checked" and you judge. The delivery then gets no tools to read mail: Hangar's approver lets the call through only with exactly those ids (`messageId`, `threadId`, `replyToMessageId`, …; one must be there) and those people (`to` within `to`, `cc` within `cc`, never `bcc`). A run naming a message must also name `to`; the target of such a draft cannot be edited.
+- **A new message** (no ids, and the action has no `find` tools): it goes only to the people named in `delivery.to`, or else in the target and `instructions`.
+- **No ids, with `find` tools**: Claude Code searches your mail to find the thread, and the Inbox says so. Remove `find` from the action to never allow that.
+
+One message has one pending draft: when a run of the same automation drafts the same action again for the same message it replies to (or the same target, or, without either, the same subject), the older pending draft becomes `superseded` and points to the newer one, so an outdated version can never be approved.
 
 ## knowledge.yaml
 
