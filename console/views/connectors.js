@@ -2,7 +2,7 @@ import { view, layout, top, html, join, head, card, tbl, pill, chip, lnk, empty,
 
 const TONE = { read: "", draft: "warn", write: "warn", destructive: "bad" };
 const CONNECTORS = [
-  { id: "github", name: "GitHub", desc: "Pull requests, issues and the API through the gh CLI.", check: "gh auth status", levels: { read: ["Bash(gh pr view *)", "Bash(gh pr diff *)", "Bash(gh api repos/*)", "Bash(gh search prs *)"], write: ["Bash(gh pr comment *)", "Bash(gh pr review *)"] }, used: ["release-vote", "pr-digest"] },
+  { id: "github", name: "GitHub", desc: "Pull requests, issues and the API through the gh CLI.", check: "gh auth status", levels: { read: ["Bash(gh pr view *)", "Bash(gh pr diff *)", "Bash(gh search prs *)"], write: ["Bash(gh pr comment *)", "Bash(gh pr review *)"] }, used: ["release-vote", "pr-digest"] },
   { id: "gmail", name: "Gmail", desc: "Your mailbox, through the claude.ai Gmail connector.", check: null, levels: { read: ["mcp__claude_ai_Gmail__search_threads", "mcp__claude_ai_Gmail__get_thread"], draft: ["mcp__claude_ai_Gmail__create_draft"], write: ["mcp__claude_ai_Gmail__send_message"] }, used: ["release-vote"] },
   { id: "slack", name: "Slack", desc: "Channels and threads through the claude.ai Slack connector.", check: null, levels: { read: ["mcp__claude_ai_Slack__slack_read_thread"] }, used: [] },
 ];

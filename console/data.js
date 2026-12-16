@@ -37,7 +37,7 @@ export const ITEMS = [
 ];
 
 export const DRAFTS = [
-  { id: "d1", status: "pending", action: "dev-list-reply", actionName: "Reply on the dev list", kind: "manual", subject: "Re: [DISCUSS] Deprecate the SubDAG compatibility layer", run: "r2", auto: "lumen-discuss", age: "2h" },
+  { id: "d1", status: "pending", action: "dev-list-reply", actionName: "Reply on the dev list", kind: "agent", via: "Gmail", canDraft: true, subject: "Re: [DISCUSS] Deprecate the SubDAG compatibility layer", run: "r2", auto: "lumen-discuss", age: "2h" },
   { id: "d2", status: "pending", action: "github-comment", actionName: "Comment on a GitHub PR", kind: "command", subject: "Comment on example/lumen#4711", run: "r2", auto: "lumen-discuss", age: "2h" },
   { id: "d3", status: "sent", action: "dev-list-reply", actionName: "Reply on the dev list", kind: "manual", subject: "Re: [VOTE] Release Lumen Providers 2026-12-10", run: "r6", auto: "release-vote", age: "4d" },
   { id: "d4", status: "failed", action: "github-comment", actionName: "Comment on a GitHub PR", kind: "command", subject: "Comment on example/lumen#58102", run: "r6", auto: "release-vote", age: "4d" },
