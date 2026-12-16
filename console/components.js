@@ -3,7 +3,9 @@
 //
 // Safety: every argument is text and is escaped, unless it is markup built by
 // `html\`…\`` or another component (a `Raw`). Write markup with `html`, never by
-// concatenating strings with data in them.
+// concatenating strings with data in them. A link (`href`, `src`) is also
+// checked: only in-app routes and http(s) URLs, never `javascript:` or `data:`
+// (`safeHref`), because link text can come from an agent or an email.
 
 /** Trusted markup. */
 export class Raw {
@@ -18,10 +20,21 @@ export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
 /** A value as markup: `Raw` passes through, arrays join, anything else is escaped. */
 export const v = (x) => (x instanceof Raw ? x.s : Array.isArray(x) ? x.map(v).join("") : x == null || x === false ? "" : esc(x));
 
-/** Tagged template: `html\`<b>${name}</b>\`` escapes `name` unless it is markup. */
+/** A link the app may follow: `#…`, `/…`, `./…`, `http(s)://…` or `mailto:`; anything else becomes `#`. */
+export function safeHref(u) {
+  const s = String(u ?? "").trim();
+  if (/^(#|\/(?!\/)|\.\/)/.test(s)) return s;
+  return /^(https?:\/\/|mailto:)/i.test(s) && !/[\s\u0000-\u001f]/.test(s) ? s : "#";
+}
+const LINK_ATTR = /\s(href|src)="$/;
+
+/** Tagged template: `html\`<b>${name}</b>\`` escapes `name` unless it is markup; links go through `safeHref`. */
 export function html(strings, ...vals) {
   let out = strings[0];
-  for (let i = 0; i < vals.length; i++) out += v(vals[i]) + strings[i + 1];
+  for (let i = 0; i < vals.length; i++) {
+    const val = LINK_ATTR.test(strings[i]) && !(vals[i] instanceof Raw) ? safeHref(vals[i]) : vals[i];
+    out += v(val) + strings[i + 1];
+  }
   return new Raw(out);
 }
 /** Join items (text or markup) with a separator (text or markup). */
@@ -30,7 +43,7 @@ export const join = (items, sep = "") => new Raw(items.filter((x) => x !== "" &&
 export function attrs(o = {}) {
   return Object.entries(o)
     .filter(([, x]) => x !== undefined && x !== null && x !== false)
-    .map(([k, x]) => (x === true ? ` ${k}` : ` ${k}="${esc(x)}"`))
+    .map(([k, x]) => (x === true ? ` ${k}` : ` ${k}="${esc(k === "href" || k === "src" ? safeHref(x) : x)}"`))
     .join("");
 }
 const cls = (...xs) => xs.filter(Boolean).join(" ");

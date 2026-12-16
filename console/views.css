@@ -54,6 +54,7 @@ button.chipbtn:hover { border-color: var(--line-strong); color: var(--text); }
 .draft-body { width: 100%; min-height: 220px; font: var(--fs)/1.6 var(--sans); padding: 12px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); color: var(--text); resize: vertical; white-space: pre-wrap; }
 .draft-body:focus { outline: none; border-color: var(--muted); }
 .draft-text { padding: 12px 16px; white-space: pre-wrap; color: var(--text-2); line-height: 1.6; }
+.alert .changes { margin: 6px 0; font-size: 12px; overflow-wrap: anywhere; }
 
 /* ---- health checks ---- */
 .checks { display: flex; flex-direction: column; }
