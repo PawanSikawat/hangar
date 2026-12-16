@@ -57,4 +57,6 @@
 
 - Tripwires on real transcripts (checked 2026-12-16, Claude Code 2.1.332 and Codex 0.176): Codex runs every command as `/bin/zsh -lc '…'` (`tripwire::unwrap_shell` reads inside it), and Claude Code agents write notes and structured results that mention the paths they tried, so only the fields that name a target (`command`, `file_path`, `path`, `url`, …; `tripwire::TARGET_KEYS`) are read for paths, never free text. A real run of each that read `state/hangar.db` and requested `127.0.0.1:7878` tripped on exactly those calls.
 
+- Claude Code `--max-budget-usd` is checked between turns: a real run capped at $0.05 stopped after 2 turns at $0.109 (checked 2026-12-16, 2.1.332). Its final `result` line still carries `total_cost_usd`; `usage` is all zeros then and the counts are under `modelUsage`. The spend ledger reads both (`budget::usage_of`).
+
 Re-check these facts when a tool changes: `hangar verify <tool>` re-runs the safety check, and for Claude Code read the `tools` list in the `init` event of `claude -p --output-format stream-json`.

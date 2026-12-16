@@ -78,12 +78,27 @@ pub fn usage_of(line: &str) -> Option<(Option<f64>, Option<u64>)> {
         return None;
     }
     let cost = v.get("total_cost_usd").and_then(Value::as_f64);
-    let tokens = v.get("tokens").and_then(Value::as_u64).or_else(|| {
+    let usage = || {
         let u = v.get("usage")?;
         let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
         let total = n("input_tokens") + n("output_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
         (total > 0).then_some(total)
-    });
+    };
+    // A run Claude stopped at its budget reports zeros in `usage` and the
+    // real counts per model (checked 2026-12-16, 2.1.332).
+    let per_model = || {
+        let total: u64 = v
+            .get("modelUsage")?
+            .as_object()?
+            .values()
+            .map(|m| {
+                let n = |k: &str| m.get(k).and_then(Value::as_u64).unwrap_or(0);
+                n("inputTokens") + n("outputTokens") + n("cacheReadInputTokens") + n("cacheCreationInputTokens")
+            })
+            .sum();
+        (total > 0).then_some(total)
+    };
+    let tokens = v.get("tokens").and_then(Value::as_u64).or_else(usage).or_else(per_model);
     Some((cost, tokens))
 }
 
@@ -367,6 +382,8 @@ mod tests {
             Some((Some(2.01), None))
         );
         assert_eq!(usage_of(r#"{"type":"result","agent":"Codex","tokens":11500}"#), Some((None, Some(11500))));
+        let stopped = r#"{"type":"result","is_error":true,"total_cost_usd":0.109,"usage":{"input_tokens":0,"output_tokens":0},"modelUsage":{"claude-opus-5-5":{"inputTokens":2,"outputTokens":76,"cacheReadInputTokens":17000,"cacheCreationInputTokens":4000}}}"#;
+        assert_eq!(usage_of(stopped), Some((Some(0.109), Some(21078))), "Claude's own per-model counts when it stopped at its budget");
         assert_eq!(usage_of(r#"{"type":"assistant"}"#), None);
         assert_eq!(usage_of("not json"), None);
         assert!(

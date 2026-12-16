@@ -230,7 +230,7 @@ Both apply. Tokens are shown but never capped, because each AI tool counts them 
 A run already going finishes. Verify safety and approved deliveries are counted but never stopped: blocking Verify safety would keep every run blocked even after a raise, and you already decided on a delivery.
 
 **Per run:**
-- **Claude Code** runs stop at the tighter of their `max_budget_usd` and `budget.per_run_usd`, and never at more than the month leaves. A re-run cannot ask for more. Claude checks its budget between turns, so one long turn can pass it a little.
+- **Claude Code** runs stop at the tighter of their `max_budget_usd` and `budget.per_run_usd`, and never at more than the month leaves. A re-run cannot ask for more. Claude checks its budget between turns, so a run can pass its cap by one turn's cost; with a very small cap that can be double the cap (a real run with $0.05 stopped at $0.11). The ledger always records what it really cost.
 - **Codex** reports tokens only when it is done, and **Antigravity** reports nothing. Their runs are bounded by `timeout_secs`, and the ledger shows their tokens or "cost unknown". Their spend never moves a USD cap. The automation page says how its tool is limited.
 
 The cost comes from the tool's own final report, also for a run that failed or stopped at its budget. A call cut off before its report (Hangar stopped, say) counts at what it reserved, its own per-run cap, until it is settled. A cap is checked and the call reserved in one step, so two calls starting together cannot both pass a cap that only one fits.
