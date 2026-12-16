@@ -3,7 +3,29 @@ import { DRAFTS, ITEMS, RUNS } from "../data.js";
 
 const tile = (label, value, sub = "", tone = "") => html`<a class="tile" href="#"><small>${label}</small><b class="${tone}">${value}</b><span>${sub}</span></a>`;
 
-function overview({ calm = false, problems = 0, first = false } = {}) {
+/** Spend this month against the home's cap (#5); `state`: "ok", "near", "reached". */
+function spendCard(state = "ok") {
+  const spent = { ok: 18.4, near: 41.2, reached: 50.6 }[state];
+  const pct = Math.min(100, Math.round((spent / 50) * 100));
+  const tone = state === "reached" ? "bad" : state === "near" ? "warn" : "";
+  const fill = state === "reached" ? "var(--bad)" : state === "near" ? "var(--warn)" : "var(--text-2)";
+  return card({
+    icon: "pulse", title: "Spend this month", aside: "December · every AI-tool call Hangar made", right: lnk("hangar.yaml budget", "#"),
+    body: html`<div class="pad stack">
+      ${state === "reached" ? alert("Budget reached: this home spent $50.60 of $50.00 this month.", "New runs, triage, descriptions and analyses wait until 1 January or until you raise budget.monthly_usd in hangar.yaml. Verify safety and approved deliveries still run.", "bad") : ""}
+      <div><b class="${tone}">$${spent.toFixed(2)}</b> <span class="muted">of $50.00 · ${pct}%</span><div class="meter"><i style="width:${pct}%;background:${fill}"></i></div><span class="muted">3.2M tokens · 4 calls with unknown cost (Codex reports tokens only) · 2 skipped by a cap</span></div>
+    </div>
+    ${tbl(["Automation", ["This month", "nw"], ["Its cap", "nw"]], [
+      ["release-vote", "$12.50", "$15.00"],
+      ["lumen-discuss", html`<span class="muted">2.9M tokens · cost unknown</span>`, "—"],
+      [html`<span class="muted">Hangar itself (triage, descriptions, analyses, Verify safety)</span>`, "$1.30", "—"],
+    ])}
+    <div class="pad muted">By tool: Claude Code $13.80 · Codex 2.9M tokens. By kind: runs $11.90 · deliveries $0.60 (never capped) · Hangar's own calls $1.30.</div>`,
+    note: "Caps are in USD per calendar month; a run already going finishes. November: $31.80 · October: $27.15.",
+  });
+}
+
+function overview({ calm = false, problems = 0, first = false, spend = "ok" } = {}) {
   top(["Work", "Overview"]);
   const { detail } = layout("canvas");
   const drafts = calm || first ? [] : DRAFTS.filter((d) => d.status === "pending");
@@ -23,6 +45,7 @@ function overview({ calm = false, problems = 0, first = false } = {}) {
       ${card({ icon: "inbox", title: "Inbox", right: lnk("open", "#"), body: drafts.length ? tbl(["Draft", "From"], drafts.map((d) => [d.subject, d.auto])) : html`<div class="empty-line">Nothing waiting for approval.</div>` })}
       ${card({ icon: "todo", title: "My next items", right: lnk("all", "#"), body: mine.length ? tbl([["Priority", "nw"], "Item", ["Due", "nw"]], mine.slice(0, 6).map((i) => [pri(i.priority), i.title, i.due ? html`<span class="${i.due.includes("late") ? "bad" : ""}">${i.due}</span>` : ""])) : html`<div class="empty-line">Nothing on your plate.</div>` })}
     </div>
+    ${first ? "" : spendCard(spend)}
     ${card({ icon: "runs", title: "Recent runs", right: lnk("all", "#"), body: runs.length ? tbl(["Status", "Run", "Automation", "Trigger", ["Started", "nw"]], runs.map((r) => [runPill(r.status), r.title, r.auto, r.trigger.replace("_", " "), `${r.age} ago`])) : html`<div class="empty-line">No runs yet.</div>` })}
     ${card({ icon: "bot", title: "Automations", body: first ? html`<div class="pad">No automations yet · ${lnk("how to add one", "#")}</div>` : html`<div class="pad">4 automations · <span class="bad">1 failing health checks</span> · ${lnk("see them", "#")}</div>` })}`);
 }
@@ -33,6 +56,8 @@ view("overview", {
     default: { label: "Things need you", covers: ["GET /overview", "drafts", "my items", "recent runs"], render: () => overview() },
     calm: { label: "Nothing urgent", badges: { inbox: 0, items: 0, runs: 0, health: 0 }, render: () => overview({ calm: true }) },
     problems: { label: "Definition problems", covers: ["problems alert"], render: () => overview({ problems: 2 }) },
+    "spend-near": { label: "Spend at 80% of the home's cap", covers: ["GET /costs", "notified once"], tall: true, render: () => overview({ spend: "near" }) },
+    "spend-reached": { label: "The home's budget is reached", covers: ["what waits and what still runs", "where to raise it"], tall: true, render: () => overview({ spend: "reached" }) },
     paused: { label: "Everything paused", paused: true, covers: ["paused banner", "Resume"], render: () => overview() },
     first: { label: "First run, empty home", badges: { inbox: 0, items: 0, runs: 0, automations: 0, health: 0 }, render: () => overview({ first: true }) },
     loading: { label: "Loading", render: () => { top(["Work", "Overview"]); layout("canvas").detail(skelCards(3)); } },
