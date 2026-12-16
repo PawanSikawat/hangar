@@ -530,6 +530,7 @@ impl Engine {
                 outcome: None,
                 created_at: now,
                 decided_at: None,
+                send_at: None,
             };
             match policy {
                 Policy::Never => {
@@ -564,7 +565,7 @@ impl Engine {
             self.inner.bus.publish("draft", Some(&d.id));
             match policy {
                 Policy::Auto => {
-                    self.carry_out(d, &run.automation_id).await;
+                    self.carry_out(d, &run.automation_id, crate::deliver::Deliver::Send).await;
                 }
                 Policy::Approve => self.notify(
                     &format!("Approval needed: {}", run.title),

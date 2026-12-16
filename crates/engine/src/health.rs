@@ -9,7 +9,7 @@
 //! | `trigger` (event) | the event source program can be found |
 //! | `capabilities.tools` | each program is on `PATH` (remedy: `brew install`) |
 //! | `capabilities.paths` | each path exists (and is writable when granted `write`) |
-//! | `capabilities.connectors` | the connector's own `check` passes; its `hosts` are granted |
+//! | `capabilities.connectors` | the connector's own `check` passes; its `hosts` are granted; a `read` grant holds no generic client that can write (`gh api`, `curl`) |
 //! | `knowledge` | sources exist and are fresh enough |
 //! | `health` | each extra command passes |
 //! | `lifecycle` | it is described (a warning when missing) |
@@ -36,6 +36,16 @@ pub const INTERPRETERS: &[&str] = &[
     "sh", "bash", "zsh", "fish", "python", "python3", "node", "deno", "bun", "ruby", "perl", "php", "lua", "uv", "uvx", "npx", "pipx",
     "java", "awk", "gawk", "sed", "xargs", "env", "make", "docker", "podman",
 ];
+
+/// Generic clients that take the HTTP method as a flag. In a `read` level they
+/// still write: `Bash(gh api -X GET *)` matches `gh api -X GET … -X POST`.
+pub const METHOD_CLIENTS: &[&str] = &["gh api", "curl", "wget", "http", "xh"];
+
+/// The generic clients a connector rule lets through, if any.
+fn method_client(rule: &str) -> Option<&'static str> {
+    let cmd = rule.strip_prefix("Bash(")?.trim_start();
+    METHOD_CLIENTS.iter().copied().find(|c| cmd == *c || cmd.strip_prefix(c).is_some_and(|r| r.starts_with([' ', ':', '*'])))
+}
 
 fn result(
     id: String,
@@ -225,6 +235,21 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str) -> HealthReport
             )),
         }
     }
+    // A read grant must not be able to write.
+    for g in r.connectors.iter().filter(|g| g.level == hangar_core::enums::AccessLevel::Read) {
+        let open: Vec<&str> = g.tools.iter().filter(|t| method_client(t).is_some()).map(String::as_str).collect();
+        if !open.is_empty() {
+            let name = g.spec.map_or(g.id, |s| s.name.as_str());
+            checks.push(result(
+                format!("connector-read:{}", g.id),
+                "connector",
+                format!("{name}: read access"),
+                CheckStatus::Warn,
+                format!("{} can also send POST and DELETE requests, so this read access can write", open.join(", ")),
+                Some(format!("In connectors.yaml, replace them in {name}'s read level with read-only subcommands (gh pr view, gh search)")),
+            ));
+        }
+    }
     // A connector's tools need its hosts; without them they fail in the sandbox.
     for g in &r.connectors {
         let Some(c) = g.spec else { continue };
@@ -366,6 +391,15 @@ fn parse_df_available_kb(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_clients_in_a_rule_are_found() {
+        assert_eq!(method_client("Bash(gh api -X GET *)"), Some("gh api"));
+        assert_eq!(method_client("Bash(curl:*)"), Some("curl"));
+        assert_eq!(method_client("Bash(gh pr view *)"), None);
+        assert_eq!(method_client("Bash(curlie *)"), None);
+        assert_eq!(method_client("mcp__x__get"), None);
+    }
     use std::fs;
 
     #[test]
@@ -387,13 +421,13 @@ mod tests {
         };
         w(
             "connectors.yaml",
-            "ok:\n  name: Ok\n  levels: { read: [a] }\n  check: { name: x, command: [\"true\"] }\nbad:\n  name: Bad\n  levels: { read: [a] }\n  check: { name: x, command: [\"false\"], remedy: Log in }\nunchecked:\n  name: Unchecked\n  levels: { read: [a] }\n  hosts: [api.example.com]\n",
+            "ok:\n  name: Ok\n  levels: { read: [a] }\n  check: { name: x, command: [\"true\"] }\nbad:\n  name: Bad\n  levels: { read: [a] }\n  check: { name: x, command: [\"false\"], remedy: Log in }\nunchecked:\n  name: Unchecked\n  levels: { read: [a] }\n  hosts: [api.example.com]\napi:\n  name: Api\n  levels: { read: [\"Bash(gh api -X GET *)\"] }\n",
         );
         w("knowledge/notes/knowledge.yaml", "name: Notes\nsources: [{ type: dir, path: /definitely/missing }]\n");
         w(
             "automations/a/automation.yaml",
             &format!(
-                "name: A\nexecutor: {{ type: command, command: [sh, -c, 'true'] }}\nknowledge: [notes]\ncapabilities:\n  tools: [sh, no-such-tool-xyz]\n  paths: {{ {}: write, /nope/nope: read }}\n  connectors: {{ ok: read, bad: read, unchecked: read }}\nhealth:\n  - {{ name: Soft, command: [\"false\"], warn_only: true }}\n",
+                "name: A\nexecutor: {{ type: command, command: [sh, -c, 'true'] }}\nknowledge: [notes]\ncapabilities:\n  tools: [sh, no-such-tool-xyz]\n  paths: {{ {}: write, /nope/nope: read }}\n  connectors: {{ ok: read, bad: read, unchecked: read, api: read }}\nhealth:\n  - {{ name: Soft, command: [\"false\"], warn_only: true }}\n",
                 work.path().display()
             ),
         );
@@ -411,6 +445,8 @@ mod tests {
         assert_eq!(status("connector:bad"), Some(CheckStatus::Fail));
         assert_eq!(status("connector:unchecked"), Some(CheckStatus::Skip));
         assert_eq!(status("connector-host:api.example.com"), Some(CheckStatus::Warn), "its host is not granted");
+        assert_eq!(status("connector-read:api"), Some(CheckStatus::Warn), "gh api can POST");
+        assert_eq!(status("connector-read:ok"), None);
         assert_eq!(status("knowledge:notes:/definitely/missing"), Some(CheckStatus::Fail));
         assert_eq!(status("custom:0"), Some(CheckStatus::Warn));
         let programs = report.checks.iter().find(|c| c.id == "programs").expect("sh is an interpreter");

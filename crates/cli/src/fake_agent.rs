@@ -284,6 +284,9 @@ pub fn run_claude(args: &[String]) -> std::io::Result<()> {
     }
     let prompt = read_prompt()?;
     let mut out = BufWriter::new(std::io::stdout().lock());
+    if prompt.contains("Deliver this approved message") {
+        return deliver(&mut out, &prompt);
+    }
     let a = if args.windows(2).any(|w| w[0] == "--tools" && w[1].is_empty()) {
         triage(&prompt)
     } else {
@@ -320,6 +323,26 @@ fn claude_stream(out: &mut impl Write, a: &Answer) -> std::io::Result<()> {
             "usage": { "input_tokens": a.turns * 2400, "output_tokens": a.turns * 180 },
             "permission_denials": a.denials.iter().map(|(t, c)| json!({ "tool_name": t, "tool_input": { "command": c } })).collect::<Vec<_>>(),
         }),
+    )
+}
+
+/// "Deliver this approved message": call the named tool once and succeed, as
+/// a real delivery through a connector would.
+fn deliver(out: &mut impl Write, prompt: &str) -> std::io::Result<()> {
+    let tool = prompt.split("call `").nth(1).and_then(|r| r.split('`').next()).unwrap_or("unknown");
+    let reference = if tool.contains("draft") { "demo-draft-1" } else { "demo-message-1" };
+    emit(
+        out,
+        json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "deliver-1", "name": tool, "input": { "body": "…" } }] } }),
+    )?;
+    emit(
+        out,
+        json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "deliver-1", "content": format!("{reference} (offline demo: nothing was sent)") }] } }),
+    )?;
+    emit(
+        out,
+        json!({ "type": "result", "subtype": "success", "is_error": false, "num_turns": 2, "result": "done", "total_cost_usd": 0.002,
+            "structured_output": { "delivered": true, "reference": format!("{reference} (offline demo: nothing was sent)"), "error": "" } }),
     )
 }
 

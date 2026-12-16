@@ -4,7 +4,9 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use hangar_core::enums::DraftStatus;
 use hangar_core::model::Draft;
+use hangar_core::spec::action::ActionKind;
 use hangar_engine::Engine;
+use hangar_engine::deliver::Deliver;
 use hangar_engine::drafts::DraftEdit;
 use hangar_store::DraftFilter;
 use serde::{Deserialize, Serialize};
@@ -26,6 +28,11 @@ pub struct DraftView {
     run_title: Option<String>,
     action_name: Option<String>,
     action_kind: Option<&'static str>,
+    /// Agent actions: the outbox it goes through, whether it can create a
+    /// draft there, and the undo window after Send.
+    via: Option<String>,
+    can_draft: bool,
+    undo_secs: Option<u64>,
 }
 
 pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiResult<Vec<DraftView>> {
@@ -38,18 +45,47 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiRe
     for d in drafts {
         let run_title = e.store().get_run(&d.run_id).await.ok().map(|r| r.title);
         let action = reg.actions.get(&d.action);
+        let (via, can_draft, undo_secs) = match action.map(|a| &a.kind) {
+            Some(ActionKind::Agent { connector, draft, undo_secs, .. }) => (
+                Some(reg.connectors.get(connector).map_or_else(|| connector.clone(), |c| c.name.clone())),
+                draft.is_some(),
+                Some(*undo_secs),
+            ),
+            _ => (None, false, None),
+        };
         out.push(DraftView {
             run_title,
             action_name: action.map(|a| a.name.clone()),
             action_kind: action.map(|a| crate::views::action_kind(&a.kind)),
+            via,
+            can_draft,
+            undo_secs,
             draft: d,
         });
     }
     Ok(Json(out))
 }
 
-pub async fn approve(State(e): State<Engine>, Path(id): Path<String>, body: Option<Json<DraftEdit>>) -> ApiResult<Draft> {
-    Ok(Json(e.approve_draft(&id, body.map(|b| b.0).unwrap_or_default()).await?))
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApproveBody {
+    body: Option<String>,
+    subject: Option<String>,
+    target: Option<String>,
+    /// `send` (default) or `draft` (agent actions that can create drafts).
+    mode: Deliver,
+}
+
+/// Approve: Send it (after the undo window for agent actions), or create a draft.
+pub async fn approve(State(e): State<Engine>, Path(id): Path<String>, body: Option<Json<ApproveBody>>) -> ApiResult<Draft> {
+    let b = body.map(|b| b.0).unwrap_or_default();
+    let edit = DraftEdit { body: b.body, subject: b.subject, target: b.target };
+    Ok(Json(e.decide_draft(&id, edit, b.mode).await?))
+}
+
+/// Undo a Send during its undo window.
+pub async fn undo(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
+    Ok(Json(e.undo_send(&id).await?))
 }
 
 #[derive(Deserialize, Default)]

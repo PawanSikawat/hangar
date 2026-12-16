@@ -19,6 +19,7 @@ pub mod cases;
 pub mod catalog;
 pub mod confinement;
 pub mod definitions;
+pub mod deliver;
 pub mod describe;
 pub mod drafts;
 mod engine;

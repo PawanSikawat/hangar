@@ -12,6 +12,8 @@ use super::{ExecError, ExecOutput, ExecRequest, Executor, LineSink};
 #[derive(Debug, Clone, Default)]
 pub struct ScriptedExecutor {
     answers: Arc<Mutex<VecDeque<Result<ExecOutput, ExecError>>>>,
+    /// Transcript lines the next calls write, in order (none: one placeholder line).
+    transcripts: Arc<Mutex<VecDeque<Vec<String>>>>,
     requests: Arc<Mutex<Vec<ExecRequest>>>,
     /// How long each call takes (to test cancellation and concurrency).
     pub delay: Option<std::time::Duration>,
@@ -37,6 +39,14 @@ impl ScriptedExecutor {
         self.push(Ok(ExecOutput { structured: Some(v), ..ExecOutput::default() }))
     }
 
+    /// Queue the transcript lines the next call writes.
+    pub fn push_transcript(&self, lines: Vec<String>) -> &Self {
+        if let Ok(mut q) = self.transcripts.lock() {
+            q.push_back(lines);
+        }
+        self
+    }
+
     /// Every request received so far.
     pub fn requests(&self) -> Vec<ExecRequest> {
         self.requests.lock().map(|r| r.clone()).unwrap_or_default()
@@ -53,7 +63,10 @@ impl Executor for ScriptedExecutor {
         if let Ok(mut r) = self.requests.lock() {
             r.push(req);
         }
-        on_line(r#"{"type":"scripted"}"#);
+        match self.transcripts.lock().ok().and_then(|mut q| q.pop_front()) {
+            Some(lines) => lines.iter().for_each(|l| on_line(l)),
+            None => on_line(r#"{"type":"scripted"}"#),
+        }
         if let Some(d) = self.delay {
             tokio::select! {
                 () = tokio::time::sleep(d) => {}

@@ -1,7 +1,13 @@
 dev-list-reply:
   name: Reply on the dev list
-  description: You send it from your mail client; approving copies the text.
-  type: manual
+  description: A reply in the thread through Gmail; Send waits a few seconds so you can undo, or create a draft in Gmail instead.
+  type: agent
+  connector: gmail
+  find: [mcp__claude_ai_Gmail__search_threads, mcp__claude_ai_Gmail__get_thread]
+  send: mcp__claude_ai_Gmail__reply
+  draft: mcp__claude_ai_Gmail__create_draft
+  instructions: Find the thread by its subject, then reply in it as plain text.
+  undo_secs: 5
 github-comment:
   name: Comment on a GitHub PR
   description: Posts the body as a PR comment with gh. (In this demo it always fails, to show a failed action.)

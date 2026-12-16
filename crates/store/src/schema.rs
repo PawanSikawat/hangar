@@ -157,6 +157,10 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE knowledge_state ADD COLUMN version TEXT;
     ALTER TABLE knowledge_state ADD COLUMN versions TEXT;
     "#,
+    // 6: the undo window of a draft being sent
+    r#"
+    ALTER TABLE drafts ADD COLUMN send_at TEXT;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

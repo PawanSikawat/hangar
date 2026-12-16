@@ -14,6 +14,14 @@
 //! dev-list-email:
 //!   name: Email to the dev list
 //!   type: manual
+//! dev-list-reply:
+//!   name: Reply on the dev list
+//!   type: agent                 # delivered by Claude Code with one connector tool
+//!   connector: gmail
+//!   find: [mcp__gmail__search_threads]   # read-only tools to find where it goes
+//!   send: mcp__gmail__reply             # the one tool that sends
+//!   draft: mcp__gmail__create_draft     # optional: "Create draft" instead of sending
+//!   undo_secs: 60
 //! ```
 //!
 //! Command arguments may use `{target}`, `{subject}`, `{body}`, `{run_id}` and
@@ -52,6 +60,30 @@ pub enum ActionKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u64>,
     },
+    /// Claude Code delivers it with one connector tool (a mail reply, a
+    /// Slack message), after an undo window.
+    Agent {
+        /// The connector whose tools deliver it (named in `connectors.yaml`).
+        connector: String,
+        /// The one tool that sends.
+        send: String,
+        /// A tool that creates a draft instead; offered as "Create draft".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft: Option<String>,
+        /// Read-only tools to find where it goes (the thread, the channel).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        find: Vec<String>,
+        /// How to deliver, in words (plain text, which thread to reply in).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        instructions: String,
+        /// Seconds between Send and delivery, during which Undo works.
+        #[serde(default = "default_undo_secs")]
+        undo_secs: u64,
+    },
+}
+
+fn default_undo_secs() -> u64 {
+    60
 }
 
 crate::str_enum! {
@@ -67,6 +99,17 @@ impl ActionSpec {
         let mut p = Vec::new();
         if self.name.trim().is_empty() {
             p.push("`name` is empty".into());
+        }
+        if let ActionKind::Agent { connector, send, draft, undo_secs, .. } = &self.kind {
+            if connector.trim().is_empty() || send.trim().is_empty() {
+                p.push("an agent action needs `connector` and `send`".into());
+            }
+            if draft.as_deref().is_some_and(|d| d == send) {
+                p.push("`draft` and `send` must be different tools".into());
+            }
+            if *undo_secs > 3600 {
+                p.push("`undo_secs` must be at most 3600".into());
+            }
         }
         if let ActionKind::Command { command, .. } = &self.kind {
             if command.first().is_none_or(|c| c.trim().is_empty()) {
@@ -113,6 +156,21 @@ pub fn render_arg(arg: &str, values: &BTreeMap<&str, String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_actions_name_their_tools_and_an_undo_window() {
+        let f: ActionsFile = crate::yaml::from_str(
+            "r:\n  name: Reply\n  type: agent\n  connector: gmail\n  send: mcp__g__reply\n  draft: mcp__g__draft\n  find: [mcp__g__search]\n",
+        )
+        .expect("parses");
+        let ActionKind::Agent { undo_secs, draft, .. } = &f["r"].kind else { panic!("agent") };
+        assert_eq!((*undo_secs, draft.as_deref()), (60, Some("mcp__g__draft")));
+        assert!(f["r"].validate().is_empty());
+        let bad: ActionsFile =
+            crate::yaml::from_str("r:\n  name: R\n  type: agent\n  connector: g\n  send: x\n  draft: x\n  undo_secs: 9999\n")
+                .expect("parses");
+        assert_eq!(bad["r"].validate().len(), 2);
+    }
     use crate::yaml;
 
     #[test]

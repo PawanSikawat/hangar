@@ -287,6 +287,10 @@ impl Engine {
 
     /// Fail runs interrupted by a restart and attach an investigate item to each.
     pub async fn recover(&self) -> crate::Result<usize> {
+        let restored = self.restore_sending_drafts().await;
+        if restored > 0 {
+            tracing::warn!("{restored} draft(s) were in their undo window when Hangar stopped; they are back in the Inbox, unsent");
+        }
         let tidied = self.tidy_pending_drafts().await;
         if tidied > 0 {
             tracing::info!("{tidied} older duplicate draft(s) marked superseded");

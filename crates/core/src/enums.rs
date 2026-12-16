@@ -317,8 +317,12 @@ str_enum! {
         Pending => "pending",
         Approved => "approved",
         Rejected => "rejected",
+        /// Send was pressed; it goes out when the undo window ends.
+        Sending => "sending",
         /// The outward action ran successfully.
         Sent => "sent",
+        /// A draft was created in the outbox (mail, Slack) instead of sending.
+        Drafted => "drafted",
         Failed => "failed",
         /// Replaced by a newer draft for the same action and target before
         /// anyone decided on it (its `outcome` names the newer one).

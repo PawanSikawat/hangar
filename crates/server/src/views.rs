@@ -329,6 +329,7 @@ pub fn action_kind(k: &ActionKind) -> &'static str {
     match k {
         ActionKind::Manual => "manual",
         ActionKind::Command { .. } => "command",
+        ActionKind::Agent { .. } => "agent",
     }
 }
 
@@ -468,6 +469,8 @@ pub struct ActionView {
     pub description: String,
     pub kind: &'static str,
     pub command: Option<Vec<String>>,
+    /// Agent actions: how it is delivered, in words.
+    pub delivery: Option<String>,
     /// Automations whose permissions name this action, with their policy.
     pub policies: BTreeMap<String, Policy>,
 }
@@ -480,7 +483,15 @@ pub fn action_view(reg: &Registry, id: &str, s: &hangar_core::spec::ActionSpec) 
         kind: action_kind(&s.kind),
         command: match &s.kind {
             ActionKind::Command { command, .. } => Some(command.clone()),
-            ActionKind::Manual => None,
+            ActionKind::Manual | ActionKind::Agent { .. } => None,
+        },
+        delivery: match &s.kind {
+            ActionKind::Agent { connector, send, draft, undo_secs, .. } => {
+                let via = reg.connectors.get(connector).map_or(connector.as_str(), |c| c.name.as_str());
+                let draft = draft.as_ref().map(|d| format!(", or a draft with {d}")).unwrap_or_default();
+                Some(format!("Claude Code sends it through {via} with {send}{draft}; {undo_secs} s to undo"))
+            }
+            _ => None,
         },
         policies: reg.automations.values().map(|a| (a.id.clone(), a.spec.permissions.policy_for(id))).collect(),
     }

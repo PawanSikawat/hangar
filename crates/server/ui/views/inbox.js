@@ -9,7 +9,9 @@ import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { copyText } from "../utils.js";
 
-const STATUS_TONE = { pending: "warn", sent: "ok", approved: "info", rejected: "", failed: "bad" };
+const STATUS_TONE = { pending: "warn", sent: "ok", approved: "info", rejected: "", failed: "bad", sending: "info", drafted: "ok", superseded: "" };
+const RING = { pending: "queued", sending: "running", approved: "running", sent: "succeeded", drafted: "succeeded", failed: "failed" };
+let countdown = null;
 
 /** A draft replaced by a newer one: link to the newer draft named in its outcome. */
 function supersededNote(d) {
@@ -28,7 +30,7 @@ export async function renderInbox(host, params) {
   const rowsEl = list.querySelector(".rows");
 
   async function refresh() {
-    const status = showing() === "pending" ? "pending" : "approved,sent,rejected,failed";
+    const status = showing() === "pending" ? "pending,sending" : "approved,sent,drafted,rejected,failed,superseded";
     drafts = await api(`/drafts?status=${status}&limit=300`);
     patch(top, tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], showing(), "", { hrefFor: (s) => hashFor("#/inbox", { show: s }) }));
     if (!drafts.length) {
@@ -36,7 +38,7 @@ export async function renderInbox(host, params) {
       return;
     }
     patch(rowsEl, drafts.map((d) => row(
-      runRing(d.status === "pending" ? "queued" : d.status === "sent" ? "succeeded" : d.status === "failed" ? "failed" : "cancelled"),
+      runRing(RING[d.status] || "cancelled"),
       html`<a href="${hashFor(`#/inbox/${d.id}`, p.query)}">${d.subject || d.action_name || d.action}</a>`,
       ago(d.created_at),
       meta([d.action_name || d.action, d.run_title || d.automation_id, d.status !== "pending" ? label(d.status) : ""]),
@@ -55,16 +57,36 @@ export async function renderInbox(host, params) {
     location.hash = n ? hashFor(`#/inbox/${n.id}`, p.query) : hashFor("#/inbox", p.query);
   }
 
-  async function approve(d) {
+  /** Approve: `send` (the default) or, for outboxes that can, `draft`. */
+  async function approve(d, mode = "send") {
     const body = detail.querySelector('textarea[name="body"]')?.value ?? d.body;
     const subject = detail.querySelector('input[name="subject"]')?.value;
     const target = detail.querySelector('input[name="target"]')?.value;
     try {
       if (d.action_kind === "manual") await copyText(body).catch(() => {});
-      const res = await post(`/drafts/${d.id}/approve`, { body, subject: subject ?? null, target: target ?? null });
+      const res = await post(`/drafts/${d.id}/approve`, { body, subject: subject ?? null, target: target ?? null, mode });
+      if (res.status === "sending") {
+        // Stay on it: the undo window is shown here.
+        toast(`Sending in ${d.undo_secs} s; Undo stops it`, "info");
+        await refresh();
+        await showDetail();
+        return;
+      }
       if (res.status === "failed") toast(`The action failed: ${res.outcome}`, "bad");
-      else toast(d.action_kind === "manual" ? "Approved; the text is on your clipboard" : "Approved and sent");
+      else if (res.status === "drafted") toast(res.outcome || `Draft created in ${d.via}`, "ok");
+      else toast(d.action_kind === "manual" ? "Approved; the text is on your clipboard" : res.outcome || "Sent");
       next(d.id);
+    } catch (e) {
+      toast(e.message, "bad");
+    }
+  }
+
+  async function undo(d) {
+    try {
+      await post(`/drafts/${d.id}/undo`);
+      toast("Undone: nothing was sent; it is back in the Inbox", "ok");
+      await refresh();
+      await showDetail();
     } catch (e) {
       toast(e.message, "bad");
     }
@@ -90,21 +112,48 @@ export async function renderInbox(host, params) {
       return;
     }
     setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, d.subject || d.action_name || d.action]);
+    clearInterval(countdown);
     const pending = d.status === "pending";
     const manual = d.action_kind === "manual";
+    const agent = d.action_kind === "agent";
+    const how = manual ? "you carry it out" : agent ? `sent through ${d.via}` : "runs a command";
+    const actions = pending
+      ? html`${btn("Reject", { icon: "x", data: { reject: "1" }, kbd: "r" })}${manual
+        ? btn("Copy & approve", { kind: "primary", icon: "check", data: { approve: "1" }, kbd: "a" })
+        : html`${agent && d.can_draft ? btn(`Create draft in ${d.via}`, { icon: "edit", data: { mkdraft: "1" }, kbd: "d" }) : ""}${btn("Send", { kind: "primary", icon: "send", data: { approve: "1" }, kbd: "a" })}`}`
+      : d.status === "sending" ? btn("Undo", { icon: "x", data: { undo: "1" }, kbd: "u" }) : "";
+    const left = () => Math.max(0, Math.round((new Date(d.send_at) - Date.now()) / 1000));
+    const status = d.status === "sending"
+      ? alert(html`Sending in <span id="send-left">${left()}</span> s.`, html`Undo puts it back in the Inbox unchanged. Then ${d.via} replies in the thread through Claude Code, with only the tools to find the thread and send.`, "info")
+      : d.status === "drafted" ? alert(`Draft created in ${d.via}.`, html`${ticks(d.outcome || "")} It is ready for you to send from ${d.via}.`, "ok")
+        : d.status === "sent" && agent ? alert(`Sent through ${d.via}.`, ticks(d.outcome || ""), "ok")
+          : d.status === "failed" ? alert("The action failed.", html`${ticks(String(d.outcome || "").replace(/([^.!?])$/, "$1."))} A required action item was added to fix it.`, "bad")
+            : d.status === "superseded" ? supersededNote(d) : d.rationale ? alert("Why:", d.rationale) : "";
     detail.innerHTML = v(html`
-      ${dhead(html`${pill(label(d.status), STATUS_TONE[d.status])}<span class="muted">${d.action_name || d.action} · ${manual ? "you carry it out" : "runs a command"}</span>`,
-        pending ? html`${btn("Reject", { icon: "x", data: { reject: "1" }, kbd: "r" })}${btn(manual ? "Copy & approve" : "Approve & send", { kind: "primary", icon: "check", data: { approve: "1" }, kbd: "a" })}` : "",
-        { href: hashFor("#/inbox", p.query), label: "Inbox" })}
+      ${dhead(html`${pill(label(d.status), STATUS_TONE[d.status])}<span class="muted">${d.action_name || d.action} · ${how}</span>`, actions, { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(d.subject || d.action_name || d.action, [lnk(d.run_title || "the run", `#/runs/${d.run_id}`), lnk(d.automation_id, `#/automations/${d.automation_id}`), html`proposed ${ago(d.created_at, " ago")}`])}
-      ${d.status === "failed" ? alert("The action failed.", html`${ticks(String(d.outcome || "").replace(/([^.!?])$/, "$1."))} A required action item was added to fix it.`, "bad") : d.status === "superseded" ? supersededNote(d) : d.rationale ? alert("Why:", d.rationale) : ""}
+      ${status}
       ${card({ title: pending ? "Text (edit before approving)" : "Text", right: btn("Copy", { icon: "copy", cls: "sm", data: { copy: d.body } }), body: pending
         ? html`<div class="pad"><div class="form one" style="padding:0">${d.target != null ? html`<div class="field"><label>Target</label>${input(d.target || "", { name: "target" })}</div>` : ""}${d.subject != null ? html`<div class="field"><label>Subject</label>${input(d.subject || "", { name: "subject" })}</div>` : ""}<textarea class="draft-body" name="body">${d.body}</textarea></div></div>`
         : html`<div class="draft-text">${d.body}</div>` })}
+      ${agent ? card({ icon: "send", title: "Delivery", body: grid(3, [
+        kv("Via", `${d.via}, through Claude Code`, "only the tools to find the thread and send"),
+        kv("Where", d.target ? html`<span class="mono">${d.target}</span>` : "a reply in the thread", d.subject || ""),
+        kv("Undo window", `${d.undo_secs} s after Send`, d.can_draft ? "Create draft has none: nothing leaves" : ""),
+      ]) }) : ""}
       ${card({ title: "Decision", body: grid(3, [kv("Policy", label(d.policy)), kv("Decided", d.decided_at ? ago(d.decided_at, " ago") : "—"), kv("Outcome", d.outcome || "—")]) })}`);
     if (pending) {
       detail.querySelector("[data-approve]").onclick = () => approve(d);
       detail.querySelector("[data-reject]").onclick = () => reject(d);
+      detail.querySelector("[data-mkdraft]")?.addEventListener("click", () => approve(d, "draft"));
+    }
+    if (d.status === "sending") {
+      detail.querySelector("[data-undo]").onclick = () => undo(d);
+      countdown = setInterval(() => {
+        const el = detail.querySelector("#send-left");
+        if (!el) { clearInterval(countdown); return; }
+        el.textContent = String(left());
+      }, 500);
     }
   }
 
@@ -118,6 +167,8 @@ export async function renderInbox(host, params) {
   const current = () => drafts.find((d) => d.id === (document.querySelector("#view .list .row.kb")?.dataset.id || p.id));
   const stopKeys = pageKeys({
     a: () => { const d = current(); if (d && d.status === "pending") approve(d); },
+    d: () => { const d = current(); if (d && d.status === "pending" && d.can_draft) approve(d, "draft"); },
+    u: () => { const d = current(); if (d && d.status === "sending") undo(d); },
     r: () => { const d = current(); if (d && d.status === "pending") reject(d); },
   });
 
@@ -135,6 +186,6 @@ export async function renderInbox(host, params) {
       await refresh();
       await showDetail();
     },
-    teardown() { stop(); stopKeys(); },
+    teardown() { stop(); stopKeys(); clearInterval(countdown); },
   };
 }

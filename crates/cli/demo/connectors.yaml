@@ -2,7 +2,7 @@ github:
   name: GitHub
   description: Pull requests, issues and the API through the gh CLI.
   levels:
-    read: ["Bash(gh pr view *)", "Bash(gh pr diff *)", "Bash(gh api -X GET repos/*)", "Bash(gh search prs *)"]
+    read: ["Bash(gh pr view *)", "Bash(gh pr diff *)", "Bash(gh search prs *)"]
     write: ["Bash(gh pr comment *)", "Bash(gh pr review *)"]
   check: { name: gh is signed in, command: [sh, -c, "exit 0"], remedy: Run `gh auth login`. }
   hosts: [api.github.com]
@@ -12,4 +12,4 @@ gmail:
   levels:
     read: [mcp__claude_ai_Gmail__search_threads, mcp__claude_ai_Gmail__get_thread]
     draft: [mcp__claude_ai_Gmail__create_draft]
-    write: [mcp__claude_ai_Gmail__send_message]
+    write: [mcp__claude_ai_Gmail__send_message, mcp__claude_ai_Gmail__reply]

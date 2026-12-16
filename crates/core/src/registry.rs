@@ -251,6 +251,23 @@ impl Registry {
                 }
             }
         }
+        // An agent action's connector must exist and own every tool it names.
+        let actions_file = self.layout.relative(&self.layout.actions());
+        for (id, a) in &self.actions {
+            let crate::spec::action::ActionKind::Agent { connector, send, draft, find, .. } = &a.kind else { continue };
+            let mut push =
+                |message: String| found.push(Problem { file: actions_file.clone(), kind: Some("action"), id: Some(id.clone()), message });
+            let Some(c) = self.connectors.get(connector) else {
+                push(format!("delivers through connector `{connector}`, which is not in connectors.yaml"));
+                continue;
+            };
+            let known: BTreeSet<String> = c.levels.values().flatten().cloned().collect();
+            for t in std::iter::once(send).chain(draft.iter()).chain(find.iter()) {
+                if !known.contains(t) {
+                    push(format!("names `{t}`, which is not one of the {connector} connector's tools"));
+                }
+            }
+        }
         self.problems.extend(found);
     }
 }

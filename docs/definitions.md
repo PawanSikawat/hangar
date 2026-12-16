@@ -164,7 +164,7 @@ An AI tool's run ends with a structured result (summary, outcome, findings, acti
 github:
   name: GitHub
   levels:                              # read < draft < write < destructive, cumulative
-    read: ["Bash(gh pr view *)", "Bash(gh api -X GET *)"]   # `gh api *` would also allow POST
+    read: ["Bash(gh pr view *)", "Bash(gh search *)"]   # never `gh api`: it can POST
     write: ["Bash(gh pr comment *)"]
   hosts: [api.github.com]              # hosts its tools reach; an automation granting it without them gets a warning
   check:                               # without one, health reports "unverified"
@@ -173,13 +173,22 @@ github:
     remedy: Run `gh auth login`.
 ```
 
-Level entries are Claude Code tool names (`mcp__server__tool`) or permission rules (`Bash(cmd *)`). A read level must not allow writes: limit generic commands such as `gh api` to GET.
+Level entries are Claude Code tool names (`mcp__server__tool`) or permission rules (`Bash(cmd *)`). A read level must not allow writes. Never put a generic command such as `gh api` in one: `Bash(gh api -X GET *)` still matches `gh api -X GET … -X POST`, where the last flag wins. List the read-only subcommands instead (`gh pr view`, `gh search`).
 
 ## actions.yaml
 
 ```yaml
 dev-list-reply:
   name: Reply on the mailing list
+  type: agent                          # Claude Code delivers it through a connector
+  connector: gmail                     # must own every tool below
+  find: [mcp__claude_ai_Gmail__search_threads, mcp__claude_ai_Gmail__get_thread]
+  send: mcp__claude_ai_Gmail__reply
+  draft: mcp__claude_ai_Gmail__create_draft   # optional: only outboxes that have drafts
+  instructions: Find the thread by its subject, then reply in it as plain text.
+  undo_secs: 60                        # default 60, at most 3600; 0 sends at once
+reply-by-hand:
+  name: Reply by hand
   type: manual                         # you send it; approving copies the text and marks it sent
 github-comment:
   name: Comment on a PR
@@ -190,6 +199,13 @@ github-comment:
 ```
 
 Placeholders: `{target}`, `{subject}`, `{body}`, `{run_id}`, `{draft_id}`. Each becomes exactly one argument, never shell text. An approved action that fails becomes a required action item with the approved text attached.
+
+An `agent` action is delivered by Claude Code with nothing but the `find` tools and one outward tool. In the Inbox it shows **Send** (the primary button) and, only when the action names a `draft` tool, **Create draft**:
+
+- **Send** puts the draft in `sending` for `undo_secs`; **Undo** in that window puts it back in the Inbox unchanged. After the window it is sent with the `send` tool and becomes `sent`. If Hangar stops during the window, nothing is sent: the draft is pending again at the next start.
+- **Create draft** calls the `draft` tool at once (nothing leaves) and the draft becomes `drafted`; you send it from the outbox yourself.
+
+Hangar decides what happened from the delivery's transcript, never from the agent's answer: the tool must have been called exactly once, without an error. Anything else fails with the reason (not reached, refused, or called more than once, with a warning to check for duplicates) and a required action item. Each delivery's transcript is kept in `state/deliveries/<draft id>/`. The automation's own runs never get the `send` or `draft` tool.
 
 One message has one pending draft: when a run of the same automation drafts the same action for the same target (or, without a target, the same subject) again, the older pending draft becomes `superseded` and points to the newer one, so an outdated version can never be approved.
 

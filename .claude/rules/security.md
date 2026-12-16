@@ -11,6 +11,8 @@
 - Knowledge sources are read-only unless the same automation grants the folder `write` in `paths` (the explicit grant wins; `confinement::Grants::add_dir`).
 - An AI tool runs only after its installed version passed "Verify safety" (`agents.rs`): Hangar judges the probe's files itself, never the tool's answer.
 - Outward actions only happen through drafts and the per-action policy. A draft leaves `pending` exactly once (atomic update).
+- `agent` actions (`deliver.rs`): the delivering Claude Code run gets only the action's find tools plus one outward tool (send or draft), no programs, folders or network. Success is judged from the transcript (exactly one call, no error), never the agent's answer. Send waits in `sending` for `undo_secs`; the window ends with an atomic `sending → approved`, so Undo and the send can never both win. A stop during the window never sends: startup puts the draft back to `pending`.
+- A connector's `read` level must not be able to write. Generic clients that take the method as a flag (`gh api`, `curl`) never are read-only: `Bash(gh api -X GET *)` matches `gh api -X GET … -X POST`. Health warns on them (`health::METHOD_CLIENTS`).
 - The server accepts only loopback `Host` headers, and every non-GET needs `X-Hangar: 1`.
 
 ## Rules enforced at load time (definition problems block runs)

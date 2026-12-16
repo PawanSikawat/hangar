@@ -14,6 +14,7 @@ use hangar_core::spec::action::{ActionKind, DraftField, render_arg};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::deliver::{AgentAction, Deliver};
 use crate::process;
 use crate::{Engine, EngineError, Result};
 
@@ -90,11 +91,28 @@ impl Engine {
 
     /// Approve a pending draft (optionally edited) and carry out its action.
     pub async fn approve_draft(&self, id: &str, edit: DraftEdit) -> Result<Draft> {
+        self.decide_draft(id, edit, Deliver::Send).await
+    }
+
+    /// Approve a pending draft (optionally edited): **Send** it, or for agent
+    /// actions that can, **create a draft** in the outbox instead. An agent
+    /// action's Send waits out its undo window first.
+    pub async fn decide_draft(&self, id: &str, edit: DraftEdit, mode: Deliver) -> Result<Draft> {
         if edit.body.as_deref().is_some_and(|b| b.trim().is_empty()) {
             return Err(EngineError::Invalid("the body cannot be empty".into()));
         }
+        let reg = self.registry();
+        let current = self.inner.store.get_draft(id).await?;
+        let kind = reg.actions.get(&current.action).map(|a| a.kind.clone());
+        let undo = match (&kind, mode) {
+            (Some(ActionKind::Agent { undo_secs, .. }), Deliver::Send) => *undo_secs,
+            (Some(ActionKind::Agent { draft: Some(_), .. }), Deliver::Draft) => 0,
+            (_, Deliver::Draft) => return Err(EngineError::Invalid(format!("{} cannot create drafts; Send it instead", current.action))),
+            _ => 0,
+        };
         // Claim the decision first so a draft is never acted on twice.
-        if !self.inner.store.transition_draft(id, DraftStatus::Pending, DraftStatus::Approved).await? {
+        let next = if undo > 0 { DraftStatus::Sending } else { DraftStatus::Approved };
+        if !self.inner.store.transition_draft(id, DraftStatus::Pending, next).await? {
             let d = self.inner.store.get_draft(id).await?;
             return Err(EngineError::Conflict(format!("the draft is already {}", d.status)));
         }
@@ -108,15 +126,85 @@ impl Engine {
         if let Some(t) = edit.target {
             d.target = Some(t).filter(|t| !t.trim().is_empty());
         }
+        if undo > 0 {
+            let at = Utc::now() + chrono::Duration::seconds(undo as i64);
+            d.send_at = Some(at);
+            self.inner.store.save_draft(d.clone()).await?;
+            self.audit(
+                "me",
+                "draft.sending",
+                format!("draft:{id}"),
+                json!({ "action": d.action, "send_at": at, "target": d.target, "subject": d.subject, "body": d.body }),
+            )
+            .await;
+            self.inner.bus.publish("draft", Some(id));
+            self.send_after_undo_window(id.to_string(), Duration::from_secs(undo));
+            return Ok(d);
+        }
         self.inner.store.save_draft(d.clone()).await?;
         self.audit(
             "me",
             "draft.approved",
             format!("draft:{id}"),
-            json!({ "action": d.action, "target": d.target, "subject": d.subject, "body": d.body }),
+            json!({ "action": d.action, "mode": mode, "target": d.target, "subject": d.subject, "body": d.body }),
         )
         .await;
-        Ok(self.carry_out(d, "me").await)
+        Ok(self.carry_out(d, "me", mode).await)
+    }
+
+    /// When the undo window ends, send, unless Undo put the draft back.
+    fn send_after_undo_window(&self, id: String, wait: Duration) {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            // Claimed atomically: an Undo that won the race left it `pending`.
+            if !engine.inner.store.transition_draft(&id, DraftStatus::Sending, DraftStatus::Approved).await.unwrap_or(false) {
+                return;
+            }
+            if let Ok(d) = engine.inner.store.get_draft(&id).await {
+                engine.audit("me", "draft.approved", format!("draft:{id}"), json!({ "action": d.action, "mode": Deliver::Send })).await;
+                engine.carry_out(d, "me", Deliver::Send).await;
+            }
+        });
+    }
+
+    /// Undo a Send during its undo window: the draft is pending again, unchanged.
+    pub async fn undo_send(&self, id: &str) -> Result<Draft> {
+        if !self.inner.store.transition_draft(id, DraftStatus::Sending, DraftStatus::Pending).await? {
+            let d = self.inner.store.get_draft(id).await?;
+            return Err(EngineError::Conflict(format!("too late to undo: the draft is {}", d.status)));
+        }
+        let mut d = self.inner.store.get_draft(id).await?;
+        d.send_at = None;
+        d.decided_at = None;
+        self.inner.store.save_draft(d.clone()).await?;
+        self.audit("me", "draft.undone", format!("draft:{id}"), json!({})).await;
+        self.inner.bus.publish("draft", Some(id));
+        Ok(d)
+    }
+
+    /// At startup: a draft left in its undo window by a stop was not sent; put
+    /// it back in the Inbox rather than send it unattended.
+    pub async fn restore_sending_drafts(&self) -> usize {
+        let sending = self
+            .inner
+            .store
+            .list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Sending], ..Default::default() })
+            .await
+            .unwrap_or_default();
+        let mut n = 0;
+        for d in sending {
+            if self.inner.store.transition_draft(&d.id, DraftStatus::Sending, DraftStatus::Pending).await.unwrap_or(false) {
+                let mut d = d.clone();
+                d.status = DraftStatus::Pending;
+                d.send_at = None;
+                d.decided_at = None;
+                d.outcome = Some("Hangar stopped during the undo window; nothing was sent. Send it again when ready.".into());
+                let _ = self.inner.store.save_draft(d).await;
+                n += 1;
+            }
+        }
+        n
     }
 
     pub async fn reject_draft(&self, id: &str, reason: Option<String>) -> Result<Draft> {
@@ -133,12 +221,16 @@ impl Engine {
     }
 
     /// Carry out an approved draft's action and record what happened.
-    pub(crate) async fn carry_out(&self, mut d: Draft, actor: &str) -> Draft {
+    pub(crate) async fn carry_out(&self, mut d: Draft, actor: &str, mode: Deliver) -> Draft {
         let reg = self.registry();
-        let outcome: std::result::Result<String, String> = match reg.actions.get(&d.action).map(|a| &a.kind) {
+        let outcome: std::result::Result<String, String> = match reg.actions.get(&d.action).map(|a| (a.name.as_str(), &a.kind)) {
             None => Err(format!("`{}` is no longer an action in actions.yaml", d.action)),
-            Some(ActionKind::Manual) => Ok("Marked as carried out by hand.".into()),
-            Some(ActionKind::Command { command, stdin, timeout_secs }) => {
+            Some((_, ActionKind::Manual)) => Ok("Marked as carried out by hand.".into()),
+            Some((name, ActionKind::Agent { connector, send, draft, find, instructions, .. })) => {
+                let a = AgentAction { name, connector, send, draft: draft.as_deref(), find, instructions };
+                self.deliver(&d, &a, mode).await
+            }
+            Some((_, ActionKind::Command { command, stdin, timeout_secs })) => {
                 let values: BTreeMap<&str, String> = [
                     ("target", d.target.clone().unwrap_or_default()),
                     ("subject", d.subject.clone().unwrap_or_default()),
@@ -167,9 +259,16 @@ impl Engine {
         };
         match outcome {
             Ok(msg) => {
-                d.status = DraftStatus::Sent;
+                d.status = if mode == Deliver::Draft { DraftStatus::Drafted } else { DraftStatus::Sent };
                 d.outcome = Some(msg);
-                self.audit(actor, "draft.sent", format!("draft:{}", d.id), json!({ "action": d.action, "outcome": d.outcome })).await;
+                d.send_at = None;
+                self.audit(
+                    actor,
+                    if mode == Deliver::Draft { "draft.drafted" } else { "draft.sent" },
+                    format!("draft:{}", d.id),
+                    json!({ "action": d.action, "outcome": d.outcome }),
+                )
+                .await;
             }
             Err(msg) => {
                 d.status = DraftStatus::Failed;

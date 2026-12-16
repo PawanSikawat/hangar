@@ -79,6 +79,7 @@ pub fn routes() -> Router<Engine> {
         .route("/drafts", get(drafts::list))
         .route("/drafts/{id}/approve", post(drafts::approve))
         .route("/drafts/{id}/reject", post(drafts::reject))
+        .route("/drafts/{id}/undo", post(drafts::undo))
 }
 
 /// Split a comma-separated query value and parse each part.

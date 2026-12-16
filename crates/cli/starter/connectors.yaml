@@ -4,7 +4,7 @@ github:
   name: GitHub
   description: The gh CLI, signed in as you.
   levels:
-    read: ["Bash(gh pr view *)", "Bash(gh pr diff *)", "Bash(gh issue view *)", "Bash(gh search *)", "Bash(gh api *)"]
+    read: ["Bash(gh pr view *)", "Bash(gh pr diff *)", "Bash(gh issue view *)", "Bash(gh search *)"]
     write: ["Bash(gh pr comment *)", "Bash(gh issue comment *)"]
   check:
     name: gh is signed in

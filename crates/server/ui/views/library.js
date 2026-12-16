@@ -206,7 +206,7 @@ export async function renderActions(host) {
       ${as.length ? card({ icon: "send", title: "Actions", body: tbl(["Action", "Kind", "Runs", "Policy per automation"], as.map((a) => [
         html`<b>${a.name}</b> <span class="muted mono">${a.id}</span><div class="muted">${a.description}</div>`,
         a.kind,
-        a.command ? html`<span class="mono">${a.command.join(" ")}</span>` : "you, by hand",
+        a.command ? html`<span class="mono">${a.command.join(" ")}</span>` : a.delivery || "you, by hand",
         html`<span class="chipset">${Object.entries(a.policies).map(([auto, pol]) => html`<span class="chip">${auto}: <b class="${pol === "auto" ? "warn" : ""}">${pol}</b></span>`)}</span>`,
       ])) }) : empty("No actions.", "Define outward actions in actions.yaml.", { icon: "send" })}`);
   };

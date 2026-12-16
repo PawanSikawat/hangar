@@ -138,13 +138,40 @@ await step("items-waiting", async () => { await go("#/items?tab=waiting"); await
 await step("items-resolved", async () => { await go("#/items?tab=resolved"); await shoot("items-resolved"); });
 
 await step("inbox-list", async () => { await go("#/inbox"); await shoot("inbox-list"); });
-await step("inbox-manual", async () => { await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Deprecate/)}`); await shoot("inbox-manual"); });
+await step("inbox-send-agent", async () => {
+  await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Deprecate/)}`);
+  await expect(() => b.eval("!!document.querySelector('[data-mkdraft]') && document.querySelector('[data-approve]').textContent.includes('Send')"), "Send, and Create draft for an outbox that has drafts");
+  await shoot("inbox-send-agent");
+});
 await step("inbox-reject", async () => { await b.key("r"); await shoot("inbox-reject"); await b.key("Escape"); });
 await step("inbox-command", async () => { await go(`#/inbox/${await draftId(/^Comment on example/)}`); await shoot("inbox-command"); });
 await step("inbox-approve-fails", async () => { await b.key("a"); await b.until("document.querySelector('.toast.bad')", 10000); await shoot("inbox-approve-fails"); });
-await step("inbox-approved", async () => { await go(`#/inbox/${await draftId(/^Re: \[VOTE\] Release Lumen Providers/)}`); await b.key("a"); await b.until("document.querySelector('.toast')", 10000); await shoot("inbox-approved"); });
+await step("inbox-sending", async () => {
+  await go(`#/inbox/${await draftId(/^Re: \[VOTE\] Release Lumen Providers/)}`);
+  await b.key("a");
+  await b.until("document.body.textContent.includes('Sending in')", 8000);
+  await shoot("inbox-sending");
+  await b.key("u");
+  await b.until("document.querySelector('[data-approve]')", 8000);
+});
+await step("inbox-drafted", async () => {
+  await b.key("d");
+  await b.until("document.querySelector('.toast')", 15000);
+  await go(`#/inbox/${await draftId(/^Re: \[VOTE\] Release Lumen Providers/)}?show=decided`);
+  await expect(() => b.eval("document.body.textContent.includes('Draft created in Gmail')"), "drafted in Gmail");
+  await shoot("inbox-drafted");
+});
+await step("inbox-sent-agent", async () => {
+  await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Deprecate/)}`);
+  await b.key("a");
+  await b.until("document.body.textContent.includes('Sending in')", 8000);
+  await sleep(6500); // the demo's 5 s undo window, then the delivery
+  await expect(async () => (await api("GET", "/drafts?limit=100")).some((d) => /^Re: \[DISCUSS\] Deprecate/.test(d.subject || "") && d.status === "sent"), "sent after the undo window");
+  await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Deprecate/)}?show=decided`);
+  await shoot("inbox-sent-agent");
+});
 await step("inbox-failed", async () => { await go(`#/inbox/${await draftId(/^Comment on example/)}?show=decided`); await shoot("inbox-failed"); });
-await step("inbox-decided", async () => { await go(`#/inbox/${await draftId(/^Re: \[VOTE\] Release Lumen Providers/)}?show=decided`); await shoot("inbox-decided"); });
+await step("inbox-decided", async () => { await go("#/inbox?show=decided"); await shoot("inbox-decided"); });
 
 await step("runs-list", async () => { await go("#/runs"); await shoot("runs-list"); });
 await step("runs-running", async () => {

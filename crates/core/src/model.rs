@@ -293,6 +293,9 @@ pub struct Draft {
     pub outcome: Option<String>,
     pub created_at: DateTime<Utc>,
     pub decided_at: Option<DateTime<Utc>>,
+    /// When a draft in its undo window goes out.
+    #[serde(default)]
+    pub send_at: Option<DateTime<Utc>>,
 }
 
 /// One entry in the audit log: every outward action, decision and state change

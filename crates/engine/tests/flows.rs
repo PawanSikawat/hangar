@@ -7,6 +7,7 @@ use std::time::Duration;
 use hangar_core::enums::*;
 use hangar_core::model::{ItemPatch, Run};
 use hangar_engine::definitions::{GrantKind, TagTarget};
+use hangar_engine::deliver::Deliver;
 use hangar_engine::executor::{ExecError, ExecOutput, Executors, ScriptedExecutor};
 use hangar_engine::items::NewItem;
 use hangar_engine::notify::RecordingNotifier;
@@ -849,4 +850,106 @@ async fn a_refused_program_or_host_is_granted_in_one_click() {
     assert_eq!(caps.network.hosts(), ["api.github.com"]);
     assert!(e.add_grant("vote", GrantKind::Host, "https://x.org/a", false).await.is_err());
     assert!(e.add_grant("vote", GrantKind::Tool, "bash", false).await.is_err(), "already granted");
+}
+
+/// A transcript in which `tool` was called once and answered `result`.
+fn called(tool: &str, result: &str, error: bool) -> Vec<String> {
+    vec![
+        json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": tool, "input": {}}]}}).to_string(),
+        json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": error, "content": result}]}}).to_string(),
+    ]
+}
+
+#[tokio::test]
+async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
+    let h = harness(|r| {
+        write(
+            r,
+            "connectors.yaml",
+            "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search]\n    draft: [mcp__g__draft]\n    write: [mcp__g__reply]\n",
+        );
+        write(
+            r,
+            "actions.yaml",
+            "reply:\n  name: Reply on the list\n  type: agent\n  connector: gmail\n  find: [mcp__g__search]\n  send: mcp__g__reply\n  draft: mcp__g__draft\n  undo_secs: 1\nlog:\n  name: Log\n  type: command\n  command: [sh, -c, 'cat > /dev/null; echo ok']\n  stdin: body\n",
+        );
+        write(
+            r,
+            "automations/vote/automation.yaml",
+            "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\n",
+        );
+    });
+    let e = &h.engine;
+    let draft_for = |target: &str| json!({ "summary": "s", "drafts": [{ "action": "reply", "target": target, "subject": "Re: [VOTE] 1.0", "body": "+1" }] });
+    let pending = |run: String| async move {
+        e.store().list_drafts(DraftFilter { run_id: Some(run), ..Default::default() }).await.expect("drafts").remove(0)
+    };
+
+    // Create draft: at once, with the draft tool only.
+    h.exec.push_json(draft_for("t1"));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    let d = pending(run.id.clone()).await;
+    h.exec.push_transcript(called("mcp__g__draft", "draft-7", false));
+    let done = e.decide_draft(&d.id, Default::default(), Deliver::Draft).await.expect("drafts");
+    assert_eq!(done.status, DraftStatus::Drafted);
+    assert!(done.outcome.as_deref().is_some_and(|o| o.contains("Draft created in Gmail: draft-7")), "{:?}", done.outcome);
+    let req = h.exec.requests().pop().expect("a delivery run");
+    assert_eq!(
+        req.grants.connector_tools,
+        ["mcp__g__draft".to_string(), "mcp__g__search".to_string()].into(),
+        "only the find tools and the one outward tool"
+    );
+    assert!(req.grants.programs.is_empty() && req.grants.dirs.is_empty());
+    assert!(req.prompt.contains("+1"));
+
+    // Send: waits out the undo window; Undo puts it back untouched.
+    h.exec.push_json(draft_for("t2"));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("2"))).await.expect("starts").id).await;
+    let d = pending(run.id.clone()).await;
+    let sending = e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sends");
+    assert_eq!(sending.status, DraftStatus::Sending);
+    assert!(sending.send_at.is_some());
+    let back = e.undo_send(&d.id).await.expect("undone");
+    assert_eq!((back.status, back.send_at, back.decided_at), (DraftStatus::Pending, None, None), "undecided again");
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending, "nothing went out after Undo");
+
+    h.exec.push_transcript(called("mcp__g__reply", "msg-9", false));
+    e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sends");
+    assert!(matches!(e.undo_send("nope").await, Err(EngineError::NotFound(_))));
+    let mut sent = e.store().get_draft(&d.id).await.expect("draft");
+    for _ in 0..50 {
+        if sent.status != DraftStatus::Sending && sent.status != DraftStatus::Approved {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sent = e.store().get_draft(&d.id).await.expect("draft");
+    }
+    assert_eq!(sent.status, DraftStatus::Sent, "{:?}", sent.outcome);
+    assert!(sent.outcome.as_deref().is_some_and(|o| o.starts_with("Sent through Gmail: msg-9")));
+    assert!(matches!(e.undo_send(&d.id).await, Err(EngineError::Conflict(_))), "too late");
+
+    // The transcript decides: no call means nothing was sent, and an item says so.
+    h.exec.push_json(draft_for("t3"));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("3"))).await.expect("starts").id).await;
+    let d = pending(run.id.clone()).await;
+    h.exec.push_transcript(vec![]);
+    h.exec.push_json(json!({ "delivered": true, "reference": "made up", "error": "" }));
+    let failed = e.decide_draft(&d.id, Default::default(), Deliver::Draft).await.expect("decided");
+    assert_eq!(failed.status, DraftStatus::Failed);
+    assert!(failed.outcome.as_deref().is_some_and(|o| o.contains("never called")), "{:?}", failed.outcome);
+    let items = e.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("items");
+    assert!(items.iter().any(|i| i.title.starts_with("Outward action reply failed")));
+
+    // A command action cannot create drafts; a stop during the window un-sends.
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "log", "body": "x" }] }));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("4"))).await.expect("starts").id).await;
+    let d = pending(run.id.clone()).await;
+    assert!(matches!(e.decide_draft(&d.id, Default::default(), Deliver::Draft).await, Err(EngineError::Invalid(_))));
+    h.exec.push_json(draft_for("t5"));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("5"))).await.expect("starts").id).await;
+    let d = pending(run.id.clone()).await;
+    e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sends");
+    assert_eq!(e.restore_sending_drafts().await, 1);
+    assert_eq!(e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
 }
