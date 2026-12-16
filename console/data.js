@@ -38,7 +38,7 @@ export const ITEMS = [
 ];
 
 export const DRAFTS = [
-  { id: "d8", status: "pending", flagged: true, held: true, action: "dev-list-reply", actionName: "Reply on the dev list", kind: "agent", via: "Gmail", canDraft: true, subject: "Re: [DISCUSS] Rename the default pool", run: "r9", auto: "lumen-discuss", age: "9m" },
+  { id: "d8", status: "pending", flagged: true, action: "dev-list-reply", actionName: "Reply on the dev list", kind: "agent", via: "Gmail", canDraft: true, subject: "Re: [DISCUSS] Rename the default pool", run: "r9", auto: "lumen-discuss", age: "9m" },
   { id: "d1", status: "pending", action: "dev-list-reply", actionName: "Reply on the dev list", kind: "agent", via: "Gmail", canDraft: true, subject: "Re: [DISCUSS] Deprecate the SubDAG compatibility layer", run: "r2", auto: "lumen-discuss", age: "2h" },
   { id: "d2", status: "pending", action: "github-comment", actionName: "Comment on a GitHub PR", kind: "command", subject: "Comment on example/lumen#4711", run: "r2", auto: "lumen-discuss", age: "2h" },
   { id: "d3", status: "sent", action: "dev-list-reply", actionName: "Reply on the dev list", kind: "manual", subject: "Re: [VOTE] Release Lumen Providers 2026-12-10", run: "r6", auto: "release-vote", age: "4d" },
