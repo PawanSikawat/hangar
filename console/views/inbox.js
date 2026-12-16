@@ -33,26 +33,29 @@ function detailFor(d0, over = {}) {
   const rationale = d.id === "d2" ? "The PR adds the deprecation check; a positional call slips through. A short review comment is enough." : "You asked to weigh in on deprecations in your areas. The proposal affects the TaskGroup docs you maintain.";
   return html`
     ${dhead(html`${pill(d.status, TONE[d.status])}<span class="muted">${d.actionName} · ${manual ? "you carry it out" : agent ? `sent through ${d.via}` : "runs a command"}</span>`,
-      pending ? html`${btn("Reject", { icon: "x", kbd: "r" })}${manual ? btn("Copy & approve", { kind: "primary", icon: "check", kbd: "a" }) : html`${agent && d.canDraft ? btn(`Create draft in ${d.via}`, { icon: "edit", kbd: "d" }) : ""}${btn("Send", { kind: "primary", icon: "send", kbd: "a" })}`}`
-        : d.status === "sending" ? btn("Undo", { icon: "x", kbd: "u" }) : "",
+      pending ? html`${btn("Reject", { icon: "x", kbd: "r" })}${manual ? btn("Copy & approve", { kind: "primary", icon: "check", kbd: "a" })
+        : agent && d.canSend === false ? btn(`Create draft in ${d.via}`, { kind: "primary", icon: "edit", kbd: "d" })
+        : html`${agent && d.canDraft ? btn(`Create draft in ${d.via}`, { icon: "edit", kbd: "d" }) : ""}${btn("Send", { kind: "primary", icon: "send", kbd: "a" })}`}`
+        : d.status === "sending" ? html`${btn("Undo", { icon: "x", kbd: "u" })}${btn("Send now", { kind: "primary", icon: "send", kbd: "n" })}`
+        : d.status === "failed" && agent ? btn("Back to Inbox", { icon: "inbox", kbd: "b" }) : "",
       { href: "#", label: "Inbox" })}
     ${head(d.subject, [lnk(run.title, "#"), lnk(d.auto, "#"), html`proposed ${d.age} ago`])}
-    ${d.status === "sending" ? alert("Sending in 42 s.", html`Undo puts it back in the Inbox unchanged. After that, ${d.via} replies in the thread through Claude Code, with only the tools to find the thread and send.`, "info") : ""}
+    ${d.status === "sending" ? alert("Sending in 42 s.", html`Undo puts it back in the Inbox unchanged; Send now skips the wait. After that, ${d.via} replies in the thread through Claude Code, with only the tools to find the thread and send.`, "info") : ""}
     ${d.status === "drafted" ? alert(`Draft created in ${d.via}.`, html`It is in the thread, ready for you to send from ${d.via}. ${lnk(`Open it in ${d.via}`, "#")}`, "ok") : ""}
     ${d.status === "sent" && agent ? alert(`Sent through ${d.via}.`, html`Replied in the thread at 18:42. ${lnk(`Open it in ${d.via}`, "#")}`, "ok") : ""}
-    ${d.status === "failed" ? alert("The action failed.", agent ? `${d.via} could not reply: no thread in the mailbox matches "${d.subject}". Nothing was sent. A required action item was added to fix it.` : "gh exited 1: HTTP 403, Resource not accessible by personal access token. A required action item was added to fix it.", "bad") : ["sending", "drafted", "sent"].includes(d.status) && agent ? "" : d.status === "superseded" ? alert("Replaced by a newer draft.", html`A later run of ${d.auto} drafted this reply again before anyone decided, so only ${lnk("the newer draft", "#")} can be sent.`) : alert("Why:", rationale)}
+    ${d.status === "failed" ? alert("The action failed.", agent ? `Hangar did not approve the call to ${d.via}'s reply tool: it added an HTML body, so it was not the text you approved. Nothing was sent. Back to Inbox to try again, or create a draft instead.` : "gh exited 1: HTTP 403, Resource not accessible by personal access token. A required action item was added to fix it.", "bad") : ["sending", "drafted", "sent"].includes(d.status) && agent ? "" : d.status === "superseded" ? alert("Replaced by a newer draft.", html`A later run of ${d.auto} drafted this reply again before anyone decided, so only ${lnk("the newer draft", "#")} can be sent.`) : alert("Why:", rationale)}
     ${card({ title: pending ? "Text (edit before approving)" : "Text", right: btn("Copy", { icon: "copy", cls: "sm" }), body: pending
       ? html`<div class="pad"><div class="form one" style="padding:0">${d.kind === "command" ? html`<div class="field"><label>Target</label>${input("example/lumen#4711", { name: "target" })}</div>` : ""}<div class="field"><label>Subject</label>${input(d.subject, { name: "subject" })}</div><div class="field"><label>Body</label><textarea class="draft-body" name="body">${body}</textarea></div></div></div>`
       : html`<div class="draft-text">${body}</div>` })}
-    ${agent ? card({ icon: "send", title: "Delivery", body: grid(3, [kv("Via", `${d.via}, through Claude Code`, "only the tools to find the thread and send"), kv("Where", "a reply in the thread", d.subject.replace(/^Re: /, "")), kv("Undo window", "60 s after Send", d.canDraft ? "Create draft has none: nothing leaves" : "")]) }) : ""}
-    ${card({ title: "Decision", body: grid(3, [kv("Policy", "approve"), kv("Decided", pending ? "—" : `${d.age} ago`), kv("Outcome", d.status === "sent" ? "copied; sent by hand" : d.status === "failed" ? "exit 1" : d.status === "rejected" ? "rejected: already voted on the thread" : d.status === "superseded" ? "superseded by a newer draft" : "—")]) })}`;
+    ${agent ? card({ icon: "send", title: "Delivery", body: grid(3, [kv("Via", `${d.via}, through Claude Code`, d.canSend === false ? "only the tools to find the thread and draft; Hangar approves the one call" : "only the tools to find the thread and send; Hangar approves the one call, with your text"), kv("Where", "a reply in the thread", d.subject.replace(/^Re: /, "")), d.canSend === false ? kv("Sending", "by you, from " + d.via, "Hangar only creates the draft") : kv("Undo window", "60 s after Send", d.canDraft ? "Create draft has none: nothing leaves" : "")]) }) : ""}
+    ${card({ title: "Decision", body: grid(3, [kv("Policy", "approve"), kv("Decided", pending ? "—" : `${d.age} ago`), kv("Outcome", d.status === "sent" ? "copied; sent by hand" : d.status === "failed" ? (agent ? "nothing sent" : "exit 1") : d.status === "rejected" ? "rejected: already voted on the thread" : d.status === "superseded" ? "superseded by a newer draft" : "—")]) })}`;
 }
 
 function pageWith(sel, over) {
   const d = DRAFTS.find((x) => x.id === sel);
   top(["Work", "Inbox", d.subject]);
   const { list: L, detail: D } = layout("split", { sel: true });
-  L(list(over.status === "sending" ? "pending" : "decided", sel));
+  L(list(["sending", "pending"].includes(over.status) ? "pending" : "decided", sel));
   D(detailFor(d, over));
 }
 
@@ -75,10 +78,11 @@ view("inbox", {
     decided: { label: "Decided tab · sent", sel: true, render: () => page("decided", "d3") },
     superseded: { label: "Decided tab · superseded by a newer draft", sel: true, covers: ["one pending version per reply", "link to the newer draft"], render: () => page("decided", "d6") },
     "send-agent": { label: "Send through Gmail, or create a draft there", sel: true, covers: ["Send (primary)", "Create draft only when the outbox supports it", "Delivery card"], render: () => page("pending", "d1") },
-    sending: { label: "Sending: the undo window", sel: true, covers: ["POST /drafts/:id/undo", "countdown"], render: () => pageWith("d1", { status: "sending" }) },
+    sending: { label: "Sending: the undo window", sel: true, covers: ["POST /drafts/:id/undo", "POST /drafts/:id/send-now", "countdown"], render: () => pageWith("d1", { status: "sending" }) },
     drafted: { label: "Draft created in Gmail", sel: true, covers: ["status drafted", "open in Gmail"], render: () => pageWith("d1", { status: "drafted" }) },
     "sent-agent": { label: "Sent through Gmail", sel: true, render: () => pageWith("d1", { status: "sent" }) },
-    "send-failed": { label: "Sending failed", sel: true, covers: ["nothing sent", "required fix item"], render: () => pageWith("d1", { status: "failed" }) },
+    "send-failed": { label: "Sending failed", sel: true, covers: ["Hangar refused a call that was not the approved text", "nothing sent", "Back to Inbox (POST /drafts/:id/reopen)"], render: () => pageWith("d1", { status: "failed" }) },
+    "draft-only": { label: "An outbox that only drafts", sel: true, covers: ["Create draft is the primary action", "no Send when the action names no send tool"], render: () => pageWith("d1", { canSend: false, status: "pending" }) },
     "command-send": { label: "A command action: Send only", sel: true, covers: ["no draft option for outboxes without one"], render: () => page("pending", "d2") },
     failed: { label: "Decided tab · action failed", sel: true, covers: ["failed outcome", "required fix item"], render: () => page("decided", "d4") },
     empty: { label: "Empty", badges: { inbox: 0 }, render: () => page("pending", "", { empty: true }) },
