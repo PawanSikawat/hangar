@@ -92,6 +92,30 @@ const VOTE_STEPS = [
   ["Record follow-ups", "Anything to report upstream becomes an action item; a -1 is never drafted on its own."],
 ];
 
+/** What the automation learned from your decisions (#4). `mode`: "history", "paused", "new". */
+function learningCard(mode = "history") {
+  const rows = mode === "new" ? [] : [
+    [pill("pending", "info"), html`${lnk("Name the checks you ran in one line before the vote, then the vote itself.", "#")}`, "1h", ""],
+    ...(mode === "paused" ? [
+      [pill("rejected"), html`Keep votes under five lines.<div class="sub2">“Some RCs need the full list”</div>`, "3d", ""],
+      [pill("rejected"), html`Leave out the platform line.<div class="sub2">“The RM asks for it”</div>`, "5d", ""],
+    ] : [
+      [pill("accepted", "ok"), "Say (non-binding) after the +1.", "6d", btn("Revert", { cls: "sm", icon: "refresh" })],
+      [pill("rejected"), html`Keep votes under five lines.<div class="sub2">“Some RCs need the full list”</div>`, "9d", ""],
+    ]),
+  ].filter((r) => !(mode === "paused" && r[0] && String(r[0]).includes("pending")));
+  return card({
+    icon: "sparkle", title: "Learning", aside: "from your decisions on its drafts",
+    right: mode === "paused" ? btn("Propose again", { cls: "sm", icon: "refresh" }) : "",
+    body: html`${grid(2, [
+      kv("Approved as written", mode === "new" ? html`<span class="muted">needs 10 decisions</span>` : "7 of 12", mode === "new" ? "4 so far, in 30 days" : "58% in 30 days"),
+      kv("Unused evidence", mode === "new" ? "2 of 3" : "1", mode === "new" ? "a proposal after 3 edits or rejections" : "edits and rejections not yet learned from"),
+    ])}
+    ${rows.length ? tbl(["Status", "Rule", ["When", "nw"], ""], rows) : html`<div class="empty-line">No proposals yet.</div>`}`,
+    note: mode === "paused" ? "You rejected the last two proposals, so Hangar waits until you ask again." : html`Hangar proposes at most one rule a day. Accepted rules go into this automation's own <span class="mono">guidelines/learned.md</span>, one line each; Revert removes exactly that line.`,
+  });
+}
+
 function voteDetail(opts = {}) {
   const paused = !!opts.paused;
   const facts = [
@@ -112,6 +136,7 @@ function voteDetail(opts = {}) {
         ${opts.events ? eventsCard() : ""}
         ${fold("Runbook", "runbook.md", html`<div class="md"><h2>Before voting</h2><ul><li>Only vote on what was verified on this machine.</li><li>Binding votes are for PMC members; mine is non-binding.</li></ul></div>`, !!opts.runbook)}
         ${card({ icon: "alert", title: "When it finds something", body: tbl(["When", "Then"], [["a required check fails", "draft a -1 for approval with the failing output, and a required item"], ["a licence or NOTICE gap", "a recommended item for Claude to open a follow-up PR"], ["something only I can judge", "a required item for me, with how to check it"]]) })}
+        ${learningCard(opts.learning || "history")}
         ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["running", "[VOTE] Release Lumen 3.2.0 from 3.2.0rc2", "event", "", "14m"], ["succeeded", "Re: [VOTE] Release Lumen Providers 2026-12-10", "follow up", "closed", "3d"], ["succeeded", "[VOTE] Release Lumen Providers 2026-12-10", "event", "closed", "4d"]]) })}
         ${card({ icon: "case", title: "Active cases", tag: 1, body: tbl(["Case", "Updated"], [[lnk("[VOTE] Release Lumen 3.2.0 from 3.2.0rc2", "#"), "14m"]]) })}
         ${card({ icon: "pulse", title: "Health", aside: "checked 13:58", body: html`<div class="checks">
@@ -225,6 +250,9 @@ view("automations", {
     "tag-saved": { label: "Tag saved; the editor stays open for the next", sel: true, covers: ["PUT /automations/:id/tags", "toast names the file"], render: () => { page("release-vote", { autos: AUTOMATIONS.map((a) => (a.id === "release-vote" ? { ...a, tags: [...a.tags, "rc"] } : a)), extraTag: "rc", tagEdit: "" }); toasts([[html`Tagged <b>#rc</b> · saved to automations/release-vote/automation.yaml`]]); } },
     "tag-error": { label: "Saving failed; the text stays to retry", sel: true, covers: ["file not writable", "nothing changed"], render: () => { page("release-vote", { tagEdit: "rc" }); toasts([["Couldn’t save the tags: permission denied writing automations/release-vote/automation.yaml. Nothing was changed.", "bad"]]); } },
     event: { label: "Event automation (VOTE)", sel: true, covers: ["steps", "skills / knowledge / guidelines", "connectors", "permissions", "capabilities", "health", "cases"], render: () => page("release-vote") },
+    learning: { label: "Learning: what it learned from your decisions", sel: true, tall: true, covers: ["GET /automations/:id/learning", "approved-as-written rate with its count", "proposal history", "Revert (POST /proposals/:id/revert)"], render: () => page("release-vote") },
+    "learning-paused": { label: "Learning paused after two rejected proposals", sel: true, tall: true, covers: ["Propose again (POST /automations/:id/learn)"], render: () => page("release-vote", { learning: "paused" }) },
+    "learning-new": { label: "Learning: not enough decisions yet", sel: true, tall: true, covers: ["needs 10 decisions", "evidence count"], render: () => page("release-vote", { learning: "new" }) },
     confinement: { label: "What Claude may do, expanded", sel: true, covers: ["allow / deny rules", "add_dirs"], render: () => page("release-vote", { confinement: true }) },
     events: { label: "Recent events, run on a skipped one", sel: true, covers: ["GET /automations/:id/events", "POST …/events/:eid/run", "connector hosts warning"], render: () => page("release-vote", { events: true }) },
     "no-lifecycle": { label: "No lifecycle described", sel: true, covers: ["health warning", "what to add"], render: () => page("release-vote", { lifecycle: "none" }) },

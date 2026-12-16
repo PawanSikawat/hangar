@@ -1,4 +1,4 @@
-import { view, layout, top, html, raw, alert, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, pill, lnk, meta, runRing, keys, dialog, dialogActions, toasts, checkRing } from "../mock.js";
+import { view, layout, top, html, raw, alert, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, pill, lnk, meta, runRing, keys, dialog, dialogActions, toasts, checkRing, tbl } from "../mock.js";
 import { DRAFTS, RUNS, CONTRACT } from "../data.js";
 
 // The action's contract, ticked against the draft's current text. `broken`
@@ -28,11 +28,62 @@ I looked at the 41 example DAGs in the repo: none use SubDAGs, but three system 
 // failed without sending anything (Back to Inbox, or create a draft).
 const waiting = (d) => d.status === "pending" || d.status === "sending" || (d.status === "failed" && d.nothingSent);
 
+// A proposed change (#4): one rule Hangar would add to an automation's own
+// learned.md, from the owner's decisions on its drafts.
+const PROPOSAL = {
+  id: "p1", automation: "release-vote", name: "Lumen release vote", age: "1h",
+  file: "automations/release-vote/guidelines/learned.md",
+  rule: "Name the checks you ran in one line before the vote, then the vote itself.",
+  rationale: "In 3 of your last 4 edits you moved the list of checks above the +1 and cut it to one line.",
+  expected: "Votes you approve as written, without moving lines around.",
+};
+const EVIDENCE = [
+  ["edited", "I checked:\n- signatures\n- checksums\n- licences", "Checked signatures, checksums, licences, the wheel build.\n\n+1 (non-binding)", "Re: [VOTE] Release Lumen Providers 2026-12-10"],
+  ["edited", "+1\n\nAll good from my side, ran everything.", "Checked signatures, checksums and the smoke tests on macOS arm64.\n\n+1 (non-binding)", "Re: [VOTE] Release Lumen Providers 2026-12-03"],
+  ["rejected", "", "Say what you checked, not that you ran everything.", "Re: [VOTE] Release Lumen Helm Chart 1.19.0"],
+];
+
+function proposalRow(on) {
+  return row(runRing("queued"), html`<a href="#">Add a rule to ${PROPOSAL.automation}'s guidelines</a>`, PROPOSAL.age, meta([html`<span class="info">proposed change</span>`, `from 3 of your decisions`]), { on, id: "p1" });
+}
+
+/** The detail of a proposed change: the one line, why, and the decisions behind it. */
+function proposalDetail({ editing = false, status = "pending" } = {}) {
+  const pending = status === "pending";
+  const ev = EVIDENCE.map(([kind, removed, kept, draft]) => [
+    pill(kind, kind === "rejected" ? "bad" : "warn"),
+    kind === "rejected" ? html`<span class="muted">Your reason:</span> ${kept}` : html`<div class="mono ev-diff">${removed.split("\n").filter(Boolean).map((l) => html`<div class="del">− ${l}</div>`)}${kept.split("\n").filter(Boolean).map((l) => html`<div class="add">+ ${l}</div>`)}</div>`,
+    lnk(draft, "#"),
+  ]);
+  return html`
+    ${dhead(html`${pill(pending ? "proposed change" : status, pending ? "info" : status === "accepted" ? "ok" : "")}<span class="muted">learned from your decisions · low risk</span>`,
+      pending ? html`${btn("Reject", { icon: "x", kbd: "r" })}${btn("Snooze a week", { icon: "clock" })}${editing ? "" : btn("Edit", { icon: "edit", kbd: "e" })}${btn("Accept", { kind: "primary", icon: "check", kbd: "a" })}` : "",
+      { href: "#", label: "Inbox" })}
+    ${head(`Add a rule to ${PROPOSAL.name}'s guidelines`, [lnk(PROPOSAL.automation, "#"), "from 3 of your decisions", html`proposed ${PROPOSAL.age} ago`])}
+    ${status === "accepted" ? alert("Accepted: the rule is in learned.md.", html`The automation's next runs read it. Revert it from ${lnk("the automation's Learning card", "#")} if it does not help.`, "ok") : ""}
+    ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${PROPOSAL.file}</span>`,
+      body: editing
+        ? html`<div class="pad"><div class="form one" style="padding:0"><div class="field"><label>Rule</label>${input(PROPOSAL.rule, { name: "rule" })}<span class="help">One line, at most 200 characters, plain words: no links, addresses or hosts.</span></div></div></div>`
+        : html`<div class="pad"><div class="mono ev-diff"><div class="add">+ ${PROPOSAL.rule}</div></div></div>`,
+      note: "Hangar adds this one line to the automation's own learned.md when you accept, and nothing changes until then. Shared guidelines are never changed this way." })}
+    ${alert("Why:", PROPOSAL.rationale)}
+    ${alert("Expected:", PROPOSAL.expected)}
+    ${card({ icon: "inbox", title: "Your decisions it learned from", tag: 3, body: tbl(["Decision", "What you changed", "Draft"], ev), note: "Only what you removed and what you approved are shown to the AI tool, never the drafts whole." })}`;
+}
+
+function proposalPage(opts = {}) {
+  top(["Work", "Inbox", `Add a rule to ${PROPOSAL.automation}'s guidelines`]);
+  const { list: L, detail: D } = layout("split", { sel: true });
+  L(list("pending", "p1"));
+  D(proposalDetail(opts));
+}
+
 function list(show, sel, { empty: none = false, kb = "", over = {} } = {}) {
   const all = DRAFTS.map((d) => (over[d.id] ? { ...d, ...over[d.id] } : d));
   const drafts = none ? [] : all.filter((d) => (show === "pending" ? waiting(d) : !waiting(d)));
+  const proposal = show === "pending" && !none;
   return html`<div class="list-top">${tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], show, "", { hrefFor: () => "#" })}</div>
-    <div class="rows">${drafts.length ? drafts.map((d) => {
+    <div class="rows">${proposal ? proposalRow(sel === "p1") : ""}${drafts.length ? drafts.map((d) => {
       const r = row(runRing(RING[d.status]), html`<a href="#">${d.subject}</a>`, d.age, meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.actionName, RUNS.find((x) => x.id === d.run).title, d.status === "failed" && d.nothingSent ? "failed · nothing sent" : d.status !== "pending" ? d.status : ""]), { on: d.id === sel, id: d.id });
       return d.id === kb ? raw(String(r).replace('class="row', 'class="row kb')) : r;
     }) : empty(show === "pending" ? "Nothing waiting for approval." : "No decisions yet.", "", { icon: "inbox" })}</div>
@@ -128,6 +179,11 @@ view("inbox", {
     "list-retry": { label: "Waiting: a send that failed with nothing sent", covers: ["failed deliveries that sent nothing wait here", "Inbox count includes them"], badges: { inbox: 2 }, render: () => { top(["Work", "Inbox"]); const { list: L, detail: D } = layout("split"); L(list("pending", "", { over: { d1: { status: "failed", nothingSent: true } } })); D(empty("Select a draft", "Its full text, where it goes and why the automation proposed it are shown here.", { icon: "inbox" })); } },
     list: { label: "Waiting, nothing selected", covers: ["GET /drafts?status=pending"], render: () => page("pending", "", { kb: "d1" }) },
     flagged: { label: "A draft from a flagged case, held from auto", sel: true, covers: ["case flag", "auto held", "link to the tripped run"], render: () => page("pending", "d8") },
+    proposal: { label: "A proposed change: one rule learned from your decisions", sel: true, covers: ["GET /proposals?status=pending", "the one line", "why and expected", "the decisions behind it", "Accept (a), Edit (e), Reject (r), Snooze"], render: () => proposalPage() },
+    "proposal-edit": { label: "Editing the rule before accepting", sel: true, covers: ["POST /proposals/:id/accept {rule}", "checked like the model's"], render: () => proposalPage({ editing: true }) },
+    "proposal-reject": { label: "Rejecting a proposed change, with a reason", sel: true, covers: ["POST /proposals/:id/reject", "the reason teaches the next one"], render: () => { proposalPage(); dialog("Reject this rule?", html`<div>Your reason is kept and shown to the next analysis, so it does not propose the same again.</div>${input("I like the checks after the vote", { name: "reason", ph: "Why (optional)" })}`, dialogActions("Reject", { kind: "danger" }), { icon: "x" }); } },
+    "proposal-accepted": { label: "Accepted: the rule is written", sel: true, covers: ["learned.md written atomically", "revert from the automation page"], render: () => { proposalPage({ status: "accepted" }); toasts([["Rule added · saved to automations/release-vote/guidelines/learned.md", "ok"]]); } },
+    "proposal-refused-edit": { label: "Your edit is refused (an address)", sel: true, covers: ["the same checks as the model's rule"], render: () => { proposalPage({ editing: true }); toasts([["Not accepted: the rule has a link or an address. Nothing was written.", "bad"]]); } },
     manual: { label: "Manual draft (dev-list reply)", sel: true, covers: ["edit subject and body", "Copy & approve (a)", "Reject (r)"], render: () => page("pending", "d1") },
     command: { label: "Command draft (GitHub comment)", sel: true, covers: ["target field", "Approve & send"], render: () => page("pending", "d2") },
     reject: { label: "Reject dialog", sel: true, covers: ["POST /drafts/:id/reject", "reason"], render: () => { page("pending", "d1"); dialog("Reject this draft?", html`<div>The automation is not told; the rejection is recorded.</div>${input("Already said this on the thread", { name: "reason", ph: "Why (optional)" })}`, dialogActions("Reject", { kind: "danger" }), { icon: "x" }); } },
