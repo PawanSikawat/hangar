@@ -20,6 +20,7 @@
 | Where an agent reply goes (the run names it, Hangar reads it before Send) | `crates/core/src/model.rs` (`DeliveryTarget`, `ResolvedMessage`), `crates/engine/src/resolve.rs`; delivery and approver pinning in `deliver.rs`, `approver.rs` |
 | Hangar-run tools (fixed commands a run calls; Hangar runs them with the owner's credentials) | definition and checks in `crates/core/src/hangar_tool.rs`; the per-run MCP server, call log and redaction in `crates/engine/src/tools.rs` (`hangar tools-mcp`); wired in `runner.rs` and each executor |
 | Injection tripwires and the hold (signs from tool calls and drafts; holding, checking, "Not an attack") | pure signals in `crates/engine/src/tripwire.rs`; the engine side in `hold.rs`; wired in `runner.rs` (`execute`, `ingest`, `start_run`) and `triggers.rs` |
+| Analyse: evidence from the owner's decisions, proposed rules, the Learning card (#4, first slice of #14) | vocabulary, facets and `check_rule` in `crates/core/src/analyse.rs`; signals and proposals in `crates/store/src/analyse.rs`; recording, asking, accept/reject/snooze/revert in `crates/engine/src/analyse.rs` (`record_decision` is called from `drafts.rs`); HTTP in `crates/server/src/api/proposals.rs` |
 | Health checks | `crates/engine/src/health.rs` |
 | HTTP routes | `crates/server/src/api/mod.rs` (one module per area); view shapes in `views.rs` |
 | CLI commands | `crates/cli/src/main.rs`; the demo (`hangar test`) in `demo.rs` + `crates/cli/demo/`, its offline Claude and Codex in `fake_agent.rs`; `hangar docs`/`skills` in `docs.rs` |

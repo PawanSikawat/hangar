@@ -6,6 +6,7 @@
 //! The API is async: each call runs its SQL on tokio's blocking pool while holding
 //! the single connection, so the async runtime never blocks on disk.
 
+mod analyse;
 mod audit;
 mod cases;
 mod codec;

@@ -173,6 +173,8 @@ impl Engine {
             let d = self.inner.store.get_draft(id).await?;
             return Err(EngineError::Conflict(format!("the draft is already {}", d.status)));
         }
+        // The owner's decision is evidence for what the automation should learn (#4).
+        self.record_decision(&current, Some(&edited), None).await;
         let mut d = self.inner.store.get_draft(id).await?;
         if let Some(b) = edit.body {
             d.body = b;
@@ -376,6 +378,7 @@ impl Engine {
         let mut d = self.inner.store.get_draft(id).await?;
         d.outcome = reason.filter(|r| !r.trim().is_empty()).map(|r| format!("Rejected: {r}"));
         self.inner.store.update_draft(d.clone(), DraftStatus::Rejected).await?;
+        self.record_decision(&d, None, d.outcome.as_deref()).await;
         self.audit("me", "draft.rejected", format!("draft:{id}"), json!({ "reason": d.outcome })).await;
         self.inner.bus.publish("draft", Some(id));
         Ok(d)

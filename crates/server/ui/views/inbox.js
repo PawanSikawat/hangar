@@ -3,7 +3,7 @@
 // permissions say `auto`). Edit the text, then approve (a) or reject (r).
 
 import { api, post } from "../api.js";
-import { html, v, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, skelDetail, pill, lnk, label, meta, runRing, alert, ticks, checkRing } from "../components.js";
+import { html, v, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, skelDetail, pill, lnk, label, meta, runRing, alert, ticks, checkRing, tbl } from "../components.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys } from "../page.js";
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
@@ -75,10 +75,21 @@ function supersededNote(d) {
   return alert("Replaced by a newer draft.", html`A later run of ${d.automation_id} drafted this reply again before anyone decided, so only ${newer ? lnk("the newer draft", `#/inbox/${newer}`) : "the newer draft"} can be sent.`);
 }
 
+/** A proposed change's evidence: your edits (removed and approved lines) and reasons. */
+function evidenceRows(p) {
+  const lines = (t, cls, sign) => (t || "").split("\n").filter((l) => l.trim()).map((l) => html`<div class="${cls}">${sign} ${l}</div>`);
+  return p.evidence_signals.map((s) => [
+    pill(s.kind === "draft_edited" ? "edited" : "rejected", s.kind === "draft_edited" ? "warn" : "bad"),
+    s.kind === "draft_edited" ? html`<div class="mono ev-diff">${lines(s.before, "del", "−")}${lines(s.after, "add", "+")}</div>` : html`<span class="muted">Your reason:</span> ${s.detail || "(none given)"}`,
+    s.draft_id ? lnk("the draft", `#/inbox/${s.draft_id}?show=decided`) : "",
+  ]);
+}
+
 export async function renderInbox(host, params) {
   const { list, detail, select: selectPane } = layout(host, "split");
   let p = params;
   let drafts = [];
+  let proposals = [];
   const showing = () => p.query.get("show") || "pending";
 
   list.innerHTML = v(html`<div class="list-top"></div><div class="rows"></div><div class="keys"><span><kbd>j</kbd><kbd>k</kbd>move</span><span><kbd>a</kbd>approve</span><span><kbd>r</kbd>reject</span></div>`);
@@ -92,18 +103,85 @@ export async function renderInbox(host, params) {
   async function refresh() {
     const status = showing() === "pending" ? "pending,sending,failed" : "approved,sent,drafted,rejected,failed,superseded";
     drafts = (await api(`/drafts?status=${status}&limit=300`)).filter((d) => waiting(d) === (showing() === "pending"));
+    proposals = showing() === "pending" ? await api("/proposals?status=pending") : [];
     patch(top, tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], showing(), "", { hrefFor: (s) => hashFor("#/inbox", { show: s }) }));
-    if (!drafts.length) {
+    if (!drafts.length && !proposals.length) {
       patch(rowsEl, empty(showing() === "pending" ? "Nothing waiting for approval." : "No decisions yet.", "", { icon: "inbox" }));
       return;
     }
-    patch(rowsEl, drafts.map((d) => row(
+    patch(rowsEl, [...proposals.map((x) => row(
+      runRing("queued"),
+      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">Add a rule to ${x.automation_id}'s guidelines</a>`,
+      ago(x.created_at),
+      meta([html`<span class="info">proposed change</span>`, `from ${x.evidence.length} of your decisions`]),
+      { on: x.id === p.id, id: x.id },
+    )), ...drafts.map((d) => row(
       runRing(RING[d.status] || "cancelled"),
       html`<a href="${hashFor(`#/inbox/${d.id}`, p.query)}">${d.subject || d.action_name || d.action}</a>`,
       ago(d.created_at),
       meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.action_name || d.action, d.run_title || d.automation_id, d.status === "failed" && d.nothing_sent ? "failed · nothing sent" : d.status !== "pending" ? label(d.status) : ""]),
       { on: d.id === p.id, id: d.id },
-    )));
+    ))]);
+  }
+
+  /** A proposed change: one rule for an automation's own learned.md (#4). */
+  function renderProposal(x, { editing = false } = {}) {
+    shown = x;
+    setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, `Add a rule to ${x.automation_id}'s guidelines`]);
+    const pending = x.status === "pending";
+    detail.innerHTML = v(html`
+      ${dhead(html`${pill(pending ? "proposed change" : label(x.status), pending ? "info" : x.status === "accepted" ? "ok" : "")}<span class="muted">learned from your decisions · ${x.risk} risk</span>`,
+        pending ? html`${btn("Reject", { icon: "x", data: { preject: "1" }, kbd: "r" })}${btn("Snooze a week", { icon: "clock", data: { snooze: "1" } })}${editing ? "" : btn("Edit", { icon: "edit", data: { pedit: "1" }, kbd: "e" })}${btn("Accept", { kind: "primary", icon: "check", data: { accept: "1" }, kbd: "a" })}` : "",
+        { href: hashFor("#/inbox", p.query), label: "Inbox" })}
+      ${head(`Add a rule to ${x.automation_name}'s guidelines`, [lnk(x.automation_id, `#/automations/${x.automation_id}`), `from ${x.evidence.length} of your decisions`, html`proposed ${ago(x.created_at, " ago")}`])}
+      ${x.status === "accepted" ? alert("Accepted: the rule is in learned.md.", html`The automation's next runs read it. Revert it from ${lnk("the automation's Learning card", `#/automations/${x.automation_id}`)} if it does not help.`, "ok") : ""}
+      ${["stale", "failed"].includes(x.status) ? alert("Nothing was written.", x.reason || "", "warn") : ""}
+      ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${x.file}</span>`,
+        body: editing
+          ? html`<div class="pad"><div class="form one" style="padding:0"><div class="field"><label>Rule</label>${input(x.rule, { name: "rule" })}<span class="help">One line, at most 200 characters, plain words: no links, addresses or hosts.</span></div></div></div>`
+          : html`<div class="pad"><div class="mono ev-diff"><div class="add">+ ${x.rule}</div></div></div>`,
+        note: "Hangar adds this one line to the automation's own learned.md when you accept, and nothing changes until then. Shared guidelines are never changed this way." })}
+      ${x.rationale ? alert("Why:", x.rationale) : ""}
+      ${x.expected ? alert("Expected:", x.expected) : ""}
+      ${card({ icon: "inbox", title: "Your decisions it learned from", tag: x.evidence_signals.length, body: x.evidence_signals.length ? tbl(["Decision", "What you changed", "Draft"], evidenceRows(x)) : html`<div class="empty-line">None recorded.</div>`, note: "Only what you removed and what you approved are shown to the AI tool, never the drafts whole." })}`);
+    if (!pending) return;
+    detail.querySelector("[data-accept]").onclick = () => accept(x);
+    detail.querySelector("[data-preject]").onclick = () => rejectProposal(x);
+    detail.querySelector("[data-snooze]").onclick = () => snooze(x);
+    detail.querySelector("[data-pedit]")?.addEventListener("click", () => { renderProposal(x, { editing: true }); detail.querySelector('input[name="rule"]')?.focus(); });
+  }
+
+  async function accept(x) {
+    const rule = detail.querySelector('input[name="rule"]')?.value;
+    try {
+      const res = await post(`/proposals/${x.id}/accept`, rule != null ? { rule } : {});
+      toast(`Rule added · saved to ${res.file}`, "ok");
+      next(x.id);
+    } catch (e) {
+      toast(`Not accepted: ${e.message}`, "bad");
+    }
+  }
+
+  async function rejectProposal(x) {
+    const r = await dialog("Reject this rule?", html`<div>Your reason is kept and shown to the next analysis, so it does not propose the same again.</div>${input("", { name: "reason", ph: "Why (optional)" })}`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Reject", { kind: "primary", data: { act: "yes" } })}`, { icon: "x" });
+    if (!r || r.act !== "yes") return;
+    try {
+      await post(`/proposals/${x.id}/reject`, { reason: r.values.reason || null });
+      toast("Rejected; the reason is kept for the next proposal");
+      next(x.id);
+    } catch (e) {
+      toast(e.message, "bad");
+    }
+  }
+
+  async function snooze(x) {
+    try {
+      await post(`/proposals/${x.id}/snooze`);
+      toast("Snoozed for a week", "info");
+      next(x.id);
+    } catch (e) {
+      toast(e.message, "bad");
+    }
   }
 
   rowsEl.addEventListener("click", (e) => {
@@ -112,8 +190,9 @@ export async function renderInbox(host, params) {
   });
 
   function next(after) {
-    const i = drafts.findIndex((d) => d.id === after);
-    const n = drafts.filter((d) => d.id !== after && d.status === "pending")[Math.max(0, i)] || null;
+    const all = [...proposals, ...drafts];
+    const i = all.findIndex((d) => d.id === after);
+    const n = all.filter((d) => d.id !== after && d.status === "pending")[Math.max(0, i)] || null;
     location.hash = n ? hashFor(`#/inbox/${n.id}`, p.query) : hashFor("#/inbox", p.query);
   }
 
@@ -278,28 +357,35 @@ export async function renderInbox(host, params) {
   async function showDetail() {
     selectPane(!!p.id);
     if (!p.id) return renderDetail(null);
+    const listed = proposals.find((x) => x.id === p.id);
+    if (listed) return renderProposal(listed);
     const d = drafts.find((x) => x.id === p.id) || (await load(detail, async () => (await api("/drafts?limit=1000")).find((x) => x.id === p.id), { skel: skelDetail(2), what: "this draft" }));
-    renderDetail(d || null);
+    if (d) return renderDetail(d);
+    // Not a draft: a proposal no longer waiting (accepted, rejected, …).
+    const decided = (await api("/proposals")).find((x) => x.id === p.id);
+    return decided ? renderProposal(decided) : renderDetail(null);
   }
 
   const current = () => {
     const id = document.querySelector("#view .list .row.kb")?.dataset.id || p.id;
-    return drafts.find((d) => d.id === id) || (shown?.id === id ? shown : undefined);
+    return proposals.find((x) => x.id === id) || drafts.find((d) => d.id === id) || (shown?.id === id ? shown : undefined);
   };
+  const isProposal = (x) => x && "rule" in x;
   const stopKeys = pageKeys({
-    a: () => { const d = current(); if (d && d.status === "pending" && d.can_send && !stillChecking(d)) approve(d); },
+    a: () => { const d = current(); if (isProposal(d)) { if (d.status === "pending") accept(d); return; } if (d && d.status === "pending" && d.can_send && !stillChecking(d)) approve(d); },
+    e: () => { const d = current(); if (isProposal(d) && d.status === "pending") { renderProposal(d, { editing: true }); detail.querySelector('input[name="rule"]')?.focus(); } },
     d: () => { const d = current(); if (d && d.status === "pending" && d.can_draft && !stillChecking(d)) approve(d, "draft"); },
     u: () => { const d = current(); if (d && d.status === "sending") undo(d); },
     n: () => { const d = current(); if (d && d.status === "sending") sendNow(d); },
     b: () => { const d = current(); if (d && d.status === "failed" && d.nothing_sent) reopen(d); },
     h: () => { const d = current(); if (d && d.status === "failed" && d.nothing_sent) byHand(d); },
-    r: () => { const d = current(); if (d && d.status === "pending") reject(d); },
+    r: () => { const d = current(); if (isProposal(d)) { if (d.status === "pending") rejectProposal(d); return; } if (d && d.status === "pending") reject(d); },
   });
 
   rowsEl.innerHTML = v(skelRows(4));
   await load(rowsEl, refresh, { what: "the inbox" });
   await showDetail();
-  const stop = onChange(["draft"], async () => {
+  const stop = onChange(["draft", "proposal"], async () => {
     const editing = document.activeElement && detail.contains(document.activeElement);
     await refresh();
     if (!editing) await showDetail();

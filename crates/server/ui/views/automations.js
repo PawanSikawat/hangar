@@ -112,6 +112,27 @@ function confinementFold(a) {
     <span class="muted">${words}</span></div></details>`;
 }
 
+/** What the automation learned from your decisions on its drafts (#4). */
+function learningCard(l) {
+  const decisions = l.as_written + l.edited + l.rejected;
+  const rows = l.proposals.map((p) => [
+    pill(label(p.status), p.status === "pending" ? "info" : p.status === "accepted" ? "ok" : ""),
+    html`${p.status === "pending" ? lnk(p.rule, `#/inbox/${p.id}`) : p.rule}${p.reason ? html`<div class="sub2">${p.status === "rejected" ? `“${p.reason}”` : p.reason}</div>` : ""}`,
+    ago(p.created_at),
+    p.status === "accepted" ? btn("Revert", { cls: "sm", icon: "refresh", data: { revert: p.id } }) : "",
+  ]);
+  return card({
+    icon: "sparkle", title: "Learning", aside: "from your decisions on its drafts",
+    right: l.paused ? btn("Propose again", { cls: "sm", icon: "refresh", data: { learn: "1" } }) : "",
+    body: html`${l.blocked ? alert("Hangar cannot propose rules for it.", l.blocked, "warn") : ""}${grid(2, [
+      kv("Approved as written", l.rate == null ? html`<span class="muted">needs 10 decisions</span>` : `${l.as_written} of ${decisions}`, l.rate == null ? `${decisions} so far, in 30 days` : `${Math.round(l.rate * 100)}% in 30 days`),
+      kv("Unused evidence", l.unused < l.needed ? `${l.unused} of ${l.needed}` : String(l.unused), l.unused < l.needed ? `a proposal after ${l.needed} edits or rejections` : "edits and rejections not yet learned from"),
+    ])}
+    ${rows.length ? tbl(["Status", "Rule", ["When", "nw"], ""], rows) : html`<div class="empty-line">No proposals yet.</div>`}`,
+    note: l.paused ? "You rejected the last two proposals, so Hangar waits until you ask again." : html`Hangar proposes at most one rule a day. Accepted rules go into this automation's own <span class="mono">${l.file || "guidelines/learned.md"}</span>, one line each; Revert removes exactly that line.`,
+  });
+}
+
 export async function renderAutomations(host, params) {
   const { list, detail, select: selectPane } = layout(host, "split");
   let p = params;
@@ -255,6 +276,7 @@ export async function renderAutomations(host, params) {
           ${a.trigger.kind === "event" ? html`<div id="events-slot"></div>` : ""}
           ${a.runbook ? html`<details class="card fold"><summary class="h">${raw('<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>')}<b>Runbook</b><span class="muted">${s.runbook}</span></summary><div class="md">${md(a.runbook)}</div></details>` : ""}
           ${s.on_finding.length ? card({ icon: "alert", title: "When it finds something", body: tbl(["When", "Then"], s.on_finding.map((f) => [f.when, f.then])) }) : ""}
+          ${a.agent ? html`<div id="learning-slot"></div>` : ""}
           ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", hashFor("#/runs", { automation: a.id })), body: runs.length ? tbl(["Status", "Run", ["Started", "nw"]], runs) : html`<div class="empty-line">Never run.</div>` })}
           ${a.cases.length ? card({ icon: "case", title: "Active cases", tag: a.cases.length, body: tbl(["Case", "Updated"], a.cases.map((c) => ({ cells: [lnk(c.title, `#/cases/${c.id}`), ago(c.updated_at)], href: `#/cases/${c.id}` }))) }) : ""}
           ${hostFixes(report)}
@@ -295,6 +317,27 @@ export async function renderAutomations(host, params) {
     detail.querySelectorAll("[data-addhost]").forEach((b) => (b.onclick = async () => {
       if (await applyGrant(a.id, { kind: "host", value: b.dataset.addhost, warning: `Every program a run may start can then reach ${b.dataset.addhost}.` })) { await post(`/automations/${a.id}/health`).catch(() => {}); showDetail(); }
     }));
+    const learnSlot = detail.querySelector("#learning-slot");
+    if (learnSlot) {
+      api(`/automations/${a.id}/learning`).then((l) => {
+        learnSlot.innerHTML = v(learningCard(l));
+        learnSlot.querySelector("[data-learn]")?.addEventListener("click", async () => {
+          try {
+            const p = await post(`/automations/${a.id}/learn`);
+            if (p) toast("A rule is proposed", "ok", { href: `#/inbox/${p.id}`, label: "Open" });
+            else toast("Nothing to propose from your decisions yet", "info");
+            showDetail();
+          } catch (e) { toast(e.message, "bad"); }
+        });
+        learnSlot.querySelectorAll("[data-revert]").forEach((b) => (b.onclick = async () => {
+          try {
+            await post(`/proposals/${b.dataset.revert}/revert`);
+            toast(`Rule removed from ${l.file}`, "ok");
+            showDetail();
+          } catch (e) { toast(e.message, "bad"); }
+        }));
+      }).catch(() => {});
+    }
     const evSlot = detail.querySelector("#events-slot");
     if (evSlot) {
       api(`/automations/${a.id}/events`).then((events) => {
@@ -364,7 +407,7 @@ export async function renderAutomations(host, params) {
   rowsEl.innerHTML = v(skelRows(4));
   await load(rowsEl, refresh, { what: "automations" });
   await showDetail();
-  const stop = onChange(["run", "registry", "health", "trigger", "case", "description"], async (c) => {
+  const stop = onChange(["run", "registry", "health", "trigger", "case", "description", "proposal"], async (c) => {
     await refresh();
     const isBroken = autos.some((x) => x.id === p.id && x.broken);
     if (p.id && !isBroken && !(document.activeElement && detail.contains(document.activeElement))) {

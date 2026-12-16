@@ -201,6 +201,9 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     engine.start_run("pr-digest", StartRun::manual(Map::new())).await?;
     quiet(engine, "").await?;
 
+    // Your decisions on earlier vote drafts (#4): two edits and a rejection,
+    // from which Hangar proposes one rule for the vote's guidelines.
+    learned_from(engine).await?;
     engine.capture_item("Tell the release manager the NOTICE fix is merged, by Friday").await?;
     engine.refresh_knowledge("lumen-repo").await?;
     if with_running {
@@ -217,6 +220,46 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
         items: store.list_items(Default::default()).await?.len(),
         drafts: store.list_drafts(Default::default()).await?.len(),
     })
+}
+
+/// Record three of the owner's decisions on vote drafts and ask for a rule.
+async fn learned_from(engine: &Engine) -> Result<()> {
+    use hangar_core::analyse::{Signal, SignalKind};
+    let decisions = [
+        (
+            SignalKind::DraftEdited,
+            "I checked:\n- signatures\n- checksums\n- licences",
+            "Checked signatures, checksums, licences, the wheel build.\n\n+1 (non-binding)",
+            "dev-list-reply",
+        ),
+        (
+            SignalKind::DraftEdited,
+            "All good from my side, ran everything.",
+            "Checked signatures, checksums and the smoke tests on macOS arm64.\n\n+1 (non-binding)",
+            "dev-list-reply",
+        ),
+        (SignalKind::DraftRejected, "", "", "Say what you checked, not that you ran everything."),
+    ];
+    for (i, (kind, before, after, detail)) in decisions.into_iter().enumerate() {
+        engine
+            .store()
+            .add_signal(Signal {
+                id: hangar_core::model::new_id(),
+                element: "automation:release-vote".into(),
+                facet: "guideline.text".into(),
+                kind,
+                run_id: None,
+                draft_id: None,
+                before: (!before.is_empty()).then(|| before.to_string()),
+                after: (!after.is_empty()).then(|| after.to_string()),
+                detail: detail.into(),
+                at: chrono::Utc::now() - chrono::Duration::days(3 - i as i64),
+                used_by: None,
+            })
+            .await?;
+    }
+    engine.analyse("release-vote", false).await?;
+    Ok(())
 }
 
 /// A short description of the demo for the terminal.

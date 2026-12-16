@@ -180,6 +180,40 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE trigger_state ADD COLUMN tripped_by TEXT;
     ALTER TABLE cases ADD COLUMN flag TEXT;
     "#,
+    // 11: Analyse (#4, #14): evidence from the owner's decisions, and proposed changes
+    r#"
+    CREATE TABLE signals (
+        id        TEXT PRIMARY KEY,
+        element   TEXT NOT NULL,
+        facet     TEXT NOT NULL,
+        kind      TEXT NOT NULL,
+        run_id    TEXT,
+        draft_id  TEXT,
+        before    TEXT,
+        after     TEXT,
+        detail    TEXT NOT NULL DEFAULT '',
+        at        TEXT NOT NULL,
+        used_by   TEXT
+    );
+    CREATE INDEX signals_element ON signals (element, at);
+    CREATE TABLE proposals (
+        id           TEXT PRIMARY KEY,
+        element      TEXT NOT NULL,
+        facet        TEXT NOT NULL,
+        file         TEXT NOT NULL,
+        rule         TEXT NOT NULL,
+        rationale    TEXT NOT NULL DEFAULT '',
+        expected     TEXT NOT NULL DEFAULT '',
+        evidence     TEXT NOT NULL DEFAULT '[]',
+        risk         TEXT NOT NULL,
+        status       TEXT NOT NULL,
+        reason       TEXT,
+        created_at   TEXT NOT NULL,
+        decided_at   TEXT,
+        snooze_until TEXT
+    );
+    CREATE INDEX proposals_element ON proposals (element, created_at);
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

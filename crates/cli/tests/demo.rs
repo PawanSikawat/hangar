@@ -58,6 +58,12 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     assert_eq!(kinds, ["hangar_target", "loopback", "reported"]);
     assert_eq!(store.trigger_state("lumen-discuss").await.expect("state").tripped_by.as_deref(), Some(pool.id.as_str()));
     assert!(store.get_case(pool.case_id.as_deref().expect("case")).await.expect("case").flag.is_some());
+    // From your decisions on vote drafts, one rule waits in the Inbox (#4).
+    let proposals =
+        store.proposals(Some("automation:release-vote"), &[hangar_core::analyse::ProposalStatus::Pending]).await.expect("proposals");
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].file, "automations/release-vote/guidelines/learned.md");
+    assert_eq!(proposals[0].evidence.len(), 3);
 
     let cases = store.list_cases(CaseFilter::default()).await.expect("cases");
     assert!(cases.iter().any(|c| c.title.contains("Providers") && c.status == CaseStatus::Closed), "the [RESULT] closes the vote's case");

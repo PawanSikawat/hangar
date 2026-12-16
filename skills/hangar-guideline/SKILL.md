@@ -46,6 +46,10 @@ tags: [<topic>, ...]
 - Global (`guidelines/<id>.md`) when shared; local
   (`automations/<id>/guidelines/<id>.md`) when it is about one automation's
   output format.
+- `automations/<id>/guidelines/learned.md` holds rules the owner accepted from
+  Hangar's proposals (learned from their edits and rejections). Fold a learned
+  rule into the main guideline when tidying, and never name another guideline
+  `learned`.
 
 ## Step 3: check it
 

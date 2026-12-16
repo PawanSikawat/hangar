@@ -154,7 +154,7 @@ fn one_line(s: &str) -> String {
 
 /// A code fence longer than any run of backticks in `text`, so the text
 /// cannot close it.
-fn fence(text: &str) -> String {
+pub(crate) fn fence(text: &str) -> String {
     let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     "`".repeat(longest.max(2) + 1)
 }

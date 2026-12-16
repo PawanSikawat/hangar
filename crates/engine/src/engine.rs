@@ -43,6 +43,10 @@ pub(crate) struct Inner {
     pub describe_again: std::sync::atomic::AtomicBool,
     /// The definition whose description is being written now (its key).
     pub describing: Mutex<Option<String>>,
+    /// Whether this engine asks for proposed changes in the background (#4).
+    pub analyse: bool,
+    /// The automation being analysed now.
+    pub analysing: Mutex<Option<String>>,
     /// When the scheduler last looked for stalled cases.
     pub stale_checked: Mutex<Option<std::time::Instant>>,
     /// AI tools whose safety check is running.
@@ -59,6 +63,7 @@ pub struct EngineBuilder {
     executors: Executors,
     notifier: Option<Arc<dyn Notifier>>,
     auto_describe: bool,
+    analyse: bool,
 }
 
 impl EngineBuilder {
@@ -82,6 +87,13 @@ impl EngineBuilder {
     /// `hangar serve`; off by default so tools and tests never spend on it).
     pub fn auto_describe(mut self, on: bool) -> Self {
         self.auto_describe = on;
+        self
+    }
+
+    /// Ask for proposed changes from the owner's decisions in the background
+    /// (for `hangar serve`; off by default so tools and tests never spend on it).
+    pub fn analyse(mut self, on: bool) -> Self {
+        self.analyse = on;
         self
     }
 
@@ -118,6 +130,8 @@ impl EngineBuilder {
                 describe_running: std::sync::atomic::AtomicBool::new(false),
                 describe_again: std::sync::atomic::AtomicBool::new(false),
                 describing: Mutex::new(None),
+                analyse: self.analyse,
+                analysing: Mutex::new(None),
                 stale_checked: Mutex::new(None),
                 verifying: Mutex::new(HashSet::new()),
                 detected: Mutex::new(HashMap::new()),
@@ -128,7 +142,14 @@ impl EngineBuilder {
 
 impl Engine {
     pub fn builder(home: impl Into<PathBuf>) -> EngineBuilder {
-        EngineBuilder { home: home.into(), store: None, executors: Executors::default(), notifier: None, auto_describe: false }
+        EngineBuilder {
+            home: home.into(),
+            store: None,
+            executors: Executors::default(),
+            notifier: None,
+            auto_describe: false,
+            analyse: false,
+        }
     }
 
     /// The definitions as last loaded.
@@ -317,6 +338,10 @@ impl Engine {
         let checks = self.resume_delivery_checks().await;
         if checks > 0 {
             tracing::info!("checking where {checks} draft(s) go again; a stop interrupted it");
+        }
+        let settled = self.settle_applying_proposals().await;
+        if settled > 0 {
+            tracing::warn!("{settled} proposed change(s) were being written when Hangar stopped; settled from the files");
         }
         let tidied = self.tidy_pending_drafts().await;
         if tidied > 0 {

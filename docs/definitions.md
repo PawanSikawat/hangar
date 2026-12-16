@@ -365,6 +365,40 @@ Steps…
 
 Without front matter, the first `# heading` is the name and the first paragraph the description. A skill's whole folder (scripts, references) is copied into each run that uses it.
 
+### Learning from your decisions
+
+Hangar learns from what you do with an automation's drafts.
+
+**What counts.** Each of your decisions is recorded as evidence:
+- a draft you approve unchanged;
+- a draft you edit before approving: the lines you removed and the text you approved;
+- a draft you reject, with your reason.
+
+Drafts from a flagged case, or from a run that showed signs of prompt injection, never count.
+
+**When Hangar proposes.** After three edits or rejections, `hangar serve` asks the default AI tool, with no tools, for **one rule** that would have made those drafts right. The rule waits in the Inbox as a **proposed change**, with the decisions behind it.
+
+**What a rule can be.** One line of at most 200 characters, in plain words. Hangar refuses a rule that has a link, an email address, a host name, hidden characters or Markdown structure, whoever wrote it.
+
+**Your choices in the Inbox:**
+- **Accept** it, or edit the rule first.
+- **Reject** it, with a reason. The next proposal is told your reason.
+- **Snooze** it for a week.
+
+**Where an accepted rule goes.** Hangar appends it as one line to the automation's own `guidelines/learned.md`. Local guidelines are always attached, so the next runs read it. Shared guidelines in `guidelines/` are never changed this way. The file is yours: edit or delete any line.
+
+**The Learning card** on the automation page shows:
+- how many drafts you approved as written in the last 30 days, as a rate once there are 10 decisions;
+- how much unused evidence is waiting;
+- every proposal, with **Revert** on accepted ones. Revert removes exactly that line, and refuses if you changed it.
+
+**Limits.**
+- At most one proposal a day, and one waiting at a time, per automation.
+- After two rejected proposals in a row, Hangar waits until you press **Propose again**.
+- Nothing is proposed while the automation is held after possible prompt injection.
+- Hangar never writes through a symlink.
+- An automation that links a shared guideline named `learned` gets no proposals, because its own `learned.md` would replace that guideline.
+
 ## Descriptions
 
 Every automation, skill, guideline and knowledge pack has a `description` that says **what it is for and where it helps**, not what it contains, so people and AI tools can decide from the description alone whether to use or reuse it (`hangar catalog` lists them all).

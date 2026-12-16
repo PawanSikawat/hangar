@@ -41,7 +41,8 @@ impl Engine {
             .await?
             .iter()
             .filter(|d| d.status == DraftStatus::Pending || d.nothing_sent)
-            .count();
+            .count()
+            + store.proposals(None, &[hangar_core::analyse::ProposalStatus::Pending]).await?.len();
         let runs_active = store
             .list_runs(RunFilter { statuses: vec![RunStatus::Queued, RunStatus::Running], limit: Some(5000), ..Default::default() })
             .await?

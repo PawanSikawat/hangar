@@ -162,7 +162,8 @@ async fn main() -> Result<()> {
 }
 
 async fn serve(home: PathBuf, listen: Option<SocketAddr>, open: bool) -> Result<()> {
-    let engine = Engine::builder(&home).auto_describe(true).build().with_context(|| format!("cannot open {}", home.display()))?;
+    let engine =
+        Engine::builder(&home).auto_describe(true).analyse(true).build().with_context(|| format!("cannot open {}", home.display()))?;
     let addr = match listen {
         Some(a) => a,
         None => engine.registry().settings.listen.parse().context("`listen` in hangar.yaml is not a valid address")?,
@@ -218,7 +219,8 @@ async fn test(dir: Option<PathBuf>, listen: SocketAddr, open: bool, serve: bool)
     };
     let exe = std::env::current_exe().context("cannot find this hangar binary")?;
     demo::write_home(&dir, &exe, listen)?;
-    let engine = Engine::builder(&dir).auto_describe(serve).build().with_context(|| format!("cannot open {}", dir.display()))?;
+    let engine =
+        Engine::builder(&dir).auto_describe(serve).analyse(serve).build().with_context(|| format!("cannot open {}", dir.display()))?;
     println!("Seeding the demo…");
     let seeded = demo::seed(&engine, serve).await?;
     print!("{}", demo::summary(&dir, &seeded));

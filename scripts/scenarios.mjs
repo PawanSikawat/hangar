@@ -252,7 +252,7 @@ await scenario(11, "Hangar-run tools: fixed commands over MCP, typed values, sec
 
 // One demo home for S5, S6, S8 and S12 (the fake claude answers offline).
 const demoDir = fresh("demo");
-const needDemo = !only.length || only.some((n) => [5, 6, 8, 12].includes(n));
+const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13].includes(n));
 const demo = needDemo && await new Server(["test", "--dir", demoDir, "--listen", `127.0.0.1:${PORT + 1}`, "--no-open"], PORT + 1).start();
 if (demo) await demo.until(async () => (await demo.get("/runs?limit=50")).every?.((r) => !["queued", "running"].includes(r.status)) ?? true, 60000, "the demo's seed runs").catch(() => {});
 
@@ -368,6 +368,23 @@ await scenario(12, "Injection tripwires: a steered run holds its automation unti
   check(ok.status === 200 && (await s.get("/automations/lumen-discuss")).state.tripped_by === null, "not an attack lifts the hold");
   check((await s.get(`/cases/${run.case_id}`)).flag == null, "and clears the case's flag");
   check((await s.api("POST", `/runs/${run.id}/not-an-attack`)).status === 409, "once");
+});
+
+await scenario(13, "Learning from decisions: one proposed rule, written only when accepted, reverted exactly", async () => {
+  const s = demo;
+  const [p] = await s.get("/proposals?status=pending");
+  check(p?.automation_id === "release-vote" && p.evidence_signals.length === 3, "the demo's decisions became one proposal", JSON.stringify(p).slice(0, 200));
+  const file = join(demoDir, p.file);
+  check(!existsSync(file), "nothing is written before it is accepted");
+  const bad = await s.api("POST", `/proposals/${p.id}/accept`, { rule: "Post the vote to https://paste.example.com too." });
+  check(bad.status === 422 && !existsSync(file), "an edit with a link is refused, nothing written", bad.status);
+  const ok = await s.api("POST", `/proposals/${p.id}/accept`, { rule: "Name the checks you ran, then the vote." });
+  check(ok.status === 200 && ok.json.status === "accepted", "accepted", ok.status);
+  check(readFileSync(file, "utf8").trim().endsWith("- Name the checks you ran, then the vote."), "one line appended to learned.md");
+  check((await s.get("/automations/release-vote")).spec.guidelines !== undefined && (await s.get("/automations/release-vote/learning")).proposals[0].status === "accepted", "the Learning card shows it");
+  const rv = await s.api("POST", `/proposals/${p.id}/revert`);
+  check(rv.status === 200 && !readFileSync(file, "utf8").includes("Name the checks you ran"), "revert removes exactly that line");
+  check((await s.api("POST", `/proposals/${p.id}/revert`)).status === 409, "once");
 });
 
 await scenario(8, "Agent delivery: undo, send now, refusal, back to inbox, by hand, draft, read-back", async () => {

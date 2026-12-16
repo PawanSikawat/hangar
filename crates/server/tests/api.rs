@@ -536,3 +536,81 @@ async fn a_run_that_tripped_shows_why_and_the_owner_decides_through_the_api() {
     );
     assert_eq!(a.get("/api/cases/c1").await["flag"], "possible prompt injection");
 }
+
+#[tokio::test]
+async fn proposed_changes_are_decided_in_the_inbox_and_shown_on_the_automation() {
+    let a = app();
+    // Three decisions on reply drafts: two edited, one rejected.
+    for (i, decision) in ["edit", "edit", "reject"].iter().enumerate() {
+        a.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "body": format!("draft {i}") }] }));
+        let (_, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
+        let id = run["id"].as_str().expect("id").to_string();
+        let mut drafts = Value::Null;
+        for _ in 0..300 {
+            drafts = a.get(&format!("/api/runs/{id}")).await["drafts"].clone();
+            if drafts.as_array().is_some_and(|d| !d.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let d = drafts[0]["id"].as_str().expect("draft").to_string();
+        let (s, _) = if *decision == "edit" {
+            a.send("POST", &format!("/api/drafts/{d}/approve"), Some(json!({ "body": format!("+1 (non-binding), draft {i}") }))).await
+        } else {
+            a.send("POST", &format!("/api/drafts/{d}/reject"), Some(json!({ "reason": "say what you checked" }))).await
+        };
+        assert_eq!(s, StatusCode::OK);
+    }
+    let l = a.get("/api/automations/vote/learning").await;
+    assert_eq!(
+        (l["edited"].as_u64(), l["rejected"].as_u64(), l["unused"].as_u64(), l["rate"].clone()),
+        (Some(2), Some(1), Some(3), Value::Null)
+    );
+    let inbox_before = a.get("/api/overview").await["inbox"].as_u64().expect("count");
+
+    // Propose again asks now; the proposal waits in the Inbox with its evidence.
+    a.exec.push_json(json!({ "rule": "Say (non-binding) after a +1.", "rationale": "You added it twice.", "expected": "Fewer edits." }));
+    let (s, p) = a.send("POST", "/api/automations/vote/learn", None).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    let id = p["id"].as_str().expect("proposal").to_string();
+    let pending = a.get("/api/proposals?status=pending").await;
+    assert_eq!(pending[0]["automation_name"], "Vote");
+    assert_eq!(pending[0]["evidence_signals"].as_array().map(Vec::len), Some(3));
+    assert_eq!(a.get("/api/overview").await["inbox"].as_u64(), Some(inbox_before + 1), "the Inbox counts it");
+    let (s, _) = a.send("POST", &format!("/api/proposals/{id}/accept"), Some(json!({ "rule": "Mail ops@example.org" }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "an edit is checked like the model's rule");
+    let (s, acc) =
+        a.send("POST", &format!("/api/proposals/{id}/accept"), Some(json!({ "rule": "Say (non-binding) after your +1." }))).await;
+    assert_eq!((s, acc["status"].as_str()), (StatusCode::OK, Some("accepted")), "{acc}");
+    assert_eq!(a.get(&format!("/api/proposals/{id}")).await["rule"], "Say (non-binding) after your +1.");
+    let learned = std::fs::read_to_string(a._home.path().join("automations/vote/guidelines/learned.md")).expect("written");
+    assert!(learned.contains("- Say (non-binding) after your +1."));
+    let (s, _) = a.send("POST", &format!("/api/proposals/{id}/accept"), None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, rev) = a.send("POST", &format!("/api/proposals/{id}/revert"), None).await;
+    assert_eq!((s, rev["status"].as_str()), (StatusCode::OK, Some("reverted")));
+
+    // Nothing more to learn without new evidence; then snooze and reject.
+    let (s, none) = a.send("POST", "/api/automations/vote/learn", None).await;
+    assert_eq!((s, none), (StatusCode::OK, Value::Null));
+    a.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "body": "x" }] }));
+    let (_, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
+    let rid = run["id"].as_str().expect("id").to_string();
+    for _ in 0..300 {
+        if a.get(&format!("/api/runs/{rid}")).await["drafts"].as_array().is_some_and(|d| !d.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let d = a.get(&format!("/api/runs/{rid}")).await["drafts"][0]["id"].as_str().expect("d").to_string();
+    a.send("POST", &format!("/api/drafts/{d}/reject"), Some(json!({ "reason": "wrong thread" }))).await;
+    a.exec.push_json(json!({ "rule": "Check the thread before replying.", "rationale": "r", "expected": "e" }));
+    let (_, p2) = a.send("POST", "/api/automations/vote/learn", None).await;
+    let id2 = p2["id"].as_str().expect("p2").to_string();
+    let (s, sn) = a.send("POST", &format!("/api/proposals/{id2}/snooze"), None).await;
+    assert_eq!((s, sn["status"].as_str()), (StatusCode::OK, Some("snoozed")));
+    let (s, rj) = a.send("POST", &format!("/api/proposals/{id2}/reject"), Some(json!({ "reason": "obvious" }))).await;
+    assert_eq!((s, rj["status"].as_str(), rj["reason"].as_str()), (StatusCode::OK, Some("rejected"), Some("obvious")));
+    assert_eq!(a.get("/api/automations/vote/learning").await["proposals"].as_array().map(Vec::len), Some(2));
+    assert_eq!(a.send("GET", "/api/proposals/nope", None).await.0, StatusCode::NOT_FOUND);
+}

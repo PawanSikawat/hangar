@@ -5,6 +5,7 @@ mod automations;
 mod drafts;
 mod items;
 mod library;
+mod proposals;
 mod runs;
 mod system;
 
@@ -77,6 +78,14 @@ pub fn routes() -> Router<Engine> {
         .route("/items/{id}", patch(items::update).delete(items::delete).get(items::get))
         .route("/items/{id}/triage", post(items::triage))
         // drafts (the inbox)
+        .route("/proposals", get(proposals::list))
+        .route("/proposals/{id}", get(proposals::get))
+        .route("/proposals/{id}/accept", post(proposals::accept))
+        .route("/proposals/{id}/reject", post(proposals::reject))
+        .route("/proposals/{id}/snooze", post(proposals::snooze))
+        .route("/proposals/{id}/revert", post(proposals::revert))
+        .route("/automations/{id}/learning", get(proposals::learning))
+        .route("/automations/{id}/learn", post(proposals::learn))
         .route("/drafts", get(drafts::list))
         .route("/drafts/{id}/approve", post(drafts::approve))
         .route("/drafts/{id}/reject", post(drafts::reject))

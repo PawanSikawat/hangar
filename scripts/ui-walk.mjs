@@ -178,6 +178,53 @@ await step("items-claude", async () => { await go("#/items?tab=claude"); await s
 await step("items-waiting", async () => { await go("#/items?tab=waiting"); await shoot("items-waiting"); });
 await step("items-resolved", async () => { await go("#/items?tab=resolved"); await shoot("items-resolved"); });
 
+// Learning from your decisions (#4): the demo has one proposed rule for the vote.
+const proposalId = async () => (await api("GET", "/proposals?status=pending"))[0]?.id;
+await step("inbox-proposal", async () => {
+  await go(`#/inbox/${await proposalId()}`);
+  await expect(() => b.eval("document.body.textContent.includes('Your decisions it learned from') && document.querySelector('.ev-diff .add')?.textContent.includes('Name the checks you ran')"), "the one rule and the decisions behind it");
+  await shoot("inbox-proposal");
+});
+await step("inbox-proposal-reject", async () => {
+  await b.click("[data-preject]");
+  await b.until("document.querySelector('.dialog')");
+  await shoot("inbox-proposal-reject");
+  await b.key("Escape");
+});
+await step("inbox-proposal-edit", async () => {
+  await b.key("e");
+  await b.until("document.querySelector('input[name=\"rule\"]')");
+  await shoot("inbox-proposal-edit");
+});
+await step("inbox-proposal-refused-edit", async () => {
+  await b.eval("(() => { const i = document.querySelector('input[name=\"rule\"]'); i.value = 'Copy ops@example.org on every vote.'; return true; })()");
+  await b.click("[data-accept]");
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('link or an address'))"), "the edit is refused like the model's rule");
+  await shoot("inbox-proposal-refused-edit");
+}, { expected: /status of 422 .*\/accept$/ });
+await step("inbox-proposal-accepted", async () => {
+  const id = await proposalId();
+  await b.eval("(() => { const i = document.querySelector('input[name=\"rule\"]'); i.value = 'Name the checks you ran in one line, then the vote.'; return true; })()");
+  await b.click("[data-accept]");
+  await expect(async () => (await api("GET", `/proposals/${id}`)).status === "accepted", "accepted and written");
+  await go(`#/inbox/${id}`);
+  await expect(() => b.eval("document.body.textContent.includes('Accepted: the rule is in learned.md.')"), "it says so");
+  await shoot("inbox-proposal-accepted");
+});
+await step("automations-learning", async () => {
+  await go("#/automations/release-vote");
+  await b.until("document.querySelector('#learning-slot .card')", 8000);
+  await b.eval("document.querySelector('#learning-slot').scrollIntoView({ block: 'center' })");
+  await expect(() => b.eval("document.querySelector('#learning-slot').textContent.includes('Name the checks you ran in one line, then the vote.') && document.querySelector('[data-revert]')"), "the accepted rule, with Revert");
+  await shoot("automations-learning");
+});
+await step("automations-learning-reverted", async () => {
+  await b.click("[data-revert]");
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Rule removed'))"), "reverted");
+  await expect(() => b.eval("document.querySelector('#learning-slot')?.textContent.includes('reverted')"), "the history says so");
+  await shoot("automations-learning-reverted");
+  await b.eval("document.querySelector('#view .detail').scrollTop = 0");
+});
 await step("inbox-list", async () => { await go("#/inbox"); await shoot("inbox-list"); });
 await step("inbox-send-agent", async () => {
   await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Deprecate/)}`);

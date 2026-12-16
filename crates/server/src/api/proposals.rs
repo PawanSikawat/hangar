@@ -1,0 +1,95 @@
+//! Proposed changes (#4, #14): the Inbox's second kind, decided like drafts.
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use hangar_core::analyse::{Proposal, ProposalStatus, Signal};
+use hangar_engine::Engine;
+use hangar_engine::analyse::Learning;
+use serde::{Deserialize, Serialize};
+
+use crate::api::parse_list;
+use crate::error::ApiResult;
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct ProposalQuery {
+    status: Option<String>,
+}
+
+/// A proposal with the automation's name and its evidence.
+#[derive(Serialize)]
+pub struct ProposalView {
+    #[serde(flatten)]
+    proposal: Proposal,
+    automation_id: String,
+    automation_name: String,
+    evidence_signals: Vec<Signal>,
+}
+
+async fn view(e: &Engine, p: Proposal) -> ApiResult<ProposalView> {
+    let automation_id = p.element.strip_prefix("automation:").unwrap_or_default().to_string();
+    let automation_name = e.registry().automations.get(&automation_id).map_or_else(|| automation_id.clone(), |a| a.spec.name.clone());
+    let evidence_signals = e.store().signals_by_id(&p.evidence).await?;
+    Ok(Json(ProposalView { proposal: p, automation_id, automation_name, evidence_signals }))
+}
+
+pub async fn list(State(e): State<Engine>, Query(q): Query<ProposalQuery>) -> ApiResult<Vec<ProposalView>> {
+    e.wake_snoozed().await;
+    let statuses = parse_list::<ProposalStatus>(q.status.as_deref())?;
+    let mut out = Vec::new();
+    for p in e.store().proposals(None, &statuses).await? {
+        out.push(view(&e, p).await?.0);
+    }
+    Ok(Json(out))
+}
+
+pub async fn get(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<ProposalView> {
+    let p = e.store().get_proposal(&id).await?;
+    view(&e, p).await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct AcceptBody {
+    rule: Option<String>,
+}
+
+pub async fn accept(State(e): State<Engine>, Path(id): Path<String>, body: Option<Json<AcceptBody>>) -> ApiResult<ProposalView> {
+    let rule = body.and_then(|b| b.0.rule);
+    let p = e.accept_proposal(&id, rule).await?;
+    view(&e, p).await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct RejectBody {
+    reason: Option<String>,
+}
+
+pub async fn reject(State(e): State<Engine>, Path(id): Path<String>, body: Option<Json<RejectBody>>) -> ApiResult<ProposalView> {
+    let p = e.reject_proposal(&id, body.and_then(|b| b.0.reason)).await?;
+    view(&e, p).await
+}
+
+pub async fn snooze(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<ProposalView> {
+    let p = e.snooze_proposal(&id).await?;
+    view(&e, p).await
+}
+
+pub async fn revert(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<ProposalView> {
+    let p = e.revert_proposal(&id).await?;
+    view(&e, p).await
+}
+
+/// The automation page's Learning card.
+pub async fn learning(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Learning> {
+    Ok(Json(e.learning(&id).await?))
+}
+
+/// "Propose again": ask now, whatever the daily limit or the pause after rejections.
+pub async fn learn(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Option<ProposalView>> {
+    match e.analyse(&id, true).await? {
+        Some(p) => Ok(Json(Some(view(&e, p).await?.0))),
+        None => Ok(Json(None)),
+    }
+}

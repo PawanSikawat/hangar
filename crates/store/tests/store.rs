@@ -376,3 +376,65 @@ fn the_state_folder_and_database_are_private() {
     assert_eq!(mode(&t.path().join("state")), 0o700);
     assert_eq!(mode(&db), 0o600);
 }
+
+#[tokio::test]
+async fn signals_are_used_once_and_proposals_move_by_compare_and_set() {
+    use hangar_core::analyse::{Proposal, ProposalStatus, Risk, Signal, SignalKind};
+    let s = Store::in_memory().expect("store");
+    let sig = |id: &str, kind: SignalKind| Signal {
+        id: id.into(),
+        element: "automation:vote".into(),
+        facet: "guideline.text".into(),
+        kind,
+        run_id: Some("r".into()),
+        draft_id: Some("d".into()),
+        before: Some("removed".into()),
+        after: Some("approved".into()),
+        detail: String::new(),
+        at: Utc::now(),
+        used_by: None,
+    };
+    for (id, k) in [("s1", SignalKind::DraftEdited), ("s2", SignalKind::DraftAsWritten), ("s3", SignalKind::DraftRejected)] {
+        s.add_signal(sig(id, k)).await.expect("add");
+    }
+    let edits = [SignalKind::DraftEdited, SignalKind::DraftRejected];
+    assert_eq!(
+        s.unused_signals("automation:vote", &edits).await.expect("unused").iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+        ["s1", "s3"]
+    );
+    assert_eq!(s.use_signals(&["s1".into(), "s3".into()], Some("p1")).await.expect("use"), 2);
+    assert_eq!(s.use_signals(&["s1".into()], Some("p2")).await.expect("again"), 0, "a used signal is never taken twice");
+    assert!(s.unused_signals("automation:vote", &edits).await.expect("unused").is_empty());
+    s.use_signals(&["s1".into()], None).await.expect("release");
+    assert_eq!(s.unused_signals("automation:vote", &edits).await.expect("unused").len(), 1);
+    assert_eq!(s.signals("automation:vote", Utc::now() - chrono::Duration::days(30)).await.expect("all").len(), 3);
+
+    let p = Proposal {
+        id: "p1".into(),
+        element: "automation:vote".into(),
+        facet: "guideline.text".into(),
+        file: "automations/vote/guidelines/learned.md".into(),
+        rule: "Lead with the vote.".into(),
+        rationale: "You moved the vote to the top twice.".into(),
+        expected: "Fewer edits.".into(),
+        evidence: vec!["s1".into(), "s3".into()],
+        risk: Risk::Low,
+        status: ProposalStatus::Pending,
+        reason: None,
+        created_at: Utc::now(),
+        decided_at: None,
+        snooze_until: None,
+    };
+    s.save_proposal(p.clone()).await.expect("save");
+    assert_eq!(s.get_proposal("p1").await.expect("get"), p);
+    assert!(s.set_proposal_rule("p1", "Lead with your vote.").await.expect("edit"));
+    assert!(s.transition_proposal("p1", ProposalStatus::Pending, ProposalStatus::Applying, None, None).await.expect("claim"));
+    assert!(!s.transition_proposal("p1", ProposalStatus::Pending, ProposalStatus::Rejected, Some("no".into()), None).await.expect("lost"));
+    assert!(!s.set_proposal_rule("p1", "x").await.expect("too late"));
+    assert!(s.transition_proposal("p1", ProposalStatus::Applying, ProposalStatus::Accepted, None, None).await.expect("done"));
+    let got = s.get_proposal("p1").await.expect("get");
+    assert_eq!((got.status, got.rule.as_str(), got.decided_at.is_some()), (ProposalStatus::Accepted, "Lead with your vote.", true));
+    assert_eq!(s.proposals(Some("automation:vote"), &[ProposalStatus::Accepted]).await.expect("list").len(), 1);
+    assert!(s.proposals(None, &[ProposalStatus::Pending]).await.expect("list").is_empty());
+    assert!(s.get_proposal("nope").await.is_err());
+}

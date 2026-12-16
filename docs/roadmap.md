@@ -105,7 +105,7 @@ never `auto`, and they are labelled as shadow drafts.
 Plugs into `fake_agent.rs`, `runner.rs`, the CLI, and a "Shadow" pill on the
 automation.
 
-### 4. Learning from the owner's decisions (#4, the first slice of #14)
+### 4. Learning from the owner's decisions (#4, done: the first slice of #14)
 
 Every edit the owner makes to a draft before approving it, and every rejection
 reason, is a signal. Hangar collects them per automation. After a few, it
@@ -117,6 +117,15 @@ whether an automation can be trusted with less review.
 
 Plugs into `drafts.rs`, `describe.rs` (writing proposals with the default tool)
 and `definitions.rs`.
+
+What landed, after an adversarial review: the change is **one rule**, not a diff.
+The model proposes a single line of at most 200 plain characters, and Hangar
+appends it to the automation's own `guidelines/learned.md`. The model never
+names a file, never touches shared guidelines, and cannot add a link, an
+address or a host (`analyse::check_rule`). The agent's drafts are never sent
+whole: only the lines the owner removed, and their approved text. Signals and
+proposals live in the store (`signals`, `proposals`), with the generic
+facet/risk vocabulary in `core/src/analyse.rs`, so #14's other facets plug in.
 
 ### 5. Budgets and a cost ledger (#5)
 

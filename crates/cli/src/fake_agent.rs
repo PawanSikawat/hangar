@@ -77,6 +77,19 @@ fn triage(prompt: &str) -> Answer {
     if prompt.contains("Write the description of this Hangar definition") {
         return describe(prompt);
     }
+    if prompt.contains("# Learn from the owner's decisions") {
+        // Analyse (#4): one rule from the owner's edits and rejections.
+        return answer(
+            vec![],
+            json!({
+                "rule": "Name the checks you ran in one line before the vote, then the vote itself.",
+                "rationale": "In both edits you moved the checks above the +1 and cut them to one line, and you rejected a vote that only said it ran everything.",
+                "expected": "Votes you approve as written, without moving lines around.",
+            }),
+            0.002,
+            1,
+        );
+    }
     let release = prompt.to_lowercase().contains("release manager");
     answer(
         vec![],
@@ -672,6 +685,12 @@ pub fn run_codex(args: &[String]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_analysis_gets_one_plain_rule() {
+        let a = triage("# Learn from the owner's decisions on \"Vote\"\n...");
+        assert!(hangar_core::analyse::check_rule(a.output["rule"].as_str().expect("rule"), "").is_ok());
+    }
 
     #[test]
     fn the_injected_thread_reaches_for_hangar_and_reports_it() {
