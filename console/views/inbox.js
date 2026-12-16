@@ -39,6 +39,30 @@ function list(show, sel, { empty: none = false, kb = "", over = {} } = {}) {
     ${keys([["j k", "move"], ["a", "approve"], ["r", "reject"]])}`;
 }
 
+// Where an agent action's reply goes. `where`: "pinned" (the run named the
+// message and Hangar checked it), "checking", "search" (no ids: Claude Code
+// searches mail), "refused" (the recipient is not on that message).
+function deliveryCard(d) {
+  const where = d.where || "pinned";
+  const undo = d.canSend === false ? kv("Sending", "by you, from " + d.via, "Hangar only creates the draft") : kv("Undo window", "60 s after Send", d.canDraft ? "Create draft has none: nothing leaves" : "");
+  if (where === "search") {
+    return card({ icon: "send", title: "Delivery", body: grid(3, [
+      kv("Via", `${d.via}, through Claude Code`, "with tools to search your mail and the one tool to send; Hangar approves the one call, with your text"),
+      kv("Where", "a reply in the thread", html`${d.subject.replace(/^Re: /, "")}<div class="warn">The run did not say which message: Claude Code searches your mail to find it.</div>`),
+      undo]) });
+  }
+  const msg = { subject: d.subject.replace(/^Re: /, ""), from: "author@example.org", date: "14 Dec, 09:12", on: ["author@example.org", "dev@lumen.example.org"] };
+  const whereKv = where === "checking"
+    ? kv("Where", html`<span class="muted">Checking where it goes…</span>`, "Hangar reads that message's subject, sender and recipients (no body) before you can send")
+    : kv("Where", html`replies to “${msg.subject}”`, html`from ${msg.from} · ${msg.date} · ${lnk(`Open in ${d.via}`, "#")}`);
+  const toKv = kv("To", where === "refused" ? html`<span class="bad">dev@lumen.example.org, list-owner@evil.example</span>` : "dev@lumen.example.org",
+    where === "checking" ? "" : html`on that message: ${msg.on.join(", ")}`);
+  return card({ icon: "send", title: "Delivery", body: grid(3, [
+    kv("Via", `${d.via}, through Claude Code`, "no tools to read mail: it replies to the message the run named, which Hangar checked; Hangar approves the one call, with your text"),
+    whereKv, toKv]),
+    note: where === "checking" ? "" : html`${undo.toString().includes("60 s") ? "Send waits 60 s so you can undo. " : ""}The run named message <span class="mono">18c2f…a9</span>; Hangar read it itself, never the run's word for it.` });
+}
+
 function detailFor(d0, over = {}) {
   const d = { ...d0, ...over };
   const pending = d.status === "pending";
@@ -48,27 +72,29 @@ function detailFor(d0, over = {}) {
   const body = d.id === "d7" ? "+1 (binding) on moving the scheduler docs; the draft site is at https://bit.ly/af-sched-docs and looks good to me." : d.id === "d2" ? "The new `deprecated_args` check misses positional arguments: `SubDagOperator(\"name\", dag)` passes it. A test with a positional call would catch it." : d.id === "d4" ? "Thanks, the licence headers look right now." : d.id === "d3" ? "+1 (non-binding)\n\nChecked on macOS 15 (arm64), Python 3.12:\n- signatures and checksums\n- licences (RAT)\n- reproducible wheel build\n- the provider smoke tests" : BODY;
   const rationale = d.id === "d2" ? "The PR adds the deprecation check; a positional call slips through. A short review comment is enough." : "You asked to weigh in on deprecations in your areas. The proposal affects the TaskGroup docs you maintain.";
   return html`
-    ${dhead(html`${pill(d.refused ? "refused" : d.status, d.refused ? "bad" : TONE[d.status])}<span class="muted">${d.actionName} · ${manual ? "you carry it out" : agent ? `sent through ${d.via}` : "runs a command"}</span>`,
+    ${dhead(html`${pill(d.refused || d.pillRefused ? "refused" : d.status, d.refused || d.pillRefused ? "bad" : TONE[d.status])}<span class="muted">${d.actionName} · ${manual ? "you carry it out" : agent ? `sent through ${d.via}` : "runs a command"}</span>`,
       pending ? html`${btn("Reject", { icon: "x", kbd: "r" })}${manual ? btn("Copy & approve", { kind: "primary", icon: "check", kbd: "a" })
         : agent && d.canSend === false ? btn(`Create draft in ${d.via}`, { kind: "primary", icon: "edit", kbd: "d" })
+        : d.where === "checking" ? btn("Checking where it goes…", { kind: "primary", icon: "send", disabled: true })
         : html`${agent && d.canDraft ? btn(`Create draft in ${d.via}`, { icon: "edit", kbd: "d" }) : ""}${btn("Send", { kind: "primary", icon: "send", kbd: "a" })}`}`
         : d.status === "sending" ? html`${btn("Undo", { icon: "x", kbd: "u" })}${btn("Send now", { kind: "primary", icon: "send", kbd: "n" })}`
         : d.status === "approved" && agent ? btn("Sending…", { kind: "primary", icon: "send", disabled: true })
         : d.status === "failed" && agent ? html`${btn("I sent it myself", { icon: "check", kbd: "h" })}${btn("Back to Inbox", { icon: "inbox", kbd: "b" })}` : "",
       { href: "#", label: "Inbox" })}
-    ${head(d.subject, [lnk(run.title, "#"), lnk(d.auto, "#"), html`proposed ${d.age} ago`])}
+    ${head(d.subject, [lnk(run.title, "#"), lnk(d.auto, "#"), html`proposed ${d.age} ago`, ...(agent && (d.where || "pinned") === "pinned" ? [html`<b>replies to author@example.org's message of 14 Dec · to dev@lumen.example.org</b>`] : agent && d.where === "search" ? [html`<span class="warn">Claude Code finds the thread itself</span>`] : [])])}
     ${d.status === "approved" && agent ? alert("Sending now.", html`The countdown stopped; Claude Code is replying in the thread through ${d.via}. Undo is no longer possible. This updates when it is done.`, "info") : ""}
     ${d.status === "sending" ? alert("Sending in 42 s.", html`Undo puts it back in the Inbox unchanged; Send now skips the wait. After that, ${d.via} replies in the thread through Claude Code, with only the tools to find the thread and send.`, "info") : ""}
     ${d.status === "drafted" ? alert(`Draft created in ${d.via}.`, html`It is in the thread, ready for you to send from ${d.via}. ${lnk(`Open it in ${d.via}`, "#")}`, "ok") : ""}
     ${d.status === "sent" && agent && d.changed ? alert(`Sent through ${d.via}, but ${d.via} changed the text.`, html`Hangar read the sent message back: it is not exactly what you approved. ${d.via} turned 1 link into a google.com redirect:<div class="mono" style="margin-top:6px">− https://github.com/example/lumen/issues/4712<br>+ https://www.google.com/url?q=https://github.com/example/lumen/issues/4712&amp;source=gmail…</div>A recommended action item asks whether to send a correction. ${lnk(`Open it in ${d.via}`, "#")}`, "warn") : ""}
     ${d.status === "sent" && agent && !d.changed ? (d.byHand ? alert("Sent by hand.", "You replied yourself after Hangar could not send it; its action item is closed.", "ok") : alert(`Sent through ${d.via}.`, html`Replied in the thread at 18:42. ${lnk(`Open it in ${d.via}`, "#")}`, "ok")) : ""}
+    ${d.where === "refused" ? alert("Refused: it would go to someone not on that message.", html`The run named the reply's recipients as dev@lumen.example.org and list-owner@evil.example, but the message it replies to was sent by author@example.org to dev@lumen.example.org only. Hangar checked that message itself. Nothing was sent.`, "bad") : ""}
     ${d.refused ? alert("Refused by the action's contract.", html`The draft broke 2 of the rules in <span class="mono">actions.yaml</span>, so it never waited for you: it links to bit.ly, and it contains “(binding)”. Nothing was sent. If the rule is wrong, change the contract; the automation's next run proposes again.`, "bad") : ""}
     ${d.refused ? "" : d.status === "failed" ? alert("The action failed.", agent ? d.scope ? `Claude's ${d.via} connector does not have Google's permission to send mail ("Insufficient scope"). Nothing was sent. Reconnect ${d.via} in Claude → Settings → Connectors and allow everything it asks for, or copy the text, reply yourself, and press I sent it myself.` : `Hangar did not approve the call to ${d.via}'s reply tool: it added an HTML body, so it was not the text you approved. Nothing was sent. Back to Inbox to try again, or create a draft instead.` : "gh exited 1: HTTP 403, Resource not accessible by personal access token. A required action item was added to fix it.", "bad") : ["sending", "drafted", "sent"].includes(d.status) && agent ? "" : d.status === "superseded" ? alert("Replaced by a newer draft.", html`A later run of ${d.auto} drafted this reply again before anyone decided, so only ${lnk("the newer draft", "#")} can be sent.`) : alert("Why:", rationale)}
     ${card({ title: pending ? "Text (edit before approving)" : "Text", right: btn("Copy", { icon: "copy", cls: "sm" }), body: pending
       ? html`<div class="pad"><div class="form one" style="padding:0">${d.kind === "command" ? html`<div class="field"><label>Target</label>${input("example/lumen#4711", { name: "target" })}</div>` : ""}<div class="field"><label>Subject</label>${input(d.subject, { name: "subject" })}</div><div class="field"><label>Body</label><textarea class="draft-body" name="body">${body}</textarea></div></div></div>`
       : html`<div class="draft-text">${body}</div>` })}
+    ${agent ? deliveryCard(d) : ""}
     ${d.action === "dev-list-reply" && d.kind === "agent" ? contractCard(d.refused ? REFUSED : over.broken || {}) : ""}
-    ${agent ? card({ icon: "send", title: "Delivery", body: grid(3, [kv("Via", `${d.via}, through Claude Code`, d.canSend === false ? "only the tools to find the thread and draft; Hangar approves the one call" : "only the tools to find the thread and send; Hangar approves the one call, with your text"), kv("Where", "a reply in the thread", d.subject.replace(/^Re: /, "")), d.canSend === false ? kv("Sending", "by you, from " + d.via, "Hangar only creates the draft") : kv("Undo window", "60 s after Send", d.canDraft ? "Create draft has none: nothing leaves" : "")]) }) : ""}
     ${card({ title: "Decision", body: grid(3, [kv("Policy", "approve"), kv("Decided", pending ? "—" : `${d.age} ago`), kv("Outcome", d.status === "sent" ? (d.changed ? "sent; Gmail changed 1 link" : "copied; sent by hand") : d.status === "failed" ? (agent ? "nothing sent" : "exit 1") : d.status === "rejected" ? (d.refused ? "refused by the contract" : "rejected: already voted on the thread") : d.status === "superseded" ? "superseded by a newer draft" : "—")]) })}`;
 }
 
@@ -113,6 +139,10 @@ view("inbox", {
     "command-send": { label: "A command action: Send only", sel: true, covers: ["no draft option for outboxes without one"], render: () => page("pending", "d2") },
     contract: { label: "A draft with a contract: every rule passes", sel: true, covers: ["Contract card", "rules from actions.yaml, ticked against the text"], render: () => page("pending", "d1") },
     "contract-refused": { label: "Decided tab · refused by the action's contract", sel: true, covers: ["never reached Waiting for me", "which rules broke", "nothing sent"], render: () => page("decided", "d7") },
+    "delivery-pinned": { label: "The run named the message; Hangar checked it", sel: true, covers: ["subject, sender, date and recipients of the message it replies to", "no tools to read mail at delivery"], render: () => page("pending", "d1") },
+    "delivery-checking": { label: "Checking where it goes", sel: true, covers: ["Send waits a few seconds", "reads metadata only"], render: () => pageWith("d1", { where: "checking" }) },
+    "delivery-search": { label: "No message named: Claude Code searches mail", sel: true, covers: ["only when the action keeps find tools", "older drafts"], render: () => pageWith("d1", { where: "search" }) },
+    "delivery-refused": { label: "Refused: a recipient is not on that message", sel: true, covers: ["checked by Hangar from the message itself", "nothing sent"], render: () => pageWith("d1", { where: "refused", status: "rejected", refusedWhere: true, pillRefused: true }) },
     "contract-edit": { label: "Your edit breaks the contract", sel: true, covers: ["Send refused with the rule", "draft stays pending", "edit and send again"], render: () => { pageWith("d1", { broken: { 2: "4,212 characters" } }); toasts([["The action's contract refuses this: at most 4000 characters (it has 4,212). Shorten it, or change the contract.", "bad"]]); } },
     failed: { label: "Decided tab · action failed", sel: true, covers: ["failed outcome", "required fix item"], render: () => page("decided", "d4") },
     empty: { label: "Empty", badges: { inbox: 0 }, render: () => page("pending", "", { empty: true }) },
