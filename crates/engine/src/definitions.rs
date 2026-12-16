@@ -203,14 +203,12 @@ fn agents_entry(agents: &BTreeMap<Agent, AgentSettings>) -> Option<String> {
     (!lines.is_empty()).then(|| format!("agents:\n{}", lines.join("\n")))
 }
 
-/// A model name as typed: trimmed, `None` when empty.
-/// A model name: one word that cannot be taken for an option.
+/// A model name as typed: trimmed, `None` when empty; one word that cannot
+/// be taken for an option (`ModelName`, #8).
 pub(crate) fn clean_model(model: Option<String>) -> Result<Option<String>> {
-    let Some(m) = model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()) else { return Ok(None) };
-    if m.contains(char::is_whitespace) || m.len() > 80 || m.starts_with('-') {
-        return Err(EngineError::Invalid(format!("`{m}` is not a model name")));
-    }
-    Ok(Some(m))
+    hangar_core::outside::ModelName::parse(model.as_deref())
+        .map(|m| m.map(hangar_core::outside::ModelName::into_string))
+        .map_err(EngineError::Invalid)
 }
 
 fn clean_effort(agent: Agent, effort: Option<String>) -> Result<Option<String>> {
@@ -347,19 +345,14 @@ impl Engine {
     /// one-click fix for a refused command. `dry_run` only returns the change.
     /// Returns the changed lines and the file.
     pub async fn add_grant(&self, id: &str, kind: GrantKind, value: &str, dry_run: bool) -> Result<(String, String)> {
-        let value = value.trim();
-        // Exactly one plain name: no wildcard, list or YAML syntax can make one
-        // click grant more than the one program or host the owner saw.
-        let ok = match kind {
-            GrantKind::Tool => hangar_core::names::is_program_name(value),
-            GrantKind::Host => hangar_core::names::is_host_name(value),
-        };
-        if !ok {
-            return Err(EngineError::Invalid(format!(
-                "`{value}` is not a {}",
-                if kind == GrantKind::Tool { "program name" } else { "host name" }
-            )));
+        // Exactly one plain name (#8): no wildcard, list or YAML syntax can make
+        // one click grant more than the one program or host the owner saw.
+        let value = match kind {
+            GrantKind::Tool => hangar_core::outside::ProgramName::parse(value).map(|p| p.as_str().to_string()),
+            GrantKind::Host => hangar_core::outside::HostName::parse(value).map(|h| h.as_str().to_string()),
         }
+        .map_err(EngineError::Invalid)?;
+        let value = value.as_str();
         let reg = self.registry();
         let a = reg.automations.get(id).ok_or_else(|| EngineError::NotFound(format!("automation {id}")))?;
         let path = a.dir.join(layout::AUTOMATION_FILE);

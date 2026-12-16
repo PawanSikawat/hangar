@@ -6,6 +6,7 @@
 //! `result.json`. [`TriageSuggestion`] is the same idea for triaging one
 //! action item.
 
+use crate::outside::Outside;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -27,7 +28,8 @@ crate::str_enum! {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RunResult {
-    pub summary: String,
+    /// What the agent says it did: outside text (#8).
+    pub summary: Outside<String>,
     pub outcome: Outcome,
     pub findings: Vec<Finding>,
     pub action_items: Vec<ProposedItem>,
@@ -106,7 +108,7 @@ pub struct ProposedItem {
     #[serde(default)]
     pub due: Option<String>,
     #[serde(default)]
-    pub source_url: Option<String>,
+    pub source_url: Option<Outside<String>>,
     #[serde(default)]
     pub how: Option<String>,
     #[serde(default)]
@@ -329,7 +331,7 @@ mod tests {
     #[test]
     fn fenced_json_is_accepted() {
         let r = RunResult::parse("```json\n{\"summary\":\"x\"}\n```").expect("parses");
-        assert_eq!(r.summary, "x");
+        assert_eq!(r.summary, crate::outside::Outside::new("x".to_string()));
     }
 
     #[test]

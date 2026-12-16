@@ -1,6 +1,7 @@
 //! Runtime records: what running automations produce. Persisted by `hangar-store`,
 //! served by the API as JSON with exactly these field names.
 
+use crate::outside::{Outside, WebUrl};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -26,7 +27,8 @@ pub struct Run {
     /// Derived from the run's action items; see [`crate::closure`].
     pub closure: Closure,
     /// The agent's summary once finished, or why it failed.
-    pub summary: Option<String>,
+    /// The agent's own summary: outside text (#8).
+    pub summary: Option<Outside<String>>,
     pub error: Option<String>,
     /// Manual-run inputs.
     pub inputs: Value,
@@ -67,7 +69,7 @@ pub struct Case {
     /// The source's key for the thread (unique per automation).
     pub key: String,
     pub title: String,
-    pub url: Option<String>,
+    pub url: Option<WebUrl>,
     pub status: CaseStatus,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -154,7 +156,8 @@ pub struct ActionItem {
     pub status: ItemStatus,
     pub tags: Vec<String>,
     pub due: Option<chrono::NaiveDate>,
-    pub source_url: Option<String>,
+    /// Where it came from: an `http(s)` link only (#8).
+    pub source_url: Option<WebUrl>,
     /// How to do it (for items I own).
     pub how: Option<String>,
     /// A ready-to-run Claude prompt (for items Claude can do).
@@ -226,14 +229,13 @@ impl ItemPatch {
         if let Some(d) = self.due {
             item.due = d;
         }
-        if let Some(Some(u)) = &self.source_url
-            && !u.trim().is_empty()
-            && web_url(u).is_none()
-        {
-            return Err("the source link must start with http:// or https://".into());
+        if let Some(u) = self.source_url {
+            item.source_url = match u.filter(|u| !u.trim().is_empty()) {
+                Some(u) => Some(WebUrl::parse(&u).ok_or("the source link must start with http:// or https://")?),
+                None => None,
+            };
         }
         for (field, value) in [
-            (&mut item.source_url, self.source_url),
             (&mut item.how, self.how),
             (&mut item.prompt, self.prompt),
             (&mut item.blocked_on, self.blocked_on),
@@ -258,18 +260,6 @@ impl ItemPatch {
         item.updated_at = now;
         Ok(())
     }
-}
-
-/// A link the app may open: `http` or `https` only, without spaces or control
-/// characters. Anything else (`javascript:`, `data:`, `file:`) is `None`, so an
-/// agent or an event cannot plant a link that runs script in Hangar's page.
-pub fn web_url(s: &str) -> Option<String> {
-    let s = s.trim();
-    let lower = s.to_ascii_lowercase();
-    let ok = (lower.starts_with("https://") || lower.starts_with("http://"))
-        && s.len() > "http://".len()
-        && !s.chars().any(|c| c.is_whitespace() || c.is_control());
-    ok.then(|| s.to_string())
 }
 
 /// Lowercase, trimmed, de-duplicated tags in first-seen order.
@@ -369,7 +359,7 @@ pub struct ResolvedMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
+    pub url: Option<WebUrl>,
 }
 
 /// An id in an outbox's own terms: one plain token.
@@ -498,6 +488,42 @@ impl HealthReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_item_link_is_set_only_as_an_http_link_and_can_be_cleared() {
+        let now = Utc::now();
+        let mut item = ActionItem {
+            id: "i".into(),
+            run_id: None,
+            case_id: None,
+            automation_id: None,
+            title: "t".into(),
+            detail: String::new(),
+            priority: Priority::Optional,
+            owner: Owner::Me,
+            status: ItemStatus::Open,
+            tags: vec![],
+            due: None,
+            source_url: None,
+            how: None,
+            prompt: None,
+            blocked_on: None,
+            drop_reason: None,
+            triage: Triage::default(),
+            created_at: now,
+            updated_at: now,
+            resolved_at: None,
+        };
+        let patch = |u: Option<&str>| ItemPatch { source_url: Some(u.map(String::from)), ..ItemPatch::default() };
+        assert!(patch(Some("javascript:alert(1)")).apply(&mut item, now).is_err());
+        patch(Some("https://x.org/1")).apply(&mut item, now).expect("a link");
+        assert_eq!(item.source_url.as_ref().map(WebUrl::as_str), Some("https://x.org/1"));
+        patch(Some("  ")).apply(&mut item, now).expect("cleared");
+        assert_eq!(item.source_url, None);
+        patch(Some("https://x.org/2")).apply(&mut item, now).expect("again");
+        patch(None).apply(&mut item, now).expect("cleared");
+        assert_eq!(item.source_url, None);
+    }
 
     fn item() -> ActionItem {
         let now = Utc::now();

@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use hangar_core::enums::{ItemStatus, Owner, Priority, TriageState};
-use hangar_core::model::{ActionItem, ItemPatch, Triage, new_id, normalize_tags, web_url};
+use hangar_core::model::{ActionItem, ItemPatch, Triage, new_id, normalize_tags};
+use hangar_core::outside::WebUrl;
 use hangar_core::result::{TriageSuggestion, parse_due, triage_schema};
 use hangar_core::spec::automation::ExecutorSpec;
 use serde::Deserialize;
@@ -49,7 +50,9 @@ impl Engine {
         }
         let source_url = match n.source_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             None => None,
-            Some(u) => Some(web_url(u).ok_or_else(|| EngineError::Invalid("the source link must start with http:// or https://".into()))?),
+            Some(u) => {
+                Some(WebUrl::parse(u).ok_or_else(|| EngineError::Invalid("the source link must start with http:// or https://".into()))?)
+            }
         };
         let (automation_id, case_id) = match &n.run_id {
             Some(r) => {
@@ -160,13 +163,14 @@ impl Engine {
     async fn triage(&self, id: &str) {
         let Ok(item) = self.inner.store.get_item(id).await else { return };
         let context = match &item.run_id {
-            Some(r) => self
-                .inner
-                .store
-                .get_run(r)
-                .await
-                .ok()
-                .map(|run| format!("From the run \"{}\": {}", run.title, run.summary.unwrap_or_default())),
+            Some(r) => self.inner.store.get_run(r).await.ok().map(|run| match &run.summary {
+                Some(sum) => format!(
+                    "From the run \"{}\".\n{}",
+                    run.title.split_whitespace().collect::<Vec<_>>().join(" "),
+                    crate::prompt::outside("Its summary", sum)
+                ),
+                None => format!("From the run \"{}\".", run.title.split_whitespace().collect::<Vec<_>>().join(" ")),
+            }),
             None => None,
         };
         let reg = self.registry();

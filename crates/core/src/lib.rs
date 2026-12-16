@@ -22,6 +22,7 @@ pub mod hangar_tool;
 pub mod layout;
 pub mod model;
 pub mod names;
+pub mod outside;
 pub mod paths;
 pub mod registry;
 pub mod result;

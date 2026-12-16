@@ -430,7 +430,7 @@ async fn run(home: PathBuf, automation: &str, inputs: Vec<(String, String)>) -> 
     };
     println!("Status: {} ({})", run.status, run.closure);
     if let Some(s) = &run.summary {
-        println!("\n{s}");
+        println!("\n{}", terminal_safe(s));
     }
     if let Some(e) = &run.error {
         println!("\nError: {e}");
@@ -446,4 +446,20 @@ async fn run(home: PathBuf, automation: &str, inputs: Vec<(String, String)>) -> 
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// Outside text for the terminal (#8): control characters (escape sequences
+/// that could rewrite the screen or the title) are dropped; newlines and tabs stay.
+#[allow(clippy::disallowed_methods)]
+fn terminal_safe(s: &hangar_core::outside::Outside<String>) -> String {
+    s.inspect_unchecked().chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    #[test]
+    fn escape_sequences_never_reach_the_terminal() {
+        let s = hangar_core::outside::Outside::new("ok\u{1b}]0;pwned\u{7}\n\tdone\u{1b}[2J".to_string());
+        assert_eq!(super::terminal_safe(&s), "ok]0;pwned\n\tdone[2J");
+    }
 }

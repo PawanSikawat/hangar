@@ -22,6 +22,7 @@
 | Injection tripwires and the hold (signs from tool calls and drafts; holding, checking, "Not an attack") | pure signals in `crates/engine/src/tripwire.rs`; the engine side in `hold.rs`; wired in `runner.rs` (`execute`, `ingest`, `start_run`) and `triggers.rs` |
 | Analyse: evidence from the owner's decisions, proposed rules, the Learning card (#4, first slice of #14) | vocabulary, facets and `check_rule` in `crates/core/src/analyse.rs`; signals and proposals in `crates/store/src/analyse.rs`; recording, asking, accept/reject/snooze/revert in `crates/engine/src/analyse.rs` (`record_decision` is called from `drafts.rs`); HTTP in `crates/server/src/api/proposals.rs` |
 | Budgets and the spend ledger: every AI-tool call metered, monthly USD caps (#5) | `crates/engine/src/budget.rs` (`Engine::metered` is the only way to call an executor); the ledger in `crates/store/src/spend.rs`; caps in `HomeBudget` (`spec/settings.rs`) and `AutomationBudget` (`spec/automation.rs`) |
+| Outside text and its validators (`Outside<T>`, `WebUrl`, `ProgramName`, `HostName`, `ModelName`) (#8) | `crates/core/src/outside.rs`; fenced into prompts by `prompt::outside`; raw reads listed by `grep -rn disallowed_methods crates` |
 | Health checks | `crates/engine/src/health.rs` |
 | HTTP routes | `crates/server/src/api/mod.rs` (one module per area); view shapes in `views.rs` |
 | CLI commands | `crates/cli/src/main.rs`; the demo (`hangar test`) in `demo.rs` + `crates/cli/demo/`, its offline Claude and Codex in `fake_agent.rs`; `hangar docs`/`skills` in `docs.rs` |

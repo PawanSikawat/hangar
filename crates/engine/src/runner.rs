@@ -19,7 +19,8 @@ use chrono::Utc;
 use hangar_core::enums::{
     Agent, CaseCloser, Closure, DraftStatus, ItemStatus, Owner, Policy, Priority, RunStatus, TriageState, TriggerKind,
 };
-use hangar_core::model::{ActionItem, Case, Draft, Run, RunContext, Triage, new_id, normalize_tags, web_url};
+use hangar_core::model::{ActionItem, Case, Draft, Run, RunContext, Triage, new_id, normalize_tags};
+use hangar_core::outside::WebUrl;
 use hangar_core::result::{Outcome, RunResult, parse_due, run_result_schema};
 use hangar_core::spec::automation::{ExecutorSpec, LifecycleSpec};
 use hangar_store::RunFilter;
@@ -497,9 +498,9 @@ impl Engine {
                     return;
                 }
             },
-            None => RunResult { summary: out.text.clone(), ..RunResult::default() },
+            None => RunResult { summary: hangar_core::outside::Outside::new(out.text.clone()), ..RunResult::default() },
         };
-        run.summary = Some(result.summary.clone()).filter(|s| !s.trim().is_empty());
+        run.summary = Some(result.summary.clone()).filter(|s| !s.is_blank());
         run.findings = result.findings.clone();
         run.steps = result.steps.clone();
         if let Some(d) = &result.deadline {
@@ -519,7 +520,8 @@ impl Engine {
         }
         run.status = if result.outcome == Outcome::Failed { RunStatus::Failed } else { RunStatus::Succeeded };
         if result.outcome == Outcome::Failed {
-            run.error = Some(if result.summary.is_empty() { "The agent reported that it failed.".into() } else { result.summary.clone() });
+            run.error =
+                Some(if result.summary.is_blank() { "The agent reported that it failed.".into() } else { failure_text(&result.summary) });
         }
         if let (Some(case_id), Some(v)) = (&run.case_id, &result.case) {
             if v.done && run.status == RunStatus::Succeeded {
@@ -549,7 +551,7 @@ impl Engine {
                 // a retry); an agent cannot claim it.
                 tags: normalize_tags(p.tags).into_iter().filter(|t| t != ENGINE_TAG && t != TRIPWIRE_TAG).collect(),
                 due: parse_due(p.due.as_deref()),
-                source_url: p.source_url.as_deref().and_then(web_url),
+                source_url: p.source_url.as_ref().and_then(WebUrl::from_outside),
                 how: p.how,
                 prompt: p.prompt,
                 blocked_on: None,
@@ -841,6 +843,14 @@ fn run_with(declared: &ExecutorSpec, agent: Option<Agent>, model: Option<String>
         (Some(_), _) if model.is_some() => declared.with_model(model),
         _ => declared.clone(),
     }
+}
+
+/// The agent's own account of why it failed, as the run's error. Shown
+/// escaped in the UI and in notifications; prompts read the fenced summary
+/// instead (`prompt::outside`), so this raw copy never reaches one (#8).
+#[allow(clippy::disallowed_methods)]
+fn failure_text(summary: &hangar_core::outside::Outside<String>) -> String {
+    summary.inspect_unchecked().clone()
 }
 
 pub(crate) fn first_line(s: &str) -> String {

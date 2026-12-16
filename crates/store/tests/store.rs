@@ -68,7 +68,7 @@ async fn runs_round_trip_and_filter() {
     assert_eq!(s.get_run(&a.id).await.expect("get"), a);
 
     a.status = RunStatus::Succeeded;
-    a.summary = Some("done".into());
+    a.summary = Some(hangar_core::outside::Outside::new("done".to_string()));
     a.agent = Some(hangar_core::enums::Agent::Codex);
     a.model = Some("gpt-x".into());
     a.tokens = Some(62_700);

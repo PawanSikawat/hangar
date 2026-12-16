@@ -352,7 +352,7 @@ impl Engine {
                     automation_id: id.to_string(),
                     key,
                     title: field(&event, "title").unwrap_or_else(|| a.spec.name.clone()),
-                    url: field(&event, "url").as_deref().and_then(hangar_core::model::web_url),
+                    url: field(&event, "url").as_deref().and_then(hangar_core::outside::WebUrl::parse),
                     status: CaseStatus::Active,
                     created_at: now,
                     updated_at: now,

@@ -1,0 +1,8 @@
+# Outside text (#8): the raw value of an `Outside<T>` is reachable only where a
+# function says why, with `#[allow(clippy::disallowed_methods)]`. Everywhere
+# else it goes through a validator (`WebUrl`, `ProgramName`, …) or
+# `prompt::outside`, which fences it.
+disallowed-methods = [
+    { path = "hangar_core::outside::Outside::inspect_unchecked", reason = "outside text: validate it, or fence it with prompt::outside" },
+    { path = "hangar_core::outside::Outside::into_unchecked", reason = "outside text: validate it, or fence it with prompt::outside" },
+]

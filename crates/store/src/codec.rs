@@ -34,6 +34,28 @@ pub(crate) fn json<T: DeserializeOwned>(row: &Row<'_>, col: &str) -> rusqlite::R
     serde_json::from_str(&s).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))
 }
 
+/// Read a stored link: one that no longer validates as `http(s)` (written by
+/// an older version) is dropped, never a failed read (#8).
+pub(crate) fn url(row: &Row<'_>, col: &str) -> rusqlite::Result<Option<hangar_core::outside::WebUrl>> {
+    let raw: Option<String> = row.get(col)?;
+    let parsed = hangar_core::outside::stored_url(raw.clone());
+    if raw.is_some() && parsed.is_none() {
+        eprintln!("hangar: ignoring a stored {col} that is not an http(s) link");
+    }
+    Ok(parsed)
+}
+
+/// Read a nullable column of outside text (#8).
+pub(crate) fn outside(row: &Row<'_>, col: &str) -> rusqlite::Result<Option<hangar_core::outside::Outside<String>>> {
+    Ok(row.get::<_, Option<String>>(col)?.map(hangar_core::outside::Outside::new))
+}
+
+/// Outside text as stored: the database holds it as data, unchanged.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn outside_raw(v: Option<&hangar_core::outside::Outside<String>>) -> Option<&str> {
+    v.map(|s| s.inspect_unchecked().as_str())
+}
+
 /// Read a nullable JSON column.
 pub(crate) fn json_opt<T: DeserializeOwned>(row: &Row<'_>, col: &str) -> rusqlite::Result<Option<T>> {
     let s: Option<String> = row.get(col)?;
@@ -60,4 +82,20 @@ impl FromSql for Day {
 /// `?` placeholders for an `IN (…)` list of `n` values.
 pub(crate) fn placeholders(n: usize) -> String {
     vec!["?"; n].join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_stored_link_that_no_longer_validates_reads_as_none() {
+        let c = rusqlite::Connection::open_in_memory().expect("db");
+        c.execute_batch("CREATE TABLE t (u TEXT); INSERT INTO t VALUES ('javascript:x'), ('https://x.org'), (NULL);").expect("rows");
+        let mut st = c.prepare("SELECT u FROM t").expect("prepare");
+        let got: Vec<Option<String>> = st
+            .query_map([], |r| Ok(super::url(r, "u")?.map(|u| u.as_str().to_string())))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows");
+        assert_eq!(got, [None, Some("https://x.org".to_string()), None]);
+    }
 }

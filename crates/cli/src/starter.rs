@@ -104,7 +104,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
         assert_eq!(run.status, hangar_core::enums::RunStatus::Succeeded, "{:?}", run.error);
-        assert_eq!(run.summary.as_deref(), Some("Looked at hangar. Everything is in order."));
+        assert_eq!(run.summary, Some(hangar_core::outside::Outside::new("Looked at hangar. Everything is in order.".to_string())));
         assert_eq!(run.closure, hangar_core::enums::Closure::ClosedWithOpenItems);
         let drafts = engine.store().list_drafts(Default::default()).await.expect("drafts");
         assert_eq!(drafts[0].status, hangar_core::enums::DraftStatus::Pending);

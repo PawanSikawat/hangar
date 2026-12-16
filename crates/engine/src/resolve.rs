@@ -66,7 +66,7 @@ pub fn parse_message(answer: &str) -> Option<(String, ResolvedMessage)> {
             cc: strings(v.get("ccRecipients").or_else(|| v.get("cc"))),
             date: get(&["date"]),
             thread_id: get(&["threadId", "thread_id"]),
-            url: get(&["viewUrl", "url"]).and_then(|u| hangar_core::model::web_url(&u)),
+            url: get(&["viewUrl", "url"]).and_then(|u| hangar_core::outside::WebUrl::parse(&u)),
         },
     ))
 }

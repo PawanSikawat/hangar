@@ -37,7 +37,7 @@ The 2026-12-16 review found that every serious hole was a guarantee assumed inst
 
 1. **Verify, never assume, what an AI tool enforces.** Test it for real (a throwaway `claude -p` / `codex exec` with the exact flags), record the dated fact in `.claude/rules/security.md`, and add a line to Verify safety that Hangar judges itself.
 2. **Scope every rule.** No bare allow rule for a tool that takes a path, host or program; prefer a tool's own validation to a blanket rule that skips it.
-3. **Outside text is data.** Anything from an agent, event, connector or file is validated at the engine boundary into a narrow form (an `http(s)` link, a plain name), escaped in the UI, fenced and labelled in prompts. Escaping is not validation.
+3. **Outside text is data.** Anything from an agent, event, connector or file is validated at the engine boundary into a narrow form (an `http(s)` link, a plain name), escaped in the UI, fenced and labelled in prompts. Escaping is not validation. In code it is an `Outside<T>` (`hangar_core::outside`): out only through a validator (`WebUrl`, `ProgramName`, `HostName`, `ModelName`) or `prompt::outside`; a raw read is a function with `#[allow(clippy::disallowed_methods)]` and a reason.
 4. **One gate per outward call**, checked against what the owner saw: text, recipients, count.
 5. **Never run or load anything an agent can write** (a clone's git config, a workspace's `.claude/`, a shared temp folder).
 6. **Decisions are compare-and-set.** Never read-modify-write a status.

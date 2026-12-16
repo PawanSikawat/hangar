@@ -203,7 +203,7 @@ can call directly (`gh`, a mail API), delivery needs no LLM at all.
 
 This removes the last place where outside text can steer an outward call.
 
-### 3. Trusted vs. outside text in the types (#8)
+### 3. Trusted vs. outside text in the types (#8, done)
 
 An `Outside<String>` newtype marks everything that comes from an agent, an
 event, a connector or a file:
