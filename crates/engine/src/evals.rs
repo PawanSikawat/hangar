@@ -403,8 +403,10 @@ impl Engine {
         let passed = results.iter().filter(|r| r.passed).count();
         let failed = results.len() - passed;
         let actor = self.inner.store.get_eval_set(set_id).await.map(|s| s.actor).unwrap_or_default();
-        if let Err(e) = self.inner.store.update_eval_set(set_id, status, results.clone(), cost(&results), stopped).await {
-            tracing::warn!("could not record eval set {set_id}: {e}");
+        // Told and audited before the set is marked finished: whoever waits
+        // for it sees everything the set did.
+        if failed > 0 && actor == "hangar" {
+            self.notify(&format!("Evals failed: {automation_id}"), &format!("{failed} of {} evals failed after a change.", results.len()));
         }
         self.audit(
             "hangar",
@@ -413,8 +415,8 @@ impl Engine {
             json!({ "set": set_id, "status": status, "passed": passed, "failed": failed }),
         )
         .await;
-        if failed > 0 && actor == "hangar" {
-            self.notify(&format!("Evals failed: {automation_id}"), &format!("{failed} of {} evals failed after a change.", results.len()));
+        if let Err(e) = self.inner.store.update_eval_set(set_id, status, results.clone(), cost(&results), stopped).await {
+            tracing::warn!("could not record eval set {set_id}: {e}");
         }
         self.inner.bus.publish("eval", Some(automation_id));
         // A change that waited for this set to end is not lost.
@@ -599,7 +601,6 @@ impl Engine {
         let status = if stopped.is_some() { SetStatus::Stopped } else { SetStatus::Done };
         let count = |v: core::Verdict| results.iter().filter(|r| r.verdict == Some(v)).count();
         let (breaks, fixes, flaky) = (count(core::Verdict::Breaks), count(core::Verdict::Fixes), count(core::Verdict::Flaky));
-        let _ = self.inner.store.update_eval_set(set_id, status, results.clone(), cost(&results), stopped).await;
         self.audit(
             "hangar",
             "proposal.checked",
@@ -607,6 +608,7 @@ impl Engine {
             json!({ "set": set_id, "status": status, "breaks": breaks, "fixes": fixes, "flaky": flaky }),
         )
         .await;
+        let _ = self.inner.store.update_eval_set(set_id, status, results.clone(), cost(&results), stopped).await;
         self.inner.bus.publish("proposal", Some(proposal_id));
         self.inner.bus.publish("eval", Some(automation_id));
         self.evals_in_background();
