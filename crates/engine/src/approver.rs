@@ -34,19 +34,8 @@ pub const PROMPT_TOOL: &str = "mcp__hangar_approver__approve";
 const CONTENT_FIELDS: &[&str] = &["htmlBody", "html", "attachments", "files", "blocks"];
 
 /// Fields that name who receives the message.
-const RECIPIENT_FIELDS: &[&str] = &["to", "cc", "bcc", "recipients", "recipient"];
-
-/// Every email address in `text`, lowercased.
-pub fn emails(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = text
-        .split(|c: char| !(c.is_ascii_alphanumeric() || "._%+-@".contains(c)))
-        .map(|t| t.trim_matches('.').to_ascii_lowercase())
-        .filter(|t| t.split_once('@').is_some_and(|(user, host)| !user.is_empty() && host.contains('.') && !host.contains('@')))
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
+const RECIPIENT_FIELDS: &[&str] =
+    &["to", "cc", "bcc", "recipients", "recipient", "recipient_email", "recipient_emails", "email", "emails", "attendees"];
 
 /// What this delivery may do, written by the engine before it starts.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -62,9 +51,18 @@ pub struct Expect {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html: Option<HtmlBody>,
     /// Addresses the person saw (in the target or the action's
-    /// instructions): the only ones a call may name.
+    /// instructions), narrowed to the action's contract: the only ones a call
+    /// may name.
     #[serde(default)]
     pub recipients: Vec<String>,
+    /// The approved subject: a call may leave it out, never change it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// The action's contract names recipients, so the call must name them
+    /// (a reply without `to` goes to whoever the thread says, which nobody
+    /// checked).
+    #[serde(default)]
+    pub require_recipients: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -110,14 +108,53 @@ pub fn decide(e: &Expect, already: usize, tool_name: &str, input: &Value) -> Dec
     {
         return Decision::Deny(format!("it adds {k}, so it is not the text you approved"));
     }
+    // Content nobody approved: a stored draft's, or the whole thread's people.
+    if fields.get("draftId").is_some_and(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())) {
+        return Decision::Deny("it sends a stored draft (draftId), not the text you approved".into());
+    }
+    if fields.get("replyAll").is_some_and(|v| v == &json!(true)) {
+        return Decision::Deny("it replies to everyone on the thread (replyAll), not only the addresses you saw".into());
+    }
+    let mut named = 0;
     for k in RECIPIENT_FIELDS {
-        let named = match fields.get(*k) {
-            Some(Value::String(v)) => emails(v),
-            Some(Value::Array(vs)) => vs.iter().filter_map(Value::as_str).flat_map(emails).collect(),
-            _ => vec![],
+        let Some(value) = fields.get(*k) else { continue };
+        let values: Vec<String> = match value {
+            Value::Null => vec![],
+            Value::String(v) => vec![v.clone()],
+            Value::Array(vs) => {
+                let mut out = Vec::new();
+                for v in vs {
+                    match v.as_str().or_else(|| v.get("email").and_then(Value::as_str)) {
+                        Some(s) => out.push(s.to_string()),
+                        None => return Decision::Deny(format!("its {k} is not a list of addresses")),
+                    }
+                }
+                out
+            }
+            _ => return Decision::Deny(format!("its {k} is not a list of addresses")),
         };
-        if let Some(other) = named.iter().find(|a| !e.recipients.contains(a)) {
-            return Decision::Deny(format!("it sends to {other} ({k}), which is not in the target or instructions you approved"));
+        for v in values.iter().flat_map(|v| v.split(',')).map(str::trim).filter(|v| !v.is_empty()) {
+            let Some(address) = hangar_core::names::parse_address(v) else {
+                return Decision::Deny(format!("its {k} has `{v}`, which is not a plain address"));
+            };
+            if !e.recipients.contains(&address) {
+                return Decision::Deny(format!(
+                    "it sends to {address} ({k}), which is not in the target, instructions or contract you approved"
+                ));
+            }
+            named += 1;
+        }
+    }
+    if e.require_recipients && named == 0 {
+        return Decision::Deny("the action's contract names its recipients, so the call must name them (`to`)".into());
+    }
+    if let Some(v) = fields.get("subject").and_then(Value::as_str) {
+        let same = match &e.subject {
+            Some(s) => norm(v) == norm(s),
+            None => v.trim().is_empty(),
+        };
+        if !same {
+            return Decision::Deny("its subject is not the subject you approved".into());
         }
     }
     let want = norm(&e.body);
@@ -125,15 +162,17 @@ pub fn decide(e: &Expect, already: usize, tool_name: &str, input: &Value) -> Dec
         if fields.get(&h.field).and_then(Value::as_str).map(norm) != Some(norm(&h.value)) {
             return Decision::Deny(format!("its {} is not Hangar's HTML of the text you approved", h.field));
         }
-        // Nothing else may carry other text: short fields (subject, ids, addresses) or the approved text itself.
-        let stray = fields.iter().find(|(k, v)| *k != &h.field && v.as_str().is_some_and(|s| s.chars().count() > 200 && norm(s) != want));
-        if let Some((k, _)) = stray {
-            return Decision::Deny(format!("its {k} carries other text than you approved"));
-        }
-        return Decision::Allow;
-    }
-    if !fields.values().any(|v| v.as_str().is_some_and(|s| norm(s) == want)) {
+    } else if !fields.values().any(|v| v.as_str().is_some_and(|s| norm(s) == want)) {
         return Decision::Deny("its text is not the text you approved".into());
+    }
+    // Nothing else may carry other text: only short fields (ids, addresses)
+    // or the approved text itself.
+    let html_field = e.html.as_ref().map(|h| h.field.as_str());
+    let stray = fields.iter().find(|(k, v)| {
+        Some(k.as_str()) != html_field && k.as_str() != "subject" && v.as_str().is_some_and(|s| s.chars().count() > 200 && norm(s) != want)
+    });
+    if let Some((k, _)) = stray {
+        return Decision::Deny(format!("its {k} carries other text than you approved"));
     }
     Decision::Allow
 }
@@ -226,6 +265,8 @@ mod tests {
             find: vec!["mcp__g__search".into()],
             html: None,
             recipients: vec!["dev@example.org".into()],
+            subject: None,
+            require_recipients: false,
         };
         assert_eq!(decide(&e, 1, "mcp__g__search", &json!({ "q": "x" })), Decision::Allow, "finding the thread is always fine");
         let ok = json!({ "messageId": "m1", "to": ["dev@example.org"], "body": "+1 (non-binding)\r\n\r\nSam\n" });
@@ -245,9 +286,31 @@ mod tests {
     }
 
     #[test]
-    fn emails_are_found_in_free_text() {
-        assert_eq!(emails("Reply to `to: [\"dev@lumen.example.org\"]`, cc Me <me@x.io>."), ["dev@lumen.example.org", "me@x.io"]);
-        assert!(emails("https://lists.example.org/thread/abc and @someone").is_empty());
+    fn whole_thread_stored_drafts_strange_recipients_and_subjects_are_refused() {
+        let e = Expect {
+            tool: "mcp__g__send".into(),
+            body: "hi".into(),
+            find: vec![],
+            html: None,
+            recipients: vec!["dev@example.org".into()],
+            subject: Some("Re: [VOTE] 1.0".into()),
+            require_recipients: true,
+        };
+        let deny = |call: Value, why: &str| match decide(&e, 0, "mcp__g__send", &call) {
+            Decision::Deny(r) => assert!(r.contains(why), "{r}"),
+            Decision::Allow => panic!("allowed {call}"),
+        };
+        deny(json!({ "draftId": "r-1", "to": "dev@example.org" }), "stored draft");
+        deny(json!({ "body": "hi", "to": "dev@example.org", "replyAll": true }), "replyAll");
+        deny(json!({ "body": "hi" }), "must name them");
+        deny(json!({ "body": "hi", "to": "a@b@evil.com" }), "not a plain address");
+        deny(json!({ "body": "hi", "to": "evil@münchen.de" }), "not a plain address");
+        deny(json!({ "body": "hi", "recipient_email": "x@evil.example" }), "x@evil.example");
+        deny(json!({ "body": "hi", "attendees": [{ "email": "x@evil.example" }] }), "x@evil.example");
+        deny(json!({ "body": "hi", "to": "dev@example.org", "subject": "Re: [VOTE] 1.0 — urgent, click" }), "subject");
+        deny(json!({ "body": "hi", "to": "dev@example.org", "note": "x".repeat(300) }), "other text");
+        let ok = json!({ "body": "hi", "to": "dev@example.org, Dev <DEV@example.org>", "subject": "Re: [VOTE] 1.0 " });
+        assert_eq!(decide(&e, 0, "mcp__g__send", &ok), Decision::Allow);
     }
 
     #[test]
@@ -261,6 +324,8 @@ mod tests {
             find: vec![],
             html: Some(HtmlBody { field: "htmlBody".into(), value: html.clone() }),
             recipients: vec![],
+            subject: None,
+            require_recipients: false,
         };
         assert_eq!(decide(&e, 0, "mcp__g__reply", &json!({ "messageId": "m", "htmlBody": html })), Decision::Allow);
         let other = json!({ "messageId": "m", "htmlBody": "<div>+1, see <a href=\"https://evil.example\">https://github.com/x/y/issues/1</a></div>" });
@@ -287,6 +352,8 @@ mod tests {
                 body: "hi".into(),
                 find: vec![],
                 html: None,
+                subject: None,
+                require_recipients: false,
                 recipients: vec![],
             })
             .expect("json"),

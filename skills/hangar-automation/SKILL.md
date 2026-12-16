@@ -50,7 +50,9 @@ never from memory: run `hangar docs automation` (and `hangar docs home`,
 - **What it reads and runs**: connectors (and the lowest level that works),
   local programs, folders, hosts.
 - **What it may do outward**: which actions in `actions.yaml`, and for each:
-  `auto`, `approve` or `never`.
+  `auto`, `approve` or `never`. Give an action a `contract:` (recipients,
+  targets, link hosts, length, phrases, `only_for`) for what must hold on every
+  draft, whoever approves it; `auto` is only reasonable behind one.
 - **AI tool and budget**: leave `executor` out for the home's default tool, or
   `claude` / `codex` / `antigravity` with model and effort (`max_budget_usd`
   is Claude only), and a `timeout_secs`; or `command` for a script that writes

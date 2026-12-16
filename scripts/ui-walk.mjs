@@ -81,10 +81,12 @@ async function shoot(name) {
   await b.scheme("dark");
 }
 
-async function step(name, fn) {
+/** Run one step; `expected` matches a problem the step causes on purpose (a refused request). */
+async function step(name, fn, { expected = null } = {}) {
   b.problems.length = 0;
   try {
     await fn();
+    if (expected) b.problems.splice(0, b.problems.length, ...b.problems.filter((p) => !expected.test(p)));
     if (b.problems.length) failures.push(`${name}: ${b.problems.join(" | ")}`);
     console.log(`${b.problems.length ? "✗" : "✓"} ${name}${b.problems.length ? `  ${b.problems.join(" | ")}` : ""}`);
   } catch (e) {
@@ -143,7 +145,28 @@ await step("inbox-send-agent", async () => {
   await expect(() => b.eval("!!document.querySelector('[data-mkdraft]') && document.querySelector('[data-approve]').textContent.includes('Send')"), "Send, and Create draft for an outbox that has drafts");
   await shoot("inbox-send-agent");
 });
-await step("inbox-reject", async () => { await b.key("r"); await shoot("inbox-reject"); await b.key("Escape"); });
+await step("inbox-contract", async () => {
+  await expect(() => b.eval("document.querySelectorAll('.checks.rules .check-row').length === 4 && document.body.textContent.includes('all 4 rules pass')"), "the contract card ticks every rule");
+  await shoot("inbox-contract");
+});
+await step("inbox-contract-edit", async () => {
+  await b.type(" (binding)", "textarea.draft-body");
+  await b.click("[data-approve]");
+  await b.until("document.querySelector('.toast.bad') && document.querySelector('.toast.bad').textContent.includes('contract refuses this')", 8000);
+  await shoot("inbox-contract-edit");
+  const d = await api("GET", "/drafts?status=pending");
+  await expect(async () => d.some((x) => /^Re: \[DISCUSS\] Deprecate/.test(x.subject) && !x.body.includes("(binding)")), "the refused edit was not saved");
+}, { expected: /status of 422 .*\/approve$/ });
+await step("inbox-contract-refused", async () => {
+  await b.eval("document.querySelectorAll('.toast').forEach((t) => t.remove())");
+  await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Move the scheduler docs/)}?show=decided`);
+  await expect(() => b.eval("document.querySelector('.dhead .pill').textContent.trim() === 'refused' && document.body.textContent.includes('Refused by the action')"), "a draft its contract refused");
+  await shoot("inbox-contract-refused");
+});
+await step("inbox-reject", async () => {
+  await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Deprecate/)}`);
+  await b.key("r"); await shoot("inbox-reject"); await b.key("Escape");
+});
 await step("inbox-command", async () => { await go(`#/inbox/${await draftId(/^Comment on example/)}`); await shoot("inbox-command"); });
 await step("inbox-approve-fails", async () => { await b.key("a"); await b.until("document.querySelector('.toast.bad')", 10000); await shoot("inbox-approve-fails"); });
 await step("inbox-sending", async () => {
@@ -452,7 +475,11 @@ await step("knowledge-index", async () => { await go("#/knowledge"); await shoot
 await step("knowledge-fresh", async () => { await go("#/knowledge/lumen-repo"); await shoot("knowledge-fresh"); });
 await step("knowledge-missing", async () => { await go("#/knowledge/design-notes"); await shoot("knowledge-missing"); });
 await step("connectors-default", async () => { await go("#/connectors"); await shoot("connectors-default"); });
-await step("actions-default", async () => { await go("#/actions"); await shoot("actions-default"); });
+await step("actions-default", async () => {
+  await go("#/actions");
+  await expect(() => b.eval("document.body.textContent.includes('recipients only dev@lumen.example.org')"), "the Contract column");
+  await shoot("actions-default");
+});
 await step("health-failing", async () => { await go("#/health"); await shoot("health-failing"); });
 await step("audit-everything", async () => { await go("#/audit"); await shoot("audit-everything"); });
 await step("audit-drafts", async () => { await go("#/audit?subject=draft:"); await b.click("#view details summary"); await shoot("audit-drafts"); });

@@ -58,8 +58,10 @@ round. Always ask about them unless the person already answered.
   earlier runs did); steps that say what a follow-up does differently
   ("on a reply to your vote, answer the question or draft a correction").
 - **Outward** → drafts through `actions.yaml` actions, each with a policy in
-  `permissions` (`approve` by default, `never` for what must never be proposed).
-  Messaging apps (Slack, GitHub comments, mail) are `command` actions.
+  `permissions` (`approve` by default, `never` for what must never be proposed),
+  and a `contract:` on the action for what must always hold (who it goes to,
+  which links, `only_for`). Messaging apps (Slack, GitHub comments, mail) are
+  `command` or `agent` actions.
 - **Done** → `lifecycle.done_when` in plain words (every run is told it and can
   close the case with a reason) and `lifecycle.close` when a message pattern
   says it (`{ title: '\[RESULT\]' }`). One-shot jobs (a weekly digest) are

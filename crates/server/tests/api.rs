@@ -403,3 +403,39 @@ async fn live_connections_are_capped_and_freed() {
     held.pop();
     assert_eq!(open().await.status(), StatusCode::OK, "closing one frees its slot");
 }
+
+#[tokio::test]
+async fn contracts_are_shown_on_actions_and_ticked_on_drafts() {
+    let a = app();
+    write(
+        a._home.path(),
+        "actions.yaml",
+        "reply:\n  name: Reply\n  type: manual\n  contract: { max_chars: 20, must_not_contain: ['(binding)'] }\n",
+    );
+    let (s, _) = a.send("POST", "/api/reload", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(a.get("/api/actions").await[0]["contract"], json!(["at most 20 characters", "never contains “(binding)”"]));
+
+    a.exec.push_json(
+        json!({ "summary": "s", "drafts": [{ "action": "reply", "body": "+1" }, { "action": "reply", "body": "+1 (binding)" }] }),
+    );
+    let (_, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
+    let id = run["id"].as_str().expect("id").to_string();
+    for _ in 0..300 {
+        if a.get(&format!("/api/runs/{id}")).await["active"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pending = a.get("/api/drafts?status=pending").await;
+    assert_eq!(pending.as_array().map(Vec::len), Some(1), "the other was refused: {pending}");
+    assert_eq!(pending[0]["contract"][0], json!({ "rule": "at most 20 characters", "broken": null }));
+    assert_eq!(pending[0]["refused"], false);
+    let refused = a.get("/api/drafts?status=rejected").await;
+    assert_eq!((refused[0]["refused"].as_bool(), refused[0]["contract"][1]["broken"].as_str()), (Some(true), Some("contains “(binding)”")));
+
+    let draft = pending[0]["id"].as_str().expect("id");
+    let (s, err) = a.send("POST", &format!("/api/drafts/{draft}/approve"), Some(json!({ "body": "+1, and much more than twenty" }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert!(err.to_string().contains("contract refuses this"), "{err}");
+}

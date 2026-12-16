@@ -34,6 +34,10 @@ pub struct DraftView {
     can_send: bool,
     can_draft: bool,
     undo_secs: Option<u64>,
+    /// The action's contract, each rule against the draft's current text.
+    contract: Vec<hangar_core::contract::RuleCheck>,
+    /// Its contract refused it: it never waited for a decision.
+    refused: bool,
 }
 
 pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiResult<Vec<DraftView>> {
@@ -55,7 +59,20 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiRe
             ),
             _ => (None, true, false, None),
         };
+        let contract = action
+            .and_then(|a| a.contract.as_ref())
+            .map(|c| {
+                c.evaluate(&hangar_core::contract::DraftText {
+                    automation: &d.automation_id,
+                    target: d.target.as_deref(),
+                    subject: d.subject.as_deref(),
+                    body: &d.body,
+                })
+            })
+            .unwrap_or_default();
         out.push(DraftView {
+            contract,
+            refused: hangar_engine::drafts::refused_by_contract(d.outcome.as_deref()),
             run_title,
             action_name: action.map(|a| a.name.clone()),
             action_kind: action.map(|a| crate::views::action_kind(&a.kind)),

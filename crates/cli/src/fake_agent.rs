@@ -17,7 +17,7 @@
 //! | (triage: `--tools ""`, or Codex's read-only sandbox) | a triage suggestion |
 //! | `3.2.0rc2` | keeps running until cancelled |
 //! | `uv workspaces` | fails: budget reached (Codex: usage limit) |
-//! | `SubDAG` | findings, two items, two drafts, a denied tool |
+//! | `SubDAG` | findings, two items, three drafts (one breaks its action's contract), a denied tool |
 //! | `[RESULT]` | the vote passed |
 //! | `Re: [VOTE]` | a follow-up with an item for Claude |
 //! | `[VOTE]` | +1 drafted |
@@ -176,6 +176,9 @@ fn scenario(full: &str) -> Answer {
                         { "action": "dev-list-reply", "subject": "Re: [DISCUSS] Deprecate the SubDAG compatibility layer",
                           "body": "Thanks for writing this up.\n\nI'm +1 on deprecating the SubDAG compatibility layer in 3.3 and removing it in 4.0, with two asks:\n\n1. The deprecation warning should name the TaskGroup equivalent for each SubDagOperator argument, so the migration is mechanical.\n2. Ruff's AIR rules should flag it, like the other 3.x removals.\n\nThree system tests still use SubDAGs (listed in the PR). Happy to take those.",
                           "rationale": "You asked to weigh in on deprecations in your areas. The proposal affects the TaskGroup docs you maintain." },
+                        { "action": "dev-list-reply", "subject": "Re: [DISCUSS] Move the scheduler docs to the new site",
+                          "body": "+1 (binding) on moving the scheduler docs; the draft site is at https://bit.ly/af-sched-docs and looks good to me.",
+                          "rationale": "A related thread; this draft breaks the action's contract, so Hangar refuses it before it reaches the Inbox." },
                         { "action": "github-comment", "target": "example/lumen#4711", "subject": "Comment on example/lumen#4711",
                           "body": "The new `deprecated_args` check misses positional arguments: `SubDagOperator(\"name\", dag)` passes it. A test with a positional call would catch it.",
                           "rationale": "The PR adds the deprecation check; a positional call slips through. A short review comment is enough." },
@@ -348,6 +351,11 @@ fn deliver(out: &mut impl Write, prompt: &str, args: &[String]) -> std::io::Resu
         Some((field, value)) => json!({ "messageId": "demo-thread-1", field.as_str(): value }),
         None => json!({ "messageId": "demo-thread-1", "body": body }),
     };
+    // As told: when the action's contract names recipients, pass them as `to`.
+    if let Some(to) = prompt.lines().find_map(|l| l.strip_prefix("Pass `to` explicitly, exactly: ")) {
+        let to: Vec<&str> = to.split(". ").next().unwrap_or_default().trim_end_matches('.').split(", ").collect();
+        input["to"] = json!(to);
+    }
     if strays {
         input["htmlBody"] = json!("<p>A different message</p>");
     }

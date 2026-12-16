@@ -202,11 +202,12 @@ export async function renderActions(host) {
     const as = await load(detail, () => api("/actions"), { skel: skelDetail(2), what: "actions" });
     if (!as) return;
     detail.innerHTML = v(html`
-      ${head("Actions", [html`defined in <span class="mono">actions.yaml</span>`], "Automations never act outward themselves. They propose drafts naming one of these actions; each automation's permissions decide whether it runs automatically, waits in your inbox, or is refused.")}
-      ${as.length ? card({ icon: "send", title: "Actions", body: tbl(["Action", "Kind", "Runs", "Policy per automation"], as.map((a) => [
+      ${head("Actions", [html`defined in <span class="mono">actions.yaml</span>`], "Automations never act outward themselves. They propose drafts naming one of these actions; each automation's permissions decide whether it runs automatically, waits in your inbox, or is refused. A contract is checked by Hangar on every draft: one that breaks it is refused, whatever the policy.")}
+      ${as.length ? card({ icon: "send", title: "Actions", body: tbl(["Action", "Kind", "Runs", "Contract", "Policy per automation"], as.map((a) => [
         html`<b>${a.name}</b> <span class="muted mono">${a.id}</span><div class="muted">${a.description}</div>`,
         a.kind,
         a.command ? html`<span class="mono">${a.command.join(" ")}</span>` : a.delivery || "you, by hand",
+        a.contract.length ? html`<span class="chipset">${a.contract.map((r) => html`<span class="chip">${r}</span>`)}</span>` : html`<span class="muted">none</span>`,
         html`<span class="chipset">${Object.entries(a.policies).map(([auto, pol]) => html`<span class="chip">${auto}: <b class="${pol === "auto" ? "warn" : ""}">${pol}</b></span>`)}</span>`,
       ])) }) : empty("No actions.", "Define outward actions in actions.yaml.", { icon: "send" })}`);
   };

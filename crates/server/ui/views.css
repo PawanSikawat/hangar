@@ -66,6 +66,9 @@ button.chipbtn:hover { border-color: var(--line-strong); color: var(--text); }
 .check-row .det { color: var(--text-2); overflow-wrap: anywhere; }
 .check-row .fix { grid-column: 3; color: var(--muted); font-size: var(--fs-sm); }
 .check-row .fix code { user-select: all; }
+/* Contract rules: the rule is the point, so it wraps instead of being cut. */
+.checks.rules .check-row { grid-template-columns: 18px minmax(0, 1.4fr) minmax(0, 1fr); }
+.checks.rules .check-row .lab { white-space: normal; }
 
 /* ---- lists of linked definitions inside cards ---- */
 .links { display: flex; flex-direction: column; }
@@ -100,7 +103,7 @@ a.tile:hover { border-color: var(--line); background: var(--panel-2); }
 
 @media (max-width: 1100px) {
   .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .check-row { grid-template-columns: 18px minmax(0, 1fr); }
+  .check-row, .checks.rules .check-row { grid-template-columns: 18px minmax(0, 1fr); }
   .check-row .det, .check-row .fix { grid-column: 2; }
 }
 

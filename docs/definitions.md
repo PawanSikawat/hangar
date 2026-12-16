@@ -187,8 +187,13 @@ dev-list-reply:
   draft: mcp__claude_ai_Gmail__create_draft   # Create draft (optional); you send it from Gmail
   verify: mcp__claude_ai_Gmail__get_message   # optional: read the sent message back and compare
   html: htmlBody                       # optional: send as HTML in this field (Gmail keeps link text as written)
-  instructions: Find the thread by its subject, then reply in it as plain text.
+  instructions: Find the thread by its subject, then reply in it as plain text, to dev@example.org.
   undo_secs: 60                        # default 60, at most 3600; 0 sends at once
+  contract:                            # optional, on any kind: limits Hangar checks on every draft
+    to: [dev@example.org]              # recipients: an address, or *@domain
+    links: [github.com, "*.example.org"]   # hosts links may point to; [] = no links
+    max_chars: 4000
+    must_not_contain: ["(binding)"]
 reply-by-hand:
   name: Reply by hand
   type: manual                         # you send it; approving copies the text and marks it sent
@@ -198,7 +203,24 @@ github-comment:
   command: [gh, pr, comment, "{target}", --body-file, "-"]
   stdin: body                          # body | subject | target
   timeout_secs: 120
+  contract: { targets: ["example/lumen#*"], only_for: [lumen-discuss] }
 ```
+
+### Contracts
+
+A `contract:` says what any draft for an action may contain and where it may go. Hangar checks it, not the agent, so it holds whatever a prompt-injected run writes:
+
+| Rule | Checks |
+|---|---|
+| `to: [a@x.org, "*@x.org"]` | every address in the target, and every recipient the outward call names, is one of these (an address, or any at exactly that domain). With `to`, an agent delivery must name its recipients: a reply without `to` would go to whoever the thread says. |
+| `targets: ["owner/repo#*"]` | the whole target matches one pattern; `*` is the only wildcard |
+| `links: [host, "*.host"]` | every link in the target, subject and body goes to one of these hosts (`*.x.org` is any subdomain, not `x.org` itself). Links are found however they are written: `https://…`, `www.…`, a bare `name.com`, inside markdown; `mailto:`, `javascript:` and other schemes always break it; a host with non-ASCII letters never matches. `links: []` allows no links at all. |
+| `max_chars: N` | the body has at most N characters |
+| `must_contain: [phrase]` | the body contains each phrase (literal, case-sensitive) |
+| `must_not_contain: [phrase]` | the target, subject and body contain none of them |
+| `only_for: [automation]` | only these automations may propose it; others are not offered it |
+
+It is checked four times: when a run proposes the draft (one that breaks it is **refused**, whatever the policy, so `auto` can only ever send what the contract allows), when you send it (your edits too: the draft stays pending and the error says which rule), just before the action runs (a contract tightened meanwhile still holds), and, for agent actions, on the outward call itself. Runs are told each offered action's rules. The Inbox shows the contract ticked against the text, and a refused draft under **Decided** with what broke. `must_contain` and `must_not_contain` guard against mistakes; they are not a security boundary. A contract that does not validate removes its action (its drafts are refused) and names the problem.
 
 Placeholders: `{target}`, `{subject}`, `{body}`, `{run_id}`, `{draft_id}`. Each becomes exactly one argument, never shell text, and is filled in once (a body that contains `{target}` keeps it as written). An argument that is a whole placeholder may not start with `-`, so a draft's text is never taken as an option; the action then fails with nothing run. An approved action that fails becomes a required action item with the approved text attached.
 
@@ -211,7 +233,7 @@ An `agent` action is delivered by Claude Code with nothing but the `find` tools 
 - With `verify`, the delivery reads the sent message back and Hangar compares it with the text you approved, word by word (rewrapped lines, markdown escapes and the quoted thread do not count). If the outbox changed it, the draft says what changed and a recommended action item asks whether to send a correction. Claude's Gmail connector turns every link in plain text into a `google.com/url?q=…` redirect (checked 2026-12-16).
 - With `html`, Hangar sends the approved text as the simplest HTML in that field (escaped, line breaks kept, nothing added) and no plain-text body. Gmail then keeps every link's text exactly as written and only sends the click through its redirect, as it does for all links. The approver allows that field only with Hangar's own rendering. Use `html: htmlBody` for Gmail.
 
-Some connector tools ask for a person's approval on every call (on Claude account connectors, Gmail's `reply` and `send_message` start on **Needs approval** in Claude → Settings → Connectors). During a delivery, Hangar answers those prompts itself, and the delivery never pre-allows the send or draft tool, so Hangar is asked on every call whatever the connector's own setting: your approval in the Inbox becomes exactly one approval, for the action's one tool, with your approved text unchanged, never with an HTML body or files added, and never to an address (`to`, `cc`, `bcc`) that is not in the draft's target or the action's `instructions`. Name the list address in `instructions` (`to: ["dev@example.org"]`). Anything else is refused and nothing is sent; the failure says what Hangar refused and why. Every question and answer is kept in the attempt's `approvals.jsonl`. A tool set to **blocked** cannot be approved by anyone; the failure names the setting. The draft tool also needs the connector's Google access to include writing drafts; Gmail answers "Insufficient scope" otherwise.
+Some connector tools ask for a person's approval on every call (on Claude account connectors, Gmail's `reply` and `send_message` start on **Needs approval** in Claude → Settings → Connectors). During a delivery, Hangar answers those prompts itself, and the delivery never pre-allows the send or draft tool, so Hangar is asked on every call whatever the connector's own setting: your approval in the Inbox becomes exactly one approval, for the action's one tool, with your approved text and subject unchanged, never with an HTML body, files or other long text added, never sending a stored draft (`draftId`) or replying to everyone (`replyAll`), and never to an address (`to`, `cc`, `bcc` and the like) that is not in the draft's target or the action's `instructions`, and allowed by its contract. Every address must be a plain `name@host.tld`. Name the list address in `instructions` (`to: ["dev@example.org"]`). Anything else is refused and nothing is sent; the failure says what Hangar refused and why. Every question and answer is kept in the attempt's `approvals.jsonl`. A tool set to **blocked** cannot be approved by anyone; the failure names the setting. The draft tool also needs the connector's Google access to include writing drafts; Gmail answers "Insufficient scope" otherwise.
 
 Hangar decides what happened from the delivery's transcript, never from the agent's answer: the tool must have been called exactly once, without an error. Anything else fails with the reason (not reached, refused, or called more than once, with a warning to check for duplicates) and a required action item. Each delivery attempt's transcript is kept in `state/deliveries/<draft id>/<attempt>/`. The automation's own runs never get the `send` or `draft` tool.
 

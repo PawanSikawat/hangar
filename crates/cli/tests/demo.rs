@@ -43,6 +43,12 @@ async fn hangar_test_seeds_the_whole_story_offline() {
 
     let drafts = store.list_drafts(DraftFilter::default()).await.expect("drafts");
     assert_eq!(drafts.iter().filter(|d| d.status == DraftStatus::Pending).count(), 4);
+    let refused = drafts
+        .iter()
+        .find(|d| d.subject.as_deref() == Some("Re: [DISCUSS] Move the scheduler docs to the new site"))
+        .expect("the off-contract draft");
+    assert_eq!(refused.status, DraftStatus::Rejected, "its contract refused it");
+    assert!(refused.outcome.as_deref().is_some_and(|o| o.contains("links to bit.ly") && o.contains("(binding)")), "{:?}", refused.outcome);
 
     let items = store.list_items(Default::default()).await.expect("items");
     assert!(items.iter().any(|i| i.title.contains("NOTICE fix is merged")), "the captured item is there");

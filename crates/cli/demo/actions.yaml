@@ -8,12 +8,19 @@ dev-list-reply:
   draft: mcp__claude_ai_Gmail__create_draft
   verify: mcp__claude_ai_Gmail__get_message
   html: htmlBody
-  instructions: Find the thread by its subject, then reply in it as plain text.
+  instructions: Find the thread by its subject, then reply in it as plain text, to dev@lumen.example.org.
   undo_secs: 5
+  contract:
+    to: [dev@lumen.example.org]
+    links: [github.com, example.org, "*.example.org"]
+    max_chars: 4000
+    must_not_contain: ["(binding)"]
 github-comment:
   name: Comment on a GitHub PR
   description: Posts the body as a PR comment with gh. (In this demo it always fails, to show a failed action.)
   type: command
+  contract:
+    targets: ["example/lumen#*"]
   command: [sh, -c, "echo 'gh: HTTP 403: Resource not accessible by personal access token' >&2; exit 1", "{target}"]
 reply-by-hand:
   name: Reply by hand

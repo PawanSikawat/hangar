@@ -201,11 +201,12 @@ await scenario(4, "Approver: speaks MCP, approves only the approved text, once",
     check((await ask("mcp__g__reply", { messageId: "m", htmlBody: html, attachments: [{ content: "eA==" }] })).behavior === "deny", "attachments are denied");
     check((await ask("mcp__g__reply", { messageId: "m", htmlBody: html, body: "x".repeat(300) })).behavior === "deny", "a stray long plain body is denied");
     check((await ask("mcp__g__reply", { messageId: "m", to: ["dev@example.org"], bcc: ["x@evil.example"], htmlBody: html })).behavior === "deny", "an address the owner did not see is denied");
+    check((await ask("mcp__g__reply", { draftId: "r-1", to: ["dev@example.org"] })).behavior === "deny", "sending a stored draft (draftId) is denied");
     const ok = await ask("mcp__g__reply", { messageId: "m", to: ["dev@example.org"], htmlBody: html });
     check(ok.behavior === "allow" && ok.updatedInput?.htmlBody === html, "the approved HTML is allowed, input unchanged", JSON.stringify(ok));
     check((await ask("mcp__g__reply", { messageId: "m", htmlBody: html })).behavior === "deny", "a second send is denied");
     const log = readFileSync(join(dir, "approvals.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    check(log.length === 8 && log.filter((l) => l.allowed).length === 2, "every question is logged (2 allowed: find + send)", JSON.stringify(log.map((l) => l.allowed)));
+    check(log.length === 9 && log.filter((l) => l.allowed).length === 2, "every question is logged (2 allowed: find + send)", JSON.stringify(log.map((l) => l.allowed)));
   } finally { p.kill(); }
 });
 

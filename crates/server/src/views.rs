@@ -474,6 +474,8 @@ pub struct ActionView {
     pub delivery: Option<String>,
     /// Automations whose permissions name this action, with their policy.
     pub policies: BTreeMap<String, Policy>,
+    /// The action's contract, rule by rule in words (empty: none).
+    pub contract: Vec<String>,
 }
 
 pub fn action_view(reg: &Registry, id: &str, s: &hangar_core::spec::ActionSpec) -> ActionView {
@@ -482,6 +484,7 @@ pub fn action_view(reg: &Registry, id: &str, s: &hangar_core::spec::ActionSpec) 
         name: s.name.clone(),
         description: s.description.clone(),
         kind: action_kind(&s.kind),
+        contract: s.contract.as_ref().map(|c| c.describe()).unwrap_or_default(),
         command: match &s.kind {
             ActionKind::Command { command, .. } => Some(command.clone()),
             ActionKind::Manual | ActionKind::Agent { .. } => None,

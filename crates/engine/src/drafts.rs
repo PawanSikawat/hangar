@@ -38,6 +38,28 @@ pub(crate) fn same_message(d: &Draft) -> Option<(String, String, String)> {
     Some((d.automation_id.clone(), d.action.clone(), to))
 }
 
+/// What `d` breaks of its action's contract: empty when the action has none,
+/// is unknown, or the draft passes.
+pub(crate) fn contract_violations(reg: &hangar_core::Registry, d: &Draft) -> Vec<String> {
+    let Some(c) = reg.actions.get(&d.action).and_then(|a| a.contract.as_ref()) else { return vec![] };
+    c.violations(&hangar_core::contract::DraftText {
+        automation: &d.automation_id,
+        target: d.target.as_deref(),
+        subject: d.subject.as_deref(),
+        body: &d.body,
+    })
+}
+
+/// The outcome recorded for a draft its contract refused.
+pub(crate) fn contract_outcome(broken: &[String]) -> String {
+    format!("Refused by the action's contract: {}. Nothing was sent.", broken.join("; "))
+}
+
+/// Whether an outcome is a contract refusal (the UI shows it as "refused").
+pub fn refused_by_contract(outcome: Option<&str>) -> bool {
+    outcome.is_some_and(|o| o.starts_with("Refused by the action's contract"))
+}
+
 impl Engine {
     /// Mark older pending drafts of the same message as superseded by `newer`,
     /// so the inbox never holds two versions of one reply. Each is moved out of
@@ -113,6 +135,25 @@ impl Engine {
             (_, Deliver::Draft) => return Err(EngineError::Invalid(format!("{} cannot create drafts; Send it instead", current.action))),
             _ => 0,
         };
+        // The text as it would go out (with the owner's edits) must pass the
+        // action's contract, checked before the draft is claimed.
+        let mut edited = current.clone();
+        if let Some(b) = &edit.body {
+            edited.body = b.clone();
+        }
+        if let Some(s) = &edit.subject {
+            edited.subject = Some(s.clone()).filter(|s| !s.trim().is_empty());
+        }
+        if let Some(t) = &edit.target {
+            edited.target = Some(t.clone()).filter(|t| !t.trim().is_empty());
+        }
+        let broken = contract_violations(&reg, &edited);
+        if !broken.is_empty() {
+            return Err(EngineError::Invalid(format!(
+                "The action's contract refuses this: {}. Change the text, or the contract in actions.yaml.",
+                broken.join("; ")
+            )));
+        }
         // Claim the decision first so a draft is never acted on twice.
         let next = if undo > 0 { DraftStatus::Sending } else { DraftStatus::Approved };
         if !self.inner.store.transition_draft(id, DraftStatus::Pending, next).await? {
@@ -330,7 +371,11 @@ impl Engine {
     /// Carry out an approved draft's action and record what happened.
     pub(crate) async fn carry_out(&self, mut d: Draft, actor: &str, mode: Deliver) -> Draft {
         let reg = self.registry();
+        // The last check before anything runs: the contract may have been
+        // tightened since the draft was proposed or approved.
+        let broken = contract_violations(&reg, &d);
         let outcome: std::result::Result<Delivered, Failure> = match reg.actions.get(&d.action).map(|a| (a.name.as_str(), &a.kind)) {
+            _ if !broken.is_empty() => Err(Failure { message: contract_outcome(&broken), nothing_sent: true }),
             None => Err(Failure { message: format!("`{}` is no longer an action in actions.yaml", d.action), nothing_sent: true }),
             Some((_, ActionKind::Manual)) => Ok(String::from("Marked as carried out by hand.").into()),
             Some((name, ActionKind::Agent { connector, send, draft, find, verify, html, instructions, .. })) => {

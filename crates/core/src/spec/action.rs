@@ -22,6 +22,9 @@
 //!   send: mcp__gmail__reply             # the one tool that sends
 //!   draft: mcp__gmail__create_draft     # optional: "Create draft" instead of sending
 //!   undo_secs: 60
+//!   contract:                   # optional, on any kind: see `crate::contract`
+//!     to: [dev@example.org]
+//!     links: [github.com]
 //! ```
 //!
 //! Command arguments may use `{target}`, `{subject}`, `{body}`, `{run_id}` and
@@ -42,6 +45,10 @@ pub struct ActionSpec {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    /// Machine-checked limits on every draft for this action
+    /// ([`crate::contract`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<crate::contract::ContractSpec>,
     #[serde(flatten)]
     pub kind: ActionKind,
 }
@@ -112,6 +119,9 @@ impl ActionSpec {
         let mut p = Vec::new();
         if self.name.trim().is_empty() {
             p.push("`name` is empty".into());
+        }
+        if let Some(c) = &self.contract {
+            p.extend(c.validate());
         }
         if let ActionKind::Agent { connector, send, draft, verify, undo_secs, .. } = &self.kind {
             if connector.trim().is_empty() {

@@ -354,7 +354,7 @@ impl Engine {
             .actions
             .iter()
             .map(|(id, a)| OfferedAction { id, spec: a, policy: spec.permissions.policy_for(id) })
-            .filter(|o| o.policy != Policy::Never)
+            .filter(|o| o.policy != Policy::Never && o.spec.contract.as_ref().is_none_or(|c| c.allows(&run.automation_id)))
             .collect();
         let dir = RunDir::new(self.inner.layout.run_dir(&run.id));
         let workdir = dir.workspace();
@@ -550,7 +550,17 @@ impl Engine {
                 nothing_sent: false,
                 changed: vec![],
             };
+            // The action's contract first: a draft that breaks it is refused
+            // whatever the policy, so `auto` never carries it out.
+            let broken = if known { crate::drafts::contract_violations(&reg, &d) } else { vec![] };
+            let refused = !broken.is_empty();
+            if refused {
+                d.status = DraftStatus::Rejected;
+                d.decided_at = Some(now);
+                d.outcome = Some(crate::drafts::contract_outcome(&broken));
+            }
             match policy {
+                _ if refused => {}
                 Policy::Never => {
                     d.status = DraftStatus::Rejected;
                     d.decided_at = Some(now);
@@ -577,11 +587,12 @@ impl Engine {
                 &run.automation_id,
                 "draft.proposed",
                 format!("draft:{}", d.id),
-                json!({ "action": d.action, "policy": policy, "status": d.status }),
+                json!({ "action": d.action, "policy": policy, "status": d.status, "contract": broken }),
             )
             .await;
             self.inner.bus.publish("draft", Some(&d.id));
             match policy {
+                _ if refused => {}
                 Policy::Auto => {
                     // An outbox that can only draft gets a draft, never a failure.
                     let draft_only = matches!(

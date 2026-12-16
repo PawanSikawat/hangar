@@ -1,5 +1,7 @@
 # Outward actions an approved draft can carry out. Automations only propose
-# drafts; their `permissions` decide auto / approve / never.
+# drafts; their `permissions` decide auto / approve / never. A `contract:`
+# limits what any draft for the action may contain; Hangar refuses one that
+# breaks it, whatever the policy (`hangar docs actions`).
 note-to-self:
   name: Note to self
   description: A note you keep; approving it marks it done.
@@ -16,3 +18,6 @@ github-comment:
   type: command
   command: [gh, pr, comment, "{target}", --body-file, "-"]
   stdin: body
+  # contract:
+  #   targets: ["your-org/your-repo#*"]   # only PRs in this repository
+  #   links: [github.com]                 # links only to GitHub

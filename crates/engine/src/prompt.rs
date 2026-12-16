@@ -55,6 +55,9 @@ pub fn system_prompt(r: &Resolved<'_>, actions: &[OfferedAction<'_>]) -> String 
             Policy::Never => "refused; do not propose it",
         };
         let _ = writeln!(s, "- `{}`: {} ({policy}). {}", a.id, a.spec.name, a.spec.description.trim());
+        if let Some(c) = &a.spec.contract {
+            let _ = writeln!(s, "  Its contract (Hangar refuses a draft that breaks it): {}.", c.describe().join("; "));
+        }
     }
 
     if !r.guidelines.is_empty() {

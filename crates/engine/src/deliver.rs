@@ -269,7 +269,7 @@ fn tool_calls(transcript: &str, tool: &str) -> (usize, Option<String>, Option<St
     (ids.len(), error, output)
 }
 
-fn prompt(a: &AgentAction<'_>, d: &Draft, tool: &str, mode: Deliver, html: Option<&crate::approver::HtmlBody>) -> String {
+fn prompt(a: &AgentAction<'_>, d: &Draft, tool: &str, mode: Deliver, html: Option<&crate::approver::HtmlBody>, to: &[String]) -> String {
     let what = if mode == Deliver::Send { "send it" } else { "create it as a draft (do not send)" };
     let find = if a.find.is_empty() {
         String::new()
@@ -292,11 +292,16 @@ fn prompt(a: &AgentAction<'_>, d: &Draft, tool: &str, mode: Deliver, html: Optio
         html.map(|h| format!("\n\nHTML for `{}` (exactly, between the lines):\n-----\n{}\n-----", h.field, h.value)).unwrap_or_default();
     format!(
         "Deliver this approved message: {what}. It is the \"{name}\" action.{find} Then call `{tool}` exactly once: {how}.{verify} Do nothing else: never call `{tool}` twice, and do not retry if it fails.\n\n\
-         {instructions}\n\n\
+         {instructions}{to}\n\n\
          Target: {target}\nSubject: {subject}\n\nBody (exactly, between the lines):\n-----\n{body}\n-----{html_part}\n\n\
          Answer with `delivered` (whether the call succeeded), `reference` (the message or draft id or link the tool returned) and `error` (empty unless it failed).",
         name = a.name,
         instructions = a.instructions.trim(),
+        to = if to.is_empty() {
+            String::new()
+        } else {
+            format!("\n\nPass `to` explicitly, exactly: {}. Never add cc, bcc or reply-all.", to.join(", "))
+        },
         target = d.target.as_deref().unwrap_or("(none)"),
         subject = d.subject.as_deref().unwrap_or("(none)"),
         body = d.body,
@@ -332,13 +337,29 @@ impl Engine {
         // What the person approved: the approver lets exactly this through.
         let (expect, approvals) = (dir.join("expect.json"), dir.join("approvals.jsonl"));
         let html = a.html.map(|field| crate::approver::HtmlBody { field: field.to_string(), value: crate::approver::render_html(&d.body) });
+        // Addresses the person saw, narrowed to the action's contract.
         let seen = format!("{}\n{}", d.target.as_deref().unwrap_or_default(), a.instructions);
+        let contract_to: Vec<String> =
+            reg.actions.get(&d.action).and_then(|x| x.contract.as_ref()).map(|c| c.to.clone()).unwrap_or_default();
+        let recipients: Vec<String> = hangar_core::names::addresses_in(&seen)
+            .into_iter()
+            .filter(|r| contract_to.is_empty() || contract_to.iter().any(|p| hangar_core::names::address_matches(r, p)))
+            .collect();
+        if !contract_to.is_empty() && recipients.is_empty() {
+            return Err(Failure::nothing_sent(format!(
+                "The action's contract allows only {}, but neither the draft's target nor the action's instructions name one of them, so there is nobody it may go to. Nothing was sent.",
+                contract_to.join(", ")
+            )));
+        }
+        let pinned: Vec<String> = if contract_to.is_empty() { vec![] } else { recipients.clone() };
         let approved = crate::approver::Expect {
             tool: tool.to_string(),
             body: d.body.clone(),
             find: reads,
             html: html.clone(),
-            recipients: crate::approver::emails(&seen),
+            recipients,
+            subject: d.subject.clone(),
+            require_recipients: !contract_to.is_empty(),
         };
         std::fs::write(&expect, serde_json::to_vec(&approved).unwrap_or_default())
             .map_err(|e| Failure::nothing_sent(format!("cannot record what was approved: {e}")))?;
@@ -347,7 +368,7 @@ impl Engine {
             run_id: format!("deliver-{}", d.id),
             workdir: ws,
             run_dir: dir.clone(),
-            prompt: prompt(a, d, tool, mode, html.as_ref()),
+            prompt: prompt(a, d, tool, mode, html.as_ref(), &pinned),
             system_prompt: "You deliver one message that a person has already approved, exactly as written. You never change the text and never send anything else.".into(),
             grants,
             schema: json!({ "type": "object", "required": ["delivered", "reference", "error"], "additionalProperties": false,

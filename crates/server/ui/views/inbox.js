@@ -3,11 +3,23 @@
 // permissions say `auto`). Edit the text, then approve (a) or reject (r).
 
 import { api, post } from "../api.js";
-import { html, v, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, skelDetail, pill, lnk, label, meta, runRing, alert, ticks } from "../components.js";
+import { html, v, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, skelDetail, pill, lnk, label, meta, runRing, alert, ticks, checkRing } from "../components.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys } from "../page.js";
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { copyText } from "../utils.js";
+
+/** The action's contract, each rule ticked against the draft's text (Hangar checks it, not the agent). */
+const contractCard = (d) => {
+  const broken = d.contract.filter((r) => r.broken);
+  return card({
+    icon: "shield",
+    title: "Contract",
+    aside: broken.length ? html`<span class="bad">${broken.length} of ${d.contract.length} broken</span>` : html`<span class="muted">all ${d.contract.length} rules pass</span>`,
+    body: html`<div class="checks rules">${d.contract.map((r) => html`<div class="check-row">${checkRing(r.broken ? "fail" : "pass")}<span class="lab">${r.rule}</span><span class="det">${r.broken || "passes"}</span></div>`)}</div>`,
+    note: html`Checked by Hangar from <span class="mono">actions.yaml</span> when the draft was proposed, when you send it${d.action_kind === "agent" ? html`, and on the call to ${d.via}` : ""}; the agent cannot change it.`,
+  });
+};
 
 const STATUS_TONE = { pending: "warn", sent: "ok", approved: "info", rejected: "", failed: "bad", sending: "info", drafted: "ok", superseded: "" };
 const RING = { pending: "queued", sending: "running", approved: "running", sent: "succeeded", drafted: "succeeded", failed: "failed" };
@@ -182,15 +194,17 @@ export async function renderInbox(host, params) {
       : d.status === "drafted" ? alert(`Draft created in ${d.via}.`, html`${ticks(d.outcome || "")} It is ready for you to send from ${d.via}.`, "ok")
         : d.status === "sent" && agent && d.changed?.length ? alert(`Sent through ${d.via}, but ${d.via} changed the text.`, html`Hangar read the sent message back: it is not exactly what you approved.<div class="mono changes">${d.changed.map((c) => html`<div>− ${c.approved}</div><div>+ ${c.sent}</div>`)}</div>A recommended action item asks whether to send a correction. ${ticks(d.outcome || "")}`, "warn")
         : d.status === "sent" && agent ? alert(`Sent through ${d.via}.`, ticks(d.outcome || ""), "ok")
+          : d.refused ? alert("Refused by the action's contract.", html`${ticks(String(d.outcome || "").replace(/^Refused by the action's contract: /, "It broke: "))} It never waited for you. If the rule is wrong, change the contract in <span class="mono">actions.yaml</span>; the automation's next run proposes again.`, "bad")
           : d.status === "failed" ? alert("The action failed.", html`${ticks(String(d.outcome || "").replace(/([^.!?])$/, "$1."))} ${d.nothing_sent ? "Back to Inbox puts the draft back to try again; I sent it myself records a reply you sent by hand." : "A required action item was added to fix it."}`, "bad")
             : d.status === "superseded" ? supersededNote(d) : d.rationale ? alert("Why:", d.rationale) : "";
     detail.innerHTML = v(html`
-      ${dhead(html`${pill(label(d.status), STATUS_TONE[d.status])}<span class="muted">${d.action_name || d.action} · ${how}</span>`, actions, { href: hashFor("#/inbox", p.query), label: "Inbox" })}
+      ${dhead(html`${pill(d.refused ? "refused" : label(d.status), d.refused ? "bad" : STATUS_TONE[d.status])}<span class="muted">${d.action_name || d.action} · ${how}</span>`, actions, { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(d.subject || d.action_name || d.action, [lnk(d.run_title || "the run", `#/runs/${d.run_id}`), lnk(d.automation_id, `#/automations/${d.automation_id}`), html`proposed ${ago(d.created_at, " ago")}`])}
       ${status}
       ${card({ title: pending ? "Text (edit before approving)" : "Text", right: btn("Copy", { icon: "copy", cls: "sm", data: { copy: d.body } }), body: pending
         ? html`<div class="pad"><div class="form one" style="padding:0">${d.target != null ? html`<div class="field"><label>Target</label>${input(d.target || "", { name: "target" })}</div>` : ""}${d.subject != null ? html`<div class="field"><label>Subject</label>${input(d.subject || "", { name: "subject" })}</div>` : ""}<textarea class="draft-body" name="body">${d.body}</textarea></div></div>`
         : html`<div class="draft-text">${d.body}</div>` })}
+      ${d.contract?.length ? contractCard(d) : ""}
       ${agent ? card({ icon: "send", title: "Delivery", body: grid(3, [
         kv("Via", `${d.via}, through Claude Code`, d.can_send ? "only the tools to find the thread and send; Hangar approves the one call, with your text" : "only the tools to find the thread and draft; Hangar approves the one call"),
         kv("Where", d.target ? html`<span class="mono">${d.target}</span>` : "a reply in the thread", d.subject || ""),

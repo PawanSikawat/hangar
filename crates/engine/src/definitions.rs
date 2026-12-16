@@ -204,27 +204,6 @@ fn agents_entry(agents: &BTreeMap<Agent, AgentSettings>) -> Option<String> {
 }
 
 /// A model name as typed: trimmed, `None` when empty.
-/// A program name: letters, digits, `.`, `_`, `+`, `-`; not an option.
-fn is_program_name(v: &str) -> bool {
-    !v.is_empty() && v.len() <= 64 && !v.starts_with(['-', '.']) && v.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
-}
-
-/// A host name (`pypi.org`, `files.pythonhosted.org`), optionally with one
-/// leading `*.` for its subdomains; never `*` alone or a bare word.
-fn is_host_name(v: &str) -> bool {
-    let name = v.strip_prefix("*.").unwrap_or(v);
-    let labels: Vec<&str> = name.split('.').collect();
-    labels.len() >= 2
-        && name.len() <= 253
-        && labels.iter().all(|l| {
-            !l.is_empty()
-                && l.len() <= 63
-                && !l.starts_with('-')
-                && !l.ends_with('-')
-                && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        })
-}
-
 /// A model name: one word that cannot be taken for an option.
 pub(crate) fn clean_model(model: Option<String>) -> Result<Option<String>> {
     let Some(m) = model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()) else { return Ok(None) };
@@ -372,8 +351,8 @@ impl Engine {
         // Exactly one plain name: no wildcard, list or YAML syntax can make one
         // click grant more than the one program or host the owner saw.
         let ok = match kind {
-            GrantKind::Tool => is_program_name(value),
-            GrantKind::Host => is_host_name(value),
+            GrantKind::Tool => hangar_core::names::is_program_name(value),
+            GrantKind::Host => hangar_core::names::is_host_name(value),
         };
         if !ok {
             return Err(EngineError::Invalid(format!(

@@ -931,7 +931,9 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
             body: "+1".into(),
             find: vec!["mcp__g__search".into()],
             html: None,
-            recipients: vec![]
+            recipients: vec![],
+            subject: Some("Re: [VOTE] 1.0".into()),
+            require_recipients: false
         }
     );
 
@@ -1079,4 +1081,129 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
     let run = settle(e, &e.start_run("notes", StartRun::manual(Default::default())).await.expect("starts").id).await;
     let auto = e.store().list_drafts(DraftFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("drafts").remove(0);
     assert_eq!(auto.status, DraftStatus::Drafted, "{:?}", auto.outcome);
+}
+
+#[tokio::test]
+async fn contracts_refuse_drafts_at_every_checkpoint_whatever_the_policy() {
+    let contract = |extra: &str| {
+        format!(
+            "reply:\n  name: Reply\n  type: manual\n  contract: {{ links: [github.com], max_chars: 40, must_not_contain: ['(binding)'], only_for: [vote]{extra} }}\n\
+             log:\n  name: Log\n  type: command\n  command: [sh, -c, 'cat >> \"$0\"; echo logged', '{{target}}']\n  stdin: body\n  contract: {{ links: [] }}\n\
+             vote-minus-one:\n  name: Vote -1\n  type: manual\n"
+        )
+    };
+    let h = harness(|r| {
+        write(r, "actions.yaml", &contract(""));
+        write(r, "automations/other/automation.yaml", "name: Other\npermissions: { default: auto }\n");
+    });
+    let e = &h.engine;
+    let log = h._home.path().join("sent.log");
+
+    // Ingest: a draft that breaks its contract is refused, even under `auto`.
+    h.exec.push_json(json!({ "summary": "s", "drafts": [
+        { "action": "reply", "subject": "Re: [VOTE]", "body": "+1 (non-binding)" },
+        { "action": "reply", "subject": "Re: [VOTE]", "body": "+1 (binding), see https://bit.ly/x" },
+        { "action": "log", "target": log.display().to_string(), "body": "see https://evil.example" }
+    ] }));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    assert!(
+        h.exec.requests()[0]
+            .system_prompt
+            .contains("Its contract (Hangar refuses a draft that breaks it): only for vote; links only to github.com")
+    );
+    let drafts = e.store().list_drafts(DraftFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("drafts");
+    let by_body = |b: &str| drafts.iter().find(|d| d.body.starts_with(b)).expect("draft").clone();
+    let ok = by_body("+1 (non");
+    assert_eq!(ok.status, DraftStatus::Pending);
+    let bad = by_body("+1 (binding)");
+    assert_eq!(bad.status, DraftStatus::Rejected);
+    let why = bad.outcome.clone().unwrap_or_default();
+    assert!(why.starts_with("Refused by the action's contract") && why.contains("links to bit.ly") && why.contains("(binding)"), "{why}");
+    let auto = by_body("see https://evil");
+    assert_eq!(auto.status, DraftStatus::Rejected, "`auto` never carries out a draft its contract refuses");
+    assert!(!log.exists(), "nothing ran");
+    assert_eq!(e.store().get_draft(&ok.id).await.expect("draft").status, DraftStatus::Pending, "a refused draft supersedes nothing");
+
+    // Decide: the owner's edited text must pass too; the draft stays pending.
+    let edit = hangar_engine::drafts::DraftEdit { body: Some("x".repeat(41)), ..Default::default() };
+    let refused = e.decide_draft(&ok.id, edit, Deliver::Send).await.expect_err("too long");
+    assert!(refused.to_string().contains("at most 40 characters (has 41 characters)"), "{refused}");
+    assert_eq!(e.store().get_draft(&ok.id).await.expect("draft").status, DraftStatus::Pending);
+
+    // Carry out: a contract tightened after the draft was proposed still holds.
+    write(h._home.path(), "actions.yaml", &contract(", must_contain: ['(non-binding) checked']"));
+    e.reload();
+    let failed = e.decide_draft(&ok.id, Default::default(), Deliver::Send).await.expect_err("checked again at the decision");
+    assert!(failed.to_string().contains("missing"), "{failed}");
+
+    // only_for: another automation is not offered the action, and its drafts are refused.
+    write(h._home.path(), "actions.yaml", &contract(""));
+    e.reload();
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "body": "hi" }] }));
+    let other = settle(e, &e.start_run("other", StartRun::manual(Map::new())).await.expect("starts").id).await;
+    assert!(!h.exec.requests().last().expect("request").system_prompt.contains("`reply`"), "not offered");
+    let d = e.store().list_drafts(DraftFilter { run_id: Some(other.id), ..Default::default() }).await.expect("drafts").remove(0);
+    assert_eq!(d.status, DraftStatus::Rejected);
+    assert!(d.outcome.as_deref().is_some_and(|o| o.contains("only for vote (proposed by other)")), "{:?}", d.outcome);
+}
+
+#[tokio::test]
+async fn a_contract_tightened_during_the_undo_window_stops_the_send_and_pins_recipients() {
+    let actions = |contract: &str| {
+        format!(
+            "reply:\n  name: Reply\n  type: agent\n  connector: gmail\n  send: mcp__g__reply\n  undo_secs: 60\n  instructions: Reply on the thread to dev@example.org.\n  contract: {contract}\n"
+        )
+    };
+    let h = harness(|r| {
+        write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    write: [mcp__g__reply]\n");
+        write(r, "actions.yaml", &actions("{ to: [dev@example.org] }"));
+        write(
+            r,
+            "automations/vote/automation.yaml",
+            "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\n",
+        );
+    });
+    let e = &h.engine;
+    let send = |body: &str| json!({ "summary": "s", "drafts": [{ "action": "reply", "target": "the [VOTE] thread", "subject": "Re: [VOTE]", "body": body }] });
+
+    // Recipients: the call must name dev@example.org, and nothing else.
+    h.exec.push_json(send("+1"));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    let d = e.store().list_drafts(DraftFilter { run_id: Some(run.id), ..Default::default() }).await.expect("drafts").remove(0);
+    e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sending");
+    h.exec.push_transcript(vec![]);
+    e.send_now(&d.id).await.expect("sends now");
+    let req = h.exec.requests().pop().expect("a delivery");
+    assert!(req.prompt.contains("Pass `to` explicitly, exactly: dev@example.org."), "{}", req.prompt);
+    let expect: hangar_engine::approver::Expect =
+        serde_json::from_slice(&std::fs::read(&req.approver.expect("approver").expect).expect("expect.json")).expect("json");
+    assert_eq!(
+        (expect.recipients, expect.require_recipients, expect.subject.as_deref()),
+        (vec!["dev@example.org".to_string()], true, Some("Re: [VOTE]"))
+    );
+
+    // Tightened while it waits: carry-out refuses, with nothing sent.
+    h.exec.push_json(send("+1 again"));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("2"))).await.expect("starts").id).await;
+    let d = e.store().list_drafts(DraftFilter { run_id: Some(run.id), ..Default::default() }).await.expect("drafts").remove(0);
+    e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sending");
+    write(h._home.path(), "actions.yaml", &actions("{ to: [dev@example.org], must_contain: ['(non-binding)'] }"));
+    e.reload();
+    let before = h.exec.requests().len();
+    e.send_now(&d.id).await.expect("claims");
+    let done = e.store().get_draft(&d.id).await.expect("draft");
+    assert_eq!((done.status, done.nothing_sent), (DraftStatus::Failed, true));
+    assert!(done.outcome.as_deref().is_some_and(|o| o.contains("Refused by the action's contract")), "{:?}", done.outcome);
+    assert_eq!(h.exec.requests().len(), before, "no delivery ran");
+
+    // A contract naming recipients nobody wrote down: nobody it may go to.
+    write(h._home.path(), "actions.yaml", &actions("{ to: [other@example.org] }"));
+    e.reload();
+    h.exec.push_json(send("+1 three"));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("3"))).await.expect("starts").id).await;
+    let d = e.store().list_drafts(DraftFilter { run_id: Some(run.id), ..Default::default() }).await.expect("drafts").remove(0);
+    e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sending");
+    e.send_now(&d.id).await.expect("claims");
+    let done = e.store().get_draft(&d.id).await.expect("draft");
+    assert!(done.outcome.as_deref().is_some_and(|o| o.contains("nobody it may go to")), "{:?}", done.outcome);
 }
