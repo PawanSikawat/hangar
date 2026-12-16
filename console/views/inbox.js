@@ -84,7 +84,7 @@ function list(show, sel, { empty: none = false, kb = "", over = {} } = {}) {
   const proposal = show === "pending" && !none;
   return html`<div class="list-top">${tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], show, "", { hrefFor: () => "#" })}</div>
     <div class="rows">${proposal ? proposalRow(sel === "p1") : ""}${drafts.length ? drafts.map((d) => {
-      const r = row(runRing(RING[d.status]), html`<a href="#">${d.subject}</a>`, d.age, meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.actionName, RUNS.find((x) => x.id === d.run).title, d.status === "failed" && d.nothingSent ? "failed · nothing sent" : d.status !== "pending" ? d.status : ""]), { on: d.id === sel, id: d.id });
+      const r = row(runRing(RING[d.status]), html`<a href="#">${d.subject}</a>`, d.age, meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.shadow ? html`<span class="info">shadow</span>` : "", d.actionName, RUNS.find((x) => x.id === d.run).title, d.status === "failed" && d.nothingSent ? "failed · nothing sent" : d.status !== "pending" ? d.status : ""]), { on: d.id === sel, id: d.id });
       return d.id === kb ? raw(String(r).replace('class="row', 'class="row kb')) : r;
     }) : empty(show === "pending" ? "Nothing waiting for approval." : "No decisions yet.", "", { icon: "inbox" })}</div>
     ${keys([["j k", "move"], ["a", "approve"], ["r", "reject"]])}`;
@@ -129,7 +129,7 @@ function detailFor(d0, over = {}) {
   const body = d.id === "d7" ? "+1 (binding) on moving the scheduler docs; the draft site is at https://bit.ly/af-sched-docs and looks good to me." : d.id === "d2" ? "The new `deprecated_args` check misses positional arguments: `SubDagOperator(\"name\", dag)` passes it. A test with a positional call would catch it." : d.id === "d4" ? "Thanks, the licence headers look right now." : d.id === "d3" ? "+1 (non-binding)\n\nChecked on macOS 15 (arm64), Python 3.12:\n- signatures and checksums\n- licences (RAT)\n- reproducible wheel build\n- the provider smoke tests" : BODY;
   const rationale = d.id === "d8" ? "The rename touches the pools docs you maintain; a short +1 with one question is enough." : d.id === "d2" ? "The PR adds the deprecation check; a positional call slips through. A short review comment is enough." : "You asked to weigh in on deprecations in your areas. The proposal affects the TaskGroup docs you maintain.";
   return html`
-    ${dhead(html`${pill(d.refused || d.pillRefused ? "refused" : d.status, d.refused || d.pillRefused ? "bad" : TONE[d.status])}<span class="muted">${d.actionName} · ${manual ? "you carry it out" : agent ? `sent through ${d.via}` : "runs a command"}</span>`,
+    ${dhead(html`${pill(d.refused || d.pillRefused ? "refused" : d.status, d.refused || d.pillRefused ? "bad" : TONE[d.status])}${d.shadow ? pill("shadow", "info") : ""}<span class="muted">${d.actionName} · ${manual ? "you carry it out" : agent ? `sent through ${d.via}` : "runs a command"}</span>`,
       pending ? html`${btn("Reject", { icon: "x", kbd: "r" })}${manual ? btn("Copy & approve", { kind: "primary", icon: "check", kbd: "a" })
         : agent && d.canSend === false ? btn(`Create draft in ${d.via}`, { kind: "primary", icon: "edit", kbd: "d" })
         : d.where === "checking" ? btn("Checking where it goes…", { kind: "primary", icon: "send", disabled: true })
@@ -139,6 +139,7 @@ function detailFor(d0, over = {}) {
         : d.status === "failed" && agent ? html`${btn("I sent it myself", { icon: "check", kbd: "h" })}${btn("Back to Inbox", { icon: "inbox", kbd: "b" })}` : "",
       { href: "#", label: "Inbox" })}
     ${head(d.subject, [lnk(run.title, "#"), lnk(d.auto, "#"), html`proposed ${d.age} ago`, ...(agent && (d.where || "pinned") === "pinned" ? [html`<b>replies to author@example.org's message of 14 Dec · to dev@lumen.example.org</b>`] : agent && d.where === "search" ? [html`<span class="warn">Claude Code finds the thread itself</span>`] : agent && d.where === "new" ? [html`<b>a new message to dev@lumen.example.org</b>`] : [])])}
+    ${d.shadow ? alert("Shadow: it would have gone on its own.", html`Its action's policy is <b>auto</b>, but ${d.auto} is in shadow mode until you approve its drafts as written on 5 runs (2 so far). Approve it unchanged to count this run; edit or reject it and this run does not count.`, "info") : ""}
     ${d.flagged ? alert("From a case flagged for possible prompt injection.", html`${d.held ? "Its action's policy is auto, but Hangar held it: " : ""}the run that wrote it ${lnk("tripped a check", "#")} after reading outside text. Read every word and where it goes before sending; the run may have been steered.`, "bad") : ""}
     ${d.status === "approved" && agent ? alert("Sending now.", html`The countdown stopped; Claude Code is replying in the thread through ${d.via}. Undo is no longer possible. This updates when it is done.`, "info") : ""}
     ${d.status === "sending" ? alert("Sending in 42 s.", html`Undo puts it back in the Inbox unchanged; Send now skips the wait. After that, ${d.via} replies in the thread through Claude Code, with only the tools to find the thread and send.`, "info") : ""}
@@ -153,7 +154,7 @@ function detailFor(d0, over = {}) {
       : html`<div class="draft-text">${body}</div>` })}
     ${agent ? deliveryCard(d) : ""}
     ${d.action === "dev-list-reply" && d.kind === "agent" ? contractCard(d.refused ? REFUSED : over.broken || {}) : ""}
-    ${card({ title: "Decision", body: grid(3, [kv("Policy", "approve"), kv("Decided", pending ? "—" : `${d.age} ago`), kv("Outcome", d.status === "sent" ? (d.changed ? "sent; Gmail changed 1 link" : "copied; sent by hand") : d.status === "failed" ? (agent ? "nothing sent" : "exit 1") : d.status === "rejected" ? (d.refused ? "refused by the contract" : "rejected: already voted on the thread") : d.status === "superseded" ? "superseded by a newer draft" : "—")]) })}`;
+    ${card({ title: "Decision", body: grid(3, [kv("Policy", d.shadow ? html`auto <span class="muted">· shadow: waits for you</span>` : "approve"), kv("Decided", pending ? "—" : `${d.age} ago`), kv("Outcome", d.status === "sent" ? (d.changed ? "sent; Gmail changed 1 link" : "copied; sent by hand") : d.status === "failed" ? (agent ? "nothing sent" : "exit 1") : d.status === "rejected" ? (d.refused ? "refused by the contract" : "rejected: already voted on the thread") : d.status === "superseded" ? "superseded by a newer draft" : "—")]) })}`;
 }
 
 function pageWith(sel, over) {
@@ -191,6 +192,7 @@ view("inbox", {
     decided: { label: "Decided tab · sent", sel: true, render: () => page("decided", "d3") },
     superseded: { label: "Decided tab · superseded by a newer draft", sel: true, covers: ["one pending version per reply", "link to the newer draft"], render: () => page("decided", "d6") },
     "send-agent": { label: "Send through Gmail, or create a draft there", sel: true, covers: ["Send (primary)", "Create draft only when the outbox supports it", "Delivery card"], render: () => page("pending", "d1") },
+    shadow: { label: "A shadow draft: auto, but held for you while the automation earns trust", sel: true, covers: ["shadow: N", "approved as written counts", "label in list and detail"], render: () => pageWith("d1", { shadow: true }) },
     sending: { label: "Sending: the undo window", sel: true, covers: ["POST /drafts/:id/undo", "POST /drafts/:id/send-now", "countdown"], render: () => pageWith("d1", { status: "sending" }) },
     "sending-now": { label: "The undo window is over: sending now", sel: true, covers: ["no Undo or Send now once it is going", "updates live"], render: () => pageWith("d1", { status: "approved" }) },
     "send-scope": { label: "Gmail lacks the permission to send", sel: true, covers: ["Insufficient scope explained", "I sent it myself (POST /drafts/:id/sent-by-hand)"], render: () => pageWith("d1", { status: "failed", nothingSent: true, scope: true }) },

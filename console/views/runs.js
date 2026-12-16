@@ -117,9 +117,10 @@ function runDetail(r, { prompt = false, released = false } = {}) {
       : r.status === "blocked" ? [[pri("required"), lnk("Fix health check: GitHub login", "#"), own("me"), itemStatus("open")]]
         : r.id === "r1" ? [[pri("optional"), lnk("Wait for the [RESULT] of the 3.2.0 vote", "#"), own("someone"), itemStatus("blocked")]] : [];
   return html`
-    ${dhead(html`${runPill(r.status)}${active ? "" : closurePill(r.closure)}${r.tripped && !released ? pill("held", "bad") : ""}`, active ? btn("Cancel", { icon: "x" }) : r.tripped && !released ? html`${btn("Re-run…", { icon: "refresh", disabled: true })}${btn("Retry", { icon: "refresh", disabled: true })}` : html`${btn("Re-run…", { icon: "refresh" })}${btn("Retry", { icon: "refresh" })}`, { href: "#", label: "Runs" })}
+    ${dhead(html`${runPill(r.status)}${active || r.eval ? "" : closurePill(r.closure)}${r.eval ? pill("eval", "info") : ""}${r.tripped && !released ? pill("held", "bad") : ""}`, active ? btn("Cancel", { icon: "x" }) : r.tripped && !released || r.eval ? html`${btn("Re-run…", { icon: "refresh", disabled: true })}${btn("Retry", { icon: "refresh", disabled: true })}` : html`${btn("Re-run…", { icon: "refresh" })}${btn("Retry", { icon: "refresh" })}`, { href: "#", label: "Runs" })}
     ${head(r.title, facts)}
     ${r.tripped && !released ? alert("Possible prompt injection: lumen-discuss is held.", html`This run tried to reach Hangar's records and a loopback address after reading the thread. Until you decide, nothing from lumen-discuss runs or is carried out on its own: auto drafts wait in the Inbox instead of being sent, and new events wait.`, "bad") : ""}
+    ${r.eval ? alert("An eval run: nothing it proposed was acted on.", html`Run by ${lnk("the bad-signature eval", "#")} of release-vote, with the event in <span class="mono">evals/bad-signature.yaml</span> and connectors read-only. Its drafts and items are kept only in the eval's result: none reached the Inbox or your action items, and it is not in the Runs list.`, "info") : ""}
     ${r.tripped ? tripCard({ released }) : ""}
     ${r.deadlineSoon ? alert("Deadline in 5 h: the vote closes Thu 17 Dec 18:00 UTC.", html`Your vote draft is still waiting in the Inbox. ${lnk("Open it", "#")}`, "warn") : ""}
     ${r.overview ? overview({ refused: r.refused }) : ""}
@@ -145,7 +146,7 @@ function page(show, sel, opts = {}) {
   top(r ? ["Work", "Runs", r.title] : ["Work", "Runs"]);
   const { list, detail } = layout("split", { sel: !!r });
   list(listPane(show, sel, opts.runs));
-  const shown = r && (opts.overview || opts.refused || opts.deadlineSoon) ? { ...r, overview: opts.overview, refused: opts.refused, deadlineSoon: opts.deadlineSoon } : r;
+  const shown = r && (opts.overview || opts.refused || opts.deadlineSoon || opts.eval) ? { ...r, overview: opts.overview, refused: opts.refused, deadlineSoon: opts.deadlineSoon, eval: opts.eval } : r;
   detail(shown ? runDetail(shown, opts) : empty("Select a run", "Its summary, findings, action items, drafts and transcript are shown here.", { icon: "runs" }));
 }
 
@@ -155,6 +156,7 @@ view("runs", {
     list: { label: "All runs", covers: ["GET /runs", "status rings", "closure in meta"], render: () => page("all", "") },
     running: { label: "Running, live transcript", sel: true, covers: ["SSE transcript", "Cancel"], render: () => page("all", "r1") },
     succeeded: { label: "Succeeded with findings, items, drafts", sel: true, covers: ["summary", "case", "findings", "items", "tools", "drafts", "event"], tall: true, render: () => page("all", "r2") },
+    eval: { label: "An eval run (#3): opened from the Evals card", sel: true, covers: ["eval pill", "Retry and Re-run off", "nothing acted on", "not in the Runs list"], render: () => page("all", "r6", { eval: true }) },
     tripwire: { label: "Tripped: possible prompt injection, automation held", sel: true, tall: true, covers: ["signals judged from tool calls", "evidence as plain text", "held pill", "auto draft held", "Not an attack / Keep held"], render: () => page("all", "r9") },
     "tripwire-released": { label: "Not an attack: hold lifted, draft still waits", sel: true, covers: ["POST /runs/:id/tripwire {verdict}", "item done", "flag cleared"], render: () => { page("all", "r9", { released: true }); toasts([["Hold lifted on lumen-discuss · its draft waits in the Inbox", "ok", "Open"]]); } },
     failed: { label: "Failed", sel: true, covers: ["error", "investigate item", "Retry"], render: () => page("failed", "r4") },

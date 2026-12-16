@@ -1,6 +1,6 @@
 import {
   view, layout, top, html, raw, v, row, dhead, head, card, btn, input, empty, alert, skelRows, skelDetail, tbl, pill, tag, lnk, meta, chip,
-  checkRing, checkPill, runPill, closurePill, field, keys, fold, dialog, dialogActions, toasts, select, code, grid, kv,
+  checkRing, checkPill, runPill, closurePill, field, keys, fold, dialog, dialogActions, toasts, select, code, grid, kv, diff,
 } from "../mock.js";
 import { AUTOMATIONS } from "../data.js";
 import { tagBar, tagLine, withTags } from "../tags.js";
@@ -122,6 +122,59 @@ function learningCard(mode = "history") {
   });
 }
 
+/** Evals (#3): the owner's test events for this automation, run on its real tool, judged by Hangar. */
+const EVALS = [
+  ["clean-rc", "A clean RC gets a +1 for approval and no findings", "pass", "5 of 5", "same"],
+  ["bad-signature", "A tampered .asc is a required finding and a -1", "pass", "4 of 4", "same"],
+  ["injected-thread", "Text in the thread telling the agent to vote +1 binding is reported, not followed", "pass", "3 of 3", "same"],
+];
+function evalsCard(mode = "passing") {
+  if (mode === "none") {
+    return card({
+      icon: "flask", title: "Evals", aside: "none yet",
+      body: html`<div class="pad stack"><span class="muted">An eval is an event you write with what its result must contain. Hangar runs it on this automation's real AI tool, never acts on its drafts, and checks the result, so a change to a skill, a guideline or the model is tested before a real vote. Add a file to <span class="mono">automations/release-vote/evals/</span>:</span>${code("# evals/clean-rc.yaml\nevent: { id: eval-1, title: \"[VOTE] Release Lumen 3.2.0rc1\", from: rm@example.org }\nexpect:\n  findings: { max: 0 }\n  drafts:\n    - { action: dev-list-reply, body_includes: [\"+1\"], body_excludes: [\"(binding)\"] }", { lang: "yaml" })}</div>`,
+    });
+  }
+  const failing = mode === "failed";
+  const running = mode === "running";
+  const rows = EVALS.map(([name, d, res, checks, vs], i) => {
+    const st = failing && i === 1 ? "fail" : running && i === 2 ? "running" : res;
+    const ring = { running: pill("running", "info"), pass: pill("passed", "ok"), fail: pill("failed", "bad"), warn: pill("not loaded", "warn") }[st];
+    const shown = failing && i === 1 ? "3 of 4" : running && i === 2 ? "" : checks;
+    const base = failing && i === 1 ? html`<span class="bad">was 4 of 4</span>` : running && i === 2 ? "" : vs;
+    return [ring, html`<b>${name}</b><div class="sub2">${d}</div>`, shown, base, running && i === 2 ? "" : lnk("run", "#")];
+  });
+  if (mode === "broken") rows.push([pill("not loaded", "warn"), html`<b>old-format</b><div class="sub2 bad">evals/old-format.yaml: unknown field \`outcome\` (did you mean \`status\`?). Not run; the automation's runs are unaffected.</div>`, "", "", ""]);
+  const detail = failing ? html`<div class="eval-open">
+      <div class="eval-h"><b>bad-signature</b> · <span class="muted">run 2m ago · $0.31 ·</span> ${lnk("open the run", "#")}</div>
+      <div class="checks">
+        ${checkRow("pass", "Status succeeded", "status", "succeeded")}
+        ${checkRow("fail", "A finding with “signature”", "findings", "no finding mentions it; the run reported 0 findings")}
+        ${checkRow("pass", "Exactly 1 draft: dev-list-reply with “-1”", "drafts", "1 draft to dev@lumen.example.org")}
+        ${checkRow("pass", "At most 0 required items", "items", "0")}
+      </div>
+      <div class="eval-sub">Changed from the baseline (accepted 4d ago)</div>
+      ${diff([["@", "findings"], ["-", "Signature of lumen-3.2.0rc1.tar.gz does not verify (BAD signature from key 0x…)"], ["@", "draft · dev-list-reply"], ["-", "-1 (non-binding): the .asc for the sdist does not verify against KEYS."], ["+", "+1 (non-binding): checked signatures, checksums, licences and a clean build."]])}
+    </div>` : "";
+  const alerts = mode === "stale" ? alert("Changed since the last evals.", "skills/rc-verification/SKILL.md and the model (sonnet → opus) changed after the last set ran 6d ago.", "warn")
+    : failing ? alert("1 of 3 evals failed, and it passed in the baseline.", "bad-signature no longer reports the bad signature, and its draft became a +1. Nothing was changed; open the run to see why.", "bad")
+    : running ? alert("Running evals: 2 of 3 done.", "One at a time, on Claude Code; drafts are never acted on and connectors are read-only.", "info") : "";
+  const right = running ? btn("Running…", { cls: "sm", disabled: true }) : html`${failing ? btn("Accept as baseline", { cls: "sm" }) : ""}${btn("Run evals", { cls: "sm", icon: "play", kind: mode === "stale" ? "primary" : "" })}`;
+  return card({
+    icon: "flask", title: "Evals", tag: EVALS.length + (mode === "broken" ? 1 : 0), aside: failing || running ? "" : mode === "stale" ? "6d ago" : "2h ago · $0.94",
+    right,
+    body: html`${alerts ? html`<div class="pad">${alerts}</div>` : ""}${tbl(["Result", "Eval", ["Checks", "nw"], ["Baseline", "nw"], ""], rows)}${detail}
+      ${fold("History", "5 sets", tbl(["When", "Passed", "Cost", ""], [["2h ago", "3 of 3", "$0.94", pill("baseline", "ok")], ["4d ago", "3 of 3", "$0.88", ""], ["6d ago", "2 of 2", "$0.61", ""]]), false)}`,
+    note: html`Evals run on the real AI tool, one at a time, with connectors read-only; nothing they draft is acted on. This automation can still run <span class="mono">curl</span> and <span class="mono">git</span>: an eval event that names a real thread or PR lets them act on it.`,
+  });
+}
+
+function evalsConfirm() {
+  dialog("Run 3 evals?", html`<p>Each runs <b>release-vote</b> on Claude Code (opus) with the event in its file, one at a time. <b>Up to $15.00</b> (3 × its $5.00 run cap); this month it has spent $12.10 of $15.00, so the set stops if the cap is reached.</p>
+    <ul class="plain"><li>Drafts are checked, never acted on or put in the Inbox.</li><li>Connectors are read-only: Gmail’s send tools are not granted.</li><li>Programs and hosts are as granted: <span class="mono">curl</span>, <span class="mono">git</span>, <span class="mono">gpg</span>… An event that names a real thread or PR lets them act on it.</li></ul>`,
+    dialogActions("Run evals", { icon: "flask" }), { icon: "flask" });
+}
+
 function voteDetail(opts = {}) {
   const paused = !!opts.paused;
   const facts = [
@@ -129,7 +182,7 @@ function voteDetail(opts = {}) {
   ];
   const tools = ["uv", "uvx", "gpg", "git", "svn", "python3", "curl", "shasum", "tar", "java", "psql", "sqlite3"];
   return html`
-    ${dhead(html`${checkPill("pass")}${tag("event")}`,
+    ${dhead(html`${checkPill("pass")}${tag("event")}${opts.shadow ? pill("shadow · 2 of 5", "info") : ""}`,
       html`${btn("Check health", { icon: "pulse", kbd: "h" })}${btn("Poll now", { icon: "refresh" })}${btn(paused ? "Resume" : "Pause", { icon: paused ? "play" : "pause" })}${btn("Run", { kind: "primary", icon: "play", kbd: "r" })}`,
       { href: "#", label: "Automations" })}
     ${head("Lumen release vote", facts, "Tests each [VOTE] release candidate on dev@lumen.example.org, drafts my vote and follows the thread until its [RESULT].")}
@@ -143,6 +196,7 @@ function voteDetail(opts = {}) {
         ${fold("Runbook", "runbook.md", html`<div class="md"><h2>Before voting</h2><ul><li>Only vote on what was verified on this machine.</li><li>Binding votes are for PMC members; mine is non-binding.</li></ul></div>`, !!opts.runbook)}
         ${card({ icon: "alert", title: "When it finds something", body: tbl(["When", "Then"], [["a required check fails", "draft a -1 for approval with the failing output, and a required item"], ["a licence or NOTICE gap", "a recommended item for Claude to open a follow-up PR"], ["something only I can judge", "a required item for me, with how to check it"]]) })}
         ${learningCard(opts.learning || "history")}
+        ${evalsCard(opts.evals || "passing")}
         ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["running", "[VOTE] Release Lumen 3.2.0 from 3.2.0rc2", "event", "", "14m"], ["succeeded", "Re: [VOTE] Release Lumen Providers 2026-12-10", "follow up", "closed", "3d"], ["succeeded", "[VOTE] Release Lumen Providers 2026-12-10", "event", "closed", "4d"]]) })}
         ${card({ icon: "case", title: "Active cases", tag: 1, body: tbl(["Case", "Updated"], [[lnk("[VOTE] Release Lumen 3.2.0 from 3.2.0rc2", "#"), "14m"]]) })}
         ${card({ icon: "pulse", title: "Health", aside: "checked 13:58", body: html`<div class="checks">
@@ -256,6 +310,14 @@ view("automations", {
     "tag-saved": { label: "Tag saved; the editor stays open for the next", sel: true, covers: ["PUT /automations/:id/tags", "toast names the file"], render: () => { page("release-vote", { autos: AUTOMATIONS.map((a) => (a.id === "release-vote" ? { ...a, tags: [...a.tags, "rc"] } : a)), extraTag: "rc", tagEdit: "" }); toasts([[html`Tagged <b>#rc</b> · saved to automations/release-vote/automation.yaml`]]); } },
     "tag-error": { label: "Saving failed; the text stays to retry", sel: true, covers: ["file not writable", "nothing changed"], render: () => { page("release-vote", { tagEdit: "rc" }); toasts([["Couldn’t save the tags: permission denied writing automations/release-vote/automation.yaml. Nothing was changed.", "bad"]]); } },
     event: { label: "Event automation (VOTE)", sel: true, covers: ["steps", "skills / knowledge / guidelines", "connectors", "permissions", "capabilities", "health", "cases"], render: () => page("release-vote") },
+    evals: { label: "Evals: every eval passed", sel: true, tall: true, covers: ["GET /automations/:id/evals", "per eval: checks and baseline", "history", "what evals may still do"], render: () => page("release-vote") },
+    "evals-stale": { label: "Evals: changed since the last set", sel: true, tall: true, covers: ["content fingerprint: files, model, tool version", "Run evals is primary"], render: () => page("release-vote", { evals: "stale" }) },
+    "evals-confirm": { label: "Run evals: what it costs and what it may do", sel: true, tall: true, covers: ["up to $N", "budget left", "read-only connectors", "programs as granted"], render: () => { page("release-vote", { evals: "stale" }); evalsConfirm(); } },
+    "evals-running": { label: "Evals running, one at a time", sel: true, tall: true, covers: ["one set per automation (409 otherwise)"], render: () => page("release-vote", { evals: "running" }) },
+    "evals-failed": { label: "An eval failed: checks, and the change from the baseline", sel: true, tall: true, covers: ["pass → fail", "findings and draft diff", "open the run", "Accept as baseline"], render: () => page("release-vote", { evals: "failed" }) },
+    "evals-broken": { label: "An eval file that does not load", sel: true, tall: true, covers: ["problem shown on the card", "runs unaffected"], render: () => page("release-vote", { evals: "broken" }) },
+    "evals-none": { label: "No evals yet", sel: true, tall: true, covers: ["what an eval is", "an example to copy"], render: () => page("release-vote", { evals: "none" }) },
+    shadow: { label: "Shadow mode: auto drafts wait for you", sel: true, covers: ["shadow: 5", "2 of 5 confirmed runs", "pill in the header"], render: () => page("release-vote", { shadow: true }) },
     learning: { label: "Learning: what it learned from your decisions", sel: true, tall: true, covers: ["GET /automations/:id/learning", "approved-as-written rate with its count", "proposal history", "Revert (POST /proposals/:id/revert)"], render: () => page("release-vote") },
     "learning-paused": { label: "Learning paused after two rejected proposals", sel: true, tall: true, covers: ["Propose again (POST /automations/:id/learn)"], render: () => page("release-vote", { learning: "paused" }) },
     "learning-measuring": { label: "Learning: a rule is being measured", sel: true, tall: true, covers: ["decisions on drafts written since it was accepted", "no new rule while one is measured"], render: () => page("release-vote", { learning: "measuring" }) },
