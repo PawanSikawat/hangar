@@ -94,7 +94,8 @@ fn serve_open_signs_the_browser_in_on_the_port_it_bound() {
     assert!(!addr.ends_with(":0"), "the link names the port it bound: {addr}");
 
     // The page trades the code for a session, which then reads.
-    let res = http(addr, "POST", "/api/session", &[("X-Hangar", "1"), ("Content-Type", "application/json")], &format!("{{\"code\":\"{code}\"}}"));
+    let res =
+        http(addr, "POST", "/api/session", &[("X-Hangar", "1"), ("Content-Type", "application/json")], &format!("{{\"code\":\"{code}\"}}"));
     assert!(res.starts_with("HTTP/1.1 200"), "{res}");
     let token = res.split("\"token\":\"").nth(1).and_then(|r| r.split('"').next()).expect("a token").to_string();
     assert!(http(addr, "GET", "/api/runs", &[("X-Hangar-Token", &token)], "").starts_with("HTTP/1.1 200"));
