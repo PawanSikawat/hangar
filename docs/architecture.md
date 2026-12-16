@@ -70,7 +70,7 @@ One scheduler loop (`tick_secs`):
 
 ## Drafts and actions
 
-A draft moves out of `pending` exactly once (an atomic `UPDATE … WHERE status = 'pending'`), so it can never be acted on twice. An approved draft is carried out by its action: `manual` is marked sent, `command` runs a program with placeholders as single arguments, and `agent` is delivered by Claude Code (`deliver.rs`) with only the action's find tools and its one send or draft tool. Hangar judges the delivery from its transcript (exactly one call, no error). An agent Send first waits in `sending` for the action's undo window; Undo returns it to `pending` (atomic), and a stop during the window returns it to `pending` at the next start (`restore_sending_drafts`). Everything is audited with the final text.
+A draft moves out of `pending` exactly once (an atomic `UPDATE … WHERE status = 'pending'`), so it can never be acted on twice. An approved draft is carried out by its action: `manual` is marked sent, `command` runs a program with placeholders as single arguments, and `agent` is delivered by Claude Code (`deliver.rs`) with only the action's find tools and its one send or draft tool. Hangar judges the delivery from its transcript (exactly one call, no error). Tools that ask for approval on each call ask Hangar's approver (`approver.rs`, run by Claude Code as the MCP server `hangar approve-mcp` through `--permission-prompt-tool`), which approves only the approved text through the one tool, once. An agent Send first waits in `sending` for the action's undo window; Undo returns it to `pending` and Send now claims it at once (both atomic, so only one wins), a failed delivery that certainly sent nothing can go back to `pending` (`reopen_draft`), and a stop during the window returns it to `pending` at the next start (`restore_sending_drafts`). Everything is audited with the final text.
 
 ## The API
 
@@ -83,7 +83,7 @@ JSON under `/api`, plus `GET /api/events` (server-sent `{kind, id}` change notif
 | Library | `GET skills[/{id}]`, `GET guidelines[/{id}]` (`?automation=` for local ones), `GET knowledge[/{id}]`, `POST knowledge/{id}/refresh`, `GET connectors`, `GET actions` |
 | Runs | `GET runs`, `GET runs/{id}`, `GET runs/{id}/transcript?from=`, `GET runs/{id}/prompt`, `POST runs/{id}/cancel`, `POST runs/{id}/retry`, `GET cases[/{id}]` |
 | Items | `GET/POST items`, `GET items/tags`, `POST items/capture`, `POST items/bulk`, `GET/PATCH/DELETE items/{id}`, `POST items/{id}/triage` |
-| Drafts | `GET drafts`, `POST drafts/{id}/approve` (`mode: send | draft`), `POST drafts/{id}/undo`, `POST drafts/{id}/reject` |
+| Drafts | `GET drafts`, `POST drafts/{id}/approve` (`mode: send | draft`), `POST drafts/{id}/undo`, `POST drafts/{id}/send-now`, `POST drafts/{id}/reopen`, `POST drafts/{id}/reject` |
 
 ## Tests
 

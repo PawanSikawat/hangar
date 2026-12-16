@@ -448,6 +448,7 @@ impl Engine {
             binary: path.display().to_string(),
             env: Default::default(),
             no_tools: false,
+            approver: None,
         };
         let mut transcript = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("transcript.jsonl")).ok();
         let sink: crate::executor::LineSink = Box::new(move |line: &str| {

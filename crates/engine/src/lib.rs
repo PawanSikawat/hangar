@@ -14,6 +14,7 @@
 //! | [`overview`] | the counts the overview and sidebar show |
 
 pub mod agents;
+pub mod approver;
 pub mod bus;
 pub mod cases;
 pub mod catalog;

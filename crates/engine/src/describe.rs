@@ -279,6 +279,7 @@ impl Engine {
             binary: reg.settings.binary(agent),
             env: Default::default(),
             no_tools: true,
+            approver: None,
         };
         let answer = executor.execute(req, CancellationToken::new(), Box::new(|_| {})).await;
         let described = match answer {

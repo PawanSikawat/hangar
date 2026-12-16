@@ -56,6 +56,19 @@ pub struct ExecRequest {
     pub env: BTreeMap<String, String>,
     /// No tools at all (triage only reasons over the text it is given).
     pub no_tools: bool,
+    /// Deliveries only: Hangar answers the tool's permission prompts (see
+    /// `crate::approver`). Claude Code only.
+    pub approver: Option<Approver>,
+}
+
+/// How to start Hangar's approver for one delivery attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Approver {
+    /// The `hangar` program.
+    pub program: PathBuf,
+    /// What was approved (`approver::Expect`) and where answers are logged.
+    pub expect: PathBuf,
+    pub log: PathBuf,
 }
 
 /// What an executor produced.

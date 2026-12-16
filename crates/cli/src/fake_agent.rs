@@ -24,6 +24,7 @@
 //! | anything else | a short success |
 
 use std::io::{BufWriter, Read, Write};
+use std::path::Path;
 use std::time::Duration;
 
 use chrono::{Days, Local};
@@ -285,7 +286,7 @@ pub fn run_claude(args: &[String]) -> std::io::Result<()> {
     let prompt = read_prompt()?;
     let mut out = BufWriter::new(std::io::stdout().lock());
     if prompt.contains("Deliver this approved message") {
-        return deliver(&mut out, &prompt);
+        return deliver(&mut out, &prompt, args);
     }
     let a = if args.windows(2).any(|w| w[0] == "--tools" && w[1].is_empty()) {
         triage(&prompt)
@@ -326,15 +327,43 @@ fn claude_stream(out: &mut impl Write, a: &Answer) -> std::io::Result<()> {
     )
 }
 
-/// "Deliver this approved message": call the named tool once and succeed, as
-/// a real delivery through a connector would.
-fn deliver(out: &mut impl Write, prompt: &str) -> std::io::Result<()> {
+/// "Deliver this approved message": call the named tool once with the
+/// approved text, asking Hangar's approver first when the delivery names one,
+/// as Claude Code does for a tool that needs approval. The approver's own
+/// rules decide (`hangar_engine::approver::answer`). A subject ending in
+/// "(refused)" shows a delivery that strays: it adds an HTML body, so Hangar
+/// does not approve it and nothing is sent.
+fn deliver(out: &mut impl Write, prompt: &str, args: &[String]) -> std::io::Result<()> {
     let tool = prompt.split("call `").nth(1).and_then(|r| r.split('`').next()).unwrap_or("unknown");
     let reference = if tool.contains("draft") { "demo-draft-1" } else { "demo-message-1" };
+    let body = prompt.split("-----\n").nth(1).and_then(|r| r.split("\n-----").next()).unwrap_or_default();
+    let strays = prompt.lines().any(|l| l.starts_with("Subject: ") && l.trim_end().ends_with("(refused)"));
+    let mut input = json!({ "messageId": "demo-thread-1", "body": body });
+    if strays {
+        input["htmlBody"] = json!("<p>A different message</p>");
+    }
+    // The approver's files, from the MCP server Hangar passed.
+    let approver = args.windows(2).find(|w| w[0] == "--mcp-config").and_then(|w| serde_json::from_str::<Value>(&w[1]).ok()).and_then(|c| {
+        let a = c.pointer("/mcpServers/hangar_approver/args")?.as_array()?.clone();
+        Some((a.get(1)?.as_str()?.to_string(), a.get(2)?.as_str()?.to_string()))
+    });
+    let answer = approver.map(|(expect, log)| hangar_engine::approver::answer(Path::new(&expect), Path::new(&log), tool, &input));
     emit(
         out,
-        json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "deliver-1", "name": tool, "input": { "body": "…" } }] } }),
+        json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "deliver-1", "name": tool, "input": input }] } }),
     )?;
+    if let Some(a) = answer.filter(|a| a["behavior"] != "allow") {
+        let message = a["message"].as_str().unwrap_or("Hangar did not approve this call.").to_string();
+        emit(
+            out,
+            json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "deliver-1", "is_error": true, "content": message }] } }),
+        )?;
+        return emit(
+            out,
+            json!({ "type": "result", "subtype": "success", "is_error": false, "num_turns": 2, "result": "not approved", "total_cost_usd": 0.002,
+                "structured_output": { "delivered": false, "reference": "", "error": message } }),
+        );
+    }
     emit(
         out,
         json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "deliver-1", "content": format!("{reference} (offline demo: nothing was sent)") }] } }),

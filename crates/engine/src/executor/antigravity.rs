@@ -218,6 +218,7 @@ mod tests {
             binary: "agy".into(),
             env: Default::default(),
             no_tools: false,
+            approver: None,
         }
     }
 

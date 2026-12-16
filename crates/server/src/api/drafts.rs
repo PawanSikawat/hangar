@@ -31,6 +31,7 @@ pub struct DraftView {
     /// Agent actions: the outbox it goes through, whether it can create a
     /// draft there, and the undo window after Send.
     via: Option<String>,
+    can_send: bool,
     can_draft: bool,
     undo_secs: Option<u64>,
 }
@@ -45,19 +46,21 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiRe
     for d in drafts {
         let run_title = e.store().get_run(&d.run_id).await.ok().map(|r| r.title);
         let action = reg.actions.get(&d.action);
-        let (via, can_draft, undo_secs) = match action.map(|a| &a.kind) {
-            Some(ActionKind::Agent { connector, draft, undo_secs, .. }) => (
+        let (via, can_send, can_draft, undo_secs) = match action.map(|a| &a.kind) {
+            Some(ActionKind::Agent { connector, send, draft, undo_secs, .. }) => (
                 Some(reg.connectors.get(connector).map_or_else(|| connector.clone(), |c| c.name.clone())),
+                send.is_some(),
                 draft.is_some(),
                 Some(*undo_secs),
             ),
-            _ => (None, false, None),
+            _ => (None, true, false, None),
         };
         out.push(DraftView {
             run_title,
             action_name: action.map(|a| a.name.clone()),
             action_kind: action.map(|a| crate::views::action_kind(&a.kind)),
             via,
+            can_send,
             can_draft,
             undo_secs,
             draft: d,
@@ -86,6 +89,16 @@ pub async fn approve(State(e): State<Engine>, Path(id): Path<String>, body: Opti
 /// Undo a Send during its undo window.
 pub async fn undo(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
     Ok(Json(e.undo_send(&id).await?))
+}
+
+/// Skip the rest of the undo window.
+pub async fn send_now(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
+    Ok(Json(e.send_now(&id).await?))
+}
+
+/// Back to Inbox: a failed delivery that sent nothing is pending again.
+pub async fn reopen(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
+    Ok(Json(e.reopen_draft(&id).await?))
 }
 
 #[derive(Deserialize, Default)]

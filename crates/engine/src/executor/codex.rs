@@ -275,6 +275,7 @@ mod tests {
             binary: "codex".into(),
             env: Default::default(),
             no_tools: false,
+            approver: None,
         }
     }
 

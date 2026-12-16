@@ -871,13 +871,14 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
         write(
             r,
             "actions.yaml",
-            "reply:\n  name: Reply on the list\n  type: agent\n  connector: gmail\n  find: [mcp__g__search]\n  send: mcp__g__reply\n  draft: mcp__g__draft\n  undo_secs: 1\nlog:\n  name: Log\n  type: command\n  command: [sh, -c, 'cat > /dev/null; echo ok']\n  stdin: body\n",
+            "reply:\n  name: Reply on the list\n  type: agent\n  connector: gmail\n  find: [mcp__g__search]\n  send: mcp__g__reply\n  draft: mcp__g__draft\n  undo_secs: 1\nonly-draft:\n  name: Draft only\n  type: agent\n  connector: gmail\n  draft: mcp__g__draft\nlog:\n  name: Log\n  type: command\n  command: [sh, -c, 'cat > /dev/null; echo ok']\n  stdin: body\n",
         );
         write(
             r,
             "automations/vote/automation.yaml",
             "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\n",
         );
+        write(r, "automations/notes/automation.yaml", "name: Notes\npermissions: { default: auto }\n");
     });
     let e = &h.engine;
     let draft_for = |target: &str| json!({ "summary": "s", "drafts": [{ "action": "reply", "target": target, "subject": "Re: [VOTE] 1.0", "body": "+1" }] });
@@ -901,6 +902,13 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
     );
     assert!(req.grants.programs.is_empty() && req.grants.dirs.is_empty());
     assert!(req.prompt.contains("+1"));
+    let approver = req.approver.clone().expect("Hangar answers the delivery's permission prompts");
+    let expect: hangar_engine::approver::Expect =
+        serde_json::from_slice(&std::fs::read(&approver.expect).expect("expect.json")).expect("json");
+    assert_eq!(
+        expect,
+        hangar_engine::approver::Expect { tool: "mcp__g__draft".into(), body: "+1".into(), find: vec!["mcp__g__search".into()] }
+    );
 
     // Send: waits out the undo window; Undo puts it back untouched.
     h.exec.push_json(draft_for("t2"));
@@ -941,6 +949,52 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
     let items = e.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("items");
     assert!(items.iter().any(|i| i.title.starts_with("Outward action reply failed")));
 
+    // Nothing was sent, so Back to Inbox: pending again, its item closed.
+    assert!(failed.nothing_sent);
+    let back = e.reopen_draft(&d.id).await.expect("reopens");
+    assert_eq!((back.status, back.outcome.clone(), back.decided_at, back.nothing_sent), (DraftStatus::Pending, None, None, false));
+    let items = e.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("items");
+    assert!(
+        items.iter().filter(|i| i.title.starts_with("Outward action reply failed")).all(|i| i.status == ItemStatus::Dropped),
+        "{items:?}"
+    );
+    assert!(matches!(e.reopen_draft(&d.id).await, Err(EngineError::Conflict(_))), "only a failed draft");
+
+    // Send now skips the window (a retry is judged on its own attempt only); the window's own timer then finds nothing to send.
+    let sending = e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sends");
+    assert_eq!(sending.status, DraftStatus::Sending);
+    let before = h.exec.requests().len();
+    h.exec.push_transcript(called("mcp__g__reply", "msg-10", false));
+    let now = e.send_now(&d.id).await.expect("sent now");
+    assert_eq!(now.status, DraftStatus::Sent, "{:?}", now.outcome);
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(h.exec.requests().len(), before + 1, "delivered once");
+    assert!(matches!(e.send_now(&d.id).await, Err(EngineError::Conflict(_))));
+
+    // Claude Code refusing the tool is not the outbox refusing it; nothing left, so it can go back.
+    h.exec.push_json(draft_for("t6"));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("6"))).await.expect("starts").id).await;
+    let d = pending(run.id.clone()).await;
+    e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sends");
+    h.exec.push_transcript(called(
+        "mcp__g__reply",
+        "Permission to use mcp__g__reply has been denied because Claude Code is running in don't ask mode.",
+        true,
+    ));
+    let denied = e.send_now(&d.id).await.expect("decided");
+    assert_eq!(denied.status, DraftStatus::Failed);
+    assert!(
+        denied.nothing_sent && denied.outcome.as_deref().is_some_and(|o| o.starts_with("Claude Code refused mcp__g__reply")),
+        "{:?}",
+        denied.outcome
+    );
+    // Retrying after Back to Inbox is judged on the new attempt alone, not as a second call.
+    e.reopen_draft(&d.id).await.expect("reopens");
+    e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sends");
+    h.exec.push_transcript(called("mcp__g__reply", "msg-11", false));
+    let retried = e.send_now(&d.id).await.expect("decided");
+    assert_eq!(retried.status, DraftStatus::Sent, "{:?}", retried.outcome);
+
     // A command action cannot create drafts; a stop during the window un-sends.
     h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "log", "body": "x" }] }));
     let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("4"))).await.expect("starts").id).await;
@@ -952,4 +1006,16 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
     e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sends");
     assert_eq!(e.restore_sending_drafts().await, 1);
     assert_eq!(e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+
+    // An outbox that can only draft: Send is refused, and `auto` creates the draft.
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "only-draft", "subject": "Re: x", "body": "y" }] }));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("7"))).await.expect("starts").id).await;
+    let d = pending(run.id.clone()).await;
+    assert!(matches!(e.decide_draft(&d.id, Default::default(), Deliver::Send).await, Err(EngineError::Invalid(_))));
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "only-draft", "subject": "Re: z", "body": "w" }] }));
+    h.exec.push_transcript(vec![]); // the run's own
+    h.exec.push_transcript(called("mcp__g__draft", "draft-8", false));
+    let run = settle(e, &e.start_run("notes", StartRun::manual(Default::default())).await.expect("starts").id).await;
+    let auto = e.store().list_drafts(DraftFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("drafts").remove(0);
+    assert_eq!(auto.status, DraftStatus::Drafted, "{:?}", auto.outcome);
 }

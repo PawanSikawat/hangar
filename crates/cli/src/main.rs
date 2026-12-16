@@ -95,6 +95,10 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Hangar's approver for one delivery: Claude Code's permission prompt
+    /// (an MCP server on stdio). Started by Claude Code, never by hand.
+    #[command(hide = true)]
+    ApproveMcp { expect: std::path::PathBuf, log: std::path::PathBuf },
     /// The demo's offline stand-in for `codex exec` (used by `hangar test`).
     #[command(hide = true)]
     FakeCodex {
@@ -131,6 +135,8 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("HANGAR_LOG").unwrap_or_else(|_| "info".into()))
         .with_target(false)
+        // stdout belongs to commands' output (and `approve-mcp`'s protocol).
+        .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
     let home = cli.home.unwrap_or_else(hangar_core::layout::default_home);
@@ -146,6 +152,7 @@ async fn main() -> Result<()> {
         Command::Skills { command } => skills(command),
         Command::FakeClaude { args } => Ok(fake_agent::run_claude(&args)?),
         Command::FakeCodex { args } => Ok(fake_agent::run_codex(&args)?),
+        Command::ApproveMcp { expect, log } => Ok(hangar_engine::approver::serve(&expect, &log)?),
     }
 }
 

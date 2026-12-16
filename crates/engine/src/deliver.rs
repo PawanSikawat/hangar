@@ -40,10 +40,36 @@ pub enum Deliver {
 pub struct AgentAction<'a> {
     pub name: &'a str,
     pub connector: &'a str,
-    pub send: &'a str,
+    pub send: Option<&'a str>,
     pub draft: Option<&'a str>,
     pub find: &'a [String],
     pub instructions: &'a str,
+}
+
+/// Why a delivery did not go through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub message: String,
+    /// Certain that nothing left (the tool was never reached, or refused the
+    /// call): the draft may go back to the Inbox.
+    pub nothing_sent: bool,
+}
+
+impl Failure {
+    fn nothing_sent(message: String) -> Self {
+        Failure { message, nothing_sent: true }
+    }
+}
+
+/// Claude Code's answer when it refuses a tool call itself (permission mode
+/// `dontAsk`), as opposed to the service refusing it.
+const DENIED: &str = "Permission to use ";
+
+/// The short name of a tool from a connector of the Claude account
+/// (`mcp__claude_ai_Gmail__reply` → `reply`). Those connectors have their own
+/// per-tool setting (allow, Needs approval, blocked) that Hangar cannot see.
+pub fn claude_ai_tool(tool: &str) -> Option<&str> {
+    tool.strip_prefix("mcp__claude_ai_").and_then(|r| r.rsplit("__").next()).filter(|s| !s.is_empty())
 }
 
 /// How many times `tool` was called in a transcript, and the first error it returned.
@@ -102,23 +128,31 @@ fn prompt(a: &AgentAction<'_>, d: &Draft, tool: &str, mode: Deliver) -> String {
 impl Engine {
     /// Deliver an approved draft through an agent action. Returns what to
     /// record as the outcome, or why nothing (or something unclear) happened.
-    pub(crate) async fn deliver(&self, d: &Draft, a: &AgentAction<'_>, mode: Deliver) -> std::result::Result<String, String> {
+    pub(crate) async fn deliver(&self, d: &Draft, a: &AgentAction<'_>, mode: Deliver) -> std::result::Result<String, Failure> {
         let tool = match mode {
-            Deliver::Send => a.send,
-            Deliver::Draft => a.draft.ok_or("this outbox cannot create drafts")?,
+            Deliver::Send => a.send.ok_or_else(|| Failure::nothing_sent("this outbox can only create drafts".into()))?,
+            Deliver::Draft => a.draft.ok_or_else(|| Failure::nothing_sent("this outbox cannot create drafts".into()))?,
         };
         if let Some(b) = self.agent_ready(Agent::Claude).await.first() {
-            return Err(format!("Claude Code delivers this action and is not ready: {}", b.detail));
+            return Err(Failure::nothing_sent(format!("Claude Code delivers this action and is not ready: {}", b.detail)));
         }
-        let executor = self.inner.executors.get("claude").ok_or("no Claude Code executor")?;
+        let executor = self.inner.executors.get("claude").ok_or_else(|| Failure::nothing_sent("no Claude Code executor".into()))?;
         let reg = self.registry();
         let connector = reg.connectors.get(a.connector).map_or(a.connector, |c| c.name.as_str()).to_string();
-        let dir = self.layout().root().join("state/deliveries").join(&d.id);
+        // One folder per attempt: a retry after Back to Inbox must not count
+        // the earlier attempt's call as a second one.
+        let dir = self.layout().root().join("state/deliveries").join(&d.id).join(hangar_core::model::new_id());
         let ws = dir.join("workspace");
-        std::fs::create_dir_all(&ws).map_err(|e| format!("cannot prepare the delivery folder: {e}"))?;
+        std::fs::create_dir_all(&ws).map_err(|e| Failure::nothing_sent(format!("cannot prepare the delivery folder: {e}")))?;
         let mut grants = Grants::default();
         grants.connector_tools.extend(a.find.iter().cloned());
         grants.connector_tools.insert(tool.to_string());
+        // What the person approved: the approver lets exactly this through.
+        let (expect, approvals) = (dir.join("expect.json"), dir.join("approvals.jsonl"));
+        let approved = crate::approver::Expect { tool: tool.to_string(), body: d.body.clone(), find: a.find.to_vec() };
+        std::fs::write(&expect, serde_json::to_vec(&approved).unwrap_or_default())
+            .map_err(|e| Failure::nothing_sent(format!("cannot record what was approved: {e}")))?;
+        let program = std::env::current_exe().map_err(|e| Failure::nothing_sent(format!("cannot find the hangar program: {e}")))?;
         let req = ExecRequest {
             run_id: format!("deliver-{}", d.id),
             workdir: ws,
@@ -133,6 +167,7 @@ impl Engine {
             binary: reg.settings.binary(Agent::Claude),
             env: Default::default(),
             no_tools: false,
+            approver: Some(crate::executor::Approver { program, expect, log: approvals.clone() }),
         };
         let path = dir.join("transcript.jsonl");
         let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
@@ -147,19 +182,59 @@ impl Engine {
         let (calls, error, output) = tool_calls(&transcript, tool);
         let said = out.as_ref().ok().and_then(|o| o.structured.clone()).unwrap_or_default();
         let reference = said.get("reference").and_then(Value::as_str).filter(|r| !r.is_empty()).map(String::from).or(output);
-        let done = if mode == Deliver::Send { format!("Sent through {connector}") } else { format!("Draft created in {connector}") };
-        match (calls, error) {
-            (0, _) => Err(match out {
-                Err(e) => format!("{connector} was not reached: {e}. Nothing was sent."),
-                Ok(_) => format!("{connector} was not reached: the delivery never called {tool}. Nothing was sent."),
-            }),
-            (1, None) => Ok(match reference {
-                Some(r) => format!("{done}: {r}"),
-                None => format!("{done}."),
-            }),
-            (1, Some(e)) => Err(format!("{connector} refused it: {e}. Nothing was sent.")),
-            (n, _) => Err(format!("{tool} was called {n} times; check {connector} for duplicates before doing anything else.")),
-        }
+        let refused = crate::approver::read_log(&approvals).into_iter().find(|l| !l.allowed && l.tool_name == tool).and_then(|l| l.reason);
+        classify(
+            Seen { calls, error, hangar_refused: refused, run_error: out.err().map(|e| e.to_string()), reference },
+            tool,
+            &connector,
+            mode,
+        )
+    }
+}
+
+/// What a delivery attempt left behind.
+#[derive(Debug, Clone, Default)]
+struct Seen {
+    /// Calls of the tool in the transcript, and its first error.
+    calls: usize,
+    error: Option<String>,
+    /// Why Hangar's approver said no, if it did.
+    hangar_refused: Option<String>,
+    /// Why the run itself failed, if it did.
+    run_error: Option<String>,
+    /// What the tool (or the agent) said it created.
+    reference: Option<String>,
+}
+
+/// What the transcript says happened.
+fn classify(seen: Seen, tool: &str, connector: &str, mode: Deliver) -> std::result::Result<String, Failure> {
+    let Seen { calls, error, hangar_refused, run_error, reference } = seen;
+    let done = if mode == Deliver::Send { format!("Sent through {connector}") } else { format!("Draft created in {connector}") };
+    match (calls, error) {
+        (0, _) => Err(Failure::nothing_sent(match run_error {
+            Some(e) => format!("{connector} was not reached: {e}. Nothing was sent."),
+            None => format!("{connector} was not reached: the delivery never called {tool}. Nothing was sent."),
+        })),
+        (1, None) => Ok(match reference {
+            Some(r) => format!("{done}: {r}"),
+            None => format!("{done}."),
+        }),
+        (1, Some(_)) if hangar_refused.is_some() => Err(Failure::nothing_sent(format!(
+            "Hangar did not approve the call to {tool}: {}. Nothing was sent.",
+            hangar_refused.unwrap_or_default()
+        ))),
+        // Refused without asking Hangar: blocked where Hangar has no say.
+        (1, Some(e)) if e.starts_with(DENIED) => Err(Failure::nothing_sent(match claude_ai_tool(tool) {
+            Some(short) => format!(
+                "{connector}'s {short} tool is blocked in Claude's connector settings (Claude → Settings → Connectors → {connector}), so Claude Code refused it. Nothing was sent."
+            ),
+            None => format!("Claude Code refused {tool} without asking Hangar (a deny rule or a blocked tool). Nothing was sent."),
+        })),
+        (1, Some(e)) => Err(Failure::nothing_sent(format!("{connector} refused it: {e}. Nothing was sent."))),
+        (n, _) => Err(Failure {
+            message: format!("{tool} was called {n} times; check {connector} for duplicates before doing anything else."),
+            nothing_sent: false,
+        }),
     }
 }
 
@@ -193,5 +268,39 @@ mod tests {
         );
         assert_eq!(tool_calls(&twice, "mcp__reply").0, 2);
         assert_eq!(tool_calls("", "mcp__reply").0, 0);
+    }
+
+    #[test]
+    fn refusals_say_who_refused() {
+        let c = |calls, err: Option<&str>, hangar: Option<&str>, tool: &str| {
+            classify(
+                Seen { calls, error: err.map(String::from), hangar_refused: hangar.map(String::from), ..Seen::default() },
+                tool,
+                "Gmail",
+                Deliver::Send,
+            )
+        };
+        let denied = format!("{DENIED}mcp__g__reply has been denied");
+        // Hangar's approver said no: say why.
+        let hangar =
+            c(1, Some("Hangar did not approve this call"), Some("it adds htmlBody, so it is not the text you approved"), "mcp__g__reply")
+                .expect_err("fails");
+        assert!(
+            hangar.nothing_sent && hangar.message.starts_with("Hangar did not approve the call to mcp__g__reply: it adds htmlBody"),
+            "{hangar:?}"
+        );
+        // Refused without asking Hangar: a blocked account connector tool, or a rule.
+        let blocked = c(1, Some(&denied), None, "mcp__claude_ai_Gmail__reply").expect_err("fails");
+        assert!(blocked.message.starts_with("Gmail's reply tool is blocked in Claude's connector settings"), "{blocked:?}");
+        let rule = c(1, Some(&denied), None, "mcp__g__reply").expect_err("fails");
+        assert!(rule.nothing_sent && rule.message.starts_with("Claude Code refused mcp__g__reply without asking Hangar"), "{rule:?}");
+        // The outbox itself refused.
+        let refused = c(1, Some("Insufficient scope"), None, "mcp__g__reply").expect_err("fails");
+        assert!(refused.nothing_sent && refused.message.starts_with("Gmail refused it: Insufficient scope"), "{refused:?}");
+        assert_eq!(claude_ai_tool("mcp__claude_ai_Gmail__create_draft"), Some("create_draft"));
+        assert_eq!(claude_ai_tool("mcp__local__send"), None);
+        assert!(c(0, None, None, "mcp__g__reply").expect_err("fails").nothing_sent);
+        assert!(!c(2, None, None, "mcp__g__reply").expect_err("fails").nothing_sent, "a duplicate may have gone out");
+        assert_eq!(c(1, None, None, "mcp__g__reply"), Ok("Sent through Gmail.".into()));
     }
 }

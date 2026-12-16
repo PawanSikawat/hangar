@@ -150,6 +150,7 @@ await step("inbox-sending", async () => {
   await go(`#/inbox/${await draftId(/^Re: \[VOTE\] Release Lumen Providers/)}`);
   await b.key("a");
   await b.until("document.body.textContent.includes('Sending in')", 8000);
+  await expect(() => b.eval("!!document.querySelector('[data-sendnow]') && !!document.querySelector('[data-undo]')"), "Undo and Send now while it waits");
   await shoot("inbox-sending");
   await b.key("u");
   await b.until("document.querySelector('[data-approve]')", 8000);
@@ -161,8 +162,29 @@ await step("inbox-drafted", async () => {
   await expect(() => b.eval("document.body.textContent.includes('Draft created in Gmail')"), "drafted in Gmail");
   await shoot("inbox-drafted");
 });
+await step("inbox-send-failed", async () => {
+  // The fake strays on a subject ending in "(refused)" (it adds an HTML body); Hangar's approver says no.
+  const subject = (v) => b.eval(`(() => { const i = document.querySelector('input[name="subject"]'); i.value = ${JSON.stringify(v)}; return true; })()`);
+  await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Deprecate/)}`);
+  await b.until("document.querySelector('input[name=\"subject\"]')", 8000);
+  const original = await b.eval("document.querySelector('input[name=\"subject\"]').value");
+  await subject(`${original} (refused)`);
+  await b.key("a");
+  await b.until("document.querySelector('[data-sendnow]')", 8000);
+  await b.key("n");
+  await b.until("document.querySelector('[data-reopen]')", 15000);
+  await expect(() => b.eval("document.body.textContent.includes('Hangar did not approve the call')"), "Hangar's approver refused a call that was not the approved text");
+  await shoot("inbox-send-failed");
+  await b.key("b");
+  await b.until("document.querySelector('[data-approve]')", 8000);
+  await expect(async () => (await api("GET", "/drafts?limit=100")).some((d) => /^Re: \[DISCUSS\] Deprecate/.test(d.subject || "") && d.status === "pending"), "back in the Inbox");
+  await shoot("inbox-reopened");
+});
 await step("inbox-sent-agent", async () => {
   await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Deprecate/)}`);
+  await b.until("document.querySelector('input[name=\"subject\"]')", 8000);
+  // Back to Inbox kept the edited subject; take the demo's refusal marker off again.
+  await b.eval(`(() => { const i = document.querySelector('input[name="subject"]'); i.value = i.value.replace(/ \\(refused\\)$/, ""); return true; })()`);
   await b.key("a");
   await b.until("document.body.textContent.includes('Sending in')", 8000);
   await sleep(6500); // the demo's 5 s undo window, then the delivery

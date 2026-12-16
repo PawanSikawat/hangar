@@ -91,6 +91,26 @@ pub fn build_args(req: &ExecRequest) -> Vec<String> {
     .iter()
     .map(|s| (*s).to_string())
     .collect();
+    // A delivery: whatever would ask for approval asks Hangar, which approves
+    // only the approved message (`crate::approver`); everything else is denied
+    // as under `dontAsk`.
+    if let Some(ap) = &req.approver {
+        if let Some(mode) = a.iter_mut().find(|x| x.as_str() == "dontAsk") {
+            *mode = "default".into();
+        }
+        let server = json!({ "mcpServers": { crate::approver::SERVER: {
+            "command": ap.program.display().to_string(),
+            "args": ["approve-mcp", ap.expect.display().to_string(), ap.log.display().to_string()],
+        } } });
+        a.extend([
+            "--permission-prompts".into(),
+            "host".into(),
+            "--permission-prompt-tool".into(),
+            crate::approver::PROMPT_TOOL.into(),
+            "--mcp-config".into(),
+            server.to_string(),
+        ]);
+    }
     a.push("--append-system-prompt".into());
     a.push(req.system_prompt.clone());
     a.push("--json-schema".into());
@@ -230,6 +250,7 @@ mod tests {
             binary: "claude".into(),
             env: Default::default(),
             no_tools: false,
+            approver: None,
         }
     }
 
@@ -271,6 +292,28 @@ mod tests {
         g.network = Network::Any;
         assert_eq!(settings_json(&g)["sandbox"]["network"]["allowedDomains"], json!(["*"]));
         assert_eq!(settings_json(&Grants::default())["sandbox"]["network"]["allowedDomains"], json!([]), "no hosts, no network");
+    }
+
+    #[test]
+    fn a_delivery_asks_hangar_instead_of_denying() {
+        let mut r = req();
+        r.approver = Some(crate::executor::Approver {
+            program: "/bin/hangar".into(),
+            expect: "/d/expect.json".into(),
+            log: "/d/approvals.jsonl".into(),
+        });
+        let a = build_args(&r);
+        assert_eq!(after(&a, "--permission-mode"), Some("default"));
+        assert_eq!(after(&a, "--permission-prompts"), Some("host"));
+        assert_eq!(after(&a, "--permission-prompt-tool"), Some("mcp__hangar_approver__approve"));
+        let mcp: Value = serde_json::from_str(after(&a, "--mcp-config").expect("mcp config")).expect("json");
+        assert_eq!(
+            mcp["mcpServers"]["hangar_approver"],
+            json!({ "command": "/bin/hangar", "args": ["approve-mcp", "/d/expect.json", "/d/approvals.jsonl"] })
+        );
+        assert!(!a.contains(&"--strict-mcp-config".to_string()), "the account's connectors stay available");
+        assert!(after(&a, "--settings").is_some(), "the same rules and sandbox");
+        assert!(!build_args(&req()).contains(&"--permission-prompt-tool".to_string()), "runs never get it");
     }
 
     #[test]

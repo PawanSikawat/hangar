@@ -183,8 +183,8 @@ dev-list-reply:
   type: agent                          # Claude Code delivers it through a connector
   connector: gmail                     # must own every tool below
   find: [mcp__claude_ai_Gmail__search_threads, mcp__claude_ai_Gmail__get_thread]
-  send: mcp__claude_ai_Gmail__reply
-  draft: mcp__claude_ai_Gmail__create_draft   # optional: only outboxes that have drafts
+  send: mcp__claude_ai_Gmail__reply    # Send (optional)
+  draft: mcp__claude_ai_Gmail__create_draft   # Create draft (optional); you send it from Gmail
   instructions: Find the thread by its subject, then reply in it as plain text.
   undo_secs: 60                        # default 60, at most 3600; 0 sends at once
 reply-by-hand:
@@ -200,12 +200,15 @@ github-comment:
 
 Placeholders: `{target}`, `{subject}`, `{body}`, `{run_id}`, `{draft_id}`. Each becomes exactly one argument, never shell text. An approved action that fails becomes a required action item with the approved text attached.
 
-An `agent` action is delivered by Claude Code with nothing but the `find` tools and one outward tool. In the Inbox it shows **Send** (the primary button) and, only when the action names a `draft` tool, **Create draft**:
+An `agent` action is delivered by Claude Code with nothing but the `find` tools and one outward tool. It names `send`, `draft` or both. In the Inbox, **Send** is the primary button when there is a `send` tool, and **Create draft** appears when there is a `draft` tool (it is the primary button when there is no `send`):
 
-- **Send** puts the draft in `sending` for `undo_secs`; **Undo** in that window puts it back in the Inbox unchanged. After the window it is sent with the `send` tool and becomes `sent`. If Hangar stops during the window, nothing is sent: the draft is pending again at the next start.
-- **Create draft** calls the `draft` tool at once (nothing leaves) and the draft becomes `drafted`; you send it from the outbox yourself.
+- **Send** puts the draft in `sending` for `undo_secs`. In that window, **Undo** puts it back in the Inbox unchanged and **Send now** sends at once. After the window it is sent with the `send` tool and becomes `sent`. If Hangar stops during the window, nothing is sent: the draft is pending again at the next start.
+- **Create draft** calls the `draft` tool at once (nothing leaves) and the draft becomes `drafted`; you send it from the outbox yourself. An automation whose policy for a draft-only action is `auto` creates the draft.
+- A failed delivery that certainly sent nothing (the tool was never reached, Claude Code refused it, or the outbox refused it) has **Back to Inbox**: the draft is pending again and the action item its failure opened is closed. A delivery that called the tool more than once never goes back, since a copy may have left.
 
-Hangar decides what happened from the delivery's transcript, never from the agent's answer: the tool must have been called exactly once, without an error. Anything else fails with the reason (not reached, refused, or called more than once, with a warning to check for duplicates) and a required action item. Each delivery's transcript is kept in `state/deliveries/<draft id>/`. The automation's own runs never get the `send` or `draft` tool.
+Some connector tools ask for a person's approval on every call (on Claude account connectors, Gmail's `reply` and `send_message` start on **Needs approval** in Claude → Settings → Connectors). During a delivery, Hangar answers those prompts itself: your approval in the Inbox becomes exactly one approval, for the action's one tool, with your approved text unchanged, and never with an HTML body or files added. Anything else is refused and nothing is sent; the failure says what Hangar refused and why. Every question and answer is kept in the attempt's `approvals.jsonl`. A tool set to **blocked** cannot be approved by anyone; the failure names the setting. The draft tool also needs the connector's Google access to include writing drafts; Gmail answers "Insufficient scope" otherwise.
+
+Hangar decides what happened from the delivery's transcript, never from the agent's answer: the tool must have been called exactly once, without an error. Anything else fails with the reason (not reached, refused, or called more than once, with a warning to check for duplicates) and a required action item. Each delivery attempt's transcript is kept in `state/deliveries/<draft id>/<attempt>/`. The automation's own runs never get the `send` or `draft` tool.
 
 One message has one pending draft: when a run of the same automation drafts the same action for the same target (or, without a target, the same subject) again, the older pending draft becomes `superseded` and points to the newer one, so an outdated version can never be approved.
 

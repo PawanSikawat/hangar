@@ -15,8 +15,7 @@ pub struct DraftFilter {
     pub limit: Option<usize>,
 }
 
-const COLUMNS: &str =
-    "id, run_id, automation_id, action, target, subject, body, rationale, policy, status, outcome, created_at, decided_at, send_at";
+const COLUMNS: &str = "id, run_id, automation_id, action, target, subject, body, rationale, policy, status, outcome, created_at, decided_at, send_at, nothing_sent";
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<Draft> {
     Ok(Draft {
@@ -34,6 +33,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Draft> {
         created_at: r.get("created_at")?,
         decided_at: r.get("decided_at")?,
         send_at: r.get("send_at")?,
+        nothing_sent: r.get("nothing_sent")?,
     })
 }
 
@@ -42,10 +42,10 @@ impl Store {
         self.call(move |c| {
             c.execute(
                 &format!(
-                    "INSERT INTO drafts ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                    "INSERT INTO drafts ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                      ON CONFLICT(id) DO UPDATE SET target = excluded.target, subject = excluded.subject,
                        body = excluded.body, status = excluded.status, outcome = excluded.outcome,
-                       decided_at = excluded.decided_at, send_at = excluded.send_at"
+                       decided_at = excluded.decided_at, send_at = excluded.send_at, nothing_sent = excluded.nothing_sent"
                 ),
                 params![
                     d.id,
@@ -61,7 +61,8 @@ impl Store {
                     d.outcome,
                     d.created_at,
                     d.decided_at,
-                    d.send_at
+                    d.send_at,
+                    d.nothing_sent
                 ],
             )?;
             Ok(())

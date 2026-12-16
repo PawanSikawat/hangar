@@ -161,6 +161,12 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE drafts ADD COLUMN send_at TEXT;
     "#,
+    // 7: a failed delivery that sent nothing can go back to the Inbox
+    r#"
+    ALTER TABLE drafts ADD COLUMN nothing_sent INTEGER NOT NULL DEFAULT 0;
+    -- Earlier failures said so in words; "called N times" never did.
+    UPDATE drafts SET nothing_sent = 1 WHERE status = 'failed' AND outcome LIKE '%Nothing was sent.%';
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

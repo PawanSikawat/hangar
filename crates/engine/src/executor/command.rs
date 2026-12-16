@@ -76,6 +76,7 @@ mod tests {
             binary: String::new(),
             env: Default::default(),
             no_tools: false,
+            approver: None,
         }
     }
 

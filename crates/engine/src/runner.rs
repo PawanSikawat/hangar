@@ -398,6 +398,7 @@ impl Engine {
             spec: exec_spec,
             env,
             no_tools: false,
+            approver: None,
         };
         let sink = self.transcript_sink(&run.id, &dir);
         let out = executor.execute(req, cancel, sink).await?;
@@ -531,6 +532,7 @@ impl Engine {
                 created_at: now,
                 decided_at: None,
                 send_at: None,
+                nothing_sent: false,
             };
             match policy {
                 Policy::Never => {
@@ -565,7 +567,13 @@ impl Engine {
             self.inner.bus.publish("draft", Some(&d.id));
             match policy {
                 Policy::Auto => {
-                    self.carry_out(d, &run.automation_id, crate::deliver::Deliver::Send).await;
+                    // An outbox that can only draft gets a draft, never a failure.
+                    let draft_only = matches!(
+                        self.registry().actions.get(&d.action).map(|a| &a.kind),
+                        Some(hangar_core::spec::action::ActionKind::Agent { send: None, .. })
+                    );
+                    let mode = if draft_only { crate::deliver::Deliver::Draft } else { crate::deliver::Deliver::Send };
+                    self.carry_out(d, &run.automation_id, mode).await;
                 }
                 Policy::Approve => self.notify(
                     &format!("Approval needed: {}", run.title),

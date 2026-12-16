@@ -276,6 +276,7 @@ pub fn confinement_view(r: &hangar_core::registry::Resolved<'_>, settings: &hang
                 binary: String::new(),
                 env: Default::default(),
                 no_tools: false,
+                approver: None,
             };
             let args = hangar_engine::executor::codex_args(&req, std::path::Path::new("<schema>"), std::path::Path::new("<last>"));
             let flags = args
@@ -488,8 +489,14 @@ pub fn action_view(reg: &Registry, id: &str, s: &hangar_core::spec::ActionSpec) 
         delivery: match &s.kind {
             ActionKind::Agent { connector, send, draft, undo_secs, .. } => {
                 let via = reg.connectors.get(connector).map_or(connector.as_str(), |c| c.name.as_str());
-                let draft = draft.as_ref().map(|d| format!(", or a draft with {d}")).unwrap_or_default();
-                Some(format!("Claude Code sends it through {via} with {send}{draft}; {undo_secs} s to undo"))
+                Some(match (send, draft) {
+                    (Some(s), Some(d)) => {
+                        format!("Claude Code sends it through {via} with {s}, or a draft with {d}; {undo_secs} s to undo")
+                    }
+                    (Some(s), None) => format!("Claude Code sends it through {via} with {s}; {undo_secs} s to undo"),
+                    (None, Some(d)) => format!("Claude Code creates a draft in {via} with {d}; you send it from {via}"),
+                    (None, None) => format!("through {via}"),
+                })
             }
             _ => None,
         },

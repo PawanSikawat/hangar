@@ -92,6 +92,35 @@ export async function renderInbox(host, params) {
     }
   }
 
+  async function sendNow(d) {
+    try {
+      const res = await post(`/drafts/${d.id}/send-now`);
+      if (res.status === "failed") toast(`The action failed: ${res.outcome}`, "bad");
+      else toast(res.outcome || "Sent", "ok");
+      await refresh();
+      await showDetail();
+    } catch (e) {
+      toast(e.message, "bad");
+    }
+  }
+
+  async function reopen(d) {
+    try {
+      await post(`/drafts/${d.id}/reopen`);
+      toast("Back in the Inbox; its action item is closed", "ok");
+      const q = new URLSearchParams(p.query);
+      q.delete("show");
+      const to = hashFor(`#/inbox/${d.id}`, q);
+      if (location.hash !== to) location.hash = to;
+      else {
+        await refresh();
+        await showDetail();
+      }
+    } catch (e) {
+      toast(e.message, "bad");
+    }
+  }
+
   async function reject(d) {
     const r = await dialog("Reject this draft?", html`<div>The automation is not told; the rejection is recorded.</div>${input("", { name: "reason", ph: "Why (optional)" })}`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Reject", { kind: "primary", data: { act: "yes" } })}`, { icon: "x" });
     if (!r || r.act !== "yes") return;
@@ -104,7 +133,9 @@ export async function renderInbox(host, params) {
     }
   }
 
+  let shown = null; // the draft in the detail pane, even when the list does not hold it
   function renderDetail(d) {
+    shown = d;
     if (!d) {
       detail.innerHTML = v(drafts.length
         ? empty("Select a draft", "Its full text, where it goes and why the automation proposed it are shown here.", { icon: "inbox" })
@@ -120,14 +151,16 @@ export async function renderInbox(host, params) {
     const actions = pending
       ? html`${btn("Reject", { icon: "x", data: { reject: "1" }, kbd: "r" })}${manual
         ? btn("Copy & approve", { kind: "primary", icon: "check", data: { approve: "1" }, kbd: "a" })
+        : agent && !d.can_send ? btn(`Create draft in ${d.via}`, { kind: "primary", icon: "edit", data: { mkdraft: "1" }, kbd: "d" })
         : html`${agent && d.can_draft ? btn(`Create draft in ${d.via}`, { icon: "edit", data: { mkdraft: "1" }, kbd: "d" }) : ""}${btn("Send", { kind: "primary", icon: "send", data: { approve: "1" }, kbd: "a" })}`}`
-      : d.status === "sending" ? btn("Undo", { icon: "x", data: { undo: "1" }, kbd: "u" }) : "";
+      : d.status === "sending" ? html`${btn("Undo", { icon: "x", data: { undo: "1" }, kbd: "u" })}${btn("Send now", { kind: "primary", icon: "send", data: { sendnow: "1" }, kbd: "n" })}`
+        : d.status === "failed" && d.nothing_sent ? btn("Back to Inbox", { icon: "inbox", data: { reopen: "1" }, kbd: "b" }) : "";
     const left = () => Math.max(0, Math.round((new Date(d.send_at) - Date.now()) / 1000));
     const status = d.status === "sending"
-      ? alert(html`Sending in <span id="send-left">${left()}</span> s.`, html`Undo puts it back in the Inbox unchanged. Then ${d.via} replies in the thread through Claude Code, with only the tools to find the thread and send.`, "info")
+      ? alert(html`Sending in <span id="send-left">${left()}</span> s.`, html`Undo puts it back in the Inbox unchanged; Send now skips the wait. Then ${d.via} replies in the thread through Claude Code, with only the tools to find the thread and send.`, "info")
       : d.status === "drafted" ? alert(`Draft created in ${d.via}.`, html`${ticks(d.outcome || "")} It is ready for you to send from ${d.via}.`, "ok")
         : d.status === "sent" && agent ? alert(`Sent through ${d.via}.`, ticks(d.outcome || ""), "ok")
-          : d.status === "failed" ? alert("The action failed.", html`${ticks(String(d.outcome || "").replace(/([^.!?])$/, "$1."))} A required action item was added to fix it.`, "bad")
+          : d.status === "failed" ? alert("The action failed.", html`${ticks(String(d.outcome || "").replace(/([^.!?])$/, "$1."))} ${d.nothing_sent ? "Back to Inbox puts the draft back, so you can create a draft or reply by hand." : "A required action item was added to fix it."}`, "bad")
             : d.status === "superseded" ? supersededNote(d) : d.rationale ? alert("Why:", d.rationale) : "";
     detail.innerHTML = v(html`
       ${dhead(html`${pill(label(d.status), STATUS_TONE[d.status])}<span class="muted">${d.action_name || d.action} · ${how}</span>`, actions, { href: hashFor("#/inbox", p.query), label: "Inbox" })}
@@ -137,18 +170,20 @@ export async function renderInbox(host, params) {
         ? html`<div class="pad"><div class="form one" style="padding:0">${d.target != null ? html`<div class="field"><label>Target</label>${input(d.target || "", { name: "target" })}</div>` : ""}${d.subject != null ? html`<div class="field"><label>Subject</label>${input(d.subject || "", { name: "subject" })}</div>` : ""}<textarea class="draft-body" name="body">${d.body}</textarea></div></div>`
         : html`<div class="draft-text">${d.body}</div>` })}
       ${agent ? card({ icon: "send", title: "Delivery", body: grid(3, [
-        kv("Via", `${d.via}, through Claude Code`, "only the tools to find the thread and send"),
+        kv("Via", `${d.via}, through Claude Code`, d.can_send ? "only the tools to find the thread and send; Hangar approves the one call, with your text" : "only the tools to find the thread and draft; Hangar approves the one call"),
         kv("Where", d.target ? html`<span class="mono">${d.target}</span>` : "a reply in the thread", d.subject || ""),
-        kv("Undo window", `${d.undo_secs} s after Send`, d.can_draft ? "Create draft has none: nothing leaves" : ""),
+        d.can_send ? kv("Undo window", `${d.undo_secs} s after Send`, d.can_draft ? "Create draft has none: nothing leaves" : "") : kv("Sending", `by you, from ${d.via}`, "Hangar only creates the draft"),
       ]) }) : ""}
       ${card({ title: "Decision", body: grid(3, [kv("Policy", label(d.policy)), kv("Decided", d.decided_at ? ago(d.decided_at, " ago") : "—"), kv("Outcome", d.outcome || "—")]) })}`);
     if (pending) {
-      detail.querySelector("[data-approve]").onclick = () => approve(d);
+      detail.querySelector("[data-approve]")?.addEventListener("click", () => approve(d));
       detail.querySelector("[data-reject]").onclick = () => reject(d);
       detail.querySelector("[data-mkdraft]")?.addEventListener("click", () => approve(d, "draft"));
     }
+    detail.querySelector("[data-reopen]")?.addEventListener("click", () => reopen(d));
     if (d.status === "sending") {
       detail.querySelector("[data-undo]").onclick = () => undo(d);
+      detail.querySelector("[data-sendnow]").onclick = () => sendNow(d);
       countdown = setInterval(() => {
         const el = detail.querySelector("#send-left");
         if (!el) { clearInterval(countdown); return; }
@@ -164,11 +199,16 @@ export async function renderInbox(host, params) {
     renderDetail(d || null);
   }
 
-  const current = () => drafts.find((d) => d.id === (document.querySelector("#view .list .row.kb")?.dataset.id || p.id));
+  const current = () => {
+    const id = document.querySelector("#view .list .row.kb")?.dataset.id || p.id;
+    return drafts.find((d) => d.id === id) || (shown?.id === id ? shown : undefined);
+  };
   const stopKeys = pageKeys({
-    a: () => { const d = current(); if (d && d.status === "pending") approve(d); },
+    a: () => { const d = current(); if (d && d.status === "pending" && d.can_send) approve(d); },
     d: () => { const d = current(); if (d && d.status === "pending" && d.can_draft) approve(d, "draft"); },
     u: () => { const d = current(); if (d && d.status === "sending") undo(d); },
+    n: () => { const d = current(); if (d && d.status === "sending") sendNow(d); },
+    b: () => { const d = current(); if (d && d.status === "failed" && d.nothing_sent) reopen(d); },
     r: () => { const d = current(); if (d && d.status === "pending") reject(d); },
   });
 

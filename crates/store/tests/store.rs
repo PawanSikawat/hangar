@@ -170,6 +170,7 @@ async fn drafts_are_decided_exactly_once() {
         created_at: Utc::now(),
         decided_at: None,
         send_at: None,
+        nothing_sent: false,
     };
     s.save_draft(d.clone()).await.expect("save");
     assert!(s.transition_draft(&d.id, DraftStatus::Pending, DraftStatus::Approved).await.expect("first"));

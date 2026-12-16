@@ -65,8 +65,10 @@ pub enum ActionKind {
     Agent {
         /// The connector whose tools deliver it (named in `connectors.yaml`).
         connector: String,
-        /// The one tool that sends.
-        send: String,
+        /// The one tool that sends. Leave it out for an outbox that can only
+        /// draft (Claude Code refuses some send tools unattended).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        send: Option<String>,
         /// A tool that creates a draft instead; offered as "Create draft".
         #[serde(default, skip_serializing_if = "Option::is_none")]
         draft: Option<String>,
@@ -101,10 +103,14 @@ impl ActionSpec {
             p.push("`name` is empty".into());
         }
         if let ActionKind::Agent { connector, send, draft, undo_secs, .. } = &self.kind {
-            if connector.trim().is_empty() || send.trim().is_empty() {
-                p.push("an agent action needs `connector` and `send`".into());
+            if connector.trim().is_empty() {
+                p.push("an agent action needs `connector`".into());
             }
-            if draft.as_deref().is_some_and(|d| d == send) {
+            let named = |t: &Option<String>| t.as_deref().is_some_and(|t| !t.trim().is_empty());
+            if !named(send) && !named(draft) {
+                p.push("an agent action needs `send`, `draft` or both".into());
+            }
+            if send.is_some() && draft == send {
                 p.push("`draft` and `send` must be different tools".into());
             }
             if *undo_secs > 3600 {
@@ -170,6 +176,10 @@ mod tests {
             crate::yaml::from_str("r:\n  name: R\n  type: agent\n  connector: g\n  send: x\n  draft: x\n  undo_secs: 9999\n")
                 .expect("parses");
         assert_eq!(bad["r"].validate().len(), 2);
+        let draft_only: ActionsFile = crate::yaml::from_str("r:\n  name: R\n  type: agent\n  connector: g\n  draft: d\n").expect("parses");
+        assert!(draft_only["r"].validate().is_empty(), "an outbox may only draft");
+        let neither: ActionsFile = crate::yaml::from_str("r:\n  name: R\n  type: agent\n  connector: g\n").expect("parses");
+        assert_eq!(neither["r"].validate(), ["an agent action needs `send`, `draft` or both".to_string()]);
     }
     use crate::yaml;
 

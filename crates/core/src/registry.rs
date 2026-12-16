@@ -262,7 +262,7 @@ impl Registry {
                 continue;
             };
             let known: BTreeSet<String> = c.levels.values().flatten().cloned().collect();
-            for t in std::iter::once(send).chain(draft.iter()).chain(find.iter()) {
+            for t in send.iter().chain(draft.iter()).chain(find.iter()) {
                 if !known.contains(t) {
                     push(format!("names `{t}`, which is not one of the {connector} connector's tools"));
                 }

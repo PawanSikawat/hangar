@@ -181,6 +181,7 @@ impl Engine {
             binary: reg.settings.binary(agent),
             env: Default::default(),
             no_tools: true,
+            approver: None,
         };
         let blockers = self.agent_ready(agent).await;
         let outcome = match (self.inner.executors.get(agent.as_str()), blockers.first()) {
