@@ -392,6 +392,10 @@ Drafts from a flagged case, or from a run that showed signs of prompt injection,
 - how much unused evidence is waiting;
 - every proposal, with **Revert** on accepted ones. Revert removes exactly that line, and refuses if you changed it.
 
+**Measuring a rule.** Once you accept a rule, Hangar compares your decisions on drafts written in the 5 decisions before it with the first 5 written after it. It goes by when the draft was written, not when you decided, because a draft written before the rule never saw it. The rule is **kept** unless clearly worse: at least 2 fewer drafts approved as written out of 5. If it is **worse**, the Learning card says so, Hangar notifies you once, and Revert is suggested. Nothing is changed for you.
+
+A rule is **not enough to tell** when fewer than 5 decisions came before it, or when 30 days pass without 5 decisions after it. If you edit its line by hand, it is no longer measured. While a rule is being measured, Hangar proposes no new one, so the effects of two rules are never mixed.
+
 **Limits.**
 - At most one proposal a day, and one waiting at a time, per automation.
 - After two rejected proposals in a row, Hangar waits until you press **Propose again**.

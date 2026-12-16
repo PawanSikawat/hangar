@@ -214,6 +214,10 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX proposals_element ON proposals (element, created_at);
     "#,
+    // 12: when a rule was accepted, so its effect can be measured (#14)
+    r#"
+    ALTER TABLE proposals ADD COLUMN accepted_at TEXT;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

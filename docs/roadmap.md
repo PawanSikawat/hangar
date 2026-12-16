@@ -127,6 +127,12 @@ whole: only the lines the owner removed, and their approved text. Signals and
 proposals live in the store (`signals`, `proposals`), with the generic
 facet/risk vocabulary in `core/src/analyse.rs`, so #14's other facets plug in.
 
+The second slice of #14 measures each accepted rule. It compares decisions on drafts *written* in the 5 decisions
+before and after it, and calls it worse only by a margin of 2. One rule is
+measured at a time, and the measuring stops after 30 days or a hand edit. A worse rule is flagged
+on the Learning card and notified once, with Revert suggested. An adversarial
+review replaced a "remove" proposal kind with this simpler, race-free path.
+
 ### 5. Budgets and a cost ledger (#5)
 
 Runs already record `cost_usd` and tokens. The plan:

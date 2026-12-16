@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::Utc;
-use hangar_core::analyse::{self as core, GUIDELINE_TEXT, MAX_TEXT, Proposal, ProposalStatus, Signal, SignalKind};
+use hangar_core::analyse::{self as core, GUIDELINE_TEXT, MAX_TEXT, Measure, Outcome, Proposal, ProposalStatus, Rate, Signal, SignalKind};
 use hangar_core::model::{Draft, new_id};
 use hangar_core::spec::automation::ExecutorSpec;
 use serde::Serialize;
@@ -61,6 +61,36 @@ fn removed_lines(before: &str, after: &str) -> String {
     before.lines().filter(|l| !l.trim().is_empty() && !kept.contains(l.trim())).collect::<Vec<_>>().join("\n")
 }
 
+/// How an accepted rule did, from the decisions on drafts written before and
+/// after it was accepted (never by when they were decided: a draft written
+/// before the rule never saw it). `text` is the file now.
+pub fn measure(p: &Proposal, decisions: &[(Signal, chrono::DateTime<Utc>)], text: &str, now: chrono::DateTime<Utc>) -> Option<Measure> {
+    let at = p.accepted_at?;
+    let rate = |xs: &[&(Signal, chrono::DateTime<Utc>)]| Rate {
+        as_written: xs.iter().filter(|(s, _)| s.kind == SignalKind::DraftAsWritten).count(),
+        of: xs.len(),
+    };
+    let before: Vec<_> = decisions.iter().filter(|(_, w)| *w < at).collect();
+    let before = &before[before.len().saturating_sub(core::MEASURE_WINDOW)..];
+    let after: Vec<_> = decisions.iter().filter(|(_, w)| *w >= at).take(core::MEASURE_WINDOW).collect();
+    let (before, after) = (rate(before), rate(&after));
+    let line = format!("- {}", p.rule);
+    let outcome = if !text.lines().any(|l| l.trim_end() == line) {
+        Outcome::Edited
+    } else {
+        core::judge(before, after, now - at > chrono::Duration::days(core::MEASURE_DAYS))
+    };
+    Some(Measure { before, after, outcome })
+}
+
+/// A proposal on the Learning card, with its measure once accepted.
+#[derive(Debug, Clone, Serialize)]
+pub struct LearnedRule {
+    #[serde(flatten)]
+    pub proposal: Proposal,
+    pub measure: Option<Measure>,
+}
+
 /// What the automation page's Learning card shows.
 #[derive(Debug, Clone, Serialize)]
 pub struct Learning {
@@ -73,8 +103,10 @@ pub struct Learning {
     /// Evidence not yet used by a proposal (of [`MIN_SIGNALS`] needed).
     pub unused: usize,
     pub needed: usize,
-    /// Proposals for this automation, newest first.
-    pub proposals: Vec<Proposal>,
+    /// Proposals for this automation, newest first, accepted ones measured.
+    pub proposals: Vec<LearnedRule>,
+    /// An accepted rule is still being measured: no new rule until it is judged.
+    pub measuring: bool,
     /// Waiting for "Propose again" after rejected proposals in a row.
     pub paused: bool,
     /// Why Hangar cannot propose for this automation, if it cannot.
@@ -134,7 +166,11 @@ impl Engine {
             at: Utc::now(),
             used_by: None,
         };
-        if self.inner.store.add_signal(s).await.is_ok() && kind != SignalKind::DraftAsWritten && self.inner.analyse {
+        if self.inner.store.add_signal(s).await.is_err() {
+            return;
+        }
+        self.check_measures(&proposed.automation_id).await;
+        if kind != SignalKind::DraftAsWritten && self.inner.analyse {
             let e = self.clone();
             let a = proposed.automation_id.clone();
             tokio::spawn(async move {
@@ -177,6 +213,7 @@ impl Engine {
         let decisions = as_written + edited + rejected;
         let proposals = self.inner.store.proposals(Some(&el), &[]).await?;
         let path = self.learned_path(automation_id);
+        let rules = self.measured(&el, &proposals).await?;
         Ok(Learning {
             as_written,
             edited,
@@ -185,10 +222,49 @@ impl Engine {
             unused: self.inner.store.unused_signals(&el, EVIDENCE).await?.len(),
             needed: MIN_SIGNALS,
             paused: rejected_in_a_row(&proposals) >= MAX_REJECTED_IN_A_ROW,
-            proposals,
+            measuring: rules.iter().any(|r| r.measure.is_some_and(|m| m.outcome == Outcome::Measuring)),
+            proposals: rules,
             blocked: path.as_ref().err().map(ToString::to_string),
             file: path.map(|p| self.layout().relative(&p)).unwrap_or_default(),
         })
+    }
+
+    /// Each proposal with its measure (accepted ones only).
+    async fn measured(&self, el: &str, proposals: &[Proposal]) -> Result<Vec<LearnedRule>> {
+        let decisions = self.inner.store.decisions(el).await?;
+        let now = Utc::now();
+        Ok(proposals
+            .iter()
+            .map(|p| {
+                let measure = (p.status == ProposalStatus::Accepted)
+                    .then(|| measure(p, &decisions, &std::fs::read_to_string(self.layout().root().join(&p.file)).unwrap_or_default(), now))
+                    .flatten();
+                LearnedRule { proposal: p.clone(), measure }
+            })
+            .collect())
+    }
+
+    /// After a decision: tell the owner, once, when an accepted rule turned
+    /// out worse (the Learning card suggests Revert; nothing is changed).
+    async fn check_measures(&self, automation_id: &str) {
+        let el = element(automation_id);
+        let Ok(proposals) = self.inner.store.proposals(Some(&el), &[ProposalStatus::Accepted]).await else { return };
+        let Ok(rules) = self.measured(&el, &proposals).await else { return };
+        for r in rules.into_iter().filter(|r| r.measure.is_some_and(|m| m.outcome == Outcome::Worse)) {
+            let subject = format!("proposal:{}", r.proposal.id);
+            let told =
+                self.inner.store.list_audit(hangar_store::AuditFilter { subject: Some(subject.clone()), ..Default::default() }).await;
+            if told.is_ok_and(|a| a.iter().any(|e| e.action == "rule.worse")) {
+                continue;
+            }
+            self.audit("hangar", "rule.worse", subject, json!({ "rule": r.proposal.rule, "measure": r.measure })).await;
+            let name = self.registry().automations.get(automation_id).map_or_else(|| automation_id.to_string(), |a| a.spec.name.clone());
+            self.notify(
+                &format!("A learned rule made drafts worse: {name}"),
+                &format!("{} (Revert it from the automation's Learning card.)", r.proposal.rule),
+            );
+            self.inner.bus.publish("proposal", Some(&r.proposal.id));
+        }
     }
 
     /// Ask for one rule from the unused evidence, when there is enough of it.
@@ -219,7 +295,9 @@ impl Engine {
         let recent = proposals.first().is_some_and(|p| Utc::now() - p.created_at < chrono::Duration::hours(24));
         let paused = rejected_in_a_row(&proposals) >= MAX_REJECTED_IN_A_ROW;
         let held = self.inner.store.trigger_state(automation_id).await?.tripped_by.is_some();
-        if waiting || held || evidence.is_empty() || (!again && (evidence.len() < MIN_SIGNALS || recent || paused)) {
+        // One rule is measured at a time, so its effect is not mixed with the next one's.
+        let measuring = self.measured(el, &proposals).await?.iter().any(|r| r.measure.is_some_and(|m| m.outcome == Outcome::Measuring));
+        if waiting || held || measuring || evidence.is_empty() || (!again && (evidence.len() < MIN_SIGNALS || recent || paused)) {
             return Ok(None);
         }
         let reg = self.registry();
@@ -292,6 +370,7 @@ impl Engine {
             created_at: Utc::now(),
             decided_at: None,
             snooze_until: None,
+            accepted_at: None,
         };
         self.inner.store.save_proposal(p.clone()).await?;
         self.inner.store.use_signals(&ids, Some(&p.id)).await?;
@@ -328,7 +407,7 @@ impl Engine {
         let p = self.inner.store.get_proposal(id).await?;
         match self.append_rule(&automation_id, &p.rule).await {
             Ok(file) => {
-                self.inner.store.transition_proposal(id, ProposalStatus::Applying, ProposalStatus::Accepted, None, None).await?;
+                self.inner.store.mark_accepted(id).await?;
                 self.audit(
                     "me",
                     "definition.evolved",
@@ -500,12 +579,12 @@ impl Engine {
         for p in &applying {
             let text = std::fs::read_to_string(self.layout().root().join(&p.file)).unwrap_or_default();
             let written = text.lines().any(|l| l.trim_end() == format!("- {}", p.rule));
-            let (to, why) = if written {
-                (ProposalStatus::Accepted, None)
+            let _ = if written {
+                self.inner.store.mark_accepted(&p.id).await
             } else {
-                (ProposalStatus::Failed, Some("Hangar stopped while writing it; nothing was written.".to_string()))
+                let why = "Hangar stopped while writing it; nothing was written.".to_string();
+                self.inner.store.transition_proposal(&p.id, ProposalStatus::Applying, ProposalStatus::Failed, Some(why), None).await
             };
-            let _ = self.inner.store.transition_proposal(&p.id, ProposalStatus::Applying, to, why, None).await;
             if !written {
                 let _ = self.inner.store.use_signals(&p.evidence, None).await;
             }
@@ -587,6 +666,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_rule_is_measured_on_drafts_written_after_it_not_decided_after_it() {
+        let t0 = Utc::now() - chrono::Duration::days(10);
+        let day = |d: i64| t0 + chrono::Duration::days(d);
+        let sig = |kind| Signal {
+            id: "s".into(),
+            element: "automation:a".into(),
+            facet: "guideline.text".into(),
+            kind,
+            run_id: None,
+            draft_id: None,
+            before: None,
+            after: None,
+            detail: String::new(),
+            at: Utc::now(),
+            used_by: None,
+        };
+        let mut p = Proposal {
+            id: "p".into(),
+            element: "automation:a".into(),
+            facet: "guideline.text".into(),
+            file: "x".into(),
+            rule: "Lead with the vote.".into(),
+            rationale: String::new(),
+            expected: String::new(),
+            evidence: vec![],
+            risk: hangar_core::analyse::Risk::Low,
+            status: ProposalStatus::Accepted,
+            reason: None,
+            created_at: day(0),
+            decided_at: None,
+            snooze_until: None,
+            accepted_at: None,
+        };
+        let text = "# L\n\n- Lead with the vote.\n";
+        assert!(measure(&p, &[], text, Utc::now()).is_none(), "never accepted");
+        p.accepted_at = Some(day(5));
+        // Six written before it (the last five count), five after.
+        let mut ds: Vec<(Signal, chrono::DateTime<Utc>)> =
+            (0..6).map(|i| (sig(SignalKind::DraftAsWritten), day(0) + chrono::Duration::hours(i))).collect();
+        ds.push((sig(SignalKind::DraftEdited), day(4)));
+        let m = measure(&p, &ds, text, day(6)).expect("measured");
+        assert_eq!((m.before, m.after.of, m.outcome), (Rate { as_written: 4, of: 5 }, 0, Outcome::Measuring));
+        ds.extend((0..5).map(|i| {
+            (sig(if i == 0 { SignalKind::DraftAsWritten } else { SignalKind::DraftRejected }), day(6) + chrono::Duration::hours(i))
+        }));
+        let m = measure(&p, &ds, text, day(7)).expect("measured");
+        assert_eq!((m.after, m.outcome), (Rate { as_written: 1, of: 5 }, Outcome::Worse));
+        assert_eq!(measure(&p, &ds, "# L\n\n- Lead with your vote.\n", day(7)).map(|m| m.outcome), Some(Outcome::Edited), "edited by hand");
+        assert_eq!(measure(&p, &ds[..7], text, day(40)).map(|m| m.outcome), Some(Outcome::Unknown), "thirty days with no decisions");
+    }
+
+    #[test]
     fn the_prompt_fences_every_piece_of_outside_text() {
         let sig = |kind, before: &str, after: &str, detail: &str| Signal {
             id: "s".into(),
@@ -629,6 +760,7 @@ mod tests {
             created_at: Utc::now(),
             decided_at: None,
             snooze_until: None,
+            accepted_at: None,
         };
         assert_eq!(
             rejected_in_a_row(&[

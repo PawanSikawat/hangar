@@ -112,19 +112,29 @@ function confinementFold(a) {
     <span class="muted">${words}</span></div></details>`;
 }
 
-/** What the automation learned from your decisions on its drafts (#4). */
+/** How an accepted rule did since (#14): a pill and the two rates, in words. */
+const MEASURE = {
+  measuring: ["measuring", "info", (m) => `${m.after.of} of 5 decisions on drafts written since; no new rule until it is judged`],
+  kept: ["kept", "ok", (m) => `${m.after.as_written} of ${m.after.of} approved as written since, was ${m.before.as_written} of ${m.before.of}`],
+  worse: ["worse", "bad", (m) => `${m.after.as_written} of ${m.after.of} approved as written since, was ${m.before.as_written} of ${m.before.of}: Revert suggested`],
+  unknown: ["not enough to tell", "", (m) => `${m.before.of} decisions before it, ${m.after.of} since`],
+  edited: ["edited by you", "", () => "the line is no longer in the file as Hangar wrote it"],
+};
+
+/** What the automation learned from your decisions on its drafts (#4), each accepted rule measured (#14). */
 function learningCard(l) {
   const decisions = l.as_written + l.edited + l.rejected;
+  const worse = l.proposals.find((p) => p.measure?.outcome === "worse");
   const rows = l.proposals.map((p) => [
     pill(label(p.status), p.status === "pending" ? "info" : p.status === "accepted" ? "ok" : ""),
-    html`${p.status === "pending" ? lnk(p.rule, `#/inbox/${p.id}`) : p.rule}${p.reason ? html`<div class="sub2">${p.status === "rejected" ? `“${p.reason}”` : p.reason}</div>` : ""}`,
+    html`${p.status === "pending" ? lnk(p.rule, `#/inbox/${p.id}`) : p.rule}${p.reason ? html`<div class="sub2">${p.status === "rejected" ? `“${p.reason}”` : p.reason}</div>` : ""}${p.measure && MEASURE[p.measure.outcome] ? html`<div class="sub2">${pill(MEASURE[p.measure.outcome][0], MEASURE[p.measure.outcome][1])} ${MEASURE[p.measure.outcome][2](p.measure)}</div>` : ""}`,
     ago(p.created_at),
-    p.status === "accepted" ? btn("Revert", { cls: "sm", icon: "refresh", data: { revert: p.id } }) : "",
+    p.status === "accepted" ? btn("Revert", { cls: "sm", icon: "refresh", data: { revert: p.id }, kind: p.measure?.outcome === "worse" ? "primary" : "" }) : "",
   ]);
   return card({
     icon: "sparkle", title: "Learning", aside: "from your decisions on its drafts",
     right: l.paused ? btn("Propose again", { cls: "sm", icon: "refresh", data: { learn: "1" } }) : "",
-    body: html`${l.blocked ? alert("Hangar cannot propose rules for it.", l.blocked, "warn") : ""}${grid(2, [
+    body: html`${l.blocked ? html`<div class="pad">${alert("Hangar cannot propose rules for it.", l.blocked, "warn")}</div>` : ""}${worse ? html`<div class="pad">${alert("A learned rule made drafts worse.", `Since you accepted “${worse.rule}”, you approved ${worse.measure.after.as_written} of ${worse.measure.after.of} drafts as written, down from ${worse.measure.before.as_written} of ${worse.measure.before.of}. Nothing was changed: Revert removes that line.`, "warn")}</div>` : ""}${grid(2, [
       kv("Approved as written", l.rate == null ? html`<span class="muted">needs 10 decisions</span>` : `${l.as_written} of ${decisions}`, l.rate == null ? `${decisions} so far, in 30 days` : `${Math.round(l.rate * 100)}% in 30 days`),
       kv("Unused evidence", l.unused < l.needed ? `${l.unused} of ${l.needed}` : String(l.unused), l.unused < l.needed ? `a proposal after ${l.needed} edits or rejections` : "edits and rejections not yet learned from"),
     ])}

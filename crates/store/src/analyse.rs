@@ -10,8 +10,7 @@ use crate::codec::{json, placeholders, to_json, vocab};
 use crate::{Result, Store};
 
 const SIGNAL_COLUMNS: &str = "id, element, facet, kind, run_id, draft_id, before, after, detail, at, used_by";
-const PROPOSAL_COLUMNS: &str =
-    "id, element, facet, file, rule, rationale, expected, evidence, risk, status, reason, created_at, decided_at, snooze_until";
+const PROPOSAL_COLUMNS: &str = "id, element, facet, file, rule, rationale, expected, evidence, risk, status, reason, created_at, decided_at, snooze_until, accepted_at";
 
 fn signal(r: &Row<'_>) -> rusqlite::Result<Signal> {
     Ok(Signal {
@@ -45,6 +44,7 @@ fn proposal(r: &Row<'_>) -> rusqlite::Result<Proposal> {
         created_at: r.get("created_at")?,
         decided_at: r.get("decided_at")?,
         snooze_until: r.get("snooze_until")?,
+        accepted_at: r.get("accepted_at")?,
     })
 }
 
@@ -124,7 +124,9 @@ impl Store {
     pub async fn save_proposal(&self, p: Proposal) -> Result<()> {
         self.call(move |c| {
             c.execute(
-                &format!("INSERT INTO proposals ({PROPOSAL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"),
+                &format!(
+                    "INSERT INTO proposals ({PROPOSAL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+                ),
                 params![
                     p.id,
                     p.element,
@@ -139,7 +141,8 @@ impl Store {
                     p.reason,
                     p.created_at,
                     p.decided_at,
-                    p.snooze_until
+                    p.snooze_until,
+                    p.accepted_at
                 ],
             )?;
             Ok(())
@@ -196,6 +199,36 @@ impl Store {
                 params![id, from.as_str(), to.as_str(), reason, Utc::now(), snooze_until],
             )?;
             Ok(n == 1)
+        })
+        .await
+    }
+
+    /// Mark a proposal accepted now (it was `applying`), atomically.
+    pub async fn mark_accepted(&self, id: &str) -> Result<bool> {
+        let id = id.to_string();
+        self.call(move |c| {
+            let now = Utc::now();
+            Ok(c.execute(
+                "UPDATE proposals SET status = 'accepted', decided_at = ?2, accepted_at = ?2 WHERE id = ?1 AND status = 'applying'",
+                params![id, now],
+            )? == 1)
+        })
+        .await
+    }
+
+    /// An element's decisions (as written, edited, rejected), each with when
+    /// its draft was written (the signal's time when the draft is gone).
+    pub async fn decisions(&self, element: &str) -> Result<Vec<(Signal, DateTime<Utc>)>> {
+        let e = element.to_string();
+        self.call(move |c| {
+            let cols: Vec<String> = SIGNAL_COLUMNS.split(", ").map(|x| format!("s.{x}")).collect();
+            let sql = format!(
+                "SELECT {}, coalesce(d.created_at, s.at) AS written FROM signals s LEFT JOIN drafts d ON d.id = s.draft_id
+                 WHERE s.element = ? AND s.kind IN ('draft_as_written', 'draft_edited', 'draft_rejected') ORDER BY written, s.id",
+                cols.join(", ")
+            );
+            let mut st = c.prepare(&sql)?;
+            Ok(st.query_map([&e], |r| Ok((signal(r)?, r.get::<_, DateTime<Utc>>("written")?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await
     }

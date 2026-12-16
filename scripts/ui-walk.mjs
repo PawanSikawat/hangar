@@ -216,6 +216,7 @@ await step("automations-learning", async () => {
   await b.until("document.querySelector('#learning-slot .card')", 8000);
   await b.eval("document.querySelector('#learning-slot').scrollIntoView({ block: 'center' })");
   await expect(() => b.eval("document.querySelector('#learning-slot').textContent.includes('Name the checks you ran in one line, then the vote.') && document.querySelector('[data-revert]')"), "the accepted rule, with Revert");
+  await expect(() => b.eval("document.querySelector('#learning-slot').textContent.includes('measuring') && document.querySelector('#learning-slot').textContent.includes('no new rule until it is judged')"), "it is being measured");
   await shoot("automations-learning");
 });
 await step("automations-learning-reverted", async () => {

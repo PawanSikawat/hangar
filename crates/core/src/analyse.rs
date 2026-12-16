@@ -60,6 +60,57 @@ crate::str_enum! {
     }
 }
 
+crate::str_enum! {
+    /// What measuring an accepted rule found.
+    pub enum Outcome {
+        /// Still counting decisions on drafts written since it was accepted.
+        Measuring => "measuring",
+        /// Not clearly worse: kept.
+        Kept => "kept",
+        /// Clearly fewer drafts approved as written: Revert is suggested.
+        Worse => "worse",
+        /// Too few decisions to tell (before it, or within 30 days after).
+        Unknown => "unknown",
+        /// The rule is no longer in the file as Hangar wrote it.
+        Edited => "edited",
+    }
+}
+
+/// Drafts approved as written out of the decisions in a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Rate {
+    pub as_written: usize,
+    pub of: usize,
+}
+
+/// How an accepted rule did: decisions on drafts written before it and after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Measure {
+    pub before: Rate,
+    pub after: Rate,
+    pub outcome: Outcome,
+}
+
+/// Decisions compared on each side of an accepted rule.
+pub const MEASURE_WINDOW: usize = 5;
+/// How many more drafts approved as written before it make a rule "worse".
+pub const MEASURE_MARGIN: usize = 2;
+/// Days after which a rule with too few decisions stops being measured.
+pub const MEASURE_DAYS: i64 = 30;
+
+/// Judge a rule from full windows before and after it. `expired`: the
+/// measuring time is over. Worse needs a clear margin: five decisions on
+/// each side are few, and one draft either way is noise.
+pub fn judge(before: Rate, after: Rate, expired: bool) -> Outcome {
+    if before.of < MEASURE_WINDOW {
+        return if after.of >= MEASURE_WINDOW || expired { Outcome::Unknown } else { Outcome::Measuring };
+    }
+    if after.of < MEASURE_WINDOW {
+        return if expired { Outcome::Unknown } else { Outcome::Measuring };
+    }
+    if before.as_written >= after.as_written + MEASURE_MARGIN { Outcome::Worse } else { Outcome::Kept }
+}
+
 /// A part of a definition that may evolve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Facet {
@@ -132,6 +183,9 @@ pub struct Proposal {
     pub created_at: DateTime<Utc>,
     pub decided_at: Option<DateTime<Utc>>,
     pub snooze_until: Option<DateTime<Utc>>,
+    /// When it was accepted and written (measuring starts here).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<DateTime<Utc>>,
 }
 
 /// The longest rule Hangar accepts.
@@ -201,6 +255,18 @@ mod tests {
         assert!(Risk::Low < Risk::Security);
         assert_eq!(cut("  abc  ", 5), "abc");
         assert_eq!(cut("abcdef", 3), "abc…");
+    }
+
+    #[test]
+    fn a_rule_is_worse_only_by_a_clear_margin_over_full_windows() {
+        let r = |a, of| Rate { as_written: a, of };
+        assert_eq!(judge(r(4, 5), r(1, 3), false), Outcome::Measuring, "not five decisions since yet");
+        assert_eq!(judge(r(4, 5), r(1, 3), true), Outcome::Unknown, "thirty days passed");
+        assert_eq!(judge(r(2, 3), r(0, 5), false), Outcome::Unknown, "too little before it");
+        assert_eq!(judge(r(2, 3), r(0, 2), false), Outcome::Measuring);
+        assert_eq!(judge(r(4, 5), r(2, 5), false), Outcome::Worse);
+        assert_eq!(judge(r(5, 5), r(4, 5), false), Outcome::Kept, "one draft is noise");
+        assert_eq!(judge(r(1, 5), r(4, 5), false), Outcome::Kept);
     }
 
     #[test]

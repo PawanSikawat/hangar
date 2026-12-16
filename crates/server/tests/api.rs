@@ -583,6 +583,8 @@ async fn proposed_changes_are_decided_in_the_inbox_and_shown_on_the_automation()
         a.send("POST", &format!("/api/proposals/{id}/accept"), Some(json!({ "rule": "Say (non-binding) after your +1." }))).await;
     assert_eq!((s, acc["status"].as_str()), (StatusCode::OK, Some("accepted")), "{acc}");
     assert_eq!(a.get(&format!("/api/proposals/{id}")).await["rule"], "Say (non-binding) after your +1.");
+    let l = a.get("/api/automations/vote/learning").await;
+    assert_eq!((l["proposals"][0]["measure"]["outcome"].as_str(), l["measuring"].as_bool()), (Some("measuring"), Some(true)), "{l}");
     let learned = std::fs::read_to_string(a._home.path().join("automations/vote/guidelines/learned.md")).expect("written");
     assert!(learned.contains("- Say (non-binding) after your +1."));
     let (s, _) = a.send("POST", &format!("/api/proposals/{id}/accept"), None).await;

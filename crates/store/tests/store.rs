@@ -424,6 +424,7 @@ async fn signals_are_used_once_and_proposals_move_by_compare_and_set() {
         created_at: Utc::now(),
         decided_at: None,
         snooze_until: None,
+        accepted_at: None,
     };
     s.save_proposal(p.clone()).await.expect("save");
     assert_eq!(s.get_proposal("p1").await.expect("get"), p);

@@ -1795,7 +1795,7 @@ async fn rejections_pause_proposals_and_a_stale_or_unsafe_file_writes_nothing() 
         assert!(e.reject_proposal(&p.id, None).await.is_err(), "once");
     }
     let l = e.learning("vote").await.expect("l");
-    assert!(l.paused && l.proposals.iter().all(|p| p.status == ProposalStatus::Rejected));
+    assert!(l.paused && l.proposals.iter().all(|p| p.proposal.status == ProposalStatus::Rejected));
     reject_drafts(&h, 3).await;
     assert!(e.analyse("vote", false).await.expect("paused").is_none(), "paused after two rejections");
     answer("Thank the release manager by name.");
@@ -1871,6 +1871,7 @@ async fn evidence_never_comes_from_a_steered_run_and_a_stop_while_writing_is_set
         created_at: chrono::Utc::now(),
         decided_at: None,
         snooze_until: None,
+        accepted_at: None,
     };
     e.store().save_proposal(p("p1", "Written before the stop.")).await.expect("save");
     e.store().save_proposal(p("p2", "Never written.")).await.expect("save");
@@ -1915,4 +1916,48 @@ async fn hangar_serve_asks_for_a_rule_by_itself_after_the_third_decision() {
     }
     assert_eq!(waiting.iter().map(|p| p.rule.as_str()).collect::<Vec<_>>(), ["Say what you checked."]);
     assert!(h.notes.sent.lock().expect("lock").iter().any(|(t, b)| t.starts_with("Proposed change") && b == "Say what you checked."));
+}
+
+#[tokio::test]
+async fn an_accepted_rule_is_measured_and_a_worse_one_is_flagged_once() {
+    use hangar_core::analyse::Outcome;
+    let h = harness(|_| {});
+    let e = &h.engine;
+    // Evidence, a proposal, and five drafts approved as written before it is accepted.
+    reject_drafts(&h, 3).await;
+    h.exec.push_json(json!({ "rule": "Lead with the vote.", "rationale": "r", "expected": "e" }));
+    let p = e.analyse("vote", false).await.expect("asks").expect("a proposal");
+    for i in 0..5 {
+        let d = reply_draft(&h, &format!("good {i}")).await;
+        e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("as written");
+    }
+    // Written before the rule, decided after it: it counts before the rule.
+    let early = reply_draft(&h, "written before").await;
+    e.accept_proposal(&p.id, None).await.expect("accepts");
+    e.reject_draft(&early.id, Some("late decision".into())).await.expect("rejected");
+    let l = e.learning("vote").await.expect("l");
+    let m = l.proposals[0].measure.expect("measured");
+    assert_eq!((m.before.as_written, m.before.of, m.after.of, m.outcome), (4, 5, 0, Outcome::Measuring));
+    assert!(l.measuring);
+    reject_drafts(&h, 3).await;
+    assert!(e.analyse("vote", true).await.expect("waits").is_none(), "no new rule while one is measured");
+
+    // Five decisions on drafts written since: four rejected. Worse, told once.
+    reject_drafts(&h, 1).await;
+    let d = reply_draft(&h, "fine").await;
+    e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("as written");
+    let m = e.learning("vote").await.expect("l").proposals[0].measure.expect("measured");
+    assert_eq!((m.after.as_written, m.after.of, m.outcome), (1, 5, Outcome::Worse));
+    let told =
+        |h: &Harness| h.notes.sent.lock().expect("lock").iter().filter(|(t, _)| t.starts_with("A learned rule made drafts worse")).count();
+    assert_eq!(told(&h), 1);
+    reject_drafts(&h, 1).await;
+    assert_eq!(told(&h), 1, "once");
+    assert!(
+        std::fs::read_to_string(h._home.path().join("automations/vote/guidelines/learned.md"))
+            .expect("f")
+            .contains("- Lead with the vote."),
+        "nothing is changed for the owner"
+    );
+    assert!(!e.learning("vote").await.expect("l").measuring, "judged: new rules may come");
 }
