@@ -156,7 +156,7 @@ function discussDetail(opts = {}) {
           ["pass", "Claude Code", "can run it; network limited by its sandbox"],
           ["fail", "Antigravity", "blocked: your Antigravity settings would widen every run (see AI tools)"],
         ])}
-        ${card({ icon: "shield", title: "Capabilities", tag: 2, body: tbl(["Kind", "Grant"], [["tool", html`<span class="mono">git</span>`], ["network", html`<span class="mono">lists.example.org</span>`]]) })}
+        ${card({ icon: "shield", title: "Capabilities", tag: 3, body: tbl(["Kind", "Grant"], [["tool", html`<span class="mono">git</span>`], ["tool · run by Hangar", html`<span class="mono">gh</span> <span class="muted">· pr_view, run_log · its token stays with Hangar</span>`], ["network", html`<span class="mono">lists.example.org</span>`]]), note: "A tool run by Hangar is a list of fixed commands the run can call with typed values; Hangar runs them outside the sandbox, so the run never holds the program or its credentials." })}
         ${fold("What the AI tool may do", "enforced by Codex's sandbox", html`<div class="checks">
           <div class="check-row">${checkRing("pass")}<span class="lab">Writes</span><span class="det">only its run folder (OS sandbox; /tmp excluded)</span></div>
           <div class="check-row">${checkRing("pass")}<span class="lab">Network</span><span class="det">only <span class="mono">lists.example.org</span> (sandbox proxy)</span></div>
