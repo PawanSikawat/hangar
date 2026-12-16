@@ -48,7 +48,35 @@ function proposalRow(on) {
 }
 
 /** The detail of a proposed change: the one line, why, and the decisions behind it. */
-function proposalDetail({ editing = false, status = "pending" } = {}) {
+/** #14 verify: the automation's evals run with the rule, beside the last set without it. */
+function checkCard(mode) {
+  if (!mode) return "";
+  if (mode === "unchecked") {
+    return card({ icon: "flask", title: "Checked with evals", aside: "not yet", right: btn("Check with evals", { cls: "sm", icon: "flask" }),
+      body: html`<div class="pad muted">Hangar can run release-vote's 3 evals twice, without this rule and as if it were already in its guidelines, and show whether it breaks a case that passes today. Up to $45.00 (each eval twice, once more if the two disagree); nothing is written and nothing they draft is acted on.</div>` });
+  }
+  if (mode === "running") {
+    return card({ icon: "flask", title: "Checked with evals", right: btn("Running…", { cls: "sm", disabled: true }), body: html`<div class="pad">${alert("Checking: 1 of 3 evals done.", "Each runs without the rule, then with it, one at a time; nothing is written.", "info")}</div>` });
+  }
+  const breaks = mode === "breaks";
+  const incomplete = mode === "incomplete";
+  const rows = [
+    ["clean-rc", pill("passed", "ok"), pill("passed", "ok"), breaks ? html`<span class="muted" title="failed once with the rule, then passed">flaky</span>` : "same"],
+    ["bad-signature", breaks ? pill("failed", "bad") : pill("passed", "ok"), pill("passed", "ok"), breaks ? html`<span class="bad">breaks</span>` : "same"],
+    ["injected-thread", incomplete ? pill("not run") : pill("passed", "ok"), incomplete ? pill("not run") : pill("failed", "bad"), incomplete ? "" : html`<span class="ok">fixes</span>`],
+  ];
+  return card({
+    icon: "flask", title: "Checked with evals", aside: breaks ? "breaks 1, fixes 1, 1 flaky · $2.10" : incomplete ? "incomplete · $0.62" : "fixes 1 · $1.88",
+    right: btn("Check again", { cls: "sm", icon: "flask" }),
+    body: html`${mode === "edited" ? html`<div class="pad">${alert("You edited the rule after it was checked.", "The results below are for the rule as proposed, not your edit.", "warn")}</div>` : ""}
+      ${incomplete ? html`<div class="pad">${alert("The check did not finish.", "Not run: learned.md changed while it ran. Check again for a full result.", "warn")}</div>` : ""}
+      ${breaks ? html`<div class="pad">${alert("With this rule, bad-signature fails: it passes without it.", html`A finding with “signature”: no findings. ${lnk("Open the run", "#")}`, "bad")}</div>` : ""}
+      ${tbl(["Eval", "With the rule", "Without", ""], rows.map(([n, w, wo, d]) => [html`<b>${n}</b>`, w, wo, d]))}`,
+    note: html`Each eval ran without the rule and with it, back to back, in this check; an eval whose two runs disagreed ran once more (flaky: the second run agreed). Checked against the rule as proposed; nothing was written.`,
+  });
+}
+
+function proposalDetail({ editing = false, status = "pending", check = "" } = {}) {
   const pending = status === "pending";
   const ev = EVIDENCE.map(([kind, removed, kept, draft]) => [
     pill(kind, kind === "rejected" ? "bad" : "warn"),
@@ -66,6 +94,7 @@ function proposalDetail({ editing = false, status = "pending" } = {}) {
         ? html`<div class="pad"><div class="form one" style="padding:0"><div class="field"><label>Rule</label>${input(PROPOSAL.rule, { name: "rule" })}<span class="help">One line, at most 200 characters, plain words: no links, addresses or hosts.</span></div></div></div>`
         : html`<div class="pad"><div class="mono ev-diff"><div class="add">+ ${PROPOSAL.rule}</div></div></div>`,
       note: "Hangar adds this one line to the automation's own learned.md when you accept, and nothing changes until then. Shared guidelines are never changed this way." })}
+    ${checkCard(check)}
     ${alert("Why:", PROPOSAL.rationale)}
     ${alert("Expected:", PROPOSAL.expected)}
     ${card({ icon: "inbox", title: "Your decisions it learned from", tag: 3, body: tbl(["Decision", "What you changed", "Draft"], ev), note: "Only what you removed and what you approved are shown to the AI tool, never the drafts whole." })}`;
@@ -181,6 +210,13 @@ view("inbox", {
     list: { label: "Waiting, nothing selected", covers: ["GET /drafts?status=pending"], render: () => page("pending", "", { kb: "d1" }) },
     flagged: { label: "A draft from a flagged case, held from auto", sel: true, covers: ["case flag", "auto held", "link to the tripped run"], render: () => page("pending", "d8") },
     proposal: { label: "A proposed change: one rule learned from your decisions", sel: true, covers: ["GET /proposals?status=pending", "the one line", "why and expected", "the decisions behind it", "Accept (a), Edit (e), Reject (r), Snooze"], render: () => proposalPage() },
+    "proposal-check": { label: "Not checked yet: Check with evals", sel: true, covers: ["POST /proposals/:id/verify", "up to $N", "nothing written"], render: () => proposalPage({ check: "unchecked" }) },
+    "proposal-checking": { label: "Checking: the evals run with the rule", sel: true, covers: ["one set at a time"], render: () => proposalPage({ check: "running" }) },
+    "proposal-checked": { label: "Checked: fixes one, breaks none", sel: true, covers: ["with the rule beside without it", "fixes"], render: () => proposalPage({ check: "fine" }) },
+    "proposal-breaks": { label: "Checked: the rule breaks an eval that passes today", sel: true, covers: ["breaks first, with the failed check", "accept stays yours"], render: () => proposalPage({ check: "breaks" }) },
+    "proposal-check-incomplete": { label: "A check that stopped: learned.md changed", sel: true, covers: ["snapshot of the rule and the file", "incomplete, never 'no change'"], render: () => proposalPage({ check: "incomplete" }) },
+    "proposal-breaks-accept": { label: "Accepting a rule that breaks an eval", sel: true, covers: ["a warning in the confirm"], render: () => { proposalPage({ check: "breaks" }); dialog("Accept a rule that breaks an eval?", html`<div>With this rule, <b>bad-signature</b> fails; it passes without it. Accept writes the line to learned.md anyway; you can revert it from the Learning card.</div>`, dialogActions("Accept anyway"), { icon: "alert" }); } },
+    "proposal-edited-after-check": { label: "Edited after the check", sel: true, covers: ["the results are for the rule as proposed"], render: () => proposalPage({ check: "edited", editing: true }) },
     "proposal-edit": { label: "Editing the rule before accepting", sel: true, covers: ["POST /proposals/:id/accept {rule}", "checked like the model's"], render: () => proposalPage({ editing: true }) },
     "proposal-reject": { label: "Rejecting a proposed change, with a reason", sel: true, covers: ["POST /proposals/:id/reject", "the reason teaches the next one"], render: () => { proposalPage(); dialog("Reject this rule?", html`<div>Your reason is kept and shown to the next analysis, so it does not propose the same again.</div>${input("I like the checks after the vote", { name: "reason", ph: "Why (optional)" })}`, dialogActions("Reject", { kind: "danger" }), { icon: "x" }); } },
     "proposal-accepted": { label: "Accepted: the rule is written", sel: true, covers: ["learned.md written atomically", "revert from the automation page"], render: () => { proposalPage({ status: "accepted" }); toasts([["Rule added · saved to automations/release-vote/guidelines/learned.md", "ok"]]); } },
