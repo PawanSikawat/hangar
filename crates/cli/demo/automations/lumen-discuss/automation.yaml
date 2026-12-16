@@ -21,7 +21,9 @@ capabilities:
       commands:
         - { id: utc, description: "The time now in UTC, to compare with a thread's deadline.", args: [-u, "+%Y-%m-%dT%H:%MZ"] }
   network: [lists.example.org]
-permissions: { default: approve }
+permissions: { default: approve, dev-list-reply: auto }
+# New, so its replies wait for you until you have approved 5 runs' drafts as written.
+shadow: 5
 lifecycle:
   case: one [DISCUSS] thread on dev@
   done_when: the thread reaches a decision, moves to a [VOTE], or goes quiet for two weeks

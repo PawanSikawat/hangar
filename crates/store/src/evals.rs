@@ -1,0 +1,207 @@
+//! Eval sets (#3) and shadow mode's count of confirmed runs.
+//!
+//! A unique index allows one `running` set per automation, so the CLI and the
+//! server can never run one automation's evals at once. A set changes only
+//! while it is still `running` (compare-and-set), and only a finished set can
+//! become the baseline.
+
+use chrono::{DateTime, Utc};
+use hangar_core::eval::{EvalResult, EvalSet, SetStatus};
+use rusqlite::{OptionalExtension, Row, params};
+
+use crate::codec::{json, vocab};
+use crate::{Result, Store, StoreError};
+
+const COLUMNS: &str = "id, automation_id, status, actor, fingerprint, results, cost_usd, error, started_at, finished_at, accepted_at";
+
+fn from_row(r: &Row<'_>) -> rusqlite::Result<EvalSet> {
+    Ok(EvalSet {
+        id: r.get("id")?,
+        automation_id: r.get("automation_id")?,
+        status: vocab(r, "status")?,
+        actor: r.get("actor")?,
+        fingerprint: r.get("fingerprint")?,
+        results: json(r, "results")?,
+        cost_usd: r.get("cost_usd")?,
+        error: r.get("error")?,
+        started_at: r.get("started_at")?,
+        finished_at: r.get("finished_at")?,
+        accepted_at: r.get("accepted_at")?,
+    })
+}
+
+impl Store {
+    /// Start a set: `false` when another set of that automation is running.
+    pub async fn start_eval_set(&self, set: EvalSet) -> Result<bool> {
+        self.call(move |c| {
+            let n = c.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO eval_sets ({COLUMNS}) VALUES (?1, ?2, 'running', ?3, ?4, '[]', NULL, NULL, ?5, NULL, NULL)"
+                ),
+                params![set.id, set.automation_id, set.actor, set.fingerprint, set.started_at],
+            )?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    /// Record a running set's progress, or finish it (any other status). Only
+    /// a set still `running` changes; returns whether it did.
+    pub async fn update_eval_set(
+        &self,
+        id: &str,
+        status: SetStatus,
+        results: Vec<EvalResult>,
+        cost_usd: Option<f64>,
+        error: Option<String>,
+    ) -> Result<bool> {
+        let id = id.to_string();
+        self.call(move |c| {
+            let finished: Option<DateTime<Utc>> = (status != SetStatus::Running).then(Utc::now);
+            let n = c.execute(
+                "UPDATE eval_sets SET status = ?2, results = ?3, cost_usd = ?4, error = ?5, finished_at = ?6 WHERE id = ?1 AND status = 'running'",
+                params![id, status.as_str(), serde_json::to_string(&results).unwrap_or_else(|_| "[]".into()), cost_usd, error, finished],
+            )?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    pub async fn get_eval_set(&self, id: &str) -> Result<EvalSet> {
+        let id = id.to_string();
+        self.call(move |c| {
+            c.query_row(&format!("SELECT {COLUMNS} FROM eval_sets WHERE id = ?"), [&id], from_row)
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(format!("eval set {id}")))
+        })
+        .await
+    }
+
+    /// An automation's sets, newest first.
+    pub async fn list_eval_sets(&self, automation_id: &str, limit: usize) -> Result<Vec<EvalSet>> {
+        let id = automation_id.to_string();
+        self.call(move |c| {
+            let mut st =
+                c.prepare(&format!("SELECT {COLUMNS} FROM eval_sets WHERE automation_id = ? ORDER BY started_at DESC, id DESC LIMIT ?"))?;
+            let rows = st.query_map(params![id, limit as i64], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// The baseline: the set the owner accepted last.
+    pub async fn baseline_eval_set(&self, automation_id: &str) -> Result<Option<EvalSet>> {
+        let id = automation_id.to_string();
+        self.call(move |c| {
+            Ok(c.query_row(
+                &format!("SELECT {COLUMNS} FROM eval_sets WHERE automation_id = ? AND accepted_at IS NOT NULL ORDER BY accepted_at DESC, id DESC LIMIT 1"),
+                [&id],
+                from_row,
+            )
+            .optional()?)
+        })
+        .await
+    }
+
+    /// Make a finished set the baseline; `false` if it is still running or
+    /// was interrupted.
+    pub async fn accept_eval_set(&self, id: &str) -> Result<bool> {
+        let id = id.to_string();
+        self.call(move |c| {
+            let n = c.execute(
+                "UPDATE eval_sets SET accepted_at = ?2 WHERE id = ?1 AND status IN ('done', 'stopped')",
+                params![id, Utc::now()],
+            )?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    /// At startup: sets left running by a stop are interrupted.
+    pub async fn interrupt_eval_sets(&self) -> Result<usize> {
+        self.call(|c| {
+            Ok(c.execute(
+                "UPDATE eval_sets SET status = 'interrupted', finished_at = ?1, error = 'Hangar stopped while it ran.' WHERE status = 'running'",
+                [Utc::now()],
+            )?)
+        })
+        .await
+    }
+
+    /// Shadow mode: how many of an automation's runs had shadow drafts that
+    /// the owner all approved as written (signals only, so drafts from flagged
+    /// cases and tripped runs never count).
+    pub async fn shadow_confirmed(&self, automation_id: &str) -> Result<usize> {
+        let id = automation_id.to_string();
+        self.call(move |c| {
+            let n: i64 = c.query_row(
+                "SELECT COUNT(*) FROM (
+                   SELECT d.run_id FROM drafts d
+                   LEFT JOIN signals s ON s.draft_id = d.id AND s.kind = 'draft_as_written'
+                   WHERE d.automation_id = ?1 AND d.shadow = 1
+                   GROUP BY d.run_id
+                   HAVING COUNT(DISTINCT s.draft_id) = COUNT(DISTINCT d.id))",
+                [&id],
+                |r| r.get(0),
+            )?;
+            Ok(usize::try_from(n).unwrap_or(0))
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hangar_core::eval::Observed;
+
+    fn set(id: &str, automation: &str) -> EvalSet {
+        EvalSet {
+            id: id.into(),
+            automation_id: automation.into(),
+            status: SetStatus::Running,
+            actor: "me".into(),
+            fingerprint: "f1".into(),
+            results: vec![],
+            cost_usd: None,
+            error: None,
+            started_at: Utc::now(),
+            finished_at: None,
+            accepted_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn one_running_set_per_automation_and_only_finished_ones_become_the_baseline() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let s = Store::open(&t.path().join("h.db")).expect("store");
+        assert!(s.start_eval_set(set("a", "vote")).await.expect("start"));
+        assert!(!s.start_eval_set(set("b", "vote")).await.expect("start"), "one at a time");
+        assert!(s.start_eval_set(set("c", "digest")).await.expect("start"), "per automation");
+        assert!(!s.accept_eval_set("a").await.expect("accept"), "not while running");
+        let r = EvalResult {
+            name: "clean".into(),
+            file_hash: "h".into(),
+            run_id: Some("r1".into()),
+            passed: true,
+            checks: vec![],
+            observed: Observed::default(),
+            problem: None,
+        };
+        assert!(s.update_eval_set("a", SetStatus::Running, vec![r.clone()], None, None).await.expect("progress"));
+        assert_eq!(s.get_eval_set("a").await.expect("get").results.len(), 1);
+        assert!(s.update_eval_set("a", SetStatus::Done, vec![r], Some(0.4), None).await.expect("finish"));
+        assert!(!s.update_eval_set("a", SetStatus::Stopped, vec![], None, None).await.expect("again"), "finished once");
+        let a = s.get_eval_set("a").await.expect("get");
+        assert_eq!((a.status, a.passed(), a.cost_usd), (SetStatus::Done, 1, Some(0.4)));
+        assert!(a.finished_at.is_some());
+        assert!(s.baseline_eval_set("vote").await.expect("baseline").is_none());
+        assert!(s.accept_eval_set("a").await.expect("accept"));
+        assert_eq!(s.baseline_eval_set("vote").await.expect("baseline").map(|b| b.id), Some("a".into()));
+        assert!(s.start_eval_set(set("d", "vote")).await.expect("start"), "the next set");
+        assert_eq!(s.interrupt_eval_sets().await.expect("interrupt"), 2);
+        assert!(!s.accept_eval_set("d").await.expect("accept"), "an interrupted set is never the baseline");
+        assert_eq!(s.list_eval_sets("vote", 10).await.expect("list").iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["d", "a"]);
+        assert!(s.get_eval_set("zz").await.is_err());
+    }
+}

@@ -12,6 +12,7 @@ mod cases;
 mod codec;
 mod descriptions;
 mod drafts;
+mod evals;
 mod items;
 mod runs;
 mod schema;

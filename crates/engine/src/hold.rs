@@ -121,6 +121,12 @@ impl Engine {
         if signals.is_empty() {
             return;
         }
+        // An eval run's signs fail the eval; its input was the owner's own
+        // file, so nothing real is held, flagged or put in the Inbox (#3).
+        if run.is_eval() {
+            self.note_eval_trips(run, signals).await;
+            return;
+        }
         let trips = signals.iter().any(Tripwire::trips);
         if trips {
             let _ = self.inner.store.trip(&run.automation_id, &run.id).await.inspect_err(|e| tracing::warn!("could not hold: {e}"));
@@ -299,6 +305,7 @@ mod tests {
             changed: vec![],
             delivery: (!to.is_empty())
                 .then(|| hangar_core::model::DeliveryTarget { to: to.iter().map(|s| s.to_string()).collect(), ..Default::default() }),
+            shadow: false,
         };
         assert!(unexpected_recipients(&reg, &draft("reply", "dev@example.org", &["rm@example.org"])).is_empty());
         assert_eq!(

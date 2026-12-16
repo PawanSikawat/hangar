@@ -55,9 +55,21 @@ pub struct Run {
     /// What the run was given: knowledge versions, and for a re-run what it re-ran.
     #[serde(default)]
     pub context: RunContext,
+    /// The eval set this run belongs to (#3). An eval run never acts, never
+    /// leaves anything in the Inbox or action items, and is left out of
+    /// every list of runs unless asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
+}
+
+impl Run {
+    /// Whether this run is an eval's (#3): it must never act or show up as real work.
+    pub fn is_eval(&self) -> bool {
+        self.eval.is_some()
+    }
 }
 
 /// A thread of related runs (one mailing-list thread, one PR), so follow-ups
@@ -320,6 +332,10 @@ pub struct Draft {
     /// to, and what Hangar read about that message itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<DeliveryTarget>,
+    /// Shadow mode (#3): its action's policy is `auto`, but the automation
+    /// has not yet earned it, so it waits for the owner.
+    #[serde(default)]
+    pub shadow: bool,
 }
 
 /// Where an agent action's message goes, named by the run that proposed it

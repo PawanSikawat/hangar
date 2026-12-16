@@ -131,6 +131,17 @@ await step("overview-default", async () => {
   await expect(() => b.eval("document.body.textContent.includes('Spend this month') && document.body.textContent.includes('of $100.00')"), "the spend card, against the home's cap");
   await shoot("overview-default");
 });
+// Shadow mode: lumen-discuss replies on its own (auto), but it is new.
+await step("automations-shadow", async () => {
+  await go("#/automations/lumen-discuss");
+  await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('shadow · 0 of 5')"), "the shadow pill");
+  await shoot("automations-shadow");
+});
+await step("inbox-shadow", async () => {
+  await go(`#/inbox/${await id("/drafts?limit=100", (d) => d.shadow)}`);
+  await expect(() => b.eval("document.body.textContent.includes('Shadow: it would have gone on its own.') && document.querySelector('.rows')?.textContent.includes('shadow')"), "the shadow draft, labelled in the list and the detail");
+  await shoot("inbox-shadow");
+});
 // Injection tripwires (#2): the demo's "[DISCUSS] Rename the default pool" run
 // tripped, so lumen-discuss is held. Walk it, then decide "Not an attack"
 // (later steps run lumen-discuss again).
@@ -456,7 +467,7 @@ await step("cases-close-dialog", async () => {
 await step("automations-list", async () => { await go("#/automations"); await shoot("automations-list"); });
 await step("automations-event", async () => {
   await go("#/automations/release-vote");
-  await expect(() => b.eval("/\\$[0-9.]+ of \\$15\\.00 this month/.test(document.querySelector('#spend-fact')?.textContent || '')"), "what it spent this month, against its cap");
+  await expect(() => b.eval("/\\$[0-9.]+ of \\$30\\.00 this month/.test(document.querySelector('#spend-fact')?.textContent || '')"), "what it spent this month, against its cap");
   await expect(() => b.eval("document.body.textContent.includes('tool · run by Hangar') && document.body.textContent.includes('machine · its credentials stay with Hangar')"), "a Hangar-run tool and its commands in Capabilities");
   await shoot("automations-event");
   await b.eval("[...document.querySelectorAll('.card')].find((c) => c.textContent.includes('tool · run by Hangar')).scrollIntoView({ block: 'center' })");
@@ -632,6 +643,43 @@ await step("settings-default", async () => {
   await shoot("settings-default");
 });
 await step("settings-paused", async () => { await b.click('input[name="pause"]'); await b.until("!document.getElementById('sys-banner').hidden"); await shoot("settings-paused"); await go("#/overview"); await shoot("overview-paused"); await b.click("#resume-all"); });
+// Evals (#3): the seed ran release-vote's evals once (bad-signature fails
+// honestly: the fake always votes +1) and made that set the baseline.
+await step("automations-evals-failed", async () => {
+  await go("#/automations/release-vote");
+  await expect(() => b.eval("document.getElementById('evals-card')?.textContent.includes('bad-signature') && document.getElementById('evals-card').textContent.includes('1 of 2 evals failed') && document.querySelector('#evals-card .eval-open')?.textContent.includes('A finding with “signature”')"), "the failed eval, opened with its checks");
+  await b.eval("document.getElementById('evals-card').scrollIntoView()");
+  await shoot("automations-evals-failed");
+});
+await step("automations-evals-confirm", async () => {
+  await b.click("[data-runevals]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('Up to $10.00')");
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('Connectors are read-only')"), "what an eval may still do");
+  await shoot("automations-evals-confirm");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("document.querySelector('.toast')?.textContent.includes('Evals started')"), "started");
+});
+await step("automations-evals", async () => {
+  // The new set finishes (the fake is quick) and can become the baseline.
+  await b.until("!!document.querySelector('[data-acceptevals]')", 30000);
+  await b.click("[data-acceptevals]");
+  await expect(() => b.eval("document.querySelector('.toast')?.textContent.includes('now the baseline') && !document.querySelector('[data-acceptevals]')"), "accepted");
+  await expect(() => b.eval("[...document.querySelectorAll('#evals-card details tr')].length >= 3"), "two sets in the history");
+  await b.eval("document.querySelector('#evals-card details').open = true; document.getElementById('evals-card').scrollIntoView()");
+  await shoot("automations-evals");
+});
+await step("runs-eval", async () => {
+  const run = await b.eval("document.querySelector('#evals-card a[href^=\"#/runs/\"]').getAttribute('href')");
+  await go(run);
+  await expect(() => b.eval("document.body.textContent.includes('An eval run: nothing it proposed was acted on.') && document.querySelector('[data-retry]').disabled && document.querySelector('[data-rerun]').disabled"), "an eval run, Retry and Re-run off");
+  await shoot("runs-eval");
+});
+await step("automations-evals-none", async () => {
+  await go("#/automations/pr-digest");
+  await expect(() => b.eval("document.getElementById('evals-card')?.textContent.includes('An eval is an event you write')"), "what an eval is, with an example");
+  await b.eval("document.getElementById('evals-card').scrollIntoView()");
+  await shoot("automations-evals-none");
+});
 await step("overview-after", async () => { await go("#/overview"); await shoot("overview-after"); });
 await step("agents-default", async () => {
   await go("#/agents");

@@ -38,6 +38,7 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<RunQuery>) -> ApiResu
         statuses: parse_list::<RunStatus>(q.status.as_deref())?,
         closures: parse_list::<Closure>(q.closure.as_deref())?,
         limit: q.limit,
+        ..RunFilter::default()
     };
     let waiting: std::collections::BTreeSet<String> = e
         .store()

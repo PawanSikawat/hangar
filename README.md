@@ -71,6 +71,7 @@ Other commands:
 ```sh
 hangar open [--print] [--rotate]        # open the running app signed in; print the link; sign every browser out
 hangar run <automation> -i name=value   # run one automation in the foreground
+hangar eval <automation> [--accept]     # run its evals (evals/*.yaml) on its real tool and judge them; nothing is acted on
 hangar docs [topic]                     # the format of automations, skills, knowledge, … for this version
 hangar verify [tool]                    # what each AI tool enforces; with a tool, its safety check
 hangar catalog [--json]                 # every definition with what it is for (to see what to reuse)

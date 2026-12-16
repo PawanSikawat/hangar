@@ -81,7 +81,13 @@ impl StartRun {
 
 impl Engine {
     /// Queue a run. Returns at once; the run executes in the background.
-    pub async fn start_run(&self, automation_id: &str, mut req: StartRun) -> Result<Run> {
+    pub async fn start_run(&self, automation_id: &str, req: StartRun) -> Result<Run> {
+        self.start_run_in(automation_id, req, None).await
+    }
+
+    /// Queue a run, as part of eval set `eval` when given (#3): only
+    /// `evals.rs` starts eval runs.
+    pub(crate) async fn start_run_in(&self, automation_id: &str, mut req: StartRun, eval: Option<String>) -> Result<Run> {
         req.model = crate::definitions::clean_model(req.model.take())?;
         let reg = self.registry();
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
@@ -125,6 +131,7 @@ impl Engine {
             steps: vec![],
             deadline: None,
             context: req.context.clone(),
+            eval,
             created_at: Utc::now(),
             started_at: None,
             finished_at: None,
@@ -183,6 +190,7 @@ impl Engine {
         if !old.status.is_terminal() {
             return Err(EngineError::Conflict("the run is still in progress".into()));
         }
+        refuse_eval(&old)?;
         if max_budget_usd.is_some_and(|b| b <= 0.0 || !b.is_finite()) {
             return Err(EngineError::Invalid("the cost cap must be a positive number of dollars".into()));
         }
@@ -227,6 +235,7 @@ impl Engine {
         if !old.status.is_terminal() {
             return Err(EngineError::Conflict("the run is still in progress".into()));
         }
+        refuse_eval(&old)?;
         let req = StartRun {
             trigger: TriggerKind::Retry,
             inputs: old.inputs.as_object().cloned().unwrap_or_default(),
@@ -306,10 +315,13 @@ impl Engine {
                     ..engine_item(&run, format!("Fix health check: {}", c.label), c.remedy.clone())
                 })
                 .collect();
-            if let Err(e) = self.inner.store.save_items(items).await {
-                tracing::warn!("could not save items: {e}");
+            // An eval run leaves nothing behind but its result (#3).
+            if !run.is_eval() {
+                if let Err(e) = self.inner.store.save_items(items).await {
+                    tracing::warn!("could not save items: {e}");
+                }
+                self.notify(&format!("Blocked: {}", run.title), "Preflight checks failed; see the run for fixes.");
             }
-            self.notify(&format!("Blocked: {}", run.title), "Preflight checks failed; see the run for fixes.");
             return self.finish(run).await;
         }
 
@@ -330,7 +342,7 @@ impl Engine {
                 self.trip(&run, &signals).await;
             }
         }
-        if run.status == RunStatus::Failed {
+        if run.status == RunStatus::Failed && !run.is_eval() {
             self.attach_failure_item(&run, run.error.as_deref().unwrap_or("unknown error")).await;
             self.notify(&format!("Failed: {}", run.title), run.error.as_deref().unwrap_or(""));
         }
@@ -442,6 +454,10 @@ impl Engine {
             system_prompt: system,
             grants: {
                 let mut g = crate::confinement::grants(&r, &reg.settings.baseline_tools);
+                if run.is_eval() {
+                    // An eval never acts through a connector (#3).
+                    crate::confinement::read_only_connectors(&mut g, &r);
+                }
                 g.deny_read = denials;
                 g.env.pass = reg.settings.pass_env.clone();
                 let hangar_tools: Vec<&hangar_core::hangar_tool::HangarTool> =
@@ -503,6 +519,22 @@ impl Engine {
         run.summary = Some(result.summary.clone()).filter(|s| !s.is_blank());
         run.findings = result.findings.clone();
         run.steps = result.steps.clone();
+        // An eval run (#3) stops here: its status is recorded, and what it
+        // proposed is kept only in its result. No deadline, case, item or
+        // draft is ever written, so nothing can act on it.
+        if run.is_eval() {
+            run.status = if result.outcome == Outcome::Failed { RunStatus::Failed } else { RunStatus::Succeeded };
+            if result.outcome == Outcome::Failed {
+                run.error = Some(if result.summary.is_blank() {
+                    "The agent reported that it failed.".into()
+                } else {
+                    failure_text(&result.summary)
+                });
+            }
+            self.note_eval(run, &result);
+            self.note_eval_trips(run, &signals).await;
+            return;
+        }
         if let Some(d) = &result.deadline {
             match chrono::DateTime::parse_from_rfc3339(d.at.trim()) {
                 Ok(at) => {
@@ -602,6 +634,7 @@ impl Engine {
                 nothing_sent: false,
                 changed: vec![],
                 delivery: None,
+                shadow: false,
             };
             // Where an agent action's message goes: named by the run, checked
             // by Hangar before it can be sent (`resolve.rs`).
@@ -667,10 +700,15 @@ impl Engine {
         // Held by this run or an earlier one, or a flagged case: nothing is
         // carried out on its own.
         let held = self.held(run).await;
+        // Shadow mode (#3): until the owner has approved this automation's
+        // drafts as written on enough runs, an `auto` draft waits for them.
+        let shadow = self.in_shadow(&run.automation_id).await;
         for (mut d, policy, broken, refused) in classified {
             let auto = policy == Policy::Auto && !refused;
             if auto && held {
                 d.outcome = Some(HELD_OUTCOME.into());
+            } else if auto && shadow {
+                d.shadow = true;
             } else if auto {
                 d.status = DraftStatus::Approved;
                 d.decided_at = Some(now);
@@ -686,13 +724,13 @@ impl Engine {
                 &run.automation_id,
                 "draft.proposed",
                 format!("draft:{}", d.id),
-                json!({ "action": d.action, "policy": policy, "status": d.status, "contract": broken, "delivery": d.delivery }),
+                json!({ "action": d.action, "policy": policy, "status": d.status, "contract": broken, "delivery": d.delivery, "shadow": d.shadow }),
             )
             .await;
             self.inner.bus.publish("draft", Some(&d.id));
             match policy {
                 _ if refused => {}
-                Policy::Auto if !held => {
+                Policy::Auto if !held && !d.shadow => {
                     // An outbox that can only draft gets a draft, never a failure.
                     let draft_only = matches!(
                         self.registry().actions.get(&d.action).map(|a| &a.kind),
@@ -806,6 +844,14 @@ impl Engine {
     pub async fn case_runs(&self, case: &Case) -> Result<Vec<Run>> {
         Ok(self.inner.store.list_runs(RunFilter { case_id: Some(case.id.clone()), ..Default::default() }).await?)
     }
+}
+
+/// Retry and Re-run are for real work; an eval run (#3) runs again with its set.
+fn refuse_eval(run: &Run) -> Result<()> {
+    if run.is_eval() {
+        return Err(EngineError::Conflict("this is an eval run: run the automation's evals again instead".into()));
+    }
+    Ok(())
 }
 
 /// An item the engine itself creates for a run.

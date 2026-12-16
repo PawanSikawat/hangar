@@ -87,6 +87,8 @@ pub struct AutomationSummary {
     pub last_run: Option<RunBrief>,
     /// Present when the definition could not be loaded.
     pub broken: bool,
+    /// Shadow mode (#3): runs confirmed so far, of how many.
+    pub shadow: Option<(usize, usize)>,
 }
 
 pub fn automation_summary(
@@ -115,6 +117,7 @@ pub fn automation_summary(
         problems: reg.problems_for("automation", &a.id).len(),
         last_run: last_run.map(RunBrief::from),
         broken: false,
+        shadow: None,
     }
 }
 
@@ -147,6 +150,7 @@ pub fn broken_automations(reg: &Registry) -> Vec<AutomationSummary> {
             last_run: None,
             broken: true,
             id,
+            shadow: None,
         })
         .collect()
 }

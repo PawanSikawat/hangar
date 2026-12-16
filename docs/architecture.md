@@ -79,6 +79,21 @@ One scheduler loop (`tick_secs`):
 
 Every call to an AI tool goes through `Engine::metered` (`budget.rs`). It reserves the call's own bound and checks the home's and the automation's monthly USD caps in one SQLite transaction (`Store::reserve`). It then makes the call with a tap on its transcript that keeps the final `result` line's cost and tokens, and settles the ledger row (`spend` table) on every outcome. Runs and background calls are stopped by a cap; Verify safety, delivery checks and deliveries are only counted. `start_run` and the scheduler check the caps first, so a reached cap refuses starts rather than creating blocked runs.
 
+## Evals and shadow mode
+
+`evals.rs` reads `automations/<id>/evals/*.yaml` (`hangar_core::eval`: the format, `judge`, `changes`). It runs a set one eval at a time through `start_run_in` with the set's id, so each is a real run under the automation's own confinement, with `confinement::read_only_connectors` applied.
+
+`Run::is_eval()` cuts an eval run off structurally:
+- `Store::list_runs` leaves it out unless `include_evals`;
+- ingest stops after the status and keeps the proposed drafts and items in `runs/<id>/eval.json`;
+- the blocked, failed and `recover` paths add no items and send no notifications;
+- `trip()` records its signals in the result and holds nothing;
+- Retry and Re-run refuse it.
+
+Sets live in `eval_sets`, where a unique index allows one `running` set per automation. `recover` interrupts a set left running.
+
+`eval_fingerprint` hashes everything the runs see. Engines built with `evals_on_change(true)` (`hangar serve`) run `evals: on_change` automations after a reload. Shadow mode is decided in ingest (`in_shadow`, counted by `Store::shadow_confirmed` from the owner's as-written approvals): an `auto` draft is saved `pending` with `shadow` set.
+
 ## Learning from decisions (Analyse)
 
 `hangar_engine::analyse` records each of the owner's decisions on a draft as a signal (`signals` table): approved as written, edited (the removed lines and the approved text) or rejected (the reason). After enough of them, the default AI tool, with no tools, proposes one rule. Hangar checks it (`hangar_core::analyse::check_rule`) and keeps it as a proposal (`proposals` table) in the Inbox. Accepting appends the rule to the automation's own `guidelines/learned.md` through the same atomic, undo-on-break edit as other definition changes. Facets and risk levels (`hangar_core::analyse::Facet`) describe what may evolve, so more kinds of change can plug into the same loop (#14).

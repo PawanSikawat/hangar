@@ -244,6 +244,26 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE audit ADD COLUMN prev_hash TEXT;
     ALTER TABLE audit ADD COLUMN hash TEXT;
     "#,
+    // 15: evals and shadow mode (#3); one running set per automation
+    r#"
+    ALTER TABLE runs ADD COLUMN eval_set TEXT;
+    ALTER TABLE drafts ADD COLUMN shadow INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE eval_sets (
+        id            TEXT PRIMARY KEY,
+        automation_id TEXT NOT NULL,
+        status        TEXT NOT NULL,
+        actor         TEXT NOT NULL,
+        fingerprint   TEXT NOT NULL,
+        results       TEXT NOT NULL DEFAULT '[]',
+        cost_usd      REAL,
+        error         TEXT,
+        started_at    TEXT NOT NULL,
+        finished_at   TEXT,
+        accepted_at   TEXT
+    );
+    CREATE INDEX eval_sets_automation ON eval_sets (automation_id, started_at);
+    CREATE UNIQUE INDEX eval_sets_running ON eval_sets (automation_id) WHERE status = 'running';
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

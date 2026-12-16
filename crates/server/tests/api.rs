@@ -749,3 +749,49 @@ async fn the_audit_chain_verifies_through_the_api() {
     let v = a.get("/api/audit/verify").await;
     assert_eq!((v["ok"].as_bool(), v["first_bad"].clone()), (Some(true), Value::Null), "{v}");
 }
+
+#[tokio::test]
+async fn evals_run_judge_and_become_the_baseline_through_the_api() {
+    let a = app();
+    write(
+        a._home.path(),
+        "automations/vote/evals/clean.yaml",
+        "description: A clean RC\ninputs: {}\nexpect: { summary: { includes: [ok] } }\n",
+    );
+    write(a._home.path(), "automations/vote/evals/broken.yaml", "inputs: {}\nexpect: { nope: 1 }\n");
+    let v = a.get("/api/automations/vote/evals").await;
+    assert_eq!(v["evals"].as_array().map(Vec::len), Some(2), "{v}");
+    assert!(v["evals"][0]["problems"][0].as_str().is_some_and(|p| p.contains("unknown field")), "{v}");
+    assert_eq!((v["latest"].clone(), v["running"].as_bool(), v["max_cost_usd"].as_f64()), (Value::Null, Some(false), Some(1.0)));
+    a.exec.push_json(json!({ "summary": "all ok" }));
+    let (s, set) = a.send("POST", "/api/automations/vote/evals/run", Some(json!({ "names": ["clean"] }))).await;
+    assert_eq!(s, StatusCode::OK, "{set}");
+    let id = set["id"].as_str().expect("set id").to_string();
+    let set = tokio::time::timeout(std::time::Duration::from_secs(10), a.engine.wait_for_evals(&id)).await.expect("in time").expect("set");
+    assert!(set.results[0].passed, "{set:?}");
+    let run = set.results[0].run_id.clone().expect("ran");
+    // The eval run: its page says so, Retry is refused, and the Runs list leaves it out.
+    assert_eq!(a.get(&format!("/api/runs/{run}")).await["eval"], json!(id));
+    assert_eq!(a.send("POST", &format!("/api/runs/{run}/retry"), None).await.0, StatusCode::CONFLICT);
+    assert_eq!(a.get("/api/runs").await.as_array().map(Vec::len), Some(0));
+    // Accept it as the baseline.
+    let (s, acc) = a.send("POST", &format!("/api/eval-sets/{id}/accept"), None).await;
+    assert_eq!(s, StatusCode::OK, "{acc}");
+    let v = a.get("/api/automations/vote/evals").await;
+    assert_eq!(v["baseline"]["id"], json!(id));
+    assert_eq!(v["history"][0]["accepted"], true);
+    assert_eq!(a.send("POST", "/api/automations/nope/evals/run", Some(json!({}))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        a.send("POST", "/api/automations/vote/evals/run", Some(json!({ "names": ["zz"] }))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(a.send("POST", "/api/eval-sets/zz/accept", None).await.0, StatusCode::CONFLICT);
+    // Shadow progress on the automation.
+    write(
+        a._home.path(),
+        "automations/vote/automation.yaml",
+        "name: Vote\ndescription: Test RCs.\nskills: [verify]\nguidelines: [voice]\nknowledge: [notes]\ncapabilities: { connectors: { gmail: read } }\nshadow: 3\n",
+    );
+    a.engine.reload();
+    assert_eq!(a.get("/api/automations/vote").await["shadow"], json!([0, 3]));
+}

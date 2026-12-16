@@ -30,6 +30,7 @@ fn run(automation: &str, status: RunStatus) -> Run {
         created_at: Utc::now(),
         started_at: None,
         finished_at: None,
+        eval: None,
     }
 }
 
@@ -174,6 +175,7 @@ async fn drafts_are_decided_exactly_once() {
         nothing_sent: false,
         changed: vec![],
         delivery: None,
+        shadow: false,
     };
     s.save_draft(d.clone()).await.expect("save");
     assert!(s.transition_draft(&d.id, DraftStatus::Pending, DraftStatus::Approved).await.expect("first"));

@@ -289,7 +289,7 @@ await scenario(11, "Hangar-run tools: fixed commands over MCP, typed values, sec
 
 // One demo home for S5, S6, S8 and S12 (the fake claude answers offline).
 const demoDir = fresh("demo");
-const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13].includes(n));
+const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13, 14].includes(n));
 const demo = needDemo && await new Server(["test", "--dir", demoDir, "--listen", `127.0.0.1:${PORT + 1}`, "--no-open"], PORT + 1).start();
 if (demo) await demo.until(async () => (await demo.get("/runs?limit=50")).every?.((r) => !["queued", "running"].includes(r.status)) ?? true, 60000, "the demo's seed runs").catch(() => {});
 
@@ -405,6 +405,31 @@ await scenario(12, "Injection tripwires: a steered run holds its automation unti
   check(ok.status === 200 && (await s.get("/automations/lumen-discuss")).state.tripped_by === null, "not an attack lifts the hold");
   check((await s.get(`/cases/${run.case_id}`)).flag == null, "and clears the case's flag");
   check((await s.api("POST", `/runs/${run.id}/not-an-attack`)).status === 409, "once");
+});
+
+await scenario(14, "Evals and shadow mode: real runs judged, nothing acted on; auto drafts wait while an automation is new", async () => {
+  const s = demo;
+  const before = { drafts: (await s.get("/drafts?limit=1000")).length, items: (await s.get("/items?limit=1000")).length, runs: (await s.get("/runs?limit=1000")).length };
+  const view = await s.get("/automations/release-vote/evals");
+  check(view.baseline && view.latest?.results.length === 2, "the demo's first set is the baseline", JSON.stringify(view.latest?.results?.map((r) => r.name)));
+  const out = cli(["eval", "release-vote"], demoDir);
+  check(out.code === 1, "a failing eval exits 1", out.code);
+  check(/✓ clean-rc/.test(out.out) && /✗ bad-signature/.test(out.out) && /✗ A finding with “signature”: no findings/.test(out.out), "each eval judged, with what was seen", out.out.slice(0, 800));
+  check(/connectors are read-only/.test(out.out) && /Up to|up to \$10\.00/.test(out.out), "the cost and the limits said first", out.out.slice(0, 300));
+  const after = { drafts: (await s.get("/drafts?limit=1000")).length, items: (await s.get("/items?limit=1000")).length, runs: (await s.get("/runs?limit=1000")).length };
+  check(JSON.stringify(after) === JSON.stringify(before), "no draft, item or run in the lists", JSON.stringify({ before, after }));
+  const latest = (await s.get("/automations/release-vote/evals")).latest;
+  const runId = latest.results[0].run_id;
+  const run = await s.get(`/runs/${runId}`);
+  check(run.eval === latest.id && (await s.api("POST", `/runs/${runId}/retry`)).status === 409, "an eval run is marked, and never retried");
+  const started = await s.api("POST", "/automations/release-vote/evals/run", {});
+  check(started.status === 200, "a set starts from the API", `${started.status} ${JSON.stringify(started.json)}`);
+  check((await s.api("POST", "/automations/release-vote/evals/run", {})).status === 409, "one set at a time");
+  await s.until(async () => (await s.get("/automations/release-vote/evals")).running === false, 30000, "the set to finish");
+  // Shadow mode on lumen-discuss.
+  const shadow = (await s.get("/drafts?limit=1000")).filter((d) => d.shadow);
+  check(shadow.length === 1 && shadow[0].policy === "auto" && shadow[0].status === "pending", "its auto reply waits, labelled shadow", JSON.stringify(shadow.map((d) => [d.policy, d.status])));
+  check(JSON.stringify((await s.get("/automations/lumen-discuss")).shadow) === "[0,5]", "0 of 5 runs confirmed");
 });
 
 await scenario(13, "Learning from decisions: one proposed rule, written only when accepted, reverted exactly", async () => {

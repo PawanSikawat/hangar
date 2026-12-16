@@ -28,6 +28,7 @@ pub mod describe;
 pub mod drafts;
 mod engine;
 pub mod error;
+pub mod evals;
 pub mod executor;
 pub mod health;
 pub mod hold;

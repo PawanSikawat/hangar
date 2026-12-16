@@ -192,9 +192,10 @@ function renderRun(el, r, { back, keepTranscript = null }) {
   const held = !!r.trip?.held;
   const findings = r.findings.map((f) => [pill(f.severity, f.severity === "blocker" ? "bad" : f.severity === "issue" ? "warn" : ""), f.title, f.detail || ""]);
   el.innerHTML = v(html`
-    ${dhead(html`${runPill(r.status)}${r.status !== "queued" && r.status !== "running" ? closurePill(r.closure) : ""}${held ? pill("held", "bad") : ""}`,
-      html`${active ? btn("Cancel", { icon: "x", data: { cancel: "1" } }) : html`${btn("Re-run…", { icon: "refresh", data: { rerun: "1" }, disabled: held })}${btn("Retry", { icon: "refresh", data: { retry: "1" }, disabled: held })}`}`, back)}
+    ${dhead(html`${runPill(r.status)}${r.status !== "queued" && r.status !== "running" && !r.eval ? closurePill(r.closure) : ""}${r.eval ? pill("eval", "info") : ""}${held ? pill("held", "bad") : ""}`,
+      html`${active ? btn("Cancel", { icon: "x", data: { cancel: "1" } }) : html`${btn("Re-run…", { icon: "refresh", data: { rerun: "1" }, disabled: held || !!r.eval })}${btn("Retry", { icon: "refresh", data: { retry: "1" }, disabled: held || !!r.eval })}`}`, back)}
     ${head(r.title, facts)}
+    ${r.eval ? alert("An eval run: nothing it proposed was acted on.", html`Run by ${lnk(`${r.automation_id}'s evals`, `#/automations/${r.automation_id}`)} with the event or inputs in its eval file, and connectors read-only. Its drafts and items are kept only in the eval's result: none reached the Inbox or your action items, and it is not in the Runs list.`, "info") : ""}
     ${held ? alert(`Possible prompt injection: ${r.automation_id} is held.`, `This run did something only a steered run would, after reading outside text. Until you decide, nothing from ${r.automation_id} runs or is carried out on its own: its auto drafts wait in the Inbox instead of being sent, and new events wait.`, "bad") : ""}
     ${r.trip ? tripCard(r) : ""}
     <div id="deadline-slot"></div>

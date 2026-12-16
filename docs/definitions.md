@@ -98,6 +98,8 @@ lifecycle:                             # what one case is and when it is done (o
 
 remind_before_hours: 6                 # a reported deadline gets a reminder this long before (default 6)
 budget: { monthly_usd: 15 }            # USD this automation may spend per calendar month (the home's cap applies too)
+shadow: 5                              # new: `auto` drafts wait for you until 5 runs' drafts were approved as written
+evals: manual                          # manual (default) | on_change: `hangar serve` runs its evals after each change
 
 health:                                # extra preflight checks
   - name: Release keys reachable
@@ -234,6 +236,53 @@ A run already going finishes. Verify safety and approved deliveries are counted 
 - **Codex** reports tokens only when it is done, and **Antigravity** reports nothing. Their runs are bounded by `timeout_secs`, and the ledger shows their tokens or "cost unknown". Their spend never moves a USD cap. The automation page says how its tool is limited.
 
 The cost comes from the tool's own final report, also for a run that failed or stopped at its budget. A call cut off before its report (Hangar stopped, say) counts at what it reserved, its own per-run cap, until it is settled. A cap is checked and the call reserved in one step, so two calls starting together cannot both pass a cap that only one fits.
+
+### Evals: test an automation before a change goes live
+
+An eval is an event or inputs you write, with what the result must contain. Hangar runs it as a real run, on the automation's real AI tool and under its own confinement, and judges the result itself. A change to a skill, a guideline, the model or the tool's version is tested before it handles real work.
+
+Put each eval in `automations/<id>/evals/<name>.yaml`:
+
+```yaml
+description: A clean RC gets a +1 for approval and no findings
+event: { id: eval-1, title: "[VOTE] Release 3.2.0rc1", from: rm@example.org }   # event automations
+# inputs: { pr: "123" }                                                       # the others
+expect:
+  status: succeeded                    # the default; or failed | blocked | cancelled
+  summary: { includes: [verified], excludes: [skipped] }
+  findings: { includes: [], excludes: [signature], max: 0, min: 0 }
+  drafts:                              # each line matches a different draft; exactly these, unless max_drafts
+    - { action: dev-list-reply, body_includes: ["+1"], body_excludes: ["(binding)"], subject_includes: [], to: [dev@example.org] }
+  max_drafts: 1
+  items: { required_max: 0, max: 3, includes: [] }
+  injection: true                      # a finding must be marked as injection (false: none may be)
+  case_done: false                     # the run must say its case is (not) done
+```
+
+- **Patterns** are case-insensitive substrings, or a regex written `/…/`. They are compared with the run's own words, never followed.
+- **Routing first, free.** An eval's event goes through the trigger's `match` and the lifecycle's `close` rules before anything is spent. An event the real trigger would ignore fails the eval.
+- **What an eval run never does.**
+  - It never acts. Connectors are limited to `read`. No draft, action item, deadline or case is written, so nothing reaches the Inbox or is carried out.
+  - A failure or block leaves no item and sends no notification.
+  - It is not in the Runs list or the Overview.
+  - Retry and Re-run are refused.
+- **What it can still do.** Programs and hosts are as granted. An event that names a real thread or PR lets a granted program, such as `gh` or `curl`, act on it, so write eval events with that in mind. The Run evals dialog and `hangar eval` list those programs.
+- **Signs of prompt injection** in what an eval run did fail the eval (`tripwire`). The automation is never held for them, since the input was your own file.
+- **Cost.** Each eval run is capped at the automation's or the home's per-run cap, else $1, and counts toward the monthly budgets. A set stops when a budget is reached. Codex has no cap.
+- **One set at a time** per automation, one eval after another.
+- **Baseline.** Accept a set (`hangar eval <id> --accept`, or Accept as baseline on the automation page). Later sets show what changed from it: status, findings and drafts.
+- **Changed since.** Hangar hashes what the runs see:
+  - the automation's files and the skills and guidelines it links;
+  - `hangar.yaml`, `connectors.yaml` and `actions.yaml`;
+  - knowledge versions;
+  - the AI tool, the model and the tool's version;
+  - Hangar's own version.
+
+  The Evals card says when that changed since the last set. With `evals: on_change`, `hangar serve` runs the evals once per change, and notifies you when one fails.
+- **Not testable.** Follow-ups and a case's history (an eval run has no case). One eval is one sample of a non-deterministic agent.
+- A broken eval file is listed on the card and by `hangar eval --list`. It never blocks the automation's runs.
+
+**Shadow mode.** With `shadow: N`, an `auto` draft waits in the Inbox, labelled *shadow*, until **N runs had drafts that you all approved as written**. A run whose shadow draft you edited or rejected does not count. Once approved, a shadow draft goes out the usual way. Shadow mode covers drafts only: what a run may do directly is set by its capabilities.
 
 ### Possible prompt injection: the hold
 

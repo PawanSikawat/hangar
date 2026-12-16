@@ -20,7 +20,9 @@ async fn summary(e: &Engine, id: &str) -> Result<AutomationSummary, ApiError> {
     let a = reg.automations.get(id).ok_or_else(|| ApiError::not_found(format!("automation {id} not found")))?;
     let state = e.store().trigger_state(id).await?;
     let last = e.store().list_runs(RunFilter { automation_id: Some(id.to_string()), limit: Some(1), ..Default::default() }).await?;
-    Ok(views::automation_summary(&reg, a, state, e.cached_health(&format!("automation:{id}")).as_ref(), last.first()))
+    let mut s = views::automation_summary(&reg, a, state, e.cached_health(&format!("automation:{id}")).as_ref(), last.first());
+    s.shadow = e.shadow_progress(id).await;
+    Ok(s)
 }
 
 pub async fn list(State(e): State<Engine>) -> ApiResult<Vec<AutomationSummary>> {
@@ -148,4 +150,26 @@ pub async fn spend(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> crate::error::ApiResult<hangar_engine::budget::AutomationSpend> {
     Ok(axum::Json(e.automation_spend(&id).await?))
+}
+
+/// The Evals card (#3).
+pub async fn evals(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::evals::EvalsView> {
+    Ok(Json(e.evals_view(&id).await?))
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct RunEvals {
+    /// Only these evals (all when empty).
+    #[serde(default)]
+    names: Vec<String>,
+}
+
+/// Run an automation's evals; 409 while a set runs, while held or over a budget.
+pub async fn run_evals(State(e): State<Engine>, Path(id): Path<String>, Json(b): Json<RunEvals>) -> ApiResult<hangar_core::eval::EvalSet> {
+    Ok(Json(e.start_evals(&id, &b.names, "me").await?))
+}
+
+/// Make a finished set the baseline.
+pub async fn accept_evals(State(e): State<Engine>, Path(set): Path<String>) -> ApiResult<hangar_core::eval::EvalSet> {
+    Ok(Json(e.accept_evals(&set, "me").await?))
 }

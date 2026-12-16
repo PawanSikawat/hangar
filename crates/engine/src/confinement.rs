@@ -163,6 +163,16 @@ fn host_of(url: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
+/// For an eval run (#3): connector tools at `read` level only, whatever the
+/// automation is granted. Returns the tools that were dropped.
+pub fn read_only_connectors(g: &mut Grants, r: &Resolved<'_>) -> BTreeSet<String> {
+    let read: BTreeSet<String> =
+        r.connectors.iter().filter_map(|c| c.spec).flat_map(|spec| spec.tools_for(hangar_core::enums::AccessLevel::Read)).collect();
+    let dropped: BTreeSet<String> = g.connector_tools.difference(&read).cloned().collect();
+    g.connector_tools.retain(|t| read.contains(t));
+    dropped
+}
+
 /// The plan for a resolved automation. `baseline` is the read-only shell
 /// programs every run gets.
 pub fn grants(r: &Resolved<'_>, baseline: &[String]) -> Grants {

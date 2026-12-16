@@ -363,6 +363,7 @@ async fn interrupted_runs_are_recovered_as_failed_and_open() {
         created_at: chrono::Utc::now(),
         started_at: None,
         finished_at: None,
+        eval: None,
     };
     h.engine.store().save_run(run.clone()).await.expect("save");
     assert_eq!(h.engine.recover().await.expect("recovers"), 1);
@@ -2105,6 +2106,7 @@ async fn reply_draft_unmetered(e: &Engine, run_id: &str, body: &str) -> hangar_c
         nothing_sent: false,
         changed: vec![],
         delivery: None,
+        shadow: false,
     };
     e.store().save_draft(d.clone()).await.expect("draft");
     d

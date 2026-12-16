@@ -4,7 +4,7 @@
 import { api, post } from "../api.js";
 import {
   html, raw, v, row, dhead, head, card, btn, input, empty, alert, skelRows, skelDetail, tbl, pill, tag, lnk, label, meta, chip,
-  checkRing, checkPill, runPill, field, checkRows, failingChecks, ticks, select, code, grid, kv,
+  checkRing, checkPill, runPill, field, checkRows, failingChecks, ticks, select, code, grid, kv, diff,
 } from "../components.js";
 import { descLine } from "../describe.js";
 import { applyGrant } from "../grants.js";
@@ -143,6 +143,67 @@ function learningCard(l) {
   });
 }
 
+/** Evals (#3): the owner's test events, run on the real tool, judged by Hangar. */
+const EVAL_EXAMPLE = (a) => a.trigger.kind === "event"
+  ? `# evals/clean.yaml\nevent: { id: eval-1, title: "…", from: someone@example.org }\nexpect:\n  findings: { max: 0 }\n  drafts:\n    - { action: …, body_includes: ["…"] }`
+  : `# evals/clean.yaml\ninputs: { … }\nexpect:\n  summary: { includes: ["…"] }\n  drafts: []`;
+const passedOf = (r) => `${r.checks.filter((c) => c.ok).length} of ${r.checks.length}`;
+
+function evalsCard(a, ev) {
+  if (!ev.evals.length) {
+    return card({
+      icon: "flask", title: "Evals", aside: "none yet", id: "evals-card",
+      body: html`<div class="pad stack"><span class="muted">An eval is an event you write with what its result must contain. Hangar runs it on this automation's real AI tool, never acts on its drafts, and checks the result, so a change to a skill, a guideline or the model is tested before real work. Add a file to <span class="mono">automations/${a.id}/evals/</span>:</span>${code(EVAL_EXAMPLE(a), { lang: "yaml" })}</div>`,
+    });
+  }
+  const latest = ev.latest;
+  const done = latest ? latest.results.length : 0;
+  const results = ev.evals.filter((e) => e.last);
+  const failed = results.filter((e) => !e.last.passed);
+  const regressed = failed.filter((e) => e.baseline?.passed);
+  const rows = ev.evals.map((e) => {
+    const running = ev.running && !e.last;
+    const st = e.problems.length ? pill("not loaded", "warn") : running ? pill("waiting", "info") : !e.last ? pill("not run") : e.last.problem && !e.last.run_id ? pill("not run", "bad") : e.last.passed ? pill("passed", "ok") : pill("failed", "bad");
+    const sub = e.problems.length ? html`<div class="sub2 bad">${e.problems.join("; ")}. Not run; the automation's runs are unaffected.</div>`
+      : e.last?.problem ? html`<div class="sub2 bad">${e.last.problem}</div>` : e.description ? html`<div class="sub2">${e.description}</div>` : "";
+    const base = !e.last || !e.baseline ? "" : e.baseline.passed === e.last.passed && !e.changes.length ? "same" : html`<span class="${e.last.passed ? "" : "bad"}">was ${passedOf(e.baseline)}</span>`;
+    return [st, html`<b>${e.name}</b>${e.changed ? html` <span class="muted">· file changed</span>` : ""}${sub}`, e.last && e.last.checks.length ? passedOf(e.last) : "", base, e.last?.run_id ? lnk("run", `#/runs/${e.last.run_id}`) : ""];
+  });
+  const open = failed.find((e) => e.last.run_id);
+  const detail = open ? html`<div class="eval-open">
+      <div class="eval-h"><b>${open.name}</b> · <span class="muted">${open.last.observed.cost_usd != null ? `$${open.last.observed.cost_usd.toFixed(2)} · ` : ""}</span>${lnk("open the run", `#/runs/${open.last.run_id}`)}</div>
+      ${checkRows(open.last.checks.map((c) => ({ status: c.ok ? "pass" : "fail", label: c.what, category: c.kind, detail: c.seen })))}
+      ${open.changes.length ? html`<div class="eval-sub">Changed from the baseline (accepted ${ago(ev.baseline.accepted_at)} ago)</div>${diff(open.changes.map(([op, t]) => [op, t]))}` : ""}
+    </div>` : "";
+  const alerts = ev.running ? alert(`Running evals: ${done} of ${ev.evals.filter((e) => !e.problems.length).length} done.`, "One at a time; drafts are never acted on and connectors are read-only.", "info")
+    : failed.length ? alert(`${failed.length} of ${results.length} evals failed${regressed.length ? `, and ${regressed.length === 1 ? "it" : `${regressed.length} of them`} passed in the baseline` : ""}.`, "Nothing was changed. Open the run to see why.", "bad")
+    : ev.changed ? alert("Changed since the last evals.", `What its runs see (its files, what it links, the settings, the model or the tool's version) changed after the last set ran ${ago(latest.started_at)} ago.`, "warn") : "";
+  const canAccept = latest && !ev.running && ["done", "stopped"].includes(latest.status) && ev.baseline?.id !== latest.id;
+  const right = ev.running ? btn("Running…", { cls: "sm", disabled: true })
+    : html`${canAccept ? btn("Accept as baseline", { cls: "sm", data: { acceptevals: latest.id } }) : ""}${btn("Run evals", { cls: "sm", icon: "play", kind: ev.changed || !latest ? "primary" : "", data: { runevals: "1" } })}`;
+  const history = ev.history.length ? html`<details class="card fold"><summary class="h">${raw('<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>')}<b>History</b><span class="muted">${ev.history.length} sets</span></summary>${tbl(["When", "Passed", "Cost", ""], ev.history.map((h) => [`${ago(h.started_at)} ago${h.actor === "hangar" ? " · on change" : ""}`, h.status === "running" ? "running" : `${h.passed} of ${h.total}${h.status === "done" ? "" : ` · ${h.status}`}`, h.cost_usd != null ? `$${h.cost_usd.toFixed(2)}` : "—", h.accepted ? pill("baseline", "ok") : ""]))}</details>` : "";
+  return card({
+    icon: "flask", title: "Evals", tag: ev.evals.length, id: "evals-card",
+    aside: ev.running || failed.length || !latest ? "" : `${ago(latest.started_at)} ago${latest.cost_usd != null ? ` · $${latest.cost_usd.toFixed(2)}` : ""}`,
+    right,
+    body: html`${alerts ? html`<div class="pad">${alerts}</div>` : ""}${tbl(["Result", "Eval", ["Checks", "nw"], ["Baseline", "nw"], ""], rows)}${detail}${history}`,
+    note: html`Evals run on the real AI tool, one at a time, with connectors read-only; nothing they draft is acted on.${ev.programs.length ? html` This automation can still run ${ev.programs.map((p, i) => html`${i ? ", " : ""}<span class="mono">${p}</span>`)}: an eval event that names a real thread or PR lets them act on it.` : ""}${ev.mode === "on_change" ? " They run on their own after each change (evals: on_change)." : ""}`,
+  });
+}
+
+async function runEvals(a, ev) {
+  const n = ev.evals.filter((e) => !e.problems.length).length;
+  const cost = ev.capped ? html`<b>Up to $${(ev.cap_usd * n).toFixed(2)}</b> (${n} × its $${ev.cap_usd.toFixed(2)} run cap); the set stops if a monthly budget is reached.` : html`<b>No cost cap</b>: ${AGENT_NAME[a.agent] || "this tool"} has none, so each costs what a run costs.`;
+  const r = await dialog(`Run ${n} eval${n === 1 ? "" : "s"}?`, html`<p>Each runs <b>${a.id}</b> on ${AGENT_NAME[a.agent] || "its tool"} with the event or inputs in its file, one at a time. ${cost}</p>
+    <ul class="plain"><li>Drafts are checked, never acted on or put in the Inbox.</li><li>Connectors are read-only${ev.dropped_tools.length ? html`: ${ev.dropped_tools.map((t, i) => html`${i ? ", " : ""}<span class="mono">${t}</span>`)} are not granted` : ""}.</li>${ev.programs.length ? html`<li>Programs and hosts are as granted: ${ev.programs.map((p, i) => html`${i ? ", " : ""}<span class="mono">${p}</span>`)}. An event that names a real thread or PR lets them act on it.</li>` : ""}</ul>`,
+    html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Run evals", { kind: "primary", icon: "flask", data: { act: "yes" } })}`, { icon: "flask" });
+  if (r?.act !== "yes") return;
+  try {
+    await post(`/automations/${a.id}/evals/run`, {});
+    toast("Evals started", "ok");
+  } catch (e) { toast(e.message, "bad"); }
+}
+
 export async function renderAutomations(host, params) {
   const { list, detail, select: selectPane } = layout(host, "split");
   let p = params;
@@ -270,7 +331,7 @@ export async function renderAutomations(host, params) {
     const runs = a.runs.map((r) => ({ cells: [runPill(r.status), html`${lnk(r.title, `#/runs/${r.id}`)}<span class="sub2">${label(r.trigger)}${active(r) || r.closure === "closed" ? "" : ` · ${label(r.closure)}`}</span>`, ago(r.created_at)], href: `#/runs/${r.id}` }));
     const steps = s.steps.length ? html`<div class="steplist">${s.steps.map((st) => html`<div class="st-i"><b>${st.title}</b>${st.instructions ? html`<p>${st.instructions}</p>` : ""}</div>`)}</div>` : s.executor?.type === "command" ? html`<div class="empty-line">No steps; the command does the work: <span class="mono">${(s.executor.command || []).join(" ")}</span></div>` : html`<div class="empty-line">No steps; ${a.runbook ? "the runbook guides the agent" : "the description is the whole task"}.</div>`;
     detail.innerHTML = v(html`
-      ${dhead(html`${checkPill(report ? report.status : a.health || "skip")}${tag(a.trigger.kind)}`,
+      ${dhead(html`${checkPill(report ? report.status : a.health || "skip")}${tag(a.trigger.kind)}${a.shadow && a.shadow[0] < a.shadow[1] ? html`<span title="auto drafts wait for you until ${a.shadow[1]} runs' drafts were approved as written">${pill(`shadow · ${a.shadow[0]} of ${a.shadow[1]}`, "info")}</span>` : ""}`,
         html`${btn("Check health", { icon: "pulse", data: { health: "1" }, kbd: "h" })}${a.trigger.kind === "event" ? btn("Poll now", { icon: "refresh", data: { poll: "1" } }) : ""}${a.trigger.kind !== "manual" ? btn(a.state.paused ? "Resume" : "Pause", { icon: a.state.paused ? "play" : "pause", data: { pause: "1" } }) : ""}${a.agent ? btn("Run with…", { icon: "sparkle", data: { runwith: "1" } }) : ""}${btn("Run", { kind: "primary", icon: "play", data: { run: "1" }, kbd: "r" })}`,
         { href: hashFor("#/automations", p.query), label: "Automations" })}
       ${head(a.name, facts, a.description)}
@@ -288,6 +349,7 @@ export async function renderAutomations(host, params) {
           ${a.runbook ? html`<details class="card fold"><summary class="h">${raw('<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>')}<b>Runbook</b><span class="muted">${s.runbook}</span></summary><div class="md">${md(a.runbook)}</div></details>` : ""}
           ${s.on_finding.length ? card({ icon: "alert", title: "When it finds something", body: tbl(["When", "Then"], s.on_finding.map((f) => [f.when, f.then])) }) : ""}
           ${a.agent ? html`<div id="learning-slot"></div>` : ""}
+          ${a.broken ? "" : html`<div id="evals-slot"></div>`}
           ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", hashFor("#/runs", { automation: a.id })), body: runs.length ? tbl(["Status", "Run", ["Started", "nw"]], runs) : html`<div class="empty-line">Never run.</div>` })}
           ${a.cases.length ? card({ icon: "case", title: "Active cases", tag: a.cases.length, body: tbl(["Case", "Updated"], a.cases.map((c) => ({ cells: [lnk(c.title, `#/cases/${c.id}`), ago(c.updated_at)], href: `#/cases/${c.id}` }))) }) : ""}
           ${hostFixes(report)}
@@ -361,6 +423,22 @@ export async function renderAutomations(host, params) {
         }));
       }).catch(() => {});
     }
+    const evalSlot = detail.querySelector("#evals-slot");
+    if (evalSlot) {
+      api(`/automations/${a.id}/evals`).then((ev) => {
+        const open = evalSlot.querySelector("details[open]");
+        evalSlot.innerHTML = v(evalsCard(a, ev));
+        if (open) evalSlot.querySelector("details")?.setAttribute("open", "");
+        evalSlot.querySelector("[data-runevals]")?.addEventListener("click", () => runEvals(a, ev));
+        evalSlot.querySelector("[data-acceptevals]")?.addEventListener("click", async (e) => {
+          try {
+            await post(`/eval-sets/${e.currentTarget.dataset.acceptevals}/accept`);
+            toast("This set is now the baseline", "ok");
+            showDetail();
+          } catch (err) { toast(err.message, "bad"); }
+        });
+      }).catch(() => {});
+    }
     const evSlot = detail.querySelector("#events-slot");
     if (evSlot) {
       api(`/automations/${a.id}/events`).then((events) => {
@@ -430,7 +508,7 @@ export async function renderAutomations(host, params) {
   rowsEl.innerHTML = v(skelRows(4));
   await load(rowsEl, refresh, { what: "automations" });
   await showDetail();
-  const stop = onChange(["run", "registry", "health", "trigger", "case", "description", "proposal"], async (c) => {
+  const stop = onChange(["run", "registry", "health", "trigger", "case", "description", "proposal", "eval"], async (c) => {
     await refresh();
     const isBroken = autos.some((x) => x.id === p.id && x.broken);
     if (p.id && !isBroken && !(document.activeElement && detail.contains(document.activeElement))) {

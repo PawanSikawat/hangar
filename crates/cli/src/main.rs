@@ -74,6 +74,21 @@ enum Command {
         #[arg(long = "input", short = 'i', value_parser = parse_input)]
         inputs: Vec<(String, String)>,
     },
+    /// Run an automation's evals (its test events in `evals/`) on its real AI
+    /// tool, judge them and compare with the baseline. Nothing they draft is
+    /// acted on.
+    Eval {
+        automation: String,
+        /// Only this eval (repeatable).
+        #[arg(long = "name")]
+        names: Vec<String>,
+        /// Make this set the baseline later sets are compared with.
+        #[arg(long)]
+        accept: bool,
+        /// List the evals and their problems; run nothing.
+        #[arg(long)]
+        list: bool,
+    },
     /// Try the whole flow on a demo home with sample data: runs, cases, drafts,
     /// action items, health. Offline and free: its `claude` is a fake.
     Test {
@@ -162,6 +177,13 @@ async fn main() -> Result<()> {
         Command::Verify { tool } => verify(home, tool).await,
         Command::Catalog { json } => catalog(home, json).await,
         Command::Run { automation, inputs } => run(home, &automation, inputs).await,
+        Command::Eval { automation, names, accept, list } => {
+            let failed = eval(home, &automation, &names, accept, list).await?;
+            if failed {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         Command::Test { dir, listen, no_open, no_serve } => test(dir, listen, !no_open, !no_serve).await,
         Command::Docs { topic } => print_docs(topic.as_deref()),
         Command::Skills { command } => skills(command),
@@ -201,8 +223,12 @@ async fn open(home: &std::path::Path, print: bool, rotate: bool) -> Result<()> {
 }
 
 async fn serve(home: PathBuf, listen: Option<SocketAddr>, open: bool) -> Result<()> {
-    let engine =
-        Engine::builder(&home).auto_describe(true).analyse(true).build().with_context(|| format!("cannot open {}", home.display()))?;
+    let engine = Engine::builder(&home)
+        .auto_describe(true)
+        .analyse(true)
+        .evals_on_change(true)
+        .build()
+        .with_context(|| format!("cannot open {}", home.display()))?;
     let addr = match listen {
         Some(a) => a,
         None => engine.registry().settings.listen.parse().context("`listen` in hangar.yaml is not a valid address")?,
@@ -226,6 +252,7 @@ async fn start(engine: Engine, addr: SocketAddr, open: bool) -> Result<()> {
     }
     engine.spawn_scheduler();
     engine.describe_in_background();
+    engine.evals_in_background();
     let checker = engine.clone();
     tokio::spawn(async move {
         checker.health_all().await;
@@ -263,8 +290,12 @@ async fn test(dir: Option<PathBuf>, listen: SocketAddr, open: bool, serve: bool)
     };
     let exe = std::env::current_exe().context("cannot find this hangar binary")?;
     demo::write_home(&dir, &exe, listen)?;
-    let engine =
-        Engine::builder(&dir).auto_describe(serve).analyse(serve).build().with_context(|| format!("cannot open {}", dir.display()))?;
+    let engine = Engine::builder(&dir)
+        .auto_describe(serve)
+        .analyse(serve)
+        .evals_on_change(serve)
+        .build()
+        .with_context(|| format!("cannot open {}", dir.display()))?;
     println!("Seeding the demo…");
     let seeded = demo::seed(&engine, serve).await?;
     print!("{}", demo::summary(&dir, &seeded));
@@ -490,6 +521,79 @@ async fn run(home: PathBuf, automation: &str, inputs: Vec<(String, String)>) -> 
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// `hangar eval`: run the evals and print each with its checks and what
+/// changed from the baseline. Returns whether any failed.
+async fn eval(home: PathBuf, automation: &str, names: &[String], accept: bool, list: bool) -> Result<bool> {
+    let engine = Engine::builder(&home).build()?;
+    let view = engine.evals_view(automation).await?;
+    if list {
+        if view.evals.is_empty() {
+            println!("{automation} has no evals: add files to automations/{automation}/evals/ (see `hangar docs automation`).");
+        }
+        for e in &view.evals {
+            println!("{}  {}", e.name, plain(&e.description));
+            for p in &e.problems {
+                println!("    problem: {}", plain(p));
+            }
+        }
+        return Ok(false);
+    }
+    let n = view.evals.iter().filter(|e| e.problems.is_empty() && (names.is_empty() || names.contains(&e.name))).count();
+    let cost = if view.capped {
+        format!("up to ${:.2} ({n} × ${:.2})", view.cap_usd * n as f64, view.cap_usd)
+    } else {
+        "no cost cap (this tool has none)".into()
+    };
+    println!("Running {n} eval(s) of {automation}: {cost}. Nothing they draft is acted on; connectors are read-only.");
+    if !view.dropped_tools.is_empty() {
+        println!("Not granted to evals: {}.", view.dropped_tools.join(", "));
+    }
+    if !view.programs.is_empty() {
+        println!("It can still run {}: an eval event that names a real thread or PR lets them act on it.", view.programs.join(", "));
+    }
+    let set = engine.start_evals(automation, names, "me").await?;
+    let set = engine.wait_for_evals(&set.id).await?;
+    let view = engine.evals_view(automation).await?;
+    for r in &set.results {
+        let ok = r.checks.iter().filter(|c| c.ok).count();
+        println!("{} {}  ({ok} of {})", if r.passed { "✓" } else { "✗" }, r.name, r.checks.len());
+        if let Some(p) = &r.problem {
+            println!("    {}", plain(p));
+        }
+        for c in r.checks.iter().filter(|c| !c.ok) {
+            println!("    ✗ {}: {}", plain(&c.what), plain(&c.seen));
+        }
+        let changes = view.evals.iter().find(|e| e.name == r.name).map(|e| e.changes.clone()).unwrap_or_default();
+        if !changes.is_empty() {
+            println!("    changed from the baseline:");
+            for (op, line) in changes {
+                println!("      {op} {}", plain(&line));
+            }
+        }
+    }
+    let cost = set.cost_usd.map(|c| format!(" · ${c:.2}")).unwrap_or_default();
+    println!(
+        "
+{} of {} passed{cost} · {}",
+        set.passed(),
+        set.results.len(),
+        set.status
+    );
+    if let Some(e) = &set.error {
+        println!("Stopped: {e}");
+    }
+    if accept {
+        engine.accept_evals(&set.id, "me").await?;
+        println!("This set is now the baseline.");
+    }
+    Ok(set.passed() < set.results.len())
+}
+
+/// Text a run wrote, for the terminal: control characters dropped.
+fn plain(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
 }
 
 /// Outside text for the terminal (#8): control characters (escape sequences

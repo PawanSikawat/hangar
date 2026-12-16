@@ -52,7 +52,9 @@ never from memory: run `hangar docs automation` (and `hangar docs home`,
 - **What it may do outward**: which actions in `actions.yaml`, and for each:
   `auto`, `approve` or `never`. Give an action a `contract:` (recipients,
   targets, link hosts, length, phrases, `only_for`) for what must hold on every
-  draft, whoever approves it; `auto` is only reasonable behind one.
+  draft, whoever approves it; `auto` is only reasonable behind one. A new
+  automation with any `auto` action gets `shadow: 5`: its auto drafts wait
+  for the owner until five runs' drafts were approved as written.
 - **AI tool and budget**: leave `executor` out for the home's default tool, or
   `claude` / `codex` / `antigravity` with model and effort (`max_budget_usd`
   is Claude only), and a `timeout_secs`; or `command` for a script that writes
@@ -106,6 +108,12 @@ never from memory: run `hangar docs automation` (and `hangar docs home`,
 3. Read the run page: the transcript (did it use the skill? any permission
    denials?), findings, items and drafts. Tighten the steps, guidelines or
    grants, then raise the budget back.
+4. Write two or three evals in `automations/<id>/evals/<name>.yaml` (`hangar
+   docs automation`, "Evals"): the typical case, and the case that must go
+   the other way (a failing check that must be a finding and no +1). Run them
+   with `hangar eval <id>`, and once they pass, `hangar eval <id> --accept`
+   makes that set the baseline. Eval events must not name real threads or PRs
+   the automation's programs could act on.
 
 ## Done means
 

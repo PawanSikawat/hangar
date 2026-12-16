@@ -70,6 +70,30 @@ pub struct AutomationSpec {
     /// What this automation may spend (#5); the home's caps apply too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<AutomationBudget>,
+    /// Shadow mode (#3): until this many of its runs had drafts the owner
+    /// approved as written, an `auto` draft waits in the Inbox instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<u32>,
+    /// When its evals run (#3): only when asked (`manual`, the default), or
+    /// once after each change to what its runs see (`on_change`).
+    #[serde(default, skip_serializing_if = "EvalsMode::is_manual")]
+    pub evals: EvalsMode,
+}
+
+crate::str_enum! {
+    /// When an automation's evals run.
+    #[derive(Default)]
+    pub enum EvalsMode {
+        #[default]
+        Manual => "manual",
+        OnChange => "on_change",
+    }
+}
+
+impl EvalsMode {
+    fn is_manual(&self) -> bool {
+        *self == EvalsMode::Manual
+    }
 }
 
 /// An automation's own spending cap, per calendar month, in USD.
@@ -99,6 +123,11 @@ impl AutomationSpec {
             p.push("`name` is empty".into());
         }
         p.extend(crate::spec::settings::check_usd("budget.monthly_usd", self.budget.as_ref().map(|b| b.monthly_usd)));
+        if let Some(n) = self.shadow {
+            if n == 0 || n > 100 {
+                p.push(format!("shadow: {n} must be between 1 and 100 runs"));
+            }
+        }
         if self.timeout_secs == Some(0) {
             p.push("`timeout_secs` must be above 0".into());
         }
@@ -708,6 +737,16 @@ pub struct FindingRule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_and_evals_are_checked() {
+        let a: AutomationSpec = crate::yaml::from_str("name: A\nshadow: 0\nevals: on_change\n").expect("parses");
+        assert_eq!(a.evals, EvalsMode::OnChange);
+        assert!(a.validate().iter().any(|p| p.contains("shadow: 0 must be between 1 and 100")));
+        let b: AutomationSpec = crate::yaml::from_str("name: B\nshadow: 5\n").expect("parses");
+        assert!(b.validate().is_empty() && b.evals == EvalsMode::Manual);
+        assert!(crate::yaml::from_str::<AutomationSpec>("name: C\nevals: always\n").is_err());
+    }
     use crate::yaml;
 
     const FULL: &str = r#"

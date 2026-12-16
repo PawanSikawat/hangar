@@ -119,7 +119,7 @@ export async function renderInbox(host, params) {
       runRing(RING[d.status] || "cancelled"),
       html`<a href="${hashFor(`#/inbox/${d.id}`, p.query)}">${d.subject || d.action_name || d.action}</a>`,
       ago(d.created_at),
-      meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.action_name || d.action, d.run_title || d.automation_id, d.status === "failed" && d.nothing_sent ? "failed · nothing sent" : d.status !== "pending" ? label(d.status) : ""]),
+      meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.shadow ? html`<span class="info">shadow</span>` : "", d.action_name || d.action, d.run_title || d.automation_id, d.status === "failed" && d.nothing_sent ? "failed · nothing sent" : d.status !== "pending" ? label(d.status) : ""]),
       { on: d.id === p.id, id: d.id },
     ))]);
   }
@@ -324,8 +324,9 @@ export async function renderInbox(host, params) {
           : d.status === "failed" ? alert("The action failed.", html`${ticks(String(d.outcome || "").replace(/([^.!?])$/, "$1."))} ${d.nothing_sent ? "Back to Inbox puts the draft back to try again; I sent it myself records a reply you sent by hand." : "A required action item was added to fix it."}`, "bad")
             : d.status === "superseded" ? supersededNote(d) : d.rationale ? alert("Why:", d.rationale) : "";
     detail.innerHTML = v(html`
-      ${dhead(html`${pill(d.refused ? "refused" : label(d.status), d.refused ? "bad" : STATUS_TONE[d.status])}<span class="muted">${d.action_name || d.action} · ${how}</span>`, actions, { href: hashFor("#/inbox", p.query), label: "Inbox" })}
+      ${dhead(html`${pill(d.refused ? "refused" : label(d.status), d.refused ? "bad" : STATUS_TONE[d.status])}${d.shadow ? pill("shadow", "info") : ""}<span class="muted">${d.action_name || d.action} · ${how}</span>`, actions, { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(d.subject || d.action_name || d.action, [lnk(d.run_title || "the run", `#/runs/${d.run_id}`), lnk(d.automation_id, `#/automations/${d.automation_id}`), html`proposed ${ago(d.created_at, " ago")}`, ...whereLine(d)])}
+      ${d.shadow && d.status === "pending" ? alert("Shadow: it would have gone on its own.", html`Its action's policy is <b>auto</b>, but ${d.automation_id} is in shadow mode until you have approved its drafts as written on enough runs. Approve it unchanged to count this run; edit or reject it and this run does not count.`, "info") : ""}
       ${d.flagged ? alert("From a case flagged for possible prompt injection.", html`${/^Held for you/.test(d.outcome || "") ? "Its action's policy is auto, but Hangar held it: " : ""}the run that wrote it ${lnk("tripped a check", `#/runs/${d.run_id}`)} after reading outside text. Read every word and where it goes before sending; the run may have been steered.`, "bad") : ""}
       ${status}
       ${card({ title: pending ? "Text (edit before approving)" : "Text", right: btn("Copy", { icon: "copy", cls: "sm", data: { copy: d.body } }), body: pending
@@ -333,7 +334,7 @@ export async function renderInbox(host, params) {
         : html`<div class="draft-text">${d.body}</div>` })}
       ${agent ? deliveryCard(d) : ""}
       ${d.contract?.length ? contractCard(d) : ""}
-      ${card({ title: "Decision", body: grid(3, [kv("Policy", label(d.policy)), kv("Decided", d.decided_at ? ago(d.decided_at, " ago") : "—"), kv("Outcome", d.outcome || "—")]) })}`);
+      ${card({ title: "Decision", body: grid(3, [kv("Policy", d.shadow ? html`auto <span class="muted">· shadow: waits for you</span>` : label(d.policy)), kv("Decided", d.decided_at ? ago(d.decided_at, " ago") : "—"), kv("Outcome", d.outcome || "—")]) })}`);
     if (pending) {
       detail.querySelector("[data-approve]")?.addEventListener("click", () => approve(d));
       detail.querySelector("[data-reject]").onclick = () => reject(d);

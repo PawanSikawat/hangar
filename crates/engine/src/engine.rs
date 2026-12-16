@@ -47,6 +47,8 @@ pub(crate) struct Inner {
     pub analyse: bool,
     /// The automation being analysed now.
     pub analysing: Mutex<Option<String>>,
+    /// Whether `evals: on_change` automations run their evals after a change (#3).
+    pub evals_on_change: bool,
     /// When the scheduler last looked for stalled cases.
     pub stale_checked: Mutex<Option<std::time::Instant>>,
     /// AI tools whose safety check is running.
@@ -64,6 +66,7 @@ pub struct EngineBuilder {
     notifier: Option<Arc<dyn Notifier>>,
     auto_describe: bool,
     analyse: bool,
+    evals_on_change: bool,
 }
 
 impl EngineBuilder {
@@ -94,6 +97,13 @@ impl EngineBuilder {
     /// (for `hangar serve`; off by default so tools and tests never spend on it).
     pub fn analyse(mut self, on: bool) -> Self {
         self.analyse = on;
+        self
+    }
+
+    /// Run `evals: on_change` automations' evals after a change (for `hangar
+    /// serve`; off by default so tools and tests never spend on it).
+    pub fn evals_on_change(mut self, on: bool) -> Self {
+        self.evals_on_change = on;
         self
     }
 
@@ -132,6 +142,7 @@ impl EngineBuilder {
                 describing: Mutex::new(None),
                 analyse: self.analyse,
                 analysing: Mutex::new(None),
+                evals_on_change: self.evals_on_change,
                 stale_checked: Mutex::new(None),
                 verifying: Mutex::new(HashSet::new()),
                 detected: Mutex::new(HashMap::new()),
@@ -149,6 +160,7 @@ impl Engine {
             notifier: None,
             auto_describe: false,
             analyse: false,
+            evals_on_change: false,
         }
     }
 
@@ -169,7 +181,21 @@ impl Engine {
         self.inner.bus.publish("registry", None);
         self.refresh_health_in_background();
         self.describe_in_background();
+        self.evals_in_background();
         fresh
+    }
+
+    /// `evals: on_change` (#3): without holding up the caller, run the evals
+    /// of automations whose runs would now see something new. Only engines
+    /// built with `evals_on_change(true)`; outside a runtime it does nothing.
+    pub fn evals_in_background(&self) {
+        if !self.inner.evals_on_change {
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let engine = self.clone();
+            rt.spawn(async move { engine.evals_on_change().await });
+        }
     }
 
     /// Recompute every health report without holding up the caller, so pages
@@ -364,10 +390,15 @@ impl Engine {
             }
         }
         let runs = self.inner.store.fail_interrupted_runs().await?;
-        for run in &runs {
+        for run in runs.iter().filter(|r| !r.is_eval()) {
             self.attach_failure_item(run, run.error.as_deref().unwrap_or("interrupted")).await;
             self.refresh_closure(&run.id).await;
         }
-        Ok(runs.len())
+        // An eval set that was running is over; its runs leave no items (#3).
+        let sets = self.inner.store.interrupt_eval_sets().await?;
+        if sets > 0 {
+            tracing::warn!("{sets} eval set(s) were interrupted by the last shutdown");
+        }
+        Ok(runs.iter().filter(|r| !r.is_eval()).count())
     }
 }

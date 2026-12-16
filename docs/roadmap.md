@@ -89,7 +89,7 @@ already loud, so they are not signals. There is no lasting suppression:
 "Not an attack" lifts the hold, and a repeat trips again. `hold.rs` holds the
 engine side.
 
-### 3. Evals and shadow mode (#3)
+### 3. Evals and shadow mode (#3, done)
 
 Golden events per automation live in `automations/<id>/evals/*.json`. Each
 holds an event and the properties its result must have: an outcome, a finding
@@ -104,6 +104,27 @@ never `auto`, and they are labelled as shadow drafts.
 
 Plugs into `fake_agent.rs`, `runner.rs`, the CLI, and a "Shadow" pill on the
 automation.
+
+What landed, after an adversarial review:
+- **Evals are real runs, on the real tool**, marked with their set and cut off
+  structurally:
+  - lists of runs leave them out unless asked;
+  - ingest stops before any deadline, case, item or draft;
+  - failures leave no item or notification;
+  - their tripwires fail the eval without holding the automation;
+  - their connectors are read-only.
+- **Routing first:** an event goes through the trigger's rules before
+  anything is spent.
+- **Sets:** a set runs one eval at a time, one set per automation (a unique
+  index), and stops at a budget.
+- **Baseline and freshness:** the baseline is the set the owner accepted.
+  "Changed since" is a content hash of everything the runs see, including the
+  tool version and Hangar's own. `evals: on_change` runs them after a change.
+- **Shadow mode** counts runs whose drafts the owner approved as written, not
+  runs.
+- **Not covered:** follow-ups and case history are not testable by an eval,
+  and one eval is one sample. Checking #14's proposals with evals is #14's
+  verify step.
 
 ### 4. Learning from the owner's decisions (#4, done: the first slice of #14)
 

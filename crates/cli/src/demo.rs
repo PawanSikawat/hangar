@@ -39,6 +39,8 @@ const FILES: &[(&str, &str)] = demo_files![
     "automations/lumen-discuss/automation.yaml",
     "automations/lumen-discuss/guidelines/briefing.md",
     "automations/release-vote/automation.yaml",
+    "automations/release-vote/evals/bad-signature.yaml",
+    "automations/release-vote/evals/clean-rc.yaml",
     "automations/release-vote/guidelines/vote-format.md",
     "automations/release-vote/skills/provider-checks/SKILL.md",
     "automations/pr-digest/automation.yaml",
@@ -200,6 +202,11 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     // Blocked by its failing health check, on purpose.
     engine.start_run("pr-digest", StartRun::manual(Map::new())).await?;
     quiet(engine, "").await?;
+    // The vote's evals (#3): one passes; the other fails honestly, since the
+    // fake always votes +1. The first set is the baseline.
+    let set = engine.start_evals("release-vote", &[], "me").await?;
+    let set = engine.wait_for_evals(&set.id).await?;
+    engine.accept_evals(&set.id, "me").await?;
 
     // Your decisions on earlier vote drafts (#4): two edits and a rejection,
     // from which Hangar proposes one rule for the vote's guidelines.
