@@ -441,12 +441,34 @@ impl Engine {
         self.inner.store.get_proposal(id).await.map_err(Into::into)
     }
 
+    /// `learned.md` as accepting `rule` would leave it, as a guideline, for a
+    /// check of a proposed rule (#14). Built by the same code as the accept,
+    /// from the file on disk; nothing is written.
+    pub(crate) fn candidate_learned(&self, automation_id: &str, rule: &str) -> Result<hangar_core::spec::Doc> {
+        let path = self.learned_path(automation_id)?;
+        let existing = if path.exists() { Some(std::fs::read_to_string(&path).map_err(|e| EngineError::Io(e.to_string()))?) } else { None };
+        let text = learned_text(existing.as_deref(), rule).map_err(EngineError::Invalid)?;
+        let scope = hangar_core::spec::doc::Scope::Local { automation: automation_id.to_string() };
+        hangar_core::spec::Doc::parse(LEARNED_ID, hangar_core::spec::DocKind::Guideline, scope, path, &text)
+            .map_err(|e| EngineError::Invalid(format!("{LEARNED_FILE} would not load with it: {e}")))
+    }
+
+    /// A hash of `learned.md` as it is now (empty when there is none).
+    pub(crate) fn learned_hash(&self, automation_id: &str) -> String {
+        use sha2::Digest as _;
+        let text = self.learned_path(automation_id).ok().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+        if text.is_empty() {
+            return String::new();
+        }
+        sha2::Sha256::digest(&text).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     /// Append one checked rule to the automation's `learned.md`.
     async fn append_rule(&self, automation_id: &str, rule: &str) -> Result<String> {
         let path = self.learned_path(automation_id)?;
         let rel = self.layout().relative(&path);
         if !path.exists() {
-            let rule = core::check_rule(rule, "").map_err(EngineError::Invalid)?;
+            let text = learned_text(None, rule).map_err(EngineError::Invalid)?;
             let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
             std::fs::create_dir_all(&dir).map_err(|e| EngineError::Io(format!("{rel}: {e}")))?;
             // The folder Hangar just made must still be inside the automation.
@@ -458,7 +480,7 @@ impl Engine {
                     .create_new(true)
                     .open(&path)
                     .map_err(|e| EngineError::Io(format!("{rel}: {e}")))?;
-                f.write_all(format!("{LEARNED_HEADER}- {rule}\n").as_bytes()).map_err(|e| EngineError::Io(format!("{rel}: {e}")))?;
+                f.write_all(text.as_bytes()).map_err(|e| EngineError::Io(format!("{rel}: {e}")))?;
             }
             let reg = self.reload();
             if let Some(p) = reg.problems.iter().find(|p| p.file == rel) {
@@ -468,16 +490,7 @@ impl Engine {
             }
             return Ok(rel);
         }
-        self.edit_definition(
-            &path,
-            |text| {
-                let rule = core::check_rule(rule, text).map_err(EngineError::Invalid)?;
-                let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
-                Ok(format!("{text}{sep}- {rule}\n"))
-            },
-            "this rule",
-        )
-        .await
+        self.edit_definition(&path, |text| learned_text(Some(text), rule).map_err(EngineError::Invalid), "this rule").await
     }
 
     /// Reject a proposal; the reason is evidence for the next one.
@@ -609,6 +622,20 @@ impl Engine {
 }
 
 /// Proposals rejected in a row, newest first (pending ones do not count).
+/// The text of `learned.md` after adding `rule`: the header and the line for
+/// a new file, else the line appended. The one place both an accept and a
+/// check of a proposed rule build it (#14).
+pub(crate) fn learned_text(existing: Option<&str>, rule: &str) -> std::result::Result<String, String> {
+    match existing {
+        None => Ok(format!("{LEARNED_HEADER}- {}\n", core::check_rule(rule, "")?)),
+        Some(text) => {
+            let rule = core::check_rule(rule, text)?;
+            let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+            Ok(format!("{text}{sep}- {rule}\n"))
+        }
+    }
+}
+
 fn rejected_in_a_row(proposals: &[Proposal]) -> usize {
     proposals.iter().filter(|p| p.status != ProposalStatus::Pending).take_while(|p| p.status == ProposalStatus::Rejected).count()
 }

@@ -795,3 +795,39 @@ async fn evals_run_judge_and_become_the_baseline_through_the_api() {
     a.engine.reload();
     assert_eq!(a.get("/api/automations/vote").await["shadow"], json!([0, 3]));
 }
+
+#[tokio::test]
+async fn a_proposed_rule_is_checked_with_evals_through_the_api() {
+    let a = app();
+    write(a._home.path(), "automations/vote/evals/one.yaml", "inputs: {}\nexpect: { summary: { includes: [ok] } }\n");
+    let p = hangar_core::analyse::Proposal {
+        id: "p1".into(),
+        element: "automation:vote".into(),
+        facet: "guideline.text".into(),
+        file: "automations/vote/guidelines/learned.md".into(),
+        rule: "Name the checks you ran.".into(),
+        rationale: "r".into(),
+        expected: "e".into(),
+        evidence: vec![],
+        risk: hangar_core::analyse::Risk::Low,
+        status: hangar_core::analyse::ProposalStatus::Pending,
+        reason: None,
+        created_at: chrono::Utc::now(),
+        decided_at: None,
+        snooze_until: None,
+        accepted_at: None,
+    };
+    a.engine.store().save_proposal(p).await.expect("proposal");
+    let v = a.get("/api/proposals/p1/check").await;
+    assert_eq!((v["evals"].as_u64(), v["unavailable"].clone(), v["max_cost_usd"].as_f64()), (Some(1), Value::Null, Some(3.0)), "{v}");
+    a.exec.push_json(json!({ "summary": "ok" }));
+    a.exec.push_json(json!({ "summary": "ok" }));
+    let (s, set) = a.send("POST", "/api/proposals/p1/check", None).await;
+    assert_eq!(s, StatusCode::OK, "{set}");
+    let id = set["id"].as_str().expect("id").to_string();
+    let set = tokio::time::timeout(std::time::Duration::from_secs(10), a.engine.wait_for_evals(&id)).await.expect("in time").expect("set");
+    assert_eq!(set.results[0].verdict, Some(hangar_core::eval::Verdict::Same));
+    let v = a.get("/api/proposals/p1/check").await;
+    assert_eq!(v["latest"]["results"][0]["verdict"], "same", "{v}");
+    assert_eq!(a.send("POST", "/api/proposals/nope/check", None).await.0, StatusCode::NOT_FOUND);
+}

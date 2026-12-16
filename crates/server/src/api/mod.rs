@@ -89,6 +89,7 @@ pub fn routes() -> Router<Engine> {
         .route("/proposals/{id}/reject", post(proposals::reject))
         .route("/proposals/{id}/snooze", post(proposals::snooze))
         .route("/proposals/{id}/revert", post(proposals::revert))
+        .route("/proposals/{id}/check", get(proposals::check).post(proposals::start_check))
         .route("/automations/{id}/learning", get(proposals::learning))
         .route("/automations/{id}/spend", get(automations::spend))
         .route("/automations/{id}/evals", get(automations::evals))

@@ -453,6 +453,12 @@ pub struct EvalSet {
     pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
     /// When the owner made it the baseline.
     pub accepted_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// A check of a proposed rule (#14): the proposal and the rule as it was
+    /// checked. Such a set is never the latest, the baseline or `on_change`'s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
 }
 
 impl EvalSet {
@@ -473,6 +479,44 @@ pub struct EvalResult {
     pub observed: Observed,
     /// Why it did not run (refused file, routing, budget), when it did not.
     pub problem: Option<String>,
+    /// In a check of a proposed rule: the same eval run without the rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<Box<EvalResult>>,
+    /// In a check of a proposed rule: what the rule did to this eval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
+}
+
+crate::str_enum! {
+    /// What a proposed rule did to one eval (#14).
+    pub enum Verdict {
+        /// Passed or failed alike with and without it.
+        Same => "same",
+        /// Passes without it and fails with it (twice).
+        Breaks => "breaks",
+        /// Fails without it and passes with it (twice).
+        Fixes => "fixes",
+        /// The two runs disagreed, and the repeat agreed with the other arm.
+        Flaky => "flaky",
+    }
+}
+
+/// The verdict from the two arms, and a repeat of the arm that failed when
+/// they disagreed. `None` when either arm did not run.
+pub fn verdict(control: &EvalResult, candidate: &EvalResult, repeat: Option<&EvalResult>) -> Option<Verdict> {
+    let ran = |r: &EvalResult| r.run_id.is_some();
+    if !ran(control) || !ran(candidate) {
+        return None;
+    }
+    if control.passed == candidate.passed {
+        return Some(Verdict::Same);
+    }
+    let repeat = repeat.filter(|r| ran(r))?;
+    // The repeat is of the arm that failed: passing now means it was noise.
+    if repeat.passed {
+        return Some(Verdict::Flaky);
+    }
+    Some(if control.passed { Verdict::Breaks } else { Verdict::Fixes })
 }
 
 /// How a new result differs from the baseline's, line by line (`+`/`-`).
@@ -602,6 +646,29 @@ mod tests {
         let c = judge(&Expect { summary: Some(Patterns { includes: vec!["x".into()], ..Default::default() }), ..Expect::default() }, &long);
         assert!(c[1].seen.ends_with('…') && c[1].seen.chars().count() == 161);
         assert!(!found("/(/", "("), "an invalid pattern never matches");
+    }
+
+    #[test]
+    fn a_verdict_needs_both_arms_and_a_repeat_to_call_a_change() {
+        let r = |ran: bool, passed: bool| EvalResult {
+            name: "e".into(),
+            file_hash: String::new(),
+            run_id: ran.then(|| "r".to_string()),
+            passed,
+            checks: vec![],
+            observed: Observed::default(),
+            problem: None,
+            control: None,
+            verdict: None,
+        };
+        assert_eq!(verdict(&r(true, true), &r(true, true), None), Some(Verdict::Same));
+        assert_eq!(verdict(&r(true, false), &r(true, false), None), Some(Verdict::Same));
+        assert_eq!(verdict(&r(true, true), &r(true, false), Some(&r(true, false))), Some(Verdict::Breaks));
+        assert_eq!(verdict(&r(true, false), &r(true, true), Some(&r(true, false))), Some(Verdict::Fixes));
+        assert_eq!(verdict(&r(true, true), &r(true, false), Some(&r(true, true))), Some(Verdict::Flaky));
+        assert_eq!(verdict(&r(true, true), &r(true, false), None), None, "no repeat, no claim");
+        assert_eq!(verdict(&r(true, true), &r(true, false), Some(&r(false, false))), None, "a repeat that did not run");
+        assert_eq!(verdict(&r(false, false), &r(true, true), None), None, "an arm that did not run is never a fix");
     }
 
     #[test]

@@ -264,6 +264,12 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX eval_sets_automation ON eval_sets (automation_id, started_at);
     CREATE UNIQUE INDEX eval_sets_running ON eval_sets (automation_id) WHERE status = 'running';
     "#,
+    // 16: checking a proposed rule with evals (#14): the proposal, the rule as checked
+    r#"
+    ALTER TABLE eval_sets ADD COLUMN proposal TEXT;
+    ALTER TABLE eval_sets ADD COLUMN rule TEXT;
+    CREATE INDEX eval_sets_proposal ON eval_sets (proposal, started_at);
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

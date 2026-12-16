@@ -90,6 +90,8 @@ Every call to an AI tool goes through `Engine::metered` (`budget.rs`). It reserv
 - `trip()` records its signals in the result and holds nothing;
 - Retry and Re-run refuse it.
 
+A check of a proposed rule (#14, `check_proposal`) is a set with `proposal` and `rule` set. Each eval runs without the rule, then with it (`RunContext.candidate_rule`; `invoke` swaps in `candidate_learned`, built by `analyse::learned_text`, the accept's own code, so nothing is written and the shared registry is untouched). A disagreement is repeated once, and `eval::verdict` gives same, breaks, fixes or flaky. Before each eval the set checks that the proposal, its rule and `learned.md` are unchanged. Check sets are left out of `list_eval_sets` and the baseline (in SQL), and every set's end re-runs the `on_change` check.
+
 Sets live in `eval_sets`, where a unique index allows one `running` set per automation. `recover` interrupts a set left running.
 
 `eval_fingerprint` hashes everything the runs see. Engines built with `evals_on_change(true)` (`hangar serve`) run `evals: on_change` automations after a reload. Shadow mode is decided in ingest (`in_shadow`, counted by `Store::shadow_confirmed` from the owner's as-written approvals): an `auto` draft is saved `pending` with `shadow` set.

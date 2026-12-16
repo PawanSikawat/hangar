@@ -124,6 +124,37 @@ export async function renderInbox(host, params) {
     ))]);
   }
 
+  const VERDICT = { same: ["same", ""], breaks: ["breaks", "bad"], fixes: ["fixes", "ok"], flaky: ["flaky", "muted"] };
+  const resultPill = (r) => !r || !r.run_id ? pill("not run") : r.passed ? pill("passed", "ok") : pill("failed", "bad");
+
+  /** #14 verify: the automation's evals with the rule, beside the same evals without it. */
+  function checkCard(x, c, editing) {
+    const set = c.latest;
+    const go = btn(set ? "Check again" : "Check with evals", { cls: "sm", icon: "flask", data: { check: "1" }, disabled: !!c.unavailable || c.running });
+    if (!set) {
+      return card({ icon: "flask", title: "Checked with evals", aside: "not yet", id: "check-card", right: x.status === "pending" && !c.unavailable ? go : "",
+        body: html`<div class="pad muted">${c.unavailable ? c.unavailable : html`Hangar can run ${x.automation_id}'s ${c.evals} eval${c.evals === 1 ? "" : "s"} twice, without this rule and as if it were already in its guidelines, and show whether it breaks a case that passes today. ${c.capped ? `Up to $${c.max_cost_usd.toFixed(2)} (each eval twice, once more if the two disagree)` : "No cost cap on this tool"}; nothing is written and nothing they draft is acted on.`}</div>` });
+    }
+    if (c.running) {
+      return card({ icon: "flask", title: "Checked with evals", id: "check-card", right: btn("Running…", { cls: "sm", disabled: true }),
+        body: html`<div class="pad">${alert(`Checking: ${set.results.length} of ${c.evals} evals done.`, "Each runs without the rule, then with it, one at a time; nothing is written.", "info")}</div>` });
+    }
+    const n = (v) => set.results.filter((r) => r.verdict === v).length;
+    const breaks = set.results.filter((r) => r.verdict === "breaks");
+    const incomplete = set.status !== "done";
+    const parts = [n("breaks") ? `breaks ${n("breaks")}` : "", n("fixes") ? `fixes ${n("fixes")}` : "", n("flaky") ? `${n("flaky")} flaky` : "", incomplete ? "incomplete" : ""].filter(Boolean);
+    return card({
+      icon: "flask", title: "Checked with evals", id: "check-card",
+      aside: `${parts.join(", ") || "no change"}${set.cost_usd != null ? ` · $${set.cost_usd.toFixed(2)}` : ""}`,
+      right: x.status === "pending" && !c.unavailable ? go : "",
+      body: html`<div class="pad" id="check-edited">${alert("The rule changed after it was checked.", html`The results below are for “${set.rule}”, not ${editing ? "your edit" : "the rule as it is now"}.`, "warn")}</div>
+        ${incomplete ? html`<div class="pad">${alert("The check did not finish.", set.error ? `Not run: ${set.error}.` : "Check again for a full result.", "warn")}</div>` : ""}
+        ${breaks.map((b) => html`<div class="pad">${alert(`With this rule, ${b.name} fails: it passes without it.`, html`${b.checks.filter((k) => !k.ok).map((k) => `${k.what}: ${k.seen}. `)}${b.run_id ? lnk("Open the run", `#/runs/${b.run_id}`) : ""}`, "bad")}</div>`)}
+        ${tbl(["Eval", "With the rule", "Without", ""], set.results.map((r) => [html`<b>${r.name}</b>${r.problem ? html`<div class="sub2 muted">${r.problem}</div>` : ""}`, resultPill(r), resultPill(r.control), r.verdict ? html`<span class="${VERDICT[r.verdict][1]}">${VERDICT[r.verdict][0]}</span>` : ""]))}`,
+      note: "Each eval ran without the rule and with it, back to back, in this check; an eval whose two runs disagreed ran once more (flaky: the second run agreed). Checked against the rule as proposed; nothing was written.",
+    });
+  }
+
   /** A proposed change: one rule for an automation's own learned.md (#4). */
   function renderProposal(x, { editing = false } = {}) {
     shown = x;
@@ -141,9 +172,22 @@ export async function renderInbox(host, params) {
           ? html`<div class="pad"><div class="form one" style="padding:0"><div class="field"><label>Rule</label>${input(x.rule, { name: "rule" })}<span class="help">One line, at most 200 characters, plain words: no links, addresses or hosts.</span></div></div></div>`
           : html`<div class="pad"><div class="mono ev-diff"><div class="add">+ ${x.rule}</div></div></div>`,
         note: "Hangar adds this one line to the automation's own learned.md when you accept, and nothing changes until then. Shared guidelines are never changed this way." })}
+      <div id="check-slot"></div>
       ${x.rationale ? alert("Why:", x.rationale) : ""}
       ${x.expected ? alert("Expected:", x.expected) : ""}
       ${card({ icon: "inbox", title: "Your decisions it learned from", tag: x.evidence_signals.length, body: x.evidence_signals.length ? tbl(["Decision", "What you changed", "Draft"], evidenceRows(x)) : html`<div class="empty-line">None recorded.</div>`, note: "Only what you removed and what you approved are shown to the AI tool, never the drafts whole." })}`);
+    const slot = detail.querySelector("#check-slot");
+    api(`/proposals/${x.id}/check`).then((c) => {
+      if (shown !== x) return;
+      x.check = c;
+      slot.innerHTML = v(checkCard(x, c, editing));
+      slot.querySelector("[data-check]")?.addEventListener("click", () => startCheck(x, c));
+      const warn = slot.querySelector("#check-edited");
+      if (warn && c.latest) {
+        warn.hidden = c.latest.rule === x.rule;
+        detail.querySelector('input[name="rule"]')?.addEventListener("input", (e) => { warn.hidden = e.target.value.trim() === c.latest.rule; });
+      }
+    }).catch(() => {});
     if (!pending) return;
     detail.querySelector("[data-accept]").onclick = () => accept(x);
     detail.querySelector("[data-preject]").onclick = () => rejectProposal(x);
@@ -151,8 +195,26 @@ export async function renderInbox(host, params) {
     detail.querySelector("[data-pedit]")?.addEventListener("click", () => { renderProposal(x, { editing: true }); detail.querySelector('input[name="rule"]')?.focus(); });
   }
 
+  async function startCheck(x, c) {
+    const r = await dialog(`Check this rule with ${c.evals} eval${c.evals === 1 ? "" : "s"}?`, html`<p>Each eval runs <b>${x.automation_id}</b> twice, without the rule and with it, one at a time; once more if the two disagree. ${c.capped ? html`<b>Up to $${c.max_cost_usd.toFixed(2)}</b>.` : html`<b>No cost cap</b> on this tool.`}</p><ul class="plain"><li>Nothing is written: the rule is only in these runs' guidelines.</li><li>Drafts are checked, never acted on; connectors are read-only.</li></ul>`,
+      html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Check", { kind: "primary", icon: "flask", data: { act: "yes" } })}`, { icon: "flask" });
+    if (r?.act !== "yes") return;
+    try {
+      await post(`/proposals/${x.id}/check`);
+      toast("Checking the rule with evals", "ok");
+      renderProposal(x);
+    } catch (e) { toast(e.message, "bad"); }
+  }
+
   async function accept(x) {
     const rule = detail.querySelector('input[name="rule"]')?.value;
+    const set = x.check?.latest;
+    const breaks = set && set.rule === (rule ?? x.rule) ? set.results.filter((r) => r.verdict === "breaks").map((r) => r.name) : [];
+    if (breaks.length) {
+      const ok = await dialog("Accept a rule that breaks an eval?", html`<div>With this rule, <b>${breaks.join(", ")}</b> ${breaks.length === 1 ? "fails; it passes" : "fail; they pass"} without it. Accept writes the line to learned.md anyway; you can revert it from the Learning card.</div>`,
+        html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Accept anyway", { kind: "primary", data: { act: "yes" } })}`, { icon: "alert" });
+      if (ok?.act !== "yes") return;
+    }
     try {
       const res = await post(`/proposals/${x.id}/accept`, rule != null ? { rule } : {});
       toast(`Rule added · saved to ${res.file}`, "ok");
@@ -386,7 +448,7 @@ export async function renderInbox(host, params) {
   rowsEl.innerHTML = v(skelRows(4));
   await load(rowsEl, refresh, { what: "the inbox" });
   await showDetail();
-  const stop = onChange(["draft", "proposal"], async () => {
+  const stop = onChange(["draft", "proposal", "eval"], async () => {
     const editing = document.activeElement && detail.contains(document.activeElement);
     await refresh();
     if (!editing) await showDetail();

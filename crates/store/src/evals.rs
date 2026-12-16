@@ -12,7 +12,8 @@ use rusqlite::{OptionalExtension, Row, params};
 use crate::codec::{json, vocab};
 use crate::{Result, Store, StoreError};
 
-const COLUMNS: &str = "id, automation_id, status, actor, fingerprint, results, cost_usd, error, started_at, finished_at, accepted_at";
+const COLUMNS: &str =
+    "id, automation_id, status, actor, fingerprint, results, cost_usd, error, started_at, finished_at, accepted_at, proposal, rule";
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<EvalSet> {
     Ok(EvalSet {
@@ -27,6 +28,8 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<EvalSet> {
         started_at: r.get("started_at")?,
         finished_at: r.get("finished_at")?,
         accepted_at: r.get("accepted_at")?,
+        proposal: r.get("proposal")?,
+        rule: r.get("rule")?,
     })
 }
 
@@ -36,9 +39,9 @@ impl Store {
         self.call(move |c| {
             let n = c.execute(
                 &format!(
-                    "INSERT OR IGNORE INTO eval_sets ({COLUMNS}) VALUES (?1, ?2, 'running', ?3, ?4, '[]', NULL, NULL, ?5, NULL, NULL)"
+                    "INSERT OR IGNORE INTO eval_sets ({COLUMNS}) VALUES (?1, ?2, 'running', ?3, ?4, '[]', NULL, NULL, ?5, NULL, NULL, ?6, ?7)"
                 ),
-                params![set.id, set.automation_id, set.actor, set.fingerprint, set.started_at],
+                params![set.id, set.automation_id, set.actor, set.fingerprint, set.started_at, set.proposal, set.rule],
             )?;
             Ok(n == 1)
         })
@@ -77,13 +80,37 @@ impl Store {
         .await
     }
 
-    /// An automation's sets, newest first.
+    /// An automation's own sets, newest first (never a check of a proposed rule).
     pub async fn list_eval_sets(&self, automation_id: &str, limit: usize) -> Result<Vec<EvalSet>> {
         let id = automation_id.to_string();
         self.call(move |c| {
-            let mut st =
-                c.prepare(&format!("SELECT {COLUMNS} FROM eval_sets WHERE automation_id = ? ORDER BY started_at DESC, id DESC LIMIT ?"))?;
+            let mut st = c.prepare(&format!(
+                "SELECT {COLUMNS} FROM eval_sets WHERE automation_id = ? AND proposal IS NULL ORDER BY started_at DESC, id DESC LIMIT ?"
+            ))?;
             let rows = st.query_map(params![id, limit as i64], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Whether any set of the automation runs now, a check of a proposed rule
+    /// included (they share the one-at-a-time lock).
+    pub async fn eval_set_running(&self, automation_id: &str) -> Result<bool> {
+        let id = automation_id.to_string();
+        self.call(move |c| {
+            let n: i64 =
+                c.query_row("SELECT COUNT(*) FROM eval_sets WHERE automation_id = ? AND status = 'running'", [&id], |r| r.get(0))?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    /// The checks of one proposed rule (#14), newest first.
+    pub async fn proposal_eval_sets(&self, proposal: &str) -> Result<Vec<EvalSet>> {
+        let id = proposal.to_string();
+        self.call(move |c| {
+            let mut st = c.prepare(&format!("SELECT {COLUMNS} FROM eval_sets WHERE proposal = ? ORDER BY started_at DESC, id DESC"))?;
+            let rows = st.query_map([&id], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })
         .await
@@ -94,7 +121,7 @@ impl Store {
         let id = automation_id.to_string();
         self.call(move |c| {
             Ok(c.query_row(
-                &format!("SELECT {COLUMNS} FROM eval_sets WHERE automation_id = ? AND accepted_at IS NOT NULL ORDER BY accepted_at DESC, id DESC LIMIT 1"),
+                &format!("SELECT {COLUMNS} FROM eval_sets WHERE automation_id = ? AND accepted_at IS NOT NULL AND proposal IS NULL ORDER BY accepted_at DESC, id DESC LIMIT 1"),
                 [&id],
                 from_row,
             )
@@ -109,7 +136,7 @@ impl Store {
         let id = id.to_string();
         self.call(move |c| {
             let n = c.execute(
-                "UPDATE eval_sets SET accepted_at = ?2 WHERE id = ?1 AND status IN ('done', 'stopped')",
+                "UPDATE eval_sets SET accepted_at = ?2 WHERE id = ?1 AND status IN ('done', 'stopped') AND proposal IS NULL",
                 params![id, Utc::now()],
             )?;
             Ok(n == 1)
@@ -168,6 +195,8 @@ mod tests {
             started_at: Utc::now(),
             finished_at: None,
             accepted_at: None,
+            proposal: None,
+            rule: None,
         }
     }
 
@@ -187,6 +216,8 @@ mod tests {
             checks: vec![],
             observed: Observed::default(),
             problem: None,
+            control: None,
+            verdict: None,
         };
         assert!(s.update_eval_set("a", SetStatus::Running, vec![r.clone()], None, None).await.expect("progress"));
         assert_eq!(s.get_eval_set("a").await.expect("get").results.len(), 1);
@@ -203,5 +234,14 @@ mod tests {
         assert!(!s.accept_eval_set("d").await.expect("accept"), "an interrupted set is never the baseline");
         assert_eq!(s.list_eval_sets("vote", 10).await.expect("list").iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["d", "a"]);
         assert!(s.get_eval_set("zz").await.is_err());
+        // A check of a proposed rule: never listed as the automation's own, never the baseline.
+        let check = EvalSet { proposal: Some("p1".into()), rule: Some("Say what you ran.".into()), ..set("e", "vote") };
+        assert!(s.start_eval_set(check).await.expect("start"));
+        assert!(s.update_eval_set("e", SetStatus::Done, vec![], None, None).await.expect("finish"));
+        assert!(!s.accept_eval_set("e").await.expect("accept"));
+        assert!(s.list_eval_sets("vote", 10).await.expect("list").iter().all(|x| x.id != "e"));
+        assert!(s.baseline_eval_set("vote").await.expect("baseline").is_some_and(|b| b.id == "a"));
+        let checks = s.proposal_eval_sets("p1").await.expect("checks");
+        assert_eq!((checks.len(), checks[0].rule.as_deref()), (1, Some("Say what you ran.")));
     }
 }

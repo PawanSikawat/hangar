@@ -93,3 +93,13 @@ pub async fn learn(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult
         None => Ok(Json(None)),
     }
 }
+
+/// A proposal's "Checked with evals" card (#14).
+pub async fn check(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::evals::CheckView> {
+    Ok(Json(e.proposal_check(&id).await?))
+}
+
+/// Check a waiting rule with the automation's evals, without and with it.
+pub async fn start_check(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_core::eval::EvalSet> {
+    Ok(Json(e.check_proposal(&id, "me").await?))
+}

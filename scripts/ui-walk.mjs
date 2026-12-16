@@ -227,6 +227,30 @@ await step("inbox-proposal", async () => {
   await expect(() => b.eval("document.body.textContent.includes('Your decisions it learned from') && document.querySelector('.ev-diff .add')?.textContent.includes('Name the checks you ran')"), "the one rule and the decisions behind it");
   await shoot("inbox-proposal");
 });
+// Checking the rule with the vote's evals (#14): without it and with it.
+await step("inbox-proposal-check", async () => {
+  await expect(() => b.eval("document.getElementById('check-card')?.textContent.includes('Check with evals') && document.getElementById('check-card').textContent.includes('Up to $30.00')"), "the check, with what it can cost");
+  await b.eval("document.getElementById('check-card').scrollIntoView()");
+  await shoot("inbox-proposal-check");
+});
+await step("inbox-proposal-checked", async () => {
+  await b.click("[data-check]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('twice, without the rule and with it')");
+  await b.click('.dialog [data-act="yes"]');
+  await b.until("document.getElementById('check-card')?.textContent.includes('no change')", 30000);
+  await expect(() => b.eval("document.querySelectorAll('#check-card tr').length === 3 && document.getElementById('check-card').textContent.includes('With the rule')"), "each eval with and without the rule");
+  await b.eval("document.getElementById('check-card').scrollIntoView()");
+  await shoot("inbox-proposal-checked");
+  const runs = await b.eval("[...document.querySelectorAll('#check-card a')].length");
+  if (runs) throw new Error("no change: nothing to open");
+});
+await step("runs-eval-with-rule", async () => {
+  const set = (await api("GET", `/proposals/${await proposalId()}/check`)).latest;
+  await go(`#/runs/${set.results[0].run_id}`);
+  await expect(() => b.eval("document.body.textContent.includes('An eval run with a proposed rule.') && document.body.textContent.includes('Name the checks you ran')"), "the rule it carried");
+  await shoot("runs-eval-with-rule");
+  await go(`#/inbox/${await proposalId()}`);
+});
 await step("inbox-proposal-reject", async () => {
   await b.click("[data-preject]");
   await b.until("document.querySelector('.dialog')");

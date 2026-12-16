@@ -180,6 +180,22 @@ pub struct SetSummary {
     pub actor: String,
 }
 
+/// A proposal's "Checked with evals" card (#14).
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckView {
+    /// The latest check of this proposal.
+    pub latest: Option<EvalSet>,
+    pub running: bool,
+    /// Why it cannot be checked now, when it cannot.
+    pub unavailable: Option<String>,
+    /// The automation's evals that load.
+    pub evals: usize,
+    pub cap_usd: f64,
+    pub capped: bool,
+    /// Each eval twice, and once more when the two disagree.
+    pub max_cost_usd: Option<f64>,
+}
+
 impl Engine {
     /// A content hash of everything an automation's runs see: its own files
     /// (not its evals), what it links, the home's settings, connectors and
@@ -269,7 +285,7 @@ impl Engine {
         Ok(EvalsView {
             evals,
             changed: latest.as_ref().is_some_and(|l| l.fingerprint != fingerprint),
-            running: latest.as_ref().is_some_and(|l| l.status == SetStatus::Running),
+            running: self.inner.store.eval_set_running(automation_id).await?,
             history: sets
                 .iter()
                 .map(|s| SetSummary {
@@ -329,6 +345,8 @@ impl Engine {
             started_at: Utc::now(),
             finished_at: None,
             accepted_at: None,
+            proposal: None,
+            rule: None,
         };
         if !self.inner.store.start_eval_set(set.clone()).await? {
             return Err(EngineError::Conflict(format!("{automation_id}'s evals are already running")));
@@ -354,6 +372,8 @@ impl Engine {
                 checks: vec![],
                 observed: Observed::default(),
                 problem: Some(problem),
+                control: None,
+                verdict: None,
             };
             if let Some(why) = &stopped {
                 results.push(not_run(format!("not run: {why}")));
@@ -366,7 +386,7 @@ impl Engine {
                     continue;
                 }
             };
-            let result = match self.run_one_eval(automation_id, set_id, &f, &spec).await {
+            let result = match self.run_one_eval(automation_id, set_id, &f, &spec, None).await {
                 Ok(r) => r,
                 Err(EngineError::Conflict(why)) => {
                     // Held or over a budget: this and every later eval are not run.
@@ -397,10 +417,19 @@ impl Engine {
             self.notify(&format!("Evals failed: {automation_id}"), &format!("{failed} of {} evals failed after a change.", results.len()));
         }
         self.inner.bus.publish("eval", Some(automation_id));
+        // A change that waited for this set to end is not lost.
+        self.evals_in_background();
     }
 
     /// Run one eval and judge it.
-    async fn run_one_eval(&self, automation_id: &str, set_id: &str, f: &EvalFile, spec: &EvalSpec) -> Result<EvalResult> {
+    async fn run_one_eval(
+        &self,
+        automation_id: &str,
+        set_id: &str,
+        f: &EvalFile,
+        spec: &EvalSpec,
+        rule: Option<&str>,
+    ) -> Result<EvalResult> {
         let reg = self.registry();
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::Conflict(format!("{automation_id} no longer exists")))?;
         let base = EvalResult {
@@ -411,6 +440,8 @@ impl Engine {
             checks: vec![],
             observed: Observed::default(),
             problem: None,
+            control: None,
+            verdict: None,
         };
         if let Some(why) = spec.event.as_ref().and_then(|e| routing_problem(&a.spec, e)) {
             return Ok(EvalResult { problem: Some(why), ..base });
@@ -422,11 +453,163 @@ impl Engine {
         req.title = title_of(&a.spec, spec);
         req.actor = "eval".into();
         req.context.max_budget_usd = Some(cap);
+        req.context.candidate_rule = rule.map(String::from);
         let run = self.start_run_in(automation_id, req, Some(set_id.to_string())).await?;
         let run = self.wait_for(&run.id).await?;
         let observed = self.observed(&run);
         let checks = core::judge(&spec.expect, &observed);
         Ok(EvalResult { run_id: Some(run.id), passed: checks.iter().all(|c| c.ok), checks, observed, ..base })
+    }
+
+    /// Why a proposed rule cannot be checked now, if it cannot (#14).
+    async fn check_refusal(&self, p: &hangar_core::analyse::Proposal) -> Option<String> {
+        if p.status != hangar_core::analyse::ProposalStatus::Pending {
+            return Some(format!("only a waiting proposal can be checked; this one is {}", p.status));
+        }
+        let automation = p.element.strip_prefix("automation:").unwrap_or(&p.element);
+        if let Err(e) = self.candidate_learned(automation, &p.rule) {
+            return Some(format!("an accept would be refused: {e}"));
+        }
+        if !eval_files(&self.registry(), automation).iter().any(|f| f.spec.is_ok()) {
+            return Some(format!("{automation} has no evals to check it with: add files to automations/{automation}/{}/", core::EVALS_DIR));
+        }
+        None
+    }
+
+    /// What a proposal's "Checked with evals" card shows.
+    pub async fn proposal_check(&self, proposal_id: &str) -> Result<CheckView> {
+        let p = self.inner.store.get_proposal(proposal_id).await?;
+        let automation = p.element.strip_prefix("automation:").unwrap_or(&p.element).to_string();
+        let reg = self.registry();
+        let n = eval_files(&reg, &automation).iter().filter(|f| f.spec.is_ok()).count();
+        let (cap, capped) = self.eval_cap(&reg, &automation);
+        let latest = self.inner.store.proposal_eval_sets(proposal_id).await?.into_iter().next();
+        Ok(CheckView {
+            running: latest.as_ref().is_some_and(|s| s.status == SetStatus::Running),
+            latest,
+            unavailable: self.check_refusal(&p).await,
+            evals: n,
+            cap_usd: cap,
+            capped,
+            max_cost_usd: capped.then_some(cap * n as f64 * 3.0),
+        })
+    }
+
+    /// Check a waiting proposed rule with the automation's evals: each eval
+    /// runs without the rule and with it, back to back (#14). Only when the
+    /// owner asks: the rule never steers a run before they have read it.
+    pub async fn check_proposal(&self, proposal_id: &str, actor: &str) -> Result<EvalSet> {
+        let p = self.inner.store.get_proposal(proposal_id).await?;
+        if let Some(why) = self.check_refusal(&p).await {
+            return Err(if p.status == hangar_core::analyse::ProposalStatus::Pending {
+                EngineError::Invalid(why)
+            } else {
+                EngineError::Conflict(why)
+            });
+        }
+        let automation = p.element.strip_prefix("automation:").unwrap_or(&p.element).to_string();
+        self.refuse_if_held(&automation).await?;
+        if let Some(r) = self.over_budget(Some(&automation)).await {
+            return Err(EngineError::Conflict(r.message));
+        }
+        let set = EvalSet {
+            id: new_id(),
+            automation_id: automation.clone(),
+            status: SetStatus::Running,
+            actor: actor.to_string(),
+            fingerprint: format!("{}+{}", self.eval_fingerprint(&automation).await?, &sha256(p.rule.as_bytes())[..16]),
+            results: vec![],
+            cost_usd: None,
+            error: None,
+            started_at: Utc::now(),
+            finished_at: None,
+            accepted_at: None,
+            proposal: Some(p.id.clone()),
+            rule: Some(p.rule.clone()),
+        };
+        if !self.inner.store.start_eval_set(set.clone()).await? {
+            return Err(EngineError::Conflict(format!("{automation}'s evals are already running")));
+        }
+        self.audit(actor, "proposal.check_started", format!("proposal:{}", p.id), json!({ "set": set.id, "rule": p.rule })).await;
+        self.inner.bus.publish("proposal", Some(&p.id));
+        let files: Vec<EvalFile> = eval_files(&self.registry(), &automation).into_iter().filter(|f| f.spec.is_ok()).collect();
+        let base = self.learned_hash(&automation);
+        let engine = self.clone();
+        let (id, rule) = (set.id.clone(), p.rule.clone());
+        tokio::spawn(async move { engine.run_check_set(&automation, &id, &p.id, &rule, &base, files).await });
+        Ok(set)
+    }
+
+    async fn run_check_set(&self, automation_id: &str, set_id: &str, proposal_id: &str, rule: &str, base: &str, files: Vec<EvalFile>) {
+        let mut results: Vec<EvalResult> = Vec::new();
+        let mut stopped: Option<String> = None;
+        for f in files {
+            let Ok(spec) = f.spec.clone() else { continue };
+            let not_run = |why: &str| EvalResult {
+                name: f.name.clone(),
+                file_hash: f.hash.clone(),
+                run_id: None,
+                passed: false,
+                checks: vec![],
+                observed: Observed::default(),
+                problem: Some(format!("not run: {why}")),
+                control: None,
+                verdict: None,
+            };
+            if stopped.is_none() {
+                // The rule checked must stay the rule proposed, on the file as it was.
+                let unchanged = self
+                    .inner
+                    .store
+                    .get_proposal(proposal_id)
+                    .await
+                    .is_ok_and(|p| p.status == hangar_core::analyse::ProposalStatus::Pending && p.rule == rule)
+                    && self.learned_hash(automation_id) == base;
+                if !unchanged {
+                    stopped = Some("the proposal or learned.md changed while it ran".into());
+                }
+            }
+            if let Some(why) = &stopped {
+                results.push(not_run(why));
+                continue;
+            }
+            let outcome = async {
+                let control = self.run_one_eval(automation_id, set_id, &f, &spec, None).await?;
+                let candidate = self.run_one_eval(automation_id, set_id, &f, &spec, Some(rule)).await?;
+                let repeat = match (control.run_id.is_some() && candidate.run_id.is_some(), control.passed, candidate.passed) {
+                    (true, true, false) => Some(self.run_one_eval(automation_id, set_id, &f, &spec, Some(rule)).await?),
+                    (true, false, true) => Some(self.run_one_eval(automation_id, set_id, &f, &spec, None).await?),
+                    _ => None,
+                };
+                let verdict = core::verdict(&control, &candidate, repeat.as_ref());
+                Ok::<EvalResult, EngineError>(EvalResult { control: Some(Box::new(control)), verdict, ..candidate })
+            }
+            .await;
+            match outcome {
+                Ok(r) => results.push(r),
+                Err(EngineError::Conflict(why)) => {
+                    stopped = Some(why.clone());
+                    results.push(not_run(&why));
+                }
+                Err(e) => results.push(not_run(&e.to_string())),
+            }
+            let _ = self.inner.store.update_eval_set(set_id, SetStatus::Running, results.clone(), cost(&results), None).await;
+            self.inner.bus.publish("proposal", Some(proposal_id));
+        }
+        let status = if stopped.is_some() { SetStatus::Stopped } else { SetStatus::Done };
+        let count = |v: core::Verdict| results.iter().filter(|r| r.verdict == Some(v)).count();
+        let (breaks, fixes, flaky) = (count(core::Verdict::Breaks), count(core::Verdict::Fixes), count(core::Verdict::Flaky));
+        let _ = self.inner.store.update_eval_set(set_id, status, results.clone(), cost(&results), stopped).await;
+        self.audit(
+            "hangar",
+            "proposal.checked",
+            format!("proposal:{proposal_id}"),
+            json!({ "set": set_id, "status": status, "breaks": breaks, "fixes": fixes, "flaky": flaky }),
+        )
+        .await;
+        self.inner.bus.publish("proposal", Some(proposal_id));
+        self.inner.bus.publish("eval", Some(automation_id));
+        self.evals_in_background();
     }
 
     /// Wait until a run has ended.

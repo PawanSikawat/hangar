@@ -126,6 +126,10 @@ pub struct RunContext {
     pub note: Option<String>,
     /// A cost cap for this run only (Claude Code).
     pub max_budget_usd: Option<f64>,
+    /// An eval run checking a proposed rule (#14): the rule, shown in this
+    /// run's guidelines as if accepted. Never set on a real run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_rule: Option<String>,
 }
 
 /// What Hangar did with one event from an event source.

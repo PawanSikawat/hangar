@@ -422,10 +422,17 @@ await scenario(14, "Evals and shadow mode: real runs judged, nothing acted on; a
   const runId = latest.results[0].run_id;
   const run = await s.get(`/runs/${runId}`);
   check(run.eval === latest.id && (await s.api("POST", `/runs/${runId}/retry`)).status === 409, "an eval run is marked, and never retried");
-  const started = await s.api("POST", "/automations/release-vote/evals/run", {});
-  check(started.status === 200, "a set starts from the API", `${started.status} ${JSON.stringify(started.json)}`);
-  check((await s.api("POST", "/automations/release-vote/evals/run", {})).status === 409, "one set at a time");
-  await s.until(async () => (await s.get("/automations/release-vote/evals")).running === false, 30000, "the set to finish");
+  // The demo's proposed rule (#14), checked with the vote's evals: without it and with it.
+  const [p] = await s.get("/proposals?status=pending");
+  const learned = join(demoDir, p.file);
+  const started = await s.api("POST", `/proposals/${p.id}/check`);
+  check(started.status === 200 && started.json.rule === p.rule, "a check of the proposed rule starts", `${started.status} ${JSON.stringify(started.json).slice(0, 200)}`);
+  check((await s.api("POST", "/automations/release-vote/evals/run", {})).status === 409, "one set at a time, checks included");
+  await s.until(async () => (await s.get(`/proposals/${p.id}/check`)).running === false, 60000, "the check to finish");
+  const checked = (await s.get(`/proposals/${p.id}/check`)).latest;
+  check(checked.status === "done" && checked.results.every((r) => r.verdict === "same" && r.control?.run_id), "each eval ran without and with the rule; the fake does not change", JSON.stringify(checked.results.map((r) => r.verdict)));
+  check(!existsSync(learned), "nothing written while checking");
+  check((await s.get("/automations/release-vote/evals")).latest.proposal === undefined, "a check is never the automation's latest set");
   // Shadow mode on lumen-discuss.
   const shadow = (await s.get("/drafts?limit=1000")).filter((d) => d.shadow);
   check(shadow.length === 1 && shadow[0].policy === "auto" && shadow[0].status === "pending", "its auto reply waits, labelled shadow", JSON.stringify(shadow.map((d) => [d.policy, d.status])));

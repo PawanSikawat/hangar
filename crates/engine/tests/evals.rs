@@ -418,3 +418,144 @@ async fn a_serving_engine_runs_on_change_evals_after_a_reload() {
     assert_eq!(sets.len(), 1);
     assert_eq!(finished(&on, &sets[0].id).await.actor, "hangar");
 }
+
+const RULE: &str = "Name the checks you ran, then the vote.";
+
+async fn proposal(e: &Engine, rule: &str) -> String {
+    let p = hangar_core::analyse::Proposal {
+        id: hangar_core::model::new_id(),
+        element: "automation:vote".into(),
+        facet: "guideline.text".into(),
+        file: "automations/vote/guidelines/learned.md".into(),
+        rule: rule.into(),
+        rationale: "r".into(),
+        expected: "e".into(),
+        evidence: vec![],
+        risk: hangar_core::analyse::Risk::Low,
+        status: hangar_core::analyse::ProposalStatus::Pending,
+        reason: None,
+        created_at: chrono::Utc::now(),
+        decided_at: None,
+        snooze_until: None,
+        accepted_at: None,
+    };
+    let id = p.id.clone();
+    e.store().save_proposal(p).await.expect("saved");
+    id
+}
+
+#[tokio::test]
+async fn a_proposed_rule_is_checked_without_and_with_it_and_nothing_is_written() {
+    use hangar_core::eval::Verdict;
+    let h = harness(|r| {
+        write(r, "automations/vote/evals/a.yaml", "inputs: {}\nexpect: { summary: { includes: [ok] } }\n");
+        write(r, "automations/vote/evals/b.yaml", "inputs: {}\nexpect: { summary: { includes: [ok] } }\n");
+        write(r, "automations/vote/evals/c.yaml", "inputs: {}\nexpect: { summary: { includes: [ok] } }\n");
+        write(r, "automations/vote/guidelines/tone.md", "# Tone\n\nPlain words.\n");
+    });
+    let e = &h.engine;
+    let learned = h.home.path().join("automations/vote/guidelines/learned.md");
+    let pid = proposal(e, RULE).await;
+    let view = e.proposal_check(&pid).await.expect("view");
+    assert!(view.unavailable.is_none() && view.latest.is_none() && view.evals == 3);
+    assert_eq!(view.max_cost_usd, Some(9.0), "each eval twice, once more on a disagreement");
+    let ok = || json!({ "summary": "ok" });
+    let bad = || json!({ "summary": "nope" });
+    // a: passes without, fails with, fails again: breaks.
+    // b: passes without, fails with, passes on the repeat: flaky.
+    // c: fails without, passes with, fails again without: fixes.
+    for answer in [ok(), bad(), bad(), ok(), bad(), ok(), bad(), ok(), bad()] {
+        h.exec.push_json(answer);
+    }
+    let set = finished(e, &e.check_proposal(&pid, "me").await.expect("starts").id).await;
+    assert_eq!(set.status, SetStatus::Done);
+    assert_eq!(set.rule.as_deref(), Some(RULE));
+    let verdicts: Vec<_> = set.results.iter().map(|r| (r.name.as_str(), r.verdict)).collect();
+    assert_eq!(verdicts, [("a", Some(Verdict::Breaks)), ("b", Some(Verdict::Flaky)), ("c", Some(Verdict::Fixes))]);
+    assert!(set.results[0].control.as_ref().is_some_and(|c| c.passed) && !set.results[0].passed);
+    // The prompts: the rule only in the "with" runs, where an accept would put it; no file written.
+    let reqs = h.exec.requests();
+    let with: Vec<bool> = reqs.iter().map(|r| r.system_prompt.contains(&format!("- {RULE}"))).collect();
+    assert_eq!(with, [false, true, true, false, true, true, false, true, false], "a repeat is of the arm that failed");
+    let sys = &reqs[1].system_prompt;
+    let (learned_at, tone_at) = (sys.find("### Learned from your decisions").expect("learned"), sys.find("### Tone").expect("tone"));
+    assert!(learned_at < tone_at, "sorted among the local guidelines like the real file: {sys}");
+    assert!(!learned.exists(), "nothing written");
+    // The check is apart from the automation's own evals, and never its baseline.
+    let ev = e.evals_view("vote").await.expect("view");
+    assert!(ev.latest.is_none() && ev.history.is_empty() && !ev.running);
+    assert!(matches!(e.accept_evals(&set.id, "me").await, Err(EngineError::Conflict(_))));
+    assert_eq!(e.proposal_check(&pid).await.expect("view").latest.map(|s| s.id), Some(set.id.clone()));
+    // A real run now never sees the rule.
+    h.exec.push_json(ok());
+    let run = settle(e, &e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts").id).await;
+    assert!(run.context.candidate_rule.is_none());
+    assert!(!h.exec.requests().last().expect("request").system_prompt.contains(RULE));
+    let audit = e.store().list_audit(Default::default()).await.expect("audit");
+    assert!(audit.iter().any(|a| a.action == "proposal.checked" && a.detail["breaks"] == 1 && a.detail["flaky"] == 1));
+    assert!(sent(&h.notes).is_empty(), "a check never notifies");
+}
+
+#[tokio::test]
+async fn a_check_is_refused_when_an_accept_would_be_and_stops_when_the_rule_changes() {
+    let h = harness(|r| write(r, "automations/vote/evals/a.yaml", "inputs: {}\n"));
+    let e = &h.engine;
+    // Already in learned.md: an accept would be stale, so is a check.
+    write(h.home.path(), "automations/vote/guidelines/learned.md", &format!("# Learned\n\n- {RULE}\n"));
+    e.reload();
+    let dup = proposal(e, RULE).await;
+    assert!(e.proposal_check(&dup).await.expect("view").unavailable.is_some_and(|u| u.contains("an accept would be refused")));
+    assert!(matches!(e.check_proposal(&dup, "me").await, Err(EngineError::Invalid(_))));
+    // Decided proposals are not checked.
+    let other = proposal(e, "Keep the vote to five lines.").await;
+    e.reject_proposal(&other, None).await.expect("rejected");
+    assert!(matches!(e.check_proposal(&other, "me").await, Err(EngineError::Conflict(_))));
+    // The rule edited before the check gets to it: nothing runs.
+    let p = proposal(e, "Say what you checked first.").await;
+    e.reject_proposal(&dup, None).await.expect("out of the way");
+    let set = e.check_proposal(&p, "me").await.expect("starts");
+    assert!(e.store().set_proposal_rule(&p, "Say what you checked, then vote.").await.expect("edited"));
+    let set = finished(e, &set.id).await;
+    assert_eq!(set.status, SetStatus::Stopped);
+    assert!(set.results[0].problem.as_deref().is_some_and(|x| x.contains("changed while it ran")) && set.results[0].verdict.is_none());
+    assert!(h.exec.requests().is_empty(), "nothing ran");
+    // No evals at all.
+    std::fs::remove_dir_all(h.home.path().join("automations/vote/evals")).expect("rm");
+    assert!(e.proposal_check(&p).await.expect("view").unavailable.is_some_and(|u| u.contains("no evals")));
+}
+
+#[tokio::test]
+async fn a_change_that_waited_for_a_check_runs_its_evals_after() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(r, "automations/vote/automation.yaml", "name: Vote\nevals: on_change\n");
+    write(r, "automations/vote/evals/a.yaml", "inputs: {}\n");
+    let exec = ScriptedExecutor::new();
+    for _ in 0..4 {
+        exec.push_json(json!({ "summary": "s" }));
+    }
+    let e = Engine::builder(r)
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .evals_on_change(true)
+        .build()
+        .expect("engine");
+    let pid = proposal(&e, RULE).await;
+    let check = e.check_proposal(&pid, "me").await.expect("starts");
+    // The change arrives while the check holds the lock: its set cannot start yet.
+    e.evals_on_change().await;
+    assert!(e.store().list_eval_sets("vote", 5).await.expect("sets").is_empty());
+    finished(&e, &check.id).await;
+    let mut sets = vec![];
+    for _ in 0..300 {
+        sets = e.store().list_eval_sets("vote", 5).await.expect("sets");
+        if !sets.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(sets.len(), 1, "run once the check ended");
+    finished(&e, &sets[0].id).await;
+}

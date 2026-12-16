@@ -188,6 +188,12 @@ One loop for every kind of definition: **observe → diagnose → propose → ve
 
 Self-healing is the fast path, triggered by failures, and deterministic where possible (one-click grants, refresh). Self-evolving is the slow path, from your accumulated preferences.
 
+Landed so far:
+- **Slice 1:** observe → propose → approve → apply for `guideline.text` (#4).
+- **Slice 2:** measure; a worse rule is flagged and Revert is suggested.
+- **Slice 3: verify.** The owner can check a waiting rule with the automation's evals (#3). Each eval runs without and with the rule in one set, with one repeat on a disagreement. The rule is rendered by the accept's own code and never written.
+- **Next:** facets beyond guideline wording (schedules, models, sources) and the failure-triggered self-healing path.
+
 ### Knowledge as an incremental, versioned graph (#15)
 
 - **Packs become graphs:** sources → documents → sections and chunks → entities and derived facts.

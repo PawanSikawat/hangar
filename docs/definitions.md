@@ -458,6 +458,13 @@ Drafts from a flagged case, or from a run that showed signs of prompt injection,
 - **Accept** it, or edit the rule first.
 - **Reject** it, with a reason. The next proposal is told your reason.
 - **Snooze** it for a week.
+- **Check with evals** first, when the automation has evals.
+  - Each eval runs twice, without the rule and as if it were already in its guidelines (built by the same code as an accept, in the same place). If the two disagree, the one that failed runs once more.
+  - The proposal then shows each eval with and without the rule. An eval is marked **breaks** (passes without it, fails with it), **fixes**, **flaky** (the repeat agreed with the other run) or **same**.
+  - Nothing is written, nothing they draft is acted on, and it costs what those eval runs cost (shown first, "up to $N").
+  - A check runs only when you ask, never on its own. It stops if the rule or `learned.md` changes while it runs.
+  - It is never the automation's own latest set or baseline.
+  - Accepting a rule that breaks an eval asks first.
 
 **Where an accepted rule goes.** Hangar appends it as one line to the automation's own `guidelines/learned.md`. Local guidelines are always attached, so the next runs read it. Shared guidelines in `guidelines/` are never changed this way. The file is yours: edit or delete any line.
 

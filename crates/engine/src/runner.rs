@@ -358,7 +358,24 @@ impl Engine {
     /// Build the request and call the executor.
     async fn invoke(&self, run: &Run, cancel: CancellationToken) -> std::result::Result<(ExecOutput, RunDir), ExecError> {
         let reg = self.registry();
-        let r = reg.resolve(&run.automation_id).ok_or_else(|| ExecError::Failed("the automation no longer exists".into()))?;
+        let mut r = reg.resolve(&run.automation_id).ok_or_else(|| ExecError::Failed("the automation no longer exists".into()))?;
+        // A check of a proposed rule (#14): this run's guidelines are what an
+        // accept would leave, in the same place; nothing is written and the
+        // shared registry is untouched. Only ever on an eval run.
+        let candidate = match (&run.context.candidate_rule, run.is_eval()) {
+            (Some(rule), true) => Some(
+                self.candidate_learned(&run.automation_id, rule)
+                    .map_err(|e| ExecError::Failed(format!("cannot check the proposed rule: {e}")))?,
+            ),
+            _ => None,
+        };
+        if let Some(doc) = &candidate {
+            let locals = &r.automation.local_guidelines;
+            let mut mine: std::collections::BTreeMap<&str, &hangar_core::spec::Doc> = locals.iter().map(|(k, d)| (k.as_str(), d)).collect();
+            mine.insert(crate::analyse::LEARNED_ID, doc);
+            let globals: Vec<&hangar_core::spec::Doc> = r.guidelines.iter().copied().filter(|d| !locals.contains_key(&d.id)).collect();
+            r.guidelines = mine.into_values().chain(globals).collect();
+        }
         let spec = &r.automation.spec;
         let mut exec_spec = reg.settings.complete(&run_with(&r.executor, run.agent, run.model.clone()));
         if let (ExecutorSpec::Claude { max_budget_usd, .. }, Some(cap)) = (&mut exec_spec, run.context.max_budget_usd) {
