@@ -1,0 +1,268 @@
+//! Who may act as the owner (#10): browser sessions.
+//!
+//! Reaching `127.0.0.1` is not enough to use Hangar. `hangar open` writes a
+//! one-time code to `state/auth-code` (valid 30 seconds) and opens the app
+//! with the code in the URL *fragment* (never sent to a server). The page
+//! trades it for a session token (`POST /api/session`), keeps the token in
+//! its own origin's storage and sends it as `X-Hangar-Token`. Only
+//! `sha256(token)` is stored, in `state/authority`.
+//!
+//! No cookie: browsers send a cookie to every port of `127.0.0.1`, so another
+//! local server (a demo, a dev server a run started) would receive it.
+//!
+//! This stops anything that can reach loopback but cannot write to `state/`
+//! or run `hangar open` (a sandboxed run, a web page). A program running as
+//! the owner outside any sandbox can always run `hangar open` itself.
+
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+
+/// The file holding the sessions' hashes.
+pub const AUTHORITY_FILE: &str = "state/authority";
+/// The one-time code `hangar open` writes.
+pub const CODE_FILE: &str = "state/auth-code";
+/// Where `serve` says which address it listens on.
+pub const SERVE_FILE: &str = "state/serve.json";
+/// How long a code is good for.
+pub const CODE_SECS: i64 = 30;
+/// A session unused this long expires.
+pub const IDLE_DAYS: i64 = 30;
+/// Failed code attempts after which the current code is thrown away.
+const MAX_FAILURES: u64 = 5;
+/// How often a session's last use is written (not on every request).
+const TOUCH_MINUTES: i64 = 60;
+
+/// One browser's session (the token itself is never stored).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    /// `sha256(token)`, hex.
+    pub hash: String,
+    /// A short id to show and revoke it by (the hash's first 8 characters).
+    pub id: String,
+    pub label: String,
+    pub created_at: DateTime<Utc>,
+    pub last_used: DateTime<Utc>,
+}
+
+fn sha256(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 32 random bytes from the OS, hex.
+fn random_hex() -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut b = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Equal in constant time (for equal lengths).
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Write a private file atomically (0600, then renamed into place).
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    hangar_store::private_dir(path.parent().unwrap_or(path))?;
+    let tmp = path.with_extension(format!("tmp-{}", hangar_core::model::new_id()));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
+fn sessions_path(home: &Path) -> PathBuf {
+    home.join(AUTHORITY_FILE)
+}
+
+/// The sessions still valid now.
+pub fn sessions(home: &Path) -> Vec<Session> {
+    let cutoff = Utc::now() - Duration::days(IDLE_DAYS);
+    std::fs::read_to_string(sessions_path(home))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<Session>>(&t).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.last_used > cutoff)
+        .collect()
+}
+
+fn save(home: &Path, list: &[Session]) -> std::io::Result<()> {
+    write_private(&sessions_path(home), &serde_json::to_string_pretty(list).unwrap_or_else(|_| "[]".into()))
+}
+
+/// Write a new one-time code (replacing any earlier one) and return it.
+pub fn new_code(home: &Path) -> std::io::Result<String> {
+    let code = random_hex()?;
+    let body = serde_json::json!({ "hash": sha256(&code), "at": Utc::now(), "failures": 0 }).to_string();
+    write_private(&home.join(CODE_FILE), &body)?;
+    Ok(code)
+}
+
+/// Trade a one-time code for a session token: the code file is claimed by
+/// an atomic rename first, so a code works once even if two pages race.
+/// Any failure looks the same to the caller.
+pub fn claim(home: &Path, code: &str, label: &str) -> Option<String> {
+    let file = home.join(CODE_FILE);
+    let claimed = file.with_extension(format!("claimed-{}", hangar_core::model::new_id()));
+    if std::fs::rename(&file, &claimed).is_err() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&claimed).unwrap_or_default();
+    let _ = std::fs::remove_file(&claimed);
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    let fresh =
+        v["at"].as_str().and_then(|a| a.parse::<DateTime<Utc>>().ok()).is_some_and(|at| Utc::now() - at <= Duration::seconds(CODE_SECS));
+    let right = v["hash"].as_str().is_some_and(|h| same(h, &sha256(code)));
+    if !(fresh && right) {
+        // A wrong guess must not spend the owner's code: put it back with
+        // one more failure counted, unless too many guesses came in (then
+        // it is gone for good). The count lives in the file: per home.
+        let failures = v["failures"].as_u64().unwrap_or(0) + 1;
+        if fresh && !right && failures < MAX_FAILURES {
+            let mut back = v.clone();
+            back["failures"] = failures.into();
+            let _ = write_private(&file, &back.to_string());
+        }
+        return None;
+    }
+    let token = random_hex().ok()?;
+    let now = Utc::now();
+    let hash = sha256(&token);
+    let mut list = sessions(home);
+    list.push(Session { id: hash[..8].to_string(), hash, label: label.chars().take(60).collect(), created_at: now, last_used: now });
+    save(home, &list).ok()?;
+    Some(token)
+}
+
+/// The id a token's session is shown by (never the token).
+pub fn session_id(token: &str) -> String {
+    sha256(token)[..8].to_string()
+}
+
+/// Whether a token belongs to a live session (and note its use, now and then).
+pub fn check(home: &Path, token: &str) -> bool {
+    if token.len() != 64 {
+        return false;
+    }
+    let hash = sha256(token);
+    let mut list = sessions(home);
+    let Some(s) = list.iter_mut().find(|s| same(&s.hash, &hash)) else { return false };
+    if Utc::now() - s.last_used > Duration::minutes(TOUCH_MINUTES) {
+        s.last_used = Utc::now();
+        let _ = save(home, &list);
+    }
+    true
+}
+
+/// Sign every browser out.
+pub fn rotate(home: &Path) -> std::io::Result<usize> {
+    let n = sessions(home).len();
+    save(home, &[])?;
+    let _ = std::fs::remove_file(home.join(CODE_FILE));
+    Ok(n)
+}
+
+/// At startup: a code left by a stop is gone, and `serve` says where it listens.
+pub fn started(home: &Path, listen: &str) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(home.join(CODE_FILE));
+    write_private(&home.join(SERVE_FILE), &serde_json::json!({ "listen": listen, "pid": std::process::id() }).to_string())
+}
+
+/// The address a running `serve` listens on, if it said.
+pub fn serving(home: &Path) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(home.join(SERVE_FILE)).ok()?).ok()?;
+    v["listen"].as_str().map(String::from)
+}
+
+impl crate::Engine {
+    /// Trade a one-time code for a session token, audited.
+    pub async fn open_session(&self, code: &str, label: &str) -> Option<String> {
+        let token = claim(self.layout().root(), code, label)?;
+        self.audit("me", "auth.opened", "session".into(), serde_json::json!({ "label": label })).await;
+        Some(token)
+    }
+
+    /// Sign every browser out, audited. Returns how many were signed out.
+    pub async fn rotate_sessions(&self, by: &str) -> crate::Result<usize> {
+        let n = rotate(self.layout().root()).map_err(|e| crate::EngineError::Io(e.to_string()))?;
+        self.audit(by, "auth.rotated", "session".into(), serde_json::json!({ "sessions": n })).await;
+        // Open live feeds check their session on the next message and end.
+        self.inner.bus.publish("session", None);
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_code_works_once_and_a_token_is_checked_by_its_hash() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let home = t.path();
+        let code = new_code(home).expect("code");
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(home.join(CODE_FILE)).expect("file").permissions().mode() & 0o777, 0o600);
+        let token = claim(home, &code, "Safari").expect("a session");
+        assert!(claim(home, &code, "again").is_none(), "once");
+        assert!(check(home, &token) && !check(home, "x") && !check(home, &"0".repeat(64)));
+        let stored = std::fs::read_to_string(home.join(AUTHORITY_FILE)).expect("stored");
+        assert!(!stored.contains(&token) && stored.contains(&sha256(&token)), "only the hash is kept");
+        assert_eq!(sessions(home)[0].label, "Safari");
+        assert_eq!(sessions(home)[0].id, session_id(&token));
+        assert_eq!(rotate(home).expect("rotate"), 1);
+        assert!(!check(home, &token), "signed out everywhere");
+    }
+
+    #[test]
+    fn wrong_or_late_codes_fail_and_guessing_spends_the_code() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let home = t.path();
+        let code = new_code(home).expect("code");
+        assert!(claim(home, "wrong", "x").is_none());
+        assert!(claim(home, &code, "ok").is_some(), "one wrong guess does not spend the owner's code");
+        let code = new_code(home).expect("code");
+        for _ in 0..MAX_FAILURES {
+            assert!(claim(home, "guess", "x").is_none());
+        }
+        assert!(claim(home, &code, "late").is_none(), "too many guesses: the code is gone");
+        // A stale code.
+        let code = new_code(home).expect("code");
+        let old = serde_json::json!({ "hash": sha256(&code), "at": Utc::now() - Duration::seconds(CODE_SECS + 1) }).to_string();
+        std::fs::write(home.join(CODE_FILE), old).expect("age it");
+        assert!(claim(home, &code, "late").is_none());
+        // Idle sessions expire; a start clears a left-over code and records where it listens.
+        let s = Session {
+            hash: sha256("t"),
+            id: "x".into(),
+            label: String::new(),
+            created_at: Utc::now(),
+            last_used: Utc::now() - Duration::days(IDLE_DAYS + 1),
+        };
+        save(home, &[s]).expect("save");
+        assert!(sessions(home).is_empty());
+        new_code(home).expect("code");
+        started(home, "127.0.0.1:7878").expect("started");
+        assert!(!home.join(CODE_FILE).exists());
+        assert_eq!(serving(home).as_deref(), Some("127.0.0.1:7878"));
+        assert!(same("ab", "ab") && !same("ab", "ac") && !same("a", "ab"));
+        // A session in use is noted now and then, not on every request.
+        let token = "a".repeat(64);
+        let s = Session {
+            hash: sha256(&token),
+            id: "x".into(),
+            label: String::new(),
+            created_at: Utc::now(),
+            last_used: Utc::now() - Duration::days(2),
+        };
+        save(home, &[s]).expect("save");
+        assert!(check(home, &token));
+        assert!(Utc::now() - sessions(home)[0].last_used < Duration::minutes(1), "touched");
+    }
+}

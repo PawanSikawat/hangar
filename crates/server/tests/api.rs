@@ -26,6 +26,8 @@ struct App {
     router: Router,
     exec: ScriptedExecutor,
     engine: Engine,
+    /// A session, obtained the way the page does (`hangar open`'s code).
+    token: String,
 }
 
 fn app() -> App {
@@ -52,12 +54,14 @@ fn app() -> App {
         .notifier(Arc::new(RecordingNotifier::default()))
         .build()
         .expect("engine");
-    App { router: hangar_server::router(engine.clone()), exec, _home: home, engine }
+    let code = hangar_engine::authority::new_code(home.path()).expect("code");
+    let token = hangar_engine::authority::claim(home.path(), &code, "test").expect("session");
+    App { router: hangar_server::router(engine.clone()), exec, _home: home, engine, token }
 }
 
 impl App {
     async fn send(&self, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
-        let mut req = Request::builder().method(method).uri(uri).header("host", "127.0.0.1:7878");
+        let mut req = Request::builder().method(method).uri(uri).header("host", "127.0.0.1:7878").header("x-hangar-token", &self.token);
         if method != "GET" {
             req = req.header("x-hangar", "1");
         }
@@ -83,7 +87,7 @@ impl App {
 async fn requests_from_other_hosts_or_without_the_header_are_refused() {
     let a = app();
     let req = |host: &str, method: &str, header: bool| {
-        let mut b = Request::builder().method(method).uri("/api/reload").header("host", host);
+        let mut b = Request::builder().method(method).uri("/api/reload").header("host", host).header("x-hangar-token", &a.token);
         if header {
             b = b.header("x-hangar", "1");
         }
@@ -405,7 +409,11 @@ async fn overviews_reruns_grants_and_events_over_http() {
 async fn live_connections_are_capped_and_freed() {
     let a = app();
     let open = || async {
-        let req = Request::builder().uri("/api/events").header("host", "127.0.0.1:7878").body(Body::empty()).expect("request");
+        let req = Request::builder()
+            .uri(format!("/api/events?token={}", a.token))
+            .header("host", "127.0.0.1:7878")
+            .body(Body::empty())
+            .expect("request");
         a.router.clone().oneshot(req).await.expect("response")
     };
     let mut held = Vec::new();
@@ -659,4 +667,85 @@ async fn the_spend_ledger_and_a_reached_cap_through_the_api() {
         "{refused}"
     );
     assert_eq!(a.send("GET", "/api/automations/nope/spend", None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn only_a_page_opened_with_hangar_open_reads_or_acts() {
+    let a = app();
+    let call = |method: &str, uri: &str, token: Option<&str>, extra: Option<(&str, &str)>, body: Option<Value>| {
+        let mut b = Request::builder().method(method).uri(uri).header("host", "127.0.0.1:7878");
+        if method != "GET" {
+            b = b.header("x-hangar", "1");
+        }
+        if let Some(t) = token {
+            b = b.header("x-hangar-token", t);
+        }
+        if let Some((k, v)) = extra {
+            b = b.header(k, v);
+        }
+        let req = match body {
+            Some(v) => b.header("content-type", "application/json").body(Body::from(v.to_string())),
+            None => b.body(Body::empty()),
+        }
+        .expect("request");
+        let router = a.router.clone();
+        async move {
+            let res = router.oneshot(req).await.expect("response");
+            let status = res.status();
+            let bytes = res.into_body().collect().await.expect("body").to_bytes();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+        }
+    };
+    // Without a token: reads and changes are refused, and the page is told how to get one.
+    for (m, u) in [("GET", "/api/drafts"), ("GET", "/api/runs"), ("GET", "/api/audit"), ("GET", "/api/events"), ("POST", "/api/reload")] {
+        let (s, v) = call(m, u, None, None, None).await;
+        assert_eq!((s, v["auth"].as_bool()), (StatusCode::FORBIDDEN, Some(true)), "{m} {u}");
+    }
+    assert_eq!(call("GET", "/api/drafts", Some(&"0".repeat(64)), None, None).await.0, StatusCode::FORBIDDEN, "an unknown token");
+    assert_eq!(call("GET", "/api/meta", None, None, None).await.0, StatusCode::OK, "the locked page still loads");
+    assert_eq!(call("GET", "/api/session", None, None, None).await.1["authed"], false);
+    assert_eq!(call("GET", "/api/session", Some(&a.token), None, None).await.1["authed"], true);
+    // A changing request from another origin (another local port) is refused even with a token.
+    assert_eq!(call("POST", "/api/reload", Some(&a.token), Some(("origin", "http://127.0.0.1:9999")), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call("POST", "/api/reload", Some(&a.token), Some(("sec-fetch-site", "same-site")), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call("POST", "/api/reload", Some(&a.token), Some(("origin", "http://127.0.0.1:7878")), None).await.0, StatusCode::OK);
+
+    // `hangar open`'s code buys a session once.
+    let code = hangar_engine::authority::new_code(a._home.path()).expect("code");
+    let (s, v) = call("POST", "/api/session", None, Some(("user-agent", "Mozilla/5.0 Safari")), Some(json!({ "code": code }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let mine = v["token"].as_str().expect("token").to_string();
+    assert_eq!(call("POST", "/api/session", None, None, Some(json!({ "code": code }))).await.0, StatusCode::FORBIDDEN, "once");
+    let sessions = call("GET", "/api/sessions", Some(&mine), None, None).await.1;
+    assert!(
+        sessions.as_array().is_some_and(|l| l.len() == 2
+            && l.iter().any(|x| x["label"] == "Safari" && x["current"] == true)
+            && l.iter().filter(|x| x["current"] == true).count() == 1
+            && l.iter().all(|x| x.get("hash").is_none())),
+        "{sessions}"
+    );
+    // A live feed opened with a session ends when that session does.
+    let req =
+        Request::builder().uri(format!("/api/events?token={mine}")).header("host", "127.0.0.1:7878").body(Body::empty()).expect("request");
+    let feed = a.router.clone().oneshot(req).await.expect("response");
+    assert_eq!(feed.status(), StatusCode::OK);
+    let mut feed = feed.into_body();
+    assert_eq!(call("POST", "/api/pause", Some(&mine), None, Some(json!({ "paused": false }))).await.0, StatusCode::OK);
+    let first = tokio::time::timeout(Duration::from_secs(5), feed.frame()).await.expect("a message while signed in");
+    let first = first.and_then(Result::ok).and_then(|f| f.into_data().ok()).expect("a data frame");
+    assert!(String::from_utf8_lossy(&first).contains("event: change"), "{first:?}");
+    // Sign out everywhere: every token stops working.
+    assert_eq!(call("POST", "/api/sessions/rotate", Some(&mine), None, None).await.1["signed_out"], 2);
+    assert_eq!(call("GET", "/api/drafts", Some(&mine), None, None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call("GET", "/api/drafts", Some(&a.token), None, None).await.0, StatusCode::FORBIDDEN);
+    let ended = tokio::time::timeout(Duration::from_secs(5), async { while let Some(Ok(_)) = feed.frame().await {} }).await;
+    assert!(ended.is_ok(), "the live feed ended with its session");
+}
+
+#[tokio::test]
+async fn the_audit_chain_verifies_through_the_api() {
+    let a = app();
+    a.send("POST", "/api/reload", None).await;
+    let v = a.get("/api/audit/verify").await;
+    assert_eq!((v["ok"].as_bool(), v["first_bad"].clone()), (Some(true), Value::Null), "{v}");
 }

@@ -62,13 +62,27 @@ class Server {
     this.p.stdout.on("data", (d) => (this.log += d));
     this.p.stderr.on("data", (d) => (this.log += d));
     for (let i = 0; i < 120; i++) {
-      try { if ((await fetch(`${this.base}/api/meta`)).ok) return this; } catch {}
+      try { if ((await fetch(`${this.base}/api/meta`)).ok) { this.token = await this.signIn(); return this; } } catch {}
       await sleep(250);
     }
     throw new Error(`server on ${this.port} did not start: ${this.log.slice(-500)}`);
   }
+  /** The home this server serves (`--home <dir>` or the demo's `--dir <dir>`). */
+  get home() { const i = this.args.findIndex((a) => a === "--home" || a === "--dir"); return this.args[i + 1]; }
+  /** A one-time code from `hangar open --print` (#10). */
+  code() {
+    const link = cli(["open", "--print"], this.home).stdout.trim();
+    return new URL(link).hash.replace(/^#auth=/, "");
+  }
+  /** Sign in like the page does: trade a code for a session token. */
+  async signIn() {
+    const r = await fetch(`${this.base}/api/session`, { method: "POST", headers: { "content-type": "application/json", "x-hangar": "1" }, body: JSON.stringify({ code: this.code() }) });
+    const { token } = await r.json();
+    if (!token) throw new Error(`could not sign in to ${this.base}`);
+    return token;
+  }
   async api(method, path, body) {
-    const r = await fetch(`${this.base}/api${path}`, { method, headers: { "content-type": "application/json", "x-hangar": "1" }, body: body ? JSON.stringify(body) : undefined });
+    const r = await fetch(`${this.base}/api${path}`, { method, headers: { "content-type": "application/json", "x-hangar": "1", "x-hangar-token": this.token }, body: body ? JSON.stringify(body) : undefined });
     const text = await r.text();
     let json; try { json = JSON.parse(text); } catch { json = text; }
     return { status: r.status, json };
@@ -160,16 +174,39 @@ capabilities:
   check(run.code !== 0, "an automation with a definition problem does not run", run.out.slice(-300));
 });
 
-await scenario(3, "Server guard: loopback only, X-Hangar on every change", async () => {
+await scenario(3, "Server guard: loopback only, a session from `hangar open`, X-Hangar on every change", async () => {
   const home = fresh("s3");
   cli(["init"], home);
   const s = await new Server(["--home", home, "serve", "--listen", `127.0.0.1:${PORT}`], PORT).start();
   try {
-    check((await fetch(`${s.base}/api/meta`)).ok, "GET works");
-    const noHeader = await fetch(`${s.base}/api/reload`, { method: "POST" });
+    const t = { "x-hangar-token": s.token };
+    check((await fetch(`${s.base}/api/meta`)).ok, "GET /api/meta works without a session (the page loads)");
+    const anon = await fetch(`${s.base}/api/drafts`);
+    check(anon.status === 403 && (await anon.json()).auth === true, "reading drafts without a session is refused", anon.status);
+    const anonFeed = await fetch(`${s.base}/api/events`);
+    check(anonFeed.status === 403, "the live feed without a session is refused", anonFeed.status);
+    check((await fetch(`${s.base}/api/drafts`, { headers: t })).ok, "with the session from `hangar open`, reads work");
+    const noHeader = await fetch(`${s.base}/api/reload`, { method: "POST", headers: t });
     check(noHeader.status >= 400 && noHeader.status < 500, "POST without X-Hangar is refused", noHeader.status);
-    const withHeader = await fetch(`${s.base}/api/reload`, { method: "POST", headers: { "x-hangar": "1" } });
-    check(withHeader.ok, "POST with X-Hangar works", withHeader.status);
+    const withHeader = await fetch(`${s.base}/api/reload`, { method: "POST", headers: { ...t, "x-hangar": "1" } });
+    check(withHeader.ok, "POST with X-Hangar and a session works", withHeader.status);
+    const foreign = await fetch(`${s.base}/api/reload`, { method: "POST", headers: { ...t, "x-hangar": "1", origin: "http://127.0.0.1:9" } });
+    check(foreign.status === 403, "a change from another local port's page is refused", foreign.status);
+    // A code works once; guessing does not spend the owner's.
+    const code = s.code();
+    const claim = (c) => fetch(`${s.base}/api/session`, { method: "POST", headers: { "content-type": "application/json", "x-hangar": "1" }, body: JSON.stringify({ code: c }) });
+    check((await claim("0".repeat(64))).status === 403, "a wrong code is refused");
+    check((await claim(code)).ok, "the owner's code still works after a wrong guess");
+    check((await claim(code)).status === 403, "a code works once");
+    // Sign out everywhere from the terminal.
+    const rot = cli(["open", "--rotate"], home);
+    check(/Signed 2 browser session/.test(rot.out), "`hangar open --rotate` signs every browser out", rot.out);
+    check((await fetch(`${s.base}/api/drafts`, { headers: t })).status === 403, "an old session no longer works");
+    s.token = await s.signIn();
+    const chain = await s.get("/audit/verify");
+    check(chain.ok === true && chain.rows > 0, "the audit chain verifies", JSON.stringify(chain));
+    const audit = await s.get("/audit?limit=50");
+    check(["auth.opened", "auth.rotated"].every((a) => audit.some((e) => e.action === a)), "signing in and out are audited");
     const evil = spawnSync("curl", ["-s", "-o", "/dev/null", "-w", "%{http_code}", "-H", "Host: evil.example", `${s.base}/api/meta`], { encoding: "utf8" });
     check(/^4/.test(evil.stdout), "a non-loopback Host header is refused (DNS rebinding)", evil.stdout);
     const ui = await fetch(`${s.base}/`);

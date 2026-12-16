@@ -166,6 +166,7 @@ export async function installShell() {
   document.getElementById("copy-link").innerHTML = v(ic("link"));
   document.getElementById("copy-link").onclick = async () => { await copyText(location.href); toast("Link copied"); };
   onConnection((ok) => {
+    if (document.body.dataset.locked) return; // the locked page says "signed out"
     const c = document.getElementById("conn");
     c.innerHTML = v(html`<span class="${ok ? "dot" : "dot bad"}"></span><span class="lbl">${ok ? "live" : "reconnecting"}</span>`);
     c.title = ok ? "Live updates connected" : "Reconnecting to Hangar…";

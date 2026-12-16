@@ -19,13 +19,20 @@ pub use error::ApiError;
 
 /// Build the app's router.
 pub fn router(engine: Engine) -> Router {
-    Router::new().nest("/api", api::routes()).fallback(assets::serve).layer(axum::middleware::from_fn(guard::local_only)).with_state(engine)
+    Router::new()
+        .nest("/api", api::routes())
+        .fallback(assets::serve)
+        .layer(axum::middleware::from_fn_with_state(engine.clone(), guard::local_only))
+        .with_state(engine)
 }
 
 /// Serve until the process is stopped.
 pub async fn serve(engine: Engine, addr: SocketAddr) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("Hangar is listening on http://{}", listener.local_addr()?);
+    let bound = listener.local_addr()?;
+    // `hangar open` reads where it listens; a code a stop left behind is gone (#10).
+    hangar_engine::authority::started(engine.layout().root(), &bound.to_string())?;
+    tracing::info!("Hangar is listening on http://{bound}");
     axum::serve(listener, router(engine)).with_graceful_shutdown(shutdown()).await
 }
 

@@ -62,11 +62,14 @@ hangar check           # validate definitions and run every health check
 hangar serve --open    # the app, at http://127.0.0.1:7878
 ```
 
+The app answers only a browser you opened from the terminal: `hangar serve --open` signs it in, and `hangar open` signs in another browser or tab later (a one-time link, good for 30 seconds). Each browser keeps its session until it sits unused for 30 days; Settings → Sessions, or `hangar open --rotate`, signs every browser out.
+
 The example `example-script` automation runs offline and shows the whole flow: a summary, action items and a draft in the inbox. `example-review` uses Claude to review a GitHub PR. `hangar-tour` runs on your default AI tool over your own home, read-only: it suggests tags and drafts a note to self, so a first run is safe and cheap.
 
 Other commands:
 
 ```sh
+hangar open [--print] [--rotate]        # open the running app signed in; print the link; sign every browser out
 hangar run <automation> -i name=value   # run one automation in the foreground
 hangar docs [topic]                     # the format of automations, skills, knowledge, … for this version
 hangar verify [tool]                    # what each AI tool enforces; with a tool, its safety check

@@ -3,8 +3,10 @@
 // any JavaScript exception or console error, and save a screenshot per route and
 // theme.
 //
-//   node scripts/ui-smoke.mjs --base http://127.0.0.1:7878 --out /tmp/shots overview items runs
+//   node scripts/ui-smoke.mjs --auth "$(hangar open --print)" --out /tmp/shots overview items runs
 //
+// `--auth` is the one-time link from `hangar open --print`: the browser signs in
+// with it first (every page needs a session). Its address is the base.
 // Routes are hash paths without `#/`. Exit status is the number of failing pages.
 // For a scripted walk through every state, see ui-walk.mjs.
 
@@ -15,7 +17,8 @@ import { launch } from "./lib/browser.mjs";
 
 const args = process.argv.slice(2);
 const opt = (name, def) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args.splice(i, 2)[1] : def; };
-const base = opt("base", "http://127.0.0.1:7878");
+const auth = opt("auth", "");
+const base = auth ? new URL(auth).origin : opt("base", "http://127.0.0.1:7878");
 const out = opt("out", join(tmpdir(), "hangar-shots"));
 const themes = opt("themes", "dark,light").split(",");
 const routes = args.length ? args : ["overview"];
@@ -23,6 +26,7 @@ mkdirSync(out, { recursive: true });
 
 const b = await launch({ width: 1440, height: 1000 });
 let failures = 0;
+if (auth) await b.open(auth);
 for (const theme of themes) {
   await b.scheme(theme);
   for (const route of routes) {

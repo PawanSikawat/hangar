@@ -239,6 +239,11 @@ const MIGRATIONS: &[&str] = &[
                CASE WHEN cost_usd IS NULL AND tokens IS NULL THEN 'unknown' ELSE 'done' END, 0, cost_usd, tokens
         FROM runs WHERE status NOT IN ('queued', 'blocked') AND started_at IS NOT NULL;
     "#,
+    // 14: a hash-chained audit log (#10); older rows are chained once at open
+    r#"
+    ALTER TABLE audit ADD COLUMN prev_hash TEXT;
+    ALTER TABLE audit ADD COLUMN hash TEXT;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

@@ -164,3 +164,8 @@ td .sub2 { display: block; color: var(--muted); font-size: var(--fs-sm); }
 .ev-diff { font: var(--fs-sm)/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .ev-diff .del { color: var(--bad); }
 .ev-diff .add { color: var(--ok); }
+
+/* The page without a session (#10). */
+.locked { max-width: 640px; margin: 48px auto; display: flex; flex-direction: column; gap: var(--sp-3); }
+.locked h2 { margin: 0; font-size: var(--fs-title); }
+.locked p { margin: 0; }

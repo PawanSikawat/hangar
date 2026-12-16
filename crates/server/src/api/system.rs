@@ -46,14 +46,19 @@ impl Drop for LiveSlot {
     }
 }
 
-pub async fn events(State(e): State<Engine>) -> axum::response::Response {
+/// The feed ends at the first message after its session does (signed out everywhere).
+pub async fn events(State(e): State<Engine>, req: axum::extract::Request) -> axum::response::Response {
     use axum::response::IntoResponse as _;
     if LIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_LIVE {
         LIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "too many live connections").into_response();
     }
     let slot = LiveSlot;
-    let stream = BroadcastStream::new(e.bus().subscribe()).map(move |msg| {
+    // Inside the nested router the path is `/events`: read the query itself.
+    let token = crate::guard::query_token(req.uri()).unwrap_or_default();
+    let root = e.layout().root().to_path_buf();
+    let live = BroadcastStream::new(e.bus().subscribe()).take_while(move |_| hangar_engine::authority::check(&root, &token));
+    let stream = live.map(move |msg| {
         let _held = &slot;
         Ok::<_, Infallible>(match msg {
             Ok(change) => Event::default().event("change").json_data(change).unwrap_or_else(|_| Event::default().event("resync")),
@@ -125,4 +130,73 @@ pub async fn costs(
     axum::extract::Query(q): axum::extract::Query<CostsQuery>,
 ) -> crate::error::ApiResult<hangar_engine::budget::Ledger> {
     Ok(axum::Json(e.ledger(q.months.unwrap_or(3)).await?))
+}
+
+#[derive(serde::Deserialize)]
+pub struct SessionBody {
+    code: String,
+}
+
+/// Trade the one-time code from `hangar open` for a session token (#10).
+pub async fn open_session(
+    axum::extract::State(e): axum::extract::State<hangar_engine::Engine>,
+    headers: axum::http::HeaderMap,
+    axum::Json(b): axum::Json<SessionBody>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let agent = headers.get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let label = ["Firefox", "Edg", "Chrome", "Safari"]
+        .into_iter()
+        .find(|b| agent.contains(b))
+        .map_or("a browser", |b| if b == "Edg" { "Edge" } else { b });
+    match e.open_session(b.code.trim(), label).await {
+        Some(token) => axum::Json(serde_json::json!({ "token": token })).into_response(),
+        None => (
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({ "error": "That link has expired or was used. Run `hangar open` again.", "auth": true })),
+        )
+            .into_response(),
+    }
+}
+
+/// Whether this page holds a session.
+pub async fn session(
+    axum::extract::State(e): axum::extract::State<hangar_engine::Engine>,
+    headers: axum::http::HeaderMap,
+) -> axum::Json<serde_json::Value> {
+    let authed = headers
+        .get(crate::guard::TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| hangar_engine::authority::check(e.layout().root(), t));
+    axum::Json(serde_json::json!({ "authed": authed }))
+}
+
+/// Every browser's session (never a token), last used first, marking the one asking.
+pub async fn sessions(
+    axum::extract::State(e): axum::extract::State<hangar_engine::Engine>,
+    headers: axum::http::HeaderMap,
+) -> axum::Json<Vec<serde_json::Value>> {
+    let mine = headers.get(crate::guard::TOKEN_HEADER).and_then(|v| v.to_str().ok()).map(hangar_engine::authority::session_id);
+    let mut list = hangar_engine::authority::sessions(e.layout().root());
+    list.sort_by_key(|s| std::cmp::Reverse(s.last_used));
+    axum::Json(
+        list.into_iter()
+            .map(|s| serde_json::json!({ "current": mine.as_deref() == Some(s.id.as_str()), "id": s.id, "label": s.label, "created_at": s.created_at, "last_used": s.last_used }))
+            .collect(),
+    )
+}
+
+/// Sign every browser out, this one included.
+pub async fn rotate_sessions(
+    axum::extract::State(e): axum::extract::State<hangar_engine::Engine>,
+) -> crate::error::ApiResult<serde_json::Value> {
+    let n = e.rotate_sessions("me").await?;
+    Ok(axum::Json(serde_json::json!({ "signed_out": n })))
+}
+
+/// Recompute the audit log's hash chain.
+pub async fn verify_audit(
+    axum::extract::State(e): axum::extract::State<hangar_engine::Engine>,
+) -> crate::error::ApiResult<hangar_store::ChainCheck> {
+    Ok(axum::Json(e.store().verify_audit().await.map_err(hangar_engine::EngineError::from)?))
 }

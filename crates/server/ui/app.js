@@ -9,6 +9,8 @@ import { installGlobalBehaviours } from "./page.js";
 import { installPalette } from "./palette.js";
 import { installShell, syncShell, refreshBadges } from "./shell.js";
 import { startLive, onChange } from "./live.js";
+import { signIn, whenLocked } from "./api.js";
+import { renderLocked } from "./views/locked.js";
 import { renderOverview } from "./views/overview.js";
 import { renderInbox } from "./views/inbox.js";
 import { renderItems } from "./views/items.js";
@@ -43,12 +45,26 @@ route("#/audit", renderAudit);
 route("#/agents", renderAgents);
 route("#/settings", renderSettings);
 
+// A session first (#10): without one every /api call but /meta is refused.
+const session = await signIn();
 await installShell();
 installGlobalBehaviours();
 installPalette();
 window.addEventListener("hashchange", syncShell);
 syncShell();
-startLive();
-refreshBadges();
-onChange(null, refreshBadges, 800);
-startRouter(document.getElementById("view"));
+const view = document.getElementById("view");
+let locked = false;
+const lock = (opts) => { locked = true; renderLocked(view, opts); };
+// Signed out while open (Sign out everywhere, a session that expired): every
+// later call is refused, so the page says how to get back in.
+whenLocked(() => lock());
+// Signed in from another tab of this address: this one follows.
+window.addEventListener("storage", (e) => { if (locked && e.key === "hangar.token" && e.newValue) location.reload(); });
+if (session.authed) {
+  startLive();
+  refreshBadges();
+  onChange(null, refreshBadges, 800);
+  startRouter(view);
+} else {
+  lock({ expired: session.expired });
+}

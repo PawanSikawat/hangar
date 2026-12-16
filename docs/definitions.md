@@ -463,3 +463,5 @@ secret_paths_extra: [~/notes/private]  # more paths no run may read (the built-i
 budget: { monthly_usd: 50, per_run_usd: 2 }  # USD caps: every AI-tool call per month; Claude Code runs' default per-run cap
                                        # every Claude Code run; none can start another program
 ```
+
+**Who can use the app.** Hangar listens on loopback only, and even there it answers only a browser you signed in from the terminal: `hangar open` (or `hangar serve --open`) opens it with a one-time link, good for 30 seconds, and that browser keeps its own session until it sits unused for 30 days. `hangar open --print` prints the link instead; Settings → Sessions, or `hangar open --rotate`, signs every browser out. Sessions live in `state/authority` (only their hashes), which runs cannot read.

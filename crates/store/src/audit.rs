@@ -2,7 +2,7 @@
 
 use hangar_core::model::AuditEntry;
 use rusqlite::types::Value as Sql;
-use rusqlite::{Row, params, params_from_iter};
+use rusqlite::{OptionalExtension, Row, params, params_from_iter};
 
 use crate::codec::{json, to_json};
 use crate::{Result, Store};
@@ -26,14 +26,102 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<AuditEntry> {
     })
 }
 
+/// The hash of one entry over the one before it, from the stored text
+/// (what verifying reads back), so it is checked exactly as written.
+fn link(prev: &str, id: &str, at: &str, actor: &str, action: &str, subject: &str, detail: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in [prev, id, at, actor, action, subject, detail] {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The last entry's hash (`""` for an empty log).
+fn last_hash(c: &rusqlite::Connection) -> rusqlite::Result<String> {
+    let found = c.query_row("SELECT hash FROM audit WHERE hash IS NOT NULL ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0)).optional()?;
+    Ok(found.unwrap_or_default())
+}
+
+/// What checking the audit chain found.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ChainCheck {
+    pub ok: bool,
+    pub rows: usize,
+    /// The first entry whose hash does not follow from the ones before it.
+    pub first_bad: Option<String>,
+}
+
+/// Chain entries written before the chain existed, in the order they were
+/// written (run once when the store opens; a no-op afterwards).
+pub(crate) fn chain_unhashed(c: &mut rusqlite::Connection) -> rusqlite::Result<usize> {
+    let tx = c.transaction()?;
+    let row = |r: &rusqlite::Row| Ok((r.get(0)?, [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?]));
+    let rows: Vec<(i64, [String; 6])> = {
+        let mut st = tx.prepare("SELECT rowid, id, at, actor, action, subject, detail FROM audit WHERE hash IS NULL ORDER BY rowid")?;
+        let found = st.query_map([], row)?;
+        found.collect::<rusqlite::Result<_>>()?
+    };
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let before = "SELECT hash FROM audit WHERE hash IS NOT NULL AND rowid < ?1 ORDER BY rowid DESC LIMIT 1";
+    let mut prev: String = tx.query_row(before, [rows[0].0], |r| r.get(0)).optional()?.unwrap_or_default();
+    for (rowid, [id, at, actor, action, subject, detail]) in &rows {
+        let hash = link(&prev, id, at, actor, action, subject, detail);
+        tx.execute("UPDATE audit SET prev_hash = ?2, hash = ?3 WHERE rowid = ?1", params![rowid, prev, hash])?;
+        prev = hash;
+    }
+    tx.commit()?;
+    Ok(rows.len())
+}
+
 impl Store {
+    /// Append an entry, chained to the last one in the same step.
     pub async fn audit(&self, e: AuditEntry) -> Result<()> {
         self.call(move |c| {
-            c.execute(
-                "INSERT INTO audit (id, at, actor, action, subject, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![e.id, e.at, e.actor, e.action, e.subject, to_json(&e.detail)],
+            let tx = c.transaction()?;
+            let prev = last_hash(&tx)?;
+            let at: String = tx.query_row("SELECT ?1", params![e.at], |r| r.get(0))?;
+            let detail = to_json(&e.detail);
+            let hash = link(&prev, &e.id, &at, &e.actor, &e.action, &e.subject, &detail);
+            tx.execute(
+                "INSERT INTO audit (id, at, actor, action, subject, detail, prev_hash, hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![e.id, at, e.actor, e.action, e.subject, detail, prev, hash],
             )?;
+            tx.commit()?;
             Ok(())
+        })
+        .await
+    }
+
+    /// Recompute the chain from the stored text: any edited, removed or
+    /// inserted entry breaks it from there on.
+    pub async fn verify_audit(&self) -> Result<ChainCheck> {
+        self.call(|c| {
+            let mut st = c.prepare("SELECT id, at, actor, action, subject, detail, prev_hash, hash FROM audit ORDER BY rowid")?;
+            let mut rows = st.query([])?;
+            let (mut prev, mut n) = (String::new(), 0usize);
+            while let Some(r) = rows.next()? {
+                n += 1;
+                let id: String = r.get(0)?;
+                let want = link(
+                    &prev,
+                    &id,
+                    &r.get::<_, String>(1)?,
+                    &r.get::<_, String>(2)?,
+                    &r.get::<_, String>(3)?,
+                    &r.get::<_, String>(4)?,
+                    &r.get::<_, String>(5)?,
+                );
+                let (p, h): (Option<String>, Option<String>) = (r.get(6)?, r.get(7)?);
+                if p.as_deref() != Some(prev.as_str()) || h.as_deref() != Some(want.as_str()) {
+                    return Ok(ChainCheck { ok: false, rows: n, first_bad: Some(id) });
+                }
+                prev = want;
+            }
+            Ok(ChainCheck { ok: true, rows: n, first_bad: None })
         })
         .await
     }
@@ -61,5 +149,63 @@ impl Store {
             Ok(stmt.query_map(params_from_iter(args), from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn entry(n: u32) -> AuditEntry {
+        AuditEntry {
+            id: format!("e{n}"),
+            at: Utc::now(),
+            actor: "me".into(),
+            action: "draft.approved".into(),
+            subject: format!("draft:{n}"),
+            detail: serde_json::json!({ "n": n }),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_chain_finds_an_edited_or_removed_entry() {
+        let s = Store::in_memory().expect("store");
+        assert_eq!(s.verify_audit().await.expect("empty"), ChainCheck { ok: true, rows: 0, first_bad: None });
+        for n in 0..4 {
+            s.audit(entry(n)).await.expect("audit");
+        }
+        assert_eq!(s.verify_audit().await.expect("ok"), ChainCheck { ok: true, rows: 4, first_bad: None });
+        // Someone edits an entry in the middle: the chain breaks there.
+        s.call(|c| Ok(c.execute("UPDATE audit SET detail = '{\"n\":9}' WHERE id = 'e2'", [])?)).await.expect("tamper");
+        assert_eq!(s.verify_audit().await.expect("broken").first_bad.as_deref(), Some("e2"));
+        s.call(|c| Ok(c.execute("UPDATE audit SET detail = '{\"n\":2}' WHERE id = 'e2'", [])?)).await.expect("restore");
+        // … or removes one: the next entry no longer follows.
+        s.call(|c| Ok(c.execute("DELETE FROM audit WHERE id = 'e1'", [])?)).await.expect("remove");
+        assert_eq!(s.verify_audit().await.expect("broken").first_bad.as_deref(), Some("e2"));
+    }
+
+    #[tokio::test]
+    async fn entries_from_before_the_chain_are_chained_once_in_order() {
+        let s = Store::in_memory().expect("store");
+        s.audit(entry(0)).await.expect("audit");
+        // Two entries written by an older version (no hash), then one more chained one.
+        s.call(|c| {
+            for n in [1, 2] {
+                c.execute(
+                    "INSERT INTO audit (id, at, actor, action, subject, detail) VALUES (?1, '2026-12-01T00:00:00Z', 'me', 'x', 's', '{}')",
+                    [format!("old{n}")],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("legacy");
+        assert!(!s.verify_audit().await.expect("not yet").ok);
+        let n = s.call(|c| Ok(chain_unhashed(c)?)).await.expect("chain");
+        assert_eq!(n, 2);
+        assert_eq!(s.call(|c| Ok(chain_unhashed(c)?)).await.expect("again"), 0, "once");
+        s.audit(entry(3)).await.expect("audit");
+        assert_eq!(s.verify_audit().await.expect("ok"), ChainCheck { ok: true, rows: 4, first_bad: None });
     }
 }

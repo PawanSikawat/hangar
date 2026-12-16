@@ -11,7 +11,7 @@
 // with the same story every time) on 127.0.0.1:7879 (or --port), then walks. Exit status:
 // the number of failed steps or pages with JavaScript errors.
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -40,8 +40,19 @@ for (let i = 0; i < 300 && !up; i++) { try { await fetch(`${base}/api/meta`); up
 if (!up) throw new Error("`hangar test` did not start serving within 30 s");
 await sleep(800); // the first health checks
 
+// Sign in like the owner does (#10): `hangar open --print` gives a one-time
+// link; this script trades one for its own token, the browser another.
+const signInLink = () => {
+  const r = spawnSync(bin, ["--home", home, "open", "--print"], { encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`hangar open --print: ${r.stderr}`);
+  return r.stdout.trim();
+};
+const codeOf = (link) => new URL(link).hash.replace(/^#auth=/, "");
+const token = (await (await fetch(`${base}/api/session`, { method: "POST", headers: { "content-type": "application/json", "x-hangar": "1" }, body: JSON.stringify({ code: codeOf(signInLink()) }) })).json()).token;
+if (!token) throw new Error("could not sign the walkthrough in");
+
 const api = async (method, path, body) => {
-  const r = await fetch(`${base}/api${path}`, { method, headers: { "content-type": "application/json", "x-hangar": "1" }, body: body ? JSON.stringify(body) : undefined });
+  const r = await fetch(`${base}/api${path}`, { method, headers: { "content-type": "application/json", "x-hangar": "1", "x-hangar-token": token }, body: body ? JSON.stringify(body) : undefined });
   if (!r.ok) throw new Error(`${method} ${path}: ${r.status} ${await r.text()}`);
   return r.json();
 };
@@ -97,6 +108,22 @@ async function step(name, fn, { expected = null } = {}) {
 }
 
 await b.scheme("dark");
+// Before signing in (#10): every /api call but /meta is refused, and the page
+// says how to get in. A used or made-up link says so too.
+await step("shell-locked", async () => {
+  await b.open(`${base}/?locked#/overview`);
+  await expect(() => b.eval("document.body.textContent.includes('Open Hangar from your terminal') && document.body.dataset.locked === '1'"), "the page without a session");
+  await shoot("shell-locked");
+}, { expected: /403|Forbidden/ });
+await step("shell-locked-expired", async () => {
+  await b.open(`${base}/?expired#auth=${"0".repeat(64)}`);
+  await expect(() => b.eval("document.body.textContent.includes('That link was used or has expired.') && !location.hash.includes('auth=')"), "the expired link, dropped from the address");
+  await shoot("shell-locked-expired");
+}, { expected: /403|Forbidden/ });
+await step("shell-signed-in", async () => {
+  await b.open(signInLink().replace("/#", "/?signed-in#"));
+  await expect(() => b.eval("!document.body.dataset.locked && location.hash === '#/overview' && !!localStorage.getItem('hangar.token') && document.body.textContent.includes('Spend this month')"), "signed in, the code gone from the address");
+});
 await go("#/overview");
 
 await step("overview-default", async () => {
@@ -599,7 +626,11 @@ await step("actions-default", async () => {
 await step("health-failing", async () => { await go("#/health"); await shoot("health-failing"); });
 await step("audit-everything", async () => { await go("#/audit"); await shoot("audit-everything"); });
 await step("audit-drafts", async () => { await go("#/audit?subject=draft:"); await b.click("#view details summary"); await shoot("audit-drafts"); });
-await step("settings-default", async () => { await go("#/settings"); await shoot("settings-default"); });
+await step("settings-default", async () => {
+  await go("#/settings");
+  await expect(() => b.eval("document.getElementById('sessions')?.textContent.includes('this one') && document.getElementById('sessions').textContent.includes('Sign out everywhere')"), "the Sessions card, marking this browser");
+  await shoot("settings-default");
+});
 await step("settings-paused", async () => { await b.click('input[name="pause"]'); await b.until("!document.getElementById('sys-banner').hidden"); await shoot("settings-paused"); await go("#/overview"); await shoot("overview-paused"); await b.click("#resume-all"); });
 await step("overview-after", async () => { await go("#/overview"); await shoot("overview-after"); });
 await step("agents-default", async () => {

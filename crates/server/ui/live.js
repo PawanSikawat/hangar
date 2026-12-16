@@ -8,6 +8,8 @@
 // every message to the others over a BroadcastChannel; when that tab closes,
 // another takes the lock and the connection over.
 
+import { token } from "./api.js";
+
 const handlers = new Set();
 let source = null;
 let started = false;
@@ -23,7 +25,8 @@ function emit(change) {
 
 /** Open the one connection (in the tab that leads) and pass messages on. */
 function lead() {
-  source = new EventSource("/api/events");
+  // EventSource cannot send headers: the token goes in the query, on this one route only.
+  source = new EventSource(`/api/events?token=${encodeURIComponent(token())}`);
   source.addEventListener("change", (e) => {
     try {
       const change = JSON.parse(e.data);

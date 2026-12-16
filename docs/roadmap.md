@@ -238,7 +238,7 @@ Hangar runs** (#16): the owner lists fixed, typed, read-only commands
 own login. The run calls a command with values and gets the output, labelled as
 data. It never holds the program, its flags or the token.
 
-### 5. The owner's authority vs. loopback reachability (#10)
+### 5. The owner's authority vs. loopback reachability (#10, done)
 
 Today, anything that reaches loopback can drive the API. Runs are kept off
 loopback, and Verify safety proves it per tool version.
@@ -251,6 +251,23 @@ capability that is delivered out of band:
 
 The audit log also becomes hash-chained, so a decision cannot be rewritten
 after the fact.
+
+What landed, after an adversarial review: **no cookie**. Browsers send a cookie
+to every port of `127.0.0.1`, so the demo, a second home or a dev server a run
+started would receive it. Instead `hangar open` writes a one-time code
+(`state/auth-code`, 0600, 30 seconds) and opens the app with it in the URL
+fragment, which never reaches a server. The page trades it for a session token
+kept in its own origin's storage (an origin includes the port) and sends it on
+every request; only `sha256(token)` is stored, in `state/authority`. **Every**
+`/api` route needs it, reads included (transcripts and drafts hold private
+text), except the two the locked page needs. Changing requests must also come
+from this server's own page (`Origin`, `Sec-Fetch-Site`). Settings lists each
+browser's session and signs them all out; so does `hangar open --rotate`.
+
+The audit log is a SHA-256 chain over the stored text, in insertion order;
+Health fails when a link breaks. Its limit is stated in the docs: whoever can
+write the database (the owner's own account) can rebuild the chain or cut its
+tail. It shows edits in the middle, nothing more.
 
 ## Not now (known, on purpose)
 

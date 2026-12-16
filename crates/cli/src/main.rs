@@ -39,6 +39,16 @@ enum Command {
         #[arg(long)]
         open: bool,
     },
+    /// Open the running app in the browser, signed in: a one-time link
+    /// (30 seconds) that gives this browser a session.
+    Open {
+        /// Print the link instead of opening it (for scripts).
+        #[arg(long)]
+        print: bool,
+        /// Sign every browser out instead (they need `hangar open` again).
+        #[arg(long)]
+        rotate: bool,
+    },
     /// Create a home with example definitions (existing files are kept).
     Init,
     /// Validate the definitions and run every health check.
@@ -146,6 +156,7 @@ async fn main() -> Result<()> {
     let home = cli.home.unwrap_or_else(hangar_core::layout::default_home);
     match cli.command {
         Command::Serve { listen, open } => serve(home, listen, open).await,
+        Command::Open { print, rotate } => open(&home, print, rotate).await,
         Command::Init => init(&home),
         Command::Check => check(home).await,
         Command::Verify { tool } => verify(home, tool).await,
@@ -159,6 +170,34 @@ async fn main() -> Result<()> {
         Command::ApproveMcp { expect, log } => Ok(hangar_engine::approver::serve(&expect, &log)?),
         Command::ToolsMcp { spec } => Ok(hangar_engine::tools::serve(&spec).await?),
     }
+}
+
+async fn open_url(url: &str) {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = tokio::process::Command::new(opener).arg(url).status().await;
+}
+
+/// `hangar open`: a one-time sign-in link for the running app (#10).
+async fn open(home: &std::path::Path, print: bool, rotate: bool) -> Result<()> {
+    if rotate {
+        let engine = Engine::builder(home).build().with_context(|| format!("cannot open {}", home.display()))?;
+        let n = engine.rotate_sessions("me").await?;
+        println!("Signed {n} browser session(s) out. Run `hangar open` to sign this one back in.");
+        return Ok(());
+    }
+    let listen = match hangar_engine::authority::serving(home) {
+        Some(l) => l,
+        None => hangar_core::Registry::load(home).settings.listen,
+    };
+    let code = hangar_engine::authority::new_code(home).with_context(|| format!("cannot write the sign-in code in {}", home.display()))?;
+    let url = format!("http://{listen}/#auth={code}");
+    if print {
+        println!("{url}");
+    } else {
+        println!("Opening Hangar at http://{listen} (the link works once, for 30 seconds).");
+        open_url(&url).await;
+    }
+    Ok(())
 }
 
 async fn serve(home: PathBuf, listen: Option<SocketAddr>, open: bool) -> Result<()> {
@@ -192,11 +231,16 @@ async fn start(engine: Engine, addr: SocketAddr, open: bool) -> Result<()> {
         checker.health_all().await;
     });
     if open {
-        let url = format!("http://{addr}");
+        let home = engine.layout().root().to_path_buf();
         tokio::spawn(async move {
+            // After the server is up (it clears any old code when it starts).
             tokio::time::sleep(Duration::from_millis(400)).await;
-            let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-            let _ = tokio::process::Command::new(opener).arg(url).status().await;
+            // The address it bound (`--listen 127.0.0.1:0` picks a free port).
+            let listen = hangar_engine::authority::serving(&home).unwrap_or_else(|| addr.to_string());
+            match hangar_engine::authority::new_code(&home) {
+                Ok(code) => open_url(&format!("http://{listen}/#auth={code}")).await,
+                Err(e) => tracing::warn!("could not make a sign-in link: {e}"),
+            }
         });
     }
     hangar_server::serve(engine, addr).await?;

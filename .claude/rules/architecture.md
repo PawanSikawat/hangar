@@ -24,6 +24,8 @@
 | Budgets and the spend ledger: every AI-tool call metered, monthly USD caps (#5) | `crates/engine/src/budget.rs` (`Engine::metered` is the only way to call an executor); the ledger in `crates/store/src/spend.rs`; caps in `HomeBudget` (`spec/settings.rs`) and `AutomationBudget` (`spec/automation.rs`) |
 | Outside text and its validators (`Outside<T>`, `WebUrl`, `ProgramName`, `HostName`, `ModelName`) (#8) | `crates/core/src/outside.rs`; fenced into prompts by `prompt::outside`; raw reads listed by `grep -rn disallowed_methods crates` |
 | Health checks | `crates/engine/src/health.rs` |
+| Who may use the API: `hangar open` codes, browser sessions, Sign out everywhere (#10) | `crates/engine/src/authority.rs`; the check in `crates/server/src/guard.rs`; the page side in `ui/api.js` (`signIn`, `whenLocked`) and `ui/views/locked.js`; the CLI in `main.rs` (`open`) |
+| The audit log's hash chain | `crates/store/src/audit.rs` (`link`, `verify_audit`); the Health check `health::audit_chain` |
 | HTTP routes | `crates/server/src/api/mod.rs` (one module per area); view shapes in `views.rs` |
 | CLI commands | `crates/cli/src/main.rs`; the demo (`hangar test`) in `demo.rs` + `crates/cli/demo/`, its offline Claude and Codex in `fake_agent.rs`; `hangar docs`/`skills` in `docs.rs` |
 | Skills shipped to users | `skills/<name>/SKILL.md` (embedded in the binary) |

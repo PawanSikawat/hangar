@@ -326,6 +326,7 @@ impl Engine {
         };
         let mut checks = report.checks;
         checks.insert(0, check);
+        checks.push(crate::health::audit_chain(self.inner.store.verify_audit().await.map_err(|e| e.to_string())));
         HealthReport::new(report.subject, checks)
     }
 

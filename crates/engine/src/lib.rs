@@ -16,6 +16,7 @@
 pub mod agents;
 pub mod analyse;
 pub mod approver;
+pub mod authority;
 pub mod budget;
 pub mod bus;
 pub mod cases;

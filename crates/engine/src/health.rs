@@ -432,6 +432,31 @@ pub async fn app(reg: &Registry) -> HealthReport {
     HealthReport::new("app", checks)
 }
 
+/// The audit log's hash chain (#10): a broken link means an entry was edited
+/// or removed after it was written.
+pub fn audit_chain(check: Result<hangar_store::ChainCheck, String>) -> CheckResult {
+    let label = "Audit log";
+    match check {
+        Ok(c) if c.ok => result(
+            "audit".into(),
+            "audit",
+            label,
+            CheckStatus::Pass,
+            format!("{} entries, unchanged since they were written", c.rows),
+            None,
+        ),
+        Ok(c) => result(
+            "audit".into(),
+            "audit",
+            label,
+            CheckStatus::Fail,
+            format!("entry {} was changed or an entry before it removed", c.first_bad.unwrap_or_default()),
+            Some("Someone with access to state/hangar.db changed the record; find out who before trusting it".into()),
+        ),
+        Err(e) => result("audit".into(), "audit", label, CheckStatus::Warn, format!("could not check: {e}"), None),
+    }
+}
+
 /// Free space on the filesystem holding `path`, in GB (`df -Pk`).
 async fn free_disk_gb(path: &Path) -> Option<f64> {
     let probe = path.ancestors().find(|p| p.exists())?;
@@ -455,6 +480,15 @@ fn parse_df_available_kb(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broken_audit_chain_fails_and_says_where() {
+        let ok = audit_chain(Ok(hangar_store::ChainCheck { ok: true, rows: 3, first_bad: None }));
+        assert_eq!((ok.status, ok.detail.as_str()), (CheckStatus::Pass, "3 entries, unchanged since they were written"));
+        let bad = audit_chain(Ok(hangar_store::ChainCheck { ok: false, rows: 3, first_bad: Some("a2".into()) }));
+        assert!(bad.status == CheckStatus::Fail && bad.detail.contains("a2") && bad.remedy.is_some(), "{bad:?}");
+        assert_eq!(audit_chain(Err("locked".into())).status, CheckStatus::Warn);
+    }
 
     #[test]
     fn generic_clients_in_a_rule_are_found() {

@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 
-pub use audit::AuditFilter;
+pub use audit::{AuditFilter, ChainCheck};
 pub use cases::CaseFilter;
 pub use descriptions::DescRecord;
 pub use drafts::DraftFilter;
@@ -96,6 +96,8 @@ impl Store {
         // WAL is not available in memory; ignore the answer.
         let _: std::result::Result<String, _> = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0));
         schema::migrate(&mut conn)?;
+        // Entries written before the chain existed are chained once (#10).
+        audit::chain_unhashed(&mut conn)?;
         Ok(Store { conn: Arc::new(Mutex::new(conn)) })
     }
 

@@ -28,6 +28,8 @@ All colours, sizes, spaces and radii are custom properties in `styles.css`. Dark
 - **Split** for anything you browse: a list (tabs, stats, search, rows, key hints) beside a detail (header with actions, title and facts, cards).
 - **Canvas** for overviews, reports and settings.
 
+Without a session (a browser not opened with `hangar open`, a used link, or after Sign out everywhere) every page shows one card instead: "Open Hangar from your terminal", with `hangar open` to copy. The sidebar says "signed out".
+
 At 1100 px and below, the sidebar becomes icons and a split page shows one pane at a time.
 
 ## Components
@@ -40,5 +42,5 @@ Mockups come first. Every page and state is drawn on the `designs` branch (`cons
 
 Then check the change in the app:
 
-- `node scripts/ui-smoke.mjs` over every affected route. It opens each route in headless Chrome in both themes, fails on any JavaScript error or a page stuck loading, and saves screenshots.
+- `node scripts/ui-smoke.mjs --auth "$(hangar open --print)"` over every affected route. It signs in with the one-time link (every page needs a session), opens each route in headless Chrome in both themes, fails on any JavaScript error or a page stuck loading, and saves screenshots.
 - `node scripts/ui-walk.mjs` walks the whole app against an offline demo home, the way a person uses it. It saves every screen under the same name as its mockup, so the two can be compared side by side.

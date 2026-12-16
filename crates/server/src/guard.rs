@@ -9,18 +9,62 @@
 //!   something must carry `X-Hangar: 1`. Browsers cannot add a custom header to a
 //!   cross-origin request without a CORS preflight, which this server never
 //!   answers, so only the app's own page can send it.
+//! - **A session token** (#10): every `/api` request but `GET /api/meta` and
+//!   `POST /api/session` carries `X-Hangar-Token`, a token only a page
+//!   opened with `hangar open` holds (`hangar_engine::authority`). Reaching
+//!   loopback is not enough: a run that somehow did could not read drafts or
+//!   transcripts, nor act. Changing requests from a browser must also come
+//!   from this origin (`Origin`, `Sec-Fetch-Site`).
 //! - **Page headers**: every response forbids framing (clickjacking), MIME
 //!   sniffing and referrers, and the content security policy lets only the
 //!   app's own scripts run, so a `javascript:` link an agent slipped into its
 //!   output cannot execute in Hangar's page.
 
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 /// The header every changing request must carry.
 pub const CSRF_HEADER: &str = "x-hangar";
+/// The header carrying the session token.
+pub const TOKEN_HEADER: &str = "x-hangar-token";
+
+/// Routes that work without a session: what the locked page needs.
+fn open_route(method: &Method, path: &str) -> bool {
+    (*method == Method::GET && path == "/api/meta")
+        || (*method == Method::GET && path == "/api/session")
+        || (*method == Method::POST && path == "/api/session")
+}
+
+/// The token of a request: the header, or (the live feed only, which
+/// `EventSource` opens without headers) the `token` query parameter.
+pub fn token_of(req: &Request) -> Option<String> {
+    if let Some(t) = req.headers().get(TOKEN_HEADER).and_then(|v| v.to_str().ok()) {
+        return Some(t.to_string());
+    }
+    if req.uri().path() == "/api/events" {
+        return query_token(req.uri());
+    }
+    None
+}
+
+/// The live feed's token, from its query (`EventSource` cannot send headers).
+pub fn query_token(uri: &axum::http::Uri) -> Option<String> {
+    uri.query()?.split('&').find_map(|kv| kv.strip_prefix("token=")).map(String::from)
+}
+
+/// A browser's changing request must come from this server's own page.
+fn same_origin(req: &Request, host: &str) -> bool {
+    let origin_ok = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).is_none_or(|o| o == format!("http://{host}"));
+    let site_ok = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok()).is_none_or(|s| s == "same-origin" || s == "none");
+    origin_ok && site_ok
+}
+
+fn locked() -> Response {
+    let body = serde_json::json!({ "error": "Open Hangar from your terminal: run `hangar open`.", "auth": true });
+    (StatusCode::FORBIDDEN, axum::Json(body)).into_response()
+}
 
 /// Only the app's own files run; inline `style` attributes stay allowed.
 pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
@@ -34,14 +78,24 @@ fn host_is_local(host: &str) -> bool {
     matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]")
 }
 
-pub async fn local_only(req: Request, next: Next) -> Response {
-    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
-    if !host_is_local(host) {
+pub async fn local_only(State(e): State<hangar_engine::Engine>, req: Request, next: Next) -> Response {
+    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default().to_string();
+    if !host_is_local(&host) {
         return (StatusCode::FORBIDDEN, "Hangar only answers requests addressed to localhost.").into_response();
     }
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if !safe && req.headers().get(CSRF_HEADER).and_then(|v| v.to_str().ok()) != Some("1") {
         return (StatusCode::FORBIDDEN, "Missing the X-Hangar header.").into_response();
+    }
+    if !safe && !same_origin(&req, &host) {
+        return (StatusCode::FORBIDDEN, "Changes are accepted only from Hangar's own page.").into_response();
+    }
+    let path = req.uri().path().to_string();
+    if path.starts_with("/api/") && !open_route(req.method(), &path) {
+        let ok = token_of(&req).is_some_and(|t| hangar_engine::authority::check(e.layout().root(), &t));
+        if !ok {
+            return locked();
+        }
     }
     let mut res = next.run(req).await;
     let h = res.headers_mut();
