@@ -64,10 +64,10 @@ Every UI design or change starts with mockups on the `designs` branch, before an
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 cargo build --release && node scripts/ui-walk.mjs --out /tmp/walk     # any UI or flow change
 node scripts/scenarios.mjs                                             # end to end: runs, events, drafts, delivery, guard, approver
-cargo llvm-cov --workspace --lcov --output-path lcov.info && node scripts/patch-coverage.mjs --base origin/main --lcov lcov.info
+cargo llvm-cov clean --workspace && cargo llvm-cov --workspace --lcov --output-path lcov.info && node scripts/patch-coverage.mjs --base origin/main --lcov lcov.info
 ```
 
-**Coverage:** at least 95% of the Rust lines a change adds or edits (outside tests) must run in the tests; CI enforces it (`coverage` job). Cover a behaviour at the lowest layer that shows it; a line no test can reach is a design smell, not an exemption.
+**Coverage:** at least 95% of the Rust lines a change adds or edits (outside tests) must run in the tests; CI enforces it (`coverage` job). Cover a behaviour at the lowest layer that shows it; a line no test can reach is a design smell, not an exemption. Clean first: old test binaries left in the coverage folder report lines from earlier versions of a file as uncovered (comments included).
 
 CI runs the same on every push (`.github/workflows/ci.yml`).
 
