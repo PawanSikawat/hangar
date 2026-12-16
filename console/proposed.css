@@ -16,3 +16,6 @@
 .logo-c .tile { fill: var(--accent); }
 .logo-c .mk { stroke: var(--accent-ink); fill: none; }
 .logo-c .mkf { fill: var(--accent-ink); }
+/* Contract rules: the rule is the point, so it wraps instead of being cut. */
+.checks.rules .check-row { grid-template-columns: 18px minmax(0, 1.4fr) minmax(0, 1fr); }
+.checks.rules .check-row .lab { white-space: normal; }

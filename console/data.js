@@ -43,6 +43,15 @@ export const DRAFTS = [
   { id: "d4", status: "failed", action: "github-comment", actionName: "Comment on a GitHub PR", kind: "command", subject: "Comment on example/lumen#58102", run: "r6", auto: "release-vote", age: "4d" },
   { id: "d6", status: "superseded", action: "dev-list-reply", actionName: "Reply on the dev list", kind: "manual", subject: "Re: [VOTE] Release Lumen Providers 2026-12-10", run: "r5", auto: "release-vote", age: "5d" },
   { id: "d5", status: "rejected", action: "dev-list-reply", actionName: "Reply on the dev list", kind: "manual", subject: "Re: [VOTE] Release Lumen Providers 2026-12-03", run: "r8", auto: "release-vote", age: "1w" },
+  { id: "d7", status: "rejected", refused: true, action: "dev-list-reply", actionName: "Reply on the dev list", kind: "agent", via: "Gmail", canDraft: true, subject: "Re: [DISCUSS] Move the scheduler docs to the new site", run: "r2", auto: "lumen-discuss", age: "2h" },
+];
+
+// The contract of dev-list-reply (actions.yaml), as Hangar describes each rule.
+export const CONTRACT = [
+  "recipients only dev@lumen.example.org",
+  "links only to github.com, example.org, *.example.org",
+  "at most 4000 characters",
+  "never contains “(binding)”",
 ];
 
 export const SKILLS = [
