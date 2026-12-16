@@ -167,6 +167,10 @@ const MIGRATIONS: &[&str] = &[
     -- Earlier failures said so in words; "called N times" never did.
     UPDATE drafts SET nothing_sent = 1 WHERE status = 'failed' AND outcome LIKE '%Nothing was sent.%';
     "#,
+    // 8: what the outbox changed in a sent text (JSON)
+    r#"
+    ALTER TABLE drafts ADD COLUMN changed TEXT;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

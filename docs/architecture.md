@@ -83,7 +83,7 @@ JSON under `/api`, plus `GET /api/events` (server-sent `{kind, id}` change notif
 | Library | `GET skills[/{id}]`, `GET guidelines[/{id}]` (`?automation=` for local ones), `GET knowledge[/{id}]`, `POST knowledge/{id}/refresh`, `GET connectors`, `GET actions` |
 | Runs | `GET runs`, `GET runs/{id}`, `GET runs/{id}/transcript?from=`, `GET runs/{id}/prompt`, `POST runs/{id}/cancel`, `POST runs/{id}/retry`, `GET cases[/{id}]` |
 | Items | `GET/POST items`, `GET items/tags`, `POST items/capture`, `POST items/bulk`, `GET/PATCH/DELETE items/{id}`, `POST items/{id}/triage` |
-| Drafts | `GET drafts`, `POST drafts/{id}/approve` (`mode: send | draft`), `POST drafts/{id}/undo`, `POST drafts/{id}/send-now`, `POST drafts/{id}/reopen`, `POST drafts/{id}/reject` |
+| Drafts | `GET drafts`, `POST drafts/{id}/approve` (`mode: send | draft`), `POST drafts/{id}/undo`, `POST drafts/{id}/send-now`, `POST drafts/{id}/reopen`, `POST drafts/{id}/sent-by-hand`, `POST drafts/{id}/reject` |
 
 ## Tests
 

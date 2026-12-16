@@ -10,6 +10,6 @@ gmail:
   name: Gmail
   description: Your mailbox, through the claude.ai Gmail connector.
   levels:
-    read: [mcp__claude_ai_Gmail__search_threads, mcp__claude_ai_Gmail__get_thread]
+    read: [mcp__claude_ai_Gmail__search_threads, mcp__claude_ai_Gmail__get_thread, mcp__claude_ai_Gmail__get_message]
     draft: [mcp__claude_ai_Gmail__create_draft]
     write: [mcp__claude_ai_Gmail__send_message, mcp__claude_ai_Gmail__reply]

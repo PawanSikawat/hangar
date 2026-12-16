@@ -158,7 +158,7 @@ async fn a_manual_run_and_its_draft_flow_through_the_api() {
     assert_eq!((s, d["status"].as_str()), (StatusCode::OK, Some("sent")));
     let (s, _) = a.send("POST", &format!("/api/drafts/{draft}/reject"), None).await;
     assert_eq!(s, StatusCode::CONFLICT);
-    for route in ["undo", "send-now", "reopen"] {
+    for route in ["undo", "send-now", "reopen", "sent-by-hand"] {
         let (s, _) = a.send("POST", &format!("/api/drafts/{draft}/{route}"), None).await;
         assert_eq!(s, StatusCode::CONFLICT, "{route} on a sent draft");
     }

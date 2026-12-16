@@ -35,8 +35,13 @@ impl Engine {
         let reg = self.registry();
         let items = store.list_items(ItemFilter { limit: Some(5000), ..ItemFilter::unresolved() }).await?;
         let today = chrono::Local::now().date_naive();
-        let inbox =
-            store.list_drafts(DraftFilter { statuses: vec![DraftStatus::Pending], limit: Some(5000), ..Default::default() }).await?.len();
+        // Everything that needs a decision: pending, and deliveries that failed without sending anything.
+        let inbox = store
+            .list_drafts(DraftFilter { statuses: vec![DraftStatus::Pending, DraftStatus::Failed], limit: Some(5000), ..Default::default() })
+            .await?
+            .iter()
+            .filter(|d| d.status == DraftStatus::Pending || d.nothing_sent)
+            .count();
         let runs_active = store
             .list_runs(RunFilter { statuses: vec![RunStatus::Queued, RunStatus::Running], limit: Some(5000), ..Default::default() })
             .await?

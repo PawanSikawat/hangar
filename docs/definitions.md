@@ -185,6 +185,8 @@ dev-list-reply:
   find: [mcp__claude_ai_Gmail__search_threads, mcp__claude_ai_Gmail__get_thread]
   send: mcp__claude_ai_Gmail__reply    # Send (optional)
   draft: mcp__claude_ai_Gmail__create_draft   # Create draft (optional); you send it from Gmail
+  verify: mcp__claude_ai_Gmail__get_message   # optional: read the sent message back and compare
+  html: htmlBody                       # optional: send as HTML in this field (Gmail keeps link text as written)
   instructions: Find the thread by its subject, then reply in it as plain text.
   undo_secs: 60                        # default 60, at most 3600; 0 sends at once
 reply-by-hand:
@@ -204,7 +206,10 @@ An `agent` action is delivered by Claude Code with nothing but the `find` tools 
 
 - **Send** puts the draft in `sending` for `undo_secs`. In that window, **Undo** puts it back in the Inbox unchanged and **Send now** sends at once. After the window it is sent with the `send` tool and becomes `sent`. If Hangar stops during the window, nothing is sent: the draft is pending again at the next start.
 - **Create draft** calls the `draft` tool at once (nothing leaves) and the draft becomes `drafted`; you send it from the outbox yourself. An automation whose policy for a draft-only action is `auto` creates the draft.
-- A failed delivery that certainly sent nothing (the tool was never reached, Claude Code refused it, or the outbox refused it) has **Back to Inbox**: the draft is pending again and the action item its failure opened is closed. A delivery that called the tool more than once never goes back, since a copy may have left.
+- A failed delivery that certainly sent nothing (the tool was never reached, Claude Code refused it, or the outbox refused it) waits under **Waiting for me** with two choices: **Back to Inbox** makes it pending again to retry, and **I sent it myself** records that you sent the text by hand. Either closes the action item its failure opened. A delivery that called the tool more than once never offers them, since a copy may have left.
+- When the undo window ends, or you press Send now, the countdown stops and the button reads "Sending…" until the delivery is done; Undo is gone by then.
+- With `verify`, the delivery reads the sent message back and Hangar compares it with the text you approved, word by word (rewrapped lines, markdown escapes and the quoted thread do not count). If the outbox changed it, the draft says what changed and a recommended action item asks whether to send a correction. Claude's Gmail connector turns every link in plain text into a `google.com/url?q=…` redirect (checked 2026-12-16).
+- With `html`, Hangar sends the approved text as the simplest HTML in that field (escaped, line breaks kept, nothing added) and no plain-text body. Gmail then keeps every link's text exactly as written and only sends the click through its redirect, as it does for all links. The approver allows that field only with Hangar's own rendering. Use `html: htmlBody` for Gmail.
 
 Some connector tools ask for a person's approval on every call (on Claude account connectors, Gmail's `reply` and `send_message` start on **Needs approval** in Claude → Settings → Connectors). During a delivery, Hangar answers those prompts itself: your approval in the Inbox becomes exactly one approval, for the action's one tool, with your approved text unchanged, and never with an HTML body or files added. Anything else is refused and nothing is sent; the failure says what Hangar refused and why. Every question and answer is kept in the attempt's `approvals.jsonl`. A tool set to **blocked** cannot be approved by anyone; the failure names the setting. The draft tool also needs the connector's Google access to include writing drafts; Gmail answers "Insufficient scope" otherwise.
 

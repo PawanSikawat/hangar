@@ -37,6 +37,23 @@ pub struct Expect {
     /// never counted.
     #[serde(default)]
     pub find: Vec<String>,
+    /// Sent as HTML: the field, and Hangar's own rendering of `body` that
+    /// must be in it, unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<HtmlBody>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HtmlBody {
+    pub field: String,
+    pub value: String,
+}
+
+/// The approved plain text as the simplest HTML: escaped, line breaks kept,
+/// nothing added (the outbox makes bare URLs into links on its own).
+pub fn render_html(text: &str) -> String {
+    let escaped = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    format!("<div dir=\"auto\">{}</div>", escaped.replace("\r\n", "\n").trim().replace('\n', "<br>"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,10 +78,26 @@ pub fn decide(e: &Expect, already: usize, tool_name: &str, input: &Value) -> Dec
         return Decision::Deny("it was already approved once".into());
     }
     let Some(fields) = input.as_object() else { return Decision::Deny("the call has no fields".into()) };
-    if let Some(k) = CONTENT_FIELDS.iter().find(|k| fields.get(**k).is_some_and(|v| !v.is_null() && v != &json!("") && v != &json!([]))) {
+    let html_field = e.html.as_ref().map(|h| h.field.as_str());
+    if let Some(k) = CONTENT_FIELDS
+        .iter()
+        .filter(|k| Some(**k) != html_field)
+        .find(|k| fields.get(**k).is_some_and(|v| !v.is_null() && v != &json!("") && v != &json!([])))
+    {
         return Decision::Deny(format!("it adds {k}, so it is not the text you approved"));
     }
     let want = norm(&e.body);
+    if let Some(h) = &e.html {
+        if fields.get(&h.field).and_then(Value::as_str).map(norm) != Some(norm(&h.value)) {
+            return Decision::Deny(format!("its {} is not Hangar's HTML of the text you approved", h.field));
+        }
+        // Nothing else may carry other text: short fields (subject, ids, addresses) or the approved text itself.
+        let stray = fields.iter().find(|(k, v)| *k != &h.field && v.as_str().is_some_and(|s| s.chars().count() > 200 && norm(s) != want));
+        if let Some((k, _)) = stray {
+            return Decision::Deny(format!("its {k} carries other text than you approved"));
+        }
+        return Decision::Allow;
+    }
     if !fields.values().any(|v| v.as_str().is_some_and(|s| norm(s) == want)) {
         return Decision::Deny("its text is not the text you approved".into());
     }
@@ -153,7 +186,12 @@ mod tests {
 
     #[test]
     fn only_the_approved_text_through_the_one_tool_once() {
-        let e = Expect { tool: "mcp__g__reply".into(), body: "+1 (non-binding)\n\nSam".into(), find: vec!["mcp__g__search".into()] };
+        let e = Expect {
+            tool: "mcp__g__reply".into(),
+            body: "+1 (non-binding)\n\nSam".into(),
+            find: vec!["mcp__g__search".into()],
+            html: None,
+        };
         assert_eq!(decide(&e, 1, "mcp__g__search", &json!({ "q": "x" })), Decision::Allow, "finding the thread is always fine");
         let ok = json!({ "messageId": "m1", "to": ["dev@example.org"], "body": "+1 (non-binding)\r\n\r\nSam\n" });
         assert_eq!(decide(&e, 0, "mcp__g__reply", &ok), Decision::Allow, "line endings and edges do not matter");
@@ -168,6 +206,29 @@ mod tests {
     }
 
     #[test]
+    fn html_must_be_hangars_rendering_of_the_approved_text() {
+        let body = "+1, see https://github.com/x/y/issues/1\n\nSam <me>";
+        let html = render_html(body);
+        assert_eq!(html, "<div dir=\"auto\">+1, see https://github.com/x/y/issues/1<br><br>Sam &lt;me&gt;</div>");
+        let e = Expect {
+            tool: "mcp__g__reply".into(),
+            body: body.into(),
+            find: vec![],
+            html: Some(HtmlBody { field: "htmlBody".into(), value: html.clone() }),
+        };
+        assert_eq!(decide(&e, 0, "mcp__g__reply", &json!({ "messageId": "m", "htmlBody": html })), Decision::Allow);
+        let other = json!({ "messageId": "m", "htmlBody": "<div>+1, see <a href=\"https://evil.example\">https://github.com/x/y/issues/1</a></div>" });
+        assert!(matches!(decide(&e, 0, "mcp__g__reply", &other), Decision::Deny(r) if r.contains("not Hangar's HTML")));
+        let long_other = "x".repeat(300);
+        let stray = json!({ "messageId": "m", "htmlBody": render_html(body), "body": long_other });
+        assert!(matches!(decide(&e, 0, "mcp__g__reply", &stray), Decision::Deny(r) if r.contains("other text")));
+        assert!(matches!(
+            decide(&e, 0, "mcp__g__reply", &json!({ "attachments": [{ "content": "x" }], "htmlBody": render_html(body) })),
+            Decision::Deny(_)
+        ));
+    }
+
+    #[test]
     fn answers_are_logged_and_approve_once() {
         let t = tempfile::tempdir().expect("tempdir");
         let (expect, log) = (t.path().join("expect.json"), t.path().join("approvals.jsonl"));
@@ -175,7 +236,7 @@ mod tests {
         assert_eq!(answer(&expect, &log, "mcp__g__reply", &call)["behavior"], "deny", "nothing approved yet");
         std::fs::write(
             &expect,
-            serde_json::to_string(&Expect { tool: "mcp__g__reply".into(), body: "hi".into(), find: vec![] }).expect("json"),
+            serde_json::to_string(&Expect { tool: "mcp__g__reply".into(), body: "hi".into(), find: vec![], html: None }).expect("json"),
         )
         .expect("write");
         assert_eq!(answer(&expect, &log, "mcp__g__reply", &call), json!({ "behavior": "allow", "updatedInput": call }));

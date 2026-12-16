@@ -75,6 +75,17 @@ pub enum ActionKind {
         /// Read-only tools to find where it goes (the thread, the channel).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         find: Vec<String>,
+        /// A read-only tool that reads a sent message back by the id the send
+        /// returned, so Hangar can check the outbox sent exactly the approved
+        /// text (some rewrite links).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify: Option<String>,
+        /// Send the approved text as simple HTML in this field of the send
+        /// tool (Gmail: `htmlBody`) instead of plain text. Hangar renders it
+        /// (escaped, line breaks kept, nothing added). Gmail rewrites links in
+        /// plain text; in HTML the text readers see stays as written.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        html: Option<String>,
         /// How to deliver, in words (plain text, which thread to reply in).
         #[serde(default, skip_serializing_if = "String::is_empty")]
         instructions: String,
@@ -102,13 +113,16 @@ impl ActionSpec {
         if self.name.trim().is_empty() {
             p.push("`name` is empty".into());
         }
-        if let ActionKind::Agent { connector, send, draft, undo_secs, .. } = &self.kind {
+        if let ActionKind::Agent { connector, send, draft, verify, undo_secs, .. } = &self.kind {
             if connector.trim().is_empty() {
                 p.push("an agent action needs `connector`".into());
             }
             let named = |t: &Option<String>| t.as_deref().is_some_and(|t| !t.trim().is_empty());
             if !named(send) && !named(draft) {
                 p.push("an agent action needs `send`, `draft` or both".into());
+            }
+            if verify.is_some() && (verify == send || verify == draft) {
+                p.push("`verify` must be a read-only tool, not the send or draft tool".into());
             }
             if send.is_some() && draft == send {
                 p.push("`draft` and `send` must be different tools".into());

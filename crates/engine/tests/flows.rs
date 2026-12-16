@@ -866,12 +866,12 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
         write(
             r,
             "connectors.yaml",
-            "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search]\n    draft: [mcp__g__draft]\n    write: [mcp__g__reply]\n",
+            "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search, mcp__g__get]\n    draft: [mcp__g__draft]\n    write: [mcp__g__reply]\n",
         );
         write(
             r,
             "actions.yaml",
-            "reply:\n  name: Reply on the list\n  type: agent\n  connector: gmail\n  find: [mcp__g__search]\n  send: mcp__g__reply\n  draft: mcp__g__draft\n  undo_secs: 1\nonly-draft:\n  name: Draft only\n  type: agent\n  connector: gmail\n  draft: mcp__g__draft\nlog:\n  name: Log\n  type: command\n  command: [sh, -c, 'cat > /dev/null; echo ok']\n  stdin: body\n",
+            "reply:\n  name: Reply on the list\n  type: agent\n  connector: gmail\n  find: [mcp__g__search]\n  send: mcp__g__reply\n  verify: mcp__g__get\n  draft: mcp__g__draft\n  undo_secs: 1\nonly-draft:\n  name: Draft only\n  type: agent\n  connector: gmail\n  draft: mcp__g__draft\nlog:\n  name: Log\n  type: command\n  command: [sh, -c, 'cat > /dev/null; echo ok']\n  stdin: body\n",
         );
         write(
             r,
@@ -907,7 +907,12 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
         serde_json::from_slice(&std::fs::read(&approver.expect).expect("expect.json")).expect("json");
     assert_eq!(
         expect,
-        hangar_engine::approver::Expect { tool: "mcp__g__draft".into(), body: "+1".into(), find: vec!["mcp__g__search".into()] }
+        hangar_engine::approver::Expect {
+            tool: "mcp__g__draft".into(),
+            body: "+1".into(),
+            find: vec!["mcp__g__search".into()],
+            html: None
+        }
     );
 
     // Send: waits out the undo window; Undo puts it back untouched.
@@ -949,8 +954,9 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
     let items = e.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("items");
     assert!(items.iter().any(|i| i.title.starts_with("Outward action reply failed")));
 
-    // Nothing was sent, so Back to Inbox: pending again, its item closed.
+    // Nothing was sent, so it still waits for a decision (Back to Inbox): pending again, its item closed.
     assert!(failed.nothing_sent);
+    assert_eq!(e.overview().await.expect("overview").inbox, 1, "a failed send that sent nothing waits in the Inbox");
     let back = e.reopen_draft(&d.id).await.expect("reopens");
     assert_eq!((back.status, back.outcome.clone(), back.decided_at, back.nothing_sent), (DraftStatus::Pending, None, None, false));
     let items = e.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("items");
@@ -994,6 +1000,41 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
     h.exec.push_transcript(called("mcp__g__reply", "msg-11", false));
     let retried = e.send_now(&d.id).await.expect("decided");
     assert_eq!(retried.status, DraftStatus::Sent, "{:?}", retried.outcome);
+
+    // Read back: the outbox rewrote a link, so it says what changed and an item asks about a correction.
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "target": "t9", "subject": "Re: [VOTE] 1.0", "body": "+1, see https://github.com/x/y/issues/1" }] }));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("9"))).await.expect("starts").id).await;
+    let d = pending(run.id.clone()).await;
+    e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sends");
+    let mut lines = called("mcp__g__reply", "{\"id\":\"m-1\"}", false);
+    lines.extend([
+        json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t2", "name": "mcp__g__get", "input": {"messageId": "m-1"}}]}}).to_string(),
+        json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "content": "{\"plaintextBody\":\"+1, see https://www.google.com/url?q=https://github.com/x/y/issues/1&sa=E\"}"}]}}).to_string(),
+    ]);
+    h.exec.push_transcript(lines);
+    let sent = e.send_now(&d.id).await.expect("sent");
+    assert_eq!(sent.status, DraftStatus::Sent, "{:?}", sent.outcome);
+    assert_eq!(sent.changed.len(), 1, "{:?}", sent.changed);
+    assert!(sent.changed[0].sent.starts_with("https://www.google.com/url?q="));
+    assert_eq!(e.store().get_draft(&d.id).await.expect("draft").changed, sent.changed, "kept");
+    let req = h.exec.requests().pop().expect("delivery");
+    assert!(req.grants.connector_tools.contains("mcp__g__get") && req.prompt.contains("read the sent message back"));
+    let items = e.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("items");
+    assert!(items.iter().any(|i| i.title.starts_with("The outbox changed the sent text") && i.detail.contains("google.com")), "{items:?}");
+
+    // I sent it myself: recorded as sent by hand, and the failure's item is done.
+    h.exec.push_json(draft_for("t8"));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("8"))).await.expect("starts").id).await;
+    let d = pending(run.id.clone()).await;
+    e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sends");
+    h.exec.push_transcript(called("mcp__g__reply", "Insufficient scope", true));
+    assert!(e.send_now(&d.id).await.expect("decided").nothing_sent);
+    let by_hand = e.sent_by_hand(&d.id).await.expect("marked");
+    assert_eq!((by_hand.status, by_hand.outcome.as_deref()), (DraftStatus::Sent, Some("Sent by hand.")));
+    let items = e.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("items");
+    assert!(items.iter().filter(|i| i.title.starts_with("Outward action reply failed")).all(|i| i.status == ItemStatus::Done), "{items:?}");
+    assert!(matches!(e.sent_by_hand(&d.id).await, Err(EngineError::Conflict(_))), "only a failed send that sent nothing");
+    assert!(matches!(e.reopen_draft(&d.id).await, Err(EngineError::Conflict(_))));
 
     // A command action cannot create drafts; a stop during the window un-sends.
     h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "log", "body": "x" }] }));

@@ -175,6 +175,11 @@ await step("inbox-send-failed", async () => {
   await b.until("document.querySelector('[data-reopen]')", 15000);
   await expect(() => b.eval("document.body.textContent.includes('Hangar did not approve the call')"), "Hangar's approver refused a call that was not the approved text");
   await shoot("inbox-send-failed");
+  await expect(() => b.eval("document.querySelector('#view .rows').textContent.includes('failed · nothing sent')"), "a failed send that sent nothing waits for me");
+  await go("#/inbox");
+  await shoot("inbox-list-retry");
+  await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Deprecate/)}`);
+  await b.until("document.querySelector('[data-reopen]')", 8000);
   await b.key("b");
   await b.until("document.querySelector('[data-approve]')", 8000);
   await expect(async () => (await api("GET", "/drafts?limit=100")).some((d) => /^Re: \[DISCUSS\] Deprecate/.test(d.subject || "") && d.status === "pending"), "back in the Inbox");
@@ -191,6 +196,47 @@ await step("inbox-sent-agent", async () => {
   await expect(async () => (await api("GET", "/drafts?limit=100")).some((d) => /^Re: \[DISCUSS\] Deprecate/.test(d.subject || "") && d.status === "sent"), "sent after the undo window");
   await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Deprecate/)}?show=decided`);
   await shoot("inbox-sent-agent");
+});
+await step("inbox-sent-by-hand", async () => {
+  // Run the SubDAG thread again for a fresh reply, make its send fail, and record that it was sent by hand.
+  const ev = (await api("GET", "/automations/lumen-discuss/events")).find((x) => /SubDAG/.test(x.title || ""));
+  await api("POST", `/automations/lumen-discuss/events/${encodeURIComponent(ev.event_id)}/run`);
+  const fresh = () => api("GET", "/drafts?status=pending&limit=100").then((ds) => ds.find((d) => /^Re: \[DISCUSS\] Deprecate/.test(d.subject || "")));
+  for (let i = 0; i < 40 && !(await fresh()); i++) await sleep(250);
+  const d = await fresh();
+  if (!d) throw new Error("the re-run drafted no reply");
+  await go(`#/inbox/${d.id}`);
+  await b.until("document.querySelector('input[name=\"subject\"]')", 8000);
+  await b.eval(`(() => { const i = document.querySelector('input[name="subject"]'); i.value += " (refused)"; return true; })()`);
+  await b.key("a");
+  await b.until("document.querySelector('[data-sendnow]')", 8000);
+  await b.key("n");
+  await b.until("document.querySelector('[data-byhand]')", 15000);
+  await b.key("h");
+  await b.until("document.body.textContent.includes('Sent by hand.')", 8000);
+  await shoot("inbox-sent-by-hand");
+});
+await step("inbox-sent-changed", async () => {
+  // Another fresh reply, now with a link: Send now shows "Sending…" at once, and the read-back shows a changed link.
+  const ev = (await api("GET", "/automations/lumen-discuss/events")).find((x) => /SubDAG/.test(x.title || ""));
+  await api("POST", `/automations/lumen-discuss/events/${encodeURIComponent(ev.event_id)}/run`);
+  const fresh = () => api("GET", "/drafts?status=pending&limit=100").then((ds) => ds.find((d) => /^Re: \[DISCUSS\] Deprecate/.test(d.subject || "")));
+  for (let i = 0; i < 40 && !(await fresh()); i++) await sleep(250);
+  const d = await fresh();
+  if (!d) throw new Error("the re-run drafted no reply");
+  await go(`#/inbox/${d.id}`);
+  await b.until("document.querySelector('textarea[name=\"body\"]')", 8000);
+  await b.eval(`(() => { const t = document.querySelector('textarea[name="body"]'); t.value += "\\n\\nThe PR: https://github.com/example/lumen/pull/4711"; return true; })()`);
+  // Sent as HTML the link would arrive as written; "(rewritten)" makes the demo outbox change it anyway.
+  await b.eval(`(() => { const i = document.querySelector('input[name="subject"]'); i.value += " (rewritten)"; return true; })()`);
+  await b.key("a");
+  await b.until("document.querySelector('[data-sendnow]')", 8000);
+  await b.key("n");
+  await expect(() => b.eval("document.body.textContent.includes('Sending now') && !document.querySelector('[data-undo]')"), "Send now stops the countdown and shows Sending…");
+  await shoot("inbox-sending-now");
+  await b.until("document.body.textContent.includes('changed the text')", 15000);
+  await expect(() => b.eval("document.body.textContent.includes('https://www.google.com/url?q=https://github.com/example/lumen/pull/4711')"), "the rewritten link is shown");
+  await shoot("inbox-sent-changed");
 });
 await step("inbox-failed", async () => { await go(`#/inbox/${await draftId(/^Comment on example/)}?show=decided`); await shoot("inbox-failed"); });
 await step("inbox-decided", async () => { await go("#/inbox?show=decided"); await shoot("inbox-decided"); });

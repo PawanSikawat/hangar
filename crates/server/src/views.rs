@@ -487,16 +487,20 @@ pub fn action_view(reg: &Registry, id: &str, s: &hangar_core::spec::ActionSpec) 
             ActionKind::Manual | ActionKind::Agent { .. } => None,
         },
         delivery: match &s.kind {
-            ActionKind::Agent { connector, send, draft, undo_secs, .. } => {
+            ActionKind::Agent { connector, send, draft, verify, html, undo_secs, .. } => {
                 let via = reg.connectors.get(connector).map_or(connector.as_str(), |c| c.name.as_str());
-                Some(match (send, draft) {
-                    (Some(s), Some(d)) => {
-                        format!("Claude Code sends it through {via} with {s}, or a draft with {d}; {undo_secs} s to undo")
-                    }
-                    (Some(s), None) => format!("Claude Code sends it through {via} with {s}; {undo_secs} s to undo"),
-                    (None, Some(d)) => format!("Claude Code creates a draft in {via} with {d}; you send it from {via}"),
-                    (None, None) => format!("through {via}"),
-                })
+                let check = verify.as_ref().map(|v| format!("; read back with {v} and compared")).unwrap_or_default()
+                    + &html.as_ref().map(|f| format!("; sent as HTML ({f}) so links show as written")).unwrap_or_default();
+                Some(
+                    match (send, draft) {
+                        (Some(s), Some(d)) => {
+                            format!("Claude Code sends it through {via} with {s}, or a draft with {d}; {undo_secs} s to undo")
+                        }
+                        (Some(s), None) => format!("Claude Code sends it through {via} with {s}; {undo_secs} s to undo"),
+                        (None, Some(d)) => format!("Claude Code creates a draft in {via} with {d}; you send it from {via}"),
+                        (None, None) => format!("through {via}"),
+                    } + &check,
+                )
             }
             _ => None,
         },

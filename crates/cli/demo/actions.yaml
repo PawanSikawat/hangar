@@ -6,6 +6,8 @@ dev-list-reply:
   find: [mcp__claude_ai_Gmail__search_threads, mcp__claude_ai_Gmail__get_thread]
   send: mcp__claude_ai_Gmail__reply
   draft: mcp__claude_ai_Gmail__create_draft
+  verify: mcp__claude_ai_Gmail__get_message
+  html: htmlBody
   instructions: Find the thread by its subject, then reply in it as plain text.
   undo_secs: 5
 github-comment:

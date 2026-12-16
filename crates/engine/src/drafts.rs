@@ -14,7 +14,7 @@ use hangar_core::spec::action::{ActionKind, DraftField, render_arg};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::deliver::{AgentAction, Deliver, Failure};
+use crate::deliver::{AgentAction, Deliver, Delivered, Failure};
 use crate::process;
 use crate::{Engine, EngineError, Result};
 
@@ -164,6 +164,8 @@ impl Engine {
             if !engine.inner.store.transition_draft(&id, DraftStatus::Sending, DraftStatus::Approved).await.unwrap_or(false) {
                 return;
             }
+            // The page swaps the countdown for "Sending now" at once.
+            engine.inner.bus.publish("draft", Some(&id));
             if let Ok(d) = engine.inner.store.get_draft(&id).await {
                 engine.audit("me", "draft.approved", format!("draft:{id}"), json!({ "action": d.action, "mode": Deliver::Send })).await;
                 engine.carry_out(d, "me", Deliver::Send).await;
@@ -176,9 +178,13 @@ impl Engine {
     pub async fn send_now(&self, id: &str) -> Result<Draft> {
         if !self.inner.store.transition_draft(id, DraftStatus::Sending, DraftStatus::Approved).await? {
             let d = self.inner.store.get_draft(id).await?;
-            return Err(EngineError::Conflict(format!("the draft is {}, not waiting to send", d.status)));
+            return Err(EngineError::Conflict(match d.status {
+                DraftStatus::Approved => "the undo window is already over: it is being sent now".into(),
+                s => format!("the draft is {s}, not waiting to send"),
+            }));
         }
         let d = self.inner.store.get_draft(id).await?;
+        self.inner.bus.publish("draft", Some(id));
         self.audit("me", "draft.approved", format!("draft:{id}"), json!({ "action": d.action, "mode": Deliver::Send, "now": true })).await;
         Ok(self.carry_out(d, "me", Deliver::Send).await)
     }
@@ -206,6 +212,39 @@ impl Engine {
         d.send_at = None;
         d.nothing_sent = false;
         self.inner.store.save_draft(d.clone()).await?;
+        self.close_failure_items(&d, ItemStatus::Dropped, "The draft went back to the Inbox; nothing was sent.").await;
+        self.audit("me", "draft.reopened", format!("draft:{id}"), json!({ "failure": failure })).await;
+        self.inner.bus.publish("draft", Some(id));
+        Ok(d)
+    }
+
+    /// I sent it myself: a failed delivery that sent nothing was carried out
+    /// by hand. Recorded as sent, and its action item is done.
+    pub async fn sent_by_hand(&self, id: &str) -> Result<Draft> {
+        let d = self.inner.store.get_draft(id).await?;
+        if d.status != DraftStatus::Failed || !d.nothing_sent {
+            return Err(EngineError::Conflict(format!(
+                "only a failed send that sent nothing can be marked as sent by hand; this one is {}",
+                d.status
+            )));
+        }
+        if !self.inner.store.transition_draft(id, DraftStatus::Failed, DraftStatus::Sent).await? {
+            let d = self.inner.store.get_draft(id).await?;
+            return Err(EngineError::Conflict(format!("the draft is already {}", d.status)));
+        }
+        let mut d = self.inner.store.get_draft(id).await?;
+        let failure = d.outcome.replace("Sent by hand.".into());
+        d.nothing_sent = false;
+        d.decided_at = Some(Utc::now());
+        self.inner.store.save_draft(d.clone()).await?;
+        self.close_failure_items(&d, ItemStatus::Done, "Sent by hand.").await;
+        self.audit("me", "draft.sent", format!("draft:{id}"), json!({ "by_hand": true, "failure": failure, "body": d.body })).await;
+        self.inner.bus.publish("draft", Some(id));
+        Ok(d)
+    }
+
+    /// Resolve the action item a failed delivery opened.
+    async fn close_failure_items(&self, d: &Draft, status: ItemStatus, why: &str) {
         let items = self
             .inner
             .store
@@ -218,17 +257,16 @@ impl Engine {
             .await
             .unwrap_or_default();
         for mut item in items {
-            item.status = ItemStatus::Dropped;
-            item.drop_reason = Some("The draft went back to the Inbox; nothing was sent.".into());
+            item.status = status;
+            if status == ItemStatus::Dropped {
+                item.drop_reason = Some(why.into());
+            }
             item.resolved_at = Some(Utc::now());
             item.updated_at = Utc::now();
             let _ = self.inner.store.save_item(item).await;
         }
         self.refresh_closure(&d.run_id).await;
-        self.audit("me", "draft.reopened", format!("draft:{id}"), json!({ "failure": failure })).await;
-        self.inner.bus.publish("draft", Some(id));
         self.inner.bus.publish("item", None);
-        Ok(d)
     }
 
     /// Undo a Send during its undo window: the draft is pending again, unchanged.
@@ -286,11 +324,20 @@ impl Engine {
     /// Carry out an approved draft's action and record what happened.
     pub(crate) async fn carry_out(&self, mut d: Draft, actor: &str, mode: Deliver) -> Draft {
         let reg = self.registry();
-        let outcome: std::result::Result<String, Failure> = match reg.actions.get(&d.action).map(|a| (a.name.as_str(), &a.kind)) {
+        let outcome: std::result::Result<Delivered, Failure> = match reg.actions.get(&d.action).map(|a| (a.name.as_str(), &a.kind)) {
             None => Err(Failure { message: format!("`{}` is no longer an action in actions.yaml", d.action), nothing_sent: true }),
-            Some((_, ActionKind::Manual)) => Ok("Marked as carried out by hand.".into()),
-            Some((name, ActionKind::Agent { connector, send, draft, find, instructions, .. })) => {
-                let a = AgentAction { name, connector, send: send.as_deref(), draft: draft.as_deref(), find, instructions };
+            Some((_, ActionKind::Manual)) => Ok(String::from("Marked as carried out by hand.").into()),
+            Some((name, ActionKind::Agent { connector, send, draft, find, verify, html, instructions, .. })) => {
+                let a = AgentAction {
+                    name,
+                    connector,
+                    send: send.as_deref(),
+                    draft: draft.as_deref(),
+                    find,
+                    verify: verify.as_deref(),
+                    html: html.as_deref(),
+                    instructions,
+                };
                 self.deliver(&d, &a, mode).await
             }
             Some((_, ActionKind::Command { command, stdin, timeout_secs })) => {
@@ -313,7 +360,7 @@ impl Engine {
                             DraftField::Target => d.target.clone().unwrap_or_default(),
                         });
                         match process::run(spec, None).await {
-                            Ok(out) if out.success() => Ok(out.stdout.trim().lines().last().unwrap_or("done").to_string()),
+                            Ok(out) if out.success() => Ok(out.stdout.trim().lines().last().unwrap_or("done").to_string().into()),
                             Ok(out) => Err(failed(out.summary())),
                             Err(e) => Err(failed(format!("could not run the action: {e}"))),
                         }
@@ -322,17 +369,21 @@ impl Engine {
             }
         };
         match outcome {
-            Ok(msg) => {
+            Ok(Delivered { outcome: msg, changed }) => {
                 d.status = if mode == Deliver::Draft { DraftStatus::Drafted } else { DraftStatus::Sent };
                 d.outcome = Some(msg);
                 d.send_at = None;
+                d.changed = changed;
                 self.audit(
                     actor,
                     if mode == Deliver::Draft { "draft.drafted" } else { "draft.sent" },
                     format!("draft:{}", d.id),
-                    json!({ "action": d.action, "outcome": d.outcome }),
+                    json!({ "action": d.action, "outcome": d.outcome, "changed": d.changed }),
                 )
                 .await;
+                if !d.changed.is_empty() {
+                    self.follow_up_changed_text(&d).await;
+                }
             }
             Err(Failure { message: msg, nothing_sent }) => {
                 d.status = DraftStatus::Failed;
@@ -348,6 +399,40 @@ impl Engine {
         }
         self.inner.bus.publish("draft", Some(&d.id));
         d
+    }
+
+    /// Sent, but not exactly as approved: say so loudly, with what changed.
+    async fn follow_up_changed_text(&self, d: &Draft) {
+        let now = Utc::now();
+        let case_id = self.inner.store.get_run(&d.run_id).await.ok().and_then(|r| r.case_id);
+        let changes = d.changed.iter().map(|c| format!("- {}\n+ {}", c.approved, c.sent)).collect::<Vec<_>>().join("\n");
+        let what = d.subject.clone().unwrap_or_else(|| d.action.clone());
+        let item = ActionItem {
+            id: new_id(),
+            run_id: Some(d.run_id.clone()),
+            case_id,
+            automation_id: Some(d.automation_id.clone()),
+            title: format!("The outbox changed the sent text of {what}"),
+            detail: format!("Hangar read the sent message back; it differs from what you approved:\n{changes}"),
+            priority: Priority::Recommended,
+            owner: Owner::Me,
+            status: ItemStatus::Open,
+            tags: vec![crate::runner::ENGINE_TAG.into()],
+            due: None,
+            source_url: None,
+            how: Some("Check the sent message; send a short correction if the change matters.".into()),
+            prompt: None,
+            blocked_on: None,
+            drop_reason: None,
+            triage: Triage::default(),
+            created_at: now,
+            updated_at: now,
+            resolved_at: None,
+        };
+        if self.inner.store.save_item(item).await.is_ok() {
+            self.refresh_closure(&d.run_id).await;
+        }
+        self.notify("Sent, but the outbox changed the text", &what);
     }
 
     async fn follow_up_failed_action(&self, d: &Draft, msg: &str) {

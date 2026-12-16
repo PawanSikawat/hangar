@@ -254,7 +254,7 @@ impl Registry {
         // An agent action's connector must exist and own every tool it names.
         let actions_file = self.layout.relative(&self.layout.actions());
         for (id, a) in &self.actions {
-            let crate::spec::action::ActionKind::Agent { connector, send, draft, find, .. } = &a.kind else { continue };
+            let crate::spec::action::ActionKind::Agent { connector, send, draft, find, verify, .. } = &a.kind else { continue };
             let mut push =
                 |message: String| found.push(Problem { file: actions_file.clone(), kind: Some("action"), id: Some(id.clone()), message });
             let Some(c) = self.connectors.get(connector) else {
@@ -262,7 +262,7 @@ impl Registry {
                 continue;
             };
             let known: BTreeSet<String> = c.levels.values().flatten().cloned().collect();
-            for t in send.iter().chain(draft.iter()).chain(find.iter()) {
+            for t in send.iter().chain(draft.iter()).chain(find.iter()).chain(verify.iter()) {
                 if !known.contains(t) {
                     push(format!("names `{t}`, which is not one of the {connector} connector's tools"));
                 }

@@ -10,11 +10,14 @@
 //!   leaves.
 //! - Hangar judges the result from the transcript, never from the agent's
 //!   answer: the tool must have been called exactly once, without an error.
+//! - With a `verify` tool, the delivery reads the sent message back and Hangar
+//!   compares it with the approved text: an outbox that rewrote it (Gmail
+//!   turns links into google.com redirects) is reported, never hidden.
 
 use std::time::Duration;
 
 use hangar_core::enums::Agent;
-use hangar_core::model::Draft;
+use hangar_core::model::{Draft, TextChange};
 use hangar_core::spec::automation::ExecutorSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -43,7 +46,120 @@ pub struct AgentAction<'a> {
     pub send: Option<&'a str>,
     pub draft: Option<&'a str>,
     pub find: &'a [String],
+    pub verify: Option<&'a str>,
+    /// Send as Hangar's HTML rendering in this field (see `approver::render_html`).
+    pub html: Option<&'a str>,
     pub instructions: &'a str,
+}
+
+/// What a delivery that went through left behind.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Delivered {
+    pub outcome: String,
+    /// Where the read-back differs from the approved text.
+    pub changed: Vec<TextChange>,
+}
+
+impl From<String> for Delivered {
+    fn from(outcome: String) -> Self {
+        Delivered { outcome, changed: vec![] }
+    }
+}
+
+/// The full text of `tool`'s first successful result.
+fn tool_output(transcript: &str, tool: &str) -> Option<String> {
+    let mut ids = Vec::new();
+    for line in transcript.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        for c in v.pointer("/message/content").and_then(Value::as_array).into_iter().flatten() {
+            match c.get("type").and_then(Value::as_str) {
+                Some("tool_use") if c.get("name").and_then(Value::as_str) == Some(tool) => {
+                    ids.push(c.get("id").and_then(Value::as_str).unwrap_or_default().to_string());
+                }
+                Some("tool_result")
+                    if c.get("is_error").and_then(Value::as_bool) != Some(true)
+                        && ids.iter().any(|i| Some(i.as_str()) == c.get("tool_use_id").and_then(Value::as_str)) =>
+                {
+                    return Some(match c.get("content") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Array(a)) => {
+                            a.iter().filter_map(|x| x.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n")
+                        }
+                        _ => String::new(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// The message text in a read-back, as readers see it: the HTML body's text
+/// when there is one (a link's href is not text), else `plaintextBody`, else
+/// the answer itself.
+fn read_back_text(answer: &str) -> String {
+    let v = serde_json::from_str::<Value>(answer).ok();
+    if let Some(html) = v.as_ref().and_then(|v| v.get("htmlBody")).and_then(Value::as_str).filter(|h| !h.trim().is_empty()) {
+        return html_text(html);
+    }
+    v.and_then(|v| ["plaintextBody", "body", "text"].iter().find_map(|k| v.get(*k).and_then(Value::as_str).map(String::from)))
+        .unwrap_or_else(|| answer.to_string())
+}
+
+/// The visible text of simple HTML: tags dropped, line breaks kept, entities decoded.
+fn html_text(html: &str) -> String {
+    let mut out = String::new();
+    let mut rest = html;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        let Some(j) = rest[i..].find('>') else { break };
+        let tag = rest[i + 1..i + j].trim_start_matches('/').to_ascii_lowercase();
+        if tag.starts_with("br") || tag.starts_with("div") || tag.starts_with('p') {
+            out.push('\n');
+        }
+        rest = &rest[i + j + 1..];
+    }
+    out.push_str(rest);
+    out.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ").replace("&amp;", "&")
+}
+
+/// Where the sent text differs from the approved one, word by word (the
+/// outbox may rewrap lines, quote the thread below, or escape markdown, so
+/// only words count). Each approved word that did not arrive is paired with
+/// the sent word that replaced it.
+pub fn compare(approved: &str, sent: &str) -> Vec<TextChange> {
+    let clean = |w: &str| w.replace('\\', "");
+    let sent_words: Vec<String> = sent.split_whitespace().map(clean).collect();
+    let have: std::collections::BTreeSet<&str> = sent_words.iter().map(String::as_str).collect();
+    let mut out: Vec<TextChange> = Vec::new();
+    for w in approved.split_whitespace() {
+        if !w.chars().any(char::is_alphanumeric) || have.contains(w) {
+            continue;
+        }
+        let core = w.trim_end_matches(['.', ',', ';', ':', ')', '!', '?']);
+        if core != w && have.contains(core) {
+            continue;
+        }
+        let replaced = sent_words
+            .iter()
+            .filter(|s| s.contains(core))
+            .min_by_key(|s| s.len())
+            .or_else(|| {
+                let prefix = |s: &String| s.chars().zip(core.chars()).take_while(|(a, b)| a == b).count();
+                sent_words.iter().filter(|s| prefix(s) >= 4).max_by_key(|s| prefix(s))
+            })
+            .cloned()
+            .unwrap_or_else(|| "(missing)".into());
+        let change = TextChange { approved: w.to_string(), sent: replaced };
+        if !out.contains(&change) {
+            out.push(change);
+        }
+        if out.len() == 5 {
+            break;
+        }
+    }
+    out
 }
 
 /// Why a delivery did not go through.
@@ -105,17 +221,31 @@ fn tool_calls(transcript: &str, tool: &str) -> (usize, Option<String>, Option<St
     (ids.len(), error, output)
 }
 
-fn prompt(a: &AgentAction<'_>, d: &Draft, tool: &str, mode: Deliver) -> String {
+fn prompt(a: &AgentAction<'_>, d: &Draft, tool: &str, mode: Deliver, html: Option<&crate::approver::HtmlBody>) -> String {
     let what = if mode == Deliver::Send { "send it" } else { "create it as a draft (do not send)" };
     let find = if a.find.is_empty() {
         String::new()
     } else {
         format!(" Use {} only to find where it goes.", a.find.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(", "))
     };
+    let verify = match (a.verify, mode) {
+        (Some(v), Deliver::Send) => {
+            format!(
+                " If it succeeds, call `{v}` once with the message id it returned, to read the sent message back with its full content (HTML included)."
+            )
+        }
+        _ => String::new(),
+    };
+    let how = match html {
+        Some(h) => format!("pass the HTML below as `{}`, exactly as given, and no plain-text body", h.field),
+        None => "with the body below unchanged, as plain text".into(),
+    };
+    let html_part =
+        html.map(|h| format!("\n\nHTML for `{}` (exactly, between the lines):\n-----\n{}\n-----", h.field, h.value)).unwrap_or_default();
     format!(
-        "Deliver this approved message: {what}. It is the \"{name}\" action.{find} Then call `{tool}` exactly once, with the body below unchanged, as plain text. Do nothing else: never call `{tool}` twice, and do not retry if it fails.\n\n\
+        "Deliver this approved message: {what}. It is the \"{name}\" action.{find} Then call `{tool}` exactly once: {how}.{verify} Do nothing else: never call `{tool}` twice, and do not retry if it fails.\n\n\
          {instructions}\n\n\
-         Target: {target}\nSubject: {subject}\n\nBody (exactly, between the lines):\n-----\n{body}\n-----\n\n\
+         Target: {target}\nSubject: {subject}\n\nBody (exactly, between the lines):\n-----\n{body}\n-----{html_part}\n\n\
          Answer with `delivered` (whether the call succeeded), `reference` (the message or draft id or link the tool returned) and `error` (empty unless it failed).",
         name = a.name,
         instructions = a.instructions.trim(),
@@ -128,7 +258,7 @@ fn prompt(a: &AgentAction<'_>, d: &Draft, tool: &str, mode: Deliver) -> String {
 impl Engine {
     /// Deliver an approved draft through an agent action. Returns what to
     /// record as the outcome, or why nothing (or something unclear) happened.
-    pub(crate) async fn deliver(&self, d: &Draft, a: &AgentAction<'_>, mode: Deliver) -> std::result::Result<String, Failure> {
+    pub(crate) async fn deliver(&self, d: &Draft, a: &AgentAction<'_>, mode: Deliver) -> std::result::Result<Delivered, Failure> {
         let tool = match mode {
             Deliver::Send => a.send.ok_or_else(|| Failure::nothing_sent("this outbox can only create drafts".into()))?,
             Deliver::Draft => a.draft.ok_or_else(|| Failure::nothing_sent("this outbox cannot create drafts".into()))?,
@@ -144,12 +274,16 @@ impl Engine {
         let dir = self.layout().root().join("state/deliveries").join(&d.id).join(hangar_core::model::new_id());
         let ws = dir.join("workspace");
         std::fs::create_dir_all(&ws).map_err(|e| Failure::nothing_sent(format!("cannot prepare the delivery folder: {e}")))?;
+        // Reading back only makes sense for something sent.
+        let verify = a.verify.filter(|_| mode == Deliver::Send);
+        let reads: Vec<String> = a.find.iter().cloned().chain(verify.map(String::from)).collect();
         let mut grants = Grants::default();
-        grants.connector_tools.extend(a.find.iter().cloned());
+        grants.connector_tools.extend(reads.iter().cloned());
         grants.connector_tools.insert(tool.to_string());
         // What the person approved: the approver lets exactly this through.
         let (expect, approvals) = (dir.join("expect.json"), dir.join("approvals.jsonl"));
-        let approved = crate::approver::Expect { tool: tool.to_string(), body: d.body.clone(), find: a.find.to_vec() };
+        let html = a.html.map(|field| crate::approver::HtmlBody { field: field.to_string(), value: crate::approver::render_html(&d.body) });
+        let approved = crate::approver::Expect { tool: tool.to_string(), body: d.body.clone(), find: reads, html: html.clone() };
         std::fs::write(&expect, serde_json::to_vec(&approved).unwrap_or_default())
             .map_err(|e| Failure::nothing_sent(format!("cannot record what was approved: {e}")))?;
         let program = std::env::current_exe().map_err(|e| Failure::nothing_sent(format!("cannot find the hangar program: {e}")))?;
@@ -157,7 +291,7 @@ impl Engine {
             run_id: format!("deliver-{}", d.id),
             workdir: ws,
             run_dir: dir.clone(),
-            prompt: prompt(a, d, tool, mode),
+            prompt: prompt(a, d, tool, mode, html.as_ref()),
             system_prompt: "You deliver one message that a person has already approved, exactly as written. You never change the text and never send anything else.".into(),
             grants,
             schema: json!({ "type": "object", "required": ["delivered", "reference", "error"], "additionalProperties": false,
@@ -183,12 +317,17 @@ impl Engine {
         let said = out.as_ref().ok().and_then(|o| o.structured.clone()).unwrap_or_default();
         let reference = said.get("reference").and_then(Value::as_str).filter(|r| !r.is_empty()).map(String::from).or(output);
         let refused = crate::approver::read_log(&approvals).into_iter().find(|l| !l.allowed && l.tool_name == tool).and_then(|l| l.reason);
-        classify(
+        let outcome = classify(
             Seen { calls, error, hangar_refused: refused, run_error: out.err().map(|e| e.to_string()), reference },
             tool,
             &connector,
             mode,
-        )
+        )?;
+        let Some(v) = verify else { return Ok(outcome.into()) };
+        Ok(match tool_output(&transcript, v) {
+            None => format!("{outcome} It was not read back, so Hangar could not check the sent text.").into(),
+            Some(answer) => Delivered { outcome, changed: compare(&d.body, &read_back_text(&answer)) },
+        })
     }
 }
 
@@ -230,6 +369,9 @@ fn classify(seen: Seen, tool: &str, connector: &str, mode: Deliver) -> std::resu
             ),
             None => format!("Claude Code refused {tool} without asking Hangar (a deny rule or a blocked tool). Nothing was sent."),
         })),
+        (1, Some(e)) if e.contains("Insufficient scope") && claude_ai_tool(tool).is_some() => Err(Failure::nothing_sent(format!(
+            "Claude's {connector} connector does not have Google's permission for this (\"Insufficient scope\"). Nothing was sent. Reconnect {connector} in Claude → Settings → Connectors and allow everything it asks for, or copy the text, send it yourself, and press I sent it myself."
+        ))),
         (1, Some(e)) => Err(Failure::nothing_sent(format!("{connector} refused it: {e}. Nothing was sent."))),
         (n, _) => Err(Failure {
             message: format!("{tool} was called {n} times; check {connector} for duplicates before doing anything else."),
@@ -271,6 +413,29 @@ mod tests {
     }
 
     #[test]
+    fn the_read_back_is_compared_word_by_word() {
+        let approved = "+1 (non-binding), checked:\n- SVN\n\ntest_connection: see https://github.com/example/lumen/issues/4712. It does not block.\n\nSam";
+        // Gmail: the link became a redirect; markdown escapes, rewrapped lines and the quoted thread do not count.
+        let sent = "\\+1 (non-binding), checked:\n\\- SVN\n\ntest_connection: see https://www.google.com/url?q=https://github.com/example/lumen/issues/4712&source=gmail&ust=1&sa=E. It does\nnot block.\n\nSam\n\nOn Tue, Amogh wrote:\n> +1 binding.";
+        assert_eq!(
+            compare(approved, sent),
+            [TextChange {
+                approved: "https://github.com/example/lumen/issues/4712.".into(),
+                sent: "https://www.google.com/url?q=https://github.com/example/lumen/issues/4712&source=gmail&ust=1&sa=E.".into()
+            }]
+        );
+        assert!(compare(approved, approved).is_empty());
+        assert_eq!(compare("Thanks Rahul", "Thanks")[0], TextChange { approved: "Rahul".into(), sent: "(missing)".into() });
+        assert_eq!(read_back_text(r#"{"id":"m","plaintextBody":"hi there"}"#), "hi there");
+        assert_eq!(read_back_text("plain answer"), "plain answer");
+        // Sent as HTML: Gmail keeps the link text and only redirects the href, so readers see what was approved.
+        let approved = "+1, see https://github.com/example/lumen/issues/4712\n\nThanks Rahul's team";
+        let gmail = json!({ "htmlBody": "<div dir=\"auto\">+1, see <a href=\"https://www.google.com/url?q=https://github.com/example/lumen/issues/4712&amp;sa=E\">https://github.com/example/lumen/issues/4712</a><br><br>Thanks Rahul&#39;s team</div>",
+            "plaintextBody": "+1, see [https://github.com/example/lumen/issues/4712](https://www.google.com/url?q=...)" });
+        assert!(compare(approved, &read_back_text(&gmail.to_string())).is_empty(), "{}", read_back_text(&gmail.to_string()));
+    }
+
+    #[test]
     fn refusals_say_who_refused() {
         let c = |calls, err: Option<&str>, hangar: Option<&str>, tool: &str| {
             classify(
@@ -297,6 +462,9 @@ mod tests {
         // The outbox itself refused.
         let refused = c(1, Some("Insufficient scope"), None, "mcp__g__reply").expect_err("fails");
         assert!(refused.nothing_sent && refused.message.starts_with("Gmail refused it: Insufficient scope"), "{refused:?}");
+        let scope = c(1, Some("Insufficient scope: required \"https://mail.google.com/\""), None, "mcp__claude_ai_Gmail__reply")
+            .expect_err("fails");
+        assert!(scope.nothing_sent && scope.message.starts_with("Claude's Gmail connector does not have Google's permission"), "{scope:?}");
         assert_eq!(claude_ai_tool("mcp__claude_ai_Gmail__create_draft"), Some("create_draft"));
         assert_eq!(claude_ai_tool("mcp__local__send"), None);
         assert!(c(0, None, None, "mcp__g__reply").expect_err("fails").nothing_sent);

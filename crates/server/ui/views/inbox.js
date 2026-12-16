@@ -29,9 +29,13 @@ export async function renderInbox(host, params) {
   const top = list.querySelector(".list-top");
   const rowsEl = list.querySelector(".rows");
 
+  // Waiting for me: anything that needs a decision, including a delivery that
+  // failed without sending anything (Back to Inbox, or create a draft).
+  const waiting = (d) => d.status === "pending" || d.status === "sending" || (d.status === "failed" && d.nothing_sent);
+
   async function refresh() {
-    const status = showing() === "pending" ? "pending,sending" : "approved,sent,drafted,rejected,failed,superseded";
-    drafts = await api(`/drafts?status=${status}&limit=300`);
+    const status = showing() === "pending" ? "pending,sending,failed" : "approved,sent,drafted,rejected,failed,superseded";
+    drafts = (await api(`/drafts?status=${status}&limit=300`)).filter((d) => waiting(d) === (showing() === "pending"));
     patch(top, tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], showing(), "", { hrefFor: (s) => hashFor("#/inbox", { show: s }) }));
     if (!drafts.length) {
       patch(rowsEl, empty(showing() === "pending" ? "Nothing waiting for approval." : "No decisions yet.", "", { icon: "inbox" }));
@@ -41,7 +45,7 @@ export async function renderInbox(host, params) {
       runRing(RING[d.status] || "cancelled"),
       html`<a href="${hashFor(`#/inbox/${d.id}`, p.query)}">${d.subject || d.action_name || d.action}</a>`,
       ago(d.created_at),
-      meta([d.action_name || d.action, d.run_title || d.automation_id, d.status !== "pending" ? label(d.status) : ""]),
+      meta([d.action_name || d.action, d.run_title || d.automation_id, d.status === "failed" && d.nothing_sent ? "failed · nothing sent" : d.status !== "pending" ? label(d.status) : ""]),
       { on: d.id === p.id, id: d.id },
     )));
   }
@@ -93,10 +97,24 @@ export async function renderInbox(host, params) {
   }
 
   async function sendNow(d) {
+    // Stop the countdown and show it going at once; the delivery takes a while.
+    clearInterval(countdown);
+    renderDetail({ ...d, status: "approved" });
     try {
       const res = await post(`/drafts/${d.id}/send-now`);
       if (res.status === "failed") toast(`The action failed: ${res.outcome}`, "bad");
       else toast(res.outcome || "Sent", "ok");
+      await refresh();
+      await showDetail();
+    } catch (e) {
+      toast(e.message, "bad");
+    }
+  }
+
+  async function byHand(d) {
+    try {
+      await post(`/drafts/${d.id}/sent-by-hand`);
+      toast("Recorded as sent by hand; its action item is done", "ok");
       await refresh();
       await showDetail();
     } catch (e) {
@@ -154,13 +172,17 @@ export async function renderInbox(host, params) {
         : agent && !d.can_send ? btn(`Create draft in ${d.via}`, { kind: "primary", icon: "edit", data: { mkdraft: "1" }, kbd: "d" })
         : html`${agent && d.can_draft ? btn(`Create draft in ${d.via}`, { icon: "edit", data: { mkdraft: "1" }, kbd: "d" }) : ""}${btn("Send", { kind: "primary", icon: "send", data: { approve: "1" }, kbd: "a" })}`}`
       : d.status === "sending" ? html`${btn("Undo", { icon: "x", data: { undo: "1" }, kbd: "u" })}${btn("Send now", { kind: "primary", icon: "send", data: { sendnow: "1" }, kbd: "n" })}`
-        : d.status === "failed" && d.nothing_sent ? btn("Back to Inbox", { icon: "inbox", data: { reopen: "1" }, kbd: "b" }) : "";
+        : d.status === "approved" && agent ? btn("Sending…", { kind: "primary", icon: "send", disabled: true })
+        : d.status === "failed" && d.nothing_sent ? html`${btn("I sent it myself", { icon: "check", data: { byhand: "1" }, kbd: "h" })}${btn("Back to Inbox", { icon: "inbox", data: { reopen: "1" }, kbd: "b" })}` : "";
     const left = () => Math.max(0, Math.round((new Date(d.send_at) - Date.now()) / 1000));
     const status = d.status === "sending"
       ? alert(html`Sending in <span id="send-left">${left()}</span> s.`, html`Undo puts it back in the Inbox unchanged; Send now skips the wait. Then ${d.via} replies in the thread through Claude Code, with only the tools to find the thread and send.`, "info")
+      : d.status === "approved" && agent ? alert("Sending now.", html`The countdown stopped; Claude Code is delivering it through ${d.via}. Undo is no longer possible. This updates when it is done.`, "info")
+      : d.status === "sent" && d.outcome === "Sent by hand." ? alert("Sent by hand.", "You sent it yourself after Hangar could not; its action item is closed.", "ok")
       : d.status === "drafted" ? alert(`Draft created in ${d.via}.`, html`${ticks(d.outcome || "")} It is ready for you to send from ${d.via}.`, "ok")
+        : d.status === "sent" && agent && d.changed?.length ? alert(`Sent through ${d.via}, but ${d.via} changed the text.`, html`Hangar read the sent message back: it is not exactly what you approved.<div class="mono changes">${d.changed.map((c) => html`<div>− ${c.approved}</div><div>+ ${c.sent}</div>`)}</div>A recommended action item asks whether to send a correction. ${ticks(d.outcome || "")}`, "warn")
         : d.status === "sent" && agent ? alert(`Sent through ${d.via}.`, ticks(d.outcome || ""), "ok")
-          : d.status === "failed" ? alert("The action failed.", html`${ticks(String(d.outcome || "").replace(/([^.!?])$/, "$1."))} ${d.nothing_sent ? "Back to Inbox puts the draft back, so you can create a draft or reply by hand." : "A required action item was added to fix it."}`, "bad")
+          : d.status === "failed" ? alert("The action failed.", html`${ticks(String(d.outcome || "").replace(/([^.!?])$/, "$1."))} ${d.nothing_sent ? "Back to Inbox puts the draft back to try again; I sent it myself records a reply you sent by hand." : "A required action item was added to fix it."}`, "bad")
             : d.status === "superseded" ? supersededNote(d) : d.rationale ? alert("Why:", d.rationale) : "";
     detail.innerHTML = v(html`
       ${dhead(html`${pill(label(d.status), STATUS_TONE[d.status])}<span class="muted">${d.action_name || d.action} · ${how}</span>`, actions, { href: hashFor("#/inbox", p.query), label: "Inbox" })}
@@ -181,12 +203,15 @@ export async function renderInbox(host, params) {
       detail.querySelector("[data-mkdraft]")?.addEventListener("click", () => approve(d, "draft"));
     }
     detail.querySelector("[data-reopen]")?.addEventListener("click", () => reopen(d));
+    detail.querySelector("[data-byhand]")?.addEventListener("click", () => byHand(d));
     if (d.status === "sending") {
       detail.querySelector("[data-undo]").onclick = () => undo(d);
       detail.querySelector("[data-sendnow]").onclick = () => sendNow(d);
       countdown = setInterval(() => {
         const el = detail.querySelector("#send-left");
         if (!el) { clearInterval(countdown); return; }
+        // The window is over: no more Undo or Send now; the live update follows.
+        if (left() <= 0) { clearInterval(countdown); renderDetail({ ...d, status: "approved" }); return; }
         el.textContent = String(left());
       }, 500);
     }
@@ -209,6 +234,7 @@ export async function renderInbox(host, params) {
     u: () => { const d = current(); if (d && d.status === "sending") undo(d); },
     n: () => { const d = current(); if (d && d.status === "sending") sendNow(d); },
     b: () => { const d = current(); if (d && d.status === "failed" && d.nothing_sent) reopen(d); },
+    h: () => { const d = current(); if (d && d.status === "failed" && d.nothing_sent) byHand(d); },
     r: () => { const d = current(); if (d && d.status === "pending") reject(d); },
   });
 

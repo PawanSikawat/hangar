@@ -300,6 +300,16 @@ pub struct Draft {
     /// reached, or was refused): it may go back to the Inbox.
     #[serde(default)]
     pub nothing_sent: bool,
+    /// Sent, but the read-back differs from the approved text: what changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<TextChange>,
+}
+
+/// One place where the sent text differs from the approved text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextChange {
+    pub approved: String,
+    pub sent: String,
 }
 
 /// One entry in the audit log: every outward action, decision and state change

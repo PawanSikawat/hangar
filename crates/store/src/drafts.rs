@@ -15,7 +15,7 @@ pub struct DraftFilter {
     pub limit: Option<usize>,
 }
 
-const COLUMNS: &str = "id, run_id, automation_id, action, target, subject, body, rationale, policy, status, outcome, created_at, decided_at, send_at, nothing_sent";
+const COLUMNS: &str = "id, run_id, automation_id, action, target, subject, body, rationale, policy, status, outcome, created_at, decided_at, send_at, nothing_sent, changed";
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<Draft> {
     Ok(Draft {
@@ -34,6 +34,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Draft> {
         decided_at: r.get("decided_at")?,
         send_at: r.get("send_at")?,
         nothing_sent: r.get("nothing_sent")?,
+        changed: r.get::<_, Option<String>>("changed")?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
     })
 }
 
@@ -42,10 +43,10 @@ impl Store {
         self.call(move |c| {
             c.execute(
                 &format!(
-                    "INSERT INTO drafts ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    "INSERT INTO drafts ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                      ON CONFLICT(id) DO UPDATE SET target = excluded.target, subject = excluded.subject,
                        body = excluded.body, status = excluded.status, outcome = excluded.outcome,
-                       decided_at = excluded.decided_at, send_at = excluded.send_at, nothing_sent = excluded.nothing_sent"
+                       decided_at = excluded.decided_at, send_at = excluded.send_at, nothing_sent = excluded.nothing_sent, changed = excluded.changed"
                 ),
                 params![
                     d.id,
@@ -62,7 +63,8 @@ impl Store {
                     d.created_at,
                     d.decided_at,
                     d.send_at,
-                    d.nothing_sent
+                    d.nothing_sent,
+                    (!d.changed.is_empty()).then(|| serde_json::to_string(&d.changed).unwrap_or_default())
                 ],
             )?;
             Ok(())

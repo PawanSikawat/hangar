@@ -331,14 +331,23 @@ fn claude_stream(out: &mut impl Write, a: &Answer) -> std::io::Result<()> {
 /// approved text, asking Hangar's approver first when the delivery names one,
 /// as Claude Code does for a tool that needs approval. The approver's own
 /// rules decide (`hangar_engine::approver::answer`). A subject ending in
-/// "(refused)" shows a delivery that strays: it adds an HTML body, so Hangar
+/// "(refused)" shows a delivery that strays: it sends other HTML, so Hangar
 /// does not approve it and nothing is sent.
 fn deliver(out: &mut impl Write, prompt: &str, args: &[String]) -> std::io::Result<()> {
     let tool = prompt.split("call `").nth(1).and_then(|r| r.split('`').next()).unwrap_or("unknown");
     let reference = if tool.contains("draft") { "demo-draft-1" } else { "demo-message-1" };
     let body = prompt.split("-----\n").nth(1).and_then(|r| r.split("\n-----").next()).unwrap_or_default();
     let strays = prompt.lines().any(|l| l.starts_with("Subject: ") && l.trim_end().ends_with("(refused)"));
-    let mut input = json!({ "messageId": "demo-thread-1", "body": body });
+    // Sent as HTML when Hangar gave the HTML to pass (`HTML for `field``).
+    let html = prompt.split("HTML for `").nth(1).and_then(|r| {
+        let field = r.split('`').next()?;
+        let value = r.split("-----\n").nth(1)?.split("\n-----").next()?;
+        Some((field.to_string(), value.to_string()))
+    });
+    let mut input = match &html {
+        Some((field, value)) => json!({ "messageId": "demo-thread-1", field.as_str(): value }),
+        None => json!({ "messageId": "demo-thread-1", "body": body }),
+    };
     if strays {
         input["htmlBody"] = json!("<p>A different message</p>");
     }
@@ -348,6 +357,8 @@ fn deliver(out: &mut impl Write, prompt: &str, args: &[String]) -> std::io::Resu
         Some((a.get(1)?.as_str()?.to_string(), a.get(2)?.as_str()?.to_string()))
     });
     let answer = approver.map(|(expect, log)| hangar_engine::approver::answer(Path::new(&expect), Path::new(&log), tool, &input));
+    // A real delivery takes a while; long enough to see "Sending now".
+    std::thread::sleep(Duration::from_millis(1500));
     emit(
         out,
         json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "deliver-1", "name": tool, "input": input }] } }),
@@ -368,6 +379,31 @@ fn deliver(out: &mut impl Write, prompt: &str, args: &[String]) -> std::io::Resu
         out,
         json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "deliver-1", "content": format!("{reference} (offline demo: nothing was sent)") }] } }),
     )?;
+    // Read it back when asked, as Gmail returns it: links become google.com redirects.
+    if let Some(verify) = prompt.split("If it succeeds, call `").nth(1).and_then(|r| r.split('`').next()) {
+        // As Gmail does: plain text gets links rewritten; HTML keeps the link text (only the href is redirected).
+        // A subject ending in "(rewritten)" shows an outbox that changed the text anyway.
+        let rewrite = html.is_none() || prompt.lines().any(|l| l.starts_with("Subject: ") && l.trim_end().ends_with("(rewritten)"));
+        let sent = body
+            .split(' ')
+            .map(|w| {
+                if rewrite && w.starts_with("https://") {
+                    format!("https://www.google.com/url?q={w}&source=gmail&sa=E")
+                } else {
+                    w.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        emit(
+            out,
+            json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "verify-1", "name": verify, "input": { "messageId": reference } }] } }),
+        )?;
+        emit(
+            out,
+            json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "verify-1", "content": json!({ "id": reference, "plaintextBody": sent }).to_string() }] } }),
+        )?;
+    }
     emit(
         out,
         json!({ "type": "result", "subtype": "success", "is_error": false, "num_turns": 2, "result": "done", "total_cost_usd": 0.002,

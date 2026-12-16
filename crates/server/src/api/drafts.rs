@@ -96,6 +96,11 @@ pub async fn send_now(State(e): State<Engine>, Path(id): Path<String>) -> ApiRes
     Ok(Json(e.send_now(&id).await?))
 }
 
+/// I sent it myself: a failed delivery that sent nothing was done by hand.
+pub async fn sent_by_hand(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
+    Ok(Json(e.sent_by_hand(&id).await?))
+}
+
 /// Back to Inbox: a failed delivery that sent nothing is pending again.
 pub async fn reopen(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
     Ok(Json(e.reopen_draft(&id).await?))

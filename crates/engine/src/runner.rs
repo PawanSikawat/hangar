@@ -533,6 +533,7 @@ impl Engine {
                 decided_at: None,
                 send_at: None,
                 nothing_sent: false,
+                changed: vec![],
             };
             match policy {
                 Policy::Never => {
