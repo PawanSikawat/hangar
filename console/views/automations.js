@@ -170,7 +170,7 @@ function evalsCard(mode = "passing") {
 }
 
 function evalsConfirm() {
-  dialog("Run 3 evals?", html`<p>Each runs <b>release-vote</b> on Claude Code (opus) with the event in its file, one at a time. <b>Up to $15.00</b> (3 × its $5.00 run cap); this month it has spent $12.10 of $15.00, so the set stops if the cap is reached.</p>
+  dialog("Run 3 evals?", html`<p>Each runs <b>release-vote</b> on Claude Code (opus) with the event in its file, one at a time. <b>Up to $15.00</b> (3 × its $5.00 run cap); this month it has spent $12.10 of $30.00, so the set stops if the cap is reached.</p>
     <ul class="plain"><li>Drafts are checked, never acted on or put in the Inbox.</li><li>Connectors are read-only: Gmail’s send tools are not granted.</li><li>Programs and hosts are as granted: <span class="mono">curl</span>, <span class="mono">git</span>, <span class="mono">gpg</span>… An event that names a real thread or PR lets them act on it.</li></ul>`,
     dialogActions("Run evals", { icon: "flask" }), { icon: "flask" });
 }
@@ -178,7 +178,7 @@ function evalsConfirm() {
 function voteDetail(opts = {}) {
   const paused = !!opts.paused;
   const facts = [
-    AUTOMATIONS[0].detail, "Claude Code · opus · high effort", opts.netAny ? html`<span class="warn">unrestricted network</span>` : "", paused ? html`<span class="warn">paused</span>` : "", opts.budget ? html`<span class="bad">$15.20 of $15.00 this month</span>` : html`<span title="each run stops at $5.00 (Claude Code's --max-budget-usd)">$12.10 of $15.00 this month</span>`, "polled 3m ago", html`<span class="mono">~/Hangar/automations/release-vote</span>`,
+    AUTOMATIONS[0].detail, "Claude Code · opus · high effort", opts.netAny ? html`<span class="warn">unrestricted network</span>` : "", paused ? html`<span class="warn">paused</span>` : "", opts.budget ? html`<span class="bad">$30.20 of $30.00 this month</span>` : html`<span title="each run stops at $5.00 (Claude Code's --max-budget-usd)">$12.10 of $30.00 this month</span>`, "polled 3m ago", html`<span class="mono">~/Hangar/automations/release-vote</span>`,
   ];
   const tools = ["uv", "uvx", "gpg", "git", "svn", "python3", "curl", "shasum", "tar", "java", "psql", "sqlite3"];
   return html`
@@ -323,7 +323,7 @@ view("automations", {
     "learning-measuring": { label: "Learning: a rule is being measured", sel: true, tall: true, covers: ["decisions on drafts written since it was accepted", "no new rule while one is measured"], render: () => page("release-vote", { learning: "measuring" }) },
     "learning-worse": { label: "Learning: a rule made drafts worse", sel: true, tall: true, covers: ["by a clear margin over 5 decisions", "notified once", "Revert suggested, nothing changed"], render: () => page("release-vote", { learning: "worse" }) },
     "learning-new": { label: "Learning: not enough decisions yet", sel: true, tall: true, covers: ["needs 10 decisions", "evidence count"], render: () => page("release-vote", { learning: "new" }) },
-    "budget-reached": { label: "Its monthly budget is reached: Run is refused", sel: true, covers: ["POST /automations/:id/runs → 409", "the file to edit", "events wait"], render: () => { page("release-vote", { budget: true }); toasts([["Budget reached: release-vote spent $15.20 of $15.00 this month. Raise budget.monthly_usd in automations/release-vote/automation.yaml, or wait until 1 January.", "bad"]]); } },
+    "budget-reached": { label: "Its monthly budget is reached: Run is refused", sel: true, covers: ["POST /automations/:id/runs → 409", "the file to edit", "events wait"], render: () => { page("release-vote", { budget: true }); toasts([["Budget reached: release-vote spent $30.20 of $30.00 this month. Raise budget.monthly_usd in automations/release-vote/automation.yaml, or wait until 1 January.", "bad"]]); } },
     confinement: { label: "What Claude may do, expanded", sel: true, covers: ["allow / deny rules", "add_dirs"], render: () => page("release-vote", { confinement: true }) },
     events: { label: "Recent events, run on a skipped one", sel: true, covers: ["GET /automations/:id/events", "POST …/events/:eid/run", "connector hosts warning"], render: () => page("release-vote", { events: true }) },
     "no-lifecycle": { label: "No lifecycle described", sel: true, covers: ["health warning", "what to add"], render: () => page("release-vote", { lifecycle: "none" }) },
