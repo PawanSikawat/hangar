@@ -31,6 +31,7 @@ fn run(automation: &str, status: RunStatus) -> Run {
         started_at: None,
         finished_at: None,
         eval: None,
+        stop: None,
     }
 }
 

@@ -229,7 +229,12 @@ impl StreamState {
             let subtype = r.get("subtype").and_then(Value::as_str).unwrap_or("error");
             let turns = r.get("num_turns").and_then(Value::as_u64).map(|n| format!(" after {n} turns")).unwrap_or_default();
             let detail = if text.is_empty() || text == "done" { String::new() } else { format!(" ({text})") };
-            return Err(ExecError::Failed(format!("Claude stopped{turns}: {}{detail}", stop_reason(subtype))));
+            let message = format!("Claude stopped{turns}: {}{detail}", stop_reason(subtype));
+            // The kind comes from the result's own field, never from text.
+            if subtype == "error_max_budget_usd" {
+                return Err(ExecError::BudgetStopped { message, cap_usd: None, cap_from: None });
+            }
+            return Err(ExecError::Failed(message));
         }
         let structured = r.get("structured_output").filter(|v| !v.is_null()).cloned();
         Ok(ExecOutput { structured, text, cost_usd, tokens, denials })
@@ -468,7 +473,15 @@ mod tests {
     #[test]
     fn an_error_result_or_none_at_all_is_a_failure() {
         let e = finish(&[r#"{"type":"result","subtype":"error_max_budget_usd","is_error":true}"#]).expect_err("fails");
-        assert_eq!(e, ExecError::Failed("Claude stopped: it reached its budget (max_budget_usd)".into()));
+        // A budget stop is its own kind (#14), with the same words for the run's error.
+        assert_eq!(
+            e,
+            ExecError::BudgetStopped {
+                message: "Claude stopped: it reached its budget (max_budget_usd)".into(),
+                cap_usd: None,
+                cap_from: None
+            }
+        );
         let e = finish(&[r#"{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":40,"result":"out of turns"}"#])
             .expect_err("fails");
         assert_eq!(e, ExecError::Failed("Claude stopped after 40 turns: it reached its turn limit (out of turns)".into()));

@@ -4,7 +4,7 @@
 import { api, post } from "../api.js";
 import {
   html, raw, v, row, tabs, dhead, head, card, btn, empty, alert, skelRows, skelDetail, tbl, code, pill, lnk, label, meta,
-  runRing, runPill, closurePill, pri, own, itemStatus, ticks, checkRing, field, input, grid, kv, check,
+  runRing, runPill, closurePill, pri, own, itemStatus, ticks, checkRing, field, input, grid, kv, check, diff,
 } from "../components.js";
 import { layout, load, patch, hashFor, ago, at, toast, dialog } from "../page.js";
 import { onChange } from "../live.js";
@@ -19,6 +19,47 @@ const FILTERS = [
   ["Needs attention", "open", "closure=open&status=succeeded,failed,blocked,cancelled"],
   ["Failed", "failed", "status=failed,blocked"],
 ];
+
+/** #14 self-healing: a run that one of its own limits stopped, and which setting it was. */
+const hours = (secs) => (secs < 60 ? `${secs} s` : secs % 3600 === 0 ? `${secs / 3600} h` : `${Math.round(secs / 60)} min`);
+function stopAlert(r) {
+  const s = r.stop;
+  const file = html`<span class="mono">automations/${r.automation_id}/automation.yaml</span>`;
+  const can = !r.eval && !r.trip;
+  if (s.kind === "timeout") {
+    return alert(`Timed out after ${hours(s.limit_secs)}.`, html`It ran into its time limit (<span class="mono">timeout_secs</span>${s.limit_secs === 7200 ? ", the 2-hour default" : ""}). If the work is slow rather than stuck, give it more time.`, "bad",
+      can && s.limit_secs < 4 * 3600 ? btn("Raise its timeout…", { cls: "sm", icon: "plus", data: { raise: "1" } }) : "");
+  }
+  const cap = `$${s.cap_usd.toFixed(2)}`;
+  if (s.source === "own") {
+    return alert(`Stopped at its run cap: ${cap}.`, html`Claude Code stopped when this run had spent its own cap (<span class="mono">executor.max_budget_usd</span> in ${file}).`, "bad",
+      can ? btn("Raise its run cap…", { cls: "sm", icon: "plus", data: { raise: "1" } }) : "");
+  }
+  if (s.source === "per_run") {
+    return alert(`Stopped at the home's per-run cap: ${cap}.`, html`Every Claude Code run stops there. To allow more, raise <span class="mono">budget.per_run_usd</span> in hangar.yaml; it applies to every automation, so Hangar does not change it for you.`, "bad");
+  }
+  if (s.source === "month") {
+    return alert(`Stopped at what this month left: ${cap}.`, html`A monthly budget (<span class="mono">budget.monthly_usd</span>) was nearly spent. It runs again next month, or when you raise that budget.`, "bad");
+  }
+  return alert(`Stopped at this run's own cap: ${cap}.`, "The cap was set when this run was started (a re-run's cost cap, or an eval's).", "bad");
+}
+
+async function raiseLimit(r) {
+  let x;
+  try {
+    x = await post(`/runs/${r.id}/raise`, { dry_run: true });
+  } catch (e) { toast(e.message, "bad"); return; }
+  const what = x.field === "timeout_secs" ? "timeout" : "run cap";
+  const to = x.field === "timeout_secs" ? hours(Number(x.to)) : `$${Number(x.to).toFixed(2)}`;
+  const lines = x.diff.split("\n").filter(Boolean).map((l) => [l[0] === "+" || l[0] === "-" ? l[0] : "", l.replace(/^[+-] ?/, "")]);
+  const d = await dialog(`Raise ${r.automation_id}'s ${what}?`, html`<div>Hangar changes one line in <span class="mono">${x.file}</span>:</div>${diff(lines)}${x.note ? html`<div class="muted">${x.note}</div>` : ""}${x.field === "timeout_secs" ? html`<div class="muted">If runs keep timing out, the work may be stuck rather than slow.</div>` : ""}`,
+    html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn(`Raise to ${to}`, { kind: "primary", icon: "plus", data: { act: "yes" } })}`, { icon: "plus", wide: true });
+  if (d?.act !== "yes") return;
+  try {
+    const done = await post(`/runs/${r.id}/raise`, { dry_run: false });
+    toast(`${what === "timeout" ? "Timeout" : "Run cap"} raised to ${to} · saved to ${done.file}`, "ok");
+  } catch (e) { toast(`Not changed: ${e.message}`, "bad"); }
+}
 
 export async function renderRuns(host, params) {
   const { list, detail, select: selectPane } = layout(host, "split");
@@ -201,7 +242,7 @@ function renderRun(el, r, { back, keepTranscript = null }) {
     ${r.trip ? tripCard(r) : ""}
     <div id="deadline-slot"></div>
     <div id="ov-slot"></div>
-    ${r.error ? alert(r.status === "blocked" ? "Blocked before it started." : "The run failed.", ticks(r.error), r.status === "blocked" ? "warn" : "bad") : ""}
+    ${r.stop ? stopAlert(r) : r.error ? alert(r.status === "blocked" ? "Blocked before it started." : "The run failed.", ticks(r.error), r.status === "blocked" ? "warn" : "bad") : ""}
     ${r.summary ? card({ icon: "info", title: "Summary", body: html`<div class="md">${md(r.summary)}</div>` }) : active ? card({ title: "Summary", body: html`<div class="empty-line">Running… the transcript below updates live.</div>` }) : ""}
     ${r.case ? card({ icon: "case", title: "Case", aside: r.case.title, right: html`${r.case.flag ? pill("flagged", "bad") : ""}${pill(r.case.status, r.case.status === "active" ? "info" : "")}${lnk("open the case", `#/cases/${r.case.id}`)}` }) : ""}
     ${findings.length ? card({ icon: "alert", title: "Findings", tag: findings.length, body: tbl(["Severity", "Finding", "Detail"], findings) }) : ""}
@@ -230,6 +271,7 @@ function renderRun(el, r, { back, keepTranscript = null }) {
     } catch (e) { toast(e.message, "bad"); }
   });
   el.querySelector("[data-keep]")?.addEventListener("click", () => toast(`${r.automation_id} stays held until you decide.`, "info"));
+  el.querySelector("[data-raise]")?.addEventListener("click", () => raiseLimit(r));
   el.querySelector("[data-retry]")?.addEventListener("click", async () => {
     try { const n = await post(`/runs/${r.id}/retry`); toast("Retrying", "info", { href: `#/runs/${n.id}`, label: "Open" }); } catch (e) { toast(e.message, "bad"); }
   });

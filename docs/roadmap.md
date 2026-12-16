@@ -192,7 +192,11 @@ Landed so far:
 - **Slice 1:** observe → propose → approve → apply for `guideline.text` (#4).
 - **Slice 2:** measure; a worse rule is flagged and Revert is suggested.
 - **Slice 3: verify.** The owner can check a waiting rule with the automation's evals (#3). Each eval runs without and with the rule in one set, with one repeat on a disagreement. The rule is rendered by the accept's own code and never written.
-- **Next:** facets beyond guideline wording (schedules, models, sources) and the failure-triggered self-healing path.
+- **Slice 4: self-healing for limits.**
+  - A run records what stopped it (`Run.stop`: a timeout, or a cost cap and whose cap it was) from the executor's error kind, never from its text.
+  - When the limit is the automation's own, the run page raises it in one click, showing the exact one-line change first, like the one-click grants.
+  - After a review, this replaced a proposal flow: the evidence could be provoked, and proposal state did not fit settings.
+- **Next:** facets beyond guideline wording (schedules, models, sources).
 
 ### Knowledge as an incremental, versioned graph (#15)
 

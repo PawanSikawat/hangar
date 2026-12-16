@@ -712,6 +712,50 @@ await step("agents-default", async () => {
   await expect(() => b.eval("document.body.textContent.includes('Secret folders cannot be read') && document.body.textContent.includes('The macOS keychain')"), "the read and keychain rows");
   await shoot("agents-default");
 });
+// Self-healing (#14): runs stopped by their own limits, raised in one click.
+// Two small automations: the fake stops "uv workspaces" at its cost cap, and
+// hangs on "3.2.0rc2" until a 1-second timeout ends it.
+const settleRun = async (rid) => { for (let i = 0; i < 100; i++) { const r = await api("GET", `/runs/${rid}`); if (!["queued", "running"].includes(r.status)) return r; await sleep(200); } throw new Error("the run did not end"); };
+await step("runs-stopped-budget", async () => {
+  mkdirSync(join(home, "automations/uv-check"), { recursive: true });
+  writeFileSync(join(home, "automations/uv-check/automation.yaml"), "name: Check uv workspaces\nexecutor: { type: claude, effort: low, max_budget_usd: 1 }   # small on purpose\nlifecycle: single\n");
+  await api("POST", "/reload");
+  const run = await settleRun((await api("POST", "/automations/uv-check/runs", { inputs: {} })).id);
+  if (run.stop?.source !== "own") throw new Error(`expected its own cap: ${JSON.stringify(run.stop)}`);
+  await go(`#/runs/${run.id}`);
+  await expect(() => b.eval("document.body.textContent.includes('Stopped at its run cap: $1.00.') && !!document.querySelector('[data-raise]')"), "its own cap, with a one-click raise");
+  await shoot("runs-stopped-budget");
+  await b.click("[data-raise]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('max_budget_usd: 1.5')");
+  await shoot("runs-raise-confirm");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("document.querySelector('.toast')?.textContent.includes('Run cap raised to $1.50')"), "raised");
+  await shoot("runs-raised");
+  if (!readFileSync(join(home, "automations/uv-check/automation.yaml"), "utf8").includes("effort: low, max_budget_usd: 1.5 }   # small on purpose")) throw new Error("only that key changes");
+});
+await step("runs-stopped-timeout", async () => {
+  mkdirSync(join(home, "automations/rc-check"), { recursive: true });
+  writeFileSync(join(home, "automations/rc-check/automation.yaml"), "name: Check 3.2.0rc2\ntimeout_secs: 1\nlifecycle: single\n");
+  await api("POST", "/reload");
+  const run = await settleRun((await api("POST", "/automations/rc-check/runs", { inputs: {} })).id);
+  await go(`#/runs/${run.id}`);
+  await expect(() => b.eval("document.body.textContent.includes('Timed out after 1 s.')"), "the timeout, named");
+  await expect(() => b.eval("!!document.querySelector('[data-raise]')"), "a one-click raise");
+  await shoot("runs-stopped-timeout");
+});
+await step("runs-stopped-home-cap", async () => {
+  // release-vote's own cap ($25) is above the home's per-run cap ($5): the home's applies.
+  writeFileSync(join(home, "automations/uv-check/automation.yaml"), "name: Check uv workspaces\nexecutor: { type: claude, max_budget_usd: 25 }\nlifecycle: single\n");
+  await api("POST", "/reload");
+  const run = await settleRun((await api("POST", "/automations/uv-check/runs", { inputs: {} })).id);
+  await go(`#/runs/${run.id}`);
+  await expect(() => b.eval("document.body.textContent.includes(\"Stopped at the home's per-run cap: $5.00.\") && !document.querySelector('[data-raise]')"), "the home's cap: named, no button");
+  await shoot("runs-stopped-home-cap");
+  rmSync(join(home, "automations/uv-check"), { recursive: true });
+  rmSync(join(home, "automations/rc-check"), { recursive: true });
+  await api("POST", "/reload");
+  await go("#/agents");
+});
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,
 // and blocks it from then on.
 await step("agents-verify-failed", async () => {

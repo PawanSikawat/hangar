@@ -329,6 +329,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             eval: None,
+            stop: None,
         }
     }
 

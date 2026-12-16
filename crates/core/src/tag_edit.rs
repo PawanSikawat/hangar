@@ -230,9 +230,95 @@ pub fn scalar_entry(key: &str, value: &str) -> String {
     if plain { format!("{key}: {v}") } else { format!("{key}: {}", serde_json::to_string(&v).unwrap_or_default()) }
 }
 
+/// Set one key inside a top-level mapping entry, leaving everything else in
+/// it as written (#14): `executor: { type: claude, max_budget_usd: 5 }` or the
+/// same in block form. Refused when the entry is missing, or written in a form
+/// this edit does not understand (a flow mapping over several lines).
+pub fn set_entry_key(src: &str, entry: &str, key: &str, value: &str) -> Result<String, String> {
+    let had_newline = src.ends_with('\n');
+    let mut lines: Vec<String> = src.lines().map(String::from).collect();
+    let start = lines.iter().position(|l| is_top_key(l, entry)).ok_or_else(|| format!("there is no `{entry}:` entry"))?;
+    let head = lines[start][entry.len() + 1..].to_string();
+    let (code, comment) = match head.find(" #") {
+        Some(c) => {
+            let code = head[..c].trim_end();
+            (code.to_string(), head[code.len()..].to_string())
+        }
+        None => (head.clone(), String::new()),
+    };
+    let code = code.trim();
+    if code.starts_with('{') {
+        let inner = code.strip_prefix('{').and_then(|c| c.strip_suffix('}')).ok_or_else(|| format!("`{entry}:` spans several lines"))?;
+        let mut parts: Vec<String> = inner.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+        if parts.iter().any(|p| p.contains('{') || p.contains('[')) {
+            return Err(format!("`{entry}:` has nested values Hangar does not edit"));
+        }
+        match parts.iter_mut().find(|p| p.split(':').next().is_some_and(|k| k.trim() == key)) {
+            Some(p) => *p = format!("{key}: {value}"),
+            None => parts.push(format!("{key}: {value}")),
+        }
+        lines[start] = format!("{entry}: {{ {} }}{comment}", parts.join(", "));
+    } else if code.is_empty() {
+        let mut end = start + 1;
+        while end < lines.len() && is_continuation(&lines[end]) {
+            end += 1;
+        }
+        let children: Vec<usize> =
+            (start + 1..end).filter(|&i| !lines[i].trim().is_empty() && !lines[i].trim_start().starts_with('#')).collect();
+        let indent = children.first().map(|&i| lines[i].len() - lines[i].trim_start().len()).unwrap_or(2);
+        let own = children.iter().copied().find(|&i| {
+            let l = &lines[i];
+            l.len() - l.trim_start().len() == indent && l.trim_start().split(':').next().is_some_and(|k| k.trim() == key)
+        });
+        match own {
+            Some(i) => {
+                let tail = lines[i].find(" #").map(|c| lines[i][c..].to_string()).unwrap_or_default();
+                lines[i] = format!("{}{key}: {value}{tail}", " ".repeat(indent));
+            }
+            None => {
+                let at = children.last().map_or(start + 1, |&i| i + 1);
+                lines.insert(at, format!("{}{key}: {value}", " ".repeat(indent)));
+            }
+        }
+    } else {
+        return Err(format!("`{entry}:` is not a mapping"));
+    }
+    let mut out = lines.join("\n");
+    if had_newline {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_key_in_an_entry_changes_and_nothing_else() {
+        let flow = "name: A\nexecutor: { type: claude, effort: high, max_budget_usd: 5 }   # the vote's tool\nsteps: []\n";
+        assert_eq!(
+            set_entry_key(flow, "executor", "max_budget_usd", "7.5").expect("set"),
+            "name: A\nexecutor: { type: claude, effort: high, max_budget_usd: 7.5 }   # the vote's tool\nsteps: []\n"
+        );
+        assert_eq!(
+            set_entry_key("executor: { type: claude }\n", "executor", "max_budget_usd", "2").expect("added"),
+            "executor: { type: claude, max_budget_usd: 2 }\n"
+        );
+        let block = "executor:\n  type: claude\n  # spend\n  max_budget_usd: 5 # per run\n  model: opus\nsteps: []";
+        assert_eq!(
+            set_entry_key(block, "executor", "max_budget_usd", "7.5").expect("set"),
+            "executor:\n  type: claude\n  # spend\n  max_budget_usd: 7.5 # per run\n  model: opus\nsteps: []"
+        );
+        assert_eq!(
+            set_entry_key("executor:\n    type: claude\nsteps: []\n", "executor", "max_budget_usd", "3").expect("added"),
+            "executor:\n    type: claude\n    max_budget_usd: 3\nsteps: []\n"
+        );
+        assert!(set_entry_key("name: A\n", "executor", "max_budget_usd", "1").is_err());
+        assert!(set_entry_key("executor: { type: claude,\n  model: opus }\n", "executor", "max_budget_usd", "1").is_err());
+        assert!(set_entry_key("executor: { type: claude, env: { A: b } }\n", "executor", "max_budget_usd", "1").is_err());
+        assert!(set_entry_key("executor: claude\n", "executor", "max_budget_usd", "1").is_err());
+    }
 
     fn t(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| s.to_string()).collect()

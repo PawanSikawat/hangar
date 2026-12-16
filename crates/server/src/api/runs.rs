@@ -180,3 +180,19 @@ pub async fn close_case(State(e): State<Engine>, Path(id): Path<String>, Json(b)
 pub async fn reopen_case(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Case> {
     Ok(Json(e.reopen_case(&id).await?))
 }
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct RaiseBody {
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// "Raise its timeout" / "Raise its run cap" (#14): the exact change with
+/// `dry_run`, else applied.
+pub async fn raise(
+    axum::extract::State(e): axum::extract::State<hangar_engine::Engine>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::Json(b): axum::Json<RaiseBody>,
+) -> crate::error::ApiResult<hangar_engine::definitions::Raise> {
+    Ok(axum::Json(e.raise_limit(&id, b.dry_run).await?))
+}

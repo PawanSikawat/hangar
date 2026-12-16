@@ -60,9 +60,37 @@ pub struct Run {
     /// every list of runs unless asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval: Option<String>,
+    /// What stopped it, when one of its own limits did (#14): recorded from
+    /// the executor's error kind, never from text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<StopReason>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// A limit that stopped a run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StopReason {
+    /// Its time limit (`timeout_secs`, or the default).
+    Timeout { limit_secs: u64 },
+    /// A cost cap Claude Code stopped at, and whose it was.
+    Budget { cap_usd: f64, source: CapSource },
+}
+
+crate::str_enum! {
+    /// Which setting a run's cost cap came from: the tightest one applies.
+    pub enum CapSource {
+        /// The automation's own `executor.max_budget_usd`.
+        Own => "own",
+        /// The home's `budget.per_run_usd`.
+        PerRun => "per_run",
+        /// What a monthly budget had left.
+        Month => "month",
+        /// This run's own cap (a re-run's, or an eval's).
+        Run => "run",
+    }
 }
 
 impl Run {

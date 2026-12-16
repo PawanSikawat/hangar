@@ -85,7 +85,7 @@ pub struct ExecOutput {
     pub denials: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ExecError {
     #[error("could not start: {0}")]
     Spawn(String),
@@ -93,6 +93,10 @@ pub enum ExecError {
     Failed(String),
     #[error("timed out")]
     TimedOut,
+    /// Claude Code stopped at its cost cap (its own `error_max_budget_usd`);
+    /// `metered` adds which cap it was.
+    #[error("{message}")]
+    BudgetStopped { message: String, cap_usd: Option<f64>, cap_from: Option<hangar_core::model::CapSource> },
     #[error("cancelled")]
     Cancelled,
 }

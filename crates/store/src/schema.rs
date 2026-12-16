@@ -270,6 +270,10 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE eval_sets ADD COLUMN rule TEXT;
     CREATE INDEX eval_sets_proposal ON eval_sets (proposal, started_at);
     "#,
+    // 17: what stopped a run, when one of its own limits did (#14)
+    r#"
+    ALTER TABLE runs ADD COLUMN stop TEXT;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

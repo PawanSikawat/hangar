@@ -248,12 +248,33 @@ impl Engine {
         // It reserves only its own bound: what the month leaves is a ceiling,
         // not a cost, and reserving it would stop every other call.
         let mut reserved = 0.0;
+        // Which cap applies, and whose it is, so a stop names the setting (#14).
+        let mut applied: Option<(f64, hangar_core::model::CapSource)> = None;
+        // A cap set on the run itself (a re-run's, an eval's) replaced the spec's.
+        let run_cap = match (kind, run_id) {
+            (Kind::Run, Some(id)) => self.inner.store.get_run(id).await.ok().and_then(|r| r.context.max_budget_usd).is_some(),
+            _ => false,
+        };
         if let ExecutorSpec::Claude { max_budget_usd, .. } = &mut req.spec {
+            let spec_cap = *max_budget_usd;
             let per_run = if kind == Kind::Run { self.registry().settings.budget.per_run_usd } else { None };
             let own = [*max_budget_usd, per_run].into_iter().flatten().reduce(f64::min);
             let left = if kind.capped() { self.inner.store.remaining(&period, caps.clone()).await.ok().flatten() } else { None };
             *max_budget_usd = [own, left].into_iter().flatten().reduce(f64::min);
             reserved = own.map_or(0.0, |o| left.map_or(o, |l| o.min(l)));
+            if let Some(cap) = *max_budget_usd {
+                use hangar_core::model::CapSource;
+                let from = if left.is_some_and(|l| own.is_none_or(|o| l < o)) {
+                    CapSource::Month
+                } else if run_cap {
+                    CapSource::Run
+                } else if spec_cap.is_some_and(|s| per_run.is_none_or(|p| s <= p)) {
+                    CapSource::Own
+                } else {
+                    CapSource::PerRun
+                };
+                applied = Some((cap, from));
+            }
         }
         let row = SpendRow {
             id: new_id(),
@@ -287,7 +308,12 @@ impl Engine {
             }
             sink(line);
         });
-        let out = executor.execute(req, cancel, wrapped).await;
+        let out = match executor.execute(req, cancel, wrapped).await {
+            Err(ExecError::BudgetStopped { message, .. }) => {
+                Err(ExecError::BudgetStopped { message, cap_usd: applied.map(|a| a.0), cap_from: applied.map(|a| a.1) })
+            }
+            other => other,
+        };
         let (cost, tokens) = match &out {
             Ok(o) if o.cost_usd.is_some() || o.tokens.is_some() => (o.cost_usd, o.tokens),
             _ => seen.lock().map(|s| *s).unwrap_or_default(),

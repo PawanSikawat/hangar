@@ -132,6 +132,7 @@ impl Engine {
             deadline: None,
             context: req.context.clone(),
             eval,
+            stop: None,
             created_at: Utc::now(),
             started_at: None,
             finished_at: None,
@@ -339,6 +340,19 @@ impl Engine {
             Err(e) => {
                 run.status = RunStatus::Failed;
                 run.error = Some(e.to_string());
+                // Which of its own limits stopped it, from the error's kind (#14).
+                run.stop = match &e {
+                    ExecError::TimedOut => {
+                        let reg = self.registry();
+                        reg.automations
+                            .get(&run.automation_id)
+                            .map(|a| hangar_core::model::StopReason::Timeout { limit_secs: a.spec.timeout_secs() })
+                    }
+                    ExecError::BudgetStopped { cap_usd: Some(cap_usd), cap_from: Some(source), .. } => {
+                        Some(hangar_core::model::StopReason::Budget { cap_usd: *cap_usd, source: *source })
+                    }
+                    _ => None,
+                };
                 self.trip(&run, &signals).await;
             }
         }

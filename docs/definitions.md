@@ -237,6 +237,20 @@ A run already going finishes. Verify safety and approved deliveries are counted 
 
 The cost comes from the tool's own final report, also for a run that failed or stopped at its budget. A call cut off before its report (Hangar stopped, say) counts at what it reserved, its own per-run cap, until it is settled. A cap is checked and the call reserved in one step, so two calls starting together cannot both pass a cap that only one fits.
 
+### A run stopped by its own limit
+
+When a run times out, or Claude Code stops it at a cost cap, Hangar records which limit it was: from the tool's own error kind, never from what the run wrote. The run page names the setting:
+
+| What stopped it | On the run page |
+|---|---|
+| its timeout (`timeout_secs`, default 2 hours) | **Raise its timeout**: double it, at most 4 hours |
+| its own `executor.max_budget_usd` | **Raise its run cap**: by half, never above the home's `budget.per_run_usd` |
+| the home's `budget.per_run_usd` | the file and key to change; Hangar does not change a home-wide setting for you |
+| what a monthly budget had left | the budget to raise, or wait for the next month |
+| a re-run's or an eval's own cap | nothing to change in the definition |
+
+A raise shows the exact one-line change first, changes only that key (comments and the rest of the entry stay as written), and is undone if the file would not load. It is audited, and refused when the file no longer holds the value that stopped the run, for eval runs, for runs that showed signs of prompt injection, and for command automations. On Codex and Antigravity, which report no dollar cost, a longer timeout can also mean more spend; the dialog says so.
+
 ### Evals: test an automation before a change goes live
 
 An eval is an event or inputs you write, with what the result must contain. Hangar runs it as a real run, on the automation's real AI tool and under its own confinement, and judges the result itself. A change to a skill, a guideline, the model or the tool's version is tested before it handles real work.

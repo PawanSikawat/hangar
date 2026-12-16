@@ -364,6 +364,7 @@ async fn interrupted_runs_are_recovered_as_failed_and_open() {
         started_at: None,
         finished_at: None,
         eval: None,
+        stop: None,
     };
     h.engine.store().save_run(run.clone()).await.expect("save");
     assert_eq!(h.engine.recover().await.expect("recovers"), 1);

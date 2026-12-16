@@ -831,3 +831,25 @@ async fn a_proposed_rule_is_checked_with_evals_through_the_api() {
     assert_eq!(v["latest"]["results"][0]["verdict"], "same", "{v}");
     assert_eq!(a.send("POST", "/api/proposals/nope/check", None).await.0, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn a_run_stopped_by_its_timeout_shows_why_and_raises_it_in_one_click() {
+    let a = app();
+    a.exec.push(Err(hangar_engine::executor::ExecError::TimedOut));
+    let (_, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
+    let id = run["id"].as_str().expect("id").to_string();
+    let mut detail = Value::Null;
+    for _ in 0..200 {
+        detail = a.get(&format!("/api/runs/{id}")).await;
+        if detail["status"] == "failed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(detail["stop"], json!({ "kind": "timeout", "limit_secs": 7200 }), "{detail}");
+    let (s, dry) = a.send("POST", &format!("/api/runs/{id}/raise"), Some(json!({ "dry_run": true }))).await;
+    assert_eq!((s, dry["to"].as_str()), (StatusCode::OK, Some("14400")), "{dry}");
+    let (s, done) = a.send("POST", &format!("/api/runs/{id}/raise"), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{done}");
+    assert_eq!(a.send("POST", &format!("/api/runs/{id}/raise"), Some(json!({}))).await.0, StatusCode::CONFLICT, "once");
+}

@@ -24,7 +24,7 @@ pub struct RunFilter {
     pub eval_set: Option<String>,
 }
 
-const COLUMNS: &str = "id, automation_id, case_id, trigger, title, status, closure, summary, error, inputs, event, findings, cost_usd, created_at, started_at, finished_at, agent, model, tokens, steps, deadline, context, eval_set";
+const COLUMNS: &str = "id, automation_id, case_id, trigger, title, status, closure, summary, error, inputs, event, findings, cost_usd, created_at, started_at, finished_at, agent, model, tokens, steps, deadline, context, eval_set, stop";
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
@@ -51,6 +51,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Run> {
         deadline: json_opt(r, "deadline")?,
         context: json_opt(r, "context")?.unwrap_or_default(),
         eval: r.get("eval_set")?,
+        stop: json_opt(r, "stop")?,
     })
 }
 
@@ -61,13 +62,13 @@ pub(crate) fn get(c: &Connection, id: &str) -> rusqlite::Result<Option<Run>> {
 pub(crate) fn save(c: &Connection, run: &Run) -> rusqlite::Result<()> {
     c.execute(
         &format!(
-            "INSERT INTO runs ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+            "INSERT INTO runs ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
              ON CONFLICT(id) DO UPDATE SET
                case_id = excluded.case_id, title = excluded.title, status = excluded.status,
                closure = excluded.closure, summary = excluded.summary, error = excluded.error,
                findings = excluded.findings, cost_usd = excluded.cost_usd,
                agent = excluded.agent, model = excluded.model, tokens = excluded.tokens,
-               steps = excluded.steps, deadline = excluded.deadline, context = excluded.context,
+               steps = excluded.steps, deadline = excluded.deadline, context = excluded.context, stop = excluded.stop,
                started_at = excluded.started_at, finished_at = excluded.finished_at"
         ),
         params![
@@ -94,6 +95,7 @@ pub(crate) fn save(c: &Connection, run: &Run) -> rusqlite::Result<()> {
             run.deadline.as_ref().map(to_json),
             to_json(&run.context),
             run.eval,
+            run.stop.as_ref().map(to_json),
         ],
     )?;
     Ok(())

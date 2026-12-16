@@ -369,6 +369,105 @@ impl Engine {
         Ok((diff, rel))
     }
 
+    /// "Raise its timeout" / "Raise its run cap" on a run that one of its own
+    /// limits stopped (#14): one field, the exact change shown first
+    /// (`dry_run`). Judged only from the run's structured `stop`, never from
+    /// text; refused for eval runs and runs that tripped, and when the file no
+    /// longer holds the value that stopped the run.
+    pub async fn raise_limit(&self, run_id: &str, dry_run: bool) -> Result<Raise> {
+        use hangar_core::model::{CapSource, StopReason};
+        let run = self.inner.store.get_run(run_id).await?;
+        if run.is_eval() {
+            return Err(EngineError::Conflict("an eval run's limits are its set's, not the automation's".into()));
+        }
+        let stop = run.stop.clone().ok_or_else(|| EngineError::Invalid("this run was not stopped by one of its own limits".into()))?;
+        if self.tripped(&run.id).await {
+            return Err(EngineError::Conflict(
+                "this run showed signs of prompt injection: Hangar does not raise its limits from it".into(),
+            ));
+        }
+        let reg = self.registry();
+        let a =
+            reg.automations.get(&run.automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {}", run.automation_id)))?;
+        let agent =
+            reg.executor_of(&a.spec).agent().ok_or_else(|| EngineError::Invalid("a command automation has no AI-tool limits".into()))?;
+        let path = a.dir.join(layout::AUTOMATION_FILE);
+        let rel = self.layout().relative(&path);
+        let (field, from, to, note) = match stop {
+            StopReason::Timeout { limit_secs } => {
+                let now = a.spec.timeout_secs();
+                if now != limit_secs {
+                    return Err(EngineError::Conflict(format!(
+                        "its timeout is already {} (it was {} for this run)",
+                        hours(now),
+                        hours(limit_secs)
+                    )));
+                }
+                if now >= MAX_TIMEOUT_SECS {
+                    return Err(EngineError::Invalid(format!("its timeout is already at the {} limit", hours(MAX_TIMEOUT_SECS))));
+                }
+                let note = (agent != hangar_core::enums::Agent::Claude)
+                    .then(|| format!("{} reports no dollar cost, so a longer timeout can also mean more spend.", agent.name()));
+                ("timeout_secs", now.to_string(), (now * 2).min(MAX_TIMEOUT_SECS).to_string(), note)
+            }
+            StopReason::Budget { cap_usd, source } => {
+                let own = match source {
+                    CapSource::Own => reg.executor_of(&a.spec).max_budget_usd(),
+                    CapSource::PerRun => {
+                        return Err(EngineError::Invalid(
+                            "it stopped at the home's per-run cap: raise budget.per_run_usd in hangar.yaml (it applies to every automation)".into(),
+                        ));
+                    }
+                    CapSource::Month => {
+                        return Err(EngineError::Invalid(
+                            "it stopped at what this month's budget left: raise budget.monthly_usd, or wait for the next month".into(),
+                        ));
+                    }
+                    CapSource::Run => return Err(EngineError::Invalid("it stopped at this run's own cap, set when it was started".into())),
+                };
+                if own.is_none_or(|o| (o - cap_usd).abs() > 0.005) {
+                    return Err(EngineError::Conflict("its run cap changed since this run".into()));
+                }
+                let limit = reg.settings.budget.per_run_usd.unwrap_or(f64::INFINITY);
+                let to = ((cap_usd * 1.5).min(limit) * 100.0).round() / 100.0;
+                if to <= cap_usd + 0.005 {
+                    return Err(EngineError::Invalid(format!(
+                        "the home's per-run cap (${limit:.2}) allows no more: raise budget.per_run_usd in hangar.yaml"
+                    )));
+                }
+                ("executor.max_budget_usd", format!("{cap_usd}"), format!("{to}"), None)
+            }
+        };
+        let edit = |t: &str| -> Result<String> {
+            if field == "timeout_secs" {
+                Ok(hangar_core::tag_edit::set_top_entry(
+                    t,
+                    "timeout_secs",
+                    Some(&format!("timeout_secs: {to}")),
+                    &["executor", "trigger", "tags", "description", "name"],
+                ))
+            } else {
+                hangar_core::tag_edit::set_entry_key(t, "executor", "max_budget_usd", &to)
+                    .map_err(|e| EngineError::Invalid(format!("{rel}: {e}")))
+            }
+        };
+        let original = std::fs::read_to_string(&path)?;
+        let diff = line_diff(&original, &edit(&original)?);
+        let raise = Raise { field, from, to: to.clone(), file: rel.clone(), diff, note };
+        if dry_run {
+            return Ok(raise);
+        }
+        self.edit_definition(&path, edit, field).await?;
+        self.audit(
+            "me",
+            "definition.limit_raised",
+            format!("automation:{}", run.automation_id),
+            json!({ "run": run.id, "field": field, "from": raise.from, "to": raise.to, "file": rel }),
+        )
+        .await;
+        Ok(raise)
+    }
+
     /// Replace a definition's tags. Returns the tags as saved (cleaned).
     pub async fn set_tags(&self, target: &TagTarget, tags: Vec<String>) -> Result<Vec<String>> {
         let tags = clean_tags(tags).map_err(EngineError::Invalid)?;
@@ -385,4 +484,24 @@ impl Engine {
         self.audit("me", "definition.tagged", target.subject(), json!({ "tags": tags, "file": rel })).await;
         Ok(tags)
     }
+}
+
+/// The longest timeout a one-click raise sets.
+pub const MAX_TIMEOUT_SECS: u64 = 4 * 3600;
+
+/// What a one-click raise changes (#14).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Raise {
+    pub field: &'static str,
+    pub from: String,
+    pub to: String,
+    pub file: String,
+    /// The changed lines.
+    pub diff: String,
+    /// What to know before raising it.
+    pub note: Option<String>,
+}
+
+fn hours(secs: u64) -> String {
+    if secs % 3600 == 0 { format!("{} h", secs / 3600) } else { format!("{} min", secs / 60) }
 }
