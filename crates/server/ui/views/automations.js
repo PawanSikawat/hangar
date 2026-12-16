@@ -249,6 +249,7 @@ export async function renderAutomations(host, params) {
       caps.network === "any" ? html`<span class="warn">unrestricted network</span>` : "",
       a.state.tripped_by ? html`<span class="bad">held</span>` : "",
       a.state.paused ? html`<span class="warn">paused</span>` : "",
+      a.agent ? html`<span id="spend-fact"></span>` : "",
       !a.enabled ? html`<span class="warn">disabled</span>` : "",
       a.state.last_polled_at ? html`polled ${ago(a.state.last_polled_at, " ago")}` : "",
       html`<span class="mono">${a.dir}</span>`,
@@ -327,6 +328,18 @@ export async function renderAutomations(host, params) {
     detail.querySelectorAll("[data-addhost]").forEach((b) => (b.onclick = async () => {
       if (await applyGrant(a.id, { kind: "host", value: b.dataset.addhost, warning: `Every program a run may start can then reach ${b.dataset.addhost}.` })) { await post(`/automations/${a.id}/health`).catch(() => {}); showDetail(); }
     }));
+    const spendFact = detail.querySelector("#spend-fact");
+    if (spendFact) {
+      api(`/automations/${a.id}/spend`).then((sp) => {
+        const t = sp.spent;
+        const caps = [sp.monthly_usd, sp.home_monthly_usd].filter((c) => c != null);
+        const cap = caps.length ? Math.min(...caps) : null;
+        const amount = t.usd > 0 || !t.tokens ? `$${t.usd.toFixed(2)}` : `${t.tokens} tokens`;
+        spendFact.className = cap != null && t.usd >= cap ? "bad" : "";
+        spendFact.title = sp.enforced;
+        spendFact.textContent = cap != null ? `${amount} of $${cap.toFixed(2)} this month` : `${amount} this month`;
+      }).catch(() => {});
+    }
     const learnSlot = detail.querySelector("#learning-slot");
     if (learnSlot) {
       api(`/automations/${a.id}/learning`).then((l) => {

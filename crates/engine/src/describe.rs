@@ -282,7 +282,15 @@ impl Engine {
             no_tools: true,
             approver: None,
         };
-        let answer = executor.execute(req, CancellationToken::new(), Box::new(|_| {})).await;
+        let answer = self
+            .metered(
+                crate::budget::Meter(crate::budget::Kind::Describe, None, None),
+                &executor,
+                req,
+                CancellationToken::new(),
+                Box::new(|_| {}),
+            )
+            .await;
         let _ = std::fs::remove_dir_all(&scratch);
         let described = match answer {
             Ok(out) => {

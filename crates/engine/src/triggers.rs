@@ -137,6 +137,13 @@ impl Engine {
             if state.paused || state.tripped_by.is_some() {
                 continue;
             }
+            // Over a monthly cap (#5): nothing fires, so events wait at their source.
+            if !matches!(a.spec.trigger, TriggerSpec::Manual) {
+                if let Some(r) = self.over_budget(Some(&a.id)).await {
+                    self.budget_reached(&r).await;
+                    continue;
+                }
+            }
             match &a.spec.trigger {
                 TriggerSpec::Manual => {}
                 TriggerSpec::Schedule { cron, catch_up } => self.tick_schedule(&a.id, cron, *catch_up, state, now).await,

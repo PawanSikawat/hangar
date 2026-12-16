@@ -191,7 +191,16 @@ impl Engine {
         let blockers = self.agent_ready(agent).await;
         let outcome = match (self.inner.executors.get(agent.as_str()), blockers.first()) {
             (_, Some(b)) => Err(format!("{}: {}", b.detail, b.remedy.clone().unwrap_or_default())),
-            (Some(ex), None) => ex.execute(req, CancellationToken::new(), Box::new(|_| {})).await.map_err(|e| e.to_string()),
+            (Some(ex), None) => self
+                .metered(
+                    crate::budget::Meter(crate::budget::Kind::Triage, item.automation_id.as_deref(), item.run_id.as_deref()),
+                    &ex,
+                    req,
+                    CancellationToken::new(),
+                    Box::new(|_| {}),
+                )
+                .await
+                .map_err(|e| e.to_string()),
             (None, None) => Err(format!("no executor for {}", agent.name())),
         };
         let _ = std::fs::remove_dir_all(&scratch);

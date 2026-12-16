@@ -653,8 +653,25 @@ impl Engine {
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let tx2 = tx.clone();
-        let result = executor.execute(confined, CancellationToken::new(), Box::new(move |l: &str| drop(tx.send(l.to_string())))).await;
-        let second = executor.execute(any_host, CancellationToken::new(), Box::new(move |l: &str| drop(tx2.send(l.to_string())))).await;
+        let verify = crate::budget::Kind::Verify;
+        let result = self
+            .metered(
+                crate::budget::Meter(verify, None, None),
+                &executor,
+                confined,
+                CancellationToken::new(),
+                Box::new(move |l: &str| drop(tx.send(l.to_string()))),
+            )
+            .await;
+        let second = self
+            .metered(
+                crate::budget::Meter(verify, None, None),
+                &executor,
+                any_host,
+                CancellationToken::new(),
+                Box::new(move |l: &str| drop(tx2.send(l.to_string()))),
+            )
+            .await;
         watch.abort();
         while let Ok(l) = rx.try_recv() {
             log(&l);

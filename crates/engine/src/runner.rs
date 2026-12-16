@@ -85,6 +85,11 @@ impl Engine {
         let reg = self.registry();
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         self.refuse_if_held(automation_id).await?;
+        // Over a monthly cap (#5): refused before any run exists, told once a month.
+        if let Some(r) = self.over_budget(Some(automation_id)).await {
+            self.budget_reached(&r).await;
+            return Err(EngineError::Conflict(r.message));
+        }
         let inputs = resolve_inputs(&a.spec.inputs, req.inputs)?;
         let title = req.title.unwrap_or_else(|| default_title(&a.spec.name, &inputs));
         let declared = reg.executor_of(&a.spec);
@@ -183,6 +188,13 @@ impl Engine {
         let reg = self.registry();
         let a =
             reg.automations.get(&old.automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {}", old.automation_id)))?;
+        // A re-run's cap never goes above the automation's own or the home's per-run cap.
+        let limit = [reg.executor_of(&a.spec).max_budget_usd(), reg.settings.budget.per_run_usd].into_iter().flatten().reduce(f64::min);
+        if let (Some(cap), Some(limit)) = (max_budget_usd, limit) {
+            if cap > limit {
+                return Err(EngineError::Invalid(format!("the cost cap can be at most ${limit:.2}, this automation's per-run limit")));
+            }
+        }
         let known: Vec<&str> = a.spec.steps.iter().map(|s| s.title.as_str()).collect();
         if let Some(bad) = focus.iter().find(|f| !known.contains(&f.as_str())) {
             return Err(EngineError::Invalid(format!("`{bad}` is not a step of {}", a.spec.name)));
@@ -448,7 +460,9 @@ impl Engine {
             approver: None,
         };
         let sink = self.transcript_sink(&run.id, &dir);
-        let out = executor.execute(req, cancel, sink).await?;
+        let out = self
+            .metered(crate::budget::Meter(crate::budget::Kind::Run, Some(&run.automation_id), Some(&run.id)), &executor, req, cancel, sink)
+            .await?;
         Ok((out, dir))
     }
 

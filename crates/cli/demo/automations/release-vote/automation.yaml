@@ -31,6 +31,7 @@ capabilities:
         - { id: machine, description: "The OS and CPU of this machine, for the platform line of the vote.", args: [-sm] }
   network: [dist.example.org, downloads.example.org]
 permissions: { default: approve, dev-list-reply: approve, github-comment: never }
+budget: { monthly_usd: 15 }            # USD this automation may spend per month
 on_finding:
   - { when: a required check fails, then: "draft a -1 for approval with the failing output, and a required item" }
   - { when: a licence or NOTICE gap, then: a recommended item for Claude to open a follow-up PR }

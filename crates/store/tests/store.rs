@@ -439,3 +439,47 @@ async fn signals_are_used_once_and_proposals_move_by_compare_and_set() {
     assert!(s.proposals(None, &[ProposalStatus::Pending]).await.expect("list").is_empty());
     assert!(s.get_proposal("nope").await.is_err());
 }
+
+#[tokio::test]
+async fn the_spend_ledger_reserves_under_caps_and_settles_every_call() {
+    use hangar_store::{Cap, SpendRow};
+    let s = Store::in_memory().expect("store");
+    let row = |id: &str, automation: &str, reserved: f64| SpendRow {
+        id: id.into(),
+        at: Utc::now(),
+        period: "2026-12".into(),
+        kind: "run".into(),
+        automation_id: Some(automation.into()),
+        run_id: None,
+        tool: Some("claude".into()),
+        status: "pending".into(),
+        reserved,
+        cost_usd: None,
+        tokens: None,
+    };
+    let caps =
+        |vote: f64| vec![Cap { automation_id: None, monthly_usd: 10.0 }, Cap { automation_id: Some("vote".into()), monthly_usd: vote }];
+    assert_eq!(s.reserve(row("a", "vote", 2.0), caps(3.0), true).await.expect("reserve"), None);
+    // While it runs, its reservation counts: a second one sees $2 of $3 spent.
+    assert_eq!(s.remaining("2026-12", caps(3.0)).await.expect("left"), Some(1.0));
+    s.settle_spend("a", Some(3.5), Some(1200)).await.expect("settle");
+    let refused = s.reserve(row("b", "vote", 2.0), caps(3.0), true).await.expect("checked").expect("refused");
+    assert_eq!((refused.0.automation_id.as_deref(), refused.1), (Some("vote"), 3.5));
+    assert!(s.spend_row("b").await.expect("row").is_none(), "a refused call writes nothing");
+    assert_eq!(s.reserve(row("v", "vote", 0.0), caps(3.0), false).await.expect("exempt"), None, "calls a cap never stops are recorded");
+    // Another automation is held only by the home's cap.
+    assert_eq!(s.reserve(row("c", "digest", 1.0), caps(3.0), true).await.expect("ok"), None);
+    s.settle_spend("c", None, Some(500)).await.expect("unknown");
+    assert_eq!(s.spend_row("c").await.expect("row").expect("c").status, "unknown");
+    assert_eq!(s.reserve(row("d", "digest", 2.0), caps(3.0), true).await.expect("ok"), None);
+    assert_eq!(s.settle_interrupted_spend().await.expect("settle"), 2, "the exempt one and d were still pending");
+    let home = s.spend_totals("2026-12", None).await.expect("totals");
+    assert_eq!((home.usd, home.tokens, home.calls, home.unknown), (6.5, 1700, 4, 3), "unknown calls count at what they reserved");
+    assert_eq!(s.spend_totals("2026-12", Some("vote")).await.expect("vote").usd, 3.5);
+    let by = s.spend_by("2026-12", "automation").await.expect("by");
+    assert_eq!(by.iter().map(|(k, t)| (k.as_str(), t.usd)).collect::<Vec<_>>(), [("vote", 3.5), ("digest", 3.0)]);
+    assert_eq!(s.spend_by("2026-12", "tool").await.expect("tool")[0].0, "claude");
+    assert_eq!(s.spend_by("2026-12", "kind").await.expect("kind")[0].0, "run");
+    assert_eq!(s.remaining("2026-12", vec![]).await.expect("none"), None, "no cap, no limit");
+    assert_eq!(s.spend_totals("2026-11", None).await.expect("other month").calls, 0);
+}

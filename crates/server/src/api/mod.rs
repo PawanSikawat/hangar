@@ -21,6 +21,7 @@ pub fn routes() -> Router<Engine> {
         .route("/events", get(system::events))
         .route("/health", get(system::health).post(system::recheck_health))
         .route("/audit", get(system::audit))
+        .route("/costs", get(system::costs))
         .route("/reload", post(system::reload))
         .route("/pause", post(system::pause_all))
         // automations
@@ -85,6 +86,7 @@ pub fn routes() -> Router<Engine> {
         .route("/proposals/{id}/snooze", post(proposals::snooze))
         .route("/proposals/{id}/revert", post(proposals::revert))
         .route("/automations/{id}/learning", get(proposals::learning))
+        .route("/automations/{id}/spend", get(automations::spend))
         .route("/automations/{id}/learn", post(proposals::learn))
         .route("/drafts", get(drafts::list))
         .route("/drafts/{id}/approve", post(drafts::approve))

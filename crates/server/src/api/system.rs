@@ -112,3 +112,17 @@ pub async fn pause_all(State(e): State<Engine>, Json(b): Json<PauseBody>) -> Api
     e.set_paused_all(b.paused).await?;
     Ok(Json(json!({ "paused": b.paused })))
 }
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub struct CostsQuery {
+    months: Option<usize>,
+}
+
+/// The spend ledger (#5): this month and the ones before.
+pub async fn costs(
+    axum::extract::State(e): axum::extract::State<hangar_engine::Engine>,
+    axum::extract::Query(q): axum::extract::Query<CostsQuery>,
+) -> crate::error::ApiResult<hangar_engine::budget::Ledger> {
+    Ok(axum::Json(e.ledger(q.months.unwrap_or(3)).await?))
+}

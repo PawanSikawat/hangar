@@ -336,7 +336,15 @@ impl Engine {
             no_tools: true,
             approver: None,
         };
-        let answer = executor.execute(req, CancellationToken::new(), Box::new(|_| {})).await;
+        let answer = self
+            .metered(
+                crate::budget::Meter(crate::budget::Kind::Analyse, Some(automation_id), None),
+                &executor,
+                req,
+                CancellationToken::new(),
+                Box::new(|_| {}),
+            )
+            .await;
         let _ = std::fs::remove_dir_all(&dir);
         let out = answer.map_err(|e| EngineError::Invalid(format!("the analysis failed: {e}")))?;
         let field = |k: &str| out.structured.as_ref().and_then(|v| v.get(k)).and_then(Value::as_str).unwrap_or_default().to_string();

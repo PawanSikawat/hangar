@@ -616,3 +616,47 @@ async fn proposed_changes_are_decided_in_the_inbox_and_shown_on_the_automation()
     assert_eq!(a.get("/api/automations/vote/learning").await["proposals"].as_array().map(Vec::len), Some(2));
     assert_eq!(a.send("GET", "/api/proposals/nope", None).await.0, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn the_spend_ledger_and_a_reached_cap_through_the_api() {
+    let a = app();
+    write(
+        a._home.path(),
+        "hangar.yaml",
+        "claude_binary: sh\nbudget: { monthly_usd: 1, per_run_usd: 0.5 }\nagents:\n  codex: { binary: no-codex-here }\n  antigravity: { binary: no-agy-here }\n",
+    );
+    a.engine.reload();
+    a.exec.push(Ok(hangar_engine::executor::ExecOutput {
+        structured: Some(json!({ "summary": "s" })),
+        cost_usd: Some(1.25),
+        tokens: Some(4000),
+        ..Default::default()
+    }));
+    let (_, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
+    let id = run["id"].as_str().expect("id").to_string();
+    for _ in 0..300 {
+        if a.get(&format!("/api/runs/{id}")).await["active"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let costs = a.get("/api/costs?months=2").await;
+    assert_eq!((costs["months"].as_array().map(Vec::len), costs["monthly_usd"].as_f64()), (Some(2), Some(1.0)), "{costs}");
+    assert_eq!((costs["months"][0]["total"]["usd"].as_f64(), costs["months"][0]["total"]["tokens"].as_u64()), (Some(1.25), Some(4000)));
+    assert_eq!(costs["months"][0]["by_automation"][0][0], "vote");
+    let spend = a.get("/api/automations/vote/spend").await;
+    assert_eq!(
+        (spend["spent"]["usd"].as_f64(), spend["home_monthly_usd"].as_f64(), spend["per_run_usd"].as_f64()),
+        (Some(1.25), Some(1.0), Some(0.5))
+    );
+    assert!(spend["enforced"].as_str().is_some_and(|e| e.contains("$0.50")), "{spend}");
+    let (s, refused) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(
+        refused["error"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("Budget reached: This home spent $1.25 of $1.00") && m.contains("hangar.yaml")),
+        "{refused}"
+    );
+    assert_eq!(a.send("GET", "/api/automations/nope/spend", None).await.0, StatusCode::NOT_FOUND);
+}

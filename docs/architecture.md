@@ -75,6 +75,10 @@ One scheduler loop (`tick_secs`):
 4. polls due event sources (never two polls of one source at once), dedups events by id, and routes each one: close its case, follow up on it, or open a new case;
 5. refreshes due knowledge packs.
 
+## Budgets and the spend ledger
+
+Every call to an AI tool goes through `Engine::metered` (`budget.rs`). It reserves the call's own bound and checks the home's and the automation's monthly USD caps in one SQLite transaction (`Store::reserve`). It then makes the call with a tap on its transcript that keeps the final `result` line's cost and tokens, and settles the ledger row (`spend` table) on every outcome. Runs and background calls are stopped by a cap; Verify safety, delivery checks and deliveries are only counted. `start_run` and the scheduler check the caps first, so a reached cap refuses starts rather than creating blocked runs.
+
 ## Learning from decisions (Analyse)
 
 `hangar_engine::analyse` records each of the owner's decisions on a draft as a signal (`signals` table): approved as written, edited (the removed lines and the approved text) or rejected (the reason). After enough of them, the default AI tool, with no tools, proposes one rule. Hangar checks it (`hangar_core::analyse::check_rule`) and keeps it as a proposal (`proposals` table) in the Inbox. Accepting appends the rule to the automation's own `guidelines/learned.md` through the same atomic, undo-on-break edit as other definition changes. Facets and risk levels (`hangar_core::analyse::Facet`) describe what may evolve, so more kinds of change can plug into the same loop (#14).

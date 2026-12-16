@@ -141,3 +141,11 @@ pub async fn pause(State(e): State<Engine>, Path(id): Path<String>, Json(b): Jso
 pub async fn poll(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Vec<Run>> {
     Ok(Json(e.poll(&id).await?))
 }
+
+/// What an automation spent this month (#5).
+pub async fn spend(
+    axum::extract::State(e): axum::extract::State<hangar_engine::Engine>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> crate::error::ApiResult<hangar_engine::budget::AutomationSpend> {
+    Ok(axum::Json(e.automation_spend(&id).await?))
+}

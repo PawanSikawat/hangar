@@ -199,7 +199,15 @@ impl Engine {
                 let _ = writeln!(f, "{line}");
             }
         });
-        let out = executor.execute(req, CancellationToken::new(), sink).await;
+        let out = self
+            .metered(
+                crate::budget::Meter(crate::budget::Kind::Resolve, Some(&d.automation_id), Some(&d.run_id)),
+                &executor,
+                req,
+                CancellationToken::new(),
+                sink,
+            )
+            .await;
         let transcript = std::fs::read_to_string(&path).unwrap_or_default();
         let (_, error, _) = crate::deliver::tool_calls(&transcript, &verify);
         if let Some(e) = error {

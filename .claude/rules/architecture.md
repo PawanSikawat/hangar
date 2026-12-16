@@ -21,6 +21,7 @@
 | Hangar-run tools (fixed commands a run calls; Hangar runs them with the owner's credentials) | definition and checks in `crates/core/src/hangar_tool.rs`; the per-run MCP server, call log and redaction in `crates/engine/src/tools.rs` (`hangar tools-mcp`); wired in `runner.rs` and each executor |
 | Injection tripwires and the hold (signs from tool calls and drafts; holding, checking, "Not an attack") | pure signals in `crates/engine/src/tripwire.rs`; the engine side in `hold.rs`; wired in `runner.rs` (`execute`, `ingest`, `start_run`) and `triggers.rs` |
 | Analyse: evidence from the owner's decisions, proposed rules, the Learning card (#4, first slice of #14) | vocabulary, facets and `check_rule` in `crates/core/src/analyse.rs`; signals and proposals in `crates/store/src/analyse.rs`; recording, asking, accept/reject/snooze/revert in `crates/engine/src/analyse.rs` (`record_decision` is called from `drafts.rs`); HTTP in `crates/server/src/api/proposals.rs` |
+| Budgets and the spend ledger: every AI-tool call metered, monthly USD caps (#5) | `crates/engine/src/budget.rs` (`Engine::metered` is the only way to call an executor); the ledger in `crates/store/src/spend.rs`; caps in `HomeBudget` (`spec/settings.rs`) and `AutomationBudget` (`spec/automation.rs`) |
 | Health checks | `crates/engine/src/health.rs` |
 | HTTP routes | `crates/server/src/api/mod.rs` (one module per area); view shapes in `views.rs` |
 | CLI commands | `crates/cli/src/main.rs`; the demo (`hangar test`) in `demo.rs` + `crates/cli/demo/`, its offline Claude and Codex in `fake_agent.rs`; `hangar docs`/`skills` in `docs.rs` |
@@ -35,3 +36,4 @@
 - Descriptions are written only by engines built with `auto_describe(true)` (`hangar serve`, the served demo), never by tests or one-off commands; a description you wrote is never changed.
 - All Hangar tabs share one live connection (`ui/live.js`: a Web Lock picks the tab that holds the EventSource, a BroadcastChannel passes events on). Never open an EventSource elsewhere.
 - The demo's fake tools pick a scenario from the run's title (the prompt's first `# ` line), never from the whole prompt.
+- Every AI-tool call goes through `Engine::metered` (`budget.rs`), never `Executor::execute` directly: a direct call is spend the ledger and the caps never see.

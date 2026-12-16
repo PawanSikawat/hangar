@@ -67,6 +67,16 @@ pub struct AutomationSpec {
     /// reminder (a notification and a required item). Default 6.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remind_before_hours: Option<u32>,
+    /// What this automation may spend (#5); the home's caps apply too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<AutomationBudget>,
+}
+
+/// An automation's own spending cap, per calendar month, in USD.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutomationBudget {
+    pub monthly_usd: f64,
 }
 
 /// The reminder lead time when an automation sets none.
@@ -88,6 +98,7 @@ impl AutomationSpec {
         if self.name.trim().is_empty() {
             p.push("`name` is empty".into());
         }
+        p.extend(crate::spec::settings::check_usd("budget.monthly_usd", self.budget.as_ref().map(|b| b.monthly_usd)));
         if self.timeout_secs == Some(0) {
             p.push("`timeout_secs` must be above 0".into());
         }
@@ -444,14 +455,19 @@ impl ExecutorSpec {
         }
     }
 
+    /// A Claude Code run's own cost cap, if it has one.
+    pub fn max_budget_usd(&self) -> Option<f64> {
+        match self {
+            ExecutorSpec::Claude { max_budget_usd, .. } => *max_budget_usd,
+            _ => None,
+        }
+    }
+
     /// The same tool with `model` and `effort` filled from `defaults` where the
     /// definition leaves them out.
     pub fn with_defaults(&self, model: Option<&str>, effort: Option<&str>) -> Self {
         let Some(agent) = self.agent() else { return self.clone() };
-        let budget = match self {
-            ExecutorSpec::Claude { max_budget_usd, .. } => *max_budget_usd,
-            _ => None,
-        };
+        let budget = self.max_budget_usd();
         let mut out = ExecutorSpec::for_agent(agent, self.model().or(model).map(String::from), self.effort().or(effort).map(String::from));
         if let ExecutorSpec::Claude { max_budget_usd, .. } = &mut out {
             *max_budget_usd = budget;

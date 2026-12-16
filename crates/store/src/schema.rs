@@ -218,6 +218,27 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE proposals ADD COLUMN accepted_at TEXT;
     "#,
+    // 13: the spend ledger (#5): every AI-tool call, with past runs imported once
+    r#"
+    CREATE TABLE spend (
+        id            TEXT PRIMARY KEY,
+        at            TEXT NOT NULL,
+        period        TEXT NOT NULL,
+        kind          TEXT NOT NULL,
+        automation_id TEXT,
+        run_id        TEXT,
+        tool          TEXT,
+        status        TEXT NOT NULL,
+        reserved      REAL NOT NULL DEFAULT 0,
+        cost_usd      REAL,
+        tokens        INTEGER
+    );
+    CREATE INDEX spend_period ON spend (period, automation_id);
+    INSERT INTO spend (id, at, period, kind, automation_id, run_id, tool, status, reserved, cost_usd, tokens)
+        SELECT 'import-' || id, created_at, substr(created_at, 1, 7), 'run', automation_id, id, agent,
+               CASE WHEN cost_usd IS NULL AND tokens IS NULL THEN 'unknown' ELSE 'done' END, 0, cost_usd, tokens
+        FROM runs WHERE status NOT IN ('queued', 'blocked') AND started_at IS NOT NULL;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -242,5 +263,39 @@ mod tests {
         migrate(&mut c).expect("second");
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
         assert_eq!(v as usize, MIGRATIONS.len());
+    }
+
+    #[test]
+    fn past_runs_are_imported_into_the_spend_ledger_once() {
+        let mut c = Connection::open_in_memory().expect("open");
+        for sql in &MIGRATIONS[..12] {
+            c.execute_batch(sql).expect("older schema");
+        }
+        c.pragma_update(None, "user_version", 12).expect("version");
+        let run = |id: &str, status: &str, cost: Option<f64>, started: bool| {
+            c.execute(
+                "INSERT INTO runs (id, automation_id, trigger, title, status, closure, inputs, findings, cost_usd, created_at, started_at, agent)
+                 VALUES (?1, 'vote', 'manual', 't', ?2, 'open', '{}', '[]', ?3, '2026-11-30T10:00:00Z', ?4, 'claude')",
+                rusqlite::params![id, status, cost, started.then_some("2026-11-30T10:00:01Z")],
+            )
+            .expect("run");
+        };
+        run("r1", "succeeded", Some(1.25), true);
+        run("r2", "failed", None, true);
+        run("r3", "blocked", None, false);
+        migrate(&mut c).expect("migrates");
+        migrate(&mut c).expect("again");
+        let rows: Vec<(String, String, String, Option<f64>)> = c
+            .prepare("SELECT run_id, period, status, cost_usd FROM spend ORDER BY run_id")
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows");
+        assert_eq!(
+            rows,
+            [("r1".into(), "2026-11".into(), "done".into(), Some(1.25)), ("r2".into(), "2026-11".into(), "unknown".into(), None)],
+            "a run that never started cost nothing"
+        );
     }
 }

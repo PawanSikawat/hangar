@@ -9,15 +9,54 @@ import { fmtDue } from "../utils.js";
 const tile = (label, value, href, sub = "", tone = "") =>
   html`<a class="tile" href="${href}"><small>${label}</small><b class="${tone}">${value}</b><span>${sub}</span></a>`;
 
+const usd = (n) => `$${n.toFixed(2)}`;
+const mtokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
+const MONTH = (p) => new Date(`${p}-01T12:00:00`).toLocaleString([], { month: "long" });
+
+/** Spend this month against the home's cap (#5), from the ledger. */
+function spendCard(l, automations) {
+  const m = l.months[0];
+  const t = m.total;
+  const cap = l.monthly_usd;
+  const pct = cap ? Math.min(100, Math.round((t.usd / cap) * 100)) : null;
+  const reached = cap != null && t.usd >= cap;
+  const near = !reached && cap != null && t.usd >= 0.8 * cap;
+  const tone = reached ? "bad" : near ? "warn" : "";
+  const fill = reached ? "var(--bad)" : near ? "var(--warn)" : "var(--text-2)";
+  const caps = Object.fromEntries(automations.map((a) => [a.id, a.budget_usd]));
+  const amount = (x) => (x.usd > 0 || !x.tokens ? usd(x.usd) : html`<span class="muted">${mtokens(x.tokens)} tokens · cost unknown</span>`);
+  const rows = m.by_automation.map(([id, x]) => [
+    id ? lnk(id, `#/automations/${id}`) : html`<span class="muted">Hangar itself (triage, descriptions, analyses, Verify safety)</span>`,
+    amount(x),
+    id && caps[id] != null ? usd(caps[id]) : "—",
+  ]);
+  const kindName = { run: "runs", deliver: "deliveries (never capped)", resolve: "delivery checks", verify: "Verify safety", triage: "triage", describe: "descriptions", analyse: "analyses" };
+  const toolName = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" };
+  const byTool = m.by_tool.map(([k, x]) => `${toolName[k] || k || "a command"} ${x.usd > 0 || !x.tokens ? usd(x.usd) : `${mtokens(x.tokens)} tokens`}`).join(" · ");
+  const byKind = m.by_kind.map(([k, x]) => `${kindName[k] || k} ${usd(x.usd)}`).join(" · ");
+  return card({
+    icon: "pulse", title: "Spend this month", aside: `${MONTH(m.period)} · every AI-tool call Hangar made`, right: lnk("Settings", "#/settings"),
+    body: html`<div class="pad stack">
+      ${reached ? alert(`Budget reached: this home spent ${usd(t.usd)} of ${usd(cap)} this month.`, "New runs, triage, descriptions and analyses wait until next month or until you raise budget.monthly_usd in hangar.yaml. Verify safety and approved deliveries still run.", "bad") : ""}
+      <div><b class="${tone}">${usd(t.usd)}</b> <span class="muted">${cap != null ? `of ${usd(cap)} · ${pct}%` : "no monthly cap (budget.monthly_usd in hangar.yaml)"}</span>${cap != null ? html`<div class="meter"><i style="width:${pct}%;background:${fill}"></i></div>` : ""}<span class="muted">${mtokens(t.tokens)} tokens · ${t.unknown} call(s) with unknown cost${t.skipped ? ` · ${t.skipped} skipped by a cap` : ""}</span></div>
+    </div>
+    ${rows.length ? tbl(["Automation", ["This month", "nw"], ["Its cap", "nw"]], rows) : html`<div class="empty-line">No AI-tool calls this month.</div>`}
+    ${m.by_tool.length ? html`<div class="pad muted">By tool: ${byTool}. By kind: ${byKind}.</div>` : ""}`,
+    note: `Caps are in USD per calendar month; a run already going finishes. ${l.months.slice(1).map((p) => `${MONTH(p.period)}: ${usd(p.total.usd)}`).join(" · ")}`,
+  });
+}
+
 export async function renderOverview(host) {
   const { detail } = layout(host, "canvas");
   const draw = async () => {
-    const [o, drafts, mine, runs, meta] = await Promise.all([
+    const [o, drafts, mine, runs, meta, ledger, automations] = await Promise.all([
       api("/overview"),
       api("/drafts?status=pending&limit=5"),
       api("/items?owner=me&status=open,in_progress,blocked&limit=8"),
       api("/runs?limit=8"),
       api("/meta"),
+      api("/costs?months=3"),
+      api("/automations"),
     ]);
     const home = meta.home.replace(/^\/Users\/[^/]+/, "~");
     const greeting = o.inbox || o.items_required ? "Some things need you." : "Nothing urgent.";
@@ -35,10 +74,11 @@ export async function renderOverview(host) {
         ${card({ icon: "inbox", title: "Inbox", right: lnk("open", "#/inbox"), body: drafts.length ? tbl(["Draft", "From"], drafts.map((d) => ({ cells: [d.subject || d.action_name || d.action, d.automation_id], href: `#/inbox/${d.id}` }))) : html`<div class="empty-line">Nothing to approve.</div>` })}
         ${card({ icon: "todo", title: "My next items", right: lnk("all", "#/items?tab=mine"), body: mine.length ? tbl([["Priority", "nw"], "Item", ["Due", "nw"]], mine.map((i) => ({ cells: [pri(i.priority), i.title, i.due ? html`<span class="${fmtDue(i.due).includes("late") ? "bad" : ""}">${fmtDue(i.due)}</span>` : ""], href: `#/items/${i.id}` }))) : html`<div class="empty-line">Nothing on your plate.</div>` })}
       </div>
+      ${o.automations ? spendCard(ledger, automations) : ""}
       ${card({ icon: "runs", title: "Recent runs", right: lnk("all", "#/runs"), body: runs.length ? tbl(["Status", "Run", "Automation", "Trigger", ["Started", "nw"]], runs.map((r) => ({ cells: [runPill(r.status), r.title, r.automation_id, label(r.trigger), ago(r.created_at, " ago")], href: `#/runs/${r.id}` }))) : empty("No runs yet.", "Open an automation and press Run.", { icon: "runs" }) })}
       ${card({ icon: "bot", title: "Automations", body: html`<div class="pad">${o.automations} automation(s)${o.automations_unhealthy ? html` · <span class="bad">${o.automations_unhealthy} failing health checks</span>` : ""} · ${lnk("open", "#/automations")}</div>` })}`);
   };
   await load(detail, draw, { skel: skelCards(3), what: "the overview" });
-  return onChange(["run", "item", "draft", "health", "registry", "trigger"], draw, 800);
+  return onChange(["run", "item", "draft", "health", "registry", "trigger", "spend"], draw, 800);
 }
 

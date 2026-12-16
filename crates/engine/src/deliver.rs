@@ -414,7 +414,15 @@ impl Engine {
                 let _ = writeln!(f, "{line}");
             }
         });
-        let out = executor.execute(req, CancellationToken::new(), sink).await;
+        let out = self
+            .metered(
+                crate::budget::Meter(crate::budget::Kind::Deliver, Some(&d.automation_id), Some(&d.run_id)),
+                &executor,
+                req,
+                CancellationToken::new(),
+                sink,
+            )
+            .await;
         let transcript = std::fs::read_to_string(&path).unwrap_or_default();
         let (calls, error, output) = tool_calls(&transcript, tool);
         let answered = error.is_some() || output.is_some();

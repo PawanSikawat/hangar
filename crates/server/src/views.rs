@@ -66,6 +66,8 @@ impl From<&Run> for RunBrief {
 pub struct AutomationSummary {
     pub id: String,
     pub name: String,
+    /// Its own monthly cap in USD (#5), if it has one.
+    pub budget_usd: Option<f64>,
     pub description: String,
     pub enabled: bool,
     pub tags: Vec<String>,
@@ -98,6 +100,7 @@ pub fn automation_summary(
     AutomationSummary {
         id: a.id.clone(),
         name: a.spec.name.clone(),
+        budget_usd: a.spec.budget.as_ref().map(|b| b.monthly_usd),
         description: a.spec.description.clone(),
         enabled: a.spec.enabled,
         tags: a.spec.tags.clone(),
@@ -128,6 +131,7 @@ pub fn broken_automations(reg: &Registry) -> Vec<AutomationSummary> {
     ids.into_iter()
         .map(|id| AutomationSummary {
             name: id.clone(),
+            budget_usd: None,
             description: String::new(),
             enabled: false,
             tags: vec![],

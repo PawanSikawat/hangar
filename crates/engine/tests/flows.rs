@@ -1961,3 +1961,187 @@ async fn an_accepted_rule_is_measured_and_a_worse_one_is_flagged_once() {
     );
     assert!(!e.learning("vote").await.expect("l").measuring, "judged: new rules may come");
 }
+
+#[tokio::test]
+async fn every_call_is_in_the_ledger_and_a_monthly_cap_stops_new_runs_once_reached() {
+    let h = harness(|r| {
+        write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\nbudget: { monthly_usd: 10, per_run_usd: 2 }\n");
+        write(r, "automations/vote/automation.yaml", "name: Vote\ninputs: [{ name: rc, required: true }]\nbudget: { monthly_usd: 3 }\n");
+    });
+    let e = &h.engine;
+    let period = hangar_engine::budget::period_now();
+    let costs = |cost: f64| ExecOutput {
+        structured: Some(json!({ "summary": "s" })),
+        cost_usd: Some(cost),
+        tokens: Some(1000),
+        ..ExecOutput::default()
+    };
+
+    // A run's cost, and its cap: the tighter of the home's per-run cap and what the month leaves.
+    h.exec.push(Ok(costs(1.5)));
+    settle(e, &e.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    let req = h.exec.requests().pop().expect("the run");
+    assert_eq!(req.spec.max_budget_usd(), Some(2.0), "the home's per-run cap");
+    // A run that stopped at its budget still costs: read from its last result line.
+    h.exec.push_transcript(vec![
+        json!({ "type": "result", "is_error": true, "subtype": "error_max_budget_usd", "total_cost_usd": 1.2 }).to_string(),
+    ]);
+    h.exec.push(Err(ExecError::Failed("Claude stopped: budget".into())));
+    let failed = settle(e, &e.start_run("vote", StartRun::manual(inputs("2"))).await.expect("starts").id).await;
+    assert_eq!(failed.status, RunStatus::Failed);
+    let req = h.exec.requests().pop().expect("the run");
+    assert_eq!(req.spec.max_budget_usd(), Some(1.5), "never more than the month leaves (3 - 1.5)");
+    let vote = e.store().spend_totals(&period, Some("vote")).await.expect("vote");
+    assert!((vote.usd - 2.7).abs() < 1e-9 && vote.calls == 2 && vote.tokens == 1000, "{vote:?}");
+    assert!(h.notes.sent.lock().expect("lock").iter().any(|(t, _)| t == "Budget at 80%"), "2.7 of 3");
+
+    // Over the automation's cap: refused before a run exists, told once.
+    h.exec.push(Ok(costs(0.5)));
+    settle(e, &e.start_run("vote", StartRun::manual(inputs("3"))).await.expect("still under").id).await;
+    for _ in 0..2 {
+        let refused = e.start_run("vote", StartRun::manual(inputs("4"))).await;
+        assert!(
+            matches!(&refused, Err(EngineError::Conflict(m)) if m.starts_with("Budget reached: vote spent $3.20 of $3.00") && m.contains("automations/vote/automation.yaml")),
+            "{refused:?}"
+        );
+    }
+    let items = e.store().list_items(ItemFilter { automation_id: Some("vote".into()), ..ItemFilter::unresolved() }).await.expect("items");
+    assert_eq!(items.iter().filter(|i| i.title.starts_with("Budget reached")).count(), 1, "one item per scope per month");
+    assert_eq!(h.notes.sent.lock().expect("lock").iter().filter(|(t, _)| t == "Budget reached").count(), 1);
+    // Background calls for it are skipped, and the ledger says so.
+    assert!(e.analyse("vote", true).await.is_ok(), "nothing to analyse: no call made");
+    let run_count = e.store().list_runs(Default::default()).await.expect("runs").len();
+    assert_eq!(run_count, 3, "no blocked run was created");
+
+    // A re-run's cap cannot go above the per-run limit.
+    let r = e.rerun(&failed.id, vec![], None, Some(5.0)).await;
+    assert!(matches!(&r, Err(EngineError::Invalid(m)) if m.contains("at most $2.00")), "{r:?}");
+
+    // The ledger: this month by automation, tool and kind.
+    let l = e.ledger(3).await.expect("ledger");
+    assert_eq!((l.months.len(), l.monthly_usd, l.per_run_usd), (3, Some(10.0), Some(2.0)));
+    assert_eq!(l.months[0].period, period);
+    assert_eq!(l.months[0].by_automation[0].0, "vote");
+    assert_eq!(l.months[0].by_tool[0].0, "claude");
+    assert_eq!(l.months[0].by_kind[0].0, "run");
+}
+
+#[tokio::test]
+async fn a_capped_background_call_is_skipped_and_a_stop_mid_call_counts_its_reservation() {
+    use hangar_engine::budget::Kind;
+    let h = harness(|r| {
+        write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\nbudget: { monthly_usd: 1 }\n");
+    });
+    let e = &h.engine;
+    let period = hangar_engine::budget::period_now();
+    h.exec.push(Ok(ExecOutput { structured: Some(json!({ "summary": "s" })), cost_usd: Some(1.0), ..ExecOutput::default() }));
+    let first = settle(e, &e.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    // Evidence enough for an analysis, which the home's cap now stops.
+    for i in 0..3 {
+        let d = reply_draft_unmetered(e, &first.id, &format!("draft {i}")).await;
+        e.reject_draft(&d.id, Some("no".into())).await.expect("rejected");
+    }
+    let skipped = e.analyse("vote", true).await;
+    assert!(
+        matches!(&skipped, Err(EngineError::Invalid(m)) if m.contains("Budget reached: This home spent $1.00 of $1.00")),
+        "{skipped:?}"
+    );
+    let t = e.store().spend_totals(&period, None).await.expect("totals");
+    assert_eq!((t.skipped, t.calls), (1, 1));
+    assert!(Kind::Verify.as_str() == "verify" && !Kind::Verify.capped());
+
+    // A call a stop interrupted: unknown, still counted at what it reserved.
+    e.store()
+        .reserve(
+            hangar_store::SpendRow {
+                id: "x".into(),
+                at: chrono::Utc::now(),
+                period: period.clone(),
+                kind: "deliver".into(),
+                automation_id: Some("vote".into()),
+                run_id: None,
+                tool: Some("claude".into()),
+                status: "pending".into(),
+                reserved: 0.5,
+                cost_usd: None,
+                tokens: None,
+            },
+            vec![],
+            false,
+        )
+        .await
+        .expect("reserve");
+    e.recover().await.expect("recovers");
+    assert_eq!(e.store().spend_row("x").await.expect("row").expect("x").status, "unknown");
+    assert!((e.store().spend_totals(&period, None).await.expect("t").usd - 1.5).abs() < 1e-9);
+}
+
+/// A pending draft of an existing run, made directly in the store (no new spend).
+async fn reply_draft_unmetered(e: &Engine, run_id: &str, body: &str) -> hangar_core::model::Draft {
+    let d = hangar_core::model::Draft {
+        id: hangar_core::model::new_id(),
+        run_id: run_id.into(),
+        automation_id: "vote".into(),
+        action: "reply".into(),
+        target: None,
+        subject: None,
+        body: body.into(),
+        rationale: None,
+        policy: Policy::Approve,
+        status: DraftStatus::Pending,
+        outcome: None,
+        created_at: chrono::Utc::now(),
+        decided_at: None,
+        send_at: None,
+        nothing_sent: false,
+        changed: vec![],
+        delivery: None,
+    };
+    e.store().save_draft(d.clone()).await.expect("draft");
+    d
+}
+
+#[tokio::test]
+async fn a_call_without_its_own_cap_reserves_nothing_but_still_cannot_pass_the_month() {
+    let h = harness(|r| {
+        write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\nbudget: { monthly_usd: 10 }\n");
+    });
+    let e = &h.engine;
+    // No cost seen (killed before its result): it counts at what it reserved, which is nothing.
+    h.exec.push(Err(ExecError::Failed("killed".into())));
+    settle(e, &e.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    let t = e.store().spend_totals(&hangar_engine::budget::period_now(), None).await.expect("t");
+    assert_eq!((t.usd, t.unknown), (0.0, 1), "what the month leaves is a ceiling, not a cost");
+    assert_eq!(h.exec.requests().pop().expect("run").spec.max_budget_usd(), Some(10.0), "but the run is told it");
+}
+
+#[tokio::test]
+async fn the_scheduler_skips_an_automation_over_its_budget_and_says_so_once() {
+    let h = harness(|r| {
+        write(
+            r,
+            "automations/daily/automation.yaml",
+            "name: Daily\ntrigger: { type: schedule, cron: '* * * * *' }\nbudget: { monthly_usd: 1 }\n",
+        )
+    });
+    let e = &h.engine;
+    let spent = hangar_store::SpendRow {
+        id: "s".into(),
+        at: chrono::Utc::now(),
+        period: hangar_engine::budget::period_now(),
+        kind: "run".into(),
+        automation_id: Some("daily".into()),
+        run_id: None,
+        tool: Some("claude".into()),
+        status: "done".into(),
+        reserved: 0.0,
+        cost_usd: Some(1.5),
+        tokens: None,
+    };
+    e.store().reserve(spent, vec![], false).await.expect("spent");
+    e.tick().await;
+    e.tick().await;
+    assert!(e.store().trigger_state("daily").await.expect("state").last_fired_at.is_none(), "nothing fired, not even a starting point");
+    let items = e.store().list_items(ItemFilter { automation_id: Some("daily".into()), ..ItemFilter::unresolved() }).await.expect("items");
+    assert_eq!(items.iter().filter(|i| i.title.starts_with("Budget reached: daily spent $1.50 of $1.00")).count(), 1, "{items:?}");
+}

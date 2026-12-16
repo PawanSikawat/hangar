@@ -133,7 +133,7 @@ measured at a time, and the measuring stops after 30 days or a hand edit. A wors
 on the Learning card and notified once, with Revert suggested. An adversarial
 review replaced a "remove" proposal kind with this simpler, race-free path.
 
-### 5. Budgets and a cost ledger (#5)
+### 5. Budgets and a cost ledger (#5, done)
 
 Runs already record `cost_usd` and tokens. The plan:
 
@@ -143,6 +143,14 @@ Runs already record `cost_usd` and tokens. The plan:
 - the overview shows spend by automation and by tool.
 
 Plugs into `runner.rs` (preflight), `overview.rs` and a settings field.
+
+What landed, after an adversarial review: one metering point (`budget.rs`,
+`Engine::metered`) for every AI-tool call. It reserves the call's bound and
+checks the caps in one transaction, reads the cost from the transcript's final
+`result` line on every outcome, and settles it. Calls cut off by a stop count at
+their reservation. Caps are USD only. Verify safety and deliveries are counted,
+never stopped. Over a cap, starts are refused and the scheduler skips, so no
+blocked runs pile up.
 
 ## Two more ideas (agreed 2026-12-16)
 

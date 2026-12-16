@@ -97,6 +97,7 @@ lifecycle:                             # what one case is and when it is done (o
   stale_after_days: 14                 # an untouched open case gets one "check on it" item
 
 remind_before_hours: 6                 # a reported deadline gets a reminder this long before (default 6)
+budget: { monthly_usd: 15 }            # USD this automation may spend per calendar month (the home's cap applies too)
 
 health:                                # extra preflight checks
   - name: Release keys reachable
@@ -209,6 +210,30 @@ Every automation should say what one piece of its work is and when that work is 
 - **Deadlines.** A run can report a deadline (`deadline: { at, what }`, such as a vote closing); it is kept on the run and its case. When the work is still unfinished `remind_before_hours` before it (a draft not approved, a required item open, the latest run failed, blocked or running, or the automation paused), Hangar notifies you once and adds a required item due at the deadline.
 - **Events.** Hangar records what it did with every event: remembered on the first poll, ran, follow-up, did not match, closed its case, or skipped. The automation page lists them; **Run on this** runs a remembered or unmatched one as if it were new (opening a case, so later replies are followed).
 - **Knowledge versions.** Each run records the version of every knowledge pack it read (the git commit, or a hash of a folder's files), and each pack remembers its last 7 versions.
+
+### Budgets and the spend ledger
+
+Every AI-tool call Hangar makes is recorded in the spend ledger: runs, triage, descriptions, analyses, delivery checks, deliveries and Verify safety. Each records its cost, its tokens and what it was for. The Overview's **Spend this month** card shows the total against the home's cap, spend by automation, by AI tool and by kind, calls whose cost is unknown, and the last months.
+
+**Caps** are in USD per calendar month (local time):
+- `budget.monthly_usd` in `hangar.yaml` for the whole home;
+- `budget.monthly_usd` in an automation's file for that automation.
+
+Both apply. Tokens are shown but never capped, because each AI tool counts them differently.
+
+**Over a cap:**
+- A new run (manual, scheduled, from an event, a retry or a re-run) is refused, with the file to edit. No run is created.
+- The scheduler skips the automation, so events wait at their source until next month or a raise.
+- Triage, descriptions and analyses wait too.
+- You get one required item and one notification per cap per month, and a notice at 80%.
+
+A run already going finishes. Verify safety and approved deliveries are counted but never stopped: blocking Verify safety would keep every run blocked even after a raise, and you already decided on a delivery.
+
+**Per run:**
+- **Claude Code** runs stop at the tighter of their `max_budget_usd` and `budget.per_run_usd`, and never at more than the month leaves. A re-run cannot ask for more. Claude checks its budget between turns, so one long turn can pass it a little.
+- **Codex** reports tokens only when it is done, and **Antigravity** reports nothing. Their runs are bounded by `timeout_secs`, and the ledger shows their tokens or "cost unknown". Their spend never moves a USD cap. The automation page says how its tool is limited.
+
+The cost comes from the tool's own final report, also for a run that failed or stopped at its budget. A call cut off before its report (Hangar stopped, say) counts at what it reserved, its own per-run cap, until it is settled. A cap is checked and the call reserved in one step, so two calls starting together cannot both pass a cap that only one fits.
 
 ### Possible prompt injection: the hold
 
@@ -435,5 +460,6 @@ baseline_tools: [ls, cat, head, tail, wc, grep, rg, find, diff, sort, uniq, pwd,
                  cd, mkdir, cp, mv, touch, tee, printf, test, tr, cut, basename, dirname, realpath]
 pass_env: []                           # more of Hangar's environment variables AI tools get (warned if they look secret)
 secret_paths_extra: [~/notes/private]  # more paths no run may read (the built-in ones always apply)
+budget: { monthly_usd: 50, per_run_usd: 2 }  # USD caps: every AI-tool call per month; Claude Code runs' default per-run cap
                                        # every Claude Code run; none can start another program
 ```

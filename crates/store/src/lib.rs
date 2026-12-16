@@ -15,6 +15,7 @@ mod drafts;
 mod items;
 mod runs;
 mod schema;
+mod spend;
 mod state;
 
 use std::path::Path;
@@ -28,6 +29,7 @@ pub use descriptions::DescRecord;
 pub use drafts::DraftFilter;
 pub use items::ItemFilter;
 pub use runs::RunFilter;
+pub use spend::{Cap, SpendRow, Totals};
 pub use state::{KEEP_VERSIONS, KnowledgeState, KnowledgeVersion, TriggerState};
 
 /// A store operation that failed.

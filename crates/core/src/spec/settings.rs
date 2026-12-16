@@ -43,6 +43,24 @@ pub struct Settings {
     /// Folders and files no run may read, on top of the built-in ones
     /// (`crate::secrets::SECRET_PATHS`), which cannot be removed.
     pub secret_paths_extra: Vec<String>,
+    /// Spending caps for the whole home (#5).
+    pub budget: HomeBudget,
+}
+
+/// What the whole home may spend. Caps are in USD: tokens are not
+/// comparable across AI tools, so they are shown but never capped.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct HomeBudget {
+    /// Every AI-tool call Hangar makes, per calendar month (local time).
+    pub monthly_usd: Option<f64>,
+    /// The default per-run cap for Claude Code runs without their own `max_budget_usd`.
+    pub per_run_usd: Option<f64>,
+}
+
+/// A positive, finite amount, or a problem naming the field.
+pub fn check_usd(field: &str, v: Option<f64>) -> Option<String> {
+    v.filter(|v| !(v.is_finite() && *v > 0.0)).map(|_| format!("`{field}` must be a positive amount in USD"))
 }
 
 /// The default read-only shell programs.
@@ -70,6 +88,7 @@ impl Default for Settings {
             baseline_tools: BASELINE_TOOLS.iter().map(|t| (*t).to_string()).collect(),
             pass_env: vec![],
             secret_paths_extra: vec![],
+            budget: HomeBudget::default(),
         }
     }
 }
@@ -77,6 +96,8 @@ impl Default for Settings {
 impl Settings {
     pub fn validate(&self) -> Vec<String> {
         let mut p = Vec::new();
+        p.extend(check_usd("budget.monthly_usd", self.budget.monthly_usd));
+        p.extend(check_usd("budget.per_run_usd", self.budget.per_run_usd));
         if self.max_concurrent_runs == 0 {
             p.push("`max_concurrent_runs` must be at least 1".into());
         }

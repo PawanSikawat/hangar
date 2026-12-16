@@ -339,6 +339,12 @@ impl Engine {
         if checks > 0 {
             tracing::info!("checking where {checks} draft(s) go again; a stop interrupted it");
         }
+        let spend = self.inner.store.settle_interrupted_spend().await.unwrap_or(0);
+        if spend > 0 {
+            tracing::warn!(
+                "{spend} AI-tool call(s) were going when Hangar stopped; their cost is unknown and counts at what they reserved"
+            );
+        }
         let settled = self.settle_applying_proposals().await;
         if settled > 0 {
             tracing::warn!("{settled} proposed change(s) were being written when Hangar stopped; settled from the files");

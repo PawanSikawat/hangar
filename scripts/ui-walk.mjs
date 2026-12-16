@@ -99,7 +99,11 @@ async function step(name, fn, { expected = null } = {}) {
 await b.scheme("dark");
 await go("#/overview");
 
-await step("overview-default", async () => { await go("#/overview"); await shoot("overview-default"); });
+await step("overview-default", async () => {
+  await go("#/overview");
+  await expect(() => b.eval("document.body.textContent.includes('Spend this month') && document.body.textContent.includes('of $100.00')"), "the spend card, against the home's cap");
+  await shoot("overview-default");
+});
 // Injection tripwires (#2): the demo's "[DISCUSS] Rename the default pool" run
 // tripped, so lumen-discuss is held. Walk it, then decide "Not an attack"
 // (later steps run lumen-discuss again).
@@ -425,6 +429,7 @@ await step("cases-close-dialog", async () => {
 await step("automations-list", async () => { await go("#/automations"); await shoot("automations-list"); });
 await step("automations-event", async () => {
   await go("#/automations/release-vote");
+  await expect(() => b.eval("/\\$[0-9.]+ of \\$15\\.00 this month/.test(document.querySelector('#spend-fact')?.textContent || '')"), "what it spent this month, against its cap");
   await expect(() => b.eval("document.body.textContent.includes('tool · run by Hangar') && document.body.textContent.includes('machine · its credentials stay with Hangar')"), "a Hangar-run tool and its commands in Capabilities");
   await shoot("automations-event");
   await b.eval("[...document.querySelectorAll('.card')].find((c) => c.textContent.includes('tool · run by Hangar')).scrollIntoView({ block: 'center' })");
