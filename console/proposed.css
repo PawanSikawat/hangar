@@ -1,0 +1,4 @@
+/* #10: the page without a session. */
+.locked { max-width: 640px; margin: 48px auto; display: flex; flex-direction: column; gap: var(--sp-3); }
+.locked h2 { margin: 0; font-size: var(--fs-title); }
+.locked p { margin: 0; }
