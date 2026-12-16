@@ -40,8 +40,8 @@ view("shell", {
     toasts: { label: "Toasts", covers: ["ok", "info", "warn", "bad", "with a link"], render: (c) => { under(c); toasts([["Run started", "ok", "Watch it"], ["Claude is triaging it", "info"], ["Paused", "warn"], ["The action failed: gh exited 1", "bad"]]); } },
     help: { label: "Keyboard help (?)", render: (c) => { under(c); toasts([["j/k move · ↵ open · c capture · ⌘K go to · on items: d done, s status, 1–3 priority, x drop, t triage", "info"]]); } },
     offline: { label: "Reconnecting", offline: true, render: (c) => under(c) },
-    locked: { label: "No session: open Hangar from the terminal", covers: ["every /api call needs a session (#10)", "hangar open", "copy"], render: () => locked() },
-    "locked-expired": { label: "The sign-in link was used or expired", covers: ["one-time, 30 seconds"], render: () => locked({ expired: true }) },
+    locked: { label: "No session: open Hangar from the terminal", locked: true, covers: ["every /api call needs a session (#10)", "hangar open", "copy"], render: () => locked() },
+    "locked-expired": { label: "The sign-in link was used or expired", locked: true, covers: ["one-time, 30 seconds"], render: () => locked({ expired: true }) },
     collapsed: { label: "Navigation group collapsed", collapsed: ["Govern"], render: (c) => under(c) },
   },
 });

@@ -63,7 +63,7 @@ function side(navKey, st) {
     const n = badge ? badges[badge] : 0;
     return html`<a class="nav${key === navKey ? " on" : ""}" href="#">${ic(i)}<span class="lbl">${label}</span><span class="n${HOT.has(key) && n ? " hot" : ""}"${raw(n ? "" : " hidden")}>${n || ""}</span></a>`;
   })}</div>`);
-  const conn = st.offline ? html`<span class="dot bad"></span><span class="lbl">reconnecting</span>` : html`<span class="dot"></span><span class="lbl">live</span>`;
+  const conn = st.locked ? html`<span class="dot muted"></span><span class="lbl">signed out</span>` : st.offline ? html`<span class="dot bad"></span><span class="lbl">reconnecting</span>` : html`<span class="dot"></span><span class="lbl">live</span>`;
   document.getElementById("side").innerHTML = v(html`
     <a class="ws" href="#">${LOGO}<div><b>Hangar</b><span>~/Hangar</span></div></a>
     <button type="button" class="find">${ic("search")}<span>Go to…</span><kbd>⌘K</kbd></button>
