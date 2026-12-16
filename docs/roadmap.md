@@ -1,6 +1,8 @@
 # Roadmap
 
-Where Hangar goes next, and the principles that decide how. Each entry says
+Where Hangar goes next, and the principles that decide how. Each item is a
+GitHub issue, tracked together in the roadmap epic (#13); keep this file and
+the epic in step. Each entry says
 what it is, why it matters for "Hangar can be trusted blindly", and where it
 plugs in. Picking one up means building its whole surface (CLAUDE.md, "Always
 complete a picked feature"), mockups first for anything visible.
@@ -39,7 +41,7 @@ before anything relies on it.
 
 ## Five ideas
 
-### 1. Action contracts
+### 1. Action contracts (#1)
 
 A declarative `contract:` on each action in `actions.yaml`:
 
@@ -59,7 +61,7 @@ rules". That also makes `auto` safe enough to use.
 
 Plugs into `core/spec/action.rs`, `runner.rs` (ingest) and `approver.rs`.
 
-### 2. Injection tripwires and quarantine
+### 2. Injection tripwires and quarantine (#2)
 
 Some signals that a run is being steered:
 
@@ -79,7 +81,7 @@ attack this app is most exposed to.
 Plugs into `overview_run.rs` (refused-command causes), `cases.rs` and the
 health check.
 
-### 3. Evals and shadow mode
+### 3. Evals and shadow mode (#3)
 
 Golden events per automation live in `automations/<id>/evals/*.json`. Each
 holds an event and the properties its result must have: an outcome, a finding
@@ -95,7 +97,7 @@ never `auto`, and they are labelled as shadow drafts.
 Plugs into `fake_agent.rs`, `runner.rs`, the CLI, and a "Shadow" pill on the
 automation.
 
-### 4. Learning from the owner's decisions
+### 4. Learning from the owner's decisions (#4)
 
 Every edit the owner makes to a draft before approving it, and every rejection
 reason, is a signal. Hangar collects them per automation. After a few, it
@@ -108,7 +110,7 @@ whether an automation can be trusted with less review.
 Plugs into `drafts.rs`, `describe.rs` (writing proposals with the default tool)
 and `definitions.rs`.
 
-### 5. Budgets and a cost ledger
+### 5. Budgets and a cost ledger (#5)
 
 Runs already record `cost_usd` and tokens. The plan:
 
@@ -121,7 +123,7 @@ Plugs into `runner.rs` (preflight), `overview.rs` and a settings field.
 
 ## Five splits
 
-### 1. A confinement crate
+### 1. A confinement crate (#6)
 
 Split the security-critical half of `hangar-engine` into `hangar-confine`:
 
@@ -135,7 +137,7 @@ It depends on `core` only, never on the store. It is small enough to review
 line by line, and it has its own rule: every guarantee it makes has a probe and
 a test. Orchestration (runs, cases, drafts, triggers) stays in the engine.
 
-### 2. Decide vs. do in deliveries
+### 2. Decide vs. do in deliveries (#7)
 
 Today the delivery agent searches for the thread itself, reading outside text,
 and the approver then pins what it sends.
@@ -147,7 +149,7 @@ can call directly (`gh`, a mail API), delivery needs no LLM at all.
 
 This removes the last place where outside text can steer an outward call.
 
-### 3. Trusted vs. outside text in the types
+### 3. Trusted vs. outside text in the types (#8)
 
 An `Outside<String>` newtype marks everything that comes from an agent, an
 event, a connector or a file:
@@ -160,7 +162,7 @@ event, a connector or a file:
 This review's class of bugs (an unvalidated `source_url`, a grant value, a
 model name) becomes a compile error instead of a review finding.
 
-### 4. The agent's environment vs. the owner's
+### 4. The agent's environment vs. the owner's (#9)
 
 Agents read with the owner's rights. Shell reads are wider than grants, and the
 whole environment is inherited.
@@ -175,7 +177,7 @@ The split has three parts:
 
 Exfiltration then needs a granted host and a secret the run never held.
 
-### 5. The owner's authority vs. loopback reachability
+### 5. The owner's authority vs. loopback reachability (#10)
 
 Today, anything that reaches loopback can drive the API. Runs are kept off
 loopback, and Verify safety proves it per tool version.
@@ -195,6 +197,9 @@ after the fact.
   sandbox. They are trusted like any program you install.
 - `permissions.default` applies to every action in `actions.yaml`. An injected
   run can therefore fill the Inbox with drafts for any action, though never send
-  them under the default `approve`. Action contracts (idea 1) narrow this.
+  them under the default `approve`. Action contracts (#1, `only_for`) narrow this.
 - Release artifacts are checked by checksum only. Build attestations
-  (`gh attestation verify` in `install.sh`) come with the first public release.
+  (`gh attestation verify` in `install.sh`) come with the first public release
+  (#12). Releases already wait for green CI on their commit.
+- Antigravity has not passed Verify safety on a real machine yet, so it stays
+  blocked (#11).

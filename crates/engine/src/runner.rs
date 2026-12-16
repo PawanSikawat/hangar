@@ -34,6 +34,10 @@ use crate::{Engine, EngineError, Result};
 /// Tag on items the engine creates itself (failures, blocked checks).
 pub const ENGINE_TAG: &str = "hangar";
 
+/// The largest event also given inline as `HANGAR_EVENT` (all of them are in
+/// `HANGAR_EVENT_FILE`).
+const MAX_INLINE_EVENT: usize = 32 * 1024;
+
 /// How a run is being started.
 #[derive(Debug, Clone)]
 pub struct StartRun {
@@ -370,7 +374,15 @@ impl Engine {
         env.insert("HANGAR_AUTOMATION_DIR".into(), r.automation.dir.display().to_string());
         env.insert("HANGAR_INPUTS".into(), run.inputs.to_string());
         if let Some(e) = &run.event {
-            env.insert("HANGAR_EVENT".into(), e.to_string());
+            // Always as a file; also inline when small, since a large
+            // environment makes the program fail to start at all.
+            let text = e.to_string();
+            let file = dir.root.join("event.json");
+            std::fs::write(&file, &text).map_err(|e| ExecError::Spawn(format!("cannot write the run's event: {e}")))?;
+            env.insert("HANGAR_EVENT_FILE".into(), file.display().to_string());
+            if text.len() <= MAX_INLINE_EVENT {
+                env.insert("HANGAR_EVENT".into(), text);
+            }
         }
         // Temporary files go inside the run's own workspace, the one place
         // every tool's sandbox lets it write (and never shared between runs).

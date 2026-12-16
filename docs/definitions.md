@@ -156,7 +156,7 @@ Every automation should say what one piece of its work is and when that work is 
 
 The task prompt holds the inputs, the event, the case history, the steps, the runbook and the finding rules. The appended system prompt holds Hangar's ground rules, the actions it may propose (with their policies), the guidelines, the knowledge (with paths) and the skills. Both are saved in `runs/<id>/` and shown on the run page.
 
-An AI tool's run ends with a structured result (summary, outcome, findings, action items, drafts). Every run gets `TMPDIR` (and `TMP`, `TEMP`) set to a `.tmp` folder in its own workspace, the one place every AI tool's sandbox lets it write. A command executor writes the same JSON to `$HANGAR_RUN_DIR/result.json`; without it, a zero exit is a plain success. It also gets `HANGAR_RUN_ID`, `HANGAR_WORKSPACE`, `HANGAR_INPUTS` and `HANGAR_EVENT`.
+An AI tool's run ends with a structured result (summary, outcome, findings, action items, drafts). Every run gets `TMPDIR` (and `TMP`, `TEMP`) set to a `.tmp` folder in its own workspace, the one place every AI tool's sandbox lets it write. A command executor writes the same JSON to `$HANGAR_RUN_DIR/result.json`; without it, a zero exit is a plain success. It also gets `HANGAR_RUN_ID`, `HANGAR_WORKSPACE`, `HANGAR_INPUTS`, and for an event run `HANGAR_EVENT_FILE` (the event as JSON) and, when the event is under 32 KB, `HANGAR_EVENT` (the same JSON inline).
 
 ## connectors.yaml
 

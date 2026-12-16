@@ -33,8 +33,48 @@ use crate::{knowledge, process};
 /// Programs that can start any other program (interpreters, shells, package
 /// runners). Granting one makes an automation's program list advisory.
 pub const INTERPRETERS: &[&str] = &[
-    "sh", "bash", "zsh", "fish", "python", "python3", "node", "deno", "bun", "ruby", "perl", "php", "lua", "uv", "uvx", "npx", "pipx",
-    "java", "awk", "gawk", "sed", "xargs", "env", "make", "docker", "podman",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "python",
+    "python3",
+    "node",
+    "deno",
+    "bun",
+    "ruby",
+    "perl",
+    "php",
+    "lua",
+    "uv",
+    "uvx",
+    "npx",
+    "pipx",
+    "java",
+    "awk",
+    "gawk",
+    "sed",
+    "xargs",
+    "env",
+    "make",
+    "docker",
+    "podman",
+    // Start a program named in their own arguments or config: `git -c
+    // core.sshCommand=…`, `ssh -o ProxyCommand=…`, `timeout 5 sh`, scripts in
+    // package.json or build files.
+    "git",
+    "ssh",
+    "timeout",
+    "nohup",
+    "nice",
+    "osascript",
+    "expect",
+    "watch",
+    "cargo",
+    "npm",
+    "pnpm",
+    "yarn",
+    "go",
 ];
 
 /// Generic clients that take the HTTP method as a flag. In a `read` level they

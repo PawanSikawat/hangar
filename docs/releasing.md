@@ -5,6 +5,7 @@
 Every push to `main` and every pull request runs `.github/workflows/ci.yml`:
 
 - **Format, lints, tests**: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`.
+- **Dependency advisories**: `cargo audit` against the RustSec database. A known vulnerability fails it; "unmaintained" notices are listed only.
 - **UI walkthrough**: a release build, then `scripts/ui-walk.mjs` against `hangar test` in headless Chrome. The screenshots are kept as the `ui-walk-screens` artifact for two weeks.
 - **End-to-end scenarios**: `scripts/scenarios.mjs` on the same build (the real-mail scenario is skipped; it needs `HANGAR_SCENARIO_MAIL`).
 
@@ -18,7 +19,7 @@ Every push to `main` and every pull request runs `.github/workflows/ci.yml`:
    git push origin v0.2.0
    ```
 
-3. `.github/workflows/release.yml` checks the tag against the version, builds the binaries, runs `hangar --version` and `hangar test --no-serve` on the native ones, and publishes a GitHub release with notes generated from the merged changes:
+3. `.github/workflows/release.yml` waits until CI has passed on the tagged commit (push the commit to `main` first), checks the tag against the version, builds the binaries, runs `hangar --version` and `hangar test --no-serve` on the native ones, and publishes a GitHub release with notes generated from the merged changes:
 
    | Asset | For |
    |---|---|

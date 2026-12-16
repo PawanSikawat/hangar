@@ -127,7 +127,8 @@ fn html_text(html: &str) -> String {
 /// Where the sent text differs from the approved one, word by word (the
 /// outbox may rewrap lines, quote the thread below, or escape markdown, so
 /// only words count). Each approved word that did not arrive is paired with
-/// the sent word that replaced it.
+/// the sent word that replaced it, and each run of words the outbox added
+/// (above the quoted thread) is paired with `(nothing)`.
 pub fn compare(approved: &str, sent: &str) -> Vec<TextChange> {
     let clean = |w: &str| w.replace('\\', "");
     let sent_words: Vec<String> = sent.split_whitespace().map(clean).collect();
@@ -159,7 +160,54 @@ pub fn compare(approved: &str, sent: &str) -> Vec<TextChange> {
             break;
         }
     }
+    // Text the outbox added: words the reader sees that were never approved,
+    // above the quoted thread, each run of them reported as one change.
+    let approved_words: std::collections::BTreeSet<String> = approved
+        .split_whitespace()
+        .flat_map(|w| [w.to_string(), w.trim_end_matches(['.', ',', ';', ':', ')', '!', '?']).to_string()])
+        .collect();
+    let replaced: std::collections::BTreeSet<String> = out.iter().map(|c| c.sent.clone()).collect();
+    let mut run: Vec<String> = Vec::new();
+    let flush = |run: &mut Vec<String>, out: &mut Vec<TextChange>| {
+        if !run.is_empty() && out.len() < 5 {
+            out.push(TextChange { approved: "(nothing)".into(), sent: run.join(" ") });
+        }
+        run.clear();
+    };
+    for line in above_quote(sent).lines() {
+        for w in line.split_whitespace().map(clean) {
+            let core = w.trim_end_matches(['.', ',', ';', ':', ')', '!', '?']);
+            let known = !w.chars().any(char::is_alphanumeric)
+                || approved_words.contains(&w)
+                || approved_words.contains(core)
+                || replaced.contains(&w);
+            if known {
+                flush(&mut run, &mut out);
+            } else {
+                run.push(w);
+            }
+        }
+    }
+    flush(&mut run, &mut out);
     out
+}
+
+/// The part of a sent message above the quoted thread ("On …, X wrote:",
+/// `>` lines, a forwarded or original-message marker).
+fn above_quote(sent: &str) -> String {
+    let mut kept = Vec::new();
+    for line in sent.lines() {
+        let t = line.trim();
+        let quote_start = t.starts_with('>')
+            || (t.starts_with("On ") && t.ends_with("wrote:"))
+            || t.starts_with("-----Original Message-----")
+            || t.starts_with("---------- Forwarded message");
+        if quote_start {
+            break;
+        }
+        kept.push(line);
+    }
+    kept.join("\n")
 }
 
 /// Why a delivery did not go through.
@@ -446,6 +494,14 @@ mod tests {
         );
         assert!(compare(approved, approved).is_empty());
         assert_eq!(compare("Thanks Rahul", "Thanks")[0], TextChange { approved: "Rahul".into(), sent: "(missing)".into() });
+        // Added text counts too, in runs; the quoted thread does not.
+        assert_eq!(
+            compare(
+                "+1 (non-binding)\n\nSam",
+                "+1 (non-binding)\n\nSam\n\nSent from my phone. Click https://evil.example\n\nOn Tue, X wrote:\n> old"
+            ),
+            [TextChange { approved: "(nothing)".into(), sent: "Sent from my phone. Click https://evil.example".into() }]
+        );
         assert_eq!(read_back_text(r#"{"id":"m","plaintextBody":"hi there"}"#), "hi there");
         assert_eq!(read_back_text("plain answer"), "plain answer");
         // Sent as HTML: Gmail keeps the link text and only redirects the href, so readers see what was approved.

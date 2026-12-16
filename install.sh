@@ -15,6 +15,7 @@ VERSION="${HANGAR_VERSION:-latest}"
 DEST="${HANGAR_INSTALL_DIR:-$HOME/.local/bin}"
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
+[ -n "${HANGAR_REPO:-}" ] && echo "install.sh: installing from $REPO (HANGAR_REPO), not the official repository" >&2
 
 case "$(uname -s)/$(uname -m)" in
   Darwin/arm64)  target=aarch64-apple-darwin ;;
@@ -39,8 +40,8 @@ else
   else
     url="https://github.com/$REPO/releases/download/$VERSION"
   fi
-  curl -fsSL "$url/$asset" -o "$tmp/$asset" || fail "download failed; for a private repository, install and sign in to the GitHub CLI (gh auth login) first"
-  curl -fsSL "$url/$asset.sha256" -o "$tmp/$asset.sha256" || fail "could not download the checksum"
+  curl --proto '=https' --tlsv1.2 -fsSL "$url/$asset" -o "$tmp/$asset" || fail "download failed; for a private repository, install and sign in to the GitHub CLI (gh auth login) first"
+  curl --proto '=https' --tlsv1.2 -fsSL "$url/$asset.sha256" -o "$tmp/$asset.sha256" || fail "could not download the checksum"
 fi
 
 cd "$tmp"

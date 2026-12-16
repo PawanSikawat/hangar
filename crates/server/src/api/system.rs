@@ -6,7 +6,6 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use futures::Stream;
 use hangar_core::Problem;
 use hangar_core::model::HealthReport;
 use hangar_engine::Engine;
@@ -33,14 +32,35 @@ pub async fn overview(State(e): State<Engine>) -> ApiResult<Overview> {
 }
 
 /// Server-sent events: `{kind, id}` per change. Lagging clients get a `resync`.
-pub async fn events(State(e): State<Engine>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let stream = BroadcastStream::new(e.bus().subscribe()).map(|msg| {
-        Ok(match msg {
+/// Live connections open at once. The UI shares one across all its tabs, so
+/// this only stops a runaway client from holding unbounded subscriptions.
+const MAX_LIVE: usize = 32;
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One open live connection; closing it frees the slot.
+struct LiveSlot;
+
+impl Drop for LiveSlot {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub async fn events(State(e): State<Engine>) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    if LIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_LIVE {
+        LIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "too many live connections").into_response();
+    }
+    let slot = LiveSlot;
+    let stream = BroadcastStream::new(e.bus().subscribe()).map(move |msg| {
+        let _held = &slot;
+        Ok::<_, Infallible>(match msg {
             Ok(change) => Event::default().event("change").json_data(change).unwrap_or_else(|_| Event::default().event("resync")),
             Err(_) => Event::default().event("resync").data("{}"),
         })
     });
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))).into_response()
 }
 
 #[derive(Serialize)]

@@ -31,9 +31,31 @@ jobs:
           fi
           echo "version=$crate" >> "$GITHUB_OUTPUT"
 
+  tested:
+    name: CI passed on the tagged commit
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - name: Wait for CI on this commit (up to 40 minutes)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for _ in $(seq 1 80); do
+            result="$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --json status,conclusion \
+              -q '[.[] | select(.status == "completed")][0].conclusion // ""')"
+            case "$result" in
+              success) echo "CI passed on $GITHUB_SHA"; exit 0 ;;
+              "") sleep 30 ;;
+              *) echo "::error::CI on $GITHUB_SHA ended with $result; fix it before releasing"; exit 1 ;;
+            esac
+          done
+          echo "::error::no finished CI run on $GITHUB_SHA (push the commit to main first)"
+          exit 1
+
   build:
     name: Build ${{ matrix.target }}
-    needs: version
+    needs: [version, tested]
     strategy:
       fail-fast: true
       matrix:

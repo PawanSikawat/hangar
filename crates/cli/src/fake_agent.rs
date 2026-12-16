@@ -385,16 +385,21 @@ fn deliver(out: &mut impl Write, prompt: &str, args: &[String]) -> std::io::Resu
         // A subject ending in "(rewritten)" shows an outbox that changed the text anyway.
         let rewrite = html.is_none() || prompt.lines().any(|l| l.starts_with("Subject: ") && l.trim_end().ends_with("(rewritten)"));
         let sent = body
-            .split(' ')
-            .map(|w| {
-                if rewrite && w.starts_with("https://") {
-                    format!("https://www.google.com/url?q={w}&source=gmail&sa=E")
-                } else {
-                    w.to_string()
-                }
+            .lines()
+            .map(|line| {
+                line.split(' ')
+                    .map(|w| {
+                        if rewrite && w.starts_with("https://") {
+                            format!("https://www.google.com/url?q={w}&source=gmail&sa=E")
+                        } else {
+                            w.to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
             })
             .collect::<Vec<_>>()
-            .join(" ");
+            .join("\n");
         emit(
             out,
             json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "verify-1", "name": verify, "input": { "messageId": reference } }] } }),

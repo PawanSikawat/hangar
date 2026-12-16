@@ -385,3 +385,21 @@ async fn overviews_reruns_grants_and_events_over_http() {
     let (s, _) = a.send("POST", "/api/automations/plain/events/nope/run", None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn live_connections_are_capped_and_freed() {
+    let a = app();
+    let open = || async {
+        let req = Request::builder().uri("/api/events").header("host", "127.0.0.1:7878").body(Body::empty()).expect("request");
+        a.router.clone().oneshot(req).await.expect("response")
+    };
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        let r = open().await;
+        assert_eq!(r.status(), StatusCode::OK);
+        held.push(r);
+    }
+    assert_eq!(open().await.status(), StatusCode::SERVICE_UNAVAILABLE, "the 33rd is refused");
+    held.pop();
+    assert_eq!(open().await.status(), StatusCode::OK, "closing one frees its slot");
+}

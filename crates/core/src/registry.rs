@@ -281,12 +281,22 @@ struct Loader {
     problems: Vec<Problem>,
 }
 
+/// The largest definition file Hangar reads (YAML aliases can also expand a
+/// small file a lot; the parser's own limits cover that).
+pub const MAX_DEFINITION_BYTES: u64 = 1024 * 1024;
+
 impl Loader {
     fn problem(&mut self, path: &Path, kind: Option<&'static str>, id: Option<&str>, message: impl Into<String>) {
         self.problems.push(Problem { file: self.layout.relative(path), kind, id: id.map(String::from), message: message.into() });
     }
 
     fn read(&mut self, path: &Path, kind: Option<&'static str>, id: Option<&str>) -> Option<String> {
+        if let Ok(m) = std::fs::metadata(path)
+            && m.len() > MAX_DEFINITION_BYTES
+        {
+            self.problem(path, kind, id, format!("is {} KB; definitions are at most {} KB", m.len() / 1024, MAX_DEFINITION_BYTES / 1024));
+            return None;
+        }
         match std::fs::read_to_string(path) {
             Ok(t) => Some(t),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -437,6 +447,7 @@ impl Loader {
                 .runbook
                 .as_deref()
                 .filter(|rb| crate::paths::within(&dir.join(rb), &dir))
+                .filter(|rb| std::fs::metadata(dir.join(rb)).is_ok_and(|m| m.len() <= MAX_DEFINITION_BYTES))
                 .and_then(|rb| std::fs::read_to_string(dir.join(rb)).ok());
             out.insert(id.clone(), Automation { id, dir, spec, local_skills, local_guidelines, runbook });
         }
