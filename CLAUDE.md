@@ -59,10 +59,8 @@ CI runs the same on every push (`.github/workflows/ci.yml`).
 
 ## Commits and GitHub
 
-- **The owner commits; Claude pushes.** Stage the work, run the hooks (`pre-commit run`), and hand over the exact `git commit` command (never commit yourself: commits made by Claude get a co-author trailer). After the owner commits, push yourself (as below) and watch CI to the end.
-- No co-author trailers and no "Generated with" lines in commits or PR bodies.
-- Push as `pecsorabs`: `git -c credential.helper= -c 'credential.https://github.com.helper=!/opt/homebrew/bin/gh auth git-credential' -c 'credential.https://github.com.username=pecsorabs' push …`.
 - Never commit secrets or personal information; the `personal-info` hook reads its patterns from outside the repo. Sample data uses neutral names and paths.
+- How this machine's owner commits and pushes (who commits, which account) is in `CLAUDE.local.md`, which is not in the repo. Without it, ask before committing or pushing.
 
 ## Self-learning
 

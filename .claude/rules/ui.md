@@ -7,7 +7,7 @@
 1. In the `designs` worktree (`../hangar-designs`, branch `designs`), run `console/sync.sh` so mockups use the current `components.js` and CSS.
 2. Draw every state the change touches in `console/views/<page>.js`: default, selected, dialogs, empty, loading, error, narrow width. New styles go in `console/proposed.css` until built.
 3. `node console/render.mjs --views <pages>`; review dark, light and 1000 px shots. Fix what is off.
-4. Commit the mockups to `designs` (the owner commits), then build on `main` to match. Move proposed styles into `views.css`, run `sync.sh`, empty `proposed.css`.
+4. Commit the mockups to `designs`, then build on `main` to match. Move proposed styles into `views.css`, run `sync.sh`, empty `proposed.css`.
 5. Extend `scripts/ui-walk.mjs` with the new states (named `<view>-<state>`, like the mockups), run it, and compare real and mock screens side by side.
 
 ## Conventions
