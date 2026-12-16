@@ -23,7 +23,7 @@ function page({ paused = false, reloaded = false } = {}) {
     ]) })}
     ${card({ icon: "shield", title: "Sessions", tag: 2, right: btn("Sign out everywhere", { icon: "x", cls: "sm" }), body: tbl(["Browser", ["Opened", "nw"], ["Last used", "nw"], ""], [["Safari", "16 Dec", "now", html`<span class="muted">this one</span>`], ["Chrome", "2 Dec", "3d ago", ""]]), note: html`A browser gets a session from <span class="mono">hangar open</span>; one idle for 30 days ends. Signing out everywhere includes this browser.` })}
     ${card({ icon: "folder", title: "Where things live", body: tbl(["Path", "Holds"], LAYOUT.map(([p, h]) => [html`<span class="mono">${p}</span>`, h])) })}
-    ${card({ icon: "terminal", title: "From the terminal", body: html`<div class="pad">${code("hangar serve --open      # this app\nhangar check             # validate definitions and run every health check\nhangar run <automation>  # start a run and wait for it\nhangar init              # a starter home with two examples", { lang: "text" })}</div>` })}`);
+    ${card({ icon: "terminal", title: "From the terminal", body: html`<div class="pad">${code("hangar open              # this app, signed in (--rotate signs every browser out)\nhangar serve --open      # start Hangar and open it\nhangar check             # validate definitions and run every health check\nhangar run <automation>  # start a run and wait for it\nhangar init              # a starter home with two examples", { lang: "text" })}</div>` })}`);
   if (reloaded) toasts([["Reloaded: 4 automations, 0 problems"]]);
 }
 
