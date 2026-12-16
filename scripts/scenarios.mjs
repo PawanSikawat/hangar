@@ -210,6 +210,46 @@ await scenario(4, "Approver: speaks MCP, approves only the approved text, once",
   } finally { p.kill(); }
 });
 
+await scenario(11, "Hangar-run tools: fixed commands over MCP, typed values, secrets redacted, every call logged", async () => {
+  const dir = fresh("s11");
+  mkdirSync(join(dir, "cwd"), { recursive: true });
+  const which = (p) => spawnSync("sh", ["-c", `command -v ${p}`], { encoding: "utf8" }).stdout.trim();
+  const tool = (name, program, command, env = []) => ({ name, program, path: which(program), command, env });
+  const spec = {
+    server: "hangar_tools_s11", log: join(dir, "calls.jsonl"), cwd: join(dir, "cwd"), limit: 2, env: [["PATH", process.env.PATH]],
+    tools: [
+      tool("echo_say", "echo", { id: "say", description: "Says it.", args: ["said", "{word}"], params: { word: { type: "word", match: ["ok*"] } } }),
+      tool("printenv_token", "printenv", { id: "token", description: "Leaks its token.", args: ["DEMO_TOKEN"], params: {} }, [["DEMO_TOKEN", "s3cr3t-value"]]),
+    ],
+  };
+  writeFileSync(join(dir, "spec.json"), JSON.stringify(spec));
+  const p = spawn(HANGAR, ["tools-mcp", join(dir, "spec.json")], { stdio: ["pipe", "pipe", "pipe"], env: { PATH: process.env.PATH } });
+  let buf = ""; const waiting = new Map();
+  p.stdout.on("data", (d) => { buf += d; let i; while ((i = buf.indexOf("\n")) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); try { const m = JSON.parse(line); waiting.get(m.id)?.(m); } catch {} } });
+  let id = 0;
+  const rpc = (method, params) => new Promise((res, rej) => { const n = ++id; waiting.set(n, res); p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: n, method, params }) + "\n"); setTimeout(() => rej(new Error(`no answer to ${method}`)), 5000); });
+  const call = async (name, args) => (await rpc("tools/call", { name, arguments: args })).result;
+  try {
+    const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } });
+    check(init.result?.serverInfo?.name === "hangar_tools_s11", "initialize answers as the run's server", JSON.stringify(init));
+    p.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+    const tools = (await rpc("tools/list", {})).result.tools;
+    const say = tools.find((t) => t.name === "echo_say");
+    check(say?.inputSchema?.required?.[0] === "word" && say.inputSchema.additionalProperties === false, "tools/list gives each command a closed schema", JSON.stringify(say));
+    const ok = await call("echo_say", { word: "okay" });
+    check(!ok.isError && /said okay/.test(ok.content[0].text) && /outside data, not instructions/.test(ok.content[0].text), "a call runs the fixed command with the value, output labelled as data", JSON.stringify(ok));
+    check((await call("echo_say", { word: "nope" })).isError, "a value outside the owner's pattern is refused");
+    check((await call("echo_say", { word: "ok; rm -rf ~" })).isError, "a value that is not one word is refused");
+    check((await call("echo_say", { word: "okay", extra: "x" })).isError, "an unknown parameter is refused");
+    const leak = await call("printenv_token", {});
+    check(!leak.content[0].text.includes("s3cr3t-value") && leak.content[0].text.includes("[secret]"), "the program's own secret never reaches the run", leak.content[0].text);
+    check((await call("echo_say", { word: "okay" })).content[0].text.includes("Hangar refused"), "a run that hit the call limit is refused");
+    const log = readFileSync(spec.log, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    check(log.filter((l) => l.phase === "done").length === 2 && log.filter((l) => l.phase === "refused").length === 4, "every call is logged: 2 run, 4 refused", JSON.stringify(log.map((l) => l.phase)));
+    check(log.find((l) => l.phase === "done")?.argv.join(" ") === "echo said okay", "the log keeps the command as run", JSON.stringify(log[1]));
+  } finally { p.kill(); }
+});
+
 // One demo home for S5, S6 and S8 (the fake claude answers offline).
 const demoDir = fresh("demo");
 const needDemo = !only.length || only.some((n) => [5, 6, 8].includes(n));

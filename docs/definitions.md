@@ -62,7 +62,16 @@ runbook: runbook.md                    # optional longer instructions (a file in
 
 capabilities:                          # what it may touch (enforced)
   connectors: { github: read, gmail: draft }
-  tools: [gpg, uv, { name: gh, allow: [pr view, pr diff] }]
+  tools:
+    - gpg                              # a program the run may start (inside its sandbox)
+    - { name: git, allow: [log, diff] } # only these subcommands (Claude Code)
+    - name: gh                         # run by Hangar: the run calls fixed commands, never holds gh or its token
+      run_by: hangar
+      commands:
+        - id: pr_view
+          description: A pull request's title, body and files.
+          args: [pr, view, "{number}", --repo, "{repo}", --json, "title,body,files"]
+          params: { repo: { type: repo, match: ["example/*"] }, number: int }
   paths: { ~/work/rc: write, ~/src/project: read }
   network: [dist.example.org, pypi.org]  # or `network: any` for no limit (shown as "unrestricted network")
   secrets: []                          # secret paths runs may read anyway, named exactly (always warned about)
@@ -120,6 +129,24 @@ Codex's commands also drop anything named like a secret. `hangar.yaml` `pass_env
 
 **Claude Code's sandbox always allows the macOS keychain service.** Hangar refuses the commands that read credentials from it (`security`, `git credential`, `gh auth token`, `docker-credential-*` and the like), but an automation granting an interpreter could still reach it: the interpreter warning says so.
 
+### Tools Hangar runs
+
+Some programs only work with your credentials: `gh`, `aws`, `kubectl`. A run never gets those (`~/.config/gh` and the like are never readable), so granting the program alone does not help, and granting its credentials would hand a run everything they can do. Instead, an automation can list **commands Hangar runs for it**: an entry in `tools` with `run_by: hangar`.
+
+- **The run calls a command by name with values.** Each command becomes a tool the AI tool can call (`gh_pr_view`), served by Hangar over MCP. Hangar checks the values, builds the arguments in one pass, runs the program outside the sandbox with its own credentials, and gives the run the output, labelled as data. The run never holds the program, its flags or its token, and the program is not on the run's own program list.
+- **`args` is fixed except for placeholders.** The first argument is fixed. A placeholder is a whole argument (`"{number}"`) or follows a literal `--flag=`. It never follows a flag that runs code or reads a file (`--jq`, `-F`, `--input`, …).
+- **Each placeholder has a type in `params`:**
+  - `int`: a whole number.
+  - `word`: letters, digits, `.`, `_` and `-`, not starting with `-`.
+  - `repo`: `owner/name`.
+  - `text`: one line of printable ASCII, at most 500 characters, not starting with `-` or `@`.
+  - `{ type: word, match: ["example/*"] }` limits a `word` or `repo` to patterns, and `{ one_of: [open, closed] }` to a list. A value that does not fit is refused, and so is a parameter the command does not have.
+- **Hangar-run tools only read.** A command that reads or hands out credentials (`gh api`, `gh auth`, `aws sts`, `kubectl exec`, …) or writes (`comment`, `merge`, `push`, `create`, …) is a definition problem. Anything that leaves goes through an action and a draft.
+- **`env: [GH_TOKEN]`** passes those variables from Hangar's environment to the program, and only to it. Their values (and their base64) are replaced by `[secret]` in the output.
+- **Each call runs in an empty folder** with a 60-second timeout. Its output is cut at 64 KB, and a run makes at most 200 calls.
+- **Every call is kept** in `state/tools/<run>/calls.jsonl`, including refused ones, and shown on the run page under "Tools Hangar ran" and in the audit log.
+- **Supported AI tools:** Claude Code and Codex. Antigravity cannot use Hangar-run tools.
+
 Path grants never reach Hangar itself. A grant that contains the Hangar home (such as `~` or `~/Hangar`) is a definition problem: as a read grant it would deny runs their own workspace under `runs/`, and as a write grant it would let an agent change Hangar. Inside the home only reads are allowed, such as `~/Hangar/skills: read`, because a write grant there could let an agent rewrite its own permissions. These rules look at the real folder: `..`, a symlink or a different letter case cannot walk a grant into the home. A definition problem fails the automation's health check, which blocks its runs.
 
 ### AI tools
@@ -140,7 +167,7 @@ Granting a program that can start any other (`python3`, `sh`, `uvx`, `node`, `aw
 
 A knowledge source is read-only to agents, unless the same automation grants that folder `write` in its own `paths` (a verification folder that is also its history, say). A git clone that any automation may write is never pulled: git runs a clone's own config and hooks, so an agent could otherwise plant something Hangar would run as you.
 
-Because Codex and Antigravity cannot limit programs, an automation with **connectors** or **limited tools** (`{ name: gh, allow: [...] }`) runs only on Claude Code; naming another tool for it is a definition problem, and "Run with" refuses it. A run never starts with less confinement than its definition asks for.
+Because Codex and Antigravity cannot limit programs, an automation with **connectors** or **limited tools** (`{ name: gh, allow: [...] }`) runs only on Claude Code; one with **tools Hangar runs** runs on Claude Code or Codex. Naming another tool for it is a definition problem, and "Run with" refuses it. A run never starts with less confinement than its definition asks for.
 
 Before a tool runs anything, its installed version must pass **Verify safety** (AI tools page, or `hangar verify <tool>`): two short runs in `state/verify/<tool>/`. The first tries:
 

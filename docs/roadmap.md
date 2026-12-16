@@ -185,7 +185,7 @@ event, a connector or a file:
 This review's class of bugs (an unvalidated `source_url`, a grant value, a
 model name) becomes a compile error instead of a review finding.
 
-### 4. The agent's environment vs. the owner's (#9)
+### 4. The agent's environment vs. the owner's (#9, done; the broker is #16, done)
 
 Agents read with the owner's rights. Shell reads are wider than grants, and the
 whole environment is inherited.
@@ -199,6 +199,13 @@ The split has three parts:
   at call time, never through the agent's environment.
 
 Exfiltration then needs a granted host and a secret the run never held.
+
+What landed: the environment allowlist and the read denylist apply to every
+tool (#9), with no exception for `gh`'s token file. The broker became **tools
+Hangar runs** (#16): the owner lists fixed, typed, read-only commands
+(`run_by: hangar`), and Hangar runs them outside the sandbox with the program's
+own login. The run calls a command with values and gets the output, labelled as
+data. It never holds the program, its flags or the token.
 
 ### 5. The owner's authority vs. loopback reachability (#10)
 

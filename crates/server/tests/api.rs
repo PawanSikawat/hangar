@@ -146,6 +146,18 @@ async fn a_manual_run_and_its_draft_flow_through_the_api() {
     assert_eq!(detail["status"], "succeeded");
     assert_eq!(detail["closure"], "closed", "only an optional item is open");
     assert_eq!(detail["items"][0]["title"], "Thank the RM");
+    assert_eq!(detail["tool_calls"], json!([]), "no Hangar-run tools");
+    // What a Hangar-run tool logged shows on the run, without the "started" lines.
+    let log = a._home.path().join("state/tools").join(&id);
+    std::fs::create_dir_all(&log).expect("mkdir");
+    let line = |phase: &str| {
+        json!({ "at": "2026-12-16T10:00:00Z", "tool": "gh_pr_view", "argv": ["gh", "pr", "view", "7"], "phase": phase, "exit": 0 })
+            .to_string()
+    };
+    std::fs::write(log.join("calls.jsonl"), format!("{}\n{}\nnot json\n", line("started"), line("done"))).expect("write");
+    let calls = a.get(&format!("/api/runs/{id}")).await["tool_calls"].clone();
+    assert_eq!(calls.as_array().map(Vec::len), Some(1), "{calls}");
+    assert_eq!((calls[0]["tool"].as_str(), calls[0]["phase"].as_str()), (Some("gh_pr_view"), Some("done")));
     let t = a.get(&format!("/api/runs/{id}/transcript")).await;
     assert_eq!(t["next"], 1);
     assert!(a.get(&format!("/api/runs/{id}/prompt")).await["system_prompt"].as_str().is_some_and(|s| s.contains("No filler.")));

@@ -1450,3 +1450,41 @@ async fn a_stop_leaves_no_run_working_in_live_and_secrets_are_warned_about() {
     let pass = app.checks.iter().find(|c| c.id == "pass-env").expect("warned");
     assert!(pass.detail.contains("MY_API_TOKEN") && !pass.detail.contains("LANGUAGE"), "{}", pass.detail);
 }
+
+#[tokio::test]
+async fn a_hangar_run_tool_is_served_to_the_run_never_granted_as_a_program() {
+    let h = harness(|r| {
+        write(
+            r,
+            "automations/vote/automation.yaml",
+            "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve, log: auto, vote-minus-one: never }\n\
+             capabilities:\n  tools:\n    - name: uname\n      run_by: hangar\n      commands:\n        - { id: say, description: Says a word., args: [hello, '{word}'], params: { word: word } }\n",
+        );
+    });
+    let e = &h.engine;
+    h.exec.push_json(json!({ "summary": "s" }));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    assert_eq!(run.status, RunStatus::Succeeded, "{:?}", run.error);
+    let req = h.exec.requests().pop().expect("the run");
+    let ts = req.grants.tools_server.clone().expect("a tools server");
+    assert_eq!(ts.tools, ["uname_say"]);
+    assert!(ts.server.starts_with("hangar_tools_") && ts.spec.starts_with(e.layout().root().join("state/tools")));
+    assert!(!req.grants.programs.iter().any(|p| p.name == "uname"), "the run never gets the program itself");
+    assert!(req.system_prompt.contains("## Tools Hangar runs for you") && req.system_prompt.contains("`uname_say`: Says a word. (word)"));
+    assert!(!ts.spec.exists(), "the spec is removed when the run ends");
+
+    // Antigravity cannot call them.
+    let reg = e.registry();
+    let r = reg.resolve("vote").expect("resolves");
+    assert!(hangar_core::compat::incompatibilities(&r, Agent::Antigravity).iter().any(|w| w.contains("Hangar-run tools")));
+    assert!(hangar_core::compat::incompatibilities(&r, Agent::Codex).is_empty());
+
+    // If Hangar cannot prepare them, the run fails before the AI tool starts.
+    let tools = e.layout().root().join("state/tools");
+    std::fs::remove_dir_all(&tools).expect("clear");
+    std::fs::write(&tools, "not a folder").expect("block");
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("2"))).await.expect("starts").id).await;
+    assert_eq!(run.status, RunStatus::Failed);
+    assert!(run.error.as_deref().is_some_and(|m| m.contains("cannot prepare the run's Hangar-run tools")), "{:?}", run.error);
+    assert_eq!(h.exec.requests().len(), 1, "the AI tool never ran");
+}

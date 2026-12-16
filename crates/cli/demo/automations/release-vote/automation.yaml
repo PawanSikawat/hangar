@@ -17,7 +17,18 @@ knowledge: [lumen-repo, rc-history]
 guidelines: [public-voice, vote-format]
 capabilities:
   connectors: { github: read, gmail: read }
-  tools: [gpg, git, python3, shasum, tar]
+  tools:
+    - gpg
+    - git
+    - python3
+    - shasum
+    - tar
+    # Run by Hangar, outside the sandbox: the run calls fixed commands and
+    # never holds the program (here harmless; in real homes, `gh` and its token).
+    - name: uname
+      run_by: hangar
+      commands:
+        - { id: machine, description: "The OS and CPU of this machine, for the platform line of the vote.", args: [-sm] }
   network: [dist.example.org, downloads.example.org]
 permissions: { default: approve, dev-list-reply: approve, github-comment: never }
 on_finding:

@@ -225,10 +225,13 @@ export async function renderAutomations(host, params) {
     const connectors = a.connectors.length ? html`<div class="links">${a.connectors.map((c) => html`<div class="link-row"><b>${c.name}</b>${pill(c.level, c.level === "read" ? "" : c.level === "destructive" ? "bad" : "warn")}<div class="tools">${c.defined ? c.tools.map((t) => chip(t, "mono")) : html`<span class="bad">not defined in connectors.yaml</span>`}</div></div>`)}</div>` : html`<div class="empty-line">No connectors.</div>`;
     const actions = tbl(["Action", "Kind", "Policy"], a.actions.map((x) => [lnk(x.name, "#/actions"), x.kind, pill(x.policy, POLICY_TONE[x.policy])]));
     const capRows = [
-      ...caps.tools.map((t) => ["tool", typeof t === "string" ? t : `${t.name} (${t.allow.join(", ")})`]),
-      ...Object.entries(caps.paths).map(([path, acc]) => [`path · ${acc}`, path]),
-      ...(caps.network === "any" ? [["network", "any host (network: any)"]] : caps.network.map((h) => ["network", h])),
+      ...caps.tools.map((t) => (t.run_by
+        ? ["tool · run by Hangar", html`<span class="mono">${t.name}</span> <span class="muted">· ${t.commands.map((c) => c.id).join(", ")} · its credentials stay with Hangar</span>`]
+        : ["tool", html`<span class="mono">${typeof t === "string" ? t : `${t.name} (${t.allow.join(", ")})`}</span>`])),
+      ...Object.entries(caps.paths).map(([path, acc]) => [`path · ${acc}`, html`<span class="mono">${path}</span>`]),
+      ...(caps.network === "any" ? [["network", html`<span class="mono">any host (network: any)</span>`]] : caps.network.map((h) => ["network", html`<span class="mono">${h}</span>`])),
     ];
+    const hangarRun = caps.tools.some((t) => t.run_by);
     const checks = report ? checkRows(report.checks) : html`<div class="empty-line">Not checked yet.</div>`;
     const active = (r) => r.status === "running" || r.status === "queued";
     const runs = a.runs.map((r) => ({ cells: [runPill(r.status), html`${lnk(r.title, `#/runs/${r.id}`)}<span class="sub2">${label(r.trigger)}${active(r) || r.closure === "closed" ? "" : ` · ${label(r.closure)}`}</span>`, ago(r.created_at)], href: `#/runs/${r.id}` }));
@@ -267,7 +270,7 @@ export async function renderAutomations(host, params) {
           ${card({ icon: "compass", title: "Guidelines", tag: a.guidelines.length || "", body: docRows(a.guidelines, "guideline") })}
           ${card({ icon: "plug", title: "Connectors", tag: a.connectors.length || "", body: connectors })}
           ${card({ icon: "send", title: "Permissions", aside: `default: ${s.permissions.default}`, body: a.actions.length ? actions : html`<div class="empty-line">No actions defined in actions.yaml.</div>`, note: "auto runs without asking · approve waits in the inbox · never is refused" })}
-          ${card({ icon: "shield", title: "Capabilities", tag: capRows.length || "", body: capRows.length ? tbl(["Kind", "Grant"], capRows.map(([k, x]) => [k, html`<span class="mono">${x}</span>`])) : html`<div class="empty-line">Nothing beyond reading its workspace.</div>` })}
+          ${card({ icon: "shield", title: "Capabilities", tag: capRows.length || "", body: capRows.length ? tbl(["Kind", "Grant"], capRows) : html`<div class="empty-line">Nothing beyond reading its workspace.</div>`, note: hangarRun ? "A tool run by Hangar is a list of fixed commands the run can call with typed values; Hangar runs them outside the sandbox, so the run never holds the program or its credentials." : "" })}
           ${confinementFold(a)}
         </div>
       </div>`);

@@ -41,6 +41,8 @@ enum Step {
     Say(&'static str),
     Tool(&'static str, Value),
     Output(&'static str, bool),
+    /// A call to a tool Hangar runs (its MCP server), and what came back.
+    Served(String, Value, String, bool),
 }
 
 /// A scenario: the steps, then the final answer (or never finishing).
@@ -303,9 +305,66 @@ pub fn run_claude(args: &[String]) -> std::io::Result<()> {
             &mut out,
             json!({ "type": "system", "subtype": "init", "model": "claude-opus-5-5", "tools": ["Read", "Grep", "Glob", "Bash", "Skill", "WebFetch"] }),
         )?;
-        scenario(&prompt)
+        let mut a = scenario(&prompt);
+        a.steps.splice(0..0, served_calls(args));
+        a
     };
     claude_stream(&mut out, &a)
+}
+
+/// Call each tool Hangar runs for this run (the `hangar_tools_…` server in
+/// `--mcp-config`) that needs no values, the way Claude Code would: start the
+/// server, list its tools, call them. Hangar logs each call itself.
+fn served_calls(args: &[String]) -> Vec<Step> {
+    let Some((program, argv)) = served_server(args) else { return vec![] };
+    mcp_session(&program, &argv)
+        .unwrap_or_else(|e| vec![Step::Served("hangar_tools".into(), json!({}), format!("could not start: {e}"), true)])
+}
+
+/// The tools server's command and arguments: Claude's `--mcp-config` JSON,
+/// or Codex's `-c mcp_servers.hangar_tools_…={ command = "…", args = […] }`.
+fn served_server(args: &[String]) -> Option<(String, Vec<String>)> {
+    if let Some(config) = args.windows(2).find(|w| w[0] == "--mcp-config").and_then(|w| serde_json::from_str::<Value>(&w[1]).ok()) {
+        let server = config["mcpServers"].as_object()?.iter().find(|(k, _)| k.starts_with("hangar_tools_")).map(|(_, v)| v.clone())?;
+        let argv = server["args"].as_array()?.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+        return Some((server["command"].as_str()?.to_string(), argv));
+    }
+    let table = args.windows(2).find(|w| w[0] == "-c" && w[1].starts_with("mcp_servers.hangar_tools_")).map(|w| w[1].clone())?;
+    // The quoted strings, in order: the command, then each argument (the
+    // demo's paths hold no quotes).
+    let quoted: Vec<String> = table.split('"').skip(1).step_by(2).map(String::from).collect();
+    let (command, rest) = quoted.split_first()?;
+    let close = table.find(']')?;
+    let n = table[..close].matches('"').count() / 2 - 1;
+    Some((command.clone(), rest.iter().take(n).cloned().collect()))
+}
+
+fn mcp_session(program: &str, argv: &[String]) -> std::io::Result<Vec<Step>> {
+    use std::io::BufRead as _;
+    let mut child =
+        std::process::Command::new(program).args(argv).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn()?;
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else { return Err(std::io::Error::other("no pipes")) };
+    let mut lines = std::io::BufReader::new(stdout).lines();
+    let mut ask = |id: u64, method: &str, params: Value| -> std::io::Result<Value> {
+        writeln!(stdin, "{}", json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
+        let line = lines.next().transpose()?.unwrap_or_default();
+        Ok(serde_json::from_str::<Value>(&line).map(|v| v["result"].clone()).unwrap_or(Value::Null))
+    };
+    ask(1, "initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "fake-claude" } }))?;
+    let tools = ask(2, "tools/list", json!({}))?;
+    let mut steps = vec![];
+    for (i, t) in tools["tools"].as_array().cloned().unwrap_or_default().iter().enumerate() {
+        if t.pointer("/inputSchema/required").and_then(Value::as_array).is_some_and(|r| !r.is_empty()) {
+            continue;
+        }
+        let name = t["name"].as_str().unwrap_or_default().to_string();
+        let r = ask(3 + i as u64, "tools/call", json!({ "name": name, "arguments": {} }))?;
+        let text = r.pointer("/content/0/text").and_then(Value::as_str).unwrap_or_default().to_string();
+        steps.push(Step::Served(name, json!({}), text, r["isError"].as_bool().unwrap_or(false)));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(steps)
 }
 
 fn claude_stream(out: &mut impl Write, a: &Answer) -> std::io::Result<()> {
@@ -316,6 +375,13 @@ fn claude_stream(out: &mut impl Write, a: &Answer) -> std::io::Result<()> {
                 json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": name, "input": input }] } })
             }
             Step::Output(text, err) => {
+                json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "is_error": err, "content": text }] } })
+            }
+            Step::Served(name, input, text, err) => {
+                emit(
+                    out,
+                    json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": format!("mcp__hangar_tools__{name}"), "input": input }] } }),
+                )?;
                 json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "is_error": err, "content": text }] } })
             }
         };
@@ -499,7 +565,13 @@ pub fn run_codex(args: &[String]) -> std::io::Result<()> {
     let prompt = read_prompt()?;
     let last = args.windows(2).find(|w| w[0] == "-o").map(|w| w[1].clone());
     let read_only = args.windows(2).any(|w| w[0] == "--sandbox" && w[1] == "read-only");
-    let a = if read_only { triage(&prompt) } else { scenario(&prompt) };
+    let a = if read_only {
+        triage(&prompt)
+    } else {
+        let mut a = scenario(&prompt);
+        a.steps.splice(0..0, served_calls(args));
+        a
+    };
     let mut out = BufWriter::new(std::io::stdout().lock());
     emit(&mut out, json!({ "type": "thread.started", "thread_id": "demo" }))?;
     emit(&mut out, json!({ "type": "turn.started" }))?;
@@ -535,6 +607,15 @@ pub fn run_codex(args: &[String]) -> std::io::Result<()> {
                 pending = Some(cmd);
             }
             Step::Output(text, err) => close(&mut out, &mut pending, n, text, *err)?,
+            Step::Served(name, input, text, err) => {
+                close(&mut out, &mut pending, n, "", false)?;
+                let item = |status: &str| {
+                    json!({ "id": format!("item_{n}"), "type": "mcp_tool_call", "server": "hangar_tools", "tool": name, "arguments": input, "status": status,
+                    "result": { "content": [{ "type": "text", "text": text }] } })
+                };
+                emit(&mut out, json!({ "type": "item.started", "item": item("in_progress") }))?;
+                emit(&mut out, json!({ "type": "item.completed", "item": item(if *err { "failed" } else { "completed" }) }))?;
+            }
         }
     }
     close(&mut out, &mut pending, n + 1, "", false)?;

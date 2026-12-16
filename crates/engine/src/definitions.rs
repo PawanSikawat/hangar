@@ -376,7 +376,7 @@ impl Engine {
         Ok((diff, rel))
     }
 
-    /// Replace a definition's tags. Returns the tags as saved (cleaned). Returns the tags as saved (cleaned).
+    /// Replace a definition's tags. Returns the tags as saved (cleaned).
     pub async fn set_tags(&self, target: &TagTarget, tags: Vec<String>) -> Result<Vec<String>> {
         let tags = clean_tags(tags).map_err(EngineError::Invalid)?;
         let (path, front_matter) = target.file(&self.registry())?;

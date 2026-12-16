@@ -77,6 +77,8 @@ pub struct Grants {
     pub deny_read: Vec<DenyRead>,
     /// Which of Hangar's environment variables reach the tool.
     pub env: EnvPlan,
+    /// Hangar-run tools (#16): the server the tool starts, outside its sandbox.
+    pub tools_server: Option<crate::tools::ToolsServer>,
 }
 
 impl Grants {
@@ -169,7 +171,8 @@ pub fn grants(r: &Resolved<'_>, baseline: &[String]) -> Grants {
     for t in baseline {
         g.programs.push(Program { name: t.clone(), allow: vec![] });
     }
-    for tool in &caps.tools {
+    // A Hangar-run tool is never a program the run may start itself.
+    for tool in caps.tools.iter().filter(|t| t.hangar().is_none()) {
         g.programs.push(Program { name: tool.name().to_string(), allow: tool.allow().iter().map(|s| s.trim().to_string()).collect() });
     }
     for host in caps.network.hosts() {

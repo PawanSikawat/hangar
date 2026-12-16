@@ -167,6 +167,13 @@ function renderRun(el, r, { back, keepTranscript = null }) {
   ];
   const items = r.items.map((i) => ({ cells: [pri(i.priority), lnk(i.title, `#/items/${i.id}`), own(i.owner), itemStatus(i.status)], href: `#/items/${i.id}` }));
   const drafts = r.drafts.map((d) => ({ cells: [d.subject || d.action, d.action, pill(label(d.status), d.status === "pending" ? "warn" : d.status === "sent" ? "ok" : d.status === "failed" ? "bad" : ""), d.outcome || ""], href: `#/inbox/${d.id}` }));
+  const size = (b) => (b < 1024 ? `${b} B` : `${(b / 1024).toFixed(1)} KB`);
+  const toolCalls = (r.tool_calls || []).map((c) => [
+    html`<span class="mono">${c.tool}</span>`,
+    c.phase === "refused" ? html`<span class="muted">refused: ${c.reason || ""}</span>` : html`<span class="mono">${c.argv.join(" ")}</span>`,
+    c.phase === "refused" ? pill("refused", "warn") : pill(c.exit === 0 ? `exit 0${c.bytes ? ` · ${size(c.bytes)}` : ""}` : `exit ${c.exit}`, c.exit === 0 ? "ok" : "bad"),
+    new Date(c.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+  ]);
   const findings = r.findings.map((f) => [pill(f.severity, f.severity === "blocker" ? "bad" : f.severity === "issue" ? "warn" : ""), f.title, f.detail || ""]);
   el.innerHTML = v(html`
     ${dhead(html`${runPill(r.status)}${r.status !== "queued" && r.status !== "running" ? closurePill(r.closure) : ""}`,
@@ -179,6 +186,7 @@ function renderRun(el, r, { back, keepTranscript = null }) {
     ${r.case ? card({ icon: "case", title: "Case", aside: r.case.title, right: html`${pill(r.case.status, r.case.status === "active" ? "info" : "")}${lnk("open the case", `#/cases/${r.case.id}`)}` }) : ""}
     ${findings.length ? card({ icon: "alert", title: "Findings", tag: findings.length, body: tbl(["Severity", "Finding", "Detail"], findings) }) : ""}
     ${card({ icon: "todo", title: "Action items", tag: items.length || "", body: items.length ? tbl(["Priority", "Item", "Owner", "Status"], items) : html`<div class="empty-line">No action items.</div>`, note: r.closure === "open" && !active ? "The run stays open until every required item is done or dropped." : "" })}
+    ${toolCalls.length ? card({ icon: "terminal", title: "Tools Hangar ran", tag: toolCalls.length, body: tbl(["Command", "Ran", "Result", ["When", "nw"]], toolCalls), note: "Hangar ran these for the run, outside its sandbox, with the program's own credentials; the run only saw the output." }) : ""}
     ${drafts.length ? card({ icon: "send", title: "Drafts", tag: drafts.length, body: tbl(["Draft", "Action", "Status", "Outcome"], drafts) }) : ""}
     ${(Object.keys(r.inputs || {}).length || r.event) ? card({ title: "Inputs and event", body: html`<div class="pad">${code(JSON.stringify({ inputs: r.inputs, event: r.event ?? undefined }, null, 2), { lang: "json" })}</div>` }) : ""}
     <details class="card fold" id="prompt-fold"><summary class="h">${raw('<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>')}<b>Prompt sent</b><span class="muted">the task and the appended system prompt</span></summary><div class="pad" id="prompt-body"><span class="muted">Loading…</span></div></details>

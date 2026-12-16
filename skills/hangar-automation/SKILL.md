@@ -66,7 +66,11 @@ never from memory: run `hangar docs automation` (and `hangar docs home`,
   inside it (Hangar refuses both: the agent could change its own
   permissions). Read definitions folders (`~/Hangar/skills: read`) if needed.
 - **Tools**: name each program; for risky ones, allow only subcommands
-  (`{ name: gh, allow: [pr view, pr diff] }`), never a bare shell.
+  (`{ name: git, allow: [log, diff] }`), never a bare shell.
+- **Programs that need your login** (`gh`, `aws`, `kubectl`): runs never read
+  credentials, so list the read-only commands the job needs as a tool Hangar
+  runs (`run_by: hangar`, typed `params`, `match` to limit repositories). The
+  run calls them and never holds the token. See `hangar docs automation`.
 - **Connectors**: the lowest level (`read` before `draft` before `write`).
 - **Network**: only the hosts the job fetches from (each AI tool's sandbox
   enforces the list); `network: any` only when it truly needs the open web.

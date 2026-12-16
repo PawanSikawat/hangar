@@ -106,6 +106,16 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
         let set: Vec<String> = req.env.iter().map(|(k, v)| format!("{} = {}", toml_str(k), toml_str(v))).collect();
         c(format!("shell_environment_policy.set={{ {} }}", set.join(", ")));
     }
+    // Hangar-run tools: Codex starts the server outside its sandbox; its calls
+    // need approval, which Hangar gives for this server only (checked 2026-12-16).
+    if let Some(ts) = req.grants.tools_server.as_ref().filter(|_| !req.no_tools) {
+        c(format!(
+            "mcp_servers.{}={{ command = {}, args = [\"tools-mcp\", {}], default_tools_approval_mode = \"approve\" }}",
+            ts.server,
+            toml_str(&ts.program.display().to_string()),
+            toml_str(&ts.spec.display().to_string())
+        ));
+    }
     if let Some(e) = req.spec.effort() {
         c(format!("model_reasoning_effort={}", toml_str(e)));
     }
@@ -197,6 +207,10 @@ impl StreamState {
             "item.started" if s("/item/type") == "command_execution" => {
                 vec![transcript::tool_use(AGENT, "Shell", serde_json::json!({ "command": s("/item/command") }))]
             }
+            "item.started" if s("/item/type") == "mcp_tool_call" => {
+                let name = format!("mcp__{}__{}", s("/item/server"), s("/item/tool"));
+                vec![transcript::tool_use(AGENT, &name, v.pointer("/item/arguments").cloned().unwrap_or_default())]
+            }
             "item.completed" => match s("/item/type") {
                 "agent_message" => {
                     self.last_text = s("/item/text").to_string();
@@ -205,6 +219,20 @@ impl StreamState {
                 "command_execution" => {
                     let failed = v.pointer("/item/exit_code").and_then(Value::as_i64).is_none_or(|c| c != 0);
                     vec![transcript::tool_result(s("/item/aggregated_output"), failed)]
+                }
+                "mcp_tool_call" => {
+                    let text: String = match v.pointer("/item/error/message").and_then(Value::as_str) {
+                        Some(e) => e.to_string(),
+                        None => v
+                            .pointer("/item/result/content")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|c| c["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    };
+                    vec![transcript::tool_result(&text, s("/item/status") != "completed")]
                 }
                 "file_change" => vec![transcript::tool_use(AGENT, "Edit", v.pointer("/item").cloned().unwrap_or_default())],
                 "error" => vec![transcript::tool_result(s("/item/message"), true)],
@@ -374,6 +402,21 @@ mod tests {
     }
 
     #[test]
+    fn hangar_run_tools_are_a_server_codex_may_call() {
+        let mut r = req(Grants::default());
+        r.grants.tools_server = Some(crate::tools::ToolsServer {
+            server: "hangar_tools_ab12cd34".into(),
+            spec: "/s.json".into(),
+            tools: vec!["gh_pr_view".into()],
+            program: "/bin/hangar".into(),
+        });
+        let a = build_args(&r, Path::new("/s"), Path::new("/l"));
+        assert!(after(&a, "-c").contains(&"mcp_servers.hangar_tools_ab12cd34={ command = \"/bin/hangar\", args = [\"tools-mcp\", \"/s.json\"], default_tools_approval_mode = \"approve\" }"), "{a:?}");
+        r.no_tools = true;
+        assert!(!build_args(&r, Path::new("/s"), Path::new("/l")).iter().any(|x| x.starts_with("mcp_servers")), "triage gets no tools");
+    }
+
+    #[test]
     fn triage_writes_nothing_and_has_no_network_but_keeps_the_denials() {
         let mut r = req(Grants { network: Network::Any, deny_read: vec![DenyRead::Path("/h/.ssh".into())], ..Grants::default() });
         r.no_tools = true;
@@ -423,6 +466,29 @@ mod tests {
         let out = s.finish(&ok, None).expect("ok");
         assert_eq!(out.tokens, Some(110));
         assert_eq!(out.structured, Some(json!({"summary": "s"})));
+    }
+
+    #[test]
+    fn a_call_to_a_hangar_run_tool_is_in_the_transcript() {
+        let mut s = StreamState::default();
+        let lines: Vec<Value> = [
+            r#"{"type":"item.started","item":{"id":"1","type":"mcp_tool_call","server":"hangar_tools_ab","tool":"gh_pr_view","arguments":{"number":7},"status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"id":"1","type":"mcp_tool_call","server":"hangar_tools_ab","tool":"gh_pr_view","result":{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]},"status":"completed"}}"#,
+            r#"{"type":"item.completed","item":{"id":"2","type":"mcp_tool_call","server":"hangar_tools_ab","tool":"gh_pr_view","error":{"message":"refused"},"status":"failed"}}"#,
+        ]
+        .iter()
+        .flat_map(|l| s.observe(l))
+        .collect();
+        assert_eq!(lines[0]["message"]["content"][0]["name"], "mcp__hangar_tools_ab__gh_pr_view");
+        assert_eq!(lines[0]["message"]["content"][0]["input"]["number"], 7);
+        assert_eq!(
+            (lines[1]["message"]["content"][0]["content"].as_str(), lines[1]["message"]["content"][0]["is_error"].as_bool()),
+            (Some("a\nb"), Some(false))
+        );
+        assert_eq!(
+            (lines[2]["message"]["content"][0]["content"].as_str(), lines[2]["message"]["content"][0]["is_error"].as_bool()),
+            (Some("refused"), Some(true))
+        );
     }
 
     #[test]

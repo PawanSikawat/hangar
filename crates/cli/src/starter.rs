@@ -68,6 +68,16 @@ mod tests {
         let review = reg.resolve("example-review").expect("resolves");
         assert!(review.missing.is_empty());
         assert_eq!(review.guidelines.len(), 2);
+        let served: Vec<String> = review
+            .automation
+            .spec
+            .capabilities
+            .tools
+            .iter()
+            .filter_map(|t| t.hangar())
+            .flat_map(|h| h.commands.iter().map(|c| h.tool_name(c)))
+            .collect();
+        assert_eq!(served, ["gh_pr_view", "gh_pr_diff"], "the review reads PRs through gh run by Hangar, never with gh's token");
         // The tour reads the home itself, through grants relative to its folder.
         let tour = reg.resolve("hangar-tour").expect("resolves");
         assert!(tour.missing.is_empty());

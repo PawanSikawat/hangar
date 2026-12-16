@@ -71,6 +71,10 @@ pub fn settings_json(g: &Grants, workdir: &Path) -> Value {
         allow.extend(bash_rules(&p.name, &p.allow));
     }
     allow.extend(g.connector_tools.iter().cloned());
+    // Hangar-run tools: each allowed by its exact name, never a wildcard.
+    if let Some(ts) = &g.tools_server {
+        allow.extend(ts.tools.iter().map(|t| format!("mcp__{}__{t}", ts.server)));
+    }
     let domains: Vec<String> = match &g.network {
         Network::Any => vec!["*".into()],
         Network::Hosts(h) => h.iter().cloned().collect(),
@@ -83,6 +87,8 @@ pub fn settings_json(g: &Grants, workdir: &Path) -> Value {
     // skill or settings that a later run (a re-run reads this workspace) loads.
     let mut deny = std::collections::BTreeSet::new();
     deny.insert(format!("Edit({})", path_pattern(&workdir.join(".claude"))));
+    // A planted project MCP config must not stand in for Hangar's servers.
+    deny.insert(format!("Edit({})", path_pattern(&workdir.join(".mcp.json")).trim_end_matches("/**")));
     for p in g.read_only() {
         deny.insert(format!("Edit({})", path_pattern(p)));
     }
@@ -139,22 +145,26 @@ pub fn build_args(req: &ExecRequest) -> Vec<String> {
     // A delivery: whatever would ask for approval asks Hangar, which approves
     // only the approved message (`crate::approver`); everything else is denied
     // as under `dontAsk`.
+    let mut servers = serde_json::Map::new();
     if let Some(ap) = &req.approver {
         if let Some(mode) = a.iter_mut().find(|x| x.as_str() == "dontAsk") {
             *mode = "default".into();
         }
-        let server = json!({ "mcpServers": { crate::approver::SERVER: {
-            "command": ap.program.display().to_string(),
-            "args": ["approve-mcp", ap.expect.display().to_string(), ap.log.display().to_string()],
-        } } });
-        a.extend([
-            "--permission-prompts".into(),
-            "host".into(),
-            "--permission-prompt-tool".into(),
-            crate::approver::PROMPT_TOOL.into(),
-            "--mcp-config".into(),
-            server.to_string(),
-        ]);
+        servers.insert(
+            crate::approver::SERVER.into(),
+            json!({ "command": ap.program.display().to_string(), "args": ["approve-mcp", ap.expect.display().to_string(), ap.log.display().to_string()] }),
+        );
+        a.extend(["--permission-prompts".into(), "host".into(), "--permission-prompt-tool".into(), crate::approver::PROMPT_TOOL.into()]);
+    }
+    // Hangar-run tools: Claude Code starts the server outside its sandbox.
+    if let Some(ts) = req.grants.tools_server.as_ref().filter(|_| !req.no_tools) {
+        servers.insert(
+            ts.server.clone(),
+            json!({ "command": ts.program.display().to_string(), "args": ["tools-mcp", ts.spec.display().to_string()] }),
+        );
+    }
+    if !servers.is_empty() {
+        a.extend(["--mcp-config".into(), json!({ "mcpServers": servers }).to_string()]);
     }
     a.push("--append-system-prompt".into());
     a.push(req.system_prompt.clone());
@@ -343,7 +353,11 @@ mod tests {
         for unscoped in ["Edit", "Write", "Bash(rg *)", "Bash(rg)"] {
             assert!(!allow.contains(&unscoped), "{unscoped} would reach past the run's folders: {allow:?}");
         }
-        assert_eq!(s["permissions"]["deny"], json!(["Edit(//ref/**)", "Edit(//runs/r1/workspace/.claude/**)"]));
+        assert_eq!(
+            s["permissions"]["deny"],
+            json!(["Edit(//ref/**)", "Edit(//runs/r1/workspace/.claude/**)", "Edit(//runs/r1/workspace/.mcp.json)"]),
+            "a planted skill or project MCP config is refused"
+        );
         g.deny_read = vec![
             crate::confinement::DenyRead::Path("/h/.ssh".into()),
             crate::confinement::DenyRead::Pattern("/home/runs/*/workspace/**".into()),
@@ -368,6 +382,34 @@ mod tests {
         let w = Path::new("/w");
         assert_eq!(settings_json(&g, w)["sandbox"]["network"]["allowedDomains"], json!(["*"]));
         assert_eq!(settings_json(&Grants::default(), w)["sandbox"]["network"]["allowedDomains"], json!([]), "no hosts, no network");
+    }
+
+    #[test]
+    fn hangar_run_tools_are_a_server_with_each_tool_allowed_by_name() {
+        let mut r = req();
+        r.grants.tools_server = Some(crate::tools::ToolsServer {
+            server: "hangar_tools_ab12cd34".into(),
+            spec: "/home/state/tools/r1/spec.json".into(),
+            tools: vec!["gh_pr_view".into()],
+            program: "/bin/hangar".into(),
+        });
+        let a = build_args(&r);
+        let config: Value = serde_json::from_str(after(&a, "--mcp-config").expect("mcp config")).expect("json");
+        assert_eq!(
+            config["mcpServers"]["hangar_tools_ab12cd34"],
+            json!({ "command": "/bin/hangar", "args": ["tools-mcp", "/home/state/tools/r1/spec.json"] })
+        );
+        let allow = settings_json(&r.grants, Path::new("/w"))["permissions"]["allow"].clone();
+        assert!(allow.as_array().expect("allow").contains(&json!("mcp__hangar_tools_ab12cd34__gh_pr_view")));
+        assert!(
+            !allow
+                .as_array()
+                .expect("allow")
+                .iter()
+                .any(|x| x.as_str().is_some_and(|x| x.ends_with("__*") || x == "mcp__hangar_tools_ab12cd34")),
+            "never a wildcard"
+        );
+        assert!(!a.contains(&"--permission-prompt-tool".to_string()), "a run is not a delivery");
     }
 
     #[test]

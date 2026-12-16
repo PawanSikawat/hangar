@@ -8,7 +8,7 @@ inputs:
   - { name: pr, required: true, description: PR URL or owner/repo#number }
 steps:
   - title: Read the PR
-    instructions: Use `gh pr view` and `gh pr diff` for the PR in the `pr` input.
+    instructions: Split the `pr` input into the repository (owner/name) and the number, then call the `gh_pr_view` and `gh_pr_diff` tools with them.
   - title: Review
     instructions: Look for correctness problems first, then missing tests. Use the summarize-thread skill for long discussions.
   - title: Draft
@@ -17,7 +17,20 @@ skills: [summarize-thread]
 knowledge: [example-notes]
 guidelines: [public-voice]
 capabilities:
-  connectors: { github: read }
+  tools:
+    # Run by Hangar with your gh login: the run calls these commands with a
+    # repository and a number, and never holds gh or its token.
+    - name: gh
+      run_by: hangar
+      commands:
+        - id: pr_view
+          description: A pull request's title, body, author, files, comments and reviews.
+          args: [pr, view, "{number}", --repo, "{repo}", --json, "title,body,author,files,comments,reviews"]
+          params: { repo: repo, number: int }   # add `match: ["your-org/*"]` to limit it to your repositories
+        - id: pr_diff
+          description: A pull request's diff.
+          args: [pr, diff, "{number}", --repo, "{repo}"]
+          params: { repo: repo, number: int }
 permissions:
   default: approve
   github-comment: approve

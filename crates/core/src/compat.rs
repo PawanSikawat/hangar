@@ -31,6 +31,10 @@ pub fn incompatibilities(r: &Resolved<'_>, agent: Agent) -> Vec<String> {
             if connectors.len() == 1 { "" } else { "s" }
         ));
     }
+    let run_by_hangar: Vec<&str> = r.automation.spec.capabilities.tools.iter().filter(|t| t.hangar().is_some()).map(|t| t.name()).collect();
+    if agent == Agent::Antigravity && !run_by_hangar.is_empty() {
+        out.push(format!("has Hangar-run tools ({}); only Claude Code and Codex can call them (checked)", run_by_hangar.join(", ")));
+    }
     let limited: Vec<&str> = r.automation.spec.capabilities.tools.iter().filter(|t| !t.allow().is_empty()).map(|t| t.name()).collect();
     if !limited.is_empty() {
         out.push(format!("limits {} to some subcommands; {name} cannot limit programs, so they could run anything", limited.join(", ")));

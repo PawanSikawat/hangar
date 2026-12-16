@@ -603,6 +603,9 @@ impl CapabilitiesSpec {
             if name.is_empty() || name.contains(char::is_whitespace) || name.contains('/') {
                 p.push(format!("capabilities.tools: `{name}` is not a program name"));
             }
+            if let Some(h) = tool.hangar() {
+                p.extend(h.validate().into_iter().map(|m| format!("capabilities.{m}")));
+            }
         }
         for path in self.paths.keys() {
             if path.trim().is_empty() {
@@ -618,29 +621,46 @@ impl CapabilitiesSpec {
 }
 
 /// A program the agent may run: a bare name allows every subcommand; the long
-/// form limits it to listed subcommand prefixes.
+/// form limits it to listed subcommand prefixes; `run_by: hangar` makes it a
+/// Hangar-run tool (`crate::hangar_tool`) the agent never runs itself. Every
+/// form refuses unknown fields, so a typo is a load error and never falls back
+/// to a grant of the whole program.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ToolSpec {
+    Hangar(crate::hangar_tool::HangarTool),
     Name(String),
-    Limited {
-        name: String,
-        #[serde(default)]
-        allow: Vec<String>,
-    },
+    Limited(LimitedTool),
+}
+
+/// A program limited to listed subcommand prefixes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitedTool {
+    pub name: String,
+    #[serde(default)]
+    pub allow: Vec<String>,
 }
 
 impl ToolSpec {
     pub fn name(&self) -> &str {
         match self {
-            ToolSpec::Name(n) | ToolSpec::Limited { name: n, .. } => n,
+            ToolSpec::Name(n) | ToolSpec::Limited(LimitedTool { name: n, .. }) => n,
+            ToolSpec::Hangar(h) => &h.name,
         }
     }
     /// Subcommand prefixes, or empty for "anything".
     pub fn allow(&self) -> &[String] {
         match self {
-            ToolSpec::Name(_) => &[],
-            ToolSpec::Limited { allow, .. } => allow,
+            ToolSpec::Name(_) | ToolSpec::Hangar(_) => &[],
+            ToolSpec::Limited(l) => &l.allow,
+        }
+    }
+    /// A Hangar-run tool: the run gets its commands, never the program.
+    pub fn hangar(&self) -> Option<&crate::hangar_tool::HangarTool> {
+        match self {
+            ToolSpec::Hangar(h) => Some(h),
+            _ => None,
         }
     }
 }
@@ -711,6 +731,16 @@ health:
         assert!(spec.enabled);
         assert_eq!(spec.trigger.kind(), "event");
         assert_eq!(spec.capabilities.tools[1].allow(), ["pr view"]);
+        // A typo in the Hangar-run form is a load error, never a grant of the whole program.
+        let typo =
+            crate::yaml::from_str::<AutomationSpec>("name: X\ncapabilities:\n  tools:\n    - { name: gh, run_by: hangar, comands: [] }\n");
+        assert!(typo.is_err(), "{typo:?}");
+        let hangar: AutomationSpec = crate::yaml::from_str(
+            "name: X\ncapabilities:\n  tools:\n    - { name: gh, run_by: hangar, commands: [{ id: pr_view, args: [pr, view, '{n}'], params: { n: int } }] }\n",
+        )
+        .expect("parses");
+        assert!(hangar.capabilities.tools[0].hangar().is_some() && hangar.capabilities.tools[0].allow().is_empty());
+        assert!(hangar.validate().is_empty(), "{:?}", hangar.validate());
         assert_eq!(spec.permissions.policy_for("write-report"), Policy::Auto);
         assert_eq!(spec.permissions.policy_for("vote-minus-one"), Policy::Never);
         assert_eq!(spec.permissions.policy_for("anything-else"), Policy::Approve);

@@ -422,6 +422,12 @@ impl Engine {
                 let mut g = crate::confinement::grants(&r, &reg.settings.baseline_tools);
                 g.deny_read = denials;
                 g.env.pass = reg.settings.pass_env.clone();
+                let hangar_tools: Vec<&hangar_core::hangar_tool::HangarTool> =
+                    r.automation.spec.capabilities.tools.iter().filter_map(|t| t.hangar()).collect();
+                let parent: Vec<(String, String)> = std::env::vars().collect();
+                let program = std::env::current_exe().map_err(|e| ExecError::Spawn(format!("cannot find the hangar program: {e}")))?;
+                g.tools_server = crate::tools::prepare(self.inner.layout.root(), &run.id, &hangar_tools, &parent, program)
+                    .map_err(|e| ExecError::Spawn(format!("cannot prepare the run's Hangar-run tools: {e}")))?;
                 g
             },
             schema: run_result_schema(),
@@ -694,6 +700,11 @@ impl Engine {
         run.finished_at = Some(Utc::now());
         if let Err(e) = RunDir::settle(&self.inner.layout.live_dir(&run.id), &self.inner.layout.run_dir(&run.id)) {
             tracing::warn!("could not move run {}'s workspace into its records: {e}", run.id);
+        }
+        // Hangar-run tools: the spec (with any token) goes; each call is audited.
+        crate::tools::finish(self.inner.layout.root(), &run.id);
+        for c in crate::tools::calls(self.inner.layout.root(), &run.id).into_iter().filter(|c| c.phase != "started") {
+            self.audit(&run.automation_id, "tool.ran", format!("run:{}", run.id), json!(c)).await;
         }
         // `lifecycle: single`: each run is its own case, done when the run ends.
         let single = self.registry().automations.get(&run.automation_id).is_some_and(|a| a.spec.lifecycle == Some(LifecycleSpec::Single));

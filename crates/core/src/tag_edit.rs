@@ -183,8 +183,10 @@ pub fn add_capability(src: &str, key: &str, value: &str) -> Result<String, Strin
         return Err(format!("{key} is not a list"));
     }
     // A block list: `- item` lines indented deeper than the key.
+    // The first `- ` line sets the items' indent; deeper ones belong to an
+    // item (a Hangar-run tool's `commands`).
     let mut last = at;
-    let mut item_indent = child_indent + 2;
+    let mut item_indent = None;
     for (i, l) in lines.iter().enumerate().take(end).skip(at + 1) {
         if l.trim().is_empty() {
             continue;
@@ -192,8 +194,7 @@ pub fn add_capability(src: &str, key: &str, value: &str) -> Result<String, Strin
         if indent_of(l) <= child_indent {
             break;
         }
-        if l.trim_start().starts_with("- ") {
-            item_indent = indent_of(l);
+        if l.trim_start().starts_with("- ") && *item_indent.get_or_insert(indent_of(l)) == indent_of(l) {
             let item = l.trim_start()[2..].split(" #").next().unwrap_or_default().trim().trim_matches(|c| c == '"' || c == '\'');
             if item == value {
                 return Err(format!("`{value}` is already in {key}"));
@@ -201,7 +202,7 @@ pub fn add_capability(src: &str, key: &str, value: &str) -> Result<String, Strin
         }
         last = i;
     }
-    lines.insert(last + 1, format!("{}- {value}", " ".repeat(item_indent)));
+    lines.insert(last + 1, format!("{}- {value}", " ".repeat(item_indent.unwrap_or(child_indent + 2))));
     Ok(finish(lines))
 }
 
@@ -351,6 +352,12 @@ mod tests {
         );
         assert_eq!(add_capability("name: A\n\n", "network", "x.org").expect("adds"), "name: A\ncapabilities:\n  network: [x.org]\n");
         assert!(add_capability("capabilities: { tools: [a] }\n", "tools", "b").is_err(), "inline is left to the owner");
+        // A Hangar-run tool's own list is not the tools list.
+        let served = "capabilities:\n  tools:\n    - git\n    - name: gh\n      run_by: hangar\n      commands:\n        - { id: v, args: [pr] }\n  network: [x.org]\n";
+        assert_eq!(
+            add_capability(served, "tools", "bash").expect("adds"),
+            "capabilities:\n  tools:\n    - git\n    - name: gh\n      run_by: hangar\n      commands:\n        - { id: v, args: [pr] }\n    - bash\n  network: [x.org]\n"
+        );
         assert!(add_capability("capabilities:\n  network: any\n", "network", "x.org").is_err());
         assert_eq!(add_capability("capabilities:\n  tools: []\n", "tools", "git").expect("adds"), "capabilities:\n  tools: [git]\n");
         assert_eq!(line_diff("a\nb\nc\n", "a\nB\nc\n"), "- b\n+ B");

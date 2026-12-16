@@ -281,7 +281,13 @@ await step("runs-running", async () => {
   await expect(async () => (await api("GET", `/runs/${await runId(/3\.2\.0rc2/)}`)).status === "running", "the demo's long run is still running");
   await shoot("runs-running");
 });
-await step("runs-succeeded", async () => { await go(`#/runs/${await runId(/SubDAG/)}`); await shoot("runs-succeeded"); });
+await step("runs-succeeded", async () => {
+  await go(`#/runs/${await runId(/SubDAG/)}`);
+  await expect(() => b.eval("document.body.textContent.includes('Tools Hangar ran') && document.body.textContent.includes('date -u +%Y-%m-%dT%H:%MZ')"), "the calls Hangar ran for the run, as run");
+  await shoot("runs-succeeded");
+  await b.eval("[...document.querySelectorAll('.card')].find((c) => c.textContent.includes('Tools Hangar ran')).scrollIntoView({ block: 'center' })");
+  await shoot("runs-tools");
+});
 await step("runs-prompt", async () => { await b.click("#prompt-fold summary"); await b.until("document.querySelector('#prompt-body .code')"); await shoot("runs-prompt"); });
 await step("runs-overview", async () => {
   await go(`#/runs/${await runId(/^\[VOTE\] Release Lumen Providers/)}`);
@@ -292,7 +298,7 @@ await step("runs-overview", async () => {
 await step("runs-fix-confirm", async () => {
   await b.click("[data-fix]");
   await b.until("document.querySelector('.dialog')");
-  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('tools:')"), "the change is shown first");
+  await expect(() => b.eval("document.querySelector('.dialog .code').textContent.includes('+     - bash')"), "the change is shown first: one item added to the tools list");
   await shoot("runs-fix-confirm");
   await b.key("Escape");
 });
@@ -330,7 +336,14 @@ await step("cases-close-dialog", async () => {
 });
 
 await step("automations-list", async () => { await go("#/automations"); await shoot("automations-list"); });
-await step("automations-event", async () => { await go("#/automations/release-vote"); await shoot("automations-event"); });
+await step("automations-event", async () => {
+  await go("#/automations/release-vote");
+  await expect(() => b.eval("document.body.textContent.includes('tool · run by Hangar') && document.body.textContent.includes('machine · its credentials stay with Hangar')"), "a Hangar-run tool and its commands in Capabilities");
+  await shoot("automations-event");
+  await b.eval("[...document.querySelectorAll('.card')].find((c) => c.textContent.includes('tool · run by Hangar')).scrollIntoView({ block: 'center' })");
+  await shoot("automations-capabilities");
+  await b.eval("document.querySelector('#view .detail').scrollTop = 0");
+});
 await step("automations-confinement", async () => { await b.click("details.fold summary", "What the AI tool may do"); await expect(() => b.eval("document.body.textContent.includes('Hosts its sandbox allows') && document.body.textContent.includes('Never readable') && document.body.textContent.includes('~/.aws')"), "the sandbox hosts and the secret folders are listed"); await shoot("automations-confinement"); });
 await step("automations-paused", async () => { await b.click("[data-pause]"); await sleep(400); await shoot("automations-paused"); await b.click("[data-pause]"); });
 await step("automations-unhealthy", async () => { await go("#/automations/pr-digest"); await shoot("automations-unhealthy"); });

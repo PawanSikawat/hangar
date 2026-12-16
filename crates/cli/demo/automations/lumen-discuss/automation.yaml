@@ -14,7 +14,12 @@ skills: [summarize-thread]
 knowledge: [lumen-repo, lumen-dev-list]
 guidelines: [public-voice, lumen-naming, briefing]
 capabilities:
-  tools: [git]
+  tools:
+    - git
+    - name: date
+      run_by: hangar
+      commands:
+        - { id: utc, description: "The time now in UTC, to compare with a thread's deadline.", args: [-u, "+%Y-%m-%dT%H:%MZ"] }
   network: [lists.example.org]
 permissions: { default: approve }
 lifecycle:

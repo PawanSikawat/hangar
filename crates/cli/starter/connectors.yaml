@@ -1,5 +1,8 @@
 # Services automations may use. Each access level lists the Claude Code tools
 # (or permission rules) it grants; levels are cumulative.
+# Runs never read gh's login (~/.config/gh), so these rules work only where gh
+# gets a token another way. To read PRs with your login, list gh commands as a
+# tool Hangar runs instead (`run_by: hangar`, see automations/example-review).
 github:
   name: GitHub
   description: The gh CLI, signed in as you.

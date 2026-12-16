@@ -17,6 +17,7 @@ pub mod closure;
 pub mod compat;
 pub mod contract;
 pub mod enums;
+pub mod hangar_tool;
 pub mod layout;
 pub mod model;
 pub mod names;

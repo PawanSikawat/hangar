@@ -37,6 +37,15 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     assert!(vote.cost_usd.is_some());
     let raw = dir.join("runs").join(&subdag.id).join("transcript.raw.jsonl");
     assert!(std::fs::read_to_string(raw).expect("raw transcript").contains("turn.completed"), "Codex's own events are kept");
+    // Each AI tool called its automation's Hangar-run tool, and Hangar logged and audited it.
+    let ran = |run: &str| {
+        hangar_engine::tools::calls(&dir, run).into_iter().filter(|c| c.phase == "done").map(|c| c.argv.join(" ")).collect::<Vec<_>>()
+    };
+    assert_eq!(ran(&subdag.id), ["date -u +%Y-%m-%dT%H:%MZ"]);
+    assert_eq!(ran(&vote.id), ["uname -sm"]);
+    assert!(!hangar_engine::tools::dir(&dir, &vote.id).join("spec.json").exists(), "the spec goes when the run ends");
+    let audit = store.list_audit(Default::default()).await.expect("audit");
+    assert!(audit.iter().any(|e| e.action == "tool.ran" && e.subject == format!("run:{}", vote.id)), "every call is audited");
 
     let cases = store.list_cases(CaseFilter::default()).await.expect("cases");
     assert!(cases.iter().any(|c| c.title.contains("Providers") && c.status == CaseStatus::Closed), "the [RESULT] closes the vote's case");

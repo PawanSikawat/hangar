@@ -39,6 +39,8 @@ pub struct RunDetail {
     #[serde(flatten)]
     run: Run,
     active: bool,
+    /// Calls Hangar ran for it through Hangar-run tools (finished or refused).
+    tool_calls: Vec<hangar_engine::tools::ToolCall>,
     items: Vec<ActionItem>,
     drafts: Vec<Draft>,
     case: Option<Case>,
@@ -52,7 +54,8 @@ pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResul
         Some(c) => e.store().get_case(c).await.ok(),
         None => None,
     };
-    Ok(Json(RunDetail { active: e.is_active(&id), run, items, drafts, case }))
+    let tool_calls = hangar_engine::tools::calls(e.layout().root(), &id).into_iter().filter(|c| c.phase != "started").collect();
+    Ok(Json(RunDetail { active: e.is_active(&id), run, items, drafts, case, tool_calls }))
 }
 
 #[derive(Deserialize)]

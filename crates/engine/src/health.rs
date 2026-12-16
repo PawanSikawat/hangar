@@ -166,7 +166,8 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str) -> HealthReport
     // A general-purpose interpreter can start any program, so for this
     // automation "only listed programs run" no longer holds; the sandbox
     // (writes, hosts) still does. Say so rather than imply otherwise.
-    let open: Vec<&str> = spec.capabilities.tools.iter().map(|t| t.name()).filter(|n| INTERPRETERS.contains(n)).collect();
+    let open: Vec<&str> =
+        spec.capabilities.tools.iter().filter(|t| t.hangar().is_none()).map(|t| t.name()).filter(|n| INTERPRETERS.contains(n)).collect();
     if !open.is_empty() {
         checks.push(result(
             "programs".into(),

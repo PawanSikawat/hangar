@@ -36,6 +36,7 @@ pub mod process;
 pub mod prompt;
 pub mod resolve;
 pub mod runner;
+pub mod tools;
 pub mod triggers;
 pub mod workspace;
 
