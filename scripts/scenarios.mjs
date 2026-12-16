@@ -98,7 +98,9 @@ await scenario(1, "CLI: init, check, catalog, docs, a foreground run", async () 
   const chk = cli(["check"], home);
   check(!/Problems:/.test(chk.out), "the starter's definitions have no problems", chk.out.slice(0, 600));
   const fails = chk.out.split("\n").filter((l) => /^\s+✗/.test(l));
-  check(fails.every((l) => /✗ Claude Code:/.test(l)), "its only failure, if any, is Claude Code not yet verified (or installed)", fails.join(" | "));
+  // What the machine lacks (Claude Code installed and verified, gh signed in) may fail; nothing about the definitions may.
+  check(fails.every((l) => /✗ (Default AI tool: )?Claude Code:|✗ GitHub:/.test(l)), "its only failures, if any, are about this machine (Claude Code, gh sign-in)", fails.join(" | "));
+  check(!fails.some((l) => /Definition/.test(l)), "no definition fails");
   const cat = cli(["catalog", "--json"], home);
   let parsed = null; try { parsed = JSON.parse(cat.stdout); } catch {}
   check(parsed && JSON.stringify(parsed).includes("example-script"), "catalog --json lists the example automation", cat.out.slice(0, 300));
