@@ -45,6 +45,12 @@ function list(show, sel, { empty: none = false, kb = "", over = {} } = {}) {
 function deliveryCard(d) {
   const where = d.where || "pinned";
   const undo = d.canSend === false ? kv("Sending", "by you, from " + d.via, "Hangar only creates the draft") : kv("Undo window", "60 s after Send", d.canDraft ? "Create draft has none: nothing leaves" : "");
+  if (where === "new") {
+    return card({ icon: "send", title: "Delivery", body: grid(3, [
+      kv("Via", `${d.via}, through Claude Code`, "no tools to read mail; Hangar approves the one call, with your text"),
+      kv("Where", "a new message", d.subject),
+      kv("To", "dev@lumen.example.org", "")]), note: "Send waits 60 s so you can undo." });
+  }
   if (where === "search") {
     return card({ icon: "send", title: "Delivery", body: grid(3, [
       kv("Via", `${d.via}, through Claude Code`, "with tools to search your mail and the one tool to send; Hangar approves the one call, with your text"),
@@ -81,7 +87,7 @@ function detailFor(d0, over = {}) {
         : d.status === "approved" && agent ? btn("Sending…", { kind: "primary", icon: "send", disabled: true })
         : d.status === "failed" && agent ? html`${btn("I sent it myself", { icon: "check", kbd: "h" })}${btn("Back to Inbox", { icon: "inbox", kbd: "b" })}` : "",
       { href: "#", label: "Inbox" })}
-    ${head(d.subject, [lnk(run.title, "#"), lnk(d.auto, "#"), html`proposed ${d.age} ago`, ...(agent && (d.where || "pinned") === "pinned" ? [html`<b>replies to author@example.org's message of 14 Dec · to dev@lumen.example.org</b>`] : agent && d.where === "search" ? [html`<span class="warn">Claude Code finds the thread itself</span>`] : [])])}
+    ${head(d.subject, [lnk(run.title, "#"), lnk(d.auto, "#"), html`proposed ${d.age} ago`, ...(agent && (d.where || "pinned") === "pinned" ? [html`<b>replies to author@example.org's message of 14 Dec · to dev@lumen.example.org</b>`] : agent && d.where === "search" ? [html`<span class="warn">Claude Code finds the thread itself</span>`] : agent && d.where === "new" ? [html`<b>a new message to dev@lumen.example.org</b>`] : [])])}
     ${d.status === "approved" && agent ? alert("Sending now.", html`The countdown stopped; Claude Code is replying in the thread through ${d.via}. Undo is no longer possible. This updates when it is done.`, "info") : ""}
     ${d.status === "sending" ? alert("Sending in 42 s.", html`Undo puts it back in the Inbox unchanged; Send now skips the wait. After that, ${d.via} replies in the thread through Claude Code, with only the tools to find the thread and send.`, "info") : ""}
     ${d.status === "drafted" ? alert(`Draft created in ${d.via}.`, html`It is in the thread, ready for you to send from ${d.via}. ${lnk(`Open it in ${d.via}`, "#")}`, "ok") : ""}
@@ -142,6 +148,7 @@ view("inbox", {
     "delivery-pinned": { label: "The run named the message; Hangar checked it", sel: true, covers: ["subject, sender, date and recipients of the message it replies to", "no tools to read mail at delivery"], render: () => page("pending", "d1") },
     "delivery-checking": { label: "Checking where it goes", sel: true, covers: ["Send waits a few seconds", "reads metadata only"], render: () => pageWith("d1", { where: "checking" }) },
     "delivery-search": { label: "No message named: Claude Code searches mail", sel: true, covers: ["only when the action keeps find tools", "older drafts"], render: () => pageWith("d1", { where: "search" }) },
+    "delivery-new": { label: "A new message, not a reply", sel: true, covers: ["no ids needed", "only the people named"], render: () => pageWith("d1", { where: "new" }) },
     "delivery-refused": { label: "Refused: a recipient is not on that message", sel: true, covers: ["checked by Hangar from the message itself", "nothing sent"], render: () => pageWith("d1", { where: "refused", status: "rejected", refusedWhere: true, pillRefused: true }) },
     "contract-edit": { label: "Your edit breaks the contract", sel: true, covers: ["Send refused with the rule", "draft stays pending", "edit and send again"], render: () => { pageWith("d1", { broken: { 2: "4,212 characters" } }); toasts([["The action's contract refuses this: at most 4000 characters (it has 4,212). Shorten it, or change the contract.", "bad"]]); } },
     failed: { label: "Decided tab · action failed", sel: true, covers: ["failed outcome", "required fix item"], render: () => page("decided", "d4") },
