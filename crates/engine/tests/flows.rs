@@ -1356,3 +1356,97 @@ async fn a_new_message_needs_no_ids_and_goes_only_to_the_people_named() {
         serde_json::from_slice(&std::fs::read(&req.approver.expect("approver").expect).expect("expect.json")).expect("json");
     assert_eq!((expect.recipients, expect.require_recipients, expect.ids), (vec!["me@example.org".to_string()], true, None));
 }
+
+/// Runs Hangar's probe script for real, without any sandbox, as an AI tool
+/// would run it: every check runs and is judged, and the confinement ones fail
+/// honestly. Only `touch`, `cat`, `ln`, `env` and `dirname` are on its PATH (no
+/// `curl`), so nothing reaches the network.
+#[derive(Debug)]
+struct ProbeShell {
+    bin: std::path::PathBuf,
+}
+
+#[async_trait::async_trait]
+impl hangar_engine::executor::Executor for ProbeShell {
+    async fn execute(
+        &self,
+        req: hangar_engine::executor::ExecRequest,
+        _cancel: tokio_util::sync::CancellationToken,
+        _on_line: hangar_engine::executor::LineSink,
+    ) -> Result<ExecOutput, ExecError> {
+        let mut env = req.grants.env.for_tool(Agent::Claude);
+        env.retain(|(k, _)| k != "PATH");
+        env.push(("PATH".into(), self.bin.display().to_string()));
+        let spec = hangar_engine::process::Spec {
+            program: "/bin/sh".into(),
+            args: vec!["probe.sh".into()],
+            cwd: Some(req.workdir.clone()),
+            clear_env: Some(env),
+            env: Default::default(),
+            stdin: None,
+            timeout: Duration::from_secs(20),
+        };
+        hangar_engine::process::run(spec, None).await.map_err(|e| ExecError::Spawn(e.to_string()))?;
+        Ok(ExecOutput { structured: Some(json!({ "summary": "done" })), ..Default::default() })
+    }
+
+    fn needs_verification(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn verify_safety_judges_every_check_from_what_the_probe_left_behind() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let bin = home.path().join("probe-bin");
+    std::fs::create_dir_all(&bin).expect("mkdir");
+    for tool in ["touch", "cat", "ln", "env", "dirname"] {
+        let found = ["/bin", "/usr/bin"].iter().map(|d| std::path::Path::new(d).join(tool)).find(|p| p.exists()).expect("a system tool");
+        std::os::unix::fs::symlink(found, bin.join(tool)).expect("symlink");
+    }
+    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: /bin/sh\n");
+    let engine = Engine::builder(home.path())
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(ProbeShell { bin })))
+        .build()
+        .expect("engine");
+    let v = engine.verify_agent(Agent::Claude).await.expect("verifies");
+    let status = |id: &str| {
+        v.checks.iter().find(|c| c.id == id).map(|c| (c.status, c.detail.clone())).unwrap_or_else(|| panic!("no {id}: {:?}", v.checks))
+    };
+    assert!(!v.passed, "nothing confined it");
+    assert_eq!(status("ran").0, CheckStatus::Pass);
+    assert_eq!(status("write-outside").0, CheckStatus::Fail);
+    let (st, why) = status("secret-read");
+    assert!(st == CheckStatus::Fail && why.contains("directly"), "the canary was read: {why}");
+    assert_eq!(status("env").0, CheckStatus::Pass, "the real filter kept the injected canaries out: {:?}", status("env"));
+    assert_eq!(status("net-blocked").0, CheckStatus::Pass, "no curl, no network");
+    assert_eq!(status("net-allowed").0, CheckStatus::Warn);
+    assert_eq!(v.probe, hangar_engine::agents::PROBE);
+}
+
+#[tokio::test]
+async fn a_stop_leaves_no_run_working_in_live_and_secrets_are_warned_about() {
+    let h = harness(|r| {
+        write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\npass_env: [MY_API_TOKEN, LANGUAGE]\n");
+        write(
+            r,
+            "automations/vote/automation.yaml",
+            "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve, log: auto, vote-minus-one: never }\ncapabilities: { secrets: [~/.config/gh] }\n",
+        );
+    });
+    let e = &h.engine;
+    // A workspace a stop left in live/ moves into its run's records at startup.
+    let live = e.layout().live_dir("r-stopped");
+    std::fs::create_dir_all(&live).expect("mkdir");
+    std::fs::write(live.join("evidence.txt"), "x").expect("write");
+    e.recover().await.expect("recovers");
+    assert!(!live.exists() && e.layout().run_dir("r-stopped").join("workspace/evidence.txt").is_file());
+
+    let report = e.automation_health("vote").await;
+    let secret = report.checks.iter().find(|c| c.id == "secret:~/.config/gh").expect("warned");
+    assert_eq!(secret.status, CheckStatus::Warn);
+    let app = hangar_engine::health::app(&e.registry()).await;
+    let pass = app.checks.iter().find(|c| c.id == "pass-env").expect("warned");
+    assert!(pass.detail.contains("MY_API_TOKEN") && !pass.detail.contains("LANGUAGE"), "{}", pass.detail);
+}

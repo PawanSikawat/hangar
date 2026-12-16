@@ -150,6 +150,19 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_run_settles_into_its_records_even_over_a_stale_copy() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let (live, root) = (t.path().join("live/r1"), t.path().join("runs/r1"));
+        fs::create_dir_all(&live).expect("mkdir");
+        fs::write(live.join("new.txt"), "new").expect("write");
+        fs::create_dir_all(root.join(WORKSPACE_DIR)).expect("mkdir");
+        fs::write(root.join(WORKSPACE_DIR).join("stale.txt"), "old").expect("write");
+        RunDir::settle(&live, &root).expect("settles");
+        assert!(!live.exists() && root.join("workspace/new.txt").is_file() && !root.join("workspace/stale.txt").exists());
+        RunDir::settle(&live, &root).expect("nothing left to move is fine");
+    }
+
+    #[test]
     fn transcripts_read_in_pages() {
         let t = tempfile::tempdir().expect("tempdir");
         let p = t.path().join("t.jsonl");

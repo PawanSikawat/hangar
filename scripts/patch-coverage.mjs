@@ -1,0 +1,79 @@
+#!/usr/bin/env node
+// Changed-line coverage: of the Rust lines a change adds or edits outside
+// tests, how many ran in the test suite. Fails below --min (default 95).
+//
+//   cargo llvm-cov --workspace --lcov --output-path lcov.info
+//   node scripts/patch-coverage.mjs --base origin/main --lcov lcov.info [--min 95]
+//
+// Lines inside `#[cfg(test)]` modules and `tests/` folders are tests, not code
+// to cover. Lines llvm-cov does not count (comments, blank, declarations) are
+// left out of both sides.
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { resolve, relative } from "node:path";
+
+const argv = process.argv.slice(2);
+const opt = (name, fallback) => { const i = argv.indexOf(name); return i < 0 ? fallback : argv[i + 1]; };
+// A first push has no "before": compare with the previous commit.
+const rawBase = opt("--base", "origin/main");
+const base = /^0+$/.test(rawBase) || !rawBase ? "HEAD~1" : rawBase;
+const lcovFile = opt("--lcov", "lcov.info");
+const min = Number(opt("--min", "95"));
+const root = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
+
+// Changed line numbers per file: the new side of `git diff -U0`.
+const diff = execFileSync("git", ["diff", "-U0", "--no-color", `${base}...HEAD`, "--", "*.rs"], { encoding: "utf8", maxBuffer: 1 << 28 });
+const changed = new Map();
+let file = null;
+for (const line of diff.split("\n")) {
+  if (line.startsWith("+++ ")) { file = line.slice(4) === "/dev/null" ? null : line.slice(6); continue; }
+  const m = /^@@ -\S+ \+(\d+)(?:,(\d+))? @@/.exec(line);
+  if (m && file) {
+    const start = Number(m[1]), count = m[2] === undefined ? 1 : Number(m[2]);
+    if (!changed.has(file)) changed.set(file, new Set());
+    for (let i = 0; i < count; i++) changed.get(file).add(start + i);
+  }
+}
+
+// Test code: `tests/` folders, and lines from a `#[cfg(test)]` module to the
+// end of the file (the convention here: test modules come last).
+const isTestFile = (f) => /(^|\/)tests\//.test(f) || /(^|\/)(build|benches)\//.test(f);
+const testStart = (f) => {
+  const lines = readFileSync(resolve(root, f), "utf8").split("\n");
+  const i = lines.findIndex((l) => /^\s*#\[cfg\(test\)\]/.test(l));
+  return i < 0 ? Infinity : i + 1;
+};
+
+// Hit counts per file and line, from lcov.
+const hits = new Map();
+let cur = null;
+for (const line of readFileSync(lcovFile, "utf8").split("\n")) {
+  if (line.startsWith("SF:")) { cur = relative(root, resolve(line.slice(3))); hits.set(cur, hits.get(cur) || new Map()); }
+  else if (line.startsWith("DA:") && cur) {
+    const [n, c] = line.slice(3).split(",").map(Number);
+    const m = hits.get(cur);
+    m.set(n, Math.max(m.get(n) || 0, c));
+  }
+}
+
+let total = 0, covered = 0;
+const missed = [];
+for (const [f, lines] of changed) {
+  if (isTestFile(f) || !hits.has(f)) continue;
+  const stop = testStart(f);
+  const h = hits.get(f);
+  for (const n of [...lines].sort((a, b) => a - b)) {
+    if (n >= stop || !h.has(n)) continue;
+    total++;
+    if (h.get(n) > 0) covered++; else missed.push(`${f}:${n}`);
+  }
+}
+
+const pct = total ? (100 * covered) / total : 100;
+console.log(`changed-line coverage against ${base}: ${covered}/${total} = ${pct.toFixed(1)}% (minimum ${min}%)`);
+if (missed.length) {
+  const byFile = {};
+  for (const m of missed) { const [f, n] = m.split(":"); (byFile[f] ||= []).push(n); }
+  for (const [f, ns] of Object.entries(byFile)) console.log(`  ${f}: ${ns.join(", ")}`);
+}
+process.exit(pct + 1e-9 >= min ? 0 : 1);

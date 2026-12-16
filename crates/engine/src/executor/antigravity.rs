@@ -249,6 +249,10 @@ mod tests {
         g.network = Network::Any;
         assert!(settings_json(&g, false)["permissions"]["allow"].as_array().is_some_and(|a| a.contains(&json!("read_url(*)"))));
         assert_eq!(settings_json(&g, true)["permissions"]["allow"], json!([]), "triage gets nothing");
+        let mut d = g.clone();
+        d.deny_read =
+            vec![crate::confinement::DenyRead::Path("/h/.ssh".into()), crate::confinement::DenyRead::Pattern("/home/runs/*/x".into())];
+        assert_eq!(settings_json(&d, false)["permissions"]["deny"], json!(["read_file(/h/.ssh)", "read_file(/home/runs/*/x)"]));
     }
 
     #[test]

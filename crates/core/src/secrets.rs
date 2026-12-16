@@ -231,6 +231,7 @@ mod tests {
         let names = |agent, pass: &[String]| tool_env(agent, &parent, pass).into_iter().map(|(k, _)| k).collect::<Vec<_>>();
         assert_eq!(names(Agent::Claude, &[]), ["PATH", "HOME", "ANTHROPIC_API_KEY"]);
         assert_eq!(names(Agent::Codex, &[]), ["PATH", "HOME", "OPENAI_API_KEY"]);
+        assert_eq!(names(Agent::Antigravity, &[]), ["PATH", "HOME"]);
         assert_eq!(names(Agent::Claude, &["MY_VAR".into()]), ["PATH", "HOME", "ANTHROPIC_API_KEY", "MY_VAR"]);
         assert!(looks_secret("GITHUB_TOKEN") && looks_secret("db_password") && !looks_secret("MY_VAR"));
     }

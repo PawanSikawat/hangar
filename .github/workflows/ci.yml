@@ -38,6 +38,35 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  coverage:
+    name: Changed-line coverage (95%)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal --component llvm-tools-preview && rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-llvm-cov
+            target
+          key: coverage-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: coverage-${{ runner.os }}-
+      - run: command -v cargo-llvm-cov || cargo install --locked cargo-llvm-cov
+      - run: cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      # Of the Rust lines this change adds or edits outside tests, at least 95% must run in the tests.
+      - name: Changed lines are covered
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+        run: node scripts/patch-coverage.mjs --base "$BASE" --lcov lcov.info --min 95
+
   audit:
     name: Dependency advisories
     runs-on: ubuntu-latest

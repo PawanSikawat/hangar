@@ -231,6 +231,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_clone_is_pulled_with_hooks_off() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git").current_dir(dir).args(args).output().map(|o| o.status.success()).unwrap_or(false);
+            assert!(ok, "git {args:?}");
+        };
+        let (origin, clone) = (t.path().join("origin"), t.path().join("clone"));
+        std::fs::create_dir_all(&origin).expect("mkdir");
+        git(&origin, &["init", "-q", "-b", "main"]);
+        git(&origin, &["-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-q", "--allow-empty", "-m", "one"]);
+        git(t.path(), &["clone", "-q", origin.to_str().expect("utf8"), "clone"]);
+        // A hook planted in the clone must not run during the pull.
+        std::fs::write(clone.join(".git/hooks/post-merge"), "#!/bin/sh\ntouch planted\n").expect("hook");
+        std::process::Command::new("chmod")
+            .args(["+x", clone.join(".git/hooks/post-merge").to_str().expect("utf8")])
+            .status()
+            .expect("chmod");
+        git(&origin, &["-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-q", "--allow-empty", "-m", "two"]);
+        let k = pack(t.path(), vec![SourceSpec::Git { path: clone.display().to_string(), pull: true }]);
+        let out = refresh(&k, &[]).await.expect("pulls");
+        assert!(out.contains("pulled"), "{out}");
+        assert!(!clone.join("planted").exists(), "the clone's own hook did not run");
+    }
+
+    #[tokio::test]
     async fn the_commit_is_read_from_the_clone_without_running_git() {
         let t = tempfile::tempdir().expect("tempdir");
         let git = t.path().join(".git");

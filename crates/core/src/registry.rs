@@ -669,6 +669,21 @@ mod tests {
     }
 
     #[test]
+    fn secrets_lift_only_named_secret_paths_and_settings_are_checked() {
+        let t = home();
+        let r = t.path();
+        write(r, "hangar.yaml", "pass_env: [GOOD_NAME, 'bad name']\nsecret_paths_extra: [~/notes/private]\n");
+        write(r, "automations/tour/automation.yaml", "name: Tour\ncapabilities:\n  secrets: [~/.ssh, ~/notes/private, ~/Documents]\n");
+        let reg = Registry::load(r);
+        let messages: Vec<&str> = reg.problems_for("automation", "tour").iter().map(|p| p.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            ["capabilities.secrets: `~/Documents` is not one of Hangar's secret paths (`hangar docs settings`); name one exactly"]
+        );
+        assert!(reg.problems.iter().any(|p| p.message.contains("`pass_env`: `bad name` is not a variable name")), "{:#?}", reg.problems);
+    }
+
+    #[test]
     fn fingerprint_changes_with_definitions_but_not_runtime_data() {
         let t = home();
         let before = fingerprint(t.path());
