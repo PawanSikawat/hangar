@@ -13,11 +13,16 @@ I'm +1 on deprecating the SubDAG compatibility layer in 3.3 and removing it in 4
 
 I looked at the 41 example DAGs in the repo: none use SubDAGs, but three system tests do (listed in the PR). Happy to take those.`;
 
-function list(show, sel, { empty: none = false, kb = "" } = {}) {
-  const drafts = none ? [] : DRAFTS.filter((d) => (show === "pending" ? d.status === "pending" : d.status !== "pending"));
+// Waiting for me: anything that needs a decision, including a delivery that
+// failed without sending anything (Back to Inbox, or create a draft).
+const waiting = (d) => d.status === "pending" || d.status === "sending" || (d.status === "failed" && d.nothingSent);
+
+function list(show, sel, { empty: none = false, kb = "", over = {} } = {}) {
+  const all = DRAFTS.map((d) => (over[d.id] ? { ...d, ...over[d.id] } : d));
+  const drafts = none ? [] : all.filter((d) => (show === "pending" ? waiting(d) : !waiting(d)));
   return html`<div class="list-top">${tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], show, "", { hrefFor: () => "#" })}</div>
     <div class="rows">${drafts.length ? drafts.map((d) => {
-      const r = row(runRing(RING[d.status]), html`<a href="#">${d.subject}</a>`, d.age, meta([d.actionName, RUNS.find((x) => x.id === d.run).title, d.status !== "pending" ? d.status : ""]), { on: d.id === sel, id: d.id });
+      const r = row(runRing(RING[d.status]), html`<a href="#">${d.subject}</a>`, d.age, meta([d.actionName, RUNS.find((x) => x.id === d.run).title, d.status === "failed" && d.nothingSent ? "failed · nothing sent" : d.status !== "pending" ? d.status : ""]), { on: d.id === sel, id: d.id });
       return d.id === kb ? raw(String(r).replace('class="row', 'class="row kb')) : r;
     }) : empty(show === "pending" ? "Nothing waiting for approval." : "No decisions yet.", "", { icon: "inbox" })}</div>
     ${keys([["j k", "move"], ["a", "approve"], ["r", "reject"]])}`;
@@ -37,25 +42,29 @@ function detailFor(d0, over = {}) {
         : agent && d.canSend === false ? btn(`Create draft in ${d.via}`, { kind: "primary", icon: "edit", kbd: "d" })
         : html`${agent && d.canDraft ? btn(`Create draft in ${d.via}`, { icon: "edit", kbd: "d" }) : ""}${btn("Send", { kind: "primary", icon: "send", kbd: "a" })}`}`
         : d.status === "sending" ? html`${btn("Undo", { icon: "x", kbd: "u" })}${btn("Send now", { kind: "primary", icon: "send", kbd: "n" })}`
-        : d.status === "failed" && agent ? btn("Back to Inbox", { icon: "inbox", kbd: "b" }) : "",
+        : d.status === "approved" && agent ? btn("Sending…", { kind: "primary", icon: "send", disabled: true })
+        : d.status === "failed" && agent ? html`${btn("I sent it myself", { icon: "check", kbd: "h" })}${btn("Back to Inbox", { icon: "inbox", kbd: "b" })}` : "",
       { href: "#", label: "Inbox" })}
     ${head(d.subject, [lnk(run.title, "#"), lnk(d.auto, "#"), html`proposed ${d.age} ago`])}
+    ${d.status === "approved" && agent ? alert("Sending now.", html`The countdown stopped; Claude Code is replying in the thread through ${d.via}. Undo is no longer possible. This updates when it is done.`, "info") : ""}
     ${d.status === "sending" ? alert("Sending in 42 s.", html`Undo puts it back in the Inbox unchanged; Send now skips the wait. After that, ${d.via} replies in the thread through Claude Code, with only the tools to find the thread and send.`, "info") : ""}
     ${d.status === "drafted" ? alert(`Draft created in ${d.via}.`, html`It is in the thread, ready for you to send from ${d.via}. ${lnk(`Open it in ${d.via}`, "#")}`, "ok") : ""}
-    ${d.status === "sent" && agent ? alert(`Sent through ${d.via}.`, html`Replied in the thread at 18:42. ${lnk(`Open it in ${d.via}`, "#")}`, "ok") : ""}
-    ${d.status === "failed" ? alert("The action failed.", agent ? `Hangar did not approve the call to ${d.via}'s reply tool: it added an HTML body, so it was not the text you approved. Nothing was sent. Back to Inbox to try again, or create a draft instead.` : "gh exited 1: HTTP 403, Resource not accessible by personal access token. A required action item was added to fix it.", "bad") : ["sending", "drafted", "sent"].includes(d.status) && agent ? "" : d.status === "superseded" ? alert("Replaced by a newer draft.", html`A later run of ${d.auto} drafted this reply again before anyone decided, so only ${lnk("the newer draft", "#")} can be sent.`) : alert("Why:", rationale)}
+    ${d.status === "sent" && agent && d.changed ? alert(`Sent through ${d.via}, but ${d.via} changed the text.`, html`Hangar read the sent message back: it is not exactly what you approved. ${d.via} turned 1 link into a google.com redirect:<div class="mono" style="margin-top:6px">− https://github.com/example/lumen/issues/4712<br>+ https://www.google.com/url?q=https://github.com/example/lumen/issues/4712&amp;source=gmail…</div>A recommended action item asks whether to send a correction. ${lnk(`Open it in ${d.via}`, "#")}`, "warn") : ""}
+    ${d.status === "sent" && agent && !d.changed ? (d.byHand ? alert("Sent by hand.", "You replied yourself after Hangar could not send it; its action item is closed.", "ok") : alert(`Sent through ${d.via}.`, html`Replied in the thread at 18:42. ${lnk(`Open it in ${d.via}`, "#")}`, "ok")) : ""}
+    ${d.status === "failed" ? alert("The action failed.", agent ? d.scope ? `Claude's ${d.via} connector does not have Google's permission to send mail ("Insufficient scope"). Nothing was sent. Reconnect ${d.via} in Claude → Settings → Connectors and allow everything it asks for, or copy the text, reply yourself, and press I sent it myself.` : `Hangar did not approve the call to ${d.via}'s reply tool: it added an HTML body, so it was not the text you approved. Nothing was sent. Back to Inbox to try again, or create a draft instead.` : "gh exited 1: HTTP 403, Resource not accessible by personal access token. A required action item was added to fix it.", "bad") : ["sending", "drafted", "sent"].includes(d.status) && agent ? "" : d.status === "superseded" ? alert("Replaced by a newer draft.", html`A later run of ${d.auto} drafted this reply again before anyone decided, so only ${lnk("the newer draft", "#")} can be sent.`) : alert("Why:", rationale)}
     ${card({ title: pending ? "Text (edit before approving)" : "Text", right: btn("Copy", { icon: "copy", cls: "sm" }), body: pending
       ? html`<div class="pad"><div class="form one" style="padding:0">${d.kind === "command" ? html`<div class="field"><label>Target</label>${input("example/lumen#4711", { name: "target" })}</div>` : ""}<div class="field"><label>Subject</label>${input(d.subject, { name: "subject" })}</div><div class="field"><label>Body</label><textarea class="draft-body" name="body">${body}</textarea></div></div></div>`
       : html`<div class="draft-text">${body}</div>` })}
     ${agent ? card({ icon: "send", title: "Delivery", body: grid(3, [kv("Via", `${d.via}, through Claude Code`, d.canSend === false ? "only the tools to find the thread and draft; Hangar approves the one call" : "only the tools to find the thread and send; Hangar approves the one call, with your text"), kv("Where", "a reply in the thread", d.subject.replace(/^Re: /, "")), d.canSend === false ? kv("Sending", "by you, from " + d.via, "Hangar only creates the draft") : kv("Undo window", "60 s after Send", d.canDraft ? "Create draft has none: nothing leaves" : "")]) }) : ""}
-    ${card({ title: "Decision", body: grid(3, [kv("Policy", "approve"), kv("Decided", pending ? "—" : `${d.age} ago`), kv("Outcome", d.status === "sent" ? "copied; sent by hand" : d.status === "failed" ? (agent ? "nothing sent" : "exit 1") : d.status === "rejected" ? "rejected: already voted on the thread" : d.status === "superseded" ? "superseded by a newer draft" : "—")]) })}`;
+    ${card({ title: "Decision", body: grid(3, [kv("Policy", "approve"), kv("Decided", pending ? "—" : `${d.age} ago`), kv("Outcome", d.status === "sent" ? (d.changed ? "sent; Gmail changed 1 link" : "copied; sent by hand") : d.status === "failed" ? (agent ? "nothing sent" : "exit 1") : d.status === "rejected" ? "rejected: already voted on the thread" : d.status === "superseded" ? "superseded by a newer draft" : "—")]) })}`;
 }
 
 function pageWith(sel, over) {
   const d = DRAFTS.find((x) => x.id === sel);
   top(["Work", "Inbox", d.subject]);
   const { list: L, detail: D } = layout("split", { sel: true });
-  L(list(["sending", "pending"].includes(over.status) ? "pending" : "decided", sel));
+  const d1 = { ...d, ...over };
+  L(list(waiting(d1) ? "pending" : "decided", sel, { over: { [sel]: over } }));
   D(detailFor(d, over));
 }
 
@@ -70,6 +79,7 @@ function page(show, sel, opts = {}) {
 view("inbox", {
   label: "Inbox", icon: "inbox", summary: "Outward actions automations proposed. Nothing leaves without passing through here.",
   states: {
+    "list-retry": { label: "Waiting: a send that failed with nothing sent", covers: ["failed deliveries that sent nothing wait here", "Inbox count includes them"], badges: { inbox: 2 }, render: () => { top(["Work", "Inbox"]); const { list: L, detail: D } = layout("split"); L(list("pending", "", { over: { d1: { status: "failed", nothingSent: true } } })); D(empty("Select a draft", "Its full text, where it goes and why the automation proposed it are shown here.", { icon: "inbox" })); } },
     list: { label: "Waiting, nothing selected", covers: ["GET /drafts?status=pending"], render: () => page("pending", "", { kb: "d1" }) },
     manual: { label: "Manual draft (dev-list reply)", sel: true, covers: ["edit subject and body", "Copy & approve (a)", "Reject (r)"], render: () => page("pending", "d1") },
     command: { label: "Command draft (GitHub comment)", sel: true, covers: ["target field", "Approve & send"], render: () => page("pending", "d2") },
@@ -79,9 +89,13 @@ view("inbox", {
     superseded: { label: "Decided tab · superseded by a newer draft", sel: true, covers: ["one pending version per reply", "link to the newer draft"], render: () => page("decided", "d6") },
     "send-agent": { label: "Send through Gmail, or create a draft there", sel: true, covers: ["Send (primary)", "Create draft only when the outbox supports it", "Delivery card"], render: () => page("pending", "d1") },
     sending: { label: "Sending: the undo window", sel: true, covers: ["POST /drafts/:id/undo", "POST /drafts/:id/send-now", "countdown"], render: () => pageWith("d1", { status: "sending" }) },
+    "sending-now": { label: "The undo window is over: sending now", sel: true, covers: ["no Undo or Send now once it is going", "updates live"], render: () => pageWith("d1", { status: "approved" }) },
+    "send-scope": { label: "Gmail lacks the permission to send", sel: true, covers: ["Insufficient scope explained", "I sent it myself (POST /drafts/:id/sent-by-hand)"], render: () => pageWith("d1", { status: "failed", nothingSent: true, scope: true }) },
+    "sent-changed": { label: "Sent, but the outbox changed the text", sel: true, covers: ["read back and compared", "the changed lines", "recommended action item"], render: () => pageWith("d1", { status: "sent", changed: true }) },
+    "sent-by-hand": { label: "Sent by hand after a failed send", sel: true, render: () => pageWith("d1", { status: "sent", byHand: true }) },
     drafted: { label: "Draft created in Gmail", sel: true, covers: ["status drafted", "open in Gmail"], render: () => pageWith("d1", { status: "drafted" }) },
     "sent-agent": { label: "Sent through Gmail", sel: true, render: () => pageWith("d1", { status: "sent" }) },
-    "send-failed": { label: "Sending failed", sel: true, covers: ["Hangar refused a call that was not the approved text", "nothing sent", "Back to Inbox (POST /drafts/:id/reopen)"], render: () => pageWith("d1", { status: "failed" }) },
+    "send-failed": { label: "Sending failed", sel: true, covers: ["Hangar refused a call that was not the approved text", "nothing sent", "Back to Inbox (POST /drafts/:id/reopen)"], render: () => pageWith("d1", { status: "failed", nothingSent: true }) },
     "draft-only": { label: "An outbox that only drafts", sel: true, covers: ["Create draft is the primary action", "no Send when the action names no send tool"], render: () => pageWith("d1", { canSend: false, status: "pending" }) },
     "command-send": { label: "A command action: Send only", sel: true, covers: ["no draft option for outboxes without one"], render: () => page("pending", "d2") },
     failed: { label: "Decided tab · action failed", sel: true, covers: ["failed outcome", "required fix item"], render: () => page("decided", "d4") },
