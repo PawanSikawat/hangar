@@ -84,7 +84,10 @@ export const AGENTS = [
       ["pass", "Only listed programs run", "permission rules (Bash)"],
       ["pass", "Your own settings cannot widen a run", "--setting-sources project"],
       ["pass", "Budget cap", "--max-budget-usd, cost in dollars"],
-      ["warn", "Reading is wider than the grants", "Claude Code always allows its read-only commands (ls, find, cat)"],
+      ["warn", "Reading is wider than the grants", "Claude Code always allows its read-only commands (ls, find, cat), except in secret folders"],
+      ["pass", "Secret folders cannot be read", "Read deny rules, applied by the OS sandbox"],
+      ["pass", "Hangar's environment is not passed on", "started with only Claude Code's own variables"],
+      ["warn", "The macOS keychain", "the sandbox always allows it; credential commands are refused by name, but a granted interpreter can still reach it"],
     ],
   },
   {
@@ -92,8 +95,10 @@ export const AGENTS = [
     models: ["gpt-5.5", "gpt-5.5-mini"], model: "gpt-5.5", effort: "medium", default: false, used: ["lumen-discuss"],
     verified: "today 11:35",
     enforce: [
-      ["pass", "Writes only to granted folders", "OS sandbox (writable roots; /tmp excluded)"],
+      ["pass", "Writes only to granted folders", "OS sandbox (an explicit permission profile; /tmp not writable)"],
       ["pass", "Network only to listed hosts", "sandbox network proxy (domain allowlist)"],
+      ["pass", "Secret folders cannot be read", "deny entries in the permission profile, applied by the OS sandbox"],
+      ["pass", "Hangar's environment is not passed on", "started with only Codex's own variables; commands get a core set without secrets"],
       ["warn", "Only listed programs run", "not possible: any program runs, inside the sandbox; automations with connectors or limited tools stay on Claude Code"],
       ["pass", "Your own settings cannot widen a run", "--ignore-user-config --ignore-rules"],
       ["warn", "Budget cap", "no dollar cap: the run's timeout bounds it; usage shown in tokens"],
