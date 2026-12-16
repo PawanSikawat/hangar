@@ -57,7 +57,8 @@ async fn run(e: &Engine, id: &str) -> hangar_core::model::Run {
 async fn a_timeout_is_recorded_and_raised_in_one_click() {
     let t = tempfile::tempdir().expect("tempdir");
     let r = t.path();
-    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    // Both tools point at `sh`, so no machine needs the real ones installed.
+    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\nagents: { codex: { binary: sh } }\n");
     write(r, "automations/slow/automation.yaml", "name: Slow\n# the work is slow\ntags: [x]\n");
     write(r, "automations/codex/automation.yaml", "name: Codex\nexecutor: { type: codex }\ntimeout_secs: 7200\n");
     let exec = ScriptedExecutor::new();
@@ -83,6 +84,7 @@ async fn a_timeout_is_recorded_and_raised_in_one_click() {
     // Codex has no dollar cap: the dialog says more time can mean more spend.
     exec.push(Err(ExecError::TimedOut));
     let c = run(&e, "codex").await;
+    assert_eq!(c.stop, Some(StopReason::Timeout { limit_secs: 7200 }), "{:?}", c.error);
     assert!(e.raise_limit(&c.id, true).await.expect("dry").note.is_some_and(|n| n.contains("more spend")));
 }
 
