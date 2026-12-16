@@ -1751,10 +1751,14 @@ async fn the_owners_decisions_become_one_proposed_rule_that_hangar_writes_only_w
     assert_eq!(done.status, ProposalStatus::Accepted);
     let text = std::fs::read_to_string(&learned).expect("learned.md");
     assert!(
-        text.starts_with("# Learned from your decisions") && text.ends_with("- Say (non-binding) and list the checks you ran.\n"),
+        text.starts_with("---\nname: Learned from your decisions\ndescription: ")
+            && text.ends_with("- Say (non-binding) and list the checks you ran.\n"),
         "{text}"
     );
     assert!(e.registry().resolve("vote").expect("vote").guidelines.iter().any(|g| g.id == "learned"), "loaded as a local guideline");
+    let statuses = e.description_statuses().await;
+    let learned_status = statuses.iter().find(|(k, _)| k.contains("learned")).map(|(_, v)| v.state);
+    assert_eq!(learned_status, Some(hangar_engine::describe::DescState::Yours), "described already: the background writer never edits it");
     assert!(matches!(e.accept_proposal(&p.id, None).await, Err(EngineError::Conflict(_))), "once");
 
     // Revert removes exactly that line; a second revert is refused.

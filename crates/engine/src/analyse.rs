@@ -32,9 +32,9 @@ use crate::{Engine, EngineError, Result};
 pub const LEARNED_FILE: &str = "learned.md";
 /// The guideline id it loads as.
 pub const LEARNED_ID: &str = "learned";
-/// What starts `learned.md`.
-const LEARNED_HEADER: &str =
-    "# Learned from your decisions\n\nRules Hangar added after you accepted them in the Inbox. Edit or delete any of them.\n\n";
+/// What starts `learned.md`: its own name and description, so the
+/// background description writer never edits it while a rule is written.
+const LEARNED_HEADER: &str = "---\nname: Learned from your decisions\ndescription: Rules Hangar added from your edits and rejections of this automation's drafts, after you accepted them in the Inbox.\n---\n\nEdit or delete any of these rules.\n\n";
 /// Unused evidence needed before Hangar asks for a rule.
 pub const MIN_SIGNALS: usize = 3;
 /// Rejected proposals in a row after which Hangar waits for "Propose again".
