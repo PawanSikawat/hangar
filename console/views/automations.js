@@ -92,22 +92,28 @@ const VOTE_STEPS = [
   ["Record follow-ups", "Anything to report upstream becomes an action item; a -1 is never drafted on its own."],
 ];
 
-/** What the automation learned from your decisions (#4). `mode`: "history", "paused", "new". */
+/** What the automation learned from your decisions (#4), each accepted rule
+ * measured (#14). `mode`: "history", "paused", "new", "measuring", "worse". */
 function learningCard(mode = "history") {
+  const accepted = {
+    history: ["kept", "ok", "4 of 5 approved as written since, was 2 of 5"],
+    measuring: ["measuring", "info", "2 of 5 decisions on drafts written since; no new rule until it is judged"],
+    worse: ["worse", "bad", "1 of 5 approved as written since, was 4 of 5: Revert suggested"],
+  }[mode];
   const rows = mode === "new" ? [] : [
     [pill("pending", "info"), html`${lnk("Name the checks you ran in one line before the vote, then the vote itself.", "#")}`, "1h", ""],
     ...(mode === "paused" ? [
       [pill("rejected"), html`Keep votes under five lines.<div class="sub2">“Some RCs need the full list”</div>`, "3d", ""],
       [pill("rejected"), html`Leave out the platform line.<div class="sub2">“The RM asks for it”</div>`, "5d", ""],
     ] : [
-      [pill("accepted", "ok"), "Say (non-binding) after the +1.", "6d", btn("Revert", { cls: "sm", icon: "refresh" })],
+      [pill("accepted", "ok"), html`Say (non-binding) after the +1.<div class="sub2">${pill(accepted[0], accepted[1])} ${accepted[2]}</div>`, "6d", btn("Revert", { cls: "sm", icon: "refresh", kind: mode === "worse" ? "primary" : "" })],
       [pill("rejected"), html`Keep votes under five lines.<div class="sub2">“Some RCs need the full list”</div>`, "9d", ""],
     ]),
-  ].filter((r) => !(mode === "paused" && r[0] && String(r[0]).includes("pending")));
+  ].filter((r) => !((mode === "paused" || mode === "measuring" || mode === "worse") && r[0] && String(r[0]).includes("pending")));
   return card({
     icon: "sparkle", title: "Learning", aside: "from your decisions on its drafts",
     right: mode === "paused" ? btn("Propose again", { cls: "sm", icon: "refresh" }) : "",
-    body: html`${grid(2, [
+    body: html`${mode === "worse" ? html`<div class="pad">${alert("A learned rule made drafts worse.", "Since you accepted “Say (non-binding) after the +1.”, you approved 1 of 5 drafts as written, down from 4 of 5. Nothing was changed: Revert removes that line.", "warn")}</div>` : ""}${grid(2, [
       kv("Approved as written", mode === "new" ? html`<span class="muted">needs 10 decisions</span>` : "7 of 12", mode === "new" ? "4 so far, in 30 days" : "58% in 30 days"),
       kv("Unused evidence", mode === "new" ? "2 of 3" : "1", mode === "new" ? "a proposal after 3 edits or rejections" : "edits and rejections not yet learned from"),
     ])}
@@ -252,6 +258,8 @@ view("automations", {
     event: { label: "Event automation (VOTE)", sel: true, covers: ["steps", "skills / knowledge / guidelines", "connectors", "permissions", "capabilities", "health", "cases"], render: () => page("release-vote") },
     learning: { label: "Learning: what it learned from your decisions", sel: true, tall: true, covers: ["GET /automations/:id/learning", "approved-as-written rate with its count", "proposal history", "Revert (POST /proposals/:id/revert)"], render: () => page("release-vote") },
     "learning-paused": { label: "Learning paused after two rejected proposals", sel: true, tall: true, covers: ["Propose again (POST /automations/:id/learn)"], render: () => page("release-vote", { learning: "paused" }) },
+    "learning-measuring": { label: "Learning: a rule is being measured", sel: true, tall: true, covers: ["decisions on drafts written since it was accepted", "no new rule while one is measured"], render: () => page("release-vote", { learning: "measuring" }) },
+    "learning-worse": { label: "Learning: a rule made drafts worse", sel: true, tall: true, covers: ["by a clear margin over 5 decisions", "notified once", "Revert suggested, nothing changed"], render: () => page("release-vote", { learning: "worse" }) },
     "learning-new": { label: "Learning: not enough decisions yet", sel: true, tall: true, covers: ["needs 10 decisions", "evidence count"], render: () => page("release-vote", { learning: "new" }) },
     confinement: { label: "What Claude may do, expanded", sel: true, covers: ["allow / deny rules", "add_dirs"], render: () => page("release-vote", { confinement: true }) },
     events: { label: "Recent events, run on a skipped one", sel: true, covers: ["GET /automations/:id/events", "POST …/events/:eid/run", "connector hosts warning"], render: () => page("release-vote", { events: true }) },
