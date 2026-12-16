@@ -41,7 +41,7 @@ before anything relies on it.
 
 ## Five ideas
 
-### 1. Action contracts (#1)
+### 1. Action contracts (#1, done)
 
 A declarative `contract:` on each action in `actions.yaml`:
 
@@ -97,7 +97,7 @@ never `auto`, and they are labelled as shadow drafts.
 Plugs into `fake_agent.rs`, `runner.rs`, the CLI, and a "Shadow" pill on the
 automation.
 
-### 4. Learning from the owner's decisions (#4)
+### 4. Learning from the owner's decisions (#4, the first slice of #14)
 
 Every edit the owner makes to a draft before approving it, and every rejection
 reason, is a signal. Hangar collects them per automation. After a few, it
@@ -121,6 +121,29 @@ Runs already record `cost_usd` and tokens. The plan:
 
 Plugs into `runner.rs` (preflight), `overview.rs` and a settings field.
 
+## Two more ideas (agreed 2026-12-16)
+
+### Analyse: self-healing and self-evolving definitions (#14)
+
+One loop for every kind of definition: **observe → diagnose → propose → verify → approve → apply → measure**.
+
+- **Signals:** what is already recorded (runs, failures, refused commands, draft edits, rejections, priority and owner changes, cost, stalled cases), as one typed stream.
+- **Characterization:** each kind of definition has a profile of **facets** (the parts that can change). Each facet names the evidence that speaks to it, the changes allowed, a risk class (wording, schedule, security) and a metric for "better". That is what tunes the analysis per element.
+- **Proposals:** a model proposes one patch per facet. Hangar validates it: only that facet's path, an allowed change type, risk taken from the facet, and **security facets can only tighten**.
+- **Verify:** proposals are checked by evals (#3) or shadow runs.
+- **Apply:** you approve in the Inbox, then the existing atomic edit applies it.
+- **Measure:** if the metric gets worse, Hangar proposes a revert.
+
+Self-healing is the fast path, triggered by failures, and deterministic where possible (one-click grants, refresh). Self-evolving is the slow path, from your accumulated preferences.
+
+### Knowledge as an incremental, versioned graph (#15)
+
+- **Packs become graphs:** sources → documents → sections and chunks → entities and derived facts.
+- **Stable keys and content hashes:** every node has a stable key, a content hash and its own history.
+- **Change feeds:** source adapters use each source's own history (git commits, Google Drive revisions, Confluence page versions, GitHub compare, ETags), so a refresh touches only what changed.
+- **Derived facts** (summaries, known issues) record their inputs' hashes and are recomputed only where an input changed.
+- **Lookup:** runs look knowledge up through a read-only Hangar tool (search, a node, its neighbours, what changed since a version) instead of reading whole folders, and follow-ups evaluate only the delta.
+
 ## Five splits
 
 ### 1. A confinement crate (#6)
@@ -137,7 +160,7 @@ It depends on `core` only, never on the store. It is small enough to review
 line by line, and it has its own rule: every guarantee it makes has a probe and
 a test. Orchestration (runs, cases, drafts, triggers) stays in the engine.
 
-### 2. Decide vs. do in deliveries (#7)
+### 2. Decide vs. do in deliveries (#7, done)
 
 Today the delivery agent searches for the thread itself, reading outside text,
 and the approver then pins what it sends.
