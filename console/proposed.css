@@ -1,4 +1,0 @@
-/* #4: a proposed rule and the edits behind it, as removed (−) and added (+) lines. */
-.ev-diff { font: var(--fs-sm)/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-.ev-diff .del { color: var(--bad); }
-.ev-diff .add { color: var(--ok); }
