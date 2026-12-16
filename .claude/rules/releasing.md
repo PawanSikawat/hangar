@@ -2,7 +2,7 @@
 
 > Reference file, read on demand. **Read when:** cutting a release, changing CI or the release workflow, `install.sh`, or `hangar test`. The owner-facing steps are in `docs/releasing.md`.
 
-- `ci.yml` runs on pushes to `main` and on pull requests: fmt, clippy, tests (job `rust`), and a release build plus `scripts/ui-walk.mjs` in headless Chrome (job `ui`, screenshots kept as an artifact).
+- `ci.yml` runs on pushes to `main` and on pull requests: fmt, clippy, tests (job `rust`), and a release build plus `scripts/ui-walk.mjs` in headless Chrome and `scripts/scenarios.mjs` (job `ui`, screenshots kept as an artifact).
 - `release.yml` runs on a `v*` tag: the tag must equal `version` in the root `Cargo.toml`; it builds `aarch64-apple-darwin`, `x86_64-apple-darwin` (cross-built on Apple silicon, not smoke-tested) and `x86_64-unknown-linux-gnu`; smoke-tests native binaries with `hangar --version` and `hangar test --no-serve`; publishes `hangar-<target>.tar.gz`, its `.sha256`, and `install.sh`.
 - Asset names carry no version, so `releases/latest/download/hangar-<target>.tar.gz` always works.
 - The repository is private: downloads need `gh` signed in with access. `install.sh` uses `gh` when it can and falls back to curl (public repos only).

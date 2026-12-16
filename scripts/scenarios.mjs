@@ -1,0 +1,445 @@
+#!/usr/bin/env node
+// End-to-end scenarios: the release binary driven the way a person (and the
+// AI tools) drive it, each against its own throwaway home, never ~/Hangar.
+//
+//   cargo build --release && node scripts/scenarios.mjs            # 1-9: offline and free
+//   node scripts/scenarios.mjs 4 8                                  # only some
+//   HANGAR_SCENARIO_MAIL=you@example.org node scripts/scenarios.mjs 10
+//
+// 1-9 use the demo's fake AI tools. 10 is real: Claude Code, the Gmail
+// connector of your Claude account, Hangar's approver and the read-back. It
+// sends one email to HANGAR_SCENARIO_MAIL (your own address) and is skipped
+// without it. Options: --bin <hangar> (default target/release/hangar),
+// --port <first port> (default 7891; uses five).
+import { spawn, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, appendFileSync, existsSync, readdirSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const argv = process.argv.slice(2);
+const opt = (name, fallback) => { const i = argv.indexOf(name); if (i < 0) return fallback; const v = argv[i + 1]; argv.splice(i, 2); return v; };
+const HANGAR = resolve(opt("--bin", join(dirname(fileURLToPath(import.meta.url)), "..", "target", "release", "hangar")));
+const PORT = Number(opt("--port", "7891"));
+const ROOT = mkdtempSync(join(tmpdir(), "hangar-scenarios-"));
+const PERSONAL = process.env.HANGAR_SCENARIO_MAIL || "";
+const only = argv.map(Number);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const results = [];
+let current = null;
+function check(ok, what, detail = "") {
+  current.checks.push({ ok: !!ok, what, detail: ok ? "" : String(detail).slice(0, 400) });
+}
+async function scenario(n, name, fn, { skip = "" } = {}) {
+  if (only.length && !only.includes(n)) return;
+  if (skip) { console.log(`- S${n} ${name}: skipped (${skip})`); return; }
+  current = { n, name, checks: [], error: null };
+  const t = Date.now();
+  try { await fn(); } catch (e) { current.error = e.stack || String(e); }
+  current.secs = ((Date.now() - t) / 1000).toFixed(1);
+  results.push(current);
+  const bad = current.checks.filter((c) => !c.ok).length + (current.error ? 1 : 0);
+  console.log(`${bad ? "✗" : "✓"} S${n} ${name} (${current.checks.length} checks, ${current.secs}s)`);
+  for (const c of current.checks.filter((c) => !c.ok)) console.log(`    ✗ ${c.what}: ${c.detail}`);
+  if (current.error) console.log(`    ✗ error: ${current.error.split("\n").slice(0, 3).join(" | ")}`);
+}
+
+function cli(args, home, opts = {}) {
+  const r = spawnSync(HANGAR, home ? ["--home", home, ...args] : args, { encoding: "utf8", timeout: opts.timeout || 120000, input: opts.input });
+  return { code: r.status, out: (r.stdout || "") + (r.stderr || ""), stdout: r.stdout || "" };
+}
+function fresh(name) {
+  const d = join(ROOT, name);
+  rmSync(d, { recursive: true, force: true });
+  return d;
+}
+
+class Server {
+  constructor(args, port) { this.args = args; this.port = port; this.base = `http://127.0.0.1:${port}`; this.log = ""; }
+  async start() {
+    this.p = spawn(HANGAR, this.args, { stdio: ["ignore", "pipe", "pipe"] });
+    this.p.stdout.on("data", (d) => (this.log += d));
+    this.p.stderr.on("data", (d) => (this.log += d));
+    for (let i = 0; i < 120; i++) {
+      try { if ((await fetch(`${this.base}/api/meta`)).ok) return this; } catch {}
+      await sleep(250);
+    }
+    throw new Error(`server on ${this.port} did not start: ${this.log.slice(-500)}`);
+  }
+  async api(method, path, body) {
+    const r = await fetch(`${this.base}/api${path}`, { method, headers: { "content-type": "application/json", "x-hangar": "1" }, body: body ? JSON.stringify(body) : undefined });
+    const text = await r.text();
+    let json; try { json = JSON.parse(text); } catch { json = text; }
+    return { status: r.status, json };
+  }
+  async get(path) { return (await this.api("GET", path)).json; }
+  async until(fn, ms = 20000, what = "condition") {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { const v = await fn(); if (v) return v; await sleep(250); }
+    throw new Error(`timed out waiting for ${what}`);
+  }
+  kill(signal = "SIGTERM") { try { this.p.kill(signal); } catch {} return new Promise((r) => this.p.once("exit", r)); }
+}
+async function runDone(s, id, ms = 30000) {
+  return s.until(async () => { const r = (await s.get(`/runs/${id}`)); const run = r.run || r; return ["succeeded", "failed", "blocked", "cancelled", "partial"].includes(run.status) && run; }, ms, `run ${id} to finish`);
+}
+const draftsBy = async (s, re, status) => (await s.get(`/drafts?limit=500${status ? `&status=${status}` : ""}`)).filter((d) => re.test(d.subject || ""));
+
+// ---------------------------------------------------------------------------------------------
+
+await scenario(1, "CLI: init, check, catalog, docs, a foreground run", async () => {
+  const home = fresh("s1");
+  const init = cli(["init"], home);
+  check(init.code === 0, "init exits 0", init.out);
+  check(existsSync(join(home, "automations/example-script/automation.yaml")), "the starter is written");
+  const again = cli(["init"], home);
+  check(again.code === 0, "a second init keeps existing files", again.out);
+  const chk = cli(["check"], home);
+  check(!/Problems:/.test(chk.out), "the starter's definitions have no problems", chk.out.slice(0, 600));
+  const fails = chk.out.split("\n").filter((l) => /^\s+✗/.test(l));
+  check(fails.every((l) => /✗ Claude Code:/.test(l)), "its only failure, if any, is Claude Code not yet verified (or installed)", fails.join(" | "));
+  const cat = cli(["catalog", "--json"], home);
+  let parsed = null; try { parsed = JSON.parse(cat.stdout); } catch {}
+  check(parsed && JSON.stringify(parsed).includes("example-script"), "catalog --json lists the example automation", cat.out.slice(0, 300));
+  const docs = cli(["docs"], null);
+  check(docs.code === 0 && /automation/.test(docs.out), "docs lists its topics", docs.out.slice(0, 200));
+  const actions = cli(["docs", "actions"], null);
+  check(/verify:/.test(actions.out) && /html:/.test(actions.out) && /undo_secs/.test(actions.out), "docs describe agent actions (verify, html, undo_secs)", actions.out.slice(0, 200));
+  const run = cli(["run", "example-script"], home, { timeout: 60000 });
+  check(run.code === 0 && /in order|Everything/i.test(run.out), "a foreground run of the example script succeeds", run.out.slice(-400));
+  check(readdirSync(join(home, "runs")).length >= 1, "the run is recorded under runs/");
+});
+
+await scenario(2, "Definitions: broken and unsafe ones are refused or flagged", async () => {
+  const home = fresh("s2");
+  cli(["init"], home);
+  appendFileSync(join(home, "actions.yaml"), `
+no-tools:
+  name: No tools
+  type: agent
+  connector: gmail
+same-tool:
+  name: Same tool
+  type: agent
+  connector: gmail
+  send: mcp__claude_ai_Gmail__reply
+  verify: mcp__claude_ai_Gmail__reply
+unknown-tool:
+  name: Unknown tool
+  type: agent
+  connector: gmail
+  send: mcp__claude_ai_Gmail__not_a_tool
+`);
+  const conn = readFileSync(join(home, "connectors.yaml"), "utf8").replace('read: ["Bash(gh pr view *)"', 'read: ["Bash(gh api -X GET *)", "Bash(gh pr view *)"');
+  writeFileSync(join(home, "connectors.yaml"), conn);
+  mkdirSync(join(home, "automations/unsafe"), { recursive: true });
+  writeFileSync(join(home, "automations/unsafe/automation.yaml"), `name: Unsafe
+trigger: { type: manual }
+lifecycle: single
+capabilities:
+  paths: { ${home}/automations: write }
+`);
+  mkdirSync(join(home, "automations/reads-gh"), { recursive: true });
+  writeFileSync(join(home, "automations/reads-gh/automation.yaml"), `name: Reads gh
+trigger: { type: manual }
+lifecycle: single
+capabilities:
+  connectors: { github: read }
+`);
+  const chk = cli(["check"], home);
+  check(chk.code !== 0, "check fails", chk.out.slice(-300));
+  check(/needs `send`, `draft` or both/.test(chk.out), "an agent action with neither send nor draft", chk.out.slice(0, 1500));
+  check(/`verify` must be a read-only tool/.test(chk.out), "verify must not be the send tool", chk.out.slice(0, 1500));
+  check(/not_a_tool/.test(chk.out), "a tool the connector does not own", chk.out.slice(0, 1500));
+  check(/is inside this Hangar home, where an agent may only read/.test(chk.out), "a write grant inside the home is refused", chk.out.slice(0, 2000));
+  check(/can also send POST|gh api/.test(chk.out), "gh api in a read level is flagged", chk.out.slice(0, 2500));
+  const run = cli(["run", "unsafe"], home, { timeout: 30000 });
+  check(run.code !== 0, "an automation with a definition problem does not run", run.out.slice(-300));
+});
+
+await scenario(3, "Server guard: loopback only, X-Hangar on every change", async () => {
+  const home = fresh("s3");
+  cli(["init"], home);
+  const s = await new Server(["--home", home, "serve", "--listen", `127.0.0.1:${PORT}`], PORT).start();
+  try {
+    check((await fetch(`${s.base}/api/meta`)).ok, "GET works");
+    const noHeader = await fetch(`${s.base}/api/reload`, { method: "POST" });
+    check(noHeader.status >= 400 && noHeader.status < 500, "POST without X-Hangar is refused", noHeader.status);
+    const withHeader = await fetch(`${s.base}/api/reload`, { method: "POST", headers: { "x-hangar": "1" } });
+    check(withHeader.ok, "POST with X-Hangar works", withHeader.status);
+    const evil = spawnSync("curl", ["-s", "-o", "/dev/null", "-w", "%{http_code}", "-H", "Host: evil.example", `${s.base}/api/meta`], { encoding: "utf8" });
+    check(/^4/.test(evil.stdout), "a non-loopback Host header is refused (DNS rebinding)", evil.stdout);
+    const ui = await fetch(`${s.base}/`);
+    check(ui.ok && /<html/i.test(await ui.text()), "the UI is served");
+  } finally { await s.kill(); }
+});
+
+await scenario(4, "Approver: speaks MCP, approves only the approved text, once", async () => {
+  const dir = fresh("s4");
+  mkdirSync(dir, { recursive: true });
+  const body = "+1, see https://github.com/x/y/issues/1\n\nSam";
+  const html = '<div dir="auto">+1, see https://github.com/x/y/issues/1<br><br>Sam</div>';
+  writeFileSync(join(dir, "expect.json"), JSON.stringify({ tool: "mcp__g__reply", body, find: ["mcp__g__search"], html: { field: "htmlBody", value: html } }));
+  const p = spawn(HANGAR, ["approve-mcp", join(dir, "expect.json"), join(dir, "approvals.jsonl")], { stdio: ["pipe", "pipe", "pipe"] });
+  let buf = ""; const waiting = new Map();
+  p.stdout.on("data", (d) => { buf += d; let i; while ((i = buf.indexOf("\n")) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); try { const m = JSON.parse(line); waiting.get(m.id)?.(m); } catch {} } });
+  let id = 0;
+  const rpc = (method, params) => new Promise((res, rej) => { const n = ++id; waiting.set(n, res); p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: n, method, params }) + "\n"); setTimeout(() => rej(new Error(`no answer to ${method}`)), 5000); });
+  const ask = async (tool_name, input) => JSON.parse((await rpc("tools/call", { name: "approve", arguments: { tool_name, input } })).result.content[0].text);
+  try {
+    const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } });
+    check(init.result?.serverInfo?.name === "hangar_approver", "initialize answers as hangar_approver", JSON.stringify(init));
+    p.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+    const tools = await rpc("tools/list", {});
+    check(tools.result?.tools?.[0]?.name === "approve", "tools/list offers approve");
+    check((await ask("mcp__g__search", { q: "x" })).behavior === "allow", "a find tool is allowed");
+    check((await ask("mcp__g__send_message", { htmlBody: html })).behavior === "deny", "another send tool is denied");
+    check((await ask("mcp__g__reply", { messageId: "m", htmlBody: html.replace("issues/1", "issues/2") })).behavior === "deny", "a changed link is denied");
+    check((await ask("mcp__g__reply", { messageId: "m", htmlBody: html, attachments: [{ content: "eA==" }] })).behavior === "deny", "attachments are denied");
+    check((await ask("mcp__g__reply", { messageId: "m", htmlBody: html, body: "x".repeat(300) })).behavior === "deny", "a stray long plain body is denied");
+    const ok = await ask("mcp__g__reply", { messageId: "m", to: ["dev@example.org"], htmlBody: html });
+    check(ok.behavior === "allow" && ok.updatedInput?.htmlBody === html, "the approved HTML is allowed, input unchanged", JSON.stringify(ok));
+    check((await ask("mcp__g__reply", { messageId: "m", htmlBody: html })).behavior === "deny", "a second send is denied");
+    const log = readFileSync(join(dir, "approvals.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    check(log.length === 7 && log.filter((l) => l.allowed).length === 2, "every question is logged (2 allowed: find + send)", JSON.stringify(log.map((l) => l.allowed)));
+  } finally { p.kill(); }
+});
+
+// One demo home for S5, S6 and S8 (the fake claude answers offline).
+const demoDir = fresh("demo");
+const needDemo = !only.length || only.some((n) => [5, 6, 8].includes(n));
+const demo = needDemo && await new Server(["test", "--dir", demoDir, "--listen", `127.0.0.1:${PORT + 1}`, "--no-open"], PORT + 1).start();
+if (demo) await demo.until(async () => (await demo.get("/runs?limit=50")).every?.((r) => !["queued", "running"].includes(r.status)) ?? true, 60000, "the demo's seed runs").catch(() => {});
+
+await scenario(5, "Runs: start, overview, items, cancel a hanging run", async () => {
+  const s = demo;
+  const items0 = (await s.get("/items?limit=1000")).length;
+  const start = await s.api("POST", "/automations/example-script/runs", { inputs: { topic: "scenarios" } });
+  check(start.status === 200, "a manual run starts", JSON.stringify(start.json).slice(0, 200));
+  const run = await runDone(s, start.json.id);
+  check(run.status === "succeeded", "it succeeds", run.status);
+  check(/scenarios/.test(run.summary || ""), "its summary uses the input", run.summary);
+  const ov = await s.api("GET", `/runs/${start.json.id}/overview`);
+  check(ov.status === 200, "the run overview answers", ov.status);
+  const items1 = (await s.get("/items?limit=1000")).length;
+  check(items1 >= items0 + 2, "its action items are saved", `${items0} → ${items1}`);
+  appendFileSync(join(demoDir, "events/release-vote.jsonl"), JSON.stringify({ id: "s5-hang", case: "s5", title: "[VOTE] Release Lumen 3.2.0 from 3.2.0rc2", url: "https://lists.example.org/thread/s5" }) + "\n");
+  await s.api("POST", "/automations/release-vote/poll");
+  const hang = { json: await s.until(async () => (await s.get("/runs?limit=100")).find((r) => /3\.2\.0rc2/.test(r.title || "") && r.status === "running"), 20000, "the hanging run to be running") };
+  check(!!hang.json.id, "a run that hangs is running");
+  const cancel = await s.api("POST", `/runs/${hang.json.id}/cancel`);
+  check(cancel.status === 200, "cancel answers", cancel.status);
+  const done = await runDone(s, hang.json.id, 15000);
+  check(done.status === "cancelled", "the run is cancelled", done.status);
+  const again = await s.api("POST", `/runs/${hang.json.id}/cancel`);
+  check(again.status === 409, "cancelling a finished run is a conflict", again.status);
+});
+
+await scenario(6, "Events and cases: a new thread opens a case, [RESULT] closes it", async () => {
+  const s = demo;
+  const f = join(demoDir, "events/release-vote.jsonl");
+  const casesBefore = (await s.get("/cases")).length;
+  appendFileSync(f, JSON.stringify({ id: "s6-vote", case: "s6", title: "[VOTE] Release Lumen Scenario 9.9.9 from 9.9.9rc1", url: "https://lists.example.org/thread/s6-vote" }) + "\n");
+  check((await s.api("POST", "/automations/release-vote/poll")).status === 200, "Poll now answers");
+  const ev = await s.until(async () => (await s.get("/automations/release-vote/events")).find((e) => e.event_id === "s6-vote"), 20000, "the event to be seen");
+  check(!!ev, "the event is recorded");
+  const run = await s.until(async () => (await s.get("/runs?limit=100")).find((r) => /Scenario 9\.9\.9/.test(r.title || "")), 20000, "a run for the new thread");
+  check(!!run.case_id, "the run belongs to a case", JSON.stringify(run).slice(0, 200));
+  await runDone(s, run.id, 30000);
+  const cases = await s.get("/cases");
+  check(cases.length === casesBefore + 1, "one new case", `${casesBefore} → ${cases.length}`);
+  appendFileSync(f, JSON.stringify({ id: "s6-result", case: "s6", title: "[RESULT][VOTE] Release Lumen Scenario 9.9.9", url: "https://lists.example.org/thread/s6-result" }) + "\n");
+  await s.api("POST", "/automations/release-vote/poll");
+  const closed = await s.until(async () => { const c = (await s.get(`/cases/${run.case_id}`)); const cs = c.case || c; return cs.status === "closed" || cs.closed ? cs : null; }, 20000, "the case to close");
+  check(!!closed, "the [RESULT] message closes the case", JSON.stringify(closed).slice(0, 200));
+  const dup = (await s.get("/automations/release-vote/events")).filter((e) => e.event_id === "s6-vote").length;
+  check(dup === 1, "an event is seen once", dup);
+});
+
+await scenario(7, "Draft policies: auto, approve, never, and one pending version per message", async () => {
+  const home = fresh("s7");
+  cli(["init"], home);
+  mkdirSync(join(home, "automations/policies"), { recursive: true });
+  writeFileSync(join(home, "automations/policies/automation.yaml"), `name: Policies
+description: Proposes one draft per policy.
+trigger: { type: manual }
+executor: { type: command, command: [sh, ./run.sh] }
+lifecycle: single
+permissions:
+  default: approve
+  note-to-self: auto
+  github-comment: never
+`);
+  writeFileSync(join(home, "automations/policies/run.sh"), `#!/bin/sh
+cat > "$HANGAR_RUN_DIR/result.json" <<'JSON'
+{ "summary": "three drafts", "outcome": "ok",
+  "drafts": [
+    { "action": "note-to-self", "subject": "Auto note", "body": "auto" },
+    { "action": "reply-by-hand", "subject": "Ask me", "body": "approve" },
+    { "action": "github-comment", "target": "x/y#1", "subject": "Never", "body": "never" } ] }
+JSON
+`);
+  const s = await new Server(["--home", home, "serve", "--listen", `127.0.0.1:${PORT + 2}`], PORT + 2).start();
+  try {
+    const r1 = await s.api("POST", "/automations/policies/runs", {});
+    await runDone(s, r1.json.id);
+    const ds = await s.get("/drafts?limit=100");
+    const by = (subj) => ds.filter((d) => d.subject === subj);
+    check(by("Auto note")[0]?.status === "sent", "auto is carried out at once", by("Auto note")[0]?.status);
+    check(by("Ask me")[0]?.status === "pending", "approve waits in the Inbox", by("Ask me")[0]?.status);
+    check(by("Never")[0]?.status === "rejected", "never is rejected at once (the command never runs)", by("Never")[0]?.status);
+    const r2 = await s.api("POST", "/automations/policies/runs", {});
+    await runDone(s, r2.json.id);
+    const asks = (await s.get("/drafts?limit=100")).filter((d) => d.subject === "Ask me");
+    check(asks.filter((d) => d.status === "pending").length === 1 && asks.some((d) => d.status === "superseded"), "the older pending version is superseded", JSON.stringify(asks.map((d) => d.status)));
+    const pending = asks.find((d) => d.status === "pending");
+    const ap = await s.api("POST", `/drafts/${pending.id}/approve`, { body: "approved, edited" });
+    check(ap.status === 200 && ap.json.status === "sent" && ap.json.body === "approved, edited", "approving keeps the edit", JSON.stringify(ap.json).slice(0, 200));
+    check((await s.api("POST", `/drafts/${pending.id}/approve`, {})).status === 409, "a decided draft cannot be approved twice");
+    const audit = await s.get("/audit?subject=draft:");
+    check(Array.isArray(audit) && audit.some((a) => a.kind === "draft.approved" || a.action === "draft.approved" || JSON.stringify(a).includes("draft.approved")), "decisions are audited", JSON.stringify(audit).slice(0, 200));
+  } finally { await s.kill(); }
+});
+
+await scenario(8, "Agent delivery: undo, send now, refusal, back to inbox, by hand, draft, read-back", async () => {
+  const s = demo;
+  const disc = /^Re: \[DISCUSS\] Deprecate/;
+  const freshDiscuss = async () => {
+    const ev = (await s.get("/automations/lumen-discuss/events")).find((x) => /SubDAG/.test(x.title || ""));
+    const r = await s.api("POST", `/automations/lumen-discuss/events/${encodeURIComponent(ev.event_id)}/run`);
+    if (r.status !== 200) throw new Error(`re-run: ${r.status} ${JSON.stringify(r.json)}`);
+    return s.until(async () => (await draftsBy(s, disc, "pending"))[0], 20000, "a fresh reply draft");
+  };
+  let d = (await draftsBy(s, disc, "pending"))[0] || (await freshDiscuss());
+  check(d.action_kind === "agent" && d.can_send && d.can_draft && d.undo_secs === 5, "the reply is an agent draft that can send and draft", JSON.stringify(d).slice(0, 200));
+  // Send, then Undo.
+  let r = await s.api("POST", `/drafts/${d.id}/approve`, { mode: "send" });
+  check(r.json.status === "sending" && r.json.send_at, "Send waits in the undo window", r.json.status);
+  r = await s.api("POST", `/drafts/${d.id}/undo`);
+  check(r.json.status === "pending" && !r.json.decided_at, "Undo puts it back undecided", JSON.stringify(r.json).slice(0, 150));
+  await sleep(6000);
+  check((await s.get("/drafts?limit=500")).find((x) => x.id === d.id).status === "pending", "nothing went out after Undo");
+  // Send now.
+  await s.api("POST", `/drafts/${d.id}/approve`, { mode: "send" });
+  r = await s.api("POST", `/drafts/${d.id}/send-now`);
+  check(r.json.status === "sent" && /Sent through Gmail/.test(r.json.outcome) && !(r.json.changed || []).length, "Send now sends; the HTML read-back matches", JSON.stringify(r.json).slice(0, 250));
+  check((await s.api("POST", `/drafts/${d.id}/undo`)).status === 409, "too late to undo");
+  const attempts = readdirSync(join(demoDir, "state/deliveries", d.id));
+  const approvals = attempts.map((a) => join(demoDir, "state/deliveries", d.id, a, "approvals.jsonl")).filter(existsSync).flatMap((f) => readFileSync(f, "utf8").trim().split("\n").map((l) => JSON.parse(l)));
+  check(approvals.some((a) => a.allowed && a.input?.htmlBody?.startsWith('<div dir="auto">')), "the approver allowed Hangar's HTML", JSON.stringify(approvals).slice(0, 200));
+  // Refused by the approver → Back to Inbox → refused again → sent by hand.
+  d = await freshDiscuss();
+  r = await s.api("POST", `/drafts/${d.id}/approve`, { mode: "send", subject: `${d.subject} (refused)` });
+  r = await s.api("POST", `/drafts/${d.id}/send-now`);
+  check(r.json.status === "failed" && r.json.nothing_sent && /Hangar did not approve/.test(r.json.outcome), "a call that is not the approved text is refused, nothing sent", JSON.stringify(r.json).slice(0, 250));
+  check((await s.get("/overview")).inbox >= 1, "it waits in the Inbox count");
+  r = await s.api("POST", `/drafts/${d.id}/reopen`);
+  check(r.json.status === "pending", "Back to Inbox", r.json.status);
+  await s.api("POST", `/drafts/${d.id}/approve`, { mode: "send" });
+  r = await s.api("POST", `/drafts/${d.id}/send-now`);
+  check(r.json.status === "failed", "refused again (the edited subject stayed)", r.json.status);
+  r = await s.api("POST", `/drafts/${d.id}/sent-by-hand`);
+  check(r.json.status === "sent" && r.json.outcome === "Sent by hand.", "I sent it myself", JSON.stringify(r.json).slice(0, 150));
+  const openFix = (await s.get("/items?limit=1000")).filter((i) => i.run_id === d.run_id && /Outward action .* failed/.test(i.title) && i.status === "open");
+  check(openFix.length === 0, "the failure's action items are closed", openFix.length);
+  // Create draft.
+  d = await freshDiscuss();
+  r = await s.api("POST", `/drafts/${d.id}/approve`, { mode: "draft" });
+  check(r.json.status === "drafted" && /Draft created in Gmail/.test(r.json.outcome), "Create draft goes at once", JSON.stringify(r.json).slice(0, 150));
+  // The outbox changes the text: the read-back says so.
+  d = await freshDiscuss();
+  await s.api("POST", `/drafts/${d.id}/approve`, { mode: "send", subject: `${d.subject} (rewritten)`, body: `${d.body}\n\nThe PR: https://github.com/example/lumen/pull/4711` });
+  r = await s.api("POST", `/drafts/${d.id}/send-now`);
+  check(r.json.status === "sent" && r.json.changed?.length === 1 && /google\.com\/url/.test(r.json.changed[0].sent), "a changed link is reported", JSON.stringify(r.json.changed));
+  const changedItem = (await s.get("/items?limit=1000")).find((i) => i.run_id === d.run_id && /changed the sent text/.test(i.title));
+  check(changedItem && changedItem.priority === "recommended", "a recommended item asks about a correction", JSON.stringify(changedItem).slice(0, 150));
+  // A command action cannot draft.
+  const cmd = (await s.get("/drafts?status=pending&limit=100")).find((x) => x.action_kind === "command");
+  check(!!cmd, "a pending command draft exists to try");
+  if (cmd) { const st = (await s.api("POST", `/drafts/${cmd.id}/approve`, { mode: "draft" })).status; check(st >= 400 && st < 500, "a command action has no Create draft", st); check((await s.get("/drafts?limit=500")).find((x) => x.id === cmd.id).status === "pending", "and it stays pending"); }
+});
+
+if (demo) await demo.kill();
+
+await scenario(9, "Crash in the undo window: nothing is sent, the draft comes back", async () => {
+  const dir = fresh("s9");
+  let s = await new Server(["test", "--dir", dir, "--listen", `127.0.0.1:${PORT + 3}`, "--no-open"], PORT + 3).start();
+  const d = await s.until(async () => (await draftsBy(s, /^Re: \[DISCUSS\] Deprecate/, "pending"))[0], 30000, "the demo reply");
+  const r = await s.api("POST", `/drafts/${d.id}/approve`, { mode: "send" });
+  check(r.json.status === "sending", "Send starts the undo window", r.json.status);
+  await s.kill("SIGKILL");
+  await sleep(6500); // past the window: a naive timer would have sent by now
+  s = await new Server(["--home", dir, "serve", "--listen", `127.0.0.1:${PORT + 3}`], PORT + 3).start();
+  try {
+    const back = (await s.get("/drafts?limit=500")).find((x) => x.id === d.id);
+    check(back.status === "pending" && /stopped during the undo window/.test(back.outcome || ""), "pending again, with the reason", JSON.stringify(back).slice(0, 200));
+    check(!existsSync(join(dir, "state/deliveries", d.id)), "no delivery was attempted");
+    const r2 = await s.api("POST", `/drafts/${d.id}/approve`, { mode: "send" });
+    check(r2.json.status === "sending", "it can be sent again", r2.json.status);
+    const sent = await s.until(async () => { const x = (await s.get("/drafts?limit=500")).find((y) => y.id === d.id); return x.status === "sent" && x; }, 20000, "the send");
+    check(!!sent, "and it goes out after the window");
+  } finally { await s.kill(); }
+});
+
+await scenario(10, "Real end to end: Claude Code + Gmail + Hangar's approver + read-back (to HANGAR_SCENARIO_MAIL)", async () => {
+  // Outside any temp folder: Claude Code lets every run write to temp folders, so a home there fails Verify safety (as it should).
+  const home = join(homedir(), `.hangar-scenario-${process.pid}`);
+  rmSync(home, { recursive: true, force: true });
+  cli(["init"], home);
+  appendFileSync(join(home, "actions.yaml"), `
+own-mail:
+  name: Mail to my own address
+  type: agent
+  connector: gmail
+  send: mcp__claude_ai_Gmail__send_message
+  verify: mcp__claude_ai_Gmail__get_message
+  html: htmlBody
+  instructions: Send a new message to ["${PERSONAL}"] (no cc or bcc) with the Subject as given, includeSignature false.
+  undo_secs: 3
+`);
+  mkdirSync(join(home, "automations/mail-test"), { recursive: true });
+  writeFileSync(join(home, "automations/mail-test/automation.yaml"), `name: Mail test
+description: Drafts one test mail to your own address.
+trigger: { type: manual }
+executor: { type: command, command: [sh, ./run.sh] }
+lifecycle: single
+permissions: { default: approve }
+`);
+  writeFileSync(join(home, "automations/mail-test/run.sh"), `#!/bin/sh
+cat > "$HANGAR_RUN_DIR/result.json" <<'JSON'
+{ "summary": "one test mail", "outcome": "ok",
+  "drafts": [ { "action": "own-mail", "subject": "Hangar scenario 10 (end to end)", "body": "Scenario 10: drafted by an automation, approved in the Inbox, sent by Claude Code through Gmail, approved again by Hangar's approver, read back and compared.\\n\\nThis link must arrive as written: https://github.com/example/lumen/issues/4712\\n\\n- one line\\n- another line" } ] }
+JSON
+`);
+  const ver = cli(["verify", "claude"], home, { timeout: 300000 });
+  check(ver.code === 0, "Claude Code passes Verify safety in this home", ver.out.slice(-400));
+  const chk = cli(["check"], home);
+  check(!/Problems:/.test(chk.out), "the home's definitions have no problems", chk.out.slice(0, 500));
+  const s = await new Server(["--home", home, "serve", "--listen", `127.0.0.1:${PORT + 4}`], PORT + 4).start();
+  try {
+    const run = await s.api("POST", "/automations/mail-test/runs", {});
+    await runDone(s, run.json.id);
+    const d = (await s.get("/drafts?status=pending&limit=10")).find((x) => x.action === "own-mail");
+    check(d && d.can_send && !d.can_draft && d.undo_secs === 3, "the draft waits, Send only", JSON.stringify(d).slice(0, 200));
+    await s.api("POST", `/drafts/${d.id}/approve`, { mode: "send" });
+    const done = await s.until(async () => { const x = (await s.get("/drafts?limit=50")).find((y) => y.id === d.id); return ["sent", "failed"].includes(x.status) && x; }, 240000, "the real delivery");
+    check(done.status === "sent", "sent through Gmail", `${done.status}: ${done.outcome}`);
+    check(!(done.changed || []).length, "the read-back matches the approved text (links intact)", JSON.stringify(done.changed));
+    const att = readdirSync(join(home, "state/deliveries", d.id));
+    const log = readFileSync(join(home, "state/deliveries", d.id, att[0], "approvals.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const sendAsks = log.filter((l) => l.tool_name === "mcp__claude_ai_Gmail__send_message");
+    check(sendAsks.length >= 1 && sendAsks.every((l) => l.allowed) && sendAsks[0].input.to?.[0] === PERSONAL, "Hangar's approver allowed exactly one send, to that address", JSON.stringify(sendAsks).slice(0, 300));
+    const transcript = readFileSync(join(home, "state/deliveries", d.id, att[0], "transcript.jsonl"), "utf8");
+    const calls = (transcript.match(/"name":"mcp__claude_ai_Gmail__send_message"/g) || []).length;
+    check(calls === 1, "the transcript shows one send call", calls);
+    console.log(`    S10 outcome: ${done.outcome}`);
+  } finally { await s.kill(); rmSync(home, { recursive: true, force: true }); }
+}, { skip: PERSONAL ? "" : "set HANGAR_SCENARIO_MAIL to your own address to run it" });
+
+const failed = results.filter((r) => r.error || r.checks.some((c) => !c.ok));
+const total = results.reduce((n, r) => n + r.checks.length, 0);
+console.log(`\n${results.length - failed.length}/${results.length} scenarios passed, ${total} checks`);
+writeFileSync(join(ROOT, "results.json"), JSON.stringify(results, null, 2));
+console.log(`homes and results.json in ${ROOT}`);
+process.exit(failed.length ? 1 : 0);

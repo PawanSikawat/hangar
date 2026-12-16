@@ -117,8 +117,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 pre-commit install                      # secret, private-key and personal-info checks
 node scripts/ui-smoke.mjs --base http://127.0.0.1:7878 overview items runs   # JS errors + screenshots
 cargo build --release && node scripts/ui-walk.mjs --out /tmp/walk            # every screen, driven like a person
+node scripts/scenarios.mjs                                                    # end-to-end scenarios against throwaway homes
 ```
 
-`scripts/ui-walk.mjs` starts `hangar test` and walks through every screen with clicks and keys. It checks that shortcuts act on the right item and that edits land in the definition files, fails on any JavaScript error, and saves each screen in both themes (and 1000 px wide), named like the mockups on the `designs` branch. CI runs all of the above on every push; tagging `vX.Y.Z` publishes a release ([docs/releasing.md](docs/releasing.md)). Working rules for contributors and agents are in [CLAUDE.md](CLAUDE.md).
+`scripts/ui-walk.mjs` starts `hangar test` and walks through every screen with clicks and keys. It checks that shortcuts act on the right item and that edits land in the definition files, fails on any JavaScript error, and saves each screen in both themes (and 1000 px wide), named like the mockups on the `designs` branch. `scripts/scenarios.mjs` drives the release binary end to end against throwaway homes: the command line, definition checks, the server guard, the approver, runs, events and cases, draft policies, Inbox delivery and a crash during the undo window; with `HANGAR_SCENARIO_MAIL` set to your own address it also sends one real email through Claude Code and Gmail. CI runs all of the above on every push; tagging `vX.Y.Z` publishes a release ([docs/releasing.md](docs/releasing.md)). Working rules for contributors and agents are in [CLAUDE.md](CLAUDE.md).
 
 In debug builds the UI is served from `crates/server/ui/` on every request: edit, refresh, no rebuild.

@@ -58,6 +58,8 @@ jobs:
       - run: cargo build --release --locked -p hangar
       - name: Walk every screen
         run: CHROME="$(command -v google-chrome || command -v google-chrome-stable)" node scripts/ui-walk.mjs --out "$RUNNER_TEMP/walk"
+      - name: End-to-end scenarios (the real-mail one is skipped)
+        run: node scripts/scenarios.mjs
       - name: Keep the screenshots
         if: always()
         uses: actions/upload-artifact@v7

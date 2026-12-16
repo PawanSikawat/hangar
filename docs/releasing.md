@@ -6,6 +6,7 @@ Every push to `main` and every pull request runs `.github/workflows/ci.yml`:
 
 - **Format, lints, tests**: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`.
 - **UI walkthrough**: a release build, then `scripts/ui-walk.mjs` against `hangar test` in headless Chrome. The screenshots are kept as the `ui-walk-screens` artifact for two weeks.
+- **End-to-end scenarios**: `scripts/scenarios.mjs` on the same build (the real-mail scenario is skipped; it needs `HANGAR_SCENARIO_MAIL`).
 
 ## Cutting a release
 

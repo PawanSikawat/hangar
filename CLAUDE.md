@@ -52,6 +52,7 @@ Every UI design or change starts with mockups on the `designs` branch, before an
 ```sh
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 cargo build --release && node scripts/ui-walk.mjs --out /tmp/walk     # any UI or flow change
+node scripts/scenarios.mjs                                             # end to end: runs, events, drafts, delivery, guard, approver
 ```
 
 CI runs the same on every push (`.github/workflows/ci.yml`).
