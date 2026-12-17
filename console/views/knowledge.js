@@ -7,6 +7,7 @@ const SOURCES = {
   "lumen-repo": [["git", "~/lumen", true]],
   "rc-history": [["folder", "~/rc-checks", true], ["file", "~/rc-checks/NOTES.md", true]],
   "lumen-dev-list": [["url", "https://lists.example.org/list.html?dev@lumen.example.org", null]],
+  "release-docs": [["gdoc", "Google Doc demo-release-process · via gdrive", null], ["gdrive", "Drive folder demo-runbooks · via gdrive", null]],
 };
 
 /** #15: the pack's index: documents and sections, refreshed incrementally, with history. */
@@ -77,20 +78,22 @@ function page(sel, opts = {}) {
     meta([`trust ${p.trust}`, `${p.sources} source${p.sources > 1 ? "s" : ""}`, p.stale ? "stale" : "", `used by ${p.used.length}`, ...(p.tags || []).map((t) => `#${t}`)]), { on: p.id === sel, id: p.id }))
     : empty("No knowledge packs yet.", "", { icon: "layers" })}</div>`);
   if (!k) { detail(html`${head("Knowledge", [], LEDE)}${empty(packs.length ? "Select a knowledge pack" : "No knowledge packs yet", packs.length ? "" : "Add knowledge/<id>/knowledge.yaml naming its sources: git clones, folders or URLs.", { icon: "layers" })}`); return; }
-  const remoteRows = [["url", html`<span class="mono">https://lumen.example.org/docs/lumen/stable/administration-and-deployment/scheduler.html</span>`, opts.remote === "failed" ? html`<span class="bad">failed 08:00</span><div class="sub2">curl: (28) Operation timed out after 20000 ms</div>` : opts.remote === "waiting" ? html`<span class="warn">waiting</span><div class="sub2">waiting for Reindex: Hangar fetches a new or changed remote source only when you start it</div>` : html`<span class="ok">unchanged 08:00</span><div class="sub2">48211 bytes</div>`],
+  const remoteRows = !opts.remote ? [] : [["url", html`<span class="mono">https://lumen.example.org/docs/lumen/stable/administration-and-deployment/scheduler.html</span>`, opts.remote === "failed" ? html`<span class="bad">failed 08:00</span><div class="sub2">curl: (28) Operation timed out after 20000 ms</div>` : opts.remote === "waiting" ? html`<span class="warn">waiting</span><div class="sub2">waiting for Reindex: Hangar fetches a new or changed remote source only when you start it</div>` : html`<span class="ok">unchanged 08:00</span><div class="sub2">48211 bytes</div>`],
        ["github", html`<span class="mono">example/lumen · docs/lumen @ main</span>`, html`<span class="ok">changed 08:00</span><div class="sub2">412 files, 3 fetched, main at 60ace4c</div>`]];
   // #15 slice 3b: Google Docs and Drive folders through the owner's Drive connector, every call pinned by Hangar.
   const d = opts.drive;
   if (d) {
     remoteRows.push(
-      ["gdoc", html`<b>Lumen release process</b><div class="sub2 mono">1AbC…xyz · via gdrive</div>`,
-        d === "docfail" ? html`<span class="bad">failed 08:00</span><div class="sub2">the connector's answer was cut (over 400 KB): not indexed, the last version kept</div>`
+      ["gdoc", html`<b>Lumen release process</b><div class="sub2 mono">Google Doc demo-release-process · via gdrive</div>`,
+        d === "waiting" ? html`<span class="warn">waiting</span><div class="sub2">waiting for Reindex: Hangar fetches a new or changed remote source only when you start it</div>`
+          : d === "docfail" ? html`<span class="bad">failed 08:00</span><div class="sub2">the connector's answer was cut (over 400 KB): not indexed, the last version kept</div>`
           : d === "trashed" ? html`<span class="bad">removed 08:00</span><div class="sub2">the file is in Drive's trash: its text is no longer served</div>`
           : html`<span class="ok">unchanged 08:00</span><div class="sub2">edited 2026-12-14 · $0.01</div>`],
-      ["gdrive", html`<b>Release runbooks</b> ${tag("trust low")}<div class="sub2 mono">0BcD…uvw · via gdrive</div>`,
-        d === "removals" ? html`<span class="warn">waiting 08:00</span><div class="sub2">9 of 12 documents would be removed: nothing removed yet</div><div class="sub2">${btn("Reindex to confirm", { icon: "refresh", cls: "sm" })}</div>`
+      ["gdrive", html`<b>Release runbooks</b> ${tag("trust low")}<div class="sub2 mono">Drive folder demo-runbooks · via gdrive</div>`,
+        d === "waiting" ? html`<span class="warn">waiting</span><div class="sub2">waiting for Reindex: Hangar fetches a new or changed remote source only when you start it</div>`
+          : d === "removals" ? html`<span class="warn">waiting 08:00</span><div class="sub2">2 of 2 documents would be removed: nothing removed yet; click Reindex to confirm</div><div class="sub2">${btn("Reindex to confirm", { icon: "refresh", cls: "sm" })}</div>`
           : d === "refused" ? html`<span class="bad">failed 08:00</span><div class="sub2">“Rotation notes” asked for a call Hangar did not plan (<span class="mono">share_file</span>): refused before it ran; this document keeps its last version</div>`
-          : html`<span class="ok">changed 08:00</span><div class="sub2">12 documents, 2 read · skipped: 2 Sheets, 1 PDF · $0.04</div>`]);
+          : html`<span class="ok">changed 08:00</span><div class="sub2">2 documents, 2 read · skipped: 1 Sheets · $0.01</div>`]);
   }
   const remoteCard = opts.remote || d ? card({ icon: "refresh", title: "Remote sources", aside: "fetched by Hangar on Reindex and the pack's refresh", body: tbl(["Kind", "Where", "Last fetch"], remoteRows),
     note: html`Hangar fetches a new or changed remote source only when you click Reindex; then on the pack's refresh, never at startup. Pages: https only, never a private address, at most 2 MB, no redirects followed. GitHub folders are read with your GitHub login (gh), only the files that changed.${d ? " Google Docs and Drive folders are read through your Drive connector in Claude: Hangar allows only the exact reads it planned (one session per document), and refuses every other call before it runs. A Drive folder's documents are served at trust low: anyone who can add a file to it adds a document." : ""}` }) : "";
@@ -132,11 +135,12 @@ view("knowledge", {
     "pack-node-derived": { label: "A document with its derived summary", sel: true, tall: true, covers: ["GET /knowledge/:id/node (derived)"], render: () => page("lumen-repo", { node: true, derived: true }) },
     "pack-remote": { label: "Remote sources: a page and a GitHub folder, each with its last fetch", sel: true, tall: true, covers: ["url: hash only, pinned public address", "github: blob SHAs, only changed blobs fetched"], render: () => page("lumen-repo", { remote: "ok" }) },
     "pack-remote-waiting": { label: "A new remote source waits for Reindex", sel: true, tall: true, covers: ["the owner starts every remote source"], render: () => page("lumen-repo", { remote: "waiting" }) },
-    "pack-drive": { label: "Google Docs and a Drive folder, read through the connector", sel: true, tall: true, covers: ["titles, connector, cost", "skipped by kind", "trust low for folders"], render: () => page("lumen-repo", { remote: "ok", drive: "ok" }) },
-    "pack-drive-removals": { label: "A refresh that would remove most of a folder waits for Reindex", sel: true, tall: true, covers: ["nothing removed until the owner confirms"], render: () => page("lumen-repo", { remote: "ok", drive: "removals" }) },
-    "pack-drive-refused": { label: "A document asked for an unplanned call: refused before it ran", sel: true, tall: true, covers: ["one poisoned document fails only itself"], render: () => page("lumen-repo", { remote: "ok", drive: "refused" }) },
-    "pack-drive-docfail": { label: "A cut answer is never indexed as the whole document", sel: true, tall: true, covers: ["truncation fails the document"], render: () => page("lumen-repo", { remote: "ok", drive: "docfail" }) },
-    "pack-drive-trashed": { label: "A trashed Google Doc is removed", sel: true, tall: true, covers: ["confidentiality over keeping a copy"], render: () => page("lumen-repo", { remote: "ok", drive: "trashed" }) },
+    "pack-drive-waiting": { label: "New Drive sources wait for Reindex", sel: true, tall: true, covers: ["the owner starts every remote source"], render: () => page("release-docs", { drive: "waiting" }) },
+    "pack-drive": { label: "Google Docs and a Drive folder, read through the connector", sel: true, tall: true, covers: ["titles, connector, cost", "skipped by kind", "trust low for folders"], render: () => page("release-docs", { drive: "ok" }) },
+    "pack-drive-removals": { label: "A refresh that would remove most of a folder waits for Reindex", sel: true, tall: true, covers: ["nothing removed until the owner confirms"], render: () => page("release-docs", { drive: "removals" }) },
+    "pack-drive-refused": { label: "A document asked for an unplanned call: refused before it ran", sel: true, tall: true, covers: ["one poisoned document fails only itself"], render: () => page("release-docs", { drive: "refused" }) },
+    "pack-drive-docfail": { label: "A cut answer is never indexed as the whole document", sel: true, tall: true, covers: ["truncation fails the document"], render: () => page("release-docs", { drive: "docfail" }) },
+    "pack-drive-trashed": { label: "A trashed Google Doc is removed", sel: true, tall: true, covers: ["confidentiality over keeping a copy"], render: () => page("release-docs", { drive: "trashed" }) },
     "pack-remote-failed": { label: "A fetch that failed keeps the last index", sel: true, tall: true, covers: ["curl error named", "the last index kept"], render: () => page("lumen-repo", { remote: "failed" }) },
     "pack-indexing": { label: "Indexing", sel: true, covers: ["one job per pack"], render: () => page("lumen-repo", { indexing: true }) },
     "tag-add": { label: "Tagging a pack", sel: true, covers: ["knowledge.yaml tags", "PUT /knowledge/:id/tags"], render: () => page("rc-history", { tagEdit: "" }) },
