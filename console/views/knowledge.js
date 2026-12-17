@@ -1,4 +1,4 @@
-import { view, layout, top, html, alert, input, row, dhead, head, card, kv, grid, btn, empty, tbl, pill, tag, lnk, meta, checkRing, at, toasts, chip, diff, fold } from "../mock.js";
+import { view, layout, top, html, alert, input, row, dhead, head, card, kv, grid, btn, empty, tbl, pill, tag, lnk, meta, checkRing, at, toasts, chip, diff, fold, dialog, dialogActions } from "../mock.js";
 import { KNOWLEDGE } from "../data.js";
 import { tagBar, tagLine, withTags } from "../tags.js";
 
@@ -40,12 +40,31 @@ function searchCard(q = "", { none = false } = {}) {
   return card({ icon: "search", title: "Search this pack", body: html`<div class="pad">${input(q, { ph: "Words to find, as a run would look them up", icon: "search", type: "search" })}</div>
     ${q ? (hits.length ? tbl(["Section", "Where"], hits.map(([key, title, snip]) => [html`${lnk(title, "#")}<div class="sub2">${snip.replace(/<\/?b>/g, "")}</div>`, html`<span class="mono muted">${key}</span>`])) : html`<div class="empty-line">Nothing matches “${q}”.</div>`) : ""}` });
 }
-function nodeView() {
-  return html`
+function nodeView({ derived = false } = {}) {
+  return html`${derived ? card({ icon: "sparkle", title: "summary", aside: "derived at generation 42 · current", body: html`<div class="pad md"><p>Tuning the scheduler: <code>max_tis_per_query</code> sets how many task instances one loop examines; raising it helps large deployments at the cost of longer queries. <code>parsing_processes</code> sets parallel DAG parsing. Several schedulers can run for high availability.</p></div>`, note: "Written by the default AI tool from this document; runs read it as outside data, trust low." }) : ""}
     ${card({ icon: "book", title: "Fine-tuning your Scheduler performance", aside: html`<span class="mono">docs/lumen/administration-and-deployment/scheduler.rst</span>`,
       body: html`<div class="pad md"><p>What impacts scheduler's performance: the number of DAG files, their complexity, the scheduler's configuration …</p><p><code>max_tis_per_query</code> controls how many task instances the scheduler examines in one loop. Raising it can …</p></div>`,
       note: "As indexed at generation 42. Runs get it fenced as data from the pack, whatever its trust." })}
     ${card({ icon: "clock", title: "History", tag: 3, body: tbl(["Generation", "When", "Change"], [[html`42 <span class="mono muted">60ace4c</span> ${pill("current", "ok")}`, "2026-12-15 08:01", "changed"], [html`39 <span class="mono muted">4f77a10</span>`, "2026-12-13 08:00", "changed"], [html`31 <span class="mono muted">2c0d9e1</span>`, "2026-12-02 08:00", "added"]]) })}`;
+}
+
+/** #15 slice 2: derived values, one per document, recomputed only when its inputs changed. */
+function derivedCard(mode = "current") {
+  const rows = {
+    current: [["summary", "What a contributor must know from this document, in five lines.", "412 current · 3 stale · 0 waiting", "$0.38 of $1.00"]],
+    waiting: [["summary", "What a contributor must know from this document, in five lines.", "180 current · 232 waiting", html`<span class="warn">$1.00 of $1.00</span>`]],
+    none: [],
+  }[mode];
+  const right = btn("Derive now…", { icon: "sparkle", cls: "sm", kind: mode === "none" ? "" : "primary" });
+  return card({ icon: "sparkle", title: "Derived", aside: mode === "none" ? "not yet" : "made by the default AI tool from this pack", right,
+    body: html`${mode === "waiting" ? html`<div class="pad">${alert("Waiting for this month's budget.", "This pack's derivations spent their $1.00 this month (derive.max_usd_per_month). The other 232 documents get a value in January, or when you raise the cap.", "warn")}</div>` : ""}
+      ${rows.length ? tbl(["Name", "Prompt", "Values", "This month"], rows.map(([n, p, v, c]) => [html`<span class="mono">${n}</span>`, html`<span class="muted">${p}</span>`, v, c])) : html`<div class="empty-line">Nothing derived yet: Derive now shows what it would compute and cost first.</div>`}`,
+    note: "One value per document, recomputed only when that document, the prompt or the model changed. Runs read them fenced as outside data with trust low, whatever the pack's trust." });
+}
+function deriveConfirm() {
+  dialog("Derive summary for Lumen repository?", html`<p>The default AI tool (Claude Code, haiku) writes one value per document, with no tools: <b>415 documents</b> now (at most 200 here, <span class="mono">max_values</span>), <b>up to $0.62</b>.</p>
+    <ul class="plain"><li>Each document is sent fenced as data; the answer is plain text, at most 4 KB.</li><li>This pack may spend $1.00 a month on it; the home's caps apply too.</li><li>Later it runs on the pack's refresh schedule, for changed documents only.</li></ul>`,
+    dialogActions("Derive", { icon: "sparkle" }), { icon: "sparkle" });
 }
 
 function page(sel, opts = {}) {
@@ -65,7 +84,7 @@ function page(sel, opts = {}) {
     ${tagLine(k.tags || [], { editing: tagEdit, file: `knowledge/${k.id}/knowledge.yaml` })}
     ${k.error ? alert("The last refresh failed.", k.error, "warn") : ""}
     ${missing ? alert("A source is missing.", "Automations that link this pack fail their health check until it is back.", "bad") : ""}
-    ${opts.node ? nodeView() : html`${k.id === "lumen-repo" ? indexCard(opts) : ""}${opts.search !== undefined ? searchCard(opts.search, opts) : ""}${k.id === "lumen-repo" && !opts.indexing && !opts.refused ? changesCard() : ""}`}
+    ${opts.node ? nodeView(opts) : html`${k.id === "lumen-repo" ? indexCard(opts) : ""}${opts.search !== undefined ? searchCard(opts.search, opts) : ""}${k.id === "lumen-repo" && !opts.indexing && !opts.refused ? changesCard() : ""}${k.id === "lumen-repo" && opts.derived ? derivedCard(opts.derived) : ""}`}
     ${card({ icon: "folder", title: "Sources", body: tbl(["Kind", "Where", "Present"], sources), note: k.id === "lumen-repo" ? html`<span class="mono">access: both</span>: runs get the folder read-only and can look the index up. With <span class="mono">lookup</span> they get only the lookup, never the folder.` : "" })}
     ${card({ icon: "bot", title: "Used by", body: html`<div class="pad chipset">${k.used.map((a) => lnk(a, "#"))}</div>` })}
     ${opts.versions ? card({ icon: "layers", title: "Versions", aside: "the last 7; runs record the one they read", body: tbl(["Version", "Since", "Read by"], [[html`<span class="mono">60ace4c</span> ${pill("current", "ok")}`, "2026-12-15 08:00", "3 runs"], [html`<span class="mono">9b1e0d2</span>`, "2026-12-14 08:00", "1 run"], [html`<span class="mono">4f77a10</span>`, "2026-12-13 08:00", "—"]]) }) : ""}
@@ -90,6 +109,10 @@ view("knowledge", {
     "pack-node": { label: "One section: its text and history", sel: true, tall: true, covers: ["GET /knowledge/:id/nodes?key=", "versions kept"], render: () => page("lumen-repo", { node: true }) },
     "pack-skipped": { label: "A pack past its limits", sel: true, tall: true, covers: ["20,000 files / 64 MB", "skipped counted"], render: () => page("lumen-repo", { skipped: true }) },
     "pack-refused": { label: "A pack an automation may write is not indexed", sel: true, covers: ["writable check", "folder grant still works"], render: () => page("lumen-repo", { refused: true }) },
+    "pack-derived": { label: "Derived values: current, stale, this month's spend", sel: true, tall: true, covers: ["GET /knowledge/:id/derived", "per document, recomputed on input change"], render: () => page("lumen-repo", { derived: "current" }) },
+    "pack-derive-confirm": { label: "Derive now: what it computes and costs first", sel: true, tall: true, covers: ["POST /knowledge/:id/derive {dry_run}", "max_values, max_usd_per_month"], render: () => { page("lumen-repo", { derived: "none" }); deriveConfirm(); } },
+    "pack-derived-waiting": { label: "Derivations waiting for the month's budget", sel: true, tall: true, covers: ["waiting, never failed", "notified once"], render: () => page("lumen-repo", { derived: "waiting" }) },
+    "pack-node-derived": { label: "A document with its derived summary", sel: true, tall: true, covers: ["GET /knowledge/:id/node (derived)"], render: () => page("lumen-repo", { node: true, derived: true }) },
     "pack-indexing": { label: "Indexing", sel: true, covers: ["one job per pack"], render: () => page("lumen-repo", { indexing: true }) },
     "tag-add": { label: "Tagging a pack", sel: true, covers: ["knowledge.yaml tags", "PUT /knowledge/:id/tags"], render: () => page("rc-history", { tagEdit: "" }) },
   },
