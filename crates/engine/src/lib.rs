@@ -14,14 +14,14 @@
 //! | [`overview`] | the counts the overview and sidebar show |
 
 pub mod agents;
+// The confinement crate (#6), under its old paths so callers stay the same.
+pub use hangar_confine::{approver, confinement, executor, process, tools};
 pub mod analyse;
-pub mod approver;
 pub mod authority;
 pub mod budget;
 pub mod bus;
 pub mod cases;
 pub mod catalog;
-pub mod confinement;
 pub mod definitions;
 pub mod deliver;
 pub mod describe;
@@ -29,7 +29,6 @@ pub mod drafts;
 mod engine;
 pub mod error;
 pub mod evals;
-pub mod executor;
 pub mod health;
 pub mod hold;
 pub mod items;
@@ -38,12 +37,10 @@ pub mod knowledge;
 pub mod notify;
 pub mod overview;
 pub mod overview_run;
-pub mod process;
 pub mod profile;
 pub mod prompt;
 pub mod resolve;
 pub mod runner;
-pub mod tools;
 pub mod triggers;
 pub mod tripwire;
 pub mod tune;

@@ -230,17 +230,19 @@ Landed so far:
 
 ## Five splits
 
-### 1. A confinement crate (#6)
+### 1. A confinement crate (#6, done)
 
 Split the security-critical half of `hangar-engine` into `hangar-confine`:
 
 - `confinement.rs`
 - `executor/*`
 - `process.rs`
-- the Verify-safety probe
+- the Verify-safety probe (`probe.rs`)
 - `approver.rs`
+- `tools.rs` (Hangar-run tools and the MCP loop the knowledge lookup also uses)
 
-It depends on `core` only, never on the store. It is small enough to review
+Landed in `crates/confine`; the engine re-exports the modules under their old
+paths. It depends on `core` only, never on the store. It is small enough to review
 line by line, and it has its own rule: every guarantee it makes has a probe and
 a test. Orchestration (runs, cases, drafts, triggers) stays in the engine.
 

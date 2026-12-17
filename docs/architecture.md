@@ -5,12 +5,13 @@
 | Crate | Owns | Depends on |
 |---|---|---|
 | `hangar-core` | Definition specs and validation, the registry loader and link resolution, runtime record types, closure rules, the executor result contract | — |
-| `hangar-store` | Runtime records in SQLite: runs, cases, action items, drafts, the audit log, trigger and knowledge state | core |
-| `hangar-engine` | Behaviour: runs, executors, confinement, prompts, health checks, the scheduler, drafts and actions, items and triage, the change bus | core, store |
+| `hangar-confine` | Everything that confines a run, small enough to review line by line (#6): the tool-neutral grants and denials, each AI tool's executor, child processes, the delivery approver, Hangar-run tools and their MCP loop, Verify safety's probe | core |
+| `hangar-store` | Runtime records in SQLite: runs, cases, action items, drafts, the audit log, trigger and knowledge state; the knowledge index | core |
+| `hangar-engine` | Behaviour: runs, prompts, health checks, the scheduler, drafts and actions, items and triage, the change bus. It re-exports `hangar-confine`'s modules under its old paths (`hangar_engine::executor`, …) | core, confine, store |
 | `hangar-server` | The HTTP API, server-sent events, the embedded web UI, the localhost guard | core, store, engine |
 | `hangar` (cli) | `serve`, `init`, `check`, `run`, `test` (the offline demo, with a built-in fake `claude`), `docs` and `skills` (reference text and authoring skills built into the binary); the starter and demo homes | all |
 
-The dependency direction is strict: core is pure (no I/O apart from reading definitions), the store knows nothing of behaviour, the server only adapts HTTP to the engine. The CLI and the server are two front ends on the same `Engine`.
+The dependency direction is strict: core is pure (no I/O apart from reading definitions), the confinement crate never touches the store, the store knows nothing of behaviour, the server only adapts HTTP to the engine. The CLI and the server are two front ends on the same `Engine`.
 
 ## Data
 

@@ -1,7 +1,7 @@
 # CLAUDE.md
 
 Hangar is a local-first control plane for personal agentic automations: a Rust
-workspace (`core`, `store`, `engine`, `server`, `cli`) that runs automations
+workspace (`core`, `confine`, `store`, `engine`, `server`, `cli`) that runs automations
 defined as plain files in a home folder (`~/Hangar`), confines what each agent
 may touch, and turns runs into findings, action items and drafts that a person
 approves. The UI is vanilla ES modules embedded in the binary.
@@ -41,6 +41,7 @@ The 2026-12-16 review found that every serious hole was a guarantee assumed inst
 4. **One gate per outward call**, checked against what the owner saw: text, recipients, count.
 5. **Never run or load anything an agent can write** (a clone's git config, a workspace's `.claude/`, a shared temp folder).
 6. **Decisions are compare-and-set.** Never read-modify-write a status.
+7. **`crates/confine` is reviewed line by line.** It holds everything that confines a run (`hangar-confine`: grants, executors, processes, the approver, Hangar-run tools, Verify safety's probe) and depends on `hangar-core` only, never the store. A change there needs a probe line in Verify safety or a test for each guarantee it makes, and a `/code-review high` before it is committed.
 
 ## Code quality standard
 
@@ -89,5 +90,5 @@ When the owner states something fundamental about how Hangar should work or how 
 | the UI | the mockups on `designs`, `docs/design.md`, the walkthrough |
 | a CLI command | `README.md`, and `skills/` if a skill relies on it |
 | the release process or CI | `docs/releasing.md`, `.claude/rules/releasing.md` |
-| what a tool or the sandbox enforces | `.claude/rules/security.md` (dated fact), Verify safety (`agents.rs`), `docs/definitions.md` |
+| what a tool or the sandbox enforces | `.claude/rules/security.md` (dated fact), Verify safety's probe (`crates/confine/src/probe.rs`), `docs/definitions.md` |
 | a roadmap item (started, landed, dropped) | `docs/roadmap.md` |

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/store", "crates/engine", "crates/server", "crates/cli"]
+members = ["crates/core", "crates/confine", "crates/store", "crates/engine", "crates/server", "crates/cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,6 +21,7 @@ unwrap_used = "warn"
 
 [workspace.dependencies]
 hangar-core = { path = "crates/core" }
+hangar-confine = { path = "crates/confine" }
 hangar-store = { path = "crates/store" }
 hangar-engine = { path = "crates/engine" }
 hangar-server = { path = "crates/server" }

@@ -112,7 +112,7 @@ pub fn prepare(
     }
     let d = dir(home, run_id);
     let cwd = d.join("cwd");
-    hangar_store::private_dir(&cwd)?;
+    crate::private_dir(&cwd)?;
     let server = format!("hangar_tools_{}", &hangar_core::model::new_id()[..8]);
     let env_of = |names: &[String]| -> Vec<(String, String)> { parent_env.iter().filter(|(k, _)| names.contains(k)).cloned().collect() };
     let base: Vec<(String, String)> = ["PATH", "HOME", "USER", "LOGNAME", "LANG", "TZ"]
@@ -138,7 +138,9 @@ pub fn prepare(
     Ok(Some(ToolsServer { server, spec: path, tools: served.into_iter().map(|t| t.name).collect(), program, command: "tools-mcp" }))
 }
 
-pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Write a file only this user can read (0600). Also used for the engine's
+/// knowledge lookup spec (#15).
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
@@ -338,7 +340,9 @@ async fn serve_on(
 
 /// One MCP server over stdio lines: `initialize`, `tools/list` and
 /// `tools/call`; anything else gets an empty answer, a notification none.
-pub(crate) async fn serve_lines<L, C, F>(
+/// Hangar-run tools and the engine's knowledge lookup (#15) both serve
+/// through it.
+pub async fn serve_lines<L, C, F>(
     server: &str,
     input: impl tokio::io::AsyncRead + Unpin,
     mut out: impl tokio::io::AsyncWrite + Unpin,

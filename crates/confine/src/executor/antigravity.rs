@@ -6,7 +6,7 @@
 //! - It never gets a `command(…)` rule: those run commands *outside* the
 //!   sandbox. For the same reason Hangar refuses to run Antigravity while the
 //!   user's own `settings.json` has such rules (Antigravity cannot be told to
-//!   ignore them; see `crate::agents`).
+//!   ignore them; see `crate::probe`).
 //! - `toolPermission: proceed-in-sandbox` runs sandboxed commands without
 //!   asking; anything needing approval is soft-denied in headless mode.
 //! - `--mode accept-edits` pins the mode (unset, `agy -p` may run in `auto`,
@@ -168,7 +168,7 @@ impl Executor for AntigravityExecutor {
     async fn execute(&self, req: ExecRequest, cancel: CancellationToken, mut on_line: LineSink) -> Result<ExecOutput, ExecError> {
         let program = process::locate(Path::new(&req.binary))
             .ok_or_else(|| ExecError::Spawn(format!("`{}` was not found; install Antigravity", req.binary)))?;
-        if let Some(why) = crate::agents::antigravity_user_settings_problem() {
+        if let Some(why) = crate::probe::antigravity_user_settings_problem() {
             return Err(ExecError::Spawn(why));
         }
         let spec = process::Spec {

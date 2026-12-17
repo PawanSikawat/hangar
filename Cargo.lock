@@ -528,6 +528,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "hangar-confine"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "hangar-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "which",
+]
+
+[[package]]
 name = "hangar-core"
 version = "0.1.0"
 dependencies = [
@@ -551,6 +567,7 @@ dependencies = [
  "chrono",
  "cron",
  "futures",
+ "hangar-confine",
  "hangar-core",
  "hangar-store",
  "regex",
