@@ -564,13 +564,8 @@ impl Engine {
             };
             if stopped.is_none() {
                 // The rule checked must stay the rule proposed, on the file as it was.
-                let unchanged = self
-                    .inner
-                    .store
-                    .get_proposal(proposal_id)
-                    .await
-                    .is_ok_and(|p| p.status == hangar_core::analyse::ProposalStatus::Pending && p.rule == rule)
-                    && self.learned_hash(automation_id) == base;
+                let now = self.inner.store.get_proposal(proposal_id).await.ok();
+                let unchanged = check_still_holds(now.as_ref(), rule, &self.learned_hash(automation_id), base);
                 if !unchanged {
                     stopped = Some("the proposal or learned.md changed while it ran".into());
                 }
@@ -763,4 +758,44 @@ fn cost(results: &[EvalResult]) -> Option<f64> {
 #[allow(clippy::disallowed_methods)] // judged, never shown or prompted: `hangar_core::eval` only compares it
 fn outside_text(s: &hangar_core::outside::Outside<String>) -> String {
     s.inspect_unchecked().clone()
+}
+
+/// Whether a check of a proposed rule may go on: the proposal is still
+/// waiting, its rule is the one being checked, and `learned.md` is as it was
+/// when the check began.
+fn check_still_holds(proposal: Option<&hangar_core::analyse::Proposal>, rule: &str, hash_now: &str, base: &str) -> bool {
+    proposal.is_some_and(|p| p.status == hangar_core::analyse::ProposalStatus::Pending && p.rule == rule) && hash_now == base
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hangar_core::analyse::{Proposal, ProposalStatus, Risk};
+
+    #[test]
+    fn a_check_stops_when_the_rule_its_status_or_learned_md_changes() {
+        let p = Proposal {
+            id: "p".into(),
+            element: "automation:a".into(),
+            facet: "guideline.text".into(),
+            file: "f".into(),
+            rule: "Say what you checked first.".into(),
+            rationale: String::new(),
+            expected: String::new(),
+            evidence: vec![],
+            risk: Risk::Low,
+            status: ProposalStatus::Pending,
+            reason: None,
+            created_at: chrono::Utc::now(),
+            decided_at: None,
+            snooze_until: None,
+            accepted_at: None,
+        };
+        assert!(check_still_holds(Some(&p), "Say what you checked first.", "h", "h"));
+        assert!(!check_still_holds(Some(&p), "Say what you checked, then vote.", "h", "h"), "the rule was edited");
+        assert!(!check_still_holds(Some(&p), "Say what you checked first.", "h2", "h"), "learned.md changed");
+        let decided = Proposal { status: ProposalStatus::Rejected, ..p };
+        assert!(!check_still_holds(Some(&decided), "Say what you checked first.", "h", "h"), "decided meanwhile");
+        assert!(!check_still_holds(None, "x", "h", "h"), "gone");
+    }
 }

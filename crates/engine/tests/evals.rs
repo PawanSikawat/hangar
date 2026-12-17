@@ -510,10 +510,14 @@ async fn a_check_is_refused_when_an_accept_would_be_and_stops_when_the_rule_chan
     let other = proposal(e, "Keep the vote to five lines.").await;
     e.reject_proposal(&other, None).await.expect("rejected");
     assert!(matches!(e.check_proposal(&other, "me").await, Err(EngineError::Conflict(_))));
-    // The rule edited before the check gets to it: nothing runs.
+    // learned.md edited before the check gets to it: nothing runs. (Written
+    // synchronously, so it lands before the check's first await: an async
+    // rule edit raced the check under load. The rule-only case is pinned by
+    // `evals::tests::a_check_stops_when_the_rule_its_status_or_learned_md_changes`.)
     let p = proposal(e, "Say what you checked first.").await;
     e.reject_proposal(&dup, None).await.expect("out of the way");
     let set = e.check_proposal(&p, "me").await.expect("starts");
+    write(h.home.path(), "automations/vote/guidelines/learned.md", "# Learned\n\n- Name the checks first.\n");
     assert!(e.store().set_proposal_rule(&p, "Say what you checked, then vote.").await.expect("edited"));
     let set = finished(e, &set.id).await;
     assert_eq!(set.status, SetStatus::Stopped);
