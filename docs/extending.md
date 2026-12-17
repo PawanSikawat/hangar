@@ -42,6 +42,16 @@ A source Hangar fetches itself (no folder on disk) is a remote source: mark it i
 
 Add the type to `hangar_core::model`, a migration to `crates/store/src/schema.rs` (append only, never edit a shipped one), its module in the store, and its engine behaviour. Publish a change on the bus (`bus.publish(kind, id)`) so live views refresh.
 
+### A new facet Hangar can tune (#14)
+
+A facet is one part of a definition that Hangar may suggest changing from evidence.
+1. **Decide what changes.** One value or one key in one file is a **suggestion** (`hangar_core::tune::Suggestion`: schedule, reminder, model, contract rule, connector level). A rule written to `learned.md` is a **proposal** (`hangar_core::analyse::Proposal`: guideline rule, step rule).
+2. **Judge in core.** Put the judgement in a pure function in `hangar-core`, with no model unless the change is wording. Its tests show the thresholds and every refusal.
+3. **Gather evidence in the engine.** It comes only from the owner's own decisions or Hangar's records, never from text a run or an event wrote. Leave out eval runs, re-runs where they would be steered, tripped or flagged runs, and flagged cases.
+4. **Wire a suggestion into `crates/engine/src/tune.rs`.** Give it a facet id and, when it is not an automation, an element prefix (`action:<id>`). Add its branches to `rewrite_facet`, `value_in`, `words`, `no_longer`, the "what" labels of apply and undo, and `suggestion_file`. Change and Undo must write exactly one value, with the previewed hash.
+5. **Make security facets only tighten.** Check that the new value allows nothing the old one refused.
+6. **Do the rest of the surface:** the Inbox detail (`ui/suggest.js`, `ui/views/inbox.js`), a Learning card, `docs/definitions.md`, `.claude/rules/security.md`, the roadmap, the demo, an engine flow test, a walk state and a scenario.
+
 ### A new API route
 
 Add the handler to the module for its area under `crates/server/src/api/` and register it in `api/mod.rs`. Return `ApiResult<T>`; engine errors map to statuses (`NotFound` 404, `Invalid` 422, `Conflict` 409). Cover it in `crates/server/tests/api.rs`.

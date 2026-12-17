@@ -1143,3 +1143,13 @@ async fn grant_notes_through_the_api() {
     assert_eq!(v.as_array().map(Vec::len), Some(0), "too few runs: nothing to note");
     assert_eq!(a.send("GET", "/api/automations/nope/grants", None).await.0, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn step_hints_and_propose_through_the_api() {
+    let a = app();
+    assert_eq!(a.get("/api/automations/vote/steps").await.as_array().map(Vec::len), Some(0));
+    let (s, _) = a.send("POST", "/api/automations/vote/steps/propose", Some(json!({ "title": "Verify" }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "no re-runs with notes yet");
+    assert_eq!(a.send("POST", "/api/automations/vote/steps/propose", Some(json!({ "nope": 1 }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(a.send("GET", "/api/automations/nope/steps", None).await.0, StatusCode::NOT_FOUND);
+}

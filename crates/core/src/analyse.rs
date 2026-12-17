@@ -154,8 +154,29 @@ pub const LIFECYCLE_STALE: Facet = Facet {
 pub const EXECUTOR_MODEL: Facet =
     Facet { id: "executor.model", kind: "automation", signals: &[], risk: Risk::Medium, metric: "evals that pass, and cost per run" };
 
+/// A step's rule: a learned line for one step, from the owner's own re-runs
+/// of it with a note (#14 slice 12). Written to `learned.md` like a
+/// guideline rule, so it is checked, measured and reverted the same way.
+pub const AUTOMATION_STEPS: Facet = Facet {
+    id: "automation.steps",
+    kind: "automation",
+    signals: &[],
+    risk: Risk::Low,
+    metric: "drafts approved as written (re-runs of the step are shown, never judged)",
+};
+
 /// Every facet Hangar can evolve today.
-pub const FACETS: &[Facet] = &[GUIDELINE_TEXT, TRIGGER_SCHEDULE, LIFECYCLE_STALE, EXECUTOR_MODEL];
+pub const FACETS: &[Facet] = &[GUIDELINE_TEXT, TRIGGER_SCHEDULE, LIFECYCLE_STALE, EXECUTOR_MODEL, AUTOMATION_STEPS];
+
+/// The rule a step's proposal writes: Hangar's own prefix and the model's line.
+pub fn step_rule(title: &str, rule: &str) -> String {
+    format!("When doing “{}”: {}", title.split_whitespace().collect::<Vec<_>>().join(" "), rule.trim())
+}
+
+/// The step a step rule is for (its title, from Hangar's prefix).
+pub fn step_of(rule: &str) -> Option<&str> {
+    rule.strip_prefix("When doing “")?.split_once("”: ").map(|(t, _)| t)
+}
 
 /// The facet with this id.
 pub fn facet(id: &str) -> Option<&'static Facet> {

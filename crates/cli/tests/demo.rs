@@ -13,7 +13,7 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     let dir = t.path().join("demo");
     let out = Command::new(env!("CARGO_BIN_EXE_hangar")).args(["test", "--no-serve", "--dir"]).arg(&dir).output().expect("runs");
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("Seeded 25 runs"), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Seeded 28 runs"), "{}", String::from_utf8_lossy(&out.stdout));
 
     let engine = Engine::builder(&dir).build().expect("opens the demo home");
     let store = engine.store();

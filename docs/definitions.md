@@ -502,6 +502,13 @@ A `contract:` says what any draft for an action may contain and where it may go.
 
 It is checked four times: when a run proposes the draft (one that breaks it is **refused**, whatever the policy, so `auto` can only ever send what the contract allows), when you send it (your edits too: the draft stays pending and the error says which rule), just before the action runs (a contract tightened meanwhile still holds), and, for agent actions, on the outward call itself. Runs are told each offered action's rules. The Inbox shows the contract ticked against the text, and a refused draft under **Decided** with what broke. `must_contain` and `must_not_contain` guard against mistakes; they are not a security boundary. A contract that does not validate removes its action (its drafts are refused) and names the problem.
 
+**Steps you keep re-running (#14).** When you re-run a step (Re-run… with that step in focus and a note) from 2 or more different runs in 60 days, the automation's Learning card shows the step with your notes.
+- **Evidence:** only your re-runs and notes count. The agent's own step reports are shown only as counts, labelled as the agent's.
+- **Propose a rule for this step** (your click) asks the default AI tool, with no tools. It sees only the step as written in the file (a `{{profile.*}}` reference stays a reference) and your notes.
+- **The proposal:** Hangar writes the rule as `When doing “<step>”: …` and checks it like any learned rule. It waits in the Inbox, is written to the automation's `learned.md` only when you accept it, and can be checked with evals and reverted.
+- **Limits:** it shares the automation's other learning limits (one proposal waiting at a time, one rule measured at a time). It is measured like any learned rule, on your draft decisions. Re-runs of the step since are shown as a number, never judged. An edit at Accept keeps the `When doing “…”:` start.
+- **Skills:** a skill is never edited, since a skill serves every step and automation that uses it.
+
 **Grants its runs never used (#14).** An automation's Learning card shows what its runs were granted but never used.
 - **Evidence:** each Claude Code or Codex run records, when it ends, what it was granted and used.
   - A program counts as used when its name appears anywhere in a shell command.

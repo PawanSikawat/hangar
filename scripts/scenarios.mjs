@@ -737,6 +737,19 @@ await scenario(23, "Grants its runs never used: a connector level suggested lowe
   check((await s.api("POST", `/suggestions/${g.id}/undo`)).status === 200 && readFileSync(file, "utf8") === before, "undone exactly");
 });
 
+await scenario(24, "Steps you keep re-running: your own notes, a rule for the step only on your click, written only when you accept", async () => {
+  const s = demo;
+  const hints = await s.get("/automations/team-note/steps");
+  check(hints[0]?.title === "Write the note" && hints[0].runs === 3 && hints[0].notes.length === 3, "the step, from three of your re-runs", JSON.stringify(hints));
+  const p = await s.api("POST", "/automations/team-note/steps/propose", { title: "Write the note" });
+  check(p.status === 200 && p.json?.rule?.startsWith("When doing “Write the note”:") && p.json.facet === "automation.steps", "a rule for that step, as a proposal", JSON.stringify(p.json));
+  check((await s.api("POST", "/automations/team-note/steps/propose", { title: "Write the note" })).status === 409, "one at a time");
+  const learned = join(demoDir, "automations/team-note/guidelines/learned.md");
+  check(!existsSync(learned), "nothing written yet");
+  check((await s.api("POST", `/proposals/${p.json.id}/accept`, {})).status === 200 && readFileSync(learned, "utf8").includes("When doing “Write the note”"), "written to learned.md when you accept");
+  check((await s.api("POST", `/proposals/${p.json.id}/revert`)).status === 200 && !readFileSync(learned, "utf8").includes("Write the note"), "reverted exactly");
+});
+
 if (demo) await demo.kill();
 
 await scenario(9, "Crash in the undo window: nothing is sent, the draft comes back", async () => {

@@ -119,6 +119,21 @@ Slice 9, knowledge gaps (`hangar_engine::gaps`, `hangar_core::kgap`):
 - `check_gaps` searches the current index of the packs the automation still looks up. Only packs served above trust low can answer.
 - `dismiss_gap` needs the case count the owner saw. Marks are kept in `gap_marks`.
 
+Slice 10, a tighter action contract (`hangar_engine::contract_tune`, `hangar_core::contract_tune`):
+- Evidence is the action's drafts (`Store::action_drafts`) joined to the owner's decision signals.
+- `candidates` computes `links`, `max_chars`, `must_not_contain` and `only_for`, each checked with `ContractSpec::violations` against every kept draft.
+- A suggestion's element is `action:<id>`. `tune.rs` branches on it for file, view, stale check, rewrite and settle.
+- The edit is `tag_edit::set_nested_key` / `remove_nested_key` in `actions.yaml`.
+
+Slice 11, grants its runs never used (`hangar_engine::cap_tune`, `hangar_core::cap_tune`):
+- `finish` records `RunContext.usage` from the transcript once.
+- `judge` finds connector levels above what runs used (a suggestion, facet `capabilities.connectors.<id>`) and unused programs (notes only, `GET /automations/:id/grants`).
+- After a change, `after_run_grants` tells the owner once when a run was refused a tool it lost.
+
+Slice 12, steps you keep re-running (`hangar_engine::steps`):
+- `step_hints` reads the owner's re-runs with a step in focus and a note.
+- `propose_step` (the owner's click) asks the default AI tool through `ask_rule`, the call shared with slice 1. It saves a slice 1 proposal (facet `automation.steps`) whose rule Hangar prefixes with the step's title (`analyse::step_rule`).
+
 Slice 7 adds `executor.model` (`hangar_engine::modelcheck`). An owner-started eval set with `candidate_model` (migration 20) is never the latest set, the baseline or the on-change set. Each eval runs its control and candidate arms in alternating order, the candidate with `StartRun.model = "sonnet"`. `hangar_core::eval::judge_model` decides from Hangar's checks, `Run.stop` and costs, and a clean result stores a suggestion before the set is marked done. Apply and undo rewrite `model` inside `executor:`. `model_measure` and `check_model_measures` measure afterwards.
 
 Slice 6 adds the facet `lifecycle.stale_after_days`. Its only evidence is `reminder_feedback` (migration 19): one row per owner "Too early" click on a case reminder, written by `Store::record_too_early` in the same transaction that drops the item (compare-and-set on its status). `hangar_core::tune::judge_too_early` needs three distinct cases at the value now in the file, none flagged, and the engine skips held automations. The same suggestion, apply and undo path writes `stale_after_days` inside `lifecycle:`.

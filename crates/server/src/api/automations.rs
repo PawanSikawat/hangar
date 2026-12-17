@@ -184,6 +184,26 @@ pub async fn check_model(State(e): State<Engine>, Path(id): Path<String>) -> Api
     Ok(Json(e.check_model(&id, "me").await?))
 }
 
+/// Steps you keep re-running (#14 slice 12), with your notes.
+pub async fn steps(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Vec<hangar_engine::steps::StepHint>> {
+    Ok(Json(e.step_hints(&id).await?))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposeStep {
+    pub title: String,
+}
+
+/// On your click: a rule for one step, from your notes (a proposal in the Inbox).
+pub async fn propose_step(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    Json(b): Json<ProposeStep>,
+) -> ApiResult<Option<hangar_core::analyse::Proposal>> {
+    Ok(Json(e.propose_step(&id, &b.title).await?))
+}
+
 /// Programs its runs never used (#14 slice 11): notes only, never edited.
 pub async fn grant_notes(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Vec<hangar_core::cap_tune::Finding>> {
     Ok(Json(e.grant_notes(&id).await?))

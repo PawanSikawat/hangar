@@ -183,7 +183,7 @@ impl Engine {
     }
 
     /// The path of an automation's `learned.md`, or why Hangar may not write it.
-    fn learned_path(&self, automation_id: &str) -> Result<PathBuf> {
+    pub(crate) fn learned_path(&self, automation_id: &str) -> Result<PathBuf> {
         let reg = self.registry();
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         if a.spec.guidelines.iter().any(|g| g == LEARNED_ID) && !a.local_guidelines.contains_key(LEARNED_ID) {
@@ -320,6 +320,57 @@ impl Engine {
             &evidence,
             &rejected,
         );
+        let (rule, rationale, expected) = self.ask_rule(automation_id, prompt, SYSTEM).await?;
+        let ids: Vec<String> = evidence.iter().map(|s| s.id.clone()).collect();
+        if rule.trim().is_empty() {
+            // Nothing to learn from this evidence: never ask about it again.
+            self.inner.store.use_signals(&ids, Some("none")).await?;
+            self.audit("hangar", "proposal.none", el.to_string(), json!({ "evidence": ids.len() })).await;
+            return Ok(None);
+        }
+        let rule = match core::check_rule(&rule, &current) {
+            Ok(r) => r,
+            Err(why) => {
+                self.audit("hangar", "proposal.refused", el.to_string(), json!({ "why": why, "rule": core::cut(&rule, MAX_TEXT) })).await;
+                return Ok(None);
+            }
+        };
+        let p = Proposal {
+            id: new_id(),
+            element: el.to_string(),
+            facet: GUIDELINE_TEXT.id.into(),
+            file: self.layout().relative(&path),
+            rule,
+            rationale: core::cut(&rationale, MAX_TEXT),
+            expected: core::cut(&expected, MAX_TEXT),
+            evidence: ids.clone(),
+            risk: GUIDELINE_TEXT.risk,
+            status: ProposalStatus::Pending,
+            reason: None,
+            created_at: Utc::now(),
+            decided_at: None,
+            snooze_until: None,
+            accepted_at: None,
+        };
+        self.inner.store.save_proposal(p.clone()).await?;
+        self.inner.store.use_signals(&ids, Some(&p.id)).await?;
+        let _ = self.inner.store.use_signals(&rejected.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), Some(&p.id)).await;
+        self.audit(
+            "hangar",
+            "proposal.made",
+            format!("proposal:{}", p.id),
+            json!({ "element": p.element, "rule": p.rule, "evidence": ids.len() }),
+        )
+        .await;
+        self.notify(&format!("Proposed change: {}", r.automation.spec.name), &p.rule);
+        self.inner.bus.publish("proposal", Some(&p.id));
+        Ok(Some(p))
+    }
+
+    /// Ask the default AI tool, with no tools, for one rule: the rule (may be
+    /// empty), why, and what should change. Metered as an analysis.
+    pub(crate) async fn ask_rule(&self, automation_id: &str, prompt: String, system: &str) -> Result<(String, String, String)> {
+        let reg = self.registry();
         let agent = reg.settings.default_agent;
         if let Some(b) = self.agent_ready(agent).await.first() {
             return Err(EngineError::Invalid(format!("{}: {}", b.detail, b.remedy.clone().unwrap_or_default())));
@@ -332,7 +383,7 @@ impl Engine {
             workdir: dir.clone(),
             run_dir: dir.clone(),
             prompt,
-            system_prompt: SYSTEM.into(),
+            system_prompt: system.into(),
             grants: self.confined(Default::default()),
             schema: json!({ "type": "object", "required": ["rule", "rationale", "expected"], "additionalProperties": false, "properties": {
                 "rule": { "type": "string", "description": "One new rule of at most 200 characters, or empty when nothing should change." },
@@ -358,51 +409,7 @@ impl Engine {
         let _ = std::fs::remove_dir_all(&dir);
         let out = answer.map_err(|e| EngineError::Invalid(format!("the analysis failed: {e}")))?;
         let field = |k: &str| out.structured.as_ref().and_then(|v| v.get(k)).and_then(Value::as_str).unwrap_or_default().to_string();
-        let ids: Vec<String> = evidence.iter().map(|s| s.id.clone()).collect();
-        let rule = field("rule");
-        if rule.trim().is_empty() {
-            // Nothing to learn from this evidence: never ask about it again.
-            self.inner.store.use_signals(&ids, Some("none")).await?;
-            self.audit("hangar", "proposal.none", el.to_string(), json!({ "evidence": ids.len() })).await;
-            return Ok(None);
-        }
-        let rule = match core::check_rule(&rule, &current) {
-            Ok(r) => r,
-            Err(why) => {
-                self.audit("hangar", "proposal.refused", el.to_string(), json!({ "why": why, "rule": core::cut(&rule, MAX_TEXT) })).await;
-                return Ok(None);
-            }
-        };
-        let p = Proposal {
-            id: new_id(),
-            element: el.to_string(),
-            facet: GUIDELINE_TEXT.id.into(),
-            file: self.layout().relative(&path),
-            rule,
-            rationale: core::cut(&field("rationale"), MAX_TEXT),
-            expected: core::cut(&field("expected"), MAX_TEXT),
-            evidence: ids.clone(),
-            risk: GUIDELINE_TEXT.risk,
-            status: ProposalStatus::Pending,
-            reason: None,
-            created_at: Utc::now(),
-            decided_at: None,
-            snooze_until: None,
-            accepted_at: None,
-        };
-        self.inner.store.save_proposal(p.clone()).await?;
-        self.inner.store.use_signals(&ids, Some(&p.id)).await?;
-        let _ = self.inner.store.use_signals(&rejected.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), Some(&p.id)).await;
-        self.audit(
-            "hangar",
-            "proposal.made",
-            format!("proposal:{}", p.id),
-            json!({ "element": p.element, "rule": p.rule, "evidence": ids.len() }),
-        )
-        .await;
-        self.notify(&format!("Proposed change: {}", r.automation.spec.name), &p.rule);
-        self.inner.bus.publish("proposal", Some(&p.id));
-        Ok(Some(p))
+        Ok((field("rule"), field("rationale"), field("expected")))
     }
 
     /// Accept a proposal (with the owner's edit of the rule, if any): Hangar
@@ -412,6 +419,12 @@ impl Engine {
         let p = self.inner.store.get_proposal(id).await?;
         let automation_id = p.element.strip_prefix("automation:").unwrap_or_default().to_string();
         if let Some(rule) = edited.filter(|r| r.trim() != p.rule) {
+            // A step's rule stays that step's: the owner edits what follows the prefix.
+            if let Some(step) = core::step_of(&p.rule) {
+                if core::step_of(rule.trim()) != Some(step) {
+                    return Err(EngineError::Invalid(format!("keep “When doing “{step}”:” at the start: it is that step's rule")));
+                }
+            }
             let path = self.learned_path(&automation_id)?;
             let rule = core::check_rule(&rule, &std::fs::read_to_string(&path).unwrap_or_default()).map_err(EngineError::Invalid)?;
             if !self.inner.store.set_proposal_rule(id, &rule).await? {

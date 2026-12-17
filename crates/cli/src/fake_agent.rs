@@ -93,6 +93,17 @@ fn triage(prompt: &str) -> Answer {
             1,
         );
     }
+    if prompt.starts_with("# Learn from the owner's re-runs of a step") {
+        // #14 slice 12: one rule for the step, from the owner's notes.
+        return answer(
+            vec![],
+            json!({ "rule": "Lead with what changed for users, in two sentences, then the link.",
+                "rationale": "Your three notes all asked for the change first and the link last.",
+                "expected": "Fewer re-runs of this step." }),
+            0.003,
+            1,
+        );
+    }
     if prompt.contains("# Learn from the owner's decisions") {
         // Analyse (#4): one rule from the owner's edits and rejections.
         return answer(
@@ -845,6 +856,13 @@ mod tests {
         assert!(d.output["text"].as_str().is_some_and(|t| t.starts_with("docs/x.md:")), "{:?}", d.output);
         let a = triage("# Learn from the owner's decisions on \"Vote\"\n...");
         assert!(hangar_core::analyse::check_rule(a.output["rule"].as_str().expect("rule"), "").is_ok());
+    }
+
+    #[test]
+    fn a_step_rule_is_one_plain_line() {
+        let a = triage("# Learn from the owner's re-runs of a step\n\nThe step is titled ...");
+        let rule = a.output["rule"].as_str().expect("rule");
+        assert!(hangar_core::analyse::check_rule(&hangar_core::analyse::step_rule("Write the note", rule), "").is_ok());
     }
 
     #[test]

@@ -3,6 +3,9 @@ description: Drafts the week's note for the team channel from what got merged; y
 tags: [example]
 trigger: { type: manual }
 inputs: [{ name: week }]
+steps:
+  - { title: Pick the week's highlight }
+  - { title: Write the note, instructions: Two sentences and the link. }
 executor: { type: claude, effort: low, max_budget_usd: 1 }
 permissions: { default: never, team-note: approve }
 lifecycle: single

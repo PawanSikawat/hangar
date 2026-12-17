@@ -241,6 +241,10 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     // slower schedule (one step: every 30 minutes to hourly).
     ci_watch(engine).await?;
 
+    // Steps you keep re-running (#14 slice 12): three earlier re-runs of the
+    // team note's "Write the note", from different runs, each with your note.
+    rewrites(engine).await?;
+
     // Quiet [VOTE] threads (#14 slice 6): four went two weeks without a word
     // and were reminded; you said "Too early" on three of them, so Hangar
     // suggests reminding after 21 days. The fourth reminder is open.
@@ -341,6 +345,42 @@ async fn ci_watch(engine: &Engine) -> Result<()> {
         engine.store().save_run(run).await?;
     }
     engine.check_suggestions().await;
+    Ok(())
+}
+
+/// Three re-runs of the team note's "Write the note", as records (they
+/// happened before the demo began), each of a different earlier run.
+async fn rewrites(engine: &Engine) -> Result<()> {
+    let notes = [
+        "Lead with the merged PR, not the newsletter.",
+        "Two sentences max; the link last.",
+        "Say what changed for users, not the PR title.",
+    ];
+    let originals: Vec<String> = engine
+        .store()
+        .list_runs(RunFilter { automation_id: Some("team-note".into()), ..Default::default() })
+        .await?
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    let now = chrono::Utc::now();
+    for (i, note) in notes.iter().enumerate() {
+        let Some(of) = originals.get(i) else { bail!("the team note has too few runs to re-run") };
+        let at = now - chrono::Duration::days(2 + 7 * i as i64);
+        let mut run = engine.store().get_run(of).await?;
+        run.id = hangar_core::model::new_id();
+        run.title = format!("Re-run: {}", run.title);
+        run.context = hangar_core::model::RunContext {
+            rerun_of: Some(of.clone()),
+            focus: vec!["Write the note".into()],
+            note: Some((*note).into()),
+            ..Default::default()
+        };
+        run.created_at = at;
+        run.started_at = Some(at);
+        run.finished_at = Some(at + chrono::Duration::seconds(30));
+        engine.store().save_run(run).await?;
+    }
     Ok(())
 }
 

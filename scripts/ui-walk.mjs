@@ -1120,6 +1120,18 @@ await step("actions-learning", async () => {
   await go("#/agents");
 });
 
+// Steps you keep re-running (#14 slice 12): three re-runs of "Write the note", with your notes.
+await step("automations-steps", async () => {
+  await go("#/automations/team-note");
+  await expect(() => b.eval("document.getElementById('steps-card')?.textContent.includes('Write the note') && document.getElementById('steps-card').textContent.includes('Lead with the merged PR')"), "the step and your notes");
+  await b.eval("document.getElementById('steps-card').scrollIntoView()");
+  await shoot("automations-steps");
+  await b.click("[data-proposestep]");
+  await expect(() => b.eval("document.getElementById('steps-card')?.textContent.includes('Proposed: When doing “Write the note”')"), "a rule for the step, waiting in the Inbox");
+  await b.eval("document.getElementById('steps-card').scrollIntoView()");
+  await shoot("automations-steps-proposed");
+});
+
 // Grants its runs never used (#14 slice 11): GitHub only read; jq never ran.
 await step("automations-grants", async () => {
   await go("#/automations/lumen-ci");

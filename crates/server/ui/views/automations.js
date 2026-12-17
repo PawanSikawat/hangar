@@ -214,6 +214,20 @@ function settingsCard(l) {
   });
 }
 
+/** #14 slice 12: steps you keep re-running, and a rule for one on your click. */
+function stepsCard(hints) {
+  const body = hints.map((h) => {
+    const p = h.proposal;
+    const action = p?.status === "pending" || p?.status === "snoozed" ? alert(`Proposed: ${p.rule}`, html`Waiting in ${lnk("the Inbox", `#/inbox/${p.id}`)}: Accept writes it to learned.md, as any learned rule.`, "info")
+      : p?.status === "accepted" ? html`<div class="muted">Its rule is in learned.md: ${h.since} re-run${h.since === 1 ? "" : "s"} of this step since.</div>`
+        : html`<div class="tune-btns">${btn("Propose a rule for this step", { cls: "sm", icon: "sparkle", kind: "primary", data: { proposestep: h.title } })}</div>`;
+    return html`<div class="pad stack"><div><b>${h.title}</b> <span class="muted">· you re-ran it from ${h.runs} runs in 60 days · the agent reported it failed or skipped in ${h.reported[0]} of its ${h.reported[1]} runs in 60 days</span></div>
+      ${tbl(["Your note", ""], h.notes.map(([n, at]) => [html`<span class="muted">“${n}”</span>`, ago(at, " ago")]))}${action}</div>`;
+  });
+  return card({ icon: "sparkle", title: "Learning", aside: "steps you keep re-running", id: "steps-card", body: html`${body}`,
+    note: "From your own Re-run… with the step in focus and a note: 2 or more different runs in 60 days. The proposal is a learned rule for that step, written to learned.md only when you accept it; your notes and the step as written are sent to the default AI tool, nothing else." });
+}
+
 /** #14 slice 11: grants its runs never used. A connector level is suggested
  * (Change / Keep as is / Undo); a program is only noted. */
 function grantsCard(sugs, notes) {
@@ -533,9 +547,19 @@ export async function renderAutomations(host, params) {
         const m = await api(`/automations/${a.id}/model`).catch(() => null);
         const gv = await api(`/automations/${a.id}/gaps`).catch(() => null);
         const notes = await api(`/automations/${a.id}/grants`).catch(() => []);
+        const hints = await api(`/automations/${a.id}/steps`).catch(() => []);
         const grants = l.suggestions.filter(isGrant);
         const settings = { ...l, suggestions: l.suggestions.filter((x) => !isGrant(x)) };
-        learnSlot.innerHTML = v(html`${!scheduled || decided ? learningCard(l) : ""}${m ? modelCard(m) : ""}${scheduled || settings.suggestions.length ? settingsCard(settings) : ""}${grants.length || notes.length ? grantsCard(grants, notes) : ""}${gv?.lookup ? gapsCard(gv) : ""}`);
+        learnSlot.innerHTML = v(html`${!scheduled || decided ? learningCard(l) : ""}${m ? modelCard(m) : ""}${scheduled || settings.suggestions.length ? settingsCard(settings) : ""}${hints.length ? stepsCard(hints) : ""}${grants.length || notes.length ? grantsCard(grants, notes) : ""}${gv?.lookup ? gapsCard(gv) : ""}`);
+        learnSlot.querySelectorAll("[data-proposestep]").forEach((b) => (b.onclick = async () => {
+          b.disabled = true;
+          try {
+            const p = await post(`/automations/${a.id}/steps/propose`, { title: b.dataset.proposestep });
+            if (p) toast("A rule for the step is proposed", "ok", { href: `#/inbox/${p.id}`, label: "Open" });
+            else toast("Your notes show no single rule for this step", "info");
+            showDetail();
+          } catch (e) { toast(e.message, "bad"); b.disabled = false; }
+        }));
         const check = learnSlot.querySelector("[data-checkgaps]");
         if (check) check.onclick = async () => {
           check.disabled = true;

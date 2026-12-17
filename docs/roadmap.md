@@ -238,7 +238,14 @@ Landed so far:
     - program edits were dropped: Codex and Antigravity cannot limit programs, a refused program leaves a run green, and a rare path may need it;
     - judging reads the recorded usage, never the transcripts again;
     - a grant the steps, runbook or skills name is never judged.
-- **Next:** the steps facets, a per-automation `analyse:` block, auto-apply for low-risk wording, and shadow checks without evals.
+- **Slice 12: steps you keep re-running (`automation.steps`, low risk).**
+  - The evidence is only the owner's own re-runs with a step in focus and a note.
+  - The Learning card shows the step and the notes. On a click, a rule for that step is proposed as a slice 1 proposal: checked, written to `learned.md` on Accept, checked with evals, and reverted the same way.
+  - After a review:
+    - rewriting the step's instructions was dropped: it needed a new step editor, new checks and a new eval path, and a step rule needs none;
+    - `skill.steps` was cut, because a skill serves every step and automation that uses it;
+    - the "grants check" on free text was dropped: confinement is the limit.
+- **Next:** a per-automation `analyse:` block, auto-apply for low-risk wording, and shadow checks without evals.
 
 ### Profile: the owner's named values (#17, done)
 
