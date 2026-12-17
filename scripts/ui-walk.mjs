@@ -651,6 +651,59 @@ await step("guidelines-index", async () => { await go("#/guidelines"); await sho
 await step("guidelines-local", async () => { await go("#/guidelines/vote-format?automation=release-vote"); await shoot("guidelines-local"); });
 await step("knowledge-index", async () => { await go("#/knowledge"); await shoot("knowledge-index"); });
 await step("knowledge-fresh", async () => { await go("#/knowledge/lumen-repo"); await shoot("knowledge-fresh"); });
+// The knowledge index (#15): the demo's repository pack is indexed at startup.
+await step("knowledge-pack-index", async () => {
+  await go("#/knowledge/lumen-repo");
+  await b.until("document.getElementById('index-card')?.textContent.includes('Documents')", 20000);
+  await expect(() => b.eval("document.getElementById('changes-card')?.textContent.includes('Fine-tuning')"), "what the first index added");
+  await b.eval("document.getElementById('index-card').scrollIntoView()");
+  await shoot("knowledge-pack-index");
+});
+await step("knowledge-pack-search", async () => {
+  await go("#/knowledge/lumen-repo?search=max_tis_per_query");
+  await expect(() => b.eval("document.getElementById('search-card')?.textContent.includes('Fine-tuning your Scheduler performance')"), "the section, found");
+  await b.eval("document.getElementById('search-card').scrollIntoView()");
+  await shoot("knowledge-pack-search");
+});
+await step("knowledge-pack-search-none", async () => {
+  await go("#/knowledge/lumen-repo?search=kubernetes%20executor");
+  await expect(() => b.eval("document.getElementById('search-card')?.textContent.includes('Nothing matches')"), "no match");
+  await shoot("knowledge-pack-search-none");
+});
+await step("knowledge-pack-node", async () => {
+  await go(`#/knowledge/lumen-repo?node=${encodeURIComponent("0/docs/scheduler.md#Scheduler/Fine-tuning your Scheduler performance")}`);
+  await expect(() => b.eval("document.getElementById('node-card')?.textContent.includes('max_tis_per_query') && document.body.textContent.includes('History')"), "the text and its history");
+  await shoot("knowledge-pack-node");
+});
+await step("knowledge-pack-refused", async () => {
+  mkdirSync(join(home, "automations/rc-writer"), { recursive: true });
+  writeFileSync(join(home, "automations/rc-writer/automation.yaml"), `name: RC writer\ncapabilities: { paths: { '${join(home, "knowledge/rc-history/notes")}': write } }\nlifecycle: single\n`);
+  await api("POST", "/reload");
+  await api("POST", "/knowledge/rc-history/reindex");
+  await go("#/knowledge/rc-history");
+  await expect(() => b.eval("document.getElementById('index-card')?.textContent.includes('Hangar does not index this pack.')"), "refused: an automation may write it");
+  await shoot("knowledge-pack-refused");
+  rmSync(join(home, "automations/rc-writer"), { recursive: true });
+  await api("POST", "/reload");
+  await api("POST", "/knowledge/rc-history/reindex");
+});
+await step("runs-knowledge-lookups", async () => {
+  // The demo's 3.2.0rc2 run keeps going: its AI tool would start this server.
+  const r = (await api("GET", "/runs?limit=100")).find((x) => x.title.includes("3.2.0rc2") && x.status === "running");
+  const spec = join(home, "state/tools", r.id, "knowledge.json");
+  const calls = [
+    { name: "knowledge_search", arguments: { query: "max_tis_per_query" } },
+    { name: "knowledge_get", arguments: { pack: "lumen-repo", key: "0/docs/scheduler.md#Scheduler/Fine-tuning your Scheduler performance" } },
+    { name: "knowledge_outline", arguments: { pack: "lumen-repo", key: "0/docs/scheduler.md" } },
+    { name: "knowledge_changed_since", arguments: { pack: "lumen-repo", generation: 0 } },
+  ].map((params, i) => JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "tools/call", params })).join("\n");
+  const out = spawnSync(bin, ["knowledge-mcp", spec], { input: `${calls}\n`, encoding: "utf8" });
+  if (!out.stdout.includes("max_tis_per_query")) throw new Error(`the lookup server: ${out.stdout}${out.stderr}`);
+  await go(`#/runs/${r.id}`);
+  await expect(() => b.eval("document.getElementById('lookups-card')?.textContent.includes('a query of 17 characters')"), "what it looked up, never the text");
+  await b.eval("document.getElementById('lookups-card').scrollIntoView()");
+  await shoot("runs-knowledge-lookups");
+});
 await step("knowledge-missing", async () => { await go("#/knowledge/design-notes"); await shoot("knowledge-missing"); });
 await step("connectors-default", async () => { await go("#/connectors"); await shoot("connectors-default"); });
 await step("actions-default", async () => {

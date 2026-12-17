@@ -14,6 +14,7 @@ mod descriptions;
 mod drafts;
 mod evals;
 mod items;
+mod kindex;
 mod runs;
 mod schema;
 mod spend;
@@ -30,6 +31,7 @@ pub use cases::CaseFilter;
 pub use descriptions::DescRecord;
 pub use drafts::DraftFilter;
 pub use items::ItemFilter;
+pub use kindex::{Changed, DocChange, DocStat, Entry, Hit, KnowledgeIndex, Node, PackIndex};
 pub use runs::RunFilter;
 pub use spend::{Cap, SpendRow, Totals};
 pub use state::{KEEP_VERSIONS, KnowledgeState, KnowledgeVersion, TriggerState};
@@ -62,7 +64,7 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Make an existing file private to this user (0600).
-fn private_file(path: &Path) {
+pub(crate) fn private_file(path: &Path) {
     use std::os::unix::fs::PermissionsExt as _;
     if path.exists() {
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));

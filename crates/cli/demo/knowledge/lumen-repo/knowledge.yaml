@@ -5,5 +5,7 @@ tags: [lumen, code]
 sources:
   - { type: dir, path: src }
 trust: high
+# Runs get the folder and can look the index up (search, a section, what changed).
+access: both
 refresh: "0 */6 * * *"
 max_staleness_hours: 48

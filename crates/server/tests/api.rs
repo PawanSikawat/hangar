@@ -968,3 +968,32 @@ async fn profile_values_are_listed_added_changed_and_removed_through_the_api() {
     assert_eq!(a.send("DELETE", "/api/profile/name", None).await.0, StatusCode::CONFLICT, "in use");
     assert_eq!(a.send("DELETE", "/api/profile/email", None).await.0, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn a_pack_is_indexed_searched_and_read_through_the_api() {
+    let a = app();
+    let notes = a._home.path().join("notes-src");
+    std::fs::create_dir_all(&notes).expect("mkdir");
+    std::fs::write(notes.join("guide.md"), "# Scheduler\nmax_tis_per_query sets the batch.\n").expect("write");
+    write(
+        a._home.path(),
+        "knowledge/docs/knowledge.yaml",
+        &format!("name: Docs\nsources: [{{ type: dir, path: {} }}]\naccess: both\n", notes.display()),
+    );
+    a.engine.reload();
+    let before = a.get("/api/knowledge/docs/index").await;
+    assert_eq!((before["index"].clone(), before["access"].as_str()), (Value::Null, Some("both")), "{before}");
+    let (s, r) = a.send("POST", "/api/knowledge/docs/reindex", None).await;
+    assert_eq!((s, r["generation"].as_i64()), (StatusCode::OK, Some(1)), "{r}");
+    let ix = a.get("/api/knowledge/docs/index").await;
+    assert_eq!((ix["index"]["docs"].as_i64(), ix["changes"].as_array().map(Vec::len)), (Some(1), Some(2)), "{ix}");
+    let hits = a.get("/api/knowledge/docs/search?q=max_tis_per_query").await;
+    assert_eq!(hits[0]["key"], "0/guide.md#Scheduler");
+    let node = a.get("/api/knowledge/docs/node?key=0%2Fguide.md%23Scheduler").await;
+    assert_eq!((node["title"].as_str(), node["history"][0][1].as_str()), (Some("Scheduler"), Some("added")), "{node}");
+    assert_eq!(a.send("GET", "/api/knowledge/docs/node?key=nope", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.send("GET", "/api/knowledge/nope/index", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.send("POST", "/api/knowledge/nope/reindex", None).await.0, StatusCode::NOT_FOUND);
+    let run = a.get("/api/runs").await;
+    assert!(run.is_array());
+}

@@ -1,0 +1,646 @@
+//! The knowledge index (#15): `state/knowledge.db`, apart from `hangar.db`
+//! because it can always be rebuilt from its sources (a schema change drops
+//! it). Packs have a **generation**, bumped when a refresh changed anything;
+//! each node records the generation it was added, changed or removed in, and
+//! keeps its last versions. Search is FTS5 over titles and text.
+//!
+//! A run never opens this file: it gets a snapshot of only the packs its
+//! automation links (`snapshot`), opened read-only.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::Serialize;
+
+use crate::{Result, StoreError};
+
+const VERSION: i64 = 1;
+
+const SCHEMA: &str = r#"
+CREATE TABLE kn_packs (
+    pack       TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL DEFAULT 0,
+    label      TEXT,
+    sources    TEXT NOT NULL DEFAULT '',
+    indexed_at TEXT,
+    docs       INTEGER NOT NULL DEFAULT 0,
+    nodes      INTEGER NOT NULL DEFAULT 0,
+    skipped    TEXT NOT NULL DEFAULT '[]',
+    skipped_n  INTEGER NOT NULL DEFAULT 0,
+    error      TEXT,
+    refused    TEXT
+);
+CREATE TABLE kn_docs (
+    pack     TEXT NOT NULL,
+    key      TEXT NOT NULL,
+    size     INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    inode    INTEGER NOT NULL,
+    hash     TEXT NOT NULL,
+    deleted  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (pack, key)
+);
+CREATE TABLE kn_nodes (
+    id          INTEGER PRIMARY KEY,
+    pack        TEXT NOT NULL,
+    key         TEXT NOT NULL,
+    doc         TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    text        TEXT NOT NULL,
+    hash        TEXT NOT NULL,
+    added_gen   INTEGER NOT NULL,
+    changed_gen INTEGER NOT NULL,
+    changed_at  TEXT NOT NULL,
+    deleted_gen INTEGER,
+    UNIQUE (pack, key)
+);
+CREATE INDEX kn_nodes_doc ON kn_nodes (pack, doc);
+CREATE INDEX kn_nodes_gen ON kn_nodes (pack, changed_gen);
+CREATE TABLE kn_history (
+    node   INTEGER NOT NULL,
+    generation    INTEGER NOT NULL,
+    hash   TEXT NOT NULL,
+    change TEXT NOT NULL,
+    at     TEXT NOT NULL
+);
+CREATE INDEX kn_history_node ON kn_history (node, generation);
+CREATE VIRTUAL TABLE kn_fts USING fts5(title, text, content='kn_nodes', content_rowid='id');
+"#;
+
+/// Keeps the full-text index in step (not in a snapshot: it is rebuilt there).
+const TRIGGERS: &str = r#"
+CREATE TRIGGER kn_ai AFTER INSERT ON kn_nodes BEGIN
+  INSERT INTO kn_fts(rowid, title, text) VALUES (new.id, new.title, new.text);
+END;
+CREATE TRIGGER kn_ad AFTER DELETE ON kn_nodes BEGIN
+  INSERT INTO kn_fts(kn_fts, rowid, title, text) VALUES ('delete', old.id, old.title, old.text);
+END;
+CREATE TRIGGER kn_au AFTER UPDATE OF title, text ON kn_nodes BEGIN
+  INSERT INTO kn_fts(kn_fts, rowid, title, text) VALUES ('delete', old.id, old.title, old.text);
+  INSERT INTO kn_fts(rowid, title, text) VALUES (new.id, new.title, new.text);
+END;
+"#;
+
+/// A pack as last indexed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PackIndex {
+    pub pack: String,
+    pub generation: i64,
+    /// The source's own version (a git commit, a folder hash) at that generation.
+    pub label: Option<String>,
+    /// The sources it was indexed from; another list means a fresh index.
+    pub sources: String,
+    pub indexed_at: Option<DateTime<Utc>>,
+    pub docs: i64,
+    pub nodes: i64,
+    /// Up to 200 skipped files, `(key, why)`, and how many there were.
+    pub skipped: Vec<(String, String)>,
+    pub skipped_n: i64,
+    pub error: Option<String>,
+    /// Why Hangar does not index it at all.
+    pub refused: Option<String>,
+}
+
+/// A file as last seen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocStat {
+    pub size: i64,
+    pub mtime_ns: i64,
+    pub inode: i64,
+    pub hash: String,
+    pub deleted: bool,
+}
+
+/// What a refresh learned about one file.
+#[derive(Debug, Clone)]
+pub enum DocChange {
+    /// Only its size or time changed; its text is the same.
+    Touched { key: String, stat: DocStat },
+    /// New or changed text, as nodes (the document first).
+    Text { key: String, stat: DocStat, nodes: Vec<hangar_core::kindex::Section> },
+    /// It is gone.
+    Removed { key: String },
+}
+
+/// One search hit.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Hit {
+    pub pack: String,
+    pub key: String,
+    pub title: String,
+    pub snippet: String,
+    pub generation: i64,
+}
+
+/// One node, with its history.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Node {
+    pub pack: String,
+    pub key: String,
+    pub doc: String,
+    pub kind: String,
+    pub title: String,
+    pub text: String,
+    pub hash: String,
+    pub added_gen: i64,
+    pub changed_gen: i64,
+    pub changed_at: DateTime<Utc>,
+    pub deleted_gen: Option<i64>,
+    /// `(generation, change, at)`, newest first.
+    pub history: Vec<(i64, String, DateTime<Utc>)>,
+}
+
+/// A node that changed after a generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Changed {
+    pub key: String,
+    pub title: String,
+    /// `added`, `changed` or `removed`.
+    pub change: String,
+    pub generation: i64,
+}
+
+/// One entry of an outline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Entry {
+    pub key: String,
+    pub title: String,
+    pub kind: String,
+}
+
+/// The index's own database. Cheap to clone.
+#[derive(Clone, Debug)]
+pub struct KnowledgeIndex {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl KnowledgeIndex {
+    /// Open (creating, or rebuilding when its schema is older) the index.
+    pub fn open(path: &Path) -> Result<KnowledgeIndex> {
+        if let Some(dir) = path.parent() {
+            crate::private_dir(dir)?;
+        }
+        let ix = Self::init(Connection::open(path)?, true)?;
+        for suffix in ["", "-wal", "-shm"] {
+            crate::private_file(Path::new(&format!("{}{suffix}", path.display())));
+        }
+        Ok(ix)
+    }
+
+    pub fn in_memory() -> Result<KnowledgeIndex> {
+        Self::init(Connection::open_in_memory()?, true)
+    }
+
+    /// A run's snapshot, read-only: nothing it can ask changes a byte.
+    pub fn open_read_only(path: &Path) -> Result<KnowledgeIndex> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.pragma_update(None, "query_only", true)?;
+        conn.pragma_update(None, "trusted_schema", false)?;
+        Ok(KnowledgeIndex { conn: Arc::new(Mutex::new(conn)) })
+    }
+
+    fn init(conn: Connection, triggers: bool) -> Result<KnowledgeIndex> {
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        let _: std::result::Result<String, _> = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0));
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v != VERSION {
+            // Rebuildable: an older schema is dropped and the packs reindexed.
+            for t in ["kn_fts", "kn_history", "kn_nodes", "kn_docs", "kn_packs"] {
+                conn.execute_batch(&format!("DROP TABLE IF EXISTS {t};"))?;
+            }
+            conn.execute_batch(SCHEMA)?;
+            if triggers {
+                conn.execute_batch(TRIGGERS)?;
+            }
+            conn.pragma_update(None, "user_version", VERSION)?;
+        }
+        Ok(KnowledgeIndex { conn: Arc::new(Mutex::new(conn)) })
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let mut c = self.conn.lock().map_err(|_| StoreError::Task("knowledge index lock poisoned".into()))?;
+        f(&mut c)
+    }
+
+    pub fn pack(&self, pack: &str) -> Result<Option<PackIndex>> {
+        self.with(|c| {
+            Ok(c.query_row(
+                "SELECT pack, generation, label, sources, indexed_at, docs, nodes, skipped, skipped_n, error, refused FROM kn_packs WHERE pack = ?1",
+                [pack],
+                |r| {
+                    Ok(PackIndex {
+                        pack: r.get(0)?,
+                        generation: r.get(1)?,
+                        label: r.get(2)?,
+                        sources: r.get(3)?,
+                        indexed_at: r.get(4)?,
+                        docs: r.get(5)?,
+                        nodes: r.get(6)?,
+                        skipped: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+                        skipped_n: r.get(8)?,
+                        error: r.get(9)?,
+                        refused: r.get(10)?,
+                    })
+                },
+            )
+            .optional()?)
+        })
+    }
+
+    /// Write a pack's summary row.
+    pub fn set_pack(&self, p: &PackIndex) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO kn_packs (pack, generation, label, sources, indexed_at, docs, nodes, skipped, skipped_n, error, refused)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(pack) DO UPDATE SET generation = excluded.generation, label = excluded.label, sources = excluded.sources,
+                   indexed_at = excluded.indexed_at, docs = excluded.docs, nodes = excluded.nodes, skipped = excluded.skipped,
+                   skipped_n = excluded.skipped_n, error = excluded.error, refused = excluded.refused",
+                params![
+                    p.pack,
+                    p.generation,
+                    p.label,
+                    p.sources,
+                    p.indexed_at,
+                    p.docs,
+                    p.nodes,
+                    serde_json::to_string(&p.skipped).unwrap_or_else(|_| "[]".into()),
+                    p.skipped_n,
+                    p.error,
+                    p.refused
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Every file of a pack as last seen (removed ones included).
+    pub fn docs(&self, pack: &str) -> Result<HashMap<String, DocStat>> {
+        self.with(|c| {
+            let mut q = c.prepare("SELECT key, size, mtime_ns, inode, hash, deleted FROM kn_docs WHERE pack = ?1")?;
+            let rows = q.query_map([pack], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    DocStat { size: r.get(1)?, mtime_ns: r.get(2)?, inode: r.get(3)?, hash: r.get(4)?, deleted: r.get(5)? },
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
+        })
+    }
+
+    /// Apply one batch of file changes at generation `generation`, in one
+    /// transaction. Returns how many nodes were added, changed or removed.
+    pub fn apply(&self, pack: &str, generation: i64, batch: &[DocChange]) -> Result<usize> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            let now = Utc::now();
+            let mut changed = 0;
+            for ch in batch {
+                match ch {
+                    DocChange::Touched { key, stat } => {
+                        upsert_doc(&tx, pack, key, stat)?;
+                    }
+                    DocChange::Removed { key } => {
+                        tx.execute("UPDATE kn_docs SET deleted = 1 WHERE pack = ?1 AND key = ?2", params![pack, key])?;
+                        changed += tombstone(&tx, pack, key, None, generation, now)?;
+                    }
+                    DocChange::Text { key, stat, nodes } => {
+                        upsert_doc(&tx, pack, key, stat)?;
+                        let keep: Vec<&str> = nodes.iter().map(|n| n.key.as_str()).collect();
+                        changed += tombstone(&tx, pack, key, Some(&keep), generation, now)?;
+                        for n in nodes {
+                            let hash = hangar_core::kindex::hash(&n.text);
+                            let old: Option<(i64, String, Option<i64>)> = tx
+                                .query_row("SELECT id, hash, deleted_gen FROM kn_nodes WHERE pack = ?1 AND key = ?2", params![pack, n.key], |r| {
+                                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                                })
+                                .optional()?;
+                            let change = match &old {
+                                Some((_, h, None)) if *h == hash => continue,
+                                Some((id, _, deleted)) => {
+                                    tx.execute(
+                                        "UPDATE kn_nodes SET doc = ?2, kind = ?3, title = ?4, text = ?5, hash = ?6, changed_gen = ?7, changed_at = ?8, deleted_gen = NULL WHERE id = ?1",
+                                        params![id, key, n.kind, n.title, n.text, hash, generation, now],
+                                    )?;
+                                    (*id, if deleted.is_some() { "added" } else { "changed" })
+                                }
+                                None => {
+                                    tx.execute(
+                                        "INSERT INTO kn_nodes (pack, key, doc, kind, title, text, hash, added_gen, changed_gen, changed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
+                                        params![pack, n.key, key, n.kind, n.title, n.text, hash, generation, now],
+                                    )?;
+                                    (tx.last_insert_rowid(), "added")
+                                }
+                            };
+                            history(&tx, change.0, generation, &hash, change.1, now)?;
+                            changed += 1;
+                        }
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(changed)
+        })
+    }
+
+    /// Live documents and nodes of a pack.
+    pub fn counts(&self, pack: &str) -> Result<(i64, i64)> {
+        self.with(|c| {
+            let docs = c.query_row("SELECT count(*) FROM kn_docs WHERE pack = ?1 AND deleted = 0", [pack], |r| r.get(0))?;
+            let nodes = c.query_row("SELECT count(*) FROM kn_nodes WHERE pack = ?1 AND deleted_gen IS NULL", [pack], |r| r.get(0))?;
+            Ok((docs, nodes))
+        })
+    }
+
+    /// Forget a pack entirely (it is gone, or its sources changed).
+    pub fn drop_pack(&self, pack: &str) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            tx.execute("DELETE FROM kn_history WHERE node IN (SELECT id FROM kn_nodes WHERE pack = ?1)", [pack])?;
+            tx.execute("DELETE FROM kn_nodes WHERE pack = ?1", [pack])?;
+            tx.execute("DELETE FROM kn_docs WHERE pack = ?1", [pack])?;
+            tx.execute("DELETE FROM kn_packs WHERE pack = ?1", [pack])?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Every pack the index holds.
+    pub fn packs(&self) -> Result<Vec<String>> {
+        self.with(|c| {
+            let mut q = c.prepare("SELECT pack FROM kn_packs UNION SELECT DISTINCT pack FROM kn_nodes")?;
+            Ok(q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?)
+        })
+    }
+
+    /// Search live nodes of `packs` (all when empty). `query` must come from
+    /// `hangar_core::kindex::fts_query`.
+    pub fn search(&self, query: &str, packs: &[String], limit: usize) -> Result<Vec<Hit>> {
+        self.with(|c| {
+            let mut q = c.prepare(
+                "SELECT n.pack, n.key, n.title, snippet(kn_fts, 1, '', '', ' … ', 16), n.changed_gen
+                 FROM kn_fts JOIN kn_nodes n ON n.id = kn_fts.rowid
+                 WHERE kn_fts MATCH ?1 AND n.deleted_gen IS NULL ORDER BY rank LIMIT ?2",
+            )?;
+            let rows = q.query_map(params![query, (limit * 4).max(limit) as i64], |r| {
+                Ok(Hit { pack: r.get(0)?, key: r.get(1)?, title: r.get(2)?, snippet: r.get(3)?, generation: r.get(4)? })
+            })?;
+            let mut out: Vec<Hit> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            out.retain(|h| packs.is_empty() || packs.contains(&h.pack));
+            out.truncate(limit);
+            Ok(out)
+        })
+    }
+
+    /// One node (removed ones too), with its history.
+    pub fn node(&self, pack: &str, key: &str) -> Result<Option<Node>> {
+        self.with(|c| {
+            let n = c
+                .query_row(
+                    "SELECT id, pack, key, doc, kind, title, text, hash, added_gen, changed_gen, changed_at, deleted_gen FROM kn_nodes WHERE pack = ?1 AND key = ?2",
+                    params![pack, key],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            Node {
+                                pack: r.get(1)?,
+                                key: r.get(2)?,
+                                doc: r.get(3)?,
+                                kind: r.get(4)?,
+                                title: r.get(5)?,
+                                text: r.get(6)?,
+                                hash: r.get(7)?,
+                                added_gen: r.get(8)?,
+                                changed_gen: r.get(9)?,
+                                changed_at: r.get(10)?,
+                                deleted_gen: r.get(11)?,
+                                history: vec![],
+                            },
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((id, mut n)) = n else { return Ok(None) };
+            let mut q = c.prepare("SELECT generation, change, at FROM kn_history WHERE node = ?1 ORDER BY generation DESC, rowid DESC")?;
+            n.history = q.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(Some(n))
+        })
+    }
+
+    /// A document's sections, or (`doc` = `None`) a pack's documents; live ones, at most `limit`.
+    pub fn outline(&self, pack: &str, doc: Option<&str>, limit: usize) -> Result<Vec<Entry>> {
+        self.with(|c| {
+            let rows = match doc {
+                Some(d) => {
+                    let mut q = c.prepare("SELECT key, title, kind FROM kn_nodes WHERE pack = ?1 AND doc = ?2 AND deleted_gen IS NULL ORDER BY id LIMIT ?3")?;
+                    q.query_map(params![pack, d, limit as i64], |r| Ok(Entry { key: r.get(0)?, title: r.get(1)?, kind: r.get(2)? }))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                }
+                None => {
+                    let mut q = c.prepare("SELECT key, title, kind FROM kn_nodes WHERE pack = ?1 AND kind = 'document' AND deleted_gen IS NULL ORDER BY key LIMIT ?2")?;
+                    q.query_map(params![pack, limit as i64], |r| Ok(Entry { key: r.get(0)?, title: r.get(1)?, kind: r.get(2)? }))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                }
+            };
+            Ok(rows)
+        })
+    }
+
+    /// Nodes added, changed or removed after generation `after`, newest first, at most `limit`.
+    pub fn changed_since(&self, pack: &str, after: i64, limit: usize) -> Result<Vec<Changed>> {
+        self.with(|c| {
+            let mut q = c.prepare(
+                "SELECT key, title, CASE WHEN deleted_gen > ?2 THEN 'removed' WHEN added_gen > ?2 THEN 'added' ELSE 'changed' END,
+                        COALESCE(deleted_gen, changed_gen)
+                 FROM kn_nodes WHERE pack = ?1 AND (changed_gen > ?2 OR deleted_gen > ?2)
+                   AND NOT (COALESCE(deleted_gen, 0) > ?2 AND added_gen > ?2)
+                 ORDER BY COALESCE(deleted_gen, changed_gen) DESC, key LIMIT ?3",
+            )?;
+            let rows = q.query_map(params![pack, after, limit as i64], |r| {
+                Ok(Changed { key: r.get(0)?, title: r.get(1)?, change: r.get(2)?, generation: r.get(3)? })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// Copy only `packs` into a new database at `dest` (0600), for one run.
+    pub fn snapshot(&self, dest: &Path, packs: &[String]) -> Result<()> {
+        let _ = std::fs::remove_file(dest);
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dest)?;
+        }
+        let out = Connection::open(dest)?;
+        out.execute_batch(SCHEMA)?;
+        out.pragma_update(None, "user_version", VERSION)?;
+        drop(out);
+        self.with(|c| {
+            c.execute("ATTACH DATABASE ?1 AS snap", [dest.display().to_string()])?;
+            let copy = |c: &Connection| -> rusqlite::Result<()> {
+                for p in packs {
+                    c.execute("INSERT INTO snap.kn_packs SELECT * FROM kn_packs WHERE pack = ?1", [p])?;
+                    c.execute("INSERT INTO snap.kn_docs SELECT * FROM kn_docs WHERE pack = ?1", [p])?;
+                    c.execute("INSERT INTO snap.kn_nodes SELECT * FROM kn_nodes WHERE pack = ?1", [p])?;
+                    c.execute(
+                        "INSERT INTO snap.kn_history SELECT h.* FROM kn_history h JOIN kn_nodes n ON n.id = h.node WHERE n.pack = ?1",
+                        [p],
+                    )?;
+                }
+                c.execute("INSERT INTO snap.kn_fts(kn_fts) VALUES ('rebuild')", [])?;
+                Ok(())
+            };
+            let res = copy(c);
+            c.execute("DETACH DATABASE snap", [])?;
+            Ok(res?)
+        })
+    }
+}
+
+fn upsert_doc(tx: &rusqlite::Transaction<'_>, pack: &str, key: &str, s: &DocStat) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO kn_docs (pack, key, size, mtime_ns, inode, hash, deleted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
+         ON CONFLICT(pack, key) DO UPDATE SET size = excluded.size, mtime_ns = excluded.mtime_ns, inode = excluded.inode, hash = excluded.hash, deleted = 0",
+        params![pack, key, s.size, s.mtime_ns, s.inode, s.hash],
+    )?;
+    Ok(())
+}
+
+/// Tombstone a document's live nodes, except `keep`. Returns how many.
+fn tombstone(
+    tx: &rusqlite::Transaction<'_>,
+    pack: &str,
+    doc: &str,
+    keep: Option<&[&str]>,
+    generation: i64,
+    now: DateTime<Utc>,
+) -> rusqlite::Result<usize> {
+    let mut q = tx.prepare("SELECT id, key, hash FROM kn_nodes WHERE pack = ?1 AND doc = ?2 AND deleted_gen IS NULL")?;
+    let live: Vec<(i64, String, String)> =
+        q.query_map(params![pack, doc], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut n = 0;
+    for (id, key, hash) in live {
+        if keep.is_some_and(|k| k.contains(&key.as_str())) {
+            continue;
+        }
+        tx.execute("UPDATE kn_nodes SET deleted_gen = ?2, changed_at = ?3 WHERE id = ?1", params![id, generation, now])?;
+        history(tx, id, generation, &hash, "removed", now)?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// One history row; only the last `KEEP_HISTORY` are kept per node.
+fn history(
+    tx: &rusqlite::Transaction<'_>,
+    node: i64,
+    generation: i64,
+    hash: &str,
+    change: &str,
+    at: DateTime<Utc>,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO kn_history (node, generation, hash, change, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![node, generation, hash, change, at],
+    )?;
+    tx.execute(
+        "DELETE FROM kn_history WHERE node = ?1 AND rowid NOT IN (SELECT rowid FROM kn_history WHERE node = ?1 ORDER BY generation DESC, rowid DESC LIMIT ?2)",
+        params![node, hangar_core::kindex::KEEP_HISTORY as i64],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hangar_core::kindex::sections;
+
+    fn stat(hash: &str) -> DocStat {
+        DocStat { size: 1, mtime_ns: 1, inode: 1, hash: hash.into(), deleted: false }
+    }
+
+    fn text(key: &str, md: &str) -> DocChange {
+        DocChange::Text { key: key.into(), stat: stat(&hangar_core::kindex::hash(md)), nodes: sections(key, md, true) }
+    }
+
+    #[test]
+    fn a_changed_section_is_the_only_node_that_changes_and_history_is_kept() {
+        let ix = KnowledgeIndex::in_memory().expect("index");
+        assert_eq!(ix.apply("p", 1, &[text("0/a.md", "# A\none\n# B\ntwo\n"), text("0/b.md", "# C\nthree\n")]).expect("apply"), 5);
+        assert_eq!(ix.counts("p").expect("counts"), (2, 5));
+        assert_eq!(ix.apply("p", 2, &[text("0/a.md", "# A\none\n# B\nTWO\n")]).expect("apply"), 1, "only B changed");
+        assert_eq!(ix.changed_since("p", 0, 50).expect("all").len(), 5, "everything is new after generation 0");
+        let changed = ix.changed_since("p", 1, 50).expect("since");
+        assert_eq!(changed.iter().map(|c| (c.key.as_str(), c.change.as_str())).collect::<Vec<_>>(), [("0/a.md#B", "changed")]);
+        // A removed section, then a removed file, then the section comes back.
+        ix.apply("p", 3, &[text("0/a.md", "# A\none\n")]).expect("apply");
+        ix.apply("p", 4, &[DocChange::Removed { key: "0/b.md".into() }]).expect("apply");
+        let since: Vec<(String, String)> = ix.changed_since("p", 2, 50).expect("since").into_iter().map(|c| (c.key, c.change)).collect();
+        assert!(
+            since.contains(&("0/a.md#B".into(), "removed".into())) && since.contains(&("0/b.md#C".into(), "removed".into())),
+            "{since:?}"
+        );
+        ix.apply("p", 5, &[text("0/a.md", "# A\none\n# B\nback\n")]).expect("apply");
+        let b = ix.node("p", "0/a.md#B").expect("node").expect("there");
+        assert_eq!((b.deleted_gen, b.changed_gen, b.added_gen), (None, 5, 1), "revived with its id and history");
+        assert_eq!(b.history.iter().map(|h| h.1.as_str()).collect::<Vec<_>>(), ["added", "removed", "changed", "added"]);
+        // Added and removed after the same generation: never shown.
+        ix.apply("p", 6, &[text("0/c.md", "# X\nx\n")]).expect("apply");
+        ix.apply("p", 7, &[DocChange::Removed { key: "0/c.md".into() }]).expect("apply");
+        assert!(ix.changed_since("p", 5, 50).expect("since").is_empty());
+        assert_eq!(ix.apply("p", 8, &[DocChange::Touched { key: "0/a.md".into(), stat: stat("h") }]).expect("touch"), 0);
+    }
+
+    #[test]
+    fn search_finds_live_nodes_of_the_packs_asked_and_history_is_capped() {
+        let ix = KnowledgeIndex::in_memory().expect("index");
+        ix.apply("p", 1, &[text("0/s.md", "# Scheduler\nmax_tis_per_query sets the batch.\n# Other\nnothing\n")]).expect("apply");
+        ix.apply("q", 1, &[text("0/s.md", "# Elsewhere\nmax_tis_per_query too\n")]).expect("apply");
+        let q = hangar_core::kindex::fts_query("max_tis_per_query").expect("query");
+        let hits = ix.search(&q, &["p".into()], 10).expect("search");
+        assert_eq!(hits.iter().map(|h| (h.pack.as_str(), h.key.as_str())).collect::<Vec<_>>(), [("p", "0/s.md#Scheduler")]);
+        assert!(hits[0].snippet.contains("max_tis_per_query"));
+        assert_eq!(ix.search(&q, &[], 10).expect("all").len(), 2);
+        ix.apply("p", 2, &[text("0/s.md", "# Other\nnothing\n")]).expect("apply");
+        assert!(ix.search(&q, &["p".into()], 10).expect("search").is_empty(), "a removed section is not found");
+        for g in 3..40 {
+            ix.apply("p", g, &[text("0/s.md", &format!("# Other\nv{g}\n"))]).expect("apply");
+        }
+        let n = ix.node("p", "0/s.md#Other").expect("node").expect("there");
+        assert_eq!(n.history.len(), hangar_core::kindex::KEEP_HISTORY);
+        assert_eq!(ix.outline("p", None, 10).expect("docs").iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["0/s.md"]);
+        assert_eq!(ix.outline("p", Some("0/s.md"), 10).expect("sections").len(), 2);
+        assert_eq!(ix.packs().expect("packs").len(), 2);
+        ix.drop_pack("q").expect("drop");
+        assert!(ix.node("q", "0/s.md#Elsewhere").expect("node").is_none());
+    }
+
+    #[test]
+    fn a_snapshot_holds_only_the_packs_asked_and_opens_read_only() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let ix = KnowledgeIndex::open(&t.path().join("state/knowledge.db")).expect("index");
+        ix.apply("p", 1, &[text("0/a.md", "# A\nalpha\n")]).expect("apply");
+        ix.apply("secret", 1, &[text("0/s.md", "# S\nalpha hidden\n")]).expect("apply");
+        ix.set_pack(&PackIndex { pack: "p".into(), generation: 1, ..Default::default() }).expect("pack");
+        let dest = t.path().join("snap.db");
+        ix.snapshot(&dest, &["p".into()]).expect("snapshot");
+        let ro = KnowledgeIndex::open_read_only(&dest).expect("open");
+        let q = hangar_core::kindex::fts_query("alpha").expect("q");
+        assert_eq!(ro.search(&q, &[], 10).expect("search").len(), 1, "only the linked pack");
+        assert!(ro.node("secret", "0/s.md#S").expect("node").is_none());
+        assert_eq!(ro.pack("p").expect("pack").map(|p| p.generation), Some(1));
+        assert!(ro.apply("p", 2, &[text("0/a.md", "# A\nchanged\n")]).is_err(), "read-only");
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(&dest).expect("meta").permissions().mode() & 0o777, 0o600);
+        // A schema from another version is rebuilt.
+        drop(ix);
+        let c = Connection::open(t.path().join("state/knowledge.db")).expect("open");
+        c.pragma_update(None, "user_version", 0).expect("version");
+        drop(c);
+        let ix = KnowledgeIndex::open(&t.path().join("state/knowledge.db")).expect("rebuilt");
+        assert!(ix.packs().expect("packs").is_empty());
+    }
+}

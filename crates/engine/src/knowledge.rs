@@ -202,6 +202,7 @@ mod tests {
                 refresh: None,
                 max_staleness_hours: None,
                 trust: Default::default(),
+                access: Default::default(),
                 tags: vec![],
             },
         }

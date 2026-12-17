@@ -134,6 +134,9 @@ enum Command {
     /// Hangar-run tools for one run, as an MCP server (started by the AI tool).
     #[command(hide = true)]
     ToolsMcp { spec: std::path::PathBuf },
+    /// Knowledge lookup for one run, as an MCP server over its snapshot (started by the AI tool).
+    #[command(hide = true)]
+    KnowledgeMcp { spec: std::path::PathBuf },
     /// The demo's offline stand-in for `codex exec` (used by `hangar test`).
     #[command(hide = true)]
     FakeCodex {
@@ -218,6 +221,7 @@ async fn main() -> Result<()> {
         Command::FakeCodex { args } => Ok(fake_agent::run_codex(&args)?),
         Command::ApproveMcp { expect, log } => Ok(hangar_engine::approver::serve(&expect, &log)?),
         Command::ToolsMcp { spec } => Ok(hangar_engine::tools::serve(&spec).await?),
+        Command::KnowledgeMcp { spec } => Ok(hangar_engine::kindex::serve(&spec).await?),
     }
 }
 
@@ -333,6 +337,7 @@ async fn start(engine: Engine, addr: SocketAddr, open: bool) -> Result<()> {
     }
     engine.spawn_scheduler();
     engine.describe_in_background();
+    engine.index_all_in_background();
     engine.evals_in_background();
     let checker = engine.clone();
     tokio::spawn(async move {

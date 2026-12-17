@@ -139,6 +139,9 @@ pub struct KnowledgeRef {
     pub id: String,
     /// The git commit, or a hash of the folder; `None` for URL-only packs.
     pub version: Option<String>,
+    /// The index generation the run saw (#15), when the pack is indexed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<i64>,
 }
 
 /// What a run was given beyond its definition.

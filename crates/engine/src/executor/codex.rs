@@ -108,11 +108,12 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
     }
     // Hangar-run tools: Codex starts the server outside its sandbox; its calls
     // need approval, which Hangar gives for this server only (checked 2026-12-16).
-    if let Some(ts) = req.grants.tools_server.as_ref().filter(|_| !req.no_tools) {
+    for ts in req.grants.servers().filter(|_| !req.no_tools) {
         c(format!(
-            "mcp_servers.{}={{ command = {}, args = [\"tools-mcp\", {}], default_tools_approval_mode = \"approve\" }}",
+            "mcp_servers.{}={{ command = {}, args = [{}, {}], default_tools_approval_mode = \"approve\" }}",
             ts.server,
             toml_str(&ts.program.display().to_string()),
+            toml_str(ts.command),
             toml_str(&ts.spec.display().to_string())
         ));
     }
@@ -409,6 +410,7 @@ mod tests {
             spec: "/s.json".into(),
             tools: vec!["gh_pr_view".into()],
             program: "/bin/hangar".into(),
+            command: "tools-mcp",
         });
         let a = build_args(&r, Path::new("/s"), Path::new("/l"));
         assert!(after(&a, "-c").contains(&"mcp_servers.hangar_tools_ab12cd34={ command = \"/bin/hangar\", args = [\"tools-mcp\", \"/s.json\"], default_tools_approval_mode = \"approve\" }"), "{a:?}");

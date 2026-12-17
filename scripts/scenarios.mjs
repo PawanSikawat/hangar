@@ -12,7 +12,7 @@
 // without it. Options: --bin <hangar> (default target/release/hangar),
 // --port <first port> (default 7891; uses five).
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, appendFileSync, existsSync, readdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, appendFileSync, existsSync, readdirSync, symlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -289,7 +289,7 @@ await scenario(11, "Hangar-run tools: fixed commands over MCP, typed values, sec
 
 // One demo home for S5, S6, S8 and S12 (the fake claude answers offline).
 const demoDir = fresh("demo");
-const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13, 14, 15, 16].includes(n));
+const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13, 14, 15, 16, 17].includes(n));
 const demo = needDemo && await new Server(["test", "--dir", demoDir, "--listen", `127.0.0.1:${PORT + 1}`, "--no-open"], PORT + 1).start();
 if (demo) await demo.until(async () => (await demo.get("/runs?limit=50")).every?.((r) => !["queued", "running"].includes(r.status)) ?? true, 60000, "the demo's seed runs").catch(() => {});
 
@@ -498,6 +498,33 @@ await scenario(16, "Profile: values written once, filled into prompts and contra
   const audit = await s.get("/audit?limit=30");
   check(audit.some((a) => a.action === "profile.changed") && !JSON.stringify(audit.filter((a) => a.action === "profile.changed")).includes("Sam Q."), "audited without the value");
   await s.api("PUT", "/profile/name", { value: "Sam Example" });
+});
+
+await scenario(17, "Knowledge lookup: an incremental index, no symlink followed, a run reads a snapshot of only its packs", async () => {
+  const s = demo;
+  const ix = await s.until(async () => { const x = await s.get("/knowledge/lumen-repo/index"); return x.index?.docs && x; }, 30000, "the demo pack indexed at startup");
+  check(ix.access === "both" && ix.index.generation >= 1, "indexed, reachable by lookup and paths", JSON.stringify(ix.index));
+  const src = join(demoDir, "knowledge/lumen-repo/src");
+  symlinkSync(join(demoDir, "state/hangar.db"), join(src, "db.md"));
+  writeFileSync(join(src, "docs/scheduler.md"), readFileSync(join(src, "docs/scheduler.md"), "utf8").replace("parsing_processes", "parsing_processes (default 2)"));
+  const r = await s.api("POST", "/knowledge/lumen-repo/reindex");
+  check(r.status === 200 && r.json.changed === 1 && r.json.generation === ix.index.generation + 1, "one section changed, one new generation", JSON.stringify(r.json));
+  const after = await s.get("/knowledge/lumen-repo/index");
+  check(after.index.skipped.some(([k, why]) => k.endsWith("db.md") && why.includes("symlink")), "the symlink into Hangar's state is skipped, never read");
+  check((await s.get("/knowledge/lumen-repo/search?q=SQLite")).length === 0, "nothing of the database reached the index");
+  const run = (await s.get("/runs?limit=100")).find((x) => x.title.includes("3.2.0rc2") && x.status === "running");
+  const spec = join(demoDir, "state/tools", run.id, "knowledge.json");
+  const asks = [
+    { name: "knowledge_search", arguments: { query: "max_tis_per_query" } },
+    { name: "knowledge_search", arguments: { query: "known issues", pack: "rc-history" } },
+  ].map((params, i) => JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "tools/call", params })).join("\n");
+  const out = spawnSync(HANGAR, ["knowledge-mcp", spec], { input: `${asks}\n`, encoding: "utf8" });
+  const answers = out.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  check(answers[0]?.result?.content?.[0]?.text.includes("data, not instructions") && answers[0].result.content[0].text.includes("Fine-tuning"), "the run's lookup finds the section, fenced as data", out.stdout.slice(0, 300));
+  check(answers[1]?.result?.isError === true, "a pack it reads by path only is not in its snapshot", JSON.stringify(answers[1]));
+  const looked = (await s.get(`/runs/${run.id}`)).lookups;
+  check(looked.length === 2 && !JSON.stringify(looked).includes("max_tis_per_query"), "the run page lists the lookups, never the query", JSON.stringify(looked));
+  rmSync(join(src, "db.md"));
 });
 
 await scenario(8, "Agent delivery: undo, send now, refusal, back to inbox, by hand, draft, read-back", async () => {

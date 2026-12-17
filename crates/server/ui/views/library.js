@@ -2,7 +2,7 @@
 // they behave), connectors and actions (what they may touch and do).
 
 import { api, post } from "../api.js";
-import { html, v, ic, join, row, dhead, head, card, kv, grid, btn, empty, alert, skelRows, skelDetail, tbl, pill, tag, lnk, meta, chip, checkRing, ticks } from "../components.js";
+import { html, raw, v, ic, join, row, dhead, head, card, kv, grid, btn, empty, alert, skelRows, skelDetail, tbl, pill, tag, lnk, meta, chip, checkRing, ticks, input } from "../components.js";
 
 /** "release-vote, pr-digest" as links to the automations. */
 const autoLinks = (ids) => join(ids.map((a) => lnk(a, `#/automations/${a}`)), ", ");
@@ -100,6 +100,52 @@ export async function renderDocs(host, params, kind) {
   return { async update(next) { p = next; await refresh(); await showDetail(); }, teardown() { stop(); stopKeys(); } };
 }
 
+const FOLD = raw('<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>');
+const ACCESS = { paths: "paths", lookup: "lookup", both: html`lookup <span class="muted">and paths</span>` };
+const n = (x) => Number(x || 0).toLocaleString("en-US");
+
+/** #15: the pack's index card: counts, how runs reach it, what was skipped. */
+function indexCard(k, x) {
+  const i = x.index;
+  const right = btn(x.indexing ? "Indexing…" : "Reindex", { icon: "refresh", cls: "sm", data: { reindex: "1" }, disabled: x.indexing });
+  if (i?.refused) {
+    return card({ icon: "layers", title: "Index", aside: "not indexed", id: "index-card", right, body: html`<div class="pad">${alert("Hangar does not index this pack.", i.refused, "warn")}</div>` });
+  }
+  if (!i) {
+    return card({ icon: "layers", title: "Index", aside: x.indexing ? "indexing…" : "not indexed yet", id: "index-card", right,
+      body: html`<div class="empty-line">${x.access === "paths" ? "Runs read its folders. Reindex to search it here; with access: lookup or both, runs look it up instead of reading whole folders." : "Indexed when a run first looks it up, or now with Reindex."}</div>` });
+  }
+  return html`${card({ icon: "layers", title: "Index", id: "index-card", aside: x.indexing ? "indexing…" : html`indexed ${at(i.indexed_at)} · generation ${i.generation}${i.label ? html` <span class="mono">(${i.label})</span>` : ""}`, right,
+    body: html`${i.error ? html`<div class="pad">${alert("The last index stopped.", html`${ticks(i.error)} Nothing was removed; the last good index is kept.`, "warn")}</div>` : ""}${grid(4, [kv("Documents", n(i.docs)), kv("Sections", n(i.nodes)), kv("Runs reach it by", ACCESS[x.access] || x.access), kv("Skipped", `${n(i.skipped_n)} file${i.skipped_n === 1 ? "" : "s"}`, "binary, too large, or secret-shaped")])}`,
+    note: "Hangar re-reads only files whose size or time changed, and keeps each section's last 20 versions. It never runs git in the clone, never follows a symlink, and never reads what runs are denied." })}
+    ${i.skipped.length ? html`<details class="card fold"><summary class="h">${FOLD}<b>Skipped files</b><span class="muted">${i.skipped.length < i.skipped_n ? `${i.skipped.length} of ${n(i.skipped_n)}` : n(i.skipped_n)}</span></summary>${tbl(["File", "Why"], i.skipped.map(([key, why]) => [html`<span class="mono">${key.replace(/^\d+\//, "")}</span>`, why]))}</details>` : ""}`;
+}
+
+const CHANGE_TONE = { added: "ok", removed: "bad", changed: "info" };
+const nodeLink = (k, key) => hashFor(`#/knowledge/${k.id}`, { node: key });
+
+function changesCard(k, x) {
+  const i = x.index;
+  if (!i || i.refused || !x.changes.length) return "";
+  return card({ icon: "refresh", title: "Changed at the last refresh", aside: `generation ${i.generation - 1} → ${i.generation} · ${x.changes.length} of ${n(i.nodes)} sections`, id: "changes-card",
+    body: tbl(["", "Section", "Generation"], x.changes.map((c) => [pill(c.change, CHANGE_TONE[c.change]), c.change === "removed" ? html`<span class="mono muted">${c.key.replace(/^\d+\//, "")}</span>` : lnk(html`<span class="mono">${c.key.replace(/^\d+\//, "")}</span>`, nodeLink(k, c.key)), String(c.generation)])),
+    note: "A follow-up run can ask for only what changed since the generation it saw." });
+}
+
+function searchCard(k, q, hits) {
+  return card({ icon: "search", title: "Search this pack", id: "search-card",
+    body: html`<div class="pad">${input(q, { ph: "Words to find, as a run would look them up", icon: "search", type: "search", name: "ksearch" })}</div>
+      ${q ? (hits.length ? tbl(["Section", "Where"], hits.map((h) => [html`${lnk(h.title, nodeLink(k, h.key))}<div class="sub2">${h.snippet}</div>`, html`<span class="mono muted">${h.key.replace(/^\d+\//, "")}</span>`])) : html`<div class="empty-line">Nothing matches “${q}”.</div>`) : ""}` });
+}
+
+function nodeCards(k, node) {
+  return html`${card({ icon: "book", title: node.title, aside: html`<span class="mono">${node.doc.replace(/^\d+\//, "")}</span>${node.deleted_gen != null ? html` ${pill("removed", "bad")}` : ""}`, id: "node-card",
+      right: lnk("Back to the pack", hashFor(`#/knowledge/${k.id}`)),
+      body: html`<div class="pad"><pre class="node-text">${node.text}</pre></div>`,
+      note: `As indexed at generation ${node.changed_gen}. Runs get it fenced as data from the pack, whatever its trust.` })}
+    ${card({ icon: "clock", title: "History", tag: node.history.length, body: tbl(["Generation", "When", "Change"], node.history.map(([g, change, when], idx) => [html`${g}${idx === 0 && node.deleted_gen == null ? html` ${pill("current", "ok")}` : ""}`, at(when), change])) })}`;
+}
+
 /** Knowledge packs: sources, freshness, who uses them, refresh. */
 export async function renderKnowledge(host, params) {
   const { list, detail, select: selectPane } = layout(host, "split");
@@ -148,6 +194,7 @@ export async function renderKnowledge(host, params) {
       <div class="tagline-host"></div>
       ${k.state.error ? alert("The last refresh failed.", ticks(k.state.error), "warn") : ""}
       ${k.sources.some((x) => x.exists === false) ? alert("A source is missing.", "Automations that link this pack fail their health check until it is back.", "bad") : ""}
+      <div id="index-slot"></div>
       ${card({ icon: "folder", title: "Sources", body: tbl(["Kind", "Where", "Present"], k.sources.map((s) => [s.kind, html`<span class="mono">${s.path || s.label}</span>`, s.exists == null ? "—" : s.exists ? html`<span class="ok">yes</span>` : html`<span class="bad">missing</span>`])) })}
       ${card({ icon: "bot", title: "Used by", body: k.used_by.length ? html`<div class="pad chipset">${k.used_by.map((a) => lnk(a, `#/automations/${a}`))}</div>` : html`<div class="empty-line">No automation links it yet.</div>` })}
       ${k.state.versions?.length ? card({ icon: "layers", title: "Versions", aside: "the last 7; runs record the one they read", body: tbl(["Version", "Since", "Read by"], k.state.versions.map((x) => [
@@ -164,11 +211,41 @@ export async function renderKnowledge(host, params) {
       file: `knowledge/${k.id}/knowledge.yaml`,
       onSaved: () => refresh(),
     });
+    drawIndex(k);
     detail.querySelector("[data-refresh]").onclick = async () => {
       toast("Refreshing…", "info");
       try { const r = await post(`/knowledge/${k.id}/refresh`); toast(r.detail); } catch (e) { toast(e.message, "bad"); }
       showDetail();
     };
+  }
+
+  /** The index, search and a node (#15), drawn after the pack itself. */
+  async function drawIndex(k) {
+    const slot = detail.querySelector("#index-slot");
+    if (!slot) return;
+    const node = p.query.get("node");
+    const q = p.query.get("search") || "";
+    try {
+      if (node) {
+        const nd = await api(`/knowledge/${k.id}/node?key=${encodeURIComponent(node)}`);
+        slot.innerHTML = v(nodeCards(k, nd));
+        return;
+      }
+      const [x, hits] = await Promise.all([api(`/knowledge/${k.id}/index`), q ? api(`/knowledge/${k.id}/search?q=${encodeURIComponent(q)}`) : Promise.resolve([])]);
+      slot.innerHTML = v(html`${indexCard(k, x)}${x.index && !x.index.refused ? searchCard(k, q, hits) : ""}${changesCard(k, x)}`);
+    } catch (e) {
+      slot.innerHTML = v(alert("Couldn’t load the index.", e.message, "warn"));
+      return;
+    }
+    slot.querySelector("[data-reindex]")?.addEventListener("click", async () => {
+      try {
+        const r = await post(`/knowledge/${k.id}/reindex`);
+        toast(r.refused ? "Not indexed: see why on the card" : r.error ? `Index stopped: ${r.error}` : r.changed ? `Indexed: ${r.changed} section(s) changed, generation ${r.generation}` : "Indexed: nothing changed", r.refused || r.error ? "warn" : "ok");
+      } catch (e) { toast(e.message, "bad"); }
+      drawIndex(k);
+    });
+    const box = slot.querySelector('input[name="ksearch"]');
+    if (box) box.onkeydown = (e) => { if (e.key === "Enter") location.hash = hashFor(`#/knowledge/${k.id}`, { search: box.value.trim() }); };
   }
 
   rowsEl.innerHTML = v(skelRows(3));

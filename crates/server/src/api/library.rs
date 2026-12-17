@@ -151,6 +151,39 @@ pub async fn refresh_knowledge(State(e): State<Engine>, Path(id): Path<String>) 
     Ok(Json(json!({ "detail": detail })))
 }
 
+/// The pack's index (#15): counts, skipped files, what changed last.
+pub async fn knowledge_index(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::kindex::IndexView> {
+    Ok(Json(e.knowledge_index(&id)?))
+}
+
+pub async fn reindex_knowledge(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::kindex::IndexReport> {
+    Ok(Json(e.index_pack(&id).await?))
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub struct SearchQuery {
+    q: String,
+}
+
+pub async fn search_knowledge(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    Query(q): Query<SearchQuery>,
+) -> ApiResult<Vec<hangar_store::Hit>> {
+    Ok(Json(e.search_knowledge(&id, &q.q)?))
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub struct NodeQuery {
+    key: String,
+}
+
+pub async fn knowledge_node(State(e): State<Engine>, Path(id): Path<String>, Query(q): Query<NodeQuery>) -> ApiResult<hangar_store::Node> {
+    Ok(Json(e.knowledge_node(&id, &q.key)?))
+}
+
 pub async fn connectors(State(e): State<Engine>) -> Json<Vec<ConnectorView>> {
     let reg = e.registry();
     Json(

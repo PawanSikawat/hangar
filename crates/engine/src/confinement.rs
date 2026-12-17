@@ -79,9 +79,16 @@ pub struct Grants {
     pub env: EnvPlan,
     /// Hangar-run tools (#16): the server the tool starts, outside its sandbox.
     pub tools_server: Option<crate::tools::ToolsServer>,
+    /// Knowledge lookup (#15): the read-only server over the run's snapshot.
+    pub knowledge_server: Option<crate::tools::ToolsServer>,
 }
 
 impl Grants {
+    /// The MCP servers Hangar runs for this run, outside its sandbox.
+    pub fn servers(&self) -> impl Iterator<Item = &crate::tools::ToolsServer> {
+        self.tools_server.iter().chain(self.knowledge_server.iter())
+    }
+
     /// Folders the run may write, beyond its workspace.
     pub fn writable(&self) -> impl Iterator<Item = &PathBuf> {
         self.dirs.iter().filter(|(_, a)| *a == PathAccess::Write).map(|(p, _)| p)
@@ -206,6 +213,10 @@ pub fn grants(r: &Resolved<'_>, baseline: &[String]) -> Grants {
     for k in &r.knowledge {
         for src in &k.spec.sources {
             if let Some(path) = src.path() {
+                // `access: lookup` (#15): only the knowledge tool, no folder grant.
+                if !k.spec.access.paths() {
+                    continue;
+                }
                 g.add_dir(hangar_core::paths::real(&hangar_core::paths::resolve(path, &k.dir)), PathAccess::Read);
             } else if let SourceSpec::Url { url } = src {
                 if let Some(host) = host_of(url) {

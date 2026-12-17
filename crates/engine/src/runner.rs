@@ -170,6 +170,10 @@ impl Engine {
         let now = Utc::now();
         let mut refs = Vec::new();
         for k in &r.knowledge {
+            // A pack it looks up is indexed before it starts, the first time (#15).
+            if k.spec.access.lookup() && self.knowledge_generation(&k.id).is_none() {
+                let _ = self.index_pack(&k.id).await;
+            }
             let version = crate::knowledge::version(k).await;
             if let Some(v) = &version {
                 if let Ok(mut st) = self.inner.store.knowledge_state(&k.id).await {
@@ -178,7 +182,7 @@ impl Engine {
                     }
                 }
             }
-            refs.push(hangar_core::model::KnowledgeRef { id: k.id.clone(), version });
+            refs.push(hangar_core::model::KnowledgeRef { id: k.id.clone(), version, generation: self.knowledge_generation(&k.id) });
         }
         run.context.knowledge = refs;
         let _ = self.save_run(run).await;
@@ -496,8 +500,15 @@ impl Engine {
                     r.automation.spec.capabilities.tools.iter().filter_map(|t| t.hangar()).collect();
                 let parent: Vec<(String, String)> = std::env::vars().collect();
                 let program = std::env::current_exe().map_err(|e| ExecError::Spawn(format!("cannot find the hangar program: {e}")))?;
-                g.tools_server = crate::tools::prepare(self.inner.layout.root(), &run.id, &hangar_tools, &parent, program)
+                g.tools_server = crate::tools::prepare(self.inner.layout.root(), &run.id, &hangar_tools, &parent, program.clone())
                     .map_err(|e| ExecError::Spawn(format!("cannot prepare the run's Hangar-run tools: {e}")))?;
+                // Knowledge lookup (#15): a snapshot of only the packs it links.
+                let lookup: Vec<&hangar_core::registry::Knowledge> =
+                    r.knowledge.iter().copied().filter(|k| k.spec.access.lookup()).collect();
+                g.knowledge_server = self
+                    .prepare_lookup(&run.id, &lookup, program)
+                    .await
+                    .map_err(|e| ExecError::Spawn(format!("cannot prepare the run's knowledge lookup: {e}")))?;
                 g
             },
             schema: run_result_schema(),

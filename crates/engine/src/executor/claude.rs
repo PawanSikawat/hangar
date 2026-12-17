@@ -72,7 +72,7 @@ pub fn settings_json(g: &Grants, workdir: &Path) -> Value {
     }
     allow.extend(g.connector_tools.iter().cloned());
     // Hangar-run tools: each allowed by its exact name, never a wildcard.
-    if let Some(ts) = &g.tools_server {
+    for ts in g.servers() {
         allow.extend(ts.tools.iter().map(|t| format!("mcp__{}__{t}", ts.server)));
     }
     let domains: Vec<String> = match &g.network {
@@ -157,10 +157,10 @@ pub fn build_args(req: &ExecRequest) -> Vec<String> {
         a.extend(["--permission-prompts".into(), "host".into(), "--permission-prompt-tool".into(), crate::approver::PROMPT_TOOL.into()]);
     }
     // Hangar-run tools: Claude Code starts the server outside its sandbox.
-    if let Some(ts) = req.grants.tools_server.as_ref().filter(|_| !req.no_tools) {
+    for ts in req.grants.servers().filter(|_| !req.no_tools) {
         servers.insert(
             ts.server.clone(),
-            json!({ "command": ts.program.display().to_string(), "args": ["tools-mcp", ts.spec.display().to_string()] }),
+            json!({ "command": ts.program.display().to_string(), "args": [ts.command, ts.spec.display().to_string()] }),
         );
     }
     if !servers.is_empty() {
@@ -397,6 +397,7 @@ mod tests {
             spec: "/home/state/tools/r1/spec.json".into(),
             tools: vec!["gh_pr_view".into()],
             program: "/bin/hangar".into(),
+            command: "tools-mcp",
         });
         let a = build_args(&r);
         let config: Value = serde_json::from_str(after(&a, "--mcp-config").expect("mcp config")).expect("json");

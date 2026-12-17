@@ -33,6 +33,7 @@ pub mod executor;
 pub mod health;
 pub mod hold;
 pub mod items;
+pub mod kindex;
 pub mod knowledge;
 pub mod notify;
 pub mod overview;

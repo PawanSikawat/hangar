@@ -216,6 +216,12 @@ Landed so far:
 
 ### Knowledge as an incremental, versioned graph (#15)
 
+**Slice 1 (landed):**
+- **The index:** `git` and `dir` packs are indexed incrementally into `state/knowledge.db` as documents and Markdown sections. It uses generations, keeps history, and searches with FTS5.
+- **The reader is guarded:** it never follows a symlink, never reads what runs are denied, and never indexes a pack an automation may write.
+- **Lookup:** runs look packs up through `hangar knowledge-mcp`, over a snapshot of only their packs (`access: lookup | both`).
+- **Next:** derived facts recomputed only where inputs changed (slice 2); `url`, Google Docs, Confluence and GitHub sources (slice 3).
+
 - **Packs become graphs:** sources → documents → sections and chunks → entities and derived facts.
 - **Stable keys and content hashes:** every node has a stable key, a content hash and its own history.
 - **Change feeds:** source adapters use each source's own history (git commits, Google Drive revisions, Confluence page versions, GitHub compare, ETags), so a refresh touches only what changed.

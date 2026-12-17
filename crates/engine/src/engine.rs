@@ -55,6 +55,10 @@ pub(crate) struct Inner {
     pub verifying: Mutex<HashSet<hangar_core::enums::Agent>>,
     /// What [`crate::agents::detect`] found, and when.
     pub detected: Mutex<HashMap<hangar_core::enums::Agent, (std::time::Instant, crate::agents::AgentInfo)>>,
+    /// The knowledge index (#15), `state/knowledge.db`.
+    pub kindex: hangar_store::KnowledgeIndex,
+    /// Packs being indexed right now (one job per pack).
+    pub indexing: Mutex<HashSet<String>>,
 }
 
 /// Configures an [`Engine`].
@@ -110,12 +114,12 @@ impl EngineBuilder {
     pub fn build(self) -> crate::Result<Engine> {
         let layout = Layout::new(self.home);
         let registry = Registry::load(layout.root());
-        let store = match self.store {
-            Some(s) => s,
+        let (store, kindex) = match self.store {
+            Some(s) => (s, hangar_store::KnowledgeIndex::in_memory()?),
             None => {
                 // Runs keep prompts, transcripts and workspaces: private, like state/.
                 let _ = hangar_store::private_dir(&layout.runs());
-                Store::open(&layout.db())?
+                (Store::open(&layout.db())?, hangar_store::KnowledgeIndex::open(&crate::kindex::index_path(layout.root()))?)
             }
         };
         let notifier: Arc<dyn Notifier> = match self.notifier {
@@ -146,6 +150,8 @@ impl EngineBuilder {
                 stale_checked: Mutex::new(None),
                 verifying: Mutex::new(HashSet::new()),
                 detected: Mutex::new(HashMap::new()),
+                kindex,
+                indexing: Mutex::new(HashSet::new()),
             }),
         })
     }

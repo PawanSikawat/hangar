@@ -457,9 +457,46 @@ refresh: "0 2 * * *"                   # when to refresh (cron)
 max_staleness_hours: 24                # older than this, health warns
 trust: high                            # high | medium | low
 tags: [code]                           # for finding and filtering in the app
+access: both                           # paths (default) | lookup | both: how runs reach it
 ```
 
 Source paths are given to agents read-only. Set `pull: false` for a working clone you change by hand.
+
+### Looking knowledge up
+
+Hangar indexes `git` and `dir` sources as documents and their sections: one section per Markdown heading, and one document per other text file. `url` sources are not indexed.
+
+**Refreshing the index:**
+- **When:** at startup, after every refresh, when you click **Reindex**, and before the first run that looks the pack up.
+- **What is read:** only files whose size, time or inode changed; a file whose text is the same keeps its sections.
+- **Generations:** a refresh that changed anything starts a new **generation**. Each section records the generation it was added, changed or removed in, and keeps its last 20 versions. A rename shows as removed plus added.
+
+**What the index never reads:**
+- It never runs git, never follows a symlink, and reads only regular files.
+- It reads nothing a run is denied (secret folders, Hangar's `state/` and runs).
+- It skips files named like secrets (`.env*`, `*.pem`, `*.key`, `id_*`, `credentials*`, `.netrc`), binary or non-UTF-8 files, files over 256 KB, and anything past 20,000 files or 64 MB of text per pack. The Knowledge page lists what was skipped and why.
+- Hidden folders (`.git` included), `node_modules`, `target` and `dist` are not walked.
+
+**Packs Hangar does not index at all** (the page says why):
+- a pack whose source is, or holds, the Hangar home or a secret path;
+- a pack any automation may write. A run could plant what Hangar's own reader would then serve.
+
+**A source that is missing** keeps the last index; nothing is removed until a full walk finishes.
+
+**How runs reach a pack (`access`):**
+- `paths`, the default: runs get its folders read-only, as before.
+- `lookup`: runs get only Hangar's knowledge tools, and no folder grant: `knowledge_search`, `knowledge_get` (a document or section, at most 32 KB), `knowledge_outline` and `knowledge_changed_since`. A follow-up asks for only what changed since the generation it saw.
+- `both`: the folders and the tools.
+
+**The snapshot:**
+- A run that looks packs up reads a **snapshot of only the packs its automation links**, taken when it starts and opened read-only. Another pack reads as if it did not exist, and an index during the run changes nothing it sees.
+- Every answer is fenced as data from the pack, whatever its `trust`.
+- The run records the generation of each pack it saw.
+- Its page lists each lookup: what it looked at and how much came back, never the text or the query.
+
+**Limits of `lookup`:**
+- The tools work with Claude Code and Codex; Antigravity cannot run an automation that looks a pack up.
+- `lookup` narrows what Hangar grants. It is not a read boundary: Claude Code's built-in read-only commands and Codex's sandbox can read more widely than the grants.
 
 ## Skills and guidelines
 

@@ -391,20 +391,7 @@ impl Engine {
         let now = Utc::now();
         let mut state = self.inner.store.knowledge_state(id).await?;
         state.last_attempt_at = Some(now);
-        let writable: Vec<std::path::PathBuf> = reg
-            .automations
-            .values()
-            .flat_map(|a| {
-                a.spec
-                    .capabilities
-                    .paths
-                    .iter()
-                    .filter(|(_, access)| **access == hangar_core::enums::PathAccess::Write)
-                    .map(|(raw, _)| hangar_core::paths::resolve(raw, &a.dir))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let res = knowledge::refresh(k, &writable).await;
+        let res = knowledge::refresh(k, &self.writable_paths()).await;
         match &res {
             Ok(_) => {
                 state.refreshed_at = Some(now);
@@ -424,6 +411,11 @@ impl Engine {
         )
         .await;
         self.inner.bus.publish("knowledge", Some(id));
+        // The index follows (#15): only files that changed are read again.
+        let res = match (res, self.index_pack(id).await) {
+            (Ok(r), Ok(ix)) if ix.changed > 0 => Ok(format!("{r}; index: {} section(s) changed, generation {}", ix.changed, ix.generation)),
+            (res, _) => res,
+        };
         res.map_err(EngineError::Io)
     }
 

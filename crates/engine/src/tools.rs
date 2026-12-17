@@ -53,6 +53,8 @@ pub struct ToolsServer {
     pub tools: Vec<String>,
     /// The `hangar` program that serves them.
     pub program: PathBuf,
+    /// Its subcommand: `tools-mcp`, or `knowledge-mcp` for knowledge lookup (#15).
+    pub command: &'static str,
 }
 
 /// One logged call.
@@ -133,19 +135,23 @@ pub fn prepare(
     let spec = ToolsSpec { server: server.clone(), tools: served.clone(), log: d.join("calls.jsonl"), cwd, limit: LIMIT, env: base };
     let path = d.join("spec.json");
     write_private(&path, &serde_json::to_vec(&spec).unwrap_or_default())?;
-    Ok(Some(ToolsServer { server, spec: path, tools: served.into_iter().map(|t| t.name).collect(), program }))
+    Ok(Some(ToolsServer { server, spec: path, tools: served.into_iter().map(|t| t.name).collect(), program, command: "tools-mcp" }))
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
     f.write_all(bytes)
 }
 
-/// After the run: remove the spec (it holds the named values); keep the log.
+/// After the run: remove the spec (it holds the named values) and the
+/// knowledge snapshot (#15, a copy of whole packs); keep the logs.
 pub fn finish(home: &Path, run_id: &str) {
     let _ = std::fs::remove_file(dir(home, run_id).join("spec.json"));
+    for f in ["knowledge.json", "knowledge.db", "knowledge.db-wal", "knowledge.db-shm"] {
+        let _ = std::fs::remove_file(dir(home, run_id).join(f));
+    }
     let _ = std::fs::remove_dir_all(dir(home, run_id).join("cwd"));
 }
 
@@ -325,8 +331,25 @@ pub async fn serve(spec_path: &Path) -> std::io::Result<()> {
 async fn serve_on(
     spec: &ToolsSpec,
     input: impl tokio::io::AsyncRead + Unpin,
-    mut out: impl tokio::io::AsyncWrite + Unpin,
+    out: impl tokio::io::AsyncWrite + Unpin,
 ) -> std::io::Result<()> {
+    serve_lines(&spec.server, input, out, || list(spec), |name, args| async move { call(spec, &name, &args).await }).await
+}
+
+/// One MCP server over stdio lines: `initialize`, `tools/list` and
+/// `tools/call`; anything else gets an empty answer, a notification none.
+pub(crate) async fn serve_lines<L, C, F>(
+    server: &str,
+    input: impl tokio::io::AsyncRead + Unpin,
+    mut out: impl tokio::io::AsyncWrite + Unpin,
+    list: L,
+    call: C,
+) -> std::io::Result<()>
+where
+    L: Fn() -> Value,
+    C: Fn(String, serde_json::Map<String, Value>) -> F,
+    F: std::future::Future<Output = (String, bool)>,
+{
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
     let mut lines = tokio::io::BufReader::new(input).lines();
     while let Some(line) = lines.next_line().await? {
@@ -336,13 +359,13 @@ async fn serve_on(
             Some("initialize") => json!({
                 "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": spec.server, "version": env!("CARGO_PKG_VERSION") },
+                "serverInfo": { "name": server, "version": env!("CARGO_PKG_VERSION") },
             }),
-            Some("tools/list") => list(spec),
+            Some("tools/list") => list(),
             Some("tools/call") => {
-                let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or_default();
+                let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or_default().to_string();
                 let args = msg.pointer("/params/arguments").and_then(Value::as_object).cloned().unwrap_or_default();
-                let (text, error) = call(spec, name, &args).await;
+                let (text, error) = call(name, args).await;
                 json!({ "content": [{ "type": "text", "text": text }], "isError": error })
             }
             _ => json!({}),

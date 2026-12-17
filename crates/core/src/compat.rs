@@ -35,6 +35,14 @@ pub fn incompatibilities(r: &Resolved<'_>, agent: Agent) -> Vec<String> {
     if agent == Agent::Antigravity && !run_by_hangar.is_empty() {
         out.push(format!("has Hangar-run tools ({}); only Claude Code and Codex can call them (checked)", run_by_hangar.join(", ")));
     }
+    let lookup: Vec<&str> = r.knowledge.iter().filter(|k| k.spec.access.lookup()).map(|k| k.id.as_str()).collect();
+    if agent == Agent::Antigravity && !lookup.is_empty() {
+        out.push(format!(
+            "looks up the knowledge pack{} {} through Hangar's tool; only Claude Code and Codex can call it",
+            if lookup.len() == 1 { "" } else { "s" },
+            lookup.join(", ")
+        ));
+    }
     let limited: Vec<&str> = r.automation.spec.capabilities.tools.iter().filter(|t| !t.allow().is_empty()).map(|t| t.name()).collect();
     if !limited.is_empty() {
         out.push(format!("limits {} to some subcommands; {name} cannot limit programs, so they could run anything", limited.join(", ")));

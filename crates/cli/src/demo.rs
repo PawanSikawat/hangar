@@ -51,6 +51,7 @@ const FILES: &[(&str, &str)] = demo_files![
     "knowledge/lumen-dev-list/knowledge.yaml",
     "knowledge/lumen-repo/knowledge.yaml",
     "knowledge/lumen-repo/src/README.md",
+    "knowledge/lumen-repo/src/docs/scheduler.md",
     "knowledge/design-notes/knowledge.yaml",
     "knowledge/rc-history/knowledge.yaml",
     "knowledge/rc-history/notes/KNOWN_ISSUES.md",

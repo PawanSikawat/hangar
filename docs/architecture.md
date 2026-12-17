@@ -106,6 +106,26 @@ Sets live in `eval_sets`, where a unique index allows one `running` set per auto
 
 Settings tuned from records (#14 slice 5) need no model. `hangar_engine::tune` judges a scheduled automation's own runs (`Store::scheduled_yields`: each run with its item and draft counts). When they are all empty, on enough days, it stores a suggestion (`suggestions` table) for the next step of `hangar_core::tune::slower_cron`. Pending suggestions are checked again on every read and go stale when the file or the evidence changes. Change rewrites only `cron` inside `trigger:` (`tag_edit::set_entry_key`), with the file hash from the preview, by compare-and-set (`pending → applying → applied`); a stop while applying is settled from the file at startup. It is judged after each scheduled run and with the periodic stale-case check.
 
+## The knowledge index
+
+`hangar_engine::kindex` indexes `git` and `dir` packs into `state/knowledge.db` (`hangar_store::KnowledgeIndex`). The database is separate from `hangar.db` because it can be rebuilt; a schema change drops it.
+
+**The walk:**
+- It uses `symlink_metadata` only, reads regular files, and skips what `confinement::denials` covers and files named like secrets.
+- It refuses a pack that holds the home or a secret path, or that an automation may write.
+- It compares size, mtime (in nanoseconds) and inode, and re-reads only what changed.
+
+**Storing:**
+- `hangar_core::kindex::sections` splits Markdown into heading sections, with fences and setext headings handled.
+- Changes are written 200 files per transaction at the next generation. Removals are tombstoned only after the full walk.
+- The pack row records the generation, the skipped files and any refusal.
+
+**Lookup:**
+- At run start, `prepare_lookup` copies only the automation's `lookup` and `both` packs into `state/tools/<run>/knowledge.db` and writes a spec.
+- The AI tool starts `hangar knowledge-mcp <spec>`, which opens that snapshot read-only and answers `knowledge_search`, `knowledge_get`, `knowledge_outline` and `knowledge_changed_since`, fencing every answer as data.
+- It logs calls to `knowledge.jsonl`: keys, counts, and a query's length and hash only.
+- The snapshot is removed when the run ends.
+
 ## The profile
 
 `hangar_core::profile` holds the owner's named values (`profile.yaml`). `profile::apply` runs during `Registry::load`, after every definition is parsed: it fills `{{profile.<key>}}` into the parsed strings of the owner-written fields, never into raw file text, so YAML structure can never change. It records each use (`Registry.profile_uses`) and turns a missing key, a wrong type or a reference in a field that takes none into a problem on the definition that uses it. Every consumer, from prompts to contracts and the approver, therefore sees filled values with no plumbing of its own. The raw files keep the references, and editors work on them. The agent reads skills from disk, so `RunDir::prepare` fills `SKILL.md` and top-level `*.md` in the run's copy. `confinement::denials` denies `profile.yaml` to runs. `hangar_engine::profile` edits one entry at a time and undoes the edit if any definition gains a problem.

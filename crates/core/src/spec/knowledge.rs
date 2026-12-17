@@ -29,6 +29,10 @@ pub struct KnowledgeSpec {
     pub max_staleness_hours: Option<u64>,
     #[serde(default)]
     pub trust: Trust,
+    /// How runs reach it (#15): `paths` (read grants on its folders, the
+    /// default), `lookup` (only Hangar's knowledge tool) or `both`.
+    #[serde(default, skip_serializing_if = "is_paths")]
+    pub access: Access,
     /// Labels for finding and filtering packs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
@@ -72,6 +76,35 @@ pub enum SourceSpec {
     Dir { path: String },
     /// A web page or API the agent may read.
     Url { url: String },
+}
+
+crate::str_enum! {
+    /// How runs reach a pack.
+    #[derive(Default)]
+    pub enum Access {
+        /// Read grants on its folders.
+        #[default]
+        Paths => "paths",
+        /// Only Hangar's knowledge tool, over its index (no folder grant).
+        Lookup => "lookup",
+        /// Both.
+        Both => "both",
+    }
+}
+
+impl Access {
+    /// Runs get the folders.
+    pub fn paths(self) -> bool {
+        self != Access::Lookup
+    }
+    /// Runs get the knowledge tool.
+    pub fn lookup(self) -> bool {
+        self != Access::Paths
+    }
+}
+
+fn is_paths(a: &Access) -> bool {
+    *a == Access::Paths
 }
 
 fn pull_default() -> bool {

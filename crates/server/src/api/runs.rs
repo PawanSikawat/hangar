@@ -58,6 +58,8 @@ pub struct RunDetail {
     active: bool,
     /// Calls Hangar ran for it through Hangar-run tools (finished or refused).
     tool_calls: Vec<hangar_engine::tools::ToolCall>,
+    /// What it looked up in its knowledge packs (#15): keys and counts, never text.
+    lookups: Vec<hangar_engine::kindex::Lookup>,
     /// Signs of prompt injection it showed, and whether the owner decided (#2).
     trip: Option<hangar_engine::hold::RunTrip>,
     items: Vec<ActionItem>,
@@ -75,7 +77,8 @@ pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResul
     };
     let tool_calls = hangar_engine::tools::calls(e.layout().root(), &id).into_iter().filter(|c| c.phase != "started").collect();
     let trip = e.run_trip(&run).await?;
-    Ok(Json(RunDetail { active: e.is_active(&id), run, items, drafts, case, tool_calls, trip }))
+    let lookups = hangar_engine::kindex::lookups(e.layout().root(), &id);
+    Ok(Json(RunDetail { active: e.is_active(&id), run, items, drafts, case, tool_calls, lookups, trip }))
 }
 
 #[derive(Deserialize)]

@@ -37,6 +37,11 @@ Format facts come from the binary: `hangar docs knowledge`.
 - `refresh` (cron) and `max_staleness_hours` when the content changes and
   stale answers would mislead.
 - `tags`, so it can be found with the automations that use it.
+- `access`: `paths` (runs read the folders), `lookup` (runs search and read
+  sections through Hangar's knowledge tools, with no folder grant), or `both`.
+  Prefer `lookup` for large sources: a run reads only what it needs, and a
+  follow-up asks for what changed since its last generation. It needs Claude
+  Code or Codex. A pack an automation may write is never indexed.
 
 ## Step 3: link and check
 

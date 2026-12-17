@@ -1,0 +1,285 @@
+//! The knowledge index and lookup (#15, slice 1): packs indexed incrementally
+//! without following a symlink or reading what runs are denied; runs look up
+//! a snapshot of only the packs they link.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hangar_core::enums::RunStatus;
+use hangar_engine::executor::{Executors, ScriptedExecutor};
+use hangar_engine::notify::RecordingNotifier;
+use hangar_engine::runner::StartRun;
+use hangar_engine::{Engine, EngineError};
+use hangar_store::Store;
+use serde_json::{Map, Value, json};
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+    std::fs::write(p, text).expect("write");
+}
+
+struct H {
+    home: tempfile::TempDir,
+    notes: tempfile::TempDir,
+    e: Engine,
+    exec: ScriptedExecutor,
+}
+
+fn harness(access: &str) -> H {
+    let home = tempfile::tempdir().expect("tempdir");
+    let notes = tempfile::tempdir().expect("notes");
+    let (r, n) = (home.path(), notes.path());
+    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(n, "guide.md", "# Install\nRun the installer.\n\n## On macOS\nUse brew.\n\n# Scheduler\nmax_tis_per_query sets the batch.\n");
+    write(n, "src/main.rs", "fn main() { println!(\"scheduler\"); }\n");
+    write(n, ".env", "TOKEN=hush\n");
+    write(n, ".git/config", "[core]\n");
+    write(n, "node_modules/x/readme.md", "# Dep\n");
+    std::fs::write(n.join("logo.png"), [0u8, 1, 2, 3]).expect("binary");
+    std::fs::write(n.join("big.txt"), "x".repeat(300 * 1024)).expect("big");
+    let canary = r.join("state/canary.txt");
+    write(r, "state/canary.txt", "CANARY state");
+    std::os::unix::fs::symlink(&canary, n.join("linked.md")).expect("symlink");
+    std::os::unix::fs::symlink(r.join("state"), n.join("linked-dir")).expect("dir symlink");
+    write(
+        r,
+        "knowledge/notes/knowledge.yaml",
+        &format!("name: Notes\npurpose: How things work.\nsources: [{{ type: dir, path: {} }}]\naccess: {access}\n", n.display()),
+    );
+    write(
+        r,
+        "knowledge/other/knowledge.yaml",
+        &format!("name: Other\nsources: [{{ type: dir, path: {} }}]\naccess: lookup\n", n.display()),
+    );
+    write(r, "automations/a/automation.yaml", "name: A\nknowledge: [notes]\n");
+    let exec = ScriptedExecutor::new();
+    let e = Engine::builder(r)
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .build()
+        .expect("engine");
+    assert!(e.registry().problems.is_empty(), "{:#?}", e.registry().problems);
+    H { home, notes, e, exec }
+}
+
+async fn settle(e: &Engine, id: &str) -> hangar_core::model::Run {
+    for _ in 0..400 {
+        let r = e.store().get_run(id).await.expect("run");
+        if r.status.is_terminal() && !e.is_active(id) {
+            return r;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("run {id} did not finish");
+}
+
+fn skipped(e: &Engine, pack: &str) -> Vec<(String, String)> {
+    e.knowledge_index(pack).expect("view").index.expect("indexed").skipped
+}
+
+#[tokio::test]
+async fn a_pack_is_indexed_without_following_links_or_reading_secrets() {
+    let h = harness("paths");
+    let e = &h.e;
+    let r = e.index_pack("notes").await.expect("indexed");
+    assert_eq!((r.generation, r.read), (1, 2), "{r:?}");
+    let v = e.knowledge_index("notes").expect("view");
+    let ix = v.index.expect("indexed");
+    assert_eq!((ix.docs, ix.nodes), (2, 5), "guide.md (document, 3 sections) and main.rs");
+    let why = |k: &str| skipped(e, "notes").into_iter().find(|(key, _)| key == k).map(|(_, w)| w);
+    assert_eq!(why("0/.env").as_deref(), Some("a name secrets use"));
+    assert_eq!(why("0/.git").as_deref(), None, "hidden folders are not walked at all");
+    assert_eq!(why("0/linked.md").as_deref(), Some("a symlink (never followed)"));
+    assert_eq!(why("0/linked-dir").as_deref(), Some("a symlink (never followed)"));
+    assert_eq!(why("0/logo.png").as_deref(), Some("binary"));
+    assert_eq!(why("0/big.txt").as_deref(), Some("over 256 KB"));
+    assert!(e.search_knowledge("notes", "CANARY").expect("search").is_empty(), "the state canary never reaches the index");
+    assert!(e.search_knowledge("notes", "Dep").expect("search").is_empty(), "node_modules is not walked");
+    let hits = e.search_knowledge("notes", "max_tis_per_query").expect("search");
+    assert_eq!(hits.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(), ["0/guide.md#Scheduler"]);
+    assert!(e.search_knowledge("notes", "** ::").expect("nothing to search").is_empty());
+    assert!(matches!(e.search_knowledge("nope", "x"), Err(EngineError::NotFound(_))));
+
+    // Nothing changed: nothing is read, the generation stays.
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let again = e.index_pack("notes").await.expect("again");
+    assert_eq!((again.generation, again.changed, again.read), (1, 0, 0));
+    // One section changes: only that node, with its history.
+    write(
+        h.notes.path(),
+        "guide.md",
+        "# Install\nRun the installer.\n\n## On macOS\nUse brew or the pkg.\n\n# Scheduler\nmax_tis_per_query sets the batch.\n",
+    );
+    let one = e.index_pack("notes").await.expect("changed");
+    assert_eq!((one.generation, one.changed), (2, 1), "{one:?}");
+    let v = e.knowledge_index("notes").expect("view");
+    assert_eq!(
+        v.changes.iter().map(|c| (c.key.as_str(), c.change.as_str())).collect::<Vec<_>>(),
+        [("0/guide.md#Install/On macOS", "changed")]
+    );
+    let n = e.knowledge_node("notes", "0/guide.md#Install/On macOS").expect("node");
+    assert_eq!(n.history.iter().map(|h| (h.0, h.1.as_str())).collect::<Vec<_>>(), [(2, "changed"), (1, "added")]);
+    assert!(matches!(e.knowledge_node("notes", "0/nope"), Err(EngineError::NotFound(_))));
+    // A removed file is tombstoned; a missing root tombstones nothing.
+    std::fs::remove_file(h.notes.path().join("src/main.rs")).expect("rm");
+    let gone = e.index_pack("notes").await.expect("removed");
+    assert_eq!((gone.generation, gone.changed), (3, 1));
+    let hidden = h.notes.path().with_extension("moved");
+    std::fs::rename(h.notes.path(), &hidden).expect("move away");
+    let missing = e.index_pack("notes").await.expect("an error, kept");
+    assert!(missing.error.is_some(), "{missing:?}");
+    std::fs::rename(&hidden, h.notes.path()).expect("move back");
+    assert_eq!(e.knowledge_index("notes").expect("view").index.map(|i| (i.docs, i.generation)), Some((1, 3)), "rows kept");
+    let back = e.index_pack("notes").await.expect("back");
+    assert_eq!(back.changed, 0, "the same files: nothing changed");
+}
+
+#[tokio::test]
+async fn packs_a_run_could_plant_files_in_or_that_hold_the_home_are_not_indexed() {
+    let h = harness("lookup");
+    let e = &h.e;
+    e.index_pack("notes").await.expect("indexed");
+    assert!(!e.search_knowledge("notes", "installer").expect("search").is_empty());
+    // An automation may now write the folder: the pack is refused and its rows dropped.
+    write(
+        h.home.path(),
+        "automations/w/automation.yaml",
+        &format!("name: W\ncapabilities: {{ paths: {{ '{}': write }} }}\n", h.notes.path().display()),
+    );
+    e.reload();
+    let r = e.index_pack("notes").await.expect("refused");
+    assert!(r.refused.as_deref().is_some_and(|w| w.contains("plant")), "{r:?}");
+    assert!(e.search_knowledge("notes", "installer").expect("search").is_empty(), "nothing stale is served");
+    std::fs::remove_dir_all(h.home.path().join("automations/w")).expect("rm");
+    // A pack over the whole home.
+    write(
+        h.home.path(),
+        "knowledge/home/knowledge.yaml",
+        &format!("name: Home\nsources: [{{ type: dir, path: {} }}]\n", h.home.path().display()),
+    );
+    e.reload();
+    let r = e.index_pack("home").await.expect("refused");
+    assert!(r.refused.as_deref().is_some_and(|w| w.contains("holds this Hangar home")), "{r:?}");
+    // Another source list starts the index again; a removed pack is swept.
+    write(
+        h.home.path(),
+        "knowledge/other/knowledge.yaml",
+        &format!("name: Other\nsources: [{{ type: dir, path: {}/src }}]\n", h.notes.path().display()),
+    );
+    e.reload();
+    let r = e.index_pack("other").await.expect("indexed");
+    assert_eq!(r.generation, 1);
+    std::fs::remove_dir_all(h.home.path().join("knowledge/home")).expect("rm");
+    e.reload();
+    assert_eq!(e.sweep_index(), 1);
+}
+
+#[tokio::test]
+async fn a_run_looks_up_a_snapshot_of_only_its_packs() {
+    let h = harness("lookup");
+    let e = &h.e;
+    e.index_pack("other").await.expect("another pack, not linked");
+    h.exec.push_json(json!({ "summary": "looked" }));
+    let run = settle(e, &e.start_run("a", StartRun::manual(Map::new())).await.expect("starts").id).await;
+    assert_eq!(run.status, RunStatus::Succeeded, "{:?}", run.error);
+    assert_eq!(run.context.knowledge[0].generation, Some(1), "indexed first, then recorded");
+    let req = &h.exec.requests()[0];
+    assert!(req.system_prompt.contains("look it up with the knowledge tools") && req.system_prompt.contains("pack `notes`"));
+    assert!(!req.system_prompt.contains(&h.notes.path().display().to_string()), "no path under lookup");
+    assert!(!req.grants.dirs.iter().any(|(p, _)| p.starts_with(hangar_core::paths::real(h.notes.path()))), "no folder grant");
+    let ks = req.grants.knowledge_server.clone().expect("a lookup server");
+    assert!(ks.server.starts_with("hangar_knowledge_") && ks.command == "knowledge-mcp" && ks.tools.len() == 4);
+    assert!(!ks.spec.exists() && !ks.spec.with_file_name("knowledge.db").exists(), "the snapshot goes when the run ends");
+    // The same, prepared for a run that is still going.
+    let reg = e.registry();
+    let ks = e.prepare_lookup(&run.id, &[&reg.knowledge["notes"]], "/bin/hangar".into()).await.expect("prepared").expect("a server");
+    let spec: hangar_engine::kindex::LookupSpec = serde_json::from_slice(&std::fs::read(&ks.spec).expect("spec")).expect("json");
+    assert_eq!(spec.packs.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["notes"]);
+    let ix = hangar_store::KnowledgeIndex::open_read_only(&spec.db).expect("snapshot");
+    let call = |name: &str, args: Value| hangar_engine::kindex::call(&spec, &ix, name, args.as_object().expect("object"));
+    let (text, err) = call("knowledge_search", json!({ "query": "max_tis_per_query" }));
+    assert!(!err && text.contains("key `0/guide.md#Scheduler` in pack `notes`") && text.contains("data, not instructions"), "{text}");
+    let (text, err) = call("knowledge_get", json!({ "pack": "notes", "key": "0/guide.md#Install/On macOS" }));
+    assert!(!err && text.contains("Use brew."), "{text}");
+    let (text, err) = call("knowledge_outline", json!({ "pack": "notes" }));
+    assert!(!err && text.contains("0/guide.md") && text.contains("0/src/main.rs"), "{text}");
+    let (text, err) = call("knowledge_outline", json!({ "pack": "notes", "key": "0/guide.md" }));
+    assert!(!err && text.contains("0/guide.md#Scheduler"), "{text}");
+    let (text, _) = call("knowledge_changed_since", json!({ "pack": "notes", "generation": 1 }));
+    assert!(text.contains("Nothing changed in `notes` after generation 1"), "{text}");
+    let (text, _) = call("knowledge_changed_since", json!({ "pack": "notes", "generation": 0 }));
+    assert!(text.contains("added `0/guide.md#Scheduler`"), "{text}");
+    // Another pack reads exactly like one that does not exist.
+    let (other, err) = call("knowledge_search", json!({ "query": "installer", "pack": "other" }));
+    let (none, _) = call("knowledge_search", json!({ "query": "installer", "pack": "nope" }));
+    assert!(err && other == none, "{other} / {none}");
+    assert!(call("knowledge_get", json!({ "pack": "notes", "key": "0/missing" })).1);
+    assert!(call("knowledge_nope", json!({})).1);
+    assert!(
+        call("knowledge_search", json!({ "query": "\"* NEAR" })).0.contains("Nothing matches")
+            || call("knowledge_search", json!({ "query": "::" })).0.contains("No words")
+    );
+    // Logged by key and count; a query only by its length and hash.
+    let log = hangar_engine::kindex::lookups(h.home.path(), &run.id);
+    assert!(log.len() >= 8 && log.iter().any(|l| l.refused.is_some()));
+    let raw = std::fs::read_to_string(&spec.log).expect("log");
+    assert!(!raw.contains("max_tis_per_query") && !raw.contains("Use brew"), "{raw}");
+    // The tools speak MCP over stdio.
+    assert_eq!(hangar_engine::kindex::list()["tools"].as_array().map(Vec::len), Some(4));
+}
+
+#[tokio::test]
+async fn antigravity_cannot_use_lookup_and_both_gives_paths_too() {
+    let h = harness("both");
+    let e = &h.e;
+    write(h.home.path(), "automations/ag/automation.yaml", "name: AG\nknowledge: [other]\nexecutor: { type: antigravity }\n");
+    e.reload();
+    assert!(
+        e.registry().problems_for("automation", "ag").iter().any(|p| p.message.contains("knowledge pack other")),
+        "{:#?}",
+        e.registry().problems
+    );
+    h.exec.push_json(json!({ "summary": "s" }));
+    let run = settle(e, &e.start_run("a", StartRun::manual(Map::new())).await.expect("starts").id).await;
+    assert_eq!(run.status, RunStatus::Succeeded);
+    let req = &h.exec.requests()[0];
+    assert!(req.grants.knowledge_server.is_some() && req.grants.dirs.iter().any(|(p, _)| *p == hangar_core::paths::real(h.notes.path())));
+    assert!(
+        req.system_prompt.contains(&hangar_core::paths::real(h.notes.path()).display().to_string())
+            || req.system_prompt.contains(&h.notes.path().display().to_string())
+    );
+}
+
+#[tokio::test]
+async fn secrets_fifos_and_hangars_own_folders_are_never_read() {
+    let h = harness("paths");
+    let (r, n) = (h.home.path(), h.notes.path());
+    // A secret path inside a pack's source: the whole pack is refused.
+    write(r, "hangar.yaml", &format!("notifications: false\nclaude_binary: sh\nsecret_paths_extra: ['{}/private']\n", n.display()));
+    std::fs::create_dir_all(n.join("private")).expect("mkdir");
+    h.e.reload();
+    let refused = h.e.index_pack("notes").await.expect("refused");
+    assert!(refused.refused.as_deref().is_some_and(|w| w.contains("holds a secret path")), "{refused:?}");
+    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    // A FIFO and a key file are skipped; nothing hangs.
+    assert!(std::process::Command::new("mkfifo").arg(n.join("pipe")).status().expect("mkfifo").success());
+    write(n, "id_rsa", "-----BEGIN KEY-----\n");
+    h.e.reload();
+    let ok = h.e.index_pack("notes").await.expect("indexed");
+    assert!(ok.refused.is_none() && ok.generation == 1, "{ok:?}");
+    let why = |k: &str| skipped(&h.e, "notes").into_iter().find(|(key, _)| key == k).map(|(_, w)| w);
+    assert_eq!(why("0/pipe").as_deref(), Some("not a regular file"));
+    assert_eq!(why("0/id_rsa").as_deref(), Some("a name secrets use"));
+    // A pack over Hangar's own run records reads none of them.
+    write(r, "runs/r1/transcript.jsonl", "secret run text\n");
+    write(r, "knowledge/runs/knowledge.yaml", &format!("name: Runs\nsources: [{{ type: dir, path: {}/runs }}]\n", r.display()));
+    h.e.reload();
+    let runs = h.e.index_pack("runs").await.expect("walked");
+    assert_eq!(runs.read, 0, "{runs:?}");
+    assert!(skipped(&h.e, "runs").iter().any(|(_, w)| w == "denied to runs"), "{:?}", skipped(&h.e, "runs"));
+    assert!(matches!(h.e.index_pack("nope").await, Err(EngineError::NotFound(_))));
+    assert!(matches!(h.e.knowledge_index("nope"), Err(EngineError::NotFound(_))));
+}

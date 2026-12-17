@@ -20,6 +20,7 @@ pub mod contract;
 pub mod enums;
 pub mod eval;
 pub mod hangar_tool;
+pub mod kindex;
 pub mod layout;
 pub mod model;
 pub mod names;
