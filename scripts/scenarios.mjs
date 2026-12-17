@@ -768,6 +768,33 @@ await scenario(25, "What Hangar may suggest: a skip stops offers, makes a pendin
   check(!(await s.get("/suggestions")).some((x) => x.automation_id === "pr-digest" && x.facet === "trigger.schedule"), "never a schedule offer for the digest");
 });
 
+await scenario(26, "analyse: auto: low: Hangar checks its own step rule with the evals, applies it only when all pass, and Revert pauses it", async () => {
+  const s = demo;
+  const file = join(demoDir, "automations/team-note/automation.yaml");
+  const evals = join(demoDir, "automations/team-note/evals");
+  const before = readFileSync(file, "utf8");
+  mkdirSync(evals, { recursive: true });
+  writeFileSync(join(evals, "week.yaml"), "description: Any week gets a note\ninputs: { week: \"50\" }\n");
+  writeFileSync(file, `${before}analyse: { auto: low }\n`);
+  try {
+    await s.until(async () => (await s.get("/automations/team-note/learning")).auto, 15000, "the reload");
+    const p = await s.api("POST", "/automations/team-note/steps/propose", { title: "Write the note" });
+    check(p.status === 200 && p.json?.status === "pending", "a rule for the step, waiting", JSON.stringify(p.json));
+    const done = await s.until(async () => { const x = await s.get(`/proposals/${p.json.id}`); return !["pending", "applying"].includes(x.status) && x; }, 60000, "Hangar's own check");
+    check(done.status === "accepted" && done.applied_by === "hangar", "applied by Hangar once every eval passed with it", JSON.stringify(done).slice(0, 300));
+    const c = await s.get(`/proposals/${p.json.id}/check`);
+    check(c.latest?.actor === "hangar" && c.latest.status === "done" && c.latest.results.every((r) => r.passed && r.control?.passed), "its check: both arms ran and passed", JSON.stringify(c.latest?.results?.map((r) => [r.passed, r.control?.passed, r.verdict])));
+    const learned = join(demoDir, "automations/team-note/guidelines/learned.md");
+    check(readFileSync(learned, "utf8").includes(done.rule), "the line is in learned.md");
+    check((await s.api("POST", `/proposals/${p.json.id}/revert`)).status === 200 && !readFileSync(learned, "utf8").includes(done.rule), "Revert removes exactly it");
+    const l = await s.get("/automations/team-note/learning");
+    check(/^you reverted a rule Hangar applied/.test(l.auto?.paused || ""), "and Hangar applies nothing itself here for 30 days", JSON.stringify(l.auto));
+  } finally {
+    writeFileSync(file, before);
+    rmSync(evals, { recursive: true, force: true });
+  }
+});
+
 if (demo) await demo.kill();
 
 await scenario(9, "Crash in the undo window: nothing is sent, the draft comes back", async () => {

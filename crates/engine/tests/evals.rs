@@ -438,6 +438,7 @@ async fn proposal(e: &Engine, rule: &str) -> String {
         decided_at: None,
         snooze_until: None,
         accepted_at: None,
+        applied_by: None,
     };
     let id = p.id.clone();
     e.store().save_proposal(p).await.expect("saved");

@@ -183,7 +183,14 @@ pub struct AnalyseSpec {
     /// Decisions before a guideline rule is proposed (3–20; default 3).
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub min_signals: serde_json::Value,
+    /// `low`: Hangar applies its own Low-risk rule once the automation's
+    /// evals all pass with it (#14 slice 14). Anything else is ignored.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub auto: serde_json::Value,
 }
+
+/// The one `analyse: { auto: … }` value Hangar acts on.
+pub const AUTO_LOW: &str = "low";
 
 /// What an automation may skip; the families also take one member
 /// (`capabilities.connectors.github`).
@@ -208,7 +215,12 @@ pub const DEFAULT_MIN_SIGNALS: usize = 3;
 impl AnalyseSpec {
     /// Nothing set.
     pub fn is_empty(&self) -> bool {
-        self.skip.is_null() && self.min_signals.is_null()
+        self.skip.is_null() && self.min_signals.is_null() && self.auto.is_null()
+    }
+
+    /// Whether Hangar may apply its own Low-risk rules here (`auto: low`).
+    pub fn auto_low(&self) -> bool {
+        self.auto.as_str() == Some(AUTO_LOW)
     }
 
     /// The names in `skip` (a lone name counts as a list of one).
@@ -258,6 +270,9 @@ impl AnalyseSpec {
         );
         if !self.min_signals.is_null() && self.min_value().is_none() {
             out.push(format!("min_signals: `{}` is not a number from 3 to 20, so the default 3 is used", self.min_signals));
+        }
+        if !self.auto.is_null() && !self.auto_low() {
+            out.push(format!("auto: `{}` is not `low`, so Hangar applies nothing itself", self.auto));
         }
         out
     }
@@ -323,7 +338,14 @@ pub struct Proposal {
     /// When it was accepted and written (measuring starts here).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_at: Option<DateTime<Utc>>,
+    /// Who applied it, when not the owner: `hangar` for a rule applied
+    /// after its evals passed (`analyse: { auto: low }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_by: Option<String>,
 }
+
+/// The actor of what Hangar does on its own.
+pub const BY_HANGAR: &str = "hangar";
 
 /// The longest rule Hangar accepts.
 pub const MAX_RULE: usize = 200;
@@ -415,6 +437,11 @@ mod tests {
         assert_eq!(mixed.warnings(AUTOMATION_SKIPPABLE, members).len(), 2);
         assert!(crate::yaml::from_str::<AnalyseSpec>("skipp: [x]\n").is_err(), "a misspelt key is a load problem, like any block");
         assert!(AnalyseSpec::default().is_empty() && !one.is_empty());
+        let auto: AnalyseSpec = crate::yaml::from_str("auto: low\n").expect("loads");
+        assert!(auto.auto_low() && !auto.is_empty() && auto.warnings(AUTOMATION_SKIPPABLE, members).is_empty());
+        let other: AnalyseSpec = crate::yaml::from_str("auto: medium\n").expect("loads");
+        assert!(!other.auto_low());
+        assert_eq!(other.warnings(AUTOMATION_SKIPPABLE, members), ["auto: `\"medium\"` is not `low`, so Hangar applies nothing itself"]);
     }
 
     #[test]

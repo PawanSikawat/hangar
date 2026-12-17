@@ -134,6 +134,11 @@ Slice 12, steps you keep re-running (`hangar_engine::steps`):
 - `step_hints` reads the owner's re-runs with a step in focus and a note.
 - `propose_step` (the owner's click) asks the default AI tool through `ask_rule`, the call shared with slice 1. It saves a slice 1 proposal (facet `automation.steps`) whose rule Hangar prefixes with the step's title (`analyse::step_rule`).
 
+Slice 14, a rule applied after its evals pass (`hangar_engine::auto`):
+- `after_proposed` (from `analyse_locked` and `propose_step_locked`) starts `check_proposal` as actor `hangar` when the automation has `analyse: { auto: low }` and the facet is Low risk, and only when the cost is capped and fits `month_left`. When it does not start, the reason is audited (`proposal.auto_skipped`).
+- At the end of `run_check_set`, `auto_finish` judges the set with `hangar_core::eval::auto_apply_refusal`, then compares the fingerprint, `learned.md`, the hold, the opt-in and `auto_paused`.
+- It accepts through `Store::start_applying_checked` (compare-and-set on the rule as checked, `applied_by = 'hangar'`, migration 23) and `write_accepted`, the owner's accept path, with actor `hangar`. Otherwise it audits `proposal.auto_held`.
+
 Slice 7 adds `executor.model` (`hangar_engine::modelcheck`). An owner-started eval set with `candidate_model` (migration 20) is never the latest set, the baseline or the on-change set. Each eval runs its control and candidate arms in alternating order, the candidate with `StartRun.model = "sonnet"`. `hangar_core::eval::judge_model` decides from Hangar's checks, `Run.stop` and costs, and a clean result stores a suggestion before the set is marked done. Apply and undo rewrite `model` inside `executor:`. `model_measure` and `check_model_measures` measure afterwards.
 
 Slice 6 adds the facet `lifecycle.stale_after_days`. Its only evidence is `reminder_feedback` (migration 19): one row per owner "Too early" click on a case reminder, written by `Store::record_too_early` in the same transaction that drops the item (compare-and-set on its status). `hangar_core::tune::judge_too_early` needs three distinct cases at the value now in the file, none flagged, and the engine skips held automations. The same suggestion, apply and undo path writes `stale_after_days` inside `lifecycle:`.

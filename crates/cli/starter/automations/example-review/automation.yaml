@@ -40,3 +40,4 @@ on_finding:
 lifecycle: single  # each review run is its own piece of work
 # What Hangar may suggest for it (all, by default). For example:
 # analyse: { skip: [trigger.schedule, executor.model], min_signals: 5 }
+# analyse: { auto: low }   # apply its own guideline rules once every eval passes with them

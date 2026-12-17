@@ -345,6 +345,10 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (automation_id, key)
     );
     "#,
+    // 23: who applied a learned rule when not the owner (#14 slice 14)
+    r#"
+    ALTER TABLE proposals ADD COLUMN applied_by TEXT;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

@@ -254,7 +254,18 @@ Landed so far:
     - an advisory block can no longer drop an automation;
     - a stale sweep was added for proposals;
     - the eval fingerprint ignores `analyse:`.
-- **Next:** auto-apply for low-risk wording, and shadow checks without evals.
+- **Slice 14: a Low-risk rule applied after its evals pass (`analyse: { auto: low }`).**
+  - When a guideline or step rule is proposed, Hangar starts its eval check itself, but only when the cost is capped and fits the month's budget.
+  - It accepts the rule only when every eval ran on both sides and passes with it, none breaks or is flaky, and nothing changed meanwhile (rule, `learned.md`, the eval fingerprint, the hold, the opt-in).
+  - Otherwise the rule waits for the owner, with why. `proposals.applied_by` (migration 23) marks it "applied by Hangar". Revert pauses auto for 30 days.
+  - After a review:
+    - an eval failing both ways no longer counts as a pass;
+    - an eval file that does not load blocks it;
+    - the rule is applied by compare-and-set on the rule as checked;
+    - the whole fingerprint is compared, not only `learned.md`;
+    - the audit names `hangar`;
+    - a worse rule or a recent revert pauses it.
+- **Next:** shadow checks without evals for medium-risk facets.
 
 ### Profile: the owner's named values (#17, done)
 

@@ -47,7 +47,7 @@ pub struct EvalFile {
     pub spec: std::result::Result<EvalSpec, Vec<String>>,
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -231,6 +231,11 @@ pub struct CheckView {
     pub capped: bool,
     /// Each eval twice, and once more when the two disagree.
     pub max_cost_usd: Option<f64>,
+    /// The automation lets Hangar check and apply its Low-risk rules
+    /// (`analyse: { auto: low }`, #14 slice 14).
+    pub auto: bool,
+    /// Why Hangar did not check it itself, or did not apply it.
+    pub auto_note: Option<String>,
 }
 
 impl Engine {
@@ -538,20 +543,31 @@ impl Engine {
         let n = eval_files(&reg, &automation).iter().filter(|f| f.spec.is_ok()).count();
         let (cap, capped) = self.eval_cap(&reg, &automation);
         let latest = self.inner.store.proposal_eval_sets(proposal_id).await?.into_iter().next();
+        let running = latest.as_ref().is_some_and(|s| s.status == SetStatus::Running);
+        let auto = reg.automations.get(&automation).is_some_and(|a| a.spec.analyse.auto_low());
         Ok(CheckView {
-            running: latest.as_ref().is_some_and(|s| s.status == SetStatus::Running),
+            running,
             latest,
             unavailable: self.check_refusal(&p).await,
             evals: n,
             cap_usd: cap,
             capped,
             max_cost_usd: capped.then_some(cap * n as f64 * 3.0),
+            auto,
+            // Only worth the audit query when it can show: opted in, waiting, not checking.
+            auto_note: if auto && p.status == hangar_core::analyse::ProposalStatus::Pending && !running {
+                self.auto_note(proposal_id).await
+            } else {
+                None
+            },
         })
     }
 
     /// Check a waiting proposed rule with the automation's evals: each eval
-    /// runs without the rule and with it, back to back (#14). Only when the
-    /// owner asks: the rule never steers a run before they have read it.
+    /// runs without the rule and with it, back to back (#14). When the owner
+    /// asks, or (actor `hangar`) when the automation opted in with
+    /// `analyse: { auto: low }` (slice 14): then its eval runs see the rule
+    /// before the owner read it, still only in eval runs, which act on nothing.
     pub async fn check_proposal(&self, proposal_id: &str, actor: &str) -> Result<EvalSet> {
         let p = self.inner.store.get_proposal(proposal_id).await?;
         if let Some(why) = self.check_refusal(&p).await {
@@ -591,11 +607,24 @@ impl Engine {
         let base = self.learned_hash(&automation);
         let engine = self.clone();
         let (id, rule) = (set.id.clone(), p.rule.clone());
-        tokio::spawn(async move { engine.run_check_set(&automation, &id, &p.id, &rule, &base, files).await });
+        let auto = (actor == hangar_core::analyse::BY_HANGAR).then(|| set.fingerprint.clone());
+        tokio::spawn(async move { engine.run_check_set(&automation, &id, &p.id, &rule, &base, files, auto).await });
         Ok(set)
     }
 
-    async fn run_check_set(&self, automation_id: &str, set_id: &str, proposal_id: &str, rule: &str, base: &str, files: Vec<EvalFile>) {
+    /// `auto`: the set's fingerprint when Hangar started it itself, to judge
+    /// at the end whether it may apply the rule.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_check_set(
+        &self,
+        automation_id: &str,
+        set_id: &str,
+        proposal_id: &str,
+        rule: &str,
+        base: &str,
+        files: Vec<EvalFile>,
+        auto: Option<String>,
+    ) {
         let mut results: Vec<EvalResult> = Vec::new();
         let mut stopped: Option<String> = None;
         for f in files {
@@ -657,9 +686,22 @@ impl Engine {
             json!({ "set": set_id, "status": status, "breaks": breaks, "fixes": fixes, "flaky": flaky }),
         )
         .await;
-        let _ = self.inner.store.update_eval_set(set_id, status, results.clone(), cost(&results), stopped).await;
+        let _ = self.inner.store.update_eval_set(set_id, status, results.clone(), cost(&results), stopped.clone()).await;
         self.inner.bus.publish("proposal", Some(proposal_id));
         self.inner.bus.publish("eval", Some(automation_id));
+        if let Some(fingerprint) = auto {
+            self.auto_finish(crate::auto::Finished {
+                automation_id,
+                set_id,
+                proposal_id,
+                rule,
+                base,
+                fingerprint: &fingerprint,
+                stopped: stopped.as_deref(),
+                results: &results,
+            })
+            .await;
+        }
         self.evals_in_background();
     }
 
@@ -840,6 +882,7 @@ mod tests {
             decided_at: None,
             snooze_until: None,
             accepted_at: None,
+            applied_by: None,
         };
         assert!(check_still_holds(Some(&p), "Say what you checked first.", "h", "h"));
         assert!(!check_still_holds(Some(&p), "Say what you checked, then vote.", "h", "h"), "the rule was edited");

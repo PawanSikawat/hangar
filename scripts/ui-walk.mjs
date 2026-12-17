@@ -1140,6 +1140,39 @@ await step("automations-steps", async () => {
   await shoot("automations-steps-proposed");
 });
 
+// analyse: { auto: low } (#14 slice 14): with no evals Hangar does not check its rule itself; with one, it applies it.
+await step("inbox-proposal-auto-skipped", async () => {
+  const file = join(home, "automations/team-note/automation.yaml");
+  const before = readFileSync(file, "utf8");
+  const waiting = (await api("GET", "/proposals?status=pending")).filter((x) => x.automation_id === "team-note");
+  for (const w of waiting) await api("POST", `/proposals/${w.id}/reject`, {});
+  writeFileSync(file, `${before}analyse: { auto: low }\n`);
+  const reloaded = async () => !!(await api("GET", "/automations/team-note/learning")).auto;
+  for (let i = 0; i < 100 && !(await reloaded()); i++) await sleep(100);
+  const p = await api("POST", "/automations/team-note/steps/propose", { title: "Write the note" });
+  await go(`#/inbox/${p.id}`);
+  await expect(() => b.eval("document.getElementById('check-card')?.textContent.includes('Hangar did not check it itself: it has no evals')"), "why Hangar did not check it");
+  await shoot("inbox-proposal-auto-skipped");
+  await api("POST", `/proposals/${p.id}/reject`, {});
+  mkdirSync(join(home, "automations/team-note/evals"), { recursive: true });
+  writeFileSync(join(home, "automations/team-note/evals/week.yaml"), "description: Any week gets a note\ninputs: { week: \"50\" }\n");
+  for (let i = 0; i < 100 && !(await api("GET", "/automations/team-note/evals")).evals?.length; i++) await sleep(100);
+  const q = await api("POST", "/automations/team-note/steps/propose", { title: "Write the note" });
+  let done;
+  for (let i = 0; i < 600 && ["pending", "applying"].includes((done = await api("GET", `/proposals/${q.id}`)).status); i++) await sleep(100);
+  if (done.applied_by !== "hangar") throw new Error(`expected Hangar to apply it: ${JSON.stringify(done).slice(0, 300)}`);
+  await go("#/automations/team-note");
+  await expect(() => b.eval("document.body.textContent.includes('applied by Hangar') && document.body.textContent.includes('after its evals all passed')"), "applied by Hangar on the Learning card");
+  await b.eval("[...document.querySelectorAll('.card')].find((c) => c.textContent.includes('applied by Hangar'))?.scrollIntoView()");
+  await shoot("automations-learning-auto");
+  await go(`#/inbox/${q.id}`);
+  await expect(() => b.eval("document.body.textContent.includes('Applied by Hangar: every eval passed with it.')"), "the proposal, applied by Hangar");
+  await shoot("inbox-proposal-auto");
+  await api("POST", `/proposals/${q.id}/revert`);
+  writeFileSync(file, before);
+  rmSync(join(home, "automations/team-note/evals"), { recursive: true, force: true });
+});
+
 // Grants its runs never used (#14 slice 11): GitHub only read; jq never ran.
 await step("automations-grants", async () => {
   await go("#/automations/lumen-ci");

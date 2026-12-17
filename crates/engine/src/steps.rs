@@ -220,11 +220,14 @@ impl Engine {
             decided_at: None,
             snooze_until: None,
             accepted_at: None,
+            applied_by: None,
         };
         self.inner.store.save_proposal(p.clone()).await?;
         self.audit("me", "proposal.made", format!("proposal:{}", p.id), json!({ "element": p.element, "step": title, "rule": p.rule }))
             .await;
         self.inner.bus.publish("proposal", Some(&p.id));
+        let name = self.registry().automations.get(automation_id).map_or_else(|| automation_id.to_string(), |a| a.spec.name.clone());
+        self.after_proposed(&p, &name, false).await;
         Ok(Some(p))
     }
 }

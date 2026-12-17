@@ -119,6 +119,9 @@ pub struct Learning {
     pub suggestions: Vec<crate::tune::SuggestionView>,
     /// What its `analyse: skip` says Hangar never suggests (#14 slice 13).
     pub skip: Vec<String>,
+    /// With `analyse: { auto: low }` (#14 slice 14): whether Hangar applies
+    /// its own Low-risk rules now, or why not.
+    pub auto: Option<crate::auto::AutoView>,
 }
 
 impl Engine {
@@ -235,6 +238,7 @@ impl Engine {
             blocked: path.as_ref().err().map(ToString::to_string),
             file: path.map(|p| self.layout().relative(&p)).unwrap_or_default(),
             skip: self.registry().automations.get(automation_id).map(|a| a.spec.analyse.skip_list()).unwrap_or_default(),
+            auto: self.auto_view(automation_id).await?,
             suggestions: {
                 use hangar_core::tune::SuggestionStatus as S;
                 let mut s = self.suggestions(Some(automation_id), &[S::Pending, S::Applying, S::Applied, S::Dismissed, S::Undone]).await?;
@@ -245,7 +249,7 @@ impl Engine {
     }
 
     /// Each proposal with its measure (accepted ones only).
-    async fn measured(&self, el: &str, proposals: &[Proposal]) -> Result<Vec<LearnedRule>> {
+    pub(crate) async fn measured(&self, el: &str, proposals: &[Proposal]) -> Result<Vec<LearnedRule>> {
         let decisions = self.inner.store.decisions(el).await?;
         let now = Utc::now();
         Ok(proposals
@@ -393,6 +397,7 @@ impl Engine {
             decided_at: None,
             snooze_until: None,
             accepted_at: None,
+            applied_by: None,
         };
         self.inner.store.save_proposal(p.clone()).await?;
         self.inner.store.use_signals(&ids, Some(&p.id)).await?;
@@ -404,8 +409,8 @@ impl Engine {
             json!({ "element": p.element, "rule": p.rule, "evidence": ids.len() }),
         )
         .await;
-        self.notify(&format!("Proposed change: {}", r.automation.spec.name), &p.rule);
         self.inner.bus.publish("proposal", Some(&p.id));
+        self.after_proposed(&p, &r.automation.spec.name, true).await;
         Ok(Some(p))
     }
 
@@ -478,17 +483,26 @@ impl Engine {
             let now = self.inner.store.get_proposal(id).await?;
             return Err(EngineError::Conflict(format!("the proposal is already {}", now.status)));
         }
+        self.write_accepted(id, &automation_id, "me", None).await
+    }
+
+    /// Write a proposal that is `applying` into `learned.md` and mark it
+    /// accepted, or settle it as stale or failed. `actor`: `me`, or `hangar`
+    /// after its own check (`set`) passed (#14 slice 14).
+    pub(crate) async fn write_accepted(&self, id: &str, automation_id: &str, actor: &str, set: Option<&str>) -> Result<Proposal> {
         let p = self.inner.store.get_proposal(id).await?;
-        match self.append_rule(&automation_id, &p.rule).await {
+        let auto = actor == hangar_core::analyse::BY_HANGAR;
+        match self.append_rule(automation_id, &p.rule).await {
             Ok(file) => {
-                self.inner.store.mark_accepted(id).await?;
-                self.audit(
-                    "me",
-                    "definition.evolved",
-                    format!("proposal:{id}"),
-                    json!({ "file": file, "rule": p.rule, "element": p.element }),
-                )
-                .await;
+                if !self.inner.store.mark_accepted(id, auto.then_some(actor)).await? {
+                    return Err(EngineError::Conflict(format!("the proposal changed while {file} was written; it holds the line")));
+                }
+                let mut detail = json!({ "file": file, "rule": p.rule, "element": p.element });
+                if auto {
+                    detail["auto"] = json!(true);
+                    detail["set"] = json!(set);
+                }
+                self.audit(actor, "definition.evolved", format!("proposal:{id}"), detail).await;
             }
             Err(e) => {
                 let stale = matches!(&e, EngineError::Invalid(m) if m.contains("already there") || m.contains("symlink") || m.contains("outside") || m.contains("global guideline"));
@@ -498,7 +512,7 @@ impl Engine {
                     .transition_proposal(id, ProposalStatus::Applying, to, Some(format!("{e}. Nothing was written.")), None)
                     .await?;
                 self.inner.store.use_signals(&p.evidence, None).await?;
-                self.audit("me", "proposal.failed", format!("proposal:{id}"), json!({ "why": e.to_string() })).await;
+                self.audit(actor, "proposal.failed", format!("proposal:{id}"), json!({ "why": e.to_string() })).await;
                 self.inner.bus.publish("proposal", Some(id));
                 return Err(e);
             }
@@ -654,7 +668,11 @@ impl Engine {
             .store
             .transition_proposal(id, ProposalStatus::Accepted, ProposalStatus::Reverted, Some("Reverted by you.".into()), None)
             .await?;
-        self.audit("me", "definition.reverted", format!("proposal:{id}"), json!({ "file": p.file, "rule": p.rule })).await;
+        let mut detail = json!({ "file": p.file, "rule": p.rule });
+        if let Some(by) = &p.applied_by {
+            detail["applied_by"] = json!(by);
+        }
+        self.audit("me", "definition.reverted", format!("proposal:{id}"), detail).await;
         self.inner.bus.publish("proposal", Some(id));
         self.inner.store.get_proposal(id).await.map_err(Into::into)
     }
@@ -667,7 +685,7 @@ impl Engine {
             let text = std::fs::read_to_string(self.layout().root().join(&p.file)).unwrap_or_default();
             let written = text.lines().any(|l| l.trim_end() == format!("- {}", p.rule));
             let _ = if written {
-                self.inner.store.mark_accepted(&p.id).await
+                self.inner.store.mark_accepted(&p.id, None).await
             } else {
                 let why = "Hangar stopped while writing it; nothing was written.".to_string();
                 self.inner.store.transition_proposal(&p.id, ProposalStatus::Applying, ProposalStatus::Failed, Some(why), None).await
@@ -799,6 +817,7 @@ mod tests {
             decided_at: None,
             snooze_until: None,
             accepted_at: None,
+            applied_by: None,
         };
         let text = "# L\n\n- Lead with the vote.\n";
         assert!(measure(&p, &[], text, Utc::now()).is_none(), "never accepted");
@@ -862,6 +881,7 @@ mod tests {
             decided_at: None,
             snooze_until: None,
             accepted_at: None,
+            applied_by: None,
         };
         assert_eq!(
             rejected_in_a_row(&[

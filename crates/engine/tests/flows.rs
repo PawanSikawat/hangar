@@ -1900,6 +1900,7 @@ async fn evidence_never_comes_from_a_steered_run_and_a_stop_while_writing_is_set
         decided_at: None,
         snooze_until: None,
         accepted_at: None,
+        applied_by: None,
     };
     e.store().save_proposal(p("p1", "Written before the stop.")).await.expect("save");
     e.store().save_proposal(p("p2", "Never written.")).await.expect("save");

@@ -755,6 +755,7 @@ By default, Hangar may suggest any change in this section for any automation or 
 analyse:
   skip: [trigger.schedule, executor.model]   # facets Hangar never suggests for this automation
   min_signals: 5                              # your decisions before a guideline rule is proposed (3–20; default 3)
+  auto: low                                   # Hangar applies its own Low-risk rule when every eval passes with it
 
 # actions.yaml, per action
 analyse: { skip: [action.contract] }          # or one rule: action.contract.links
@@ -769,6 +770,21 @@ analyse: { skip: [action.contract] }          # or one rule: action.contract.lin
   - A change already applied keeps its Undo, and warnings about it still reach you.
 - **A value Hangar does not know** is ignored with a health warning, never a load error. That covers a misspelt facet or member (an unknown connector or contract rule), `min_signals` outside 3–20, or a value of the wrong kind. A misspelt key inside the block is a load error, as in any block.
 - **Evals:** adding, editing or removing `analyse:` does not mark them changed.
+
+**`auto: low`: a rule applied for you when your evals agree.** Only for an automation, and only for Low-risk rules: a guideline rule (`guideline.text`) or a step rule (`automation.steps`), one line in its own `learned.md`. Settings (schedule, model, connector level, contract) are never applied this way.
+
+- **When a rule is proposed,** Hangar starts the same check as "Check with evals": each eval without the rule and with it, once more when they disagree. It starts only when:
+  - the automation has evals, and every eval file loads;
+  - its AI tool caps each eval run's cost (Claude Code);
+  - the most the check can cost (each eval three times at the cap) fits what is left of this month's budget;
+  - it is not held, and its evals are not already running.
+- **At the end of the check, Hangar accepts the rule** only when every eval ran on both sides and passes with the rule (`fixes`, or `same` with both sides passing), none breaks, none is flaky, and none tripped a tripwire. Nothing may have changed meanwhile: the rule, `learned.md`, what the automation's runs see (its eval fingerprint), the hold and `auto: low` itself.
+- **What a pass shows:** an eval that passes with and without the rule shows only that the rule broke nothing it checks. For your evals to judge a rule, write ones that check what the drafts say (`body_includes`), not only that a run succeeded.
+- **Otherwise the rule waits for you,** and the Inbox says why ("Hangar did not apply it: its evals found 1 that breaks"). You can Accept, Edit or Reject while the check runs; Hangar then applies nothing.
+- **You are told** when the check starts and how it ends. An applied rule shows "applied by Hangar" on the Learning card, is measured like any rule, and keeps Revert.
+- **It pauses itself:** for 30 days after you revert a rule Hangar applied, and while an accepted rule is judged worse.
+- **Never at startup:** a check that a restart interrupted leaves the rule waiting.
+- Any other value (`auto: medium`) is a health warning and applies nothing.
 
 ### Learning from your decisions
 

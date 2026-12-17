@@ -574,6 +574,7 @@ async fn proposed_changes_are_decided_in_the_inbox_and_shown_on_the_automation()
         (l["edited"].as_u64(), l["rejected"].as_u64(), l["unused"].as_u64(), l["rate"].clone()),
         (Some(2), Some(1), Some(3), Value::Null)
     );
+    assert_eq!(l["auto"], Value::Null, "no analyse: auto: low");
     let inbox_before = a.get("/api/overview").await["inbox"].as_u64().expect("count");
 
     // Propose again asks now; the proposal waits in the Inbox with its evidence.
@@ -816,10 +817,12 @@ async fn a_proposed_rule_is_checked_with_evals_through_the_api() {
         decided_at: None,
         snooze_until: None,
         accepted_at: None,
+        applied_by: None,
     };
     a.engine.store().save_proposal(p).await.expect("proposal");
     let v = a.get("/api/proposals/p1/check").await;
     assert_eq!((v["evals"].as_u64(), v["unavailable"].clone(), v["max_cost_usd"].as_f64()), (Some(1), Value::Null, Some(3.0)), "{v}");
+    assert_eq!((v["auto"].as_bool(), v["auto_note"].clone()), (Some(false), Value::Null), "{v}");
     a.exec.push_json(json!({ "summary": "ok" }));
     a.exec.push_json(json!({ "summary": "ok" }));
     let (s, set) = a.send("POST", "/api/proposals/p1/check", None).await;

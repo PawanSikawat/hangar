@@ -387,6 +387,7 @@ async fn analyse_skip_stops_offers_and_makes_pending_ones_stale() {
         decided_at: None,
         snooze_until: None,
         accepted_at: None,
+        applied_by: None,
     };
     e.store().save_proposal(p).await.expect("save");
     write(

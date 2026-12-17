@@ -139,14 +139,21 @@ export async function renderInbox(host, params) {
   /** #14 verify: the automation's evals with the rule, beside the same evals without it. */
   function checkCard(x, c, editing) {
     const set = c.latest;
+    // analyse: { auto: low } (#14 slice 14): Hangar checks the rule itself, and says why when it did not apply it.
+    const AUTO = html`<span class="mono">analyse: { auto: low }</span>`;
+    const autoNote = x.status === "pending" && c.auto_note
+      ? html`<div class="pad">${alert(`${c.auto_note}.`, html`${AUTO}: Hangar applies a rule itself only when every eval passes with it and none is flaky. It waits for you.`, "warn")}</div>` : "";
     const go = btn(set ? "Check again" : "Check with evals", { cls: "sm", icon: "flask", data: { check: "1" }, disabled: !!c.unavailable || c.running });
     if (!set) {
       return card({ icon: "flask", title: "Checked with evals", aside: "not yet", id: "check-card", right: x.status === "pending" && !c.unavailable ? go : "",
-        body: html`<div class="pad muted">${c.unavailable ? c.unavailable : html`Hangar can run ${x.automation_id}'s ${c.evals} eval${c.evals === 1 ? "" : "s"} twice, without this rule and as if it were already in its guidelines, and show whether it breaks a case that passes today. ${c.capped ? `Up to $${c.max_cost_usd.toFixed(2)} (each eval twice, once more if the two disagree)` : "No cost cap on this tool"}; nothing is written and nothing they draft is acted on.`}</div>` });
+        body: html`${autoNote}<div class="pad muted">${c.unavailable ? c.unavailable : html`Hangar can run ${x.automation_id}'s ${c.evals} eval${c.evals === 1 ? "" : "s"} twice, without this rule and as if it were already in its guidelines, and show whether it breaks a case that passes today. ${c.capped ? `Up to $${c.max_cost_usd.toFixed(2)} (each eval twice, once more if the two disagree)` : "No cost cap on this tool"}; nothing is written and nothing they draft is acted on.`}</div>` });
     }
     if (c.running) {
-      return card({ icon: "flask", title: "Checked with evals", id: "check-card", right: btn("Running…", { cls: "sm", disabled: true }),
-        body: html`<div class="pad">${alert(`Checking: ${set.results.length} of ${c.evals} evals done.`, "Each runs without the rule, then with it, one at a time; nothing is written.", "info")}</div>` });
+      const byHangar = set.actor === "hangar";
+      return card({ icon: "flask", title: "Checked with evals", aside: byHangar ? "started by Hangar" : "", id: "check-card", right: btn("Running…", { cls: "sm", disabled: true }),
+        body: html`<div class="pad">${alert(`Checking: ${set.results.length} of ${c.evals} evals done.`, byHangar
+          ? html`${AUTO}: Hangar applies this rule itself if every eval passes with it and none is flaky; otherwise it waits for you. Your Accept, Edit or Reject still work while it runs.`
+          : "Each runs without the rule, then with it, one at a time; nothing is written.", "info")}</div>` });
     }
     const n = (v) => set.results.filter((r) => r.verdict === v).length;
     const breaks = set.results.filter((r) => r.verdict === "breaks");
@@ -156,7 +163,7 @@ export async function renderInbox(host, params) {
       icon: "flask", title: "Checked with evals", id: "check-card",
       aside: `${parts.join(", ") || "no change"}${set.cost_usd != null ? ` · $${set.cost_usd.toFixed(2)}` : ""}`,
       right: x.status === "pending" && !c.unavailable ? go : "",
-      body: html`<div class="pad" id="check-edited">${alert("The rule changed after it was checked.", html`The results below are for “${set.rule}”, not ${editing ? "your edit" : "the rule as it is now"}.`, "warn")}</div>
+      body: html`${autoNote}<div class="pad" id="check-edited">${alert("The rule changed after it was checked.", html`The results below are for “${set.rule}”, not ${editing ? "your edit" : "the rule as it is now"}.`, "warn")}</div>
         ${incomplete ? html`<div class="pad">${alert("The check did not finish.", set.error ? `Not run: ${set.error}.` : "Check again for a full result.", "warn")}</div>` : ""}
         ${breaks.map((b) => html`<div class="pad">${alert(`With this rule, ${b.name} fails: it passes without it.`, html`${b.checks.filter((k) => !k.ok).map((k) => `${k.what}: ${k.seen}. `)}${b.run_id ? lnk("Open the run", `#/runs/${b.run_id}`) : ""}`, "bad")}</div>`)}
         ${tbl(["Eval", "With the rule", "Without", ""], set.results.map((r) => [html`<b>${r.name}</b>${r.problem ? html`<div class="sub2 muted">${r.problem}</div>` : ""}`, resultPill(r), resultPill(r.control), r.verdict ? html`<span class="${VERDICT[r.verdict][1]}">${VERDICT[r.verdict][0]}</span>` : ""]))}`,
@@ -174,7 +181,8 @@ export async function renderInbox(host, params) {
         pending ? html`${btn("Reject", { icon: "x", data: { preject: "1" }, kbd: "r" })}${btn("Snooze a week", { icon: "clock", data: { snooze: "1" } })}${editing ? "" : btn("Edit", { icon: "edit", data: { pedit: "1" }, kbd: "e" })}${btn("Accept", { kind: "primary", icon: "check", data: { accept: "1" }, kbd: "a" })}` : "",
         { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(`Add a rule to ${x.automation_name}'s guidelines`, [lnk(x.automation_id, `#/automations/${x.automation_id}`), `from ${x.evidence.length} of your decisions`, html`proposed ${ago(x.created_at, " ago")}`])}
-      ${x.status === "accepted" ? alert("Accepted: the rule is in learned.md.", html`The automation's next runs read it. Revert it from ${lnk("the automation's Learning card", `#/automations/${x.automation_id}`)} if it does not help.`, "ok") : ""}
+      ${x.status === "accepted" && x.applied_by === "hangar" ? alert("Applied by Hangar: every eval passed with it.", html`<span class="mono">analyse: { auto: low }</span>. The automation's next runs read it. Revert it from ${lnk("the automation's Learning card", `#/automations/${x.automation_id}`)} if it does not help.`, "ok") : ""}
+      ${x.status === "accepted" && x.applied_by !== "hangar" ? alert("Accepted: the rule is in learned.md.", html`The automation's next runs read it. Revert it from ${lnk("the automation's Learning card", `#/automations/${x.automation_id}`)} if it does not help.`, "ok") : ""}
       ${["stale", "failed"].includes(x.status) ? alert("Nothing was written.", x.reason || "", "warn") : ""}
       ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${x.file}</span>`,
         body: editing

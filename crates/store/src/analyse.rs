@@ -10,7 +10,7 @@ use crate::codec::{json, placeholders, to_json, vocab};
 use crate::{Result, Store};
 
 const SIGNAL_COLUMNS: &str = "id, element, facet, kind, run_id, draft_id, before, after, detail, at, used_by";
-const PROPOSAL_COLUMNS: &str = "id, element, facet, file, rule, rationale, expected, evidence, risk, status, reason, created_at, decided_at, snooze_until, accepted_at";
+const PROPOSAL_COLUMNS: &str = "id, element, facet, file, rule, rationale, expected, evidence, risk, status, reason, created_at, decided_at, snooze_until, accepted_at, applied_by";
 
 fn signal(r: &Row<'_>) -> rusqlite::Result<Signal> {
     Ok(Signal {
@@ -45,6 +45,7 @@ fn proposal(r: &Row<'_>) -> rusqlite::Result<Proposal> {
         decided_at: r.get("decided_at")?,
         snooze_until: r.get("snooze_until")?,
         accepted_at: r.get("accepted_at")?,
+        applied_by: r.get("applied_by")?,
     })
 }
 
@@ -125,7 +126,7 @@ impl Store {
         self.call(move |c| {
             c.execute(
                 &format!(
-                    "INSERT INTO proposals ({PROPOSAL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+                    "INSERT INTO proposals ({PROPOSAL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
                 ),
                 params![
                     p.id,
@@ -142,7 +143,8 @@ impl Store {
                     p.created_at,
                     p.decided_at,
                     p.snooze_until,
-                    p.accepted_at
+                    p.accepted_at,
+                    p.applied_by
                 ],
             )?;
             Ok(())
@@ -203,14 +205,29 @@ impl Store {
         .await
     }
 
-    /// Mark a proposal accepted now (it was `applying`), atomically.
-    pub async fn mark_accepted(&self, id: &str) -> Result<bool> {
-        let id = id.to_string();
+    /// Mark a proposal accepted now (it was `applying`), atomically, with
+    /// who applied it when not the owner.
+    pub async fn mark_accepted(&self, id: &str, by: Option<&str>) -> Result<bool> {
+        let (id, by) = (id.to_string(), by.map(str::to_string));
         self.call(move |c| {
             let now = Utc::now();
             Ok(c.execute(
-                "UPDATE proposals SET status = 'accepted', decided_at = ?2, accepted_at = ?2 WHERE id = ?1 AND status = 'applying'",
-                params![id, now],
+                "UPDATE proposals SET status = 'accepted', decided_at = ?2, accepted_at = ?2, applied_by = coalesce(?3, applied_by) WHERE id = ?1 AND status = 'applying'",
+                params![id, now, by],
+            )? == 1)
+        })
+        .await
+    }
+
+    /// Start applying a pending proposal only if its rule is still `rule`
+    /// (Hangar's own accept after a check: the rule checked, never an edit),
+    /// marked as Hangar's so a restart mid-write keeps who applied it.
+    pub async fn start_applying_checked(&self, id: &str, rule: &str) -> Result<bool> {
+        let (id, rule) = (id.to_string(), rule.to_string());
+        self.call(move |c| {
+            Ok(c.execute(
+                "UPDATE proposals SET status = 'applying', decided_at = ?3, applied_by = 'hangar' WHERE id = ?1 AND status = 'pending' AND rule = ?2",
+                params![id, rule, Utc::now()],
             )? == 1)
         })
         .await

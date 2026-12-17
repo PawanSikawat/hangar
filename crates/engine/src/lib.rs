@@ -18,6 +18,7 @@ pub mod agents;
 pub use hangar_confine::{approver, confinement, executor, probe, process, tools};
 pub mod analyse;
 pub mod authority;
+pub mod auto;
 pub mod budget;
 pub mod bus;
 pub mod cap_tune;

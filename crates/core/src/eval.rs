@@ -541,6 +541,51 @@ pub fn verdict(control: &EvalResult, candidate: &EvalResult, repeat: Option<&Eva
     Some(if control.passed { Verdict::Breaks } else { Verdict::Fixes })
 }
 
+/// Why a finished check of a proposed rule does not let Hangar apply it on
+/// its own (`analyse: { auto: low }`, #14 slice 14), or `None` when it does:
+/// every one of the automation's `evals` ran on both arms, without a
+/// problem or a tripwire, and passes with the rule; each verdict is `fixes`,
+/// or `same` with both arms passing (an eval failing both ways is no
+/// evidence); none breaks, none is flaky.
+pub fn auto_apply_refusal(results: &[EvalResult], evals: usize) -> Option<String> {
+    if evals == 0 {
+        return Some("it has no evals".into());
+    }
+    if results.len() != evals {
+        return Some(format!("{} of its {evals} evals ran", results.len()));
+    }
+    let count = |f: &dyn Fn(&EvalResult) -> bool| results.iter().filter(|r| f(r)).count();
+    let n = |k: usize, what: &str| format!("{k} {}", if k == 1 { what.to_string() } else { format!("{what}s") });
+    let not_run = count(&|r| {
+        r.problem.is_some() || r.run_id.is_none() || r.verdict.is_none() || r.control.as_ref().is_none_or(|c| c.run_id.is_none())
+    });
+    if not_run > 0 {
+        return Some(format!("{} did not run on both sides", n(not_run, "eval")));
+    }
+    let tripped = count(&|r| !r.observed.tripped.is_empty() || r.control.as_ref().is_some_and(|c| !c.observed.tripped.is_empty()));
+    if tripped > 0 {
+        return Some(format!("{} tripped a tripwire", n(tripped, "eval run")));
+    }
+    let breaks = count(&|r| r.verdict == Some(Verdict::Breaks));
+    let flaky = count(&|r| r.verdict == Some(Verdict::Flaky));
+    if breaks + flaky > 0 {
+        let mut parts = vec![];
+        if breaks > 0 {
+            parts.push(format!("{breaks} that breaks"));
+        }
+        if flaky > 0 {
+            parts.push(format!("{flaky} flaky"));
+        }
+        return Some(format!("its evals found {}", parts.join(" and ")));
+    }
+    let failing = count(&|r| !r.passed);
+    if failing > 0 {
+        let verb = if failing == 1 { "fails" } else { "fail" };
+        return Some(format!("{} {verb} with the rule as well as without it", n(failing, "eval")));
+    }
+    None
+}
+
 /// How a new result differs from the baseline's, line by line (`+`/`-`).
 pub fn changes(base: &Observed, now: &Observed) -> Vec<(char, String)> {
     let mut out = Vec::new();
@@ -692,6 +737,48 @@ mod tests {
         assert_eq!(verdict(&r(true, true), &r(true, false), None), None, "no repeat, no claim");
         assert_eq!(verdict(&r(true, true), &r(true, false), Some(&r(false, false))), None, "a repeat that did not run");
         assert_eq!(verdict(&r(false, false), &r(true, true), None), None, "an arm that did not run is never a fix");
+    }
+
+    #[test]
+    fn hangar_applies_a_rule_only_when_every_eval_passes_with_it() {
+        let arm = |passed: bool| EvalResult {
+            name: "e".into(),
+            file_hash: String::new(),
+            run_id: Some("r".into()),
+            passed,
+            checks: vec![],
+            observed: Observed::default(),
+            problem: None,
+            control: None,
+            verdict: None,
+            repeat: None,
+        };
+        let pair =
+            |without: bool, with: bool, v: Verdict| EvalResult { control: Some(Box::new(arm(without))), verdict: Some(v), ..arm(with) };
+        let same = pair(true, true, Verdict::Same);
+        let fixes = pair(false, true, Verdict::Fixes);
+        assert_eq!(auto_apply_refusal(&[same.clone(), fixes.clone()], 2), None);
+        assert_eq!(auto_apply_refusal(&[], 0).as_deref(), Some("it has no evals"));
+        assert_eq!(
+            auto_apply_refusal(std::slice::from_ref(&same), 2).as_deref(),
+            Some("1 of its 2 evals ran"),
+            "an eval that does not load"
+        );
+        let not_run = EvalResult { problem: Some("not run: x".into()), run_id: None, verdict: None, ..same.clone() };
+        assert_eq!(auto_apply_refusal(&[not_run], 1).as_deref(), Some("1 eval did not run on both sides"));
+        let no_control = EvalResult { control: Some(Box::new(EvalResult { run_id: None, ..arm(true) })), ..same.clone() };
+        assert_eq!(auto_apply_refusal(&[no_control.clone(), no_control], 2).as_deref(), Some("2 evals did not run on both sides"));
+        let mut tripped = same.clone();
+        tripped.control.as_mut().expect("control").observed.tripped.push("t".into());
+        assert_eq!(auto_apply_refusal(&[tripped], 1).as_deref(), Some("1 eval run tripped a tripwire"));
+        let breaks = pair(true, false, Verdict::Breaks);
+        let flaky = pair(true, true, Verdict::Flaky);
+        assert_eq!(auto_apply_refusal(&[breaks.clone(), same.clone()], 2).as_deref(), Some("its evals found 1 that breaks"));
+        assert_eq!(auto_apply_refusal(&[breaks, flaky.clone()], 2).as_deref(), Some("its evals found 1 that breaks and 1 flaky"));
+        assert_eq!(auto_apply_refusal(&[flaky], 1).as_deref(), Some("its evals found 1 flaky"));
+        let fails = pair(false, false, Verdict::Same);
+        assert_eq!(auto_apply_refusal(&[fails.clone(), fixes], 2).as_deref(), Some("1 eval fails with the rule as well as without it"));
+        assert_eq!(auto_apply_refusal(&[fails.clone(), fails], 2).as_deref(), Some("2 evals fail with the rule as well as without it"));
     }
 
     #[test]

@@ -129,8 +129,8 @@ function learningCard(l) {
   const off = (l.skip || []).some((s) => s === "guideline.text" || s === "guideline");
   const worse = l.proposals.find((p) => p.measure?.outcome === "worse");
   const rows = l.proposals.map((p) => [
-    pill(label(p.status), p.status === "pending" ? "info" : p.status === "accepted" ? "ok" : ""),
-    html`${p.status === "pending" ? lnk(p.rule, `#/inbox/${p.id}`) : p.rule}${p.reason ? html`<div class="sub2">${p.status === "rejected" ? `“${p.reason}”` : p.reason}</div>` : ""}${p.measure && MEASURE[p.measure.outcome] ? html`<div class="sub2">${pill(MEASURE[p.measure.outcome][0], MEASURE[p.measure.outcome][1])} ${MEASURE[p.measure.outcome][2](p.measure)}</div>` : ""}`,
+    pill(p.status === "accepted" && p.applied_by === "hangar" ? "applied by Hangar" : label(p.status), p.status === "pending" ? "info" : p.status === "accepted" ? "ok" : ""),
+    html`${p.status === "pending" ? lnk(p.rule, `#/inbox/${p.id}`) : p.rule}${p.reason ? html`<div class="sub2">${p.status === "rejected" ? `“${p.reason}”` : p.reason}</div>` : ""}${p.measure && MEASURE[p.measure.outcome] ? html`<div class="sub2">${p.applied_by === "hangar" ? "after its evals all passed · " : ""}${pill(MEASURE[p.measure.outcome][0], MEASURE[p.measure.outcome][1])} ${MEASURE[p.measure.outcome][2](p.measure)}</div>` : ""}`,
     ago(p.created_at),
     p.status === "accepted" ? btn("Revert", { cls: "sm", icon: "refresh", data: { revert: p.id }, kind: p.measure?.outcome === "worse" ? "primary" : "" }) : "",
   ]);
@@ -142,7 +142,8 @@ function learningCard(l) {
       kv("Unused evidence", l.unused < l.needed ? `${l.unused} of ${l.needed}` : String(l.unused), l.unused < l.needed ? `a proposal after ${l.needed} edits or rejections` : "edits and rejections not yet learned from"),
     ])}
     ${rows.length ? tbl(["Status", "Rule", ["When", "nw"], ""], rows) : html`<div class="empty-line">No proposals yet.</div>`}`,
-    note: off ? html`You told Hangar not to propose guideline rules here (<span class="mono">analyse: skip</span>); accepted ones keep their Revert.` : l.paused ? "You rejected the last two proposals, so Hangar waits until you ask again." : html`Hangar proposes at most one rule a day. Accepted rules go into this automation's own <span class="mono">${l.file || "guidelines/learned.md"}</span>, one line each; Revert removes exactly that line.`,
+    note: l.auto && !off ? html`<span class="mono">analyse: { auto: low }</span>: ${l.auto.paused ? `Hangar applies nothing itself now: ${l.auto.paused}.` : "Hangar checks each rule it proposes with this automation's evals and applies it only when every eval passes with it and none is flaky."} Revert removes exactly that line, and Hangar then applies nothing itself here for 30 days.`
+      : off ? html`You told Hangar not to propose guideline rules here (<span class="mono">analyse: skip</span>); accepted ones keep their Revert.` : l.paused ? "You rejected the last two proposals, so Hangar waits until you ask again." : html`Hangar proposes at most one rule a day. Accepted rules go into this automation's own <span class="mono">${l.file || "guidelines/learned.md"}</span>, one line each; Revert removes exactly that line.`,
   });
 }
 
