@@ -95,6 +95,8 @@ const VOTE_STEPS = [
 /** What the automation learned from your decisions (#4), each accepted rule
  * measured (#14). `mode`: "history", "paused", "new", "measuring", "worse". */
 function learningCard(mode = "history") {
+  const auto = mode === "auto";
+  if (auto) mode = "measuring";
   const accepted = {
     history: ["kept", "ok", "4 of 5 approved as written since, was 2 of 5"],
     measuring: ["measuring", "info", "2 of 5 decisions on drafts written since; no new rule until it is judged"],
@@ -106,7 +108,7 @@ function learningCard(mode = "history") {
       [pill("rejected"), html`Keep votes under five lines.<div class="sub2">“Some RCs need the full list”</div>`, "3d", ""],
       [pill("rejected"), html`Leave out the platform line.<div class="sub2">“The RM asks for it”</div>`, "5d", ""],
     ] : [
-      [pill("accepted", "ok"), html`Say (non-binding) after the +1.<div class="sub2">${pill(accepted[0], accepted[1])} ${accepted[2]}</div>`, "6d", btn("Revert", { cls: "sm", icon: "refresh", kind: mode === "worse" ? "primary" : "" })],
+      [pill(auto ? "applied by Hangar" : "accepted", "ok"), html`Say (non-binding) after the +1.<div class="sub2">${auto ? html`after its 3 evals passed: fixes 1, breaks none · ` : ""}${pill(accepted[0], accepted[1])} ${accepted[2]}</div>`, auto ? "2h" : "6d", btn("Revert", { cls: "sm", icon: "refresh", kind: mode === "worse" ? "primary" : "" })],
       [pill("rejected"), html`Keep votes under five lines.<div class="sub2">“Some RCs need the full list”</div>`, "9d", ""],
     ]),
   ].filter((r) => !((mode === "paused" || mode === "measuring" || mode === "worse") && r[0] && String(r[0]).includes("pending")));
@@ -118,7 +120,8 @@ function learningCard(mode = "history") {
       kv("Unused evidence", mode === "new" ? "2 of 3" : "1", mode === "new" ? "a proposal after 3 edits or rejections" : "edits and rejections not yet learned from"),
     ])}
     ${rows.length ? tbl(["Status", "Rule", ["When", "nw"], ""], rows) : html`<div class="empty-line">No proposals yet.</div>`}`,
-    note: mode === "paused" ? "You rejected the last two proposals, so Hangar waits until you ask again." : html`Hangar proposes at most one rule a day. Accepted rules go into this automation's own <span class="mono">guidelines/learned.md</span>, one line each; Revert removes exactly that line.`,
+    note: auto ? html`<span class="mono">analyse: { auto: low }</span>: Hangar checks each rule it proposes with this automation's evals and applies it only when every eval passes with it and none is flaky. Revert removes exactly that line, and Hangar then applies nothing itself here for 30 days.`
+      : mode === "paused" ? "You rejected the last two proposals, so Hangar waits until you ask again." : html`Hangar proposes at most one rule a day. Accepted rules go into this automation's own <span class="mono">guidelines/learned.md</span>, one line each; Revert removes exactly that line.`,
   });
 }
 
@@ -462,6 +465,7 @@ view("automations", {
     "learning-paused": { label: "Learning paused after two rejected proposals", sel: true, tall: true, covers: ["Propose again (POST /automations/:id/learn)"], render: () => page("release-vote", { learning: "paused" }) },
     "learning-measuring": { label: "Learning: a rule is being measured", sel: true, tall: true, covers: ["decisions on drafts written since it was accepted", "no new rule while one is measured"], render: () => page("release-vote", { learning: "measuring" }) },
     "learning-worse": { label: "Learning: a rule made drafts worse", sel: true, tall: true, covers: ["by a clear margin over 5 decisions", "notified once", "Revert suggested, nothing changed"], render: () => page("release-vote", { learning: "worse" }) },
+    "learning-auto": { label: "Learning: a rule Hangar applied after its evals passed", sel: true, tall: true, covers: ["analyse: { auto: low }", "applied by Hangar", "measured like any rule", "Revert"], render: () => { page("release-vote", { learning: "auto" }); toasts([["Hangar applied a learned rule to release-vote after its 3 evals passed. Revert it from the Learning card.", "ok"]]); } },
     "learning-new": { label: "Learning: not enough decisions yet", sel: true, tall: true, covers: ["needs 10 decisions", "evidence count"], render: () => page("release-vote", { learning: "new" }) },
     tune: { label: "Settings: a slower schedule suggested from its runs", sel: true, tall: true, covers: ["GET /automations/:id/learning (suggestions)", "8 runs on 5 days, all empty", "Keep as is, Change"], render: () => page("lumen-ci", { tune: "pending" }) },
     "tune-confirm": { label: "Changing the schedule: the exact one-line change first", sel: true, tall: true, covers: ["POST /suggestions/:id/apply {dry_run}", "the file's hash", "cron inside trigger: only"], render: () => { page("lumen-ci", { tune: "pending" }); tuneConfirm(); } },

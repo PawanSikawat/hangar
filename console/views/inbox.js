@@ -52,13 +52,17 @@ function proposalRow(on) {
 /** #14 verify: the automation's evals run with the rule, beside the last set without it. */
 function checkCard(mode) {
   if (!mode) return "";
-  if (mode === "unchecked") {
+  if (mode === "unchecked" || mode === "auto-skipped") {
     return card({ icon: "flask", title: "Checked with evals", aside: "not yet", right: btn("Check with evals", { cls: "sm", icon: "flask" }),
-      body: html`<div class="pad muted">Hangar can run release-vote's 3 evals twice, without this rule and as if it were already in its guidelines, and show whether it breaks a case that passes today. Up to $45.00 (each eval twice, once more if the two disagree); nothing is written and nothing they draft is acted on.</div>` });
+      body: html`${mode === "auto-skipped" ? html`<div class="pad">${alert("Hangar did not check it itself.", html`<span class="mono">analyse: { auto: low }</span> is set, but this month's budget has $3.20 left and the check may cost up to $45.00. It waits for you.`, "warn")}</div>` : ""}<div class="pad muted">Hangar can run release-vote's 3 evals twice, without this rule and as if it were already in its guidelines, and show whether it breaks a case that passes today. Up to $45.00 (each eval twice, once more if the two disagree); nothing is written and nothing they draft is acted on.</div>` });
   }
-  if (mode === "running") {
-    return card({ icon: "flask", title: "Checked with evals", right: btn("Running…", { cls: "sm", disabled: true }), body: html`<div class="pad">${alert("Checking: 1 of 3 evals done.", "Each runs without the rule, then with it, one at a time; nothing is written.", "info")}</div>` });
+  if (mode === "running" || mode === "auto-running") {
+    return card({ icon: "flask", title: "Checked with evals", aside: mode === "auto-running" ? "started by Hangar" : "", right: btn("Running…", { cls: "sm", disabled: true }), body: html`<div class="pad">${alert("Checking: 1 of 3 evals done.", mode === "auto-running"
+      ? html`<span class="mono">analyse: { auto: low }</span>: Hangar applies this rule itself if every eval passes with it and none is flaky; otherwise it waits for you. Your Accept, Edit or Reject still work while it runs.`
+      : "Each runs without the rule, then with it, one at a time; nothing is written.", "info")}</div>` });
   }
+  const autoHeld = mode === "auto-breaks";
+  if (autoHeld) mode = "breaks";
   const breaks = mode === "breaks";
   const incomplete = mode === "incomplete";
   const rows = [
@@ -69,7 +73,7 @@ function checkCard(mode) {
   return card({
     icon: "flask", title: "Checked with evals", aside: breaks ? "breaks 1, fixes 1, 1 flaky · $2.10" : incomplete ? "incomplete · $0.62" : "fixes 1 · $1.88",
     right: btn("Check again", { cls: "sm", icon: "flask" }),
-    body: html`${mode === "edited" ? html`<div class="pad">${alert("You edited the rule after it was checked.", "The results below are for the rule as proposed, not your edit.", "warn")}</div>` : ""}
+    body: html`${autoHeld ? html`<div class="pad">${alert("Not applied: its evals found 1 that breaks and 1 flaky.", html`Hangar checked it itself (<span class="mono">analyse: { auto: low }</span>) and applies a rule only when every eval passes with it and none is flaky. It waits for you.`, "warn")}</div>` : ""}${mode === "edited" ? html`<div class="pad">${alert("You edited the rule after it was checked.", "The results below are for the rule as proposed, not your edit.", "warn")}</div>` : ""}
       ${incomplete ? html`<div class="pad">${alert("The check did not finish.", "Not run: learned.md changed while it ran. Check again for a full result.", "warn")}</div>` : ""}
       ${breaks ? html`<div class="pad">${alert("With this rule, bad-signature fails: it passes without it.", html`A finding with “signature”: no findings. ${lnk("Open the run", "#")}`, "bad")}</div>` : ""}
       ${tbl(["Eval", "With the rule", "Without", ""], rows.map(([n, w, wo, d]) => [html`<b>${n}</b>`, w, wo, d]))}`,
@@ -374,6 +378,9 @@ view("inbox", {
     proposal: { label: "A proposed change: one rule learned from your decisions", sel: true, covers: ["GET /proposals?status=pending", "the one line", "why and expected", "the decisions behind it", "Accept (a), Edit (e), Reject (r), Snooze"], render: () => proposalPage() },
     "proposal-check": { label: "Not checked yet: Check with evals", sel: true, covers: ["POST /proposals/:id/verify", "up to $N", "nothing written"], render: () => proposalPage({ check: "unchecked" }) },
     "proposal-checking": { label: "Checking: the evals run with the rule", sel: true, covers: ["one set at a time"], render: () => proposalPage({ check: "running" }) },
+    "proposal-auto-checking": { label: "Checking by itself: analyse: auto: low", sel: true, covers: ["started by Hangar when proposed", "applies only on a clean check"], render: () => proposalPage({ check: "auto-running" }) },
+    "proposal-auto-skipped": { label: "Not checked by itself: over what is left of the budget", sel: true, covers: ["proposal.auto_skipped", "the reason", "waits for you"], render: () => proposalPage({ check: "auto-skipped" }) },
+    "proposal-auto-held": { label: "Not applied by Hangar: an eval breaks", sel: true, covers: ["waits for you", "the why"], render: () => proposalPage({ check: "auto-breaks" }) },
     "proposal-checked": { label: "Checked: fixes one, breaks none", sel: true, covers: ["with the rule beside without it", "fixes"], render: () => proposalPage({ check: "fine" }) },
     "proposal-breaks": { label: "Checked: the rule breaks an eval that passes today", sel: true, covers: ["breaks first, with the failed check", "accept stays yours"], render: () => proposalPage({ check: "breaks" }) },
     "proposal-check-incomplete": { label: "A check that stopped: learned.md changed", sel: true, covers: ["snapshot of the rule and the file", "incomplete, never 'no change'"], render: () => proposalPage({ check: "incomplete" }) },
