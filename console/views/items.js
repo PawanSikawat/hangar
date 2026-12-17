@@ -1,6 +1,6 @@
 import {
   view, layout, top, html, raw, v, ic, row, stats, tabs, dhead, head, card, kv, grid, btn, ibtn, input, select, empty, skelRows, skelDetail,
-  pri, own, itemStatus, lnk, meta, chip, PRIORITIES, OWNERS, ITEM_STATUSES, label, keys, dialog, dialogActions, toasts,
+  pri, own, itemStatus, lnk, meta, chip, tag, PRIORITIES, OWNERS, ITEM_STATUSES, label, keys, dialog, dialogActions, toasts,
 } from "../mock.js";
 import { ITEMS } from "../data.js";
 
@@ -43,7 +43,20 @@ const TRIAGE = {
   failed: html`<div><span class="bad">Triage failed: claude exited 1 (not logged in). Set owner and priority yourself, or retry with t.</span></div>`,
 };
 
+/** A case reminder (#14 slice 6): Too early tells Hangar the wait was fine. */
+function reminderPane(i) {
+  return html`
+    ${dhead(html`<span class="chipset">${btn("Done", { icon: "check", cls: "sm", kbd: "d" })}${btn("Too early", { icon: "clock", cls: "sm", kbd: "w" })}</span>`,
+      html`${btn("Open the case", { icon: "ext", cls: "sm", kbd: "o" })}${btn("Drop", { icon: "x", cls: "sm", kbd: "x" })}`, { href: "#", label: "Items" })}
+    ${head(i.title, [pri(i.priority), own(i.owner), itemStatus(i.status), `created ${i.age} ago`, tag("from the lifecycle")])}
+    ${card({ title: "Detail", body: html`<div class="md"><p>Its lifecycle says it is done when a [RESULT] or a decision is posted; nothing has happened on it for 15 days (the limit is 14).</p></div>` })}
+    ${card({ icon: "user", title: "How to do it", body: html`<div class="md"><p>Close the case if it is done (with why), or leave it open to keep following it.</p></div>` })}
+    ${card({ icon: "clock", title: "Was this reminder too early?", body: html`<div class="pad">If waiting longer was fine, click <b>Too early</b>. When you say so for three different cases of <span class="mono">lumen-discuss</span> while it reminds after 14 days, Hangar suggests 21 days in the Inbox; nothing changes until you click Change there.</div>`,
+      note: "Only your own click counts: new messages on the thread, runs and triage never do." })}`;
+}
+
 function detailPane(i, { triage = "done" } = {}) {
+  if (i.reminder) return reminderPane(i);
   const seg = (vals, cur, key) => html`<span class="seg" role="group">${vals.map((s, n) => html`<span class="${s === cur ? "on" : ""}" role="button" title="${key === "priority" ? n + 1 : ""}">${label(s)}</span>`)}</span>`;
   const prompt = "Re-run the RC verification for lumen 3.2.0rc2 with JAVA_HOME pointing at Temurin 21. Use the rc-verification skill; report only what differs from the Java 17 run.";
   return html`
@@ -95,6 +108,8 @@ view("items", {
         <div class="field"><label>Prompt (for Claude)</label><textarea class="area sans" rows="3">Re-run the RC verification for lumen 3.2.0rc2 with JAVA_HOME pointing at Temurin 21.</textarea></div>
         <div class="field"><label>Source link</label>${input("https://lists.example.org/thread/7k2…")}</div></div>`, dialogActions("Save"), { icon: "edit", wide: true }); } },
     delete: { label: "Delete confirmation", sel: true, render: () => { page("mine", { sel: "i6" }); dialog("Delete this item?", html`<div>It is removed for good. To keep a record, drop it instead.</div>`, dialogActions("Delete", { kind: "danger" }), { icon: "alert" }); } },
+    reminder: { label: "A case reminder: Done, Too early (w) or Drop", sel: true, covers: ["engine reminder item", "POST /items/:id/too-early"], render: () => page("mine", { sel: "i12" }) },
+    "too-early": { label: "Too early: recorded, the item is dropped", covers: ["reminder.too_early", "dropped: Too early: reminded after 14 days"], render: () => { page("mine", { kb: "i4", items: ITEMS.filter((x) => x.id !== "i12") }); toasts([["Noted: too early. 2 of 3 cases so far; at 3, Hangar suggests reminding after 21 days.", "ok"]]); } },
     done: { label: "Marked done (d)", covers: ["toast", "row leaves the tab"], render: () => { page("mine", { kb: "i4", items: ITEMS.filter((x) => x.id !== "i3") }); toasts([["Done"]]); } },
     empty: { label: "Empty", badges: { items: 0 }, render: () => page("mine", { items: [] }) },
     loading: { label: "Loading", render: () => { top(["Work", "Action items"]); const { list, detail } = layout("split", { sel: true }); list(html`<div class="rows">${skelRows(6)}</div>`); detail(skelDetail(3)); } },

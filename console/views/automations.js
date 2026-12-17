@@ -232,6 +232,7 @@ function discussDetail(opts = {}) {
       { href: "#", label: "Automations" })}
     ${head("Lumen discussions", facts, "Writes a critical briefing for each [DISCUSS] thread, and drafts a reply when the topic is in my areas.")}
     ${tagLine(AUTOMATIONS[1].tags)}
+    ${opts.tune ? settingsCard(opts.tune) : ""}
     ${opts.held ? alert("Held after possible prompt injection.", html`Run ${lnk("[DISCUSS] Rename the default pool", "#")} tried to reach Hangar's records and a loopback address after reading its thread. Until you decide on that run, nothing from this automation runs or is carried out on its own: new events wait, Run and Retry are refused, and auto drafts wait in the Inbox. Your own Pause is separate and unchanged.`, "bad") : ""}
     <div class="two">
       <div class="stack">
@@ -298,11 +299,13 @@ function settingsCard(mode = "pending") {
       [pill("kept as is"), html`Run it every 2 hours<div class="sub2">kept as is 2w ago: not suggested again</div>`, ""],
     ],
     none: [],
+    // #14 slice 6: reminders, from the owner's Too early clicks.
+    remind: [[pill("suggested", "info"), html`${lnk("Remind about its cases after 21 days instead of 14", "#")}<div class="sub2">you said Too early on 3 cases · 1h ago</div>${diff([["-", "stale_after_days: 14"], ["+", "stale_after_days: 21"]])}`, html`<div class="tune-btns">${btn("Keep as is", { cls: "sm" })}${btn("Change…", { cls: "sm", kind: "primary" })}</div>`]],
   }[mode];
   return card({
-    icon: "sparkle", title: "Learning", aside: "settings, from its own runs",
+    icon: "sparkle", title: "Learning", aside: mode === "remind" ? "settings, from your decisions" : "settings, from its own runs",
     body: rows.length ? tbl(["Status", "Setting", ""], rows) : html`<div class="empty-line">Nothing to suggest: its scheduled runs find things, or there are too few of them yet.</div>`,
-    note: html`When a scheduled automation that has found things before finds nothing in at least 8 runs on 5 different days, Hangar suggests the next slower step of its schedule. It never suggests running more often, and only <span class="mono">cron</span> inside <span class="mono">trigger:</span> changes, when you click Change.`,
+    note: mode === "remind" ? html`When you say a case reminder came Too early on three different cases while it reminds after the same number of days, Hangar suggests a week more (never above 90 days, never shorter). Only <span class="mono">stale_after_days</span> inside <span class="mono">lifecycle:</span> changes, when you click Change.` : html`When a scheduled automation that has found things before finds nothing in at least 8 runs on 5 different days, Hangar suggests the next slower step of its schedule. It never suggests running more often, and only <span class="mono">cron</span> inside <span class="mono">trigger:</span> changes, when you click Change.`,
   });
 }
 
@@ -368,6 +371,7 @@ view("automations", {
     "tune-confirm": { label: "Changing the schedule: the exact one-line change first", sel: true, tall: true, covers: ["POST /suggestions/:id/apply {dry_run}", "the file's hash", "cron inside trigger: only"], render: () => { page("lumen-ci", { tune: "pending" }); tuneConfirm(); } },
     "tune-applied": { label: "Settings: an applied change, measured, with Undo", sel: true, tall: true, covers: ["definition.tuned", "since: runs and finds", "a dismissed value"], render: () => { page("lumen-ci", { tune: "applied" }); toasts([[html`Schedule changed to hourly · saved to automations/lumen-ci/automation.yaml`, "ok"]]); } },
     "tune-undo-edited": { label: "Undo refused: you edited the schedule since", sel: true, tall: true, covers: ["POST /suggestions/:id/undo → 409", "nothing changed"], render: () => { page("lumen-ci", { tune: "applied" }); toasts([["Not undone: automations/lumen-ci/automation.yaml no longer has cron '0 * * * *' (you changed it). Nothing was changed.", "bad"]]); } },
+    "tune-remind": { label: "Settings: remind later, from your Too early clicks", sel: true, tall: true, covers: ["lifecycle.stale_after_days", "Keep as is, Change"], render: () => page("lumen-discuss", { tune: "remind" }) },
     "tune-none": { label: "Settings: nothing to suggest", sel: true, tall: true, covers: ["why nothing is suggested"], render: () => page("lumen-ci", { tune: "none" }) },
     "profile-values": { label: "Profile values it uses", sel: true, covers: ["keys, values and where"], render: () => page("release-vote") },
     "profile-missing": { label: "A reference to a missing profile value blocks its runs", sel: true, covers: ["a definition problem", "where to add it"], render: () => page("release-vote", { profileMissing: true }) },

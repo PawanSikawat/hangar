@@ -136,6 +136,49 @@ function suggestionDetail({ status = "pending" } = {}) {
       note: "Counted: runs the schedule started in the last 14 days. Never evals or re-runs; any failed, blocked or tripped run means no suggestion." })}`;
 }
 
+// A suggested setting (#14 slice 6): remind later, from the owner's own
+// "Too early" clicks on three different cases. Nothing an event writes counts.
+const REMIND = { id: "s2", automation: "lumen-discuss", name: "Lumen discuss briefing", age: "1h", file: "automations/lumen-discuss/automation.yaml" };
+const TOO_EARLY = [
+  ["[DISCUSS] Deprecate the SubDAG compatibility layer", "after 15 days", "1h"],
+  ["[DISCUSS] Move the monorepo to uv workspaces", "after 14 days", "3d"],
+  ["[DISCUSS] Drop Python 3.9 in providers", "after 16 days", "2w"],
+];
+
+function remindRow(on) {
+  return row(runRing("queued"), html`<a href="#">Remind later about ${REMIND.automation} cases</a>`, REMIND.age, meta([html`<span class="info">suggested setting</span>`, "from your Too early on 3 cases"]), { on, id: "s2" });
+}
+
+/** `status`: "pending", "applied", "stale". */
+function remindDetail({ status = "pending" } = {}) {
+  const pending = status === "pending";
+  return html`
+    ${dhead(html`${pill(pending ? "suggested setting" : status, pending ? "info" : status === "applied" ? "ok" : "")}<span class="muted">from your own clicks · low risk</span>`,
+      pending ? html`${btn("Keep as is", { icon: "x", kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", kbd: "a" })}` : "",
+      { href: "#", label: "Inbox" })}
+    ${head(`Remind later about ${REMIND.name} cases`, [lnk(REMIND.automation, "#"), "you said Too early on 3 cases", html`suggested ${REMIND.age} ago`])}
+    ${status === "applied" ? alert("Changed: cases are now reminded after 21 days.", html`Undo it from ${lnk("the automation's Learning card", "#")} while the file still says 21.`, "ok") : ""}
+    ${status === "stale" ? alert("No longer suggested.", "stale_after_days in the file is no longer 14 (you edited it). Nothing was changed.", "warn") : ""}
+    ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${REMIND.file}</span>`,
+      body: html`<div class="pad"><div class="mono ev-diff"><div class="del">− stale_after_days: 14</div><div class="add">+ stale_after_days: 21</div></div></div>`,
+      note: html`Only <span class="mono">stale_after_days</span> inside <span class="mono">lifecycle:</span> changes, when you click Change: one week at a time, never more than 90 days, never shorter.` })}
+    ${alert("Why:", "Three times, on three different cases, you said its reminder came too early: waiting longer was fine. Only your own clicks count, never new messages on a thread.")}
+    ${alert("Expected:", "A case that goes quiet is brought back to you after 21 days instead of 14. A case that really stalled waits a week longer for its reminder.", "warn")}
+    ${card({ icon: "inbox", title: "Where you said Too early", tag: 3, body: tbl(["Case", "Reminded", "You said Too early"], TOO_EARLY.map(([c, after, when]) => [lnk(c, "#"), after, `${when} ago`])),
+      note: "Counted: the last 90 days, reminders made at 14 days, one per case. Cases flagged by a tripwire never count." })}`;
+}
+
+function remindPage(opts = {}) {
+  top(["Work", "Inbox", `Remind later about ${REMIND.automation} cases`]);
+  const { list: L, detail: D } = layout("split", { sel: true });
+  L(list("pending", "s2", { remind: true }));
+  D(remindDetail(opts));
+}
+
+function remindConfirm() {
+  dialog("Remind about lumen-discuss cases after 21 days?", html`<div>Hangar changes one line in <span class="mono">${REMIND.file}</span>:</div><div class="mono ev-diff"><div class="del">−   stale_after_days: 14</div><div class="add">+   stale_after_days: 21</div></div><div class="muted">Cases of lumen-discuss will be reminded after 21 days instead of 14: a quieter safety net. Undo it from the automation's Learning card.</div>`, dialogActions("Change", { icon: "check" }), { icon: "clock" });
+}
+
 function suggestionPage(opts = {}) {
   top(["Work", "Inbox", `Run ${SUGGESTION.automation} less often`]);
   const { list: L, detail: D } = layout("split", { sel: true });
@@ -143,12 +186,12 @@ function suggestionPage(opts = {}) {
   D(suggestionDetail(opts));
 }
 
-function list(show, sel, { empty: none = false, kb = "", over = {}, sug = true } = {}) {
+function list(show, sel, { empty: none = false, kb = "", over = {}, sug = true, remind = false } = {}) {
   const all = DRAFTS.map((d) => (over[d.id] ? { ...d, ...over[d.id] } : d));
   const drafts = none ? [] : all.filter((d) => (show === "pending" ? waiting(d) : !waiting(d)));
   const proposal = show === "pending" && !none;
   return html`<div class="list-top">${tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], show, "", { hrefFor: () => "#" })}</div>
-    <div class="rows">${proposal ? proposalRow(sel === "p1") : ""}${proposal && sug ? suggestionRow(sel === "s1") : ""}${drafts.length ? drafts.map((d) => {
+    <div class="rows">${proposal ? proposalRow(sel === "p1") : ""}${proposal && sug ? suggestionRow(sel === "s1") : ""}${proposal && remind ? remindRow(sel === "s2") : ""}${drafts.length ? drafts.map((d) => {
       const r = row(runRing(RING[d.status]), html`<a href="#">${d.subject}</a>`, d.age, meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.shadow ? html`<span class="info">shadow</span>` : "", d.actionName, RUNS.find((x) => x.id === d.run).title, d.status === "failed" && d.nothingSent ? "failed · nothing sent" : d.status !== "pending" ? d.status : ""]), { on: d.id === sel, id: d.id });
       return d.id === kb ? raw(String(r).replace('class="row', 'class="row kb')) : r;
     }) : empty(show === "pending" ? "Nothing waiting for approval." : "No decisions yet.", "", { icon: "inbox" })}</div>
@@ -246,6 +289,10 @@ view("inbox", {
     list: { label: "Waiting, nothing selected", covers: ["GET /drafts?status=pending"], render: () => page("pending", "", { kb: "d1" }) },
     flagged: { label: "A draft from a flagged case, held from auto", sel: true, covers: ["case flag", "auto held", "link to the tripped run"], render: () => page("pending", "d8") },
     suggestion: { label: "A suggested setting: run a quiet automation less often", sel: true, covers: ["GET /suggestions?status=pending", "the one-line diff", "why: counts, days, spend", "the runs", "Change (a), Keep as is (r)"], render: () => suggestionPage() },
+    "suggestion-remind": { label: "A suggested setting: remind later, from your Too early clicks", sel: true, covers: ["facet lifecycle.stale_after_days", "three distinct cases", "the one-line diff"], render: () => remindPage() },
+    "suggestion-remind-confirm": { label: "Change: says the safety net gets quieter", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}"], render: () => { remindPage(); remindConfirm(); } },
+    "suggestion-remind-applied": { label: "Changed: reminders after 21 days", sel: true, covers: ["definition.tuned", "Undo"], render: () => { remindPage({ status: "applied" }); toasts([["Reminders now after 21 days · saved to automations/lumen-discuss/automation.yaml", "ok"]]); } },
+    "suggestion-remind-stale": { label: "No longer suggested: the value changed", sel: true, covers: ["re-checked on read"], render: () => remindPage({ status: "stale" }) },
     "suggestion-confirm": { label: "Change: the exact line first", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}"], render: () => { suggestionPage(); tuneConfirm(); } },
     "suggestion-applied": { label: "Changed: the schedule is written", sel: true, covers: ["atomic edit, reload, undo on a broken file", "definition.tuned"], render: () => { suggestionPage({ status: "applied" }); toasts([["Schedule changed to hourly · saved to automations/lumen-ci/automation.yaml", "ok"]]); } },
     "suggestion-kept": { label: "Kept as is: never suggested again", sel: true, covers: ["POST /suggestions/:id/dismiss"], render: () => { page("pending", "", { sug: false }); toasts([["Kept as is. Hangar will not suggest hourly for lumen-ci again.", "ok"]]); } },
