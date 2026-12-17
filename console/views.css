@@ -183,3 +183,5 @@ ul.plain li { margin: 2px 0; }
 /* #17: editing a profile value in its row. */
 .prof-edit { display: flex; gap: 6px; align-items: center; }
 .prof-edit .input { flex: 1; min-width: 160px; }
+/* #15: a knowledge section's text. */
+.node-text { white-space: pre-wrap; font-family: var(--mono); font-size: var(--fs-sm); line-height: 1.5; margin: 0; max-height: 480px; overflow: auto; }
