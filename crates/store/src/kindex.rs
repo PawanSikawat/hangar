@@ -450,6 +450,16 @@ impl KnowledgeIndex {
         })
     }
 
+    /// A document's live nodes (itself first, then its sections), as
+    /// `(key, text, changed generation)`.
+    pub fn document_nodes(&self, pack: &str, doc: &str) -> Result<Vec<(String, String, i64)>> {
+        self.with(|c| {
+            let mut q =
+                c.prepare("SELECT key, text, changed_gen FROM kn_nodes WHERE pack = ?1 AND doc = ?2 AND deleted_gen IS NULL ORDER BY id")?;
+            Ok(q.query_map(params![pack, doc], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
     /// Nodes added, changed or removed after generation `after`, newest first, at most `limit`.
     pub fn changed_since(&self, pack: &str, after: i64, limit: usize) -> Result<Vec<Changed>> {
         self.with(|c| {
@@ -613,6 +623,8 @@ mod tests {
         assert_eq!(n.history.len(), hangar_core::kindex::KEEP_HISTORY);
         assert_eq!(ix.outline("p", None, 10).expect("docs").iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["0/s.md"]);
         assert_eq!(ix.outline("p", Some("0/s.md"), 10).expect("sections").len(), 2);
+        let nodes = ix.document_nodes("p", "0/s.md").expect("nodes");
+        assert_eq!(nodes.iter().map(|n| n.0.as_str()).collect::<Vec<_>>(), ["0/s.md", "0/s.md#Other"]);
         assert_eq!(ix.packs().expect("packs").len(), 2);
         ix.drop_pack("q").expect("drop");
         assert!(ix.node("q", "0/s.md#Elsewhere").expect("node").is_none());

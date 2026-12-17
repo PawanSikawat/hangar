@@ -33,6 +33,8 @@ pub enum Kind {
     Resolve,
     Deliver,
     Verify,
+    /// Values derived from a knowledge pack (#15).
+    Knowledge,
 }
 
 impl Kind {
@@ -45,13 +47,14 @@ impl Kind {
             Kind::Resolve => "resolve",
             Kind::Deliver => "deliver",
             Kind::Verify => "verify",
+            Kind::Knowledge => "knowledge",
         }
     }
 
     /// Whether a cap stops it. Verify safety (blocking it would block every
     /// run even after a raise) and approved deliveries are only counted.
     pub fn capped(self) -> bool {
-        matches!(self, Kind::Run | Kind::Triage | Kind::Describe | Kind::Analyse)
+        matches!(self, Kind::Run | Kind::Triage | Kind::Describe | Kind::Analyse | Kind::Knowledge)
     }
 }
 
@@ -222,7 +225,7 @@ impl Engine {
         self.inner.bus.publish("item", None);
     }
 
-    async fn marked(&self, subject: &str, action: &str) -> bool {
+    pub(crate) async fn marked(&self, subject: &str, action: &str) -> bool {
         self.inner
             .store
             .list_audit(hangar_store::AuditFilter { subject: Some(subject.to_string()), ..Default::default() })

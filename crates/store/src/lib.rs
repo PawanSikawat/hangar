@@ -10,6 +10,7 @@ mod analyse;
 mod audit;
 mod cases;
 mod codec;
+mod derived;
 mod descriptions;
 mod drafts;
 mod evals;
@@ -28,6 +29,7 @@ use rusqlite::Connection;
 
 pub use audit::{AuditFilter, ChainCheck};
 pub use cases::CaseFilter;
+pub use derived::{Derived, DerivedStore};
 pub use descriptions::DescRecord;
 pub use drafts::DraftFilter;
 pub use items::ItemFilter;

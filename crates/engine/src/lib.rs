@@ -24,6 +24,7 @@ pub mod cases;
 pub mod catalog;
 pub mod definitions;
 pub mod deliver;
+pub mod derive;
 pub mod describe;
 pub mod drafts;
 mod engine;

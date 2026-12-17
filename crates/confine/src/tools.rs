@@ -151,7 +151,15 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// knowledge snapshot (#15, a copy of whole packs); keep the logs.
 pub fn finish(home: &Path, run_id: &str) {
     let _ = std::fs::remove_file(dir(home, run_id).join("spec.json"));
-    for f in ["knowledge.json", "knowledge.db", "knowledge.db-wal", "knowledge.db-shm"] {
+    for f in [
+        "knowledge.json",
+        "knowledge.db",
+        "knowledge.db-wal",
+        "knowledge.db-shm",
+        "knowledge-derived.db",
+        "knowledge-derived.db-wal",
+        "knowledge-derived.db-shm",
+    ] {
         let _ = std::fs::remove_file(dir(home, run_id).join(f));
     }
     let _ = std::fs::remove_dir_all(dir(home, run_id).join("cwd"));

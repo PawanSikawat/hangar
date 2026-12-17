@@ -203,6 +203,7 @@ mod tests {
                 max_staleness_hours: None,
                 trust: Default::default(),
                 access: Default::default(),
+                derive: None,
                 tags: vec![],
             },
         }

@@ -180,8 +180,27 @@ pub struct NodeQuery {
     key: String,
 }
 
-pub async fn knowledge_node(State(e): State<Engine>, Path(id): Path<String>, Query(q): Query<NodeQuery>) -> ApiResult<hangar_store::Node> {
-    Ok(Json(e.knowledge_node(&id, &q.key)?))
+/// A node, with its document's derived values (#15 slice 2).
+#[derive(serde::Serialize)]
+pub struct NodeView {
+    #[serde(flatten)]
+    node: hangar_store::Node,
+    derived: Vec<hangar_store::Derived>,
+}
+
+pub async fn knowledge_node(State(e): State<Engine>, Path(id): Path<String>, Query(q): Query<NodeQuery>) -> ApiResult<NodeView> {
+    let node = e.knowledge_node(&id, &q.key)?;
+    let derived = e.derived_of(&id, &node.doc);
+    Ok(Json(NodeView { node, derived }))
+}
+
+pub async fn knowledge_derived(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::derive::DeriveView> {
+    Ok(Json(e.derived(&id)?))
+}
+
+/// Derive now: the owner's click, which approves the prompt and model as they are.
+pub async fn derive_knowledge(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::derive::DeriveReport> {
+    Ok(Json(e.derive_pack(&id, true).await?))
 }
 
 pub async fn connectors(State(e): State<Engine>) -> Json<Vec<ConnectorView>> {

@@ -6,7 +6,7 @@ import { html, raw, v, ic, join, row, dhead, head, card, kv, grid, btn, empty, a
 
 /** "release-vote, pr-digest" as links to the automations. */
 const autoLinks = (ids) => join(ids.map((a) => lnk(a, `#/automations/${a}`)), ", ");
-import { layout, load, patch, ago, at, toast, hashFor, pageKeys } from "../page.js";
+import { layout, load, patch, ago, at, toast, hashFor, pageKeys, dialog } from "../page.js";
 import { tagQuery, filterDefs, renderFilterBar, noMatch, wireNoMatch, tagLine, tagHref } from "../tags.js";
 
 /** The list filter to carry into links, so opening an item keeps it. */
@@ -138,8 +138,24 @@ function searchCard(k, q, hits) {
       ${q ? (hits.length ? tbl(["Section", "Where"], hits.map((h) => [html`${lnk(h.title, nodeLink(k, h.key))}<div class="sub2">${h.snippet}</div>`, html`<span class="mono muted">${h.key.replace(/^\d+\//, "")}</span>`])) : html`<div class="empty-line">Nothing matches “${q}”.</div>`) : ""}` });
 }
 
+/** #15 slice 2: values derived per document, made only on the owner's click the first time. */
+function derivedCard(dv) {
+  const usd = (x) => `$${x.toFixed(2)}`;
+  const over = dv.month_usd >= dv.max_usd_per_month;
+  const waiting = dv.derivations.reduce((a, d) => a + d.waiting + d.stale, 0);
+  const any = dv.derivations.some((d) => d.current + d.stale + d.failed > 0);
+  return card({ icon: "sparkle", title: "Derived", id: "derived-card", aside: any ? "made by the default AI tool from this pack" : "not yet",
+    right: dv.blocked ? "" : btn(dv.deriving ? "Deriving…" : "Derive now…", { icon: "sparkle", cls: "sm", kind: any ? "" : "primary", data: { derive: "1" }, disabled: dv.deriving }),
+    body: html`${dv.blocked ? html`<div class="pad">${alert("Nothing can be derived yet.", dv.blocked, "warn")}</div>` : ""}
+      ${over && waiting ? html`<div class="pad">${alert("Waiting for this month's budget.", `This pack's derivations spent their ${usd(dv.max_usd_per_month)} this month (derive.max_usd_per_month). The other ${waiting} get a value next month, or when you raise the cap.`, "warn")}</div>` : ""}
+      ${tbl(["Name", "Prompt", "Values", "This month"], dv.derivations.map((d) => [html`<span class="mono">${d.name}</span>${d.approved ? "" : html`<div class="sub2 warn">needs Derive now</div>`}`, html`<span class="muted">${d.prompt}</span>`,
+        [`${d.current} current`, d.stale ? `${d.stale} stale` : "", `${d.waiting} waiting`, d.failed ? `${d.failed} failed` : ""].filter(Boolean).join(" · "), over ? html`<span class="warn">${usd(dv.month_usd)} of ${usd(dv.max_usd_per_month)}</span>` : `${usd(dv.month_usd)} of ${usd(dv.max_usd_per_month)}`]))}`,
+    note: "One value per document, recomputed only when that document, the prompt or the model changed. Runs read them fenced as outside data with trust low, whatever the pack's trust." });
+}
+
 function nodeCards(k, node) {
-  return html`${card({ icon: "book", title: node.title, aside: html`<span class="mono">${node.doc.replace(/^\d+\//, "")}</span>${node.deleted_gen != null ? html` ${pill("removed", "bad")}` : ""}`, id: "node-card",
+  return html`${(node.derived || []).map((d) => card({ icon: "sparkle", title: d.name, aside: `derived at generation ${d.generation}${d.generation < node.changed_gen ? " · stale" : ""}`,
+      body: html`<div class="pad"><pre class="node-text">${d.text}</pre></div>`, note: "Written by the default AI tool from this document; runs read it as outside data, trust low." }))}${card({ icon: "book", title: node.title, aside: html`<span class="mono">${node.doc.replace(/^\d+\//, "")}</span>${node.deleted_gen != null ? html` ${pill("removed", "bad")}` : ""}`, id: "node-card",
       right: lnk("Back to the pack", hashFor(`#/knowledge/${k.id}`)),
       body: html`<div class="pad"><pre class="node-text">${node.text}</pre></div>`,
       note: `As indexed at generation ${node.changed_gen}. Runs get it fenced as data from the pack, whatever its trust.` })}
@@ -219,6 +235,22 @@ export async function renderKnowledge(host, params) {
     };
   }
 
+  /** Derive now: what it computes and can cost first; the click approves the prompt and model. */
+  async function deriveNow(k, dv) {
+    const todo = dv.derivations.reduce((a, d) => a + d.todo, 0);
+    const est = dv.derivations.reduce((a, d) => a + d.estimate_usd, 0);
+    const r = await dialog(`Derive ${dv.derivations.map((d) => d.name).join(" and ")} for ${k.name}?`, html`<p>The default AI tool writes one value per document, with no tools: <b>${todo} value${todo === 1 ? "" : "s"}</b> to make now (at most ${dv.max_values} documents, <span class="mono">max_values</span>), <b>up to $${est.toFixed(2)}</b>.</p>
+      <ul class="plain"><li>Each document is sent fenced as data; the answer is plain text, at most 4 KB.</li><li>This pack may spend $${dv.max_usd_per_month.toFixed(2)} a month on it; the home's caps apply too.</li><li>Later it runs on the pack's refresh schedule, for changed documents only.</li></ul>`,
+      html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Derive", { kind: "primary", icon: "sparkle", data: { act: "yes" } })}`, { icon: "sparkle" });
+    if (r?.act !== "yes") return;
+    toast("Deriving…", "info");
+    try {
+      const out = await post(`/knowledge/${k.id}/derive`);
+      toast(`Derived: ${out.made} made${out.failed ? `, ${out.failed} failed` : ""}${out.waiting ? `, ${out.waiting} waiting for budget` : ""} · $${out.cost_usd.toFixed(2)}`, out.failed || out.waiting ? "warn" : "ok");
+    } catch (e) { toast(e.message, "bad"); }
+    drawIndex(k);
+  }
+
   /** The index, search and a node (#15), drawn after the pack itself. */
   async function drawIndex(k) {
     const slot = detail.querySelector("#index-slot");
@@ -232,7 +264,9 @@ export async function renderKnowledge(host, params) {
         return;
       }
       const [x, hits] = await Promise.all([api(`/knowledge/${k.id}/index`), q ? api(`/knowledge/${k.id}/search?q=${encodeURIComponent(q)}`) : Promise.resolve([])]);
-      slot.innerHTML = v(html`${indexCard(k, x)}${x.index && !x.index.refused ? searchCard(k, q, hits) : ""}${changesCard(k, x)}`);
+      const dv = k.derive ? await api(`/knowledge/${k.id}/derived`).catch(() => null) : null;
+      slot.innerHTML = v(html`${indexCard(k, x)}${x.index && !x.index.refused ? searchCard(k, q, hits) : ""}${changesCard(k, x)}${dv ? derivedCard(dv) : ""}`);
+      slot.querySelector("[data-derive]")?.addEventListener("click", () => deriveNow(k, dv));
     } catch (e) {
       slot.innerHTML = v(alert("Couldn’t load the index.", e.message, "warn"));
       return;

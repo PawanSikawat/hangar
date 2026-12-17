@@ -33,6 +33,9 @@ pub struct KnowledgeSpec {
     /// default), `lookup` (only Hangar's knowledge tool) or `both`.
     #[serde(default, skip_serializing_if = "is_paths")]
     pub access: Access,
+    /// Values the default AI tool writes per document (#15 slice 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derive: Option<DeriveSpec>,
     /// Labels for finding and filtering packs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
@@ -58,6 +61,9 @@ impl KnowledgeSpec {
         if self.max_staleness_hours == Some(0) {
             p.push("`max_staleness_hours` must be above 0".into());
         }
+        if let Some(d) = &self.derive {
+            d.validate(&mut p);
+        }
         p
     }
 }
@@ -76,6 +82,72 @@ pub enum SourceSpec {
     Dir { path: String },
     /// A web page or API the agent may read.
     Url { url: String },
+}
+
+/// `derive:` (#15 slice 2): one value per document, written by the default
+/// AI tool with no tools, recomputed only when its inputs changed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeriveSpec {
+    /// What this pack's derivations may spend a month, beside the home's caps.
+    pub max_usd_per_month: f64,
+    /// Documents with a value, at most.
+    #[serde(default = "max_values_default")]
+    pub max_values: u32,
+    pub each: Vec<Derivation>,
+}
+
+/// One derivation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Derivation {
+    pub name: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+fn max_values_default() -> u32 {
+    200
+}
+
+/// Derivations a pack may have.
+pub const MAX_DERIVATIONS: usize = 2;
+/// The longest derivation prompt.
+pub const MAX_DERIVE_PROMPT: usize = 1000;
+
+impl DeriveSpec {
+    fn validate(&self, p: &mut Vec<String>) {
+        if !(self.max_usd_per_month > 0.0 && self.max_usd_per_month.is_finite()) {
+            p.push("derive: `max_usd_per_month` must be above 0".into());
+        }
+        if self.max_values == 0 || self.max_values > 5000 {
+            p.push("derive: `max_values` must be between 1 and 5000".into());
+        }
+        if self.each.is_empty() || self.each.len() > MAX_DERIVATIONS {
+            p.push(format!("derive: `each` needs 1 to {MAX_DERIVATIONS} derivations"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for d in &self.each {
+            let ok = d.name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                && d.name.len() <= 40
+                && d.name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+            if !ok {
+                p.push(format!("derive: `{}` is not a name (lowercase letters, digits and -)", d.name));
+            }
+            if !seen.insert(&d.name) {
+                p.push(format!("derive: `{}` is named twice", d.name));
+            }
+            if d.prompt.trim().is_empty() || d.prompt.chars().count() > MAX_DERIVE_PROMPT {
+                p.push(format!("derive: `{}`'s prompt must be 1 to {MAX_DERIVE_PROMPT} characters", d.name));
+            }
+            if let Some(m) = &d.model {
+                if m.starts_with('-') || m.trim().is_empty() {
+                    p.push(format!("derive: `{}`'s model is not a model name", d.name));
+                }
+            }
+        }
+    }
 }
 
 crate::str_enum! {
@@ -182,5 +254,31 @@ trust: high
         let p = k.validate();
         assert!(p.iter().any(|m| m.contains("url")), "{p:?}");
         assert!(p.iter().any(|m| m.contains("refresh")), "{p:?}");
+    }
+
+    #[test]
+    fn a_derive_spec_is_bounded() {
+        let spec = |d: &str| {
+            crate::yaml::from_str::<KnowledgeSpec>(&format!("name: K\nsources: [{{ type: dir, path: x }}]\nderive:\n{d}")).expect("parses")
+        };
+        let ok = spec("  max_usd_per_month: 1\n  each: [{ name: summary, prompt: Three lines. }]\n");
+        assert!(ok.validate().is_empty(), "{:?}", ok.validate());
+        assert_eq!(ok.derive.as_ref().map(|d| d.max_values), Some(200));
+        let bad = spec(&format!(
+            "  max_usd_per_month: 0\n  max_values: 0\n  each:\n    - {{ name: Summary, prompt: '' }}\n    - {{ name: x, prompt: {}, model: '-m' }}\n    - {{ name: x, prompt: y }}\n",
+            "p".repeat(1001)
+        ));
+        let p = bad.validate();
+        for needle in [
+            "max_usd_per_month",
+            "max_values",
+            "1 to 2 derivations",
+            "`Summary` is not a name",
+            "named twice",
+            "prompt must be",
+            "not a model name",
+        ] {
+            assert!(p.iter().any(|m| m.contains(needle)), "{needle}: {p:?}");
+        }
     }
 }

@@ -7,5 +7,12 @@ sources:
 trust: high
 # Runs get the folder and can look the index up (search, a section, what changed).
 access: both
+# One summary per document, written by the default AI tool, only when a
+# document changed; the first time only when you click Derive now.
+derive:
+  max_usd_per_month: 1.00
+  max_values: 200
+  each:
+    - { name: summary, prompt: "What a contributor must know from this document, in three lines." }
 refresh: "0 */6 * * *"
 max_staleness_hours: 48

@@ -62,6 +62,8 @@ pub fn routes() -> Router<Engine> {
         .route("/knowledge/{id}/reindex", post(library::reindex_knowledge))
         .route("/knowledge/{id}/search", get(library::search_knowledge))
         .route("/knowledge/{id}/node", get(library::knowledge_node))
+        .route("/knowledge/{id}/derived", get(library::knowledge_derived))
+        .route("/knowledge/{id}/derive", post(library::derive_knowledge))
         .route("/knowledge/{id}/tags", put(library::set_knowledge_tags))
         .route("/tags", get(library::tags))
         .route("/catalog", get(library::catalog))

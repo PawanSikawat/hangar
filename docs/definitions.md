@@ -498,6 +498,42 @@ Hangar indexes `git` and `dir` sources as documents and their sections: one sect
 - The tools work with Claude Code and Codex; Antigravity cannot run an automation that looks a pack up.
 - `lookup` narrows what Hangar grants. It is not a read boundary: Claude Code's built-in read-only commands and Codex's sandbox can read more widely than the grants.
 
+### Derived values
+
+A pack can ask the default AI tool for one value per document, such as a summary:
+
+```yaml
+derive:
+  max_usd_per_month: 1.00      # this pack's derivations, beside the home's caps
+  max_values: 200              # documents with a value, at most (by key order)
+  each:                        # one or two derivations
+    - { name: summary, prompt: "What a contributor must know from this document, in three lines.", model: haiku }
+```
+
+**When a value is made:**
+- **The first time, only on your click.** **Derive now** on the Knowledge page shows how many values it would make and what that can cost. After that, derivations run on the pack's `refresh` schedule, after the index.
+- **A changed prompt or model** needs Derive now again.
+- **Only when its inputs changed.** A value is recomputed only when its document's sections (their keys and text, whitespace aside), the prompt, or the tool and model changed. An unchanged document costs nothing.
+- **Gone:** a removed document's value goes.
+
+**Limits:**
+- **Metering:** every call counts in the spend ledger (`knowledge`), and the home's caps apply.
+- **The pack's own cap:** when the month's `max_usd_per_month` is spent, the rest **wait** for the next month (you are told once). They never fail.
+- **A failed call** keeps the last value and is tried again after a day.
+
+**How the call is made:**
+- The call has no tools. The document goes in fenced as data, at most 16,000 characters.
+- The answer is plain text, cleaned of hidden characters and cut at 4 KB.
+- A value is written only if the document is still what was read.
+
+**Where values live:**
+- In `state/derived.db`, apart from the index, so a rebuild of the index never throws away values that cost money.
+
+**How runs see them:**
+- Runs read values with `knowledge_derived`, fenced as outside data with **trust low**, whatever the pack's trust: a model wrote them from the pack's text.
+- A value whose document changed since is marked stale.
+- `knowledge_get` names a document's derived values.
+
 ## Skills and guidelines
 
 Markdown, with optional front matter:

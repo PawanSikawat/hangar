@@ -411,8 +411,18 @@ impl Engine {
         )
         .await;
         self.inner.bus.publish("knowledge", Some(id));
-        // The index follows (#15): only files that changed are read again.
-        let res = match (res, self.index_pack(id).await) {
+        // The index follows (#15): only files that changed are read again;
+        // then derived values the owner approved, in the background.
+        let indexed = self.index_pack(id).await;
+        if indexed.as_ref().is_ok_and(|r| r.refused.is_none() && r.error.is_none())
+            && reg.knowledge.get(id).is_some_and(|k| k.spec.derive.is_some())
+        {
+            let (engine, pack) = (self.clone(), id.to_string());
+            tokio::spawn(async move {
+                let _ = engine.derive_pack(&pack, false).await;
+            });
+        }
+        let res = match (res, indexed) {
             (Ok(r), Ok(ix)) if ix.changed > 0 => Ok(format!("{r}; index: {} section(s) changed, generation {}", ix.changed, ix.generation)),
             (res, _) => res,
         };

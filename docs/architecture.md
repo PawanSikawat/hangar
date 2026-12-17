@@ -127,6 +127,12 @@ Settings tuned from records (#14 slice 5) need no model. `hangar_engine::tune` j
 - It logs calls to `knowledge.jsonl`: keys, counts, and a query's length and hash only.
 - The snapshot is removed when the run ends.
 
+**Derived values (`hangar_engine::derive`):**
+- They are stored in `state/derived.db` (`hangar_store::DerivedStore`), keyed by pack, derivation and document, with the hash of the inputs each was made from.
+- A derive job (one per pack, owner-approved spec hash) computes each document's inputs hash and calls the default tool with no tools through `Engine::metered` (`budget::Kind::Knowledge`) for the stale ones only. It writes a value compare-and-set against the document's current hash.
+- The pack's `max_usd_per_month` and the home's caps leave the rest waiting.
+- A run's snapshot copies the current values (`knowledge-derived.db`), served by `knowledge_derived` as trust low.
+
 ## The profile
 
 `hangar_core::profile` holds the owner's named values (`profile.yaml`). `profile::apply` runs during `Registry::load`, after every definition is parsed: it fills `{{profile.<key>}}` into the parsed strings of the owner-written fields, never into raw file text, so YAML structure can never change. It records each use (`Registry.profile_uses`) and turns a missing key, a wrong type or a reference in a field that takes none into a problem on the definition that uses it. Every consumer, from prompts to contracts and the approver, therefore sees filled values with no plumbing of its own. The raw files keep the references, and editors work on them. The agent reads skills from disk, so `RunDir::prepare` fills `SKILL.md` and top-level `*.md` in the run's copy. `confinement::denials` denies `profile.yaml` to runs. `hangar_engine::profile` edits one entry at a time and undoes the edit if any definition gains a problem.

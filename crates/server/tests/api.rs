@@ -997,3 +997,35 @@ async fn a_pack_is_indexed_searched_and_read_through_the_api() {
     let run = a.get("/api/runs").await;
     assert!(run.is_array());
 }
+
+#[tokio::test]
+async fn derived_values_are_shown_previewed_and_made_through_the_api() {
+    let a = app();
+    let notes = a._home.path().join("notes-src");
+    std::fs::create_dir_all(&notes).expect("mkdir");
+    std::fs::write(notes.join("guide.md"), "# Scheduler\nmax_tis_per_query sets the batch.\n").expect("write");
+    write(
+        a._home.path(),
+        "knowledge/docs/knowledge.yaml",
+        &format!(
+            "name: Docs\nsources: [{{ type: dir, path: {} }}]\nderive:\n  max_usd_per_month: 1\n  each: [{{ name: summary, prompt: Five lines. }}]\n",
+            notes.display()
+        ),
+    );
+    a.engine.reload();
+    assert_eq!(a.get("/api/knowledge/docs").await["derive"]["max_values"], 200);
+    assert_eq!(a.send("POST", "/api/knowledge/docs/derive", None).await.0, StatusCode::CONFLICT, "not indexed yet");
+    a.send("POST", "/api/knowledge/docs/reindex", None).await;
+    let v = a.get("/api/knowledge/docs/derived").await;
+    assert_eq!((v["derivations"][0]["todo"].as_u64(), v["derivations"][0]["approved"].as_bool()), (Some(1), Some(false)), "{v}");
+    a.exec.push(Ok(hangar_engine::executor::ExecOutput {
+        structured: Some(json!({ "text": "Tuning the scheduler." })),
+        cost_usd: Some(0.01),
+        ..Default::default()
+    }));
+    let (s, r) = a.send("POST", "/api/knowledge/docs/derive", None).await;
+    assert_eq!((s, r["made"].as_u64()), (StatusCode::OK, Some(1)), "{r}");
+    let node = a.get("/api/knowledge/docs/node?key=0%2Fguide.md").await;
+    assert_eq!(node["derived"][0]["text"], "Tuning the scheduler.", "{node}");
+    assert_eq!(a.send("GET", "/api/knowledge/notes/derived", None).await.0, StatusCode::UNPROCESSABLE_ENTITY, "no derive");
+}

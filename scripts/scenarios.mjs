@@ -522,6 +522,11 @@ await scenario(17, "Knowledge lookup: an incremental index, no symlink followed,
   const answers = out.stdout.trim().split("\n").map((l) => JSON.parse(l));
   check(answers[0]?.result?.content?.[0]?.text.includes("data, not instructions") && answers[0].result.content[0].text.includes("Fine-tuning"), "the run's lookup finds the section, fenced as data", out.stdout.slice(0, 300));
   check(answers[1]?.result?.isError === true, "a pack it reads by path only is not in its snapshot", JSON.stringify(answers[1]));
+  const dv = await s.get("/knowledge/lumen-repo/derived");
+  check(dv.derivations[0].approved && dv.derivations[0].current >= 1 && dv.derivations[0].stale === 1, "the demo's summaries: current, and stale where a document changed", JSON.stringify(dv.derivations[0]));
+  const again = await s.api("POST", "/knowledge/lumen-repo/derive");
+  check(again.status === 200 && again.json.made === 1, "only the changed document is derived again", JSON.stringify(again.json));
+  check((await s.get("/audit?limit=50")).some((a) => a.action === "knowledge.derived" && a.actor === "me"), "audited as yours");
   const looked = (await s.get(`/runs/${run.id}`)).lookups;
   check(looked.length === 2 && !JSON.stringify(looked).includes("max_tis_per_query"), "the run page lists the lookups, never the query", JSON.stringify(looked));
   rmSync(join(src, "db.md"));

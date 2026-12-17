@@ -23,6 +23,7 @@
 //! | `[RESULT]` | the vote passed |
 //! | `Re: [VOTE]` | a follow-up with an item for Claude |
 //! | `[VOTE]` | +1 drafted |
+//! | `# Derive \`…\`` (a derived value, #15) | one short note about the document |
 //! | anything else | a short success |
 
 use std::io::{BufWriter, Read, Write};
@@ -76,6 +77,16 @@ fn describe(prompt: &str) -> Answer {
 fn triage(prompt: &str) -> Answer {
     if prompt.contains("Write the description of this Hangar definition") {
         return describe(prompt);
+    }
+    if prompt.starts_with("# Derive `") {
+        // A derived value (#15): one short note per document, no tools.
+        let doc = prompt.lines().next().unwrap_or_default().rsplit('`').nth(1).unwrap_or("the document");
+        return answer(
+            vec![],
+            json!({ "text": format!("{doc}: how the scheduler finds work and the settings that tune it (max_tis_per_query, parsing_processes). Several schedulers can run at once.") }),
+            0.002,
+            1,
+        );
     }
     if prompt.contains("# Learn from the owner's decisions") {
         // Analyse (#4): one rule from the owner's edits and rejections.
@@ -688,6 +699,8 @@ mod tests {
 
     #[test]
     fn an_analysis_gets_one_plain_rule() {
+        let d = triage("# Derive `summary` for `docs/x.md`\n\nThree lines.");
+        assert!(d.output["text"].as_str().is_some_and(|t| t.starts_with("docs/x.md:")), "{:?}", d.output);
         let a = triage("# Learn from the owner's decisions on \"Vote\"\n...");
         assert!(hangar_core::analyse::check_rule(a.output["rule"].as_str().expect("rule"), "").is_ok());
     }

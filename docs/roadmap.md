@@ -220,7 +220,12 @@ Landed so far:
 - **The index:** `git` and `dir` packs are indexed incrementally into `state/knowledge.db` as documents and Markdown sections. It uses generations, keeps history, and searches with FTS5.
 - **The reader is guarded:** it never follows a symlink, never reads what runs are denied, and never indexes a pack an automation may write.
 - **Lookup:** runs look packs up through `hangar knowledge-mcp`, over a snapshot of only their packs (`access: lookup | both`).
-- **Next:** derived facts recomputed only where inputs changed (slice 2); `url`, Google Docs, Confluence and GitHub sources (slice 3).
+**Slice 2 (landed): derived values.**
+- One value per document (`derive:`), recomputed only when the document's `key:hash` inputs, the prompt or the model changed.
+- It is opt-in by click, capped per pack and by the home, kept in `state/derived.db`, and served to runs as trust low.
+- After a review, `per: pack` and chaining were cut: chaining amplified injected text and cost.
+
+**Next:** `url`, Google Docs, Confluence and GitHub sources (slice 3).
 
 - **Packs become graphs:** sources → documents → sections and chunks → entities and derived facts.
 - **Stable keys and content hashes:** every node has a stable key, a content hash and its own history.

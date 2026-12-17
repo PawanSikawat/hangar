@@ -675,6 +675,24 @@ await step("knowledge-pack-node", async () => {
   await expect(() => b.eval("document.getElementById('node-card')?.textContent.includes('max_tis_per_query') && document.body.textContent.includes('History')"), "the text and its history");
   await shoot("knowledge-pack-node");
 });
+// Derived values (#15 slice 2): the demo derived the repository's summaries once.
+await step("knowledge-pack-derived", async () => {
+  await go("#/knowledge/lumen-repo");
+  await expect(() => b.eval("document.getElementById('derived-card')?.textContent.includes('current')"), "the summaries, current");
+  await b.eval("document.getElementById('derived-card').scrollIntoView()");
+  await shoot("knowledge-pack-derived");
+});
+await step("knowledge-pack-derive-confirm", async () => {
+  await b.click("[data-derive]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('to make now')");
+  await shoot("knowledge-pack-derive-confirm");
+  await b.key("Escape");
+});
+await step("knowledge-pack-node-derived", async () => {
+  await go(`#/knowledge/lumen-repo?node=${encodeURIComponent("0/docs/scheduler.md")}`);
+  await expect(() => b.eval("document.body.textContent.includes('derived at generation') && document.body.textContent.includes('how the scheduler finds work')"), "the document's summary");
+  await shoot("knowledge-pack-node-derived");
+});
 await step("knowledge-pack-refused", async () => {
   mkdirSync(join(home, "automations/rc-writer"), { recursive: true });
   writeFileSync(join(home, "automations/rc-writer/automation.yaml"), `name: RC writer\ncapabilities: { paths: { '${join(home, "knowledge/rc-history/notes")}': write } }\nlifecycle: single\n`);

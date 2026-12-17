@@ -1,0 +1,317 @@
+//! Values derived from knowledge packs (#15 slice 2): `state/derived.db`,
+//! apart from the index, because they cost money to make. An index rebuild
+//! or reindex never touches them. Each value is keyed by pack, derivation
+//! and document, with the hash of the inputs it was made from.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+
+use crate::{Result, StoreError};
+
+const VERSION: i64 = 1;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS kn_derived (
+    pack        TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    key         TEXT NOT NULL,
+    inputs_hash TEXT NOT NULL,
+    text        TEXT NOT NULL,
+    generation  INTEGER NOT NULL,
+    made_at     TEXT NOT NULL,
+    cost_usd    REAL,
+    error       TEXT,
+    error_at    TEXT,
+    PRIMARY KEY (pack, name, key)
+);
+CREATE TABLE IF NOT EXISTS kn_derive_calls (
+    pack     TEXT NOT NULL,
+    period   TEXT NOT NULL,
+    cost_usd REAL NOT NULL,
+    at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS kn_derive_calls_period ON kn_derive_calls (pack, period);
+CREATE TABLE IF NOT EXISTS kn_derive_approved (
+    pack      TEXT NOT NULL,
+    name      TEXT NOT NULL,
+    spec_hash TEXT NOT NULL,
+    at        TEXT NOT NULL,
+    PRIMARY KEY (pack, name)
+);
+"#;
+
+/// One derived value (or a failed attempt, `text` empty and `error` set).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Derived {
+    pub pack: String,
+    pub name: String,
+    pub key: String,
+    pub inputs_hash: String,
+    pub text: String,
+    pub generation: i64,
+    pub made_at: DateTime<Utc>,
+    pub cost_usd: Option<f64>,
+    pub error: Option<String>,
+    pub error_at: Option<DateTime<Utc>>,
+}
+
+fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Derived> {
+    Ok(Derived {
+        pack: r.get(0)?,
+        name: r.get(1)?,
+        key: r.get(2)?,
+        inputs_hash: r.get(3)?,
+        text: r.get(4)?,
+        generation: r.get(5)?,
+        made_at: r.get(6)?,
+        cost_usd: r.get(7)?,
+        error: r.get(8)?,
+        error_at: r.get(9)?,
+    })
+}
+
+const COLUMNS: &str = "pack, name, key, inputs_hash, text, generation, made_at, cost_usd, error, error_at";
+
+/// The derived values' own database. Cheap to clone.
+#[derive(Clone, Debug)]
+pub struct DerivedStore {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl DerivedStore {
+    pub fn open(path: &Path) -> Result<DerivedStore> {
+        if let Some(dir) = path.parent() {
+            crate::private_dir(dir)?;
+        }
+        let s = Self::init(Connection::open(path)?)?;
+        for suffix in ["", "-wal", "-shm"] {
+            crate::private_file(Path::new(&format!("{}{suffix}", path.display())));
+        }
+        Ok(s)
+    }
+
+    pub fn in_memory() -> Result<DerivedStore> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<DerivedStore> {
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        let _: std::result::Result<String, _> = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0));
+        conn.execute_batch(SCHEMA)?;
+        conn.pragma_update(None, "user_version", VERSION)?;
+        Ok(DerivedStore { conn: Arc::new(Mutex::new(conn)) })
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let mut c = self.conn.lock().map_err(|_| StoreError::Task("derived store lock poisoned".into()))?;
+        f(&mut c)
+    }
+
+    /// Every value of a pack's derivation, by document key.
+    pub fn values(&self, pack: &str, name: &str) -> Result<Vec<Derived>> {
+        self.with(|c| {
+            let mut q = c.prepare(&format!("SELECT {COLUMNS} FROM kn_derived WHERE pack = ?1 AND name = ?2 ORDER BY key"))?;
+            Ok(q.query_map(params![pack, name], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// The values of one document, every derivation.
+    pub fn of_document(&self, pack: &str, key: &str) -> Result<Vec<Derived>> {
+        self.with(|c| {
+            let mut q = c.prepare(&format!("SELECT {COLUMNS} FROM kn_derived WHERE pack = ?1 AND key = ?2 ORDER BY name"))?;
+            Ok(q.query_map(params![pack, key], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    pub fn get(&self, pack: &str, name: &str, key: &str) -> Result<Option<Derived>> {
+        self.with(|c| {
+            Ok(c.query_row(
+                &format!("SELECT {COLUMNS} FROM kn_derived WHERE pack = ?1 AND name = ?2 AND key = ?3"),
+                params![pack, name, key],
+                from_row,
+            )
+            .optional()?)
+        })
+    }
+
+    /// Write a value (or a failure, keeping the last good text).
+    pub fn put(&self, d: &Derived) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                &format!(
+                    "INSERT INTO kn_derived ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(pack, name, key) DO UPDATE SET inputs_hash = excluded.inputs_hash, text = excluded.text,
+                       generation = excluded.generation, made_at = excluded.made_at, cost_usd = excluded.cost_usd,
+                       error = excluded.error, error_at = excluded.error_at"
+                ),
+                params![d.pack, d.name, d.key, d.inputs_hash, d.text, d.generation, d.made_at, d.cost_usd, d.error, d.error_at],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Note a failed attempt on a value, keeping its last good text.
+    pub fn fail(&self, pack: &str, name: &str, key: &str, error: &str) -> Result<()> {
+        self.with(|c| {
+            let now = Utc::now();
+            let n = c.execute(
+                "UPDATE kn_derived SET error = ?4, error_at = ?5 WHERE pack = ?1 AND name = ?2 AND key = ?3",
+                params![pack, name, key, error, now],
+            )?;
+            if n == 0 {
+                c.execute(
+                    &format!("INSERT INTO kn_derived ({COLUMNS}) VALUES (?1, ?2, ?3, '', '', 0, ?5, NULL, ?4, ?5)"),
+                    params![pack, name, key, error, now],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Remove the values of documents that are gone.
+    pub fn remove(&self, pack: &str, name: &str, keys: &[String]) -> Result<usize> {
+        self.with(|c| {
+            let mut n = 0;
+            for k in keys {
+                n += c.execute("DELETE FROM kn_derived WHERE pack = ?1 AND name = ?2 AND key = ?3", params![pack, name, k])?;
+            }
+            Ok(n)
+        })
+    }
+
+    /// Forget a derivation (its name is gone from the pack) or a whole pack.
+    pub fn drop(&self, pack: &str, name: Option<&str>) -> Result<()> {
+        self.with(|c| {
+            c.execute("DELETE FROM kn_derived WHERE pack = ?1 AND (?2 IS NULL OR name = ?2)", params![pack, name])?;
+            c.execute("DELETE FROM kn_derive_approved WHERE pack = ?1 AND (?2 IS NULL OR name = ?2)", params![pack, name])?;
+            Ok(())
+        })
+    }
+
+    /// Record what one derive call cost, in the month `period` (`YYYY-MM`).
+    pub fn spent(&self, pack: &str, period: &str, cost_usd: f64) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO kn_derive_calls (pack, period, cost_usd, at) VALUES (?1, ?2, ?3, ?4)",
+                params![pack, period, cost_usd, Utc::now()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// What a pack's derivations spent in a month.
+    pub fn month(&self, pack: &str, period: &str) -> Result<f64> {
+        self.with(|c| {
+            Ok(c.query_row(
+                "SELECT COALESCE(SUM(cost_usd), 0) FROM kn_derive_calls WHERE pack = ?1 AND period = ?2",
+                params![pack, period],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// The spec a derivation was last started with by the owner's click.
+    pub fn approved(&self, pack: &str, name: &str) -> Result<Option<String>> {
+        self.with(|c| {
+            Ok(c.query_row("SELECT spec_hash FROM kn_derive_approved WHERE pack = ?1 AND name = ?2", params![pack, name], |r| r.get(0))
+                .optional()?)
+        })
+    }
+
+    pub fn approve(&self, pack: &str, name: &str, spec_hash: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO kn_derive_approved (pack, name, spec_hash, at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(pack, name) DO UPDATE SET spec_hash = excluded.spec_hash, at = excluded.at",
+                params![pack, name, spec_hash, Utc::now()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Copy the current values of `packs` into a run's snapshot at `dest`.
+    pub fn copy_into(&self, dest: &Path, packs: &[String]) -> Result<()> {
+        let out = Connection::open(dest)?;
+        out.execute_batch(SCHEMA)?;
+        drop(out);
+        self.with(|c| {
+            c.execute("ATTACH DATABASE ?1 AS snap", [dest.display().to_string()])?;
+            let copy = |c: &Connection| -> rusqlite::Result<()> {
+                for p in packs {
+                    c.execute(
+                        &format!("INSERT INTO snap.kn_derived SELECT {COLUMNS} FROM kn_derived WHERE pack = ?1 AND text <> ''"),
+                        [p],
+                    )?;
+                }
+                Ok(())
+            };
+            let res = copy(c);
+            c.execute("DETACH DATABASE snap", [])?;
+            Ok(res?)
+        })
+    }
+
+    /// A run's snapshot of values, opened read-only.
+    pub fn open_read_only(path: &Path) -> Result<DerivedStore> {
+        let conn =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.pragma_update(None, "query_only", true)?;
+        Ok(DerivedStore { conn: Arc::new(Mutex::new(conn)) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn value(key: &str, text: &str) -> Derived {
+        Derived {
+            pack: "p".into(),
+            name: "summary".into(),
+            key: key.into(),
+            inputs_hash: "h".into(),
+            text: text.into(),
+            generation: 1,
+            made_at: Utc::now(),
+            cost_usd: Some(0.01),
+            error: None,
+            error_at: None,
+        }
+    }
+
+    #[test]
+    fn values_failures_spend_approval_and_a_snapshot() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let s = DerivedStore::open(&t.path().join("state/derived.db")).expect("open");
+        s.put(&value("0/a.md", "A says x.")).expect("put");
+        s.fail("p", "summary", "0/a.md", "the tool failed").expect("fail");
+        let a = s.get("p", "summary", "0/a.md").expect("get").expect("there");
+        assert_eq!((a.text.as_str(), a.error.as_deref()), ("A says x.", Some("the tool failed")), "the last good text stays");
+        s.fail("p", "summary", "0/b.md", "no answer").expect("fail new");
+        assert_eq!(s.values("p", "summary").expect("values").len(), 2);
+        assert_eq!(s.of_document("p", "0/a.md").expect("doc").len(), 1);
+        assert_eq!(s.remove("p", "summary", &["0/b.md".into()]).expect("removed"), 1);
+        s.spent("p", "2026-12", 0.25).expect("spent");
+        s.spent("p", "2026-12", 0.5).expect("spent");
+        s.spent("p", "2026-11", 9.0).expect("spent");
+        assert!((s.month("p", "2026-12").expect("month") - 0.75).abs() < 1e-9);
+        assert_eq!(s.approved("p", "summary").expect("approved"), None);
+        s.approve("p", "summary", "spec1").expect("approve");
+        s.approve("p", "summary", "spec2").expect("approve");
+        assert_eq!(s.approved("p", "summary").expect("approved").as_deref(), Some("spec2"));
+        s.put(&Derived { pack: "q".into(), ..value("0/q.md", "Q.") }).expect("other pack");
+        let dest = t.path().join("snap.db");
+        s.copy_into(&dest, &["p".into()]).expect("copied");
+        let ro = DerivedStore::open_read_only(&dest).expect("ro");
+        assert_eq!(ro.values("p", "summary").expect("values").len(), 1);
+        assert!(ro.values("q", "summary").expect("values").is_empty(), "only the run's packs");
+        assert!(ro.put(&value("0/c.md", "c")).is_err(), "read-only");
+        s.drop("p", None).expect("drop");
+        assert!(s.values("p", "summary").expect("values").is_empty() && s.approved("p", "summary").expect("a").is_none());
+        assert!(DerivedStore::in_memory().is_ok());
+    }
+}

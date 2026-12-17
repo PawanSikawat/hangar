@@ -50,7 +50,7 @@ async fn the_lookup_server_answers_over_stdio_from_the_snapshot() {
     let answers: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).expect("json")).collect();
     assert_eq!(answers.len(), 4);
     assert_eq!(answers[0]["result"]["serverInfo"]["name"], json!(server.server));
-    assert_eq!(answers[1]["result"]["tools"].as_array().map(Vec::len), Some(4));
+    assert_eq!(answers[1]["result"]["tools"].as_array().map(Vec::len), Some(5), "search, get, outline, changed_since, derived");
     assert!(answers[2]["result"]["content"][0]["text"].as_str().is_some_and(|t| t.contains("0/guide.md#Scheduler")), "{}", answers[2]);
     assert!(
         answers[3]["result"]["content"][0]["text"]

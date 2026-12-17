@@ -495,6 +495,8 @@ pub struct KnowledgeView {
     pub stale: bool,
     pub used_by: Vec<String>,
     pub tags: Vec<String>,
+    /// Values derived per document (#15), when the pack has `derive:`.
+    pub derive: Option<hangar_core::spec::knowledge::DeriveSpec>,
 }
 
 pub fn knowledge_view(reg: &Registry, k: &Knowledge, state: KnowledgeState) -> KnowledgeView {
@@ -532,6 +534,7 @@ pub fn knowledge_view(reg: &Registry, k: &Knowledge, state: KnowledgeState) -> K
         stale,
         used_by: reg.used_by("knowledge", &k.id).into_iter().map(String::from).collect(),
         tags: k.spec.tags.clone(),
+        derive: k.spec.derive.clone(),
     }
 }
 

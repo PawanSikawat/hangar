@@ -211,6 +211,11 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     let set = engine.wait_for_evals(&set.id).await?;
     engine.accept_evals(&set.id, "me").await?;
 
+    // The repository pack's index and its summaries (#15): in the demo story
+    // you clicked Derive now once.
+    engine.index_pack("lumen-repo").await?;
+    engine.derive_pack("lumen-repo", true).await?;
+
     // A quiet CI watch (#14): eleven scheduled runs over sixteen days. The
     // oldest found a failure on main, the rest nothing, so Hangar suggests a
     // slower schedule (one step: every 30 minutes to hourly).
