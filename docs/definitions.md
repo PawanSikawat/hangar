@@ -452,7 +452,8 @@ purpose: The source of truth for how the code works.
 sources:
   - { type: git, path: ~/src/project, pull: true }   # refreshed with `git pull --ff-only`
   - { type: dir, path: notes }                       # relative to the pack's folder
-  - { type: url, url: https://example.org/docs }     # the agent may fetch this host
+  - { type: url, url: https://example.org/docs }     # the agent may fetch this host (under paths)
+  - { type: github, repo: owner/name, path: docs, ref: main }   # indexed with your gh login (lookup only)
 refresh: "0 2 * * *"                   # when to refresh (cron)
 max_staleness_hours: 24                # older than this, health warns
 trust: high                            # high | medium | low
@@ -497,6 +498,32 @@ Hangar indexes `git` and `dir` sources as documents and their sections: one sect
 **Limits of `lookup`:**
 - The tools work with Claude Code and Codex; Antigravity cannot run an automation that looks a pack up.
 - `lookup` narrows what Hangar grants. It is not a read boundary: Claude Code's built-in read-only commands and Codex's sandbox can read more widely than the grants.
+
+### Remote sources: pages and GitHub folders
+
+Hangar indexes two kinds of remote source itself:
+- an `https` page (`url`);
+- a folder of a GitHub repository (`github`, without a clone).
+
+**The owner starts every remote source.** A new remote source, or one whose `url`, `repo`, `path` or `ref` changed, is fetched only when you click **Reindex**. After that it is fetched on the pack's `refresh` schedule, never at startup. Until then the Knowledge page says it is waiting.
+
+**Pages** (`url`):
+- **Which:** `https` only, on the standard port, with no user or password in the URL. `http` pages are not indexed; runs can still read them under `access: paths`.
+- **Where:** Hangar resolves the host itself and refuses an address that is not public (loopback, private, link-local such as `169.254.169.254`, shared, unique-local). It then fetches from exactly that address.
+- **How:** `curl -q` (your curl settings are not read), no redirects (a moved page asks you to update the URL), at most 2 MB, counted by Hangar.
+- **What is kept:** an HTML page becomes the text a reader sees, with `h1`–`h6` as sections. Scripts, styles, navigation, comments and anything hidden (`hidden`, `aria-hidden`, `display:none` …) are dropped. Plain text and `.md` pages are kept as they are.
+
+**GitHub folders** (`github`):
+- **How they are read:** `gh api` GET calls with your GitHub login: the ref's commit, the folder's tree, and only the files whose blob SHA changed (at most 300 a refresh; the rest follow at the next one).
+- **What is skipped:** symlinks, submodules and the usual files (secret names, binary, over 256 KB).
+- **When the folder is too large:** a listing GitHub truncates is an error. Point `path` at a smaller folder.
+- **Access:** `repo`, `path` and `ref` are checked at load. A `github` source needs `access: lookup` or `both`: runs never get GitHub access from it.
+
+**When a fetch fails,** the last index is kept and the page names the error.
+
+**Fetched text is outside data,** like all pack text. Set `trust` with that in mind.
+
+**Settings:** `curl_binary` and `gh_binary` in `hangar.yaml` name the programs.
 
 ### Derived values
 

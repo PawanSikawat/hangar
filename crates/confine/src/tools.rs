@@ -83,7 +83,7 @@ const MAX_OUTPUT: usize = 64 * 1024;
 
 /// Variables every command gets: the basics, and settings that keep programs
 /// from prompting, paging, opening browsers or reading system git config.
-const HARDENING: &[(&str, &str)] = &[
+pub const HARDENING: &[(&str, &str)] = &[
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_CEILING_DIRECTORIES", "/"),
     ("GIT_TERMINAL_PROMPT", "0"),

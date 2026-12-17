@@ -64,6 +64,9 @@ impl KnowledgeSpec {
         if let Some(d) = &self.derive {
             d.validate(&mut p);
         }
+        if self.access == Access::Paths && self.sources.iter().any(|s| matches!(s, SourceSpec::Github { .. })) {
+            p.push("a `github` source is read only through Hangar's index: set `access: lookup` or `both`".into());
+        }
         p
     }
 }
@@ -80,8 +83,24 @@ pub enum SourceSpec {
     },
     /// A local directory of notes or documents.
     Dir { path: String },
-    /// A web page or API the agent may read.
+    /// A web page or API the agent may read (and, `https` only, that Hangar indexes).
     Url { url: String },
+    /// A folder of a GitHub repository, indexed by Hangar with the owner's
+    /// `gh` login, without a clone (#15). Runs never get GitHub access from it.
+    Github {
+        /// `owner/name`.
+        repo: String,
+        /// A folder in the repository (empty: all of it).
+        #[serde(default)]
+        path: String,
+        /// A branch, tag or commit.
+        #[serde(rename = "ref", default = "main_ref")]
+        git_ref: String,
+    },
+}
+
+fn main_ref() -> String {
+    "main".into()
 }
 
 /// `derive:` (#15 slice 2): one value per document, written by the default
@@ -188,7 +207,7 @@ impl SourceSpec {
     pub fn path(&self) -> Option<&str> {
         match self {
             SourceSpec::Git { path, .. } | SourceSpec::Dir { path } => Some(path),
-            SourceSpec::Url { .. } => None,
+            SourceSpec::Url { .. } | SourceSpec::Github { .. } => None,
         }
     }
 
@@ -197,7 +216,13 @@ impl SourceSpec {
             SourceSpec::Git { .. } => "git",
             SourceSpec::Dir { .. } => "dir",
             SourceSpec::Url { .. } => "url",
+            SourceSpec::Github { .. } => "github",
         }
+    }
+
+    /// Whether Hangar fetches it over the network to index it (#15).
+    pub fn remote(&self) -> bool {
+        matches!(self, SourceSpec::Url { .. } | SourceSpec::Github { .. })
     }
 
     /// A short human description.
@@ -206,6 +231,9 @@ impl SourceSpec {
             SourceSpec::Git { path, .. } => format!("git clone at {path}"),
             SourceSpec::Dir { path } => format!("directory {path}"),
             SourceSpec::Url { url } => url.clone(),
+            SourceSpec::Github { repo, path, git_ref } => {
+                format!("{repo}{}{path} @ {git_ref}", if path.is_empty() { "" } else { " · " })
+            }
         }
     }
 
@@ -216,6 +244,14 @@ impl SourceSpec {
             }
             SourceSpec::Url { url } if !(url.starts_with("https://") || url.starts_with("http://")) => {
                 p.push(format!("{field}: `url` must start with http:// or https://"));
+            }
+            SourceSpec::Github { repo, path, git_ref } => {
+                for e in [crate::kindex::gh_repo(repo).err(), crate::kindex::gh_path(path).err(), crate::kindex::gh_ref(git_ref).err()]
+                    .into_iter()
+                    .flatten()
+                {
+                    p.push(format!("{field}: {e}"));
+                }
             }
             _ => {}
         }
@@ -280,5 +316,19 @@ trust: high
         ] {
             assert!(p.iter().any(|m| m.contains(needle)), "{needle}: {p:?}");
         }
+        let gh = |extra: &str| {
+            crate::yaml::from_str::<KnowledgeSpec>(&format!(
+                "name: K\nsources: [{{ type: github, repo: 'example/lumen', path: docs }}]\n{extra}"
+            ))
+            .expect("parses")
+        };
+        assert!(gh("").validate().iter().any(|m| m.contains("read only through Hangar's index")), "paths cannot reach GitHub");
+        assert!(gh("access: lookup\n").validate().is_empty());
+        assert_eq!(gh("access: both\n").sources[0].label(), "example/lumen · docs @ main");
+        let bad = crate::yaml::from_str::<KnowledgeSpec>(
+            "name: K\nsources: [{ type: github, repo: 'a/..', path: '../x', ref: '-x' }]\naccess: lookup\n",
+        )
+        .expect("parses");
+        assert_eq!(bad.validate().len(), 3, "{:?}", bad.validate());
     }
 }

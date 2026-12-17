@@ -122,6 +122,20 @@ function indexCard(k, x) {
 }
 
 const CHANGE_TONE = { added: "ok", removed: "bad", changed: "info" };
+const FETCH_TONE = { changed: "ok", unchanged: "ok", failed: "bad", waiting: "warn", skipped: "warn" };
+
+/** #15 slice 3a: each remote source's last fetch; a new or changed one waits for Reindex. */
+function remoteCard(k, x) {
+  const f = x.index?.fetches || [];
+  if (!f.length) return "";
+  const gh = k.sources.some((s) => s.kind === "github");
+  return card({ icon: "refresh", title: "Remote sources", id: "remote-card", aside: "fetched by Hangar on Reindex and the pack's refresh",
+    body: tbl(["Kind", "Where", "Last fetch"], f.map((r) => {
+      const s = k.sources[r.source] || {};
+      return [s.kind || "", html`<span class="mono">${s.path || s.label || ""}</span>`, html`<span class="${FETCH_TONE[r.status] || ""}">${r.status}${r.at ? html` ${at(r.at)}` : ""}</span><div class="sub2">${r.detail}</div>`];
+    })),
+    note: html`Hangar fetches a new or changed remote source only when you click Reindex; then on the pack's refresh, never at startup. Pages: https only, never a private address, at most 2 MB, no redirects followed.${gh ? " GitHub folders are read with your GitHub login (gh), only the files that changed." : ""}` });
+}
 const nodeLink = (k, key) => hashFor(`#/knowledge/${k.id}`, { node: key });
 
 function changesCard(k, x) {
@@ -265,7 +279,7 @@ export async function renderKnowledge(host, params) {
       }
       const [x, hits] = await Promise.all([api(`/knowledge/${k.id}/index`), q ? api(`/knowledge/${k.id}/search?q=${encodeURIComponent(q)}`) : Promise.resolve([])]);
       const dv = k.derive ? await api(`/knowledge/${k.id}/derived`).catch(() => null) : null;
-      slot.innerHTML = v(html`${indexCard(k, x)}${x.index && !x.index.refused ? searchCard(k, q, hits) : ""}${changesCard(k, x)}${dv ? derivedCard(dv) : ""}`);
+      slot.innerHTML = v(html`${indexCard(k, x)}${x.index && !x.index.refused ? searchCard(k, q, hits) : ""}${remoteCard(k, x)}${changesCard(k, x)}${dv ? derivedCard(dv) : ""}`);
       slot.querySelector("[data-derive]")?.addEventListener("click", () => deriveNow(k, dv));
     } catch (e) {
       slot.innerHTML = v(alert("Couldn’t load the index.", e.message, "warn"));

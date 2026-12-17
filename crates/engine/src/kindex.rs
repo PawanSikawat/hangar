@@ -42,8 +42,9 @@ fn signature(k: &Knowledge) -> String {
     k.spec
         .sources
         .iter()
-        .map(|s| {
-            format!("{}:{}", s.kind(), s.path().map_or_else(String::new, |p| hangar_core::paths::resolve(p, &k.dir).display().to_string()))
+        .map(|s| match s.path() {
+            Some(p) => format!("{}:{}", s.kind(), hangar_core::paths::resolve(p, &k.dir).display()),
+            None => format!("{}:{}", s.kind(), serde_json::to_string(s).unwrap_or_default()),
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -183,14 +184,19 @@ fn index_blocking(
     label: Option<String>,
     refused: Option<String>,
     denied: &[PathBuf],
+    remote: Vec<crate::kremote::Fetched>,
+    approve: Option<String>,
 ) -> Result<IndexReport> {
     let sig = signature(k);
     let prev = ix.pack(&k.id)?;
-    if prev.as_ref().is_some_and(|p| p.sources != sig) {
-        // Other sources: the keys now name other files.
+    let mut carried = None;
+    if let Some(p) = prev.as_ref().filter(|p| p.sources != sig) {
+        // Other sources: the keys now name other files. The owner's approval
+        // of the remote sources stays (it names them exactly).
+        carried = p.approved.clone();
         ix.drop_pack(&k.id)?;
     }
-    let mut row = ix.pack(&k.id)?.unwrap_or_else(|| PackIndex { pack: k.id.clone(), ..Default::default() });
+    let mut row = ix.pack(&k.id)?.unwrap_or_else(|| PackIndex { pack: k.id.clone(), approved: carried, ..Default::default() });
     row.sources = sig;
     if let Some(why) = refused {
         // Not indexed: what was there is dropped, so nothing stale is served.
@@ -249,9 +255,43 @@ fn index_blocking(
             changed += ix.apply(&k.id, next, &std::mem::take(&mut batch))?;
         }
     }
-    // The whole walk finished: files that are gone (or now skipped) are tombstoned.
+    // Remote sources (#15 slice 3a): their documents, and the ones they keep.
+    let mut keep: Vec<String> = Vec::new();
+    let mut remote_keys: Vec<String> = Vec::new();
+    let mut fetches = Vec::new();
+    for f in &remote {
+        fetches.push(f.fetch().clone());
+        match f {
+            crate::kremote::Fetched::Keep(x) => keep.push(format!("{}/", x.source)),
+            crate::kremote::Fetched::Docs { docs, complete, fetch } => {
+                if !complete {
+                    keep.push(format!("{}/", fetch.source));
+                }
+                for d in docs {
+                    remote_keys.push(d.key.clone());
+                    let stat = DocStat { size: 0, mtime_ns: 0, inode: 0, hash: d.version.clone(), deleted: false };
+                    match &d.text {
+                        None => batch.push(DocChange::Touched { key: d.key.clone(), stat }),
+                        Some(text) => {
+                            read_n += 1;
+                            batch.push(DocChange::Text { key: d.key.clone(), stat, nodes: core::sections(&d.key, text, d.markdown) });
+                        }
+                    }
+                    if batch.len() >= BATCH {
+                        changed += ix.apply(&k.id, next, &std::mem::take(&mut batch))?;
+                    }
+                }
+            }
+        }
+    }
+    seen.extend(remote_keys.iter().map(String::as_str));
+    // The whole walk finished: files that are gone (or now skipped) are tombstoned;
+    // a remote source that was not fully fetched keeps its documents.
     let skipped_keys: HashSet<&str> = skipped.iter().map(|(k, _)| k.as_str()).collect();
     for (key, d) in &old {
+        if keep.iter().any(|p| key.starts_with(p.as_str())) {
+            continue;
+        }
         if !d.deleted && (!seen.contains(key.as_str()) || skipped_keys.contains(key.as_str())) {
             batch.push(DocChange::Removed { key: key.clone() });
         }
@@ -270,8 +310,40 @@ fn index_blocking(
     row.skipped = skipped;
     row.error = None;
     row.refused = None;
+    row.fetches = fetches;
+    if approve.is_some() {
+        row.approved = approve;
+    }
+    if !k.spec.sources.iter().any(hangar_core::spec::knowledge::SourceSpec::remote) {
+        row.approved = None;
+    }
     ix.set_pack(&row)?;
     Ok(IndexReport { generation: row.generation, changed, read: read_n, ..Default::default() })
+}
+
+/// One pack's indexing job, claimed for as long as this lives: the claim ends
+/// even when the job panics or its request is dropped.
+struct Busy<'a> {
+    set: &'a std::sync::Mutex<HashSet<String>>,
+    id: String,
+}
+
+impl<'a> Busy<'a> {
+    fn claim(set: &'a std::sync::Mutex<HashSet<String>>, id: &str) -> Result<Self> {
+        let Ok(mut busy) = set.lock() else { return Err(EngineError::Conflict("the index is busy".into())) };
+        if !busy.insert(id.to_string()) {
+            return Err(EngineError::Conflict(format!("{id} is being indexed")));
+        }
+        Ok(Self { set, id: id.to_string() })
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = self.set.lock() {
+            busy.remove(&self.id);
+        }
+    }
 }
 
 /// A pack's index as the Knowledge page shows it.
@@ -302,16 +374,24 @@ impl Engine {
             .collect()
     }
 
-    /// Index one pack, if no job for it is running. `Conflict` when one is.
+    /// Index one pack's local sources, and its remote ones only if the owner
+    /// started them before (the pack's refresh). `Conflict` while a job runs.
     pub async fn index_pack(&self, id: &str) -> Result<IndexReport> {
+        self.index_pack_with(id, false, true).await
+    }
+
+    /// Reindex, clicked by the owner: remote sources are fetched and their
+    /// signature approved for the refreshes that follow.
+    pub async fn reindex_pack(&self, id: &str) -> Result<IndexReport> {
+        self.index_pack_with(id, true, true).await
+    }
+
+    /// `owner`: the owner clicked; `remote`: fetch remote sources at all
+    /// (never at startup).
+    pub async fn index_pack_with(&self, id: &str, owner: bool, remote: bool) -> Result<IndexReport> {
         let reg = self.registry();
         let k = reg.knowledge.get(id).cloned().ok_or_else(|| EngineError::NotFound(format!("knowledge {id}")))?;
-        {
-            let Ok(mut busy) = self.inner.indexing.lock() else { return Err(EngineError::Conflict("the index is busy".into())) };
-            if !busy.insert(id.to_string()) {
-                return Err(EngineError::Conflict(format!("{id} is being indexed")));
-            }
-        }
+        let _busy = Busy::claim(&self.inner.indexing, id)?;
         self.inner.bus.publish("knowledge", Some(id));
         let home = self.layout().root().to_path_buf();
         let home_dir = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
@@ -332,13 +412,12 @@ impl Engine {
         denied.extend(["state", "runs", "live"].iter().map(|d| real_home.join(d)));
         let label = crate::knowledge::version(&k).await;
         let ix = self.inner.kindex.clone();
-        let res = tokio::task::spawn_blocking(move || index_blocking(&ix, &k, label, refused, &denied))
+        let (fetched, approve) = if refused.is_some() { (vec![], None) } else { self.fetch_remote(&k, owner, remote).await };
+        let res = tokio::task::spawn_blocking(move || index_blocking(&ix, &k, label, refused, &denied, fetched, approve))
             .await
             .map_err(|e| EngineError::Io(e.to_string()))
             .and_then(|r| r);
-        if let Ok(mut busy) = self.inner.indexing.lock() {
-            busy.remove(id);
-        }
+        drop(_busy);
         if let Ok(r) = &res {
             if r.changed > 0 || r.refused.is_some() || r.error.is_some() {
                 self.audit("hangar", "knowledge.indexed", format!("knowledge:{id}"), json!(r)).await;
@@ -348,6 +427,64 @@ impl Engine {
         res
     }
 
+    /// Fetch a pack's remote sources, when the owner started them (now or
+    /// before, for these exact sources). Returns what each gave, and the
+    /// signature to approve when the owner clicked.
+    async fn fetch_remote(&self, k: &Knowledge, owner: bool, remote: bool) -> (Vec<crate::kremote::Fetched>, Option<String>) {
+        use crate::kremote::{Fetched, fetch_github, fetch_url, remote_signature};
+        use hangar_core::spec::knowledge::SourceSpec;
+        let sig = remote_signature(&k.spec.sources);
+        if sig.is_empty() {
+            return (vec![], None);
+        }
+        let row = self.inner.kindex.pack(&k.id).ok().flatten();
+        let approved = row.as_ref().and_then(|r| r.approved.as_deref()) == Some(sig.as_str());
+        // When the pack's sources changed, the index is rebuilt: nothing
+        // indexed before counts, so every remote document is read again.
+        let same = row.as_ref().is_some_and(|r| r.sources == signature(k));
+        let prev_fetch = |i: usize| row.as_ref().filter(|_| same).and_then(|r| r.fetches.iter().find(|f| f.source == i).cloned());
+        let old = if same { self.inner.kindex.docs(&k.id).unwrap_or_default() } else { Default::default() };
+        let settings = self.registry().settings.clone();
+        let mut out = Vec::new();
+        for (i, s) in k.spec.sources.iter().enumerate().filter(|(_, s)| s.remote()) {
+            if !(owner || approved) {
+                out.push(Fetched::Keep(hangar_store::Fetch {
+                    source: i,
+                    status: "waiting".into(),
+                    at: None,
+                    detail: "waiting for Reindex: Hangar fetches a new or changed remote source only when you start it".into(),
+                    version: None,
+                }));
+                continue;
+            }
+            if !remote {
+                out.push(Fetched::Keep(prev_fetch(i).unwrap_or_else(|| hangar_store::Fetch {
+                    source: i,
+                    status: "waiting".into(),
+                    at: None,
+                    detail: "fetched at the pack's next refresh, or when you click Reindex".into(),
+                    version: None,
+                })));
+                continue;
+            }
+            let f = match s {
+                SourceSpec::Url { url } => {
+                    let prev = old.get(&format!("{i}/{url}"));
+                    fetch_url(i, url, prev, &settings.curl_binary, self.scratch_dir("fetch"), self.inner.resolver.clone()).await
+                }
+                SourceSpec::Github { repo, path, git_ref } => {
+                    let mine: std::collections::HashMap<String, DocStat> =
+                        old.iter().filter(|(key, _)| key.starts_with(&format!("{i}/"))).map(|(a, b)| (a.clone(), b.clone())).collect();
+                    let version = prev_fetch(i).and_then(|f| f.version);
+                    fetch_github(i, repo, path, git_ref, &mine, version.as_deref(), &settings.gh_binary).await
+                }
+                _ => continue,
+            };
+            out.push(f);
+        }
+        (out, owner.then_some(sig))
+    }
+
     /// Index every pack in the background (unchanged files are not read again).
     pub fn index_all_in_background(&self) {
         let engine = self.clone();
@@ -355,7 +492,7 @@ impl Engine {
             engine.sweep_index();
             let ids: Vec<String> = engine.registry().knowledge.keys().cloned().collect();
             for id in ids {
-                let _ = engine.index_pack(&id).await;
+                let _ = engine.index_pack_with(&id, false, false).await;
             }
         });
     }
@@ -700,4 +837,24 @@ pub async fn serve(spec_path: &Path) -> std::io::Result<()> {
         async move { tokio::task::spawn_blocking(move || call(&spec, &ix, &name, &args)).await.unwrap_or_else(|e| (e.to_string(), true)) }
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_claim_ends_even_when_the_job_panics() {
+        let set = std::sync::Mutex::new(HashSet::new());
+        let one = Busy::claim(&set, "web").expect("claimed");
+        assert!(matches!(Busy::claim(&set, "web"), Err(EngineError::Conflict(_))), "one job a pack");
+        assert!(Busy::claim(&set, "other").is_ok());
+        drop(one);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _b = Busy::claim(&set, "web").expect("claimed");
+            panic!("a fetch panicked");
+        }));
+        assert!(panicked.is_err());
+        assert!(Busy::claim(&set, "web").is_ok(), "the claim ended with the panic");
+    }
 }

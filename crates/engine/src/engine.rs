@@ -63,6 +63,8 @@ pub(crate) struct Inner {
     pub derived: hangar_store::DerivedStore,
     /// Packs being derived right now (one job per pack).
     pub deriving: Mutex<HashSet<String>>,
+    /// How remote knowledge sources' hosts are resolved (#15).
+    pub resolver: crate::kremote::Resolver,
 }
 
 /// Configures an [`Engine`].
@@ -75,9 +77,16 @@ pub struct EngineBuilder {
     auto_describe: bool,
     analyse: bool,
     evals_on_change: bool,
+    resolver: Option<crate::kremote::Resolver>,
 }
 
 impl EngineBuilder {
+    /// Resolve remote knowledge hosts with this instead of the system (tests).
+    pub fn resolver(mut self, r: crate::kremote::Resolver) -> Self {
+        self.resolver = Some(r);
+        self
+    }
+
     /// Use this store instead of the home's `state/hangar.db`.
     pub fn store(mut self, store: Store) -> Self {
         self.store = Some(store);
@@ -162,6 +171,7 @@ impl EngineBuilder {
                 indexing: Mutex::new(HashSet::new()),
                 derived,
                 deriving: Mutex::new(HashSet::new()),
+                resolver: self.resolver.unwrap_or_else(crate::kremote::system_resolver),
             }),
         })
     }
@@ -177,6 +187,7 @@ impl Engine {
             auto_describe: false,
             analyse: false,
             evals_on_change: false,
+            resolver: None,
         }
     }
 

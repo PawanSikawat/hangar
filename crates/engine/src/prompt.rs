@@ -107,7 +107,8 @@ pub fn system_prompt(r: &Resolved<'_>, actions: &[OfferedAction<'_>]) -> String 
                     k.id
                 );
             }
-            for src in ks.sources.iter().filter(|src| ks.access.paths() || src.path().is_none()) {
+            // Runs reach a folder or page only under `paths`; a GitHub source only by lookup.
+            for src in ks.sources.iter().filter(|src| ks.access.paths() && src.kind() != "github") {
                 let where_ = match src.path() {
                     Some(p) => hangar_core::paths::resolve(p, &k.dir).display().to_string(),
                     None => src.label(),

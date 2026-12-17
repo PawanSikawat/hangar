@@ -42,6 +42,10 @@ Format facts come from the binary: `hangar docs knowledge`.
   Prefer `lookup` for large sources: a run reads only what it needs, and a
   follow-up asks for what changed since its last generation. It needs Claude
   Code or Codex. A pack an automation may write is never indexed.
+- Remote sources: `{ type: url, url: https://… }` (indexed by Hangar: https,
+  public hosts only) and `{ type: github, repo: o/r, path: docs, ref: main }`
+  (read with the owner's `gh` login; needs `access: lookup` or `both`). Hangar
+  fetches a new or changed remote source only after the owner clicks Reindex.
 - `derive` (optional): one value per document (a summary) by the default AI
   tool, with `max_usd_per_month` and `max_values`. Nothing is made until the
   owner clicks Derive now on the Knowledge page; then only changed documents

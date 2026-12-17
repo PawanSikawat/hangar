@@ -219,7 +219,11 @@ pub fn grants(r: &Resolved<'_>, baseline: &[String]) -> Grants {
                 }
                 g.add_dir(hangar_core::paths::real(&hangar_core::paths::resolve(path, &k.dir)), PathAccess::Read);
             } else if let SourceSpec::Url { url } = src {
-                if let Some(host) = host_of(url) {
+                // Under `access: lookup` a page is read through the index only (#15).
+                if !k.spec.access.paths() {
+                    continue;
+                }
+                if let Some(host) = host_of(url).filter(|h| hangar_core::names::is_host_name(h)) {
                     g.add_host(host);
                 }
             }
@@ -284,6 +288,27 @@ pub(crate) mod tests {
         assert_eq!(grants(&reg.resolve("a").expect("resolves"), &[]).network, Network::Any);
         assert_eq!(host_of("https://user@h.org:8443/x?y"), Some("h.org"));
         assert_eq!(host_of("nope"), None);
+    }
+
+    #[test]
+    fn a_page_read_by_lookup_grants_no_host() {
+        let hosts = |access: &str| {
+            let t = tempfile::tempdir().expect("tempdir");
+            let w = |rel: &str, text: &str| {
+                let p = t.path().join(rel);
+                fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+                fs::write(p, text).expect("write");
+            };
+            w(
+                "knowledge/web/knowledge.yaml",
+                &format!("name: Web\nsources: [{{ type: url, url: 'https://docs.example.org/x' }}]\naccess: {access}\n"),
+            );
+            w("automations/a/automation.yaml", "name: A\nknowledge: [web]\n");
+            let reg = Registry::load(t.path());
+            grants(&reg.resolve("a").expect("resolves"), &[]).network
+        };
+        assert_eq!(hosts("paths"), Network::Hosts(["docs.example.org".to_string()].into()));
+        assert_eq!(hosts("lookup"), Network::Hosts(Default::default()), "read through the index only (#15)");
     }
 
     #[test]

@@ -693,6 +693,13 @@ await step("knowledge-pack-node-derived", async () => {
   await expect(() => b.eval("document.body.textContent.includes('derived at generation') && document.body.textContent.includes('how the scheduler finds work')"), "the document's summary");
   await shoot("knowledge-pack-node-derived");
 });
+// Remote sources (#15 slice 3a): the dev list's page waits for the owner's Reindex.
+await step("knowledge-pack-remote-waiting", async () => {
+  await go("#/knowledge/lumen-dev-list");
+  await expect(() => b.eval("document.getElementById('remote-card')?.textContent.includes('waiting for Reindex')"), "the page waits for the owner");
+  await b.eval("document.getElementById('remote-card').scrollIntoView()");
+  await shoot("knowledge-pack-remote-waiting");
+});
 await step("knowledge-pack-refused", async () => {
   mkdirSync(join(home, "automations/rc-writer"), { recursive: true });
   writeFileSync(join(home, "automations/rc-writer/automation.yaml"), `name: RC writer\ncapabilities: { paths: { '${join(home, "knowledge/rc-history/notes")}': write } }\nlifecycle: single\n`);

@@ -203,6 +203,89 @@ pub async fn run_streaming(
     Ok(Output { code, stdout: stdout_text, stderr, timed_out, cancelled })
 }
 
+/// What [`run_capped`] got: stdout as bytes, at most the cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Captured {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+    pub timed_out: bool,
+    /// The program wrote more than the cap: it was stopped, and `stdout` is cut.
+    pub exceeded: bool,
+}
+
+/// Run to completion keeping stdout as bytes, at most `max`; a program that
+/// writes more is stopped with its whole group (#15: a fetch Hangar caps
+/// itself, whatever the server says about its length).
+pub async fn run_capped(spec: Spec, max: usize) -> std::io::Result<Captured> {
+    let mut cmd = Command::new(&spec.program);
+    if let Some(passed) = &spec.clear_env {
+        cmd.env_clear().envs(passed.iter().map(|(k, v)| (k, v)));
+    }
+    cmd.args(&spec.args)
+        .envs(&spec.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0);
+    if let Some(cwd) = &spec.cwd {
+        cmd.current_dir(cwd);
+    }
+    let mut child = cmd.spawn()?;
+    let mut group = Group(child.id());
+    let stderr = child.stderr.take();
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr {
+            let _ = (&mut s).take(MAX_CAPTURE as u64).read_to_end(&mut buf).await;
+            let _ = tokio::io::copy(&mut s, &mut tokio::io::sink()).await;
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let mut out = Vec::new();
+    let mut exceeded = false;
+    let read = async {
+        if let Some(mut so) = child.stdout.take() {
+            let mut chunk = vec![0u8; 64 * 1024];
+            loop {
+                match so.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if out.len() + n > max {
+                            out.extend_from_slice(&chunk[..max - out.len()]);
+                            exceeded = true;
+                            break;
+                        }
+                        out.extend_from_slice(&chunk[..n]);
+                    }
+                }
+            }
+        }
+    };
+    let timed_out = tokio::time::timeout(spec.timeout, read).await.is_err();
+    let code = if timed_out || exceeded {
+        group.kill();
+        let _ = child.kill().await;
+        None
+    } else {
+        match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+            Ok(status) => {
+                let code = status?.code();
+                group.kill();
+                code
+            }
+            Err(_) => {
+                group.kill();
+                let _ = child.kill().await;
+                None
+            }
+        }
+    };
+    let stderr = err_task.await.unwrap_or_default();
+    Ok(Captured { code, stdout: out, stderr, timed_out, exceeded })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,5 +371,18 @@ mod tests {
         assert_eq!(resolve_program("git", Path::new("/a")), PathBuf::from("git"));
         assert!(locate(Path::new("sh")).is_some());
         assert!(locate(Path::new("/definitely/not/here")).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_capped_run_keeps_bytes_and_stops_a_program_past_the_cap() {
+        let ok = run_capped(sh("printf 'a\\0b'", 5000), 100).await.expect("ran");
+        assert_eq!((ok.code, ok.stdout.as_slice(), ok.exceeded), (Some(0), &b"a\0b"[..], false), "bytes, not lines");
+        let big = run_capped(sh("yes x", 5000), 1000).await.expect("ran");
+        assert!(big.exceeded && big.stdout.len() == 1000 && big.code.is_none(), "stopped at the cap");
+        let slow = run_capped(sh("sleep 5", 100), 1000).await.expect("ran");
+        assert!(slow.timed_out && slow.code.is_none());
+        let err = run_capped(sh("echo oops >&2; exit 3", 5000), 10).await.expect("ran");
+        assert_eq!((err.code, err.stderr.trim()), (Some(3), "oops"));
+        assert!(run_capped(Spec { program: "/no/such/program".into(), ..sh("", 100) }, 1).await.is_err());
     }
 }

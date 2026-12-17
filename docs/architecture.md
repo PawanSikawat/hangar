@@ -127,6 +127,12 @@ Settings tuned from records (#14 slice 5) need no model. `hangar_engine::tune` j
 - It logs calls to `knowledge.jsonl`: keys, counts, and a query's length and hash only.
 - The snapshot is removed when the run ends.
 
+**Remote sources (`hangar_engine::kremote`):**
+- Before the blocking index job, `fetch_remote` fetches the pack's remote sources, only if the owner's Reindex approved their signature (stored in the pack row).
+- `url`: resolved and checked (`kindex::public_ip`), pinned, and fetched by `curl` through `process::run_capped`.
+- `github`: the ref's commit, the folder's tree SHA (unchanged means nothing to do), the recursive listing, and only the changed blobs, through three fixed `gh api` GET calls.
+- Their documents join the same diff. A source not fully fetched keeps its documents.
+
 **Derived values (`hangar_engine::derive`):**
 - They are stored in `state/derived.db` (`hangar_store::DerivedStore`), keyed by pack, derivation and document, with the hash of the inputs each was made from.
 - A derive job (one per pack, owner-approved spec hash) computes each document's inputs hash and calls the default tool with no tools through `Engine::metered` (`budget::Kind::Knowledge`) for the stale ones only. It writes a value compare-and-set against the document's current hash.

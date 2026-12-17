@@ -24,6 +24,10 @@ pub struct Settings {
     pub describe: crate::enums::DescribeMode,
     /// The Claude Code binary (older spelling of `agents.claude.binary`).
     pub claude_binary: String,
+    /// The `curl` Hangar fetches `url` knowledge sources with (#15).
+    pub curl_binary: String,
+    /// The `gh` Hangar reads `github` knowledge sources with, as you (#15).
+    pub gh_binary: String,
     /// Model for triaging action items (the default agent's model when unset).
     pub triage_model: Option<String>,
     /// macOS notifications for approvals and failed runs.
@@ -81,6 +85,8 @@ impl Default for Settings {
             agents: BTreeMap::new(),
             describe: crate::enums::DescribeMode::Auto,
             claude_binary: "claude".into(),
+            curl_binary: "curl".into(),
+            gh_binary: "gh".into(),
             triage_model: None,
             notifications: true,
             tick_secs: 15,

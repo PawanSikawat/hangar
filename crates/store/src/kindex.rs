@@ -17,7 +17,8 @@ use serde::Serialize;
 
 use crate::{Result, StoreError};
 
-const VERSION: i64 = 1;
+/// 2: remote sources (#15 slice 3a): the approved signature and each source's last fetch.
+const VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE kn_packs (
@@ -31,7 +32,9 @@ CREATE TABLE kn_packs (
     skipped    TEXT NOT NULL DEFAULT '[]',
     skipped_n  INTEGER NOT NULL DEFAULT 0,
     error      TEXT,
-    refused    TEXT
+    refused    TEXT,
+    approved   TEXT,
+    fetches    TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE kn_docs (
     pack     TEXT NOT NULL,
@@ -103,6 +106,24 @@ pub struct PackIndex {
     pub error: Option<String>,
     /// Why Hangar does not index it at all.
     pub refused: Option<String>,
+    /// The remote sources' signature the owner last started with Reindex.
+    pub approved: Option<String>,
+    /// Each remote source's last fetch.
+    pub fetches: Vec<Fetch>,
+}
+
+/// One remote source's last fetch, for the Knowledge page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Fetch {
+    /// Its index in the pack's `sources`.
+    pub source: usize,
+    /// `unchanged`, `changed`, `failed`, `waiting` or `skipped`.
+    pub status: String,
+    pub at: Option<DateTime<Utc>>,
+    /// In words: what changed, or why it failed or waits (no secrets: command errors only).
+    pub detail: String,
+    /// The source's own version (a GitHub folder's tree SHA), when it has one.
+    pub version: Option<String>,
 }
 
 /// A file as last seen.
@@ -229,7 +250,7 @@ impl KnowledgeIndex {
     pub fn pack(&self, pack: &str) -> Result<Option<PackIndex>> {
         self.with(|c| {
             Ok(c.query_row(
-                "SELECT pack, generation, label, sources, indexed_at, docs, nodes, skipped, skipped_n, error, refused FROM kn_packs WHERE pack = ?1",
+                "SELECT pack, generation, label, sources, indexed_at, docs, nodes, skipped, skipped_n, error, refused, approved, fetches FROM kn_packs WHERE pack = ?1",
                 [pack],
                 |r| {
                     Ok(PackIndex {
@@ -244,6 +265,8 @@ impl KnowledgeIndex {
                         skipped_n: r.get(8)?,
                         error: r.get(9)?,
                         refused: r.get(10)?,
+                        approved: r.get(11)?,
+                        fetches: serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_default(),
                     })
                 },
             )
@@ -255,11 +278,12 @@ impl KnowledgeIndex {
     pub fn set_pack(&self, p: &PackIndex) -> Result<()> {
         self.with(|c| {
             c.execute(
-                "INSERT INTO kn_packs (pack, generation, label, sources, indexed_at, docs, nodes, skipped, skipped_n, error, refused)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                "INSERT INTO kn_packs (pack, generation, label, sources, indexed_at, docs, nodes, skipped, skipped_n, error, refused, approved, fetches)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(pack) DO UPDATE SET generation = excluded.generation, label = excluded.label, sources = excluded.sources,
                    indexed_at = excluded.indexed_at, docs = excluded.docs, nodes = excluded.nodes, skipped = excluded.skipped,
-                   skipped_n = excluded.skipped_n, error = excluded.error, refused = excluded.refused",
+                   skipped_n = excluded.skipped_n, error = excluded.error, refused = excluded.refused,
+                   approved = excluded.approved, fetches = excluded.fetches",
                 params![
                     p.pack,
                     p.generation,
@@ -271,7 +295,9 @@ impl KnowledgeIndex {
                     serde_json::to_string(&p.skipped).unwrap_or_else(|_| "[]".into()),
                     p.skipped_n,
                     p.error,
-                    p.refused
+                    p.refused,
+                    p.approved,
+                    serde_json::to_string(&p.fetches).unwrap_or_else(|_| "[]".into())
                 ],
             )?;
             Ok(())

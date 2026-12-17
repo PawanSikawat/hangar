@@ -157,7 +157,8 @@ pub async fn knowledge_index(State(e): State<Engine>, Path(id): Path<String>) ->
 }
 
 pub async fn reindex_knowledge(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::kindex::IndexReport> {
-    Ok(Json(e.index_pack(&id).await?))
+    // The owner's click: remote sources are fetched and approved (#15 slice 3a).
+    Ok(Json(e.reindex_pack(&id).await?))
 }
 
 #[derive(serde::Deserialize, Default)]

@@ -35,6 +35,7 @@ pub mod hold;
 pub mod items;
 pub mod kindex;
 pub mod knowledge;
+pub mod kremote;
 pub mod notify;
 pub mod overview;
 pub mod overview_run;

@@ -225,7 +225,12 @@ Landed so far:
 - It is opt-in by click, capped per pack and by the home, kept in `state/derived.db`, and served to runs as trust low.
 - After a review, `per: pack` and chaining were cut: chaining amplified injected text and cost.
 
-**Next:** `url`, Google Docs, Confluence and GitHub sources (slice 3).
+**Slice 3a (landed): remote sources.**
+- `url` pages (https only, a resolved public address pinned, no redirects, 2 MB counted by Hangar) and `github` folders (fixed `gh api` GETs, only changed blobs).
+- Both are fetched first only on the owner's Reindex, and never at startup.
+- After a review, the index signature now covers remote fields, and `lookup` no longer grants a page's host.
+
+**Next (slice 3b):** Google Docs, Drive and Confluence through the owner's connectors.
 
 - **Packs become graphs:** sources → documents → sections and chunks → entities and derived facts.
 - **Stable keys and content hashes:** every node has a stable key, a content hash and its own history.
