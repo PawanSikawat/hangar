@@ -355,6 +355,9 @@ pub fn run_claude(args: &[String]) -> std::io::Result<()> {
     if prompt.contains("messageFormat `MINIMAL`") {
         return read_message(&mut out, &prompt);
     }
+    if prompt.starts_with("# Fetch Drive files") {
+        return drive_fetch(&mut out, &prompt, args);
+    }
     let a = if args.windows(2).any(|w| w[0] == "--tools" && w[1].is_empty()) {
         triage(&prompt)
     } else {
@@ -484,6 +487,77 @@ fn read_message(out: &mut impl Write, prompt: &str) -> std::io::Result<()> {
     emit(
         out,
         json!({ "type": "result", "subtype": "success", "is_error": false, "num_turns": 2, "result": "done", "total_cost_usd": 0.001,
+            "structured_output": { "summary": "done" } }),
+    )
+}
+
+/// The demo Drive (#15 slice 3b): one Google Doc and a folder of runbooks.
+fn drive_answer(tool: &str, input: &Value) -> Result<String, String> {
+    let id = input["fileId"].as_str().unwrap_or_default();
+    let doc = |id: &str, title: &str, mime: &str| json!({ "id": id, "title": title, "mimeType": mime, "modifiedTime": "2026-12-14T09:00:00.000Z", "trashed": false });
+    let name = tool.rsplit("__").next().unwrap_or_default();
+    match (name, id) {
+        ("get_file_metadata", "demo-release-process") => {
+            Ok(doc(id, "Lumen release process", "application/vnd.google-apps.document").to_string())
+        }
+        ("get_file_metadata", "demo-runbooks") => Ok(doc(id, "Release runbooks", "application/vnd.google-apps.folder").to_string()),
+        ("search_files", _) => Ok(json!({ "files": [
+            doc("demo-rotation", "Release manager rotation", "application/vnd.google-apps.document"),
+            doc("demo-checklist", "RC checklist.md", "text/plain"),
+            doc("demo-budget", "Release budget", "application/vnd.google-apps.spreadsheet"),
+        ] })
+        .to_string()),
+        ("read_file_content", "demo-release-process" | "demo-rotation" | "demo-checklist") => {
+            let text = match id {
+                "demo-release-process" => {
+                    "Cut the release branch, then build the RC.\n\n## Vote\nThe vote runs at least 72 hours; three binding +1 votes pass it."
+                }
+                "demo-rotation" => "Who is the release manager this quarter, and who backs them up.",
+                _ => "# RC checklist\n- check signatures and checksums\n- run the licence check",
+            };
+            // As the claude.ai connector answers (checked 2026-12-17).
+            Ok(json!({ "fileContent": text, "title": id, "viewUrl": format!("https://docs.google.com/document/d/{id}/edit") }).to_string())
+        }
+        _ => Err(format!("Item not found: {id}.")),
+    }
+}
+
+/// "# Fetch Drive files": make each planned call, asking Hangar's approver
+/// first as Claude Code does for a tool no rule allows, and answer as the
+/// demo Drive would. Nothing leaves this machine.
+fn drive_fetch(out: &mut impl Write, prompt: &str, args: &[String]) -> std::io::Result<()> {
+    let approver = args.windows(2).find(|w| w[0] == "--mcp-config").and_then(|w| serde_json::from_str::<Value>(&w[1]).ok()).and_then(|c| {
+        let a = c.pointer("/mcpServers/hangar_approver/args")?.as_array()?.clone();
+        Some((a.get(1)?.as_str()?.to_string(), a.get(2)?.as_str()?.to_string()))
+    });
+    let calls = prompt.lines().filter_map(|l| {
+        let (tool, input) = l.split_once(" with exactly this input: ")?;
+        let tool = tool.split('`').nth(1)?.to_string();
+        Some((tool, serde_json::from_str::<Value>(input).ok()?))
+    });
+    for (n, (tool, input)) in calls.enumerate() {
+        let id = format!("drive-{n}");
+        emit(
+            out,
+            json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": id, "name": tool, "input": input }] } }),
+        )?;
+        let allowed = approver
+            .as_ref()
+            .map(|(expect, log)| hangar_engine::approver::answer(Path::new(expect), Path::new(log), &tool, &input))
+            .is_some_and(|a| a["behavior"] == "allow");
+        let (text, err) = match (allowed, drive_answer(&tool, &input)) {
+            (false, _) => ("Hangar did not approve this call.".to_string(), true),
+            (true, Ok(t)) => (t, false),
+            (true, Err(e)) => (e, true),
+        };
+        emit(
+            out,
+            json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "is_error": err, "content": text }] } }),
+        )?;
+    }
+    emit(
+        out,
+        json!({ "type": "result", "subtype": "success", "is_error": false, "num_turns": 2, "result": "done", "total_cost_usd": 0.002,
             "structured_output": { "summary": "done" } }),
     )
 }
@@ -722,6 +796,40 @@ mod tests {
         let d = day(2);
         assert_eq!(d.len(), 10);
         assert!(chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").is_ok());
+    }
+
+    #[test]
+    fn the_demo_drive_answers_only_what_hangars_approver_allows() {
+        let t = tempfile::tempdir().expect("dir");
+        let (expect, log) = (t.path().join("expect.json"), t.path().join("approvals.jsonl"));
+        let meta = "mcp__claude_ai_Google_Drive__get_file_metadata";
+        let planned = json!({ "fileId": "demo-release-process", "excludeContentSnippets": true });
+        let plan = json!({ "tool": "", "body": "", "plan": [{ "tool": meta, "input": planned }] });
+        std::fs::write(&expect, plan.to_string()).expect("plan");
+        let args = vec![
+            "--mcp-config".to_string(),
+            json!({ "mcpServers": { "hangar_approver": { "command": "hangar", "args": ["approve-mcp", expect, log] } } }).to_string(),
+        ];
+        let prompt = format!(
+            "# Fetch Drive files for Hangar\n\n1. `{meta}` with exactly this input: {planned}\n2. `mcp__claude_ai_Google_Drive__read_file_content` with exactly this input: {{\"fileId\":\"demo-rotation\"}}\n"
+        );
+        let mut out = Vec::new();
+        drive_fetch(&mut out, &prompt, &args).expect("fetched");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("Lumen release process") && text.contains("Hangar did not approve this call."), "{text}");
+        // Without an approver nothing is allowed; unknown files are not found.
+        let mut out = Vec::new();
+        drive_fetch(&mut out, &prompt, &[]).expect("fetched");
+        assert_eq!(String::from_utf8(out).expect("utf8").matches("Hangar did not approve").count(), 2);
+        for (tool, id) in [
+            ("x__get_file_metadata", "demo-runbooks"),
+            ("x__read_file_content", "demo-release-process"),
+            ("x__read_file_content", "demo-checklist"),
+        ] {
+            assert!(drive_answer(tool, &json!({ "fileId": id })).is_ok(), "{tool} {id}");
+        }
+        assert!(drive_answer("x__search_files", &json!({})).expect("listing").contains("demo-budget"));
+        assert_eq!(drive_answer("x__get_file_metadata", &json!({ "fileId": "nope" })), Err("Item not found: nope.".into()));
     }
 
     #[test]

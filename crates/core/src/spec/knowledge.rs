@@ -42,6 +42,12 @@ pub struct KnowledgeSpec {
 }
 
 impl KnowledgeSpec {
+    /// The trust its text is served with: low when a Drive folder feeds it
+    /// (anyone who can add a file to the folder adds a document).
+    pub fn served_trust(&self) -> Trust {
+        if self.sources.iter().any(|s| matches!(s, SourceSpec::Gdrive { .. })) { Trust::Low } else { self.trust }
+    }
+
     pub fn validate(&self) -> Vec<String> {
         let mut p = Vec::new();
         if self.name.trim().is_empty() {
@@ -64,8 +70,12 @@ impl KnowledgeSpec {
         if let Some(d) = &self.derive {
             d.validate(&mut p);
         }
-        if self.access == Access::Paths && self.sources.iter().any(|s| matches!(s, SourceSpec::Github { .. })) {
-            p.push("a `github` source is read only through Hangar's index: set `access: lookup` or `both`".into());
+        if self.access == Access::Paths {
+            for kind in ["github", "gdoc", "gdrive"] {
+                if self.sources.iter().any(|s| s.kind() == kind) {
+                    p.push(format!("a `{kind}` source is read only through Hangar's index: set `access: lookup` or `both`"));
+                }
+            }
         }
         p
     }
@@ -97,6 +107,16 @@ pub enum SourceSpec {
         #[serde(rename = "ref", default = "main_ref")]
         git_ref: String,
     },
+    /// One Google Doc (or text or Markdown file) read through the owner's
+    /// Drive connector, every call pinned by Hangar (#15 slice 3b).
+    Gdoc {
+        /// An entry of `connectors.yaml` whose `read` level lists the Drive tools.
+        connector: String,
+        file: String,
+    },
+    /// The documents directly in one Drive folder, through the same
+    /// connector; served at trust low (anyone who can add a file adds one).
+    Gdrive { connector: String, folder: String },
 }
 
 fn main_ref() -> String {
@@ -207,7 +227,7 @@ impl SourceSpec {
     pub fn path(&self) -> Option<&str> {
         match self {
             SourceSpec::Git { path, .. } | SourceSpec::Dir { path } => Some(path),
-            SourceSpec::Url { .. } | SourceSpec::Github { .. } => None,
+            SourceSpec::Url { .. } | SourceSpec::Github { .. } | SourceSpec::Gdoc { .. } | SourceSpec::Gdrive { .. } => None,
         }
     }
 
@@ -217,12 +237,22 @@ impl SourceSpec {
             SourceSpec::Dir { .. } => "dir",
             SourceSpec::Url { .. } => "url",
             SourceSpec::Github { .. } => "github",
+            SourceSpec::Gdoc { .. } => "gdoc",
+            SourceSpec::Gdrive { .. } => "gdrive",
         }
     }
 
     /// Whether Hangar fetches it over the network to index it (#15).
     pub fn remote(&self) -> bool {
-        matches!(self, SourceSpec::Url { .. } | SourceSpec::Github { .. })
+        !matches!(self, SourceSpec::Git { .. } | SourceSpec::Dir { .. })
+    }
+
+    /// The connector it is read through (#15 slice 3b).
+    pub fn connector(&self) -> Option<&str> {
+        match self {
+            SourceSpec::Gdoc { connector, .. } | SourceSpec::Gdrive { connector, .. } => Some(connector),
+            _ => None,
+        }
     }
 
     /// A short human description.
@@ -234,6 +264,8 @@ impl SourceSpec {
             SourceSpec::Github { repo, path, git_ref } => {
                 format!("{repo}{}{path} @ {git_ref}", if path.is_empty() { "" } else { " · " })
             }
+            SourceSpec::Gdoc { file, .. } => format!("Google Doc {file}"),
+            SourceSpec::Gdrive { folder, .. } => format!("Drive folder {folder}"),
         }
     }
 
@@ -250,6 +282,14 @@ impl SourceSpec {
                     .into_iter()
                     .flatten()
                 {
+                    p.push(format!("{field}: {e}"));
+                }
+            }
+            SourceSpec::Gdoc { connector, file: id } | SourceSpec::Gdrive { connector, folder: id } => {
+                if connector.trim().is_empty() {
+                    p.push(format!("{field}: `connector` is empty; name the Drive connector in connectors.yaml"));
+                }
+                if let Err(e) = crate::kdrive::drive_id(id) {
                     p.push(format!("{field}: {e}"));
                 }
             }
@@ -282,6 +322,30 @@ trust: high
         assert!(k.validate().is_empty(), "{:?}", k.validate());
         assert_eq!(k.sources[0], SourceSpec::Git { path: "~/src/project".into(), pull: true });
         assert_eq!(k.sources[2].path(), None);
+    }
+
+    #[test]
+    fn drive_sources_name_a_connector_and_a_plain_id() {
+        let k: KnowledgeSpec = yaml::from_str(
+            "name: K\nsources:\n  - { type: gdoc, connector: gdrive, file: 1AbC-x }\n  - { type: gdrive, connector: gdrive, folder: 0Bc }\naccess: lookup\n",
+        )
+        .expect("parses");
+        assert!(k.validate().is_empty(), "{:?}", k.validate());
+        assert!(k.sources.iter().all(SourceSpec::remote));
+        assert_eq!((k.trust, k.served_trust()), (Trust::High, Trust::Low), "a Drive folder makes the pack low");
+        let one: KnowledgeSpec =
+            yaml::from_str("name: K\nsources: [{ type: gdoc, connector: gdrive, file: A }]\naccess: lookup\ntrust: medium\n")
+                .expect("parses");
+        assert_eq!(one.served_trust(), Trust::Medium, "one owner-chosen doc keeps the pack's trust");
+        assert_eq!((k.sources[0].kind(), k.sources[1].connector()), ("gdoc", Some("gdrive")));
+        assert_eq!((k.sources[0].label(), k.sources[1].label()), ("Google Doc 1AbC-x".into(), "Drive folder 0Bc".into()));
+        assert_eq!(k.sources[0].path(), None);
+        let bad: KnowledgeSpec =
+            yaml::from_str("name: K\nsources: [{ type: gdrive, connector: ' ', folder: \"a' or 'x\" }]\n").expect("parses");
+        let p = bad.validate().join("\n");
+        for needle in ["`connector` is empty", "is not a Drive id", "`gdrive` source is read only through Hangar's index"] {
+            assert!(p.contains(needle), "{needle} in {p}");
+        }
     }
 
     #[test]

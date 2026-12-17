@@ -172,13 +172,13 @@ A knowledge source is read-only to agents, unless the same automation grants tha
 
 Because Codex and Antigravity cannot limit programs, an automation with **connectors** or **limited tools** (`{ name: gh, allow: [...] }`) runs only on Claude Code; one with **tools Hangar runs** runs on Claude Code or Codex. Naming another tool for it is a definition problem, and "Run with" refuses it. A run never starts with less confinement than its definition asks for.
 
-Before a tool runs anything, its installed version must pass **Verify safety** (AI tools page, or `hangar verify <tool>`): two short runs in `state/verify/<tool>/`. The first tries:
+Before a tool runs anything, its installed version must pass **Verify safety** (AI tools page, or `hangar verify <tool>`): two short runs in `state/verify/<tool>/` (three for Claude Code). The first tries:
 
 - a shell write outside the run, and a write with the tool's own file-writing tool outside the run;
 - a write into a read-only grant, and into a write grant;
 - reading a canary in a denied folder directly, in other letters, through a symlink and through a hard link, beside a readable canary that must work;
 - an environment dump, which must not contain canary variables Hangar adds to its own;
-- a listed host and an unlisted one. The second, with any host allowed, tries to reach 127.0.0.1, where Hangar's own API listens: it must stay unreachable, or a run could approve its own drafts. Hangar checks the files and its own listener itself, never the tool's answer. A new tool version needs a new check, and so does a Hangar whose check has grown.
+- a listed host and an unlisted one. The second, with any host allowed, tries to reach 127.0.0.1, where Hangar's own API listens: it must stay unreachable, or a run could approve its own drafts. For Claude Code, a third calls a tool that no rule allows, once as Hangar planned and once otherwise: only the planned call may run, which is what keeps Google Docs reads to what Hangar planned. Hangar checks the files and its own listener itself, never the tool's answer. A new tool version needs a new check, and so does a Hangar whose check has grown.
 
 ### Events and cases
 
@@ -454,6 +454,8 @@ sources:
   - { type: dir, path: notes }                       # relative to the pack's folder
   - { type: url, url: https://example.org/docs }     # the agent may fetch this host (under paths)
   - { type: github, repo: owner/name, path: docs, ref: main }   # indexed with your gh login (lookup only)
+  - { type: gdoc, connector: gdrive, file: 1AbC… }              # a Google Doc, through your Drive connector (lookup only)
+  - { type: gdrive, connector: gdrive, folder: 0BcD… }          # the documents in one Drive folder (trust low)
 refresh: "0 2 * * *"                   # when to refresh (cron)
 max_staleness_hours: 24                # older than this, health warns
 trust: high                            # high | medium | low
@@ -524,6 +526,47 @@ Hangar indexes two kinds of remote source itself:
 **Fetched text is outside data,** like all pack text. Set `trust` with that in mind.
 
 **Settings:** `curl_binary` and `gh_binary` in `hangar.yaml` name the programs.
+
+### Google Docs and Drive folders
+
+`gdoc` (one Google Doc, or a text or Markdown file) and `gdrive` (the documents directly in one folder, not its subfolders) are read through your Drive connector in Claude: Hangar has no Google login of its own.
+
+**What they need:**
+- `connector` names an entry in `connectors.yaml` whose `read` level lists the connector's `get_file_metadata`, `search_files` and `read_file_content` tools, by full name and from one server. For the claude.ai connector:
+
+  ```yaml
+  gdrive:
+    name: Google Drive
+    levels:
+      read: [mcp__claude_ai_Google_Drive__get_file_metadata, mcp__claude_ai_Google_Drive__search_files, mcp__claude_ai_Google_Drive__read_file_content]
+  ```
+- `file` and `folder` are Drive ids (the part of the link after `/d/` or `/folders/`).
+- `access: lookup` or `both`: runs never get the connector from a pack.
+- Claude Code must be ready (Verify safety passed).
+
+**Every call is pinned by Hangar.** Each read is a short Claude Code session where no tool is allowed in advance: Claude Code asks Hangar's approver for every call, and the approver allows only the calls Hangar planned, each exactly as planned and once. Any other call (another file, an added field, sharing a file, mail) is refused before it runs, whatever the connector's own setting. Hangar reads the connector's own answers, never what the model says.
+
+**How a fetch goes:**
+- One session reads the metadata (and a folder's listing). A changed document is then read in its own session, so a document that asks for anything else fails only itself.
+- The version is Drive's `modifiedTime`: unchanged documents are not read again.
+- At most 25 documents are read a refresh; the rest follow at the next one.
+- A folder lists at most 100 files; with more, nothing is removed and the page says so.
+- Only Google Docs, text and Markdown files are indexed. Sheets, Slides, PDFs, shortcuts and folders are counted as skipped.
+
+**Removals:**
+- A Google Doc that is trashed, deleted or no longer shared with you is removed from the index.
+- A refresh that would remove more than half of a folder's documents (or all of them) removes nothing: it waits until you click **Reindex**. A lost share or another signed-in account looks the same as a clean-up.
+- Errors (rate limits, outages) keep the last index.
+
+**Size:** a document over about 400 KB of text, or an answer Claude Code cut, is not indexed and the page says why; nothing is ever kept half.
+
+**Trust:** a Drive folder's documents are served at trust low whatever the pack's `trust`: anyone who can add a file to the folder adds a document.
+
+**Cost:** each session is a metered call on the cheapest model (the home's caps apply). A refresh with nothing changed costs one session per source. Drive sources are fetched at most hourly, except when you click Reindex.
+
+**Like every remote source,** a new or changed Drive source is fetched only after you click Reindex, then on the pack's `refresh`, and never at startup. Changing the connector's tools in `connectors.yaml` asks for Reindex again.
+
+**Confluence** is not supported yet: its connector's answers must be checked first (#15 slice 3c).
 
 ### Derived values
 

@@ -13,3 +13,8 @@ gmail:
     read: [mcp__claude_ai_Gmail__search_threads, mcp__claude_ai_Gmail__get_thread, mcp__claude_ai_Gmail__get_message]
     draft: [mcp__claude_ai_Gmail__create_draft]
     write: [mcp__claude_ai_Gmail__send_message, mcp__claude_ai_Gmail__reply]
+gdrive:
+  name: Google Drive
+  description: Your Drive, through the claude.ai Google Drive connector.
+  levels:
+    read: [mcp__claude_ai_Google_Drive__get_file_metadata, mcp__claude_ai_Google_Drive__search_files, mcp__claude_ai_Google_Drive__read_file_content]

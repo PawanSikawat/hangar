@@ -80,12 +80,19 @@ pub struct EngineBuilder {
     analyse: bool,
     evals_on_change: bool,
     resolver: Option<crate::kremote::Resolver>,
+    kindex: Option<hangar_store::KnowledgeIndex>,
 }
 
 impl EngineBuilder {
     /// Resolve remote knowledge hosts with this instead of the system (tests).
     pub fn resolver(mut self, r: crate::kremote::Resolver) -> Self {
         self.resolver = Some(r);
+        self
+    }
+
+    /// Use this knowledge index instead of the store's (tests that also open it).
+    pub fn knowledge_index(mut self, ix: hangar_store::KnowledgeIndex) -> Self {
+        self.kindex = Some(ix);
         self
     }
 
@@ -130,7 +137,13 @@ impl EngineBuilder {
         let layout = Layout::new(self.home);
         let registry = Registry::load(layout.root());
         let (store, kindex, derived) = match self.store {
-            Some(s) => (s, hangar_store::KnowledgeIndex::in_memory()?, hangar_store::DerivedStore::in_memory()?),
+            Some(s) => {
+                let kindex = match self.kindex {
+                    Some(ix) => ix,
+                    None => hangar_store::KnowledgeIndex::in_memory()?,
+                };
+                (s, kindex, hangar_store::DerivedStore::in_memory()?)
+            }
             None => {
                 // Runs keep prompts, transcripts and workspaces: private, like state/.
                 let _ = hangar_store::private_dir(&layout.runs());
@@ -191,6 +204,7 @@ impl Engine {
             analyse: false,
             evals_on_change: false,
             resolver: None,
+            kindex: None,
         }
     }
 

@@ -46,6 +46,11 @@ Format facts come from the binary: `hangar docs knowledge`.
   public hosts only) and `{ type: github, repo: o/r, path: docs, ref: main }`
   (read with the owner's `gh` login; needs `access: lookup` or `both`). Hangar
   fetches a new or changed remote source only after the owner clicks Reindex.
+- Google Docs and Drive folders: `{ type: gdoc, connector: gdrive, file: <id> }`
+  and `{ type: gdrive, connector: gdrive, folder: <id> }`, read through the
+  owner's Drive connector (its `read` level must list `get_file_metadata`,
+  `search_files` and `read_file_content`); `access: lookup` or `both`. A
+  folder's documents are served at trust low.
 - `derive` (optional): one value per document (a summary) by the default AI
   tool, with `max_usd_per_month` and `max_values`. Nothing is made until the
   owner clicks Derive now on the Knowledge page; then only changed documents

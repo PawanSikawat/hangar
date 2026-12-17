@@ -95,7 +95,7 @@ pub fn system_prompt(r: &Resolved<'_>, actions: &[OfferedAction<'_>]) -> String 
         s.push_str("\n## Knowledge you can consult (read-only)\n");
         for k in &r.knowledge {
             let ks = &k.spec;
-            let _ = write!(s, "- {} (trust: {})", ks.name, ks.trust);
+            let _ = write!(s, "- {} (trust: {})", ks.name, ks.served_trust());
             if !ks.purpose.trim().is_empty() {
                 let _ = write!(s, ": {}", ks.purpose.trim());
             }

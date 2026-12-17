@@ -15,7 +15,7 @@
 
 pub mod agents;
 // The confinement crate (#6), under its old paths so callers stay the same.
-pub use hangar_confine::{approver, confinement, executor, process, tools};
+pub use hangar_confine::{approver, confinement, executor, probe, process, tools};
 pub mod analyse;
 pub mod authority;
 pub mod budget;
@@ -33,6 +33,7 @@ pub mod evals;
 pub mod health;
 pub mod hold;
 pub mod items;
+pub mod kdrive;
 pub mod kindex;
 pub mod knowledge;
 pub mod kremote;

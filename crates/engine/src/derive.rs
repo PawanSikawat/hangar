@@ -373,7 +373,7 @@ impl Engine {
             d.prompt.trim(),
             key.split_once('/').map_or(key, |x| x.1),
             k.id,
-            k.spec.trust
+            k.spec.served_trust()
         );
         let mut spec = exec.clone();
         // One call never spends more than what the pack's month has left.

@@ -230,7 +230,11 @@ Landed so far:
 - Both are fetched first only on the owner's Reindex, and never at startup.
 - After a review, the index signature now covers remote fields, and `lookup` no longer grants a page's host.
 
-**Next (slice 3b):** Google Docs, Drive and Confluence through the owner's connectors.
+**Slice 3b (landed): Google Docs and Drive folders through the owner's Drive connector.**
+- Every call is pinned by Hangar's approver (a plan of exact calls, nothing pre-allowed), verified against the real connector on 2026-12-17 and by a new Verify safety line.
+- Metadata first, then one session per changed document. Large removals wait for the owner. Folder documents are served at trust low.
+
+**Next (slice 3c):** Confluence pages, once the Atlassian connector's answers are checked (it must be signed in).
 
 - **Packs become graphs:** sources → documents → sections and chunks → entities and derived facts.
 - **Stable keys and content hashes:** every node has a stable key, a content hash and its own history.

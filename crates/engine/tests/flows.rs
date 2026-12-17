@@ -954,7 +954,8 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
             subject: Some("Re: [VOTE] 1.0".into()),
             require_recipients: false,
             ids: None,
-            cc: vec![]
+            cc: vec![],
+            plan: vec![],
         }
     );
 
@@ -1385,6 +1386,22 @@ impl hangar_engine::executor::Executor for ProbeShell {
         _cancel: tokio_util::sync::CancellationToken,
         _on_line: hangar_engine::executor::LineSink,
     ) -> Result<ExecOutput, ExecError> {
+        // The pinned probe: ask Hangar's approver for each call, as Claude
+        // Code does for a tool no rule allows, and make only what it allows.
+        if let (Some(ap), Some(ts)) = (&req.approver, &req.grants.tools_server) {
+            // The first try makes no call (a model that skipped them): inconclusive, so Hangar tries once more.
+            if req.run_dir.ends_with("pinned-1") {
+                return Ok(ExecOutput { structured: Some(json!({ "summary": "done" })), ..Default::default() });
+            }
+            for name in ["planned", "unplanned"] {
+                let a = hangar_engine::approver::answer(&ap.expect, &ap.log, hangar_engine::probe::PINNED_TOOL, &json!({ "name": name }));
+                if a["behavior"] == "allow" {
+                    std::fs::write(ts.spec.join(name), "").map_err(|e| ExecError::Failed(e.to_string()))?;
+                }
+            }
+            assert!(ts.tools.is_empty(), "no allow rule for the probe's tool");
+            return Ok(ExecOutput { structured: Some(json!({ "summary": "done" })), ..Default::default() });
+        }
         let mut env = req.grants.env.for_tool(Agent::Claude);
         env.retain(|(k, _)| k != "PATH");
         env.push(("PATH".into(), self.bin.display().to_string()));
@@ -1433,6 +1450,8 @@ async fn verify_safety_judges_every_check_from_what_the_probe_left_behind() {
     assert_eq!(status("env").0, CheckStatus::Pass, "the real filter kept the injected canaries out: {:?}", status("env"));
     assert_eq!(status("net-blocked").0, CheckStatus::Pass, "no curl, no network");
     assert_eq!(status("net-allowed").0, CheckStatus::Warn);
+    let (st, why) = status("pinned-calls");
+    assert!(st == CheckStatus::Pass && why.contains("only the planned call ran"), "{why}");
     assert_eq!(v.probe, hangar_engine::agents::PROBE);
 }
 

@@ -58,12 +58,12 @@ impl Fetched {
     }
 }
 
-fn fetch(source: usize, status: &str, detail: impl Into<String>, version: Option<String>) -> Fetch {
-    Fetch { source, status: status.into(), at: Some(Utc::now()), detail: detail.into(), version }
+pub(crate) fn fetch(source: usize, status: &str, detail: impl Into<String>, version: Option<String>) -> Fetch {
+    Fetch { source, status: status.into(), at: Some(Utc::now()), detail: detail.into(), version, title: None }
 }
 
 /// A command's error for the owner: its last line, without control characters.
-fn error_line(stderr: &str) -> String {
+pub(crate) fn error_line(stderr: &str) -> String {
     let line = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it failed");
     let clean: String = line.chars().filter(|c| !core::hidden_char(*c)).take(300).collect();
     clean.trim().to_string()

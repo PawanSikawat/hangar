@@ -700,6 +700,19 @@ await step("knowledge-pack-remote-waiting", async () => {
   await b.eval("document.getElementById('remote-card').scrollIntoView()");
   await shoot("knowledge-pack-remote-waiting");
 });
+// Google Docs and a Drive folder (#15 slice 3b): waiting, then read through pinned calls on Reindex.
+await step("knowledge-pack-drive", async () => {
+  await go("#/knowledge/release-docs");
+  await expect(() => b.eval("document.getElementById('remote-card')?.textContent.includes('waiting for Reindex')"), "the Drive sources wait for the owner");
+  await b.eval("document.querySelector('[data-reindex]').click()");
+  await expect(() => b.eval("document.getElementById('remote-card')?.textContent.includes('Release runbooks')"), "the folder's title after Reindex");
+  const text = await b.eval("document.getElementById('remote-card').textContent");
+  for (const want of ["Lumen release process", "via gdrive", "trust low", "skipped: 1 Sheets", "refuses every other call"]) {
+    if (!text.includes(want)) throw new Error(`the remote card lacks ${want}: ${text.slice(0, 400)}`);
+  }
+  await b.eval("document.getElementById('remote-card').scrollIntoView()");
+  await shoot("knowledge-pack-drive");
+});
 await step("knowledge-pack-refused", async () => {
   mkdirSync(join(home, "automations/rc-writer"), { recursive: true });
   writeFileSync(join(home, "automations/rc-writer/automation.yaml"), `name: RC writer\ncapabilities: { paths: { '${join(home, "knowledge/rc-history/notes")}': write } }\nlifecycle: single\n`);

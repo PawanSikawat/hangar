@@ -293,6 +293,24 @@ impl Registry {
                 }
             }
         }
+        // A Drive source's connector must exist and list the Drive tools under `read`.
+        for (id, k) in &self.knowledge {
+            let file = self.layout.relative(&k.dir.join("knowledge.yaml"));
+            for (i, s) in k.spec.sources.iter().enumerate() {
+                let Some(c) = s.connector() else { continue };
+                let message = match self.connectors.get(c) {
+                    None => format!("sources[{i}]: connector `{c}` is not in connectors.yaml"),
+                    Some(spec) => match crate::kdrive::drive_tools(
+                        c,
+                        spec.levels.get(&crate::enums::AccessLevel::Read).map(Vec::as_slice).unwrap_or_default(),
+                    ) {
+                        Ok(_) => continue,
+                        Err(e) => format!("sources[{i}]: {e}"),
+                    },
+                };
+                found.push(Problem { file: file.clone(), kind: Some("knowledge"), id: Some(id.clone()), message });
+            }
+        }
         // An agent action's connector must exist and own every tool it names.
         let actions_file = self.layout.relative(&self.layout.actions());
         for (id, a) in &self.actions {

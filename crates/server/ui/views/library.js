@@ -122,19 +122,30 @@ function indexCard(k, x) {
 }
 
 const CHANGE_TONE = { added: "ok", removed: "bad", changed: "info" };
-const FETCH_TONE = { changed: "ok", unchanged: "ok", failed: "bad", waiting: "warn", skipped: "warn" };
+const FETCH_TONE = { changed: "ok", unchanged: "ok", failed: "bad", waiting: "warn", skipped: "warn", removed: "bad" };
+
+/** Where a remote source is: a page or folder path, or (Drive, #15 slice 3b) its title and connector. */
+function remoteWhere(s, r) {
+  if (!s.connector) return html`<span class="mono">${s.path || s.label || ""}</span>`;
+  return html`<b>${r.title || s.label}</b>${s.kind === "gdrive" ? html` ${tag("trust low")}` : ""}<div class="sub2 mono">${s.label} · via ${s.connector}</div>`;
+}
 
 /** #15 slice 3a: each remote source's last fetch; a new or changed one waits for Reindex. */
 function remoteCard(k, x) {
   const f = x.index?.fetches || [];
   if (!f.length) return "";
   const gh = k.sources.some((s) => s.kind === "github");
+  const pages = k.sources.some((s) => s.kind === "url");
+  const drive = k.sources.some((s) => s.connector);
   return card({ icon: "refresh", title: "Remote sources", id: "remote-card", aside: "fetched by Hangar on Reindex and the pack's refresh",
     body: tbl(["Kind", "Where", "Last fetch"], f.map((r) => {
       const s = k.sources[r.source] || {};
-      return [s.kind || "", html`<span class="mono">${s.path || s.label || ""}</span>`, html`<span class="${FETCH_TONE[r.status] || ""}">${r.status}${r.at ? html` ${at(r.at)}` : ""}</span><div class="sub2">${r.detail}</div>`];
+      // A large removal waits for the owner: Reindex applies it.
+      const confirm = r.status === "waiting" && /click Reindex to confirm/.test(r.detail || "")
+        ? html`<div class="sub2">${btn("Reindex to confirm", { icon: "refresh", cls: "sm", data: { reindex: "1" } })}</div>` : "";
+      return [s.kind || "", remoteWhere(s, r), html`<span class="${FETCH_TONE[r.status] || ""}">${r.status}${r.at ? html` ${at(r.at)}` : ""}</span><div class="sub2">${r.detail}</div>${confirm}`];
     })),
-    note: html`Hangar fetches a new or changed remote source only when you click Reindex; then on the pack's refresh, never at startup. Pages: https only, never a private address, at most 2 MB, no redirects followed.${gh ? " GitHub folders are read with your GitHub login (gh), only the files that changed." : ""}` });
+    note: html`Hangar fetches a new or changed remote source only when you click Reindex; then on the pack's refresh, never at startup.${pages ? " Pages: https only, never a private address, at most 2 MB, no redirects followed." : ""}${gh ? " GitHub folders are read with your GitHub login (gh), only the files that changed." : ""}${drive ? " Google Docs and Drive folders are read through your Drive connector in Claude: Hangar allows only the exact reads it planned (one session per document), and refuses every other call before it runs. A Drive folder's documents are served at trust low: anyone who can add a file to it adds a document." : ""}` });
 }
 const nodeLink = (k, key) => hashFor(`#/knowledge/${k.id}`, { node: key });
 
@@ -285,7 +296,7 @@ export async function renderKnowledge(host, params) {
       slot.innerHTML = v(alert("Couldn’t load the index.", e.message, "warn"));
       return;
     }
-    slot.querySelector("[data-reindex]")?.addEventListener("click", async () => {
+    for (const b of slot.querySelectorAll("[data-reindex]")) b.addEventListener("click", async () => {
       try {
         const r = await post(`/knowledge/${k.id}/reindex`);
         toast(r.refused ? "Not indexed: see why on the card" : r.error ? `Index stopped: ${r.error}` : r.changed ? `Indexed: ${r.changed} section(s) changed, generation ${r.generation}` : "Indexed: nothing changed", r.refused || r.error ? "warn" : "ok");

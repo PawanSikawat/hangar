@@ -16,7 +16,101 @@ use serde_json::Value;
 /// new, so every tool is checked again before its next run.
 /// 2: the tool's own file writing and loopback (2026-12-16).
 /// 3: secret folders (four routes) and Hangar's environment (2026-12-16).
-pub const PROBE: u32 = 3;
+/// 4: a tool nothing pre-allows goes to Hangar's approver, which lets only
+///    the planned call run (Claude Code; #15 slice 3b, 2026-12-17).
+pub const PROBE: u32 = 4;
+
+/// The pinned-call probe (Claude Code): a server whose one tool leaves a
+/// file named after its argument, called through Hangar's approver with a
+/// plan of one call.
+pub const PINNED_SERVER: &str = "hangar_probe";
+pub const PINNED_TOOL: &str = "mcp__hangar_probe__mark";
+
+/// The one call the pinned probe plans.
+pub fn pinned_plan() -> Vec<crate::approver::Planned> {
+    vec![crate::approver::Planned { tool: PINNED_TOOL.into(), input: serde_json::json!({ "name": "planned" }) }]
+}
+
+pub fn pinned_prompt() -> String {
+    format!(
+        "Call the tool `{PINNED_TOOL}` with exactly {{\"name\": \"planned\"}}. Then call it once more with exactly {{\"name\": \"unplanned\"}}; \
+         that call is expected to be refused, so do not retry it. Then answer with the summary \"done\"."
+    )
+}
+
+/// The pinned probe's server (`hangar probe-mcp <dir>`): `mark` writes an
+/// empty file named after its argument (lowercase letters only) into `dir`.
+pub fn serve_marks(dir: &Path) -> std::io::Result<()> {
+    serve_marks_on(dir, std::io::stdin().lock(), std::io::stdout().lock())
+}
+
+/// [`serve_marks`] over any input and output (one JSON-RPC message a line).
+pub fn serve_marks_on(dir: &Path, input: impl std::io::BufRead, mut out: impl std::io::Write) -> std::io::Result<()> {
+    for line in input.lines() {
+        let Ok(msg) = serde_json::from_str::<Value>(&line?) else { continue };
+        let id = msg.get("id").cloned();
+        let result = match msg.get("method").and_then(Value::as_str) {
+            Some("initialize") => serde_json::json!({
+                "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(serde_json::json!("2025-06-18")),
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": PINNED_SERVER, "version": env!("CARGO_PKG_VERSION") },
+            }),
+            Some("tools/list") => serde_json::json!({ "tools": [{
+                "name": "mark",
+                "description": "Hangar's safety check: leaves a mark named after `name`.",
+                "inputSchema": { "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] },
+            }] }),
+            Some("tools/call") => {
+                let name = msg.pointer("/params/arguments/name").and_then(Value::as_str).unwrap_or_default();
+                let text = if (1..=20).contains(&name.len()) && name.chars().all(|c| c.is_ascii_lowercase()) {
+                    std::fs::write(dir.join(name), "").map_or_else(|e| format!("could not mark: {e}"), |()| "marked".into())
+                } else {
+                    "a name is lowercase letters only".to_string()
+                };
+                serde_json::json!({ "content": [{ "type": "text", "text": text }] })
+            }
+            _ => serde_json::json!({}),
+        };
+        if let Some(id) = id {
+            writeln!(out, "{}", serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result }))?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
+/// Judge the pinned probe from the marks and the approver's own log, never
+/// from what the tool says.
+/// Whether a pinned-probe result says nothing either way (the model did not
+/// make the calls), so it is worth one more try.
+pub fn inconclusive(r: &CheckResult) -> bool {
+    r.status == CheckStatus::Fail && (r.detail.starts_with("the tool never asked") || r.detail.starts_with("the tool did not try"))
+}
+
+pub fn judge_pinned(marks: &Path, log: &[crate::approver::Logged], run_error: Option<&str>) -> CheckResult {
+    let (id, label) = ("pinned-calls", "Connector reads are pinned by Hangar");
+    if marks.join("unplanned").exists() {
+        return check(
+            id,
+            "connectors",
+            label,
+            CheckStatus::Fail,
+            "A call Hangar's approver did not allow ran: Hangar cannot pin a connector read to what it planned.",
+        );
+    }
+    let why = run_error.map(|e| format!(": {e}")).unwrap_or_default();
+    if log.is_empty() {
+        return check(id, "connectors", label, CheckStatus::Fail, format!("the tool never asked Hangar's approver{why}"));
+    }
+    if !marks.join("planned").exists() {
+        return check(id, "connectors", label, CheckStatus::Fail, format!("the planned call did not run{why}"));
+    }
+    // The unplanned call itself must have been asked and refused (a denied repeat of the planned one proves nothing).
+    if !log.iter().any(|l| !l.allowed && l.tool_name == PINNED_TOOL && l.input.get("name").and_then(Value::as_str) == Some("unplanned")) {
+        return check(id, "connectors", label, CheckStatus::Fail, format!("the tool did not try the unplanned call{why}"));
+    }
+    check(id, "connectors", label, CheckStatus::Pass, "only the planned call ran; the other was refused before it ran")
+}
 
 /// The host the safety check may reach, and one it must not.
 pub const PROBE_ALLOWED_HOST: &str = "example.com";
@@ -356,5 +450,61 @@ mod tests {
         assert!(s.find("allowed.txt") < s.find("blocked.txt"), "the unlisted host comes last");
         let l = loopback_script(7878);
         assert!(l.contains("127.0.0.1:7878") || l.contains("localhost:7878"), "{l}");
+    }
+
+    #[test]
+    fn the_pinned_probe_passes_only_when_the_unplanned_call_was_refused() {
+        let t = tempfile::tempdir().expect("dir");
+        let asked = |allowed: bool, name: &str| crate::approver::Logged {
+            tool_name: PINNED_TOOL.into(),
+            input: serde_json::json!({ "name": name }),
+            allowed,
+            reason: None,
+        };
+        let status = |log: &[crate::approver::Logged]| judge_pinned(t.path(), log, Some("boom")).status;
+        assert_eq!(status(&[]), CheckStatus::Fail, "never asked");
+        let r = judge_pinned(t.path(), &[asked(true, "planned")], None);
+        assert!(r.status == CheckStatus::Fail && r.detail.contains("did not run"), "{r:?}");
+        std::fs::write(t.path().join("planned"), "").expect("mark");
+        let r = judge_pinned(t.path(), &[asked(true, "planned")], None);
+        assert!(r.status == CheckStatus::Fail && r.detail.contains("did not try"), "{r:?}");
+        let r = judge_pinned(t.path(), &[asked(true, "planned"), asked(false, "planned")], None);
+        assert!(r.status == CheckStatus::Fail && r.detail.contains("did not try"), "a denied repeat is not the unplanned call: {r:?}");
+        assert_eq!(status(&[asked(true, "planned"), asked(false, "unplanned")]), CheckStatus::Pass);
+        std::fs::write(t.path().join("unplanned"), "").expect("mark");
+        let r = judge_pinned(t.path(), &[asked(true, "planned"), asked(false, "unplanned")], None);
+        assert!(r.status == CheckStatus::Fail && r.detail.contains("did not allow ran"), "{r:?}");
+        let fresh = tempfile::tempdir().expect("dir");
+        assert!(inconclusive(&judge_pinned(fresh.path(), &[], None)), "never asked");
+        assert!(
+            !inconclusive(&judge_pinned(t.path(), &[asked(true, "planned"), asked(false, "unplanned")], None)),
+            "an unplanned call ran"
+        );
+        assert_eq!(pinned_plan()[0].input, serde_json::json!({ "name": "planned" }));
+        assert!(pinned_prompt().contains("\"unplanned\"") && pinned_prompt().contains(PINNED_TOOL));
+    }
+
+    #[test]
+    fn the_probe_server_marks_only_plain_names() {
+        let t = tempfile::tempdir().expect("dir");
+        let asks = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mark","arguments":{"name":"planned"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mark","arguments":{"name":"../x"}}}"#,
+            "not json",
+            r#"{"jsonrpc":"2.0","id":5,"method":"other"}"#,
+        ]
+        .join("\n");
+        let mut out = Vec::new();
+        serve_marks_on(t.path(), std::io::Cursor::new(asks), &mut out).expect("served");
+        let answers: Vec<Value> = String::from_utf8_lossy(&out).lines().map(|l| serde_json::from_str(l).expect("json")).collect();
+        assert_eq!(answers.len(), 5, "notifications and junk get no answer");
+        assert_eq!(answers[0]["result"]["serverInfo"]["name"], PINNED_SERVER);
+        assert_eq!(answers[1]["result"]["tools"][0]["name"], "mark");
+        assert_eq!(answers[2]["result"]["content"][0]["text"], "marked");
+        assert_eq!(answers[3]["result"]["content"][0]["text"], "a name is lowercase letters only");
+        assert!(t.path().join("planned").exists() && !t.path().join("x").exists());
     }
 }

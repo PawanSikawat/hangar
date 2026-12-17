@@ -386,6 +386,7 @@ impl Engine {
             require_recipients: !contract_to.is_empty() || named,
             ids,
             cc,
+            plan: vec![],
         };
         std::fs::write(&expect, serde_json::to_vec(&approved).unwrap_or_default())
             .map_err(|e| Failure::nothing_sent(format!("cannot record what was approved: {e}")))?;

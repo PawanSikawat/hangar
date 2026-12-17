@@ -124,6 +124,10 @@ pub struct Fetch {
     pub detail: String,
     /// The source's own version (a GitHub folder's tree SHA), when it has one.
     pub version: Option<String>,
+    /// What the source calls itself (a Google Doc's or Drive folder's title,
+    /// outside text: one line, shown escaped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// A file as last seen.

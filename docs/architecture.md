@@ -133,6 +133,12 @@ Settings tuned from records (#14 slice 5) need no model. `hangar_engine::tune` j
 - `github`: the ref's commit, the folder's tree SHA (unchanged means nothing to do), the recursive listing, and only the changed blobs, through three fixed `gh api` GET calls.
 - Their documents join the same diff. A source not fully fetched keeps its documents.
 
+**Google Docs and Drive (`hangar_engine::kdrive`, pure parts in `hangar_core::kdrive`):**
+- `fetch_remote` calls `fetch_drive` for `gdoc` and `gdrive` sources, with the connector's three Drive tools from its `read` level.
+- `pinned_session` runs one Claude Code session with no allow rule and Hangar's approver given a plan (`approver::Expect.plan`): the exact calls, each once. `planned_answers` reads the answers from the transcript by `tool_use_id`. The session's folder, transcript included, is removed once read.
+- Metadata (and a folder's listing) in one session; each changed document in its own. A removal of most of a folder waits for the owner's Reindex.
+- Lookup serves a folder's documents at trust low (`LookupPack.low`).
+
 **Derived values (`hangar_engine::derive`):**
 - They are stored in `state/derived.db` (`hangar_store::DerivedStore`), keyed by pack, derivation and document, with the hash of the inputs each was made from.
 - A derive job (one per pack, owner-approved spec hash) computes each document's inputs hash and calls the default tool with no tools through `Engine::metered` (`budget::Kind::Knowledge`) for the stale ones only. It writes a value compare-and-set against the document's current hash.

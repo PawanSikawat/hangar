@@ -476,6 +476,8 @@ pub struct SourceView {
     pub label: String,
     pub path: Option<String>,
     pub exists: Option<bool>,
+    /// The connector a Drive source is read through (#15 slice 3b).
+    pub connector: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -524,6 +526,7 @@ pub fn knowledge_view(reg: &Registry, k: &Knowledge, state: KnowledgeState) -> K
                     label: s.label(),
                     exists: path.as_ref().map(|p| p.exists()),
                     path: path.map(|p| p.display().to_string()),
+                    connector: s.connector().map(String::from),
                 }
             })
             .collect(),

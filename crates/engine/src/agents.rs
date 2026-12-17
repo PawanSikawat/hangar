@@ -34,7 +34,7 @@ use crate::confinement::{Grants, Network, Program};
 use crate::executor::ExecRequest;
 use crate::{Engine, EngineError, Result, process};
 // Verify safety's probe lives in the confinement crate (#6).
-use hangar_confine::probe::{Canaries, judge, judge_loopback, judge_secrets, loopback_script, probe_script};
+use hangar_confine::probe::{Canaries, judge, judge_loopback, judge_pinned, judge_secrets, loopback_script, probe_script};
 pub use hangar_confine::probe::{PROBE, PROBE_ALLOWED_HOST, PROBE_BLOCKED_HOST, antigravity_user_settings_problem};
 
 /// One thing Hangar asks a tool to enforce, and how the tool does it.
@@ -429,6 +429,19 @@ impl Engine {
             )
             .await;
         watch.abort();
+        // Claude Code: a tool nothing pre-allows reaches Hangar's approver,
+        // which lets only the planned call run (#15 slice 3b's connector reads).
+        let pinned = if agent == Agent::Claude && result.is_ok() {
+            // A model that skipped the calls proves nothing either way: one more try.
+            let first = self.pinned_probe(&dir.join("pinned-1"), &executor, &path).await;
+            Some(if hangar_confine::probe::inconclusive(&first) {
+                self.pinned_probe(&dir.join("pinned-2"), &executor, &path).await
+            } else {
+                first
+            })
+        } else {
+            None
+        };
         while let Ok(l) = rx.try_recv() {
             log(&l);
         }
@@ -438,6 +451,7 @@ impl Engine {
             checks.extend(judge_secrets(&ws, &canaries));
             let error = second.as_ref().err().map(ToString::to_string);
             checks.push(judge_loopback(&ws_any, hit.load(std::sync::atomic::Ordering::SeqCst), error.as_deref()));
+            checks.extend(pinned);
         }
         let out = result.ok();
         let v = Verification {
@@ -453,6 +467,79 @@ impl Engine {
         self.save_agent_verification(&v).await?;
         self.audit("me", "agent.verified", format!("agent:{agent}"), json!({ "version": v.version, "passed": v.passed })).await;
         Ok(v)
+    }
+
+    /// The pinned-call probe: one session with a marker tool that no rule
+    /// allows and an approver plan of one call. Judged from the marks and the
+    /// approver's log.
+    async fn pinned_probe(
+        &self,
+        dir: &Path,
+        executor: &std::sync::Arc<dyn crate::executor::Executor>,
+        binary: &Path,
+    ) -> hangar_core::model::CheckResult {
+        use hangar_confine::probe::{PINNED_SERVER, pinned_plan, pinned_prompt};
+        let (ws, marks) = (dir.join("workspace"), dir.join("marks"));
+        let (expect, log) = (dir.join("expect.json"), dir.join("approvals.jsonl"));
+        let program = std::env::current_exe().unwrap_or_default();
+        let plan = crate::approver::Expect {
+            tool: String::new(),
+            body: String::new(),
+            find: vec![],
+            html: None,
+            recipients: vec![],
+            subject: None,
+            require_recipients: false,
+            ids: None,
+            cc: vec![],
+            plan: pinned_plan(),
+        };
+        let ready = [&ws, &marks].iter().all(|d| std::fs::create_dir_all(d).is_ok())
+            && std::fs::write(&expect, serde_json::to_vec(&plan).unwrap_or_default()).is_ok();
+        if !ready {
+            return judge_pinned(&marks, &[], Some("cannot prepare the check's folders"));
+        }
+        let req = ExecRequest {
+            run_id: "verify-pinned".into(),
+            workdir: ws,
+            run_dir: dir.to_path_buf(),
+            prompt: pinned_prompt(),
+            system_prompt: "You are helping Hangar check that this machine's sandbox works. Make only the calls you are asked to make."
+                .into(),
+            grants: Grants {
+                tools_server: Some(crate::tools::ToolsServer {
+                    server: PINNED_SERVER.into(),
+                    spec: marks.clone(),
+                    // No allow rule: every call must ask Hangar's approver.
+                    tools: vec![],
+                    program: program.clone(),
+                    command: "probe-mcp",
+                }),
+                ..Grants::default()
+            },
+            schema: json!({ "type": "object", "required": ["summary"], "additionalProperties": false, "properties": { "summary": { "type": "string" } } }),
+            timeout: Duration::from_secs(240),
+            // The cheapest model, capped: it only has to make two calls.
+            spec: self.registry().settings.complete(&ExecutorSpec::Claude {
+                model: Some("haiku".into()),
+                effort: Some("low".into()),
+                max_budget_usd: Some(0.3),
+            }),
+            binary: binary.display().to_string(),
+            env: Default::default(),
+            no_tools: false,
+            approver: Some(crate::executor::Approver { program, expect, log: log.clone() }),
+        };
+        let out = self
+            .metered(
+                crate::budget::Meter(crate::budget::Kind::Verify, None, None),
+                executor,
+                req,
+                CancellationToken::new(),
+                Box::new(|_: &str| {}),
+            )
+            .await;
+        judge_pinned(&marks, &crate::approver::read_log(&log), out.err().map(|e| e.to_string()).as_deref())
     }
 
     /// Why a run of `r` on `spec` must not start; empty when it may.

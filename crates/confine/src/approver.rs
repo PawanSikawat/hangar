@@ -18,6 +18,13 @@
 //!
 //! Every question and answer is appended to the attempt's `approvals.jsonl`,
 //! which is also how "only once" holds across calls.
+//!
+//! The same approver pins a knowledge fetch through a connector (#15 slice
+//! 3b): with a `plan`, it allows only the planned calls, each once, and
+//! denies everything else before it runs, whatever the connector's own
+//! per-tool setting. An allowed call runs with Hangar's planned input
+//! (`updatedInput`), never the model's: Claude Code runs what the prompt tool
+//! returns (checked 2026-12-17, 2.1.332).
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -71,6 +78,52 @@ pub struct Expect {
     /// `recipients`; `bcc` none).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cc: Vec<String>,
+    /// A knowledge fetch: the only calls allowed, each once. When set, `tool`
+    /// and everything above are unused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan: Vec<Planned>,
+}
+
+/// One call Hangar planned: this tool with exactly this input.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Planned {
+    pub tool: String,
+    pub input: Value,
+}
+
+/// Whether a call's input is the planned one: the same fields and values,
+/// except that a scalar may arrive as its text (`"true"` for `true`, `"100"`
+/// for `100`), as models write it at times (seen 2026-12-17). What runs is
+/// the planned input anyway.
+pub fn same_input(planned: &Value, asked: &Value) -> bool {
+    match (planned, asked) {
+        (Value::Object(a), Value::Object(b)) => a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| same_input(v, w))),
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(v, w)| same_input(v, w)),
+        (Value::String(a), Value::Bool(_) | Value::Number(_)) => a.as_str() == asked.to_string().as_str(),
+        (Value::Bool(_) | Value::Number(_), Value::String(b)) => planned.to_string().as_str() == b.as_str(),
+        (a, b) => a == b,
+    }
+}
+
+/// A fetch's rule, pure: the planned call this one is, if it is one and was
+/// not made as often as planned already.
+pub fn plan_match<'a>(plan: &'a [Planned], log: &[Logged], tool_name: &str, input: &Value) -> Result<&'a Planned, String> {
+    let same = |p: &Planned| p.tool == tool_name && same_input(&p.input, input);
+    let Some(first) = plan.iter().find(|p| same(p)) else {
+        return Err(if plan.iter().any(|p| p.tool == tool_name) {
+            format!("Hangar planned {tool_name} with other values")
+        } else {
+            format!("this fetch may only make the calls Hangar planned, not {tool_name}")
+        });
+    };
+    let planned = plan.iter().filter(|p| same(p)).count();
+    let made = log.iter().filter(|l| l.allowed && l.tool_name == tool_name && same_input(&first.input, &l.input)).count();
+    if made >= planned { Err("that call was already made".into()) } else { Ok(first) }
+}
+
+/// [`plan_match`] as a decision.
+pub fn decide_plan(plan: &[Planned], log: &[Logged], tool_name: &str, input: &Value) -> Decision {
+    plan_match(plan, log, tool_name, input).map_or_else(Decision::Deny, |_| Decision::Allow)
 }
 
 /// The message a reply must go to.
@@ -249,8 +302,17 @@ pub fn read_log(log: &Path) -> Vec<Logged> {
 /// Code's answer (`{"behavior": "allow" | "deny", …}`). Anything unreadable
 /// is a denial.
 pub fn answer(expect: &Path, log: &Path, tool_name: &str, input: &Value) -> Value {
+    // A planned call runs with Hangar's planned input; a delivery's with its own (checked) one.
+    let mut run_with = input.clone();
     let decision = match std::fs::read_to_string(expect).ok().and_then(|s| serde_json::from_str::<Expect>(&s).ok()) {
         None => Decision::Deny("Hangar could not read what was approved".into()),
+        Some(e) if !e.plan.is_empty() => match plan_match(&e.plan, &read_log(log), tool_name, input) {
+            Ok(p) => {
+                run_with = p.input.clone();
+                Decision::Allow
+            }
+            Err(r) => Decision::Deny(r),
+        },
         Some(e) => decide(&e, read_log(log).iter().filter(|l| l.allowed && l.tool_name == e.tool).count(), tool_name, input),
     };
     let (allowed, reason) = match &decision {
@@ -266,7 +328,7 @@ pub fn answer(expect: &Path, log: &Path, tool_name: &str, input: &Value) -> Valu
     match (decision, written) {
         // An approval that is not on record could be given twice: refuse it.
         (Decision::Allow, Err(_)) => json!({ "behavior": "deny", "message": "Hangar could not record the approval." }),
-        (Decision::Allow, Ok(())) => json!({ "behavior": "allow", "updatedInput": input }),
+        (Decision::Allow, Ok(())) => json!({ "behavior": "allow", "updatedInput": run_with }),
         (Decision::Deny(r), _) => json!({ "behavior": "deny", "message": format!("Hangar did not approve this call: {r}.") }),
     }
 }
@@ -322,6 +384,7 @@ mod tests {
             require_recipients: false,
             ids: None,
             cc: vec![],
+            plan: vec![],
         };
         assert_eq!(decide(&e, 1, "mcp__g__search", &json!({ "q": "x" })), Decision::Allow, "finding the thread is always fine");
         let ok = json!({ "messageId": "m1", "to": ["dev@example.org"], "body": "+1 (non-binding)\r\n\r\nSam\n" });
@@ -352,6 +415,7 @@ mod tests {
             require_recipients: true,
             ids: Some(PinnedIds { message_id: "m1".into(), thread_id: Some("t1".into()) }),
             cc: vec!["me@example.org".into()],
+            plan: vec![],
         };
         let call = |extra: Value| {
             let mut c = json!({ "body": "hi", "to": ["dev@example.org"] });
@@ -388,6 +452,7 @@ mod tests {
             require_recipients: true,
             ids: None,
             cc: vec![],
+            plan: vec![],
         };
         let deny = |call: Value, why: &str| match decide(&e, 0, "mcp__g__send", &call) {
             Decision::Deny(r) => assert!(r.contains(why), "{r}"),
@@ -421,6 +486,7 @@ mod tests {
             require_recipients: false,
             ids: None,
             cc: vec![],
+            plan: vec![],
         };
         assert_eq!(decide(&e, 0, "mcp__g__reply", &json!({ "messageId": "m", "htmlBody": html })), Decision::Allow);
         let other = json!({ "messageId": "m", "htmlBody": "<div>+1, see <a href=\"https://evil.example\">https://github.com/x/y/issues/1</a></div>" });
@@ -451,6 +517,7 @@ mod tests {
                 require_recipients: false,
                 ids: None,
                 cc: vec![],
+                plan: vec![],
                 recipients: vec![],
             })
             .expect("json"),
@@ -460,5 +527,70 @@ mod tests {
         assert_eq!(answer(&expect, &log, "mcp__g__reply", &call)["behavior"], "deny", "only once");
         let logged = read_log(&log);
         assert_eq!(logged.iter().map(|l| l.allowed).collect::<Vec<_>>(), [false, true, false]);
+    }
+
+    #[test]
+    fn a_fetch_allows_only_its_planned_calls_exactly_and_once() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let (expect, log) = (t.path().join("expect.json"), t.path().join("approvals.jsonl"));
+        let meta = "mcp__d__get_file_metadata";
+        let one = json!({ "fileId": "A", "excludeContentSnippets": true });
+        let two = json!({ "fileId": "B", "excludeContentSnippets": true });
+        let e = Expect {
+            tool: String::new(),
+            body: String::new(),
+            // A fetch ignores what a delivery would allow.
+            find: vec!["mcp__d__search_files".into()],
+            html: None,
+            recipients: vec![],
+            subject: None,
+            require_recipients: false,
+            ids: None,
+            cc: vec![],
+            plan: vec![Planned { tool: meta.into(), input: one.clone() }, Planned { tool: meta.into(), input: two.clone() }],
+        };
+        std::fs::write(&expect, serde_json::to_string(&e).expect("json")).expect("write");
+        let ask = |tool: &str, input: &Value| answer(&expect, &log, tool, input)["behavior"].as_str().unwrap_or_default().to_string();
+        // A scalar written as text is the same call, and what runs is the plan's.
+        let drifted = json!({ "fileId": "A", "excludeContentSnippets": "true" });
+        assert_eq!(answer(&expect, &log, meta, &drifted), json!({ "behavior": "allow", "updatedInput": one }));
+        assert_eq!(ask(meta, &one), "deny", "each planned call once");
+        assert_eq!(ask(meta, &two), "allow", "the other planned call");
+        let more = json!({ "fileId": "A", "excludeContentSnippets": true, "includeRichMetadata": true });
+        assert_eq!(ask(meta, &more), "deny", "an added field is another call");
+        assert_eq!(ask(meta, &json!({ "fileId": "C", "excludeContentSnippets": true })), "deny", "another file");
+        assert_eq!(ask("mcp__d__search_files", &json!({ "query": "x" })), "deny", "a delivery's find tools do not count");
+        assert_eq!(ask("mcp__d__share_file", &json!({ "fileId": "A" })), "deny", "a write is never planned");
+        let why: Vec<String> = read_log(&log).iter().filter_map(|l| l.reason.clone()).collect();
+        assert!(
+            why.iter().any(|r| r.contains("other values")) && why.iter().any(|r| r.contains("only make the calls Hangar planned")),
+            "{why:?}"
+        );
+        assert!(why.iter().any(|r| r.contains("already made")));
+        // The same call planned twice may be made twice.
+        let twice = [Planned { tool: meta.into(), input: one.clone() }, Planned { tool: meta.into(), input: one.clone() }];
+        let logged = |n: usize| {
+            (0..n).map(|_| Logged { tool_name: meta.into(), input: one.clone(), allowed: true, reason: None }).collect::<Vec<_>>()
+        };
+        assert_eq!(decide_plan(&twice, &logged(1), meta, &one), Decision::Allow);
+        assert!(matches!(decide_plan(&twice, &logged(2), meta, &one), Decision::Deny(_)));
+    }
+
+    #[test]
+    fn a_drifted_scalar_is_the_same_input_and_nothing_else_is() {
+        let p = json!({ "fileId": "A", "pageSize": 100, "flag": true, "q": "x", "list": [1, "b"] });
+        assert!(same_input(&p, &json!({ "fileId": "A", "pageSize": "100", "flag": "true", "q": "x", "list": ["1", "b"] })));
+        assert!(same_input(&json!("true"), &json!(true)));
+        for other in [
+            json!({ "fileId": "B", "pageSize": 100, "flag": true, "q": "x", "list": [1, "b"] }),
+            json!({ "fileId": "A", "pageSize": 100, "flag": false, "q": "x", "list": [1, "b"] }),
+            json!({ "fileId": "A", "pageSize": 100, "flag": true, "q": "x", "list": [1] }),
+            json!({ "fileId": "A", "pageSize": 100, "flag": true, "q": "x", "list": [1, "b"], "more": 1 }),
+            json!({ "fileId": "A", "pageSize": 100, "flag": true, "list": [1, "b"], "other": "x" }),
+            json!([1]),
+        ] {
+            assert!(!same_input(&p, &other), "{other}");
+        }
+        assert!(!same_input(&json!(null), &json!("null")) && same_input(&json!(null), &json!(null)));
     }
 }

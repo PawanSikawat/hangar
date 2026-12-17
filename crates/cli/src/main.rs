@@ -131,6 +131,9 @@ enum Command {
     /// (an MCP server on stdio). Started by Claude Code, never by hand.
     #[command(hide = true)]
     ApproveMcp { expect: std::path::PathBuf, log: std::path::PathBuf },
+    /// Verify safety's pinned-call probe server (internal).
+    #[command(hide = true)]
+    ProbeMcp { dir: std::path::PathBuf },
     /// Hangar-run tools for one run, as an MCP server (started by the AI tool).
     #[command(hide = true)]
     ToolsMcp { spec: std::path::PathBuf },
@@ -220,6 +223,7 @@ async fn main() -> Result<()> {
         Command::FakeClaude { args } => Ok(fake_agent::run_claude(&args)?),
         Command::FakeCodex { args } => Ok(fake_agent::run_codex(&args)?),
         Command::ApproveMcp { expect, log } => Ok(hangar_engine::approver::serve(&expect, &log)?),
+        Command::ProbeMcp { dir } => Ok(hangar_engine::probe::serve_marks(&dir)?),
         Command::ToolsMcp { spec } => Ok(hangar_engine::tools::serve(&spec).await?),
         Command::KnowledgeMcp { spec } => Ok(hangar_engine::kindex::serve(&spec).await?),
     }
