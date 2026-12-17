@@ -168,6 +168,45 @@ function remindDetail({ status = "pending" } = {}) {
       note: "Counted: the last 90 days, reminders made at 14 days, one per case. Cases flagged by a tripwire never count." })}`;
 }
 
+// A tighter contract (#14 slice 10): from the owner's own decisions on its drafts.
+const CONTRACT_SUG = { id: "s4", action: "github-comment", name: "Comment on a GitHub PR", age: "2h" };
+function contractRow(on) {
+  return row(runRing("queued"), html`<a href="#">Tighten ${CONTRACT_SUG.name}: links only to github.com</a>`, CONTRACT_SUG.age, meta([html`<span class="info">tighter contract</span>`, "would have caught 3 of your rejections"]), { on, id: CONTRACT_SUG.id });
+}
+function contractDetail({ status = "pending" } = {}) {
+  const pending = status === "pending";
+  const caught = [
+    ["Re: Deprecate the SubDAG compatibility layer", "you rejected it", html`a link to <span class="mono">bit.ly</span>`, "3d"],
+    ["Re: Move the monorepo to uv workspaces", "you removed the line", html`a link to <span class="mono">pastebin.com</span>`, "1w"],
+    ["Re: Rename the default pool", "you rejected it", html`a link to <span class="mono">example-cdn.net</span>`, "3w"],
+  ];
+  return html`
+    ${dhead(html`${pill(pending ? "tighter contract" : status, pending ? "info" : status === "applied" ? "ok" : "")}<span class="muted">from your own decisions · security · only tightens</span>`,
+      pending ? html`${btn("Keep as is", { icon: "x", kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", kbd: "a" })}` : "",
+      { href: "#", label: "Inbox" })}
+    ${head(`Tighten ${CONTRACT_SUG.name}: links only to github.com`, [lnk(CONTRACT_SUG.action, "#"), "would have caught 3 of your rejections and edits", "passes all 11 drafts it kept (9 you approved, 2 sent on their own)", html`suggested ${CONTRACT_SUG.age} ago`])}
+    ${status === "applied" ? alert("Changed: its drafts may link only to github.com.", html`Undo it from ${lnk("Actions", "#")} while the contract still says this.`, "ok") : ""}
+    ${status === "stale" ? alert("No longer suggested.", "Its contract has links now (you edited actions.yaml). Nothing was changed.", "warn") : ""}
+    ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">actions.yaml</span>`,
+      body: html`<div class="pad"><div class="mono ev-diff"><div class="ctx">  github-comment:</div><div class="ctx">    contract:</div><div class="ctx">      targets: ["example/lumen#*"]</div><div class="add">+     links: [github.com]</div></div></div>`,
+      note: html`Only one key inside the action's <span class="mono">contract:</span> changes, when you click Change. A contract is checked by Hangar on every draft, whatever the policy: a draft that breaks it is refused.` })}
+    ${alert("Why:", "Three times, in three different runs, you refused a draft of this action with a link to another host: twice you rejected it, once you removed the line. Every draft it kept in the last 90 days linked only to github.com. A rejection is not always about the link: look at each one below.")}
+    ${card({ icon: "link", title: "The hosts it would allow", tag: 1, body: tbl(["Host", "Kept drafts", "Runs"], [[html`<span class="mono">github.com</span>`, "11", "7"]]),
+      note: "Each host must appear in at least 3 kept drafts from 2 runs; at most 5. These come from the drafts' own text, so look at each one." })}
+    ${alert("Expected:", "A draft with a link to any other host is refused before it reaches your Inbox. If you later want another host, add it to links yourself.", "warn")}
+    ${card({ icon: "inbox", title: "What it would have caught", tag: 3, body: tbl(["Draft", "You", "Caught by the rule", ""], caught.map(([d, you, why, when]) => [lnk(d, "#"), you, why, `${when} ago`])),
+      note: "Counted: the last 90 days, your own decisions only. Drafts from flagged cases, runs that tripped and evals never count." })}`;
+}
+function contractPage(opts = {}) {
+  top(["Work", "Inbox", `Tighten ${CONTRACT_SUG.name}`]);
+  const { list: L, detail: D } = layout("split", { sel: true });
+  L(list("pending", "s4", { contract: true }));
+  D(contractDetail(opts));
+}
+function contractConfirm() {
+  dialog("Tighten Comment on a GitHub PR?", html`<div>Hangar changes one key in <span class="mono">actions.yaml</span>:</div><div class="mono ev-diff"><div class="add">+     links: [github.com]</div></div><div class="muted">Every draft of github-comment, from any automation, may then link only to github.com. Undo it from Actions.</div>`, dialogActions("Change", { icon: "check" }), { icon: "shield" });
+}
+
 // A suggested setting (#14 slice 7): sonnet instead of opus, from a check
 // the owner started with the automation's own evals.
 function modelRow(on) {
@@ -216,12 +255,12 @@ function suggestionPage(opts = {}) {
   D(suggestionDetail(opts));
 }
 
-function list(show, sel, { empty: none = false, kb = "", over = {}, sug = true, remind = false, model = false } = {}) {
+function list(show, sel, { empty: none = false, kb = "", over = {}, sug = true, remind = false, model = false, contract = false } = {}) {
   const all = DRAFTS.map((d) => (over[d.id] ? { ...d, ...over[d.id] } : d));
   const drafts = none ? [] : all.filter((d) => (show === "pending" ? waiting(d) : !waiting(d)));
   const proposal = show === "pending" && !none;
   return html`<div class="list-top">${tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], show, "", { hrefFor: () => "#" })}</div>
-    <div class="rows">${proposal ? proposalRow(sel === "p1") : ""}${proposal && sug ? suggestionRow(sel === "s1") : ""}${proposal && remind ? remindRow(sel === "s2") : ""}${proposal && model ? modelRow(sel === "s3") : ""}${drafts.length ? drafts.map((d) => {
+    <div class="rows">${proposal ? proposalRow(sel === "p1") : ""}${proposal && sug ? suggestionRow(sel === "s1") : ""}${proposal && remind ? remindRow(sel === "s2") : ""}${proposal && model ? modelRow(sel === "s3") : ""}${proposal && contract ? contractRow(sel === "s4") : ""}${drafts.length ? drafts.map((d) => {
       const r = row(runRing(RING[d.status]), html`<a href="#">${d.subject}</a>`, d.age, meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.shadow ? html`<span class="info">shadow</span>` : "", d.actionName, RUNS.find((x) => x.id === d.run).title, d.status === "failed" && d.nothingSent ? "failed · nothing sent" : d.status !== "pending" ? d.status : ""]), { on: d.id === sel, id: d.id });
       return d.id === kb ? raw(String(r).replace('class="row', 'class="row kb')) : r;
     }) : empty(show === "pending" ? "Nothing waiting for approval." : "No decisions yet.", "", { icon: "inbox" })}</div>
@@ -320,6 +359,10 @@ view("inbox", {
     flagged: { label: "A draft from a flagged case, held from auto", sel: true, covers: ["case flag", "auto held", "link to the tripped run"], render: () => page("pending", "d8") },
     suggestion: { label: "A suggested setting: run a quiet automation less often", sel: true, covers: ["GET /suggestions?status=pending", "the one-line diff", "why: counts, days, spend", "the runs", "Change (a), Keep as is (r)"], render: () => suggestionPage() },
     "suggestion-model": { label: "A suggested setting: sonnet, from a check of its evals", sel: true, covers: ["facet executor.model", "per-eval verdicts", "both models' costs and ids"], render: () => modelPage() },
+    "suggestion-contract": { label: "A tighter contract, from your own decisions", sel: true, covers: ["facet action.contract.links", "caught: rejected or removed", "passes every approved draft"], render: () => contractPage() },
+    "suggestion-contract-confirm": { label: "Change: one key in actions.yaml", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}"], render: () => { contractPage(); contractConfirm(); } },
+    "suggestion-contract-applied": { label: "Changed: the contract is tighter", sel: true, covers: ["definition.tuned", "Undo from Actions"], render: () => { contractPage({ status: "applied" }); toasts([["Contract tightened · saved to actions.yaml", "ok"]]); } },
+    "suggestion-contract-stale": { label: "No longer suggested: the contract changed", sel: true, covers: ["re-checked on read"], render: () => contractPage({ status: "stale" }) },
     "suggestion-remind": { label: "A suggested setting: remind later, from your Too early clicks", sel: true, covers: ["facet lifecycle.stale_after_days", "three distinct cases", "the one-line diff"], render: () => remindPage() },
     "suggestion-remind-confirm": { label: "Change: says the safety net gets quieter", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}"], render: () => { remindPage(); remindConfirm(); } },
     "suggestion-remind-applied": { label: "Changed: reminders after 21 days", sel: true, covers: ["definition.tuned", "Undo"], render: () => { remindPage({ status: "applied" }); toasts([["Reminders now after 21 days · saved to automations/lumen-discuss/automation.yaml", "ok"]]); } },
