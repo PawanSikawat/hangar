@@ -41,6 +41,28 @@ fn unfinished(drafts: usize, required: usize, failed: usize, paused: bool) -> Ve
     out
 }
 
+/// What a dropped reminder's reason starts with when the owner said it came too early.
+pub const TOO_EARLY_REASON: &str = "Too early:";
+
+/// Whether a reminder item was dropped as too early.
+pub fn too_early(i: &ActionItem) -> bool {
+    i.status == ItemStatus::Dropped && i.drop_reason.as_deref().is_some_and(|r| r.starts_with(TOO_EARLY_REASON))
+}
+
+/// A reminder's detail: what done means, the quiet days and the limit it was made under.
+pub fn reminder_detail(done_when: &str, open_days: i64, limit: u32) -> String {
+    format!(
+        "Its lifecycle says it is done when {}; nothing has happened on it for {open_days} days (the limit is {limit}).",
+        done_when.trim().trim_end_matches('.')
+    )
+}
+
+/// The limit a reminder was made under, read from the end of its detail
+/// ([`reminder_detail`]), so text in `done_when` can never be taken for it.
+pub fn reminder_limit(detail: &str) -> Option<u32> {
+    detail.trim_end().strip_suffix(").")?.rsplit_once("(the limit is ")?.1.parse().ok()
+}
+
 impl Engine {
     /// Close a case. The owner must give a reason; an event or a run that
     /// closes an already closed case changes nothing.
@@ -95,7 +117,9 @@ impl Engine {
     }
 
     /// Give every active case untouched for longer than its lifecycle's
-    /// `stale_after_days` one "check on it" item (never a second one).
+    /// `stale_after_days` one "check on it" item. A second one only after
+    /// the owner said the first came too early (#14 slice 6), one week later
+    /// for each such reminder, so the safety net stays for that case too.
     pub async fn check_stale_cases(&self) -> usize {
         let reg = self.registry();
         let now = Utc::now();
@@ -111,7 +135,14 @@ impl Engine {
                 }
                 let items =
                     self.inner.store.list_items(ItemFilter { case_id: Some(c.id.clone()), ..Default::default() }).await.unwrap_or_default();
-                if items.iter().any(|i| i.tags.iter().any(|t| t == ENGINE_TAG) && i.title.starts_with(STALE_PREFIX)) {
+                let reminders: Vec<&ActionItem> =
+                    items.iter().filter(|i| i.tags.iter().any(|t| t == ENGINE_TAG) && i.title.starts_with(STALE_PREFIX)).collect();
+                if reminders.iter().any(|i| !too_early(i)) {
+                    continue;
+                }
+                let steps = u32::try_from(reminders.len()).unwrap_or(u32::MAX);
+                let limit = days.saturating_add(hangar_core::tune::STALE_STEP_DAYS.saturating_mul(steps));
+                if open_days < i64::from(limit) {
                     continue;
                 }
                 let item = ActionItem {
@@ -120,10 +151,7 @@ impl Engine {
                     case_id: Some(c.id.clone()),
                     automation_id: Some(a.id.clone()),
                     title: format!("{STALE_PREFIX} {open_days} days: {}", c.title),
-                    detail: format!(
-                        "Its lifecycle says it is done when {}; nothing has happened on it for {open_days} days (the limit is {days}).",
-                        l.done_when.trim().trim_end_matches('.')
-                    ),
+                    detail: reminder_detail(&l.done_when, open_days, limit),
                     priority: Priority::Recommended,
                     owner: Owner::Me,
                     status: ItemStatus::Open,
@@ -271,5 +299,17 @@ impl Engine {
             }
         }
         made
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reminder_limit_reads_back_from_its_own_detail_only() {
+        let d = reminder_detail("it is merged (the limit is 2).", 15, 14);
+        assert_eq!(reminder_limit(&d), Some(14), "{d}");
+        assert_eq!(reminder_limit("written by hand"), None);
     }
 }

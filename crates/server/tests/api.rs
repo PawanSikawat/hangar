@@ -1029,3 +1029,51 @@ async fn derived_values_are_shown_previewed_and_made_through_the_api() {
     assert_eq!(node["derived"][0]["text"], "Tuning the scheduler.", "{node}");
     assert_eq!(a.send("GET", "/api/knowledge/notes/derived", None).await.0, StatusCode::UNPROCESSABLE_ENTITY, "no derive");
 }
+
+#[tokio::test]
+async fn too_early_on_a_case_reminder_through_the_api() {
+    let a = app();
+    write(
+        a._home.path(),
+        "automations/discuss/automation.yaml",
+        "name: Discuss\ntrigger:\n  type: event\n  source: { type: command, command: [cat, ev.jsonl] }\nlifecycle:\n  case: one thread\n  done_when: decided\n  stale_after_days: 14\n",
+    );
+    a.engine.reload();
+    let mut items = Vec::new();
+    for k in 0..3 {
+        let then = chrono::Utc::now() - chrono::Duration::days(20);
+        let c = hangar_core::model::Case {
+            id: format!("c{k}"),
+            automation_id: "discuss".into(),
+            key: format!("t{k}"),
+            title: format!("[DISCUSS] Topic {k}"),
+            url: None,
+            status: hangar_core::enums::CaseStatus::Active,
+            created_at: then,
+            updated_at: then,
+            closed: None,
+            deadline: None,
+            flag: None,
+        };
+        a.engine.store().save_case(c).await.expect("case");
+    }
+    assert_eq!(a.engine.check_stale_cases().await, 3);
+    for k in 0..3 {
+        let list = a.get(&format!("/api/items?case=c{k}")).await;
+        items.push(list[0]["id"].as_str().expect("id").to_string());
+    }
+    let (s, first) = a.send("POST", &format!("/api/items/{}/too-early", items[0]), None).await;
+    assert_eq!((s, first["cases"].as_u64(), first["needed"].as_u64()), (StatusCode::OK, Some(1), Some(3)), "{first}");
+    assert_eq!((first["item"]["status"].as_str(), first["suggestion"].clone()), (Some("dropped"), Value::Null));
+    assert_eq!(a.send("POST", &format!("/api/items/{}/too-early", items[0]), None).await.0, StatusCode::CONFLICT, "once");
+    a.send("POST", &format!("/api/items/{}/too-early", items[1]), None).await;
+    let (_, third) = a.send("POST", &format!("/api/items/{}/too-early", items[2]), None).await;
+    assert_eq!((third["cases"].as_u64(), third["suggestion"]["to"].as_str()), (Some(3), Some("21")), "{third}");
+    let id = third["suggestion"]["id"].as_str().expect("id").to_string();
+    let detail = a.get(&format!("/api/suggestions/{id}")).await;
+    let cases = detail["evidence_cases"].as_array().expect("cases");
+    assert_eq!((cases.len(), cases[0]["after_days"].as_u64()), (3, Some(14)), "{detail}");
+    assert!(cases.iter().any(|c| c["title"] == "[DISCUSS] Topic 0"));
+    assert_eq!(detail["evidence_runs"].as_array().map(Vec::len), Some(0));
+    assert_eq!(a.send("POST", "/api/items/nope/too-early", None).await.0, StatusCode::NOT_FOUND);
+}

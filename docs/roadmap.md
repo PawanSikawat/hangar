@@ -200,8 +200,11 @@ Landed so far:
   - A scheduled automation that found nothing in at least 8 runs, on 5 different days, is suggested the next slower step of a fixed ladder. It must have found things before.
   - The suggestion is stored and checked again on read, and goes stale when the file or the evidence changes. It is applied only with the file hash the owner previewed. Keep as is and Undo are never suggested again.
   - After a review, the stale-reminder facet was cut: its evidence (a case moving again after a reminder) is not recorded, and a thread's posters could stretch it.
+- **Slice 6: a case reminder later (`lifecycle.stale_after_days`, low risk).**
+  - The evidence is only the owner's own "Too early" click on a reminder item. It is recorded in the same transaction as the item's drop, and nothing an event or a run writes counts.
+  - Three different cases at the current value, in 90 days, suggest one week more (at most 90).
+  - After a review, the first design was dropped. It used "the case moved again" and auto-resolved reminders on events, which an outsider could drive.
 - **Next:**
-  - the stale-reminder facet, once moves and engine resolves are recorded;
   - models (checked by evals);
   - knowledge sources.
 

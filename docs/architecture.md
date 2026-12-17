@@ -107,6 +107,8 @@ Sets live in `eval_sets`, where a unique index allows one `running` set per auto
 
 Settings tuned from records (#14 slice 5) need no model. `hangar_engine::tune` judges a scheduled automation's own runs (`Store::scheduled_yields`: each run with its item and draft counts). When they are all empty, on enough days, it stores a suggestion (`suggestions` table) for the next step of `hangar_core::tune::slower_cron`. Pending suggestions are checked again on every read and go stale when the file or the evidence changes. Change rewrites only `cron` inside `trigger:` (`tag_edit::set_entry_key`), with the file hash from the preview, by compare-and-set (`pending → applying → applied`); a stop while applying is settled from the file at startup. It is judged after each scheduled run and with the periodic stale-case check.
 
+Slice 6 adds the facet `lifecycle.stale_after_days`. Its only evidence is `reminder_feedback` (migration 19): one row per owner "Too early" click on a case reminder, written by `Store::record_too_early` in the same transaction that drops the item (compare-and-set on its status). `hangar_core::tune::judge_too_early` needs three distinct cases at the value now in the file, none flagged, and the engine skips held automations. The same suggestion, apply and undo path writes `stale_after_days` inside `lifecycle:`.
+
 ## The knowledge index
 
 `hangar_engine::kindex` indexes `git` and `dir` packs into `state/knowledge.db` (`hangar_store::KnowledgeIndex`). The database is separate from `hangar.db` because it can be rebuilt; a schema change drops it.

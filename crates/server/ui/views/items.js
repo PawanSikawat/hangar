@@ -143,6 +143,20 @@ export async function renderItems(host, params) {
     return change(it.id, { status: "dropped", drop_reason: r.values.reason });
   }
 
+  /** A case reminder from a lifecycle (#14 slice 6): the engine's own item. */
+  const isReminder = (it) => it.tags.includes("hangar") && it.title.startsWith("Check on a case open") && ["open", "in_progress", "blocked"].includes(it.status);
+
+  async function tooEarly(it) {
+    try {
+      const r = await post(`/items/${it.id}/too-early`);
+      toast(r.suggestion
+        ? `Noted: too early on ${r.cases} cases. Hangar suggests reminding after ${r.suggestion.to} days: see the Inbox.`
+        : r.cases < r.needed ? `Noted: too early. ${r.cases} of ${r.needed} cases so far.` : "Noted: too early.", "ok");
+      renderDetail(r.item);
+      await refreshList();
+    } catch (e) { toast(e.message, "bad"); }
+  }
+
   async function edit(it) {
     const r = await dialog("Edit item", html`<div class="form one" style="padding:0">
         <div class="field"><label>Title</label>${input(it.title, { name: "title" })}</div>
@@ -170,7 +184,7 @@ export async function renderItems(host, params) {
       : triage.state === "failed" ? html`<span class="bad">Triage failed: ${ticks(triage.error || "")}</span>` : "";
     const claudeCmd = it.prompt ? `claude ${JSON.stringify(it.prompt)}` : "";
     detail.innerHTML = v(html`
-      ${dhead(html`<span class="chipset">${btn("Edit", { icon: "edit", cls: "sm", data: { edit: "1" }, kbd: "e" })}${btn("Triage", { icon: "sparkle", cls: "sm", data: { triage: "1" }, kbd: "t" })}</span>`,
+      ${dhead(html`<span class="chipset">${btn("Edit", { icon: "edit", cls: "sm", data: { edit: "1" }, kbd: "e" })}${btn("Triage", { icon: "sparkle", cls: "sm", data: { triage: "1" }, kbd: "t" })}${isReminder(it) ? btn("Too early", { icon: "clock", cls: "sm", data: { early: "1" }, kbd: "w" }) : ""}</span>`,
         html`${it.source_url ? btn("Source", { icon: "ext", cls: "sm", href: it.source_url, kbd: "o" }) : ""}${btn("Drop", { icon: "x", cls: "sm", data: { drop: "1" }, kbd: "x" })}${btn("", { icon: "trash", cls: "sm quiet", data: { delete: "1" }, title: "Delete" })}`,
         { href: hashFor("#/items", p.query), label: "Items" })}
       ${head(it.title, [pri(it.priority), own(it.owner), itemStatus(it.status), it.due ? fmtDue(it.due) : "", html`created ${ago(it.created_at, " ago")}`], it.detail ? "" : "")}
@@ -183,6 +197,9 @@ export async function renderItems(host, params) {
       ]) })}
       ${it.detail ? card({ title: "Detail", body: html`<div class="md">${md(it.detail)}</div>` }) : ""}
       ${it.how ? card({ icon: "user", title: "How to do it", body: html`<div class="md">${md(it.how)}</div>` }) : ""}
+      ${isReminder(it) ? card({ icon: "clock", title: "Was this reminder too early?", id: "too-early-card",
+        body: html`<div class="pad">If waiting longer was fine, click <b>Too early</b>. When you say so for three different cases of <span class="mono">${it.automation_id || "its automation"}</span> while it reminds after the same number of days, Hangar suggests a week more in the Inbox; nothing changes until you click Change there. This case is reminded again one week later.</div>`,
+        note: "Only your own click counts: new messages on the thread, runs and triage never do." }) : ""}
       ${it.prompt ? card({ icon: "terminal", title: "Prompt for Claude", right: btn("Copy as a claude command", { icon: "copy", cls: "sm", data: { copy: claudeCmd } }), body: html`<div class="code box" style="margin:12px 16px;white-space:pre-wrap">${it.prompt}${cp(it.prompt)}</div>` }) : ""}
       ${card({ title: "Where it came from", body: grid(3, [
         kv("Run", it.run_id ? lnk("open the run", `#/runs/${it.run_id}`) : "captured by hand"),
@@ -198,6 +215,8 @@ export async function renderItems(host, params) {
     detail.querySelector("[data-edit]").onclick = () => edit(it);
     detail.querySelector("[data-triage]").onclick = () => retriage(it);
     detail.querySelector("[data-drop]").onclick = () => drop(it);
+    const early = detail.querySelector("[data-early]");
+    if (early) early.onclick = () => tooEarly(it);
     detail.querySelector("[data-delete]").onclick = async () => {
       if (!(await confirmAction("Delete this item?", "It is removed for good. To keep a record, drop it instead.", { label: "Delete", danger: true }))) return;
       await del(`/items/${it.id}`);
@@ -233,6 +252,7 @@ export async function renderItems(host, params) {
     e: () => { const it = target(); if (it) edit(it); },
     o: () => { const it = target(); const u = it && safeHref(it.source_url); if (u && u !== "#") window.open(u, "_blank", "noopener"); },
     b: () => { const it = target(); if (it) setStatus(it, "blocked"); },
+    w: () => { const it = target(); if (it && isReminder(it)) tooEarly(it); },
   });
 
   renderSearch();

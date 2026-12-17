@@ -274,6 +274,19 @@ The minute, the hour and the weekdays are kept. A cron off the ladder (lists or 
 
 **When a suggestion goes stale:** if the schedule changed by hand or a newer scheduled run found something before you decided, the suggestion becomes stale and nothing is written. After a change, the Learning card counts the scheduled runs since and how many found something.
 
+### A case reminder that keeps coming too early
+
+A case lifecycle with `stale_after_days` makes one "Check on a case open N days" item when a case goes quiet. On that item, besides Done and Drop, **Too early** (key `w`) says: "I looked; waiting longer was fine." The item is dropped with that reason, and Hangar records your click. The case keeps its safety net: it is reminded again one week later, and one more week after each further Too early. Done or Drop ends its reminders, as before.
+
+When you have said **Too early** on **three different cases** of an automation in the last 90 days, all while it reminded after the same number of days as now, Hangar suggests reminding one week later. The suggestion shows in the Inbox ("Remind later about <id> cases") and on the automation's Learning card, with the cases.
+
+What counts:
+- **Only your own clicks.** New messages on a thread, runs, triage and other ways of resolving the item never count, so nobody who can post to a thread can make reminders quieter.
+- **One per case,** at the value now in the file. Clicks made under an older value never count.
+- **No flagged cases and no held automation.** A case flagged by a tripwire, or an automation held after one, means no suggestion, and a waiting one goes stale.
+
+The step is always one week, never above 90 days and never shorter. Change, Keep as is, Undo and staleness work as for a schedule, and only `stale_after_days` inside `lifecycle:` changes. The confirm says plainly that the safety net gets quieter.
+
 ### Evals: test an automation before a change goes live
 
 An eval is an event or inputs you write, with what the result must contain. Hangar runs it as a real run, on the automation's real AI tool and under its own confinement, and judges the result itself. A change to a skill, a guideline, the model or the tool's version is tested before it handles real work.

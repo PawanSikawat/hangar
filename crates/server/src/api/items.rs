@@ -99,3 +99,26 @@ pub async fn delete(State(e): State<Engine>, Path(id): Path<String>) -> Result<S
 pub async fn triage(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<ActionItem> {
     Ok(Json(e.retriage_item(&id).await?))
 }
+
+/// What "Too early" did (#14 slice 6).
+#[derive(Serialize)]
+pub struct TooEarlyView {
+    pub item: ActionItem,
+    /// Different cases the owner said so on, at the automation's current value.
+    pub cases: usize,
+    /// How many it takes.
+    pub needed: usize,
+    /// The suggestion it made, when this was the one that completed it.
+    pub suggestion: Option<hangar_core::tune::Suggestion>,
+}
+
+/// The owner says a case reminder came too early.
+pub async fn too_early(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<TooEarlyView> {
+    let suggestion = e.reminder_too_early(&id).await?;
+    let item = e.store().get_item(&id).await?;
+    let cases = match item.automation_id.as_deref() {
+        Some(a) => e.too_early_count(a).await?,
+        None => 0,
+    };
+    Ok(Json(TooEarlyView { item, cases, needed: hangar_core::tune::TOO_EARLY_CASES, suggestion }))
+}

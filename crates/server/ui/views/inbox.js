@@ -8,7 +8,7 @@ import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys } from "../p
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { copyText } from "../utils.js";
-import { changeSetting, keepSetting } from "../suggest.js";
+import { changeSetting, keepSetting, isReminder } from "../suggest.js";
 
 /** The action's contract, each rule ticked against the draft's text (Hangar checks it, not the agent). */
 const contractCard = (d) => {
@@ -120,9 +120,9 @@ export async function renderInbox(host, params) {
       { on: x.id === p.id, id: x.id },
     )), ...suggestions.map((x) => row(
       runRing("queued"),
-      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">Run ${x.automation_id} less often</a>`,
+      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">${isReminder(x) ? `Remind later about ${x.name} cases` : `Run ${x.automation_id} less often`}</a>`,
       ago(x.created_at),
-      meta([html`<span class="info">suggested setting</span>`, `from ${x.runs} of its runs`]),
+      meta([html`<span class="info">suggested setting</span>`, isReminder(x) ? `from your Too early on ${x.days} cases` : `from ${x.runs} of its runs`]),
       { on: x.id === p.id, id: x.id },
     )), ...drafts.map((d) => row(
       runRing(RING[d.status] || "cancelled"),
@@ -204,8 +204,36 @@ export async function renderInbox(host, params) {
     detail.querySelector("[data-pedit]")?.addEventListener("click", () => { renderProposal(x, { editing: true }); detail.querySelector('input[name="rule"]')?.focus(); });
   }
 
+  /** A suggested setting (#14 slice 6): a later case reminder, from the owner's own Too early clicks. */
+  function renderReminder(x) {
+    shown = x;
+    setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, `Remind later about ${x.name} cases`]);
+    const pending = x.status === "pending";
+    const cases = x.evidence_cases || [];
+    detail.innerHTML = v(html`
+      ${dhead(html`${pill(pending ? "suggested setting" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : "")}<span class="muted">from your own clicks · low risk</span>`,
+        pending ? html`${btn("Keep as is", { icon: "x", data: { keep: "1" }, kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", data: { change: "1" }, kbd: "a" })}` : "",
+        { href: hashFor("#/inbox", p.query), label: "Inbox" })}
+      ${head(`Remind later about ${x.name} cases`, [lnk(x.automation_id, `#/automations/${x.automation_id}`), `you said Too early on ${x.days} cases`, html`suggested ${ago(x.created_at, " ago")}`])}
+      ${x.status === "applied" ? alert(`Changed: cases are now reminded ${x.to_words}.`, html`Undo it from ${lnk("the automation's Learning card", `#/automations/${x.automation_id}`)} while the file still says ${x.to}.`, "ok") : ""}
+      ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
+      ${x.status === "dismissed" ? alert("Kept as is.", `Hangar will not suggest ${x.to_words} for ${x.name} again.`) : ""}
+      ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${x.file}</span>`,
+        body: html`<div class="pad"><div class="mono ev-diff"><div class="del">&minus; stale_after_days: ${x.from}</div><div class="add">+ stale_after_days: ${x.to}</div></div></div>`,
+        note: html`Only <span class="mono">stale_after_days</span> inside <span class="mono">lifecycle:</span> changes, when you click Change: one week at a time, never more than 90 days, never shorter.` })}
+      ${alert("Why:", `${x.days} times, on ${x.days} different cases, you said its reminder came too early: waiting longer was fine. Only your own clicks count, never new messages on a thread.`)}
+      ${alert("Expected:", `A case that goes quiet is brought back to you ${x.to_words} instead of ${x.from_words}. A case that really stalled waits a week longer for its reminder. A case you said Too early on is still reminded again, one week later each time.`, "warn")}
+      ${card({ icon: "inbox", title: "Where you said Too early", tag: cases.length,
+        body: cases.length ? tbl(["Case", "Reminded", "You said Too early"], cases.map((c) => [c.title, `after ${c.after_days} days`, ago(c.at, " ago")])) : html`<div class="empty-line">Those cases are no longer kept.</div>`,
+        note: `Counted: the last 90 days, reminders made at ${x.from} days, one per case. Cases flagged by a tripwire never count.` })}`);
+    if (!pending) return;
+    detail.querySelector("[data-change]").onclick = async () => { if (await changeSetting(x)) next(x.id); };
+    detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };
+  }
+
   /** A suggested setting (#14 slice 5): a slower schedule, from the automation's own runs. */
   function renderSuggestion(x) {
+    if (isReminder(x)) return renderReminder(x);
     shown = x;
     setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, `Run ${x.automation_id} less often`]);
     const pending = x.status === "pending";

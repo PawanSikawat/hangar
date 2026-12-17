@@ -222,6 +222,11 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     // slower schedule (one step: every 30 minutes to hourly).
     ci_watch(engine).await?;
 
+    // Quiet [VOTE] threads (#14 slice 6): four went two weeks without a word
+    // and were reminded; you said "Too early" on three of them, so Hangar
+    // suggests reminding after 21 days. The fourth reminder is open.
+    quiet_threads(engine).await?;
+
     // Your decisions on earlier vote drafts (#4): two edits and a rejection,
     // from which Hangar proposes one rule for the vote's guidelines.
     learned_from(engine).await?;
@@ -293,6 +298,48 @@ async fn ci_watch(engine: &Engine) -> Result<()> {
         engine.store().save_run(run).await?;
     }
     engine.check_suggestions().await;
+    Ok(())
+}
+
+/// Four old vote threads, reminded after 14 quiet days; the owner's
+/// "Too early" on three of them, through the same path the button takes.
+async fn quiet_threads(engine: &Engine) -> Result<()> {
+    use hangar_core::enums::CaseStatus;
+    let now = chrono::Utc::now();
+    let topics = [
+        ("Release Lumen Providers 2026-11-28", 19),
+        ("Release Lumen Helm Chart 1.18.0 from 1.18.0rc1", 17),
+        ("Release Lumen Python Client 3.1.0", 16),
+        ("Release Lumen CTL 0.2.0", 15),
+    ];
+    let mut ids = Vec::new();
+    for (n, (topic, quiet)) in topics.iter().enumerate() {
+        let at = now - chrono::Duration::days(*quiet);
+        let case = hangar_core::model::Case {
+            id: hangar_core::model::new_id(),
+            automation_id: "release-vote".into(),
+            key: format!("demo-quiet-{n}"),
+            title: format!("[VOTE] {topic}"),
+            url: None,
+            status: CaseStatus::Active,
+            created_at: at - chrono::Duration::days(3),
+            updated_at: at,
+            closed: None,
+            deadline: None,
+            flag: None,
+        };
+        engine.store().save_case(case.clone()).await?;
+        ids.push(case.id);
+    }
+    engine.check_stale_cases().await;
+    for case in &ids[..3] {
+        let items = engine.store().list_items(hangar_store::ItemFilter { case_id: Some(case.clone()), ..Default::default() }).await?;
+        let item = items
+            .iter()
+            .find(|i| i.title.starts_with(hangar_engine::cases::STALE_PREFIX))
+            .ok_or_else(|| anyhow::anyhow!("the demo's quiet vote thread got no reminder"))?;
+        engine.reminder_too_early(&item.id).await?;
+    }
     Ok(())
 }
 

@@ -289,7 +289,7 @@ await scenario(11, "Hangar-run tools: fixed commands over MCP, typed values, sec
 
 // One demo home for S5, S6, S8 and S12 (the fake claude answers offline).
 const demoDir = fresh("demo");
-const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13, 14, 15, 16, 17].includes(n));
+const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13, 14, 15, 16, 17, 18].includes(n));
 const demo = needDemo && await new Server(["test", "--dir", demoDir, "--listen", `127.0.0.1:${PORT + 1}`, "--no-open"], PORT + 1).start();
 if (demo) await demo.until(async () => (await demo.get("/runs?limit=50")).every?.((r) => !["queued", "running"].includes(r.status)) ?? true, 60000, "the demo's seed runs").catch(() => {});
 
@@ -458,7 +458,7 @@ await scenario(13, "Learning from decisions: one proposed rule, written only whe
 
 await scenario(15, "Settings from records: a quiet schedule suggested, changed only with the previewed file, undone exactly", async () => {
   const s = demo;
-  const [x] = await s.get("/suggestions?status=pending");
+  const x = (await s.get("/suggestions?status=pending")).find((y) => y.facet === "trigger.schedule");
   check(x?.automation_id === "lumen-ci" && x.from === "*/30 * * * *" && x.to === "0 * * * *" && x.runs === 10, "the demo's quiet CI watch got one suggestion", JSON.stringify(x).slice(0, 200));
   const file = join(demoDir, "automations/lumen-ci/automation.yaml");
   const before = readFileSync(file, "utf8");
@@ -592,6 +592,32 @@ await scenario(8, "Agent delivery: undo, send now, refusal, back to inbox, by ha
   const cmd = (await s.get("/drafts?status=pending&limit=100")).find((x) => x.action_kind === "command");
   check(!!cmd, "a pending command draft exists to try");
   if (cmd) { const st = (await s.api("POST", `/drafts/${cmd.id}/approve`, { mode: "draft" })).status; check(st >= 400 && st < 500, "a command action has no Create draft", st); check((await s.get("/drafts?limit=500")).find((x) => x.id === cmd.id).status === "pending", "and it stays pending"); }
+});
+
+await scenario(18, "A later case reminder: only your own Too early on three cases suggests it; Change writes one key, Undo puts it back", async () => {
+  const s = demo;
+  const x = (await s.get("/suggestions?status=pending")).find((y) => y.facet === "lifecycle.stale_after_days");
+  check(x?.automation_id === "release-vote" && x.from === "14" && x.to === "21" && x.days === 3, "the demo's three Too early clicks made one suggestion", JSON.stringify(x).slice(0, 200));
+  const detail = await s.get(`/suggestions/${x.id}`);
+  check(detail.evidence_cases?.length === 3 && detail.evidence_cases.every((c) => c.title.startsWith("[VOTE]") && c.after_days === 14), "its evidence is the three cases you named", JSON.stringify(detail.evidence_cases).slice(0, 200));
+  // The fourth reminder: Too early once, then refused, and nothing else is suggested.
+  const open = (await s.get("/items?status=open")).find((i) => i.title.startsWith("Check on a case open") && i.title.includes("CTL 0.2.0"));
+  const r = await s.api("POST", `/items/${open.id}/too-early`);
+  check(r.status === 200 && r.json.item.status === "dropped" && r.json.item.drop_reason === "Too early: reminded after 14 days" && r.json.suggestion === null, "recorded, dropped with why, no second suggestion", JSON.stringify(r.json).slice(0, 200));
+  check((await s.api("POST", `/items/${open.id}/too-early`)).status === 409, "once");
+  const other = (await s.get("/items?status=open")).find((i) => !i.title.startsWith("Check on a case open"));
+  check((await s.api("POST", `/items/${other.id}/too-early`)).status === 422, "only a case reminder can be too early");
+  // Change: the previewed file only, one key; Undo puts it back.
+  const file = join(demoDir, "automations/release-vote/automation.yaml");
+  const before = readFileSync(file, "utf8");
+  const dry = await s.api("POST", `/suggestions/${x.id}/apply`, { dry_run: true });
+  check(dry.status === 200 && dry.json.diff.includes("stale_after_days: 21") && readFileSync(file, "utf8") === before, "the preview writes nothing", dry.json?.diff);
+  const ok = await s.api("POST", `/suggestions/${x.id}/apply`, { hash: dry.json.hash });
+  check(ok.status === 200 && readFileSync(file, "utf8") === before.replace("stale_after_days: 14", "stale_after_days: 21"), "only stale_after_days changed", readFileSync(file, "utf8").slice(0, 400));
+  const audit = await s.get("/audit?limit=80");
+  check(audit.some((a) => a.action === "reminder.too_early" && a.actor === "me") && audit.some((a) => a.action === "definition.tuned" && a.actor === "me"), "both audited as yours");
+  const undo = await s.api("POST", `/suggestions/${x.id}/undo`);
+  check(undo.status === 200 && readFileSync(file, "utf8") === before, "undo puts 14 back", undo.status);
 });
 
 if (demo) await demo.kill();

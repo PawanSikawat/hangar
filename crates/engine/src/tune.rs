@@ -12,18 +12,23 @@
 //!   `trigger:` by the atomic edit-reload-undo path;
 //! - statuses move by compare-and-set, and a dismissed or undone value is
 //!   never suggested again.
+//!
+//! Slice 6 adds a second facet, `lifecycle.stale_after_days`: a case reminder
+//! one week later, from the owner's own "Too early" clicks on three different
+//! cases (`hangar_core::tune::judge_too_early`). Nothing an event, a run or an
+//! outsider writes is evidence.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Duration, Local, Utc};
-use hangar_core::analyse::TRIGGER_SCHEDULE;
+use hangar_core::analyse::{LIFECYCLE_STALE, TRIGGER_SCHEDULE};
 use hangar_core::enums::RunStatus;
 use hangar_core::layout;
 use hangar_core::model::new_id;
-use hangar_core::spec::automation::{AutomationSpec, TriggerSpec};
+use hangar_core::spec::automation::{AutomationSpec, LifecycleSpec, TriggerSpec};
 use hangar_core::tag_edit::{line_diff, set_entry_key};
-use hangar_core::tune::{self as core, Suggestion, SuggestionStatus};
+use hangar_core::tune::{self as core, Suggestion, SuggestionStatus, TooEarly};
 use hangar_store::RunYield;
 use serde::Serialize;
 use serde_json::json;
@@ -128,6 +133,39 @@ fn rewrite(text: &str, from: &str, to: &str, rel: &str) -> Result<String> {
     set_entry_key(text, "trigger", "cron", &format!("'{to}'")).map_err(|e| EngineError::Invalid(format!("{rel}: {e}")))
 }
 
+/// `stale_after_days` a file's text holds, if it loads as an automation with a case lifecycle.
+fn stale_in(text: &str) -> Option<u32> {
+    match hangar_core::yaml::from_str::<AutomationSpec>(text).ok()?.lifecycle {
+        Some(LifecycleSpec::Case(l)) => l.stale_after_days,
+        _ => None,
+    }
+}
+
+/// `stale_after_days` inside `lifecycle:` set to `to`, refused unless the file holds `from`.
+fn rewrite_stale(text: &str, from: &str, to: &str, rel: &str) -> Result<String> {
+    match stale_in(text) {
+        Some(d) if d.to_string() == from => {}
+        Some(d) => return Err(EngineError::Conflict(format!("{rel} reminds after {d} days now, not {from}, so nothing was changed"))),
+        None => return Err(EngineError::Conflict(format!("{rel} no longer has a case reminder, so nothing was changed"))),
+    }
+    set_entry_key(text, "lifecycle", "stale_after_days", to).map_err(|e| EngineError::Invalid(format!("{rel}: {e}")))
+}
+
+/// A suggestion's facet rewritten in a file's text (`from` → `to`).
+fn rewrite_facet(facet: &str, text: &str, from: &str, to: &str, rel: &str) -> Result<String> {
+    if facet == LIFECYCLE_STALE.id { rewrite_stale(text, from, to, rel) } else { rewrite(text, from, to, rel) }
+}
+
+/// The facet's value a file's text holds.
+fn value_in(facet: &str, text: &str) -> Option<String> {
+    if facet == LIFECYCLE_STALE.id { stale_in(text).map(|d| d.to_string()) } else { cron_in(text) }
+}
+
+/// A value in words: a schedule, or a reminder.
+fn words(facet: &str, value: &str) -> String {
+    if facet == LIFECYCLE_STALE.id { format!("after {value} days") } else { core::describe_cron(value) }
+}
+
 /// Runs a day on a cron over the next week, in local time.
 fn per_day(cron: &str) -> f64 {
     let now = Utc::now();
@@ -153,6 +191,11 @@ impl Engine {
                 Ok(Some(_)) => made += 1,
                 Ok(None) => {}
                 Err(e) => tracing::warn!("could not judge {id}'s schedule: {e}"),
+            }
+            match self.suggest_reminder(&id).await {
+                Ok(Some(_)) => made += 1,
+                Ok(None) => {}
+                Err(e) => tracing::warn!("could not judge {id}'s reminders: {e}"),
             }
         }
         made
@@ -227,6 +270,130 @@ impl Engine {
         Ok(Some(s))
     }
 
+    /// The owner says a case reminder came too early (#14 slice 6): the item
+    /// is dropped and the click recorded, in one transaction, and a later
+    /// reminder is suggested once three different cases say so.
+    pub async fn reminder_too_early(&self, item_id: &str) -> Result<Option<Suggestion>> {
+        let item = self.inner.store.get_item(item_id).await?;
+        let is_reminder = item.tags.iter().any(|t| t == crate::runner::ENGINE_TAG) && item.title.starts_with(crate::cases::STALE_PREFIX);
+        let (Some(case_id), Some(automation_id), true) = (item.case_id.clone(), item.automation_id.clone(), is_reminder) else {
+            return Err(EngineError::Invalid("only a case reminder can be too early".into()));
+        };
+        let reg = self.registry();
+        let current = reg.automations.get(&automation_id).and_then(|a| match &a.spec.lifecycle {
+            Some(LifecycleSpec::Case(l)) => l.stale_after_days,
+            _ => None,
+        });
+        let Some(after_days) = crate::cases::reminder_limit(&item.detail).or(current) else {
+            return Err(EngineError::Invalid("its automation no longer reminds about cases".into()));
+        };
+        let row = TooEarly {
+            item_id: item_id.to_string(),
+            case_id: case_id.clone(),
+            automation_id: automation_id.clone(),
+            after_days,
+            at: Utc::now(),
+        };
+        let reason = format!("{} reminded after {after_days} days", crate::cases::TOO_EARLY_REASON);
+        if !self.inner.store.record_too_early(row, reason).await? {
+            return Err(EngineError::Conflict("this reminder is already resolved".into()));
+        }
+        self.audit(
+            "me",
+            "reminder.too_early",
+            format!("item:{item_id}"),
+            json!({ "case": case_id, "automation": automation_id, "after_days": after_days }),
+        )
+        .await;
+        self.inner.bus.publish("item", Some(item_id));
+        // The click is recorded: judging it must not make it look failed.
+        match self.suggest_reminder(&automation_id).await {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                tracing::warn!("could not judge {automation_id}'s reminders: {e}");
+                Ok(None)
+            }
+        }
+    }
+
+    /// How many different cases the owner said "Too early" on, at the value now in the file.
+    pub async fn too_early_count(&self, automation_id: &str) -> Result<usize> {
+        let reg = self.registry();
+        let Some(Some(LifecycleSpec::Case(l))) = reg.automations.get(automation_id).map(|a| &a.spec.lifecycle) else { return Ok(0) };
+        let Some(days) = l.stale_after_days else { return Ok(0) };
+        let rows = self.inner.store.too_early(automation_id, Utc::now() - Duration::days(core::TOO_EARLY_WINDOW_DAYS)).await?;
+        let cases: HashSet<&str> = rows.iter().filter(|r| r.after_days == days).map(|r| r.case_id.as_str()).collect();
+        Ok(cases.len())
+    }
+
+    /// Cases of an automation that a tripwire flagged.
+    async fn flagged_cases(&self, automation_id: &str) -> Result<HashSet<String>> {
+        let f = hangar_store::CaseFilter { automation_id: Some(automation_id.to_string()), status: None, limit: None };
+        Ok(self.inner.store.list_cases(f).await?.into_iter().filter(|c| c.flag.is_some()).map(|c| c.id).collect())
+    }
+
+    /// Suggest a later case reminder when the owner's own clicks show it.
+    pub async fn suggest_reminder(&self, automation_id: &str) -> Result<Option<Suggestion>> {
+        let reg = self.registry();
+        let Some(a) = reg.automations.get(automation_id) else { return Ok(None) };
+        let Some(LifecycleSpec::Case(l)) = &a.spec.lifecycle else { return Ok(None) };
+        let Some(days) = l.stale_after_days else { return Ok(None) };
+        let Some(to) = core::later_reminder(days) else { return Ok(None) };
+        let (from, to) = (days.to_string(), to.to_string());
+        if self.inner.store.trigger_state(automation_id).await?.tripped_by.is_some() {
+            return Ok(None);
+        }
+        let past = self.inner.store.suggestions(Some(automation_id), &[]).await?;
+        let refused = |s: &Suggestion| matches!(s.status, SuggestionStatus::Dismissed | SuggestionStatus::Undone) && s.to == to;
+        let open = |s: &Suggestion| matches!(s.status, SuggestionStatus::Pending | SuggestionStatus::Applying);
+        if past.iter().any(|s| s.facet == LIFECYCLE_STALE.id && (open(s) || refused(s))) {
+            return Ok(None);
+        }
+        let now = Utc::now();
+        let since = now - Duration::days(core::TOO_EARLY_WINDOW_DAYS);
+        let rows = self.inner.store.too_early(automation_id, since).await?;
+        let flagged = self.flagged_cases(automation_id).await?;
+        let Some(cases) = core::judge_too_early(&rows, days, since, &flagged) else { return Ok(None) };
+        // Only what Change can write.
+        let path = a.dir.join(layout::AUTOMATION_FILE);
+        let rel = self.layout().relative(&path);
+        if std::fs::read_to_string(&path).map_err(EngineError::from).and_then(|t| rewrite_stale(&t, &from, &to, &rel)).is_err() {
+            return Ok(None);
+        }
+        let clicks = rows.iter().filter(|r| r.after_days == days).count();
+        let s = Suggestion {
+            id: new_id(),
+            automation_id: automation_id.to_string(),
+            facet: LIFECYCLE_STALE.id.into(),
+            from: from.clone(),
+            to: to.clone(),
+            runs: u32::try_from(clicks).unwrap_or(u32::MAX),
+            evidence: cases.iter().take(core::MAX_EVIDENCE).cloned().collect(),
+            days: u32::try_from(cases.len()).unwrap_or(u32::MAX),
+            cost_usd: None,
+            status: SuggestionStatus::Pending,
+            reason: None,
+            created_at: now,
+            decided_at: None,
+        };
+        if !self.inner.store.add_suggestion(s.clone()).await? {
+            return Ok(None);
+        }
+        self.audit(
+            "hangar",
+            "suggestion.made",
+            format!("suggestion:{}", s.id),
+            json!({ "automation": automation_id, "facet": s.facet, "from": from, "to": to, "cases": cases.len() }),
+        )
+        .await;
+        self.notify(
+            &format!("Remind later about {} cases?", a.spec.name),
+            &format!("You said its reminder came too early on {} cases. Hangar suggests after {to} days instead of {from}.", cases.len()),
+        );
+        self.inner.bus.publish("suggestion", Some(&s.id));
+        Ok(Some(s))
+    }
+
     /// Suggestions, newest first, with what each shows. Pending ones are
     /// checked again first: one whose file or evidence changed goes stale.
     pub async fn suggestions(&self, automation_id: Option<&str>, statuses: &[SuggestionStatus]) -> Result<Vec<SuggestionView>> {
@@ -262,7 +429,7 @@ impl Engine {
         let reg = self.registry();
         let a = reg.automations.get(&s.automation_id);
         let measure = match (s.status, s.decided_at) {
-            (SuggestionStatus::Applied, Some(at)) => {
+            (SuggestionStatus::Applied, Some(at)) if s.facet == TRIGGER_SCHEDULE.id => {
                 let ys = self.inner.store.scheduled_yields(&s.automation_id, at).await?;
                 let done: Vec<_> = ys.iter().filter(|y| y.run.status == RunStatus::Succeeded).collect();
                 Some(TuneMeasure { runs: done.len(), found: done.iter().filter(|y| !y.is_empty()).count() })
@@ -272,9 +439,9 @@ impl Engine {
         Ok(SuggestionView {
             name: a.map_or_else(|| s.automation_id.clone(), |a| a.spec.name.clone()),
             file: a.map(|a| self.layout().relative(&a.dir.join(layout::AUTOMATION_FILE))).unwrap_or_default(),
-            from_words: core::describe_cron(&s.from),
-            to_words: core::describe_cron(&s.to),
-            per_day: [per_day(&s.from), per_day(&s.to)],
+            from_words: words(&s.facet, &s.from),
+            to_words: words(&s.facet, &s.to),
+            per_day: if s.facet == TRIGGER_SCHEDULE.id { [per_day(&s.from), per_day(&s.to)] } else { [0.0, 0.0] },
             measure,
             suggestion: s,
         })
@@ -284,6 +451,23 @@ impl Engine {
     async fn no_longer(&self, s: &Suggestion) -> Option<String> {
         let reg = self.registry();
         let Some(a) = reg.automations.get(&s.automation_id) else { return Some("the automation is gone".into()) };
+        if s.facet == LIFECYCLE_STALE.id {
+            let days = match &a.spec.lifecycle {
+                Some(LifecycleSpec::Case(l)) => l.stale_after_days,
+                _ => None,
+            };
+            return match days {
+                None => Some("it no longer reminds about cases".into()),
+                Some(d) if d.to_string() != s.from => Some(format!("it reminds after {d} days now")),
+                _ if self.inner.store.trigger_state(&s.automation_id).await.ok()?.tripped_by.is_some() => {
+                    Some("it is held after a possible prompt injection".into())
+                }
+                _ => {
+                    let flagged = self.flagged_cases(&s.automation_id).await.ok()?;
+                    s.evidence.iter().any(|c| flagged.contains(c)).then(|| "a case it was based on was flagged".into())
+                }
+            };
+        }
         let TriggerSpec::Schedule { cron, .. } = &a.spec.trigger else { return Some("it no longer runs on a schedule".into()) };
         if *cron != s.from {
             return Some(format!("its schedule is '{cron}' now"));
@@ -304,7 +488,7 @@ impl Engine {
         let path = self.automation_file(&s.automation_id)?;
         let rel = self.layout().relative(&path);
         let original = std::fs::read_to_string(&path)?;
-        let edited = rewrite(&original, &s.from, &s.to, &rel)?;
+        let edited = rewrite_facet(&s.facet, &original, &s.from, &s.to, &rel)?;
         let preview = |suggestion| TunePreview { file: rel.clone(), diff: line_diff(&original, &edited), hash: sha(&original), suggestion };
         if dry_run {
             return Ok(preview(s));
@@ -315,8 +499,9 @@ impl Engine {
         if !self.inner.store.transition_suggestion(id, SuggestionStatus::Pending, SuggestionStatus::Applying, None).await? {
             return Err(EngineError::Conflict("this suggestion was just decided".into()));
         }
-        let (from, to) = (s.from.clone(), s.to.clone());
-        let written = self.edit_definition(&path, |t| rewrite(t, &from, &to, &rel), "this schedule").await;
+        let (from, to, facet) = (s.from.clone(), s.to.clone(), s.facet.clone());
+        let what = if facet == LIFECYCLE_STALE.id { "this reminder" } else { "this schedule" };
+        let written = self.edit_definition(&path, |t| rewrite_facet(&facet, t, &from, &to, &rel), what).await;
         if let Err(e) = written {
             self.inner.store.transition_suggestion(id, SuggestionStatus::Applying, SuggestionStatus::Pending, Some(e.to_string())).await?;
             self.inner.bus.publish("suggestion", Some(id));
@@ -354,7 +539,8 @@ impl Engine {
         }
         let path = self.automation_file(&s.automation_id)?;
         let rel = self.layout().relative(&path);
-        self.edit_definition(&path, |t| rewrite(t, &s.to, &s.from, &rel), "the old schedule").await?;
+        let what = if s.facet == LIFECYCLE_STALE.id { "the old reminder" } else { "the old schedule" };
+        self.edit_definition(&path, |t| rewrite_facet(&s.facet, t, &s.to, &s.from, &rel), what).await?;
         if !self
             .inner
             .store
@@ -374,7 +560,7 @@ impl Engine {
         let applying = self.inner.store.suggestions(None, &[SuggestionStatus::Applying]).await.unwrap_or_default();
         for s in &applying {
             let text = self.automation_file(&s.automation_id).ok().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-            let written = cron_in(&text).as_deref() == Some(s.to.as_str());
+            let written = value_in(&s.facet, &text).as_deref() == Some(s.to.as_str());
             let to = if written { SuggestionStatus::Applied } else { SuggestionStatus::Pending };
             let _ = self.inner.store.transition_suggestion(&s.id, SuggestionStatus::Applying, to, None).await;
             if written {

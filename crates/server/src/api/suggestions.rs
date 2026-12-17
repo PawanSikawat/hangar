@@ -32,22 +32,42 @@ pub struct EvidenceRun {
     cost_usd: Option<f64>,
 }
 
+/// One case the owner said a reminder came too early on (#14 slice 6).
+#[derive(Serialize)]
+pub struct EvidenceCase {
+    id: String,
+    title: String,
+    /// The value the reminder was made under, and when the owner said so.
+    after_days: u32,
+    at: DateTime<Utc>,
+}
+
 #[derive(Serialize)]
 pub struct SuggestionDetail {
     #[serde(flatten)]
     view: SuggestionView,
     evidence_runs: Vec<EvidenceRun>,
+    evidence_cases: Vec<EvidenceCase>,
 }
 
 pub async fn get(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<SuggestionDetail> {
     let view = e.suggestion(&id).await?;
-    let mut evidence_runs = Vec::new();
-    for r in &view.suggestion.evidence {
-        if let Ok(r) = e.store().get_run(r).await {
-            evidence_runs.push(EvidenceRun { id: r.id, title: r.title, created_at: r.created_at, cost_usd: r.cost_usd });
+    let (mut evidence_runs, mut evidence_cases) = (Vec::new(), Vec::new());
+    if view.suggestion.facet == hangar_core::analyse::LIFECYCLE_STALE.id {
+        let clicks = e.store().too_early(&view.suggestion.automation_id, DateTime::<Utc>::UNIX_EPOCH).await?;
+        for id in &view.suggestion.evidence {
+            if let (Ok(c), Some(t)) = (e.store().get_case(id).await, clicks.iter().find(|t| &t.case_id == id)) {
+                evidence_cases.push(EvidenceCase { id: c.id, title: c.title, after_days: t.after_days, at: t.at });
+            }
+        }
+    } else {
+        for r in &view.suggestion.evidence {
+            if let Ok(r) = e.store().get_run(r).await {
+                evidence_runs.push(EvidenceRun { id: r.id, title: r.title, created_at: r.created_at, cost_usd: r.cost_usd });
+            }
         }
     }
-    Ok(Json(SuggestionDetail { view, evidence_runs }))
+    Ok(Json(SuggestionDetail { view, evidence_runs, evidence_cases }))
 }
 
 #[derive(Deserialize, Default)]

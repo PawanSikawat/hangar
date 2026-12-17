@@ -6,6 +6,9 @@ import { post } from "./api.js";
 import { html, btn, diff } from "./components.js";
 import { dialog, toast } from "./page.js";
 
+/** #14 slice 6: a later case reminder, rather than a slower schedule. */
+export const isReminder = (x) => x.facet === "lifecycle.stale_after_days";
+
 const lines = (text) => text.split("\n").filter(Boolean).map((l) => [l[0] === "+" || l[0] === "-" ? l[0] : "", l.replace(/^[+-] ?/, "")]);
 
 /** Show the one-line change, and write it only on Change. Resolves true when written. */
@@ -14,12 +17,16 @@ export async function changeSetting(x) {
   try {
     dry = await post(`/suggestions/${x.id}/apply`, { dry_run: true });
   } catch (e) { toast(`Not changed: ${e.message}`, "bad"); return false; }
-  const d = await dialog(`Run ${x.name} ${x.to_words}?`, html`<div>Hangar changes one line in <span class="mono">${dry.file}</span>:</div>${diff(lines(dry.diff))}<div class="muted">About ${x.per_day[1]} runs a day instead of ${x.per_day[0]}. Undo it from the automation's Learning card.</div>`,
+  const after = isReminder(x)
+    ? html`<div class="muted">Cases of ${x.name} will be reminded ${x.to_words} instead of ${x.from_words}: a quieter safety net. Undo it from the automation's Learning card.</div>`
+    : html`<div class="muted">About ${x.per_day[1]} runs a day instead of ${x.per_day[0]}. Undo it from the automation's Learning card.</div>`;
+  const title = isReminder(x) ? `Remind about ${x.name} cases ${x.to_words}?` : `Run ${x.name} ${x.to_words}?`;
+  const d = await dialog(title, html`<div>Hangar changes one line in <span class="mono">${dry.file}</span>:</div>${diff(lines(dry.diff))}${after}`,
     html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Change", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "clock", wide: true });
   if (d?.act !== "yes") return false;
   try {
     const done = await post(`/suggestions/${x.id}/apply`, { hash: dry.hash });
-    toast(`Schedule changed to ${x.to_words} · saved to ${done.file}`, "ok");
+    toast(isReminder(x) ? `Reminders now ${x.to_words} · saved to ${done.file}` : `Schedule changed to ${x.to_words} · saved to ${done.file}`, "ok");
     return true;
   } catch (e) { toast(`Not changed: ${e.message}`, "bad"); return false; }
 }
@@ -37,7 +44,7 @@ export async function keepSetting(x) {
 export async function undoSetting(x) {
   try {
     await post(`/suggestions/${x.id}/undo`);
-    toast(`Undone: ${x.name} runs ${x.from_words} again`, "ok");
+    toast(isReminder(x) ? `Undone: ${x.name} reminds ${x.from_words} again` : `Undone: ${x.name} runs ${x.from_words} again`, "ok");
     return true;
   } catch (e) { toast(`Not undone: ${e.message}`, "bad"); return false; }
 }

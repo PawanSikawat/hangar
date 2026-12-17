@@ -294,6 +294,17 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX suggestions_automation ON suggestions (automation_id, created_at);
     CREATE UNIQUE INDEX suggestions_open ON suggestions (automation_id, facet) WHERE status IN ('pending', 'applying');
     "#,
+    // 19: the owner said a case reminder came too early (#14 slice 6)
+    r#"
+    CREATE TABLE reminder_feedback (
+        item_id       TEXT PRIMARY KEY,
+        case_id       TEXT NOT NULL,
+        automation_id TEXT NOT NULL,
+        after_days    INTEGER NOT NULL,
+        at            TEXT NOT NULL
+    );
+    CREATE INDEX reminder_feedback_automation ON reminder_feedback (automation_id, at);
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

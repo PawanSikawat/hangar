@@ -8,7 +8,7 @@ import {
 } from "../components.js";
 import { descLine } from "../describe.js";
 import { applyGrant } from "../grants.js";
-import { changeSetting, keepSetting, undoSetting } from "../suggest.js";
+import { changeSetting, keepSetting, undoSetting, isReminder } from "../suggest.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, setQuery } from "../page.js";
 import { put } from "../api.js";
 import { onChange } from "../live.js";
@@ -147,14 +147,17 @@ function learningCard(l) {
 /** Settings Hangar suggests from the automation's own runs (#14 slice 5). */
 function settingsCard(l) {
   const rows = l.suggestions.map((x) => {
-    const what = `Run it ${x.to_words} instead of ${x.from_words}`;
+    const rem = isReminder(x);
+    const what = rem ? `Remind about its cases ${x.to_words} instead of ${x.from_words}` : `Run it ${x.to_words} instead of ${x.from_words}`;
     const when = ago(x.decided_at || x.created_at, " ago");
     if (x.status === "pending") {
-      return [pill("suggested", "info"), html`${lnk(what, `#/inbox/${x.id}`)}<div class="sub2">${x.runs} scheduled runs on ${x.days} days found nothing${x.cost_usd != null ? ` · $${x.cost_usd.toFixed(2)}` : ""} · ${when}</div>${diff([["-", `cron: '${x.from}'`], ["+", `cron: '${x.to}'`]])}`,
+      const why = rem ? `you said Too early on ${x.days} cases` : `${x.runs} scheduled runs on ${x.days} days found nothing${x.cost_usd != null ? ` · $${x.cost_usd.toFixed(2)}` : ""}`;
+      const lines = rem ? [["-", `stale_after_days: ${x.from}`], ["+", `stale_after_days: ${x.to}`]] : [["-", `cron: '${x.from}'`], ["+", `cron: '${x.to}'`]];
+      return [pill("suggested", "info"), html`${lnk(what, `#/inbox/${x.id}`)}<div class="sub2">${why} · ${when}</div>${diff(lines)}`,
         html`<div class="tune-btns">${btn("Keep as is", { cls: "sm", data: { keep: x.id } })}${btn("Change…", { cls: "sm", kind: "primary", data: { change: x.id } })}</div>`];
     }
     const sub = {
-      applied: x.measure ? html`${pill("since", x.measure.found ? "ok" : "")} ${x.measure.runs} run${x.measure.runs === 1 ? "" : "s"}, ${x.measure.found} found something · applied ${when}` : `applied ${when}`,
+      applied: rem ? `applied ${when}` : x.measure ? html`${pill("since", x.measure.found ? "ok" : "")} ${x.measure.runs} run${x.measure.runs === 1 ? "" : "s"}, ${x.measure.found} found something · applied ${when}` : `applied ${when}`,
       applying: "being written",
       dismissed: `kept as is ${when}: not suggested again`,
       undone: `undone ${when}: not suggested again`,
@@ -163,9 +166,9 @@ function settingsCard(l) {
       x.status === "applied" ? btn("Undo", { cls: "sm", icon: "refresh", data: { undo: x.id } }) : ""];
   });
   return card({
-    icon: "sparkle", title: "Learning", aside: "settings, from its own runs", id: "settings-card",
-    body: rows.length ? tbl(["Status", "Setting", ""], rows) : html`<div class="empty-line">Nothing to suggest: its scheduled runs find things, or there are too few of them yet.</div>`,
-    note: html`When a scheduled automation that has found things before finds nothing in at least 8 runs on 5 different days, Hangar suggests the next slower step of its schedule. It never suggests running more often, and only <span class="mono">cron</span> inside <span class="mono">trigger:</span> changes, when you click Change.`,
+    icon: "sparkle", title: "Learning", aside: l.suggestions.some(isReminder) && !l.suggestions.some((x) => !isReminder(x)) ? "settings, from your decisions" : "settings, from its own runs", id: "settings-card",
+    body: rows.length ? tbl(["Status", "Setting", ""], rows) : html`<div class="empty-line">Nothing to suggest yet.</div>`,
+    note: html`${l.suggestions.some(isReminder) ? html`When you say a case reminder came Too early on three different cases while it reminds after the same number of days, Hangar suggests a week more (never above 90 days, never shorter). Only <span class="mono">stale_after_days</span> inside <span class="mono">lifecycle:</span> changes, when you click Change. ` : ""}${l.suggestions.some(isReminder) && !l.suggestions.some((x) => !isReminder(x)) ? "" : html`When a scheduled automation that has found things before finds nothing in at least 8 runs on 5 different days, Hangar suggests the next slower step of its schedule. It never suggests running more often, and only <span class="mono">cron</span> inside <span class="mono">trigger:</span> changes, when you click Change.`}`,
   });
 }
 

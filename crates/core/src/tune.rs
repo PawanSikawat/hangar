@@ -48,6 +48,54 @@ pub struct Suggestion {
     pub decided_at: Option<DateTime<Utc>>,
 }
 
+/// The owner said a case reminder came too early (#14 slice 6): written only
+/// by the owner's own click, with the value the reminder was made under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TooEarly {
+    pub item_id: String,
+    pub case_id: String,
+    pub automation_id: String,
+    pub after_days: u32,
+    pub at: DateTime<Utc>,
+}
+
+/// Different cases the owner must have said "Too early" on.
+pub const TOO_EARLY_CASES: usize = 3;
+/// …within this many days.
+pub const TOO_EARLY_WINDOW_DAYS: i64 = 90;
+/// One suggestion adds this many days, never more than [`STALE_MAX_DAYS`].
+pub const STALE_STEP_DAYS: u32 = 7;
+pub const STALE_MAX_DAYS: u32 = 90;
+
+/// The next, later reminder: one week more, at most 90 days. Never shorter.
+pub fn later_reminder(days: u32) -> Option<u32> {
+    (days < STALE_MAX_DAYS).then(|| (days + STALE_STEP_DAYS).min(STALE_MAX_DAYS))
+}
+
+/// The cases (newest first) that show reminders at `current` days come too
+/// early: at least [`TOO_EARLY_CASES`] different ones since `since`, from
+/// rows made under the value now in the file. Any of them on a flagged case
+/// means no suggestion. Pure; the rows are only the owner's clicks.
+pub fn judge_too_early(
+    rows: &[TooEarly],
+    current: u32,
+    since: DateTime<Utc>,
+    flagged: &std::collections::HashSet<String>,
+) -> Option<Vec<String>> {
+    let mut rows: Vec<&TooEarly> = rows.iter().filter(|r| r.after_days == current && r.at >= since).collect();
+    if rows.iter().any(|r| flagged.contains(&r.case_id)) {
+        return None;
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r.at));
+    let mut cases: Vec<String> = Vec::new();
+    for r in rows {
+        if !cases.contains(&r.case_id) {
+            cases.push(r.case_id.clone());
+        }
+    }
+    (cases.len() >= TOO_EARLY_CASES).then_some(cases)
+}
+
 /// How many of the evidence runs a suggestion keeps by id.
 pub const MAX_EVIDENCE: usize = 20;
 /// Scheduled runs needed before a slower schedule is suggested.
@@ -231,5 +279,35 @@ mod tests {
         ] {
             assert_eq!(describe_cron(cron), words, "{cron}");
         }
+    }
+
+    #[test]
+    fn reminders_get_later_only_from_three_cases_the_owner_named() {
+        assert_eq!((later_reminder(14), later_reminder(86), later_reminder(90)), (Some(21), Some(90), None));
+        let now = Utc::now();
+        let row = |case: &str, days: u32, ago: i64| TooEarly {
+            item_id: format!("i-{case}-{ago}"),
+            case_id: case.into(),
+            automation_id: "a".into(),
+            after_days: days,
+            at: now - chrono::Duration::days(ago),
+        };
+        let since = now - chrono::Duration::days(TOO_EARLY_WINDOW_DAYS);
+        let none = std::collections::HashSet::new();
+        let three = [row("c1", 14, 1), row("c2", 14, 5), row("c3", 14, 30)];
+        assert_eq!(judge_too_early(&three, 14, since, &none), Some(vec!["c1".into(), "c2".into(), "c3".into()]));
+        // One case twice is one case; an older value or an old click does not count.
+        let same_case = [row("c1", 14, 1), row("c1", 14, 2), row("c2", 14, 3)];
+        assert_eq!(judge_too_early(&same_case, 14, since, &none), None);
+        let old_value = [row("c1", 14, 1), row("c2", 14, 2), row("c3", 7, 3)];
+        assert_eq!(judge_too_early(&old_value, 14, since, &none), None);
+        let too_old = [row("c1", 14, 1), row("c2", 14, 2), row("c3", 14, 91)];
+        assert_eq!(judge_too_early(&too_old, 14, since, &none), None);
+        let flagged: std::collections::HashSet<String> = ["c2".to_string()].into();
+        assert_eq!(
+            judge_too_early(&[three.as_slice(), &[row("c4", 14, 4)]].concat(), 14, since, &flagged),
+            None,
+            "a flagged case stops it"
+        );
     }
 }

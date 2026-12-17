@@ -913,7 +913,8 @@ await step("runs-stopped-home-cap", async () => {
 });
 // A quiet schedule (#14 slice 5): the demo's CI watch found nothing in its
 // last ten runs, so Hangar suggests hourly; only Change writes it.
-const suggestionId = async () => (await api("GET", "/suggestions?status=pending"))[0]?.id;
+const suggestionId = async () => (await api("GET", "/suggestions?status=pending")).find((x) => x.facet === "trigger.schedule")?.id;
+const remindId = async () => (await api("GET", "/suggestions")).find((x) => x.facet === "lifecycle.stale_after_days")?.id;
 await step("automations-tune", async () => {
   await go("#/automations/lumen-ci");
   await expect(() => b.eval("document.getElementById('settings-card')?.textContent.includes('10 scheduled runs on') && !!document.querySelector('#settings-card [data-change]')"), "the suggestion on the Learning card");
@@ -954,6 +955,44 @@ await step("automations-tune-undone", async () => {
   if (!readFileSync(join(home, "automations/lumen-ci/automation.yaml"), "utf8").includes(`cron: '*/30 * * * *'`)) throw new Error("the old schedule is back");
   await expect(() => b.eval("document.getElementById('settings-card')?.textContent.includes('undone')"), "listed as undone");
   await shoot("automations-tune-undone");
+});
+
+// A later case reminder (#14 slice 6), from the owner's own "Too early" clicks.
+await step("items-reminder", async () => {
+  const open = (await api("GET", "/items?status=open,in_progress,blocked")).find((i) => i.title.startsWith("Check on a case open") && i.title.includes("Lumen CTL 0.2.0"));
+  if (!open) throw new Error("the demo's open reminder");
+  await go(`#/items/${open.id}`);
+  await expect(() => b.eval("!!document.querySelector('[data-early]') && document.getElementById('too-early-card')?.textContent.includes('Only your own click counts')"), "Too early, and why");
+  await shoot("items-reminder");
+});
+await step("items-too-early", async () => {
+  await b.click("[data-early]");
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Noted: too early'))"), "recorded");
+  await expect(() => b.eval("document.body.textContent.includes('Too early: reminded after 14 days')"), "dropped, with why");
+  await shoot("items-too-early");
+});
+await step("inbox-suggestion-remind", async () => {
+  await go(`#/inbox/${await remindId()}`);
+  await expect(() => b.eval("document.body.textContent.includes('Remind later about Lumen release vote cases') && document.querySelector('.ev-diff .add')?.textContent.includes('stale_after_days: 21')"), "the one-line change and why");
+  await expect(() => b.eval("[...document.querySelectorAll('.card')].some((c) => c.textContent.includes('Where you said Too early') && c.querySelectorAll('tbody tr').length === 3)"), "the three cases");
+  await shoot("inbox-suggestion-remind");
+});
+await step("inbox-suggestion-remind-confirm", async () => {
+  await b.click("[data-change]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('stale_after_days: 21')");
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('a quieter safety net')"), "what it means");
+  await shoot("inbox-suggestion-remind-confirm");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Reminders now after 21 days'))"), "changed");
+  if (!readFileSync(join(home, "automations/release-vote/automation.yaml"), "utf8").includes("stale_after_days: 21")) throw new Error("only stale_after_days changes");
+});
+await step("automations-tune-remind", async () => {
+  await go("#/automations/release-vote");
+  await expect(() => b.eval("document.getElementById('settings-card')?.textContent.includes('Remind about its cases after 21 days instead of after 14 days') && !!document.querySelector('#settings-card [data-undo]')"), "the applied change, with Undo");
+  await b.eval("document.getElementById('settings-card').scrollIntoView()");
+  await shoot("automations-tune-remind");
+  await b.click("#settings-card [data-undo]");
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('reminds after 14 days again'))"), "undone");
   await go("#/agents");
 });
 

@@ -4,7 +4,7 @@
 
 use chrono::{DateTime, Utc};
 use hangar_core::model::Run;
-use hangar_core::tune::{Suggestion, SuggestionStatus};
+use hangar_core::tune::{Suggestion, SuggestionStatus, TooEarly};
 use rusqlite::{OptionalExtension, Row, params};
 
 use crate::codec::{json, placeholders, to_json, vocab};
@@ -171,6 +171,49 @@ impl Store {
             let mut q = c.prepare("SELECT subject FROM audit WHERE action = 'run.tripped' AND at >= ?1")?;
             let rows = q.query_map(params![since], |r| r.get::<_, String>(0))?;
             Ok(rows.filter_map(|s| s.ok().and_then(|s| s.strip_prefix("run:").map(str::to_string))).collect())
+        })
+        .await
+    }
+}
+
+impl Store {
+    /// The owner said this case reminder came too early (#14 slice 6): in one
+    /// transaction the item is dropped with `reason`, only while it is still
+    /// unresolved (compare-and-set), and the click is recorded. `false` when
+    /// the item was already resolved (nothing written).
+    pub async fn record_too_early(&self, row: TooEarly, reason: String) -> Result<bool> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            let changed = tx.execute(
+                "UPDATE action_items SET status = 'dropped', drop_reason = ?2, resolved_at = ?3, updated_at = ?3
+                 WHERE id = ?1 AND status IN ('open', 'in_progress', 'blocked')",
+                params![row.item_id, reason, row.at],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO reminder_feedback (item_id, case_id, automation_id, after_days, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![row.item_id, row.case_id, row.automation_id, row.after_days, row.at],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// An automation's "Too early" clicks since `since`, newest first.
+    pub async fn too_early(&self, automation_id: &str, since: DateTime<Utc>) -> Result<Vec<TooEarly>> {
+        let id = automation_id.to_string();
+        self.call(move |c| {
+            let mut st = c.prepare(
+                "SELECT item_id, case_id, automation_id, after_days, at FROM reminder_feedback
+                 WHERE automation_id = ?1 AND at >= ?2 ORDER BY at DESC",
+            )?;
+            let rows = st.query_map(params![id, since], |r| {
+                Ok(TooEarly { item_id: r.get(0)?, case_id: r.get(1)?, automation_id: r.get(2)?, after_days: r.get(3)?, at: r.get(4)? })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
         })
         .await
     }

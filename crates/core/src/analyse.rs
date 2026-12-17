@@ -138,8 +138,19 @@ pub const GUIDELINE_TEXT: Facet = Facet {
 pub const TRIGGER_SCHEDULE: Facet =
     Facet { id: "trigger.schedule", kind: "automation", signals: &[], risk: Risk::Medium, metric: "scheduled runs that find something" };
 
+/// A case lifecycle's reminder: later when the owner said reminders came too
+/// early on enough different cases (#14 slice 6; the evidence is only the
+/// owner's own clicks, `crate::tune::judge_too_early`).
+pub const LIFECYCLE_STALE: Facet = Facet {
+    id: "lifecycle.stale_after_days",
+    kind: "automation",
+    signals: &[],
+    risk: Risk::Low,
+    metric: "case reminders you said came too early",
+};
+
 /// Every facet Hangar can evolve today.
-pub const FACETS: &[Facet] = &[GUIDELINE_TEXT, TRIGGER_SCHEDULE];
+pub const FACETS: &[Facet] = &[GUIDELINE_TEXT, TRIGGER_SCHEDULE, LIFECYCLE_STALE];
 
 /// The facet with this id.
 pub fn facet(id: &str) -> Option<&'static Facet> {
