@@ -37,6 +37,7 @@ pub mod kdrive;
 pub mod kindex;
 pub mod knowledge;
 pub mod kremote;
+pub mod modelcheck;
 pub mod notify;
 pub mod overview;
 pub mod overview_run;

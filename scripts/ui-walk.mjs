@@ -128,7 +128,7 @@ await go("#/overview");
 
 await step("overview-default", async () => {
   await go("#/overview");
-  await expect(() => b.eval("document.body.textContent.includes('Spend this month') && document.body.textContent.includes('of $100.00')"), "the spend card, against the home's cap");
+  await expect(() => b.eval("document.body.textContent.includes('Spend this month') && document.body.textContent.includes('of $300.00')"), "the spend card, against the home's cap");
   await shoot("overview-default");
 });
 // Shadow mode: lumen-discuss replies on its own (auto), but it is new.
@@ -229,7 +229,7 @@ await step("inbox-proposal", async () => {
 });
 // Checking the rule with the vote's evals (#14): without it and with it.
 await step("inbox-proposal-check", async () => {
-  await expect(() => b.eval("document.getElementById('check-card')?.textContent.includes('Check with evals') && document.getElementById('check-card').textContent.includes('Up to $30.00')"), "the check, with what it can cost");
+  await expect(() => b.eval("document.getElementById('check-card')?.textContent.includes('Check with evals') && document.getElementById('check-card').textContent.includes('Up to $60.00')"), "the check, with what it can cost");
   await b.eval("document.getElementById('check-card').scrollIntoView()");
   await shoot("inbox-proposal-check");
 });
@@ -237,8 +237,8 @@ await step("inbox-proposal-checked", async () => {
   await b.click("[data-check]");
   await b.until("document.querySelector('.dialog')?.textContent.includes('twice, without the rule and with it')");
   await b.click('.dialog [data-act="yes"]');
-  await b.until("document.getElementById('check-card')?.textContent.includes('no change')", 30000);
-  await expect(() => b.eval("document.querySelectorAll('#check-card tr').length === 3 && document.getElementById('check-card').textContent.includes('With the rule')"), "each eval with and without the rule");
+  await b.until("document.getElementById('check-card')?.textContent.includes('no change')", 120000);
+  await expect(() => b.eval("document.querySelectorAll('#check-card tr').length === 5 && document.getElementById('check-card').textContent.includes('With the rule')"), "each eval with and without the rule");
   await b.eval("document.getElementById('check-card').scrollIntoView()");
   await shoot("inbox-proposal-checked");
   const runs = await b.eval("[...document.querySelectorAll('#check-card a')].length");
@@ -491,7 +491,7 @@ await step("cases-close-dialog", async () => {
 await step("automations-list", async () => { await go("#/automations"); await shoot("automations-list"); });
 await step("automations-event", async () => {
   await go("#/automations/release-vote");
-  await expect(() => b.eval("/\\$[0-9.]+ of \\$30\\.00 this month/.test(document.querySelector('#spend-fact')?.textContent || '')"), "what it spent this month, against its cap");
+  await expect(() => b.eval("/\\$[0-9.]+ of \\$150\\.00 this month/.test(document.querySelector('#spend-fact')?.textContent || '')"), "what it spent this month, against its cap");
   await expect(() => b.eval("document.body.textContent.includes('tool · run by Hangar') && document.body.textContent.includes('machine · its credentials stay with Hangar')"), "a Hangar-run tool and its commands in Capabilities");
   await shoot("automations-event");
   await b.eval("[...document.querySelectorAll('.card')].find((c) => c.textContent.includes('tool · run by Hangar')).scrollIntoView({ block: 'center' })");
@@ -826,13 +826,13 @@ await step("settings-paused", async () => { await b.click('input[name="pause"]')
 // honestly: the fake always votes +1) and made that set the baseline.
 await step("automations-evals-failed", async () => {
   await go("#/automations/release-vote");
-  await expect(() => b.eval("document.getElementById('evals-card')?.textContent.includes('bad-signature') && document.getElementById('evals-card').textContent.includes('1 of 2 evals failed') && document.querySelector('#evals-card .eval-open')?.textContent.includes('A finding with “signature”')"), "the failed eval, opened with its checks");
+  await expect(() => b.eval("document.getElementById('evals-card')?.textContent.includes('bad-signature') && document.getElementById('evals-card').textContent.includes('1 of 4 evals failed') && document.querySelector('#evals-card .eval-open')?.textContent.includes('A finding with “signature”')"), "the failed eval, opened with its checks");
   await b.eval("document.getElementById('evals-card').scrollIntoView()");
   await shoot("automations-evals-failed");
 });
 await step("automations-evals-confirm", async () => {
   await b.click("[data-runevals]");
-  await b.until("document.querySelector('.dialog')?.textContent.includes('Up to $10.00')");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('Up to $20.00')");
   await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('Connectors are read-only')"), "what an eval may still do");
   await shoot("automations-evals-confirm");
   await b.click('.dialog [data-act="yes"]');
@@ -840,7 +840,7 @@ await step("automations-evals-confirm", async () => {
 });
 await step("automations-evals", async () => {
   // The new set finishes (the fake is quick) and can become the baseline.
-  await b.until("!!document.querySelector('[data-acceptevals]')", 30000);
+  await b.until("!!document.querySelector('[data-acceptevals]')", 120000);
   await b.click("[data-acceptevals]");
   await expect(() => b.eval("document.querySelector('.toast')?.textContent.includes('now the baseline') && !document.querySelector('[data-acceptevals]')"), "accepted");
   await expect(() => b.eval("[...document.querySelectorAll('#evals-card details tr')].length >= 3"), "two sets in the history");
@@ -993,6 +993,40 @@ await step("automations-tune-remind", async () => {
   await shoot("automations-tune-remind");
   await b.click("#settings-card [data-undo]");
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('reminds after 14 days again'))"), "undone");
+});
+
+// A cheaper model, checked by the automation's evals (#14 slice 7).
+await step("automations-model-offer", async () => {
+  await go("#/automations/release-vote");
+  await expect(() => b.eval("document.getElementById('model-card')?.textContent.includes('Check sonnet') && !!document.querySelector('[data-modelcheck]')"), "the offer");
+  await b.eval("document.getElementById('model-card').scrollIntoView()");
+  await shoot("automations-model-offer");
+});
+await step("automations-model-confirm", async () => {
+  await b.click("[data-modelcheck]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('at most 12 runs')");
+  await shoot("automations-model-confirm");
+  await b.click('.dialog [data-act="yes"]');
+});
+await step("automations-model-result", async () => {
+  for (let i = 0; i < 300 && (await api("GET", "/automations/release-vote/model")).latest?.outcome?.kind !== "suggest"; i++) await sleep(200);
+  await expect(async () => (await api("GET", "/automations/release-vote/model")).latest?.outcome?.kind === "suggest", "the check suggests sonnet");
+  await go("#/automations/release-vote");
+  await expect(() => b.eval("document.getElementById('model-card')?.textContent.includes('No difference found in 3 checks') && document.getElementById('model-card').textContent.includes('claude-sonnet-5-5')"), "each eval, both models, the outcome");
+  await b.eval("document.getElementById('model-card').scrollIntoView()");
+  await shoot("automations-model-result");
+});
+await step("inbox-suggestion-model", async () => {
+  const sid = (await api("GET", "/suggestions?status=pending")).find((x) => x.facet === "executor.model")?.id;
+  await go(`#/inbox/${sid}`);
+  await expect(() => b.eval("document.body.textContent.includes('Use sonnet for Lumen release vote') && document.querySelector('.ev-diff .add')?.textContent.includes('model: sonnet')"), "the one-line change and the evals");
+  await shoot("inbox-suggestion-model");
+  await b.click("[data-change]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('effort and its cap stay')");
+  await shoot("inbox-suggestion-model-confirm");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Now on sonnet'))"), "changed");
+  if (!readFileSync(join(home, "automations/release-vote/automation.yaml"), "utf8").includes("model: sonnet, effort: high")) throw new Error("only the model changes");
   await go("#/agents");
 });
 

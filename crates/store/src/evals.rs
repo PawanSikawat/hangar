@@ -12,8 +12,7 @@ use rusqlite::{OptionalExtension, Row, params};
 use crate::codec::{json, vocab};
 use crate::{Result, Store, StoreError};
 
-const COLUMNS: &str =
-    "id, automation_id, status, actor, fingerprint, results, cost_usd, error, started_at, finished_at, accepted_at, proposal, rule";
+const COLUMNS: &str = "id, automation_id, status, actor, fingerprint, results, cost_usd, error, started_at, finished_at, accepted_at, proposal, rule, candidate_model";
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<EvalSet> {
     Ok(EvalSet {
@@ -30,6 +29,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<EvalSet> {
         accepted_at: r.get("accepted_at")?,
         proposal: r.get("proposal")?,
         rule: r.get("rule")?,
+        candidate_model: r.get("candidate_model")?,
     })
 }
 
@@ -39,9 +39,9 @@ impl Store {
         self.call(move |c| {
             let n = c.execute(
                 &format!(
-                    "INSERT OR IGNORE INTO eval_sets ({COLUMNS}) VALUES (?1, ?2, 'running', ?3, ?4, '[]', NULL, NULL, ?5, NULL, NULL, ?6, ?7)"
+                    "INSERT OR IGNORE INTO eval_sets ({COLUMNS}) VALUES (?1, ?2, 'running', ?3, ?4, '[]', NULL, NULL, ?5, NULL, NULL, ?6, ?7, ?8)"
                 ),
-                params![set.id, set.automation_id, set.actor, set.fingerprint, set.started_at, set.proposal, set.rule],
+                params![set.id, set.automation_id, set.actor, set.fingerprint, set.started_at, set.proposal, set.rule, set.candidate_model],
             )?;
             Ok(n == 1)
         })
@@ -80,12 +80,12 @@ impl Store {
         .await
     }
 
-    /// An automation's own sets, newest first (never a check of a proposed rule).
+    /// An automation's own sets, newest first (never a check of a proposed rule or a model).
     pub async fn list_eval_sets(&self, automation_id: &str, limit: usize) -> Result<Vec<EvalSet>> {
         let id = automation_id.to_string();
         self.call(move |c| {
             let mut st = c.prepare(&format!(
-                "SELECT {COLUMNS} FROM eval_sets WHERE automation_id = ? AND proposal IS NULL ORDER BY started_at DESC, id DESC LIMIT ?"
+                "SELECT {COLUMNS} FROM eval_sets WHERE automation_id = ? AND proposal IS NULL AND candidate_model IS NULL ORDER BY started_at DESC, id DESC LIMIT ?"
             ))?;
             let rows = st.query_map(params![id, limit as i64], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
@@ -101,6 +101,19 @@ impl Store {
             let n: i64 =
                 c.query_row("SELECT COUNT(*) FROM eval_sets WHERE automation_id = ? AND status = 'running'", [&id], |r| r.get(0))?;
             Ok(n > 0)
+        })
+        .await
+    }
+
+    /// An automation's checks of a cheaper model (#14 slice 7), newest first.
+    pub async fn model_eval_sets(&self, automation_id: &str) -> Result<Vec<EvalSet>> {
+        let id = automation_id.to_string();
+        self.call(move |c| {
+            let mut st = c.prepare(&format!(
+                "SELECT {COLUMNS} FROM eval_sets WHERE automation_id = ? AND candidate_model IS NOT NULL ORDER BY started_at DESC, id DESC"
+            ))?;
+            let rows = st.query_map([&id], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
         })
         .await
     }
@@ -121,7 +134,7 @@ impl Store {
         let id = automation_id.to_string();
         self.call(move |c| {
             Ok(c.query_row(
-                &format!("SELECT {COLUMNS} FROM eval_sets WHERE automation_id = ? AND accepted_at IS NOT NULL AND proposal IS NULL ORDER BY accepted_at DESC, id DESC LIMIT 1"),
+                &format!("SELECT {COLUMNS} FROM eval_sets WHERE automation_id = ? AND accepted_at IS NOT NULL AND proposal IS NULL AND candidate_model IS NULL ORDER BY accepted_at DESC, id DESC LIMIT 1"),
                 [&id],
                 from_row,
             )
@@ -136,7 +149,7 @@ impl Store {
         let id = id.to_string();
         self.call(move |c| {
             let n = c.execute(
-                "UPDATE eval_sets SET accepted_at = ?2 WHERE id = ?1 AND status IN ('done', 'stopped') AND proposal IS NULL",
+                "UPDATE eval_sets SET accepted_at = ?2 WHERE id = ?1 AND status IN ('done', 'stopped') AND proposal IS NULL AND candidate_model IS NULL",
                 params![id, Utc::now()],
             )?;
             Ok(n == 1)
@@ -197,6 +210,7 @@ mod tests {
             accepted_at: None,
             proposal: None,
             rule: None,
+            candidate_model: None,
         }
     }
 
@@ -218,6 +232,7 @@ mod tests {
             problem: None,
             control: None,
             verdict: None,
+            repeat: None,
         };
         assert!(s.update_eval_set("a", SetStatus::Running, vec![r.clone()], None, None).await.expect("progress"));
         assert_eq!(s.get_eval_set("a").await.expect("get").results.len(), 1);

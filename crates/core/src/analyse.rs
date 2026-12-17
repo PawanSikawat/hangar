@@ -149,8 +149,13 @@ pub const LIFECYCLE_STALE: Facet = Facet {
     metric: "case reminders you said came too early",
 };
 
+/// A Claude Code automation's model: sonnet instead of opus when the owner's
+/// check with its own evals shows no difference and a saving (#14 slice 7).
+pub const EXECUTOR_MODEL: Facet =
+    Facet { id: "executor.model", kind: "automation", signals: &[], risk: Risk::Medium, metric: "evals that pass, and cost per run" };
+
 /// Every facet Hangar can evolve today.
-pub const FACETS: &[Facet] = &[GUIDELINE_TEXT, TRIGGER_SCHEDULE, LIFECYCLE_STALE];
+pub const FACETS: &[Facet] = &[GUIDELINE_TEXT, TRIGGER_SCHEDULE, LIFECYCLE_STALE, EXECUTOR_MODEL];
 
 /// The facet with this id.
 pub fn facet(id: &str) -> Option<&'static Facet> {

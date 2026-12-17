@@ -173,3 +173,13 @@ pub async fn run_evals(State(e): State<Engine>, Path(id): Path<String>, Json(b):
 pub async fn accept_evals(State(e): State<Engine>, Path(set): Path<String>) -> ApiResult<hangar_core::eval::EvalSet> {
     Ok(Json(e.accept_evals(&set, "me").await?))
 }
+
+/// The Learning card's cheaper-model section (#14 slice 7).
+pub async fn model(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::modelcheck::ModelView> {
+    Ok(Json(e.model_view(&id).await?))
+}
+
+/// Check sonnet with the automation's evals, on the owner's click.
+pub async fn check_model(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_core::eval::EvalSet> {
+    Ok(Json(e.check_model(&id, "me").await?))
+}

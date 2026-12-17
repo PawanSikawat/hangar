@@ -177,6 +177,19 @@ impl Engine {
         }
     }
 
+    /// What is left this month under the tightest cap that applies (the
+    /// automation's and the home's), or `None` without a cap.
+    pub(crate) async fn month_left(&self, automation_id: Option<&str>) -> Result<Option<f64>> {
+        let period = period_now();
+        let mut left: Option<f64> = None;
+        for cap in self.caps(automation_id) {
+            let spent = self.inner.store.spend_totals(&period, cap.automation_id.as_deref()).await?.usd;
+            let l = (cap.monthly_usd - spent).max(0.0);
+            left = Some(left.map_or(l, |x: f64| x.min(l)));
+        }
+        Ok(left)
+    }
+
     /// The cap an automation (or the home) is over this month, if any.
     pub async fn over_budget(&self, automation_id: Option<&str>) -> Option<Reached> {
         let period = period_now();

@@ -234,7 +234,7 @@ impl Engine {
     }
 
     /// The cap on one eval run, and whether its tool enforces it.
-    fn eval_cap(&self, reg: &Registry, automation_id: &str) -> (f64, bool) {
+    pub(crate) fn eval_cap(&self, reg: &Registry, automation_id: &str) -> (f64, bool) {
         let spec = reg.automations.get(automation_id).map(|a| reg.settings.complete(&reg.executor_of(&a.spec)));
         let cap = [spec.as_ref().and_then(|s| s.max_budget_usd()), reg.settings.budget.per_run_usd]
             .into_iter()
@@ -351,6 +351,7 @@ impl Engine {
             accepted_at: None,
             proposal: None,
             rule: None,
+            candidate_model: None,
         };
         if !self.inner.store.start_eval_set(set.clone()).await? {
             return Err(EngineError::Conflict(format!("{automation_id}'s evals are already running")));
@@ -378,6 +379,7 @@ impl Engine {
                 problem: Some(problem),
                 control: None,
                 verdict: None,
+                repeat: None,
             };
             if let Some(why) = &stopped {
                 results.push(not_run(format!("not run: {why}")));
@@ -390,7 +392,7 @@ impl Engine {
                     continue;
                 }
             };
-            let result = match self.run_one_eval(automation_id, set_id, &f, &spec, None).await {
+            let result = match self.run_one_eval(automation_id, set_id, &f, &spec, None, None).await {
                 Ok(r) => r,
                 Err(EngineError::Conflict(why)) => {
                     // Held or over a budget: this and every later eval are not run.
@@ -428,13 +430,14 @@ impl Engine {
     }
 
     /// Run one eval and judge it.
-    async fn run_one_eval(
+    pub(crate) async fn run_one_eval(
         &self,
         automation_id: &str,
         set_id: &str,
         f: &EvalFile,
         spec: &EvalSpec,
         rule: Option<&str>,
+        model: Option<&str>,
     ) -> Result<EvalResult> {
         let reg = self.registry();
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::Conflict(format!("{automation_id} no longer exists")))?;
@@ -448,6 +451,7 @@ impl Engine {
             problem: None,
             control: None,
             verdict: None,
+            repeat: None,
         };
         if let Some(why) = spec.event.as_ref().and_then(|e| routing_problem(&a.spec, e)) {
             return Ok(EvalResult { problem: Some(why), ..base });
@@ -460,6 +464,8 @@ impl Engine {
         req.actor = "eval".into();
         req.context.max_budget_usd = Some(cap);
         req.context.candidate_rule = rule.map(String::from);
+        // A check of a cheaper model (#14 slice 7): the owner's own "Run with".
+        req.model = model.map(String::from);
         let run = self.start_run_in(automation_id, req, Some(set_id.to_string())).await?;
         let run = self.wait_for(&run.id).await?;
         let observed = self.observed(&run);
@@ -532,6 +538,7 @@ impl Engine {
             accepted_at: None,
             proposal: Some(p.id.clone()),
             rule: Some(p.rule.clone()),
+            candidate_model: None,
         };
         if !self.inner.store.start_eval_set(set.clone()).await? {
             return Err(EngineError::Conflict(format!("{automation}'s evals are already running")));
@@ -561,6 +568,7 @@ impl Engine {
                 problem: Some(format!("not run: {why}")),
                 control: None,
                 verdict: None,
+                repeat: None,
             };
             if stopped.is_none() {
                 // The rule checked must stay the rule proposed, on the file as it was.
@@ -575,11 +583,11 @@ impl Engine {
                 continue;
             }
             let outcome = async {
-                let control = self.run_one_eval(automation_id, set_id, &f, &spec, None).await?;
-                let candidate = self.run_one_eval(automation_id, set_id, &f, &spec, Some(rule)).await?;
+                let control = self.run_one_eval(automation_id, set_id, &f, &spec, None, None).await?;
+                let candidate = self.run_one_eval(automation_id, set_id, &f, &spec, Some(rule), None).await?;
                 let repeat = match (control.run_id.is_some() && candidate.run_id.is_some(), control.passed, candidate.passed) {
-                    (true, true, false) => Some(self.run_one_eval(automation_id, set_id, &f, &spec, Some(rule)).await?),
-                    (true, false, true) => Some(self.run_one_eval(automation_id, set_id, &f, &spec, None).await?),
+                    (true, true, false) => Some(self.run_one_eval(automation_id, set_id, &f, &spec, Some(rule), None).await?),
+                    (true, false, true) => Some(self.run_one_eval(automation_id, set_id, &f, &spec, None, None).await?),
                     _ => None,
                 };
                 let verdict = core::verdict(&control, &candidate, repeat.as_ref());
@@ -749,7 +757,7 @@ impl Engine {
     }
 }
 
-fn cost(results: &[EvalResult]) -> Option<f64> {
+pub(crate) fn cost(results: &[EvalResult]) -> Option<f64> {
     let costs: Vec<f64> = results.iter().filter_map(|r| r.observed.cost_usd).collect();
     (!costs.is_empty()).then(|| costs.iter().sum())
 }

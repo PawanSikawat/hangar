@@ -48,12 +48,18 @@ pub struct SuggestionDetail {
     view: SuggestionView,
     evidence_runs: Vec<EvidenceRun>,
     evidence_cases: Vec<EvidenceCase>,
+    /// A model suggestion's check (#14 slice 7): each eval, both arms.
+    model_check: Option<hangar_engine::modelcheck::ModelCheckView>,
 }
 
 pub async fn get(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<SuggestionDetail> {
     let view = e.suggestion(&id).await?;
-    let (mut evidence_runs, mut evidence_cases) = (Vec::new(), Vec::new());
-    if view.suggestion.facet == hangar_core::analyse::LIFECYCLE_STALE.id {
+    let (mut evidence_runs, mut evidence_cases, mut model_check) = (Vec::new(), Vec::new(), None);
+    if view.suggestion.facet == hangar_core::analyse::EXECUTOR_MODEL.id {
+        if let Some(set) = view.suggestion.evidence.first() {
+            model_check = Some(e.model_check_view(e.store().get_eval_set(set).await?).await);
+        }
+    } else if view.suggestion.facet == hangar_core::analyse::LIFECYCLE_STALE.id {
         let clicks = e.store().too_early(&view.suggestion.automation_id, DateTime::<Utc>::UNIX_EPOCH).await?;
         for id in &view.suggestion.evidence {
             if let (Ok(c), Some(t)) = (e.store().get_case(id).await, clicks.iter().find(|t| &t.case_id == id)) {
@@ -67,7 +73,7 @@ pub async fn get(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<S
             }
         }
     }
-    Ok(Json(SuggestionDetail { view, evidence_runs, evidence_cases }))
+    Ok(Json(SuggestionDetail { view, evidence_runs, evidence_cases, model_check }))
 }
 
 #[derive(Deserialize, Default)]

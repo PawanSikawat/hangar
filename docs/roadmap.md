@@ -204,9 +204,14 @@ Landed so far:
   - The evidence is only the owner's own "Too early" click on a reminder item. It is recorded in the same transaction as the item's drop, and nothing an event or a run writes counts.
   - Three different cases at the current value, in 90 days, suggest one week more (at most 90).
   - After a review, the first design was dropped. It used "the case moved again" and auto-resolved reminders on events, which an outsider could drive.
+- **Slice 7: a cheaper model (`executor.model`, medium risk), checked by the automation's own evals.**
+  - Only `model: opus` → `sonnet`, only on the owner's click.
+  - Each eval runs on both models. The candidate arm is an ordinary eval run with `StartRun.model`.
+  - A suggestion needs 3 informative evals pass/pass, none worse or flaky, no run stopped early, every cost reported, and 20% cheaper.
+  - It is measured after the change, by model, with `model.worse` told once.
+  - After a review: fail/fail counts for nothing, haiku was dropped, there is a set marker, alternating order, a budget fit, and honest wording.
 - **Next:**
-  - models (checked by evals);
-  - knowledge sources.
+  - knowledge sources (questions runs could not answer).
 
 ### Profile: the owner's named values (#17, done)
 

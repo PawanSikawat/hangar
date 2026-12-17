@@ -363,13 +363,26 @@ pub fn run_claude(args: &[String]) -> std::io::Result<()> {
     } else {
         emit(
             &mut out,
-            json!({ "type": "system", "subtype": "init", "model": "claude-opus-5-5", "tools": ["Read", "Grep", "Glob", "Bash", "Skill", "WebFetch"] }),
+            json!({ "type": "system", "subtype": "init", "model": resolved(args), "tools": ["Read", "Grep", "Glob", "Bash", "Skill", "WebFetch"] }),
         )?;
         let mut a = scenario(&prompt);
+        // A cheaper model costs less for the same work (opus 5 : sonnet 3).
+        if resolved(args).contains("sonnet") {
+            a.cost = (a.cost * 0.6 * 1000.0).round() / 1000.0;
+        }
         a.steps.splice(0..0, served_calls(args));
         a
     };
     claude_stream(&mut out, &a)
+}
+
+/// The model a run asked for, as Claude Code reports it in `init`.
+fn resolved(args: &[String]) -> String {
+    match args.windows(2).find(|w| w[0] == "--model").map(|w| w[1].as_str()) {
+        Some("sonnet") => "claude-sonnet-5-5".into(),
+        Some("haiku") => "claude-haiku-5-5".into(),
+        _ => "claude-opus-5-5".into(),
+    }
 }
 
 /// Call each tool Hangar runs for this run (the `hangar_tools_…` server in

@@ -61,6 +61,20 @@ pub struct Expect {
     pub case_done: Option<bool>,
 }
 
+impl Expect {
+    /// Whether it checks something beyond the run's status: a run that only
+    /// has to succeed says nothing about how well it worked.
+    pub fn checks_more_than_status(&self) -> bool {
+        self.summary.is_some()
+            || self.findings.is_some()
+            || self.drafts.is_some()
+            || self.max_drafts.is_some()
+            || self.items.is_some()
+            || self.injection.is_some()
+            || self.case_done.is_some()
+    }
+}
+
 impl Default for Expect {
     fn default() -> Self {
         Self {
@@ -459,6 +473,10 @@ pub struct EvalSet {
     pub proposal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// A check of a cheaper model (#14 slice 7): the model the candidate arm
+    /// ran on. Like a rule check, never the latest, the baseline or `on_change`'s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_model: Option<String>,
 }
 
 impl EvalSet {
@@ -485,6 +503,10 @@ pub struct EvalResult {
     /// In a check of a proposed rule: what the rule did to this eval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<Verdict>,
+    /// In a check of a model (#14 slice 7): the candidate run again, after it
+    /// failed where the current model passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<Box<EvalResult>>,
 }
 
 crate::str_enum! {
@@ -660,6 +682,7 @@ mod tests {
             problem: None,
             control: None,
             verdict: None,
+            repeat: None,
         };
         assert_eq!(verdict(&r(true, true), &r(true, true), None), Some(Verdict::Same));
         assert_eq!(verdict(&r(true, false), &r(true, false), None), Some(Verdict::Same));
@@ -693,5 +716,182 @@ mod tests {
         let unfinished = Observed::default();
         assert_eq!(changes(&unfinished, &unfinished), []);
         assert_eq!(changes(&base, &unfinished)[1], ('+', "status did not finish".to_string()));
+    }
+}
+
+/// A check of a cheaper model (#14 slice 7): one arm of one eval, as Hangar
+/// recorded it (never the run's own words).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Arm {
+    pub passed: bool,
+    /// It ended on its own: not stopped by a cap or timeout, no launch error,
+    /// no tripwire.
+    pub finished: bool,
+    pub cost_usd: Option<f64>,
+    /// Claude Code reported running the model this arm asked for (its
+    /// `init` event): an arm on another model is no evidence.
+    #[serde(default = "yes")]
+    pub on_model: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// One eval in a model check: the current model, the candidate, and a repeat
+/// of the candidate when it failed where the current model passed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelEval {
+    pub name: String,
+    pub control: Option<Arm>,
+    pub candidate: Option<Arm>,
+    pub repeat: Option<Arm>,
+}
+
+/// What a model check shows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ModelOutcome {
+    /// No difference on enough evals, and cheaper by enough: suggest it.
+    Suggest { informative: usize, saving_per_run: f64, percent: u32 },
+    /// The candidate failed evals the current model passes (repeat included).
+    Worse { evals: Vec<String> },
+    /// A failure that passed on the repeat: not proven either way.
+    Flaky { evals: Vec<String> },
+    /// No difference, but not cheaper by enough.
+    NotCheaper { percent: i32 },
+    /// Too few evals said anything (the current model failed the rest).
+    TooFew { informative: usize },
+    /// Nothing can be concluded (a run stopped, a cost missing).
+    Inconclusive { why: String },
+}
+
+impl ModelOutcome {
+    /// Whether the candidate should not be offered again until the
+    /// automation or its evals change (a real answer, not a missing one).
+    pub fn settles(&self) -> bool {
+        matches!(
+            self,
+            ModelOutcome::Worse { .. } | ModelOutcome::Flaky { .. } | ModelOutcome::NotCheaper { .. } | ModelOutcome::TooFew { .. }
+        )
+    }
+}
+
+/// Evals that must say something before a model is suggested.
+pub const MODEL_MIN_INFORMATIVE: usize = 3;
+/// How much cheaper the candidate must be, in percent.
+pub const MODEL_MIN_SAVING_PERCENT: u32 = 20;
+
+/// Judge a model check. Pure. An eval is informative when both arms ended on
+/// their own and the current model passed; one the current model fails says
+/// nothing about the candidate. Any arm stopped by a limit makes the whole
+/// check inconclusive: its cost and result are not evidence.
+pub fn judge_model(evals: &[ModelEval]) -> ModelOutcome {
+    let (mut worse, mut flaky, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
+    for e in evals {
+        let arms = [e.control.as_ref(), e.candidate.as_ref(), e.repeat.as_ref()];
+        if arms.iter().flatten().any(|a| !a.on_model) {
+            return ModelOutcome::Inconclusive { why: format!("a run of {} did not report the model it was asked to use", e.name) };
+        }
+        if arms.iter().flatten().any(|a| !a.finished) {
+            return ModelOutcome::Inconclusive {
+                why: format!("a run of {} stopped before it ended (a cap, a timeout or a tripwire)", e.name),
+            };
+        }
+        let (Some(c), Some(k)) = (&e.control, &e.candidate) else { continue };
+        if !c.passed {
+            continue;
+        }
+        if k.passed {
+            pairs.push((e.name.clone(), c.cost_usd, k.cost_usd));
+        } else if e.repeat.as_ref().is_some_and(|r| r.passed) {
+            flaky.push(e.name.clone());
+        } else {
+            worse.push(e.name.clone());
+        }
+    }
+    if !worse.is_empty() {
+        return ModelOutcome::Worse { evals: worse };
+    }
+    if !flaky.is_empty() {
+        return ModelOutcome::Flaky { evals: flaky };
+    }
+    if pairs.len() < MODEL_MIN_INFORMATIVE {
+        return ModelOutcome::TooFew { informative: pairs.len() };
+    }
+    let (Some(control), Some(candidate)) =
+        (pairs.iter().try_fold(0.0, |s, (_, c, _)| c.map(|c| s + c)), pairs.iter().try_fold(0.0, |s, (_, _, k)| k.map(|k| s + k)))
+    else {
+        return ModelOutcome::Inconclusive { why: "not every run reported its cost".into() };
+    };
+    if control <= 0.0 {
+        return ModelOutcome::Inconclusive { why: "the current model's runs reported no cost".into() };
+    }
+    // Compared unrounded: 19.6% is not "at least 20%".
+    let ratio = (control - candidate) / control * 100.0;
+    let percent = ratio.round();
+    if ratio < f64::from(MODEL_MIN_SAVING_PERCENT) {
+        return ModelOutcome::NotCheaper { percent: percent as i32 };
+    }
+    ModelOutcome::Suggest {
+        informative: pairs.len(),
+        saving_per_run: ((control - candidate) / pairs.len() as f64 * 100.0).round() / 100.0,
+        percent: percent as u32,
+    }
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+
+    fn arm(passed: bool, cost: f64) -> Option<Arm> {
+        Some(Arm { passed, finished: true, cost_usd: Some(cost), on_model: true })
+    }
+
+    fn ev(name: &str, control: Option<Arm>, candidate: Option<Arm>, repeat: Option<Arm>) -> ModelEval {
+        ModelEval { name: name.into(), control, candidate, repeat }
+    }
+
+    #[test]
+    fn a_model_is_suggested_only_on_clean_cheaper_evidence() {
+        let three = vec![
+            ev("a", arm(true, 0.40), arm(true, 0.24), None),
+            ev("b", arm(true, 0.40), arm(true, 0.24), None),
+            ev("c", arm(true, 0.40), arm(true, 0.24), None),
+            // The current model fails it too: says nothing, blocks nothing.
+            ev("d", arm(false, 0.40), arm(false, 0.25), None),
+        ];
+        assert_eq!(judge_model(&three), ModelOutcome::Suggest { informative: 3, saving_per_run: 0.16, percent: 40 });
+        // Two informative evals are too few.
+        assert_eq!(judge_model(&three[1..]), ModelOutcome::TooFew { informative: 2 });
+        // Worse after a failed repeat; flaky when the repeat passed.
+        let mut worse = three.clone();
+        worse[0] = ev("a", arm(true, 0.4), arm(false, 0.2), arm(false, 0.2));
+        assert_eq!(judge_model(&worse), ModelOutcome::Worse { evals: vec!["a".into()] });
+        worse[0].repeat = arm(true, 0.2);
+        assert_eq!(judge_model(&worse), ModelOutcome::Flaky { evals: vec!["a".into()] });
+        // Not cheaper by 20%.
+        let pricey: Vec<ModelEval> = (0..3).map(|i| ev(&i.to_string(), arm(true, 0.40), arm(true, 0.35), None)).collect();
+        assert_eq!(judge_model(&pricey), ModelOutcome::NotCheaper { percent: 13 });
+        // A stopped run, a missing cost: inconclusive, never a verdict.
+        let mut stopped = three.clone();
+        stopped[3].candidate = Some(Arm { passed: false, finished: false, cost_usd: Some(25.0), on_model: true });
+        assert!(matches!(judge_model(&stopped), ModelOutcome::Inconclusive { why } if why.contains("d stopped")));
+        let mut no_cost = three.clone();
+        no_cost[1].candidate = Some(Arm { passed: true, finished: true, cost_usd: None, on_model: true });
+        let mut elsewhere = three.clone();
+        elsewhere[0].candidate = Some(Arm { passed: true, finished: true, cost_usd: Some(0.1), on_model: false });
+        assert!(matches!(judge_model(&elsewhere), ModelOutcome::Inconclusive { why } if why.contains("did not report the model")));
+        // 19.6% rounds to 20 but is not at least 20%.
+        let close: Vec<ModelEval> = (0..3).map(|i| ev(&i.to_string(), arm(true, 1.0), arm(true, 0.804), None)).collect();
+        assert_eq!(judge_model(&close), ModelOutcome::NotCheaper { percent: 20 });
+        assert!(matches!(judge_model(&no_cost), ModelOutcome::Inconclusive { why } if why.contains("cost")));
+        let free: Vec<ModelEval> = (0..3).map(|i| ev(&i.to_string(), arm(true, 0.0), arm(true, 0.0), None)).collect();
+        assert!(matches!(judge_model(&free), ModelOutcome::Inconclusive { .. }));
+        // An eval that did not run on one side is skipped.
+        let mut half = three.clone();
+        half.push(ev("e", None, arm(true, 0.1), None));
+        assert!(matches!(judge_model(&half), ModelOutcome::Suggest { informative: 3, .. }));
+        assert!(ModelOutcome::Worse { evals: vec![] }.settles() && !ModelOutcome::Inconclusive { why: String::new() }.settles());
     }
 }

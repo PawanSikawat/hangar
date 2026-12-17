@@ -22,11 +22,11 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Duration, Local, Utc};
-use hangar_core::analyse::{LIFECYCLE_STALE, TRIGGER_SCHEDULE};
+use hangar_core::analyse::{EXECUTOR_MODEL, LIFECYCLE_STALE, TRIGGER_SCHEDULE};
 use hangar_core::enums::RunStatus;
 use hangar_core::layout;
 use hangar_core::model::new_id;
-use hangar_core::spec::automation::{AutomationSpec, LifecycleSpec, TriggerSpec};
+use hangar_core::spec::automation::{AutomationSpec, ExecutorSpec, LifecycleSpec, TriggerSpec};
 use hangar_core::tag_edit::{line_diff, set_entry_key};
 use hangar_core::tune::{self as core, Suggestion, SuggestionStatus, TooEarly};
 use hangar_store::RunYield;
@@ -97,6 +97,8 @@ pub struct SuggestionView {
     pub per_day: [f64; 2],
     /// Since it was applied (applied ones only).
     pub measure: Option<TuneMeasure>,
+    /// For a model change (#14 slice 7), since it was applied.
+    pub model_measure: Option<crate::modelcheck::ModelMeasure>,
 }
 
 /// What Change would write (a dry run), and what it wrote.
@@ -151,19 +153,55 @@ fn rewrite_stale(text: &str, from: &str, to: &str, rel: &str) -> Result<String> 
     set_entry_key(text, "lifecycle", "stale_after_days", to).map_err(|e| EngineError::Invalid(format!("{rel}: {e}")))
 }
 
+/// The Claude Code model a file's text names in `executor:`.
+fn model_in(text: &str) -> Option<String> {
+    match hangar_core::yaml::from_str::<AutomationSpec>(text).ok()?.executor {
+        Some(ExecutorSpec::Claude { model, .. }) => model,
+        _ => None,
+    }
+}
+
+/// `model` inside `executor:` set to `to`, refused unless the file holds `from`.
+fn rewrite_model(text: &str, from: &str, to: &str, rel: &str) -> Result<String> {
+    match model_in(text) {
+        Some(m) if m == from => {}
+        Some(m) => return Err(EngineError::Conflict(format!("{rel} names model {m} now, not {from}, so nothing was changed"))),
+        None => return Err(EngineError::Conflict(format!("{rel} no longer names a Claude Code model, so nothing was changed"))),
+    }
+    set_entry_key(text, "executor", "model", to).map_err(|e| EngineError::Invalid(format!("{rel}: {e}")))
+}
+
 /// A suggestion's facet rewritten in a file's text (`from` → `to`).
 fn rewrite_facet(facet: &str, text: &str, from: &str, to: &str, rel: &str) -> Result<String> {
-    if facet == LIFECYCLE_STALE.id { rewrite_stale(text, from, to, rel) } else { rewrite(text, from, to, rel) }
+    if facet == LIFECYCLE_STALE.id {
+        rewrite_stale(text, from, to, rel)
+    } else if facet == EXECUTOR_MODEL.id {
+        rewrite_model(text, from, to, rel)
+    } else {
+        rewrite(text, from, to, rel)
+    }
 }
 
 /// The facet's value a file's text holds.
 fn value_in(facet: &str, text: &str) -> Option<String> {
-    if facet == LIFECYCLE_STALE.id { stale_in(text).map(|d| d.to_string()) } else { cron_in(text) }
+    if facet == LIFECYCLE_STALE.id {
+        stale_in(text).map(|d| d.to_string())
+    } else if facet == EXECUTOR_MODEL.id {
+        model_in(text)
+    } else {
+        cron_in(text)
+    }
 }
 
-/// A value in words: a schedule, or a reminder.
+/// A value in words: a schedule, a reminder or a model.
 fn words(facet: &str, value: &str) -> String {
-    if facet == LIFECYCLE_STALE.id { format!("after {value} days") } else { core::describe_cron(value) }
+    if facet == LIFECYCLE_STALE.id {
+        format!("after {value} days")
+    } else if facet == EXECUTOR_MODEL.id {
+        value.to_string()
+    } else {
+        core::describe_cron(value)
+    }
 }
 
 /// Runs a day on a cron over the next week, in local time.
@@ -436,7 +474,10 @@ impl Engine {
             }
             _ => None,
         };
+        let model_measure =
+            if s.facet == EXECUTOR_MODEL.id && s.status == SuggestionStatus::Applied { self.model_measure(&s).await } else { None };
         Ok(SuggestionView {
+            model_measure,
             name: a.map_or_else(|| s.automation_id.clone(), |a| a.spec.name.clone()),
             file: a.map(|a| self.layout().relative(&a.dir.join(layout::AUTOMATION_FILE))).unwrap_or_default(),
             from_words: words(&s.facet, &s.from),
@@ -451,6 +492,27 @@ impl Engine {
     async fn no_longer(&self, s: &Suggestion) -> Option<String> {
         let reg = self.registry();
         let Some(a) = reg.automations.get(&s.automation_id) else { return Some("the automation is gone".into()) };
+        if s.facet == EXECUTOR_MODEL.id {
+            let model = match &a.spec.executor {
+                Some(ExecutorSpec::Claude { model, .. }) => model.clone(),
+                _ => None,
+            };
+            if model.as_deref() != Some(s.from.as_str()) {
+                return Some(format!("its model is {} now", model.unwrap_or_else(|| "not named".into())));
+            }
+            // Fail closed: what cannot be checked again is no longer suggested.
+            match self.inner.store.trigger_state(&s.automation_id).await {
+                Ok(t) if t.tripped_by.is_some() => return Some("it is held after a possible prompt injection".into()),
+                Ok(_) => {}
+                Err(e) => return Some(format!("it could not be checked again ({e})")),
+            }
+            let Some(set_id) = s.evidence.first() else { return Some("its check is no longer kept".into()) };
+            let (set, now) = match (self.inner.store.get_eval_set(set_id).await, self.model_print(&s.automation_id).await) {
+                (Ok(set), Ok(now)) => (set, now),
+                _ => return Some("its check is no longer kept".into()),
+            };
+            return (set.fingerprint != now).then(|| "the automation or its evals changed since the check".into());
+        }
         if s.facet == LIFECYCLE_STALE.id {
             let days = match &a.spec.lifecycle {
                 Some(LifecycleSpec::Case(l)) => l.stale_after_days,
@@ -500,7 +562,13 @@ impl Engine {
             return Err(EngineError::Conflict("this suggestion was just decided".into()));
         }
         let (from, to, facet) = (s.from.clone(), s.to.clone(), s.facet.clone());
-        let what = if facet == LIFECYCLE_STALE.id { "this reminder" } else { "this schedule" };
+        let what = if facet == LIFECYCLE_STALE.id {
+            "this reminder"
+        } else if facet == EXECUTOR_MODEL.id {
+            "this model"
+        } else {
+            "this schedule"
+        };
         let written = self.edit_definition(&path, |t| rewrite_facet(&facet, t, &from, &to, &rel), what).await;
         if let Err(e) = written {
             self.inner.store.transition_suggestion(id, SuggestionStatus::Applying, SuggestionStatus::Pending, Some(e.to_string())).await?;
@@ -539,7 +607,13 @@ impl Engine {
         }
         let path = self.automation_file(&s.automation_id)?;
         let rel = self.layout().relative(&path);
-        let what = if s.facet == LIFECYCLE_STALE.id { "the old reminder" } else { "the old schedule" };
+        let what = if s.facet == LIFECYCLE_STALE.id {
+            "the old reminder"
+        } else if s.facet == EXECUTOR_MODEL.id {
+            "the old model"
+        } else {
+            "the old schedule"
+        };
         self.edit_definition(&path, |t| rewrite_facet(&s.facet, t, &s.to, &s.from, &rel), what).await?;
         if !self
             .inner

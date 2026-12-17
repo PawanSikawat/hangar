@@ -1077,3 +1077,19 @@ async fn too_early_on_a_case_reminder_through_the_api() {
     assert_eq!(detail["evidence_runs"].as_array().map(Vec::len), Some(0));
     assert_eq!(a.send("POST", "/api/items/nope/too-early", None).await.0, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn the_model_check_through_the_api() {
+    let a = app();
+    // `vote` names no model: no offer, and a check is refused.
+    let v = a.get("/api/automations/vote/model").await;
+    assert_eq!((v["offer"].clone(), v["why_not"].clone(), v["latest"].clone()), (Value::Null, Value::Null, Value::Null), "{v}");
+    assert_eq!(a.send("POST", "/api/automations/vote/model/check", None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // On opus with too few evals: why not, and the check refused as a conflict.
+    write(a._home.path(), "automations/vote/automation.yaml", "name: Vote\nexecutor: { type: claude, model: opus }\n");
+    a.engine.reload();
+    let v = a.get("/api/automations/vote/model").await;
+    assert!(v["why_not"].as_str().is_some_and(|w| w.contains("at least 3 evals")), "{v}");
+    assert_eq!(a.send("POST", "/api/automations/vote/model/check", None).await.0, StatusCode::CONFLICT);
+    assert_eq!(a.send("GET", "/api/automations/nope/model", None).await.0, StatusCode::NOT_FOUND);
+}

@@ -42,6 +42,8 @@ const FILES: &[(&str, &str)] = demo_files![
     "automations/release-vote/automation.yaml",
     "automations/release-vote/evals/bad-signature.yaml",
     "automations/release-vote/evals/clean-rc.yaml",
+    "automations/release-vote/evals/client-rc.yaml",
+    "automations/release-vote/evals/ctl-rc.yaml",
     "automations/release-vote/guidelines/vote-format.md",
     "automations/release-vote/skills/provider-checks/SKILL.md",
     "automations/pr-digest/automation.yaml",
@@ -108,7 +110,7 @@ pub fn write_home(dir: &Path, exe: &Path, listen: SocketAddr) -> Result<()> {
         dir,
         "hangar.yaml",
         &format!(
-            "# A demo home made by `hangar test`. Its `claude` and `codex` are fakes that answer offline.\nlisten: {listen}\nmax_concurrent_runs: 3\ndefault_agent: claude\nagents:\n  claude: {{ binary: {}, model: sonnet, effort: medium }}\n  codex: {{ binary: {}, model: gpt-6.2-sol, effort: medium }}\n  antigravity: {{ binary: {} }}\ntriage_model: haiku\nnotifications: false\ntick_secs: 2\nbudget: {{ monthly_usd: 100, per_run_usd: 5 }}\n",
+            "# A demo home made by `hangar test`. Its `claude` and `codex` are fakes that answer offline.\nlisten: {listen}\nmax_concurrent_runs: 3\ndefault_agent: claude\nagents:\n  claude: {{ binary: {}, model: sonnet, effort: medium }}\n  codex: {{ binary: {}, model: gpt-6.2-sol, effort: medium }}\n  antigravity: {{ binary: {} }}\ntriage_model: haiku\nnotifications: false\ntick_secs: 2\nbudget: {{ monthly_usd: 300, per_run_usd: 5 }}\n",
             bin.join("claude").display(),
             bin.join("codex").display(),
             bin.join("agy-not-installed").display()

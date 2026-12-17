@@ -305,6 +305,10 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX reminder_feedback_automation ON reminder_feedback (automation_id, at);
     "#,
+    // 20: a check of a cheaper model with the automation's evals (#14 slice 7)
+    r#"
+    ALTER TABLE eval_sets ADD COLUMN candidate_model TEXT;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

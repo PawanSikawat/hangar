@@ -287,6 +287,31 @@ What counts:
 
 The step is always one week, never above 90 days and never shorter. Change, Keep as is, Undo and staleness work as for a schedule, and only `stale_after_days` inside `lifecycle:` changes. The confirm says plainly that the safety net gets quieter.
 
+### A cheaper model, checked by its evals
+
+A Claude Code automation whose file says exactly `model: opus` in `executor:` can be checked on sonnet with its own evals. Nothing runs until you click.
+
+**When it is offered** (on the automation's Learning card, "A cheaper model"):
+- it has at least 3 evals that check more than the run's status;
+- it is not held, no check runs, and sonnet was not kept as is or undone;
+- the bound fits what is left of this month under the automation's and the home's caps.
+
+The full ids, `opus[1m]`, other tools and the home's default model are not offered.
+
+**What the check does:** each eval runs on opus and on sonnet, the order alternating. A sonnet run that fails where opus passed runs once more. The sonnet arm is an ordinary eval run with `model: sonnet` (as Run with does). It counts against the month like any eval, and the confirm shows the bound first (evals × 3 runs × the per-run cap). The set is never the evals' latest set, baseline or on-change set.
+
+**What counts:** Hangar's own checks decide, never what a run says.
+- An eval that fails on opus says nothing about sonnet: it is shown, never counted.
+- Sonnet is suggested only when:
+  - at least 3 evals pass on both;
+  - none passes on opus and fails on sonnet (twice), and none is flaky;
+  - every run reported its cost;
+  - sonnet cost at least 20% less on them.
+- A run stopped by a cap, a timeout or a tripwire makes the check inconclusive. You can check again.
+- Worse, flaky, not cheaper or too few evals: opus is kept, and sonnet is not offered again until the automation or its evals change.
+
+**The suggestion** (Inbox and Learning card) shows each eval with both models' results, costs and resolved model (`claude-sonnet-5-5`). Change, Keep as is and Undo work as for a schedule, and only `model` inside `executor:` changes: effort and the cap stay. Sonnet is an alias, so it follows Anthropic's current Sonnet. After a change, the Learning card shows runs and cost per run since, and your drafts approved as written before and after (five each side). If clearly fewer are approved as written, Hangar tells you once; Undo stays yours. Evals only cover what they check, and the measure takes weeks to mean much.
+
 ### Evals: test an automation before a change goes live
 
 An eval is an event or inputs you write, with what the result must contain. Hangar runs it as a real run, on the automation's real AI tool and under its own confinement, and judges the result itself. A change to a skill, a guideline, the model or the tool's version is tested before it handles real work.

@@ -111,6 +111,8 @@ pub fn routes() -> Router<Engine> {
         .route("/automations/{id}/spend", get(automations::spend))
         .route("/automations/{id}/evals", get(automations::evals))
         .route("/automations/{id}/evals/run", post(automations::run_evals))
+        .route("/automations/{id}/model", get(automations::model))
+        .route("/automations/{id}/model/check", post(automations::check_model))
         .route("/eval-sets/{set}/accept", post(automations::accept_evals))
         .route("/automations/{id}/learn", post(proposals::learn))
         .route("/drafts", get(drafts::list))

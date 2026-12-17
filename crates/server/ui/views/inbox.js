@@ -8,7 +8,7 @@ import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys } from "../p
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { copyText } from "../utils.js";
-import { changeSetting, keepSetting, isReminder } from "../suggest.js";
+import { changeSetting, keepSetting, isReminder, isModel } from "../suggest.js";
 
 /** The action's contract, each rule ticked against the draft's text (Hangar checks it, not the agent). */
 const contractCard = (d) => {
@@ -120,9 +120,9 @@ export async function renderInbox(host, params) {
       { on: x.id === p.id, id: x.id },
     )), ...suggestions.map((x) => row(
       runRing("queued"),
-      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">${isReminder(x) ? `Remind later about ${x.name} cases` : `Run ${x.automation_id} less often`}</a>`,
+      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">${isReminder(x) ? `Remind later about ${x.name} cases` : isModel(x) ? `Use ${x.to} for ${x.name}` : `Run ${x.automation_id} less often`}</a>`,
       ago(x.created_at),
-      meta([html`<span class="info">suggested setting</span>`, isReminder(x) ? `from your Too early on ${x.days} cases` : `from ${x.runs} of its runs`]),
+      meta([html`<span class="info">suggested setting</span>`, isReminder(x) ? `from your Too early on ${x.days} cases` : isModel(x) ? `from ${x.runs} of its evals` : `from ${x.runs} of its runs`]),
       { on: x.id === p.id, id: x.id },
     )), ...drafts.map((d) => row(
       runRing(RING[d.status] || "cancelled"),
@@ -231,9 +231,37 @@ export async function renderInbox(host, params) {
     detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };
   }
 
+  /** A suggested setting (#14 slice 7): a cheaper model, from a check of the automation's evals. */
+  function renderModel(x) {
+    shown = x;
+    setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, `Use ${x.to} for ${x.name}`]);
+    const pending = x.status === "pending";
+    const evals = x.model_check?.evals || [];
+    const arm = (a) => (a ? html`${a.passed ? html`<span class="ok">passed</span>` : html`<span class="bad">failed</span>`}${a.cost_usd != null ? ` · $${a.cost_usd.toFixed(2)}` : ""}<div class="sub2">${a.resolved || ""}</div>` : html`<span class="muted">not run</span>`);
+    detail.innerHTML = v(html`
+      ${dhead(html`${pill(pending ? "suggested setting" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : "")}<span class="muted">from its evals · medium risk</span>`,
+        pending ? html`${btn("Keep as is", { icon: "x", data: { keep: "1" }, kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", data: { change: "1" }, kbd: "a" })}` : "",
+        { href: hashFor("#/inbox", p.query), label: "Inbox" })}
+      ${head(`Use ${x.to} for ${x.name}`, [lnk(x.automation_id, `#/automations/${x.automation_id}`), `no difference found in ${x.runs} checks`, html`checked ${ago(x.created_at, " ago")}, at your request`])}
+      ${x.status === "applied" ? alert(`Changed: it now uses ${x.to}.`, html`Undo it from ${lnk("the automation's Learning card", `#/automations/${x.automation_id}`)} while the file still says ${x.to}.`, "ok") : ""}
+      ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
+      ${x.status === "dismissed" ? alert("Kept as is.", `Hangar will not offer ${x.to} for ${x.name} again.`) : ""}
+      ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${x.file}</span>`,
+        body: html`<div class="pad"><div class="mono ev-diff"><div class="del">&minus; model: ${x.from}</div><div class="add">+ model: ${x.to}</div></div></div>`,
+        note: html`Only <span class="mono">model</span> inside <span class="mono">executor:</span> changes; effort and the cap stay.` })}
+      ${alert("Why:", `Each eval ran on ${x.from} and on ${x.to}. On the ${x.runs} that pass on ${x.from}, ${x.to} passed too, at about $${(x.cost_usd || 0).toFixed(2)} less a run (an estimate).`)}
+      ${alert("What evals cannot see:", `Only what they check: tone, and kinds of input they do not include, are not covered. ${x.to} is an alias: it follows Anthropic's current model of that name. After a change the Learning card compares your approvals before and after; that takes weeks to mean much.`, "warn")}
+      ${card({ icon: "flask", title: "The evals", tag: evals.length, body: evals.length ? tbl(["Eval", x.from, x.to], evals.map((e) => [html`<b>${e.name}</b><div class="sub2">${e.checks.slice(0, 3).join(" · ")}</div>`, arm(e.control), arm(e.candidate)])) : html`<div class="empty-line">The check is no longer kept.</div>`,
+        note: "Hangar's own checks decide, never what a run says. An eval that fails on the current model too, or a run stopped by a limit, is not evidence." })}`);
+    if (!pending) return;
+    detail.querySelector("[data-change]").onclick = async () => { if (await changeSetting(x)) next(x.id); };
+    detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };
+  }
+
   /** A suggested setting (#14 slice 5): a slower schedule, from the automation's own runs. */
   function renderSuggestion(x) {
     if (isReminder(x)) return renderReminder(x);
+    if (isModel(x)) return renderModel(x);
     shown = x;
     setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, `Run ${x.automation_id} less often`]);
     const pending = x.status === "pending";

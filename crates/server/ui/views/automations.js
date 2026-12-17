@@ -8,7 +8,7 @@ import {
 } from "../components.js";
 import { descLine } from "../describe.js";
 import { applyGrant } from "../grants.js";
-import { changeSetting, keepSetting, undoSetting, isReminder } from "../suggest.js";
+import { changeSetting, keepSetting, undoSetting, isReminder, isModel } from "../suggest.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, setQuery } from "../page.js";
 import { put } from "../api.js";
 import { onChange } from "../live.js";
@@ -144,20 +144,62 @@ function learningCard(l) {
   });
 }
 
+/** #14 slice 7: a cheaper model, checked by the automation's own evals. */
+const OUTCOME = {
+  suggest: (o) => html`<b>No difference found in ${o.informative} checks.</b> Sonnet cost ${o.percent}% less on them: about $${o.saving_per_run.toFixed(2)} a run (an estimate). It is suggested below.`,
+  worse: (o) => alert("Keep opus.", `Sonnet failed ${o.evals.join(", ")}, which opus passes (and again on the repeat). It is not offered again until this automation or its evals change.`, "warn"),
+  flaky: (o) => alert("Not proven.", `${o.evals.join(", ")} failed on sonnet, then passed: the check cannot tell. It is not offered again until this automation or its evals change.`, "warn"),
+  not_cheaper: (o) => alert("Keep opus.", `No difference found, but sonnet cost only ${o.percent}% less: Hangar suggests it only from 20%.`, "info"),
+  too_few: (o) => alert("Not enough evidence.", `Only ${o.informative} evals pass on opus; it takes 3. Fix or add evals, then check again.`, "info"),
+  inconclusive: (o) => alert("Could not check.", `${o.why[0].toUpperCase()}${o.why.slice(1)}. Nothing changed; you can check again.`, "warn"),
+};
+function armCell(a) {
+  if (!a) return html`<span class="muted">not run</span>`;
+  return html`${a.passed ? html`<span class="ok">passed</span>` : html`<span class="bad">failed</span>`}${a.cost_usd != null ? ` · $${a.cost_usd.toFixed(2)}` : ""}${a.finished ? "" : html` · <span class="warn">stopped</span>`}<div class="sub2">${a.resolved || ""}</div>`;
+}
+function modelCard(m) {
+  if (!m.offer && !m.why_not && !m.latest) return "";
+  const l = m.latest;
+  const running = l && l.set.status === "running";
+  const rows = l ? l.evals.map((e) => [html`<b>${e.name}</b><div class="sub2">${e.checks.slice(0, 3).join(" · ")}</div>`, armCell(e.control), html`${armCell(e.candidate)}${e.repeat ? html`<div class="sub2">repeat: ${e.repeat.passed ? "passed" : "failed"}</div>` : ""}`]) : [];
+  const offer = m.offer ? html`<div class="pad">Check whether <b>${m.offer.to}</b> does as well as <b>${m.offer.from}</b> on its ${m.offer.evals} evals. Hangar suggests ${m.offer.to} only if no eval that passes on ${m.offer.from} fails on it, and it costs at least 20% less.<div class="tune-btns" style="margin-top:10px">${btn(`Check ${m.offer.to}…`, { cls: "sm", icon: "flask", data: { modelcheck: "1" } })}</div></div>` : "";
+  const why = !m.offer && m.why_not && !running ? html`<div class="pad muted">Not offered: ${m.why_not}.</div>` : "";
+  return card({ icon: "sparkle", title: "A cheaper model", id: "model-card", aside: running ? `checking ${l.set.candidate_model}: ${l.set.results.length} of ${l.total} evals` : "checked by its evals, only when you ask",
+    body: html`${l ? tbl(["Eval", "Current model", "Candidate"], rows) : ""}${l?.outcome ? html`<div class="pad">${OUTCOME[l.outcome.kind](l.outcome)}</div>` : ""}${offer}${why}`,
+    note: html`Only <span class="mono">model</span> inside <span class="mono">executor:</span> changes, when you click Change. Sonnet is an alias: it follows Anthropic's current Sonnet. Evals cover what they check: tone and kinds of input they do not include are not covered.` });
+}
+async function checkModel(a, offer) {
+  const d = await dialog(`Check ${offer.to} for ${a.name}?`, html`<div>Each of its ${offer.evals} evals runs on ${offer.from} and on ${offer.to}, and a failing ${offer.to} run once more: <b>at most ${offer.runs} runs, about $${offer.bound_usd.toFixed(2)}</b> at its per-run cap, counted against this month. Real eval runs usually cost far less. Claude Code checks a cap between turns, so a run can go a little past it.</div><ul class="plain"><li>Nothing is sent, and no draft, item or case is made.</li><li>${offer.to} is suggested only if it is no worse on any eval that passes on ${offer.from}, and at least 20% cheaper.</li></ul>`,
+    html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Check", { kind: "primary", icon: "flask", data: { act: "yes" } })}`, { icon: "flask" });
+  if (d?.act !== "yes") return false;
+  try { await post(`/automations/${a.id}/model/check`); toast(`Checking ${offer.to} with its evals`, "info"); return true; } catch (e) { toast(e.message, "bad"); return false; }
+}
+
+/** An applied model change, since: decisions and cost per run. */
+function modelSince(x, when) {
+  const m = x.model_measure;
+  if (!m) return `applied ${when}`;
+  const ap = m.approvals;
+  const cost = m.cost_after != null ? ` · $${m.cost_after.toFixed(2)} a run${m.cost_before != null ? ` (was $${m.cost_before.toFixed(2)})` : ""}` : "";
+  const worse = ap.outcome === "worse" ? html` · <span class="bad">fewer drafts approved as written: Undo it if you agree</span>` : "";
+  return html`${m.runs} run${m.runs === 1 ? "" : "s"} since${cost} · ${ap.after.as_written} of ${ap.after.of} drafts approved as written (was ${ap.before.as_written} of ${ap.before.of})${worse} · applied ${when} · this takes weeks to mean much`;
+}
+
 /** Settings Hangar suggests from the automation's own runs (#14 slice 5). */
 function settingsCard(l) {
   const rows = l.suggestions.map((x) => {
     const rem = isReminder(x);
-    const what = rem ? `Remind about its cases ${x.to_words} instead of ${x.from_words}` : `Run it ${x.to_words} instead of ${x.from_words}`;
+    const mod = isModel(x);
+    const what = rem ? `Remind about its cases ${x.to_words} instead of ${x.from_words}` : mod ? `Use ${x.to} instead of ${x.from}` : `Run it ${x.to_words} instead of ${x.from_words}`;
     const when = ago(x.decided_at || x.created_at, " ago");
     if (x.status === "pending") {
-      const why = rem ? `you said Too early on ${x.days} cases` : `${x.runs} scheduled runs on ${x.days} days found nothing${x.cost_usd != null ? ` · $${x.cost_usd.toFixed(2)}` : ""}`;
-      const lines = rem ? [["-", `stale_after_days: ${x.from}`], ["+", `stale_after_days: ${x.to}`]] : [["-", `cron: '${x.from}'`], ["+", `cron: '${x.to}'`]];
+      const why = rem ? `you said Too early on ${x.days} cases` : mod ? `no difference found in ${x.runs} of its evals · about $${(x.cost_usd || 0).toFixed(2)} less a run` : `${x.runs} scheduled runs on ${x.days} days found nothing${x.cost_usd != null ? ` · $${x.cost_usd.toFixed(2)}` : ""}`;
+      const lines = rem ? [["-", `stale_after_days: ${x.from}`], ["+", `stale_after_days: ${x.to}`]] : mod ? [["-", `model: ${x.from}`], ["+", `model: ${x.to}`]] : [["-", `cron: '${x.from}'`], ["+", `cron: '${x.to}'`]];
       return [pill("suggested", "info"), html`${lnk(what, `#/inbox/${x.id}`)}<div class="sub2">${why} · ${when}</div>${diff(lines)}`,
         html`<div class="tune-btns">${btn("Keep as is", { cls: "sm", data: { keep: x.id } })}${btn("Change…", { cls: "sm", kind: "primary", data: { change: x.id } })}</div>`];
     }
     const sub = {
-      applied: rem ? `applied ${when}` : x.measure ? html`${pill("since", x.measure.found ? "ok" : "")} ${x.measure.runs} run${x.measure.runs === 1 ? "" : "s"}, ${x.measure.found} found something · applied ${when}` : `applied ${when}`,
+      applied: rem ? `applied ${when}` : mod ? modelSince(x, when) : x.measure ? html`${pill("since", x.measure.found ? "ok" : "")} ${x.measure.runs} run${x.measure.runs === 1 ? "" : "s"}, ${x.measure.found} found something · applied ${when}` : `applied ${when}`,
       applying: "being written",
       dismissed: `kept as is ${when}: not suggested again`,
       undone: `undone ${when}: not suggested again`,
@@ -436,10 +478,12 @@ export async function renderAutomations(host, params) {
     }
     const learnSlot = detail.querySelector("#learning-slot");
     if (learnSlot) {
-      api(`/automations/${a.id}/learning`).then((l) => {
+      api(`/automations/${a.id}/learning`).then(async (l) => {
         const scheduled = a.trigger.kind === "schedule";
         const decided = l.as_written + l.edited + l.rejected > 0 || l.proposals.length > 0;
-        learnSlot.innerHTML = v(html`${!scheduled || decided ? learningCard(l) : ""}${scheduled || l.suggestions.length ? settingsCard(l) : ""}`);
+        const m = await api(`/automations/${a.id}/model`).catch(() => null);
+        learnSlot.innerHTML = v(html`${!scheduled || decided ? learningCard(l) : ""}${m ? modelCard(m) : ""}${scheduled || l.suggestions.length ? settingsCard(l) : ""}`);
+        learnSlot.querySelector("[data-modelcheck]")?.addEventListener("click", async () => { if (await checkModel(a, m.offer)) showDetail(); });
         const byId = (id) => l.suggestions.find((x) => x.id === id);
         for (const [attr, act] of [["change", changeSetting], ["keep", keepSetting], ["undo", undoSetting]]) {
           learnSlot.querySelectorAll(`[data-${attr}]`).forEach((b) => (b.onclick = async () => { if (await act(byId(b.dataset[attr]))) showDetail(); }));

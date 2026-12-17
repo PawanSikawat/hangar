@@ -289,7 +289,7 @@ await scenario(11, "Hangar-run tools: fixed commands over MCP, typed values, sec
 
 // One demo home for S5, S6, S8 and S12 (the fake claude answers offline).
 const demoDir = fresh("demo");
-const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13, 14, 15, 16, 17, 18].includes(n));
+const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13, 14, 15, 16, 17, 18, 19].includes(n));
 const demo = needDemo && await new Server(["test", "--dir", demoDir, "--listen", `127.0.0.1:${PORT + 1}`, "--no-open"], PORT + 1).start();
 if (demo) await demo.until(async () => (await demo.get("/runs?limit=50")).every?.((r) => !["queued", "running"].includes(r.status)) ?? true, 60000, "the demo's seed runs").catch(() => {});
 
@@ -411,11 +411,11 @@ await scenario(14, "Evals and shadow mode: real runs judged, nothing acted on; a
   const s = demo;
   const before = { drafts: (await s.get("/drafts?limit=1000")).length, items: (await s.get("/items?limit=1000")).length, runs: (await s.get("/runs?limit=1000")).length };
   const view = await s.get("/automations/release-vote/evals");
-  check(view.baseline && view.latest?.results.length === 2, "the demo's first set is the baseline", JSON.stringify(view.latest?.results?.map((r) => r.name)));
+  check(view.baseline && view.latest?.results.length === 4, "the demo's first set is the baseline", JSON.stringify(view.latest?.results?.map((r) => r.name)));
   const out = cli(["eval", "release-vote"], demoDir);
   check(out.code === 1, "a failing eval exits 1", out.code);
   check(/✓ clean-rc/.test(out.out) && /✗ bad-signature/.test(out.out) && /✗ A finding with “signature”: no findings/.test(out.out), "each eval judged, with what was seen", out.out.slice(0, 800));
-  check(/connectors are read-only/.test(out.out) && /Up to|up to \$10\.00/.test(out.out), "the cost and the limits said first", out.out.slice(0, 300));
+  check(/connectors are read-only/.test(out.out) && /Up to|up to \$20\.00/.test(out.out), "the cost and the limits said first", out.out.slice(0, 300));
   const after = { drafts: (await s.get("/drafts?limit=1000")).length, items: (await s.get("/items?limit=1000")).length, runs: (await s.get("/runs?limit=1000")).length };
   check(JSON.stringify(after) === JSON.stringify(before), "no draft, item or run in the lists", JSON.stringify({ before, after }));
   const latest = (await s.get("/automations/release-vote/evals")).latest;
@@ -618,6 +618,34 @@ await scenario(18, "A later case reminder: only your own Too early on three case
   check(audit.some((a) => a.action === "reminder.too_early" && a.actor === "me") && audit.some((a) => a.action === "definition.tuned" && a.actor === "me"), "both audited as yours");
   const undo = await s.api("POST", `/suggestions/${x.id}/undo`);
   check(undo.status === 200 && readFileSync(file, "utf8") === before, "undo puts 14 back", undo.status);
+});
+
+await scenario(19, "A cheaper model: checked with the automation's evals only on your click, suggested on clean evidence, one key changed", async () => {
+  const s = demo;
+  const before = await s.get("/automations/release-vote/model");
+  check(before.offer?.from === "opus" && before.offer.to === "sonnet" && before.offer.evals === 4 && before.offer.runs === 12, "offered for the demo vote's opus, with the bound", JSON.stringify(before).slice(0, 200));
+  const started = await s.api("POST", "/automations/release-vote/model/check");
+  check(started.status === 200 && started.json.candidate_model === "sonnet", "a check of sonnet starts on the click", started.status);
+  const done = await s.until(async () => { const m = await s.get("/automations/release-vote/model"); return m.latest?.outcome && m; }, 90000, "the check's outcome");
+  check(done.latest.outcome.kind === "suggest" && done.latest.outcome.informative === 3, "no difference on the 3 evals opus passes", JSON.stringify(done.latest.outcome));
+  const bad = done.latest.evals.find((e) => e.name === "bad-signature");
+  check(bad && !bad.control.passed, "the eval opus fails too is shown, and counts for nothing", JSON.stringify(bad).slice(0, 200));
+  check(done.latest.evals.every((e) => e.candidate?.resolved === "claude-sonnet-5-5" && e.control?.resolved === "claude-opus-5-5"), "both resolved models recorded");
+  const evalsView = await s.get("/automations/release-vote/evals");
+  check(!evalsView.latest || evalsView.latest.candidate_model == null, "never the evals' latest set");
+  const x = (await s.get("/suggestions?status=pending")).find((y) => y.facet === "executor.model");
+  check(x?.from === "opus" && x.to === "sonnet" && x.cost_usd > 0, "sonnet suggested, with the saving", JSON.stringify(x).slice(0, 200));
+  const detail = await s.get(`/suggestions/${x.id}`);
+  check(detail.model_check?.evals?.length === 4, "the suggestion carries its check");
+  const file = join(demoDir, "automations/release-vote/automation.yaml");
+  const was = readFileSync(file, "utf8");
+  const dry = await s.api("POST", `/suggestions/${x.id}/apply`, { dry_run: true });
+  const ok = await s.api("POST", `/suggestions/${x.id}/apply`, { hash: dry.json.hash });
+  check(ok.status === 200 && readFileSync(file, "utf8") === was.replace("model: opus", "model: sonnet"), "only the model changed", readFileSync(file, "utf8").slice(0, 300));
+  const undo = await s.api("POST", `/suggestions/${x.id}/undo`);
+  check(undo.status === 200 && readFileSync(file, "utf8") === was, "undo puts opus back", undo.status);
+  const after = await s.get("/automations/release-vote/model");
+  check(!after.offer && /kept opus/.test(after.why_not || ""), "undone: sonnet is not offered again", JSON.stringify(after).slice(0, 200));
 });
 
 if (demo) await demo.kill();
