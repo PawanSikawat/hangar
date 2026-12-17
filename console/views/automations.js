@@ -199,6 +199,7 @@ function voteDetail(opts = {}) {
         ${fold("Runbook", "runbook.md", html`<div class="md"><h2>Before voting</h2><ul><li>Only vote on what was verified on this machine.</li><li>Binding votes are for PMC members; mine is non-binding.</li></ul></div>`, !!opts.runbook)}
         ${card({ icon: "alert", title: "When it finds something", body: tbl(["When", "Then"], [["a required check fails", "draft a -1 for approval with the failing output, and a required item"], ["a licence or NOTICE gap", "a recommended item for Claude to open a follow-up PR"], ["something only I can judge", "a required item for me, with how to check it"]]) })}
         ${opts.gaps ? gapsCard(opts.gaps) : ""}
+        ${opts.steps ? stepsCard(opts.steps) : ""}
         ${learningCard(opts.learning || "history")}
         ${evalsCard(opts.evals || "passing")}
         ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["running", "[VOTE] Release Lumen 3.2.0 from 3.2.0rc2", "event", "", "14m"], ["succeeded", "Re: [VOTE] Release Lumen Providers 2026-12-10", "follow up", "closed", "3d"], ["succeeded", "[VOTE] Release Lumen Providers 2026-12-10", "event", "closed", "4d"]]) })}
@@ -373,6 +374,17 @@ export function tuneConfirm() {
   dialog("Run Lumen CI watch hourly?", html`<div>Hangar changes one line in <span class="mono">automations/lumen-ci/automation.yaml</span>:</div>${diff([["-", "  cron: '*/30 * * * *'"], ["+", "  cron: '0 * * * *'"]])}<div class="muted">About 24 runs a day instead of 48. Undo it from the automation's Learning card.</div>`, dialogActions("Change", { icon: "check" }), { icon: "clock" });
 }
 
+/** #14 slice 12: steps you keep re-running, and a rule for one, on your click. */
+function stepsCard(mode = "hint") {
+  const notes = [["2d", "Lead with the merged PR, not the newsletter."], ["9d", "Two sentences max; the link last."], ["3w", "Say what changed for users, not the PR title."]];
+  const body = html`<div class="pad stack"><div><b>Write the note</b> <span class="muted">· you re-ran it from 3 runs in 60 days · the agent reported it failed in 1 of its last 12 runs</span></div>
+    ${tbl(["Your note", ""], notes.map(([w, n]) => [html`<span class="muted">“${n}”</span>`, `${w} ago`]))}
+    ${mode === "proposed" ? alert("Proposed: When doing “Write the note”: Lead with what changed for users, in two sentences, then the link.", html`Waiting in ${lnk("the Inbox", "#")}: Accept writes it to learned.md, as any learned rule.`, "info")
+      : html`<div class="tune-btns">${btn("Propose a rule for this step", { cls: "sm", icon: "sparkle", kind: "primary" })}</div>`}</div>`;
+  return card({ icon: "sparkle", title: "Learning", aside: "steps you keep re-running", id: "steps-card", body,
+    note: "From your own Re-run… with the step in focus and a note: 2 or more different runs in 60 days. The proposal is a learned rule for that step, written to learned.md only when you accept it; your notes are sent to the default AI tool, nothing else." });
+}
+
 /** #14 slice 11: grants its runs never used. Connector levels are suggested
  * (one value, Change / Keep as is / Undo); programs are only noted. */
 function grantsCard(mode = "suggest") {
@@ -457,6 +469,8 @@ view("automations", {
     "gaps-checked": { label: "Knowledge gaps after Check again", sel: true, tall: true, covers: ["POST /automations/:id/gaps/check", "answered now", "untrusted only", "can't check", "missed again"], render: () => page("release-vote", { gaps: "checked" }) },
     "gaps-none": { label: "Knowledge gaps: none yet", sel: true, tall: true, covers: ["the empty line"], render: () => page("release-vote", { gaps: "none" }) },
     "gaps-conflict": { label: "Dismiss refused: it missed again", sel: true, tall: true, covers: ["compare-and-set on the case count"], render: () => { page("release-vote", { gaps: "gaps" }); gapsConflict(); } },
+    "steps": { label: "A step you keep re-running, with your notes", sel: true, tall: true, covers: ["your re-runs with focus and a note", "Propose a rule for this step"], render: () => page("release-vote", { steps: "hint" }) },
+    "steps-proposed": { label: "A rule for the step, waiting in the Inbox", sel: true, tall: true, covers: ["When doing “…”: …", "learned.md on Accept"], render: () => page("release-vote", { steps: "proposed" }) },
     "grants": { label: "Grants its runs never used: a connector level, two programs noted", sel: true, tall: true, covers: ["capabilities.connectors suggestion", "program notes, no edit", "interpreter warning"], render: () => page("lumen-ci", { grants: "suggest" }) },
     "grants-applied": { label: "A lower connector level, measured", sel: true, tall: true, covers: ["Undo", "runs since"], render: () => page("lumen-ci", { grants: "applied" }) },
     "grants-refused": { label: "A run tried a write tool after the change", sel: true, tall: true, covers: ["notified once", "Undo offered"], render: () => page("lumen-ci", { grants: "refused" }) },
