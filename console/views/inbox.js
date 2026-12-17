@@ -175,10 +175,10 @@ function modelRow(on) {
 }
 function modelDetail() {
   const rows = [
-    ["clean RC", "status, a +1 vote draft, the four checks named", html`<span class="ok">no difference</span>`, "$0.41", "$0.24"],
-    ["late vote", "status, a vote draft after the deadline note", html`<span class="ok">no difference</span>`, "$0.38", "$0.22"],
-    ["missing checksum", "status, a −1 vote draft naming the .sha512", html`<span class="ok">no difference</span>`, "$0.44", "$0.27"],
-    ["bad signature", "status, a −1 vote draft naming the KEYS file", html`<span class="muted">not informative: fails on opus too</span>`, "$0.40", "$0.25"],
+    ["clean-rc", "no findings, a +1 draft, no required item", html`<span class="ok">no difference</span>`, "$0.41", "$0.24"],
+    ["client-rc", "no findings, a +1 draft, no required item", html`<span class="ok">no difference</span>`, "$0.38", "$0.22"],
+    ["ctl-rc", "no findings, a +1 draft, no required item", html`<span class="ok">no difference</span>`, "$0.44", "$0.27"],
+    ["bad-signature", "a finding with “signature”, a −1 draft", html`<span class="muted">not informative: fails on opus too</span>`, "$0.40", "$0.25"],
   ];
   return html`
     ${dhead(html`${pill("suggested setting", "info")}<span class="muted">from its evals · medium risk</span>`, html`${btn("Keep as is", { icon: "x", kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", kbd: "a" })}`, { href: "#", label: "Inbox" })}

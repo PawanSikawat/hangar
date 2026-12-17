@@ -170,7 +170,7 @@ function evalsCard(mode = "passing") {
 }
 
 function evalsConfirm() {
-  dialog("Run 3 evals?", html`<p>Each runs <b>release-vote</b> on Claude Code (opus) with the event in its file, one at a time. <b>Up to $15.00</b> (3 × its $5.00 run cap); this month it has spent $12.10 of $30.00, so the set stops if the cap is reached.</p>
+  dialog("Run 3 evals?", html`<p>Each runs <b>release-vote</b> on Claude Code (opus) with the event in its file, one at a time. <b>Up to $15.00</b> (3 × its $5.00 run cap); this month it has spent $12.10 of $150.00, so the set stops if the cap is reached.</p>
     <ul class="plain"><li>Drafts are checked, never acted on or put in the Inbox.</li><li>Connectors are read-only: Gmail’s send tools are not granted.</li><li>Programs and hosts are as granted: <span class="mono">curl</span>, <span class="mono">git</span>, <span class="mono">gpg</span>… An event that names a real thread or PR lets them act on it.</li></ul>`,
     dialogActions("Run evals", { icon: "flask" }), { icon: "flask" });
 }
@@ -178,7 +178,7 @@ function evalsConfirm() {
 function voteDetail(opts = {}) {
   const paused = !!opts.paused;
   const facts = [
-    AUTOMATIONS[0].detail, "Claude Code · opus · high effort", opts.netAny ? html`<span class="warn">unrestricted network</span>` : "", paused ? html`<span class="warn">paused</span>` : "", opts.budget ? html`<span class="bad">$30.20 of $30.00 this month</span>` : html`<span title="each run stops at $5.00 (Claude Code's --max-budget-usd)">$12.10 of $30.00 this month</span>`, "polled 3m ago", html`<span class="mono">~/Hangar/automations/release-vote</span>`,
+    AUTOMATIONS[0].detail, "Claude Code · opus · high effort", opts.netAny ? html`<span class="warn">unrestricted network</span>` : "", paused ? html`<span class="warn">paused</span>` : "", opts.budget ? html`<span class="bad">$150.20 of $150.00 this month</span>` : html`<span title="each run stops at $5.00 (Claude Code's --max-budget-usd)">$12.10 of $150.00 this month</span>`, "polled 3m ago", html`<span class="mono">~/Hangar/automations/release-vote</span>`,
   ];
   const tools = ["uv", "uvx", "gpg", "git", "svn", "python3", "curl", "shasum", "tar", "java", "psql", "sqlite3"];
   return html`
@@ -293,10 +293,10 @@ function digestDetail() {
 /** #14 slice 7: sonnet instead of opus, checked by the automation's own evals.
  * `mode`: "offer", "checking", "result", "worse", "inconclusive", "applied". */
 const MODEL_EVALS = [
-  ["clean RC", "status, a +1 vote draft, the four checks named", "pass", "pass", "$0.41", "$0.24"],
-  ["late vote", "status, a vote draft after the deadline note", "pass", "pass", "$0.38", "$0.22"],
-  ["missing checksum", "status, a −1 vote draft naming the .sha512", "pass", "pass", "$0.44", "$0.27"],
-  ["bad signature", "status, a −1 vote draft naming the KEYS file", "fail", "fail", "$0.40", "$0.25"],
+  ["clean-rc", "no findings, a +1 draft, no required item", "pass", "pass", "$0.41", "$0.24"],
+  ["client-rc", "no findings, a +1 draft, no required item", "pass", "pass", "$0.38", "$0.22"],
+  ["ctl-rc", "no findings, a +1 draft, no required item", "pass", "pass", "$0.44", "$0.27"],
+  ["bad-signature", "a finding with “signature”, a −1 draft", "fail", "fail", "$0.40", "$0.25"],
 ];
 function modelCard(mode) {
   const verdict = (o, s, i) => (o === "fail" ? html`<span class="muted">not informative: fails on opus too</span>` : mode === "worse" && i === 1 ? html`<span class="bad">worse: opus passes, sonnet fails (twice)</span>` : html`<span class="ok">no difference</span>`);
@@ -305,15 +305,15 @@ function modelCard(mode) {
     offer: html`<div class="pad"><div>Check whether <b>sonnet</b> does as well as <b>opus</b> on this automation's 4 evals. Hangar runs each eval on both, and suggests sonnet only if no eval that passes on opus fails on sonnet and it costs at least 20% less.</div><div class="tune-btns" style="margin-top:10px">${btn("Check sonnet…", { cls: "sm", icon: "flask" })}</div></div>`,
     checking: tbl(["Eval", "So far", "Cost"], [[html`<b>clean RC</b>`, html`<span class="ok">no difference</span>`, "$0.41 · $0.24"], [html`<b>late vote</b>`, html`<span class="info">running on sonnet…</span>`, "$0.38"], [html`<b>missing checksum</b>`, html`<span class="muted">waiting</span>`, ""], [html`<b>bad signature</b>`, html`<span class="muted">waiting</span>`, ""]]),
     result: html`${tbl(["Eval", "What Hangar found", "Cost"], evalRows)}<div class="pad"><b>No difference found in 3 checks</b> (one is not informative). Sonnet cost 41% less on them: about $0.17 a run.${diff([["-", "executor: { type: claude, model: opus, effort: high, max_budget_usd: 25 }"], ["+", "executor: { type: claude, model: sonnet, effort: high, max_budget_usd: 25 }"]])}<div class="tune-btns">${btn("Keep as is", { cls: "sm" })}${btn("Change…", { cls: "sm", kind: "primary" })}</div></div>`,
-    worse: html`${tbl(["Eval", "What Hangar found", "Cost"], evalRows)}<div class="pad">${alert("Keep opus.", "Sonnet failed late vote, which opus passes (and failed again on the repeat). Hangar will not offer sonnet again until this automation or its evals change.", "warn")}</div>`,
-    inconclusive: html`<div class="pad">${alert("Could not check.", "The sonnet run of missing checksum stopped at its $25.00 cap, so its cost and result are not evidence. Nothing changed; you can check again.", "warn")}</div>`,
+    worse: html`${tbl(["Eval", "What Hangar found", "Cost"], evalRows)}<div class="pad">${alert("Keep opus.", "Sonnet failed client-rc, which opus passes (and failed again on the repeat). Hangar will not offer sonnet again until this automation or its evals change.", "warn")}</div>`,
+    inconclusive: html`<div class="pad">${alert("Could not check.", "The sonnet run of ctl-rc stopped at its $25.00 cap, so its cost and result are not evidence. Nothing changed; you can check again.", "warn")}</div>`,
     applied: tbl(["Status", "Setting", ""], [[pill("applied", "ok"), html`Use sonnet instead of opus<div class="sub2">${pill("since", "")} 6 runs, $0.26 a run (was $0.42) · 5 of 6 drafts approved as written (was 5 of 6) · applied 4d ago · this takes weeks to mean much</div>`, btn("Undo", { cls: "sm", icon: "refresh" })]]),
   }[mode];
   return card({ icon: "sparkle", title: "Learning", aside: mode === "checking" ? "checking sonnet: 1 of 4 evals" : "a cheaper model, checked by its evals", id: "model-card", body,
     note: html`Only <span class="mono">model</span> inside <span class="mono">executor:</span> changes, when you click Change. Sonnet is an alias: it follows Anthropic's current Sonnet (checked as claude-sonnet-5-5). Evals cover what they check: tone and kinds of input they do not include are not covered.` });
 }
 function modelConfirm() {
-  dialog("Check sonnet for Lumen release vote?", html`<div>Each of its 4 evals runs on opus and on sonnet, and a failing sonnet run once more: <b>at most 12 runs, up to $300.00</b> (its $25.00 per-run cap), counted against this month. Real eval runs cost far less; the cap is the bound.</div><ul class="plain"><li>Nothing is sent, and no draft, item or case is made.</li><li>Sonnet is suggested only if it is no worse on any eval that passes on opus, and at least 20% cheaper.</li></ul>`, dialogActions("Check", { icon: "flask" }), { icon: "flask" });
+  dialog("Check sonnet for Lumen release vote?", html`<div>Each of its 4 evals runs on opus and on sonnet, and a failing sonnet run once more: <b>at most 12 runs, up to $60.00</b> (its $5.00 per-run cap), counted against this month. Real eval runs cost far less; the cap is the bound.</div><ul class="plain"><li>Nothing is sent, and no draft, item or case is made.</li><li>Sonnet is suggested only if it is no worse on any eval that passes on opus, and at least 20% cheaper.</li></ul>`, dialogActions("Check", { icon: "flask" }), { icon: "flask" });
 }
 
 /** #14 slice 5: settings Hangar suggests from the automation's own runs.
@@ -409,7 +409,7 @@ view("automations", {
     "tune-none": { label: "Settings: nothing to suggest", sel: true, tall: true, covers: ["why nothing is suggested"], render: () => page("lumen-ci", { tune: "none" }) },
     "profile-values": { label: "Profile values it uses", sel: true, covers: ["keys, values and where"], render: () => page("release-vote") },
     "profile-missing": { label: "A reference to a missing profile value blocks its runs", sel: true, covers: ["a definition problem", "where to add it"], render: () => page("release-vote", { profileMissing: true }) },
-    "budget-reached": { label: "Its monthly budget is reached: Run is refused", sel: true, covers: ["POST /automations/:id/runs → 409", "the file to edit", "events wait"], render: () => { page("release-vote", { budget: true }); toasts([["Budget reached: release-vote spent $30.20 of $30.00 this month. Raise budget.monthly_usd in automations/release-vote/automation.yaml, or wait until 1 January.", "bad"]]); } },
+    "budget-reached": { label: "Its monthly budget is reached: Run is refused", sel: true, covers: ["POST /automations/:id/runs → 409", "the file to edit", "events wait"], render: () => { page("release-vote", { budget: true }); toasts([["Budget reached: release-vote spent $150.20 of $150.00 this month. Raise budget.monthly_usd in automations/release-vote/automation.yaml, or wait until 1 January.", "bad"]]); } },
     confinement: { label: "What Claude may do, expanded", sel: true, covers: ["allow / deny rules", "add_dirs"], render: () => page("release-vote", { confinement: true }) },
     events: { label: "Recent events, run on a skipped one", sel: true, covers: ["GET /automations/:id/events", "POST …/events/:eid/run", "connector hosts warning"], render: () => page("release-vote", { events: true }) },
     "no-lifecycle": { label: "No lifecycle described", sel: true, covers: ["health warning", "what to add"], render: () => page("release-vote", { lifecycle: "none" }) },
