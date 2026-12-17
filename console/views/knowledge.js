@@ -49,12 +49,34 @@ function searchCard(q = "", { none = false } = {}) {
   return card({ icon: "search", title: "Search this pack", body: html`<div class="pad">${input(q, { ph: "Words to find, as a run would look them up", icon: "search", type: "search" })}</div>
     ${q ? (hits.length ? tbl(["Section", "Where"], hits.map(([key, title, snip]) => [html`${lnk(title, "#")}<div class="sub2">${snip.replace(/<\/?b>/g, "")}</div>`, html`<span class="mono muted">${key}</span>`])) : html`<div class="empty-line">Nothing matches “${q}”.</div>`) : ""}` });
 }
-function nodeView({ derived = false } = {}) {
+/** #15 slice 4: links inside the pack, computed when asked (never followed out). */
+function linksCard(mode = "links") {
+  const key = (k) => html`<span class="mono muted">${k}</span>`;
+  const to = [
+    [html`${lnk("Configuration reference: scheduler", "#")}<div class="sub2">${key("docs/configurations-ref.md#scheduler")}</div>`, ""],
+    [html`${lnk("DAG file processing", "#")}<div class="sub2">${key("docs/dagfile-processing.md")}</div>`, ""],
+    [html`<span class="muted">docs/howto/tuning.md</span>`, pill("missing", "warn")],
+  ];
+  const from = [
+    [html`${lnk("README", "#")}<div class="sub2">${key("README.md")} · ${lnk("Getting started", "#")}</div>`, "1"],
+    [html`${lnk("Production deployment", "#")}<div class="sub2">${key("docs/production-deployment.md")} · ${lnk("Scheduler", "#")}, ${lnk("Tuning", "#")}</div>`, "2"],
+  ];
+  const body = {
+    links: html`${tbl(["Links to · 3", ""], to)}${tbl(["Linked from · 2 documents", ["Links", "nw"]], from)}`,
+    none: html`<div class="empty-line">No links to or from this section inside the pack.</div>`,
+    flat: html`<div class="empty-line">Links are read only in folders and repositories (dir, git, github sources). This document comes from a Google Drive folder.</div>`,
+  }[mode];
+  return card({ icon: "link", title: "Links", aside: "inside this pack, as runs see them", body,
+    note: "Read from the pack's own Markdown when asked: a relative link to another document of the same source. Hangar follows no link out of the pack and keeps no URL; a run asks with knowledge_links." });
+}
+
+function nodeView({ derived = false, links = "" } = {}) {
   return html`${derived ? card({ icon: "sparkle", title: "summary", aside: "derived at generation 42 · current", body: html`<div class="pad md"><p>Tuning the scheduler: <code>max_tis_per_query</code> sets how many task instances one loop examines; raising it helps large deployments at the cost of longer queries. <code>parsing_processes</code> sets parallel DAG parsing. Several schedulers can run for high availability.</p></div>`, note: "Written by the default AI tool from this document; runs read it as outside data, trust low." }) : ""}
     ${card({ icon: "book", title: "Fine-tuning your Scheduler performance", aside: html`<span class="mono">docs/lumen/administration-and-deployment/scheduler.rst</span>`,
       body: html`<div class="pad md"><p>What impacts scheduler's performance: the number of DAG files, their complexity, the scheduler's configuration …</p><p><code>max_tis_per_query</code> controls how many task instances the scheduler examines in one loop. Raising it can …</p></div>`,
       note: "As indexed at generation 42. Runs get it fenced as data from the pack, whatever its trust." })}
-    ${card({ icon: "clock", title: "History", tag: 3, body: tbl(["Generation", "When", "Change"], [[html`42 <span class="mono muted">60ace4c</span> ${pill("current", "ok")}`, "2026-12-15 08:01", "changed"], [html`39 <span class="mono muted">4f77a10</span>`, "2026-12-13 08:00", "changed"], [html`31 <span class="mono muted">2c0d9e1</span>`, "2026-12-02 08:00", "added"]]) })}`;
+    ${card({ icon: "clock", title: "History", tag: 3, body: tbl(["Generation", "When", "Change"], [[html`42 <span class="mono muted">60ace4c</span> ${pill("current", "ok")}`, "2026-12-15 08:01", "changed"], [html`39 <span class="mono muted">4f77a10</span>`, "2026-12-13 08:00", "changed"], [html`31 <span class="mono muted">2c0d9e1</span>`, "2026-12-02 08:00", "added"]]) })}
+    ${links ? linksCard(links) : ""}`;
 }
 
 /** #15 slice 2: derived values, one per document, recomputed only when its inputs changed. */
@@ -140,6 +162,9 @@ view("knowledge", {
     "pack-derived": { label: "Derived values: current, stale, this month's spend", sel: true, tall: true, covers: ["GET /knowledge/:id/derived", "per document, recomputed on input change"], render: () => page("lumen-repo", { derived: "current" }) },
     "pack-derive-confirm": { label: "Derive now: what it computes and costs first", sel: true, tall: true, covers: ["POST /knowledge/:id/derive {dry_run}", "max_values, max_usd_per_month"], render: () => { page("lumen-repo", { derived: "none" }); deriveConfirm(); } },
     "pack-derived-waiting": { label: "Derivations waiting for the month's budget", sel: true, tall: true, covers: ["waiting, never failed", "notified once"], render: () => page("lumen-repo", { derived: "waiting" }) },
+    "pack-node-links": { label: "A section's links inside the pack", sel: true, tall: true, covers: ["GET /knowledge/:id/node (links_to, links_from)", "missing target", "grouped by document"], render: () => page("lumen-repo", { node: true, links: "links" }) },
+    "pack-node-links-none": { label: "A section with no links", sel: true, tall: true, covers: ["empty"], render: () => page("lumen-repo", { node: true, links: "none" }) },
+    "pack-node-links-flat": { label: "A Drive document: links are not read", sel: true, tall: true, covers: ["only dir, git, github"], render: () => page("lumen-repo", { node: true, links: "flat" }) },
     "pack-node-derived": { label: "A document with its derived summary", sel: true, tall: true, covers: ["GET /knowledge/:id/node (derived)"], render: () => page("lumen-repo", { node: true, derived: true }) },
     "pack-remote": { label: "Remote sources: a page and a GitHub folder, each with its last fetch", sel: true, tall: true, covers: ["url: hash only, pinned public address", "github: blob SHAs, only changed blobs fetched"], render: () => page("lumen-repo", { remote: "ok" }) },
     "pack-remote-waiting": { label: "A new remote source waits for Reindex", sel: true, tall: true, covers: ["the owner starts every remote source"], render: () => page("lumen-repo", { remote: "waiting" }) },
