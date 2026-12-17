@@ -572,4 +572,7 @@ async fn bench_index_a_real_checkout() {
     let t = std::time::Instant::now();
     let rep = e.index_pack("repo").await.expect("indexed");
     println!("unchanged refresh: {:?}, read {}", t.elapsed(), rep.read);
+    let t = std::time::Instant::now();
+    ix.snapshot(&r.join("snap.db"), &["repo".to_string()]).expect("snapshot");
+    println!("a run's snapshot: {:?}", t.elapsed());
 }
