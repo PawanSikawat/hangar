@@ -180,3 +180,6 @@ ul.plain li { margin: 2px 0; }
 /* #14 slice 5: a suggested setting's buttons and its diff in a table cell. */
 .tune-btns { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
 .card td .diff { margin-top: 6px; }
+/* #17: editing a profile value in its row. */
+.prof-edit { display: flex; gap: 6px; align-items: center; }
+.prof-edit .input { flex: 1; min-width: 160px; }

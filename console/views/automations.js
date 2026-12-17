@@ -187,7 +187,7 @@ function voteDetail(opts = {}) {
       { href: "#", label: "Automations" })}
     ${head("Lumen release vote", facts, "Tests each [VOTE] release candidate on dev@lumen.example.org, drafts my vote and follows the thread until its [RESULT].")}
     ${tagLine([...AUTOMATIONS[0].tags, ...(opts.extraTag ? [opts.extraTag] : [])], { editing: opts.tagEdit ?? null, file: "automations/release-vote/automation.yaml" })}
-    ${opts.profileMissing ? alert("This automation cannot run: a profile value is missing.", html`<div>steps[3]: <span class="mono">{{profile.signature}}</span> is not in profile.yaml.</div><div class="muted">Add it in ${lnk("Settings → Profile", "#")}, or change the step.</div>`, "bad") : ""}
+    ${opts.profileMissing ? alert("This automation cannot run: a profile value is missing or wrong.", html`<div>steps[3]: <span class="mono">{{profile.signature}}</span> is not in profile.yaml <span class="muted">(automations/release-vote/automation.yaml)</span></div><div class="muted">Add it in ${lnk("Settings → Profile", "#")}, or change the definition.</div>`, "bad") : ""}
     ${opts.lastError ? alert("The trigger's last attempt failed.", "event source exited 1: lists.example.org answered 503. It will try again in 15 min.", "warn") : ""}
     <div class="two">
       <div class="stack">
@@ -212,7 +212,7 @@ function voteDetail(opts = {}) {
       </div>
       <div class="stack">
         ${toolCard("Claude Code", "opus", "high", VOTE_COMPAT)}
-        ${card({ icon: "user", title: "Profile values", tag: 2, right: lnk("Settings", "#"), body: tbl(["Value", "Where"], [[html`<span class="mono">project_id</span> <span class="muted">samexample</span>`, "event source"], [html`<span class="mono">dev_list</span> <span class="muted">dev@lumen.example.org</span>`, "description, the rc-verification skill"]]), note: html`Filled in when a run starts; its runs never read <span class="mono">profile.yaml</span>.` })}
+        ${card({ icon: "user", title: "Profile values", tag: 2, right: lnk("Settings", "#"), body: tbl(["Value", "Where"], [[html`<span class="mono">dev_list</span> <span class="muted">dev@lumen.example.org</span>`, "description"], [html`<span class="mono">name</span> <span class="muted">Sam Example</span>`, "guideline public-voice · body"]]), note: html`Filled in when a run starts; its runs never read <span class="mono">profile.yaml</span>.` })}
         ${card({ icon: "book", title: "Skills", tag: 2, body: html`<div class="links">${docRow("RC verification", false, "Verify a release candidate: signatures, checksums, licences, a clean build and the smoke tests.")}${docRow("Provider package checks", true, "Extra checks for provider releases: changelog entries and min-version bumps.")}</div>` })}
         ${card({ icon: "layers", title: "Knowledge", tag: 2, body: html`<div class="links"><a class="link-row" href="#"><b>Lumen repository</b>${tag("trust high")}<div class="d">ground answers in the code</div></a><a class="link-row" href="#"><b>RC verification history</b>${tag("trust high")}<div class="d">what was decided before</div></a></div>` })}
         ${card({ icon: "compass", title: "Guidelines", tag: 2, body: html`<div class="links">${docRow("Public voice", false, "How anything written in my name reads: plain, specific, no AI notes, no hedging.")}${docRow("Vote format", true, "A vote reply states the vote, what was checked and on what, in that order.")}</div>` })}

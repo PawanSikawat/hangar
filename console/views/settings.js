@@ -15,11 +15,11 @@ const LAYOUT = [
 
 /** #17: the owner's named values, referenced from definitions as {{profile.key}}. */
 const PROFILE = [
-  ["email", "you@example.org", "email", "The address I send from", [["actions.yaml", "dev-list-reply · instructions"]]],
-  ["name", "Sam Example", "text", "How I sign messages", [["guidelines/public-voice.md", "body"]]],
-  ["project_id", "samexample", "handle", "My project ID", [["release-vote", "event source"], ["lumen-discuss", "event source"]]],
+  ["project_id", "samexample", "handle", "My project ID", []],
+  ["dev_list", "dev@lumen.example.org", "email", "The Lumen dev list", [["actions.yaml · dev-list-reply", "instructions"], ["actions.yaml · dev-list-reply", "contract.to"], ["release-vote", "description"]]],
+  ["email", "you@example.org", "email", "The address I send from", []],
   ["github", "sam-example", "handle", "", []],
-  ["dev_list", "dev@lumen.example.org", "email", "The Lumen dev list", [["actions.yaml", "dev-list-reply · contract to"], ["release-vote", "description"], ["skills/rc-verification", "SKILL.md"]]],
+  ["name", "Sam Example", "text", "How I sign messages", [["guidelines/public-voice.md", "body"]]],
 ];
 
 function profileCard({ editing = "", none = false } = {}) {
@@ -70,11 +70,11 @@ view("settings", {
     default: { label: "Settings", covers: ["GET /meta", "pause all", "reload"], render: () => page({ reloaded: true }) },
     paused: { label: "Everything paused", paused: true, render: () => page({ paused: true }) },
     profile: { label: "Profile: your named values and what uses each", covers: ["GET /profile", "used by: definition and field", "type"], render: () => page() },
-    "profile-edit": { label: "Editing a profile value in place", covers: ["PUT /profile/:key", "validated by type before writing", "atomic, reloaded"], render: () => page({ profile: { editing: "dev_list" } }) },
-    "profile-saved": { label: "Saved: every definition that uses it changes at once", render: () => { page(); toasts([[html`<b>dev_list</b> saved · profile.yaml · used by 3 definitions`, "ok"]]); } },
-    "profile-invalid": { label: "A value of the wrong type is refused", covers: ["nothing written"], render: () => { page({ profile: { editing: "email" } }); toasts([["Not saved: email must be one address; “sam at example” is not. Nothing was changed.", "bad"]]); } },
+    "profile-edit": { label: "Editing a profile value in place", covers: ["PUT /profile/:key", "validated by type before writing", "atomic, reloaded"], render: () => page({ profile: { editing: "name" } }) },
+    "profile-saved": { label: "Saved: every definition that uses it changes at once", render: () => { page(); toasts([[html`<b>name</b> saved · profile.yaml · used by 1 definition`, "ok"]]); } },
+    "profile-invalid": { label: "A value of the wrong type is refused", covers: ["nothing written"], render: () => { page({ profile: { editing: "email" } }); toasts([["Not saved: `email` must be one plain address: `sam at example` is not", "bad"]]); } },
     "profile-add": { label: "Adding a value", covers: ["POST /profile"], render: () => { page(); addDialog(); } },
-    "profile-remove-used": { label: "Removing a value that is still used is refused", covers: ["DELETE /profile/:key → 409", "names the users"], render: () => { page(); toasts([["Not removed: project_id is used by release-vote (event source) and lumen-discuss (event source). Remove those references first.", "bad"]]); } },
+    "profile-remove-used": { label: "Removing a value that is still used is refused", covers: ["DELETE /profile/:key → 409", "names the users"], render: () => { page(); toasts([["Not removed: `dev_list` is used by dev-list-reply (instructions), dev-list-reply (contract.to), release-vote (description): remove those references first", "bad"]]); } },
     "profile-secret": { label: "A secret is refused", covers: ["key or value that looks like a credential"], render: () => { page(); toasts([["Not added: github_token looks like a credential. A profile is read into prompts; give credentials to a Hangar-run tool instead.", "bad"]]); } },
     "profile-none": { label: "No profile yet", covers: ["what it is for", "an example reference"], render: () => page({ profile: { none: true } }) },
   },
