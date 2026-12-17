@@ -145,6 +145,11 @@ pub fn denials(
     if profile.exists() {
         out.push(DenyRead::Path(profile));
     }
+    // The owner's triage rules (#14 slice 8): theirs, read only by triage.
+    let rules = root.join(hangar_core::triage::RULES_FILE);
+    if rules.exists() {
+        out.push(DenyRead::Path(rules));
+    }
     for pattern in [
         "runs/*/workspace/**",
         "runs/*/transcript*.jsonl",
@@ -345,6 +350,9 @@ mod denial_tests {
         assert!(!p.iter().any(|x| x.ends_with("profile.yaml")), "no profile yet: nothing to deny");
         std::fs::write(home.join("profile.yaml"), "name: Sam\n").expect("profile");
         assert!(paths(&denials(home, &settings, &[], None)).contains(&real(&home.join("profile.yaml"))), "the owner's profile (#17)");
+        assert!(!paths(&denials(home, &settings, &[], None)).iter().any(|x| x.ends_with("triage.md")), "no rules yet");
+        std::fs::write(home.join("triage.md"), "Deadlines are required.\n").expect("rules");
+        assert!(paths(&denials(home, &settings, &[], None)).contains(&real(&home.join("triage.md"))), "the owner's triage rules (#14)");
         assert!(d.contains(&DenyRead::Pattern(real(home).join("runs/*/workspace/**").display().to_string())), "finished workspaces");
 
         // Only an exact `secrets` entry lifts a denial; a grant that contains it does nothing here.

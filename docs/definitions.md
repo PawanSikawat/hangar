@@ -312,6 +312,26 @@ The full ids, `opus[1m]`, other tools and the home's default model are not offer
 
 **The suggestion** (Inbox and Learning card) shows each eval with both models' results, costs and resolved model (`claude-sonnet-5-5`). Change, Keep as is and Undo work as for a schedule, and only `model` inside `executor:` changes: effort and the cap stay. Sonnet is an alias, so it follows Anthropic's current Sonnet. After a change, the Learning card shows runs and cost per run since, and your drafts approved as written before and after (five each side). If clearly fewer are approved as written, Hangar tells you once; Undo stays yours. Evals only cover what they check, and the measure takes weeks to mean much.
 
+### Triage you can steer
+
+Items you capture are triaged by Claude: it sets priority and owner, sometimes a due date, and says why. Two things let you steer it.
+
+**Your rules:**
+- **Where they live:** `triage.md` at the home's root, plain lines in your own words ("Anything about a release vote's deadline is required and mine."), at most 4 KB, with no control or hidden characters.
+- **Editing:** in Settings → Triage. Save shows the change first and needs the file to be as you saw it.
+- **How triage uses them:** every triage reads them as yours, and the item's own text stays fenced as data. The item's triage line names the version of the rules it used.
+- **When they cannot be used:** if the file is too long or unreadable, triage fails with that reason. It is never quietly skipped.
+- **Runs** cannot read the file.
+
+**Where Claude and you disagreed:** Settings → Triage shows, for the last 30 days:
+- how many items you captured were triaged;
+- how many you kept as Claude set them;
+- each kind of change you made ("priority optional → recommended"), with the items.
+
+**What counts as a disagreement:** only your own edit of one item you captured, within 48 hours of its triage, and only the two values are kept. Bulk changes, runs and Hangar never count. Setting a value back to Claude's clears it. Nothing is written for you: the card is there so you can write a rule when you see a pattern.
+
+**Your edit always stands:** an edit made while triage is still running is kept, because triage saves only while the item is as it was read.
+
 ### Evals: test an automation before a change goes live
 
 An eval is an event or inputs you write, with what the result must contain. Hangar runs it as a real run, on the automation's real AI tool and under its own confinement, and judges the result itself. A change to a skill, a guideline, the model or the tool's version is tested before it handles real work.

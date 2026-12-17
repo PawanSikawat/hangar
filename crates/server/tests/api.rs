@@ -1093,3 +1093,20 @@ async fn the_model_check_through_the_api() {
     assert_eq!(a.send("POST", "/api/automations/vote/model/check", None).await.0, StatusCode::CONFLICT);
     assert_eq!(a.send("GET", "/api/automations/nope/model", None).await.0, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn triage_rules_and_view_through_the_api() {
+    let a = app();
+    let v = a.get("/api/triage").await;
+    assert_eq!((v["triaged"].as_u64(), v["rules"].clone()), (Some(0), Value::Null), "{v}");
+    let (s, dry) = a.send("POST", "/api/triage/rules", Some(json!({ "text": "Deadlines are required.", "dry_run": true }))).await;
+    assert_eq!(s, StatusCode::OK, "{dry}");
+    assert_eq!(a.send("POST", "/api/triage/rules", Some(json!({ "text": "x", "hash": "nope" }))).await.0, StatusCode::CONFLICT);
+    let (s, saved) = a.send("POST", "/api/triage/rules", Some(json!({ "text": "Deadlines are required.", "hash": dry["hash"] }))).await;
+    assert_eq!(s, StatusCode::OK, "{saved}");
+    assert_eq!(a.get("/api/triage").await["version"], saved["version"]);
+    assert_eq!(
+        a.send("POST", "/api/triage/rules", Some(json!({ "text": "a\u{202e}b", "dry_run": true }))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+}

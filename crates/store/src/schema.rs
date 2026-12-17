@@ -309,6 +309,18 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE eval_sets ADD COLUMN candidate_model TEXT;
     "#,
+    // 21: where the owner changed what triage set (#14 slice 8): only values, no text
+    r#"
+    CREATE TABLE triage_corrections (
+        item_id TEXT NOT NULL,
+        field   TEXT NOT NULL,
+        claude  TEXT NOT NULL,
+        yours   TEXT NOT NULL,
+        at      TEXT NOT NULL,
+        PRIMARY KEY (item_id, field)
+    );
+    CREATE INDEX triage_corrections_at ON triage_corrections (at);
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

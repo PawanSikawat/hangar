@@ -59,6 +59,7 @@ const FILES: &[(&str, &str)] = demo_files![
     "knowledge/rc-history/notes/KNOWN_ISSUES.md",
     "knowledge/release-docs/knowledge.yaml",
     "profile.yaml",
+    "triage.md",
     "skills/rc-verification/SKILL.md",
     "skills/summarize-thread/SKILL.md",
 ];
@@ -233,13 +234,30 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     // from which Hangar proposes one rule for the vote's guidelines.
     learned_from(engine).await?;
     engine.capture_item("Tell the release manager the NOTICE fix is merged, by Friday").await?;
+    // Triage you can steer (#14 slice 8): two more captures; you raise one
+    // that Claude made optional, so Settings → Triage shows the disagreement.
+    engine.capture_item("Read the provider release guide").await?;
+    let uv = engine.capture_item("Look into uv workspaces before the providers wave").await?;
     engine.refresh_knowledge("lumen-repo").await?;
     if with_running {
         event(&dir, "release-vote", "m6", "3.2.0rc2", "[VOTE] Release Lumen 3.2.0 from 3.2.0rc2")?;
         engine.poll("release-vote").await?;
     }
-    // Let triage of the captured item land.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Let triage of the captured items land, then correct one as you would.
+    let mut triaged = false;
+    for _ in 0..400 {
+        if engine.store().get_item(&uv.id).await?.triage.state != hangar_core::enums::TriageState::Pending {
+            triaged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !triaged {
+        bail!("the demo's captured item was not triaged within 20 seconds");
+    }
+    let raise: hangar_core::model::ItemPatch = serde_json::from_value(json!({ "priority": "recommended" }))?;
+    engine.patch_item_by_owner(&uv.id, raise).await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     engine.health_all().await;
 
     let store = engine.store();

@@ -210,6 +210,11 @@ Landed so far:
   - A suggestion needs 3 informative evals pass/pass, none worse or flaky, no run stopped early, every cost reported, and 20% cheaper.
   - It is measured after the change, by model, with `model.worse` told once.
   - After a review: fail/fail counts for nothing, haiku was dropped, there is a set marker, alternating order, a budget fit, and honest wording.
+- **Slice 8: triage you can steer.**
+  - The owner writes `triage.md`, which every triage reads as the owner's rules.
+  - Hangar records only the owner's own single-item corrections of a fresh triage (values, no text) and shows them in Settings → Triage.
+  - Triage and item edits are compare-and-set.
+  - After a review, a model proposing triage rules was dropped: run items are never triaged, and the proposal flow fed item titles to a model for little gain.
 - **Next:**
   - knowledge sources (questions runs could not answer).
 

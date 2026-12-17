@@ -1,7 +1,7 @@
 // Settings: where Hangar keeps things, its settings, and the app-wide switches.
 
 import { api, post, put, del, signOutEverywhere } from "../api.js";
-import { html, v, head, card, kv, grid, btn, toggle, skelDetail, code, tbl, lnk, input, select, empty, pill, alert } from "../components.js";
+import { html, v, head, card, kv, grid, btn, toggle, skelDetail, code, tbl, lnk, input, select, empty, pill, alert, diff } from "../components.js";
 import { layout, load, toast, dialog } from "../page.js";
 import { refreshBadges } from "../shell.js";
 import { fmtAge } from "../utils.js";
@@ -11,6 +11,7 @@ const TOOLS = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity
 const LAYOUT = [
   ["hangar.yaml", "these settings"],
   ["profile.yaml", "your named values: addresses, names, handles"],
+  ["triage.md", "your rules for triaging items you capture"],
   ["connectors.yaml", "services and what each access level grants"],
   ["actions.yaml", "outward actions an approved draft can run"],
   ["automations/<id>/automation.yaml", "an automation (+ runbook, local skills/ and guidelines/)"],
@@ -102,10 +103,48 @@ function wireProfile(slot, pr) {
   }));
 }
 
+/** #14 slice 8: triage you can steer: your rules, and where Claude and you disagreed. */
+function triageCard(t, editing = false) {
+  const stats = grid(3, [kv("Triaged", `${t.triaged} item${t.triaged === 1 ? "" : "s"}`, "captured by you, last 30 days"), kv("Kept as Claude set them", `${t.kept} of ${t.triaged}`, "no change within 48 hours"), kv("Model", t.model, "triage_model in hangar.yaml")]);
+  const changes = t.corrections.length
+    ? tbl(["Change", "Times", "Items"], t.corrections.map((g) => [html`${g.field} <b>${g.claude} → ${g.yours}</b>`, String(g.items.length), html`${g.items.slice(0, 2).map(([id, title], n) => html`${n ? ", " : ""}${lnk(title, `#/items/${id}`)}`)}${g.items.length > 2 ? `, and ${g.items.length - 2} more` : ""}`]))
+    : html`<div class="empty-line">No disagreements in the last 30 days.</div>`;
+  const rules = editing
+    ? html`<div class="pad"><textarea class="area sans" name="rules" rows="5">${t.rules || ""}</textarea><div class="tune-btns" style="margin-top:8px">${btn("Cancel", { cls: "sm", data: { rcancel: "1" } })}${btn("Save…", { cls: "sm", kind: "primary", data: { rsave: "1" } })}</div></div>`
+    : t.problem
+      ? html`<div class="pad">${alert(`${"triage.md"} cannot be used.`, `${t.problem[0].toUpperCase()}${t.problem.slice(1)}. Triage of new items fails, with this reason, until you fix it.`, "bad")}${btn("Edit rules", { cls: "sm", icon: "edit", data: { redit: "1" } })}</div>`
+      : t.rules && t.rules.trim()
+        ? html`<div class="pad"><div class="mono" style="white-space:pre-wrap">${t.rules}</div><div class="tune-btns" style="margin-top:8px">${btn("Edit rules", { cls: "sm", icon: "edit", data: { redit: "1" } })}</div></div>`
+        : html`<div class="empty-line">No rules yet: Claude triages by its own judgement. Write one when you see it get something wrong above. ${btn("Write rules", { cls: "sm", icon: "edit", data: { redit: "1" } })}</div>`;
+  return card({ icon: "sparkle", title: "Triage", aside: "how Claude sets priority and owner on items you capture", id: "triage-card",
+    body: html`${stats}<div class="pad"><b>Where Claude and you disagreed</b> <span class="muted">(changed within 48 hours of triage)</span></div>${changes}
+      <div class="pad"><b>Your rules</b> <span class="muted">· triage.md${t.version ? ` · version ${t.version}` : ""}</span></div>${rules}`,
+    note: "Your rules go into every triage as yours; the item's own text stays fenced as data. Only your own edit of one item counts as a disagreement: bulk changes, runs and Hangar never do. Nothing is written for you." });
+}
+
+function wireTriage(slot, t) {
+  const redraw = async (editing = false) => { const fresh = await api("/triage"); slot.innerHTML = v(triageCard(fresh, editing)); wireTriage(slot, fresh); };
+  slot.querySelector("[data-redit]")?.addEventListener("click", () => { slot.innerHTML = v(triageCard(t, true)); wireTriage(slot, t); slot.querySelector('textarea[name="rules"]')?.focus(); });
+  slot.querySelector("[data-rcancel]")?.addEventListener("click", () => redraw());
+  slot.querySelector("[data-rsave]")?.addEventListener("click", async () => {
+    const text = slot.querySelector('textarea[name="rules"]').value;
+    try {
+      const dry = await post("/triage/rules", { text, dry_run: true });
+      const lines = dry.diff.split("\n").filter(Boolean).map((l) => [l[0] === "+" || l[0] === "-" ? l[0] : "", l.replace(/^[+-] ?/, "")]);
+      const d = await dialog("Save your triage rules?", html`<div>Hangar writes <span class="mono">triage.md</span>; the next triage uses it.</div>${diff(lines)}`,
+        html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Save", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "edit" });
+      if (d?.act !== "yes") return;
+      const done = await post("/triage/rules", { text, hash: dry.hash });
+      toast(`Saved · triage.md${done.version ? ` · version ${done.version}` : ""}`, "ok");
+      redraw();
+    } catch (e) { toast(e.message, "bad"); }
+  });
+}
+
 export async function renderSettings(host) {
   const { detail } = layout(host, "canvas");
   const draw = async () => {
-    const [meta, overview, sessions, profile] = await Promise.all([api("/meta"), api("/overview"), api("/sessions"), api("/profile")]);
+    const [meta, overview, sessions, profile, triage] = await Promise.all([api("/meta"), api("/overview"), api("/sessions"), api("/profile"), api("/triage")]);
     const s = meta.settings;
     detail.innerHTML = v(html`
       ${head("Settings", [html`<span class="mono">${meta.home}</span>`, `v${meta.version}`], "Hangar is local-first: definitions are files in this folder (keep it in a local git repository if you like), and everything it records stays on this machine.")}
@@ -115,6 +154,7 @@ export async function renderSettings(host) {
         kv("Notifications", s.notifications ? "on" : "off"), kv("Scheduler tick", `${s.tick_secs} s`), kv("Disk warning below", `${s.min_free_disk_gb} GB`), kv("Shell tools every run gets", s.baseline_tools.join(", ")),
       ]) })}
       <div id="profile-slot">${profileCard(profile)}</div>
+      <div id="triage-slot">${triageCard(triage)}</div>
       ${card({ icon: "shield", title: "Sessions", tag: sessions.length, id: "sessions", right: btn("Sign out everywhere", { icon: "x", cls: "sm", data: { rotate: "1" } }), body: tbl(["Browser", ["Opened", "nw"], ["Last used", "nw"], ""], sessions.map((x) => [x.label, day(x.created_at), x.current ? "now" : `${fmtAge(x.last_used)} ago`, x.current ? html`<span class="muted">this one</span>` : ""])), note: html`A browser gets a session from <span class="mono">hangar open</span>; one idle for 30 days ends. Signing out everywhere includes this browser.` })}
       ${card({ icon: "folder", title: "Where things live", body: tbl(["Path", "Holds"], LAYOUT.map(([p, h]) => [html`<span class="mono">${p}</span>`, h])) })}
       ${card({ icon: "terminal", title: "From the terminal", body: html`<div class="pad">${code("hangar open              # this app, signed in (--rotate signs every browser out)\nhangar serve --open      # start Hangar and open it\nhangar check             # validate definitions and run every health check\nhangar verify [tool]     # what each AI tool enforces; check one on this machine\nhangar run <automation> -i name=value\nhangar init              # add the example definitions (keeps your files)", { lang: "text" })}</div>` })}`);
@@ -135,6 +175,7 @@ export async function renderSettings(host) {
       location.reload();
     };
     wireProfile(detail.querySelector("#profile-slot"), profile);
+    wireTriage(detail.querySelector("#triage-slot"), triage);
     detail.querySelector("[data-reload]").onclick = async () => {
       const r = await post("/reload");
       toast(`Reloaded: ${r.automations} automation(s), ${r.problems.length} problem(s)`, r.problems.length ? "warn" : "ok");

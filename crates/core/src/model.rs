@@ -225,6 +225,18 @@ pub struct Triage {
     /// 0.0–1.0.
     pub confidence: Option<f64>,
     pub error: Option<String>,
+    /// What triage set, so an owner's later change can be told from their
+    /// own earlier edit (#14 slice 8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_priority: Option<crate::enums::Priority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_owner: Option<crate::enums::Owner>,
+    /// The version of the owner's rules it was given (`triage::rules_version`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<String>,
+    /// When it finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<DateTime<Utc>>,
 }
 
 /// Fields of an action item that can be changed after creation. `None` leaves a

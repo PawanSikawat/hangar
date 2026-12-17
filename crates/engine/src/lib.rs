@@ -45,6 +45,7 @@ pub mod profile;
 pub mod prompt;
 pub mod resolve;
 pub mod runner;
+pub mod triage;
 pub mod triggers;
 pub mod tripwire;
 pub mod tune;

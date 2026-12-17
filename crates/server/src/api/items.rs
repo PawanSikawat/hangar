@@ -74,7 +74,7 @@ pub async fn capture(State(e): State<Engine>, Json(b): Json<CaptureBody>) -> Api
 }
 
 pub async fn update(State(e): State<Engine>, Path(id): Path<String>, Json(p): Json<ItemPatch>) -> ApiResult<ActionItem> {
-    Ok(Json(e.patch_item(&id, p).await?))
+    Ok(Json(e.patch_item_by_owner(&id, p).await?))
 }
 
 #[derive(Deserialize)]
@@ -121,4 +121,24 @@ pub async fn too_early(State(e): State<Engine>, Path(id): Path<String>) -> ApiRe
         None => 0,
     };
     Ok(Json(TooEarlyView { item, cases, needed: hangar_core::tune::TOO_EARLY_CASES, suggestion }))
+}
+
+/// Settings → Triage (#14 slice 8).
+pub async fn triage_view(State(e): State<Engine>) -> ApiResult<hangar_engine::triage::TriageView> {
+    Ok(Json(e.triage_view().await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RulesBody {
+    text: String,
+    #[serde(default)]
+    hash: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// Save your triage rules: the change first, then the file's hash back.
+pub async fn triage_rules(State(e): State<Engine>, Json(b): Json<RulesBody>) -> ApiResult<hangar_engine::triage::RulesPreview> {
+    Ok(Json(e.set_triage_rules(&b.text, b.hash.as_deref(), b.dry_run).await?))
 }

@@ -995,6 +995,32 @@ await step("automations-tune-remind", async () => {
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('reminds after 14 days again'))"), "undone");
 });
 
+// Triage you can steer (#14 slice 8): your rules, and where Claude and you disagreed.
+await step("settings-triage", async () => {
+  await go("#/settings");
+  await expect(() => b.eval("document.getElementById('triage-card')?.textContent.includes('priority optional → recommended') && document.getElementById('triage-card').textContent.includes(\"release vote's deadline\")"), "the disagreement and your rules");
+  await b.eval("document.getElementById('triage-card').scrollIntoView()");
+  await shoot("settings-triage");
+});
+await step("settings-triage-edit", async () => {
+  await b.click("[data-redit]");
+  await b.until("document.querySelector('textarea[name=rules]')");
+  await b.eval("document.querySelector('textarea[name=rules]').value += 'The owner of a reply to a vote thread is me.\\n'");
+  await shoot("settings-triage-edit");
+  await b.click("[data-rsave]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('The owner of a reply to a vote thread is me.')");
+  await shoot("settings-triage-confirm");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Saved · triage.md'))"), "saved");
+  if (!readFileSync(join(home, "triage.md"), "utf8").includes("The owner of a reply to a vote thread is me.")) throw new Error("the rules file holds the new line");
+});
+await step("items-triage-corrected", async () => {
+  const uv = (await api("GET", "/items")).find((i) => i.title.startsWith("Look into uv workspaces"));
+  await go(`#/items/${uv.id}`);
+  await expect(() => b.eval("document.body.textContent.includes('with your rules') && document.body.textContent.includes('You changed what it set')"), "the triage line says so");
+  await shoot("items-triage-corrected");
+});
+
 // A cheaper model, checked by the automation's evals (#14 slice 7).
 await step("automations-model-offer", async () => {
   await go("#/automations/release-vote");

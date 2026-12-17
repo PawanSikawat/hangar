@@ -103,16 +103,17 @@ impl Engine {
         self.create_item(NewItem { title, detail, triage: true, ..NewItem::default() }).await
     }
 
-    /// Change an item.
+    /// Change an item. Compare-and-set: a triage landing at the same moment
+    /// never overwrites the change, nor the change the triage.
     pub async fn patch_item(&self, id: &str, patch: ItemPatch) -> Result<ActionItem> {
-        let mut item = self.inner.store.get_item(id).await?;
-        let before = (item.status, item.priority, item.owner);
-        // The owner deciding while Claude is still triaging wins over Claude.
-        if item.triage.state == TriageState::Pending && (patch.priority.is_some() || patch.owner.is_some() || patch.title.is_some()) {
-            item.triage.state = TriageState::None;
-        }
-        patch.apply(&mut item, Utc::now()).map_err(EngineError::Invalid)?;
-        self.inner.store.save_item(item.clone()).await?;
+        Ok(self.patch_item_seen(id, patch).await?.0)
+    }
+
+    /// [`Engine::patch_item`], also giving back the item as it was when the
+    /// change was compared and set.
+    async fn patch_item_seen(&self, id: &str, patch: ItemPatch) -> Result<(ActionItem, ActionItem)> {
+        let (item, seen) = self.patch_item_cas(id, &patch).await?;
+        let before = (seen.status, seen.priority, seen.owner);
         let after = (item.status, item.priority, item.owner);
         if before != after {
             self.audit(
@@ -124,6 +125,39 @@ impl Engine {
             .await;
         }
         self.changed(&item).await;
+        Ok((item, seen))
+    }
+
+    /// Read, patch and save while unchanged; again (a few times) when it changed.
+    async fn patch_item_cas(&self, id: &str, patch: &ItemPatch) -> Result<(ActionItem, ActionItem)> {
+        for _ in 0..5 {
+            let before = self.inner.store.get_item(id).await?;
+            let mut item = before.clone();
+            // The owner deciding while Claude is still triaging wins over Claude.
+            if item.triage.state == TriageState::Pending && (patch.priority.is_some() || patch.owner.is_some() || patch.title.is_some()) {
+                item.triage.state = TriageState::None;
+            }
+            patch.clone().apply(&mut item, Utc::now()).map_err(EngineError::Invalid)?;
+            if self.inner.store.update_item_if(item.clone(), before.updated_at).await? {
+                return Ok((item, before));
+            }
+        }
+        Err(EngineError::Conflict("the item kept changing; try again".into()))
+    }
+
+    /// The owner's own edit of one item (the item page, never a bulk change):
+    /// where it changes what triage set on an item they captured, within 48
+    /// hours, the two values are recorded (#14 slice 8).
+    pub async fn patch_item_by_owner(&self, id: &str, patch: ItemPatch) -> Result<ActionItem> {
+        let (item, before) = self.patch_item_seen(id, patch).await?;
+        if (before.priority, before.owner) != (item.priority, item.owner) {
+            for (field, c) in hangar_core::triage::corrections(&before, (item.priority, item.owner), Utc::now()) {
+                let value = c.map(|c| (c.claude, c.yours));
+                if let Err(e) = self.inner.store.set_triage_correction(id, field, value).await {
+                    tracing::warn!("could not record a triage correction of {id}: {e}");
+                }
+            }
+        }
         Ok(item)
     }
 
@@ -139,6 +173,7 @@ impl Engine {
     pub async fn delete_item(&self, id: &str) -> Result<()> {
         let item = self.inner.store.get_item(id).await?;
         self.inner.store.delete_item(id).await?;
+        let _ = self.inner.store.clear_triage_corrections(id).await;
         self.audit("me", "item.deleted", format!("item:{id}"), json!({ "title": item.title })).await;
         self.changed(&item).await;
         Ok(())
@@ -148,7 +183,10 @@ impl Engine {
     pub async fn retriage_item(&self, id: &str) -> Result<ActionItem> {
         let mut item = self.inner.store.get_item(id).await?;
         item.triage = Triage { state: TriageState::Pending, ..Triage::default() };
+        item.updated_at = Utc::now();
         self.inner.store.save_item(item.clone()).await?;
+        // A new triage: disagreements with the old one no longer stand.
+        self.inner.store.clear_triage_corrections(id).await?;
         self.changed(&item).await;
         self.spawn_triage(id);
         Ok(item)
@@ -174,6 +212,23 @@ impl Engine {
             None => None,
         };
         let reg = self.registry();
+        // The owner's rules (#14 slice 8): read now, never half-used.
+        let rules = match std::fs::read_to_string(self.layout().root().join(hangar_core::triage::RULES_FILE)) {
+            Ok(t) => match hangar_core::triage::check_rules(&t.replace("\r\n", "\n")) {
+                Ok(()) => Some(t.replace("\r\n", "\n")),
+                Err(why) => return self.triage_failed(id, format!("{} cannot be used: {why}", hangar_core::triage::RULES_FILE)).await,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return self.triage_failed(id, format!("{} cannot be read: {e}", hangar_core::triage::RULES_FILE)).await,
+        };
+        let system = match rules.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+            Some(r) => format!(
+                "{}\n\n## The owner's triage rules\n\nThe owner wrote these; follow them over your own judgement.\n\n{r}",
+                prompt::TRIAGE_SYSTEM
+            ),
+            None => prompt::TRIAGE_SYSTEM.to_string(),
+        };
+        let version = rules.as_deref().map(str::trim).filter(|r| !r.is_empty()).map(hangar_core::triage::rules_version);
         let agent = reg.settings.default_agent;
         let dir = self.scratch_dir("triage");
         let scratch = dir.clone();
@@ -182,7 +237,7 @@ impl Engine {
             workdir: dir.clone(),
             run_dir: dir,
             prompt: prompt::triage_prompt(&item, context.as_deref(), Utc::now().date_naive()),
-            system_prompt: prompt::TRIAGE_SYSTEM.into(),
+            system_prompt: system,
             grants: self.confined(Grants::default()),
             schema: triage_schema(),
             timeout: TRIAGE_TIMEOUT,
@@ -212,15 +267,43 @@ impl Engine {
             Some(v) => serde_json::from_value::<TriageSuggestion>(v).map_err(|e| format!("unexpected triage answer: {e}")),
             None => TriageSuggestion::parse(&out.text),
         });
-        // Re-read: the owner may have edited the item while Claude was thinking.
-        let Ok(mut item) = self.inner.store.get_item(id).await else { return };
-        match suggestion {
-            Ok(s) => apply_suggestion(&mut item, s),
-            Err(e) => item.triage = Triage { state: TriageState::Failed, error: Some(e), ..Triage::default() },
+        // Re-read: the owner may have edited the item while Claude was
+        // thinking; saved only while unchanged since, so their edit is never lost.
+        for _ in 0..5 {
+            let Ok(before) = self.inner.store.get_item(id).await else { return };
+            let mut item = before.clone();
+            match &suggestion {
+                Ok(s) => {
+                    apply_suggestion(&mut item, s.clone());
+                    item.triage.rules = version.clone();
+                }
+                Err(e) => item.triage = Triage { state: TriageState::Failed, error: Some(e.clone()), ..Triage::default() },
+            }
+            item.updated_at = Utc::now();
+            match self.inner.store.update_item_if(item.clone(), before.updated_at).await {
+                Ok(true) => return self.changed(&item).await,
+                Ok(false) => continue,
+                Err(e) => {
+                    tracing::warn!("could not save the triage of {id}: {e}");
+                    return self.triage_failed(id, format!("its answer could not be saved: {e}")).await;
+                }
+            }
         }
-        item.updated_at = Utc::now();
-        if self.inner.store.save_item(item.clone()).await.is_ok() {
-            self.changed(&item).await;
+        self.triage_failed(id, "the item kept changing while it was saved; triage it again".into()).await;
+    }
+
+    /// Mark a triage failed, with why (the owner sees it on the item).
+    async fn triage_failed(&self, id: &str, why: String) {
+        for _ in 0..5 {
+            let Ok(before) = self.inner.store.get_item(id).await else { return };
+            let mut item = before.clone();
+            item.triage = Triage { state: TriageState::Failed, error: Some(why.clone()), ..Triage::default() };
+            item.updated_at = Utc::now();
+            match self.inner.store.update_item_if(item.clone(), before.updated_at).await {
+                Ok(true) => return self.changed(&item).await,
+                Ok(false) => continue,
+                Err(e) => return tracing::warn!("could not mark the triage of {id} failed: {e}"),
+            }
         }
     }
 
@@ -241,9 +324,11 @@ fn apply_suggestion(item: &mut ActionItem, s: TriageSuggestion) {
             item.title = t.trim().to_string();
         }
     }
+    let (mut set_priority, mut set_owner) = (None, None);
     if untouched {
         item.priority = s.priority;
         item.owner = s.owner;
+        (set_priority, set_owner) = (Some(s.priority), Some(s.owner));
     }
     let mut tags = item.tags.clone();
     tags.extend(s.tags);
@@ -257,8 +342,16 @@ fn apply_suggestion(item: &mut ActionItem, s: TriageSuggestion) {
     if item.prompt.is_none() {
         item.prompt = s.prompt.filter(|p| !p.trim().is_empty());
     }
-    item.triage =
-        Triage { state: TriageState::Done, rationale: Some(s.rationale), confidence: Some(s.confidence.clamp(0.0, 1.0)), error: None };
+    item.triage = Triage {
+        state: TriageState::Done,
+        rationale: Some(s.rationale),
+        confidence: Some(s.confidence.clamp(0.0, 1.0)),
+        error: None,
+        set_priority,
+        set_owner,
+        rules: None,
+        at: Some(Utc::now()),
+    };
 }
 
 #[cfg(test)]

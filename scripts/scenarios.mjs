@@ -289,7 +289,7 @@ await scenario(11, "Hangar-run tools: fixed commands over MCP, typed values, sec
 
 // One demo home for S5, S6, S8 and S12 (the fake claude answers offline).
 const demoDir = fresh("demo");
-const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13, 14, 15, 16, 17, 18, 19].includes(n));
+const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13, 14, 15, 16, 17, 18, 19, 20].includes(n));
 const demo = needDemo && await new Server(["test", "--dir", demoDir, "--listen", `127.0.0.1:${PORT + 1}`, "--no-open"], PORT + 1).start();
 if (demo) await demo.until(async () => (await demo.get("/runs?limit=50")).every?.((r) => !["queued", "running"].includes(r.status)) ?? true, 60000, "the demo's seed runs").catch(() => {});
 
@@ -646,6 +646,29 @@ await scenario(19, "A cheaper model: checked with the automation's evals only on
   check(undo.status === 200 && readFileSync(file, "utf8") === was, "undo puts opus back", undo.status);
   const after = await s.get("/automations/release-vote/model");
   check(!after.offer && /kept opus/.test(after.why_not || ""), "undone: sonnet is not offered again", JSON.stringify(after).slice(0, 200));
+});
+
+await scenario(20, "Triage you can steer: your rules in triage.md, and disagreements recorded only from your own edit", async () => {
+  const s = demo;
+  const t = await s.get("/triage");
+  check(t.triaged >= 3 && t.corrections.some((g) => g.field === "priority" && g.claude === "optional" && g.yours === "recommended"), "the demo's correction is shown", JSON.stringify(t).slice(0, 300));
+  check(t.rules?.includes("release vote's deadline") && t.version && !t.problem, "the demo's rules, usable", JSON.stringify(t.rules));
+  const readme = (await s.get("/items?limit=200")).find((i) => i.title === "Read the provider release guide");
+  check(readme?.triage?.state === "done" && readme.triage.rules === t.version, "the item says which rules triaged it", JSON.stringify(readme?.triage));
+  // Your own edit records; a bulk one does not; setting it back clears it.
+  const p1 = await s.api("PATCH", `/items/${readme.id}`, { priority: "required" });
+  check(p1.status === 200 && (await s.get("/triage")).corrections.some((g) => g.items.some(([id]) => id === readme.id)), "your edit is a disagreement");
+  await s.api("PATCH", `/items/${readme.id}`, { priority: readme.triage.set_priority });
+  check(!(await s.get("/triage")).corrections.some((g) => g.items.some(([id]) => id === readme.id)), "set back: cleared");
+  await s.api("POST", "/items/bulk", { ids: [readme.id], patch: { owner: "someone" } });
+  check(!(await s.get("/triage")).corrections.some((g) => g.items.some(([id]) => id === readme.id)), "a bulk change is not counted");
+  // Rules saved only with the hash you saw; a run never reads the file.
+  const dry = await s.api("POST", "/triage/rules", { text: `${t.rules}Errands are optional.`, dry_run: true });
+  check(dry.status === 200 && dry.json.diff.includes("+ Errands are optional."), "the change first", dry.json?.diff);
+  check((await s.api("POST", "/triage/rules", { text: "x", hash: "nope" })).status === 409, "a stale hash writes nothing");
+  const saved = await s.api("POST", "/triage/rules", { text: `${t.rules}Errands are optional.`, hash: dry.json.hash });
+  check(saved.status === 200 && readFileSync(join(demoDir, "triage.md"), "utf8").includes("Errands are optional."), "saved", saved.status);
+  check((await s.api("POST", "/triage/rules", { text: "a\u202eb", dry_run: true })).status === 422, "hidden characters are refused");
 });
 
 if (demo) await demo.kill();

@@ -57,6 +57,16 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<ActionItem> {
     })
 }
 
+/// Where the owner changed what triage set (#14 slice 8): values only.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TriageCorrection {
+    pub item_id: String,
+    pub field: String,
+    pub claude: String,
+    pub yours: String,
+    pub at: chrono::DateTime<chrono::Utc>,
+}
+
 impl Store {
     pub async fn save_item(&self, item: ActionItem) -> Result<()> {
         self.save_items(vec![item]).await
@@ -103,6 +113,81 @@ impl Store {
             }
             tx.commit()?;
             Ok(())
+        })
+        .await
+    }
+
+    /// Save an item only while it is still as it was read (`read_at`, its
+    /// `updated_at` then): `false` when someone changed it since, so nothing
+    /// is overwritten (decisions are compare-and-set).
+    pub async fn update_item_if(&self, item: ActionItem, read_at: chrono::DateTime<chrono::Utc>) -> Result<bool> {
+        self.call(move |c| {
+            let n = c.execute(
+                "UPDATE action_items SET title = ?2, detail = ?3, priority = ?4, owner = ?5, status = ?6, tags = ?7, due = ?8,
+                   source_url = ?9, how = ?10, prompt = ?11, blocked_on = ?12, drop_reason = ?13, triage = ?14,
+                   updated_at = ?15, resolved_at = ?16
+                 WHERE id = ?1 AND updated_at = ?17",
+                params![
+                    item.id,
+                    item.title,
+                    item.detail,
+                    item.priority.as_str(),
+                    item.owner.as_str(),
+                    item.status.as_str(),
+                    to_json(&item.tags),
+                    item.due.map(|d| d.format("%Y-%m-%d").to_string()),
+                    item.source_url.as_ref().map(|u| u.as_str()),
+                    item.how,
+                    item.prompt,
+                    item.blocked_on,
+                    item.drop_reason,
+                    to_json(&item.triage),
+                    item.updated_at,
+                    item.resolved_at,
+                    read_at,
+                ],
+            )?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    /// Record (or, with `None`, clear) where the owner changed what triage
+    /// set on one field of an item (#14 slice 8).
+    pub async fn set_triage_correction(&self, item_id: &str, field: &str, value: Option<(String, String)>) -> Result<()> {
+        let (id, field) = (item_id.to_string(), field.to_string());
+        self.call(move |c| {
+            match value {
+                Some((claude, yours)) => c.execute(
+                    "INSERT INTO triage_corrections (item_id, field, claude, yours, at) VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(item_id, field) DO UPDATE SET yours = excluded.yours, at = excluded.at",
+                    params![id, field, claude, yours, chrono::Utc::now()],
+                )?,
+                None => c.execute("DELETE FROM triage_corrections WHERE item_id = ?1 AND field = ?2", params![id, field])?,
+            };
+            Ok(())
+        })
+        .await
+    }
+
+    /// Forget an item's corrections (it was triaged again, or deleted).
+    pub async fn clear_triage_corrections(&self, item_id: &str) -> Result<()> {
+        let id = item_id.to_string();
+        self.call(move |c| {
+            c.execute("DELETE FROM triage_corrections WHERE item_id = ?1", [&id])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Corrections since `since`: item, field, Claude's value, the owner's, when.
+    pub async fn triage_corrections(&self, since: chrono::DateTime<chrono::Utc>) -> Result<Vec<TriageCorrection>> {
+        self.call(move |c| {
+            let mut st = c.prepare("SELECT item_id, field, claude, yours, at FROM triage_corrections WHERE at >= ?1 ORDER BY at DESC")?;
+            let rows = st.query_map(params![since], |r| {
+                Ok(TriageCorrection { item_id: r.get(0)?, field: r.get(1)?, claude: r.get(2)?, yours: r.get(3)?, at: r.get(4)? })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
         })
         .await
     }

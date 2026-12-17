@@ -143,6 +143,9 @@ export async function renderItems(host, params) {
     return change(it.id, { status: "dropped", drop_reason: r.values.reason });
   }
 
+  /** You changed what triage set on an item you captured (#14 slice 8). */
+  const changedByYou = (it) => !it.run_id && !it.automation_id && ((it.triage?.set_priority && it.triage.set_priority !== it.priority) || (it.triage?.set_owner && it.triage.set_owner !== it.owner));
+
   /** A case reminder from a lifecycle (#14 slice 6): the engine's own item. */
   const isReminder = (it) => it.tags.includes("hangar") && it.title.startsWith("Check on a case open") && ["open", "in_progress", "blocked"].includes(it.status);
 
@@ -180,7 +183,7 @@ export async function renderItems(host, params) {
     const priSeg = html`<span class="seg" role="group" aria-label="Priority">${PRIORITIES.map((s, n) => html`<span class="${s === it.priority ? "on" : ""}" data-priority="${s}" role="button" tabindex="0" title="${n + 1}">${label(s)}</span>`)}</span>`;
     const triage = it.triage || {};
     const triageNote = triage.state === "pending" ? html`<span class="muted">Claude is triaging…</span>`
-      : triage.state === "done" ? html`<span class="muted">Triaged by Claude${triage.confidence != null ? ` (${Math.round(triage.confidence * 100)}% sure)` : ""}: ${triage.rationale || ""}</span>`
+      : triage.state === "done" ? html`<span class="muted">Triaged by Claude${triage.confidence != null ? ` (${Math.round(triage.confidence * 100)}% sure)` : ""}${triage.rules ? ` with your rules (${triage.rules})` : ""}: ${triage.rationale || ""}${changedByYou(it) ? html` <span class="info">You changed what it set (see ${lnk("Settings → Triage", "#/settings")}).</span>` : ""}</span>`
       : triage.state === "failed" ? html`<span class="bad">Triage failed: ${ticks(triage.error || "")}</span>` : "";
     const claudeCmd = it.prompt ? `claude ${JSON.stringify(it.prompt)}` : "";
     detail.innerHTML = v(html`

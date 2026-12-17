@@ -94,6 +94,8 @@ pub fn routes() -> Router<Engine> {
         .route("/items/{id}", patch(items::update).delete(items::delete).get(items::get))
         .route("/items/{id}/triage", post(items::triage))
         .route("/items/{id}/too-early", post(items::too_early))
+        .route("/triage", get(items::triage_view))
+        .route("/triage/rules", post(items::triage_rules))
         // drafts (the inbox)
         .route("/proposals", get(proposals::list))
         .route("/proposals/{id}", get(proposals::get))

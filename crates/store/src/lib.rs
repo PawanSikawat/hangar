@@ -32,7 +32,7 @@ pub use cases::CaseFilter;
 pub use derived::{Derived, DerivedStore};
 pub use descriptions::DescRecord;
 pub use drafts::DraftFilter;
-pub use items::ItemFilter;
+pub use items::{ItemFilter, TriageCorrection};
 pub use kindex::{Changed, DocChange, DocStat, Entry, Fetch, Hit, KnowledgeIndex, Node, PackIndex};
 pub use runs::RunFilter;
 pub use spend::{Cap, SpendRow, Totals};
