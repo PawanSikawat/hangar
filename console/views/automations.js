@@ -378,9 +378,9 @@ export function tuneConfirm() {
 function grantsCard(mode = "suggest") {
   const rows = {
     suggest: [
-      [pill("suggested", "info"), html`${lnk("github: read instead of write", "#")}<div class="sub2">its last 12 runs on 6 days only read (gh run list, gh run view) · 1 found something · 2h ago</div>${diff([["-", "    github: write"], ["+", "    github: read"]])}`, html`<div class="tune-btns">${btn("Keep as is", { cls: "sm" })}${btn("Change…", { cls: "sm", kind: "primary" })}</div>`],
-      [pill("note"), html`<span class="mono">jq</span> is granted but none of its last 12 runs used it<div class="sub2">remove it from <span class="mono">capabilities.tools</span> yourself if it is not needed; Hangar does not edit program grants</div>`, ""],
-      [pill("note", "warn"), html`<span class="mono">python3</span> is granted but none of its last 12 runs used it<div class="sub2">an interpreter can start any program: its real limits are the sandbox's folders and hosts</div>`, ""],
+      [pill("suggested", "info"), html`${lnk("github: read instead of write", "#")}<div class="sub2">its last 12 runs on 6 days used it at read at most · 2h ago</div>${diff([["-", "    github: write"], ["+", "    github: read"]])}`, html`<div class="tune-btns">${btn("Keep as is", { cls: "sm" })}${btn("Change…", { cls: "sm", kind: "primary" })}</div>`],
+      [pill("note"), html`<span class="mono">jq</span> is granted but no command of its last 12 runs named it<div class="sub2">a script it runs may still use it; if not, remove it from <span class="mono">capabilities.tools</span> yourself (Hangar does not edit program grants)</div>`, ""],
+      [pill("note", "warn"), html`<span class="mono">python3</span> is granted but no command of its last 12 runs named it<div class="sub2">an interpreter can start any program: its real limits are the sandbox's folders and hosts</div>`, ""],
     ],
     applied: [
       [pill("applied", "ok"), html`github: read instead of write<div class="sub2">since: 9 runs, none needed write · applied 4d ago</div>`, btn("Undo", { cls: "sm", icon: "refresh" })],
@@ -390,7 +390,7 @@ function grantsCard(mode = "suggest") {
     ],
   }[mode];
   return card({ icon: "sparkle", title: "Learning", aside: "grants its runs never used", id: "grants-card", body: tbl(["Status", "Grant", ""], rows),
-    note: "Counted: its succeeded runs in the last 30 days that had the grant, at least 10 on 5 days, one with real output; never evals, re-runs, flagged or untrusted-event runs. A grant its steps, runbook or skills name is never suggested: that is a path its runs have not taken yet." });
+    note: "Counted: its succeeded runs in the last 30 days that had the grant, at least 10 on 5 days, one with real output; never evals, re-runs, runs that tripped or were flagged, or runs on flagged cases. Runs started by events count. A grant its steps, runbook or skills name is never suggested: that is a path its runs have not taken yet." });
 }
 
 function ciDetail(opts = {}) {
