@@ -138,6 +138,13 @@ async fn a_rule_whose_evals_all_pass_is_applied_by_hangar_and_can_be_reverted() 
         (evolved[0].actor.as_str(), &evolved[0].detail["auto"], &evolved[0].detail["set"]),
         ("hangar", &json!(true), &json!(set.id))
     );
+    // The notice follows the write: wait for it rather than race it.
+    for _ in 0..200 {
+        if h.sent().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let titles: Vec<String> = h.sent().into_iter().map(|(t, _)| t).collect();
     assert_eq!(titles, ["Checking a proposed rule: Vote", "Applied a learned rule: Vote"]);
     assert!(h.sent()[1].1.contains("Its 2 evals all pass with it"));
@@ -173,6 +180,12 @@ async fn a_rule_that_breaks_an_eval_or_fails_both_ways_waits_for_the_owner() {
     assert!(h.learned().is_empty(), "nothing written");
     let note = e.proposal_check(&p.id).await.expect("view").auto_note.expect("why");
     assert_eq!(note, "Hangar did not apply it: its evals found 1 that breaks");
+    for _ in 0..200 {
+        if h.sent().last().is_some_and(|(t, _)| t.starts_with("A proposed rule waits")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let (t, b) = h.sent().pop().expect("told");
     assert_eq!(
         (t.as_str(), b.as_str()),
