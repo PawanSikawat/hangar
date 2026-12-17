@@ -266,7 +266,12 @@ Landed so far:
 
 - **Packs become graphs:** sources → documents → sections and chunks → entities and derived facts.
 - **Stable keys and content hashes:** every node has a stable key, a content hash and its own history.
-- **Change feeds:** source adapters use each source's own history (git commits, Google Drive revisions, Confluence page versions, GitHub compare, ETags), so a refresh touches only what changed.
+- **Change feeds:** each source uses its own history, so a refresh touches only what changed. This is done for every source except `url` pages:
+  - local files: size, mtime and inode;
+  - GitHub: the tree SHA, then only changed blobs;
+  - Drive: `modifiedTime`.
+  
+  For `url` pages, a conditional fetch (ETag) was considered and dropped on 2026-12-17. It would put server-chosen strings into curl's arguments and add a way to go stale, to save at most a 2 MB download. The text hash already keeps an unchanged page from touching the index.
 - **Derived facts** (summaries, known issues) record their inputs' hashes and are recomputed only where an input changed.
 - **Lookup:** runs look knowledge up through a read-only Hangar tool (search, a node, its neighbours, what changed since a version) instead of reading whole folders, and follow-ups evaluate only the delta.
 
