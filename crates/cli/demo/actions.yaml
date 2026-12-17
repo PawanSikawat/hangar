@@ -26,3 +26,7 @@ reply-by-hand:
   name: Reply by hand
   description: Anything you carry out yourself.
   type: manual
+team-note:
+  name: Team note
+  description: The week's note, posted by you in the team channel.
+  type: manual

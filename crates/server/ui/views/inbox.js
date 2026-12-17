@@ -8,7 +8,7 @@ import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys } from "../p
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { copyText } from "../utils.js";
-import { changeSetting, keepSetting, isReminder, isModel } from "../suggest.js";
+import { changeSetting, keepSetting, isReminder, isModel, isContract, actionOf } from "../suggest.js";
 
 /** The action's contract, each rule ticked against the draft's text (Hangar checks it, not the agent). */
 const contractCard = (d) => {
@@ -120,9 +120,9 @@ export async function renderInbox(host, params) {
       { on: x.id === p.id, id: x.id },
     )), ...suggestions.map((x) => row(
       runRing("queued"),
-      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">${isReminder(x) ? `Remind later about ${x.name} cases` : isModel(x) ? `Use ${x.to} for ${x.name}` : `Run ${x.automation_id} less often`}</a>`,
+      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">${isContract(x) ? `Tighten ${x.name}: ${x.to_words}` : isReminder(x) ? `Remind later about ${x.name} cases` : isModel(x) ? `Use ${x.to} for ${x.name}` : `Run ${x.automation_id} less often`}</a>`,
       ago(x.created_at),
-      meta([html`<span class="info">suggested setting</span>`, isReminder(x) ? `from your Too early on ${x.days} cases` : isModel(x) ? `from ${x.runs} of its evals` : `from ${x.runs} of its runs`]),
+      meta([html`<span class="info">${isContract(x) ? "tighter contract" : "suggested setting"}</span>`, isContract(x) ? (x.runs ? `would have caught ${x.runs} of your refusals` : `from ${x.days} drafts it kept`) : isReminder(x) ? `from your Too early on ${x.days} cases` : isModel(x) ? `from ${x.runs} of its evals` : `from ${x.runs} of its runs`]),
       { on: x.id === p.id, id: x.id },
     )), ...drafts.map((d) => row(
       runRing(RING[d.status] || "cancelled"),
@@ -231,6 +231,41 @@ export async function renderInbox(host, params) {
     detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };
   }
 
+  /** A tighter contract (#14 slice 10): one rule, from the owner's own decisions on its drafts. */
+  function renderContract(x) {
+    shown = x;
+    setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, `Tighten ${x.name}`]);
+    const pending = x.status === "pending";
+    const c = x.contract || { caught: [], support: [], kept: 0, approved: 0 };
+    const key = x.facet.replace("action.contract.", "");
+    const line = key === "must_not_contain" ? `must_not_contain: [… "${x.to}"]` : `${key}: ${x.to}`;
+    const why = key === "only_for"
+      ? `Every one of the ${c.kept} drafts it kept in the last 90 days came from ${x.to_words.replace(/^only for /, "")}. Limiting it to them stops any other automation, an injected one included, from proposing it.`
+      : `${x.runs} times, in different runs, you refused a draft of this action that the rule would have refused too. Every draft it kept in the last 90 days passes it. A rejection is not always about this rule: look at each one below.`;
+    detail.innerHTML = v(html`
+      ${dhead(html`${pill(pending ? "tighter contract" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : "")}<span class="muted">from your own decisions · security · only tightens</span>`,
+        pending ? html`${btn("Keep as is", { icon: "x", data: { keep: "1" }, kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", data: { change: "1" }, kbd: "a" })}` : "",
+        { href: hashFor("#/inbox", p.query), label: "Inbox" })}
+      ${head(`Tighten ${x.name}: ${x.to_words}`, [lnk(actionOf(x), "#/actions"), x.runs ? `would have caught ${x.runs} of your refusals` : `from ${c.kept} drafts it kept`, `passes all ${c.kept} drafts it kept (${c.approved} you approved)`, html`suggested ${ago(x.created_at, " ago")}`])}
+      ${x.status === "applied" ? alert(`Changed: its contract now says ${x.to_words}.`, html`Undo it from ${lnk("Actions", "#/actions")} while the contract still says it.`, "ok") : ""}
+      ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
+      ${x.status === "dismissed" ? alert("Kept as is.", `Hangar will not suggest ${x.to_words} for ${x.name} again.`) : ""}
+      ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${x.file}</span>`,
+        body: html`<div class="pad"><div class="mono ev-diff"><div class="ctx">  ${actionOf(x)}:</div><div class="ctx">    contract:</div>${x.from ? html`<div class="del">&minus;     ${key}: ${x.from}</div>` : ""}<div class="add">+     ${line}</div></div></div>`,
+        note: html`Only one key inside the action's <span class="mono">contract:</span> changes, when you click Change. A contract is checked by Hangar on every draft, whatever the policy: a draft that breaks it is refused.` })}
+      ${alert("Why:", why)}
+      ${alert("Expected:", `A draft that breaks “${x.to_words}” is refused before it reaches your Inbox. If you later want more, change the contract yourself.`, "warn")}
+      ${c.support.length ? card({ icon: key === "links" ? "link" : "bot", title: key === "links" ? "The hosts it would allow" : "The automations it would allow", tag: c.support.length,
+        body: tbl([key === "links" ? "Host" : "Automation", "Kept drafts", "Runs"], c.support.map(([v0, d, r]) => [html`<span class="mono">${v0}</span>`, String(d), String(r)])),
+        note: "These come from the drafts' own text, so look at each one." }) : ""}
+      ${c.caught.length ? card({ icon: "inbox", title: "What it would have caught", tag: c.caught.length,
+        body: tbl(["Draft", "You", ""], c.caught.map((d) => [lnk(d.subject, `#/inbox/${d.draft_id}`), d.how === "removed" ? "you removed the line" : "you rejected it", ago(d.at, " ago")])),
+        note: "Counted: the last 90 days, your own decisions only. Drafts from flagged cases, runs that tripped and evals never count." }) : ""}`);
+    if (!pending) return;
+    detail.querySelector("[data-change]").onclick = async () => { if (await changeSetting(x)) next(x.id); };
+    detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };
+  }
+
   /** A suggested setting (#14 slice 7): a cheaper model, from a check of the automation's evals. */
   function renderModel(x) {
     shown = x;
@@ -260,6 +295,7 @@ export async function renderInbox(host, params) {
 
   /** A suggested setting (#14 slice 5): a slower schedule, from the automation's own runs. */
   function renderSuggestion(x) {
+    if (isContract(x)) return renderContract(x);
     if (isReminder(x)) return renderReminder(x);
     if (isModel(x)) return renderModel(x);
     shown = x;

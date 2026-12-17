@@ -22,6 +22,7 @@ pub mod budget;
 pub mod bus;
 pub mod cases;
 pub mod catalog;
+pub mod contract_tune;
 pub mod definitions;
 pub mod deliver;
 pub mod derive;

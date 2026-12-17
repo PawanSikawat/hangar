@@ -99,6 +99,8 @@ pub struct SuggestionView {
     pub measure: Option<TuneMeasure>,
     /// For a model change (#14 slice 7), since it was applied.
     pub model_measure: Option<crate::modelcheck::ModelMeasure>,
+    /// For a contract rule (#14 slice 10): its catches, support and measure.
+    pub contract: Option<crate::contract_tune::ContractView>,
 }
 
 /// What Change would write (a dry run), and what it wrote.
@@ -172,8 +174,11 @@ fn rewrite_model(text: &str, from: &str, to: &str, rel: &str) -> Result<String> 
 }
 
 /// A suggestion's facet rewritten in a file's text (`from` → `to`).
-fn rewrite_facet(facet: &str, text: &str, from: &str, to: &str, rel: &str) -> Result<String> {
-    if facet == LIFECYCLE_STALE.id {
+fn rewrite_facet(s: &Suggestion, text: &str, from: &str, to: &str, rel: &str) -> Result<String> {
+    let facet = s.facet.as_str();
+    if let Some(action) = crate::contract_tune::action_of(s) {
+        crate::contract_tune::rewrite(action, facet, text, from, to, rel)
+    } else if facet == LIFECYCLE_STALE.id {
         rewrite_stale(text, from, to, rel)
     } else if facet == EXECUTOR_MODEL.id {
         rewrite_model(text, from, to, rel)
@@ -183,8 +188,11 @@ fn rewrite_facet(facet: &str, text: &str, from: &str, to: &str, rel: &str) -> Re
 }
 
 /// The facet's value a file's text holds.
-fn value_in(facet: &str, text: &str) -> Option<String> {
-    if facet == LIFECYCLE_STALE.id {
+fn value_in(s: &Suggestion, text: &str) -> Option<String> {
+    let facet = s.facet.as_str();
+    if let Some(action) = crate::contract_tune::action_of(s) {
+        crate::contract_tune::value_in(action, facet, text, &s.to)
+    } else if facet == LIFECYCLE_STALE.id {
         stale_in(text).map(|d| d.to_string())
     } else if facet == EXECUTOR_MODEL.id {
         model_in(text)
@@ -195,7 +203,9 @@ fn value_in(facet: &str, text: &str) -> Option<String> {
 
 /// A value in words: a schedule, a reminder or a model.
 fn words(facet: &str, value: &str) -> String {
-    if facet == LIFECYCLE_STALE.id {
+    if facet.starts_with(crate::contract_tune::FACET) {
+        crate::contract_tune::words(facet, value)
+    } else if facet == LIFECYCLE_STALE.id {
         format!("after {value} days")
     } else if facet == EXECUTOR_MODEL.id {
         value.to_string()
@@ -214,6 +224,11 @@ fn per_day(cron: &str) -> f64 {
 }
 
 impl Engine {
+    /// The file a suggestion changes: `actions.yaml` for a contract rule.
+    fn suggestion_file(&self, s: &Suggestion) -> Result<PathBuf> {
+        if crate::contract_tune::action_of(s).is_some() { Ok(self.layout().actions()) } else { self.automation_file(&s.automation_id) }
+    }
+
     fn automation_file(&self, automation_id: &str) -> Result<PathBuf> {
         let reg = self.registry();
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
@@ -236,7 +251,7 @@ impl Engine {
                 Err(e) => tracing::warn!("could not judge {id}'s reminders: {e}"),
             }
         }
-        made
+        made + self.check_contracts().await
     }
 
     /// Suggest a slower schedule for one automation when its runs show it.
@@ -366,8 +381,7 @@ impl Engine {
 
     /// Cases of an automation that a tripwire flagged.
     pub(crate) async fn flagged_cases(&self, automation_id: &str) -> Result<HashSet<String>> {
-        let f = hangar_store::CaseFilter { automation_id: Some(automation_id.to_string()), status: None, limit: None };
-        Ok(self.inner.store.list_cases(f).await?.into_iter().filter(|c| c.flag.is_some()).map(|c| c.id).collect())
+        Ok(self.inner.store.flagged_case_ids(Some(automation_id)).await?)
     }
 
     /// Suggest a later case reminder when the owner's own clicks show it.
@@ -464,6 +478,20 @@ impl Engine {
     }
 
     async fn view(&self, s: Suggestion) -> Result<SuggestionView> {
+        if let Some(action) = crate::contract_tune::action_of(&s) {
+            let contract = self.contract_view(&s).await;
+            return Ok(SuggestionView {
+                name: contract.as_ref().map_or_else(|| action.to_string(), |c| c.action_name.clone()),
+                file: self.layout().relative(&self.layout().actions()),
+                from_words: words(&s.facet, &s.from),
+                to_words: words(&s.facet, &s.to),
+                per_day: [0.0, 0.0],
+                measure: None,
+                model_measure: None,
+                contract,
+                suggestion: s,
+            });
+        }
         let reg = self.registry();
         let a = reg.automations.get(&s.automation_id);
         let measure = match (s.status, s.decided_at) {
@@ -484,12 +512,16 @@ impl Engine {
             to_words: words(&s.facet, &s.to),
             per_day: if s.facet == TRIGGER_SCHEDULE.id { [per_day(&s.from), per_day(&s.to)] } else { [0.0, 0.0] },
             measure,
+            contract: None,
             suggestion: s,
         })
     }
 
     /// Why a pending suggestion no longer holds, if it does not.
     async fn no_longer(&self, s: &Suggestion) -> Option<String> {
+        if crate::contract_tune::action_of(s).is_some() {
+            return self.contract_no_longer(s).await;
+        }
         let reg = self.registry();
         let Some(a) = reg.automations.get(&s.automation_id) else { return Some("the automation is gone".into()) };
         if s.facet == EXECUTOR_MODEL.id {
@@ -547,10 +579,10 @@ impl Engine {
         if s.status != SuggestionStatus::Pending {
             return Err(EngineError::Conflict(format!("this suggestion is {}", s.status)));
         }
-        let path = self.automation_file(&s.automation_id)?;
+        let path = self.suggestion_file(&s)?;
         let rel = self.layout().relative(&path);
         let original = std::fs::read_to_string(&path)?;
-        let edited = rewrite_facet(&s.facet, &original, &s.from, &s.to, &rel)?;
+        let edited = rewrite_facet(&s, &original, &s.from, &s.to, &rel)?;
         let preview = |suggestion| TunePreview { file: rel.clone(), diff: line_diff(&original, &edited), hash: sha(&original), suggestion };
         if dry_run {
             return Ok(preview(s));
@@ -562,14 +594,16 @@ impl Engine {
             return Err(EngineError::Conflict("this suggestion was just decided".into()));
         }
         let (from, to, facet) = (s.from.clone(), s.to.clone(), s.facet.clone());
-        let what = if facet == LIFECYCLE_STALE.id {
+        let what = if facet.starts_with(crate::contract_tune::FACET) {
+            "this contract rule"
+        } else if facet == LIFECYCLE_STALE.id {
             "this reminder"
         } else if facet == EXECUTOR_MODEL.id {
             "this model"
         } else {
             "this schedule"
         };
-        let written = self.edit_definition(&path, |t| rewrite_facet(&facet, t, &from, &to, &rel), what).await;
+        let written = self.edit_definition(&path, |t| rewrite_facet(&s, t, &from, &to, &rel), what).await;
         if let Err(e) = written {
             self.inner.store.transition_suggestion(id, SuggestionStatus::Applying, SuggestionStatus::Pending, Some(e.to_string())).await?;
             self.inner.bus.publish("suggestion", Some(id));
@@ -605,16 +639,18 @@ impl Engine {
         if s.status != SuggestionStatus::Applied {
             return Err(EngineError::Conflict(format!("only an applied change can be undone; this one is {}", s.status)));
         }
-        let path = self.automation_file(&s.automation_id)?;
+        let path = self.suggestion_file(&s)?;
         let rel = self.layout().relative(&path);
-        let what = if s.facet == LIFECYCLE_STALE.id {
+        let what = if s.facet.starts_with(crate::contract_tune::FACET) {
+            "the old contract"
+        } else if s.facet == LIFECYCLE_STALE.id {
             "the old reminder"
         } else if s.facet == EXECUTOR_MODEL.id {
             "the old model"
         } else {
             "the old schedule"
         };
-        self.edit_definition(&path, |t| rewrite_facet(&s.facet, t, &s.to, &s.from, &rel), what).await?;
+        self.edit_definition(&path, |t| rewrite_facet(&s, t, &s.to, &s.from, &rel), what).await?;
         if !self
             .inner
             .store
@@ -633,8 +669,8 @@ impl Engine {
     pub async fn settle_applying_suggestions(&self) -> usize {
         let applying = self.inner.store.suggestions(None, &[SuggestionStatus::Applying]).await.unwrap_or_default();
         for s in &applying {
-            let text = self.automation_file(&s.automation_id).ok().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-            let written = value_in(&s.facet, &text).as_deref() == Some(s.to.as_str());
+            let text = self.suggestion_file(s).ok().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+            let written = value_in(s, &text).as_deref() == Some(s.to.as_str());
             let to = if written { SuggestionStatus::Applied } else { SuggestionStatus::Pending };
             let _ = self.inner.store.transition_suggestion(&s.id, SuggestionStatus::Applying, to, None).await;
             if written {

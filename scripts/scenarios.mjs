@@ -702,6 +702,27 @@ await scenario(21, "Knowledge gaps: a search the packs cannot answer, kept as wo
   rmSync(join(demoDir, "knowledge/lumen-repo/src/docs/constraints.md"));
 });
 
+await scenario(22, "A tighter contract: suggested from your own decisions, one key of actions.yaml, refuses what it should, undone exactly", async () => {
+  const s = demo;
+  const list = (await s.get("/suggestions?status=pending")).filter((x) => x.automation_id === "action:team-note");
+  const links = list.find((x) => x.facet === "action.contract.links");
+  check(links?.to === '["github.com"]' && links.runs === 2, "links only to github.com, from your two rejections", JSON.stringify(list.map((x) => [x.facet, x.to, x.runs])));
+  const d = await s.get(`/suggestions/${links.id}`);
+  check(d.contract?.kept === 5 && d.contract.caught.length === 2 && d.contract.support[0][0] === "github.com", "it passes all 5 kept drafts; what it would have caught", JSON.stringify(d.contract));
+  const before = readFileSync(join(demoDir, "actions.yaml"), "utf8");
+  const dry = await s.api("POST", `/suggestions/${links.id}/apply`, { dry_run: true });
+  check(dry.status === 200 && dry.json.diff.includes('+     links: ["github.com"]'), "the change first", dry.json?.diff);
+  check((await s.api("POST", `/suggestions/${links.id}/apply`, { hash: "nope" })).status === 409, "a stale hash writes nothing");
+  check((await s.api("POST", `/suggestions/${links.id}/apply`, { hash: dry.json.hash })).status === 200, "applied with the hash you saw");
+  // A new note quoting the newsletter is now refused by Hangar.
+  const run = await s.api("POST", "/automations/team-note/runs", { inputs: { week: "newsletter C" } });
+  const refused = await s.until(async () => (await s.get("/drafts?status=rejected&limit=100")).find((x) => x.run_id === run.json.id), 30000, "its draft");
+  check(refused?.outcome?.startsWith("Refused") && refused.outcome.includes("links only to github.com"), "refused by the new rule", refused?.outcome);
+  check((await s.get(`/suggestions/${links.id}`)).contract?.since?.[1] === 1, "measured: one refused by this rule");
+  check((await s.api("POST", `/suggestions/${links.id}/undo`)).status === 200 && readFileSync(join(demoDir, "actions.yaml"), "utf8") === before, "undone exactly");
+  check((await s.get("/audit?limit=100")).some((a) => a.action === "definition.tuned" && a.actor === "me"), "audited as yours");
+});
+
 if (demo) await demo.kill();
 
 await scenario(9, "Crash in the undo window: nothing is sent, the draft comes back", async () => {

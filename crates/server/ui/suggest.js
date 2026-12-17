@@ -10,6 +10,10 @@ import { dialog, toast } from "./page.js";
 export const isReminder = (x) => x.facet === "lifecycle.stale_after_days";
 /** #14 slice 7: a cheaper model, from a check of the automation's evals. */
 export const isModel = (x) => x.facet === "executor.model";
+/** #14 slice 10: a tighter action contract, from the owner's own decisions. */
+export const isContract = (x) => x.facet.startsWith("action.contract.");
+/** An action's id, for a contract rule. */
+export const actionOf = (x) => x.automation_id.replace(/^action:/, "");
 
 const lines = (text) => text.split("\n").filter(Boolean).map((l) => [l[0] === "+" || l[0] === "-" ? l[0] : "", l.replace(/^[+-] ?/, "")]);
 
@@ -19,18 +23,20 @@ export async function changeSetting(x) {
   try {
     dry = await post(`/suggestions/${x.id}/apply`, { dry_run: true });
   } catch (e) { toast(`Not changed: ${e.message}`, "bad"); return false; }
-  const after = isReminder(x)
+  const after = isContract(x)
+    ? html`<div class="muted">Every draft of ${actionOf(x)}, from any automation, must then pass “${x.to_words}”: a draft that breaks it is refused, whatever the policy. Undo it from Actions.</div>`
+    : isReminder(x)
     ? html`<div class="muted">Cases of ${x.name} will be reminded ${x.to_words} instead of ${x.from_words}: a quieter safety net. Undo it from the automation's Learning card.</div>`
     : isModel(x)
       ? html`<div class="muted">Its runs will use ${x.to} instead of ${x.from}; effort and its cap stay. Its evals found no difference, but they only cover what they check. Undo it from the automation's Learning card.</div>`
       : html`<div class="muted">About ${x.per_day[1]} runs a day instead of ${x.per_day[0]}. Undo it from the automation's Learning card.</div>`;
-  const title = isReminder(x) ? `Remind about ${x.name} cases ${x.to_words}?` : isModel(x) ? `Use ${x.to} for ${x.name}?` : `Run ${x.name} ${x.to_words}?`;
+  const title = isContract(x) ? `Tighten ${x.name}?` : isReminder(x) ? `Remind about ${x.name} cases ${x.to_words}?` : isModel(x) ? `Use ${x.to} for ${x.name}?` : `Run ${x.name} ${x.to_words}?`;
   const d = await dialog(title, html`<div>Hangar changes one line in <span class="mono">${dry.file}</span>:</div>${diff(lines(dry.diff))}${after}`,
     html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Change", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "clock", wide: true });
   if (d?.act !== "yes") return false;
   try {
     const done = await post(`/suggestions/${x.id}/apply`, { hash: dry.hash });
-    toast(isReminder(x) ? `Reminders now ${x.to_words} · saved to ${done.file}` : isModel(x) ? `Now on ${x.to} · saved to ${done.file}` : `Schedule changed to ${x.to_words} · saved to ${done.file}`, "ok");
+    toast(isContract(x) ? `Contract tightened: ${x.to_words} · saved to ${done.file}` : isReminder(x) ? `Reminders now ${x.to_words} · saved to ${done.file}` : isModel(x) ? `Now on ${x.to} · saved to ${done.file}` : `Schedule changed to ${x.to_words} · saved to ${done.file}`, "ok");
     return true;
   } catch (e) { toast(`Not changed: ${e.message}`, "bad"); return false; }
 }
@@ -39,7 +45,7 @@ export async function changeSetting(x) {
 export async function keepSetting(x) {
   try {
     await post(`/suggestions/${x.id}/dismiss`);
-    toast(`Kept as is. Hangar will not suggest ${x.to_words} for ${x.automation_id} again.`, "ok");
+    toast(`Kept as is. Hangar will not suggest ${x.to_words} for ${isContract(x) ? actionOf(x) : x.automation_id} again.`, "ok");
     return true;
   } catch (e) { toast(e.message, "bad"); return false; }
 }
@@ -48,7 +54,7 @@ export async function keepSetting(x) {
 export async function undoSetting(x) {
   try {
     await post(`/suggestions/${x.id}/undo`);
-    toast(isReminder(x) ? `Undone: ${x.name} reminds ${x.from_words} again` : isModel(x) ? `Undone: ${x.name} uses ${x.from} again` : `Undone: ${x.name} runs ${x.from_words} again`, "ok");
+    toast(isContract(x) ? `Undone: ${x.name}'s contract no longer says ${x.to_words}` : isReminder(x) ? `Undone: ${x.name} reminds ${x.from_words} again` : isModel(x) ? `Undone: ${x.name} uses ${x.from} again` : `Undone: ${x.name} runs ${x.from_words} again`, "ok");
     return true;
   } catch (e) { toast(`Not undone: ${e.message}`, "bad"); return false; }
 }

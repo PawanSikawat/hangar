@@ -48,6 +48,7 @@ const FILES: &[(&str, &str)] = demo_files![
     "automations/release-vote/skills/provider-checks/SKILL.md",
     "automations/pr-digest/automation.yaml",
     "automations/release-notes/automation.yaml",
+    "automations/team-note/automation.yaml",
     "guidelines/lumen-naming.md",
     "guidelines/public-voice.md",
     "knowledge/lumen-dev-list/knowledge.yaml",
@@ -209,6 +210,21 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     // Blocked by its failing health check, on purpose.
     engine.start_run("pr-digest", StartRun::manual(Map::new())).await?;
     quiet(engine, "").await?;
+    // A tighter contract (#14 slice 10): five team notes you approved, and
+    // two that quoted a newsletter's short link, which you rejected.
+    for week in ["week 46", "week 47", "week 48", "week 49", "week 50", "newsletter A", "newsletter B"] {
+        let mut inputs = Map::new();
+        inputs.insert("week".into(), Value::String(week.into()));
+        let run = engine.start_run("team-note", StartRun::manual(inputs)).await?;
+        quiet(engine, "").await?;
+        let drafts = engine.store().list_drafts(Default::default()).await?;
+        let Some(d) = drafts.into_iter().find(|d| d.run_id == run.id) else { bail!("the team note run left no draft") };
+        if week.starts_with("newsletter") {
+            engine.reject_draft(&d.id, Some("no short links".into())).await?;
+        } else {
+            engine.decide_draft(&d.id, Default::default(), hangar_engine::deliver::Deliver::Send).await?;
+        }
+    }
     // The vote's evals (#3): one passes; the other fails honestly, since the
     // fake always votes +1. The first set is the baseline.
     let set = engine.start_evals("release-vote", &[], "me").await?;

@@ -201,6 +201,8 @@ impl Engine {
             .await;
             self.inner.bus.publish("draft", Some(id));
             self.send_after_undo_window(id.to_string(), Duration::from_secs(undo));
+            // Your decision, as saved, is evidence about the contract too (#14 slice 10).
+            let _ = self.suggest_contract(&d.action).await;
             return Ok(d);
         }
         d.status = next;
@@ -214,7 +216,10 @@ impl Engine {
             json!({ "action": d.action, "mode": mode, "target": d.target, "subject": d.subject, "body": d.body }),
         )
         .await;
-        Ok(self.carry_out(d, "me", mode).await)
+        let done = self.carry_out(d, "me", mode).await;
+        // Your decision, as saved, is evidence about the contract too (#14 slice 10).
+        let _ = self.suggest_contract(&done.action).await;
+        Ok(done)
     }
 
     /// When the undo window ends, send, unless Undo put the draft back.
@@ -379,6 +384,7 @@ impl Engine {
         d.outcome = reason.filter(|r| !r.trim().is_empty()).map(|r| format!("Rejected: {r}"));
         self.inner.store.update_draft(d.clone(), DraftStatus::Rejected).await?;
         self.record_decision(&d, None, d.outcome.as_deref()).await;
+        let _ = self.suggest_contract(&d.action).await;
         self.audit("me", "draft.rejected", format!("draft:{id}"), json!({ "reason": d.outcome })).await;
         self.inner.bus.publish("draft", Some(id));
         Ok(d)

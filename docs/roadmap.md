@@ -223,7 +223,16 @@ Landed so far:
     - a rephrase that found the answer drops the miss;
     - suspect runs and flagged cases are left out when the card is read;
     - "link the pack that answers it" was dropped, since it would loosen access on evidence an outsider can steer.
-- **Next:** none of the facets agreed so far is left. New facets start from a design comment on #14.
+- **Slice 10: a tighter action contract (`action.contract`, security, only tightens).**
+  - From the owner's own decisions, Hangar suggests one more rule at a time: `links`, a lower `max_chars`, one `must_not_contain` phrase, or `only_for`.
+  - Each is computed from values, with no model, and must pass every draft the action kept, auto-sent ones included.
+  - It writes one key of `actions.yaml` as raw text and is undone exactly.
+  - After a review:
+    - `to` was dropped, because a `to` list also widens who the hold and delivery trust;
+    - evidence comes from the drafts table joined to the owner's signals;
+    - suggestions know their element (`action:<id>`);
+    - lists are edited as text, so profile references stay.
+- **Next:** `automation.capabilities` (narrow unused grants), the steps facets, a per-automation `analyse:` block, auto-apply for low-risk wording, and shadow checks without evals.
 
 ### Profile: the owner's named values (#17, done)
 

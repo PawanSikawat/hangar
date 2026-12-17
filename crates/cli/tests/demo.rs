@@ -13,7 +13,7 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     let dir = t.path().join("demo");
     let out = Command::new(env!("CARGO_BIN_EXE_hangar")).args(["test", "--no-serve", "--dir"]).arg(&dir).output().expect("runs");
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("Seeded 18 runs"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Seeded 25 runs"), "{}", String::from_utf8_lossy(&out.stdout));
 
     let engine = Engine::builder(&dir).build().expect("opens the demo home");
     let store = engine.store();
@@ -34,6 +34,9 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     assert_eq!(s.len(), 1, "{s:?}");
     assert_eq!((s[0].from.as_str(), s[0].to.as_str(), s[0].runs), ("*/30 * * * *", "0 * * * *", 10));
     assert!(std::fs::read_to_string(dir.join("automations/lumen-ci/automation.yaml")).expect("read").contains("*/30 * * * *"));
+    // A tighter contract (#14 slice 10): from the team notes you approved and rejected.
+    let c = store.suggestions(Some("action:team-note"), &[]).await.expect("contract suggestions");
+    assert!(c.iter().any(|s| s.facet == "action.contract.links" && s.to == "[\"github.com\"]" && s.runs == 2), "{c:?}");
 
     // The discussion runs on Codex (through the real Codex adapter, against the
     // fake), the vote on Claude Code.

@@ -1099,6 +1099,27 @@ await step("automations-gaps-conflict", async () => {
   await go("#/agents");
 }, { expected: /status of 409 .*\/gaps\/[0-9a-f]+\/dismiss$/ });
 
+// A tighter contract (#14 slice 10): from the team notes you approved and rejected.
+await step("inbox-suggestion-contract", async () => {
+  const s = (await api("GET", "/suggestions?status=pending")).find((x) => x.facet === "action.contract.links");
+  await go(`#/inbox/${s.id}`);
+  await expect(() => b.eval("document.body.textContent.includes('Tighten Team note: links only to github.com') && document.body.textContent.includes('What it would have caught') && document.body.textContent.includes('github.com')"), "the rule, its catches, the hosts");
+  await shoot("inbox-suggestion-contract");
+  await b.click("[data-change]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('Tighten Team note?')");
+  await shoot("inbox-suggestion-contract-confirm");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Contract tightened'))"), "changed");
+  if (!readFileSync(join(home, "actions.yaml"), "utf8").includes('    links: ["github.com"]')) throw new Error("one key in actions.yaml");
+});
+await step("actions-learning", async () => {
+  await go("#/actions");
+  await expect(() => b.eval("document.getElementById('contract-card')?.textContent.includes('applied') && document.getElementById('contract-card').textContent.includes('only for team-note')"), "the applied rule with Undo, the other still suggested");
+  await b.eval("document.getElementById('contract-card').scrollIntoView()");
+  await shoot("actions-learning");
+  await go("#/agents");
+});
+
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,
 // and blocks it from then on.
 await step("agents-verify-failed", async () => {

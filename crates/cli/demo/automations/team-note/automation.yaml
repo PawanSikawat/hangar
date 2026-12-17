@@ -1,0 +1,8 @@
+name: Weekly team note
+description: Drafts the week's note for the team channel from what got merged; you post it by hand.
+tags: [example]
+trigger: { type: manual }
+inputs: [{ name: week }]
+executor: { type: claude, effort: low, max_budget_usd: 1 }
+permissions: { default: never, team-note: approve }
+lifecycle: single

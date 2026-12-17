@@ -92,6 +92,18 @@ impl Store {
         .await
     }
 
+    /// Every flagged case's id, of one automation or all (never capped:
+    /// evidence that leaves one out would count a flagged case).
+    pub async fn flagged_case_ids(&self, automation_id: Option<&str>) -> Result<std::collections::HashSet<String>> {
+        let a = automation_id.map(str::to_string);
+        self.call(move |c| {
+            let mut q = c.prepare("SELECT id FROM cases WHERE flag IS NOT NULL AND (?1 IS NULL OR automation_id = ?1)")?;
+            let rows = q.query_map(params![a], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
     pub async fn list_cases(&self, f: CaseFilter) -> Result<Vec<Case>> {
         self.call(move |c| {
             let mut sql = format!("SELECT {READ} FROM cases WHERE 1 = 1");

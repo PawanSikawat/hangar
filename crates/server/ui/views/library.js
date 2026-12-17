@@ -18,6 +18,7 @@ import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { md } from "../md.js";
 import { descLine } from "../describe.js";
+import { changeSetting, keepSetting, undoSetting, isContract } from "../suggest.js";
 
 const TITLES = {
   skill: ["Skills", "How to do a task. Global skills are shared; local skills belong to one automation (in its skills/ folder). Each is a Claude Code skill, copied into every run that links it."],
@@ -362,8 +363,29 @@ export async function renderActions(host) {
         a.command ? html`<span class="mono">${a.command.join(" ")}</span>` : a.delivery || "you, by hand",
         a.contract.length ? html`<span class="chipset">${a.contract.map((r) => html`<span class="chip">${r}</span>`)}</span>` : html`<span class="muted">none</span>`,
         html`<span class="chipset">${Object.entries(a.policies).map(([auto, pol]) => html`<span class="chip">${auto}: <b class="${pol === "auto" ? "warn" : ""}">${pol}</b></span>`)}</span>`,
-      ])) }) : empty("No actions.", "Define outward actions in actions.yaml.", { icon: "send" })}`);
+      ])) }) : empty("No actions.", "Define outward actions in actions.yaml.", { icon: "send" })}
+      <div id="contract-learning"></div>`);
+    // #14 slice 10: tighter contracts, suggested from your own decisions.
+    const slot = detail.querySelector("#contract-learning");
+    const all = (await api("/suggestions").catch(() => [])).filter(isContract).filter((x) => ["pending", "applied", "dismissed"].includes(x.status));
+    if (!all.length || !slot) return;
+    const rows = all.map((x) => {
+      const c = x.contract || {};
+      const status = x.status === "pending" ? pill("suggested", "info") : x.status === "applied" ? pill("applied", "ok") : pill("kept as is");
+      const sub = x.status === "pending" ? `${x.runs ? `would have caught ${x.runs} of your refusals · ` : ""}passes all ${c.kept ?? x.days} drafts it kept · ${ago(x.created_at)} ago`
+        : x.status === "applied" ? `since: ${c.since ? `${c.since[0]} drafts, ${c.since[1]} refused by this rule` : "no drafts yet"} · applied ${ago(x.decided_at)} ago`
+          : `kept as is ${ago(x.decided_at)} ago: not suggested again until its evidence or contract changes`;
+      const act = x.status === "pending" ? html`<div class="tune-btns">${btn("Keep as is", { cls: "sm", data: { keep: x.id } })}${btn("Change…", { cls: "sm", kind: "primary", data: { change: x.id } })}</div>`
+        : x.status === "applied" ? btn("Undo", { cls: "sm", icon: "refresh", data: { undo: x.id } }) : "";
+      return [status, html`${x.status === "pending" ? lnk(`${x.name}: ${x.to_words}`, `#/inbox/${x.id}`) : `${x.name}: ${x.to_words}`}<div class="sub2">${sub}</div>`, act];
+    });
+    slot.innerHTML = v(card({ icon: "sparkle", title: "Learning", aside: "tighter contracts, from your decisions", id: "contract-card", body: tbl(["Status", "Contract", ""], rows),
+      note: html`When you reject or edit out what a contract rule would have refused, in at least two runs, and the rule passes every draft the action kept in 90 days (sent on their own too), Hangar suggests it. It only ever tightens, and only one key inside <span class="mono">contract:</span> changes, when you click Change.` }));
+    const byId = (id) => all.find((x) => x.id === id);
+    for (const [attr, act] of [["change", changeSetting], ["keep", keepSetting], ["undo", undoSetting]]) {
+      slot.querySelectorAll(`[data-${attr}]`).forEach((b) => (b.onclick = async () => { if (await act(byId(b.dataset[attr]))) draw(); }));
+    }
   };
   await draw();
-  return onChange(["registry"], draw);
+  return onChange(["registry", "suggestion"], draw);
 }

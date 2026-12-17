@@ -138,6 +138,18 @@ impl Store {
         .await
     }
 
+    /// Every draft of one action created since `since`, newest first (never
+    /// capped: a contract rule must be checked against all of them).
+    pub async fn action_drafts(&self, action: &str, since: chrono::DateTime<chrono::Utc>) -> Result<Vec<Draft>> {
+        let action = action.to_string();
+        self.call(move |c| {
+            let mut q =
+                c.prepare(&format!("SELECT {COLUMNS} FROM drafts WHERE action = ?1 AND created_at >= ?2 ORDER BY created_at DESC"))?;
+            Ok(q.query_map(params![action, since], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
     pub async fn list_drafts(&self, f: DraftFilter) -> Result<Vec<Draft>> {
         self.call(move |c| {
             let mut sql = format!("SELECT {COLUMNS} FROM drafts WHERE 1 = 1");

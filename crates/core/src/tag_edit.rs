@@ -293,6 +293,127 @@ pub fn set_entry_key(src: &str, entry: &str, key: &str, value: &str) -> Result<S
     Ok(out)
 }
 
+/// Set one key inside a mapping nested in a top-level entry (`entry:` →
+/// `block:` → `key: value`), leaving everything else as written (#14 slice
+/// 10: one rule of an action's `contract:`). `block:` is added at the end of
+/// the entry when it has none. The entry must be in block form; `block` may
+/// be in block or one-line flow form, as [`set_entry_key`] edits it.
+pub fn set_nested_key(src: &str, entry: &str, block: &str, key: &str, value: &str) -> Result<String, String> {
+    let e = Entry::of(src, entry)?;
+    let inner_src = e.inner.join("\n") + "\n";
+    let edited = match set_entry_key(&inner_src, block, key, value) {
+        Ok(e) => e,
+        Err(_) if !e.inner.iter().any(|l| is_top_key(l, block)) => format!("{inner_src}{block}:\n  {key}: {value}\n"),
+        Err(err) => return Err(err),
+    };
+    Ok(e.replace(&edited))
+}
+
+/// The raw text of `key` inside `entry:` → `block:` (block form only), as
+/// written, without a trailing comment; `None` when it is not there.
+pub fn nested_value(src: &str, entry: &str, block: &str, key: &str) -> Option<String> {
+    let e = Entry::of(src, entry).ok()?;
+    let (start, end, indent) = e.block(block)?;
+    e.inner[start + 1..end].iter().find_map(|l| {
+        let rest = l.get(indent..)?.strip_prefix(key)?.strip_prefix(':')?;
+        (l.len() - l.trim_start().len() == indent).then(|| rest.split(" #").next().unwrap_or_default().trim().to_string())
+    })
+}
+
+/// Remove `key` from `entry:` → `block:` (block form), and `block:` itself
+/// when nothing is left in it.
+pub fn remove_nested_key(src: &str, entry: &str, block: &str, key: &str) -> Result<String, String> {
+    let e = Entry::of(src, entry)?;
+    let (start, end, indent) = e.block(block).ok_or_else(|| format!("`{entry}:` has no `{block}:` written in block form"))?;
+    let mut inner = e.inner.clone();
+    let at = (start + 1..end)
+        .find(|&i| inner[i].len() - inner[i].trim_start().len() == indent && inner[i].trim_start().split(':').next() == Some(key))
+        .ok_or_else(|| format!("`{block}:` has no `{key}:`"))?;
+    let mut stop = at + 1;
+    while stop < end && (inner[stop].len() - inner[stop].trim_start().len() > indent || inner[stop].trim().is_empty()) {
+        stop += 1;
+    }
+    inner.drain(at..stop);
+    let left = inner[start + 1..end - (stop - at)].iter().any(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
+    if !left {
+        inner.drain(start..end - (stop - at));
+    }
+    Ok(e.replace(&(inner.join("\n") + "\n")))
+}
+
+/// A top-level entry in block form, its lines dedented.
+struct Entry<'a> {
+    lines: Vec<&'a str>,
+    start: usize,
+    end: usize,
+    pad: String,
+    inner: Vec<String>,
+    had_newline: bool,
+}
+
+impl<'a> Entry<'a> {
+    fn of(src: &'a str, entry: &str) -> Result<Self, String> {
+        let lines: Vec<&str> = src.lines().collect();
+        let start = lines.iter().position(|l| is_top_key(l, entry)).ok_or_else(|| format!("there is no `{entry}:` entry"))?;
+        if !lines[start][entry.len() + 1..].split(" #").next().unwrap_or_default().trim().is_empty() {
+            return Err(format!("`{entry}:` is not written in block form"));
+        }
+        let mut end = start + 1;
+        while end < lines.len() && is_continuation(lines[end]) {
+            end += 1;
+        }
+        // Trailing blank lines belong to what follows.
+        while end > start + 1 && lines[end - 1].trim().is_empty() {
+            end -= 1;
+        }
+        let body = &lines[start + 1..end];
+        // Anchors, aliases and merge keys share values with other entries: never edited.
+        if body.iter().any(|l| {
+            let t = l.trim_start();
+            t.starts_with("<<") || t.contains(": &") || t.contains(": *") || t.starts_with('&') || t.starts_with('*')
+        }) {
+            return Err(format!("`{entry}:` uses YAML anchors or aliases, which Hangar does not edit"));
+        }
+        let indent =
+            body.iter().find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).map_or(2, |l| l.len() - l.trim_start().len());
+        let pad = " ".repeat(indent);
+        if body.iter().any(|l| !l.trim().is_empty() && !l.starts_with(&pad)) {
+            return Err(format!("`{entry}:` is indented in a way Hangar does not edit"));
+        }
+        let inner = body.iter().map(|l| l.get(indent..).unwrap_or("").to_string()).collect();
+        Ok(Entry { lines, start, end, pad, inner, had_newline: src.ends_with('\n') })
+    }
+
+    /// `block:` in block form: its line, the end of its children, their indent.
+    fn block(&self, block: &str) -> Option<(usize, usize, usize)> {
+        let start = self.inner.iter().position(|l| is_top_key(l, block))?;
+        if !self.inner[start][block.len() + 1..].split(" #").next().unwrap_or_default().trim().is_empty() {
+            return None;
+        }
+        let mut end = start + 1;
+        while end < self.inner.len() && is_continuation(&self.inner[end]) {
+            end += 1;
+        }
+        while end > start + 1 && self.inner[end - 1].trim().is_empty() {
+            end -= 1;
+        }
+        let indent = self.inner[start + 1..end].iter().find(|l| !l.trim().is_empty()).map_or(2, |l| l.len() - l.trim_start().len());
+        Some((start, end, indent))
+    }
+
+    /// The source with this entry's body replaced by `inner` (dedented).
+    fn replace(&self, inner: &str) -> String {
+        let mut out: Vec<String> = self.lines[..=self.start].iter().map(|l| (*l).to_string()).collect();
+        out.extend(inner.lines().map(|l| if l.is_empty() { String::new() } else { format!("{}{l}", self.pad) }));
+        out.extend(self.lines[self.end..].iter().map(|l| (*l).to_string()));
+        let mut text = out.join("\n");
+        if self.had_newline {
+            text.push('\n');
+        }
+        text
+    }
+}
+
 /// Whether a comma sits inside a quoted string (a split on commas would cut it).
 fn quoted_comma(s: &str) -> bool {
     let mut quote: Option<char> = None;
@@ -309,6 +430,46 @@ fn quoted_comma(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_nested_key_changes_alone() {
+        let src = "a:\n  name: A\n  contract:\n    to: [\"{{profile.x}}\"]  # mine\n    links: [github.com]\nb:\n  name: B\n\nc:\n  name: C\n  contract: { max_chars: 10 }\n";
+        let out = set_nested_key(src, "a", "contract", "max_chars", "1200").expect("set");
+        assert_eq!(
+            out,
+            "a:\n  name: A\n  contract:\n    to: [\"{{profile.x}}\"]  # mine\n    links: [github.com]\n    max_chars: 1200\nb:\n  name: B\n\nc:\n  name: C\n  contract: { max_chars: 10 }\n"
+        );
+        let out = set_nested_key(src, "a", "contract", "links", "[]").expect("replace");
+        assert!(out.contains("    links: []\nb:"), "{out}");
+        // No contract yet: added at the end of the entry, before the blank line.
+        let out = set_nested_key(src, "b", "contract", "links", "[github.com]").expect("add");
+        assert!(out.contains("b:\n  name: B\n  contract:\n    links: [github.com]\n\nc:"), "{out}");
+        // A one-line flow contract.
+        let out = set_nested_key(src, "c", "contract", "only_for", "[release-vote]").expect("flow");
+        assert!(out.ends_with("  contract: { max_chars: 10, only_for: [release-vote] }\n"), "{out}");
+        assert!(set_nested_key(src, "nope", "contract", "links", "[]").is_err());
+        assert!(set_nested_key("a: { contract: {} }\n", "a", "contract", "links", "[]").is_err());
+        assert!(set_nested_key("a:\n    name: A\n  contract: {}\n", "a", "contract", "links", "[]").is_err(), "uneven indent");
+        assert!(set_nested_key("a:\n  contract: *strict\n", "a", "contract", "links", "[]").is_err(), "an alias");
+        assert!(set_nested_key("a:\n  <<: *base\n  name: A\n", "a", "contract", "links", "[]").is_err(), "a merge key");
+        // Read a raw value; remove a key, and the block once it is empty.
+        assert_eq!(nested_value(src, "a", "contract", "to").as_deref(), Some("[\"{{profile.x}}\"]"));
+        assert_eq!(nested_value(src, "a", "contract", "max_chars"), None);
+        assert_eq!(nested_value(src, "c", "contract", "max_chars"), None, "flow form is not read");
+        let out = remove_nested_key(src, "a", "contract", "links").expect("remove");
+        assert!(out.starts_with("a:\n  name: A\n  contract:\n    to: [\"{{profile.x}}\"]  # mine\nb:"), "{out}");
+        let added = set_nested_key(src, "b", "contract", "links", "[github.com]").expect("add");
+        assert_eq!(remove_nested_key(&added, "b", "contract", "links").expect("back"), src, "undo leaves the file as it was");
+        assert!(remove_nested_key(src, "b", "contract", "links").is_err());
+        assert!(remove_nested_key(src, "a", "contract", "nope").is_err());
+        // A key with lines of its own goes whole; trailing blank lines stay put.
+        let listed = "a:\n  contract:\n    must_not_contain:\n      - x\n      - y\n    max_chars: 10\n\n\nb: 1\n";
+        assert_eq!(
+            remove_nested_key(listed, "a", "contract", "must_not_contain").expect("whole"),
+            "a:\n  contract:\n    max_chars: 10\n\n\nb: 1\n"
+        );
+        assert!(set_nested_key("a:\n  contract: [x]\n", "a", "contract", "links", "[]").is_err(), "not a mapping");
+    }
     use super::*;
 
     #[test]

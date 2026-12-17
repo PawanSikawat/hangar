@@ -502,6 +502,23 @@ A `contract:` says what any draft for an action may contain and where it may go.
 
 It is checked four times: when a run proposes the draft (one that breaks it is **refused**, whatever the policy, so `auto` can only ever send what the contract allows), when you send it (your edits too: the draft stays pending and the error says which rule), just before the action runs (a contract tightened meanwhile still holds), and, for agent actions, on the outward call itself. Runs are told each offered action's rules. The Inbox shows the contract ticked against the text, and a refused draft under **Decided** with what broke. `must_contain` and `must_not_contain` guard against mistakes; they are not a security boundary. A contract that does not validate removes its action (its drafts are refused) and names the problem.
 
+**A tighter contract, suggested (#14).** When your own decisions on an action's drafts show where its contract would have helped, Hangar suggests **one more rule** in the Inbox and on the Actions page.
+- **Evidence:** your decisions from the last 90 days (approved, edited, rejected). Drafts from flagged cases, runs a tripwire tripped or flagged, and evals never count.
+- **Only tighter:** a rule is suggested only when it passes every draft the action kept in that time, sent on their own too. It is checked with the contract's own code, so it never refuses something already let through.
+- **The rules it can suggest:**
+
+  | Rule | Suggested when |
+  |---|---|
+  | `links` | the action has none, every kept draft links only to a few hosts (each in 3 drafts from 2 runs, at most 5), and you rejected or edited out a link elsewhere in 2 runs |
+  | `max_chars` | only ever lower: half again the longest kept body, when you rejected longer ones in 2 runs |
+  | `must_not_contain` | one phrase you removed in 2 runs on 2 cases, which no kept draft holds (3–60 characters; never an address, a link or a number) |
+  | `only_for` | the action has none: the automations that used it, from at least 5 kept drafts |
+
+  `to` is never suggested, because a `to` list also decides who a delivery may reach.
+- **Change** shows the exact lines and writes one key inside the action's `contract:` (added if missing) in `actions.yaml`. It needs the file to be as you saw it, and leaves `{{profile.*}}` references and the rest as written. A contract written on one line, or one using YAML anchors, is never edited.
+- **Keep as is** remembers that value. **Undo** takes exactly that rule back out.
+- **After a change:** the Actions page shows the drafts proposed since, and how many this rule refused.
+
 Placeholders: `{target}`, `{subject}`, `{body}`, `{run_id}`, `{draft_id}`. Each becomes exactly one argument, never shell text, and is filled in once (a body that contains `{target}` keeps it as written). An argument that is a whole placeholder may not start with `-`, so a draft's text is never taken as an option; the action then fails with nothing run. An approved action that fails becomes a required action item with the approved text attached.
 
 An `agent` action is delivered by Claude Code with one outward tool, and at most the `find` tools to locate the thread. It names `send`, `draft` or both. In the Inbox, **Send** is the primary button when there is a `send` tool, and **Create draft** appears when there is a `draft` tool (it is the primary button when there is no `send`):

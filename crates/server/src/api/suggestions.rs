@@ -66,7 +66,8 @@ pub async fn get(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<S
                 evidence_cases.push(EvidenceCase { id: c.id, title: c.title, after_days: t.after_days, at: t.at });
             }
         }
-    } else {
+    } else if view.contract.is_none() {
+        // A contract rule's evidence is drafts, shown by its own view.
         for r in &view.suggestion.evidence {
             if let Ok(r) = e.store().get_run(r).await {
                 evidence_runs.push(EvidenceRun { id: r.id, title: r.title, created_at: r.created_at, cost_usd: r.cost_usd });

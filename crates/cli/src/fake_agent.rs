@@ -255,6 +255,21 @@ fn scenario(full: &str) -> Answer {
             )
         };
     }
+    if prompt.contains("Weekly team note") {
+        // #14 slice 10: a short link when quoting a newsletter, else the PR.
+        let body = if prompt.contains("newsletter") {
+            "From this week's newsletter: the scheduler got faster. https://bit.ly/3hngr"
+        } else {
+            "Merged this week: the scheduler's batch fix. https://github.com/example/lumen/pull/45678"
+        };
+        return answer(
+            vec![Say("I'll draft the week's note from what was merged.")],
+            json!({ "summary": "Drafted the week's team note.", "outcome": "ok", "findings": [], "action_items": [],
+                "drafts": [{ "action": "team-note", "target": "#team", "body": body, "rationale": "The week's highlight." }] }),
+            0.02,
+            1,
+        );
+    }
     if prompt.contains("[RESULT]") {
         return answer(
             vec![Say("The vote passed; nothing left to do on this thread.")],
@@ -830,6 +845,15 @@ mod tests {
         assert!(d.output["text"].as_str().is_some_and(|t| t.starts_with("docs/x.md:")), "{:?}", d.output);
         let a = triage("# Learn from the owner's decisions on \"Vote\"\n...");
         assert!(hangar_core::analyse::check_rule(a.output["rule"].as_str().expect("rule"), "").is_ok());
+    }
+
+    #[test]
+    fn a_team_note_links_the_pr_unless_it_quotes_the_newsletter() {
+        let ok = scenario("# Weekly team note: week 46\n\nDraft it.");
+        assert!(ok.output["drafts"][0]["body"].as_str().is_some_and(|b| b.contains("https://github.com/")));
+        let short = scenario("# Weekly team note: newsletter A\n\nDraft it.");
+        assert!(short.output["drafts"][0]["body"].as_str().is_some_and(|b| b.contains("https://bit.ly/")));
+        assert_eq!(short.output["drafts"][0]["action"], "team-note");
     }
 
     #[test]
