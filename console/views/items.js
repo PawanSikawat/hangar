@@ -38,7 +38,8 @@ function listPane(tab, { sel = "", kb = "", q = "", priority = "", tag = "", ite
 }
 
 const TRIAGE = {
-  done: html`<div><span class="muted">Triaged by Claude (85% sure): you are the voter of record and only you can run the RC check on your machine.</span></div>`,
+  done: html`<div><span class="muted">Triaged by Claude (85% sure) with your rules (3a9f): you are the voter of record and only you can run the RC check on your machine.</span></div>`,
+  corrected: html`<div><span class="muted">Triaged by Claude (70% sure) with your rules (3a9f): set priority required. You changed it to optional: noted under Settings → Triage.</span></div>`,
   pending: html`<div><span class="muted">${ic("sparkle")} Claude is triaging…</span></div>`,
   failed: html`<div><span class="bad">Triage failed: claude exited 1 (not logged in). Set owner and priority yourself, or retry with t.</span></div>`,
 };
@@ -93,6 +94,7 @@ view("items", {
     mine: { label: "Mine", covers: ["GET /items?owner=me", "priority stats", "check to complete"], render: () => page("mine", { kb: "i3" }) },
     selected: { label: "Item open", sel: true, covers: ["status and priority segments", "owner, due, tags", "how", "prompt"], render: () => page("mine", { sel: "i3" }) },
     triaging: { label: "Captured, Claude triaging", sel: true, covers: ["POST /items/capture", "triage pending"], render: () => { const items = [{ id: "c1", priority: "recommended", owner: "me", status: "open", title: "Tell the release manager the NOTICE fix is merged", age: "0s", tags: [], auto: "—" }, ...ITEMS]; top(["Work", "Action items", items[0].title]); const { list, detail } = layout("split", { sel: true }); list(listPane("mine", { sel: "c1", items, triaging: "c1" })); detail(detailPane(items[0], { triage: "pending" })); toasts([["Captured; Claude is triaging it", "ok", "Open"]]); } },
+    "triage-corrected": { label: "You changed what triage set: noted", sel: true, covers: ["triage_corrections", "within 48 hours, your own edit"], render: () => page("mine", { sel: "i6", triage: "corrected" }) },
     "triage-failed": { label: "Triage failed", sel: true, render: () => page("mine", { sel: "i6", triage: "failed" }) },
     filtered: { label: "Filtered: required, #lumen, search", covers: ["stat filter", "tag chip", "search"], render: () => page("open", { priority: "required", tag: "lumen", q: "rc" }) },
     "no-match": { label: "Filter matches nothing", render: () => page("mine", { q: "kubernetes" }) },

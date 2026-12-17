@@ -1,8 +1,9 @@
-import { view, layout, top, html, head, card, kv, grid, btn, toggle, code, tbl, toasts, lnk, input, select, dialog, dialogActions, empty, pill } from "../mock.js";
+import { view, layout, top, html, head, card, kv, grid, btn, toggle, code, tbl, toasts, lnk, input, select, dialog, dialogActions, empty, pill, alert, diff } from "../mock.js";
 
 const LAYOUT = [
   ["hangar.yaml", "these settings"],
   ["profile.yaml", "your named values: addresses, names, handles"],
+  ["triage.md", "your rules for triaging items you capture"],
   ["connectors.yaml", "services and what each access level grants"],
   ["actions.yaml", "outward actions an approved draft can run"],
   ["automations/<id>/automation.yaml", "an automation (+ runbook, local skills/ and guidelines/)"],
@@ -48,7 +49,31 @@ function addDialog() {
     <div class="field"><label>What it is for</label>${input("", { name: "description", ph: "Optional" })}</div></div>`, dialogActions("Add", { icon: "plus" }), { icon: "user" });
 }
 
-function page({ paused = false, reloaded = false, profile = {} } = {}) {
+/** #14 slice 8: triage you can steer. `mode`: "default", "editing", "none", "broken". */
+const RULES = "Anything about a release vote's deadline is required and mine.\nReading lists and \"look into\" notes are optional.";
+function triageCard(mode = "default") {
+  const corrections = [
+    [html`priority <b>required → optional</b>`, "3", html`${lnk("Read the Hangar README", "#")}, ${lnk("Look into uv workspaces", "#")}, and 1 more`],
+    [html`owner <b>me → someone</b>`, "1", lnk("Ask the RM about the NOTICE fix", "#")],
+  ];
+  const stats = grid(3, [kv("Triaged", "9 items", "captured by you, last 30 days"), kv("Kept as Claude set them", "5 of 9", "no change within 48 hours"), kv("Model", "Claude Code · haiku", "triage_model in hangar.yaml")]);
+  const rules = mode === "editing"
+    ? html`<div class="pad"><textarea class="area sans" rows="4">${RULES}
+The owner of a reply to a vote thread is me.</textarea><div class="tune-btns" style="margin-top:8px">${btn("Cancel", { cls: "sm" })}${btn("Save…", { cls: "sm", kind: "primary" })}</div></div>`
+    : mode === "none"
+      ? html`<div class="empty-line">No rules yet: Claude triages by its own judgement. Write one when you see it get something wrong below.${btn("Write rules", { cls: "sm", icon: "edit" })}</div>`
+      : mode === "broken"
+        ? html`<div class="pad">${alert("triage.md cannot be used.", "It is 5.1 KB; triage rules are at most 4 KB. Triage of new items fails, with this reason, until you shorten it.", "bad")}</div>`
+        : html`<div class="pad"><div class="mono" style="white-space:pre-wrap">${RULES}</div><div class="tune-btns" style="margin-top:8px">${btn("Edit rules", { cls: "sm", icon: "edit" })}</div></div>`;
+  return card({ icon: "sparkle", title: "Triage", aside: "how Claude sets priority and owner on items you capture", id: "triage-card",
+    body: html`${stats}
+      <div class="pad"><b>Where Claude and you disagreed</b> <span class="muted">(changed within 48 hours of triage)</span></div>
+      ${tbl(["Change", "Times", "Items"], corrections)}
+      <div class="pad"><b>Your rules</b> <span class="muted">· triage.md · version 3a9f</span></div>${rules}`,
+    note: "Your rules go into every triage as yours; the item's own text stays fenced as data. Only your own edit of one item counts as a disagreement: bulk changes, runs and Hangar never do. Nothing is written for you." });
+}
+
+function page({ paused = false, reloaded = false, profile = {}, triage = null } = {}) {
   top(["App", "Settings"]);
   layout("canvas").detail(html`
     ${head("Settings", [html`<span class="mono">~/Hangar</span>`, "v0.1.0"], "Hangar is local-first: definitions are files in this folder (keep it in a local git repository if you like), and everything it records stays on this machine.")}
@@ -58,6 +83,7 @@ function page({ paused = false, reloaded = false, profile = {} } = {}) {
       kv("Notifications", "on"), kv("Scheduler tick", "15 s"), kv("Disk warning below", "10 GB"), kv("Shell tools every run gets", "ls, cat, head, tail, wc, grep, find, diff, jq"),
     ]) })}
     ${profileCard(profile)}
+    ${triageCard(triage || "default")}
     ${card({ icon: "shield", title: "Sessions", tag: 2, right: btn("Sign out everywhere", { icon: "x", cls: "sm" }), body: tbl(["Browser", ["Opened", "nw"], ["Last used", "nw"], ""], [["Safari", "16 Dec", "now", html`<span class="muted">this one</span>`], ["Chrome", "2 Dec", "3d ago", ""]]), note: html`A browser gets a session from <span class="mono">hangar open</span>; one idle for 30 days ends. Signing out everywhere includes this browser.` })}
     ${card({ icon: "folder", title: "Where things live", body: tbl(["Path", "Holds"], LAYOUT.map(([p, h]) => [html`<span class="mono">${p}</span>`, h])) })}
     ${card({ icon: "terminal", title: "From the terminal", body: html`<div class="pad">${code("hangar open              # this app, signed in (--rotate signs every browser out)\nhangar serve --open      # start Hangar and open it\nhangar check             # validate definitions and run every health check\nhangar run <automation>  # start a run and wait for it\nhangar init              # a starter home with two examples", { lang: "text" })}</div>` })}`);
@@ -76,6 +102,11 @@ view("settings", {
     "profile-add": { label: "Adding a value", covers: ["POST /profile"], render: () => { page(); addDialog(); } },
     "profile-remove-used": { label: "Removing a value that is still used is refused", covers: ["DELETE /profile/:key → 409", "names the users"], render: () => { page(); toasts([["Not removed: `dev_list` is used by dev-list-reply (instructions), dev-list-reply (contract.to), release-vote (description): remove those references first", "bad"]]); } },
     "profile-secret": { label: "A secret is refused", covers: ["key or value that looks like a credential"], render: () => { page(); toasts([["Not added: github_token looks like a credential. A profile is read into prompts; give credentials to a Hangar-run tool instead.", "bad"]]); } },
+    triage: { tall: true, label: "Triage: where Claude and you disagreed, and your rules", covers: ["GET /triage", "corrections by change", "kept as set"], render: () => page() },
+    "triage-edit": { tall: true, label: "Editing your triage rules", covers: ["PUT /triage/rules {text, hash}"], render: () => page({ triage: "editing" }) },
+    "triage-confirm": { tall: true, label: "Save: the change first", covers: ["the diff", "atomic, audited"], render: () => { page({ triage: "editing" }); dialog("Save your triage rules?", html`<div>Hangar writes <span class="mono">triage.md</span>; the next triage uses it.</div>${diff([["+", "The owner of a reply to a vote thread is me."]])}`, dialogActions("Save", { icon: "check" }), { icon: "edit" }); } },
+    "triage-none": { tall: true, label: "Triage: no rules yet", render: () => page({ triage: "none" }) },
+    "triage-broken": { tall: true, label: "Triage rules that cannot be used: loud", covers: ["over 4 KB → triage failed, with why"], render: () => page({ triage: "broken" }) },
     "profile-none": { label: "No profile yet", covers: ["what it is for", "an example reference"], render: () => page({ profile: { none: true } }) },
   },
 });
