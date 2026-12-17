@@ -77,7 +77,10 @@ function page(sel, opts = {}) {
     meta([`trust ${p.trust}`, `${p.sources} source${p.sources > 1 ? "s" : ""}`, p.stale ? "stale" : "", `used by ${p.used.length}`, ...(p.tags || []).map((t) => `#${t}`)]), { on: p.id === sel, id: p.id }))
     : empty("No knowledge packs yet.", "", { icon: "layers" })}</div>`);
   if (!k) { detail(html`${head("Knowledge", [], LEDE)}${empty(packs.length ? "Select a knowledge pack" : "No knowledge packs yet", packs.length ? "" : "Add knowledge/<id>/knowledge.yaml naming its sources: git clones, folders or URLs.", { icon: "layers" })}`); return; }
-  const sources = SOURCES[k.id].map(([kind, where, ok], i) => [kind, html`<span class="mono">${where}</span>`, missing && i === 0 ? html`<span class="bad">missing</span>` : ok == null ? "—" : html`<span class="ok">yes</span>`]);
+  const sources = opts.remote
+    ? [["url", html`<span class="mono">https://lumen.example.org/docs/lumen/stable/administration-and-deployment/scheduler.html</span>`, opts.remote === "failed" ? html`<span class="bad">failed 08:00</span><div class="sub2">curl: (28) Operation timed out after 20000 ms; the last index is kept</div>` : html`<span class="ok">unchanged</span><div class="sub2">08:00 · 304 Not Modified</div>`],
+       ["github", html`<span class="mono">example/lumen · docs/lumen @ main</span>`, html`<span class="ok">3 files changed</span><div class="sub2">08:00 · 412 files, 3 blobs fetched</div>`]]
+    : SOURCES[k.id].map(([kind, where, ok], i) => [kind, html`<span class="mono">${where}</span>`, missing && i === 0 ? html`<span class="bad">missing</span>` : ok == null ? "—" : html`<span class="ok">yes</span>`]);
   detail(html`
     ${dhead(html`${pill(k.stale ? "stale" : "fresh", k.stale ? "warn" : "ok")}${tag(`trust ${k.trust}`)}`, btn("Refresh now", { icon: "refresh" }), { href: "#", label: "Knowledge" })}
     ${head(k.name, [`fresh as of ${k.stale ? "2026-12-12 09:00" : "2026-12-15 08:00"}`, k.id === "lumen-repo" ? html`refreshes on <span class="mono">0 */6 * * *</span>` : k.id === "lumen-dev-list" ? html`refreshes on <span class="mono">0 8 * * *</span>` : "no refresh schedule", "stale after 48 h"], k.id === "lumen-repo" ? "The example/lumen checkout: code, docs and ADRs. Pulled is off; I keep it current myself." : "")}
@@ -85,7 +88,7 @@ function page(sel, opts = {}) {
     ${k.error ? alert("The last refresh failed.", k.error, "warn") : ""}
     ${missing ? alert("A source is missing.", "Automations that link this pack fail their health check until it is back.", "bad") : ""}
     ${opts.node ? nodeView(opts) : html`${k.id === "lumen-repo" ? indexCard(opts) : ""}${opts.search !== undefined ? searchCard(opts.search, opts) : ""}${k.id === "lumen-repo" && !opts.indexing && !opts.refused ? changesCard() : ""}${k.id === "lumen-repo" && opts.derived ? derivedCard(opts.derived) : ""}`}
-    ${card({ icon: "folder", title: "Sources", body: tbl(["Kind", "Where", "Present"], sources), note: k.id === "lumen-repo" ? html`<span class="mono">access: both</span>: runs get the folder read-only and can look the index up. With <span class="mono">lookup</span> they get only the lookup, never the folder.` : "" })}
+    ${card({ icon: "folder", title: "Sources", body: tbl(["Kind", "Where", opts.remote ? "Last fetch" : "Present"], sources), note: k.id === "lumen-repo" ? html`<span class="mono">access: both</span>: runs get the folder read-only and can look the index up. With <span class="mono">lookup</span> they get only the lookup, never the folder.` : "" })}
     ${card({ icon: "bot", title: "Used by", body: html`<div class="pad chipset">${k.used.map((a) => lnk(a, "#"))}</div>` })}
     ${opts.versions ? card({ icon: "layers", title: "Versions", aside: "the last 7; runs record the one they read", body: tbl(["Version", "Since", "Read by"], [[html`<span class="mono">60ace4c</span> ${pill("current", "ok")}`, "2026-12-15 08:00", "3 runs"], [html`<span class="mono">9b1e0d2</span>`, "2026-12-14 08:00", "1 run"], [html`<span class="mono">4f77a10</span>`, "2026-12-13 08:00", "—"]]) }) : ""}
     ${card({ title: "Refresh history", body: grid(3, [kv("Last attempt", at(k.error ? "2026-12-15 08:00" : "2026-12-15 08:00")), kv("Last success", at(k.stale ? "2026-12-12 09:00" : "2026-12-15 08:00")), kv("Purpose", k.id === "lumen-repo" ? "ground answers in the code" : "what was decided before")]) })}`);
@@ -113,6 +116,8 @@ view("knowledge", {
     "pack-derive-confirm": { label: "Derive now: what it computes and costs first", sel: true, tall: true, covers: ["POST /knowledge/:id/derive {dry_run}", "max_values, max_usd_per_month"], render: () => { page("lumen-repo", { derived: "none" }); deriveConfirm(); } },
     "pack-derived-waiting": { label: "Derivations waiting for the month's budget", sel: true, tall: true, covers: ["waiting, never failed", "notified once"], render: () => page("lumen-repo", { derived: "waiting" }) },
     "pack-node-derived": { label: "A document with its derived summary", sel: true, tall: true, covers: ["GET /knowledge/:id/node (derived)"], render: () => page("lumen-repo", { node: true, derived: true }) },
+    "pack-remote": { label: "Remote sources: a page and a GitHub folder, each with its last fetch", sel: true, tall: true, covers: ["url: ETag / 304", "github: blob SHAs, only changed blobs fetched"], render: () => page("lumen-repo", { remote: "ok" }) },
+    "pack-remote-failed": { label: "A fetch that failed keeps the last index", sel: true, tall: true, covers: ["curl error named", "nothing removed"], render: () => page("lumen-repo", { remote: "failed" }) },
     "pack-indexing": { label: "Indexing", sel: true, covers: ["one job per pack"], render: () => page("lumen-repo", { indexing: true }) },
     "tag-add": { label: "Tagging a pack", sel: true, covers: ["knowledge.yaml tags", "PUT /knowledge/:id/tags"], render: () => page("rc-history", { tagEdit: "" }) },
   },
