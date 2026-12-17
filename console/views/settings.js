@@ -50,13 +50,12 @@ function addDialog() {
 }
 
 /** #14 slice 8: triage you can steer. `mode`: "default", "editing", "none", "broken". */
-const RULES = "Anything about a release vote's deadline is required and mine.\nReading lists and \"look into\" notes are optional.";
+const RULES = "Anything about a release vote's deadline is required and mine.\nReading lists and \"look into\" notes are optional unless they name a date.";
 function triageCard(mode = "default") {
   const corrections = [
-    [html`priority <b>required → optional</b>`, "3", html`${lnk("Read the Hangar README", "#")}, ${lnk("Look into uv workspaces", "#")}, and 1 more`],
-    [html`owner <b>me → someone</b>`, "1", lnk("Ask the RM about the NOTICE fix", "#")],
+    [html`priority <b>optional → recommended</b>`, "1", lnk("Look into uv workspaces before the providers wave", "#")],
   ];
-  const stats = grid(3, [kv("Triaged", "9 items", "captured by you, last 30 days"), kv("Kept as Claude set them", "5 of 9", "no change within 48 hours"), kv("Model", "Claude Code · haiku", "triage_model in hangar.yaml")]);
+  const stats = grid(3, [kv("Triaged", "4 items", "captured by you, last 30 days"), kv("Kept as Claude set them", "3 of 4", "no change within 48 hours"), kv("Model", "Claude Code · haiku", "triage_model in hangar.yaml")]);
   const rules = mode === "editing"
     ? html`<div class="pad"><textarea class="area sans" rows="4">${RULES}
 The owner of a reply to a vote thread is me.</textarea><div class="tune-btns" style="margin-top:8px">${btn("Cancel", { cls: "sm" })}${btn("Save…", { cls: "sm", kind: "primary" })}</div></div>`
