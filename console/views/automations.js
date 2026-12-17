@@ -189,7 +189,6 @@ function voteDetail(opts = {}) {
     ${tagLine([...AUTOMATIONS[0].tags, ...(opts.extraTag ? [opts.extraTag] : [])], { editing: opts.tagEdit ?? null, file: "automations/release-vote/automation.yaml" })}
     ${opts.model ? modelCard(opts.model) : ""}
     ${opts.tune ? settingsCard(opts.tune) : ""}
-    ${opts.gaps ? gapsCard(opts.gaps) : ""}
     ${opts.profileMissing ? alert("This automation cannot run: a profile value is missing or wrong.", html`<div>steps[3]: <span class="mono">{{profile.signature}}</span> is not in profile.yaml <span class="muted">(automations/release-vote/automation.yaml)</span></div><div class="muted">Add it in ${lnk("Settings → Profile", "#")}, or change the definition.</div>`, "bad") : ""}
     ${opts.lastError ? alert("The trigger's last attempt failed.", "event source exited 1: lists.example.org answered 503. It will try again in 15 min.", "warn") : ""}
     <div class="two">
@@ -199,6 +198,7 @@ function voteDetail(opts = {}) {
         ${opts.events ? eventsCard() : ""}
         ${fold("Runbook", "runbook.md", html`<div class="md"><h2>Before voting</h2><ul><li>Only vote on what was verified on this machine.</li><li>Binding votes are for PMC members; mine is non-binding.</li></ul></div>`, !!opts.runbook)}
         ${card({ icon: "alert", title: "When it finds something", body: tbl(["When", "Then"], [["a required check fails", "draft a -1 for approval with the failing output, and a required item"], ["a licence or NOTICE gap", "a recommended item for Claude to open a follow-up PR"], ["something only I can judge", "a required item for me, with how to check it"]]) })}
+        ${opts.gaps ? gapsCard(opts.gaps) : ""}
         ${learningCard(opts.learning || "history")}
         ${evalsCard(opts.evals || "passing")}
         ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["running", "[VOTE] Release Lumen 3.2.0 from 3.2.0rc2", "event", "", "14m"], ["succeeded", "Re: [VOTE] Release Lumen Providers 2026-12-10", "follow up", "closed", "3d"], ["succeeded", "[VOTE] Release Lumen Providers 2026-12-10", "event", "closed", "4d"]]) })}
@@ -320,26 +320,28 @@ function modelConfirm() {
 /** #14 slice 9: knowledge gaps, searches its runs made that found nothing.
  * `mode`: "gaps", "checked", "none". */
 function gapsCard(mode = "gaps") {
-  const terms = (t) => html`<span class="mono gap-terms">${t}</span>`;
-  const where = (packs, run) => html`<div class="sub2">in ${packs.map((p, i) => html`${i ? ", " : ""}${lnk(p, "#")}`)} · ${lnk(run, "#")}</div>`;
-  const dismiss = btn("Dismiss", { cls: "sm" });
+  // As built: three columns, so it fits the page's left column.
+  const row = (status, t, packs, run, last, why, cases) => [
+    html`${status ? html`${status} ` : ""}<span class="mono">${t}</span><div class="sub2">in ${packs.map((p, i) => html`${i ? ", " : ""}${lnk(p, "#")}`)} · latest: ${lnk(run, "#")} · ${last} ago</div>${why ? html`<div class="sub2">${why}</div>` : ""}`,
+    cases, btn("Dismiss", { cls: "sm" })];
   const rows = {
     gaps: [
-      ["", html`${terms("constraints file python 3 13")}${where(["lumen-repo"], "latest: Lumen 3.2.0rc2")}`, "3", "2h ago", dismiss],
-      ["", html`${terms("providers wave schedule")}${where(["lumen-repo", "rc-history"], "latest: Lumen 3.1.9rc1")}`, "2", "4d ago", dismiss],
+      row("", "constraints file python 3 13", ["lumen-repo"], "[VOTE] Release Lumen 3.2.0rc2", "2h", "", "3"),
+      row("", "providers wave schedule", ["lumen-repo", "rc-history"], "[VOTE] Release Lumen 3.1.9rc1", "4d", "", "2"),
     ],
     checked: [
-      [pill("missed again", "warn"), html`${terms("providers wave schedule")}${where(["lumen-repo", "rc-history"], "latest: Lumen 3.2.0rc2")}<div class="sub2">answered 5d ago, missed again in 1 case since</div>`, "3", "1h ago", dismiss],
-      [pill("untrusted only", "warn"), html`${terms("release manager rotation")}${where(["release-docs"], "latest: Lumen 3.1.9rc1")}<div class="sub2">found only in a Drive folder's documents, which anyone who can add a file writes</div>`, "2", "3d ago", dismiss],
-      [pill("can't check"), html`${terms("svn dist release layout")}${where(["design-notes"], "latest: Lumen 3.1.8rc2")}<div class="sub2">design-notes is no longer linked to this automation</div>`, "2", "9d ago", dismiss],
-      [pill("answered now", "ok"), html`${terms("constraints file python 3 13")}${where(["lumen-repo"], "latest: Lumen 3.2.0rc2")}<div class="sub2">found in lumen-repo when checked just now</div>`, "3", "2h ago", dismiss],
+      row(pill("missed again", "warn"), "providers wave schedule", ["lumen-repo"], "[VOTE] Release Lumen 3.2.0rc2", "1h", "answered before, then found nothing again", "3"),
+      row(pill("untrusted only", "warn"), "release manager rotation", ["release-docs"], "[VOTE] Release Lumen 3.1.9rc1", "3d", "found only in a pack served at trust low (a Drive folder anyone who can add a file writes)", "2"),
+      row("", "svn dist release layout", ["lumen-repo"], "[VOTE] Release Lumen 3.1.8rc2", "9d", "still found nothing when checked 0s ago", "2"),
+      row(pill("can't check"), "known issues 3 1", ["design-notes"], "[VOTE] Release Lumen 3.1.8rc1", "12d", "none of the packs it searched is still looked up by this automation and indexed", "2"),
+      row(pill("answered now", "ok"), "constraints file python 3 13", ["lumen-repo"], "[VOTE] Release Lumen 3.2.0rc2", "2h", "found in lumen-repo when checked 0s ago", "3"),
     ],
     none: [],
   }[mode];
   return card({
-    icon: "sparkle", title: "Learning", aside: "knowledge gaps, from its lookups", id: "gaps-card",
-    right: rows.length ? btn(mode === "checked" ? "Checked just now" : "Check again", { cls: "sm", icon: "refresh", disabled: mode === "checked" }) : "",
-    body: rows.length ? html`${tbl(["", "Searched for, found nothing", ["Cases", "nw"], ["Last", "nw"], ""], rows)}<div class="empty-line">4 more searches found nothing in one case only: shown when they miss in a second.</div>` : html`<div class="empty-line">No gaps: every search that found nothing was in one case only, or its runs found it by rephrasing.</div>`,
+    icon: "sparkle", title: "Learning", aside: "knowledge gaps", id: "gaps-card",
+    right: rows.length ? btn("Check again", { cls: "sm", icon: "refresh" }) : "",
+    body: rows.length ? html`${tbl(["Searched for, found nothing", ["Cases", "nw"], ""], rows)}<div class="empty-line">4 more searches found nothing in one case only: shown when they miss in a second.</div>` : html`<div class="empty-line">1 more search found nothing in one case only: shown when it misses in a second.</div>`,
     note: html`The words its runs searched its knowledge packs for and found nothing, in at least two cases (90 days). They are the run's own query, shown as plain text: kept only on this machine, never sent to a model. Add a source to the pack and reindex, then Check again. Hangar never adds a source or links a pack for you.`,
   });
 }
