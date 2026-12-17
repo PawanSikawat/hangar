@@ -53,13 +53,17 @@ pub fn real(p: &Path) -> PathBuf {
 /// Whether `inner` is `outer` or inside it, on real paths. macOS folders are
 /// case-insensitive, so there `~/hangar` is inside `~/Hangar`.
 pub fn within(inner: &Path, outer: &Path) -> bool {
-    let (i, o) = (real(inner), real(outer));
-    if cfg!(target_os = "macos") {
-        let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-        lower(&i).starts_with(lower(&o))
-    } else {
-        i.starts_with(o)
-    }
+    within_real(&real(inner), &real(outer))
+}
+
+/// [`within`] for paths that are already real (no filesystem calls): for a
+/// walk that started at a real root and never follows a symlink.
+pub fn within_real(inner: &Path, outer: &Path) -> bool {
+    let fold = |p: &Path| {
+        let text = p.to_string_lossy();
+        PathBuf::from(if cfg!(target_os = "macos") { text.to_lowercase() } else { text.into_owned() })
+    };
+    fold(inner).starts_with(fold(outer))
 }
 
 #[cfg(test)]
@@ -90,5 +94,18 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert!(within(&t.path().join("hangar/automations"), &home), "case-insensitive on macOS");
         }
+    }
+
+    #[test]
+    fn within_real_compares_without_the_filesystem() {
+        // Nothing here exists, and a symlink is not seen through: the caller resolved both.
+        assert!(within_real(Path::new("/nowhere/home/state/x"), Path::new("/nowhere/home/state")));
+        assert!(within_real(Path::new("/nowhere/home"), Path::new("/nowhere/home")));
+        assert!(!within_real(Path::new("/nowhere/homestead"), Path::new("/nowhere/home")), "whole components only");
+        assert_eq!(
+            within_real(Path::new("/Nowhere/Home/a"), Path::new("/nowhere/home")),
+            cfg!(target_os = "macos"),
+            "case-insensitive on macOS only"
+        );
     }
 }

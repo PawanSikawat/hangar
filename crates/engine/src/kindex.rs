@@ -82,7 +82,10 @@ struct Found {
 /// Walk every path source of a pack without following a symlink. `Err` when
 /// a root is missing or unreadable (nothing is then tombstoned).
 fn walk(k: &Knowledge, denied: &[PathBuf], skipped: &mut Vec<(String, String)>) -> std::result::Result<Vec<Found>, String> {
-    use hangar_core::paths::within;
+    use hangar_core::paths::{real, within_real};
+    // Resolved once: every path the walk meets is already real (its root is,
+    // and a symlink is never followed), so each entry costs no filesystem call.
+    let denied: Vec<PathBuf> = denied.iter().map(|d| real(d)).collect();
     let mut found = Vec::new();
     let mut text = 0u64;
     for (i, s) in k.spec.sources.iter().enumerate() {
@@ -105,7 +108,7 @@ fn walk(k: &Knowledge, denied: &[PathBuf], skipped: &mut Vec<(String, String)>) 
                     skip("a symlink (never followed)");
                     continue;
                 }
-                if denied.iter().any(|d| within(&path, d)) {
+                if denied.iter().any(|d| within_real(&path, d)) {
                     skip("denied to runs");
                     continue;
                 }
