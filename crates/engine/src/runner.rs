@@ -842,6 +842,8 @@ impl Engine {
         }
         // Hangar-run tools: the spec (with any token) goes; each call is audited.
         crate::tools::finish(self.inner.layout.root(), &run.id);
+        // Searches that found nothing (#14 slice 9): kept or not, the file goes.
+        self.record_gaps(&run).await;
         for c in crate::tools::calls(self.inner.layout.root(), &run.id).into_iter().filter(|c| c.phase != "started") {
             self.audit(&run.automation_id, "tool.ran", format!("run:{}", run.id), json!(c)).await;
         }

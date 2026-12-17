@@ -109,8 +109,15 @@ Settings tuned from records (#14 slice 5) need no model. `hangar_engine::tune` j
 
 Slice 8 (`hangar_engine::triage`, `hangar_core::triage`):
 - Triage reads `triage.md` at triage time into its system prompt, and fails loudly when the file cannot be used.
-- It records what it set and the rules' version in `Triage`, and saves with `Store::update_item_if` (compare-and-set). `patch_item` does too.
+- It records what it set and the rules' version in `Triage`, and saves with `Store::modify_item`, which reads, changes and writes the item in one transaction. `patch_item` does too, so neither overwrites the other.
 - `patch_item_by_owner` (the item PATCH, never bulk) records `triage_corrections` (migration 21): values only, within 48 hours, on owner-captured items.
+
+Slice 9, knowledge gaps (`hangar_engine::gaps`, `hangar_core::kgap`):
+- The lookup server writes each `knowledge_search` that found nothing, over packs that are indexed, to the run's `gaps.jsonl`. It keeps only the searched words (`kgap::miss_terms`, the same split as `fts_query`), or none when the query held a link or an address.
+- `finish` calls `record_gaps`, which reads and removes the file for every run. It drops misses a later search in the run answered (`kgap::settle`) and keeps the rest in `knowledge_gaps` (migration 22), except for eval runs and re-runs.
+- `knowledge_gaps` groups misses by their words in any order. It leaves out runs a tripwire tripped or flagged and flagged cases, and shows a group once it missed in two cases.
+- `check_gaps` searches the current index of the packs the automation still looks up. Only packs served above trust low can answer.
+- `dismiss_gap` needs the case count the owner saw. Marks are kept in `gap_marks`.
 
 Slice 7 adds `executor.model` (`hangar_engine::modelcheck`). An owner-started eval set with `candidate_model` (migration 20) is never the latest set, the baseline or the on-change set. Each eval runs its control and candidate arms in alternating order, the candidate with `StartRun.model = "sonnet"`. `hangar_core::eval::judge_model` decides from Hangar's checks, `Run.stop` and costs, and a clean result stores a suggestion before the set is marked done. Apply and undo rewrite `model` inside `executor:`. `model_measure` and `check_model_measures` measure afterwards.
 
@@ -134,6 +141,7 @@ Slice 6 adds the facet `lifecycle.stale_after_days`. Its only evidence is `remin
 - At run start, `prepare_lookup` copies only the automation's `lookup` and `both` packs into `state/tools/<run>/knowledge.db` and writes a spec.
 - The AI tool starts `hangar knowledge-mcp <spec>`, which opens that snapshot read-only and answers `knowledge_search`, `knowledge_get`, `knowledge_outline` and `knowledge_changed_since`, fencing every answer as data.
 - It logs calls to `knowledge.jsonl`: keys, counts, and a query's length and hash only.
+- A search that found nothing also goes to `gaps.jsonl`, with its words; the run's end moves it into the store and removes the file (#14 slice 9).
 - The snapshot is removed when the run ends.
 
 **Remote sources (`hangar_engine::kremote`):**

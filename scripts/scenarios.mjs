@@ -671,6 +671,34 @@ await scenario(20, "Triage you can steer: your rules in triage.md, and disagreem
   check((await s.api("POST", "/triage/rules", { text: "a\u202eb", dry_run: true })).status === 422, "hidden characters are refused");
 });
 
+await scenario(21, "Knowledge gaps: a search the packs cannot answer, kept as words only, shown after two cases, checked again, dismissed with the count you saw", async () => {
+  const s = demo;
+  const words = (g) => g.terms?.join(" ") === "constraints file python 3 13";
+  const g0 = await s.get("/automations/release-vote/gaps");
+  // The demo's providers vote missed; other scenarios' votes may have too.
+  const before = g0.gaps.find(words)?.cases ?? 1;
+  check(g0.lookup && (g0.once >= 1 || before >= 2), "the demo vote's miss is kept", JSON.stringify(g0));
+  const provider = (await s.get("/runs?limit=200")).find((r) => r.title === "[VOTE] Release Lumen Providers 2026-12-10" && !r.eval_set);
+  const tools = join(demoDir, "state/tools", provider.id);
+  check(!existsSync(join(tools, "gaps.jsonl")) && !readFileSync(join(tools, "knowledge.jsonl"), "utf8").includes("constraints"), "the words left the run's folder; its lookup log never held them");
+  appendFileSync(join(demoDir, "events/release-vote.jsonl"), JSON.stringify({ id: "s21", case: "s21", title: "[VOTE] Release Lumen 3.1.10 from 3.1.10rc1", url: "https://lists.example.org/thread/s21" }) + "\n");
+  await s.api("POST", "/automations/release-vote/poll");
+  const g1 = await s.until(async () => { const v = await s.get("/automations/release-vote/gaps"); return v.gaps.find((g) => words(g) && g.cases === before + 1) && v; }, 30000, "the new case's run");
+  const gap = g1.gaps.find(words);
+  check(gap.cases >= 2 && gap.packs.join() === "lumen-repo" && gap.latest_title.includes("3.1.10"), "a gap: one more case, the pack it searched, the latest run", JSON.stringify(gap));
+  const c1 = await s.api("POST", "/automations/release-vote/gaps/check");
+  check(c1.json.gaps.find((g) => g.key === gap.key)?.checked === "unanswered", "Check again: still nothing", JSON.stringify(c1.json));
+  writeFileSync(join(demoDir, "knowledge/lumen-repo/src/docs/constraints.md"), "# Constraints\n\nThe constraints file for Python 3.13 is published with each release.\n");
+  await s.api("POST", "/knowledge/lumen-repo/reindex");
+  const c2 = await s.api("POST", "/automations/release-vote/gaps/check");
+  check(c2.json.gaps.find((g) => g.key === gap.key)?.checked === "answered", "a source you added answers it", JSON.stringify(c2.json));
+  check((await s.api("POST", `/automations/release-vote/gaps/${gap.key}/dismiss`, { cases: gap.cases - 1 })).status === 409, "a stale count dismisses nothing");
+  const d = await s.api("POST", `/automations/release-vote/gaps/${gap.key}/dismiss`, { cases: gap.cases });
+  check(d.status === 200 && !d.json.gaps.some((g) => g.key === gap.key), "dismissed with the count you saw");
+  check((await s.get("/audit?limit=50")).some((a) => a.action === "knowledge.gap.dismissed" && a.actor === "me"), "audited as yours");
+  rmSync(join(demoDir, "knowledge/lumen-repo/src/docs/constraints.md"));
+});
+
 if (demo) await demo.kill();
 
 await scenario(9, "Crash in the undo window: nothing is sent, the draft comes back", async () => {

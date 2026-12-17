@@ -332,6 +332,29 @@ Items you capture are triaged by Claude: it sets priority and owner, sometimes a
 
 **Your edit always stands:** an edit made while triage is still running is kept, because triage saves only while the item is as it was read.
 
+### Knowledge gaps: what its runs looked for and did not find
+
+An automation that looks its knowledge up (`access: lookup` or `both`) shows, on its Learning card, the searches its runs made that found nothing.
+
+**What is kept:**
+- Only a `knowledge_search` that returned nothing, judged by Hangar's lookup server from what it served. A run cannot report a gap by saying so.
+- Only the words it searched for, as the search used them: letters, digits and `_`, at most 12. When the query held a link or an address (`://`, `www.`, `@`), no words are kept.
+- A miss is dropped when a later search in the same run, over the same or a wider scope, found something.
+- Never kept from eval runs or re-runs. Runs a tripwire tripped or flagged, and flagged cases, are left out when the card is read.
+- Kept 90 days, at most 500 per automation. The words stay on this machine and are never sent to a model.
+
+**What the card shows:** the same words in any order are one gap. A gap is shown once it missed in at least two different cases. Each one lists its words as plain text, the packs it searched, the number of cases and the latest run.
+
+**What you do:**
+- **Add a source to the pack, or link another pack, and reindex.** Hangar never does this for you: it would widen what runs read, and a run's searches can be steered by what it read.
+- **Check again** searches each gap's words in the current index, the way a run would, over the packs the automation still looks up. A gap then reads:
+  - **answered now** when the search finds something;
+  - **untrusted only** when it is found only in a pack served at trust low (a Drive folder), since an outsider could plant the words there;
+  - **can't check** when none of its packs is looked up any more.
+  
+  If an answered gap misses again later, it says so.
+- **Dismiss** hides a gap. It is refused if the gap missed in another case since you loaded the page. A dismissed gap comes back after two more cases.
+
 ### Evals: test an automation before a change goes live
 
 An eval is an event or inputs you write, with what the result must contain. Hangar runs it as a real run, on the automation's real AI tool and under its own confinement, and judges the result itself. A change to a skill, a guideline, the model or the tool's version is tested before it handles real work.

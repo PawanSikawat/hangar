@@ -12,7 +12,7 @@
 // the number of failed steps or pages with JavaScript errors.
 
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1055,6 +1055,41 @@ await step("inbox-suggestion-model", async () => {
   if (!readFileSync(join(home, "automations/release-vote/automation.yaml"), "utf8").includes("model: sonnet, effort: high")) throw new Error("only the model changes");
   await go("#/agents");
 });
+
+// Knowledge gaps (#14 slice 9): the vote's search the demo packs cannot answer.
+await step("automations-gaps-none", async () => {
+  await go("#/automations/release-vote");
+  await expect(() => b.eval("document.getElementById('gaps-card')?.textContent.includes('1 more search found nothing in one case only')"), "one case is not a gap yet");
+  await b.eval("document.getElementById('gaps-card').scrollIntoView()");
+  await shoot("automations-gaps-none");
+});
+await step("automations-gaps", async () => {
+  // Another vote, another case: the same search finds nothing again.
+  appendFileSync(join(home, "events/release-vote.jsonl"), JSON.stringify({ id: "walk-gap", case: "3.1.10rc1", title: "[VOTE] Release Lumen 3.1.10 from 3.1.10rc1", url: "https://lists.example.org/thread/walk-gap" }) + "\n");
+  await api("POST", "/automations/release-vote/poll");
+  for (let i = 0; i < 150 && !(await api("GET", "/automations/release-vote/gaps")).gaps?.length; i++) await sleep(200);
+  await go("#/automations/release-vote");
+  await expect(() => b.eval("document.getElementById('gaps-card')?.textContent.includes('constraints file python 3 13') && !!document.querySelector('[data-dismissgap]')"), "the gap, its words as plain text, Dismiss");
+  await b.eval("document.getElementById('gaps-card').scrollIntoView()");
+  await shoot("automations-gaps");
+});
+await step("automations-gaps-checked", async () => {
+  // You add a source and reindex; Check again finds it.
+  writeFileSync(join(home, "knowledge/lumen-repo/src/docs/constraints.md"), "# Constraints\n\nThe constraints file for Python 3.13 is published with each release.\n");
+  await api("POST", "/knowledge/lumen-repo/reindex");
+  await b.click("[data-checkgaps]");
+  await expect(() => b.eval("document.getElementById('gaps-card')?.textContent.includes('answered now')"), "answered from the current index");
+  await b.eval("document.getElementById('gaps-card').scrollIntoView()");
+  await shoot("automations-gaps-checked");
+});
+await step("automations-gaps-conflict", async () => {
+  // A count older than the one shown (it missed again meanwhile): refused.
+  await b.eval("document.querySelector('[data-dismissgap]').dataset.cases = '1'");
+  await b.click("[data-dismissgap]");
+  await expect(() => b.eval("[...document.querySelectorAll('.toast.bad')].some((t) => t.textContent.includes('Not dismissed'))"), "refused, look again");
+  await shoot("automations-gaps-conflict");
+  await go("#/agents");
+}, { expected: /status of 409 .*\/gaps\/[0-9a-f]+\/dismiss$/ });
 
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,
 // and blocks it from then on.

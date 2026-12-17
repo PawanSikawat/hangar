@@ -1110,3 +1110,28 @@ async fn triage_rules_and_view_through_the_api() {
         StatusCode::UNPROCESSABLE_ENTITY
     );
 }
+
+#[tokio::test]
+async fn knowledge_gaps_through_the_api() {
+    let a = app();
+    let now = chrono::Utc::now();
+    let row = |run: &str| hangar_store::GapRow {
+        run_id: run.into(),
+        key: "k1".into(),
+        automation_id: "vote".into(),
+        case_id: None,
+        terms: Some(vec!["constraints".into(), "file".into()]),
+        packs: vec!["notes".into()],
+        at: now,
+    };
+    a.engine.store().record_gaps("vote", vec![row("r1"), row("r2")], now).await.expect("recorded");
+    let v = a.get("/api/automations/vote/gaps").await;
+    assert_eq!((v["lookup"].as_bool(), v["gaps"][0]["cases"].as_u64()), (Some(false), Some(2)), "{v}");
+    assert_eq!(v["gaps"][0]["terms"], json!(["constraints", "file"]));
+    let (s, checked) = a.send("POST", "/api/automations/vote/gaps/check", None).await;
+    assert_eq!((s, checked["gaps"][0]["checked"].as_str()), (StatusCode::OK, Some("unchecked")), "{checked}");
+    assert_eq!(a.send("POST", "/api/automations/vote/gaps/k1/dismiss", Some(json!({ "cases": 1 }))).await.0, StatusCode::CONFLICT);
+    let (s, after) = a.send("POST", "/api/automations/vote/gaps/k1/dismiss", Some(json!({ "cases": 2 }))).await;
+    assert_eq!((s, after["gaps"].as_array().map(Vec::len)), (StatusCode::OK, Some(0)), "{after}");
+    assert_eq!(a.send("GET", "/api/automations/nope/gaps", None).await.0, StatusCode::NOT_FOUND);
+}

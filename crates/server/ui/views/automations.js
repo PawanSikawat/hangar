@@ -262,6 +262,33 @@ function evalsCard(a, ev) {
   });
 }
 
+/** #14 slice 9: knowledge gaps, searches its runs made that found nothing.
+ * The words are the run's own query: shown as plain text, never a link. */
+const GAP_STATE = {
+  answered: [pill("answered now", "ok"), (g) => html`found in ${g.packs.join(", ")} when checked ${ago(g.checked_at)} ago`],
+  untrusted: [pill("untrusted only", "warn"), () => "found only in a pack served at trust low (a Drive folder anyone who can add a file writes)"],
+  unanswered: ["", (g) => html`still found nothing when checked ${ago(g.checked_at)} ago`],
+  unchecked: [pill("can't check"), () => "none of the packs it searched is still looked up by this automation and indexed"],
+};
+function gapsCard(gv) {
+  // Three columns, so it fits the page's left column.
+  const rows = gv.gaps.map((g) => {
+    const st = GAP_STATE[g.checked];
+    const status = g.missed_again ? pill("missed again", "warn") : st ? st[0] : "";
+    const terms = g.terms ? html`<span class="mono">${g.terms.join(" ")}</span>` : html`<span class="muted">a search with a link or an address (its words are not kept)</span>`;
+    const where = html`<div class="sub2">in ${g.packs.map((p, i) => html`${i ? ", " : ""}${lnk(p, `#/knowledge/${p}`)}`)} · latest: ${lnk(g.latest_title || "its run", `#/runs/${g.latest_run}`)} · ${ago(g.last)} ago</div>`;
+    const why = g.missed_again ? html`<div class="sub2">answered before, then found nothing again</div>` : st ? html`<div class="sub2">${st[1](g)}</div>` : g.again ? html`<div class="sub2">found nothing again since you dismissed it</div>` : "";
+    return [html`${status ? html`${status} ` : ""}${terms}${where}${why}`, String(g.cases), btn("Dismiss", { cls: "sm", data: { dismissgap: g.key, cases: String(g.cases) } })];
+  });
+  const once = gv.once ? html`<div class="empty-line">${gv.once} more search${gv.once === 1 ? "" : "es"} found nothing in one case only: shown when ${gv.once === 1 ? "it misses" : "they miss"} in a second.</div>` : "";
+  return card({
+    icon: "sparkle", title: "Learning", aside: "knowledge gaps", id: "gaps-card",
+    right: rows.length ? btn("Check again", { cls: "sm", icon: "refresh", data: { checkgaps: "1" } }) : "",
+    body: rows.length ? html`${tbl(["Searched for, found nothing", ["Cases", "nw"], ""], rows)}${once}` : once || html`<div class="empty-line">No gaps: its runs' searches found something, or found it by rephrasing.</div>`,
+    note: "The words its runs searched its knowledge packs for and found nothing, in at least two cases (90 days). They are the run's own query, shown as plain text: kept only on this machine, never sent to a model. Add a source to the pack and reindex, then Check again. Hangar never adds a source or links a pack for you.",
+  });
+}
+
 async function runEvals(a, ev) {
   const n = ev.evals.filter((e) => !e.problems.length).length;
   const cost = ev.capped ? html`<b>Up to $${(ev.cap_usd * n).toFixed(2)}</b> (${n} × its $${ev.cap_usd.toFixed(2)} run cap); the set stops if a monthly budget is reached.` : html`<b>No cost cap</b>: ${AGENT_NAME[a.agent] || "this tool"} has none, so each costs what a run costs.`;
@@ -482,7 +509,23 @@ export async function renderAutomations(host, params) {
         const scheduled = a.trigger.kind === "schedule";
         const decided = l.as_written + l.edited + l.rejected > 0 || l.proposals.length > 0;
         const m = await api(`/automations/${a.id}/model`).catch(() => null);
-        learnSlot.innerHTML = v(html`${!scheduled || decided ? learningCard(l) : ""}${m ? modelCard(m) : ""}${scheduled || l.suggestions.length ? settingsCard(l) : ""}`);
+        const gv = await api(`/automations/${a.id}/gaps`).catch(() => null);
+        learnSlot.innerHTML = v(html`${!scheduled || decided ? learningCard(l) : ""}${m ? modelCard(m) : ""}${scheduled || l.suggestions.length ? settingsCard(l) : ""}${gv?.lookup ? gapsCard(gv) : ""}`);
+        const check = learnSlot.querySelector("[data-checkgaps]");
+        if (check) check.onclick = async () => {
+          check.disabled = true;
+          try {
+            await post(`/automations/${a.id}/gaps/check`);
+            showDetail();
+          } catch (err) { toast(err.message, "bad"); check.disabled = false; }
+        };
+        learnSlot.querySelectorAll("[data-dismissgap]").forEach((b) => (b.onclick = async () => {
+          try {
+            await post(`/automations/${a.id}/gaps/${b.dataset.dismissgap}/dismiss`, { cases: Number(b.dataset.cases) });
+            toast("Dismissed: it shows again if it misses in two more cases", "ok");
+            showDetail();
+          } catch (err) { toast(`Not dismissed: ${err.message}`, "bad"); showDetail(); }
+        }));
         learnSlot.querySelector("[data-modelcheck]")?.addEventListener("click", async () => { if (await checkModel(a, m.offer)) showDetail(); });
         const byId = (id) => l.suggestions.find((x) => x.id === id);
         for (const [attr, act] of [["change", changeSetting], ["keep", keepSetting], ["undo", undoSetting]]) {

@@ -453,6 +453,8 @@ impl Engine {
             self.attach_failure_item(run, run.error.as_deref().unwrap_or("interrupted")).await;
             self.refresh_closure(&run.id).await;
         }
+        // Searches that found nothing in runs a stop ended (#14 slice 9).
+        self.settle_gap_files().await;
         // An eval set that was running is over; its runs leave no items (#3).
         let sets = self.inner.store.interrupt_eval_sets().await?;
         if sets > 0 {

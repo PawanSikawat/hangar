@@ -365,7 +365,7 @@ impl Engine {
     }
 
     /// Cases of an automation that a tripwire flagged.
-    async fn flagged_cases(&self, automation_id: &str) -> Result<HashSet<String>> {
+    pub(crate) async fn flagged_cases(&self, automation_id: &str) -> Result<HashSet<String>> {
         let f = hangar_store::CaseFilter { automation_id: Some(automation_id.to_string()), status: None, limit: None };
         Ok(self.inner.store.list_cases(f).await?.into_iter().filter(|c| c.flag.is_some()).map(|c| c.id).collect())
     }

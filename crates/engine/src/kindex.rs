@@ -608,6 +608,7 @@ impl Engine {
             server: server.clone(),
             db,
             log: d.join("knowledge.jsonl"),
+            gaps: Some(d.join(GAPS_FILE)),
             derived: Some(derived_db),
             packs: packs
                 .iter()
@@ -664,6 +665,10 @@ pub struct LookupSpec {
     /// The run's snapshot of its packs.
     pub db: PathBuf,
     pub log: PathBuf,
+    /// Where searches that found nothing are written, with their words (#14
+    /// slice 9); read and removed when the run ends.
+    #[serde(default)]
+    pub gaps: Option<PathBuf>,
     /// The run's snapshot of the packs' derived values (#15 slice 2).
     #[serde(default)]
     pub derived: Option<PathBuf>,
@@ -690,6 +695,9 @@ pub struct Lookup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
 }
+
+/// The file of a run's searches that found nothing, beside its lookup log.
+pub const GAPS_FILE: &str = "gaps.jsonl";
 
 /// The lookups a run made, for its page.
 pub fn lookups(home: &Path, run_id: &str) -> Vec<Lookup> {
@@ -765,6 +773,7 @@ pub fn call(spec: &LookupSpec, ix: &KnowledgeIndex, name: &str, args: &serde_jso
             let hits = ix.search(&fts, &wanted, limit).map_err(|e| e.to_string())?;
             entry.results = hits.len();
             if hits.is_empty() {
+                note_miss(spec, ix, &q, &wanted);
                 return Ok("Nothing matches.".into());
             }
             let mut out = String::new();
@@ -882,6 +891,21 @@ pub fn call(spec: &LookupSpec, ix: &KnowledgeIndex, name: &str, args: &serde_jso
         let _ = writeln!(f, "{}", serde_json::to_string(&entry).unwrap_or_default());
     }
     (text, error)
+}
+
+/// Write a search that found nothing in packs that are indexed (a pack not
+/// indexed yet finds nothing for reasons that have nothing to do with it).
+fn note_miss(spec: &LookupSpec, ix: &KnowledgeIndex, query: &str, wanted: &[String]) {
+    let Some(path) = &spec.gaps else { return };
+    let packs: Vec<String> = wanted.iter().filter(|id| ix.pack(id).ok().flatten().is_some()).cloned().collect();
+    if packs.is_empty() {
+        return;
+    }
+    let miss = hangar_core::kgap::Miss { at: Utc::now(), terms: hangar_core::kgap::miss_terms(query), packs };
+    use std::io::Write as _;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{}", serde_json::to_string(&miss).unwrap_or_default());
+    }
 }
 
 /// Serve the lookup tools over stdio until the AI tool closes it.

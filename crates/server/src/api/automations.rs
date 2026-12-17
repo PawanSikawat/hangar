@@ -183,3 +183,28 @@ pub async fn model(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult
 pub async fn check_model(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_core::eval::EvalSet> {
     Ok(Json(e.check_model(&id, "me").await?))
 }
+
+/// The Learning card's knowledge gaps (#14 slice 9).
+pub async fn gaps(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::gaps::GapsView> {
+    Ok(Json(e.knowledge_gaps(&id).await?))
+}
+
+/// Check again: search the gaps' words in the current index.
+pub async fn check_gaps(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::gaps::GapsView> {
+    Ok(Json(e.check_gaps(&id).await?))
+}
+
+/// Dismiss a gap, with the number of cases the owner saw.
+#[derive(Debug, Deserialize)]
+pub struct DismissGap {
+    pub cases: usize,
+}
+
+pub async fn dismiss_gap(
+    State(e): State<Engine>,
+    Path((id, key)): Path<(String, String)>,
+    Json(b): Json<DismissGap>,
+) -> ApiResult<hangar_engine::gaps::GapsView> {
+    e.dismiss_gap(&id, &key, b.cases).await?;
+    Ok(Json(e.knowledge_gaps(&id).await?))
+}

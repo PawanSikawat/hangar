@@ -321,6 +321,30 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX triage_corrections_at ON triage_corrections (at);
     "#,
+    // 22: knowledge gaps, searches runs made that found nothing (#14 slice 9):
+    // the searched words only, kept 90 days; and the owner's marks on them
+    r#"
+    CREATE TABLE knowledge_gaps (
+        run_id        TEXT NOT NULL,
+        key           TEXT NOT NULL,
+        automation_id TEXT NOT NULL,
+        case_id       TEXT,
+        terms         TEXT,
+        packs         TEXT NOT NULL,
+        at            TEXT NOT NULL,
+        PRIMARY KEY (run_id, key)
+    );
+    CREATE INDEX knowledge_gaps_automation ON knowledge_gaps (automation_id, at);
+    CREATE TABLE gap_marks (
+        automation_id   TEXT NOT NULL,
+        key             TEXT NOT NULL,
+        dismissed_cases INTEGER,
+        dismissed_at    TEXT,
+        checked         TEXT,
+        checked_at      TEXT,
+        PRIMARY KEY (automation_id, key)
+    );
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

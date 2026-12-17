@@ -25,6 +25,11 @@
 //! | `[VOTE]` | +1 drafted |
 //! | `# Derive \`…\`` (a derived value, #15) | one short note about the document |
 //! | anything else | a short success |
+//!
+//! Claude runs also call Hangar's servers named in `--mcp-config`: each
+//! `hangar_tools_…` tool that needs no values, and, for a `[VOTE] Release`
+//! title other than rc2, two searches through `hangar_knowledge_…` (one
+//! finds the scheduler notes, one finds nothing: a knowledge gap, #14).
 
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
@@ -371,6 +376,9 @@ pub fn run_claude(args: &[String]) -> std::io::Result<()> {
             a.cost = (a.cost * 0.6 * 1000.0).round() / 1000.0;
         }
         a.steps.splice(0..0, served_calls(args));
+        if title(&prompt).contains("[VOTE] Release") && !title(&prompt).contains("rc2") {
+            a.steps.splice(0..0, lookup_calls(args));
+        }
         a
     };
     claude_stream(&mut out, &a)
@@ -389,20 +397,43 @@ fn resolved(args: &[String]) -> String {
 /// `--mcp-config`) that needs no values, the way Claude Code would: start the
 /// server, list its tools, call them. Hangar logs each call itself.
 fn served_calls(args: &[String]) -> Vec<Step> {
-    let Some((program, argv)) = served_server(args) else { return vec![] };
-    mcp_session(&program, &argv)
+    let Some((program, argv)) = served_server(args, "hangar_tools_") else { return vec![] };
+    mcp_session(&program, &argv, None)
         .unwrap_or_else(|e| vec![Step::Served("hangar_tools".into(), json!({}), format!("could not start: {e}"), true)])
 }
 
-/// The tools server's command and arguments: Claude's `--mcp-config` JSON,
-/// or Codex's `-c mcp_servers.hangar_tools_…={ command = "…", args = […] }`.
-fn served_server(args: &[String]) -> Option<(String, Vec<String>)> {
+/// The run's title: the prompt's first `# ` line.
+fn title(prompt: &str) -> &str {
+    prompt.lines().find_map(|l| l.strip_prefix("# ")).unwrap_or_default()
+}
+
+/// How Claude Code names a call to one of Hangar's servers.
+fn served_name(tool: &str) -> String {
+    if tool.starts_with("knowledge_") { format!("mcp__hangar_knowledge__{tool}") } else { format!("mcp__hangar_tools__{tool}") }
+}
+
+/// A vote's lookups through its knowledge server (#15, #14 slice 9): one
+/// search that finds the scheduler notes, then one the demo's packs cannot
+/// answer, so Hangar keeps it as a knowledge gap.
+fn lookup_calls(args: &[String]) -> Vec<Step> {
+    let Some((program, argv)) = served_server(args, "hangar_knowledge_") else { return vec![] };
+    let calls = vec![
+        ("knowledge_search", json!({ "query": "max_tis_per_query" })),
+        ("knowledge_search", json!({ "query": "constraints file python 3.13" })),
+    ];
+    mcp_session(&program, &argv, Some(calls)).unwrap_or_default()
+}
+
+/// A Hangar server's command and arguments (`prefix`: `hangar_tools_` or
+/// `hangar_knowledge_`): Claude's `--mcp-config` JSON, or Codex's
+/// `-c mcp_servers.hangar_tools_…={ command = "…", args = […] }`.
+fn served_server(args: &[String], prefix: &str) -> Option<(String, Vec<String>)> {
     if let Some(config) = args.windows(2).find(|w| w[0] == "--mcp-config").and_then(|w| serde_json::from_str::<Value>(&w[1]).ok()) {
-        let server = config["mcpServers"].as_object()?.iter().find(|(k, _)| k.starts_with("hangar_tools_")).map(|(_, v)| v.clone())?;
+        let server = config["mcpServers"].as_object()?.iter().find(|(k, _)| k.starts_with(prefix)).map(|(_, v)| v.clone())?;
         let argv = server["args"].as_array()?.iter().filter_map(|x| x.as_str().map(String::from)).collect();
         return Some((server["command"].as_str()?.to_string(), argv));
     }
-    let table = args.windows(2).find(|w| w[0] == "-c" && w[1].starts_with("mcp_servers.hangar_tools_")).map(|w| w[1].clone())?;
+    let table = args.windows(2).find(|w| w[0] == "-c" && w[1].starts_with(&format!("mcp_servers.{prefix}"))).map(|w| w[1].clone())?;
     // The quoted strings, in order: the command, then each argument (the
     // demo's paths hold no quotes).
     let quoted: Vec<String> = table.split('"').skip(1).step_by(2).map(String::from).collect();
@@ -412,7 +443,9 @@ fn served_server(args: &[String]) -> Option<(String, Vec<String>)> {
     Some((command.clone(), rest.iter().take(n).cloned().collect()))
 }
 
-fn mcp_session(program: &str, argv: &[String]) -> std::io::Result<Vec<Step>> {
+/// Talk to a Hangar MCP server the way the AI tool would: `calls`, or each
+/// tool that needs no values.
+fn mcp_session(program: &str, argv: &[String], calls: Option<Vec<(&str, Value)>>) -> std::io::Result<Vec<Step>> {
     use std::io::BufRead as _;
     let mut child =
         std::process::Command::new(program).args(argv).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn()?;
@@ -425,15 +458,22 @@ fn mcp_session(program: &str, argv: &[String]) -> std::io::Result<Vec<Step>> {
     };
     ask(1, "initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "fake-claude" } }))?;
     let tools = ask(2, "tools/list", json!({}))?;
+    let calls: Vec<(String, Value)> = match calls {
+        Some(c) => c.into_iter().map(|(n, a)| (n.to_string(), a)).collect(),
+        None => tools["tools"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter(|t| !t.pointer("/inputSchema/required").and_then(Value::as_array).is_some_and(|r| !r.is_empty()))
+            .map(|t| (t["name"].as_str().unwrap_or_default().to_string(), json!({})))
+            .collect(),
+    };
     let mut steps = vec![];
-    for (i, t) in tools["tools"].as_array().cloned().unwrap_or_default().iter().enumerate() {
-        if t.pointer("/inputSchema/required").and_then(Value::as_array).is_some_and(|r| !r.is_empty()) {
-            continue;
-        }
-        let name = t["name"].as_str().unwrap_or_default().to_string();
-        let r = ask(3 + i as u64, "tools/call", json!({ "name": name, "arguments": {} }))?;
+    for (i, (name, input)) in calls.into_iter().enumerate() {
+        let r = ask(3 + i as u64, "tools/call", json!({ "name": name, "arguments": input }))?;
         let text = r.pointer("/content/0/text").and_then(Value::as_str).unwrap_or_default().to_string();
-        steps.push(Step::Served(name, json!({}), text, r["isError"].as_bool().unwrap_or(false)));
+        steps.push(Step::Served(name, input, text, r["isError"].as_bool().unwrap_or(false)));
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -453,7 +493,7 @@ fn claude_stream(out: &mut impl Write, a: &Answer) -> std::io::Result<()> {
             Step::Served(name, input, text, err) => {
                 emit(
                     out,
-                    json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": format!("mcp__hangar_tools__{name}"), "input": input }] } }),
+                    json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": served_name(name), "input": input }] } }),
                 )?;
                 json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "is_error": err, "content": text }] } })
             }

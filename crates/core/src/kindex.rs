@@ -180,16 +180,17 @@ pub fn is_markdown(name: &str) -> bool {
 pub const MAX_QUERY: usize = 200;
 pub const MAX_TERMS: usize = 12;
 
+/// The words a search looks for: letters, digits and `_`, at most 12, from
+/// the query's first 200 characters.
+pub fn fts_terms(q: &str) -> Vec<String> {
+    let q: String = q.chars().take(MAX_QUERY).collect();
+    q.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|t| !t.is_empty()).take(MAX_TERMS).map(str::to_string).collect()
+}
+
 /// A search as an FTS5 query: each word quoted (FTS syntax in the input is
 /// never interpreted), joined so all must match. `None` when nothing is left.
 pub fn fts_query(q: &str) -> Option<String> {
-    let q: String = q.chars().take(MAX_QUERY).collect();
-    let terms: Vec<String> = q
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .filter(|t| !t.is_empty())
-        .take(MAX_TERMS)
-        .map(|t| format!("\"{}\"", t.replace('"', "")))
-        .collect();
+    let terms: Vec<String> = fts_terms(q).iter().map(|t| format!("\"{t}\"")).collect();
     (!terms.is_empty()).then(|| terms.join(" "))
 }
 

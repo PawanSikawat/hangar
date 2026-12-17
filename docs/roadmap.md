@@ -215,8 +215,15 @@ Landed so far:
   - Hangar records only the owner's own single-item corrections of a fresh triage (values, no text) and shows them in Settings → Triage.
   - Triage and item edits are compare-and-set.
   - After a review, a model proposing triage rules was dropped: run items are never triaged, and the proposal flow fed item titles to a model for little gain.
-- **Next:**
-  - knowledge sources (questions runs could not answer).
+- **Slice 9: knowledge gaps (`knowledge.sources`).**
+  - Hangar's lookup server keeps the words of each search that found nothing. A run cannot report one, and a query with a link or an address keeps no words.
+  - The Learning card shows a gap once it missed in two cases. Check again searches the current index, and only packs above trust low can answer. Dismiss needs the count the owner saw.
+  - After a review:
+    - the words left the run's lookup log, which is kept forever and shown on the run page;
+    - a rephrase that found the answer drops the miss;
+    - suspect runs and flagged cases are left out when the card is read;
+    - "link the pack that answers it" was dropped, since it would loosen access on evidence an outsider can steer.
+- **Next:** none of the facets agreed so far is left. New facets start from a design comment on #14.
 
 ### Profile: the owner's named values (#17, done)
 

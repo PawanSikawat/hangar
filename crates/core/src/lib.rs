@@ -21,6 +21,7 @@ pub mod enums;
 pub mod eval;
 pub mod hangar_tool;
 pub mod kdrive;
+pub mod kgap;
 pub mod kindex;
 pub mod layout;
 pub mod model;
