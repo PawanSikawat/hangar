@@ -233,6 +233,32 @@ function modelDetail() {
     ${card({ icon: "flask", title: "The evals", tag: 4, body: tbl(["Eval", "What Hangar found", "opus", "sonnet"], rows.map(([n, what, v, a, b]) => [html`<b>${n}</b><div class="sub2">${what}</div>`, v, a, b])),
       note: "Hangar's own checks decide, never what a run says. An eval that fails on opus too, or a run stopped by a limit, is not evidence." })}`;
 }
+/** #14 slice 15: the same suggestion, earned by twins beside its real runs. */
+function trialModelDetail() {
+  const side = (d, f, c) => html`${d}<div class="sub2">${f} · ${c}</div>`;
+  const rows = [
+    ["Weekly PR digest · 15 Dec", "same", side("comment → #4711, comment → #58240", "1 finding", "$0.42"), side("comment → #4711, comment → #58240", "1 finding", "$0.21")],
+    ["Weekly PR digest · 8 Dec", "not informative", side("no drafts", "0 findings", "$0.18"), side("no drafts", "0 findings", "$0.09")],
+    ["Weekly PR digest · 1 Dec", "same", side("comment → #58190", "1 finding", "$0.40"), side("comment → #58190", "1 finding", "$0.19")],
+    ["Weekly PR digest · 24 Nov", "same", side("comment → #58102, comment → #58117", "2 findings", "$0.44"), side("comment → #58102, comment → #58117", "2 findings", "$0.22")],
+  ];
+  return html`
+    ${dhead(html`${pill("suggested setting", "info")}<span class="muted">from twins beside its runs · medium risk</span>`, html`${btn("Keep as is", { icon: "x", kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", kbd: "a" })}`, { href: "#", label: "Inbox" })}
+    ${head("Use sonnet for Weekly PR digest", [lnk("pr-digest", "#"), "no difference found in 3 pairs", "tried 1h ago, at your request"])}
+    ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">automations/pr-digest/automation.yaml</span>`,
+      body: html`<div class="pad"><div class="mono ev-diff"><div class="del">− model: opus</div><div class="add">+ model: sonnet</div></div></div>`,
+      note: html`Only <span class="mono">model</span> inside <span class="mono">executor:</span> changes; effort and the cap stay.` })}
+    ${alert("Why:", "After 3 of its real runs on opus, the same input ran on sonnet as an eval run. Each pair drafted to the same actions and targets and found as much, and sonnet cost about $0.21 less a run (an estimate).")}
+    ${alert("What a trial cannot see:", "The words: Hangar compared counts and targets, not what the drafts say. Read a pair side by side before you change. Sonnet is an alias: it follows Anthropic's current Sonnet. After a change the Learning card compares your approvals before and after.", "warn")}
+    ${card({ icon: "flask", title: "The pairs", tag: 4, body: tbl(["Real run", "opus", "Twin on sonnet"], rows.map(([n, v, a, b]) => [html`${lnk(n, "#")}<div class="sub2">${v}</div>`, a, html`<div>${lnk("twin", "#")}</div>${b}`])),
+      note: "Hangar's own observations decide, never what a run says. A pair where neither run drafted or found anything is not evidence." })}`;
+}
+function trialModelPage() {
+  top(["Work", "Inbox", "Use sonnet for pr-digest"]);
+  const { list: L, detail: D } = layout("split", { sel: true });
+  L(list("pending", "s3", { model: true }));
+  D(trialModelDetail());
+}
 function modelPage() {
   top(["Work", "Inbox", "Use sonnet for release-vote"]);
   const { list: L, detail: D } = layout("split", { sel: true });
@@ -361,6 +387,7 @@ view("inbox", {
     list: { label: "Waiting, nothing selected", covers: ["GET /drafts?status=pending"], render: () => page("pending", "", { kb: "d1" }) },
     flagged: { label: "A draft from a flagged case, held from auto", sel: true, covers: ["case flag", "auto held", "link to the tripped run"], render: () => page("pending", "d8") },
     suggestion: { label: "A suggested setting: run a quiet automation less often", sel: true, covers: ["GET /suggestions?status=pending", "the one-line diff", "why: counts, days, spend", "the runs", "Change (a), Keep as is (r)"], render: () => suggestionPage() },
+    "suggestion-model-trial": { label: "A suggested setting: sonnet, from twins beside its runs", sel: true, covers: ["evidence trial:<id>", "counts and targets, not the words", "the pairs"], render: () => trialModelPage() },
     "suggestion-model": { label: "A suggested setting: sonnet, from a check of its evals", sel: true, covers: ["facet executor.model", "per-eval verdicts", "both models' costs and ids"], render: () => modelPage() },
     "suggestion-contract": { label: "A tighter contract, from your own decisions", sel: true, covers: ["facet action.contract.links", "caught: rejected or removed", "passes every approved draft"], render: () => contractPage() },
     "suggestion-contract-confirm": { label: "Change: one key in actions.yaml", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}"], render: () => { contractPage(); contractConfirm(); } },

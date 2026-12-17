@@ -129,7 +129,8 @@ function runDetail(r, { prompt = false, released = false, stop = "", lookups = f
     ${dhead(html`${runPill(r.status)}${active || r.eval ? "" : closurePill(r.closure)}${r.eval ? pill("eval", "info") : ""}${r.tripped && !released ? pill("held", "bad") : ""}`, active ? btn("Cancel", { icon: "x" }) : r.tripped && !released || r.eval ? html`${btn("Re-run…", { icon: "refresh", disabled: true })}${btn("Retry", { icon: "refresh", disabled: true })}` : html`${btn("Re-run…", { icon: "refresh" })}${btn("Retry", { icon: "refresh" })}`, { href: "#", label: "Runs" })}
     ${head(r.title, facts)}
     ${r.tripped && !released ? alert("Possible prompt injection: lumen-discuss is held.", html`This run tried to reach Hangar's records and a loopback address after reading the thread. Until you decide, nothing from lumen-discuss runs or is carried out on its own: auto drafts wait in the Inbox instead of being sent, and new events wait.`, "bad") : ""}
-    ${r.eval ? alert("An eval run: nothing it proposed was acted on.", html`Run by ${lnk("the bad-signature eval", "#")} of release-vote, with the event in <span class="mono">evals/bad-signature.yaml</span> and connectors read-only. Its drafts and items are kept only in the eval's result: none reached the Inbox or your action items, and it is not in the Runs list.`, "info") : ""}
+    ${r.twin ? alert("A twin on sonnet: nothing it proposed was acted on.", html`Hangar ran a real run's input again on sonnet, as an eval run, to compare models for ${lnk("pr-digest", "#")}. Its drafts and items are kept only in the comparison: none reached the Inbox or your action items, and it is not in the Runs list.`, "info") : ""}
+    ${r.eval && !r.twin ? alert("An eval run: nothing it proposed was acted on.", html`Run by ${lnk("the bad-signature eval", "#")} of release-vote, with the event in <span class="mono">evals/bad-signature.yaml</span> and connectors read-only. Its drafts and items are kept only in the eval's result: none reached the Inbox or your action items, and it is not in the Runs list.`, "info") : ""}
     ${r.tripped ? tripCard({ released }) : ""}
     ${r.deadlineSoon ? alert("Deadline in 5 h: the vote closes Thu 17 Dec 18:00 UTC.", html`Your vote draft is still waiting in the Inbox. ${lnk("Open it", "#")}`, "warn") : ""}
     ${r.overview ? overview({ refused: r.refused }) : ""}
@@ -162,7 +163,7 @@ function page(show, sel, opts = {}) {
   top(r ? ["Work", "Runs", r.title] : ["Work", "Runs"]);
   const { list, detail } = layout("split", { sel: !!r });
   list(listPane(show, sel, opts.runs));
-  const shown = r && (opts.overview || opts.refused || opts.deadlineSoon || opts.eval) ? { ...r, overview: opts.overview, refused: opts.refused, deadlineSoon: opts.deadlineSoon, eval: opts.eval } : r;
+  const shown = r && (opts.overview || opts.refused || opts.deadlineSoon || opts.eval) ? { ...r, overview: opts.overview, refused: opts.refused, deadlineSoon: opts.deadlineSoon, eval: opts.eval, twin: opts.twin } : r;
   detail(shown ? runDetail(shown, opts) : empty("Select a run", "Its summary, findings, action items, drafts and transcript are shown here.", { icon: "runs" }));
 }
 
@@ -178,6 +179,7 @@ view("runs", {
     "stopped-month": { label: "Stopped at what the month left", sel: true, covers: ["source month"], render: () => page("all", "r4", { stop: "month" }) },
     "raise-confirm": { label: "Raising a limit: the exact one-line change first", sel: true, covers: ["POST /runs/:id/raise {dry_run}", "field-level edit", "audited"], render: () => { page("all", "r4", { stop: "timeout" }); dialog("Raise lumen-discuss's timeout?", html`<div>Hangar changes one line in <span class="mono">automations/lumen-discuss/automation.yaml</span>:</div>${diff([["+", "timeout_secs: 14400"]])}<div class="muted">It has no <span class="mono">timeout_secs</span> now, so the 2-hour default applies; this adds the line.</div><div class="muted">Codex has no dollar cap, so a longer timeout also allows more spend; the monthly budget still applies. If runs keep timing out, the work may be stuck rather than slow.</div>`, dialogActions("Raise to 4 h", { icon: "plus" }), { icon: "plus" }); } },
     raised: { label: "Raised: the file changed, audited", sel: true, render: () => { page("all", "r4", { stop: "timeout" }); toasts([[html`Timeout raised to 4 h · saved to automations/lumen-discuss/automation.yaml`, "ok", "Retry"]]); } },
+    twin: { label: "A trial's twin on sonnet (#14 slice 15)", sel: true, covers: ["eval pill", "nothing acted on", "which automation it compared"], render: () => page("all", "r6", { eval: true, twin: true }) },
     eval: { label: "An eval run (#3): opened from the Evals card", sel: true, covers: ["eval pill", "Retry and Re-run off", "nothing acted on", "not in the Runs list"], render: () => page("all", "r6", { eval: true }) },
     "knowledge-lookups": { label: "What a run looked up in its knowledge packs", sel: true, tall: true, covers: ["knowledge.jsonl: keys and generations, never text", "the snapshot it read"], render: () => page("all", "r2", { lookups: true }) },
     tripwire: { label: "Tripped: possible prompt injection, automation held", sel: true, tall: true, covers: ["signals judged from tool calls", "evidence as plain text", "held pill", "auto draft held", "Not an attack / Keep held"], render: () => page("all", "r9") },
