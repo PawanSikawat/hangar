@@ -373,6 +373,26 @@ export function tuneConfirm() {
   dialog("Run Lumen CI watch hourly?", html`<div>Hangar changes one line in <span class="mono">automations/lumen-ci/automation.yaml</span>:</div>${diff([["-", "  cron: '*/30 * * * *'"], ["+", "  cron: '0 * * * *'"]])}<div class="muted">About 24 runs a day instead of 48. Undo it from the automation's Learning card.</div>`, dialogActions("Change", { icon: "check" }), { icon: "clock" });
 }
 
+/** #14 slice 11: grants its runs never used. Connector levels are suggested
+ * (one value, Change / Keep as is / Undo); programs are only noted. */
+function grantsCard(mode = "suggest") {
+  const rows = {
+    suggest: [
+      [pill("suggested", "info"), html`${lnk("github: read instead of write", "#")}<div class="sub2">its last 12 runs on 6 days only read (gh run list, gh run view) · 1 found something · 2h ago</div>${diff([["-", "    github: write"], ["+", "    github: read"]])}`, html`<div class="tune-btns">${btn("Keep as is", { cls: "sm" })}${btn("Change…", { cls: "sm", kind: "primary" })}</div>`],
+      [pill("note"), html`<span class="mono">jq</span> is granted but none of its last 12 runs used it<div class="sub2">remove it from <span class="mono">capabilities.tools</span> yourself if it is not needed; Hangar does not edit program grants</div>`, ""],
+      [pill("note", "warn"), html`<span class="mono">python3</span> is granted but none of its last 12 runs used it<div class="sub2">an interpreter can start any program: its real limits are the sandbox's folders and hosts</div>`, ""],
+    ],
+    applied: [
+      [pill("applied", "ok"), html`github: read instead of write<div class="sub2">since: 9 runs, none needed write · applied 4d ago</div>`, btn("Undo", { cls: "sm", icon: "refresh" })],
+    ],
+    refused: [
+      [pill("applied", "warn"), html`github: read instead of write<div class="sub2"><span class="warn">since: 1 of 9 runs tried a write tool and was refused</span> · applied 4d ago</div>`, btn("Undo", { cls: "sm", icon: "refresh", kind: "primary" })],
+    ],
+  }[mode];
+  return card({ icon: "sparkle", title: "Learning", aside: "grants its runs never used", id: "grants-card", body: tbl(["Status", "Grant", ""], rows),
+    note: "Counted: its succeeded runs in the last 30 days that had the grant, at least 10 on 5 days, one with real output; never evals, re-runs, flagged or untrusted-event runs. A grant its steps, runbook or skills name is never suggested: that is a path its runs have not taken yet." });
+}
+
 function ciDetail(opts = {}) {
   const a = AUTOMATIONS.find((x) => x.id === "lumen-ci");
   const cron = opts.tune === "applied" ? "cron 0 * * * *, missed ticks: latest" : a.detail;
@@ -383,6 +403,7 @@ function ciDetail(opts = {}) {
     <div class="two"><div class="stack">
       ${card({ icon: "logs", title: "Steps", tag: 2, body: html`<div class="steplist"><div class="st-i"><b>Read main's latest CI runs</b></div><div class="st-i"><b>Report new failures</b><p>A finding per failing job that passed on the run before.</p></div></div>` })}
       ${settingsCard(opts.tune || "pending")}
+      ${opts.grants ? grantsCard(opts.grants) : ""}
       ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["succeeded", "Lumen CI watch", "schedule", "closed", "18m"], ["succeeded", "Lumen CI watch", "schedule", "closed", "48m"], ["succeeded", "Lumen CI watch", "schedule", "closed", "1h"]]) })}
     </div><div class="stack">
       ${toolCard("Claude Code", "haiku", "low", [["pass", "Claude Code", "runs it now"], ["pass", "Codex", "can run it"], ["fail", "Antigravity", "blocked until Verify safety passes"]])}
@@ -436,6 +457,9 @@ view("automations", {
     "gaps-checked": { label: "Knowledge gaps after Check again", sel: true, tall: true, covers: ["POST /automations/:id/gaps/check", "answered now", "untrusted only", "can't check", "missed again"], render: () => page("release-vote", { gaps: "checked" }) },
     "gaps-none": { label: "Knowledge gaps: none yet", sel: true, tall: true, covers: ["the empty line"], render: () => page("release-vote", { gaps: "none" }) },
     "gaps-conflict": { label: "Dismiss refused: it missed again", sel: true, tall: true, covers: ["compare-and-set on the case count"], render: () => { page("release-vote", { gaps: "gaps" }); gapsConflict(); } },
+    "grants": { label: "Grants its runs never used: a connector level, two programs noted", sel: true, tall: true, covers: ["capabilities.connectors suggestion", "program notes, no edit", "interpreter warning"], render: () => page("lumen-ci", { grants: "suggest" }) },
+    "grants-applied": { label: "A lower connector level, measured", sel: true, tall: true, covers: ["Undo", "runs since"], render: () => page("lumen-ci", { grants: "applied" }) },
+    "grants-refused": { label: "A run tried a write tool after the change", sel: true, tall: true, covers: ["notified once", "Undo offered"], render: () => page("lumen-ci", { grants: "refused" }) },
     "model-offer": { label: "A cheaper model: check sonnet with its evals", sel: true, tall: true, covers: ["exact model: opus", "at least 3 evals with real checks", "the offer"], render: () => page("release-vote", { model: "offer" }) },
     "model-confirm": { label: "Check: the bound first", sel: true, tall: true, covers: ["evals × 3 × cap", "counted against the month"], render: () => { page("release-vote", { model: "offer" }); modelConfirm(); } },
     "model-checking": { label: "Checking sonnet, eval by eval", sel: true, tall: true, covers: ["alternating order", "progress"], render: () => page("release-vote", { model: "checking" }) },
