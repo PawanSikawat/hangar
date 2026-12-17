@@ -6,7 +6,7 @@
 // not load from file://). Exits non-zero when a page throws or logs an error.
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { readFile, writeFile, mkdir, readdir } from "node:fs/promises";
+import { readFile, writeFile, mkdir, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -30,7 +30,8 @@ await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const base = `http://127.0.0.1:${server.address().port}`;
 
 // ---- Chrome over the DevTools protocol ----
-const chrome = spawn(CHROME, ["--headless=new", `--remote-debugging-port=${cdpPort}`, "--disable-gpu", "--no-first-run", "--hide-scrollbars", `--user-data-dir=${path.join(tmpdir(), `hangar-mock-${cdpPort}-${Date.now()}`)}`, "about:blank"], { stdio: "ignore" });
+const profile = path.join(tmpdir(), `hangar-mock-${cdpPort}-${Date.now()}`);
+const chrome = spawn(CHROME, ["--headless=new", `--remote-debugging-port=${cdpPort}`, "--disable-gpu", "--no-first-run", "--hide-scrollbars", `--user-data-dir=${profile}`, "about:blank"], { stdio: "ignore" });
 let ver;
 for (let i = 0; i < 80 && !ver; i++) { try { ver = await (await fetch(`http://127.0.0.1:${cdpPort}/json/version`)).json(); } catch { await sleep(150); } }
 const ws = new WebSocket(ver.webSocketDebuggerUrl);
@@ -102,6 +103,8 @@ await writeFile(path.join(here, "shots", "manifest.json"), JSON.stringify(ordere
 const files = (await readdir(path.join(here, "shots"))).filter((f) => f.endsWith(".png"));
 console.log(`rendered ${n} screenshots (${files.length} in shots/)`);
 if (failures.length) console.log(`problems:\n  ${failures.join("\n  ")}`);
-chrome.kill();
+// Stop Chrome, then remove its throwaway profile.
+await new Promise((done) => { chrome.once("exit", done); chrome.kill(); });
+await rm(profile, { recursive: true, force: true });
 server.close();
 process.exit(failures.length ? 1 : 0);
