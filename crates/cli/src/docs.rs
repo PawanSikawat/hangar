@@ -20,6 +20,7 @@ const TOPICS: &[(&str, &str, &str)] = &[
     ("guidelines", "Skills and guidelines", "skills and guidelines (Markdown with front matter)"),
     ("descriptions", "Descriptions", "what every definition is for, and who writes it"),
     ("tags", "Tags", "tags on automations, skills, guidelines and knowledge"),
+    ("profile", "profile.yaml", "your named values (address, name, handles), used as {{profile.key}}"),
     ("settings", "hangar.yaml", "the app's settings"),
 ];
 

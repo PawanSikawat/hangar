@@ -362,9 +362,49 @@ pub struct AutomationDetail {
     pub tools: Vec<ToolChoice>,
     pub problems: Vec<Problem>,
     pub missing: Vec<String>,
+    /// The profile values (#17) its own file, its local and linked skills and
+    /// guidelines use, with where; `value` is `None` for a key not in the profile.
+    pub profile: Vec<ProfileUseView>,
     pub health_report: Option<HealthReport>,
     pub runs: Vec<Run>,
     pub cases: Vec<Case>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProfileUseView {
+    pub key: String,
+    pub value: Option<String>,
+    /// Where: `description`, `steps[2]`, `skill sign · body`, …
+    pub fields: Vec<String>,
+}
+
+/// The profile values one automation uses, by key.
+fn profile_of(reg: &Registry, a: &hangar_core::registry::Automation) -> Vec<ProfileUseView> {
+    let own = format!("automation:{}", a.id);
+    let linked: Vec<String> =
+        a.spec.skills.iter().map(|s| format!("skill:{s}")).chain(a.spec.guidelines.iter().map(|g| format!("guideline:{g}"))).collect();
+    reg.profile_uses
+        .iter()
+        .filter_map(|(key, uses)| {
+            let fields: Vec<String> = uses
+                .iter()
+                .filter_map(|u| {
+                    if u.owner == own {
+                        Some(u.field.clone())
+                    } else if linked.contains(&u.owner) {
+                        Some(format!("{} · {}", u.owner.replacen(':', " ", 1), u.field))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            (!fields.is_empty()).then(|| ProfileUseView {
+                key: key.clone(),
+                value: reg.profile.values.get(key).map(|v| v.value.clone()),
+                fields,
+            })
+        })
+        .collect()
 }
 
 pub fn action_kind(k: &ActionKind) -> &'static str {
@@ -422,6 +462,7 @@ pub fn automation_detail(
         tools,
         problems: reg.problems_for("automation", &a.id).into_iter().cloned().collect(),
         missing: r.missing.clone(),
+        profile: profile_of(reg, a),
         health_report: health,
         runs,
         cases,

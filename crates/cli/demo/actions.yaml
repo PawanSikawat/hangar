@@ -8,10 +8,10 @@ dev-list-reply:
   draft: mcp__claude_ai_Gmail__create_draft
   verify: mcp__claude_ai_Gmail__get_message
   html: htmlBody
-  instructions: Find the thread by its subject, then reply in it as plain text, to dev@lumen.example.org.
+  instructions: "Find the thread by its subject, then reply in it as plain text, to {{profile.dev_list}}."
   undo_secs: 5
   contract:
-    to: [dev@lumen.example.org]
+    to: ["{{profile.dev_list}}"]
     links: [github.com, example.org, "*.example.org"]
     max_chars: 4000
     must_not_contain: ["(binding)"]

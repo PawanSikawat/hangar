@@ -289,7 +289,7 @@ await scenario(11, "Hangar-run tools: fixed commands over MCP, typed values, sec
 
 // One demo home for S5, S6, S8 and S12 (the fake claude answers offline).
 const demoDir = fresh("demo");
-const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13, 14, 15].includes(n));
+const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13, 14, 15, 16].includes(n));
 const demo = needDemo && await new Server(["test", "--dir", demoDir, "--listen", `127.0.0.1:${PORT + 1}`, "--no-open"], PORT + 1).start();
 if (demo) await demo.until(async () => (await demo.get("/runs?limit=50")).every?.((r) => !["queued", "running"].includes(r.status)) ?? true, 60000, "the demo's seed runs").catch(() => {});
 
@@ -477,6 +477,27 @@ await scenario(15, "Settings from records: a quiet schedule suggested, changed o
   const undo = await s.api("POST", `/suggestions/${x.id}/undo`);
   check(undo.status === 200 && readFileSync(file, "utf8").includes(`cron: '*/30 * * * *'`), "undo puts the old schedule back", undo.status);
   check((await s.api("POST", `/suggestions/${x.id}/undo`)).status === 409, "once");
+});
+
+await scenario(16, "Profile: values written once, filled into prompts and contracts, never broken by an edit", async () => {
+  const s = demo;
+  const p = await s.get("/profile");
+  const dev = p.values.find((x) => x.key === "dev_list");
+  check(dev?.value === "dev@lumen.example.org" && dev.uses.some((u) => u.field === "contract.to"), "the demo's list address is one value, used by the contract", JSON.stringify(dev));
+  const vote = (await s.get("/runs?limit=200")).find((r) => r.automation_id === "release-vote" && r.title.startsWith("[VOTE]"));
+  const system = readFileSync(join(demoDir, "runs", vote.id, "system-prompt.md"), "utf8");
+  check(system.includes("Tests each [VOTE] release candidate on dev@lumen.example.org") && !system.includes("{{profile."), "the run's prompt has the value, never the reference");
+  check(system.includes("Write as Sam Example"), "a linked guideline's value too");
+  const raw = readFileSync(join(demoDir, "automations/release-vote/automation.yaml"), "utf8");
+  check(raw.includes("{{profile.dev_list}}"), "the file keeps the reference");
+  const bad = await s.api("PUT", "/profile/dev_list", { value: "the dev list", type: "text" });
+  check(bad.status === 422 && readFileSync(join(demoDir, "profile.yaml"), "utf8").includes("dev@lumen.example.org"), "a type the contract cannot take is undone", bad.status);
+  const ok = await s.api("PUT", "/profile/name", { value: "Sam Q. Example" });
+  check(ok.status === 200 && (await s.get("/guidelines/public-voice")).body.includes("Sam Q. Example"), "every user changes at once", ok.status);
+  check((await s.api("DELETE", "/profile/dev_list")).status === 409, "a value in use is not removed");
+  const audit = await s.get("/audit?limit=30");
+  check(audit.some((a) => a.action === "profile.changed") && !JSON.stringify(audit.filter((a) => a.action === "profile.changed")).includes("Sam Q."), "audited without the value");
+  await s.api("PUT", "/profile/name", { value: "Sam Example" });
 });
 
 await scenario(8, "Agent delivery: undo, send now, refusal, back to inbox, by hand, draft, read-back", async () => {

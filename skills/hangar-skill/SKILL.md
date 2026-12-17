@@ -37,6 +37,9 @@ tags: [<topic>, ...]
 The description decides when the agent picks the skill: start with "Use when",
 name the concrete situations and objects (file names, commands, systems).
 
+Never write the owner's address, name or handles out: use `{{profile.<key>}}`
+(`hangar profile` lists the keys). Hangar fills the value in what the run reads.
+
 ## Step 3: write the body as a procedure
 
 - Numbered steps an agent can follow and check, in order. Each step says what

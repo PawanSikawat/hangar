@@ -1,5 +1,5 @@
 name: Lumen release vote
-description: Tests each [VOTE] release candidate on dev@lumen.example.org, drafts my vote and follows the thread until its [RESULT].
+description: "Tests each [VOTE] release candidate on {{profile.dev_list}}, drafts my vote and follows the thread until its [RESULT]."
 tags: [lumen, team, release]
 trigger:
   type: event

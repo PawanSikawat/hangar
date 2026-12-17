@@ -51,6 +51,9 @@ tags: [<topic>, ...]
   rule into the main guideline when tidying, and never name another guideline
   `learned`.
 
+Never write the owner's address, name or handles out: use `{{profile.<key>}}`
+(`hangar profile` lists the keys). Hangar fills the value in what the run reads.
+
 ## Step 3: check it
 
 1. `hangar check`: no problem for the file.

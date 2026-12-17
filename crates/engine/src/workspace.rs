@@ -46,14 +46,37 @@ impl RunDir {
     }
 
     /// Create the directory, snapshot the skills and record the prompts. A
-    /// symlink into a secret path is never followed into the workspace.
-    pub fn prepare(&self, r: &Resolved<'_>, prompt: &str, system_prompt: &str, secrets: &[PathBuf]) -> std::io::Result<()> {
+    /// symlink into a secret path is never followed into the workspace. The
+    /// agent reads a skill from this copy, so its `SKILL.md` and top-level
+    /// `*.md` get the owner's profile values filled in (#17); scripts and
+    /// other files are copied as they are (they may use `{{` of their own).
+    pub fn prepare(
+        &self,
+        r: &Resolved<'_>,
+        profile: &hangar_core::profile::Profile,
+        prompt: &str,
+        system_prompt: &str,
+        secrets: &[PathBuf],
+    ) -> std::io::Result<()> {
         let skills = self.workspace().join(".claude").join("skills");
         hangar_store::private_dir(&self.root)?;
         std::fs::create_dir_all(&skills)?;
         for skill in &r.skills {
             if let Some(src) = skill.path.parent() {
-                copy_dir(src, &skills.join(&skill.id), secrets)?;
+                let dst = skills.join(&skill.id);
+                copy_dir(src, &dst, secrets)?;
+                for e in std::fs::read_dir(&dst)?.flatten() {
+                    let p = e.path();
+                    if p.is_file() && p.extension().is_some_and(|x| x == "md") {
+                        let text = std::fs::read_to_string(&p)?;
+                        // A missing value is a definition problem that blocks the run before this.
+                        if let Ok(filled) = profile.fill(&text, None) {
+                            if filled != text {
+                                std::fs::write(&p, filled)?;
+                            }
+                        }
+                    }
+                }
             }
         }
         std::fs::write(self.root.join(PROMPT_FILE), prompt)?;
@@ -131,8 +154,10 @@ mod tests {
         let t = tempfile::tempdir().expect("tempdir");
         let home = t.path().join("home");
         fs::create_dir_all(home.join("skills/verify/scripts")).expect("mkdir");
-        fs::write(home.join("skills/verify/SKILL.md"), "# Verify\n\nx").expect("write");
-        fs::write(home.join("skills/verify/scripts/check.sh"), "echo hi").expect("write");
+        fs::write(home.join("skills/verify/SKILL.md"), "# Verify\n\nSign as {{profile.name}}.").expect("write");
+        fs::write(home.join("skills/verify/notes.md"), "Ask {{profile.name}}.").expect("write");
+        fs::write(home.join("skills/verify/scripts/check.sh"), "echo {{profile.name}} {{ jinja }}").expect("write");
+        fs::write(home.join("profile.yaml"), "name: Sam Example\n").expect("write");
         std::os::unix::fs::symlink(home.join("skills/verify"), home.join("skills/verify/scripts/loop")).expect("symlink");
         fs::create_dir_all(home.join("automations/a")).expect("mkdir");
         fs::write(home.join("automations/a/automation.yaml"), "name: A\nskills: [verify]").expect("write");
@@ -142,9 +167,17 @@ mod tests {
         fs::create_dir_all(&secret).expect("mkdir");
         fs::write(secret.join("token"), "s3cret").expect("write");
         std::os::unix::fs::symlink(secret.join("token"), home.join("skills/verify/scripts/token")).expect("symlink");
-        rd.prepare(&reg.resolve("a").expect("resolves"), "task", "system", &[secret]).expect("prepares");
+        rd.prepare(&reg.resolve("a").expect("resolves"), &reg.profile, "task", "system", &[secret]).expect("prepares");
         assert!(!rd.workspace().join(".claude/skills/verify/scripts/token").exists(), "a symlink into a secret path is not copied");
         assert!(rd.workspace().join(".claude/skills/verify/scripts/check.sh").is_file());
+        let read = |rel: &str| fs::read_to_string(rd.workspace().join(".claude/skills/verify").join(rel)).expect("read");
+        assert_eq!(read("SKILL.md"), "# Verify\n\nSign as Sam Example.", "the skill the agent reads has the value");
+        assert_eq!(read("notes.md"), "Ask Sam Example.");
+        assert_eq!(read("scripts/check.sh"), "echo {{profile.name}} {{ jinja }}", "scripts are copied as written");
+        assert!(
+            fs::read_to_string(home.join("skills/verify/SKILL.md")).expect("raw").contains("{{profile.name}}"),
+            "the home is untouched"
+        );
         assert!(!rd.workspace().join(".claude/skills/verify/scripts/loop/scripts").exists(), "a symlink loop is not followed");
         assert_eq!(fs::read_to_string(rd.root.join(PROMPT_FILE)).expect("read"), "task");
     }

@@ -89,6 +89,12 @@ enum Command {
         #[arg(long)]
         list: bool,
     },
+    /// Your profile: named values (your address, name, handles) that
+    /// definitions use as `{{profile.<key>}}`. Lists them and where each is used.
+    Profile {
+        #[command(subcommand)]
+        command: Option<ProfileCommand>,
+    },
     /// Try the whole flow on a demo home with sample data: runs, cases, drafts,
     /// action items, health. Offline and free: its `claude` is a fake.
     Test {
@@ -134,6 +140,26 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum ProfileCommand {
+    /// Add or change a value (checked by type; undone if a definition would break).
+    Set {
+        key: String,
+        value: String,
+        /// text (default), email, url or handle.
+        #[arg(long = "type")]
+        ty: Option<String>,
+        /// What it is for.
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Remove a value (refused while a definition uses it).
+    Unset { key: String },
+    /// List addresses written out in more than one definition, or that a value
+    /// already holds, with the key to use. Changes nothing.
+    Suggest,
 }
 
 #[derive(Subcommand)]
@@ -184,6 +210,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Profile { command } => profile(&home, command).await,
         Command::Test { dir, listen, no_open, no_serve } => test(dir, listen, !no_open, !no_serve).await,
         Command::Docs { topic } => print_docs(topic.as_deref()),
         Command::Skills { command } => skills(command),
@@ -192,6 +219,60 @@ async fn main() -> Result<()> {
         Command::ApproveMcp { expect, log } => Ok(hangar_engine::approver::serve(&expect, &log)?),
         Command::ToolsMcp { spec } => Ok(hangar_engine::tools::serve(&spec).await?),
     }
+}
+
+/// `hangar profile` (#17).
+async fn profile(home: &std::path::Path, command: Option<ProfileCommand>) -> Result<()> {
+    let engine = Engine::builder(home).build().with_context(|| format!("cannot open {}", home.display()))?;
+    let view = match command {
+        None => engine.profile(),
+        Some(ProfileCommand::Set { key, value, ty, description }) => {
+            let ty = ty.map(|t| t.parse::<hangar_core::profile::ValueType>()).transpose().map_err(|e| anyhow::anyhow!("--type: {e}"))?;
+            let create = !engine.registry().profile.values.contains_key(&key);
+            let v = engine.set_profile_value(&key, &value, ty, description.as_deref(), create).await?;
+            println!("{} {key} in {}.", if create { "Added" } else { "Changed" }, v.file);
+            v
+        }
+        Some(ProfileCommand::Unset { key }) => {
+            let v = engine.remove_profile_value(&key).await?;
+            println!("Removed {key} from {}.", v.file);
+            v
+        }
+        Some(ProfileCommand::Suggest) => {
+            let hints = engine.profile_hints();
+            if hints.is_empty() {
+                println!("No address is written out in more than one definition.");
+            }
+            for h in hints {
+                match &h.key {
+                    Some(k) => println!("{}: already {{{{profile.{k}}}}}; written out in {}", h.literal, h.files.join(", ")),
+                    None => println!(
+                        "{}: written out in {}\n  hangar profile set {} {} --type email",
+                        h.literal,
+                        h.files.join(", "),
+                        h.suggested,
+                        h.literal
+                    ),
+                }
+            }
+            return Ok(());
+        }
+    };
+    if view.values.is_empty() {
+        println!("No profile values yet. Add one: hangar profile set email you@example.org --type email");
+    }
+    for v in &view.values {
+        let used: Vec<String> = v.uses.iter().map(|u| format!("{} ({})", u.owner, u.field)).collect();
+        println!("{:<16} {:<32} {:<7} {}", v.key, v.value, v.ty, if used.is_empty() { "not used".to_string() } else { used.join(", ") });
+    }
+    for (key, uses) in &view.missing {
+        let who: Vec<String> = uses.iter().map(|u| format!("{} ({})", u.owner, u.field)).collect();
+        println!("missing: {{{{profile.{key}}}}} is used by {} but not in {}", who.join(", "), view.file);
+    }
+    for p in &view.problems {
+        println!("problem: {}: {}", p.file, p.message);
+    }
+    Ok(())
 }
 
 async fn open_url(url: &str) {

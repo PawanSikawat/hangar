@@ -90,6 +90,10 @@ pub struct Registry {
     pub connectors: BTreeMap<String, ConnectorSpec>,
     pub actions: BTreeMap<String, ActionSpec>,
     pub problems: Vec<Problem>,
+    /// The owner's named values (#17), already filled into the definitions above.
+    pub profile: crate::profile::Profile,
+    /// Where each profile key is used, by key.
+    pub profile_uses: BTreeMap<String, Vec<crate::profile::Use>>,
     /// Changes whenever a definition file changes; see [`fingerprint`].
     pub fingerprint: u64,
 }
@@ -117,7 +121,10 @@ impl Registry {
             connectors,
             actions,
             problems: l.problems,
+            profile: Default::default(),
+            profile_uses: BTreeMap::new(),
         };
+        crate::profile::apply(&mut reg);
         reg.check_links();
         reg
     }
@@ -173,6 +180,20 @@ impl Registry {
     /// An automation's executor: its own, or the home's default AI tool.
     pub fn executor_of(&self, spec: &AutomationSpec) -> ExecutorSpec {
         spec.executor.clone().unwrap_or_else(|| self.settings.default_executor())
+    }
+
+    /// The profile keys an automation's runs see (#17): its own, its linked
+    /// skills' and guidelines', and every action's (runs are offered actions).
+    pub fn profile_keys_for(&self, automation_id: &str) -> BTreeSet<&str> {
+        let Some(a) = self.automations.get(automation_id) else { return BTreeSet::new() };
+        let mut owners: BTreeSet<String> = BTreeSet::from([format!("automation:{automation_id}")]);
+        owners.extend(a.spec.skills.iter().map(|s| format!("skill:{s}")));
+        owners.extend(a.spec.guidelines.iter().map(|g| format!("guideline:{g}")));
+        self.profile_uses
+            .iter()
+            .filter(|(_, uses)| uses.iter().any(|u| owners.contains(&u.owner) || u.owner.starts_with("action:")))
+            .map(|(k, _)| k.as_str())
+            .collect()
     }
 
     /// Problems that concern one definition.
@@ -524,7 +545,7 @@ pub fn fingerprint(root: &Path) -> u64 {
         }
     }
     let mut files = Vec::new();
-    for f in [layout::SETTINGS_FILE, layout::CONNECTORS_FILE, layout::ACTIONS_FILE] {
+    for f in [layout::SETTINGS_FILE, layout::CONNECTORS_FILE, layout::ACTIONS_FILE, crate::profile::PROFILE_FILE] {
         stat(root.join(f), &mut files);
     }
     let mut stack: Vec<PathBuf> =

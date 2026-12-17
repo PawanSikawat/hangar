@@ -443,7 +443,8 @@ impl Engine {
         if let Some(prev) = &previous {
             task.push_str(&prompt::rerun_section(prev, &run.context.focus, &workdir.join("previous")));
         }
-        dir.prepare(&r, &task, &system, &secrets).map_err(|e| ExecError::Spawn(format!("cannot prepare the run directory: {e}")))?;
+        dir.prepare(&r, &reg.profile, &task, &system, &secrets)
+            .map_err(|e| ExecError::Spawn(format!("cannot prepare the run directory: {e}")))?;
         if let Some(prev) = &previous {
             // A re-run gets a copy of what the run it continues left behind
             // (finished workspaces are denied to every run).

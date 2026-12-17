@@ -85,7 +85,8 @@ impl ContractSpec {
     /// not loaded, so its drafts are refused).
     pub fn validate(&self) -> Vec<String> {
         let mut p = Vec::new();
-        for t in &self.to {
+        // A profile value (#17) is checked when it is filled in: only an `email` value may stand here.
+        for t in self.to.iter().filter(|t| crate::profile::Profile::references(t).is_empty()) {
             let ok = match t.trim().strip_prefix("*@") {
                 Some(domain) => is_host_name(domain) && !domain.starts_with("*."),
                 None => parse_address(t).is_some(),

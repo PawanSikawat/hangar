@@ -24,6 +24,11 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     assert_eq!(status("Follow-up: Re: [VOTE]"), Some(RunStatus::Succeeded));
     assert_eq!(status("Weekly PR digest"), Some(RunStatus::Blocked));
     assert_eq!(status("Example script"), Some(RunStatus::Succeeded));
+    // The profile (#17): the list's address is written once and filled into the contract.
+    let reg = engine.registry();
+    assert_eq!(reg.profile.values.len(), 5);
+    assert_eq!(reg.actions["dev-list-reply"].contract.as_ref().map(|c| c.to.clone()), Some(vec!["dev@lumen.example.org".to_string()]));
+    assert!(reg.problems.iter().all(|p| p.kind != Some("profile")), "{:?}", reg.problems);
     // The quiet CI watch (#14): a slower schedule is suggested, nothing changed.
     let s = store.suggestions(Some("lumen-ci"), &[]).await.expect("suggestions");
     assert_eq!(s.len(), 1, "{s:?}");

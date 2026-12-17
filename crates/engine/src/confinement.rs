@@ -131,6 +131,13 @@ pub fn denials(
         .collect();
     let root = real(home);
     out.push(DenyRead::Path(root.join("state")));
+    // The owner's profile (#17): a run sees only the values its definitions
+    // use, filled in, never the file (denied only once it exists: a tool may
+    // refuse to deny a path that is not there).
+    let profile = root.join(hangar_core::profile::PROFILE_FILE);
+    if profile.exists() {
+        out.push(DenyRead::Path(profile));
+    }
     for pattern in [
         "runs/*/workspace/**",
         "runs/*/transcript*.jsonl",
@@ -299,6 +306,9 @@ mod denial_tests {
             assert!(p.contains(&want), "missing {}", want.display());
         }
         assert!(!p.contains(&real(&home.join("live/r1"))), "its own folder");
+        assert!(!p.iter().any(|x| x.ends_with("profile.yaml")), "no profile yet: nothing to deny");
+        std::fs::write(home.join("profile.yaml"), "name: Sam\n").expect("profile");
+        assert!(paths(&denials(home, &settings, &[], None)).contains(&real(&home.join("profile.yaml"))), "the owner's profile (#17)");
         assert!(d.contains(&DenyRead::Pattern(real(home).join("runs/*/workspace/**").display().to_string())), "finished workspaces");
 
         // Only an exact `secrets` entry lifts a denial; a grant that contains it does nothing here.

@@ -5,6 +5,7 @@ mod automations;
 mod drafts;
 mod items;
 mod library;
+mod profile;
 mod proposals;
 mod runs;
 mod suggestions;
@@ -24,6 +25,8 @@ pub fn routes() -> Router<Engine> {
         .route("/audit", get(system::audit))
         .route("/audit/verify", get(system::verify_audit))
         .route("/session", get(system::session).post(system::open_session))
+        .route("/profile", get(profile::get).post(profile::add))
+        .route("/profile/{key}", axum::routing::put(profile::set).delete(profile::remove))
         .route("/sessions", get(system::sessions))
         .route("/sessions/rotate", post(system::rotate_sessions))
         .route("/costs", get(system::costs))

@@ -115,7 +115,7 @@ fn find_doc<'a>(
 /// leaves half a definition behind, but only if the file still holds
 /// `expected` (the owner may have saved it in an editor meanwhile). A
 /// symlinked definition is written where it points, with its permissions.
-fn write_atomic(path: &Path, text: &str, expected: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str, expected: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let current = match std::fs::read_to_string(&target) {

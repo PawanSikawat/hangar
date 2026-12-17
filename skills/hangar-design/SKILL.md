@@ -104,6 +104,10 @@ round. Always ask about them unless the person already answered.
   a release candidate before you vote", not "Runs gpg, shasum and RAT").
   Leave it out only if the person prefers: Hangar then writes one itself.
 - Every automation gets a `lifecycle`.
+- Addresses, names and handles go in the profile, never in a definition: when
+  the job mentions one, propose a `{{profile.<key>}}` (reuse a key from
+  `hangar profile`, or add one with `hangar profile set`). `hangar profile
+  suggest` finds ones already written out more than once.
 
 ## Step 5: validate and show
 

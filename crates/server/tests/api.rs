@@ -940,3 +940,31 @@ async fn a_suggestion_kept_as_is_through_the_api() {
     assert_eq!(v["evidence_runs"], json!([]), "a run that is gone is left out");
     assert_eq!(a.send("POST", "/api/suggestions/s1/dismiss", None).await.0, StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn profile_values_are_listed_added_changed_and_removed_through_the_api() {
+    let a = app();
+    write(a._home.path(), "profile.yaml", "name: Sam Example\n");
+    write(
+        a._home.path(),
+        "automations/vote/automation.yaml",
+        "name: Vote\ndescription: Votes as {{profile.name}}.\nskills: [verify]\nguidelines: [voice]\nknowledge: [notes]\ncapabilities: { connectors: { gmail: read } }\n",
+    );
+    a.engine.reload();
+    let p = a.get("/api/profile").await;
+    assert_eq!((p["values"][0]["key"].as_str(), p["values"][0]["uses"][0]["field"].as_str()), (Some("name"), Some("description")), "{p}");
+    let detail = a.get("/api/automations/vote").await;
+    assert_eq!(detail["profile"], json!([{ "key": "name", "value": "Sam Example", "fields": ["description"] }]));
+    assert_eq!(detail["spec"]["description"], "Votes as Sam Example.", "shown filled in");
+    let (s, v) = a
+        .send("POST", "/api/profile", Some(json!({ "key": "email", "value": "you@example.org", "type": "email", "description": "Mine" })))
+        .await;
+    assert_eq!((s, v["values"].as_array().map(Vec::len)), (StatusCode::OK, Some(2)), "{v}");
+    assert_eq!(a.send("POST", "/api/profile", Some(json!({ "key": "email", "value": "x@example.org" }))).await.0, StatusCode::CONFLICT);
+    assert_eq!(a.send("PUT", "/api/profile/email", Some(json!({ "value": "not an address" }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(a.send("PUT", "/api/profile/nope", Some(json!({ "value": "x" }))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.send("PUT", "/api/profile/name", Some(json!({ "value": "Sam Q. Example" }))).await.0, StatusCode::OK);
+    assert_eq!(a.get("/api/automations/vote").await["spec"]["description"], "Votes as Sam Q. Example.");
+    assert_eq!(a.send("DELETE", "/api/profile/name", None).await.0, StatusCode::CONFLICT, "in use");
+    assert_eq!(a.send("DELETE", "/api/profile/email", None).await.0, StatusCode::OK);
+}

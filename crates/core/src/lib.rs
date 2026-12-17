@@ -25,6 +25,7 @@ pub mod model;
 pub mod names;
 pub mod outside;
 pub mod paths;
+pub mod profile;
 pub mod registry;
 pub mod result;
 pub mod secrets;

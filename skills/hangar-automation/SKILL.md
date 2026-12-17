@@ -96,6 +96,10 @@ never from memory: run `hangar docs automation` (and `hangar docs home`,
   service), with a `remedy` that is a command when it can be.
 - Link `skills`, `knowledge`, `guidelines` by id; local ones (in the
   automation's folder) are attached automatically.
+- The owner's address, name, handles and the lists they post to are never
+  written out: use `{{profile.<key>}}` (`hangar profile` lists the keys;
+  `hangar profile set <key> <value> --type email` adds one). Quote a YAML value
+  that starts with `{{`. `hangar docs profile` says where references work.
 - YAML traps: quote a value containing `: `, or use a `>` block; quote
   regexes (`match: { title: '^\[VOTE\]' }`).
 

@@ -38,6 +38,7 @@ pub mod notify;
 pub mod overview;
 pub mod overview_run;
 pub mod process;
+pub mod profile;
 pub mod prompt;
 pub mod resolve;
 pub mod runner;

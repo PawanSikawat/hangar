@@ -221,6 +221,10 @@ impl Engine {
             h.update(format!("knowledge {} {:?}\n", k.id, crate::knowledge::version(k).await));
             hash_path(&mut h, &k.dir.join("knowledge.yaml"), None);
         }
+        // The profile values it uses (#17), never the unrelated ones.
+        for key in reg.profile_keys_for(automation_id) {
+            h.update(format!("profile {key}={}\n", reg.profile.values.get(key).map_or("", |v| v.value.as_str())));
+        }
         let spec = reg.settings.complete(&r.executor);
         h.update(format!("tool {:?} {:?}\n", spec.agent(), spec.model()));
         if let Some(agent) = spec.agent() {

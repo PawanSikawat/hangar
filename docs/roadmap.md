@@ -205,9 +205,11 @@ Landed so far:
   - models (checked by evals);
   - knowledge sources.
 
-### Profile: the owner's named values (#17)
+### Profile: the owner's named values (#17, done)
 
-- **What:** addresses, handles and names live once, in `profile.yaml`, and definitions refer to them as `{{profile.key}}`. Today they are copied into event-source arguments, action contracts and skills.
+- **What:** addresses, handles and names live once, in `profile.yaml`, and definitions refer to them as `{{profile.key}}`, instead of being copied into event-source arguments, action contracts and skills.
+- **Filled at load into parsed strings,** so every gate sees the value as it is now; the files keep the references. Skills are filled in the run's copy.
+- **Not in this version:** per-automation overrides, because actions are global and an override would change a contract per automation; and multi-line values.
 - **Typed and checked at load.** A missing key is a load problem, never an empty string.
 - **Contracts and the approver** check the resolved values.
 - **Runs** see only the values their definitions use, never the file.

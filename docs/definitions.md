@@ -521,6 +521,49 @@ A rule is **not enough to tell** when fewer than 5 decisions came before it, or 
 - Hangar never writes through a symlink.
 - An automation that links a shared guideline named `learned` gets no proposals, because its own `learned.md` would replace that guideline.
 
+## profile.yaml
+
+Your named values: your address, name, handles, the lists you post to. Write each one once, here, and refer to it from any definition as `{{profile.<key>}}` instead of writing it out. Change it here, and every definition that uses it changes at once.
+
+```yaml
+name: Sam Example                                                     # short form: text
+email: { value: you@example.org, type: email, description: The address I send from }
+project_id: { value: samexample, type: handle }
+dev_list: { value: dev@lumen.example.org, type: email }
+home_page: { value: "https://example.org", type: url }
+```
+
+**Keys and values:**
+- **Keys:** lowercase letters, digits and `_`, starting with a letter; at most 64 of them.
+- **Values:** one line of at most 1 KB, with no `{` or `}` and no hidden characters.
+- **Types:** `text` (the default), `email` (one plain address), `url` (`http` or `https`), `handle` (letters, digits, `.`, `_`, `-`, not starting with `-`).
+- **Never secrets:** a key named like a credential (`token`, `password`, `key`…) or a value that looks like a token is refused. A credential belongs to a Hangar-run tool, which keeps it out of runs.
+
+**Where a reference works:**
+
+| Where | Note |
+|---|---|
+| An automation's `description`, `steps`, `on_finding`, `lifecycle.case` and `done_when`, its runbook, its local skills and guidelines | filled into the run's prompt |
+| Skills and guidelines: `name`, `description`, body | a skill's `SKILL.md` and its top-level `*.md` are filled in the copy the run reads; scripts and other files are copied as written |
+| Commands: an event source, `health` checks, a command `executor`, a command action, a Hangar-run tool's `args` | an argument that is only a reference must not become a value starting with `-` |
+| `actions.yaml`: `name`, `description`, `instructions`; `contract.to` (only an `email` value), `contract.must_contain` and `must_not_contain` | every gate (the draft, your decision, the delivery, the approver) checks the value as it is now |
+
+Anywhere else (an automation's name, inputs, match patterns, paths, hosts, a contract's `targets`, `links` or `only_for`, a knowledge pack), a reference is a problem.
+
+In YAML, quote a value that starts with `{{`: `cron: "…"`, `command: [cat, "{{profile.project_id}}"]`.
+
+**What happens to references:**
+- **Checked at load:** a reference to a missing key, or to a value of the wrong type (`contract.to` needs `email`), is a problem in the definition that uses it. It blocks that automation's runs until it is fixed; it is never filled in as an empty string. A skill, guideline or action with such a problem blocks the automations that use it.
+- **Only the owner's text is filled in:** events, inputs, an agent's drafts, findings and summaries are never touched, even when they contain `{{profile.…}}`.
+- **Runs never read `profile.yaml`:** it is denied like Hangar's state. A run sees only the values its own definitions use, already filled in.
+- **The files keep the references:** the app shows definitions filled in, and edits from the app work on the file as written.
+
+**Editing:**
+- **Settings → Profile** lists each value with what uses it. Edit, add and remove one at a time: checked by type first, written atomically, and undone if any definition would gain a problem. A value still in use cannot be removed.
+- **Audit:** every change is audited as `profile.changed`, with the key and type, never the value.
+- **Evals:** a change to a value an automation uses marks its evals as changed since.
+- **From the terminal:** `hangar profile` lists the values and their users; `hangar profile set <key> <value> [--type email]` and `hangar profile unset <key>` edit them; `hangar profile suggest` lists addresses written out in more than one definition, with the command to make each a value.
+
 ## Descriptions
 
 Every automation, skill, guideline and knowledge pack has a `description` that says **what it is for and where it helps**, not what it contains, so people and AI tools can decide from the description alone whether to use or reuse it (`hangar catalog` lists them all).

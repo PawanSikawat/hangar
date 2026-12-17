@@ -666,6 +666,70 @@ await step("settings-default", async () => {
   await expect(() => b.eval("document.getElementById('sessions')?.textContent.includes('this one') && document.getElementById('sessions').textContent.includes('Sign out everywhere')"), "the Sessions card, marking this browser");
   await shoot("settings-default");
 });
+// The profile (#17): named values that definitions use as {{profile.key}}.
+await step("settings-profile", async () => {
+  await go("#/settings");
+  await expect(() => b.eval("document.getElementById('profile-card')?.textContent.includes('dev@lumen.example.org') && document.getElementById('profile-card').textContent.includes('contract.to')"), "values with what uses each");
+  await b.eval("document.getElementById('profile-card').scrollIntoView()");
+  await shoot("settings-profile");
+});
+await step("settings-profile-invalid", async () => {
+  await b.click('[data-pedit="email"]');
+  await b.until("document.querySelector('input[name=\"pvalue\"]')");
+  await b.eval("(() => { const i = document.querySelector('input[name=\"pvalue\"]'); i.value = 'sam at example'; return true; })()");
+  await b.click("[data-psave]");
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('one plain address'))"), "refused by type");
+  if (!readFileSync(join(home, "profile.yaml"), "utf8").includes("you@example.org")) throw new Error("nothing written");
+  await shoot("settings-profile-invalid");
+}, { expected: /status of 422 .*\/profile\/email$/ });
+await step("settings-profile-edit", async () => {
+  await b.eval("(() => { const i = document.querySelector('input[name=\"pvalue\"]'); i.value = 'Sam Q. Example'; return true; })()");
+  await b.key("Escape");
+  await b.click('[data-pedit="name"]');
+  await b.until("document.querySelector('input[name=\"pvalue\"]')?.value === 'Sam Example'");
+  await shoot("settings-profile-edit");
+});
+await step("settings-profile-saved", async () => {
+  await b.eval("(() => { const i = document.querySelector('input[name=\"pvalue\"]'); i.value = 'Sam Q. Example'; return true; })()");
+  await b.click("[data-psave]");
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('name saved'))"), "saved");
+  await expect(async () => (await api("GET", "/guidelines/public-voice")).body.includes("Sam Q. Example"), "every user changes");
+  await shoot("settings-profile-saved");
+});
+await step("settings-profile-add", async () => {
+  await b.click("[data-padd]");
+  await b.until("document.querySelector('.dialog input[name=\"key\"]')");
+  await b.eval("(() => { const d = document.querySelector('.dialog'); d.querySelector('input[name=\"key\"]').value = 'timezone'; d.querySelector('input[name=\"value\"]').value = 'Europe/Berlin'; return true; })()");
+  await shoot("settings-profile-add");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("document.getElementById('profile-card')?.textContent.includes('Europe/Berlin')"), "added");
+});
+await step("settings-profile-remove-used", async () => {
+  await b.click('[data-premove="dev_list"]');
+  await b.until("document.querySelector('.dialog')?.textContent.includes('Remove dev_list?')");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('is used by'))"), "refused: in use");
+  await shoot("settings-profile-remove-used");
+}, { expected: /status of 409 .*\/profile\/dev_list$/ });
+await step("automations-profile-values", async () => {
+  await b.eval("(() => { document.querySelectorAll('.toast').forEach((t) => t.remove()); return true; })()");
+  await go("#/automations/release-vote");
+  await expect(() => b.eval("document.getElementById('profile-values')?.textContent.includes('dev_list')"), "the values it uses");
+  await b.eval("document.getElementById('profile-values').scrollIntoView()");
+  await shoot("automations-profile-values");
+});
+await step("automations-profile-missing", async () => {
+  const file = join(home, "automations/lumen-ci/automation.yaml");
+  const before = readFileSync(file, "utf8");
+  writeFileSync(file, before.replace("- { title: Read main's latest CI runs }", "- { title: \"Read main's CI as {{profile.signature}}\" }"));
+  await api("POST", "/reload");
+  await go("#/automations/lumen-ci");
+  await expect(() => b.eval("document.body.textContent.includes('This automation cannot run: a profile value is missing or wrong.')"), "the problem, with where to add it");
+  await shoot("automations-profile-missing");
+  writeFileSync(file, before);
+  await api("POST", "/reload");
+  await go("#/settings");
+});
 await step("settings-paused", async () => { await b.click('input[name="pause"]'); await b.until("!document.getElementById('sys-banner').hidden"); await shoot("settings-paused"); await go("#/overview"); await shoot("overview-paused"); await b.click("#resume-all"); });
 // Evals (#3): the seed ran release-vote's evals once (bad-signature fails
 // honestly: the fake always votes +1) and made that set the baseline.

@@ -364,7 +364,7 @@ export async function renderAutomations(host, params) {
       <div class="descline-host"></div>
       <div class="tagline-host"></div>
       ${report && report.status === "fail" ? alert("Runs are blocked until the failing checks pass.", failingChecks(report.checks), "bad", btn("Check again", { icon: "refresh", cls: "sm", data: { health: "1" } })) : ""}
-      ${a.problems.length ? alert(`${a.problems.length} problem(s) in the definition`, html`${a.problems.map((x) => html`<div>${ticks(x.message)} <span class="muted">(${x.file})</span></div>`)}`, "bad") : ""}
+      ${a.problems.length ? alert(a.problems.some((x) => x.message.includes("{{profile.")) ? "This automation cannot run: a profile value is missing or wrong." : `${a.problems.length} problem(s) in the definition`, html`${a.problems.map((x) => html`<div>${ticks(x.message)} <span class="muted">(${x.file})</span></div>`)}${a.problems.some((x) => x.message.includes("{{profile.")) ? html`<div class="muted">Add it in ${lnk("Settings → Profile", "#/settings")}, or change the definition.</div>` : ""}`, "bad") : ""}
       ${a.state.tripped_by ? alert("Held after possible prompt injection.", html`Run ${lnk(a.runs.find((r) => r.id === a.state.tripped_by)?.title || "that tripped", `#/runs/${a.state.tripped_by}`)} did something only a steered run would, after reading outside text. Until you decide on that run, nothing from this automation runs or is carried out on its own: new events wait, Run and Retry are refused, and auto drafts wait in the Inbox. Your own Pause is separate and unchanged.`, "bad") : ""}
       ${a.state.last_error ? alert("The trigger's last attempt failed.", ticks(a.state.last_error), "warn") : ""}
       <div class="two">
@@ -388,6 +388,9 @@ export async function renderAutomations(host, params) {
             body: html`<div class="checks">${[...a.tools].sort((x, y) => Number(y.current) - Number(x.current)).map(toolRow)}</div>`,
             note: `Changing the tool rewrites executor in automation.yaml${a.executor_default ? " (today it has none and follows the default tool)" : ""}. One run can use another tool: Run with…`,
           }) : ""}
+          ${a.profile?.length ? card({ icon: "user", title: "Profile values", tag: a.profile.length, right: lnk("Settings", "#/settings"), id: "profile-values",
+            body: tbl(["Value", "Where"], a.profile.map((x) => [html`<span class="mono">${x.key}</span> ${x.value != null ? html`<span class="muted">${x.value}</span>` : html`<span class="bad">missing</span>`}`, x.fields.join(", ")])),
+            note: html`Filled in when a run starts; its runs never read <span class="mono">profile.yaml</span>.` }) : ""}
           ${card({ icon: "book", title: "Skills", tag: a.skills.length || "", body: docRows(a.skills, "skill") })}
           ${card({ icon: "layers", title: "Knowledge", tag: a.knowledge.length || "", body: a.knowledge.length ? html`<div class="links">${a.knowledge.map((k) => html`<a class="link-row" href="#/knowledge/${k.id}"><b>${k.name}</b>${tag(`trust ${k.trust}`)}<span class="d">${k.purpose}</span></a>`)}</div>` : html`<div class="empty-line">None linked.</div>` })}
           ${card({ icon: "compass", title: "Guidelines", tag: a.guidelines.length || "", body: docRows(a.guidelines, "guideline") })}
