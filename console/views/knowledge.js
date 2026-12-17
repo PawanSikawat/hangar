@@ -63,8 +63,8 @@ function linksCard(mode = "links") {
   ];
   const body = {
     links: html`${tbl(["Links to · 3", ""], to)}${tbl(["Linked from · 2 documents", ["Links", "nw"]], from)}`,
-    none: html`<div class="empty-line">No links to or from this section inside the pack.</div>`,
-    flat: html`<div class="empty-line">Links are read only in folders and repositories (dir, git, github sources). This document comes from a Google Drive folder.</div>`,
+    none: html`<div class="empty-line">No links to or from it inside the pack.</div>`,
+    flat: html`<div class="empty-line">Links are read only from Markdown documents in folders and repositories (dir, git and github sources).</div>`,
   }[mode];
   return card({ icon: "link", title: "Links", aside: "inside this pack, as runs see them", body,
     note: "Read from the pack's own Markdown when asked: a relative link to another document of the same source. Hangar follows no link out of the pack and keeps no URL; a run asks with knowledge_links." });
