@@ -189,6 +189,7 @@ function voteDetail(opts = {}) {
     ${tagLine([...AUTOMATIONS[0].tags, ...(opts.extraTag ? [opts.extraTag] : [])], { editing: opts.tagEdit ?? null, file: "automations/release-vote/automation.yaml" })}
     ${opts.model ? modelCard(opts.model) : ""}
     ${opts.tune ? settingsCard(opts.tune) : ""}
+    ${opts.gaps ? gapsCard(opts.gaps) : ""}
     ${opts.profileMissing ? alert("This automation cannot run: a profile value is missing or wrong.", html`<div>steps[3]: <span class="mono">{{profile.signature}}</span> is not in profile.yaml <span class="muted">(automations/release-vote/automation.yaml)</span></div><div class="muted">Add it in ${lnk("Settings → Profile", "#")}, or change the definition.</div>`, "bad") : ""}
     ${opts.lastError ? alert("The trigger's last attempt failed.", "event source exited 1: lists.example.org answered 503. It will try again in 15 min.", "warn") : ""}
     <div class="two">
@@ -316,6 +317,36 @@ function modelConfirm() {
   dialog("Check sonnet for Lumen release vote?", html`<div>Each of its 4 evals runs on opus and on sonnet, and a failing sonnet run once more: <b>at most 12 runs, up to $60.00</b> (its $5.00 per-run cap), counted against this month. Real eval runs cost far less; the cap is the bound.</div><ul class="plain"><li>Nothing is sent, and no draft, item or case is made.</li><li>Sonnet is suggested only if it is no worse on any eval that passes on opus, and at least 20% cheaper.</li></ul>`, dialogActions("Check", { icon: "flask" }), { icon: "flask" });
 }
 
+/** #14 slice 9: knowledge gaps, searches its runs made that found nothing.
+ * `mode`: "gaps", "checked", "none". */
+function gapsCard(mode = "gaps") {
+  const terms = (t) => html`<span class="mono gap-terms">${t}</span>`;
+  const where = (packs, run) => html`<div class="sub2">in ${packs.map((p, i) => html`${i ? ", " : ""}${lnk(p, "#")}`)} · ${lnk(run, "#")}</div>`;
+  const dismiss = btn("Dismiss", { cls: "sm" });
+  const rows = {
+    gaps: [
+      ["", html`${terms("constraints file python 3 13")}${where(["lumen-repo"], "latest: Lumen 3.2.0rc2")}`, "3", "2h ago", dismiss],
+      ["", html`${terms("providers wave schedule")}${where(["lumen-repo", "rc-history"], "latest: Lumen 3.1.9rc1")}`, "2", "4d ago", dismiss],
+    ],
+    checked: [
+      [pill("missed again", "warn"), html`${terms("providers wave schedule")}${where(["lumen-repo", "rc-history"], "latest: Lumen 3.2.0rc2")}<div class="sub2">answered 5d ago, missed again in 1 case since</div>`, "3", "1h ago", dismiss],
+      [pill("untrusted only", "warn"), html`${terms("release manager rotation")}${where(["release-docs"], "latest: Lumen 3.1.9rc1")}<div class="sub2">found only in a Drive folder's documents, which anyone who can add a file writes</div>`, "2", "3d ago", dismiss],
+      [pill("can't check"), html`${terms("svn dist release layout")}${where(["design-notes"], "latest: Lumen 3.1.8rc2")}<div class="sub2">design-notes is no longer linked to this automation</div>`, "2", "9d ago", dismiss],
+      [pill("answered now", "ok"), html`${terms("constraints file python 3 13")}${where(["lumen-repo"], "latest: Lumen 3.2.0rc2")}<div class="sub2">found in lumen-repo when checked just now</div>`, "3", "2h ago", dismiss],
+    ],
+    none: [],
+  }[mode];
+  return card({
+    icon: "sparkle", title: "Learning", aside: "knowledge gaps, from its lookups", id: "gaps-card",
+    right: rows.length ? btn(mode === "checked" ? "Checked just now" : "Check again", { cls: "sm", icon: "refresh", disabled: mode === "checked" }) : "",
+    body: rows.length ? html`${tbl(["", "Searched for, found nothing", ["Cases", "nw"], ["Last", "nw"], ""], rows)}<div class="empty-line">4 more searches found nothing in one case only: shown when they miss in a second.</div>` : html`<div class="empty-line">No gaps: every search that found nothing was in one case only, or its runs found it by rephrasing.</div>`,
+    note: html`The words its runs searched its knowledge packs for and found nothing, in at least two cases (90 days). They are the run's own query, shown as plain text: kept only on this machine, never sent to a model. Add a source to the pack and reindex, then Check again. Hangar never adds a source or links a pack for you.`,
+  });
+}
+function gapsConflict() {
+  toasts([["Not dismissed: it found nothing in another case since you opened this page (4 cases now, not 3). Look at it again.", "bad"]]);
+}
+
 /** #14 slice 5: settings Hangar suggests from the automation's own runs.
  * `mode`: "pending", "applied", "none". */
 function settingsCard(mode = "pending") {
@@ -399,6 +430,10 @@ view("automations", {
     "tune-applied": { label: "Settings: an applied change, measured, with Undo", sel: true, tall: true, covers: ["definition.tuned", "since: runs and finds", "a dismissed value"], render: () => { page("lumen-ci", { tune: "applied" }); toasts([[html`Schedule changed to hourly · saved to automations/lumen-ci/automation.yaml`, "ok"]]); } },
     "tune-undo-edited": { label: "Undo refused: you edited the schedule since", sel: true, tall: true, covers: ["POST /suggestions/:id/undo → 409", "nothing changed"], render: () => { page("lumen-ci", { tune: "applied" }); toasts([["Not undone: automations/lumen-ci/automation.yaml no longer has cron '0 * * * *' (you changed it). Nothing was changed.", "bad"]]); } },
     "tune-remind": { label: "Settings: remind later, from your Too early clicks", sel: true, tall: true, covers: ["lifecycle.stale_after_days", "Keep as is, Change"], render: () => page("release-vote", { tune: "remind" }) },
+    "gaps": { label: "Knowledge gaps: searches that found nothing", sel: true, tall: true, covers: ["GET /automations/:id/gaps", "at least 2 cases", "plain-text terms", "Dismiss"], render: () => page("release-vote", { gaps: "gaps" }) },
+    "gaps-checked": { label: "Knowledge gaps after Check again", sel: true, tall: true, covers: ["POST /automations/:id/gaps/check", "answered now", "untrusted only", "can't check", "missed again"], render: () => page("release-vote", { gaps: "checked" }) },
+    "gaps-none": { label: "Knowledge gaps: none yet", sel: true, tall: true, covers: ["the empty line"], render: () => page("release-vote", { gaps: "none" }) },
+    "gaps-conflict": { label: "Dismiss refused: it missed again", sel: true, tall: true, covers: ["compare-and-set on the case count"], render: () => { page("release-vote", { gaps: "gaps" }); gapsConflict(); } },
     "model-offer": { label: "A cheaper model: check sonnet with its evals", sel: true, tall: true, covers: ["exact model: opus", "at least 3 evals with real checks", "the offer"], render: () => page("release-vote", { model: "offer" }) },
     "model-confirm": { label: "Check: the bound first", sel: true, tall: true, covers: ["evals × 3 × cap", "counted against the month"], render: () => { page("release-vote", { model: "offer" }); modelConfirm(); } },
     "model-checking": { label: "Checking sonnet, eval by eval", sel: true, tall: true, covers: ["alternating order", "progress"], render: () => page("release-vote", { model: "checking" }) },
