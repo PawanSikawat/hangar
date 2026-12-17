@@ -23,10 +23,10 @@ function page(list = ACTIONS, learning = "") {
 /** #14 slice 10: tighter contracts suggested from the owner's own decisions. */
 function learningCard(mode) {
   const rows = {
-    pending: [[pill("suggested", "info"), html`${lnk("Comment on a GitHub PR: links only to github.com", "#")}<div class="sub2">would have caught 3 of your rejections and edits · passes all 11 drafts it kept · 2h ago</div>`, html`<div class="tune-btns">${btn("Keep as is", { cls: "sm" })}${btn("Change…", { cls: "sm", kind: "primary" })}</div>`]],
+    pending: [[pill("suggested", "info"), html`${lnk("Team note: links only to github.com", "#")}<div class="sub2">would have caught 2 of your refusals · passes all 5 drafts it kept · 2h ago</div>`, html`<div class="tune-btns">${btn("Keep as is", { cls: "sm" })}${btn("Change…", { cls: "sm", kind: "primary" })}</div>`]],
     applied: [
-      [pill("applied", "ok"), html`Comment on a GitHub PR: links only to github.com<div class="sub2">${pill("since", "")} 6 drafts, 1 refused by this rule · applied 5d ago</div>`, btn("Undo", { cls: "sm", icon: "refresh" })],
-      [pill("kept as is"), html`Reply on the dev list: at most 1200 characters<div class="sub2">kept as is 2w ago: not suggested again until its evidence or contract changes</div>`, ""],
+      [pill("applied", "ok"), html`Team note: links only to github.com<div class="sub2">since: 6 drafts, 1 refused by this rule · applied 5d ago</div>`, btn("Undo", { cls: "sm", icon: "refresh" })],
+      [pill("kept as is"), html`Team note: only for team-note<div class="sub2">kept as is 2w ago: not suggested again until its evidence or contract changes</div>`, ""],
     ],
   }[mode];
   return card({ icon: "sparkle", title: "Learning", aside: "tighter contracts, from your decisions", body: tbl(["Status", "Contract", ""], rows),
