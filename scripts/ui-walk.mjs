@@ -675,6 +675,14 @@ await step("knowledge-pack-node", async () => {
   await expect(() => b.eval("document.getElementById('node-card')?.textContent.includes('max_tis_per_query') && document.body.textContent.includes('History')"), "the text and its history");
   await shoot("knowledge-pack-node");
 });
+// Links inside the pack (#15 slice 4): the README links here; this section links nowhere.
+await step("knowledge-pack-node-links", async () => {
+  await expect(() => b.eval("document.getElementById('links-card')?.textContent.includes('Linked from · 1 document') && document.getElementById('links-card').textContent.includes('README.md')"), "linked from the README, by its anchor");
+  await go(`#/knowledge/lumen-repo?node=${encodeURIComponent("0/README.md")}`);
+  await expect(() => b.eval("document.getElementById('links-card')?.textContent.includes('Links to · 3') && document.getElementById('links-card').textContent.includes('missing')"), "the README's links: two sections, one missing");
+  await b.eval("document.getElementById('links-card').scrollIntoView()");
+  await shoot("knowledge-pack-node-links");
+});
 // Derived values (#15 slice 2): the demo derived the repository's summaries once.
 await step("knowledge-pack-derived", async () => {
   await go("#/knowledge/lumen-repo");

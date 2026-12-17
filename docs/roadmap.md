@@ -254,6 +254,14 @@ Landed so far:
 - Every call is pinned by Hangar's approver (a plan of exact calls, nothing pre-allowed), verified against the real connector on 2026-12-17 and by a new Verify safety line.
 - Metadata first, then one session per changed document. Large removals wait for the owner. Folder documents are served at trust low.
 
+**Slice 4 (landed): links between documents (a node's neighbours).**
+- `knowledge_links` answers what a document or section links to, and which documents link to it, inside one source of one pack.
+- Links are computed from the indexed text when asked: nothing is stored, followed or fetched, and no URL is kept.
+- After a review:
+  - the stored link table and the index rebuild it needed were dropped (a rebuild loses the owner's approval of remote sources);
+  - only file trees count;
+  - a pack's generations now carry on when it is dropped and indexed again.
+
 **Next (slice 3c):** Confluence pages, once the Atlassian connector's answers are checked (it must be signed in).
 
 - **Packs become graphs:** sources → documents → sections and chunks → entities and derived facts.

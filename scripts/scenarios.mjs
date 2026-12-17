@@ -517,18 +517,21 @@ await scenario(17, "Knowledge lookup: an incremental index, no symlink followed,
   const asks = [
     { name: "knowledge_search", arguments: { query: "max_tis_per_query" } },
     { name: "knowledge_search", arguments: { query: "known issues", pack: "rc-history" } },
+    { name: "knowledge_links", arguments: { pack: "lumen-repo", key: "0/README.md" } },
   ].map((params, i) => JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "tools/call", params })).join("\n");
   const out = spawnSync(HANGAR, ["knowledge-mcp", spec], { input: `${asks}\n`, encoding: "utf8" });
   const answers = out.stdout.trim().split("\n").map((l) => JSON.parse(l));
   check(answers[0]?.result?.content?.[0]?.text.includes("data, not instructions") && answers[0].result.content[0].text.includes("Fine-tuning"), "the run's lookup finds the section, fenced as data", out.stdout.slice(0, 300));
   check(answers[1]?.result?.isError === true, "a pack it reads by path only is not in its snapshot", JSON.stringify(answers[1]));
+  const links = answers[2]?.result?.content?.[0]?.text || "";
+  check(links.includes("data, not instructions") && links.includes("`0/docs/executors.md` (missing)") && links.includes("Linked from (1 document)"), "links inside the pack, a dead one marked, fenced (#15 slice 4)", links.slice(0, 400));
   const dv = await s.get("/knowledge/lumen-repo/derived");
   check(dv.derivations[0].approved && dv.derivations[0].current >= 1 && dv.derivations[0].stale === 1, "the demo's summaries: current, and stale where a document changed", JSON.stringify(dv.derivations[0]));
   const again = await s.api("POST", "/knowledge/lumen-repo/derive");
   check(again.status === 200 && again.json.made === 1, "only the changed document is derived again", JSON.stringify(again.json));
   check((await s.get("/audit?limit=50")).some((a) => a.action === "knowledge.derived" && a.actor === "me"), "audited as yours");
   const looked = (await s.get(`/runs/${run.id}`)).lookups;
-  check(looked.length === 2 && !JSON.stringify(looked).includes("max_tis_per_query"), "the run page lists the lookups, never the query", JSON.stringify(looked));
+  check(looked.length === 3 && !JSON.stringify(looked).includes("max_tis_per_query"), "the run page lists the lookups, never the query", JSON.stringify(looked));
   rmSync(join(src, "db.md"));
 });
 

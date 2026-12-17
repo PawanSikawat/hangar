@@ -204,7 +204,7 @@ async fn a_run_looks_up_a_snapshot_of_only_its_packs() {
     assert!(!req.system_prompt.contains(&h.notes.path().display().to_string()), "no path under lookup");
     assert!(!req.grants.dirs.iter().any(|(p, _)| p.starts_with(hangar_core::paths::real(h.notes.path()))), "no folder grant");
     let ks = req.grants.knowledge_server.clone().expect("a lookup server");
-    assert!(ks.server.starts_with("hangar_knowledge_") && ks.command == "knowledge-mcp" && ks.tools.len() == 5);
+    assert!(ks.server.starts_with("hangar_knowledge_") && ks.command == "knowledge-mcp" && ks.tools.len() == 6);
     assert!(!ks.spec.exists() && !ks.spec.with_file_name("knowledge.db").exists(), "the snapshot goes when the run ends");
     // The same, prepared for a run that is still going.
     let reg = e.registry();
@@ -241,7 +241,11 @@ async fn a_run_looks_up_a_snapshot_of_only_its_packs() {
     let raw = std::fs::read_to_string(&spec.log).expect("log");
     assert!(!raw.contains("max_tis_per_query") && !raw.contains("Use brew"), "{raw}");
     // The tools speak MCP over stdio.
-    assert_eq!(hangar_engine::kindex::list()["tools"].as_array().map(Vec::len), Some(5), "with knowledge_derived (#15 slice 2)");
+    assert_eq!(
+        hangar_engine::kindex::list()["tools"].as_array().map(Vec::len),
+        Some(6),
+        "with knowledge_derived and knowledge_links (#15 slices 2, 4)"
+    );
 }
 
 #[tokio::test]

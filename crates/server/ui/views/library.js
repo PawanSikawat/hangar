@@ -178,13 +178,30 @@ function derivedCard(dv) {
     note: "One value per document, recomputed only when that document, the prompt or the model changed. Runs read them fenced as outside data with trust low, whatever the pack's trust." });
 }
 
+/** #15 slice 4: links inside the pack, computed when asked (never followed out). */
+function linksCard(k, l) {
+  const key = (x) => html`<span class="mono muted">${x.replace(/^\d+\//, "")}</span>`;
+  const body = !l.linkable ? html`<div class="empty-line">Links are read only from Markdown documents in folders and repositories (dir, git and github sources).</div>`
+    : !l.to.length && !l.from.length ? html`<div class="empty-line">No links to or from it inside the pack.</div>`
+    : html`${l.to.length ? tbl([`Links to · ${l.to.length + l.to_more}`, ""], [
+        ...l.to.map((t) => [t.missing ? html`<span class="muted">${t.key.replace(/^\d+\//, "")}</span>` : html`${lnk(t.title || t.key, nodeLink(k, t.key))}<div class="sub2">${key(t.key)}</div>`, t.missing ? pill("missing", "warn") : ""]),
+        ...(l.to_more ? [[html`<span class="muted">+${l.to_more} more</span>`, ""]] : []),
+      ]) : ""}${l.from.length ? tbl([`Linked from · ${l.at_least ? "at least " : ""}${l.from.length + l.from_more} document${l.from.length + l.from_more === 1 ? "" : "s"}`, ["Links", "nw"]], [
+        ...l.from.map((f) => [html`${lnk(f.title || f.doc, nodeLink(k, f.doc))}<div class="sub2">${key(f.doc)} · ${f.sections.map(([sk, st], i) => html`${i ? ", " : ""}${lnk(st || sk, nodeLink(k, sk))}`)}${f.more ? ` +${f.more} more` : ""}</div>`, String(f.sections.length + f.more)]),
+        ...(l.from_more ? [[html`<span class="muted">+${l.from_more} more</span>`, ""]] : []),
+      ]) : ""}`;
+  return card({ icon: "link", title: "Links", aside: "inside this pack, as runs see them", id: "links-card", body,
+    note: "Read from the pack's own Markdown when asked: a relative link to another document of the same source. Hangar follows no link out of the pack and keeps no URL; a run asks with knowledge_links." });
+}
+
 function nodeCards(k, node) {
   return html`${(node.derived || []).map((d) => card({ icon: "sparkle", title: d.name, aside: `derived at generation ${d.generation}${d.generation < node.changed_gen ? " · stale" : ""}`,
       body: html`<div class="pad"><pre class="node-text">${d.text}</pre></div>`, note: "Written by the default AI tool from this document; runs read it as outside data, trust low." }))}${card({ icon: "book", title: node.title, aside: html`<span class="mono">${node.doc.replace(/^\d+\//, "")}</span>${node.deleted_gen != null ? html` ${pill("removed", "bad")}` : ""}`, id: "node-card",
       right: lnk("Back to the pack", hashFor(`#/knowledge/${k.id}`)),
       body: html`<div class="pad"><pre class="node-text">${node.text}</pre></div>`,
       note: `As indexed at generation ${node.changed_gen}. Runs get it fenced as data from the pack, whatever its trust.` })}
-    ${card({ icon: "clock", title: "History", tag: node.history.length, body: tbl(["Generation", "When", "Change"], node.history.map(([g, change, when], idx) => [html`${g}${idx === 0 && node.deleted_gen == null ? html` ${pill("current", "ok")}` : ""}`, at(when), change])) })}`;
+    ${card({ icon: "clock", title: "History", tag: node.history.length, body: tbl(["Generation", "When", "Change"], node.history.map(([g, change, when], idx) => [html`${g}${idx === 0 && node.deleted_gen == null ? html` ${pill("current", "ok")}` : ""}`, at(when), change])) })}
+    ${node.links ? linksCard(k, node.links) : ""}`;
 }
 
 /** Knowledge packs: sources, freshness, who uses them, refresh. */

@@ -187,12 +187,20 @@ pub struct NodeView {
     #[serde(flatten)]
     node: hangar_store::Node,
     derived: Vec<hangar_store::Derived>,
+    /// Its links inside the pack (#15 slice 4); `None` for a removed node.
+    links: Option<hangar_engine::klinks::Links>,
 }
 
 pub async fn knowledge_node(State(e): State<Engine>, Path(id): Path<String>, Query(q): Query<NodeQuery>) -> ApiResult<NodeView> {
     let node = e.knowledge_node(&id, &q.key)?;
     let derived = e.derived_of(&id, &node.doc);
-    Ok(Json(NodeView { node, derived }))
+    // A removed node has no links; any other failure is shown, never hidden.
+    let links = match e.knowledge_links(&id, &q.key) {
+        Ok(l) => Some(l),
+        Err(hangar_engine::EngineError::NotFound(_)) => None,
+        Err(err) => return Err(err.into()),
+    };
+    Ok(Json(NodeView { node, derived, links }))
 }
 
 pub async fn knowledge_derived(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::derive::DeriveView> {

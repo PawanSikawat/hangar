@@ -569,8 +569,21 @@ Hangar indexes `git` and `dir` sources as documents and their sections: one sect
 
 **How runs reach a pack (`access`):**
 - `paths`, the default: runs get its folders read-only, as before.
-- `lookup`: runs get only Hangar's knowledge tools, and no folder grant: `knowledge_search`, `knowledge_get` (a document or section, at most 32 KB), `knowledge_outline` and `knowledge_changed_since`. A follow-up asks for only what changed since the generation it saw.
+- `lookup`: runs get only Hangar's knowledge tools, and no folder grant: `knowledge_search`, `knowledge_get` (a document or section, at most 32 KB), `knowledge_outline`, `knowledge_changed_since` and `knowledge_links`. A follow-up asks for only what changed since the generation it saw.
 - `both`: the folders and the tools.
+
+**Links between documents (`knowledge_links`):**
+- **What counts:** a relative Markdown link (`[text](../docs/scheduler.md#fine-tuning)` or a `[label]: target` definition) to another document of the same source of the same pack. An anchor names a section by GitHub's heading rule.
+- **What is ignored:**
+  - anything with a scheme (`https:`, `file:`, `mailto:`), an absolute path or a backslash;
+  - a path that climbs above the source's root;
+  - images, and links inside code.
+- **Where links are read:** only from Markdown documents of `dir`, `git` and `github` sources. A `url` page and Google Docs and Drive files have none.
+- **What a key's links show:**
+  - what it links to, with a dead link marked `missing`;
+  - which documents link to it, at most 50, with five sections each.
+- **How they are found:** when asked, from the indexed text. Hangar follows no link and keeps no URL. Names are compared as written, so a link that spells a file name in another Unicode form reads as missing.
+- **Where you see them:** the same lists are on each section's page under Knowledge. A section also lists the sections of its own document that link to it by `#anchor`.
 
 **The snapshot:**
 - A run that looks packs up reads a **snapshot of only the packs its automation links**, taken when it starts and opened read-only. Another pack reads as if it did not exist, and an index during the run changes nothing it sees.

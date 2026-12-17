@@ -419,15 +419,16 @@ impl KnowledgeIndex {
             let mut q = c.prepare(
                 "SELECT n.pack, n.key, n.title, snippet(kn_fts, 1, '', '', ' … ', 16), n.changed_gen
                  FROM kn_fts JOIN kn_nodes n ON n.id = kn_fts.rowid
-                 WHERE kn_fts MATCH ?1 AND n.deleted_gen IS NULL ORDER BY rank LIMIT ?2",
+                 WHERE kn_fts MATCH ?1 AND n.deleted_gen IS NULL
+                   AND (?3 = '[]' OR n.pack IN (SELECT value FROM json_each(?3)))
+                 ORDER BY rank LIMIT ?2",
             )?;
-            let rows = q.query_map(params![query, (limit * 4).max(limit) as i64], |r| {
+            // The packs are filtered before the limit: another pack's hits never crowd these out.
+            let packs = serde_json::to_string(packs).unwrap_or_else(|_| "[]".into());
+            let rows = q.query_map(params![query, limit as i64, packs], |r| {
                 Ok(Hit { pack: r.get(0)?, key: r.get(1)?, title: r.get(2)?, snippet: r.get(3)?, generation: r.get(4)? })
             })?;
-            let mut out: Vec<Hit> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-            out.retain(|h| packs.is_empty() || packs.contains(&h.pack));
-            out.truncate(limit);
-            Ok(out)
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
 
@@ -491,6 +492,15 @@ impl KnowledgeIndex {
         self.with(|c| {
             let mut q =
                 c.prepare("SELECT key, text, changed_gen FROM kn_nodes WHERE pack = ?1 AND doc = ?2 AND deleted_gen IS NULL ORDER BY id")?;
+            Ok(q.query_map(params![pack, doc], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// A document's live nodes in order: `(key, title, text)`.
+    pub fn document_sections(&self, pack: &str, doc: &str) -> Result<Vec<(String, String, String)>> {
+        self.with(|c| {
+            let mut q =
+                c.prepare("SELECT key, title, text FROM kn_nodes WHERE pack = ?1 AND doc = ?2 AND deleted_gen IS NULL ORDER BY id")?;
             Ok(q.query_map(params![pack, doc], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
@@ -609,6 +619,17 @@ mod tests {
 
     fn text(key: &str, md: &str) -> DocChange {
         DocChange::Text { key: key.into(), stat: stat(&hangar_core::kindex::hash(md)), nodes: sections(key, md, true) }
+    }
+
+    #[test]
+    fn a_search_in_one_pack_is_never_crowded_out_by_another() {
+        let ix = KnowledgeIndex::in_memory().expect("index");
+        let many: Vec<DocChange> = (0..20).map(|i| text(&format!("0/d{i}.md"), "# Scheduler\nscheduler scheduler scheduler\n")).collect();
+        ix.apply("busy", 1, &many).expect("busy");
+        ix.apply("quiet", 1, &[text("0/q.md", "# Notes\nthe scheduler once\n")]).expect("quiet");
+        let hits = ix.search("\"scheduler\"", &["quiet".to_string()], 1).expect("search");
+        assert_eq!(hits.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(), ["0/q.md#Notes"]);
+        assert_eq!(ix.search("\"scheduler\"", &[], 50).expect("all").len(), 41, "no packs: all of them");
     }
 
     #[test]

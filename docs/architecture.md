@@ -139,7 +139,11 @@ Slice 6 adds the facet `lifecycle.stale_after_days`. Its only evidence is `remin
 
 **Lookup:**
 - At run start, `prepare_lookup` copies only the automation's `lookup` and `both` packs into `state/tools/<run>/knowledge.db` and writes a spec.
-- The AI tool starts `hangar knowledge-mcp <spec>`, which opens that snapshot read-only and answers `knowledge_search`, `knowledge_get`, `knowledge_outline` and `knowledge_changed_since`, fencing every answer as data.
+- The AI tool starts `hangar knowledge-mcp <spec>`, which opens that snapshot read-only and answers `knowledge_search`, `knowledge_get`, `knowledge_outline`, `knowledge_changed_since`, `knowledge_derived` and `knowledge_links`, fencing every answer as data.
+- `knowledge_links` (`hangar_engine::klinks`, the parsing in `hangar_core::klinks`) computes a key's links when asked. Nothing about links is stored.
+  - **Links to:** read from the key's own text.
+  - **Linked from:** a full-text prefilter on the document's file name finds at most 200 candidate sections, which are parsed and kept only when a link resolves to the key.
+  - Only Markdown documents of file-tree sources are read. The spec lists them as `LookupPack.linkable`.
 - It logs calls to `knowledge.jsonl`: keys, counts, and a query's length and hash only.
 - A search that found nothing also goes to `gaps.jsonl`, with its words; the run's end moves it into the store and removes the file (#14 slice 9).
 - The snapshot is removed when the run ends.
