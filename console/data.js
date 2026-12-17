@@ -1,4 +1,4 @@
-// Sample data shared by the mockups. One consistent world: four automations,
+// Sample data shared by the mockups. One consistent world: five automations,
 // their runs, the items and drafts those runs produced. Ages are what the list
 // shows ("14m"); nothing here is real.
 
@@ -7,6 +7,7 @@ export const AUTOMATIONS = [
   { id: "lumen-discuss", name: "Lumen discussions", trigger: "event", detail: "polls python3 bin/team-list-events.py every 15 min, matching title ~ /^\\[DISCUSS\\]/", executor: "codex", agent: "codex", model: "gpt-5.5", effort: "medium", health: "warn", last: "2h", tags: ["lumen"] },
   { id: "pr-digest", name: "Weekly PR digest", trigger: "schedule", detail: "cron 0 9 * * MON, missed ticks: latest", next: "in 6d 21h", executor: "claude", agent: "claude", model: "sonnet", effort: "low", health: "fail", last: "3h", tags: ["github"] },
   { id: "example-script", name: "Example script", trigger: "manual", detail: "started by hand", executor: "command", health: "pass", last: "1d", tags: ["example"] },
+  { id: "lumen-ci", name: "Lumen CI watch", trigger: "schedule", detail: "cron */30 * * * *, missed ticks: latest", next: "in 12m", executor: "claude", agent: "claude", model: "haiku", effort: "low", health: "pass", last: "18m", tags: ["lumen", "ci"] },
 ];
 
 // status, closure, title, automation, trigger, age

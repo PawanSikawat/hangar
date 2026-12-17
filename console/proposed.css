@@ -1,0 +1,3 @@
+/* #14 slice 5: a suggested setting's two buttons in a table cell. */
+.tune-btns { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
+#learning-card .ev-diff, .card td .diff { margin-top: 6px; }

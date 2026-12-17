@@ -286,6 +286,45 @@ function digestDetail() {
     </div></div>`;
 }
 
+/** #14 slice 5: settings Hangar suggests from the automation's own runs.
+ * `mode`: "pending", "applied", "none". */
+function settingsCard(mode = "pending") {
+  const rows = {
+    pending: [[pill("suggested", "info"), html`${lnk("Run it hourly instead of every 30 minutes", "#")}<div class="sub2">12 scheduled runs on 6 days found nothing · $0.84 · 2h ago</div>${diff([["-", "cron: '*/30 * * * *'"], ["+", "cron: '0 * * * *'"]])}`, html`<div class="tune-btns">${btn("Keep as is", { cls: "sm" })}${btn("Change…", { cls: "sm", kind: "primary" })}</div>`]],
+    applied: [
+      [pill("applied", "ok"), html`Run it hourly instead of every 30 minutes<div class="sub2">${pill("since", "ok")} 7 runs, 1 found something · applied 3d ago</div>`, btn("Undo", { cls: "sm", icon: "refresh" })],
+      [pill("kept as is"), html`Run it every 2 hours<div class="sub2">kept as is 2w ago: not suggested again</div>`, ""],
+    ],
+    none: [],
+  }[mode];
+  return card({
+    icon: "sparkle", title: "Learning", aside: "settings, from its own runs",
+    body: rows.length ? tbl(["Status", "Setting", ""], rows) : html`<div class="empty-line">Nothing to suggest: its scheduled runs find things, or there are too few of them yet.</div>`,
+    note: html`When a scheduled automation that has found things before finds nothing in at least 8 runs on 5 different days, Hangar suggests the next slower step of its schedule. It never suggests running more often, and only <span class="mono">cron</span> inside <span class="mono">trigger:</span> changes, when you click Change.`,
+  });
+}
+
+export function tuneConfirm() {
+  dialog("Run Lumen CI watch hourly?", html`<div>Hangar changes one line in <span class="mono">automations/lumen-ci/automation.yaml</span>:</div>${diff([["-", "  cron: '*/30 * * * *'"], ["+", "  cron: '0 * * * *'"]])}<div class="muted">The next run is at the next full hour. A failure on main is then noticed within an hour instead of 30 minutes. Undo it from the automation's Learning card.</div>`, dialogActions("Change", { icon: "check" }), { icon: "clock" });
+}
+
+function ciDetail(opts = {}) {
+  const a = AUTOMATIONS.find((x) => x.id === "lumen-ci");
+  const cron = opts.tune === "applied" ? "cron 0 * * * *, missed ticks: latest" : a.detail;
+  return html`
+    ${dhead(html`${checkPill("pass")}${tag("schedule")}`, html`${btn("Check health", { icon: "pulse", kbd: "h" })}${btn("Pause", { icon: "pause" })}${btn("Run", { kind: "primary", icon: "play", kbd: "r" })}`, { href: "#", label: "Automations" })}
+    ${head(a.name, [cron, `next ${opts.tune === "applied" ? "in 42m" : a.next}`, "Claude Code · haiku · low effort", html`<span class="mono">~/Hangar/automations/lumen-ci</span>`], "Watches the main branch's CI and tells me when a new failure appears, with the failing job and the first commit that broke it.")}
+    ${tagLine(a.tags)}
+    <div class="two"><div class="stack">
+      ${card({ icon: "logs", title: "Steps", tag: 2, body: html`<div class="steplist"><div class="st-i"><b>Read main's latest CI runs</b></div><div class="st-i"><b>Report new failures</b><p>A finding per failing job that passed on the run before.</p></div></div>` })}
+      ${settingsCard(opts.tune || "pending")}
+      ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["succeeded", "Lumen CI watch", "schedule", "closed", "18m"], ["succeeded", "Lumen CI watch", "schedule", "closed", "48m"], ["succeeded", "Lumen CI watch", "schedule", "closed", "1h"]]) })}
+    </div><div class="stack">
+      ${toolCard("Claude Code", "haiku", "low", [["pass", "Claude Code", "runs it now"], ["pass", "Codex", "can run it"], ["fail", "Antigravity", "blocked until Verify safety passes"]])}
+      ${card({ icon: "shield", title: "Capabilities", tag: 2, body: tbl(["Kind", "Grant"], [["tool · run by Hangar", html`<span class="mono">gh</span> <span class="muted">· run_list, run_view</span>`], ["network", html`<span class="mono">api.github.com</span>`]]) })}
+    </div></div>`;
+}
+
 function page(sel, opts = {}) {
   const a = AUTOMATIONS.find((x) => x.id === sel);
   top(a ? ["Build", "Automations", a.name] : sel ? ["Build", "Automations", sel] : ["Build", "Automations"]);
@@ -293,7 +332,7 @@ function page(sel, opts = {}) {
   list(listPane(sel, opts));
   if (!sel) detail(opts.autos && !opts.autos.length ? empty("Nothing here yet.", "An automation is a folder: automations/<id>/automation.yaml, with an optional runbook, skills/ and guidelines/. Run hangar init to start from two examples.", { icon: "bot" }) : empty("Select an automation", "You will see its trigger, steps, linked skills, knowledge and guidelines, what it may do, its health and its runs.", { icon: "bot" }));
   else if (sel === "release-notes") detail(html`${head("release-notes", ["cannot load", html`<span class="mono">~/Hangar/automations/release-notes/automation.yaml</span>`])}${alert("This automation's definition cannot be loaded.", html`<div>line 9, column 14: mapping values are not allowed here</div><div class="muted">A value containing “: ” needs quotes, or a folded block (&gt;).</div>`, "bad")}`);
-  else detail(sel === "example-script" ? scriptDetail() : sel === "pr-digest" ? digestDetail() : sel === "lumen-discuss" ? discussDetail(opts) : voteDetail(opts));
+  else detail(sel === "lumen-ci" ? ciDetail(opts) : sel === "example-script" ? scriptDetail() : sel === "pr-digest" ? digestDetail() : sel === "lumen-discuss" ? discussDetail(opts) : voteDetail(opts));
 }
 
 view("automations", {
@@ -323,6 +362,11 @@ view("automations", {
     "learning-measuring": { label: "Learning: a rule is being measured", sel: true, tall: true, covers: ["decisions on drafts written since it was accepted", "no new rule while one is measured"], render: () => page("release-vote", { learning: "measuring" }) },
     "learning-worse": { label: "Learning: a rule made drafts worse", sel: true, tall: true, covers: ["by a clear margin over 5 decisions", "notified once", "Revert suggested, nothing changed"], render: () => page("release-vote", { learning: "worse" }) },
     "learning-new": { label: "Learning: not enough decisions yet", sel: true, tall: true, covers: ["needs 10 decisions", "evidence count"], render: () => page("release-vote", { learning: "new" }) },
+    tune: { label: "Settings: a slower schedule suggested from its runs", sel: true, tall: true, covers: ["GET /automations/:id/learning (suggestions)", "8 runs on 5 days, all empty", "Keep as is, Change"], render: () => page("lumen-ci", { tune: "pending" }) },
+    "tune-confirm": { label: "Changing the schedule: the exact one-line change first", sel: true, tall: true, covers: ["POST /suggestions/:id/apply {dry_run}", "the file's hash", "cron inside trigger: only"], render: () => { page("lumen-ci", { tune: "pending" }); tuneConfirm(); } },
+    "tune-applied": { label: "Settings: an applied change, measured, with Undo", sel: true, tall: true, covers: ["definition.tuned", "since: runs and finds", "a dismissed value"], render: () => { page("lumen-ci", { tune: "applied" }); toasts([[html`Schedule changed to hourly · saved to automations/lumen-ci/automation.yaml`, "ok"]]); } },
+    "tune-undo-edited": { label: "Undo refused: you edited the schedule since", sel: true, tall: true, covers: ["POST /suggestions/:id/undo → 409", "nothing changed"], render: () => { page("lumen-ci", { tune: "applied" }); toasts([["Not undone: automations/lumen-ci/automation.yaml no longer has cron '0 * * * *' (you changed it). Nothing was changed.", "bad"]]); } },
+    "tune-none": { label: "Settings: nothing to suggest", sel: true, tall: true, covers: ["why nothing is suggested"], render: () => page("lumen-ci", { tune: "none" }) },
     "budget-reached": { label: "Its monthly budget is reached: Run is refused", sel: true, covers: ["POST /automations/:id/runs → 409", "the file to edit", "events wait"], render: () => { page("release-vote", { budget: true }); toasts([["Budget reached: release-vote spent $30.20 of $30.00 this month. Raise budget.monthly_usd in automations/release-vote/automation.yaml, or wait until 1 January.", "bad"]]); } },
     confinement: { label: "What Claude may do, expanded", sel: true, covers: ["allow / deny rules", "add_dirs"], render: () => page("release-vote", { confinement: true }) },
     events: { label: "Recent events, run on a skipped one", sel: true, covers: ["GET /automations/:id/events", "POST …/events/:eid/run", "connector hosts warning"], render: () => page("release-vote", { events: true }) },

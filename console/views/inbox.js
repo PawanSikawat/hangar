@@ -1,5 +1,6 @@
 import { view, layout, top, html, raw, alert, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, pill, lnk, meta, runRing, keys, dialog, dialogActions, toasts, checkRing, tbl } from "../mock.js";
 import { DRAFTS, RUNS, CONTRACT } from "../data.js";
+import { tuneConfirm } from "./automations.js";
 
 // The action's contract, ticked against the draft's current text. `broken`
 // maps a rule's index to what broke it.
@@ -107,12 +108,47 @@ function proposalPage(opts = {}) {
   D(proposalDetail(opts));
 }
 
-function list(show, sel, { empty: none = false, kb = "", over = {} } = {}) {
+// A suggested setting (#14 slice 5): a slower schedule, from the
+// automation's own runs. Deterministic: no model wrote it.
+const SUGGESTION = { id: "s1", automation: "lumen-ci", name: "Lumen CI watch", age: "2h", file: "automations/lumen-ci/automation.yaml" };
+const EMPTY_RUNS = [["18m", "$0.07"], ["48m", "$0.07"], ["1h", "$0.06"], ["1d", "$0.07"], ["2d", "$0.08"]];
+
+function suggestionRow(on) {
+  return row(runRing("queued"), html`<a href="#">Run ${SUGGESTION.automation} less often</a>`, SUGGESTION.age, meta([html`<span class="info">suggested setting</span>`, "from 12 of its runs"]), { on, id: "s1" });
+}
+
+/** `status`: "pending", "applied", "stale". */
+function suggestionDetail({ status = "pending" } = {}) {
+  const pending = status === "pending";
+  return html`
+    ${dhead(html`${pill(pending ? "suggested setting" : status, pending ? "info" : status === "applied" ? "ok" : "")}<span class="muted">from its runs · medium risk</span>`,
+      pending ? html`${btn("Keep as is", { icon: "x", kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", kbd: "a" })}` : "",
+      { href: "#", label: "Inbox" })}
+    ${head(`Run ${SUGGESTION.name} less often`, [lnk(SUGGESTION.automation, "#"), "from 12 scheduled runs on 6 days", html`suggested ${SUGGESTION.age} ago`])}
+    ${status === "applied" ? alert("Changed: it now runs hourly.", html`Undo it from ${lnk("the automation's Learning card", "#")} while the file still says hourly.`, "ok") : ""}
+    ${status === "stale" ? alert("No longer suggested.", "A scheduled run at 14:30 found something: a new failure on main. Nothing was changed.", "warn") : ""}
+    ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${SUGGESTION.file}</span>`,
+      body: html`<div class="pad"><div class="mono ev-diff"><div class="del">− cron: '*/30 * * * *'</div><div class="add">+ cron: '0 * * * *'</div></div></div>`,
+      note: html`Only <span class="mono">cron</span> inside <span class="mono">trigger:</span> changes, when you click Change. Each step on Hangar's ladder runs it less often; it never suggests running more.` })}
+    ${alert("Why:", "Its last 12 scheduled runs, over 6 days, succeeded and found nothing: no finding, item or draft. They cost $0.84 together. It found something 9 days ago, so finding nothing is not its normal output.")}
+    ${alert("Expected:", "About 24 runs a day instead of 48. A new failure on main is noticed within the hour instead of within 30 minutes.")}
+    ${card({ icon: "runs", title: "The runs", tag: 12, body: tbl(["When", "Run", "Found", "Cost"], [...EMPTY_RUNS.map(([w, c]) => [w, lnk("Lumen CI watch", "#"), html`<span class="muted">nothing</span>`, c]), ["", html`<span class="muted">and 7 more</span>`, "", ""]]),
+      note: "Counted: runs the schedule started in the last 14 days. Never evals or re-runs; any failed, blocked or tripped run means no suggestion." })}`;
+}
+
+function suggestionPage(opts = {}) {
+  top(["Work", "Inbox", `Run ${SUGGESTION.automation} less often`]);
+  const { list: L, detail: D } = layout("split", { sel: true });
+  L(list("pending", "s1"));
+  D(suggestionDetail(opts));
+}
+
+function list(show, sel, { empty: none = false, kb = "", over = {}, sug = true } = {}) {
   const all = DRAFTS.map((d) => (over[d.id] ? { ...d, ...over[d.id] } : d));
   const drafts = none ? [] : all.filter((d) => (show === "pending" ? waiting(d) : !waiting(d)));
   const proposal = show === "pending" && !none;
   return html`<div class="list-top">${tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], show, "", { hrefFor: () => "#" })}</div>
-    <div class="rows">${proposal ? proposalRow(sel === "p1") : ""}${drafts.length ? drafts.map((d) => {
+    <div class="rows">${proposal ? proposalRow(sel === "p1") : ""}${proposal && sug ? suggestionRow(sel === "s1") : ""}${drafts.length ? drafts.map((d) => {
       const r = row(runRing(RING[d.status]), html`<a href="#">${d.subject}</a>`, d.age, meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.shadow ? html`<span class="info">shadow</span>` : "", d.actionName, RUNS.find((x) => x.id === d.run).title, d.status === "failed" && d.nothingSent ? "failed · nothing sent" : d.status !== "pending" ? d.status : ""]), { on: d.id === sel, id: d.id });
       return d.id === kb ? raw(String(r).replace('class="row', 'class="row kb')) : r;
     }) : empty(show === "pending" ? "Nothing waiting for approval." : "No decisions yet.", "", { icon: "inbox" })}</div>
@@ -209,6 +245,12 @@ view("inbox", {
     "list-retry": { label: "Waiting: a send that failed with nothing sent", covers: ["failed deliveries that sent nothing wait here", "Inbox count includes them"], badges: { inbox: 2 }, render: () => { top(["Work", "Inbox"]); const { list: L, detail: D } = layout("split"); L(list("pending", "", { over: { d1: { status: "failed", nothingSent: true } } })); D(empty("Select a draft", "Its full text, where it goes and why the automation proposed it are shown here.", { icon: "inbox" })); } },
     list: { label: "Waiting, nothing selected", covers: ["GET /drafts?status=pending"], render: () => page("pending", "", { kb: "d1" }) },
     flagged: { label: "A draft from a flagged case, held from auto", sel: true, covers: ["case flag", "auto held", "link to the tripped run"], render: () => page("pending", "d8") },
+    suggestion: { label: "A suggested setting: run a quiet automation less often", sel: true, covers: ["GET /suggestions?status=pending", "the one-line diff", "why: counts, days, spend", "the runs", "Change (a), Keep as is (r)"], render: () => suggestionPage() },
+    "suggestion-confirm": { label: "Change: the exact line first", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}"], render: () => { suggestionPage(); tuneConfirm(); } },
+    "suggestion-applied": { label: "Changed: the schedule is written", sel: true, covers: ["atomic edit, reload, undo on a broken file", "definition.tuned"], render: () => { suggestionPage({ status: "applied" }); toasts([["Schedule changed to hourly · saved to automations/lumen-ci/automation.yaml", "ok"]]); } },
+    "suggestion-kept": { label: "Kept as is: never suggested again", sel: true, covers: ["POST /suggestions/:id/dismiss"], render: () => { page("pending", "", { sug: false }); toasts([["Kept as is. Hangar will not suggest hourly for lumen-ci again.", "ok"]]); } },
+    "suggestion-stale": { label: "No longer suggested: a run found something", sel: true, covers: ["re-checked on read", "stale, nothing changed"], render: () => suggestionPage({ status: "stale" }) },
+    "suggestion-conflict": { label: "Change refused: the file changed since", sel: true, covers: ["409: hash or cron differs"], render: () => { suggestionPage(); toasts([["Not changed: automations/lumen-ci/automation.yaml changed since this was shown. Open it again to see the current suggestion.", "bad"]]); } },
     proposal: { label: "A proposed change: one rule learned from your decisions", sel: true, covers: ["GET /proposals?status=pending", "the one line", "why and expected", "the decisions behind it", "Accept (a), Edit (e), Reject (r), Snooze"], render: () => proposalPage() },
     "proposal-check": { label: "Not checked yet: Check with evals", sel: true, covers: ["POST /proposals/:id/verify", "up to $N", "nothing written"], render: () => proposalPage({ check: "unchecked" }) },
     "proposal-checking": { label: "Checking: the evals run with the rule", sel: true, covers: ["one set at a time"], render: () => proposalPage({ check: "running" }) },
