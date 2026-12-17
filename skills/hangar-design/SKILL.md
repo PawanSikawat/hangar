@@ -74,6 +74,17 @@ round. Always ask about them unless the person already answered.
 - **What it may touch** → least-privilege `capabilities` (see the
   hangar-automation skill, Step 2). **Which AI tool** → leave `executor` out to
   use the default; automations with connectors or limited tools need Claude Code.
+- **How it may improve itself** → `analyse:` (`hangar docs automation`, "What
+  Hangar may suggest"). By default Hangar may suggest anything for it: a rule
+  learned from your edits, a slower schedule, a cheaper model, a lower
+  connector level, a tighter contract, and each suggestion waits for you. Ask
+  only when the person has a firm view:
+  - "Is there anything Hangar must never suggest here?" → `skip:` (for example
+    `trigger.schedule` when the cadence is fixed by someone else);
+  - "Should a rule wait for more of your decisions?" → `min_signals:` (3–20);
+  - "May Hangar apply its own wording rules once its evals all pass?" →
+    `auto: low`, which needs evals that check what the drafts say, not only
+    that a run succeeded. Never set it without evals.
 
 ## Step 3: reuse first, then ask about the gaps
 

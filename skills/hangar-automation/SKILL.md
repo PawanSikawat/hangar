@@ -100,6 +100,11 @@ never from memory: run `hangar docs automation` (and `hangar docs home`,
   written out: use `{{profile.<key>}}` (`hangar profile` lists the keys;
   `hangar profile set <key> <value> --type email` adds one). Quote a YAML value
   that starts with `{{`. `hangar docs profile` says where references work.
+- `analyse:` only when the person asked for it: `skip:` facets Hangar must
+  never suggest, `min_signals:` for guideline rules, `auto: low` to let Hangar
+  apply its own wording rules once every eval passes with them (only with
+  evals that check the drafts). `hangar docs automation` lists the facets;
+  an unknown one is a health warning, not a load error.
 - YAML traps: quote a value containing `: `, or use a `>` block; quote
   regexes (`match: { title: '^\[VOTE\]' }`).
 
