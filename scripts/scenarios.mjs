@@ -750,6 +750,24 @@ await scenario(24, "Steps you keep re-running: your own notes, a rule for the st
   check((await s.api("POST", `/proposals/${p.json.id}/revert`)).status === 200 && !readFileSync(learned, "utf8").includes("Write the note"), "reverted exactly");
 });
 
+await scenario(25, "What Hangar may suggest: a skip stops offers, makes a pending one stale, and never marks evals changed", async () => {
+  const s = demo;
+  const l = await s.get("/automations/pr-digest/learning");
+  check(l.skip?.includes("trigger.schedule"), "the digest skips a slower schedule", JSON.stringify(l.skip));
+  const ci = (await s.get("/suggestions?status=pending")).find((x) => x.automation_id === "lumen-ci" && x.facet === "trigger.schedule");
+  const file = join(demoDir, "automations/lumen-ci/automation.yaml");
+  const before = readFileSync(file, "utf8");
+  if (ci) {
+    writeFileSync(file, `${before}analyse: { skip: [trigger.schedule] }\n`);
+    const stale = await s.until(async () => { const v = await s.get(`/suggestions/${ci.id}`); return v.status === "stale" && v; }, 15000, "the reload");
+    check(stale.reason === "analyse: skip names it", "a pending suggestion goes stale, nothing written", JSON.stringify(stale));
+    writeFileSync(file, before);
+  } else {
+    check(true, "the CI watch's schedule suggestion was already decided by an earlier scenario");
+  }
+  check(!(await s.get("/suggestions")).some((x) => x.automation_id === "pr-digest" && x.facet === "trigger.schedule"), "never a schedule offer for the digest");
+});
+
 if (demo) await demo.kill();
 
 await scenario(9, "Crash in the undo window: nothing is sent, the draft comes back", async () => {

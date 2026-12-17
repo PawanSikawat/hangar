@@ -49,6 +49,9 @@ pub struct ActionSpec {
     /// ([`crate::contract`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract: Option<crate::contract::ContractSpec>,
+    /// What Hangar may suggest for it (#14 slice 13).
+    #[serde(default, skip_serializing_if = "crate::analyse::AnalyseSpec::is_empty")]
+    pub analyse: crate::analyse::AnalyseSpec,
     #[serde(flatten)]
     pub kind: ActionKind,
 }

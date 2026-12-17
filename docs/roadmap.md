@@ -245,7 +245,16 @@ Landed so far:
     - rewriting the step's instructions was dropped: it needed a new step editor, new checks and a new eval path, and a step rule needs none;
     - `skill.steps` was cut, because a skill serves every step and automation that uses it;
     - the "grants check" on free text was dropped: confinement is the limit.
-- **Next:** a per-automation `analyse:` block, auto-apply for low-risk wording, and shadow checks without evals.
+- **Slice 13: what Hangar may suggest (`analyse:`).**
+  - `skip` (a facet, a family, or one member) and `min_signals`, in `automation.yaml` and per action in `actions.yaml`.
+  - A skip stops offers only. Evidence keeps being recorded, warnings about applied changes stay, and pending offers go stale on read.
+  - A value Hangar does not know is a health warning, never a load problem.
+  - After a review:
+    - facet names match the code (families and members);
+    - an advisory block can no longer drop an automation;
+    - a stale sweep was added for proposals;
+    - the eval fingerprint ignores `analyse:`.
+- **Next:** auto-apply for low-risk wording, and shadow checks without evals.
 
 ### Profile: the owner's named values (#17, done)
 

@@ -35,6 +35,7 @@ async fn view(e: &Engine, p: Proposal) -> ApiResult<ProposalView> {
 
 pub async fn list(State(e): State<Engine>, Query(q): Query<ProposalQuery>) -> ApiResult<Vec<ProposalView>> {
     e.wake_snoozed().await;
+    e.stale_skipped_proposals().await;
     let statuses = parse_list::<ProposalStatus>(q.status.as_deref())?;
     let mut out = Vec::new();
     for p in e.store().proposals(None, &statuses).await? {
@@ -44,6 +45,7 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<ProposalQuery>) -> Ap
 }
 
 pub async fn get(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<ProposalView> {
+    e.stale_skipped_proposals().await;
     let p = e.store().get_proposal(&id).await?;
     view(&e, p).await
 }

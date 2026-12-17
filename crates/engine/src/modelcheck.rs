@@ -174,6 +174,7 @@ impl Engine {
             None => None,
         };
         let (offer, why_not) = match self.model_candidate(automation_id)? {
+            _ if self.skipped(automation_id, EXECUTOR_MODEL.id) => (None, None),
             None => (None, None),
             Some(Err(why)) => (None, Some(why)),
             Some(Ok(())) => match self.model_offer(automation_id, latest.as_ref()).await? {
@@ -229,6 +230,9 @@ impl Engine {
 
     /// Check sonnet with the automation's evals, on the owner's click.
     pub async fn check_model(&self, automation_id: &str, actor: &str) -> Result<EvalSet> {
+        if self.skipped(automation_id, EXECUTOR_MODEL.id) {
+            return Err(EngineError::Conflict(crate::analyse::SKIPPED.into()));
+        }
         match self.model_candidate(automation_id)? {
             None => return Err(EngineError::Invalid("not checked: it does not run on Claude Code with `model: opus`".into())),
             Some(Err(why)) => return Err(EngineError::Invalid(format!("not checked: {why}"))),

@@ -56,6 +56,9 @@ impl Engine {
     pub async fn step_hints(&self, automation_id: &str) -> Result<Vec<StepHint>> {
         let reg = self.registry();
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
+        if self.skipped(automation_id, AUTOMATION_STEPS.id) {
+            return Ok(vec![]);
+        }
         let since = Utc::now() - Duration::days(WINDOW_DAYS);
         let suspect = self.inner.store.suspect_runs(since).await?;
         let flagged = self.inner.store.flagged_case_ids(Some(automation_id)).await?;
@@ -124,6 +127,9 @@ impl Engine {
     }
 
     async fn propose_step_locked(&self, automation_id: &str, title: &str) -> Result<Option<Proposal>> {
+        if self.skipped(automation_id, AUTOMATION_STEPS.id) {
+            return Err(EngineError::Conflict(crate::analyse::SKIPPED.into()));
+        }
         if title.chars().count() > MAX_TITLE {
             return Err(EngineError::Invalid(format!("a rule needs room: the step's title is longer than {MAX_TITLE} characters")));
         }

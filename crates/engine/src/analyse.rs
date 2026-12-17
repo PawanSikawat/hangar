@@ -36,7 +36,9 @@ pub const LEARNED_ID: &str = "learned";
 /// background description writer never edits it while a rule is written.
 const LEARNED_HEADER: &str = "---\nname: Learned from your decisions\ndescription: Rules Hangar added from your edits and rejections of this automation's drafts, after you accepted them in the Inbox.\n---\n\nEdit or delete any of these rules.\n\n";
 /// Unused evidence needed before Hangar asks for a rule.
-pub const MIN_SIGNALS: usize = 3;
+pub const MIN_SIGNALS: usize = hangar_core::analyse::DEFAULT_MIN_SIGNALS;
+/// Why an offer for a skipped facet went stale, or was refused.
+pub const SKIPPED: &str = "analyse: skip names it";
 /// Rejected proposals in a row after which Hangar waits for "Propose again".
 pub const MAX_REJECTED_IN_A_ROW: usize = 2;
 /// Decisions before the approved-as-written rate is shown as a rate.
@@ -115,6 +117,8 @@ pub struct Learning {
     /// Settings Hangar suggests from its runs (#14 slice 5), newest first:
     /// waiting, applied (measured), kept as is and undone ones.
     pub suggestions: Vec<crate::tune::SuggestionView>,
+    /// What its `analyse: skip` says Hangar never suggests (#14 slice 13).
+    pub skip: Vec<String>,
 }
 
 impl Engine {
@@ -207,6 +211,7 @@ impl Engine {
 
     /// The Learning card for an automation.
     pub async fn learning(&self, automation_id: &str) -> Result<Learning> {
+        self.stale_skipped_proposals().await;
         let el = element(automation_id);
         let since = Utc::now() - chrono::Duration::days(30);
         let signals = self.inner.store.signals(&el, since).await?;
@@ -223,12 +228,13 @@ impl Engine {
             rejected,
             rate: (decisions >= RATE_MIN).then(|| as_written as f64 / decisions as f64),
             unused: self.inner.store.unused_signals(&el, EVIDENCE).await?.len(),
-            needed: MIN_SIGNALS,
+            needed: self.registry().automations.get(automation_id).map_or(MIN_SIGNALS, |a| a.spec.analyse.min_signals()),
             paused: rejected_in_a_row(&proposals) >= MAX_REJECTED_IN_A_ROW,
             measuring: rules.iter().any(|r| r.measure.is_some_and(|m| m.outcome == Outcome::Measuring)),
             proposals: rules,
             blocked: path.as_ref().err().map(ToString::to_string),
             file: path.map(|p| self.layout().relative(&p)).unwrap_or_default(),
+            skip: self.registry().automations.get(automation_id).map(|a| a.spec.analyse.skip_list()).unwrap_or_default(),
             suggestions: {
                 use hangar_core::tune::SuggestionStatus as S;
                 let mut s = self.suggestions(Some(automation_id), &[S::Pending, S::Applying, S::Applied, S::Dismissed, S::Undone]).await?;
@@ -277,6 +283,38 @@ impl Engine {
         }
     }
 
+    /// Whether the owner's `analyse: skip` names a facet for an element (an
+    /// automation id, or `action:<id>`) (#14 slice 13).
+    pub(crate) fn skipped(&self, element: &str, facet: &str) -> bool {
+        let reg = self.registry();
+        match element.strip_prefix(crate::contract_tune::PREFIX) {
+            Some(action) => reg.actions.get(action).is_some_and(|a| a.analyse.skips(facet)),
+            None => {
+                reg.automations.get(element.strip_prefix("automation:").unwrap_or(element)).is_some_and(|a| a.spec.analyse.skips(facet))
+            }
+        }
+    }
+
+    /// Pending and snoozed proposals for a facet the owner now skips go stale
+    /// (nothing written). Run before proposals are read.
+    pub async fn stale_skipped_proposals(&self) {
+        let open = self.inner.store.proposals(None, &[ProposalStatus::Pending, ProposalStatus::Snoozed]).await.unwrap_or_default();
+        for p in open.into_iter().filter(|p| self.skipped(&p.element, &p.facet)) {
+            for from in [ProposalStatus::Pending, ProposalStatus::Snoozed] {
+                if self
+                    .inner
+                    .store
+                    .transition_proposal(&p.id, from, ProposalStatus::Stale, Some(SKIPPED.into()), None)
+                    .await
+                    .unwrap_or(false)
+                {
+                    self.audit("hangar", "proposal.stale", format!("proposal:{}", p.id), json!({ "why": SKIPPED })).await;
+                    self.inner.bus.publish("proposal", Some(&p.id));
+                }
+            }
+        }
+    }
+
     /// Ask for one rule from the unused evidence, when there is enough of it.
     /// `again`: the owner pressed "Propose again" (ignores the daily limit and
     /// the pause after rejections, needs only one piece of evidence).
@@ -297,6 +335,10 @@ impl Engine {
     }
 
     async fn analyse_locked(&self, automation_id: &str, el: &str, again: bool) -> Result<Option<Proposal>> {
+        if self.skipped(automation_id, GUIDELINE_TEXT.id) {
+            return if again { Err(EngineError::Conflict(SKIPPED.into())) } else { Ok(None) };
+        }
+        let min = self.registry().automations.get(automation_id).map_or(MIN_SIGNALS, |a| a.spec.analyse.min_signals());
         let path = self.learned_path(automation_id)?;
         let evidence = self.inner.store.unused_signals(el, EVIDENCE).await?;
         let proposals = self.inner.store.proposals(Some(el), &[]).await?;
@@ -307,7 +349,7 @@ impl Engine {
         let held = self.inner.store.trigger_state(automation_id).await?.tripped_by.is_some();
         // One rule is measured at a time, so its effect is not mixed with the next one's.
         let measuring = self.measured(el, &proposals).await?.iter().any(|r| r.measure.is_some_and(|m| m.outcome == Outcome::Measuring));
-        if waiting || held || measuring || evidence.is_empty() || (!again && (evidence.len() < MIN_SIGNALS || recent || paused)) {
+        if waiting || held || measuring || evidence.is_empty() || (!again && (evidence.len() < min || recent || paused)) {
             return Ok(None);
         }
         let reg = self.registry();
@@ -416,6 +458,7 @@ impl Engine {
     /// appends the rule to `learned.md`, atomically, undone if anything would
     /// no longer load.
     pub async fn accept_proposal(&self, id: &str, edited: Option<String>) -> Result<Proposal> {
+        self.stale_skipped_proposals().await;
         let p = self.inner.store.get_proposal(id).await?;
         let automation_id = p.element.strip_prefix("automation:").unwrap_or_default().to_string();
         if let Some(rule) = edited.filter(|r| r.trim() != p.rule) {

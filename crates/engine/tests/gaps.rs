@@ -236,3 +236,12 @@ async fn runs_a_tripwire_flagged_and_reruns_are_never_evidence() {
     search_during(&h, again, &[(MISS, None)]).await;
     assert_eq!(e.knowledge_gaps("a").await.expect("view").once, 1);
 }
+
+#[tokio::test]
+async fn analyse_skip_hides_the_gaps_card() {
+    let h = harness("high");
+    let e = &h.e;
+    write(e.layout().root(), "automations/a/automation.yaml", "name: A\nknowledge: [notes]\nanalyse: { skip: [knowledge.gaps] }\n");
+    e.reload();
+    assert!(!e.knowledge_gaps("a").await.expect("view").lookup, "the card is not offered");
+}

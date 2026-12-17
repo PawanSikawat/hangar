@@ -1120,6 +1120,14 @@ await step("actions-learning", async () => {
   await go("#/agents");
 });
 
+// What Hangar may suggest (#14 slice 13): the digest stays weekly.
+await step("automations-analyse-skip", async () => {
+  await go("#/automations/pr-digest");
+  await expect(() => b.eval("document.getElementById('skip-card')?.textContent.includes('a slower schedule')"), "the line on the Learning card");
+  await b.eval("document.getElementById('skip-card').scrollIntoView()");
+  await shoot("automations-analyse-skip");
+});
+
 // Steps you keep re-running (#14 slice 12): three re-runs of "Write the note", with your notes.
 await step("automations-steps", async () => {
   await go("#/automations/team-note");

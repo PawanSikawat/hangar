@@ -360,3 +360,57 @@ async fn a_change_that_cannot_be_written_waits_again() {
     assert!(back.reason.is_some(), "it says why");
     assert_eq!(file(&h, "ci"), CI);
 }
+
+/// #14 slice 13: `analyse: skip` stops offers, makes pending ones stale, and
+/// never changes what a run sees.
+#[tokio::test]
+async fn analyse_skip_stops_offers_and_makes_pending_ones_stale() {
+    let h = harness(&[("ci", CI)]);
+    let e = &h.e;
+    quiet(e, "ci").await;
+    let s = e.suggest_schedule("ci").await.expect("judged").expect("suggested");
+    let print = e.eval_fingerprint("ci").await.expect("print");
+    // A guideline proposal waiting too.
+    let p = hangar_core::analyse::Proposal {
+        id: "p1".into(),
+        element: "automation:ci".into(),
+        facet: "guideline.text".into(),
+        file: "automations/ci/guidelines/learned.md".into(),
+        rule: "Be brief.".into(),
+        rationale: String::new(),
+        expected: String::new(),
+        evidence: vec![],
+        risk: hangar_core::analyse::Risk::Low,
+        status: hangar_core::analyse::ProposalStatus::Pending,
+        reason: None,
+        created_at: Utc::now(),
+        decided_at: None,
+        snooze_until: None,
+        accepted_at: None,
+    };
+    e.store().save_proposal(p).await.expect("save");
+    write(
+        h.home.path(),
+        "automations/ci/automation.yaml",
+        &format!("{CI}analyse:\n  skip: [trigger.schedule, guideline.text, bogus.facet]\n  min_signals: 7\n"),
+    );
+    e.reload();
+    assert_eq!(e.eval_fingerprint("ci").await.expect("print"), print, "analyse: never marks evals changed");
+    let v = e.suggestion(&s.id).await.expect("view");
+    assert_eq!((v.suggestion.status, v.suggestion.reason.as_deref()), (SuggestionStatus::Stale, Some("analyse: skip names it")));
+    assert!(e.suggest_schedule("ci").await.expect("judged").is_none(), "no new offer");
+    let l = e.learning("ci").await.expect("learning");
+    assert_eq!((l.needed, l.skip.len()), (7, 3));
+    assert_eq!(e.store().get_proposal("p1").await.expect("p").status, hangar_core::analyse::ProposalStatus::Stale);
+    assert!(
+        matches!(e.analyse("ci", true).await, Err(hangar_engine::EngineError::Conflict(m)) if m.contains("analyse: skip")),
+        "your click is told why"
+    );
+    // The unknown facet is a health warning, never a load problem.
+    assert!(e.registry().problems.is_empty());
+    let report = e.automation_health("ci").await;
+    assert!(
+        report.checks.iter().any(|c| c.status == hangar_core::enums::CheckStatus::Warn && c.detail.contains("bogus.facet")),
+        "{report:?}"
+    );
+}

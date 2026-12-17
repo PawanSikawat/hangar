@@ -214,3 +214,15 @@ async fn two_clicks_at_once_make_one_proposal() {
     assert!(busy(&a) ^ busy(&b), "exactly one waits: {a:?} {b:?}");
     assert_eq!(e.store().proposals(None, &[]).await.expect("proposals").len(), 1);
 }
+
+#[tokio::test]
+async fn analyse_skip_hides_the_hint_and_refuses_the_click() {
+    let h = harness();
+    let e = &h.e;
+    evidence(e).await;
+    let text = std::fs::read_to_string(h.home.path().join("automations/note/automation.yaml")).expect("file");
+    write(h.home.path(), "automations/note/automation.yaml", &format!("{text}analyse: {{ skip: [automation.steps] }}\n"));
+    e.reload();
+    assert!(e.step_hints("note").await.expect("hints").is_empty());
+    assert!(matches!(e.propose_step("note", "Write the note").await, Err(EngineError::Conflict(m)) if m.contains("analyse: skip")));
+}

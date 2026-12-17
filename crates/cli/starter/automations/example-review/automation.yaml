@@ -38,3 +38,5 @@ on_finding:
   - { when: nothing worth raising, then: Propose no draft; say so in the summary. }
   - { when: a correctness problem, then: Add a required action item for yourself to double-check it before approving the draft. }
 lifecycle: single  # each review run is its own piece of work
+# What Hangar may suggest for it (all, by default). For example:
+# analyse: { skip: [trigger.schedule, executor.model], min_signals: 5 }

@@ -148,6 +148,10 @@ impl Engine {
     pub async fn knowledge_gaps(&self, automation_id: &str) -> Result<GapsView> {
         let reg = self.registry();
         let r = reg.resolve(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
+        // Skipped: the gaps are still recorded, never offered.
+        if self.skipped(automation_id, "knowledge.gaps") {
+            return Ok(GapsView { lookup: false, gaps: vec![], once: 0 });
+        }
         let lookup = r.knowledge.iter().any(|k| k.spec.access.lookup());
         let (since, suspect, flagged) = self.left_out(automation_id).await?;
         let rows: Vec<GapRow> = self
@@ -218,6 +222,9 @@ impl Engine {
     /// would. A hit counts only from a pack served at trust high or medium:
     /// an outsider who can write a Drive folder could plant the words.
     pub async fn check_gaps(&self, automation_id: &str) -> Result<GapsView> {
+        if self.skipped(automation_id, "knowledge.gaps") {
+            return Err(EngineError::Conflict(crate::analyse::SKIPPED.into()));
+        }
         let view = self.knowledge_gaps(automation_id).await?;
         let reg = self.registry();
         let r = reg.resolve(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
@@ -256,6 +263,9 @@ impl Engine {
     /// Dismiss a gap the owner saw in `cases` cases; refused when it missed
     /// in more since. It shows again after two more cases.
     pub async fn dismiss_gap(&self, automation_id: &str, key: &str, cases: usize) -> Result<()> {
+        if self.skipped(automation_id, "knowledge.gaps") {
+            return Err(EngineError::Conflict(crate::analyse::SKIPPED.into()));
+        }
         let view = self.knowledge_gaps(automation_id).await?;
         let g = view.gaps.iter().find(|g| g.key == key).ok_or_else(|| EngineError::NotFound(format!("knowledge gap {key}")))?;
         let (since, suspect, flagged) = self.left_out(automation_id).await?;

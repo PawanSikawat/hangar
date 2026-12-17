@@ -193,6 +193,9 @@ impl Engine {
         for f in findings {
             let Finding::Lower { connector, from, to, runs, days, .. } = f else { continue };
             let facet = format!("{FACET}{connector}");
+            if self.skipped(automation_id, &facet) {
+                continue;
+            }
             let (from, to) = (from.to_string(), to.to_string());
             if past.iter().any(|s| {
                 s.facet == facet
@@ -302,6 +305,8 @@ impl Engine {
     }
 
     /// The notes: programs its runs never used (never edited by Hangar).
+    /// (Never skipped: `capabilities.connectors` skips connector levels, and
+    /// a note changes nothing.)
     pub async fn grant_notes(&self, automation_id: &str) -> Result<Vec<Finding>> {
         Ok(self.grant_findings(automation_id).await?.into_iter().filter(|f| matches!(f, Finding::Unused { .. })).collect())
     }

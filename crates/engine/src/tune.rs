@@ -269,6 +269,9 @@ impl Engine {
 
     /// Suggest a slower schedule for one automation when its runs show it.
     pub async fn suggest_schedule(&self, automation_id: &str) -> Result<Option<Suggestion>> {
+        if self.skipped(automation_id, TRIGGER_SCHEDULE.id) {
+            return Ok(None);
+        }
         let reg = self.registry();
         let Some(a) = reg.automations.get(automation_id) else { return Ok(None) };
         let TriggerSpec::Schedule { cron, .. } = &a.spec.trigger else { return Ok(None) };
@@ -399,6 +402,9 @@ impl Engine {
 
     /// Suggest a later case reminder when the owner's own clicks show it.
     pub async fn suggest_reminder(&self, automation_id: &str) -> Result<Option<Suggestion>> {
+        if self.skipped(automation_id, LIFECYCLE_STALE.id) {
+            return Ok(None);
+        }
         let reg = self.registry();
         let Some(a) = reg.automations.get(automation_id) else { return Ok(None) };
         let Some(LifecycleSpec::Case(l)) = &a.spec.lifecycle else { return Ok(None) };
@@ -534,6 +540,9 @@ impl Engine {
 
     /// Why a pending suggestion no longer holds, if it does not.
     async fn no_longer(&self, s: &Suggestion) -> Option<String> {
+        if self.skipped(&s.automation_id, &s.facet) {
+            return Some(crate::analyse::SKIPPED.into());
+        }
         if crate::contract_tune::action_of(s).is_some() {
             return self.contract_no_longer(s).await;
         }

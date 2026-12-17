@@ -74,6 +74,9 @@ pub struct AutomationSpec {
     /// approved as written, an `auto` draft waits in the Inbox instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow: Option<u32>,
+    /// What Hangar may suggest for it (#14 slice 13).
+    #[serde(default, skip_serializing_if = "crate::analyse::AnalyseSpec::is_empty")]
+    pub analyse: crate::analyse::AnalyseSpec,
     /// When its evals run (#3): only when asked (`manual`, the default), or
     /// once after each change to what its runs see (`on_change`).
     #[serde(default, skip_serializing_if = "EvalsMode::is_manual")]

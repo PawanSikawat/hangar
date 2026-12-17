@@ -274,6 +274,9 @@ impl Engine {
         let mut made = Vec::new();
         for c in cands {
             let facet = format!("{FACET}{}", c.key);
+            if self.skipped(&element, &facet) {
+                continue;
+            }
             let open = |s: &Suggestion| s.facet == facet && matches!(s.status, SuggestionStatus::Pending | SuggestionStatus::Applying);
             let from = if c.key == "must_not_contain" {
                 String::new()

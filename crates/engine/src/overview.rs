@@ -31,6 +31,8 @@ pub struct Overview {
 
 impl Engine {
     pub async fn overview(&self) -> Result<Overview> {
+        // An offer for a facet the owner now skips is not waiting for them.
+        self.stale_skipped_proposals().await;
         let store = self.store();
         let reg = self.registry();
         let items = store.list_items(ItemFilter { limit: Some(5000), ..ItemFilter::unresolved() }).await?;

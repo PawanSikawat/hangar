@@ -85,10 +85,47 @@ pub fn eval_files(reg: &Registry, automation_id: &str) -> Vec<EvalFile> {
     out
 }
 
-/// Feed a file or a folder's contents (sorted, recursively) into the hash.
-fn hash_path(h: &mut impl sha2::Digest, path: &Path, skip: Option<&Path>) {
+/// A definition file for the fingerprint, hashed as [`hash_path`] would hash
+/// it without its `analyse:` block's lines (the file's own, or with
+/// `per_entry` each entry's, as in `actions.yaml`). Adding or removing the
+/// block (#14 slice 13) therefore never marks evals changed, and a file
+/// without one hashes exactly as before.
+fn hash_without_analyse(h: &mut impl sha2::Digest, path: &Path, per_entry: bool) {
+    let Ok(text) = std::fs::read_to_string(path) else { return hash_path(h, path, None, None) };
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut inside: Option<usize> = None;
+    for line in text.split_inclusive('\n') {
+        if let Some(at) = inside {
+            if line.trim().is_empty() || indent(line) > at {
+                continue;
+            }
+            inside = None;
+        }
+        let starts = if per_entry { indent(line) > 0 } else { indent(line) == 0 };
+        if starts && line.trim_start().starts_with("analyse:") {
+            inside = Some(indent(line));
+            continue;
+        }
+        kept.push(line);
+    }
+    let kept = kept.concat();
+    if kept.len() == text.len() {
+        return hash_path(h, path, None, None);
+    }
+    h.update(format!("file {} {}\n", path.display(), kept.len()));
+    h.update(kept.as_bytes());
+}
+
+/// Feed a file, or a folder's files in name order, into a hash (`skip`: a
+/// path left out; `special`: the automation's own file, hashed in its place
+/// by [`hash_without_analyse`]).
+fn hash_path(h: &mut impl sha2::Digest, path: &Path, skip: Option<&Path>, special: Option<&Path>) {
     if skip.is_some_and(|s| path == s) {
         return;
+    }
+    if special.is_some_and(|s| path == s) {
+        return hash_without_analyse(h, path, false);
     }
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         h.update(format!("missing {}\n", path.display()));
@@ -98,7 +135,7 @@ fn hash_path(h: &mut impl sha2::Digest, path: &Path, skip: Option<&Path>) {
         let mut kids: Vec<PathBuf> = std::fs::read_dir(path).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
         kids.sort();
         for k in kids {
-            hash_path(h, &k, skip);
+            hash_path(h, &k, skip, special);
         }
     } else if meta.is_file() {
         h.update(format!("file {} {}\n", path.display(), meta.len()));
@@ -208,18 +245,23 @@ impl Engine {
         let r = reg.resolve(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         let mut h = sha2::Sha256::new();
         h.update(format!("hangar {}\n", env!("CARGO_PKG_VERSION")));
-        hash_path(&mut h, &a.dir, Some(&a.dir.join(core::EVALS_DIR)));
+        // `analyse:` only decides what Hangar may suggest, never what a run
+        // sees: editing it does not mark evals changed (#14 slice 13).
+        let own = a.dir.join(hangar_core::layout::AUTOMATION_FILE);
+        hash_path(&mut h, &a.dir, Some(&a.dir.join(core::EVALS_DIR)), Some(&own));
         for d in r.skills.iter().chain(&r.guidelines) {
             let skill_dir = d.path.file_name().is_some_and(|f| f == "SKILL.md").then(|| d.path.parent()).flatten();
-            hash_path(&mut h, skill_dir.unwrap_or(&d.path), None);
+            hash_path(&mut h, skill_dir.unwrap_or(&d.path), None, None);
         }
         let root = self.layout().root();
-        for f in ["hangar.yaml", "connectors.yaml", "actions.yaml"] {
-            hash_path(&mut h, &root.join(f), None);
+        for f in ["hangar.yaml", "connectors.yaml"] {
+            hash_path(&mut h, &root.join(f), None, None);
         }
+        // In its old place in the order, so a home without `analyse:` keeps its prints.
+        hash_without_analyse(&mut h, &root.join("actions.yaml"), true);
         for k in &r.knowledge {
             h.update(format!("knowledge {} {:?}\n", k.id, crate::knowledge::version(k).await));
-            hash_path(&mut h, &k.dir.join("knowledge.yaml"), None);
+            hash_path(&mut h, &k.dir.join("knowledge.yaml"), None, None);
         }
         // The profile values it uses (#17), never the unrelated ones.
         for key in reg.profile_keys_for(automation_id) {
@@ -805,5 +847,50 @@ mod tests {
         let decided = Proposal { status: ProposalStatus::Rejected, ..p };
         assert!(!check_still_holds(Some(&decided), "Say what you checked first.", "h", "h"), "decided meanwhile");
         assert!(!check_still_holds(None, "x", "h", "h"), "gone");
+    }
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+
+    fn digest(path: &Path, per_entry: bool) -> Vec<u8> {
+        use sha2::Digest as _;
+        let mut h = sha2::Sha256::new();
+        hash_without_analyse(&mut h, path, per_entry);
+        h.finalize().to_vec()
+    }
+
+    #[test]
+    fn an_analyse_block_never_changes_the_print() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f = dir.path().join("automation.yaml");
+        let plain = "name: A\ntrigger: { type: manual }\nlifecycle: single\n";
+        std::fs::write(&f, plain).expect("write");
+        let before = digest(&f, false);
+        let as_before = {
+            use sha2::Digest as _;
+            let mut h = sha2::Sha256::new();
+            hash_path(&mut h, &f, None, None);
+            h.finalize().to_vec()
+        };
+        assert_eq!(before, as_before, "without a block: exactly as before");
+        std::fs::write(
+            &f,
+            "name: A\nanalyse:\n  skip: [trigger.schedule]\n  min_signals: 5\ntrigger: { type: manual }\nlifecycle: single\n",
+        )
+        .expect("write");
+        assert_eq!(digest(&f, false), before, "a block in the middle");
+        std::fs::write(&f, format!("{plain}analyse: {{ skip: [executor.model] }}  # mine\n")).expect("write");
+        assert_eq!(digest(&f, false), before, "a block at the end");
+        std::fs::write(&f, "name: B\n").expect("write");
+        assert_ne!(digest(&f, false), before, "anything else still counts");
+        // Per action in actions.yaml.
+        let acts = "a:\n  name: A\n  type: manual\nb:\n  name: B\n  type: manual\n";
+        std::fs::write(&f, acts).expect("write");
+        let before = digest(&f, true);
+        std::fs::write(&f, acts.replace("  type: manual\nb:", "  type: manual\n  analyse: { skip: [action.contract] }\nb:"))
+            .expect("write");
+        assert_eq!(digest(&f, true), before);
     }
 }

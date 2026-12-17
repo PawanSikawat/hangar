@@ -242,3 +242,18 @@ async fn a_pending_suggestion_goes_stale_when_its_ground_changes() {
     assert_eq!(e.suggestion(&s.id).await.expect("view").suggestion.status, SuggestionStatus::Stale);
     assert!(e.grant_findings("ci").await.expect("judged").iter().all(|f| !matches!(f, Finding::Lower { .. })));
 }
+
+#[tokio::test]
+async fn analyse_skip_stops_the_lower_level_and_the_notes() {
+    let h = harness();
+    let e = &h.e;
+    twelve(&h).await;
+    write(h.home.path(), "automations/ci/automation.yaml", &format!("{CI}analyse: {{ skip: [capabilities.connectors.github] }}\n"));
+    e.reload();
+    assert!(e.suggest_grants("ci").await.expect("judged").is_empty(), "this connector is skipped");
+    assert!(!e.grant_notes("ci").await.expect("notes").is_empty(), "the program notes stay: only the connector is skipped");
+    write(h.home.path(), "automations/ci/automation.yaml", &format!("{CI}analyse: {{ skip: [capabilities.connectors] }}\n"));
+    e.reload();
+    assert!(e.suggest_grants("ci").await.expect("judged").is_empty(), "the whole family");
+    assert!(!e.grant_notes("ci").await.expect("notes").is_empty(), "notes are never skipped: they change nothing");
+}

@@ -746,6 +746,30 @@ Steps…
 
 Without front matter, the first `# heading` is the name and the first paragraph the description. A skill's whole folder (scripts, references) is copied into each run that uses it.
 
+### What Hangar may suggest (`analyse:`)
+
+By default, Hangar may suggest any change in this section for any automation or action. Each suggestion waits for you. To say "never suggest this here":
+
+```yaml
+# automation.yaml
+analyse:
+  skip: [trigger.schedule, executor.model]   # facets Hangar never suggests for this automation
+  min_signals: 5                              # your decisions before a guideline rule is proposed (3–20; default 3)
+
+# actions.yaml, per action
+analyse: { skip: [action.contract] }          # or one rule: action.contract.links
+```
+
+- **What can be skipped:**
+  - for an automation: `guideline.text`, `automation.steps`, `trigger.schedule`, `lifecycle.stale_after_days`, `executor.model`, `capabilities.connectors` (connector levels, or one connector: `capabilities.connectors.github`; the notes about unused programs are never skipped) and `knowledge.gaps`;
+  - for an action: `action.contract`, or one rule, such as `action.contract.links`.
+- **A skip stops offers only.** No suggestion or proposal is made, no model is called, and the cards stay quiet. A pending one goes stale when it is next read, and nothing is written.
+- **What keeps going:**
+  - Hangar still records your decisions, run usage and knowledge gaps, so removing the skip finds the history.
+  - A change already applied keeps its Undo, and warnings about it still reach you.
+- **A value Hangar does not know** is ignored with a health warning, never a load error. That covers a misspelt facet or member (an unknown connector or contract rule), `min_signals` outside 3–20, or a value of the wrong kind. A misspelt key inside the block is a load error, as in any block.
+- **Evals:** adding, editing or removing `analyse:` does not mark them changed.
+
 ### Learning from your decisions
 
 Hangar learns from what you do with an automation's drafts.

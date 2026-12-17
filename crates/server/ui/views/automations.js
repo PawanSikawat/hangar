@@ -125,6 +125,8 @@ const MEASURE = {
 /** What the automation learned from your decisions on its drafts (#4), each accepted rule measured (#14). */
 function learningCard(l) {
   const decisions = l.as_written + l.edited + l.rejected;
+  // You told Hangar not to suggest guideline rules here (#14 slice 13).
+  const off = (l.skip || []).some((s) => s === "guideline.text" || s === "guideline");
   const worse = l.proposals.find((p) => p.measure?.outcome === "worse");
   const rows = l.proposals.map((p) => [
     pill(label(p.status), p.status === "pending" ? "info" : p.status === "accepted" ? "ok" : ""),
@@ -134,13 +136,13 @@ function learningCard(l) {
   ]);
   return card({
     icon: "sparkle", title: "Learning", aside: "from your decisions on its drafts",
-    right: l.paused ? btn("Propose again", { cls: "sm", icon: "refresh", data: { learn: "1" } }) : "",
+    right: l.paused && !off ? btn("Propose again", { cls: "sm", icon: "refresh", data: { learn: "1" } }) : "",
     body: html`${l.blocked ? html`<div class="pad">${alert("Hangar cannot propose rules for it.", l.blocked, "warn")}</div>` : ""}${worse ? html`<div class="pad">${alert("A learned rule made drafts worse.", `Since you accepted “${worse.rule}”, you approved ${worse.measure.after.as_written} of ${worse.measure.after.of} drafts as written, down from ${worse.measure.before.as_written} of ${worse.measure.before.of}. Nothing was changed: Revert removes that line.`, "warn")}</div>` : ""}${grid(2, [
       kv("Approved as written", l.rate == null ? html`<span class="muted">needs 10 decisions</span>` : `${l.as_written} of ${decisions}`, l.rate == null ? `${decisions} so far, in 30 days` : `${Math.round(l.rate * 100)}% in 30 days`),
       kv("Unused evidence", l.unused < l.needed ? `${l.unused} of ${l.needed}` : String(l.unused), l.unused < l.needed ? `a proposal after ${l.needed} edits or rejections` : "edits and rejections not yet learned from"),
     ])}
     ${rows.length ? tbl(["Status", "Rule", ["When", "nw"], ""], rows) : html`<div class="empty-line">No proposals yet.</div>`}`,
-    note: l.paused ? "You rejected the last two proposals, so Hangar waits until you ask again." : html`Hangar proposes at most one rule a day. Accepted rules go into this automation's own <span class="mono">${l.file || "guidelines/learned.md"}</span>, one line each; Revert removes exactly that line.`,
+    note: off ? html`You told Hangar not to propose guideline rules here (<span class="mono">analyse: skip</span>); accepted ones keep their Revert.` : l.paused ? "You rejected the last two proposals, so Hangar waits until you ask again." : html`Hangar proposes at most one rule a day. Accepted rules go into this automation's own <span class="mono">${l.file || "guidelines/learned.md"}</span>, one line each; Revert removes exactly that line.`,
   });
 }
 
@@ -212,6 +214,18 @@ function settingsCard(l) {
     body: rows.length ? tbl(["Status", "Setting", ""], rows) : html`<div class="empty-line">Nothing to suggest yet.</div>`,
     note: html`${l.suggestions.some(isReminder) ? html`When you say a case reminder came Too early on three different cases while it reminds after the same number of days, Hangar suggests a week more (never above 90 days, never shorter). Only <span class="mono">stale_after_days</span> inside <span class="mono">lifecycle:</span> changes, when you click Change. ` : ""}${l.suggestions.some(isReminder) && !l.suggestions.some((x) => !isReminder(x)) ? "" : html`When a scheduled automation that has found things before finds nothing in at least 8 runs on 5 different days, Hangar suggests the next slower step of its schedule. It never suggests running more often, and only <span class="mono">cron</span> inside <span class="mono">trigger:</span> changes, when you click Change.`}`,
   });
+}
+
+/** #14 slice 13: what the owner told Hangar not to suggest (`analyse: skip`). */
+const SKIP_WORDS = {
+  "guideline.text": "guideline rules", "automation.steps": "rules for steps", "trigger.schedule": "a slower schedule", "lifecycle.stale_after_days": "a later case reminder",
+  "executor.model": "a cheaper model", "capabilities.connectors": "lower connector levels", "knowledge.gaps": "knowledge gaps",
+};
+const skipWord = (s) => SKIP_WORDS[s] || (s.startsWith("capabilities.connectors.") ? `a lower ${s.split(".")[2]} level` : s);
+function skipCard(a, skip) {
+  return card({ icon: "sparkle", title: "Learning", aside: "what Hangar may suggest", id: "skip-card",
+    body: html`<div class="pad">Hangar does not suggest ${skip.map((s, i) => html`${i ? (i === skip.length - 1 ? " or " : ", ") : ""}<b>${skipWord(s)}</b>`)} for this automation (<span class="mono">analyse: skip</span>). Everything else it may still suggest, each waiting for you.</div>`,
+    note: html`Set in <span class="mono">automations/${a.id}/automation.yaml</span>. A suggestion already applied keeps its Undo, and warnings about one still reach you.` });
 }
 
 /** #14 slice 12: steps you keep re-running, and a rule for one on your click. */
@@ -550,7 +564,7 @@ export async function renderAutomations(host, params) {
         const hints = await api(`/automations/${a.id}/steps`).catch(() => []);
         const grants = l.suggestions.filter(isGrant);
         const settings = { ...l, suggestions: l.suggestions.filter((x) => !isGrant(x)) };
-        learnSlot.innerHTML = v(html`${!scheduled || decided ? learningCard(l) : ""}${m ? modelCard(m) : ""}${scheduled || settings.suggestions.length ? settingsCard(settings) : ""}${hints.length ? stepsCard(hints) : ""}${grants.length || notes.length ? grantsCard(grants, notes) : ""}${gv?.lookup ? gapsCard(gv) : ""}`);
+        learnSlot.innerHTML = v(html`${!scheduled || decided ? learningCard(l) : ""}${m ? modelCard(m) : ""}${scheduled || settings.suggestions.length ? settingsCard(settings) : ""}${l.skip?.length ? skipCard(a, l.skip) : ""}${hints.length ? stepsCard(hints) : ""}${grants.length || notes.length ? grantsCard(grants, notes) : ""}${gv?.lookup ? gapsCard(gv) : ""}`);
         learnSlot.querySelectorAll("[data-proposestep]").forEach((b) => (b.onclick = async () => {
           b.disabled = true;
           try {

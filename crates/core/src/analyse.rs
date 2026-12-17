@@ -168,6 +168,101 @@ pub const AUTOMATION_STEPS: Facet = Facet {
 /// Every facet Hangar can evolve today.
 pub const FACETS: &[Facet] = &[GUIDELINE_TEXT, TRIGGER_SCHEDULE, LIFECYCLE_STALE, EXECUTOR_MODEL, AUTOMATION_STEPS];
 
+/// What an automation (or action) lets Hangar suggest for it (#14 slice 13):
+/// `analyse: { skip: [trigger.schedule], min_signals: 5 }`. Values are read
+/// leniently: one Hangar does not know (a misspelt facet, a number out of
+/// range, a value of the wrong kind) is ignored with a health warning, never
+/// a load problem, since the block only ever means fewer offers. Only a
+/// misspelt key inside the block is a load problem, as in any block.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalyseSpec {
+    /// Facets (or families of them) Hangar never suggests here: a list of names.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub skip: serde_json::Value,
+    /// Decisions before a guideline rule is proposed (3–20; default 3).
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub min_signals: serde_json::Value,
+}
+
+/// What an automation may skip; the families also take one member
+/// (`capabilities.connectors.github`).
+pub const AUTOMATION_SKIPPABLE: &[&str] = &[
+    "guideline.text",
+    "automation.steps",
+    "trigger.schedule",
+    "lifecycle.stale_after_days",
+    "executor.model",
+    "capabilities.connectors",
+    "knowledge.gaps",
+];
+/// What an action may skip (also one rule: `action.contract.links`).
+pub const ACTION_SKIPPABLE: &[&str] = &["action.contract"];
+/// The contract rules Hangar can suggest (the members of `action.contract`).
+pub const CONTRACT_KEYS: &[&str] = &["links", "max_chars", "must_not_contain", "only_for"];
+const FAMILIES: &[&str] = &["capabilities.connectors", "action.contract"];
+/// The range `min_signals` may take, and its default.
+pub const MIN_SIGNALS: std::ops::RangeInclusive<u32> = 3..=20;
+pub const DEFAULT_MIN_SIGNALS: usize = 3;
+
+impl AnalyseSpec {
+    /// Nothing set.
+    pub fn is_empty(&self) -> bool {
+        self.skip.is_null() && self.min_signals.is_null()
+    }
+
+    /// The names in `skip` (a lone name counts as a list of one).
+    pub fn skip_list(&self) -> Vec<String> {
+        match &self.skip {
+            serde_json::Value::String(s) => vec![s.clone()],
+            serde_json::Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+            _ => vec![],
+        }
+    }
+
+    /// Whether Hangar may not suggest `facet` (an exact name, or a member of a skipped family).
+    pub fn skips(&self, facet: &str) -> bool {
+        self.skip_list().iter().any(|s| facet == s || facet.strip_prefix(s.as_str()).is_some_and(|r| r.starts_with('.')))
+    }
+
+    fn min_value(&self) -> Option<u32> {
+        self.min_signals.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| MIN_SIGNALS.contains(n))
+    }
+
+    /// Decisions needed before a guideline rule is proposed.
+    pub fn min_signals(&self) -> usize {
+        self.min_value().map_or(DEFAULT_MIN_SIGNALS, |n| n as usize)
+    }
+
+    /// What is ignored, in words. `allowed`: what this kind may skip;
+    /// `member(family, name)`: whether a family member exists (a connector
+    /// this automation has, a contract rule Hangar suggests).
+    pub fn warnings(&self, allowed: &[&str], member: impl Fn(&str, &str) -> bool) -> Vec<String> {
+        let mut out = Vec::new();
+        match &self.skip {
+            serde_json::Value::Null | serde_json::Value::String(_) => {}
+            serde_json::Value::Array(a) if a.iter().all(serde_json::Value::is_string) => {}
+            v => out.push(format!("skip: `{v}` is not a list of facet names, so the part that is not is ignored")),
+        }
+        let known = |s: &str| {
+            allowed.contains(&s)
+                || FAMILIES
+                    .iter()
+                    .any(|f| allowed.contains(f) && s.strip_prefix(f).and_then(|r| r.strip_prefix('.')).is_some_and(|m| member(f, m)))
+        };
+        out.extend(
+            self.skip_list()
+                .iter()
+                .filter(|s| !known(s))
+                .map(|s| format!("skip: `{s}` is not something Hangar suggests here, so it is ignored")),
+        );
+        if !self.min_signals.is_null() && self.min_value().is_none() {
+            out.push(format!("min_signals: `{}` is not a number from 3 to 20, so the default 3 is used", self.min_signals));
+        }
+        out
+    }
+}
+
 /// The rule a step's proposal writes: Hangar's own prefix and the model's line.
 pub fn step_rule(title: &str, rule: &str) -> String {
     format!("When doing “{}”: {}", title.split_whitespace().collect::<Vec<_>>().join(" "), rule.trim())
@@ -288,6 +383,39 @@ pub fn check_rule(rule: &str, existing: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_analyse_block_skips_facets_and_families_and_warns_on_the_rest() {
+        let members =
+            |f: &str, m: &str| (f == "capabilities.connectors" && m == "github") || (f == "action.contract" && CONTRACT_KEYS.contains(&m));
+        let a: AnalyseSpec =
+            crate::yaml::from_str("skip: [trigger.schedule, capabilities.connectors, action.contract]\nmin_signals: 50\n").expect("spec");
+        assert!(
+            a.skips("trigger.schedule")
+                && a.skips("capabilities.connectors.github")
+                && !a.skips("executor.model")
+                && !a.skips("trigger.schedulex")
+        );
+        assert_eq!(a.min_signals(), DEFAULT_MIN_SIGNALS, "out of range: the default");
+        assert_eq!(a.warnings(AUTOMATION_SKIPPABLE, members).len(), 2, "action.contract on an automation, and min_signals");
+        let one: AnalyseSpec =
+            crate::yaml::from_str("skip: [action.contract.links, action.contract.lnks]\nmin_signals: 5\n").expect("spec");
+        assert_eq!(one.min_signals(), 5);
+        assert!(one.skips("action.contract.links") && !one.skips("action.contract.to"));
+        assert_eq!(
+            one.warnings(ACTION_SKIPPABLE, members),
+            ["skip: `action.contract.lnks` is not something Hangar suggests here, so it is ignored"]
+        );
+        // Values of the wrong kind load, and are warned about.
+        let odd: AnalyseSpec =
+            crate::yaml::from_str("skip: trigger.schedule\nmin_signals: -1\n").expect("a lone name and a bad number still load");
+        assert!(odd.skips("trigger.schedule") && odd.min_signals() == DEFAULT_MIN_SIGNALS);
+        assert_eq!(odd.warnings(AUTOMATION_SKIPPABLE, members).len(), 1, "the number");
+        let mixed: AnalyseSpec = crate::yaml::from_str("skip: [trigger.schedule, 5]\nmin_signals: \"5\"\n").expect("loads");
+        assert_eq!(mixed.warnings(AUTOMATION_SKIPPABLE, members).len(), 2);
+        assert!(crate::yaml::from_str::<AnalyseSpec>("skipp: [x]\n").is_err(), "a misspelt key is a load problem, like any block");
+        assert!(AnalyseSpec::default().is_empty() && !one.is_empty());
+    }
 
     #[test]
     fn facets_are_found_by_id() {

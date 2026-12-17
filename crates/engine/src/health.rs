@@ -163,6 +163,18 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str) -> HealthReport
         ));
     }
 
+    // What Hangar may suggest (#14 slice 13): a value it does not know is ignored, loudly.
+    let has = |f: &str, m: &str| f == "capabilities.connectors" && spec.capabilities.connectors.contains_key(m);
+    for (i, w) in spec.analyse.warnings(hangar_core::analyse::AUTOMATION_SKIPPABLE, has).into_iter().enumerate() {
+        checks.push(result(
+            format!("analyse:{i}"),
+            "definition",
+            "analyse:",
+            CheckStatus::Warn,
+            w,
+            Some("Fix the analyse: block in automation.yaml".into()),
+        ));
+    }
     // A general-purpose interpreter can start any program, so for this
     // automation "only listed programs run" no longer holds; the sandbox
     // (writes, hosts) still does. Say so rather than imply otherwise.
@@ -415,6 +427,19 @@ pub async fn app(reg: &Registry) -> HealthReport {
             format!("pass_env gives every AI tool {}, which look like secrets; an agent can read them", passed.join(", ")),
             Some("Pass only what the tools need, from hangar.yaml".into()),
         ));
+    }
+    for (id, a) in &reg.actions {
+        let rule = |f: &str, m: &str| f == "action.contract" && hangar_core::analyse::CONTRACT_KEYS.contains(&m);
+        for (i, w) in a.analyse.warnings(hangar_core::analyse::ACTION_SKIPPABLE, rule).into_iter().enumerate() {
+            checks.push(result(
+                format!("analyse:{id}:{i}"),
+                "definition",
+                format!("analyse: of {id}"),
+                CheckStatus::Warn,
+                w,
+                Some("Fix the analyse: block in actions.yaml".into()),
+            ));
+        }
     }
     let n = reg.problems.len();
     checks.push(if n == 0 {

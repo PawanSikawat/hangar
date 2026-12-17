@@ -374,3 +374,11 @@ async fn undo_never_overwrites_a_model_changed_by_hand() {
     e.reload();
     assert!(matches!(e.undo_suggestion(&s.id).await, Err(EngineError::Conflict(m)) if m.contains("no longer names a Claude Code model")));
 }
+
+#[tokio::test]
+async fn analyse_skip_hides_the_offer_and_refuses_the_check() {
+    let h = harness(&format!("{VOTE}analyse: {{ skip: [executor.model] }}\n"), &["one", "two", "three"]);
+    let v = h.e.model_view("vote").await.expect("view");
+    assert!(v.offer.is_none() && v.why_not.is_none(), "not offered, not explained away");
+    assert!(matches!(h.e.check_model("vote", "me").await, Err(EngineError::Conflict(m)) if m.contains("analyse: skip")));
+}

@@ -235,3 +235,26 @@ async fn a_suggestion_goes_stale_when_its_evidence_or_its_action_changes() {
     assert!(v.suggestion.reason.as_deref().is_some_and(|r| r.contains("action is gone")), "{:?}", v.suggestion.reason);
     assert_eq!(e.check_contracts().await, 0);
 }
+
+#[tokio::test]
+async fn analyse_skip_on_an_action_stops_its_contract_offers() {
+    let h = harness();
+    let e = &h.e;
+    for i in 0..5 {
+        approve(&h, &link(i)).await;
+    }
+    write(
+        h.home.path(),
+        "actions.yaml",
+        &ACTIONS.replace("  type: manual\n\nother", "  type: manual\n  analyse: { skip: [action.contract.links, bogus] }\n\nother"),
+    );
+    e.reload();
+    for host in ["bit.ly", "pastebin.com"] {
+        let d = draft(&h, &format!("see https://{host}/x")).await;
+        e.reject_draft(&d.id, None).await.expect("rejected");
+    }
+    let facets: Vec<String> = pending(e).await.into_iter().map(|s| s.suggestion.facet).collect();
+    assert!(!facets.iter().any(|f| f == "action.contract.links") && facets.iter().any(|f| f == "action.contract.only_for"), "{facets:?}");
+    let app = e.health_all().await.into_iter().find(|r| r.subject == "app").expect("app health");
+    assert!(app.checks.iter().any(|c| c.detail.contains("`bogus`")), "{app:?}");
+}
