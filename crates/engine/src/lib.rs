@@ -48,7 +48,7 @@ pub mod tripwire;
 pub mod tune;
 pub mod workspace;
 
-pub use engine::{Engine, EngineBuilder};
+pub use engine::{Engine, EngineBuilder, LiveFeed};
 pub use error::EngineError;
 
 pub type Result<T> = std::result::Result<T, EngineError>;

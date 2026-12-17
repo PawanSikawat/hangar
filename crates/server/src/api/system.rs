@@ -34,26 +34,15 @@ pub async fn overview(State(e): State<Engine>) -> ApiResult<Overview> {
 /// Server-sent events: `{kind, id}` per change. Lagging clients get a `resync`.
 /// Live connections open at once. The UI shares one across all its tabs, so
 /// this only stops a runaway client from holding unbounded subscriptions.
+/// Counted per engine, so two servers (or tests) in one process never share it.
 const MAX_LIVE: usize = 32;
-static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// One open live connection; closing it frees the slot.
-struct LiveSlot;
-
-impl Drop for LiveSlot {
-    fn drop(&mut self) {
-        LIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
 
 /// The feed ends at the first message after its session does (signed out everywhere).
 pub async fn events(State(e): State<Engine>, req: axum::extract::Request) -> axum::response::Response {
     use axum::response::IntoResponse as _;
-    if LIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_LIVE {
-        LIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    let Some(slot) = e.claim_live(MAX_LIVE) else {
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "too many live connections").into_response();
-    }
-    let slot = LiveSlot;
+    };
     // Inside the nested router the path is `/events`: read the query itself.
     let token = crate::guard::query_token(req.uri()).unwrap_or_default();
     let root = e.layout().root().to_path_buf();

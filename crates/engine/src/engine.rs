@@ -59,6 +59,8 @@ pub(crate) struct Inner {
     pub kindex: hangar_store::KnowledgeIndex,
     /// Packs being indexed right now (one job per pack).
     pub indexing: Mutex<HashSet<String>>,
+    /// Live change feeds open on this engine (the server caps them).
+    pub live: std::sync::atomic::AtomicUsize,
     /// Values derived from packs (#15), `state/derived.db`.
     pub derived: hangar_store::DerivedStore,
     /// Packs being derived right now (one job per pack).
@@ -169,6 +171,7 @@ impl EngineBuilder {
                 detected: Mutex::new(HashMap::new()),
                 kindex,
                 indexing: Mutex::new(HashSet::new()),
+                live: std::sync::atomic::AtomicUsize::new(0),
                 derived,
                 deriving: Mutex::new(HashSet::new()),
                 resolver: self.resolver.unwrap_or_else(crate::kremote::system_resolver),
@@ -253,6 +256,17 @@ impl Engine {
 
     pub fn bus(&self) -> &Bus {
         &self.inner.bus
+    }
+
+    /// Claim one of at most `max` live feeds on this engine, released when
+    /// the guard drops; `None` when all are taken.
+    pub fn claim_live(&self, max: usize) -> Option<LiveFeed> {
+        use std::sync::atomic::Ordering;
+        if self.inner.live.fetch_add(1, Ordering::SeqCst) >= max {
+            self.inner.live.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(LiveFeed(self.clone()))
     }
 
     /// A fresh private folder for a one-off tool call (triage, descriptions)
@@ -431,5 +445,15 @@ impl Engine {
             tracing::warn!("{sets} eval set(s) were interrupted by the last shutdown");
         }
         Ok(runs.iter().filter(|r| !r.is_eval()).count())
+    }
+}
+
+/// One open live feed; dropping it frees the slot ([`Engine::claim_live`]).
+#[derive(Debug)]
+pub struct LiveFeed(Engine);
+
+impl Drop for LiveFeed {
+    fn drop(&mut self) {
+        self.0.inner.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
