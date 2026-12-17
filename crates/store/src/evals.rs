@@ -38,8 +38,11 @@ impl Store {
     pub async fn start_eval_set(&self, set: EvalSet) -> Result<bool> {
         self.call(move |c| {
             let n = c.execute(
+                // Never beside a trial's twin of the same automation (#14 slice 15).
                 &format!(
-                    "INSERT OR IGNORE INTO eval_sets ({COLUMNS}) VALUES (?1, ?2, 'running', ?3, ?4, '[]', NULL, NULL, ?5, NULL, NULL, ?6, ?7, ?8)"
+                    "INSERT OR IGNORE INTO eval_sets ({COLUMNS}) SELECT ?1, ?2, 'running', ?3, ?4, '[]', NULL, NULL, ?5, NULL, NULL, ?6, ?7, ?8
+                     WHERE NOT EXISTS (SELECT 1 FROM trial_pairs p JOIN model_trials t ON t.id = p.trial_id
+                                       WHERE t.automation_id = ?2 AND p.state IN ('claimed', 'running'))"
                 ),
                 params![set.id, set.automation_id, set.actor, set.fingerprint, set.started_at, set.proposal, set.rule, set.candidate_model],
             )?;

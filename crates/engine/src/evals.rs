@@ -280,6 +280,32 @@ impl Engine {
         Ok(h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect())
     }
 
+    /// What a trial of a cheaper model compares against (#14 slice 15): the
+    /// automation's own files (not its evals or `analyse:`), the skills and
+    /// guidelines it links, its tool and model, and the versions of Hangar
+    /// and the tool. Narrower than [`Self::eval_fingerprint`]: a knowledge
+    /// refresh or a settings edit elsewhere does not stop a trial.
+    pub(crate) async fn trial_print(&self, automation_id: &str) -> Result<String> {
+        use sha2::Digest as _;
+        let reg = self.registry();
+        let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
+        let r = reg.resolve(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
+        let mut h = sha2::Sha256::new();
+        h.update(format!("hangar {}\n", env!("CARGO_PKG_VERSION")));
+        let own = a.dir.join(hangar_core::layout::AUTOMATION_FILE);
+        hash_path(&mut h, &a.dir, Some(&a.dir.join(core::EVALS_DIR)), Some(&own));
+        for d in r.skills.iter().chain(&r.guidelines) {
+            let skill_dir = d.path.file_name().is_some_and(|f| f == "SKILL.md").then(|| d.path.parent()).flatten();
+            hash_path(&mut h, skill_dir.unwrap_or(&d.path), None, None);
+        }
+        let spec = reg.settings.complete(&r.executor);
+        h.update(format!("tool {:?} {:?} {:?}\n", spec.agent(), spec.model(), spec.effort()));
+        if let Some(agent) = spec.agent() {
+            h.update(format!("version {:?}\n", self.detect_agent(agent, false).await.version));
+        }
+        Ok(h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect())
+    }
+
     /// The cap on one eval run, and whether its tool enforces it.
     pub(crate) fn eval_cap(&self, reg: &Registry, automation_id: &str) -> (f64, bool) {
         let spec = reg.automations.get(automation_id).map(|a| reg.settings.complete(&reg.executor_of(&a.spec)));
@@ -706,7 +732,7 @@ impl Engine {
     }
 
     /// Wait until a run has ended.
-    async fn wait_for(&self, run_id: &str) -> Result<Run> {
+    pub(crate) async fn wait_for(&self, run_id: &str) -> Result<Run> {
         let mut changes = self.inner.bus.subscribe();
         loop {
             let run = self.inner.store.get_run(run_id).await?;
@@ -769,7 +795,7 @@ impl Engine {
     }
 
     /// What an ended eval run produced: its record plus what ingest kept.
-    fn observed(&self, run: &Run) -> Observed {
+    pub(crate) fn observed(&self, run: &Run) -> Observed {
         let mut o: Observed =
             std::fs::read_to_string(self.observed_path(&run.id)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         o.status = Some(run.status);

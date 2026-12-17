@@ -21,6 +21,7 @@ mod runs;
 mod schema;
 mod spend;
 mod state;
+mod trial;
 mod tune;
 
 use std::path::Path;

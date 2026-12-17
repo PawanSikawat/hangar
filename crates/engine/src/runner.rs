@@ -94,7 +94,10 @@ impl Engine {
         self.refuse_if_held(automation_id).await?;
         // Over a monthly cap (#5): refused before any run exists, told once a month.
         if let Some(r) = self.over_budget(Some(automation_id)).await {
-            self.budget_reached(&r).await;
+            // A trial's twin only stops its trial: no Inbox item for it (#14 slice 15).
+            if !eval.as_deref().is_some_and(|e| e.starts_with(hangar_core::trial::TRIAL_PREFIX)) {
+                self.budget_reached(&r).await;
+            }
             return Err(EngineError::Conflict(r.message));
         }
         let inputs = resolve_inputs(&a.spec.inputs, req.inputs)?;
@@ -413,9 +416,19 @@ impl Engine {
             Some(id) => self
                 .inner
                 .store
-                .list_runs(RunFilter { case_id: Some(id.clone()), limit: Some(20), ..Default::default() })
+                // A trial's twin sees only what its real run saw (#14 slice 15):
+                // the cut comes before the limit, as the real run's did.
+                .list_runs(RunFilter {
+                    case_id: Some(id.clone()),
+                    limit: if run.context.history_before.is_some() { None } else { Some(20) },
+                    ..Default::default()
+                })
                 .await
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|h| run.context.history_before.is_none_or(|b| h.created_at < b))
+                .take(20)
+                .collect(),
             None => vec![],
         };
         let actions: Vec<OfferedAction<'_>> = reg
@@ -562,6 +575,11 @@ impl Engine {
         run.summary = Some(result.summary.clone()).filter(|s| !s.is_blank());
         run.findings = result.findings.clone();
         run.steps = result.steps.clone();
+        // A real run beside a trial's twin (#14 slice 15): what it proposed,
+        // recorded before anything classifies it, as an eval run's is.
+        if !run.is_eval() && self.running_trial(&run.automation_id).await.is_some() {
+            self.note_eval(run, &result);
+        }
         // An eval run (#3) stops here: its status is recorded, and what it
         // proposed is kept only in its result. No deadline, case, item or
         // draft is ever written, so nothing can act on it.
@@ -849,7 +867,8 @@ impl Engine {
         }
         // `lifecycle: single`: each run is its own case, done when the run ends.
         let single = self.registry().automations.get(&run.automation_id).is_some_and(|a| a.spec.lifecycle == Some(LifecycleSpec::Single));
-        if let (true, Some(case_id), true) = (single, &run.case_id, run.status.is_terminal()) {
+        // An eval run (a trial's twin carries its real run's case) never closes one.
+        if let (true, Some(case_id), true, false) = (single, &run.case_id, run.status.is_terminal(), run.is_eval()) {
             let _ = self
                 .close_case(case_id, CaseCloser::Run, &format!("the run {} (lifecycle: single)", run.status), Some(run.id.clone()))
                 .await;
@@ -869,6 +888,8 @@ impl Engine {
         if run.trigger == TriggerKind::Schedule && !run.is_eval() {
             let _ = self.suggest_schedule(&run.automation_id).await;
         }
+        // A trial of a cheaper model (#14 slice 15): this run's twin.
+        self.after_real_run(&run).await;
     }
 
     pub(crate) async fn save_run(&self, run: &Run) -> Result<()> {

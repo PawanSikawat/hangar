@@ -92,6 +92,10 @@ pub struct ModelView {
     /// Why there is no offer, in words (`None` when the automation is not a candidate at all).
     pub why_not: Option<String>,
     pub latest: Option<ModelCheckView>,
+    /// With too few evals (#14 slice 15): sonnet tried beside its next real runs.
+    pub trial_offer: Option<crate::modeltrial::TrialOffer>,
+    /// Its latest trial, running or ended.
+    pub trial: Option<crate::modeltrial::TrialView>,
 }
 
 /// How a model change did since: the owner's decisions on drafts written
@@ -132,6 +136,11 @@ fn first_lines(path: &std::path::Path) -> Option<String> {
     Some(std::io::BufReader::new(f).lines().take(50).map_while(std::result::Result::ok).collect::<Vec<_>>().join("\n"))
 }
 
+/// The model a run reported, from its transcript file.
+pub(crate) fn resolved_in(path: &std::path::Path) -> Option<String> {
+    first_lines(path).and_then(|t| resolved_model(&t))
+}
+
 /// The model a run reported in its transcript's `init` event.
 fn resolved_model(transcript: &str) -> Option<String> {
     transcript.lines().take(50).find_map(|l| {
@@ -149,7 +158,7 @@ impl Engine {
     /// Whether the automation is a candidate: Claude Code with exactly
     /// `model: opus` (`None` when it is not one at all), and an effort sonnet
     /// takes (`Some(Err(why))` when it is not).
-    fn model_candidate(&self, automation_id: &str) -> Result<Option<std::result::Result<(), String>>> {
+    pub(crate) fn model_candidate(&self, automation_id: &str) -> Result<Option<std::result::Result<(), String>>> {
         let reg = self.registry();
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         Ok(match &a.spec.executor {
@@ -160,7 +169,7 @@ impl Engine {
         })
     }
 
-    fn model_files(&self, automation_id: &str) -> Vec<EvalFile> {
+    pub(crate) fn model_files(&self, automation_id: &str) -> Vec<EvalFile> {
         eval_files(&self.registry(), automation_id)
             .into_iter()
             .filter(|f| f.spec.as_ref().is_ok_and(|s| s.expect.checks_more_than_status()))
@@ -173,16 +182,50 @@ impl Engine {
             Some(set) => Some(self.model_check_view(set).await),
             None => None,
         };
-        let (offer, why_not) = match self.model_candidate(automation_id)? {
-            _ if self.skipped(automation_id, EXECUTOR_MODEL.id) => (None, None),
-            None => (None, None),
-            Some(Err(why)) => (None, Some(why)),
-            Some(Ok(())) => match self.model_offer(automation_id, latest.as_ref()).await? {
-                Ok(o) => (Some(o), None),
-                Err(why) => (None, Some(why)),
-            },
+        self.settle_trial(automation_id).await;
+        let trial = match self.inner.store.latest_trial(automation_id).await? {
+            Some(t) => Some(self.trial_view(t).await),
+            None => None,
         };
-        Ok(ModelView { offer, why_not, latest })
+        let few = self.model_files(automation_id).len() < hangar_core::eval::MODEL_MIN_INFORMATIVE;
+        let (mut offer, mut why_not, mut trial_offer) = (None, None, None);
+        match self.model_candidate(automation_id)? {
+            _ if self.skipped(automation_id, EXECUTOR_MODEL.id) => {}
+            None => {}
+            Some(Err(why)) => why_not = Some(why),
+            // Too few evals: a trial beside its real runs instead (#14 slice 15).
+            Some(Ok(())) if few => match self.trial_offer(automation_id).await? {
+                Ok(o) => trial_offer = Some(o),
+                Err(_) if trial.as_ref().is_some_and(|t| t.trial.status == hangar_core::trial::TrialStatus::Running) => {}
+                Err(why) => why_not = Some(why),
+            },
+            Some(Ok(())) => match self.model_offer(automation_id, latest.as_ref()).await? {
+                Ok(o) => offer = Some(o),
+                Err(why) => why_not = Some(why),
+            },
+        }
+        Ok(ModelView { offer, why_not, latest, trial_offer, trial })
+    }
+
+    /// What stops any offer of sonnet now (a check or a trial): held, evals
+    /// running, a suggestion waiting, or the owner kept opus.
+    pub(crate) async fn model_gates(&self, automation_id: &str) -> Result<Option<String>> {
+        if self.inner.store.trigger_state(automation_id).await?.tripped_by.is_some() {
+            return Ok(Some("it is held after a possible prompt injection".into()));
+        }
+        if self.inner.store.eval_set_running(automation_id).await? {
+            return Ok(Some("its evals are running".into()));
+        }
+        let past = self.inner.store.suggestions(Some(automation_id), &[]).await?;
+        if past.iter().any(|s| s.facet == EXECUTOR_MODEL.id && matches!(s.status, SuggestionStatus::Pending | SuggestionStatus::Applying)) {
+            return Ok(Some("sonnet is suggested: decide in the Inbox".into()));
+        }
+        if past.iter().any(|s| {
+            s.facet == EXECUTOR_MODEL.id && s.to == TO && matches!(s.status, SuggestionStatus::Dismissed | SuggestionStatus::Undone)
+        }) {
+            return Ok(Some("you kept opus: sonnet is not offered again".into()));
+        }
+        Ok(None)
     }
 
     /// The offer, or why there is none, for a candidate automation.
@@ -195,20 +238,8 @@ impl Engine {
                 files.len()
             )));
         }
-        if self.inner.store.trigger_state(automation_id).await?.tripped_by.is_some() {
-            return Ok(Err("it is held after a possible prompt injection".into()));
-        }
-        if self.inner.store.eval_set_running(automation_id).await? {
-            return Ok(Err("its evals are running".into()));
-        }
-        let past = self.inner.store.suggestions(Some(automation_id), &[]).await?;
-        if past.iter().any(|s| s.facet == EXECUTOR_MODEL.id && matches!(s.status, SuggestionStatus::Pending | SuggestionStatus::Applying)) {
-            return Ok(Err("sonnet is suggested: decide in the Inbox".into()));
-        }
-        if past.iter().any(|s| {
-            s.facet == EXECUTOR_MODEL.id && s.to == TO && matches!(s.status, SuggestionStatus::Dismissed | SuggestionStatus::Undone)
-        }) {
-            return Ok(Err("you kept opus: sonnet is not offered again".into()));
+        if let Some(why) = self.model_gates(automation_id).await? {
+            return Ok(Err(why));
         }
         let print = check_print(&self.eval_fingerprint(automation_id).await?, &files);
         if let Some(l) = latest.filter(|l| l.set.fingerprint == print && l.outcome.as_ref().is_some_and(ModelOutcome::settles)) {

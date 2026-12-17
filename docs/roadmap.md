@@ -265,7 +265,23 @@ Landed so far:
     - the whole fingerprint is compared, not only `learned.md`;
     - the audit names `hangar`;
     - a worse rule or a recent revert pauses it.
-- **Next:** shadow checks without evals for medium-risk facets.
+- **Slice 15: a cheaper model tried beside the next real runs (shadow, without evals).**
+  - For an automation with too few evals for slice 7, each of its next real runs gets a **twin** on sonnet: an eval run with the same trigger, inputs, event, case and title, its case history cut at the real run's start.
+  - **It is offered only to an automation that acts through drafts alone,** judged on the resolved grants: baseline programs, no writable folder, no host, no Hangar-run tool, connectors at most read. A twin replays real input, so anything else could act twice.
+  - **Pairs are compared on Hangar's own observations:** counts and the action and targets of drafts, never the words. Sonnet is suggested only after 3 informative pairs came out the same and it cost 20% less. A difference is shown, never judged.
+  - **Records:** `model_trials` and `trial_pairs` (migration 24). One trial per automation, one twin in flight (compare-and-set), at most 6. A twin that trips ends the trial. A restart discards an in-flight twin.
+  - **Changed from the original design:**
+    - the candidate never acts (instead of real runs with drafts forced to approve);
+    - `trigger.schedule`, the other Medium facet, is left out, since a slower schedule has no "beside" run.
+  - **After a review:**
+    - faithful replay (history cut at the real run, the case kept, never closed by an eval run);
+    - like-for-like observations captured at ingest;
+    - informative pairs only;
+    - eligibility from the resolved grants, re-checked before every twin;
+    - a narrow fingerprint;
+    - the budget re-checked per twin, without an Inbox item;
+    - no twin beside evals.
+- **Next:** #14's per-facet slices are done; what remains is listed under the epic.
 
 ### Profile: the owner's named values (#17, done)
 

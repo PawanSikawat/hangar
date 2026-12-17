@@ -43,6 +43,7 @@ pub mod klinks;
 pub mod knowledge;
 pub mod kremote;
 pub mod modelcheck;
+pub mod modeltrial;
 pub mod notify;
 pub mod overview;
 pub mod overview_run;

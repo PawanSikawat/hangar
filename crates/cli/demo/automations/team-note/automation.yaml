@@ -6,6 +6,6 @@ inputs: [{ name: week }]
 steps:
   - { title: Pick the week's highlight }
   - { title: Write the note, instructions: Two sentences and the link. }
-executor: { type: claude, effort: low, max_budget_usd: 1 }
+executor: { type: claude, model: opus, effort: low, max_budget_usd: 1 }
 permissions: { default: never, team-note: approve }
 lifecycle: single

@@ -349,6 +349,32 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE proposals ADD COLUMN applied_by TEXT;
     "#,
+    // 24: a cheaper model tried beside the next real runs (#14 slice 15)
+    r#"
+    CREATE TABLE model_trials (
+        id            TEXT PRIMARY KEY,
+        automation_id TEXT NOT NULL,
+        model         TEXT NOT NULL,
+        print         TEXT NOT NULL,
+        status        TEXT NOT NULL,
+        reason        TEXT,
+        outcome       TEXT,
+        actor         TEXT NOT NULL,
+        started_at    TEXT NOT NULL,
+        ends_at       TEXT NOT NULL,
+        finished_at   TEXT
+    );
+    CREATE INDEX model_trials_automation ON model_trials (automation_id, started_at);
+    CREATE UNIQUE INDEX model_trials_running ON model_trials (automation_id) WHERE status = 'running';
+    CREATE TABLE trial_pairs (
+        trial_id  TEXT NOT NULL,
+        real_run  TEXT NOT NULL,
+        twin_run  TEXT,
+        state     TEXT NOT NULL,
+        at        TEXT NOT NULL,
+        PRIMARY KEY (trial_id, real_run)
+    );
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

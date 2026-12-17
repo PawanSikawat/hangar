@@ -487,3 +487,55 @@ async fn the_spend_ledger_reserves_under_caps_and_settles_every_call() {
     assert_eq!(s.remaining("2026-12", vec![]).await.expect("none"), None, "no cap, no limit");
     assert_eq!(s.spend_totals("2026-11", None).await.expect("other month").calls, 0);
 }
+
+#[tokio::test]
+async fn a_trial_runs_one_twin_at_a_time_and_never_more_than_it_may() {
+    use hangar_core::trial::{PairState, TRIAL_MAX_TWINS, Trial, TrialOutcome, TrialStatus};
+    let s = Store::in_memory().expect("store");
+    let now = Utc::now();
+    let t = Trial {
+        id: "t1".into(),
+        automation_id: "a".into(),
+        model: "sonnet".into(),
+        print: "p".into(),
+        status: TrialStatus::Running,
+        reason: None,
+        outcome: None,
+        actor: "me".into(),
+        started_at: now,
+        ends_at: now + Duration::days(14),
+        finished_at: None,
+    };
+    assert!(s.start_trial(t.clone()).await.expect("start"));
+    assert!(!s.start_trial(Trial { id: "t2".into(), ..t.clone() }).await.expect("start"), "one running trial per automation");
+    assert_eq!(s.latest_trial("a").await.expect("latest").map(|t| t.id), Some("t1".into()));
+    assert!(s.latest_trial("b").await.expect("latest").is_none());
+    // One pair in flight at a time.
+    assert!(s.claim_pair("t1", "r1", now).await.expect("claim"));
+    assert!(!s.claim_pair("t1", "r2", now).await.expect("claim"), "r1's twin is still in flight");
+    assert!(s.move_pair("t1", "r1", PairState::Claimed, PairState::Running, Some("w1")).await.expect("move"));
+    assert!(!s.move_pair("t1", "r1", PairState::Claimed, PairState::Running, None).await.expect("move"), "compare-and-set");
+    assert!(s.move_pair("t1", "r1", PairState::Running, PairState::Done, None).await.expect("move"));
+    // Discarded pairs do not count; the cap is on the rest.
+    for i in 2..=TRIAL_MAX_TWINS {
+        let r = format!("r{i}");
+        assert!(s.claim_pair("t1", &r, now + Duration::seconds(i as i64)).await.expect("claim"), "{r}");
+        assert!(s.move_pair("t1", &r, PairState::Claimed, PairState::Done, None).await.expect("move"));
+    }
+    assert!(!s.claim_pair("t1", "r-extra", now).await.expect("claim"), "at most {TRIAL_MAX_TWINS}");
+    let pairs = s.trial_pairs("t1").await.expect("pairs");
+    assert_eq!((pairs.len(), pairs[0].twin_run.as_deref()), (TRIAL_MAX_TWINS, Some("w1")));
+    // Ended once; a stopped trial takes no pair.
+    let out = TrialOutcome::TooFew { informative: 1 };
+    assert!(s.end_trial("t1", TrialStatus::Done, None, Some(out.clone())).await.expect("end"));
+    assert!(!s.end_trial("t1", TrialStatus::Stopped, Some("x".into()), None).await.expect("end"));
+    let got = s.get_trial("t1").await.expect("trial");
+    assert_eq!((got.status, got.outcome, got.finished_at.is_some()), (TrialStatus::Done, Some(out), true));
+    assert!(s.get_trial("nope").await.is_err());
+    assert!(s.start_trial(Trial { id: "t3".into(), started_at: now + Duration::seconds(60), ..t.clone() }).await.expect("a new one after"));
+    assert!(s.claim_pair("t3", "q1", now).await.expect("claim"));
+    assert_eq!(s.discard_unfinished_pairs().await.expect("discard"), 1);
+    assert!(s.claim_pair("t3", "q2", now).await.expect("claim"), "a discarded pair frees the slot");
+    assert!(s.end_trial("t3", TrialStatus::Stopped, Some("you stopped it".into()), None).await.expect("end"));
+    assert!(!s.claim_pair("t3", "q3", now).await.expect("claim"), "not after it ended");
+}

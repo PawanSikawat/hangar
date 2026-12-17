@@ -303,22 +303,29 @@ export async function renderInbox(host, params) {
     setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, `Use ${x.to} for ${x.name}`]);
     const pending = x.status === "pending";
     const evals = x.model_check?.evals || [];
+    // #14 slice 15: or from twins beside its real runs.
+    const trial = x.model_trial;
+    const side = (y) => (y ? html`${y.drafts.length ? y.drafts.join(", ") : "no drafts"}<div class="sub2">${y.findings} finding${y.findings === 1 ? "" : "s"}${y.cost_usd != null ? ` · $${y.cost_usd.toFixed(2)}` : ""}</div>` : html`<span class="muted">not counted</span>`);
     const arm = (a) => (a ? html`${a.passed ? html`<span class="ok">passed</span>` : html`<span class="bad">failed</span>`}${a.cost_usd != null ? ` · $${a.cost_usd.toFixed(2)}` : ""}<div class="sub2">${a.resolved || ""}</div>` : html`<span class="muted">not run</span>`);
     detail.innerHTML = v(html`
-      ${dhead(html`${pill(pending ? "suggested setting" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : "")}<span class="muted">from its evals · medium risk</span>`,
+      ${dhead(html`${pill(pending ? "suggested setting" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : "")}<span class="muted">${trial ? "from twins beside its runs" : "from its evals"} · medium risk</span>`,
         pending ? html`${btn("Keep as is", { icon: "x", data: { keep: "1" }, kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", data: { change: "1" }, kbd: "a" })}` : "",
         { href: hashFor("#/inbox", p.query), label: "Inbox" })}
-      ${head(`Use ${x.to} for ${x.name}`, [lnk(x.automation_id, `#/automations/${x.automation_id}`), `no difference found in ${x.runs} checks`, html`checked ${ago(x.created_at, " ago")}, at your request`])}
+      ${head(`Use ${x.to} for ${x.name}`, [lnk(x.automation_id, `#/automations/${x.automation_id}`), trial ? `no difference found in ${x.runs} pairs` : `no difference found in ${x.runs} checks`, html`${trial ? "tried" : "checked"} ${ago(x.created_at, " ago")}, at your request`])}
       ${x.status === "applied" ? alert(`Changed: it now uses ${x.to}.`, html`Undo it from ${lnk("the automation's Learning card", `#/automations/${x.automation_id}`)} while the file still says ${x.to}.`, "ok") : ""}
       ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
       ${x.status === "dismissed" ? alert("Kept as is.", `Hangar will not offer ${x.to} for ${x.name} again.`) : ""}
       ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${x.file}</span>`,
         body: html`<div class="pad"><div class="mono ev-diff"><div class="del">&minus; model: ${x.from}</div><div class="add">+ model: ${x.to}</div></div></div>`,
         note: html`Only <span class="mono">model</span> inside <span class="mono">executor:</span> changes; effort and the cap stay.` })}
+      ${trial ? html`${alert("Why:", `After ${x.runs} of its real runs on ${x.from}, the same input ran on ${x.to} as an eval run. Each pair drafted to the same actions and targets and found as much, and ${x.to} cost about $${(x.cost_usd || 0).toFixed(2)} less a run (an estimate).`)}
+      ${alert("What a trial cannot see:", `The words: Hangar compared counts and targets, not what the drafts say. Read a pair side by side before you change. ${x.to} is an alias: it follows Anthropic's current model of that name. After a change the Learning card compares your approvals before and after.`, "warn")}
+      ${card({ icon: "flask", title: "The pairs", tag: trial.pairs.length, body: tbl(["Real run", x.from, `Twin on ${x.to}`], trial.pairs.map((q) => [html`${lnk(q.title || "a run", `#/runs/${q.real_run}`)}<div class="sub2">${q.verdict ? q.verdict.replace("_", " ") : "not counted"}</div>`, side(q.real), html`${q.twin_run ? html`<div>${lnk("twin", `#/runs/${q.twin_run}`)}</div>` : ""}${side(q.twin)}`])),
+        note: "Hangar's own observations decide, never what a run says. A pair where neither run drafted or found anything is not evidence." })}` : html`
       ${alert("Why:", `Each eval ran on ${x.from} and on ${x.to}. On the ${x.runs} that pass on ${x.from}, ${x.to} passed too, at about $${(x.cost_usd || 0).toFixed(2)} less a run (an estimate).`)}
       ${alert("What evals cannot see:", `Only what they check: tone, and kinds of input they do not include, are not covered. ${x.to} is an alias: it follows Anthropic's current model of that name. After a change the Learning card compares your approvals before and after; that takes weeks to mean much.`, "warn")}
       ${card({ icon: "flask", title: "The evals", tag: evals.length, body: evals.length ? tbl(["Eval", x.from, x.to], evals.map((e) => [html`<b>${e.name}</b><div class="sub2">${e.checks.slice(0, 3).join(" · ")}</div>`, arm(e.control), arm(e.candidate)])) : html`<div class="empty-line">The check is no longer kept.</div>`,
-        note: "Hangar's own checks decide, never what a run says. An eval that fails on the current model too, or a run stopped by a limit, is not evidence." })}`);
+        note: "Hangar's own checks decide, never what a run says. An eval that fails on the current model too, or a run stopped by a limit, is not evidence." })}`}`);
     if (!pending) return;
     detail.querySelector("[data-change]").onclick = async () => { if (await changeSetting(x)) next(x.id); };
     detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };

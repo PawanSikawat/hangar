@@ -164,6 +164,10 @@ pub struct RunContext {
     /// What it was granted and used, recorded when it ended (#14 slice 11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::cap_tune::Usage>,
+    /// A twin of a real run (#14 slice 15): its case history stops before
+    /// this, the real run's start, so it never sees the run it shadows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_before: Option<DateTime<Utc>>,
 }
 
 /// What Hangar did with one event from an event source.

@@ -184,6 +184,16 @@ pub async fn check_model(State(e): State<Engine>, Path(id): Path<String>) -> Api
     Ok(Json(e.check_model(&id, "me").await?))
 }
 
+/// Try sonnet beside the next real runs (#14 slice 15), on the owner's click.
+pub async fn start_trial(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_core::trial::Trial> {
+    Ok(Json(e.start_trial(&id, "me").await?))
+}
+
+/// Stop the running trial.
+pub async fn stop_trial(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_core::trial::Trial> {
+    Ok(Json(e.stop_trial(&id, "me").await?))
+}
+
 /// Steps you keep re-running (#14 slice 12), with your notes.
 pub async fn steps(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Vec<hangar_engine::steps::StepHint>> {
     Ok(Json(e.step_hints(&id).await?))

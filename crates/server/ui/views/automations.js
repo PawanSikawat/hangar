@@ -160,8 +160,57 @@ function armCell(a) {
   if (!a) return html`<span class="muted">not run</span>`;
   return html`${a.passed ? html`<span class="ok">passed</span>` : html`<span class="bad">failed</span>`}${a.cost_usd != null ? ` · $${a.cost_usd.toFixed(2)}` : ""}${a.finished ? "" : html` · <span class="warn">stopped</span>`}<div class="sub2">${a.resolved || ""}</div>`;
 }
+/** #14 slice 15: sonnet tried beside the next real runs, for an automation with too few evals. */
+const FROM_MODEL = "opus";
+const PAIR = { same: ["same", "ok"], different: ["different", "warn"], not_informative: ["not informative: neither drafted or found anything", "muted"] };
+function trialSide(x) {
+  if (!x) return html`<span class="muted">waiting</span>`;
+  const d = x.drafts.length ? `${x.drafts.length} draft${x.drafts.length === 1 ? "" : "s"}: ${x.drafts.join(", ")}` : "no drafts";
+  return html`${d}<div class="sub2">${x.findings ? `${x.findings} finding${x.findings === 1 ? "" : "s"}` : "no findings"}${x.required_items ? ` · ${x.required_items} required item${x.required_items === 1 ? "" : "s"}` : ""}${x.cost_usd != null ? ` · $${x.cost_usd.toFixed(2)}` : ""}</div>`;
+}
+const TRIAL_OUTCOME = {
+  suggest: (o) => html`<b>No difference found in ${o.informative} pairs</b> (counts and targets compared, not the words). Sonnet cost ${o.percent}% less on them: about $${o.saving_per_run.toFixed(2)} a run. Decide in the Inbox.`,
+  different: (o) => alert(`Different on ${o.runs.length} of the pairs.`, "The world may have changed between a run and its twin, so Hangar does not call it worse: open both runs to compare. Nothing is suggested.", "warn"),
+  not_cheaper: (o) => html`No difference found, but sonnet was only ${o.percent}% cheaper: nothing is suggested.`,
+  too_few: (o) => html`Only ${o.informative} of its runs drafted or found anything with the same result, too few to tell. Nothing is suggested.`,
+  inconclusive: (o) => alert("Could not tell.", `${o.why}. Nothing changed; you can try again.`, "warn"),
+};
+function trialSection(m) {
+  const t = m.trial;
+  const running = t?.trial.status === "running";
+  const rows = (t?.pairs || []).map((p) => [
+    html`${lnk(p.title || "a run", `#/runs/${p.real_run}`)}<div class="sub2">${p.trigger || ""} · ${ago(p.at, " ago")}</div>`,
+    trialSide(p.real),
+    html`${p.twin_run ? html`<div>${lnk("twin", `#/runs/${p.twin_run}`)}</div>` : ""}${trialSide(p.twin)}`,
+    p.verdict ? html`<span class="${PAIR[p.verdict][1]}">${PAIR[p.verdict][0]}</span>` : p.state === "discarded" ? html`<span class="muted">not counted</span>` : html`<span class="muted">running…</span>`,
+  ]);
+  const table = rows.length ? tbl(["Real run", `On ${FROM_MODEL}`, `Twin on ${t.trial.model}`, ""], rows) : "";
+  const tripped = t?.trial.reason?.startsWith("sonnet followed");
+  const ended = t && !running ? (t.trial.status === "stopped"
+    ? alert(`The trial stopped: ${t.trial.reason}.`, tripped ? "The real run was not affected and the automation is not held." : "Nothing was suggested; you can try again.", tripped ? "bad" : "warn")
+    : t.trial.outcome ? TRIAL_OUTCOME[t.trial.outcome.kind](t.trial.outcome) : "") : "";
+  const o = m.trial_offer;
+  const offer = o ? html`<div class="pad"><div>This automation has too few evals that check more than the run's status for Hangar to check <b>${o.to}</b> with them. It can try ${o.to} <b>beside its next real runs</b>: after each run ends, the same input runs again on ${o.to} as an eval run, which sends nothing and makes no draft, item or case. Hangar compares what both produced, and suggests ${o.to} only after 3 pairs where something was drafted or found came out the same, and it cost at least 20% less.</div><div class="tune-btns" style="margin-top:10px">${btn(`Try ${o.to} beside its runs…`, { cls: "sm", icon: "flask", data: { trialstart: "1" } })}</div></div>` : "";
+  return html`${ended ? html`<div class="pad">${ended}</div>` : ""}${table}${running ? html`<div class="pad muted">Waiting for its next run. A real run is never changed; its twin runs after it ends. ${t.informative} of ${t.wanted} informative pairs so far.</div>` : ""}${offer}`;
+}
+async function startTrial(a, offer) {
+  const d = await dialog(`Try ${offer.to} beside ${a.name}'s runs?`, html`<div>After each of its next real runs, Hangar runs the same input on ${offer.to} as an eval run: <b>at most ${offer.twins} twins, about $${offer.bound_usd.toFixed(2)}</b> at its $${offer.cap_usd.toFixed(2)} per-run cap, counted against this month.</div><ul class="plain"><li>Its real runs stay on ${offer.from} and are never changed.</li><li>A twin sends nothing and makes no draft, item or case.</li><li>${offer.to} is suggested only after 3 informative pairs came out the same, and at least 20% cheaper.</li></ul>`,
+    html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Start", { kind: "primary", icon: "flask", data: { act: "yes" } })}`, { icon: "flask" });
+  if (d?.act !== "yes") return false;
+  try { await post(`/automations/${a.id}/model/trial`); toast(`Trying ${offer.to} beside its next runs`, "info"); return true; } catch (e) { toast(e.message, "bad"); return false; }
+}
+
 function modelCard(m) {
-  if (!m.offer && !m.why_not && !m.latest) return "";
+  if (!m.offer && !m.why_not && !m.latest && !m.trial_offer && !m.trial) return "";
+  if (!m.offer && (m.trial_offer || m.trial?.trial.status === "running" || (m.trial && !m.latest))) {
+    const running = m.trial?.trial.status === "running";
+    const why = !m.trial_offer && m.why_not && !running ? html`<div class="pad muted">Not offered again: ${m.why_not}.</div>` : "";
+    return card({ icon: "sparkle", title: "A cheaper model", id: "trial-card",
+      aside: running ? `trying ${m.trial.trial.model}: ${m.trial.informative} of ${m.trial.wanted} informative pairs` : "tried beside its runs, only when you ask",
+      right: running ? btn("Stop", { cls: "sm", icon: "x", data: { trialstop: "1" } }) : "",
+      body: html`${trialSection(m)}${why}`,
+      note: html`Twins are eval runs on its own grants, with connectors at read: offered only when it can act through drafts alone (no programs beyond the baseline, no writable folders, no hosts, no Hangar-run tools). At most ${m.trial?.max_twins || m.trial_offer?.twins || 6} twins, one at a time, for 14 days; a change to the automation stops it.` });
+  }
   const l = m.latest;
   const running = l && l.set.status === "running";
   const rows = l ? l.evals.map((e) => [html`<b>${e.name}</b><div class="sub2">${e.checks.slice(0, 3).join(" · ")}</div>`, armCell(e.control), html`${armCell(e.candidate)}${e.repeat ? html`<div class="sub2">repeat: ${e.repeat.passed ? "passed" : "failed"}</div>` : ""}`]) : [];
@@ -196,7 +245,7 @@ function settingsCard(l) {
     const what = rem ? `Remind about its cases ${x.to_words} instead of ${x.from_words}` : mod ? `Use ${x.to} instead of ${x.from}` : `Run it ${x.to_words} instead of ${x.from_words}`;
     const when = ago(x.decided_at || x.created_at, " ago");
     if (x.status === "pending") {
-      const why = rem ? `you said Too early on ${x.days} cases` : mod ? `no difference found in ${x.runs} of its evals · about $${(x.cost_usd || 0).toFixed(2)} less a run` : `${x.runs} scheduled runs on ${x.days} days found nothing${x.cost_usd != null ? ` · $${x.cost_usd.toFixed(2)}` : ""}`;
+      const why = rem ? `you said Too early on ${x.days} cases` : mod ? `no difference found in ${x.runs} ${x.evidence?.[0]?.startsWith("trial:") ? "pairs beside its runs" : "of its evals"} · about $${(x.cost_usd || 0).toFixed(2)} less a run` : `${x.runs} scheduled runs on ${x.days} days found nothing${x.cost_usd != null ? ` · $${x.cost_usd.toFixed(2)}` : ""}`;
       const lines = rem ? [["-", `stale_after_days: ${x.from}`], ["+", `stale_after_days: ${x.to}`]] : mod ? [["-", `model: ${x.from}`], ["+", `model: ${x.to}`]] : [["-", `cron: '${x.from}'`], ["+", `cron: '${x.to}'`]];
       return [pill("suggested", "info"), html`${lnk(what, `#/inbox/${x.id}`)}<div class="sub2">${why} · ${when}</div>${diff(lines)}`,
         html`<div class="tune-btns">${btn("Keep as is", { cls: "sm", data: { keep: x.id } })}${btn("Change…", { cls: "sm", kind: "primary", data: { change: x.id } })}</div>`];
@@ -591,6 +640,10 @@ export async function renderAutomations(host, params) {
           } catch (err) { toast(`Not dismissed: ${err.message}`, "bad"); showDetail(); }
         }));
         learnSlot.querySelector("[data-modelcheck]")?.addEventListener("click", async () => { if (await checkModel(a, m.offer)) showDetail(); });
+        learnSlot.querySelector("[data-trialstart]")?.addEventListener("click", async () => { if (await startTrial(a, m.trial_offer)) showDetail(); });
+        learnSlot.querySelector("[data-trialstop]")?.addEventListener("click", async () => {
+          try { await post(`/automations/${a.id}/model/trial/stop`); toast("Trial stopped", "info"); showDetail(); } catch (e) { toast(e.message, "bad"); }
+        });
         const byId = (id) => l.suggestions.find((x) => x.id === id);
         for (const [attr, act] of [["change", changeSetting], ["keep", keepSetting], ["undo", undoSetting]]) {
           learnSlot.querySelectorAll(`[data-${attr}]`).forEach((b) => (b.onclick = async () => { if (await act(byId(b.dataset[attr]))) showDetail(); }));

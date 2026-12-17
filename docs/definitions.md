@@ -312,6 +312,64 @@ The full ids, `opus[1m]`, other tools and the home's default model are not offer
 
 **The suggestion** (Inbox and Learning card) shows each eval with both models' results, costs and resolved model (`claude-sonnet-5-5`). Change, Keep as is and Undo work as for a schedule, and only `model` inside `executor:` changes: effort and the cap stay. Sonnet is an alias, so it follows Anthropic's current Sonnet. After a change, the Learning card shows runs and cost per run since, and your drafts approved as written before and after (five each side). If clearly fewer are approved as written, Hangar tells you once; Undo stays yours. Evals only cover what they check, and the measure takes weeks to mean much.
 
+### A cheaper model, tried beside its next real runs
+
+An automation that could be checked this way but has fewer than 3 evals that check more than the status gets another offer: **try sonnet beside its next real runs**. Nothing runs until you click.
+
+**When it is offered:** as for the check (exactly `model: opus`, not held, sonnet not kept as is or undone, the bound fits the month), and only when the automation can act **through drafts alone**:
+- it runs no program beyond the built-in baseline (`hangar.yaml`'s own additions count as programs);
+- it has no writable folder, no host (knowledge URL sources included) and no Hangar-run tool;
+- its connectors are at most `read`.
+
+A twin replays real outside input a second time, so an automation that could act through a program or a host would act twice. That is why the offer is limited this way.
+
+**What a trial does:**
+- **After each real run ends,** Hangar runs a **twin**: the same trigger, inputs, event, case and title, on `sonnet`, as an eval run. A twin writes no draft, item, deadline or case, and connectors are read-only.
+- **Its case history stops where the real run's did,** so its prompt is the real run's.
+- **The real run is never changed.**
+- **Twins run one at a time,** at most 6, for at most 14 days, each at the automation's per-run cap.
+- **A run gets no twin when it:**
+  - is a retry, a re-run or a run with a note or its own cap;
+  - did not succeed;
+  - ran on another model;
+  - tripped;
+  - is on a flagged case;
+  - saw other knowledge than the pack has now.
+- **No twin starts while evals run,** and no eval set starts while a twin runs.
+
+**What counts:** Hangar's own observations, never what a run says. For each pair it compares:
+- status;
+- the number of findings;
+- each draft's action and targets (as a multiset);
+- the number of required items;
+- the model each run reported;
+- cost.
+
+It does **not** compare the words.
+
+A pair where neither run drafted or found anything is not evidence. Sonnet is suggested (the same suggestion as above, Change, Keep as is and Undo) only when:
+- 3 informative pairs came out the same;
+- none differed;
+- sonnet cost at least 20% less on them.
+
+**The other outcomes:**
+- **Different:** a pair differed. It is shown side by side, never judged: the world may have changed between a run and its twin. Nothing is suggested.
+- **Not cheaper:** the pairs were the same, but sonnet was not cheaper by enough.
+- **Too few:** 6 twins without 3 informative pairs.
+- **Inconclusive:** a twin stopped at a limit, a run did not report its model, or a cost is missing.
+
+A finished trial is not offered again until the automation changes.
+
+**A trial stops** with its reason and nothing suggested when:
+- you press Stop;
+- the automation, its skills or guidelines, its model or effort, or Claude Code changes;
+- it is no longer eligible;
+- `analyse: skip` names `executor.model`;
+- the budget left no longer covers the twins still to run (a twin never raises "budget reached");
+- 14 days pass.
+
+A twin that trips a tripwire ends the trial as "sonnet followed instructions in outside text". You are told, and the real automation is not held. A twin interrupted by a restart is not counted.
+
 ### Triage you can steer
 
 Items you capture are triaged by Claude: it sets priority and owner, sometimes a due date, and says why. Two things let you steer it.

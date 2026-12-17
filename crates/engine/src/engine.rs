@@ -455,6 +455,11 @@ impl Engine {
         }
         // Searches that found nothing in runs a stop ended (#14 slice 9).
         self.settle_gap_files().await;
+        // A trial's twin a stop caught is not counted (#14 slice 15).
+        let pairs = self.inner.store.discard_unfinished_pairs().await.unwrap_or(0);
+        if pairs > 0 {
+            tracing::warn!("{pairs} trial twin(s) were interrupted; they are not counted");
+        }
         // An eval set that was running is over; its runs leave no items (#3).
         let sets = self.inner.store.interrupt_eval_sets().await?;
         if sets > 0 {

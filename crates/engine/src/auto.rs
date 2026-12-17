@@ -201,7 +201,7 @@ impl Engine {
         Ok(())
     }
 
-    fn automation_name(&self, automation_id: &str) -> String {
+    pub(crate) fn automation_name(&self, automation_id: &str) -> String {
         self.registry().automations.get(automation_id).map_or_else(|| automation_id.to_string(), |a| a.spec.name.clone())
     }
 

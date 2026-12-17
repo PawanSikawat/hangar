@@ -1064,6 +1064,44 @@ await step("inbox-suggestion-model", async () => {
   await go("#/agents");
 });
 
+// Sonnet beside the next real runs (#14 slice 15): the team note has no evals, and acts through drafts alone.
+await step("automations-trial-offer", async () => {
+  await go("#/automations/team-note");
+  await expect(() => b.eval("document.getElementById('trial-card')?.textContent.includes('beside its next real runs') && !!document.querySelector('[data-trialstart]')"), "the offer");
+  await b.eval("document.getElementById('trial-card').scrollIntoView()");
+  await shoot("automations-trial-offer");
+  await b.click("[data-trialstart]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('at most 6 twins')");
+  await shoot("automations-trial-confirm");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(async () => (await api("GET", "/automations/team-note/model")).trial?.trial.status === "running", "a trial is running");
+});
+await step("automations-trial-suggest", async () => {
+  for (let i = 0; i < 3; i++) {
+    const r = await api("POST", "/automations/team-note/runs", { inputs: { week: `5${i}` } });
+    for (let j = 0; j < 300; j++) {
+      const t = (await api("GET", "/automations/team-note/model")).trial;
+      if (t && (t.trial.status !== "running" || t.pairs.filter((p) => p.state === "done").length > i)) break;
+      await sleep(200);
+    }
+    if (!r?.id) throw new Error("the run did not start");
+  }
+  const t = (await api("GET", "/automations/team-note/model")).trial;
+  if (t.trial.outcome?.kind !== "suggest") throw new Error(`expected a suggestion: ${JSON.stringify(t.trial).slice(0, 300)}`);
+  await go("#/automations/team-note");
+  await expect(() => b.eval("document.getElementById('trial-card')?.textContent.includes('No difference found in 3 pairs')"), "three pairs, the same, cheaper");
+  await b.eval("document.getElementById('trial-card').scrollIntoView()");
+  await shoot("automations-trial-suggest");
+  await go(`#/runs/${t.pairs[0].twin_run}`);
+  await expect(() => b.eval("document.body.textContent.includes('A twin on sonnet: nothing it proposed was acted on.')"), "a twin's run page");
+  await shoot("runs-twin");
+  const sid = (await api("GET", "/suggestions?status=pending")).find((x) => x.automation_id === "team-note" && x.facet === "executor.model")?.id;
+  await go(`#/inbox/${sid}`);
+  await expect(() => b.eval("document.body.textContent.includes('from twins beside its runs') && document.body.textContent.includes('What a trial cannot see')"), "the suggestion, from the pairs");
+  await shoot("inbox-suggestion-model-trial");
+  await api("POST", `/suggestions/${sid}/dismiss`, {});
+});
+
 // Knowledge gaps (#14 slice 9): the vote's search the demo packs cannot answer.
 await step("automations-gaps-none", async () => {
   await go("#/automations/release-vote");

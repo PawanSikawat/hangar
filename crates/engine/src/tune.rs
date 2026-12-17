@@ -566,6 +566,13 @@ impl Engine {
                 Err(e) => return Some(format!("it could not be checked again ({e})")),
             }
             let Some(set_id) = s.evidence.first() else { return Some("its check is no longer kept".into()) };
+            // A trial beside its real runs (#14 slice 15): judged against its narrow print.
+            if let Some(trial) = set_id.strip_prefix(hangar_core::trial::TRIAL_PREFIX) {
+                return match (self.inner.store.get_trial(trial).await, self.trial_print(&s.automation_id).await) {
+                    (Ok(t), Ok(now)) => (t.print != now).then(|| "the automation changed since the trial".into()),
+                    _ => Some("its trial is no longer kept".into()),
+                };
+            }
             let (set, now) = match (self.inner.store.get_eval_set(set_id).await, self.model_print(&s.automation_id).await) {
                 (Ok(set), Ok(now)) => (set, now),
                 _ => return Some("its check is no longer kept".into()),

@@ -139,6 +139,14 @@ Slice 14, a rule applied after its evals pass (`hangar_engine::auto`):
 - At the end of `run_check_set`, `auto_finish` judges the set with `hangar_core::eval::auto_apply_refusal`, then compares the fingerprint, `learned.md`, the hold, the opt-in and `auto_paused`.
 - It accepts through `Store::start_applying_checked` (compare-and-set on the rule as checked, `applied_by = 'hangar'`, migration 23) and `write_accepted`, the owner's accept path, with actor `hangar`. Otherwise it audits `proposal.auto_held`.
 
+Slice 15, a cheaper model tried beside the next real runs (`hangar_engine::modeltrial`, `hangar_core::trial`):
+- `start_trial` (the owner's click) needs `trial_eligible`, which reads the resolved `confinement::grants`, and slice 7's `model_gates`. It stores a `Trial` (migration 24) with `trial_print`, a narrow fingerprint (the automation's files, linked skills and guidelines, tool, model, effort and versions).
+- `ingest` records a real run's observations (`note_eval`) while its automation has a running trial.
+- `finish` calls `after_real_run`. That checks the trial is still valid and the run counts, claims a pair (`Store::claim_pair`, one in flight, at most 6), and spawns the twin.
+- The twin goes through `start_run_in` with the real run's trigger, inputs, event, case and title, `model: sonnet`, `RunContext.history_before` and `eval: trial:<id>`. A twin over a cap never raises `budget_reached`.
+- `judge_trial` compares `Side`s (counts and draft targets) and ends the trial. A clean result stores slice 7's suggestion with evidence `trial:<id>`, and `tune.rs`'s stale check reads it against `trial_print`.
+- `recover` discards pairs a stop caught. `start_eval_set` refuses while a twin is in flight.
+
 Slice 7 adds `executor.model` (`hangar_engine::modelcheck`). An owner-started eval set with `candidate_model` (migration 20) is never the latest set, the baseline or the on-change set. Each eval runs its control and candidate arms in alternating order, the candidate with `StartRun.model = "sonnet"`. `hangar_core::eval::judge_model` decides from Hangar's checks, `Run.stop` and costs, and a clean result stores a suggestion before the set is marked done. Apply and undo rewrite `model` inside `executor:`. `model_measure` and `check_model_measures` measure afterwards.
 
 Slice 6 adds the facet `lifecycle.stale_after_days`. Its only evidence is `reminder_feedback` (migration 19): one row per owner "Too early" click on a case reminder, written by `Store::record_too_early` in the same transaction that drops the item (compare-and-set on its status). `hangar_core::tune::judge_too_early` needs three distinct cases at the value now in the file, none flagged, and the engine skips held automations. The same suggestion, apply and undo path writes `stale_after_days` inside `lifecycle:`.

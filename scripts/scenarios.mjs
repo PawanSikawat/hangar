@@ -795,6 +795,32 @@ await scenario(26, "analyse: auto: low: Hangar checks its own step rule with the
   }
 });
 
+await scenario(27, "Sonnet beside the next real runs: twins that act on nothing, compared on counts and targets, suggested only on three informative pairs", async () => {
+  const s = demo;
+  const before = (await s.get("/drafts?limit=500")).length;
+  const m = await s.get("/automations/team-note/model");
+  check(m.trial_offer?.twins === 6 && !m.offer, "no evals: a trial is offered instead of a check", JSON.stringify(m).slice(0, 300));
+  check((await s.api("POST", "/automations/release-vote/model/trial")).status === 409, "refused for an automation with programs and connectors that write");
+  const t = await s.api("POST", "/automations/team-note/model/trial");
+  check(t.status === 200 && t.json?.status === "running", "started on your click", JSON.stringify(t.json));
+  check((await s.api("POST", "/automations/team-note/model/trial")).status === 409, "one at a time");
+  for (let i = 0; i < 3; i++) {
+    await s.api("POST", "/automations/team-note/runs", { inputs: { week: `6${i}` } });
+    await s.until(async () => { const v = (await s.get("/automations/team-note/model")).trial; return (v.trial.status !== "running" || v.pairs.filter((p) => p.state === "done").length > i) && v; }, 60000, `pair ${i + 1}`);
+  }
+  const v = (await s.get("/automations/team-note/model")).trial;
+  check(v.trial.status === "done" && v.trial.outcome?.kind === "suggest" && v.trial.outcome.percent === 40, "three pairs the same, sonnet 40% cheaper: suggested", JSON.stringify(v.trial));
+  check(v.pairs.every((p) => p.real?.drafts?.[0] === "team-note → #team" && p.verdict === "same"), "each pair: the same action and target", JSON.stringify(v.pairs.map((p) => [p.real?.drafts, p.twin?.drafts])));
+  const twin = await s.get(`/runs/${v.pairs[0].twin_run}`);
+  check(twin.eval === `trial:${v.trial.id}` && twin.model === "sonnet", "the twin is an eval run on sonnet", JSON.stringify({ eval: twin.eval, model: twin.model }));
+  check((await s.get("/drafts?limit=500")).length === before + 3, "only the three real runs' drafts reached the Inbox");
+  const sug = (await s.get("/suggestions?status=pending")).find((x) => x.automation_id === "team-note" && x.facet === "executor.model");
+  check(sug?.evidence?.[0] === `trial:${v.trial.id}`, "slice 7's suggestion, with the trial as evidence", JSON.stringify(sug));
+  const d = await s.get(`/suggestions/${sug.id}`);
+  check(d.model_trial?.pairs?.length === 3 && !d.model_check, "its detail shows the pairs");
+  check((await s.api("POST", `/suggestions/${sug.id}/dismiss`, {})).status === 200, "kept as is");
+});
+
 if (demo) await demo.kill();
 
 await scenario(9, "Crash in the undo window: nothing is sent, the draft comes back", async () => {

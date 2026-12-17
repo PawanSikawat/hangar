@@ -209,10 +209,10 @@ async fn worse_flaky_dear_or_unfinished_means_keep_opus() {
 
 #[tokio::test]
 async fn only_an_exact_opus_with_real_evals_is_offered() {
-    // Two evals only.
+    // Two evals only: no check, but a trial beside its real runs (#14 slice 15).
     let h = harness(VOTE, &["one", "two"]);
     let v = h.e.model_view("vote").await.expect("view");
-    assert!(v.offer.is_none() && v.why_not.as_deref().is_some_and(|w| w.contains("at least 3 evals")), "{:?}", v.why_not);
+    assert!(v.offer.is_none() && v.why_not.is_none() && v.trial_offer.as_ref().is_some_and(|t| t.twins == 6), "{:?}", v.why_not);
     // Evals that only check the status do not count.
     let h = harness(VOTE, &["one", "two"]);
     write(

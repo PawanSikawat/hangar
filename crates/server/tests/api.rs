@@ -1088,12 +1088,40 @@ async fn the_model_check_through_the_api() {
     let v = a.get("/api/automations/vote/model").await;
     assert_eq!((v["offer"].clone(), v["why_not"].clone(), v["latest"].clone()), (Value::Null, Value::Null, Value::Null), "{v}");
     assert_eq!(a.send("POST", "/api/automations/vote/model/check", None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
-    // On opus with too few evals: why not, and the check refused as a conflict.
+    assert_eq!(a.send("POST", "/api/automations/vote/model/trial", None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // On opus with too few evals: the check is refused, and a trial beside its runs offered (#14 slice 15).
     write(a._home.path(), "automations/vote/automation.yaml", "name: Vote\nexecutor: { type: claude, model: opus }\n");
     a.engine.reload();
     let v = a.get("/api/automations/vote/model").await;
-    assert!(v["why_not"].as_str().is_some_and(|w| w.contains("at least 3 evals")), "{v}");
+    assert_eq!((v["why_not"].clone(), v["trial_offer"]["twins"].as_u64()), (Value::Null, Some(6)), "{v}");
     assert_eq!(a.send("POST", "/api/automations/vote/model/check", None).await.0, StatusCode::CONFLICT);
+    let (s, t) = a.send("POST", "/api/automations/vote/model/trial", None).await;
+    assert_eq!((s, t["status"].as_str()), (StatusCode::OK, Some("running")), "{t}");
+    assert_eq!(a.send("POST", "/api/automations/vote/model/trial", None).await.0, StatusCode::CONFLICT);
+    let v = a.get("/api/automations/vote/model").await;
+    assert_eq!((v["trial"]["trial"]["status"].as_str(), v["trial_offer"].clone()), (Some("running"), Value::Null), "{v}");
+    let (s, t) = a.send("POST", "/api/automations/vote/model/trial/stop", None).await;
+    assert_eq!((s, t["reason"].as_str()), (StatusCode::OK, Some("you stopped it")));
+    assert_eq!(a.send("POST", "/api/automations/vote/model/trial/stop", None).await.0, StatusCode::CONFLICT);
+    // A suggestion from a trial shows its pairs, not a check.
+    let s = hangar_core::tune::Suggestion {
+        id: "s-trial".into(),
+        automation_id: "vote".into(),
+        facet: "executor.model".into(),
+        from: "opus".into(),
+        to: "sonnet".into(),
+        runs: 3,
+        evidence: vec![format!("trial:{}", t["id"].as_str().expect("id"))],
+        days: 0,
+        cost_usd: Some(0.2),
+        status: hangar_core::tune::SuggestionStatus::Pending,
+        reason: None,
+        created_at: chrono::Utc::now(),
+        decided_at: None,
+    };
+    a.engine.store().add_suggestion(s).await.expect("saved");
+    let d = a.get("/api/suggestions/s-trial").await;
+    assert_eq!((d["model_trial"]["trial"]["id"].clone(), d["model_check"].clone()), (t["id"].clone(), Value::Null), "{d}");
     assert_eq!(a.send("GET", "/api/automations/nope/model", None).await.0, StatusCode::NOT_FOUND);
 }
 
