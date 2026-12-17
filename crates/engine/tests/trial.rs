@@ -293,8 +293,8 @@ async fn a_twin_holds_off_evals_and_a_restart_discards_it() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(matches!(h.e.start_evals("note", &[], "me").await, Err(EngineError::Conflict(_))), "an eval set waits for the twin");
-    // A restart now: the pair is not counted.
-    assert_eq!(h.e.store().discard_unfinished_pairs().await.expect("discarded"), 1);
+    // A restart now (recovery at startup): the pair is not counted.
+    h.e.recover().await.expect("recovered");
     assert_eq!(h.e.store().trial_pairs(&t.id).await.expect("pairs")[0].state, PairState::Discarded);
 }
 
