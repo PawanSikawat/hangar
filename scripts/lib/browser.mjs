@@ -113,7 +113,8 @@ export async function launch({ width = 1440, height = 1000, chrome = CHROME } = 
     async close() {
       ws.close();
       if (exited === null) await new Promise((done) => { proc.once("exit", done); proc.kill(); });
-      rmSync(profile, { recursive: true, force: true });
+      // Chrome's helpers may still be writing for a moment: retry, and never fail the run over it.
+      try { rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* left in the temp folder */ }
     },
   };
   await b.size(width, height);
