@@ -130,8 +130,8 @@ function suggestionDetail({ status = "pending" } = {}) {
     ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${SUGGESTION.file}</span>`,
       body: html`<div class="pad"><div class="mono ev-diff"><div class="del">− cron: '*/30 * * * *'</div><div class="add">+ cron: '0 * * * *'</div></div></div>`,
       note: html`Only <span class="mono">cron</span> inside <span class="mono">trigger:</span> changes, when you click Change. Each step on Hangar's ladder runs it less often; it never suggests running more.` })}
-    ${alert("Why:", "Its last 12 scheduled runs, over 6 days, succeeded and found nothing: no finding, item or draft. They cost $0.84 together. It found something 9 days ago, so finding nothing is not its normal output.")}
-    ${alert("Expected:", "About 24 runs a day instead of 48. A new failure on main is noticed within the hour instead of within 30 minutes.")}
+    ${alert("Why:", "Its last 12 scheduled runs, over 6 days, succeeded and found nothing: no finding, item or draft. They cost $0.84 together. It found something before, so finding nothing is not its normal output.")}
+    ${alert("Expected:", "About 24 runs a day instead of 48: hourly instead of every 30 minutes.")}
     ${card({ icon: "runs", title: "The runs", tag: 12, body: tbl(["When", "Run", "Found", "Cost"], [...EMPTY_RUNS.map(([w, c]) => [w, lnk("Lumen CI watch", "#"), html`<span class="muted">nothing</span>`, c]), ["", html`<span class="muted">and 7 more</span>`, "", ""]]),
       note: "Counted: runs the schedule started in the last 14 days. Never evals or re-runs; any failed, blocked or tripped run means no suggestion." })}`;
 }

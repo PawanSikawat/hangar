@@ -305,7 +305,7 @@ function settingsCard(mode = "pending") {
 }
 
 export function tuneConfirm() {
-  dialog("Run Lumen CI watch hourly?", html`<div>Hangar changes one line in <span class="mono">automations/lumen-ci/automation.yaml</span>:</div>${diff([["-", "  cron: '*/30 * * * *'"], ["+", "  cron: '0 * * * *'"]])}<div class="muted">The next run is at the next full hour. A failure on main is then noticed within an hour instead of 30 minutes. Undo it from the automation's Learning card.</div>`, dialogActions("Change", { icon: "check" }), { icon: "clock" });
+  dialog("Run Lumen CI watch hourly?", html`<div>Hangar changes one line in <span class="mono">automations/lumen-ci/automation.yaml</span>:</div>${diff([["-", "  cron: '*/30 * * * *'"], ["+", "  cron: '0 * * * *'"]])}<div class="muted">About 24 runs a day instead of 48. Undo it from the automation's Learning card.</div>`, dialogActions("Change", { icon: "check" }), { icon: "clock" });
 }
 
 function ciDetail(opts = {}) {

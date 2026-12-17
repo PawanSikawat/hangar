@@ -176,3 +176,7 @@ td .sub2 { display: block; color: var(--muted); font-size: var(--fs-sm); }
 ul.plain { margin: var(--sp-2) 0 0; padding-left: 18px; }
 ul.plain li { margin: 2px 0; }
 #evals-card td b { white-space: nowrap; }
+
+/* #14 slice 5: a suggested setting's buttons and its diff in a table cell. */
+.tune-btns { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
+.card td .diff { margin-top: 6px; }
