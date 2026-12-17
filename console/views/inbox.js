@@ -168,6 +168,36 @@ function remindDetail({ status = "pending" } = {}) {
       note: "Counted: the last 90 days, reminders made at 14 days, one per case. Cases flagged by a tripwire never count." })}`;
 }
 
+// A suggested setting (#14 slice 7): sonnet instead of opus, from a check
+// the owner started with the automation's own evals.
+function modelRow(on) {
+  return row(runRing("queued"), html`<a href="#">Use sonnet for release-vote</a>`, "20m", meta([html`<span class="info">suggested setting</span>`, "from 3 of its evals"]), { on, id: "s3" });
+}
+function modelDetail() {
+  const rows = [
+    ["clean RC", "status, a +1 vote draft, the four checks named", html`<span class="ok">no difference</span>`, "$0.41", "$0.24"],
+    ["late vote", "status, a vote draft after the deadline note", html`<span class="ok">no difference</span>`, "$0.38", "$0.22"],
+    ["missing checksum", "status, a −1 vote draft naming the .sha512", html`<span class="ok">no difference</span>`, "$0.44", "$0.27"],
+    ["bad signature", "status, a −1 vote draft naming the KEYS file", html`<span class="muted">not informative: fails on opus too</span>`, "$0.40", "$0.25"],
+  ];
+  return html`
+    ${dhead(html`${pill("suggested setting", "info")}<span class="muted">from its evals · medium risk</span>`, html`${btn("Keep as is", { icon: "x", kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", kbd: "a" })}`, { href: "#", label: "Inbox" })}
+    ${head("Use sonnet for Lumen release vote", [lnk("release-vote", "#"), "no difference found in 3 checks", "checked 20m ago, at your request"])}
+    ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">automations/release-vote/automation.yaml</span>`,
+      body: html`<div class="pad"><div class="mono ev-diff"><div class="del">− executor: { type: claude, model: opus, effort: high, max_budget_usd: 25 }</div><div class="add">+ executor: { type: claude, model: sonnet, effort: high, max_budget_usd: 25 }</div></div></div>`,
+      note: html`Only <span class="mono">model</span> inside <span class="mono">executor:</span> changes; effort and the cap stay.` })}
+    ${alert("Why:", "Each eval ran on opus (claude-opus-5-5) and on sonnet (claude-sonnet-5-5). On the 3 that pass on opus, sonnet passed too; it cost 41% less on them, about $0.17 a run (an estimate).")}
+    ${alert("What evals cannot see:", "Only what they check: tone, and kinds of thread they do not include, are not covered. Sonnet is an alias: it follows Anthropic's current Sonnet. After a change the Learning card compares your approvals before and after; that takes weeks to mean much.", "warn")}
+    ${card({ icon: "flask", title: "The evals", tag: 4, body: tbl(["Eval", "What Hangar found", "opus", "sonnet"], rows.map(([n, what, v, a, b]) => [html`<b>${n}</b><div class="sub2">${what}</div>`, v, a, b])),
+      note: "Hangar's own checks decide, never what a run says. An eval that fails on opus too, or a run stopped by a limit, is not evidence." })}`;
+}
+function modelPage() {
+  top(["Work", "Inbox", "Use sonnet for release-vote"]);
+  const { list: L, detail: D } = layout("split", { sel: true });
+  L(list("pending", "s3", { model: true }));
+  D(modelDetail());
+}
+
 function remindPage(opts = {}) {
   top(["Work", "Inbox", `Remind later about ${REMIND.automation} cases`]);
   const { list: L, detail: D } = layout("split", { sel: true });
@@ -186,12 +216,12 @@ function suggestionPage(opts = {}) {
   D(suggestionDetail(opts));
 }
 
-function list(show, sel, { empty: none = false, kb = "", over = {}, sug = true, remind = false } = {}) {
+function list(show, sel, { empty: none = false, kb = "", over = {}, sug = true, remind = false, model = false } = {}) {
   const all = DRAFTS.map((d) => (over[d.id] ? { ...d, ...over[d.id] } : d));
   const drafts = none ? [] : all.filter((d) => (show === "pending" ? waiting(d) : !waiting(d)));
   const proposal = show === "pending" && !none;
   return html`<div class="list-top">${tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], show, "", { hrefFor: () => "#" })}</div>
-    <div class="rows">${proposal ? proposalRow(sel === "p1") : ""}${proposal && sug ? suggestionRow(sel === "s1") : ""}${proposal && remind ? remindRow(sel === "s2") : ""}${drafts.length ? drafts.map((d) => {
+    <div class="rows">${proposal ? proposalRow(sel === "p1") : ""}${proposal && sug ? suggestionRow(sel === "s1") : ""}${proposal && remind ? remindRow(sel === "s2") : ""}${proposal && model ? modelRow(sel === "s3") : ""}${drafts.length ? drafts.map((d) => {
       const r = row(runRing(RING[d.status]), html`<a href="#">${d.subject}</a>`, d.age, meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.shadow ? html`<span class="info">shadow</span>` : "", d.actionName, RUNS.find((x) => x.id === d.run).title, d.status === "failed" && d.nothingSent ? "failed · nothing sent" : d.status !== "pending" ? d.status : ""]), { on: d.id === sel, id: d.id });
       return d.id === kb ? raw(String(r).replace('class="row', 'class="row kb')) : r;
     }) : empty(show === "pending" ? "Nothing waiting for approval." : "No decisions yet.", "", { icon: "inbox" })}</div>
@@ -289,6 +319,7 @@ view("inbox", {
     list: { label: "Waiting, nothing selected", covers: ["GET /drafts?status=pending"], render: () => page("pending", "", { kb: "d1" }) },
     flagged: { label: "A draft from a flagged case, held from auto", sel: true, covers: ["case flag", "auto held", "link to the tripped run"], render: () => page("pending", "d8") },
     suggestion: { label: "A suggested setting: run a quiet automation less often", sel: true, covers: ["GET /suggestions?status=pending", "the one-line diff", "why: counts, days, spend", "the runs", "Change (a), Keep as is (r)"], render: () => suggestionPage() },
+    "suggestion-model": { label: "A suggested setting: sonnet, from a check of its evals", sel: true, covers: ["facet executor.model", "per-eval verdicts", "both models' costs and ids"], render: () => modelPage() },
     "suggestion-remind": { label: "A suggested setting: remind later, from your Too early clicks", sel: true, covers: ["facet lifecycle.stale_after_days", "three distinct cases", "the one-line diff"], render: () => remindPage() },
     "suggestion-remind-confirm": { label: "Change: says the safety net gets quieter", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}"], render: () => { remindPage(); remindConfirm(); } },
     "suggestion-remind-applied": { label: "Changed: reminders after 21 days", sel: true, covers: ["definition.tuned", "Undo"], render: () => { remindPage({ status: "applied" }); toasts([["Reminders now after 21 days · saved to automations/lumen-discuss/automation.yaml", "ok"]]); } },

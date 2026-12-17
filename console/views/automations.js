@@ -187,6 +187,7 @@ function voteDetail(opts = {}) {
       { href: "#", label: "Automations" })}
     ${head("Lumen release vote", facts, "Tests each [VOTE] release candidate on dev@lumen.example.org, drafts my vote and follows the thread until its [RESULT].")}
     ${tagLine([...AUTOMATIONS[0].tags, ...(opts.extraTag ? [opts.extraTag] : [])], { editing: opts.tagEdit ?? null, file: "automations/release-vote/automation.yaml" })}
+    ${opts.model ? modelCard(opts.model) : ""}
     ${opts.tune ? settingsCard(opts.tune) : ""}
     ${opts.profileMissing ? alert("This automation cannot run: a profile value is missing or wrong.", html`<div>steps[3]: <span class="mono">{{profile.signature}}</span> is not in profile.yaml <span class="muted">(automations/release-vote/automation.yaml)</span></div><div class="muted">Add it in ${lnk("Settings → Profile", "#")}, or change the definition.</div>`, "bad") : ""}
     ${opts.lastError ? alert("The trigger's last attempt failed.", "event source exited 1: lists.example.org answered 503. It will try again in 15 min.", "warn") : ""}
@@ -289,6 +290,32 @@ function digestDetail() {
     </div></div>`;
 }
 
+/** #14 slice 7: sonnet instead of opus, checked by the automation's own evals.
+ * `mode`: "offer", "checking", "result", "worse", "inconclusive", "applied". */
+const MODEL_EVALS = [
+  ["clean RC", "status, a +1 vote draft, the four checks named", "pass", "pass", "$0.41", "$0.24"],
+  ["late vote", "status, a vote draft after the deadline note", "pass", "pass", "$0.38", "$0.22"],
+  ["missing checksum", "status, a −1 vote draft naming the .sha512", "pass", "pass", "$0.44", "$0.27"],
+  ["bad signature", "status, a −1 vote draft naming the KEYS file", "fail", "fail", "$0.40", "$0.25"],
+];
+function modelCard(mode) {
+  const verdict = (o, s, i) => (o === "fail" ? html`<span class="muted">not informative: fails on opus too</span>` : mode === "worse" && i === 1 ? html`<span class="bad">worse: opus passes, sonnet fails (twice)</span>` : html`<span class="ok">no difference</span>`);
+  const evalRows = MODEL_EVALS.map(([n, what, o, s, co, cs], i) => [html`<b>${n}</b><div class="sub2">${what}</div>`, verdict(o, s, i), html`${co} <span class="muted">opus</span><div class="sub2">${cs} sonnet</div>`]);
+  const body = {
+    offer: html`<div class="pad"><div>Check whether <b>sonnet</b> does as well as <b>opus</b> on this automation's 4 evals. Hangar runs each eval on both, and suggests sonnet only if no eval that passes on opus fails on sonnet and it costs at least 20% less.</div><div class="tune-btns" style="margin-top:10px">${btn("Check sonnet…", { cls: "sm", icon: "flask" })}</div></div>`,
+    checking: tbl(["Eval", "So far", "Cost"], [[html`<b>clean RC</b>`, html`<span class="ok">no difference</span>`, "$0.41 · $0.24"], [html`<b>late vote</b>`, html`<span class="info">running on sonnet…</span>`, "$0.38"], [html`<b>missing checksum</b>`, html`<span class="muted">waiting</span>`, ""], [html`<b>bad signature</b>`, html`<span class="muted">waiting</span>`, ""]]),
+    result: html`${tbl(["Eval", "What Hangar found", "Cost"], evalRows)}<div class="pad"><b>No difference found in 3 checks</b> (one is not informative). Sonnet cost 41% less on them: about $0.17 a run.${diff([["-", "executor: { type: claude, model: opus, effort: high, max_budget_usd: 25 }"], ["+", "executor: { type: claude, model: sonnet, effort: high, max_budget_usd: 25 }"]])}<div class="tune-btns">${btn("Keep as is", { cls: "sm" })}${btn("Change…", { cls: "sm", kind: "primary" })}</div></div>`,
+    worse: html`${tbl(["Eval", "What Hangar found", "Cost"], evalRows)}<div class="pad">${alert("Keep opus.", "Sonnet failed late vote, which opus passes (and failed again on the repeat). Hangar will not offer sonnet again until this automation or its evals change.", "warn")}</div>`,
+    inconclusive: html`<div class="pad">${alert("Could not check.", "The sonnet run of missing checksum stopped at its $25.00 cap, so its cost and result are not evidence. Nothing changed; you can check again.", "warn")}</div>`,
+    applied: tbl(["Status", "Setting", ""], [[pill("applied", "ok"), html`Use sonnet instead of opus<div class="sub2">${pill("since", "")} 6 runs, $0.26 a run (was $0.42) · 5 of 6 drafts approved as written (was 5 of 6) · applied 4d ago · this takes weeks to mean much</div>`, btn("Undo", { cls: "sm", icon: "refresh" })]]),
+  }[mode];
+  return card({ icon: "sparkle", title: "Learning", aside: mode === "checking" ? "checking sonnet: 1 of 4 evals" : "a cheaper model, checked by its evals", id: "model-card", body,
+    note: html`Only <span class="mono">model</span> inside <span class="mono">executor:</span> changes, when you click Change. Sonnet is an alias: it follows Anthropic's current Sonnet (checked as claude-sonnet-5-5). Evals cover what they check: tone and kinds of input they do not include are not covered.` });
+}
+function modelConfirm() {
+  dialog("Check sonnet for Lumen release vote?", html`<div>Each of its 4 evals runs on opus and on sonnet, and a failing sonnet run once more: <b>at most 12 runs, up to $300.00</b> (its $25.00 per-run cap), counted against this month. Real eval runs cost far less; the cap is the bound.</div><ul class="plain"><li>Nothing is sent, and no draft, item or case is made.</li><li>Sonnet is suggested only if it is no worse on any eval that passes on opus, and at least 20% cheaper.</li></ul>`, dialogActions("Check", { icon: "flask" }), { icon: "flask" });
+}
+
 /** #14 slice 5: settings Hangar suggests from the automation's own runs.
  * `mode`: "pending", "applied", "none". */
 function settingsCard(mode = "pending") {
@@ -372,6 +399,13 @@ view("automations", {
     "tune-applied": { label: "Settings: an applied change, measured, with Undo", sel: true, tall: true, covers: ["definition.tuned", "since: runs and finds", "a dismissed value"], render: () => { page("lumen-ci", { tune: "applied" }); toasts([[html`Schedule changed to hourly · saved to automations/lumen-ci/automation.yaml`, "ok"]]); } },
     "tune-undo-edited": { label: "Undo refused: you edited the schedule since", sel: true, tall: true, covers: ["POST /suggestions/:id/undo → 409", "nothing changed"], render: () => { page("lumen-ci", { tune: "applied" }); toasts([["Not undone: automations/lumen-ci/automation.yaml no longer has cron '0 * * * *' (you changed it). Nothing was changed.", "bad"]]); } },
     "tune-remind": { label: "Settings: remind later, from your Too early clicks", sel: true, tall: true, covers: ["lifecycle.stale_after_days", "Keep as is, Change"], render: () => page("release-vote", { tune: "remind" }) },
+    "model-offer": { label: "A cheaper model: check sonnet with its evals", sel: true, tall: true, covers: ["exact model: opus", "at least 3 evals with real checks", "the offer"], render: () => page("release-vote", { model: "offer" }) },
+    "model-confirm": { label: "Check: the bound first", sel: true, tall: true, covers: ["evals × 3 × cap", "counted against the month"], render: () => { page("release-vote", { model: "offer" }); modelConfirm(); } },
+    "model-checking": { label: "Checking sonnet, eval by eval", sel: true, tall: true, covers: ["alternating order", "progress"], render: () => page("release-vote", { model: "checking" }) },
+    "model-result": { label: "No difference found: sonnet suggested", sel: true, tall: true, covers: ["informative evals only", "20% cheaper", "Change, Keep as is"], render: () => page("release-vote", { model: "result" }) },
+    "model-worse": { label: "Sonnet failed an eval opus passes: keep opus", sel: true, tall: true, covers: ["worse after a repeat", "not offered again at this fingerprint"], render: () => page("release-vote", { model: "worse" }) },
+    "model-inconclusive": { label: "Could not check: a run hit its cap", sel: true, tall: true, covers: ["no verdict from a stopped run"], render: () => page("release-vote", { model: "inconclusive" }) },
+    "model-applied": { label: "Changed to sonnet: measured since, with Undo", sel: true, tall: true, covers: ["by model", "model.worse"], render: () => page("release-vote", { model: "applied" }) },
     "tune-none": { label: "Settings: nothing to suggest", sel: true, tall: true, covers: ["why nothing is suggested"], render: () => page("lumen-ci", { tune: "none" }) },
     "profile-values": { label: "Profile values it uses", sel: true, covers: ["keys, values and where"], render: () => page("release-vote") },
     "profile-missing": { label: "A reference to a missing profile value blocks its runs", sel: true, covers: ["a definition problem", "where to add it"], render: () => page("release-vote", { profileMissing: true }) },
