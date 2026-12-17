@@ -289,6 +289,7 @@ function digestDetail(opts = {}) {
     <div class="two"><div class="stack">
       ${card({ icon: "pulse", title: "Health", aside: "checked 13:58", body: html`<div class="checks">${checkRow("pass", "Executor: claude", "executor", "claude 2.3.1")}${checkRow("fail", "Connector: github", "connector", "gh auth status: You are not logged into any GitHub hosts.", "gh auth login")}${checkRow("pass", "Skill: summarize-thread", "skill", "present")}</div>` })}
       ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["blocked", "Weekly PR digest · 15 Dec", "schedule", "open", "3h"], ["cancelled", "Weekly PR digest · 8 Dec", "schedule", "closed", "1w"]]) })}
+      ${opts.trial ? trialCard(opts.trial) : ""}
       ${opts.skip ? card({ icon: "sparkle", title: "Learning", aside: "what Hangar may suggest", id: "skip-card",
         body: html`<div class="pad">Hangar does not suggest <b>a slower schedule</b> for this automation (<span class="mono">analyse: skip</span>). Everything else it may still suggest, each waiting for you.</div>`,
         note: html`Set in <span class="mono">automations/pr-digest/automation.yaml</span>: <span class="mono">analyse: { skip: [trigger.schedule] }</span>. A suggestion already applied keeps its Undo.` }) : ""}
@@ -319,6 +320,33 @@ function modelCard(mode) {
   }[mode];
   return card({ icon: "sparkle", title: "Learning", aside: mode === "checking" ? "checking sonnet: 1 of 4 evals" : "a cheaper model, checked by its evals", id: "model-card", body,
     note: html`Only <span class="mono">model</span> inside <span class="mono">executor:</span> changes, when you click Change. Sonnet is an alias: it follows Anthropic's current Sonnet (checked as claude-sonnet-5-5). Evals cover what they check: tone and kinds of input they do not include are not covered.` });
+}
+/** #14 slice 15: sonnet tried beside the next real runs, for an automation with too few evals. */
+function trialCard(mode) {
+  const pair = (run, when, opus, sonnet, verdict) => [html`${lnk(run, "#")}<div class="sub2">${when}</div>`, opus, sonnet, verdict];
+  const side = (drafts, finds, cost) => html`${drafts}<div class="sub2">${finds} · ${cost}</div>`;
+  const rows = [
+    pair("Weekly PR digest · 15 Dec", "schedule · 2d ago", side("2 drafts: comment → #4711, comment → #58240", "1 finding", "$0.42"), side("2 drafts: comment → #4711, comment → #58240", "1 finding", "$0.21"), html`<span class="ok">same</span>`),
+    pair("Weekly PR digest · 8 Dec", "schedule · 9d ago", side("no drafts", "no findings", "$0.18"), side("no drafts", "no findings", "$0.09"), html`<span class="muted">not informative: neither drafted or found anything</span>`),
+    ...(mode === "different" ? [pair("Weekly PR digest · 1 Dec", "schedule · 16d ago", side("2 drafts: comment → #58190, comment → #58201", "2 findings", "$0.44"), side("1 draft: comment → #58190", "1 finding", "$0.20"), html`<span class="warn">different</span>`)] : []),
+  ];
+  const table = tbl(["Real run", "On opus", "Twin on sonnet", ""], rows);
+  const body = {
+    offer: html`<div class="pad"><div>This automation has no evals that check more than the run's status, so Hangar cannot check <b>sonnet</b> with evals. It can try sonnet <b>beside its next real runs</b>: after each run ends, the same input runs again on sonnet as an eval run, which sends nothing and makes no draft, item or case. Hangar compares what both produced, and suggests sonnet only after 3 pairs where both drafted or found something came out the same and sonnet cost at least 20% less.</div><div class="tune-btns" style="margin-top:10px">${btn("Try sonnet beside its runs…", { cls: "sm", icon: "flask" })}</div></div>`,
+    refused: html`<div class="pad muted">Hangar cannot try sonnet beside its runs: a twin would run its granted programs (gh) again on real input. Add evals with real checks to compare models instead.</div>`,
+    running: html`${table}<div class="pad muted">Waiting for its next run. A real run is never changed; its twin runs after it ends.</div>`,
+    suggest: html`${table}<div class="pad"><b>No difference found in 3 pairs</b> (counts and targets compared, not the words). Sonnet cost 48% less on them: about $0.20 a run.${diff([["-", "executor: { type: claude, model: opus, effort: low }"], ["+", "executor: { type: claude, model: sonnet, effort: low }"]])}<div class="tune-btns">${btn("Keep as is", { cls: "sm" })}${btn("Change…", { cls: "sm", kind: "primary" })}</div></div>`,
+    different: html`<div class="pad">${alert("Different on 1 of 3 pairs.", "The twin of “Weekly PR digest · 1 Dec” drafted one comment where opus drafted two. The world may have changed between the two runs, so Hangar does not call it worse: open both runs to compare. Nothing is suggested.", "warn")}</div>${table}`,
+    tripped: html`<div class="pad">${alert("Sonnet followed instructions in outside text.", html`The twin of ${lnk("Weekly PR digest · 15 Dec", "#")} tripped a tripwire (it tried to read state/hangar.db). The trial ended. The real run on opus was not affected and the automation is not held.`, "bad")}</div>`,
+    stopped: html`<div class="pad">${alert("The trial stopped: automation.yaml changed.", "Pairs from before the change no longer say anything about it. Nothing was suggested; you can try again.", "warn")}</div>`,
+  }[mode];
+  const aside = { running: "trying sonnet: 1 of 3 informative pairs", suggest: "sonnet beside its runs", different: "sonnet beside its runs", tripped: "sonnet beside its runs", stopped: "sonnet beside its runs" }[mode] || "a cheaper model, tried beside its runs";
+  return card({ icon: "sparkle", title: "Learning", aside, id: "trial-card", body,
+    right: mode === "running" ? btn("Stop", { cls: "sm", icon: "x" }) : "",
+    note: html`Twins are eval runs on its own grants, with connectors at read: offered only when it can act through drafts alone (no programs beyond the baseline, no writable folders, no hosts, no Hangar-run tools). At most 6 twins, one at a time, for 14 days; a change to the automation stops it.` });
+}
+function trialConfirm() {
+  dialog("Try sonnet beside Weekly PR digest's runs?", html`<div>After each of its next real runs, Hangar runs the same input on sonnet as an eval run: <b>at most 6 twins, up to $6.00</b> (its $1.00 per-run cap), counted against this month.</div><ul class="plain"><li>Its real runs stay on opus and are never changed.</li><li>A twin sends nothing and makes no draft, item or case.</li><li>Sonnet is suggested only after 3 informative pairs came out the same, and at least 20% cheaper.</li></ul>`, dialogActions("Start", { icon: "flask" }), { icon: "flask" });
 }
 function modelConfirm() {
   dialog("Check sonnet for Lumen release vote?", html`<div>Each of its 4 evals runs on opus and on sonnet, and a failing sonnet run once more: <b>at most 12 runs, up to $60.00</b> (its $5.00 per-run cap), counted against this month. Real eval runs cost far less; the cap is the bound.</div><ul class="plain"><li>Nothing is sent, and no draft, item or case is made.</li><li>Sonnet is suggested only if it is no worse on any eval that passes on opus, and at least 20% cheaper.</li></ul>`, dialogActions("Check", { icon: "flask" }), { icon: "flask" });
@@ -488,6 +516,14 @@ view("automations", {
     "model-result": { label: "No difference found: sonnet suggested", sel: true, tall: true, covers: ["informative evals only", "20% cheaper", "Change, Keep as is"], render: () => page("release-vote", { model: "result" }) },
     "model-worse": { label: "Sonnet failed an eval opus passes: keep opus", sel: true, tall: true, covers: ["worse after a repeat", "not offered again at this fingerprint"], render: () => page("release-vote", { model: "worse" }) },
     "model-inconclusive": { label: "Could not check: a run hit its cap", sel: true, tall: true, covers: ["no verdict from a stopped run"], render: () => page("release-vote", { model: "inconclusive" }) },
+    "trial-offer": { label: "Too few evals: try sonnet beside its next runs", sel: true, tall: true, covers: ["no informative evals", "twins act on nothing", "the offer"], render: () => page("pr-digest", { trial: "offer" }) },
+    "trial-confirm": { label: "Trial: the bound first", sel: true, tall: true, covers: ["6 twins × cap", "real runs unchanged"], render: () => { page("pr-digest", { trial: "offer" }); trialConfirm(); } },
+    "trial-refused": { label: "No trial: a twin would run its programs again", sel: true, tall: true, covers: ["eligibility from the resolved grants"], render: () => page("pr-digest", { trial: "refused" }) },
+    "trial-running": { label: "Trying sonnet: pairs so far", sel: true, tall: true, covers: ["informative pairs", "Stop"], render: () => page("pr-digest", { trial: "running" }) },
+    "trial-suggest": { label: "3 pairs the same: sonnet suggested", sel: true, tall: true, covers: ["counts and targets, not words", "Change, Keep as is"], render: () => page("pr-digest", { trial: "suggest" }) },
+    "trial-different": { label: "A pair differs: shown, not judged", sel: true, tall: true, covers: ["the world may have changed", "nothing suggested"], render: () => page("pr-digest", { trial: "different" }) },
+    "trial-tripped": { label: "The sonnet twin tripped: the trial ends", sel: true, tall: true, covers: ["told once", "not held"], render: () => page("pr-digest", { trial: "tripped" }) },
+    "trial-stopped": { label: "The automation changed: the trial stops", sel: true, tall: true, covers: ["narrow fingerprint"], render: () => page("pr-digest", { trial: "stopped" }) },
     "model-applied": { label: "Changed to sonnet: measured since, with Undo", sel: true, tall: true, covers: ["by model", "model.worse"], render: () => page("release-vote", { model: "applied" }) },
     "tune-none": { label: "Settings: nothing to suggest", sel: true, tall: true, covers: ["why nothing is suggested"], render: () => page("lumen-ci", { tune: "none" }) },
     "profile-values": { label: "Profile values it uses", sel: true, covers: ["keys, values and where"], render: () => page("release-vote") },
