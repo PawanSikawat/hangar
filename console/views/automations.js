@@ -277,7 +277,7 @@ function scriptDetail() {
     </div></div>`;
 }
 
-function digestDetail() {
+function digestDetail(opts = {}) {
   return html`
     ${dhead(html`${checkPill("fail")}${tag("schedule")}`, html`${btn("Check health", { icon: "pulse", kbd: "h" })}${btn("Pause", { icon: "pause" })}${btn("Run", { kind: "primary", icon: "play", kbd: "r" })}`, { href: "#", label: "Automations" })}
     ${head("Weekly PR digest", [AUTOMATIONS[2].detail, `next ${AUTOMATIONS[2].next}`, "claude executor", html`<span class="mono">~/Hangar/automations/pr-digest</span>`], "Every Monday: my open PRs, reviews waiting on me, and what changed on the ones I follow.")}
@@ -286,6 +286,9 @@ function digestDetail() {
     <div class="two"><div class="stack">
       ${card({ icon: "pulse", title: "Health", aside: "checked 13:58", body: html`<div class="checks">${checkRow("pass", "Executor: claude", "executor", "claude 2.3.1")}${checkRow("fail", "Connector: github", "connector", "gh auth status: You are not logged into any GitHub hosts.", "gh auth login")}${checkRow("pass", "Skill: summarize-thread", "skill", "present")}</div>` })}
       ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["blocked", "Weekly PR digest · 15 Dec", "schedule", "open", "3h"], ["cancelled", "Weekly PR digest · 8 Dec", "schedule", "closed", "1w"]]) })}
+      ${opts.skip ? card({ icon: "sparkle", title: "Learning", aside: "what Hangar may suggest", id: "skip-card",
+        body: html`<div class="pad">Hangar does not suggest <b>a slower schedule</b> for this automation (<span class="mono">analyse: skip</span>). Everything else it may still suggest, each waiting for you.</div>`,
+        note: html`Set in <span class="mono">automations/pr-digest/automation.yaml</span>: <span class="mono">analyse: { skip: [trigger.schedule] }</span>. A suggestion already applied keeps its Undo.` }) : ""}
     </div><div class="stack">
       ${card({ icon: "book", title: "Skills", tag: 1, body: html`<div class="links">${docRow("Summarize a thread", false, "Summarize a mailing-list or GitHub thread: positions, open questions, who decides.")}</div>` })}
       ${card({ icon: "plug", title: "Connectors", tag: 1, body: html`<div class="links"><div class="link-row"><b>GitHub</b>${pill("read")}<div class="tools">${chip("Bash(gh search prs *)", "mono")}</div></div></div>` })}
@@ -430,7 +433,7 @@ function page(sel, opts = {}) {
   list(listPane(sel, opts));
   if (!sel) detail(opts.autos && !opts.autos.length ? empty("Nothing here yet.", "An automation is a folder: automations/<id>/automation.yaml, with an optional runbook, skills/ and guidelines/. Run hangar init to start from two examples.", { icon: "bot" }) : empty("Select an automation", "You will see its trigger, steps, linked skills, knowledge and guidelines, what it may do, its health and its runs.", { icon: "bot" }));
   else if (sel === "release-notes") detail(html`${head("release-notes", ["cannot load", html`<span class="mono">~/Hangar/automations/release-notes/automation.yaml</span>`])}${alert("This automation's definition cannot be loaded.", html`<div>line 9, column 14: mapping values are not allowed here</div><div class="muted">A value containing “: ” needs quotes, or a folded block (&gt;).</div>`, "bad")}`);
-  else detail(sel === "lumen-ci" ? ciDetail(opts) : sel === "example-script" ? scriptDetail() : sel === "pr-digest" ? digestDetail() : sel === "lumen-discuss" ? discussDetail(opts) : voteDetail(opts));
+  else detail(sel === "lumen-ci" ? ciDetail(opts) : sel === "example-script" ? scriptDetail() : sel === "pr-digest" ? digestDetail(opts) : sel === "lumen-discuss" ? discussDetail(opts) : voteDetail(opts));
 }
 
 view("automations", {
@@ -469,6 +472,7 @@ view("automations", {
     "gaps-checked": { label: "Knowledge gaps after Check again", sel: true, tall: true, covers: ["POST /automations/:id/gaps/check", "answered now", "untrusted only", "can't check", "missed again"], render: () => page("release-vote", { gaps: "checked" }) },
     "gaps-none": { label: "Knowledge gaps: none yet", sel: true, tall: true, covers: ["the empty line"], render: () => page("release-vote", { gaps: "none" }) },
     "gaps-conflict": { label: "Dismiss refused: it missed again", sel: true, tall: true, covers: ["compare-and-set on the case count"], render: () => { page("release-vote", { gaps: "gaps" }); gapsConflict(); } },
+    "analyse-skip": { label: "A facet you told Hangar not to suggest", sel: true, tall: true, covers: ["analyse: { skip: [...] }", "the line on the Learning card"], render: () => page("pr-digest", { skip: true }) },
     "steps": { label: "A step you keep re-running, with your notes", sel: true, tall: true, covers: ["your re-runs with focus and a note", "Propose a rule for this step"], render: () => page("release-vote", { steps: "hint" }) },
     "steps-proposed": { label: "A rule for the step, waiting in the Inbox", sel: true, tall: true, covers: ["When doing “…”: …", "learned.md on Accept"], render: () => page("release-vote", { steps: "proposed" }) },
     "grants": { label: "Grants its runs never used: a connector level, two programs noted", sel: true, tall: true, covers: ["capabilities.connectors suggestion", "program notes, no edit", "interpreter warning"], render: () => page("lumen-ci", { grants: "suggest" }) },
