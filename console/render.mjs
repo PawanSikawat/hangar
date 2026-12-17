@@ -105,6 +105,6 @@ console.log(`rendered ${n} screenshots (${files.length} in shots/)`);
 if (failures.length) console.log(`problems:\n  ${failures.join("\n  ")}`);
 // Stop Chrome, then remove its throwaway profile.
 await new Promise((done) => { chrome.once("exit", done); chrome.kill(); });
-await rm(profile, { recursive: true, force: true });
+await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
 server.close();
 process.exit(failures.length ? 1 : 0);
