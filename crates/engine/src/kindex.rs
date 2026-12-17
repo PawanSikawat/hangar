@@ -189,23 +189,26 @@ fn index_blocking(
 ) -> Result<IndexReport> {
     let sig = signature(k);
     let prev = ix.pack(&k.id)?;
-    let mut carried = None;
+    let (mut carried, mut floor) = (None, 0);
     if let Some(p) = prev.as_ref().filter(|p| p.sources != sig) {
         // Other sources: the keys now name other files. The owner's approval
-        // of the remote sources stays (it names them exactly).
+        // of the remote sources stays (it names them exactly), and the
+        // generations carry on, so "changed since" stays true.
         carried = p.approved.clone();
-        ix.drop_pack(&k.id)?;
+        floor = ix.drop_pack(&k.id)?;
     }
-    let mut row = ix.pack(&k.id)?.unwrap_or_else(|| PackIndex { pack: k.id.clone(), approved: carried, ..Default::default() });
+    let mut row =
+        ix.pack(&k.id)?.unwrap_or_else(|| PackIndex { pack: k.id.clone(), approved: carried, generation: floor, ..Default::default() });
     row.sources = sig;
     if let Some(why) = refused {
         // Not indexed: what was there is dropped, so nothing stale is served.
-        ix.drop_pack(&k.id)?;
+        let generation = ix.drop_pack(&k.id)?.max(row.generation);
         let row = PackIndex {
             pack: k.id.clone(),
             refused: Some(why.clone()),
             indexed_at: Some(Utc::now()),
             sources: row.sources,
+            generation,
             ..Default::default()
         };
         ix.set_pack(&row)?;
@@ -539,6 +542,8 @@ impl Engine {
             self.inner.kindex.packs().unwrap_or_default().into_iter().filter(|p| !reg.knowledge.contains_key(p)).collect();
         for p in &gone {
             let _ = self.inner.kindex.drop_pack(p);
+            // Its derived values go too: a pack defined again later starts over.
+            let _ = self.inner.derived.drop(p, None);
         }
         gone.len()
     }

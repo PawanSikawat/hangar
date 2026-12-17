@@ -154,6 +154,19 @@ async fn packs_a_run_could_plant_files_in_or_that_hold_the_home_are_not_indexed(
     assert!(r.refused.as_deref().is_some_and(|w| w.contains("plant")), "{r:?}");
     assert!(e.search_knowledge("notes", "installer").expect("search").is_empty(), "nothing stale is served");
     std::fs::remove_dir_all(h.home.path().join("automations/w")).expect("rm");
+    e.reload();
+    // Generations carry on after a refusal and after other sources, so a
+    // follow-up that saw an older one is never told nothing changed.
+    assert_eq!(e.index_pack("notes").await.expect("indexed again").generation, 2);
+    write(
+        h.home.path(),
+        "knowledge/notes/knowledge.yaml",
+        &format!("name: Notes\nsources: [{{ type: dir, path: {}/src }}]\naccess: lookup\n", h.notes.path().display()),
+    );
+    e.reload();
+    let r = e.index_pack("notes").await.expect("other sources");
+    assert_eq!(r.generation, 3, "{r:?}");
+    assert!(e.knowledge_index("notes").expect("view").changes.iter().any(|c| c.generation == 3));
     // A pack over the whole home.
     write(
         h.home.path(),

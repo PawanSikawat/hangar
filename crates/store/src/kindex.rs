@@ -387,15 +387,20 @@ impl KnowledgeIndex {
     }
 
     /// Forget a pack entirely (it is gone, or its sources changed).
-    pub fn drop_pack(&self, pack: &str) -> Result<()> {
+    /// Drop everything indexed for a pack; gives back the generation it was
+    /// at, so the next index can carry on from it (a follow-up that saw
+    /// generation 5 must never be told nothing changed since).
+    pub fn drop_pack(&self, pack: &str) -> Result<i64> {
         self.with(|c| {
             let tx = c.transaction()?;
+            let generation: i64 =
+                tx.query_row("SELECT generation FROM kn_packs WHERE pack = ?1", [pack], |r| r.get(0)).optional()?.unwrap_or(0);
             tx.execute("DELETE FROM kn_history WHERE node IN (SELECT id FROM kn_nodes WHERE pack = ?1)", [pack])?;
             tx.execute("DELETE FROM kn_nodes WHERE pack = ?1", [pack])?;
             tx.execute("DELETE FROM kn_docs WHERE pack = ?1", [pack])?;
             tx.execute("DELETE FROM kn_packs WHERE pack = ?1", [pack])?;
             tx.commit()?;
-            Ok(())
+            Ok(generation)
         })
     }
 
@@ -656,7 +661,7 @@ mod tests {
         let nodes = ix.document_nodes("p", "0/s.md").expect("nodes");
         assert_eq!(nodes.iter().map(|n| n.0.as_str()).collect::<Vec<_>>(), ["0/s.md", "0/s.md#Other"]);
         assert_eq!(ix.packs().expect("packs").len(), 2);
-        ix.drop_pack("q").expect("drop");
+        assert_eq!(ix.drop_pack("q").expect("drop"), ix.pack("q").ok().flatten().map_or(0, |p| p.generation));
         assert!(ix.node("q", "0/s.md#Elsewhere").expect("node").is_none());
     }
 
