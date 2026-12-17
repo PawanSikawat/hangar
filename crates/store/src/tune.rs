@@ -128,16 +128,26 @@ impl Store {
     /// An automation's real runs started by its schedule since `since`
     /// (never eval runs), newest first, with what each left behind.
     pub async fn scheduled_yields(&self, automation_id: &str, since: DateTime<Utc>) -> Result<Vec<RunYield>> {
+        self.yields(automation_id, since, true).await
+    }
+
+    /// An automation's real runs from any trigger since `since` (never eval
+    /// runs), newest first, with what each left behind (#14 slice 11).
+    pub async fn run_yields(&self, automation_id: &str, since: DateTime<Utc>) -> Result<Vec<RunYield>> {
+        self.yields(automation_id, since, false).await
+    }
+
+    async fn yields(&self, automation_id: &str, since: DateTime<Utc>, scheduled: bool) -> Result<Vec<RunYield>> {
         let a = automation_id.to_string();
         self.call(move |c| {
             let mut q = c.prepare(&format!(
                 "SELECT {}, (SELECT count(*) FROM action_items i WHERE i.run_id = runs.id) AS n_items,
                         (SELECT count(*) FROM drafts d WHERE d.run_id = runs.id) AS n_drafts
-                 FROM runs WHERE automation_id = ?1 AND trigger = 'schedule' AND eval_set IS NULL AND created_at >= ?2
+                 FROM runs WHERE automation_id = ?1 AND (?3 = 0 OR trigger = 'schedule') AND eval_set IS NULL AND created_at >= ?2
                  ORDER BY created_at DESC, id DESC",
                 crate::runs::COLUMNS
             ))?;
-            let rows = q.query_map(params![a, since], |r| {
+            let rows = q.query_map(params![a, since, scheduled], |r| {
                 Ok(RunYield {
                     run: crate::runs::from_row(r)?,
                     items: r.get::<_, i64>("n_items")?.try_into().unwrap_or(0),

@@ -282,7 +282,9 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
 
 /// Eleven of the CI watch's past scheduled runs, as records (they happened
 /// before the demo began), the oldest with a finding; then the check that
-/// suggests a slower schedule.
+/// suggests a slower schedule. Each records what it used (#14 slice 11):
+/// GitHub only to read, and never `jq`, so `github: write` is suggested
+/// lower and `jq` is noted.
 async fn ci_watch(engine: &Engine) -> Result<()> {
     use hangar_core::enums::{Closure, TriggerKind};
     use hangar_core::outside::Outside;
@@ -320,7 +322,16 @@ async fn ci_watch(engine: &Engine) -> Result<()> {
             tokens: None,
             steps: vec![],
             deadline: None,
-            context: Default::default(),
+            context: hangar_core::model::RunContext {
+                usage: Some(hangar_core::cap_tune::Usage {
+                    programs: vec!["jq".into()],
+                    used_programs: vec![],
+                    connectors: [("github".to_string(), hangar_core::enums::AccessLevel::Write)].into(),
+                    used_levels: [("github".to_string(), hangar_core::enums::AccessLevel::Read)].into(),
+                    refused: vec![],
+                }),
+                ..Default::default()
+            },
             created_at: at,
             started_at: Some(at),
             finished_at: Some(at + chrono::Duration::seconds(40)),

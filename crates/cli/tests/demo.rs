@@ -30,7 +30,10 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     assert_eq!(reg.actions["dev-list-reply"].contract.as_ref().map(|c| c.to.clone()), Some(vec!["dev@lumen.example.org".to_string()]));
     assert!(reg.problems.iter().all(|p| p.kind != Some("profile")), "{:?}", reg.problems);
     // The quiet CI watch (#14): a slower schedule is suggested, nothing changed.
-    let s = store.suggestions(Some("lumen-ci"), &[]).await.expect("suggestions");
+    let all = store.suggestions(Some("lumen-ci"), &[]).await.expect("suggestions");
+    // A lower GitHub level too (#14 slice 11): its runs only read.
+    assert!(all.iter().any(|s| s.facet == "capabilities.connectors.github" && s.from == "write" && s.to == "read"), "{all:?}");
+    let s: Vec<_> = all.into_iter().filter(|s| s.facet == "trigger.schedule").collect();
     assert_eq!(s.len(), 1, "{s:?}");
     assert_eq!((s[0].from.as_str(), s[0].to.as_str(), s[0].runs), ("*/30 * * * *", "0 * * * *", 10));
     assert!(std::fs::read_to_string(dir.join("automations/lumen-ci/automation.yaml")).expect("read").contains("*/30 * * * *"));

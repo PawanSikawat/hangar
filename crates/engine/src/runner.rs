@@ -859,8 +859,11 @@ impl Engine {
         {
             run.closure = hangar_core::closure::run_closure(run.status, items.iter().map(|i| (i.priority, i.status)));
         }
+        // What it was granted and used (#14 slice 11), read once from its transcript.
+        self.record_usage(&mut run);
         let _ = self.save_run(&run).await;
         self.audit("hangar", "run.finished", format!("run:{}", run.id), json!({ "status": run.status, "cost_usd": run.cost_usd })).await;
+        self.after_run_grants(&run).await;
         self.inner.bus.publish("item", None);
         // A scheduled run is new evidence about its schedule (#14 slice 5).
         if run.trigger == TriggerKind::Schedule && !run.is_eval() {

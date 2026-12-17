@@ -184,6 +184,11 @@ pub async fn check_model(State(e): State<Engine>, Path(id): Path<String>) -> Api
     Ok(Json(e.check_model(&id, "me").await?))
 }
 
+/// Programs its runs never used (#14 slice 11): notes only, never edited.
+pub async fn grant_notes(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Vec<hangar_core::cap_tune::Finding>> {
+    Ok(Json(e.grant_notes(&id).await?))
+}
+
 /// The Learning card's knowledge gaps (#14 slice 9).
 pub async fn gaps(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::gaps::GapsView> {
     Ok(Json(e.knowledge_gaps(&id).await?))

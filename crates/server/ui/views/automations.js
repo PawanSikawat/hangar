@@ -8,7 +8,7 @@ import {
 } from "../components.js";
 import { descLine } from "../describe.js";
 import { applyGrant } from "../grants.js";
-import { changeSetting, keepSetting, undoSetting, isReminder, isModel } from "../suggest.js";
+import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isGrant } from "../suggest.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, setQuery } from "../page.js";
 import { put } from "../api.js";
 import { onChange } from "../live.js";
@@ -212,6 +212,28 @@ function settingsCard(l) {
     body: rows.length ? tbl(["Status", "Setting", ""], rows) : html`<div class="empty-line">Nothing to suggest yet.</div>`,
     note: html`${l.suggestions.some(isReminder) ? html`When you say a case reminder came Too early on three different cases while it reminds after the same number of days, Hangar suggests a week more (never above 90 days, never shorter). Only <span class="mono">stale_after_days</span> inside <span class="mono">lifecycle:</span> changes, when you click Change. ` : ""}${l.suggestions.some(isReminder) && !l.suggestions.some((x) => !isReminder(x)) ? "" : html`When a scheduled automation that has found things before finds nothing in at least 8 runs on 5 different days, Hangar suggests the next slower step of its schedule. It never suggests running more often, and only <span class="mono">cron</span> inside <span class="mono">trigger:</span> changes, when you click Change.`}`,
   });
+}
+
+/** #14 slice 11: grants its runs never used. A connector level is suggested
+ * (Change / Keep as is / Undo); a program is only noted. */
+function grantsCard(sugs, notes) {
+  const rows = [
+    ...sugs.filter((x) => ["pending", "applied", "dismissed", "undone"].includes(x.status)).map((x) => {
+      const what = `${x.to_words} instead of ${x.from}`;
+      const when = ago(x.decided_at || x.created_at, " ago");
+      if (x.status === "pending") {
+        return [pill("suggested", "info"), html`${lnk(what, `#/inbox/${x.id}`)}<div class="sub2">its last ${x.runs} runs on ${x.days} days used it at ${x.to} at most · ${when}</div>${diff([["-", x.from_words], ["+", x.to_words]])}`,
+          html`<div class="tune-btns">${btn("Keep as is", { cls: "sm", data: { keep: x.id } })}${btn("Change…", { cls: "sm", kind: "primary", data: { change: x.id } })}</div>`];
+      }
+      const m = x.grant_measure;
+      const sub = x.status === "applied" ? html`${m ? (m[1] ? html`<span class="warn">since: ${m[1]} of ${m[0]} runs tried a tool it took away and were refused</span>` : `since: ${m[0]} runs, none needed more`) : ""} · applied ${when}` : `${x.status === "dismissed" ? "kept as is" : "undone"} ${when}: not suggested again`;
+      return [pill(x.status === "dismissed" ? "kept as is" : label(x.status), x.status === "applied" ? (m?.[1] ? "warn" : "ok") : ""), html`${what}<div class="sub2">${sub}</div>`,
+        x.status === "applied" ? btn("Undo", { cls: "sm", icon: "refresh", kind: m?.[1] ? "primary" : "", data: { undo: x.id } }) : ""];
+    }),
+    ...notes.map((n) => [pill("note", n.Unused.wide ? "warn" : ""), html`<span class="mono">${n.Unused.program}</span> is granted but no command of its last ${n.Unused.runs} runs named it<div class="sub2">${n.Unused.wide ? "an interpreter or network client can start or reach anything: its real limits are the sandbox's folders and hosts" : html`a script it runs may still use it; if not, remove it from <span class="mono">capabilities.tools</span> yourself (Hangar does not edit program grants)`}</div>`, ""]),
+  ];
+  return card({ icon: "sparkle", title: "Learning", aside: "grants its runs never used", id: "grants-card", body: tbl(["Status", "Grant", ""], rows),
+    note: "Counted: its succeeded runs in the last 30 days that had the grant, at least 10 on 5 days, one with real output; never evals, re-runs, runs that tripped or were flagged, or runs on flagged cases. Runs started by events count. A grant its steps, runbook or skills name is never suggested: that is a path its runs have not taken yet." });
 }
 
 /** Evals (#3): the owner's test events, run on the real tool, judged by Hangar. */
@@ -510,7 +532,10 @@ export async function renderAutomations(host, params) {
         const decided = l.as_written + l.edited + l.rejected > 0 || l.proposals.length > 0;
         const m = await api(`/automations/${a.id}/model`).catch(() => null);
         const gv = await api(`/automations/${a.id}/gaps`).catch(() => null);
-        learnSlot.innerHTML = v(html`${!scheduled || decided ? learningCard(l) : ""}${m ? modelCard(m) : ""}${scheduled || l.suggestions.length ? settingsCard(l) : ""}${gv?.lookup ? gapsCard(gv) : ""}`);
+        const notes = await api(`/automations/${a.id}/grants`).catch(() => []);
+        const grants = l.suggestions.filter(isGrant);
+        const settings = { ...l, suggestions: l.suggestions.filter((x) => !isGrant(x)) };
+        learnSlot.innerHTML = v(html`${!scheduled || decided ? learningCard(l) : ""}${m ? modelCard(m) : ""}${scheduled || settings.suggestions.length ? settingsCard(settings) : ""}${grants.length || notes.length ? grantsCard(grants, notes) : ""}${gv?.lookup ? gapsCard(gv) : ""}`);
         const check = learnSlot.querySelector("[data-checkgaps]");
         if (check) check.onclick = async () => {
           check.disabled = true;

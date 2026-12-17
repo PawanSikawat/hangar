@@ -101,6 +101,9 @@ pub struct SuggestionView {
     pub model_measure: Option<crate::modelcheck::ModelMeasure>,
     /// For a contract rule (#14 slice 10): its catches, support and measure.
     pub contract: Option<crate::contract_tune::ContractView>,
+    /// For a connector level (#14 slice 11), since it was applied: runs, and
+    /// runs refused a tool of a level it took away.
+    pub grant_measure: Option<(usize, usize)>,
 }
 
 /// What Change would write (a dry run), and what it wrote.
@@ -178,6 +181,8 @@ fn rewrite_facet(s: &Suggestion, text: &str, from: &str, to: &str, rel: &str) ->
     let facet = s.facet.as_str();
     if let Some(action) = crate::contract_tune::action_of(s) {
         crate::contract_tune::rewrite(action, facet, text, from, to, rel)
+    } else if let Some(c) = crate::cap_tune::connector_of(s) {
+        crate::cap_tune::rewrite(c, text, from, to, rel)
     } else if facet == LIFECYCLE_STALE.id {
         rewrite_stale(text, from, to, rel)
     } else if facet == EXECUTOR_MODEL.id {
@@ -192,6 +197,8 @@ fn value_in(s: &Suggestion, text: &str) -> Option<String> {
     let facet = s.facet.as_str();
     if let Some(action) = crate::contract_tune::action_of(s) {
         crate::contract_tune::value_in(action, facet, text, &s.to)
+    } else if let Some(c) = crate::cap_tune::connector_of(s) {
+        crate::cap_tune::value_in(c, text)
     } else if facet == LIFECYCLE_STALE.id {
         stale_in(text).map(|d| d.to_string())
     } else if facet == EXECUTOR_MODEL.id {
@@ -205,6 +212,8 @@ fn value_in(s: &Suggestion, text: &str) -> Option<String> {
 fn words(facet: &str, value: &str) -> String {
     if facet.starts_with(crate::contract_tune::FACET) {
         crate::contract_tune::words(facet, value)
+    } else if let Some(c) = facet.strip_prefix(crate::cap_tune::FACET) {
+        format!("{c}: {value}")
     } else if facet == LIFECYCLE_STALE.id {
         format!("after {value} days")
     } else if facet == EXECUTOR_MODEL.id {
@@ -249,6 +258,10 @@ impl Engine {
                 Ok(Some(_)) => made += 1,
                 Ok(None) => {}
                 Err(e) => tracing::warn!("could not judge {id}'s reminders: {e}"),
+            }
+            match self.suggest_grants(&id).await {
+                Ok(s) => made += s.len(),
+                Err(e) => tracing::warn!("could not judge {id}'s grants: {e}"),
             }
         }
         made + self.check_contracts().await
@@ -488,6 +501,7 @@ impl Engine {
                 per_day: [0.0, 0.0],
                 measure: None,
                 model_measure: None,
+                grant_measure: None,
                 contract,
                 suggestion: s,
             });
@@ -513,6 +527,7 @@ impl Engine {
             per_day: if s.facet == TRIGGER_SCHEDULE.id { [per_day(&s.from), per_day(&s.to)] } else { [0.0, 0.0] },
             measure,
             contract: None,
+            grant_measure: if s.status == SuggestionStatus::Applied { self.grant_measure(&s).await } else { None },
             suggestion: s,
         })
     }
@@ -521,6 +536,9 @@ impl Engine {
     async fn no_longer(&self, s: &Suggestion) -> Option<String> {
         if crate::contract_tune::action_of(s).is_some() {
             return self.contract_no_longer(s).await;
+        }
+        if crate::cap_tune::connector_of(s).is_some() {
+            return self.grant_no_longer(s).await;
         }
         let reg = self.registry();
         let Some(a) = reg.automations.get(&s.automation_id) else { return Some("the automation is gone".into()) };
@@ -596,6 +614,8 @@ impl Engine {
         let (from, to, facet) = (s.from.clone(), s.to.clone(), s.facet.clone());
         let what = if facet.starts_with(crate::contract_tune::FACET) {
             "this contract rule"
+        } else if facet.starts_with(crate::cap_tune::FACET) {
+            "this connector level"
         } else if facet == LIFECYCLE_STALE.id {
             "this reminder"
         } else if facet == EXECUTOR_MODEL.id {
@@ -643,6 +663,8 @@ impl Engine {
         let rel = self.layout().relative(&path);
         let what = if s.facet.starts_with(crate::contract_tune::FACET) {
             "the old contract"
+        } else if s.facet.starts_with(crate::cap_tune::FACET) {
+            "the old connector level"
         } else if s.facet == LIFECYCLE_STALE.id {
             "the old reminder"
         } else if s.facet == EXECUTOR_MODEL.id {

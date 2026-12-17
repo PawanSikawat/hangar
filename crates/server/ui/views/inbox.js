@@ -8,7 +8,7 @@ import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys } from "../p
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { copyText } from "../utils.js";
-import { changeSetting, keepSetting, isReminder, isModel, isContract, actionOf } from "../suggest.js";
+import { changeSetting, keepSetting, isReminder, isModel, isContract, isGrant, actionOf } from "../suggest.js";
 
 /** The action's contract, each rule ticked against the draft's text (Hangar checks it, not the agent). */
 const contractCard = (d) => {
@@ -120,9 +120,9 @@ export async function renderInbox(host, params) {
       { on: x.id === p.id, id: x.id },
     )), ...suggestions.map((x) => row(
       runRing("queued"),
-      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">${isContract(x) ? `Tighten ${x.name}: ${x.to_words}` : isReminder(x) ? `Remind later about ${x.name} cases` : isModel(x) ? `Use ${x.to} for ${x.name}` : `Run ${x.automation_id} less often`}</a>`,
+      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">${isGrant(x) ? `Lower ${x.to_words.split(":")[0]} for ${x.name}` : isContract(x) ? `Tighten ${x.name}: ${x.to_words}` : isReminder(x) ? `Remind later about ${x.name} cases` : isModel(x) ? `Use ${x.to} for ${x.name}` : `Run ${x.automation_id} less often`}</a>`,
       ago(x.created_at),
-      meta([html`<span class="info">${isContract(x) ? "tighter contract" : "suggested setting"}</span>`, isContract(x) ? (x.runs ? `would have caught ${x.runs} of your refusals` : `from ${x.days} drafts it kept`) : isReminder(x) ? `from your Too early on ${x.days} cases` : isModel(x) ? `from ${x.runs} of its evals` : `from ${x.runs} of its runs`]),
+      meta([html`<span class="info">${isContract(x) ? "tighter contract" : isGrant(x) ? "narrower grant" : "suggested setting"}</span>`, isGrant(x) ? `its last ${x.runs} runs used ${x.to} at most` : isContract(x) ? (x.runs ? `would have caught ${x.runs} of your refusals` : `from ${x.days} drafts it kept`) : isReminder(x) ? `from your Too early on ${x.days} cases` : isModel(x) ? `from ${x.runs} of its evals` : `from ${x.runs} of its runs`]),
       { on: x.id === p.id, id: x.id },
     )), ...drafts.map((d) => row(
       runRing(RING[d.status] || "cancelled"),
@@ -231,6 +231,29 @@ export async function renderInbox(host, params) {
     detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };
   }
 
+  /** A narrower grant (#14 slice 11): a connector level its runs never used. */
+  function renderGrant(x) {
+    shown = x;
+    const conn = x.to_words.split(":")[0];
+    setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, `Lower ${conn} for ${x.name}`]);
+    const pending = x.status === "pending";
+    detail.innerHTML = v(html`
+      ${dhead(html`${pill(pending ? "narrower grant" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : "")}<span class="muted">from its own runs · security · only lowers</span>`,
+        pending ? html`${btn("Keep as is", { icon: "x", data: { keep: "1" }, kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", data: { change: "1" }, kbd: "a" })}` : "",
+        { href: hashFor("#/inbox", p.query), label: "Inbox" })}
+      ${head(`Lower ${conn} for ${x.name}`, [lnk(x.automation_id, `#/automations/${x.automation_id}`), `its last ${x.runs} runs on ${x.days} days used ${x.to} at most`, html`suggested ${ago(x.created_at, " ago")}`])}
+      ${x.status === "applied" ? alert(`Changed: ${x.to_words}.`, html`Undo it from ${lnk("the automation's Learning card", `#/automations/${x.automation_id}`)} while the file still says ${x.to}.`, "ok") : ""}
+      ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
+      ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${x.file}</span>`,
+        body: html`<div class="pad"><div class="mono ev-diff"><div class="del">&minus; ${x.from_words}</div><div class="add">+ ${x.to_words}</div></div></div>`,
+        note: html`Only that connector's level inside <span class="mono">capabilities.connectors</span> changes, when you click Change. Programs, folders and hosts are never edited by Hangar.` })}
+      ${alert("Why:", `Its last ${x.runs} succeeded runs, on ${x.days} days, called ${conn}'s tools at ${x.to} at most, and at least one of them found or proposed something. Its steps, runbook and skills do not name a tool above ${x.to}.`)}
+      ${alert("Expected:", `Runs get only ${x.to}'s tools. A run that reaches for one it no longer has is refused, and you are told; an outward one also holds the automation as a possible prompt injection. Rare paths its runs have not taken yet are the risk: Undo stays on its Learning card.`, "warn")}`);
+    if (!pending) return;
+    detail.querySelector("[data-change]").onclick = async () => { if (await changeSetting(x)) next(x.id); };
+    detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };
+  }
+
   /** A tighter contract (#14 slice 10): one rule, from the owner's own decisions on its drafts. */
   function renderContract(x) {
     shown = x;
@@ -296,6 +319,7 @@ export async function renderInbox(host, params) {
   /** A suggested setting (#14 slice 5): a slower schedule, from the automation's own runs. */
   function renderSuggestion(x) {
     if (isContract(x)) return renderContract(x);
+    if (isGrant(x)) return renderGrant(x);
     if (isReminder(x)) return renderReminder(x);
     if (isModel(x)) return renderModel(x);
     shown = x;

@@ -313,11 +313,34 @@ pub fn set_nested_key(src: &str, entry: &str, block: &str, key: &str, value: &st
 /// written, without a trailing comment; `None` when it is not there.
 pub fn nested_value(src: &str, entry: &str, block: &str, key: &str) -> Option<String> {
     let e = Entry::of(src, entry).ok()?;
+    // A one-line flow mapping of plain values: `block: { a: x, b: y }`.
+    if let Some(line) = e.inner.iter().find(|l| is_top_key(l, block)) {
+        let rest = line[block.len() + 1..].split(" #").next().unwrap_or_default().trim();
+        if let Some(inner) = rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
+            if inner.contains(['{', '[']) {
+                return None;
+            }
+            return inner.split(',').find_map(|p| p.split_once(':').filter(|(k, _)| k.trim() == key).map(|(_, v)| unquote(v.trim())));
+        }
+    }
     let (start, end, indent) = e.block(block)?;
     e.inner[start + 1..end].iter().find_map(|l| {
         let rest = l.get(indent..)?.strip_prefix(key)?.strip_prefix(':')?;
-        (l.len() - l.trim_start().len() == indent).then(|| rest.split(" #").next().unwrap_or_default().trim().to_string())
+        (l.len() - l.trim_start().len() == indent).then(|| unquote(rest.split(" #").next().unwrap_or_default().trim()))
     })
+}
+
+/// A scalar without the quotes around it (`"write"` → `write`); lists and
+/// other values as written.
+fn unquote(v: &str) -> String {
+    for q in ['"', '\''] {
+        if let Some(inner) = v.strip_prefix(q).and_then(|r| r.strip_suffix(q)) {
+            if !inner.contains(q) {
+                return inner.to_string();
+            }
+        }
+    }
+    v.to_string()
 }
 
 /// Remove `key` from `entry:` → `block:` (block form), and `block:` itself
@@ -455,7 +478,18 @@ mod tests {
         // Read a raw value; remove a key, and the block once it is empty.
         assert_eq!(nested_value(src, "a", "contract", "to").as_deref(), Some("[\"{{profile.x}}\"]"));
         assert_eq!(nested_value(src, "a", "contract", "max_chars"), None);
-        assert_eq!(nested_value(src, "c", "contract", "max_chars"), None, "flow form is not read");
+        assert_eq!(nested_value(src, "c", "contract", "max_chars").as_deref(), Some("10"), "a one-line flow map is read");
+        assert_eq!(
+            nested_value("c:\n  contract: { links: [a], max_chars: 10 }\n", "c", "contract", "max_chars"),
+            None,
+            "nested values are not"
+        );
+        assert_eq!(
+            nested_value("c:\n  connectors: { github: \"write\" }\n", "c", "connectors", "github").as_deref(),
+            Some("write"),
+            "quotes go"
+        );
+        assert_eq!(nested_value("c:\n  connectors:\n    github: 'read'\n", "c", "connectors", "github").as_deref(), Some("read"));
         let out = remove_nested_key(src, "a", "contract", "links").expect("remove");
         assert!(out.starts_with("a:\n  name: A\n  contract:\n    to: [\"{{profile.x}}\"]  # mine\nb:"), "{out}");
         let added = set_nested_key(src, "b", "contract", "links", "[github.com]").expect("add");

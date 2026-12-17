@@ -232,7 +232,13 @@ Landed so far:
     - evidence comes from the drafts table joined to the owner's signals;
     - suggestions know their element (`action:<id>`);
     - lists are edited as text, so profile references stay.
-- **Next:** `automation.capabilities` (narrow unused grants), the steps facets, a per-automation `analyse:` block, auto-apply for low-risk wording, and shadow checks without evals.
+- **Slice 11: grants its runs never used (`automation.capabilities`, security, only lowers).**
+  - Each run records what it was granted and used. A connector level above what 10 or more runs used is suggested lower (one value, Undo exact). Programs are only noted.
+  - After a review:
+    - program edits were dropped: Codex and Antigravity cannot limit programs, a refused program leaves a run green, and a rare path may need it;
+    - judging reads the recorded usage, never the transcripts again;
+    - a grant the steps, runbook or skills name is never judged.
+- **Next:** the steps facets, a per-automation `analyse:` block, auto-apply for low-risk wording, and shadow checks without evals.
 
 ### Profile: the owner's named values (#17, done)
 

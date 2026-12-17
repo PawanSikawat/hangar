@@ -1135,3 +1135,11 @@ async fn knowledge_gaps_through_the_api() {
     assert_eq!((s, after["gaps"].as_array().map(Vec::len)), (StatusCode::OK, Some(0)), "{after}");
     assert_eq!(a.send("GET", "/api/automations/nope/gaps", None).await.0, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn grant_notes_through_the_api() {
+    let a = app();
+    let v = a.get("/api/automations/vote/grants").await;
+    assert_eq!(v.as_array().map(Vec::len), Some(0), "too few runs: nothing to note");
+    assert_eq!(a.send("GET", "/api/automations/nope/grants", None).await.0, StatusCode::NOT_FOUND);
+}

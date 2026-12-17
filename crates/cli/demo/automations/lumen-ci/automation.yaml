@@ -8,4 +8,6 @@ steps:
   - { title: Report new failures, instructions: A finding per failing job that passed on the run before. }
 capabilities:
   network: [api.github.com]
+  connectors: { github: write }
+  tools: [jq]
 lifecycle: single

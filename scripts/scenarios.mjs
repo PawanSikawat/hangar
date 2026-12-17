@@ -723,6 +723,20 @@ await scenario(22, "A tighter contract: suggested from your own decisions, one k
   check((await s.get("/audit?limit=100")).some((a) => a.action === "definition.tuned" && a.actor === "me"), "audited as yours");
 });
 
+await scenario(23, "Grants its runs never used: a connector level suggested lower, a program only noted, one value written and undone exactly", async () => {
+  const s = demo;
+  const g = (await s.get("/suggestions?status=pending")).find((x) => x.facet === "capabilities.connectors.github" && x.automation_id === "lumen-ci");
+  check(g?.from === "write" && g.to === "read" && g.runs === 11 && g.days >= 5, "github: read instead of write, from its own runs", JSON.stringify(g));
+  const notes = await s.get("/automations/lumen-ci/grants");
+  check(notes.some((n) => n.Unused?.program === "jq") && !notes.some((n) => n.Lower), "jq noted, never edited", JSON.stringify(notes));
+  const file = join(demoDir, "automations/lumen-ci/automation.yaml");
+  const before = readFileSync(file, "utf8");
+  const dry = await s.api("POST", `/suggestions/${g.id}/apply`, { dry_run: true });
+  check(dry.status === 200 && dry.json.diff.includes("+   connectors: { github: read }"), "the change first", dry.json?.diff);
+  check((await s.api("POST", `/suggestions/${g.id}/apply`, { hash: dry.json.hash })).status === 200 && readFileSync(file, "utf8").includes("connectors: { github: read }"), "one value written");
+  check((await s.api("POST", `/suggestions/${g.id}/undo`)).status === 200 && readFileSync(file, "utf8") === before, "undone exactly");
+});
+
 if (demo) await demo.kill();
 
 await scenario(9, "Crash in the undo window: nothing is sent, the draft comes back", async () => {

@@ -20,6 +20,7 @@ pub mod analyse;
 pub mod authority;
 pub mod budget;
 pub mod bus;
+pub mod cap_tune;
 pub mod cases;
 pub mod catalog;
 pub mod contract_tune;

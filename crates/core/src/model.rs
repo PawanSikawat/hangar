@@ -161,6 +161,9 @@ pub struct RunContext {
     /// run's guidelines as if accepted. Never set on a real run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_rule: Option<String>,
+    /// What it was granted and used, recorded when it ended (#14 slice 11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::cap_tune::Usage>,
 }
 
 /// What Hangar did with one event from an event source.

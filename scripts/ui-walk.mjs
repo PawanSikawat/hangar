@@ -1120,6 +1120,27 @@ await step("actions-learning", async () => {
   await go("#/agents");
 });
 
+// Grants its runs never used (#14 slice 11): GitHub only read; jq never ran.
+await step("automations-grants", async () => {
+  await go("#/automations/lumen-ci");
+  await expect(() => b.eval("document.getElementById('grants-card')?.textContent.includes('github: read instead of write') && document.getElementById('grants-card').textContent.includes('jq')"), "the lower level, and jq noted");
+  await b.eval("document.getElementById('grants-card').scrollIntoView()");
+  await shoot("automations-grants");
+});
+await step("inbox-suggestion-grant", async () => {
+  const s = (await api("GET", "/suggestions?status=pending")).find((x) => x.facet === "capabilities.connectors.github");
+  await go(`#/inbox/${s.id}`);
+  await expect(() => b.eval("document.body.textContent.includes('Lower github for Lumen CI watch') && document.body.textContent.includes('only lowers')"), "the narrower grant");
+  await shoot("inbox-suggestion-grant");
+  await b.click("[data-change]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('Lower github for Lumen CI watch?')");
+  await shoot("inbox-suggestion-grant-confirm");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Now github: read'))"), "changed");
+  if (!readFileSync(join(home, "automations/lumen-ci/automation.yaml"), "utf8").includes("connectors: { github: read }")) throw new Error("one value in automation.yaml");
+  await go("#/agents");
+});
+
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,
 // and blocks it from then on.
 await step("agents-verify-failed", async () => {

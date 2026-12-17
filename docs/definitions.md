@@ -502,6 +502,15 @@ A `contract:` says what any draft for an action may contain and where it may go.
 
 It is checked four times: when a run proposes the draft (one that breaks it is **refused**, whatever the policy, so `auto` can only ever send what the contract allows), when you send it (your edits too: the draft stays pending and the error says which rule), just before the action runs (a contract tightened meanwhile still holds), and, for agent actions, on the outward call itself. Runs are told each offered action's rules. The Inbox shows the contract ticked against the text, and a refused draft under **Decided** with what broke. `must_contain` and `must_not_contain` guard against mistakes; they are not a security boundary. A contract that does not validate removes its action (its drafts are refused) and names the problem.
 
+**Grants its runs never used (#14).** An automation's Learning card shows what its runs were granted but never used.
+- **Evidence:** each Claude Code or Codex run records, when it ends, what it was granted and used.
+  - A program counts as used when its name appears anywhere in a shell command.
+  - A connector counts at the highest level whose own tools a call matched.
+
+  Counted are the succeeded runs of the last 30 days that had the grant: at least 10 on 5 days, one with real output. Evals, re-runs, runs that tripped or were flagged, and flagged cases never count. A failed or blocked run in the window, or a failing latest eval set, means nothing is judged. A grant its steps, runbook or skills name is never judged.
+- **A connector level is suggested lower**, to the highest level its runs used (never below `read`, never removed). Change writes that one value in `automation.yaml`, and Undo writes the old one back. Afterwards, a run that reaches for a tool it lost is refused and you are told once (an outward tool is also a tripwire, which holds the automation). A level you changed or put back is judged again only on runs since.
+- **A program is only noted** ("no command of its last N runs named it"), with a stronger note for interpreters and network clients. A script a run starts may still use it. Hangar never edits program grants: they are a weak boundary, and a rare path may need one.
+
 **A tighter contract, suggested (#14).** When your own decisions on an action's drafts show where its contract would have helped, Hangar suggests **one more rule** in the Inbox and on the Actions page.
 - **Evidence:** your decisions from the last 90 days (approved, edited, rejected). Drafts from flagged cases, runs a tripwire tripped or flagged, and evals never count.
 - **Only tighter:** a rule is suggested only when it passes every draft the action kept in that time, sent on their own too. It is checked with the contract's own code, so it never refuses something already let through.
