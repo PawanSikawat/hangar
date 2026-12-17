@@ -187,6 +187,7 @@ function voteDetail(opts = {}) {
       { href: "#", label: "Automations" })}
     ${head("Lumen release vote", facts, "Tests each [VOTE] release candidate on dev@lumen.example.org, drafts my vote and follows the thread until its [RESULT].")}
     ${tagLine([...AUTOMATIONS[0].tags, ...(opts.extraTag ? [opts.extraTag] : [])], { editing: opts.tagEdit ?? null, file: "automations/release-vote/automation.yaml" })}
+    ${opts.tune ? settingsCard(opts.tune) : ""}
     ${opts.profileMissing ? alert("This automation cannot run: a profile value is missing or wrong.", html`<div>steps[3]: <span class="mono">{{profile.signature}}</span> is not in profile.yaml <span class="muted">(automations/release-vote/automation.yaml)</span></div><div class="muted">Add it in ${lnk("Settings → Profile", "#")}, or change the definition.</div>`, "bad") : ""}
     ${opts.lastError ? alert("The trigger's last attempt failed.", "event source exited 1: lists.example.org answered 503. It will try again in 15 min.", "warn") : ""}
     <div class="two">
@@ -232,7 +233,6 @@ function discussDetail(opts = {}) {
       { href: "#", label: "Automations" })}
     ${head("Lumen discussions", facts, "Writes a critical briefing for each [DISCUSS] thread, and drafts a reply when the topic is in my areas.")}
     ${tagLine(AUTOMATIONS[1].tags)}
-    ${opts.tune ? settingsCard(opts.tune) : ""}
     ${opts.held ? alert("Held after possible prompt injection.", html`Run ${lnk("[DISCUSS] Rename the default pool", "#")} tried to reach Hangar's records and a loopback address after reading its thread. Until you decide on that run, nothing from this automation runs or is carried out on its own: new events wait, Run and Retry are refused, and auto drafts wait in the Inbox. Your own Pause is separate and unchanged.`, "bad") : ""}
     <div class="two">
       <div class="stack">
@@ -371,7 +371,7 @@ view("automations", {
     "tune-confirm": { label: "Changing the schedule: the exact one-line change first", sel: true, tall: true, covers: ["POST /suggestions/:id/apply {dry_run}", "the file's hash", "cron inside trigger: only"], render: () => { page("lumen-ci", { tune: "pending" }); tuneConfirm(); } },
     "tune-applied": { label: "Settings: an applied change, measured, with Undo", sel: true, tall: true, covers: ["definition.tuned", "since: runs and finds", "a dismissed value"], render: () => { page("lumen-ci", { tune: "applied" }); toasts([[html`Schedule changed to hourly · saved to automations/lumen-ci/automation.yaml`, "ok"]]); } },
     "tune-undo-edited": { label: "Undo refused: you edited the schedule since", sel: true, tall: true, covers: ["POST /suggestions/:id/undo → 409", "nothing changed"], render: () => { page("lumen-ci", { tune: "applied" }); toasts([["Not undone: automations/lumen-ci/automation.yaml no longer has cron '0 * * * *' (you changed it). Nothing was changed.", "bad"]]); } },
-    "tune-remind": { label: "Settings: remind later, from your Too early clicks", sel: true, tall: true, covers: ["lifecycle.stale_after_days", "Keep as is, Change"], render: () => page("lumen-discuss", { tune: "remind" }) },
+    "tune-remind": { label: "Settings: remind later, from your Too early clicks", sel: true, tall: true, covers: ["lifecycle.stale_after_days", "Keep as is, Change"], render: () => page("release-vote", { tune: "remind" }) },
     "tune-none": { label: "Settings: nothing to suggest", sel: true, tall: true, covers: ["why nothing is suggested"], render: () => page("lumen-ci", { tune: "none" }) },
     "profile-values": { label: "Profile values it uses", sel: true, covers: ["keys, values and where"], render: () => page("release-vote") },
     "profile-missing": { label: "A reference to a missing profile value blocks its runs", sel: true, covers: ["a definition problem", "where to add it"], render: () => page("release-vote", { profileMissing: true }) },

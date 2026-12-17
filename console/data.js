@@ -35,7 +35,7 @@ export const ITEMS = [
   { id: "i8", priority: "optional", owner: "claude", status: "open", title: "Write a first real automation", age: "1d", tags: ["example"], auto: "example-script" },
   { id: "i9", priority: "optional", owner: "someone", status: "blocked", title: "Wait for the [RESULT] of the 3.2.0 vote", age: "14m", tags: ["lumen"], auto: "release-vote" },
   { id: "i10", priority: "recommended", owner: "me", status: "done", title: "Verify signatures for providers 2026-12-10", age: "4d", tags: ["lumen", "rc"], auto: "release-vote" },
-  { id: "i12", priority: "recommended", owner: "me", status: "open", title: "Check on a case open 15 days: [DISCUSS] Deprecate the SubDAG compatibility layer", age: "1d", tags: ["hangar"], auto: "lumen-discuss", reminder: 14 },
+  { id: "i12", priority: "recommended", owner: "me", status: "open", title: "Check on a case open 15 days: [VOTE] Release Lumen CTL 0.2.0", age: "1d", tags: ["hangar"], auto: "release-vote", reminder: 14 },
   { id: "i11", priority: "optional", owner: "me", status: "dropped", title: "Report the flaky docs build upstream", age: "1w", tags: ["lumen"], auto: "release-vote" },
 ];
 

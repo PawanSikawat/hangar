@@ -49,9 +49,9 @@ function reminderPane(i) {
     ${dhead(html`<span class="chipset">${btn("Done", { icon: "check", cls: "sm", kbd: "d" })}${btn("Too early", { icon: "clock", cls: "sm", kbd: "w" })}</span>`,
       html`${btn("Open the case", { icon: "ext", cls: "sm", kbd: "o" })}${btn("Drop", { icon: "x", cls: "sm", kbd: "x" })}`, { href: "#", label: "Items" })}
     ${head(i.title, [pri(i.priority), own(i.owner), itemStatus(i.status), `created ${i.age} ago`, tag("from the lifecycle")])}
-    ${card({ title: "Detail", body: html`<div class="md"><p>Its lifecycle says it is done when a [RESULT] or a decision is posted; nothing has happened on it for 15 days (the limit is 14).</p></div>` })}
+    ${card({ title: "Detail", body: html`<div class="md"><p>Its lifecycle says it is done when the [RESULT] is posted or the vote is cancelled; nothing has happened on it for 15 days (the limit is 14).</p></div>` })}
     ${card({ icon: "user", title: "How to do it", body: html`<div class="md"><p>Close the case if it is done (with why), or leave it open to keep following it.</p></div>` })}
-    ${card({ icon: "clock", title: "Was this reminder too early?", body: html`<div class="pad">If waiting longer was fine, click <b>Too early</b>. When you say so for three different cases of <span class="mono">lumen-discuss</span> while it reminds after 14 days, Hangar suggests 21 days in the Inbox; nothing changes until you click Change there.</div>`,
+    ${card({ icon: "clock", title: "Was this reminder too early?", body: html`<div class="pad">If waiting longer was fine, click <b>Too early</b>. When you say so for three different cases of <span class="mono">release-vote</span> while it reminds after 14 days, Hangar suggests 21 days in the Inbox; nothing changes until you click Change there.</div>`,
       note: "Only your own click counts: new messages on the thread, runs and triage never do." })}`;
 }
 

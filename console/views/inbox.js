@@ -138,11 +138,11 @@ function suggestionDetail({ status = "pending" } = {}) {
 
 // A suggested setting (#14 slice 6): remind later, from the owner's own
 // "Too early" clicks on three different cases. Nothing an event writes counts.
-const REMIND = { id: "s2", automation: "lumen-discuss", name: "Lumen discuss briefing", age: "1h", file: "automations/lumen-discuss/automation.yaml" };
+const REMIND = { id: "s2", automation: "release-vote", name: "Lumen release vote", age: "1h", file: "automations/release-vote/automation.yaml" };
 const TOO_EARLY = [
-  ["[DISCUSS] Deprecate the SubDAG compatibility layer", "after 15 days", "1h"],
-  ["[DISCUSS] Move the monorepo to uv workspaces", "after 14 days", "3d"],
-  ["[DISCUSS] Drop Python 3.9 in providers", "after 16 days", "2w"],
+  ["[VOTE] Release Lumen Python Client 3.1.0", "after 14 days", "1h"],
+  ["[VOTE] Release Lumen Helm Chart 1.18.0 from 1.18.0rc1", "after 14 days", "3d"],
+  ["[VOTE] Release Lumen Providers 2026-11-28", "after 14 days", "2w"],
 ];
 
 function remindRow(on) {
@@ -176,7 +176,7 @@ function remindPage(opts = {}) {
 }
 
 function remindConfirm() {
-  dialog("Remind about lumen-discuss cases after 21 days?", html`<div>Hangar changes one line in <span class="mono">${REMIND.file}</span>:</div><div class="mono ev-diff"><div class="del">−   stale_after_days: 14</div><div class="add">+   stale_after_days: 21</div></div><div class="muted">Cases of lumen-discuss will be reminded after 21 days instead of 14: a quieter safety net. Undo it from the automation's Learning card.</div>`, dialogActions("Change", { icon: "check" }), { icon: "clock" });
+  dialog("Remind about release-vote cases after 21 days?", html`<div>Hangar changes one line in <span class="mono">${REMIND.file}</span>:</div><div class="mono ev-diff"><div class="del">−   stale_after_days: 14</div><div class="add">+   stale_after_days: 21</div></div><div class="muted">Cases of release-vote will be reminded after 21 days instead of 14: a quieter safety net. Undo it from the automation's Learning card.</div>`, dialogActions("Change", { icon: "check" }), { icon: "clock" });
 }
 
 function suggestionPage(opts = {}) {
