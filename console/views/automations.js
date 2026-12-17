@@ -182,11 +182,12 @@ function voteDetail(opts = {}) {
   ];
   const tools = ["uv", "uvx", "gpg", "git", "svn", "python3", "curl", "shasum", "tar", "java", "psql", "sqlite3"];
   return html`
-    ${dhead(html`${checkPill("pass")}${tag("event")}${opts.shadow ? pill("shadow · 2 of 5", "info") : ""}`,
+    ${dhead(html`${checkPill(opts.profileMissing ? "fail" : "pass")}${tag("event")}${opts.shadow ? pill("shadow · 2 of 5", "info") : ""}`,
       html`${btn("Check health", { icon: "pulse", kbd: "h" })}${btn("Poll now", { icon: "refresh" })}${btn(paused ? "Resume" : "Pause", { icon: paused ? "play" : "pause" })}${btn("Run", { kind: "primary", icon: "play", kbd: "r" })}`,
       { href: "#", label: "Automations" })}
     ${head("Lumen release vote", facts, "Tests each [VOTE] release candidate on dev@lumen.example.org, drafts my vote and follows the thread until its [RESULT].")}
     ${tagLine([...AUTOMATIONS[0].tags, ...(opts.extraTag ? [opts.extraTag] : [])], { editing: opts.tagEdit ?? null, file: "automations/release-vote/automation.yaml" })}
+    ${opts.profileMissing ? alert("This automation cannot run: a profile value is missing.", html`<div>steps[3]: <span class="mono">{{profile.signature}}</span> is not in profile.yaml.</div><div class="muted">Add it in ${lnk("Settings → Profile", "#")}, or change the step.</div>`, "bad") : ""}
     ${opts.lastError ? alert("The trigger's last attempt failed.", "event source exited 1: lists.example.org answered 503. It will try again in 15 min.", "warn") : ""}
     <div class="two">
       <div class="stack">
@@ -211,6 +212,7 @@ function voteDetail(opts = {}) {
       </div>
       <div class="stack">
         ${toolCard("Claude Code", "opus", "high", VOTE_COMPAT)}
+        ${card({ icon: "user", title: "Profile values", tag: 2, right: lnk("Settings", "#"), body: tbl(["Value", "Where"], [[html`<span class="mono">project_id</span> <span class="muted">samexample</span>`, "event source"], [html`<span class="mono">dev_list</span> <span class="muted">dev@lumen.example.org</span>`, "description, the rc-verification skill"]]), note: html`Filled in when a run starts; its runs never read <span class="mono">profile.yaml</span>.` })}
         ${card({ icon: "book", title: "Skills", tag: 2, body: html`<div class="links">${docRow("RC verification", false, "Verify a release candidate: signatures, checksums, licences, a clean build and the smoke tests.")}${docRow("Provider package checks", true, "Extra checks for provider releases: changelog entries and min-version bumps.")}</div>` })}
         ${card({ icon: "layers", title: "Knowledge", tag: 2, body: html`<div class="links"><a class="link-row" href="#"><b>Lumen repository</b>${tag("trust high")}<div class="d">ground answers in the code</div></a><a class="link-row" href="#"><b>RC verification history</b>${tag("trust high")}<div class="d">what was decided before</div></a></div>` })}
         ${card({ icon: "compass", title: "Guidelines", tag: 2, body: html`<div class="links">${docRow("Public voice", false, "How anything written in my name reads: plain, specific, no AI notes, no hedging.")}${docRow("Vote format", true, "A vote reply states the vote, what was checked and on what, in that order.")}</div>` })}
@@ -367,6 +369,8 @@ view("automations", {
     "tune-applied": { label: "Settings: an applied change, measured, with Undo", sel: true, tall: true, covers: ["definition.tuned", "since: runs and finds", "a dismissed value"], render: () => { page("lumen-ci", { tune: "applied" }); toasts([[html`Schedule changed to hourly · saved to automations/lumen-ci/automation.yaml`, "ok"]]); } },
     "tune-undo-edited": { label: "Undo refused: you edited the schedule since", sel: true, tall: true, covers: ["POST /suggestions/:id/undo → 409", "nothing changed"], render: () => { page("lumen-ci", { tune: "applied" }); toasts([["Not undone: automations/lumen-ci/automation.yaml no longer has cron '0 * * * *' (you changed it). Nothing was changed.", "bad"]]); } },
     "tune-none": { label: "Settings: nothing to suggest", sel: true, tall: true, covers: ["why nothing is suggested"], render: () => page("lumen-ci", { tune: "none" }) },
+    "profile-values": { label: "Profile values it uses", sel: true, covers: ["keys, values and where"], render: () => page("release-vote") },
+    "profile-missing": { label: "A reference to a missing profile value blocks its runs", sel: true, covers: ["a definition problem", "where to add it"], render: () => page("release-vote", { profileMissing: true }) },
     "budget-reached": { label: "Its monthly budget is reached: Run is refused", sel: true, covers: ["POST /automations/:id/runs → 409", "the file to edit", "events wait"], render: () => { page("release-vote", { budget: true }); toasts([["Budget reached: release-vote spent $30.20 of $30.00 this month. Raise budget.monthly_usd in automations/release-vote/automation.yaml, or wait until 1 January.", "bad"]]); } },
     confinement: { label: "What Claude may do, expanded", sel: true, covers: ["allow / deny rules", "add_dirs"], render: () => page("release-vote", { confinement: true }) },
     events: { label: "Recent events, run on a skipped one", sel: true, covers: ["GET /automations/:id/events", "POST …/events/:eid/run", "connector hosts warning"], render: () => page("release-vote", { events: true }) },
