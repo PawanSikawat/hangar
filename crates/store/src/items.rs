@@ -67,6 +67,43 @@ pub struct TriageCorrection {
     pub at: chrono::DateTime<chrono::Utc>,
 }
 
+/// Insert an item, or update everything but its id, origin and creation.
+fn write_item(c: &rusqlite::Connection, i: &ActionItem) -> rusqlite::Result<usize> {
+    c.execute(
+        &format!(
+            "INSERT INTO action_items ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+             ON CONFLICT(id) DO UPDATE SET
+               title = excluded.title, detail = excluded.detail, priority = excluded.priority,
+               owner = excluded.owner, status = excluded.status, tags = excluded.tags, due = excluded.due,
+               source_url = excluded.source_url, how = excluded.how, prompt = excluded.prompt,
+               blocked_on = excluded.blocked_on, drop_reason = excluded.drop_reason,
+               triage = excluded.triage, updated_at = excluded.updated_at, resolved_at = excluded.resolved_at"
+        ),
+        params![
+            i.id,
+            i.run_id,
+            i.case_id,
+            i.automation_id,
+            i.title,
+            i.detail,
+            i.priority.as_str(),
+            i.owner.as_str(),
+            i.status.as_str(),
+            to_json(&i.tags),
+            i.due.map(|d| d.format("%Y-%m-%d").to_string()),
+            i.source_url.as_ref().map(|u| u.as_str()),
+            i.how,
+            i.prompt,
+            i.blocked_on,
+            i.drop_reason,
+            to_json(&i.triage),
+            i.created_at,
+            i.updated_at,
+            i.resolved_at,
+        ],
+    )
+}
+
 impl Store {
     pub async fn save_item(&self, item: ActionItem) -> Result<()> {
         self.save_items(vec![item]).await
@@ -77,39 +114,7 @@ impl Store {
         self.call(move |c| {
             let tx = c.transaction()?;
             for i in &items {
-                tx.execute(
-                    &format!(
-                        "INSERT INTO action_items ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
-                         ON CONFLICT(id) DO UPDATE SET
-                           title = excluded.title, detail = excluded.detail, priority = excluded.priority,
-                           owner = excluded.owner, status = excluded.status, tags = excluded.tags, due = excluded.due,
-                           source_url = excluded.source_url, how = excluded.how, prompt = excluded.prompt,
-                           blocked_on = excluded.blocked_on, drop_reason = excluded.drop_reason,
-                           triage = excluded.triage, updated_at = excluded.updated_at, resolved_at = excluded.resolved_at"
-                    ),
-                    params![
-                        i.id,
-                        i.run_id,
-                        i.case_id,
-                        i.automation_id,
-                        i.title,
-                        i.detail,
-                        i.priority.as_str(),
-                        i.owner.as_str(),
-                        i.status.as_str(),
-                        to_json(&i.tags),
-                        i.due.map(|d| d.format("%Y-%m-%d").to_string()),
-                        i.source_url.as_ref().map(|u| u.as_str()),
-                        i.how,
-                        i.prompt,
-                        i.blocked_on,
-                        i.drop_reason,
-                        to_json(&i.triage),
-                        i.created_at,
-                        i.updated_at,
-                        i.resolved_at,
-                    ],
-                )?;
+                write_item(&tx, i)?;
             }
             tx.commit()?;
             Ok(())
@@ -117,37 +122,28 @@ impl Store {
         .await
     }
 
-    /// Save an item only while it is still as it was read (`read_at`, its
-    /// `updated_at` then): `false` when someone changed it since, so nothing
-    /// is overwritten (decisions are compare-and-set).
-    pub async fn update_item_if(&self, item: ActionItem, read_at: chrono::DateTime<chrono::Utc>) -> Result<bool> {
+    /// Read an item, change it with `f` and save it, in one transaction, so
+    /// nothing written in between is overwritten (decisions are
+    /// compare-and-set). Gives back the item after and before; `f`'s refusal
+    /// changes nothing.
+    pub async fn modify_item<F>(&self, id: &str, f: F) -> Result<std::result::Result<(ActionItem, ActionItem), String>>
+    where
+        F: FnOnce(&mut ActionItem) -> std::result::Result<(), String> + Send + 'static,
+    {
+        let id = id.to_string();
         self.call(move |c| {
-            let n = c.execute(
-                "UPDATE action_items SET title = ?2, detail = ?3, priority = ?4, owner = ?5, status = ?6, tags = ?7, due = ?8,
-                   source_url = ?9, how = ?10, prompt = ?11, blocked_on = ?12, drop_reason = ?13, triage = ?14,
-                   updated_at = ?15, resolved_at = ?16
-                 WHERE id = ?1 AND updated_at = ?17",
-                params![
-                    item.id,
-                    item.title,
-                    item.detail,
-                    item.priority.as_str(),
-                    item.owner.as_str(),
-                    item.status.as_str(),
-                    to_json(&item.tags),
-                    item.due.map(|d| d.format("%Y-%m-%d").to_string()),
-                    item.source_url.as_ref().map(|u| u.as_str()),
-                    item.how,
-                    item.prompt,
-                    item.blocked_on,
-                    item.drop_reason,
-                    to_json(&item.triage),
-                    item.updated_at,
-                    item.resolved_at,
-                    read_at,
-                ],
-            )?;
-            Ok(n == 1)
+            let tx = c.transaction()?;
+            let before = tx
+                .query_row(&format!("SELECT {COLUMNS} FROM action_items WHERE id = ?"), [&id], from_row)
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(format!("action item {id}")))?;
+            let mut item = before.clone();
+            if let Err(why) = f(&mut item) {
+                return Ok(Err(why));
+            }
+            write_item(&tx, &item)?;
+            tx.commit()?;
+            Ok(Ok((item, before)))
         })
         .await
     }

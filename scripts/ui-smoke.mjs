@@ -39,6 +39,6 @@ for (const theme of themes) {
     console.log(`${b.problems.length ? "✗" : "✓"} ${route} (${theme})${b.problems.length ? `\n    ${b.problems.join("\n    ")}` : ""}`);
   }
 }
-b.close();
+await b.close();
 console.log(`screenshots in ${out}`);
 process.exit(failures);

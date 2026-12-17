@@ -791,6 +791,11 @@ JSON
 const failed = results.filter((r) => r.error || r.checks.some((c) => !c.ok));
 const total = results.reduce((n, r) => n + r.checks.length, 0);
 console.log(`\n${results.length - failed.length}/${results.length} scenarios passed, ${total} checks`);
-writeFileSync(join(ROOT, "results.json"), JSON.stringify(results, null, 2));
-console.log(`homes and results.json in ${ROOT}`);
+// Homes are kept only to look into a failure: a clean run leaves nothing behind.
+if (failed.length) {
+  writeFileSync(join(ROOT, "results.json"), JSON.stringify(results, null, 2));
+  console.log(`homes and results.json in ${ROOT}`);
+} else {
+  rmSync(ROOT, { recursive: true, force: true });
+}
 process.exit(failed.length ? 1 : 0);

@@ -1065,7 +1065,9 @@ await step("agents-verify-failed", async () => {
   await shoot("agents-verify-failed");
 });
 
-b.close();
+await b.close();
 server.kill();
-console.log(`\n${failures.length ? `${failures.length} problem(s):\n  ${failures.join("\n  ")}` : "every step passed"}\nscreens in ${out}\nhome: ${home}`);
+// The demo home is kept only to look into a failure.
+if (!failures.length) rmSync(dirname(home), { recursive: true, force: true });
+console.log(`\n${failures.length ? `${failures.length} problem(s):\n  ${failures.join("\n  ")}\nhome: ${home}` : "every step passed"}\nscreens in ${out}`);
 process.exit(failures.length);

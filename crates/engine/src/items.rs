@@ -128,21 +128,21 @@ impl Engine {
         Ok((item, seen))
     }
 
-    /// Read, patch and save while unchanged; again (a few times) when it changed.
+    /// Read, patch and save in one transaction: the item after and before.
     async fn patch_item_cas(&self, id: &str, patch: &ItemPatch) -> Result<(ActionItem, ActionItem)> {
-        for _ in 0..5 {
-            let before = self.inner.store.get_item(id).await?;
-            let mut item = before.clone();
-            // The owner deciding while Claude is still triaging wins over Claude.
-            if item.triage.state == TriageState::Pending && (patch.priority.is_some() || patch.owner.is_some() || patch.title.is_some()) {
-                item.triage.state = TriageState::None;
-            }
-            patch.clone().apply(&mut item, Utc::now()).map_err(EngineError::Invalid)?;
-            if self.inner.store.update_item_if(item.clone(), before.updated_at).await? {
-                return Ok((item, before));
-            }
-        }
-        Err(EngineError::Conflict("the item kept changing; try again".into()))
+        let (patch, now) = (patch.clone(), Utc::now());
+        let decides = patch.priority.is_some() || patch.owner.is_some() || patch.title.is_some();
+        self.inner
+            .store
+            .modify_item(id, move |item| {
+                // The owner deciding while Claude is still triaging wins over Claude.
+                if item.triage.state == TriageState::Pending && decides {
+                    item.triage.state = TriageState::None;
+                }
+                patch.apply(item, now)
+            })
+            .await?
+            .map_err(EngineError::Invalid)
     }
 
     /// The owner's own edit of one item (the item page, never a bulk change):
@@ -267,43 +267,47 @@ impl Engine {
             Some(v) => serde_json::from_value::<TriageSuggestion>(v).map_err(|e| format!("unexpected triage answer: {e}")),
             None => TriageSuggestion::parse(&out.text),
         });
-        // Re-read: the owner may have edited the item while Claude was
-        // thinking; saved only while unchanged since, so their edit is never lost.
-        for _ in 0..5 {
-            let Ok(before) = self.inner.store.get_item(id).await else { return };
-            let mut item = before.clone();
-            match &suggestion {
+        // Read again and save in one transaction: the owner may have edited
+        // the item while Claude was thinking, and their edit is never lost.
+        let now = Utc::now();
+        self.save_triage(id, move |item| {
+            match suggestion {
                 Ok(s) => {
-                    apply_suggestion(&mut item, s.clone());
-                    item.triage.rules = version.clone();
+                    apply_suggestion(item, s);
+                    item.triage.rules = version;
                 }
-                Err(e) => item.triage = Triage { state: TriageState::Failed, error: Some(e.clone()), ..Triage::default() },
+                Err(e) => item.triage = Triage { state: TriageState::Failed, error: Some(e), ..Triage::default() },
             }
-            item.updated_at = Utc::now();
-            match self.inner.store.update_item_if(item.clone(), before.updated_at).await {
-                Ok(true) => return self.changed(&item).await,
-                Ok(false) => continue,
-                Err(e) => {
-                    tracing::warn!("could not save the triage of {id}: {e}");
-                    return self.triage_failed(id, format!("its answer could not be saved: {e}")).await;
-                }
-            }
-        }
-        self.triage_failed(id, "the item kept changing while it was saved; triage it again".into()).await;
+            item.updated_at = now;
+        })
+        .await;
     }
 
     /// Mark a triage failed, with why (the owner sees it on the item).
     async fn triage_failed(&self, id: &str, why: String) {
-        for _ in 0..5 {
-            let Ok(before) = self.inner.store.get_item(id).await else { return };
-            let mut item = before.clone();
-            item.triage = Triage { state: TriageState::Failed, error: Some(why.clone()), ..Triage::default() };
-            item.updated_at = Utc::now();
-            match self.inner.store.update_item_if(item.clone(), before.updated_at).await {
-                Ok(true) => return self.changed(&item).await,
-                Ok(false) => continue,
-                Err(e) => return tracing::warn!("could not mark the triage of {id} failed: {e}"),
-            }
+        let now = Utc::now();
+        self.save_triage(id, move |item| {
+            item.triage = Triage { state: TriageState::Failed, error: Some(why), ..Triage::default() };
+            item.updated_at = now;
+        })
+        .await;
+    }
+
+    /// Change an item's triage in one transaction; an item deleted meanwhile
+    /// is left alone.
+    async fn save_triage(&self, id: &str, f: impl FnOnce(&mut ActionItem) + Send + 'static) {
+        match self
+            .inner
+            .store
+            .modify_item(id, move |item| {
+                f(item);
+                Ok(())
+            })
+            .await
+        {
+            Ok(Ok((item, _))) => self.changed(&item).await,
+            Ok(Err(_)) | Err(hangar_store::StoreError::NotFound(_)) => {}
+            Err(e) => tracing::warn!("could not save the triage of {id}: {e}"),
         }
     }
 

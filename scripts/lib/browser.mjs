@@ -6,10 +6,10 @@
 //   await b.open("http://127.0.0.1:7878/#/items");
 //   await b.click(".row"); await b.key("d"); await b.shot("/tmp/x.png");
 //   b.problems  // JS exceptions, console errors and failed requests since the last reset
-//   b.close();
+//   await b.close();
 
 import { spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -28,7 +28,8 @@ export async function launch({ width = 1440, height = 1000, chrome = CHROME } = 
   const port = 9300 + Math.floor(Math.random() * 600);
   // CI runners (Ubuntu 24.04) restrict the user namespaces Chrome's sandbox needs.
   const sandbox = process.env.CI ? ["--no-sandbox"] : [];
-  const proc = spawn(chrome, ["--headless=new", "--disable-gpu", "--hide-scrollbars", ...sandbox, `--remote-debugging-port=${port}`, `--user-data-dir=${mkdtempSync(join(tmpdir(), "hangar-chrome-"))}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+  const profile = mkdtempSync(join(tmpdir(), "hangar-chrome-"));
+  const proc = spawn(chrome, ["--headless=new", "--disable-gpu", "--hide-scrollbars", ...sandbox, `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
   let stderr = "";
   proc.stderr.on("data", (d) => { stderr = (stderr + d).slice(-2000); });
   let exited = null;
@@ -108,7 +109,12 @@ export async function launch({ width = 1440, height = 1000, chrome = CHROME } = 
       const r = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: full });
       writeFileSync(file, Buffer.from(r.result.data, "base64"));
     },
-    close() { ws.close(); proc.kill(); },
+    // Stop Chrome, then remove its throwaway profile.
+    async close() {
+      ws.close();
+      if (exited === null) await new Promise((done) => { proc.once("exit", done); proc.kill(); });
+      rmSync(profile, { recursive: true, force: true });
+    },
   };
   await b.size(width, height);
   return b;

@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use hangar_core::enums::{Agent, CheckStatus, RunStatus};
 use hangar_core::model::CheckResult;
 use hangar_engine::Engine;
@@ -244,16 +244,12 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
         engine.poll("release-vote").await?;
     }
     // Let triage of the captured items land, then correct one as you would.
-    let mut triaged = false;
-    for _ in 0..400 {
+    for waited in 1..=400 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
         if engine.store().get_item(&uv.id).await?.triage.state != hangar_core::enums::TriageState::Pending {
-            triaged = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    if !triaged {
-        bail!("the demo's captured item was not triaged within 20 seconds");
+        ensure!(waited < 400, "the demo's captured item was not triaged within 20 seconds");
     }
     let raise: hangar_core::model::ItemPatch = serde_json::from_value(json!({ "priority": "recommended" }))?;
     engine.patch_item_by_owner(&uv.id, raise).await?;
