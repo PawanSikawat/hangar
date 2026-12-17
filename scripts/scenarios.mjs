@@ -540,8 +540,10 @@ await scenario(8, "Agent delivery: undo, send now, refusal, back to inbox, by ha
     const ev = (await s.get("/automations/lumen-discuss/events")).find((x) => /SubDAG/.test(x.title || ""));
     const r = await s.api("POST", `/automations/lumen-discuss/events/${encodeURIComponent(ev.event_id)}/run`);
     if (r.status !== 200) throw new Error(`re-run: ${r.status} ${JSON.stringify(r.json)}`);
-    // The draft of this run: an older pending one is superseded by it.
-    return s.until(async () => (await draftsBy(s, disc, "pending")).find((x) => x.run_id === r.json.id), 20000, "a fresh reply draft");
+    // The draft of this run (an older pending one is superseded by it), once
+    // Hangar has read the message it replies to: until then a decision waits.
+    const checked = (x) => !x.delivery?.message_id || x.delivery.resolved || x.delivery.unchecked;
+    return s.until(async () => (await draftsBy(s, disc, "pending")).find((x) => x.run_id === r.json.id && checked(x)), 20000, "a fresh, checked reply draft");
   };
   let d = (await draftsBy(s, disc, "pending"))[0] || (await freshDiscuss());
   check(d.action_kind === "agent" && d.can_send && d.can_draft && d.undo_secs === 5, "the reply is an agent draft that can send and draft", JSON.stringify(d).slice(0, 200));
