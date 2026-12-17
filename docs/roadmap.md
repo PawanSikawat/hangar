@@ -320,6 +320,24 @@ Landed so far:
   - only file trees count;
   - a pack's generations now carry on when it is dropped and indexed again.
 
+**Slice 5 (landed): code files by symbol.**
+- **What:** Rust, Python, Go and JS/TS files are split into one section per top-level declaration (column 0), with their leading comments, attributes and decorators, plus a "(top-level code)" section.
+- **Lossless:** the nodes joined in order are the file.
+- **No new dependency:** tree-sitter was left for later, because it means about ten C grammars built into every release. Nested methods stay in their container's section.
+- **The index migrates in place** (version 2 to 3: a node order, and the splitter version per document). Local files split by an older splitter are split again silently: no history, no changed generation, and at most 2,000 per refresh.
+- **Derived values:** a code file's inputs hash is its whole text, so a re-split never re-derives.
+- **Reading and search:** `knowledge_get` on a code file's document key returns the whole file in order. Search keeps at most 3 hits per document.
+- **After a review:**
+  - file order (`ord`), not row order;
+  - a whole-file `get`;
+  - no tail ever dropped (past 2,000 sections the file stays whole);
+  - the silent re-split, with a split-independent derive hash;
+  - titles from the whole header, so overloads and `impl` blocks get their own keys;
+  - block-aware leading comments;
+  - top-level code as its own section;
+  - Java and Kotlin dropped (one class per file gains nothing);
+  - links into code files resolve to the file.
+
 **Next (slice 3c):** Confluence pages, once the Atlassian connector's answers are checked (it must be signed in).
 
 - **Packs become graphs:** sources → documents → sections and chunks → entities and derived facts.

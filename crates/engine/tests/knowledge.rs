@@ -25,6 +25,8 @@ struct H {
     notes: tempfile::TempDir,
     e: Engine,
     exec: ScriptedExecutor,
+    /// The engine's own index, for tests that read or set it directly.
+    ix: hangar_store::KnowledgeIndex,
 }
 
 fn harness(access: &str) -> H {
@@ -55,14 +57,16 @@ fn harness(access: &str) -> H {
     );
     write(r, "automations/a/automation.yaml", "name: A\nknowledge: [notes]\n");
     let exec = ScriptedExecutor::new();
+    let ix = hangar_store::KnowledgeIndex::in_memory().expect("index");
     let e = Engine::builder(r)
         .store(Store::in_memory().expect("store"))
+        .knowledge_index(ix.clone())
         .executors(Executors::default().with("claude", Arc::new(exec.clone())))
         .notifier(Arc::new(RecordingNotifier::default()))
         .build()
         .expect("engine");
     assert!(e.registry().problems.is_empty(), "{:#?}", e.registry().problems);
-    H { home, notes, e, exec }
+    H { home, notes, e, exec, ix }
 }
 
 async fn settle(e: &Engine, id: &str) -> hangar_core::model::Run {
@@ -432,4 +436,140 @@ async fn derive_waits_on_the_homes_cap_and_refuses_what_it_cannot_do() {
     assert!(matches!(e.derive_pack("notes", true).await, Err(EngineError::Conflict(_))));
     assert!(matches!(e.derive_pack("other", true).await, Err(EngineError::Invalid(_))));
     assert!(matches!(e.derive_pack("nope", true).await, Err(EngineError::NotFound(_))));
+}
+
+/// #15 slice 5: a code file as symbol sections.
+const CODE: &str = "//! The scheduler.\nuse std::fmt;\n\n/// Plan a batch.\npub fn plan(n: usize) -> usize {\n    n * 2\n}\n\npub struct Pool;\n\nimpl Pool {\n    pub fn run(&self) {}\n}\n";
+
+#[tokio::test]
+async fn a_code_file_is_one_node_per_symbol_and_a_change_touches_only_its_node() {
+    let h = harness("lookup");
+    let e = &h.e;
+    write(h.notes.path(), "src/sched.rs", CODE);
+    e.index_pack("notes").await.expect("indexed");
+    let ix = &h.ix;
+    let keys: Vec<String> = ix.document_sections("notes", "0/src/sched.rs").expect("nodes").into_iter().map(|n| n.0).collect();
+    assert_eq!(
+        keys,
+        ["0/src/sched.rs", "0/src/sched.rs#pub fn plan(n: usize) -> usize", "0/src/sched.rs#pub struct Pool;", "0/src/sched.rs#impl Pool"]
+    );
+    // One function changes; a new one goes in between: only those two read as changed, in file order.
+    write(
+        h.notes.path(),
+        "src/sched.rs",
+        &CODE.replace("n * 2", "n * 3").replace("pub struct Pool;", "fn helper() {}\n\npub struct Pool;"),
+    );
+    let r = e.index_pack("notes").await.expect("indexed");
+    let ch: Vec<(String, String)> =
+        ix.changed_since("notes", r.generation - 1, 50).expect("changed").into_iter().map(|c| (c.change, c.key)).collect();
+    assert_eq!(
+        ch,
+        [
+            ("added".to_string(), "0/src/sched.rs#fn helper() {}".to_string()),
+            ("changed".to_string(), "0/src/sched.rs#pub fn plan(n: usize) -> usize".to_string())
+        ]
+    );
+    let order: Vec<String> = ix.document_sections("notes", "0/src/sched.rs").expect("nodes").into_iter().map(|n| n.0).collect();
+    assert_eq!(order[2], "0/src/sched.rs#fn helper() {}", "in file order, not insertion order");
+    // A run reads the whole file from its document key, and one symbol from its own.
+    let run = e.start_run("a", StartRun::manual(Map::new())).await.expect("starts");
+    settle(e, &run.id).await;
+    let reg = e.registry();
+    let ks = e.prepare_lookup(&run.id, &[&reg.knowledge["notes"]], "/bin/hangar".into()).await.expect("prepared").expect("a server");
+    let spec: hangar_engine::kindex::LookupSpec = serde_json::from_slice(&std::fs::read(&ks.spec).expect("spec")).expect("json");
+    let snap = hangar_store::KnowledgeIndex::open_read_only(&spec.db).expect("snapshot");
+    let call = |name: &str, args: Value| hangar_engine::kindex::call(&spec, &snap, name, args.as_object().expect("object"));
+    let (whole, err) = call("knowledge_get", json!({ "pack": "notes", "key": "0/src/sched.rs" }));
+    assert!(!err && whole.contains("use std::fmt;") && whole.contains("n * 3") && whole.contains("pub fn run(&self)"), "{whole}");
+    let (one, _) = call("knowledge_get", json!({ "pack": "notes", "key": "0/src/sched.rs#impl Pool" }));
+    assert!(one.contains("pub fn run") && !one.contains("n * 3"), "{one}");
+    let (found, _) = call("knowledge_search", json!({ "query": "helper" }));
+    assert!(found.contains("key `0/src/sched.rs#fn helper() {}`"), "{found}");
+}
+
+#[tokio::test]
+async fn a_long_code_file_is_read_whole_up_to_the_limit_and_one_file_never_fills_a_search() {
+    let h = harness("lookup");
+    let e = &h.e;
+    let body = "    // scheduler work\n".repeat(80);
+    let big: String = (0..40).map(|i| format!("fn f{i}() {{\n{body}}}\n\n")).collect();
+    write(h.notes.path(), "src/big.rs", &big);
+    e.index_pack("notes").await.expect("indexed");
+    let run = e.start_run("a", StartRun::manual(Map::new())).await.expect("starts");
+    settle(e, &run.id).await;
+    let reg = e.registry();
+    let ks = e.prepare_lookup(&run.id, &[&reg.knowledge["notes"]], "/bin/hangar".into()).await.expect("prepared").expect("a server");
+    let spec: hangar_engine::kindex::LookupSpec = serde_json::from_slice(&std::fs::read(&ks.spec).expect("spec")).expect("json");
+    let snap = hangar_store::KnowledgeIndex::open_read_only(&spec.db).expect("snapshot");
+    let call = |name: &str, args: Value| hangar_engine::kindex::call(&spec, &snap, name, args.as_object().expect("object"));
+    let (whole, _) = call("knowledge_get", json!({ "pack": "notes", "key": "0/src/big.rs" }));
+    assert!(whole.contains("more section(s) of this file; see knowledge_outline"), "{}", &whole[whole.len().saturating_sub(300)..]);
+    let (found, _) = call("knowledge_search", json!({ "query": "scheduler work", "limit": 20 }));
+    assert_eq!(found.matches("key `0/src/big.rs#").count(), hangar_store::HITS_PER_DOC, "{found}");
+}
+
+#[tokio::test]
+async fn an_older_split_is_redone_silently_on_upgrade() {
+    let h = harness("lookup");
+    let e = &h.e;
+    e.index_pack("notes").await.expect("indexed");
+    let ix = &h.ix;
+    // As an older Hangar left it: the file as one node, split version 1.
+    write(h.notes.path(), "src/sched.rs", CODE);
+    let text = hangar_core::kindex::normalize(CODE);
+    let old = hangar_store::DocStat { size: 0, mtime_ns: 0, inode: 0, hash: hangar_core::kindex::hash(&text), deleted: false, split: 1 };
+    let at = ix.pack("notes").expect("pack").expect("row").generation;
+    ix.apply(
+        "notes",
+        at,
+        &[hangar_store::DocChange::Text {
+            key: "0/src/sched.rs".into(),
+            stat: old,
+            nodes: hangar_core::kindex::sections("0/src/sched.rs", &text, false),
+        }],
+    )
+    .expect("old form");
+    assert_eq!(ix.document_sections("notes", "0/src/sched.rs").expect("nodes").len(), 1);
+    let r = e.index_pack("notes").await.expect("indexed");
+    assert_eq!(ix.document_sections("notes", "0/src/sched.rs").expect("nodes").len(), 4, "split now");
+    assert!(
+        ix.changed_since("notes", at, 50).expect("changed").iter().all(|c| !c.key.starts_with("0/src/sched.rs")),
+        "nothing reads as changed"
+    );
+    assert_eq!(r.changed, 0, "{r:?}");
+    let node = ix.node("notes", "0/src/sched.rs#impl Pool").expect("node").expect("there");
+    assert!(node.history.is_empty(), "no history for a silent split");
+}
+
+/// Index cost on a real checkout (#15 slice 5): `HANGAR_BENCH_DIR=<repo>
+/// cargo test --release -p hangar-engine --test knowledge bench -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "a measurement on a real checkout, run by hand"]
+async fn bench_index_a_real_checkout() {
+    let Some(dir) = std::env::var_os("HANGAR_BENCH_DIR") else { return };
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(
+        r,
+        "knowledge/repo/knowledge.yaml",
+        &format!("name: Repo\nsources: [{{ type: dir, path: {} }}]\naccess: lookup\n", Path::new(&dir).display()),
+    );
+    let db = r.join("bench.db");
+    let ix = hangar_store::KnowledgeIndex::open(&db).expect("index");
+    let e = Engine::builder(r)
+        .store(Store::in_memory().expect("store"))
+        .knowledge_index(ix.clone())
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .build()
+        .expect("engine");
+    let t = std::time::Instant::now();
+    let rep = e.index_pack("repo").await.expect("indexed");
+    let (docs, nodes) = ix.counts("repo").expect("counts");
+    let size =
+        std::fs::metadata(&db).map(|m| m.len()).unwrap_or(0) + std::fs::metadata(db.with_extension("db-wal")).map(|m| m.len()).unwrap_or(0);
+    println!("first index: {:?}, read {}, {docs} docs, {nodes} nodes, db {} MB", t.elapsed(), rep.read, size / 1_000_000);
+    let t = std::time::Instant::now();
+    let rep = e.index_pack("repo").await.expect("indexed");
+    println!("unchanged refresh: {:?}, read {}", t.elapsed(), rep.read);
 }

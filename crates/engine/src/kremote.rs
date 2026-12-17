@@ -38,6 +38,8 @@ pub struct RemoteDoc {
     pub version: String,
     pub text: Option<String>,
     pub markdown: bool,
+    /// A code file's language, from its source's path (#15 slice 5).
+    pub code: Option<hangar_core::ksplit::Lang>,
 }
 
 /// What fetching one remote source gave.
@@ -228,7 +230,9 @@ pub async fn fetch_url(i: usize, url: &str, prev: Option<&DocStat>, curl: &str, 
     let version = core::hash(&text);
     let key = format!("{i}/{url}");
     let same = prev.is_some_and(|d| !d.deleted && d.hash == version);
-    let doc = RemoteDoc { key, version: version.clone(), text: (!same).then_some(text), markdown };
+    // A page's language comes from its URL path, never from an HTML page.
+    let code = if markdown || ctype.contains("html") { None } else { hangar_core::ksplit::lang_of(&lower_url) };
+    let doc = RemoteDoc { key, version: version.clone(), text: (!same).then_some(text), markdown, code };
     let status = if same { "unchanged" } else { "changed" };
     Fetched::Docs { docs: vec![doc], complete: true, fetch: fetch(i, status, format!("{} bytes", out.stdout.len()), Some(version)) }
 }
@@ -350,7 +354,13 @@ pub async fn fetch_github(
         }
         let key = format!("{i}/{prefix}{p}");
         if prev.get(&key).is_some_and(|d| !d.deleted && d.hash == sha) {
-            docs.push(RemoteDoc { key, version: sha.to_string(), text: None, markdown: core::is_markdown(file) });
+            docs.push(RemoteDoc {
+                key,
+                version: sha.to_string(),
+                text: None,
+                markdown: core::is_markdown(file),
+                code: hangar_core::ksplit::lang_of(file),
+            });
             continue;
         }
         if fetched >= MAX_BLOBS {
@@ -370,7 +380,13 @@ pub async fn fetch_github(
             continue;
         }
         let text = core::normalize(&String::from_utf8_lossy(&bytes));
-        docs.push(RemoteDoc { key, version: sha.to_string(), text: Some(text), markdown: core::is_markdown(file) });
+        docs.push(RemoteDoc {
+            key,
+            version: sha.to_string(),
+            text: Some(text),
+            markdown: core::is_markdown(file),
+            code: hangar_core::ksplit::lang_of(file),
+        });
     }
     // Files gone upstream (or now skipped) are removed from the index too.
     let removed = if complete { prev.iter().filter(|(k, d)| !d.deleted && !docs.iter().any(|x| &x.key == *k)).count() } else { 0 };

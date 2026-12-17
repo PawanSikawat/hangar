@@ -26,6 +26,7 @@ pub mod kdrive;
 pub mod kgap;
 pub mod kindex;
 pub mod klinks;
+pub mod ksplit;
 pub mod layout;
 pub mod model;
 pub mod names;

@@ -641,6 +641,17 @@ Source paths are given to agents read-only. Set `pull: false` for a working clon
 
 Hangar indexes `git` and `dir` sources as documents and their sections: one section per Markdown heading, and one document per other text file. `url` sources are not indexed.
 
+**Code files are split by symbol** (Rust, Python, Go, JavaScript and TypeScript):
+- **The document** is the preamble (imports, module docs).
+- **Each top-level declaration** (a function, a class, a type, an `impl` block) is a section, titled by its first line, with the comments, attributes and decorators just above it.
+- **Top-level code after a symbol** (`if __name__ == "__main__":`, `module.exports = …`) is its own "(top-level code)" section.
+- **What stays inside its symbol:** nested methods stay in their class or `impl` section.
+- **When a file stays whole:** when it has fewer than two symbols, or more than 2,000.
+- **What `knowledge_get` returns:** on a code file's document key, the whole file, its sections in order, up to 32 KB, with a note naming how many sections it left out. A section's key returns just that symbol.
+- **Search:** keeps at most 3 hits from one document, so one file's functions never fill a page.
+- **Links:** a Markdown link into a code file names the file, and an anchor like `#L10` is ignored.
+- **After an upgrade:** files already indexed are split again quietly. This is not a change, so `knowledge_changed_since` and derived values are untouched, and it covers at most 2,000 files per refresh.
+
 **Refreshing the index:**
 - **When:** at startup, after every refresh, when you click **Reindex**, and before the first run that looks the pack up.
 - **What is read:** only files whose size, time or inode changed; a file whose text is the same keeps its sections.

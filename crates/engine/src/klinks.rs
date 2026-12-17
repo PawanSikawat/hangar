@@ -97,7 +97,12 @@ pub fn links_of(ix: &KnowledgeIndex, pack: &str, key: &str, prefixes: &[String])
         let item = match target.first() {
             None => LinkTo { key: l.doc.clone(), title: None, missing: true },
             Some((dk, dt, _)) => {
-                let named = l.anchor.as_deref().and_then(|a| klinks::anchor_key(&titles(&target), a).map(str::to_string));
+                // A link into a code file names the file (#15 slice 5): `#L10` is not a section.
+                let named = l
+                    .anchor
+                    .as_deref()
+                    .filter(|_| hangar_core::ksplit::lang_of(&l.doc).is_none())
+                    .and_then(|a| klinks::anchor_key(&titles(&target), a).map(str::to_string));
                 match named.and_then(|k| target.iter().find(|s| s.0 == k).cloned()) {
                     Some((k, t, _)) => LinkTo { key: k, title: Some(t), missing: false },
                     None => LinkTo { key: dk.clone(), title: Some(dt.clone()), missing: false },

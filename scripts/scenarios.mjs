@@ -533,6 +533,9 @@ await scenario(17, "Knowledge lookup: an incremental index, no symlink followed,
   const looked = (await s.get(`/runs/${run.id}`)).lookups;
   check(looked.length === 3 && !JSON.stringify(looked).includes("max_tis_per_query"), "the run page lists the lookups, never the query", JSON.stringify(looked));
   rmSync(join(src, "db.md"));
+  // Code files by symbol (#15 slice 5): the function is its own section, and a search finds it there.
+  const code = await s.get("/knowledge/lumen-repo/search?q=max_tis_per_loop");
+  check(code.some((h) => h.key === "0/lumen/jobs/scheduler_job.py#def max_tis_per_loop(conf)"), "a function is a section of its file", JSON.stringify(code).slice(0, 300));
 });
 
 await scenario(8, "Agent delivery: undo, send now, refusal, back to inbox, by hand, draft, read-back", async () => {

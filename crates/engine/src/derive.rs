@@ -56,6 +56,17 @@ fn spec_hash(d: &Derivation, agent: hangar_core::enums::Agent, spec: &ExecutorSp
     h.iter().take(16).map(|b| format!("{b:02x}")).collect()
 }
 
+/// A document's inputs hash for a derivation. A code file's (#15 slice 5)
+/// is its text whole, however it is split: the same value the old one-node
+/// file gave, so splitting it never re-derives anything.
+fn doc_inputs_hash(spec: &str, doc: &str, nodes: &[(String, String, i64)]) -> String {
+    if hangar_core::ksplit::lang_of(doc).is_none() {
+        return inputs_hash(spec, nodes);
+    }
+    let whole = nodes.iter().map(|n| n.1.as_str()).collect::<Vec<_>>().join("\n");
+    inputs_hash(spec, &[(doc.to_string(), whole, 0)])
+}
+
 /// A document's inputs hash for a derivation: its spec and every live node's
 /// key and whitespace-normalized text.
 fn inputs_hash(spec: &str, nodes: &[(String, String, i64)]) -> String {
@@ -172,7 +183,7 @@ impl Engine {
             let values = self.inner.derived.values(id, &d.name)?;
             let (mut current, mut stale, mut waiting, mut failed) = (0, 0, 0, 0);
             for (key, nodes) in &targets {
-                let want = inputs_hash(&sh, nodes);
+                let want = doc_inputs_hash(&sh, key, nodes);
                 match values.iter().find(|v| &v.key == key) {
                     Some(v) if !v.text.is_empty() && v.inputs_hash == want => current += 1,
                     Some(v) if v.error.is_some() => failed += 1,
@@ -264,7 +275,7 @@ impl Engine {
                 self.inner.derived.values(id, &d.name)?.into_iter().map(|v| v.key).filter(|key| !keys.contains(&key.as_str())).collect();
             self.inner.derived.remove(id, &d.name, &gone)?;
             for (key, nodes) in &targets {
-                let want = inputs_hash(&sh, nodes);
+                let want = doc_inputs_hash(&sh, key, nodes);
                 let old = self.inner.derived.get(id, &d.name, key)?;
                 if old.as_ref().is_some_and(|v| !v.text.is_empty() && v.inputs_hash == want) {
                     continue;
@@ -289,7 +300,7 @@ impl Engine {
                         report.cost_usd += cost.unwrap_or(0.0);
                         // Compare-and-set: only if the document is still what was read.
                         let now = self.inner.kindex.document_nodes(id, key)?;
-                        if inputs_hash(&sh, &now) != want {
+                        if doc_inputs_hash(&sh, key, &now) != want {
                             continue;
                         }
                         let generation = nodes.iter().map(|n| n.2).max().unwrap_or(0);
@@ -428,6 +439,15 @@ mod tests {
         assert_ne!(a, inputs_hash("s", &[n("0/a.md", "One two."), n("0/a.md#Y", "three")]), "a renamed heading counts");
         assert_ne!(a, inputs_hash("s", &[n("0/a.md", "One two!"), n("0/a.md#X", "three")]));
         assert_ne!(a, inputs_hash("t", &[n("0/a.md", "One two."), n("0/a.md#X", "three")]), "another prompt or model");
+        // A code file (#15 slice 5): split or whole, the same inputs.
+        let whole = doc_inputs_hash("s", "0/a.rs", &[n("0/a.rs", "use x;\nfn a() {}\nfn b() {}")]);
+        let split = doc_inputs_hash(
+            "s",
+            "0/a.rs",
+            &[n("0/a.rs", "use x;"), n("0/a.rs#fn a() {}", "fn a() {}"), n("0/a.rs#fn b() {}", "fn b() {}")],
+        );
+        assert_eq!(whole, split);
+        assert_eq!(doc_inputs_hash("s", "0/a.md", &[n("0/a.md", "x")]), inputs_hash("s", &[n("0/a.md", "x")]), "Markdown as before");
         assert_eq!(clean("  a\u{202e}b\u{7}\nc  "), "ab\nc");
         assert_eq!(clean(&"é".repeat(3000)).len(), MAX_VALUE);
         assert!(clean(&"€".repeat(2000)).len() <= MAX_VALUE, "cut on a character boundary");

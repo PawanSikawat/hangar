@@ -153,7 +153,7 @@ Slice 6 adds the facet `lifecycle.stale_after_days`. Its only evidence is `remin
 
 ## The knowledge index
 
-`hangar_engine::kindex` indexes `git` and `dir` packs into `state/knowledge.db` (`hangar_store::KnowledgeIndex`). The database is separate from `hangar.db` because it can be rebuilt; a schema change drops it.
+`hangar_engine::kindex` indexes `git` and `dir` packs into `state/knowledge.db` (`hangar_store::KnowledgeIndex`). The database is separate from `hangar.db` because it can be rebuilt; a schema change drops it, except a migration written in place (version 2 to 3), which keeps the owner's approvals of remote sources.
 
 **The walk:**
 - It uses `symlink_metadata` only, reads regular files, and skips what `confinement::denials` covers and files named like secrets.
@@ -162,6 +162,10 @@ Slice 6 adds the facet `lifecycle.stale_after_days`. Its only evidence is `remin
 
 **Storing:**
 - `hangar_core::kindex::sections` splits Markdown into heading sections, with fences and setext headings handled.
+- `hangar_core::ksplit::code_sections` splits Rust, Python, Go and JS/TS files at column-0 declarations, losslessly (#15 slice 5). `hangar_core::kindex::nodes` picks the splitter from the file's path.
+- **Node order:** each node keeps its place in the file (`kn_nodes.ord`).
+- **Split version:** each document records the splitter version (`kn_docs.split`). A local file split by an older version is split again as `DocChange::Resplit`, which writes no history and no changed generation, for at most `MAX_RESPLIT` files per refresh.
+- **Migrations:** schema version 3 migrates in place from 2. Only older versions are dropped.
 - Changes are written 200 files per transaction at the next generation. Removals are tombstoned only after the full walk.
 - The pack row records the generation, the skipped files and any refusal.
 

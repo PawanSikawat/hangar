@@ -268,13 +268,23 @@ impl Engine {
             return Fetched::Keep(x);
         }
         let (doc, status, detail) = if prev.get(&key).is_some_and(|d| !d.deleted && d.hash == f.modified) {
-            (RemoteDoc { key, version: f.modified.clone(), text: None, markdown }, "unchanged", format!("edited {}", day(&f.modified)))
+            (
+                RemoteDoc { key, version: f.modified.clone(), text: None, markdown, code: None },
+                "unchanged",
+                format!("edited {}", day(&f.modified)),
+            )
         } else {
             match self.read_one(pack, tools, &f).await {
                 (Ok(text), c) => {
                     spent += c;
                     (
-                        RemoteDoc { key, version: f.modified.clone(), text: Some(titled(f.title.as_str(), &text, markdown)), markdown },
+                        RemoteDoc {
+                            key,
+                            version: f.modified.clone(),
+                            text: Some(titled(f.title.as_str(), &text, markdown)),
+                            markdown,
+                            code: None,
+                        },
                         "changed",
                         format!("edited {}", day(&f.modified)),
                     )
@@ -361,7 +371,9 @@ impl Engine {
             };
             let key = format!("{i}/{}", f.id);
             match prev.get(&key).filter(|d| !d.deleted) {
-                Some(d) if d.hash == f.modified => docs.push(RemoteDoc { key, version: f.modified.clone(), text: None, markdown }),
+                Some(d) if d.hash == f.modified => {
+                    docs.push(RemoteDoc { key, version: f.modified.clone(), text: None, markdown, code: None })
+                }
                 before => to_read.push((f, key, markdown, before.map(|d| d.hash.clone()))),
             }
         }
@@ -373,7 +385,7 @@ impl Engine {
             // Over the cap, or failed: what was indexed stays as it was.
             let keep = |docs: &mut Vec<RemoteDoc>| {
                 if let Some(old) = &before {
-                    docs.push(RemoteDoc { key: key.clone(), version: old.clone(), text: None, markdown });
+                    docs.push(RemoteDoc { key: key.clone(), version: old.clone(), text: None, markdown, code: None });
                 }
             };
             if failed.has(f) {
@@ -397,6 +409,7 @@ impl Engine {
                         version: f.modified.clone(),
                         text: Some(titled(f.title.as_str(), &text, markdown)),
                         markdown,
+                        code: None,
                     });
                 }
                 (Err(e), c) => {

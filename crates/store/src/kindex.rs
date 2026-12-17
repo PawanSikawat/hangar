@@ -18,7 +18,11 @@ use serde::Serialize;
 use crate::{Result, StoreError};
 
 /// 2: remote sources (#15 slice 3a): the approved signature and each source's last fetch.
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
+/// The version every later one migrates from in place (an older one is rebuilt).
+const MIGRATES_FROM: i64 = 2;
+/// Hits kept per document in one search.
+pub const HITS_PER_DOC: usize = 3;
 
 const SCHEMA: &str = r#"
 CREATE TABLE kn_packs (
@@ -44,6 +48,7 @@ CREATE TABLE kn_docs (
     inode    INTEGER NOT NULL,
     hash     TEXT NOT NULL,
     deleted  INTEGER NOT NULL DEFAULT 0,
+    split    INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (pack, key)
 );
 CREATE TABLE kn_nodes (
@@ -59,6 +64,7 @@ CREATE TABLE kn_nodes (
     changed_gen INTEGER NOT NULL,
     changed_at  TEXT NOT NULL,
     deleted_gen INTEGER,
+    ord         INTEGER NOT NULL DEFAULT 0,
     UNIQUE (pack, key)
 );
 CREATE INDEX kn_nodes_doc ON kn_nodes (pack, doc);
@@ -138,6 +144,8 @@ pub struct DocStat {
     pub inode: i64,
     pub hash: String,
     pub deleted: bool,
+    /// The splitter version its nodes come from (`hangar_core::ksplit::SPLIT_VERSION`).
+    pub split: i64,
 }
 
 /// What a refresh learned about one file.
@@ -145,8 +153,12 @@ pub struct DocStat {
 pub enum DocChange {
     /// Only its size or time changed; its text is the same.
     Touched { key: String, stat: DocStat },
-    /// New or changed text, as nodes (the document first).
+    /// New or changed text, as nodes (the document first), in file order.
     Text { key: String, stat: DocStat, nodes: Vec<hangar_core::kindex::Section> },
+    /// The same text split again by a newer splitter (#15 slice 5): written
+    /// silently, with no history and no changed generation, so nothing reads
+    /// as changed.
+    Resplit { key: String, stat: DocStat, nodes: Vec<hangar_core::kindex::Section> },
     /// It is gone.
     Removed { key: String },
 }
@@ -232,7 +244,19 @@ impl KnowledgeIndex {
         conn.pragma_update(None, "busy_timeout", 5000)?;
         let _: std::result::Result<String, _> = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0));
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if v != VERSION {
+        if v == MIGRATES_FROM {
+            // #15 slice 5: nodes in file order, and which splitter split each
+            // document. Migrated in place: a rebuild would drop the owner's
+            // approvals of remote sources.
+            // One transaction: a stop half-way leaves version 2, to migrate again.
+            conn.execute_batch(&format!(
+                "BEGIN;
+                 ALTER TABLE kn_nodes ADD COLUMN ord INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE kn_docs ADD COLUMN split INTEGER NOT NULL DEFAULT 1;
+                 PRAGMA user_version = {VERSION};
+                 COMMIT;"
+            ))?;
+        } else if v != VERSION {
             // Rebuildable: an older schema is dropped and the packs reindexed.
             for t in ["kn_fts", "kn_history", "kn_nodes", "kn_docs", "kn_packs"] {
                 conn.execute_batch(&format!("DROP TABLE IF EXISTS {t};"))?;
@@ -311,11 +335,18 @@ impl KnowledgeIndex {
     /// Every file of a pack as last seen (removed ones included).
     pub fn docs(&self, pack: &str) -> Result<HashMap<String, DocStat>> {
         self.with(|c| {
-            let mut q = c.prepare("SELECT key, size, mtime_ns, inode, hash, deleted FROM kn_docs WHERE pack = ?1")?;
+            let mut q = c.prepare("SELECT key, size, mtime_ns, inode, hash, deleted, split FROM kn_docs WHERE pack = ?1")?;
             let rows = q.query_map([pack], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    DocStat { size: r.get(1)?, mtime_ns: r.get(2)?, inode: r.get(3)?, hash: r.get(4)?, deleted: r.get(5)? },
+                    DocStat {
+                        size: r.get(1)?,
+                        mtime_ns: r.get(2)?,
+                        inode: r.get(3)?,
+                        hash: r.get(4)?,
+                        deleted: r.get(5)?,
+                        split: r.get(6)?,
+                    },
                 ))
             })?;
             Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
@@ -342,7 +373,8 @@ impl KnowledgeIndex {
                         upsert_doc(&tx, pack, key, stat)?;
                         let keep: Vec<&str> = nodes.iter().map(|n| n.key.as_str()).collect();
                         changed += tombstone(&tx, pack, key, Some(&keep), generation, now)?;
-                        for n in nodes {
+                        for (ord, n) in nodes.iter().enumerate() {
+                            let ord = ord as i64;
                             let hash = hangar_core::kindex::hash(&n.text);
                             let old: Option<(i64, String, Option<i64>)> = tx
                                 .query_row("SELECT id, hash, deleted_gen FROM kn_nodes WHERE pack = ?1 AND key = ?2", params![pack, n.key], |r| {
@@ -350,24 +382,66 @@ impl KnowledgeIndex {
                                 })
                                 .optional()?;
                             let change = match &old {
-                                Some((_, h, None)) if *h == hash => continue,
+                                Some((id, h, None)) if *h == hash => {
+                                    // Unchanged, perhaps moved: its place in the file only.
+                                    tx.execute("UPDATE kn_nodes SET ord = ?2 WHERE id = ?1 AND ord != ?2", params![id, ord])?;
+                                    continue;
+                                }
                                 Some((id, _, deleted)) => {
                                     tx.execute(
-                                        "UPDATE kn_nodes SET doc = ?2, kind = ?3, title = ?4, text = ?5, hash = ?6, changed_gen = ?7, changed_at = ?8, deleted_gen = NULL WHERE id = ?1",
-                                        params![id, key, n.kind, n.title, n.text, hash, generation, now],
+                                        "UPDATE kn_nodes SET doc = ?2, kind = ?3, title = ?4, text = ?5, hash = ?6, changed_gen = ?7, changed_at = ?8, deleted_gen = NULL, ord = ?9 WHERE id = ?1",
+                                        params![id, key, n.kind, n.title, n.text, hash, generation, now, ord],
                                     )?;
                                     (*id, if deleted.is_some() { "added" } else { "changed" })
                                 }
                                 None => {
                                     tx.execute(
-                                        "INSERT INTO kn_nodes (pack, key, doc, kind, title, text, hash, added_gen, changed_gen, changed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
-                                        params![pack, n.key, key, n.kind, n.title, n.text, hash, generation, now],
+                                        "INSERT INTO kn_nodes (pack, key, doc, kind, title, text, hash, added_gen, changed_gen, changed_at, ord) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10)",
+                                        params![pack, n.key, key, n.kind, n.title, n.text, hash, generation, now, ord],
                                     )?;
                                     (tx.last_insert_rowid(), "added")
                                 }
                             };
                             history(&tx, change.0, generation, &hash, change.1, now)?;
                             changed += 1;
+                        }
+                    }
+                    DocChange::Resplit { key, stat, nodes } => {
+                        upsert_doc(&tx, pack, key, stat)?;
+                        // New nodes date from when the document itself appeared: to
+                        // anyone who saw it, nothing reads as changed.
+                        let base: i64 = tx
+                            .query_row(
+                                "SELECT added_gen FROM kn_nodes WHERE pack = ?1 AND key = ?2 AND deleted_gen IS NULL",
+                                params![pack, key],
+                                |r| r.get(0),
+                            )
+                            .optional()?
+                            .unwrap_or(generation);
+                        let keep: Vec<&str> = nodes.iter().map(|n| n.key.as_str()).collect();
+                        let gone: Vec<i64> = {
+                            let mut q = tx.prepare("SELECT id, key FROM kn_nodes WHERE pack = ?1 AND doc = ?2 AND deleted_gen IS NULL")?;
+                            let rows = q.query_map(params![pack, key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                            rows.filter_map(std::result::Result::ok).filter(|(_, k)| !keep.contains(&k.as_str())).map(|(id, _)| id).collect()
+                        };
+                        for id in gone {
+                            tx.execute("DELETE FROM kn_history WHERE node = ?1", [id])?;
+                            tx.execute("DELETE FROM kn_nodes WHERE id = ?1", [id])?;
+                        }
+                        for (ord, n) in nodes.iter().enumerate() {
+                            let hash = hangar_core::kindex::hash(&n.text);
+                            let n_up = tx.execute(
+                                "UPDATE kn_nodes SET doc = ?3, kind = ?4, title = ?5, text = ?6, hash = ?7, ord = ?8 WHERE pack = ?1 AND key = ?2 AND deleted_gen IS NULL",
+                                params![pack, n.key, key, n.kind, n.title, n.text, hash, ord as i64],
+                            )?;
+                            if n_up == 0 {
+                                // A tombstone of the same key gives way: it was never this split's node.
+                                tx.execute("DELETE FROM kn_nodes WHERE pack = ?1 AND key = ?2 AND deleted_gen IS NOT NULL", params![pack, n.key])?;
+                                tx.execute(
+                                    "INSERT INTO kn_nodes (pack, key, doc, kind, title, text, hash, added_gen, changed_gen, changed_at, ord) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10)",
+                                    params![pack, n.key, key, n.kind, n.title, n.text, hash, base, now, ord as i64],
+                                )?;
+                            }
                         }
                     }
                 }
@@ -416,16 +490,29 @@ impl KnowledgeIndex {
     /// `hangar_core::kindex::fts_query`.
     pub fn search(&self, query: &str, packs: &[String], limit: usize) -> Result<Vec<Hit>> {
         self.with(|c| {
+            // The packs are filtered, and at most a few hits kept per document
+            // (#15 slice 5), before the limit: neither another pack's hits nor
+            // one file's functions crowd the rest out. Picked first (a window
+            // cannot sit beside `snippet`), then read with their snippets.
+            let packs = serde_json::to_string(packs).unwrap_or_else(|_| "[]".into());
+            let ids: Vec<i64> = {
+                let mut q = c.prepare(
+                    "SELECT id FROM (
+                       SELECT n.id AS id, rank AS r, ROW_NUMBER() OVER (PARTITION BY n.pack, n.doc ORDER BY rank) AS nth
+                       FROM kn_fts JOIN kn_nodes n ON n.id = kn_fts.rowid
+                       WHERE kn_fts MATCH ?1 AND n.deleted_gen IS NULL
+                         AND (?3 = '[]' OR n.pack IN (SELECT value FROM json_each(?3)))
+                     ) WHERE nth <= ?4 ORDER BY r LIMIT ?2",
+                )?;
+                q.query_map(params![query, limit as i64, packs, HITS_PER_DOC as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+            };
             let mut q = c.prepare(
                 "SELECT n.pack, n.key, n.title, snippet(kn_fts, 1, '', '', ' … ', 16), n.changed_gen
                  FROM kn_fts JOIN kn_nodes n ON n.id = kn_fts.rowid
-                 WHERE kn_fts MATCH ?1 AND n.deleted_gen IS NULL
-                   AND (?3 = '[]' OR n.pack IN (SELECT value FROM json_each(?3)))
-                 ORDER BY rank LIMIT ?2",
+                 WHERE kn_fts MATCH ?1 AND n.id IN (SELECT value FROM json_each(?2))
+                 ORDER BY rank",
             )?;
-            // The packs are filtered before the limit: another pack's hits never crowd these out.
-            let packs = serde_json::to_string(packs).unwrap_or_else(|_| "[]".into());
-            let rows = q.query_map(params![query, limit as i64, packs], |r| {
+            let rows = q.query_map(params![query, serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into())], |r| {
                 Ok(Hit { pack: r.get(0)?, key: r.get(1)?, title: r.get(2)?, snippet: r.get(3)?, generation: r.get(4)? })
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -472,7 +559,7 @@ impl KnowledgeIndex {
         self.with(|c| {
             let rows = match doc {
                 Some(d) => {
-                    let mut q = c.prepare("SELECT key, title, kind FROM kn_nodes WHERE pack = ?1 AND doc = ?2 AND deleted_gen IS NULL ORDER BY id LIMIT ?3")?;
+                    let mut q = c.prepare("SELECT key, title, kind FROM kn_nodes WHERE pack = ?1 AND doc = ?2 AND deleted_gen IS NULL ORDER BY ord, id LIMIT ?3")?;
                     q.query_map(params![pack, d, limit as i64], |r| Ok(Entry { key: r.get(0)?, title: r.get(1)?, kind: r.get(2)? }))?
                         .collect::<rusqlite::Result<Vec<_>>>()?
                 }
@@ -490,8 +577,9 @@ impl KnowledgeIndex {
     /// `(key, text, changed generation)`.
     pub fn document_nodes(&self, pack: &str, doc: &str) -> Result<Vec<(String, String, i64)>> {
         self.with(|c| {
-            let mut q =
-                c.prepare("SELECT key, text, changed_gen FROM kn_nodes WHERE pack = ?1 AND doc = ?2 AND deleted_gen IS NULL ORDER BY id")?;
+            let mut q = c.prepare(
+                "SELECT key, text, changed_gen FROM kn_nodes WHERE pack = ?1 AND doc = ?2 AND deleted_gen IS NULL ORDER BY ord, id",
+            )?;
             Ok(q.query_map(params![pack, doc], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
@@ -500,7 +588,7 @@ impl KnowledgeIndex {
     pub fn document_sections(&self, pack: &str, doc: &str) -> Result<Vec<(String, String, String)>> {
         self.with(|c| {
             let mut q =
-                c.prepare("SELECT key, title, text FROM kn_nodes WHERE pack = ?1 AND doc = ?2 AND deleted_gen IS NULL ORDER BY id")?;
+                c.prepare("SELECT key, title, text FROM kn_nodes WHERE pack = ?1 AND doc = ?2 AND deleted_gen IS NULL ORDER BY ord, id")?;
             Ok(q.query_map(params![pack, doc], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
@@ -557,9 +645,9 @@ impl KnowledgeIndex {
 
 fn upsert_doc(tx: &rusqlite::Transaction<'_>, pack: &str, key: &str, s: &DocStat) -> rusqlite::Result<()> {
     tx.execute(
-        "INSERT INTO kn_docs (pack, key, size, mtime_ns, inode, hash, deleted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
-         ON CONFLICT(pack, key) DO UPDATE SET size = excluded.size, mtime_ns = excluded.mtime_ns, inode = excluded.inode, hash = excluded.hash, deleted = 0",
-        params![pack, key, s.size, s.mtime_ns, s.inode, s.hash],
+        "INSERT INTO kn_docs (pack, key, size, mtime_ns, inode, hash, deleted, split) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
+         ON CONFLICT(pack, key) DO UPDATE SET size = excluded.size, mtime_ns = excluded.mtime_ns, inode = excluded.inode, hash = excluded.hash, deleted = 0, split = excluded.split",
+        params![pack, key, s.size, s.mtime_ns, s.inode, s.hash, s.split],
     )?;
     Ok(())
 }
@@ -614,7 +702,7 @@ mod tests {
     use hangar_core::kindex::sections;
 
     fn stat(hash: &str) -> DocStat {
-        DocStat { size: 1, mtime_ns: 1, inode: 1, hash: hash.into(), deleted: false }
+        DocStat { size: 1, mtime_ns: 1, inode: 1, hash: hash.into(), deleted: false, split: 1 }
     }
 
     fn text(key: &str, md: &str) -> DocChange {

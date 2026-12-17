@@ -138,7 +138,14 @@ fn walk(k: &Knowledge, denied: &[PathBuf], skipped: &mut Vec<(String, String)>) 
                 text += meta.len();
                 let mtime_ns =
                     meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as i64);
-                let stat = DocStat { size: meta.len() as i64, mtime_ns, inode: meta.ino() as i64, hash: String::new(), deleted: false };
+                let stat = DocStat {
+                    size: meta.len() as i64,
+                    mtime_ns,
+                    inode: meta.ino() as i64,
+                    hash: String::new(),
+                    deleted: false,
+                    split: hangar_core::ksplit::SPLIT_VERSION,
+                };
                 found.push(Found { key, path, stat });
             }
         }
@@ -231,11 +238,16 @@ fn index_blocking(
     let mut batch = Vec::new();
     let (mut changed, mut read_n) = (0, 0);
     let mut seen: HashSet<&str> = HashSet::new();
+    let mut resplit = 0;
     for f in &found {
         seen.insert(f.key.as_str());
         let before = old.get(&f.key).filter(|d| !d.deleted);
+        let name = f.key.rsplit('/').next().unwrap_or_default();
+        let code = hangar_core::ksplit::lang_of(name);
+        // Split by an older splitter (#15 slice 5): read again and split silently.
+        let stale_split = code.is_some() && before.is_some_and(|d| d.split < hangar_core::ksplit::SPLIT_VERSION) && resplit < MAX_RESPLIT;
         if let Some(d) = before {
-            if d.size == f.stat.size && d.mtime_ns == f.stat.mtime_ns && d.inode == f.stat.inode && d.mtime_ns < recent {
+            if d.size == f.stat.size && d.mtime_ns == f.stat.mtime_ns && d.inode == f.stat.inode && d.mtime_ns < recent && !stale_split {
                 continue;
             }
         }
@@ -248,11 +260,16 @@ fn index_blocking(
         };
         read_n += 1;
         let stat = DocStat { hash: core::hash(&text), ..f.stat.clone() };
-        if before.is_some_and(|d| d.hash == stat.hash) {
-            batch.push(DocChange::Touched { key: f.key.clone(), stat });
+        let same = before.is_some_and(|d| d.hash == stat.hash);
+        if same && stale_split {
+            resplit += 1;
+            batch.push(DocChange::Resplit { key: f.key.clone(), stat, nodes: core::nodes(&f.key, &text, false, code) });
+        } else if same {
+            // Its split version stays what it was (a file past this refresh's cap is split next time).
+            let split = before.map_or(stat.split, |d| d.split);
+            batch.push(DocChange::Touched { key: f.key.clone(), stat: DocStat { split, ..stat } });
         } else {
-            let name = f.key.rsplit('/').next().unwrap_or_default();
-            batch.push(DocChange::Text { key: f.key.clone(), stat, nodes: core::sections(&f.key, &text, core::is_markdown(name)) });
+            batch.push(DocChange::Text { key: f.key.clone(), stat, nodes: core::nodes(&f.key, &text, core::is_markdown(name), code) });
         }
         if batch.len() >= BATCH {
             changed += ix.apply(&k.id, next, &std::mem::take(&mut batch))?;
@@ -272,12 +289,17 @@ fn index_blocking(
                 }
                 for d in docs {
                     remote_keys.push(d.key.clone());
-                    let stat = DocStat { size: 0, mtime_ns: 0, inode: 0, hash: d.version.clone(), deleted: false };
+                    let split = hangar_core::ksplit::SPLIT_VERSION;
+                    let stat = DocStat { size: 0, mtime_ns: 0, inode: 0, hash: d.version.clone(), deleted: false, split };
                     match &d.text {
-                        None => batch.push(DocChange::Touched { key: d.key.clone(), stat }),
+                        // Unchanged upstream: a remote document is split again on its next change.
+                        None => {
+                            let split = old.get(&d.key).map_or(split, |o| o.split);
+                            batch.push(DocChange::Touched { key: d.key.clone(), stat: DocStat { split, ..stat } });
+                        }
                         Some(text) => {
                             read_n += 1;
-                            batch.push(DocChange::Text { key: d.key.clone(), stat, nodes: core::sections(&d.key, text, d.markdown) });
+                            batch.push(DocChange::Text { key: d.key.clone(), stat, nodes: core::nodes(&d.key, text, d.markdown, d.code) });
                         }
                     }
                     if batch.len() >= BATCH {
@@ -582,7 +604,15 @@ impl Engine {
 
     /// One node of a pack, with its history.
     pub fn knowledge_node(&self, id: &str, key: &str) -> Result<hangar_store::Node> {
-        self.inner.kindex.node(id, key)?.ok_or_else(|| EngineError::NotFound(format!("{key} in {id}")))
+        let mut n = self.inner.kindex.node(id, key)?.ok_or_else(|| EngineError::NotFound(format!("{key} in {id}")))?;
+        // A code file's document is the whole file, as a run's `knowledge_get` reads it (#15 slice 5).
+        if n.kind == "document" && n.deleted_gen.is_none() && hangar_core::ksplit::lang_of(key).is_some() {
+            let parts = self.inner.kindex.document_sections(id, key)?;
+            if parts.len() > 1 {
+                n.text = hangar_core::ksplit::whole(parts.iter().map(|(_, _, t)| t.as_str()));
+            }
+        }
+        Ok(n)
     }
 
     /// The generation a pack is indexed at, if it is.
@@ -728,6 +758,9 @@ pub fn lookups(home: &Path, run_id: &str) -> Vec<Lookup> {
 
 /// The longest node text returned.
 const MAX_GET: usize = 32 * 1024;
+/// Local code files split again silently per refresh (#15 slice 5); the
+/// rest wait for the next one, so an upgrade never stalls one refresh.
+pub const MAX_RESPLIT: usize = 2_000;
 /// The most entries an outline or a change list returns.
 const MAX_LIST: usize = 200;
 
@@ -819,14 +852,40 @@ pub fn call(spec: &LookupSpec, ix: &KnowledgeIndex, name: &str, args: &serde_jso
                 .map_err(|e| e.to_string())?
                 .filter(|n| n.deleted_gen.is_none())
                 .ok_or("there is no such document or section")?;
-            let mut text = n.text.clone();
-            if text.len() > MAX_GET {
-                let mut cut = MAX_GET;
-                while !text.is_char_boundary(cut) {
-                    cut -= 1;
+            // A code file's document is the whole file, its symbols in order (#15 slice 5).
+            let parts = if n.kind == "document" && hangar_core::ksplit::lang_of(&n.key).is_some() {
+                ix.document_sections(&p.id, &n.doc).map_err(|e| e.to_string())?.into_iter().map(|(_, _, t)| t).collect()
+            } else {
+                vec![n.text.clone()]
+            };
+            // An empty preamble (a file that starts with a symbol) is no line.
+            let parts: Vec<String> = parts.into_iter().enumerate().filter(|(i, t)| *i > 0 || !t.is_empty()).map(|(_, t)| t).collect();
+            let total = parts.len();
+            let (mut text, mut used, mut cut_one) = (String::new(), 0, false);
+            for t in &parts {
+                let sep = usize::from(used > 0);
+                if text.len() + sep + t.len() > MAX_GET {
+                    if used == 0 {
+                        let mut cut = MAX_GET;
+                        while !t.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        text.push_str(&t[..cut]);
+                        cut_one = true;
+                    }
+                    break;
                 }
-                text.truncate(cut);
+                if sep == 1 {
+                    text.push('\n');
+                }
+                text.push_str(t);
+                used += 1;
+            }
+            if cut_one {
                 text.push_str("\n[cut at 32 KB]");
+            }
+            if total > 1 && used < total {
+                text.push_str(&format!("\n[cut at 32 KB: {} more section(s) of this file; see knowledge_outline]", total - used));
             }
             entry.results = 1;
             let names: Vec<String> = derived

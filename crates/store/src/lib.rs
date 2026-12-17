@@ -36,7 +36,7 @@ pub use descriptions::DescRecord;
 pub use drafts::DraftFilter;
 pub use items::{ItemFilter, TriageCorrection};
 pub use kgap::{GapMark, GapRow};
-pub use kindex::{Changed, DocChange, DocStat, Entry, Fetch, Hit, KnowledgeIndex, Node, PackIndex};
+pub use kindex::{Changed, DocChange, DocStat, Entry, Fetch, HITS_PER_DOC, Hit, KnowledgeIndex, Node, PackIndex};
 pub use runs::RunFilter;
 pub use spend::{Cap, SpendRow, Totals};
 pub use state::{KEEP_VERSIONS, KnowledgeState, KnowledgeVersion, TriggerState};

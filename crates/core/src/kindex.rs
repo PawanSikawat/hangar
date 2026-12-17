@@ -71,7 +71,7 @@ pub struct Section {
 }
 
 /// A heading's text, escaped for a key (`/` and `#` would split it).
-fn key_part(title: &str) -> String {
+pub(crate) fn key_part(title: &str) -> String {
     title.replace('%', "%25").replace('/', "%2F").replace('#', "%23")
 }
 
@@ -168,6 +168,12 @@ pub fn sections(doc_key: &str, text: &str, markdown: bool) -> Vec<Section> {
         out.push(Section { key, kind: "section", title: title.clone(), text: lines[*body.min(&end)..end].join("\n") });
     }
     out
+}
+
+/// A document as nodes: a code file by symbol (#15 slice 5) when that gains
+/// something, a Markdown file by heading, anything else whole.
+pub fn nodes(doc_key: &str, text: &str, markdown: bool, code: Option<crate::ksplit::Lang>) -> Vec<Section> {
+    code.and_then(|l| crate::ksplit::code_sections(doc_key, text, l)).unwrap_or_else(|| sections(doc_key, text, markdown))
 }
 
 /// Whether a file is Markdown, by its name.

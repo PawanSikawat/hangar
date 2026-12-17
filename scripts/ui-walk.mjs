@@ -675,6 +675,14 @@ await step("knowledge-pack-node", async () => {
   await expect(() => b.eval("document.getElementById('node-card')?.textContent.includes('max_tis_per_query') && document.body.textContent.includes('History')"), "the text and its history");
   await shoot("knowledge-pack-node");
 });
+// Code files by symbol (#15 slice 5): the scheduler job's function is its own section.
+await step("knowledge-pack-node-symbol", async () => {
+  await go(`#/knowledge/lumen-repo?node=${encodeURIComponent("0/lumen/jobs/scheduler_job.py#def max_tis_per_loop(conf)")}`);
+  await expect(() => b.eval("document.getElementById('node-card')?.textContent.includes('max_tis_per_query') && !document.getElementById('node-card').textContent.includes('class SchedulerJob')"), "only the function");
+  await shoot("knowledge-pack-node-symbol");
+  await go(`#/knowledge/lumen-repo?node=${encodeURIComponent("0/lumen/jobs/scheduler_job.py")}`);
+  await expect(() => b.eval("document.body.textContent.includes('class SchedulerJob') && document.body.textContent.includes('def max_tis_per_loop(conf)')"), "the file's sections, in order");
+});
 // Links inside the pack (#15 slice 4): the README links here; this section links nowhere.
 await step("knowledge-pack-node-links", async () => {
   await expect(() => b.eval("document.getElementById('links-card')?.textContent.includes('Linked from · 1 document') && document.getElementById('links-card').textContent.includes('README.md')"), "linked from the README, by its anchor");

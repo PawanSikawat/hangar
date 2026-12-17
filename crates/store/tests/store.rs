@@ -539,3 +539,25 @@ async fn a_trial_runs_one_twin_at_a_time_and_never_more_than_it_may() {
     assert!(s.end_trial("t3", TrialStatus::Stopped, Some("you stopped it".into()), None).await.expect("end"));
     assert!(!s.claim_pair("t3", "q3", now).await.expect("claim"), "not after it ended");
 }
+
+#[test]
+fn the_knowledge_index_migrates_to_ordered_nodes_and_keeps_approvals() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("knowledge.db");
+    let ix = KnowledgeIndex::open(&path).expect("open");
+    ix.set_pack(&PackIndex { pack: "p".into(), approved: Some("sig".into()), generation: 4, ..Default::default() }).expect("pack");
+    drop(ix);
+    // As version 2 left it: no node order, no split version.
+    let c = rusqlite::Connection::open(&path).expect("sqlite");
+    c.execute_batch("ALTER TABLE kn_nodes DROP COLUMN ord; ALTER TABLE kn_docs DROP COLUMN split; PRAGMA user_version = 2;").expect("v2");
+    drop(c);
+    let ix = KnowledgeIndex::open(&path).expect("migrated");
+    let p = ix.pack("p").expect("pack").expect("kept");
+    assert_eq!((p.approved.as_deref(), p.generation), (Some("sig"), 4), "the owner's approval survives");
+    let text = "fn a() {}\nfn b() {}\n";
+    let stat = DocStat { size: 1, mtime_ns: 1, inode: 1, hash: hangar_core::kindex::hash(text), deleted: false, split: 2 };
+    let nodes = hangar_core::kindex::nodes("0/a.rs", text, false, hangar_core::ksplit::lang_of("a.rs"));
+    ix.apply("p", 5, &[DocChange::Text { key: "0/a.rs".into(), stat, nodes }]).expect("apply");
+    assert_eq!(ix.docs("p").expect("docs")["0/a.rs"].split, 2);
+    assert_eq!(ix.document_sections("p", "0/a.rs").expect("nodes").len(), 3);
+}
