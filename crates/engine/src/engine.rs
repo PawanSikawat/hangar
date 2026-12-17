@@ -376,6 +376,10 @@ impl Engine {
         if settled > 0 {
             tracing::warn!("{settled} proposed change(s) were being written when Hangar stopped; settled from the files");
         }
+        let tuned = self.settle_applying_suggestions().await;
+        if tuned > 0 {
+            tracing::warn!("{tuned} suggested setting(s) were being written when Hangar stopped; settled from the files");
+        }
         let tidied = self.tidy_pending_drafts().await;
         if tidied > 0 {
             tracing::info!("{tidied} older duplicate draft(s) marked superseded");

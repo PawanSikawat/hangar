@@ -251,6 +251,29 @@ When a run times out, or Claude Code stops it at a cost cap, Hangar records whic
 
 A raise shows the exact one-line change first, changes only that key (comments and the rest of the entry stay as written), and is undone if the file would not load. It is audited, and refused when the file no longer holds the value that stopped the run, for eval runs, for runs that showed signs of prompt injection, and for command automations. On Codex and Antigravity, which report no dollar cost, a longer timeout can also mean more spend; the dialog says so.
 
+### A schedule that keeps finding nothing
+
+A scheduled automation that keeps finding nothing gets a suggestion to run less often. Hangar suggests it when all of these hold for its runs that the schedule started in the last 14 days:
+- there are at least 8 of them, on at least 5 different days, so a catch-up burst after the computer slept counts once;
+- every one succeeded and left no finding, item or draft. An `auto` action is a draft too, so a run that acted is not empty;
+- none failed, was blocked or showed signs of prompt injection;
+- it found something in an earlier run in the last 90 days. A digest whose output is its summary is never "empty".
+
+Evals, re-runs and runs with a note never count. No model is involved: the next value comes from a fixed ladder, and every step runs it less often:
+
+`*/5` → `*/10` → `*/15` → `*/30` minutes → hourly → every 2, 3, 4, 6, 12 hours → daily (at 09:MM) → weekly on its first weekday (Monday for every day)
+
+The minute, the hour and the weekdays are kept. A cron off the ladder (lists or ranges in the hour, a day of the month, a month, six fields) and a weekly one get no suggestion.
+
+**Where it shows:** the suggestion waits in the Inbox ("Run <id> less often") and on the automation's Learning card. It shows the one-line change, the counts, the days, the spend when every run reported one, and the runs. You are notified once.
+
+**What you can do with it:**
+- **Change** shows the exact line, then rewrites only `cron` inside `trigger:`. Comments and the rest of the file stay as written. It needs the file to be exactly the one previewed, and the edit is undone if the file would not load. It is audited as `definition.tuned`.
+- **Keep as is:** that value is never suggested again for this automation.
+- **Undo** (Learning card): puts the old schedule back while the file still holds the new one. If you changed it since, nothing is changed. An undone value is not suggested again either.
+
+**When a suggestion goes stale:** if the schedule changed by hand or a newer scheduled run found something before you decided, the suggestion becomes stale and nothing is written. After a change, the Learning card counts the scheduled runs since and how many found something.
+
 ### Evals: test an automation before a change goes live
 
 An eval is an event or inputs you write, with what the result must contain. Hangar runs it as a real run, on the automation's real AI tool and under its own confinement, and judges the result itself. A change to a skill, a guideline, the model or the tool's version is tested before it handles real work.

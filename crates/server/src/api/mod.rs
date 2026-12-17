@@ -7,6 +7,7 @@ mod items;
 mod library;
 mod proposals;
 mod runs;
+mod suggestions;
 mod system;
 
 use axum::Router;
@@ -92,6 +93,11 @@ pub fn routes() -> Router<Engine> {
         .route("/proposals/{id}/revert", post(proposals::revert))
         .route("/proposals/{id}/check", get(proposals::check).post(proposals::start_check))
         .route("/automations/{id}/learning", get(proposals::learning))
+        .route("/suggestions", get(suggestions::list))
+        .route("/suggestions/{id}", get(suggestions::get))
+        .route("/suggestions/{id}/apply", post(suggestions::apply))
+        .route("/suggestions/{id}/dismiss", post(suggestions::dismiss))
+        .route("/suggestions/{id}/undo", post(suggestions::undo))
         .route("/automations/{id}/spend", get(automations::spend))
         .route("/automations/{id}/evals", get(automations::evals))
         .route("/automations/{id}/evals/run", post(automations::run_evals))

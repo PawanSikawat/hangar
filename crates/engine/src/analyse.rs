@@ -112,6 +112,9 @@ pub struct Learning {
     /// Why Hangar cannot propose for this automation, if it cannot.
     pub blocked: Option<String>,
     pub file: String,
+    /// Settings Hangar suggests from its runs (#14 slice 5), newest first:
+    /// waiting, applied (measured), kept as is and undone ones.
+    pub suggestions: Vec<crate::tune::SuggestionView>,
 }
 
 impl Engine {
@@ -226,6 +229,12 @@ impl Engine {
             proposals: rules,
             blocked: path.as_ref().err().map(ToString::to_string),
             file: path.map(|p| self.layout().relative(&p)).unwrap_or_default(),
+            suggestions: {
+                use hangar_core::tune::SuggestionStatus as S;
+                let mut s = self.suggestions(Some(automation_id), &[S::Pending, S::Applying, S::Applied, S::Dismissed, S::Undone]).await?;
+                s.truncate(10);
+                s
+            },
         })
     }
 

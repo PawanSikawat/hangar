@@ -8,6 +8,7 @@ import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys } from "../p
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { copyText } from "../utils.js";
+import { changeSetting, keepSetting } from "../suggest.js";
 
 /** The action's contract, each rule ticked against the draft's text (Hangar checks it, not the agent). */
 const contractCard = (d) => {
@@ -90,6 +91,7 @@ export async function renderInbox(host, params) {
   let p = params;
   let drafts = [];
   let proposals = [];
+  let suggestions = [];
   const showing = () => p.query.get("show") || "pending";
 
   list.innerHTML = v(html`<div class="list-top"></div><div class="rows"></div><div class="keys"><span><kbd>j</kbd><kbd>k</kbd>move</span><span><kbd>a</kbd>approve</span><span><kbd>r</kbd>reject</span></div>`);
@@ -104,8 +106,9 @@ export async function renderInbox(host, params) {
     const status = showing() === "pending" ? "pending,sending,failed" : "approved,sent,drafted,rejected,failed,superseded";
     drafts = (await api(`/drafts?status=${status}&limit=300`)).filter((d) => waiting(d) === (showing() === "pending"));
     proposals = showing() === "pending" ? await api("/proposals?status=pending") : [];
+    suggestions = showing() === "pending" ? await api("/suggestions?status=pending") : [];
     patch(top, tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], showing(), "", { hrefFor: (s) => hashFor("#/inbox", { show: s }) }));
-    if (!drafts.length && !proposals.length) {
+    if (!drafts.length && !proposals.length && !suggestions.length) {
       patch(rowsEl, empty(showing() === "pending" ? "Nothing waiting for approval." : "No decisions yet.", "", { icon: "inbox" }));
       return;
     }
@@ -114,6 +117,12 @@ export async function renderInbox(host, params) {
       html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">Add a rule to ${x.automation_id}'s guidelines</a>`,
       ago(x.created_at),
       meta([html`<span class="info">proposed change</span>`, `from ${x.evidence.length} of your decisions`]),
+      { on: x.id === p.id, id: x.id },
+    )), ...suggestions.map((x) => row(
+      runRing("queued"),
+      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">Run ${x.automation_id} less often</a>`,
+      ago(x.created_at),
+      meta([html`<span class="info">suggested setting</span>`, `from ${x.runs} of its runs`]),
       { on: x.id === p.id, id: x.id },
     )), ...drafts.map((d) => row(
       runRing(RING[d.status] || "cancelled"),
@@ -195,6 +204,33 @@ export async function renderInbox(host, params) {
     detail.querySelector("[data-pedit]")?.addEventListener("click", () => { renderProposal(x, { editing: true }); detail.querySelector('input[name="rule"]')?.focus(); });
   }
 
+  /** A suggested setting (#14 slice 5): a slower schedule, from the automation's own runs. */
+  function renderSuggestion(x) {
+    shown = x;
+    setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, `Run ${x.automation_id} less often`]);
+    const pending = x.status === "pending";
+    const runs = x.evidence_runs || [];
+    detail.innerHTML = v(html`
+      ${dhead(html`${pill(pending ? "suggested setting" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : "")}<span class="muted">from its runs · medium risk</span>`,
+        pending ? html`${btn("Keep as is", { icon: "x", data: { keep: "1" }, kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", data: { change: "1" }, kbd: "a" })}` : "",
+        { href: hashFor("#/inbox", p.query), label: "Inbox" })}
+      ${head(`Run ${x.name} less often`, [lnk(x.automation_id, `#/automations/${x.automation_id}`), `from ${x.runs} scheduled runs on ${x.days} days`, html`suggested ${ago(x.created_at, " ago")}`])}
+      ${x.status === "applied" ? alert(`Changed: it now runs ${x.to_words}.`, html`Undo it from ${lnk("the automation's Learning card", `#/automations/${x.automation_id}`)} while the file still says ${x.to_words}.`, "ok") : ""}
+      ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
+      ${x.status === "dismissed" ? alert("Kept as is.", `Hangar will not suggest ${x.to_words} for ${x.automation_id} again.`) : ""}
+      ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${x.file}</span>`,
+        body: html`<div class="pad"><div class="mono ev-diff"><div class="del">− cron: '${x.from}'</div><div class="add">+ cron: '${x.to}'</div></div></div>`,
+        note: html`Only <span class="mono">cron</span> inside <span class="mono">trigger:</span> changes, when you click Change. Each step on Hangar's ladder runs it less often; it never suggests running more.` })}
+      ${alert("Why:", `Its last ${x.runs} scheduled runs, over ${x.days} days, succeeded and found nothing: no finding, item or draft.${x.cost_usd != null ? ` They cost $${x.cost_usd.toFixed(2)} together.` : ""} It found something before, so finding nothing is not its normal output.`)}
+      ${alert("Expected:", `About ${x.per_day[1]} runs a day instead of ${x.per_day[0]}: ${x.to_words} instead of ${x.from_words}.`)}
+      ${card({ icon: "runs", title: "The runs", tag: x.runs,
+        body: runs.length ? tbl(["When", "Run", "Found", "Cost"], [...runs.map((r) => [ago(r.created_at), lnk(r.title, `#/runs/${r.id}`), html`<span class="muted">nothing</span>`, r.cost_usd != null ? `$${r.cost_usd.toFixed(2)}` : html`<span class="muted">not reported</span>`]), ...(x.runs > runs.length ? [["", html`<span class="muted">and ${x.runs - runs.length} more</span>`, "", ""]] : [])]) : html`<div class="empty-line">Those runs are no longer kept.</div>`,
+        note: "Counted: runs the schedule started in the last 14 days. Never evals or re-runs; any failed, blocked or tripped run means no suggestion." })}`);
+    if (!pending) return;
+    detail.querySelector("[data-change]").onclick = async () => { if (await changeSetting(x)) next(x.id); };
+    detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };
+  }
+
   async function startCheck(x, c) {
     const r = await dialog(`Check this rule with ${c.evals} eval${c.evals === 1 ? "" : "s"}?`, html`<p>Each eval runs <b>${x.automation_id}</b> twice, without the rule and with it, one at a time; once more if the two disagree. ${c.capped ? html`<b>Up to $${c.max_cost_usd.toFixed(2)}</b>.` : html`<b>No cost cap</b> on this tool.`}</p><ul class="plain"><li>Nothing is written: the rule is only in these runs' guidelines.</li><li>Drafts are checked, never acted on; connectors are read-only.</li></ul>`,
       html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Check", { kind: "primary", icon: "flask", data: { act: "yes" } })}`, { icon: "flask" });
@@ -252,7 +288,7 @@ export async function renderInbox(host, params) {
   });
 
   function next(after) {
-    const all = [...proposals, ...drafts];
+    const all = [...proposals, ...suggestions, ...drafts];
     const i = all.findIndex((d) => d.id === after);
     const n = all.filter((d) => d.id !== after && d.status === "pending")[Math.max(0, i)] || null;
     location.hash = n ? hashFor(`#/inbox/${n.id}`, p.query) : hashFor("#/inbox", p.query);
@@ -422,33 +458,42 @@ export async function renderInbox(host, params) {
     if (!p.id) return renderDetail(null);
     const listed = proposals.find((x) => x.id === p.id);
     if (listed) return renderProposal(listed);
+    if (suggestions.some((x) => x.id === p.id)) {
+      const x = await load(detail, () => api(`/suggestions/${p.id}`), { skel: skelDetail(2), what: "this suggestion" });
+      return x ? renderSuggestion(x) : undefined;
+    }
     const d = drafts.find((x) => x.id === p.id) || (await load(detail, async () => (await api("/drafts?limit=1000")).find((x) => x.id === p.id), { skel: skelDetail(2), what: "this draft" }));
     if (d) return renderDetail(d);
     // Not a draft: a proposal no longer waiting (accepted, rejected, …).
     const decided = (await api("/proposals")).find((x) => x.id === p.id);
-    return decided ? renderProposal(decided) : renderDetail(null);
+    if (decided) return renderProposal(decided);
+    // Or a suggestion no longer waiting (changed, kept as is, stale).
+    const s = await api(`/suggestions/${p.id}`).catch(() => null);
+    return s ? renderSuggestion(s) : renderDetail(null);
   }
 
   const current = () => {
     const id = document.querySelector("#view .list .row.kb")?.dataset.id || p.id;
-    return proposals.find((x) => x.id === id) || drafts.find((d) => d.id === id) || (shown?.id === id ? shown : undefined);
+    return proposals.find((x) => x.id === id) || suggestions.find((x) => x.id === id) || drafts.find((d) => d.id === id) || (shown?.id === id ? shown : undefined);
   };
   const isProposal = (x) => x && "rule" in x;
+  const isSuggestion = (x) => x && "to_words" in x;
+  const decideSetting = async (x, how) => { if (x.status === "pending" && await how(x)) next(x.id); };
   const stopKeys = pageKeys({
-    a: () => { const d = current(); if (isProposal(d)) { if (d.status === "pending") accept(d); return; } if (d && d.status === "pending" && d.can_send && !stillChecking(d)) approve(d); },
+    a: () => { const d = current(); if (isSuggestion(d)) { decideSetting(d, changeSetting); return; } if (isProposal(d)) { if (d.status === "pending") accept(d); return; } if (d && d.status === "pending" && d.can_send && !stillChecking(d)) approve(d); },
     e: () => { const d = current(); if (isProposal(d) && d.status === "pending") { renderProposal(d, { editing: true }); detail.querySelector('input[name="rule"]')?.focus(); } },
     d: () => { const d = current(); if (d && d.status === "pending" && d.can_draft && !stillChecking(d)) approve(d, "draft"); },
     u: () => { const d = current(); if (d && d.status === "sending") undo(d); },
     n: () => { const d = current(); if (d && d.status === "sending") sendNow(d); },
     b: () => { const d = current(); if (d && d.status === "failed" && d.nothing_sent) reopen(d); },
     h: () => { const d = current(); if (d && d.status === "failed" && d.nothing_sent) byHand(d); },
-    r: () => { const d = current(); if (isProposal(d)) { if (d.status === "pending") rejectProposal(d); return; } if (d && d.status === "pending") reject(d); },
+    r: () => { const d = current(); if (isSuggestion(d)) { decideSetting(d, keepSetting); return; } if (isProposal(d)) { if (d.status === "pending") rejectProposal(d); return; } if (d && d.status === "pending") reject(d); },
   });
 
   rowsEl.innerHTML = v(skelRows(4));
   await load(rowsEl, refresh, { what: "the inbox" });
   await showDetail();
-  const stop = onChange(["draft", "proposal", "eval"], async () => {
+  const stop = onChange(["draft", "proposal", "eval", "suggestion"], async () => {
     const editing = document.activeElement && detail.contains(document.activeElement);
     await refresh();
     if (!editing) await showDetail();

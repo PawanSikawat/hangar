@@ -44,6 +44,7 @@ pub mod runner;
 pub mod tools;
 pub mod triggers;
 pub mod tripwire;
+pub mod tune;
 pub mod workspace;
 
 pub use engine::{Engine, EngineBuilder};

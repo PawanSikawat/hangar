@@ -18,6 +18,7 @@ mod runs;
 mod schema;
 mod spend;
 mod state;
+mod tune;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -32,6 +33,7 @@ pub use items::ItemFilter;
 pub use runs::RunFilter;
 pub use spend::{Cap, SpendRow, Totals};
 pub use state::{KEEP_VERSIONS, KnowledgeState, KnowledgeVersion, TriggerState};
+pub use tune::RunYield;
 
 /// A store operation that failed.
 #[derive(Debug, thiserror::Error)]

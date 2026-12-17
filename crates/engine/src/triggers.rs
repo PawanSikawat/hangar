@@ -127,6 +127,7 @@ impl Engine {
         if stale_due.unwrap_or(false) {
             self.check_stale_cases().await;
             self.check_deadlines().await;
+            self.check_suggestions().await;
         }
         let reg = self.registry();
         let now = Utc::now();

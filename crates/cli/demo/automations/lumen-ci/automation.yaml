@@ -1,0 +1,11 @@
+name: Lumen CI watch
+description: Watches the main branch's CI and tells me when a new failure appears, with the failing job and the first commit that broke it.
+tags: [lumen, ci]
+trigger: { type: schedule, cron: "*/30 * * * *" }
+executor: { type: claude, model: haiku, effort: low, max_budget_usd: 1 }
+steps:
+  - { title: Read main's latest CI runs }
+  - { title: Report new failures, instructions: A finding per failing job that passed on the run before. }
+capabilities:
+  network: [api.github.com]
+lifecycle: single

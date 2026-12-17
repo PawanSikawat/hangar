@@ -196,7 +196,21 @@ Landed so far:
   - A run records what stopped it (`Run.stop`: a timeout, or a cost cap and whose cap it was) from the executor's error kind, never from its text.
   - When the limit is the automation's own, the run page raises it in one click, showing the exact one-line change first, like the one-click grants.
   - After a review, this replaced a proposal flow: the evidence could be provoked, and proposal state did not fit settings.
-- **Next:** facets beyond guideline wording (schedules, models, sources).
+- **Slice 5: a schedule tuned from its runs (`trigger.schedule`, medium risk).**
+  - A scheduled automation that found nothing in at least 8 runs, on 5 different days, is suggested the next slower step of a fixed ladder. It must have found things before.
+  - The suggestion is stored and checked again on read, and goes stale when the file or the evidence changes. It is applied only with the file hash the owner previewed. Keep as is and Undo are never suggested again.
+  - After a review, the stale-reminder facet was cut: its evidence (a case moving again after a reminder) is not recorded, and a thread's posters could stretch it.
+- **Next:**
+  - the stale-reminder facet, once moves and engine resolves are recorded;
+  - models (checked by evals);
+  - knowledge sources.
+
+### Profile: the owner's named values (#17)
+
+- **What:** addresses, handles and names live once, in `profile.yaml`, and definitions refer to them as `{{profile.key}}`. Today they are copied into event-source arguments, action contracts and skills.
+- **Typed and checked at load.** A missing key is a load problem, never an empty string.
+- **Contracts and the approver** check the resolved values.
+- **Runs** see only the values their definitions use, never the file.
 
 ### Knowledge as an incremental, versioned graph (#15)
 

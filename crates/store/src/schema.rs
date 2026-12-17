@@ -274,6 +274,26 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE runs ADD COLUMN stop TEXT;
     "#,
+    // 18: settings Hangar suggests from its own records (#14 slice 5)
+    r#"
+    CREATE TABLE suggestions (
+        id            TEXT PRIMARY KEY,
+        automation_id TEXT NOT NULL,
+        facet         TEXT NOT NULL,
+        from_value    TEXT NOT NULL,
+        to_value      TEXT NOT NULL,
+        evidence      TEXT NOT NULL DEFAULT '[]',
+        runs          INTEGER NOT NULL DEFAULT 0,
+        days          INTEGER NOT NULL DEFAULT 0,
+        cost_usd      REAL,
+        status        TEXT NOT NULL,
+        reason        TEXT,
+        created_at    TEXT NOT NULL,
+        decided_at    TEXT
+    );
+    CREATE INDEX suggestions_automation ON suggestions (automation_id, created_at);
+    CREATE UNIQUE INDEX suggestions_open ON suggestions (automation_id, facet) WHERE status IN ('pending', 'applying');
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

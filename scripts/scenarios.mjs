@@ -289,7 +289,7 @@ await scenario(11, "Hangar-run tools: fixed commands over MCP, typed values, sec
 
 // One demo home for S5, S6, S8 and S12 (the fake claude answers offline).
 const demoDir = fresh("demo");
-const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13, 14].includes(n));
+const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13, 14, 15].includes(n));
 const demo = needDemo && await new Server(["test", "--dir", demoDir, "--listen", `127.0.0.1:${PORT + 1}`, "--no-open"], PORT + 1).start();
 if (demo) await demo.until(async () => (await demo.get("/runs?limit=50")).every?.((r) => !["queued", "running"].includes(r.status)) ?? true, 60000, "the demo's seed runs").catch(() => {});
 
@@ -454,6 +454,29 @@ await scenario(13, "Learning from decisions: one proposed rule, written only whe
   const rv = await s.api("POST", `/proposals/${p.id}/revert`);
   check(rv.status === 200 && !readFileSync(file, "utf8").includes("Name the checks you ran"), "revert removes exactly that line");
   check((await s.api("POST", `/proposals/${p.id}/revert`)).status === 409, "once");
+});
+
+await scenario(15, "Settings from records: a quiet schedule suggested, changed only with the previewed file, undone exactly", async () => {
+  const s = demo;
+  const [x] = await s.get("/suggestions?status=pending");
+  check(x?.automation_id === "lumen-ci" && x.from === "*/30 * * * *" && x.to === "0 * * * *" && x.runs === 10, "the demo's quiet CI watch got one suggestion", JSON.stringify(x).slice(0, 200));
+  const file = join(demoDir, "automations/lumen-ci/automation.yaml");
+  const before = readFileSync(file, "utf8");
+  const dry = await s.api("POST", `/suggestions/${x.id}/apply`, { dry_run: true });
+  check(dry.status === 200 && dry.json.diff.includes("cron: '0 * * * *'") && readFileSync(file, "utf8") === before, "the preview shows the line and writes nothing", dry.json?.diff);
+  writeFileSync(file, before.replace("tags: [lumen, ci]", "tags: [lumen, ci, watch]"));
+  const stale = await s.api("POST", `/suggestions/${x.id}/apply`, { hash: dry.json.hash });
+  check(stale.status === 409 && readFileSync(file, "utf8").includes("watch]"), "a file edited after the preview is not overwritten", stale.status);
+  writeFileSync(file, before);
+  const again = await s.api("POST", `/suggestions/${x.id}/apply`, { dry_run: true });
+  const ok = await s.api("POST", `/suggestions/${x.id}/apply`, { hash: again.json.hash });
+  check(ok.status === 200 && readFileSync(file, "utf8") === before.replace(`cron: "*/30 * * * *"`, `cron: '0 * * * *'`), "only the cron changed", readFileSync(file, "utf8"));
+  check((await s.get("/automations/lumen-ci")).trigger.detail.includes("0 * * * *"), "reloaded: it runs hourly now");
+  const audit = await s.get("/audit?limit=50");
+  check(audit.some((a) => a.action === "definition.tuned" && a.actor === "me"), "audited as yours");
+  const undo = await s.api("POST", `/suggestions/${x.id}/undo`);
+  check(undo.status === 200 && readFileSync(file, "utf8").includes(`cron: '*/30 * * * *'`), "undo puts the old schedule back", undo.status);
+  check((await s.api("POST", `/suggestions/${x.id}/undo`)).status === 409, "once");
 });
 
 await scenario(8, "Agent delivery: undo, send now, refusal, back to inbox, by hand, draft, read-back", async () => {

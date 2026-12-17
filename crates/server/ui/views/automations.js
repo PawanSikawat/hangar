@@ -8,6 +8,7 @@ import {
 } from "../components.js";
 import { descLine } from "../describe.js";
 import { applyGrant } from "../grants.js";
+import { changeSetting, keepSetting, undoSetting } from "../suggest.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, setQuery } from "../page.js";
 import { put } from "../api.js";
 import { onChange } from "../live.js";
@@ -140,6 +141,31 @@ function learningCard(l) {
     ])}
     ${rows.length ? tbl(["Status", "Rule", ["When", "nw"], ""], rows) : html`<div class="empty-line">No proposals yet.</div>`}`,
     note: l.paused ? "You rejected the last two proposals, so Hangar waits until you ask again." : html`Hangar proposes at most one rule a day. Accepted rules go into this automation's own <span class="mono">${l.file || "guidelines/learned.md"}</span>, one line each; Revert removes exactly that line.`,
+  });
+}
+
+/** Settings Hangar suggests from the automation's own runs (#14 slice 5). */
+function settingsCard(l) {
+  const rows = l.suggestions.map((x) => {
+    const what = `Run it ${x.to_words} instead of ${x.from_words}`;
+    const when = ago(x.decided_at || x.created_at, " ago");
+    if (x.status === "pending") {
+      return [pill("suggested", "info"), html`${lnk(what, `#/inbox/${x.id}`)}<div class="sub2">${x.runs} scheduled runs on ${x.days} days found nothing${x.cost_usd != null ? ` · $${x.cost_usd.toFixed(2)}` : ""} · ${when}</div>${diff([["-", `cron: '${x.from}'`], ["+", `cron: '${x.to}'`]])}`,
+        html`<div class="tune-btns">${btn("Keep as is", { cls: "sm", data: { keep: x.id } })}${btn("Change…", { cls: "sm", kind: "primary", data: { change: x.id } })}</div>`];
+    }
+    const sub = {
+      applied: x.measure ? html`${pill("since", x.measure.found ? "ok" : "")} ${x.measure.runs} run${x.measure.runs === 1 ? "" : "s"}, ${x.measure.found} found something · applied ${when}` : `applied ${when}`,
+      applying: "being written",
+      dismissed: `kept as is ${when}: not suggested again`,
+      undone: `undone ${when}: not suggested again`,
+    }[x.status];
+    return [pill(x.status === "dismissed" ? "kept as is" : label(x.status), x.status === "applied" ? "ok" : ""), html`${what}<div class="sub2">${sub}</div>`,
+      x.status === "applied" ? btn("Undo", { cls: "sm", icon: "refresh", data: { undo: x.id } }) : ""];
+  });
+  return card({
+    icon: "sparkle", title: "Learning", aside: "settings, from its own runs", id: "settings-card",
+    body: rows.length ? tbl(["Status", "Setting", ""], rows) : html`<div class="empty-line">Nothing to suggest: its scheduled runs find things, or there are too few of them yet.</div>`,
+    note: html`When a scheduled automation that has found things before finds nothing in at least 8 runs on 5 different days, Hangar suggests the next slower step of its schedule. It never suggests running more often, and only <span class="mono">cron</span> inside <span class="mono">trigger:</span> changes, when you click Change.`,
   });
 }
 
@@ -348,7 +374,7 @@ export async function renderAutomations(host, params) {
           ${a.trigger.kind === "event" ? html`<div id="events-slot"></div>` : ""}
           ${a.runbook ? html`<details class="card fold"><summary class="h">${raw('<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>')}<b>Runbook</b><span class="muted">${s.runbook}</span></summary><div class="md">${md(a.runbook)}</div></details>` : ""}
           ${s.on_finding.length ? card({ icon: "alert", title: "When it finds something", body: tbl(["When", "Then"], s.on_finding.map((f) => [f.when, f.then])) }) : ""}
-          ${a.agent ? html`<div id="learning-slot"></div>` : ""}
+          ${a.agent || a.trigger.kind === "schedule" ? html`<div id="learning-slot"></div>` : ""}
           ${a.broken ? "" : html`<div id="evals-slot"></div>`}
           ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", hashFor("#/runs", { automation: a.id })), body: runs.length ? tbl(["Status", "Run", ["Started", "nw"]], runs) : html`<div class="empty-line">Never run.</div>` })}
           ${a.cases.length ? card({ icon: "case", title: "Active cases", tag: a.cases.length, body: tbl(["Case", "Updated"], a.cases.map((c) => ({ cells: [lnk(c.title, `#/cases/${c.id}`), ago(c.updated_at)], href: `#/cases/${c.id}` }))) }) : ""}
@@ -405,7 +431,13 @@ export async function renderAutomations(host, params) {
     const learnSlot = detail.querySelector("#learning-slot");
     if (learnSlot) {
       api(`/automations/${a.id}/learning`).then((l) => {
-        learnSlot.innerHTML = v(learningCard(l));
+        const scheduled = a.trigger.kind === "schedule";
+        const decided = l.as_written + l.edited + l.rejected > 0 || l.proposals.length > 0;
+        learnSlot.innerHTML = v(html`${!scheduled || decided ? learningCard(l) : ""}${scheduled || l.suggestions.length ? settingsCard(l) : ""}`);
+        const byId = (id) => l.suggestions.find((x) => x.id === id);
+        for (const [attr, act] of [["change", changeSetting], ["keep", keepSetting], ["undo", undoSetting]]) {
+          learnSlot.querySelectorAll(`[data-${attr}]`).forEach((b) => (b.onclick = async () => { if (await act(byId(b.dataset[attr]))) showDetail(); }));
+        }
         learnSlot.querySelector("[data-learn]")?.addEventListener("click", async () => {
           try {
             const p = await post(`/automations/${a.id}/learn`);

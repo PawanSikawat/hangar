@@ -853,3 +853,90 @@ async fn a_run_stopped_by_its_timeout_shows_why_and_raises_it_in_one_click() {
     assert_eq!(s, StatusCode::OK, "{done}");
     assert_eq!(a.send("POST", &format!("/api/runs/{id}/raise"), Some(json!({}))).await.0, StatusCode::CONFLICT, "once");
 }
+
+#[tokio::test]
+async fn a_slower_schedule_is_suggested_changed_and_undone_through_the_api() {
+    use hangar_core::enums::{Closure, RunStatus, TriggerKind};
+    let a = app();
+    write(a._home.path(), "automations/ci/automation.yaml", "name: CI watch\ntrigger: { type: schedule, cron: '*/30 * * * *' }\n");
+    a.engine.reload();
+    let at = |hours: i64| chrono::Utc::now() - chrono::Duration::hours(hours);
+    for (i, hours) in [1, 15, 29, 43, 57, 71, 85, 99, 113, 127, 480].into_iter().enumerate() {
+        let found = i == 10;
+        let run = hangar_core::model::Run {
+            id: format!("r{i}"),
+            automation_id: "ci".into(),
+            case_id: None,
+            trigger: TriggerKind::Schedule,
+            title: "CI watch".into(),
+            status: RunStatus::Succeeded,
+            closure: Closure::Closed,
+            summary: None,
+            error: None,
+            inputs: json!({}),
+            event: None,
+            findings: if found { serde_json::from_value(json!([{ "title": "red" }])).expect("finding") } else { vec![] },
+            cost_usd: None,
+            agent: None,
+            model: None,
+            tokens: None,
+            steps: vec![],
+            deadline: None,
+            context: Default::default(),
+            created_at: at(hours),
+            started_at: Some(at(hours)),
+            finished_at: Some(at(hours)),
+            eval: None,
+            stop: None,
+        };
+        a.engine.store().save_run(run).await.expect("save");
+    }
+    assert_eq!(a.engine.check_suggestions().await, 1);
+    let list = a.get("/api/suggestions?status=pending").await;
+    assert_eq!(
+        (list[0]["to"].as_str(), list[0]["to_words"].as_str(), list[0]["runs"].as_u64()),
+        (Some("0 * * * *"), Some("hourly"), Some(10)),
+        "{list}"
+    );
+    assert_eq!(list[0]["cost_usd"], Value::Null, "no cost reported, none shown");
+    let id = list[0]["id"].as_str().expect("id").to_string();
+    let detail = a.get(&format!("/api/suggestions/{id}")).await;
+    assert_eq!((detail["evidence_runs"].as_array().map(Vec::len), detail["evidence_runs"][0]["id"].as_str()), (Some(10), Some("r0")));
+    assert_eq!(a.get("/api/automations/ci/learning").await["suggestions"][0]["id"].as_str(), Some(id.as_str()));
+    let (s, dry) = a.send("POST", &format!("/api/suggestions/{id}/apply"), Some(json!({ "dry_run": true }))).await;
+    assert_eq!(s, StatusCode::OK, "{dry}");
+    assert_eq!(a.send("POST", &format!("/api/suggestions/{id}/apply"), Some(json!({}))).await.0, StatusCode::CONFLICT, "no hash");
+    let (s, done) = a.send("POST", &format!("/api/suggestions/{id}/apply"), Some(json!({ "hash": dry["hash"] }))).await;
+    assert_eq!((s, done["suggestion"]["status"].as_str()), (StatusCode::OK, Some("applied")), "{done}");
+    assert_eq!(a.send("POST", &format!("/api/suggestions/{id}/dismiss"), None).await.0, StatusCode::CONFLICT);
+    let (s, undone) = a.send("POST", &format!("/api/suggestions/{id}/undo"), None).await;
+    assert_eq!((s, undone["status"].as_str()), (StatusCode::OK, Some("undone")), "{undone}");
+    assert_eq!(a.send("GET", "/api/suggestions?status=nope", None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(a.send("GET", "/api/suggestions/nope", None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_suggestion_kept_as_is_through_the_api() {
+    let a = app();
+    let s = hangar_core::tune::Suggestion {
+        id: "s1".into(),
+        automation_id: "vote".into(),
+        facet: "trigger.schedule".into(),
+        from: "*/30 * * * *".into(),
+        to: "0 * * * *".into(),
+        runs: 8,
+        evidence: vec!["gone".into()],
+        days: 5,
+        cost_usd: None,
+        status: hangar_core::tune::SuggestionStatus::Pending,
+        reason: None,
+        created_at: chrono::Utc::now(),
+        decided_at: None,
+    };
+    assert!(a.engine.store().add_suggestion(s).await.expect("add"));
+    // `vote` runs by hand: the suggestion no longer holds, so it cannot be decided.
+    let v = a.get("/api/suggestions/s1").await;
+    assert_eq!((v["status"].as_str(), v["reason"].as_str()), (Some("stale"), Some("it no longer runs on a schedule")), "{v}");
+    assert_eq!(v["evidence_runs"], json!([]), "a run that is gone is left out");
+    assert_eq!(a.send("POST", "/api/suggestions/s1/dismiss", None).await.0, StatusCode::CONFLICT);
+}

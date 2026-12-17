@@ -133,8 +133,13 @@ pub const GUIDELINE_TEXT: Facet = Facet {
     metric: "drafts approved as written",
 };
 
+/// A scheduled automation's cron: slower when its runs keep finding nothing
+/// (#14 slice 5; the evidence is its own run records, `crate::tune`).
+pub const TRIGGER_SCHEDULE: Facet =
+    Facet { id: "trigger.schedule", kind: "automation", signals: &[], risk: Risk::Medium, metric: "scheduled runs that find something" };
+
 /// Every facet Hangar can evolve today.
-pub const FACETS: &[Facet] = &[GUIDELINE_TEXT];
+pub const FACETS: &[Facet] = &[GUIDELINE_TEXT, TRIGGER_SCHEDULE];
 
 /// The facet with this id.
 pub fn facet(id: &str) -> Option<&'static Facet> {
@@ -250,6 +255,7 @@ mod tests {
     #[test]
     fn facets_are_found_by_id() {
         assert_eq!(facet("guideline.text").map(|f| f.risk), Some(Risk::Low));
+        assert_eq!(facet("trigger.schedule").map(|f| f.risk), Some(Risk::Medium));
         assert!(facet("automation.capabilities").is_none());
         assert!(GUIDELINE_TEXT.signals.contains(&SignalKind::DraftEdited));
         assert!(Risk::Low < Risk::Security);

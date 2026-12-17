@@ -24,9 +24,9 @@ pub struct RunFilter {
     pub eval_set: Option<String>,
 }
 
-const COLUMNS: &str = "id, automation_id, case_id, trigger, title, status, closure, summary, error, inputs, event, findings, cost_usd, created_at, started_at, finished_at, agent, model, tokens, steps, deadline, context, eval_set, stop";
+pub(crate) const COLUMNS: &str = "id, automation_id, case_id, trigger, title, status, closure, summary, error, inputs, event, findings, cost_usd, created_at, started_at, finished_at, agent, model, tokens, steps, deadline, context, eval_set, stop";
 
-fn from_row(r: &Row<'_>) -> rusqlite::Result<Run> {
+pub(crate) fn from_row(r: &Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
         id: r.get("id")?,
         automation_id: r.get("automation_id")?,

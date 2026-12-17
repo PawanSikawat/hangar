@@ -31,6 +31,7 @@ pub mod secrets;
 pub mod slug;
 pub mod spec;
 pub mod tag_edit;
+pub mod tune;
 pub mod yaml;
 
 pub use enums::UnknownVariant;

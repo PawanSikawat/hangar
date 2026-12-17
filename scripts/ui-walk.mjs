@@ -756,6 +756,52 @@ await step("runs-stopped-home-cap", async () => {
   await api("POST", "/reload");
   await go("#/agents");
 });
+// A quiet schedule (#14 slice 5): the demo's CI watch found nothing in its
+// last ten runs, so Hangar suggests hourly; only Change writes it.
+const suggestionId = async () => (await api("GET", "/suggestions?status=pending"))[0]?.id;
+await step("automations-tune", async () => {
+  await go("#/automations/lumen-ci");
+  await expect(() => b.eval("document.getElementById('settings-card')?.textContent.includes('10 scheduled runs on') && !!document.querySelector('#settings-card [data-change]')"), "the suggestion on the Learning card");
+  await b.eval("document.getElementById('settings-card').scrollIntoView()");
+  await shoot("automations-tune");
+});
+await step("inbox-suggestion", async () => {
+  await go(`#/inbox/${await suggestionId()}`);
+  await expect(() => b.eval("document.body.textContent.includes('Run Lumen CI watch less often') && document.querySelector('.ev-diff .add')?.textContent.includes(\"cron: '0 * * * *'\")"), "the one-line change, why and the runs");
+  await expect(() => b.eval("document.querySelectorAll('.card tbody tr').length >= 10"), "the runs, linked");
+  await shoot("inbox-suggestion");
+});
+await step("inbox-suggestion-confirm", async () => {
+  await b.click("[data-change]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes(\"cron: '0 * * * *'\")");
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('About 24 runs a day instead of 48')"), "what it means");
+  await shoot("inbox-suggestion-confirm");
+});
+await step("inbox-suggestion-applied", async () => {
+  const sid = await suggestionId();
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Schedule changed to hourly'))"), "changed");
+  await expect(async () => (await api("GET", `/suggestions/${sid}`)).status === "applied", "applied");
+  if (!readFileSync(join(home, "automations/lumen-ci/automation.yaml"), "utf8").includes(`trigger: { type: schedule, cron: '0 * * * *' }`)) throw new Error("only the cron changes");
+  await go(`#/inbox/${sid}`);
+  await expect(() => b.eval("document.body.textContent.includes('Changed: it now runs hourly.')"), "the decided suggestion");
+  await shoot("inbox-suggestion-applied");
+});
+await step("automations-tune-applied", async () => {
+  await go("#/automations/lumen-ci");
+  await expect(() => b.eval("document.getElementById('settings-card')?.textContent.includes('Run it hourly instead of every 30 minutes') && !!document.querySelector('#settings-card [data-undo]')"), "the applied change, with Undo");
+  await b.eval("document.getElementById('settings-card').scrollIntoView()");
+  await shoot("automations-tune-applied");
+});
+await step("automations-tune-undone", async () => {
+  await b.click("#settings-card [data-undo]");
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('runs every 30 minutes again'))"), "undone");
+  if (!readFileSync(join(home, "automations/lumen-ci/automation.yaml"), "utf8").includes(`cron: '*/30 * * * *'`)) throw new Error("the old schedule is back");
+  await expect(() => b.eval("document.getElementById('settings-card')?.textContent.includes('undone')"), "listed as undone");
+  await shoot("automations-tune-undone");
+  await go("#/agents");
+});
+
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,
 // and blocks it from then on.
 await step("agents-verify-failed", async () => {

@@ -249,6 +249,9 @@ pub fn set_entry_key(src: &str, entry: &str, key: &str, value: &str) -> Result<S
     let code = code.trim();
     if code.starts_with('{') {
         let inner = code.strip_prefix('{').and_then(|c| c.strip_suffix('}')).ok_or_else(|| format!("`{entry}:` spans several lines"))?;
+        if inner.contains(['\'', '"']) && quoted_comma(inner) {
+            return Err(format!("`{entry}:` has a quoted value with a comma, which Hangar does not edit"));
+        }
         let mut parts: Vec<String> = inner.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
         if parts.iter().any(|p| p.contains('{') || p.contains('[')) {
             return Err(format!("`{entry}:` has nested values Hangar does not edit"));
@@ -272,7 +275,7 @@ pub fn set_entry_key(src: &str, entry: &str, key: &str, value: &str) -> Result<S
         });
         match own {
             Some(i) => {
-                let tail = lines[i].find(" #").map(|c| lines[i][c..].to_string()).unwrap_or_default();
+                let tail = lines[i].find(" #").map(|c| lines[i][lines[i][..c].trim_end().len()..].to_string()).unwrap_or_default();
                 lines[i] = format!("{}{key}: {value}{tail}", " ".repeat(indent));
             }
             None => {
@@ -290,9 +293,39 @@ pub fn set_entry_key(src: &str, entry: &str, key: &str, value: &str) -> Result<S
     Ok(out)
 }
 
+/// Whether a comma sits inside a quoted string (a split on commas would cut it).
+fn quoted_comma(s: &str) -> bool {
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), ',') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quoted_value_with_a_comma_is_refused_in_a_flow_entry() {
+        let src = "trigger: { type: schedule, cron: '0 9,17 * * *' }\n";
+        assert!(set_entry_key(src, "trigger", "cron", "'0 9 * * *'").expect_err("refused").contains("comma"));
+        assert_eq!(
+            set_entry_key("trigger: { type: schedule, cron: '*/5 * * * *' }\n", "trigger", "cron", "'*/10 * * * *'").expect("set"),
+            "trigger: { type: schedule, cron: '*/10 * * * *' }\n"
+        );
+        assert_eq!(
+            set_entry_key("trigger:\n  type: schedule\n  cron: \"0 * * * *\"  # hourly\n", "trigger", "cron", "'0 */2 * * *'")
+                .expect("set"),
+            "trigger:\n  type: schedule\n  cron: '0 */2 * * *'  # hourly\n"
+        );
+        assert!(!quoted_comma("a: 'x', b: \"y\""));
+    }
 
     #[test]
     fn one_key_in_an_entry_changes_and_nothing_else() {

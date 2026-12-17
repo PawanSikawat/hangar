@@ -848,6 +848,10 @@ impl Engine {
         let _ = self.save_run(&run).await;
         self.audit("hangar", "run.finished", format!("run:{}", run.id), json!({ "status": run.status, "cost_usd": run.cost_usd })).await;
         self.inner.bus.publish("item", None);
+        // A scheduled run is new evidence about its schedule (#14 slice 5).
+        if run.trigger == TriggerKind::Schedule && !run.is_eval() {
+            let _ = self.suggest_schedule(&run.automation_id).await;
+        }
     }
 
     pub(crate) async fn save_run(&self, run: &Run) -> Result<()> {

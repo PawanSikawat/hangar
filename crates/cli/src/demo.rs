@@ -36,6 +36,7 @@ macro_rules! demo_files {
 const FILES: &[(&str, &str)] = demo_files![
     "actions.yaml",
     "connectors.yaml",
+    "automations/lumen-ci/automation.yaml",
     "automations/lumen-discuss/automation.yaml",
     "automations/lumen-discuss/guidelines/briefing.md",
     "automations/release-vote/automation.yaml",
@@ -208,6 +209,11 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     let set = engine.wait_for_evals(&set.id).await?;
     engine.accept_evals(&set.id, "me").await?;
 
+    // A quiet CI watch (#14): eleven scheduled runs over sixteen days. The
+    // oldest found a failure on main, the rest nothing, so Hangar suggests a
+    // slower schedule (one step: every 30 minutes to hourly).
+    ci_watch(engine).await?;
+
     // Your decisions on earlier vote drafts (#4): two edits and a rejection,
     // from which Hangar proposes one rule for the vote's guidelines.
     learned_from(engine).await?;
@@ -227,6 +233,59 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
         items: store.list_items(Default::default()).await?.len(),
         drafts: store.list_drafts(Default::default()).await?.len(),
     })
+}
+
+/// Eleven of the CI watch's past scheduled runs, as records (they happened
+/// before the demo began), the oldest with a finding; then the check that
+/// suggests a slower schedule.
+async fn ci_watch(engine: &Engine) -> Result<()> {
+    use hangar_core::enums::{Closure, TriggerKind};
+    use hangar_core::outside::Outside;
+    let now = chrono::Utc::now();
+    for i in 0..11_i64 {
+        let found = i == 10;
+        let at = now - chrono::Duration::hours(if found { 16 * 24 } else { 1 + 14 * i });
+        let findings = if found {
+            vec![serde_json::from_value(json!({
+                "title": "test_scheduler_job fails on main since 4f1c2a9",
+                "severity": "issue",
+                "detail": "It passed on the run before; the first failing commit is 4f1c2a9."
+            }))?]
+        } else {
+            vec![]
+        };
+        let summary =
+            if found { "One new failure on main: test_scheduler_job." } else { "Main is green: no new failures since the last run." };
+        let run = hangar_core::model::Run {
+            id: hangar_core::model::new_id(),
+            automation_id: "lumen-ci".into(),
+            case_id: None,
+            trigger: TriggerKind::Schedule,
+            title: "Lumen CI watch".into(),
+            status: RunStatus::Succeeded,
+            closure: Closure::Closed,
+            summary: Some(Outside::new(summary.to_string())),
+            error: None,
+            inputs: json!({}),
+            event: None,
+            findings,
+            cost_usd: Some(0.07),
+            agent: Some(Agent::Claude),
+            model: Some("haiku".into()),
+            tokens: None,
+            steps: vec![],
+            deadline: None,
+            context: Default::default(),
+            created_at: at,
+            started_at: Some(at),
+            finished_at: Some(at + chrono::Duration::seconds(40)),
+            eval: None,
+            stop: None,
+        };
+        engine.store().save_run(run).await?;
+    }
+    engine.check_suggestions().await;
+    Ok(())
 }
 
 /// Record three of the owner's decisions on vote drafts and ask for a rule.
