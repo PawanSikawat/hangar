@@ -5,9 +5,37 @@
 
 # Hangar
 
-A local-first control plane for your agentic automations, running on your Mac.
+**Let AI agents do recurring work unattended, and still trust what they do.**
 
-Every automation you build lives in Hangar. You can open any one and see everything it is made of: when it runs, the steps it follows, the skills, knowledge and guidelines it uses, what it may touch, and what it may do without asking you. Hangar runs it, checks its health, follows up when a thread gets a reply, and collects the action items and drafts it produces.
+Hangar is a local-first control plane for agentic automations, running on your Mac. It schedules and follows runs of the AI tools you already use (Claude Code, Codex, Antigravity). It confines each run to exactly what its definition allows, holds every outward action for your decision, and gets better from how you decide.
+
+Scheduled agents are now built into the coding tools themselves. Hangar is the layer around them for work that reads untrusted input and touches the outside world: mailing lists, pull requests, inboxes, shared docs.
+
+## What it does
+
+- **Confinement it checks rather than assumes.**
+  - Each run gets only the programs, folders, hosts and connector levels its definition declares, enforced by the AI tool's own sandbox.
+  - Before a tool version runs anything, *Verify safety* probes that sandbox for real: a write outside the run, a secret folder, an unlisted host, Hangar's own API on loopback. Hangar judges the result itself, not by what the tool reports.
+- **Nothing leaves without you.**
+  - Agents never send or post; they propose drafts.
+  - Each action has a policy (`auto`, `approve`, `never`) and an optional contract that Hangar checks on every draft.
+  - A gate lets the outward tool fire once, with exactly the text you approved.
+  - Credentials stay out of runs: commands that need your login run inside Hangar, typed and read-only.
+- **Built for untrusted input.** Tripwires judge what a run *did*, not what it said. When one trips, Hangar holds the automation and keeps its drafts waiting for you.
+- **Improves from your decisions, with you in charge.**
+  - Hangar learns rules from how you edit and reject drafts, checks them against your evals before you accept, measures them afterwards, and flags one that made things worse.
+  - It suggests slower schedules, cheaper models, tighter contracts and narrower grants. Each is a one-line change you see first, with its history kept.
+  - You can let it apply low-risk wording on its own, only when every eval passes.
+- **Repairs what it safely can.**
+  - A run that hit its own limit gets a one-click raise, and a definition that does not load gets *Fix…*.
+  - An event source that keeps failing is reported once, and its open problem closes when it recovers.
+  - A full disk, a killed process and two edits racing each other are all handled and tested.
+- **Work that carries on.** Cases follow a thread across replies, and each follow-up run sees what earlier runs did. Action items have owners, deadlines and reminders.
+- **Knowledge that stays current.**
+  - Repositories, folders, web pages, Google Docs and Confluence are indexed incrementally.
+  - Runs look things up instead of reading whole folders.
+  - Answers carry their source and version.
+- **Yours, in plain files.** Definitions are files in a folder you own (keep it in git). Runs, costs and decisions stay on your machine, in a hash-chained audit log. Each automation's page shows what it is made of and everything that changed it.
 
 ```text
 trigger ──► run ──► AI tool (confined) ──► result
@@ -20,7 +48,7 @@ trigger ──► run ──► AI tool (confined) ──► result
 
 - **Local first.** Your definitions are plain files in a folder you own (`~/Hangar` by default); runtime records live in one SQLite file next to them. Nothing is uploaded anywhere. This repository holds only the app.
 - **Permissions are hard, guidelines are soft.** Guidelines go into the agent's prompt. Anything that must never happen is a permission the AI tool enforces (Claude Code, Codex or Antigravity, each in its own sandbox): an automation can only use the tools, paths, hosts and connector levels it declares, and a tool that cannot enforce them does not get the run.
-- **Nothing outward without a decision.** Agents never send, post or vote. They propose drafts, and each automation's permissions decide whether a draft runs on its own (`auto`), waits for you (`approve`) or is refused (`never`). Every decision is in the audit log, with the exact text.
+- **Nothing outward without a decision.** Agents never send or post. They propose drafts, and each automation's permissions decide whether a draft runs on its own (`auto`), waits for you (`approve`) or is refused (`never`). Every decision is in the audit log, with the exact text.
 - **Few clicks.** Keyboard-first lists, editing in place, one-key status changes, quick capture from anywhere (`c`), and Claude triaging new action items for you.
 
 ## Concepts
@@ -87,7 +115,7 @@ HANGAR_HOME=/path/to/home hangar serve  # use another home
 
 ## Writing definitions with Claude
 
-`hangar skills install` adds five Claude Code skills: `hangar-design`, `hangar-automation`, `hangar-skill`, `hangar-guideline` and `hangar-knowledge`. Describe a job you repeat ("every release vote, I check the RC and vote; then people reply") and `hangar-design` maps it onto Hangar, reuses what your home already has (from `hangar catalog`), asks about the parts people forget (replies, feedback, when it is done), and writes or edits the files. Ask for "a Hangar automation that …" and `hangar-automation` follows the procedure: pin down the job, grant the least it needs, write the files, validate with `hangar check`, and try one cheap run. The skills hold only procedure; every format detail comes from `hangar docs`, so they stay in step with your binary.
+`hangar skills install` adds five Claude Code skills: `hangar-design`, `hangar-automation`, `hangar-skill`, `hangar-guideline` and `hangar-knowledge`. Describe a job you repeat ("every Monday I go through new issues, reply to the ones I own, and follow up when people answer") and `hangar-design` maps it onto Hangar, reuses what your home already has (from `hangar catalog`), asks about the parts people forget (replies, feedback, when it is done), and writes or edits the files. Ask for "a Hangar automation that …" and `hangar-automation` follows the procedure: pin down the job, grant the least it needs, write the files, validate with `hangar check`, and try one cheap run. The skills hold only procedure; every format detail comes from `hangar docs`, so they stay in step with your binary.
 
 ## Using the app
 
