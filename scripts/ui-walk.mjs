@@ -1345,6 +1345,40 @@ await step("inbox-suggestion-grant", async () => {
   await go("#/agents");
 });
 
+// Drafts only for its own actions (#23): the discussions automation set back to
+// the old default, then tightened from its page.
+await step("automations-scope-warn", async () => {
+  const file = join(home, "automations/discussions/automation.yaml");
+  writeFileSync(file, readFileSync(file, "utf8").replace("permissions: { default: never, list-reply: auto, github-comment: approve }", "permissions: { default: approve, list-reply: auto }"));
+  await api("POST", "/reload");
+  await go("#/automations/discussions");
+  await expect(() => b.eval("document.getElementById('scope-card')?.textContent.includes('which its permissions never name') && document.getElementById('scope-card').textContent.includes('github-comment') && !!document.querySelector('[data-tighten]')"), "the unnamed actions, and Tighten…");
+  await b.eval("document.getElementById('scope-card').scrollIntoView()");
+  await shoot("automations-scope-warn");
+});
+await step("automations-tighten", async () => {
+  await b.click("[data-tighten]");
+  await b.until("document.querySelector('.dialog .diff')", 8000);
+  await expect(() => b.eval("document.querySelector('.dialog input[name=\"github-comment\"]').checked && !document.querySelector('.dialog input[name=\"team-note\"]').checked"), "what its runs drafted is ticked; the rest is not");
+  await expect(() => b.eval("document.querySelector('.dialog .diff').textContent.includes('github-comment: approve') && !document.querySelector('.dialog .diff').textContent.includes('team-note')"), "the exact change for what is ticked");
+  // Ticking one more redraws the change for exactly that list.
+  await b.click('.dialog input[name="team-note"]');
+  await b.until("document.querySelector('.dialog .diff')?.textContent.includes('team-note: approve')", 8000);
+  await b.click('.dialog input[name="team-note"]');
+  await b.until("document.querySelector('.dialog .diff') && !document.querySelector('.dialog .diff').textContent.includes('team-note')", 8000);
+  await shoot("automations-tighten");
+});
+await step("automations-tightened", async () => {
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('drafts only for its own actions'))"), "tightened");
+  const text = readFileSync(join(home, "automations/discussions/automation.yaml"), "utf8");
+  if (!text.includes("permissions:\n  default: never\n  list-reply: auto\n  github-comment: approve\n") || text.includes("team-note")) throw new Error(`the permissions block: ${text}`);
+  await b.until("document.getElementById('scope-card')?.textContent.includes('Only the actions its permissions name')", 8000);
+  await b.eval("document.getElementById('scope-card').scrollIntoView()");
+  await shoot("automations-tightened");
+  await go("#/agents");
+});
+
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,
 // and blocks it from then on.
 await step("agents-verify-failed", async () => {

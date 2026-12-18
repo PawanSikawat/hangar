@@ -30,7 +30,7 @@ capabilities:
       commands:
         - { id: machine, description: "The OS and CPU of this machine, for the platform line of the review.", args: [-sm] }
   network: [downloads.example.org, registry.example.org]
-permissions: { default: approve, list-reply: approve, github-comment: never }
+permissions: { default: never, list-reply: approve, github-comment: never }
 budget: { monthly_usd: 150 }           # USD this automation may spend per month
 on_finding:
   - { when: a required check fails, then: "draft a request for changes, for approval, with the failing output, and a required item" }

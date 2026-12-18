@@ -15,6 +15,21 @@ pub struct DraftFilter {
     pub limit: Option<usize>,
 }
 
+/// One action's drafts for one automation (#23): see
+/// [`Store::automation_action_counts`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ActionCount {
+    pub action: String,
+    /// Drafts that show the automation uses the action.
+    pub used: u32,
+    pub last_used: Option<chrono::DateTime<chrono::Utc>>,
+    /// Drafts its policy refused.
+    pub refused: u32,
+    /// The run of the latest refused one, and when it was made.
+    pub last_refused_run: Option<String>,
+    pub last_refused: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 const COLUMNS: &str = "id, run_id, automation_id, action, target, subject, body, rationale, policy, status, outcome, created_at, decided_at, send_at, nothing_sent, changed, delivery, shadow";
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<Draft> {
@@ -146,6 +161,49 @@ impl Store {
             let mut q =
                 c.prepare(&format!("SELECT {COLUMNS} FROM drafts WHERE action = ?1 AND created_at >= ?2 ORDER BY created_at DESC"))?;
             Ok(q.query_map(params![action, since], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// One automation's drafts since `since`, counted per action (#23).
+    /// `used` leaves out what says nothing about the actions it uses: eval
+    /// runs, runs that tripped or were flagged, flagged cases, drafts its
+    /// policy refused and drafts refused at ingest (a contract, bad delivery
+    /// details: decided as they were created). A draft the owner rejected
+    /// later still counts: the automation did propose it. `refused` counts
+    /// drafts its policy refused (an action it may not use, or no action at
+    /// all), suspect runs included: that is what an injection looks like.
+    pub async fn automation_action_counts(&self, automation_id: &str, since: chrono::DateTime<chrono::Utc>) -> Result<Vec<ActionCount>> {
+        let automation_id = automation_id.to_string();
+        self.call(move |c| {
+            let mut q = c.prepare(
+                "WITH d AS (
+                    SELECT d.action, d.policy, d.created_at, d.run_id,
+                           (d.status = 'rejected' AND d.decided_at = d.created_at) AS at_ingest,
+                           (c.flag IS NOT NULL OR EXISTS (SELECT 1 FROM audit a WHERE a.subject = 'run:' || d.run_id
+                                AND a.action IN ('run.tripped', 'run.flagged'))) AS suspect
+                    FROM drafts d JOIN runs r ON r.id = d.run_id LEFT JOIN cases c ON c.id = r.case_id
+                    WHERE d.automation_id = ?1 AND d.created_at >= ?2 AND r.eval_set IS NULL)
+                 SELECT action,
+                        SUM(policy != 'never' AND NOT at_ingest AND NOT suspect),
+                        MAX(CASE WHEN policy != 'never' AND NOT at_ingest AND NOT suspect THEN created_at END),
+                        SUM(policy = 'never'),
+                        MAX(CASE WHEN policy = 'never' THEN created_at || '|' || run_id END),
+                        MAX(CASE WHEN policy = 'never' THEN created_at END)
+                 FROM d GROUP BY action ORDER BY action",
+            )?;
+            let rows = q.query_map(params![automation_id, since], |r| {
+                let last_refused: Option<String> = r.get(4)?;
+                Ok(ActionCount {
+                    action: r.get(0)?,
+                    used: r.get::<_, i64>(1)?.try_into().unwrap_or(0),
+                    last_used: r.get(2)?,
+                    refused: r.get::<_, i64>(3)?.try_into().unwrap_or(0),
+                    last_refused_run: last_refused.and_then(|s| s.rsplit_once('|').map(|(_, id)| id.to_string())),
+                    last_refused: r.get(5)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await
     }

@@ -1315,3 +1315,38 @@ async fn the_history_of_changes_through_the_api() {
     assert!(older["rows"].as_array().expect("rows").is_empty());
     assert!(a.get("/api/actions/history").await["rows"].as_array().expect("rows").is_empty());
 }
+
+#[tokio::test]
+async fn actions_it_may_draft_and_tighten_through_the_api() {
+    let a = app();
+    let v = a.get("/api/automations/vote/scope").await;
+    assert_eq!((v["offered"].as_bool(), v["actions"][0]["id"].as_str()), (Some(false), Some("reply")), "no runs yet: {v}");
+    a.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "body": "b" }] }));
+    let (s, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
+    assert_eq!(s, StatusCode::OK, "{run}");
+    let id = run["id"].as_str().expect("id").to_string();
+    for _ in 0..300 {
+        let d = a.get(&format!("/api/runs/{id}")).await;
+        if d["status"] == "succeeded" && d["active"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let v = a.get("/api/automations/vote/scope").await;
+    assert_eq!(
+        (v["offered"].as_bool(), v["actions"][0]["used"].as_u64(), v["actions"][0]["keep"].as_bool()),
+        (Some(true), Some(1), Some(true)),
+        "{v}"
+    );
+    let (s, dry) = a.send("POST", "/api/automations/vote/tighten", Some(json!({ "keep": ["reply"], "dry_run": true }))).await;
+    assert_eq!(s, StatusCode::OK, "{dry}");
+    assert!(dry["diff"].as_str().is_some_and(|d| d.contains("+   reply: approve")), "{dry}");
+    let (s, stale) = a.send("POST", "/api/automations/vote/tighten", Some(json!({ "keep": ["reply"], "hash": "0" }))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{stale}");
+    let (s, done) = a.send("POST", "/api/automations/vote/tighten", Some(json!({ "keep": ["reply"], "hash": dry["hash"] }))).await;
+    assert_eq!(s, StatusCode::OK, "{done}");
+    assert_eq!(a.get("/api/automations/vote/scope").await["actions"], json!([]));
+    assert_eq!(a.send("POST", "/api/automations/vote/tighten", Some(json!({ "keep": [], "dry_run": true }))).await.0, StatusCode::CONFLICT);
+    assert_eq!(a.send("POST", "/api/automations/vote/tighten", Some(json!({ "nope": 1 }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(a.send("GET", "/api/automations/nope/scope", None).await.0, StatusCode::NOT_FOUND);
+}

@@ -57,6 +57,7 @@ pub mod profile;
 pub mod prompt;
 pub mod resolve;
 pub mod runner;
+pub mod scope;
 pub mod sources;
 pub mod steps;
 pub mod triage;

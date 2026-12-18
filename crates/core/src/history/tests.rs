@@ -86,6 +86,12 @@ fn each_change_in_words_with_text_cut() {
     assert_eq!(w("definition.granted", json!({ "kind": "network", "value": "example.org" })), "Grant added: host example.org");
     assert_eq!(w("definition.granted", json!({ "kind": "paths", "value": "/x" })), "Grant added: paths /x");
     assert_eq!(
+        w("definition.tightened", json!({ "from": "approve", "kept": ["github-comment", "reply-by-hand"], "dropped": ["team-note"] })),
+        "Default approve → never; kept: github-comment, reply-by-hand"
+    );
+    assert_eq!(w("definition.tightened", json!({ "from": "auto", "kept": [] })), "Default auto → never; kept: none");
+    assert_eq!(w("definition.tightened", json!({})), "Default ? → never; kept: none");
+    assert_eq!(
         w("definition.limit_raised", json!({ "field": "timeout_secs", "from": "7200", "to": "14400" })),
         "Timeout raised: 7200 → 14400"
     );

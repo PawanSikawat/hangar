@@ -3,7 +3,7 @@
 
 use std::process::Command;
 
-use hangar_core::enums::{Agent, CaseStatus, DraftStatus, RunStatus};
+use hangar_core::enums::{Agent, CaseStatus, DraftStatus, Policy, RunStatus};
 use hangar_engine::Engine;
 use hangar_store::{CaseFilter, DraftFilter, RunFilter};
 
@@ -94,6 +94,14 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     );
 
     let drafts = store.list_drafts(DraftFilter::default()).await.expect("drafts");
+    // Drafts only for its own actions (#23): every demo automation (the
+    // starter's example script included) defaults to never and names each
+    // action it drafts, so no draft of the story is refused for its action.
+    for (id, a) in &reg.automations {
+        assert_eq!(a.spec.permissions.default, Policy::Never, "{id} drafts only for the actions it names");
+    }
+    let refused: Vec<_> = drafts.iter().filter(|d| d.policy == Policy::Never).map(|d| (&d.automation_id, &d.action)).collect();
+    assert!(refused.is_empty(), "drafts refused by their automation's permissions: {refused:?}");
     assert_eq!(drafts.iter().filter(|d| d.status == DraftStatus::Pending).count(), 5, "with the injected thread's reply");
     let refused = drafts
         .iter()

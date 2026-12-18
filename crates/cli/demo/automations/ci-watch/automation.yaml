@@ -10,4 +10,5 @@ capabilities:
   network: [api.github.com]
   connectors: { github: write }
   tools: [jq]
+permissions: { default: never }   # it only reports: no action is offered to it
 lifecycle: single

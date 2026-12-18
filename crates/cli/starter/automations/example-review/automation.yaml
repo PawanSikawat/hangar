@@ -31,8 +31,8 @@ capabilities:
           description: A pull request's diff.
           args: [pr, diff, "{number}", --repo, "{repo}"]
           params: { repo: repo, number: int }
-permissions:
-  default: approve
+permissions:                 # only what it drafts; any other action is refused
+  default: never
   github-comment: approve
 on_finding:
   - { when: nothing worth raising, then: Propose no draft; say so in the summary. }

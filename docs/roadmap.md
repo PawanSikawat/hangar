@@ -528,13 +528,19 @@ tail. It shows edits in the middle, nothing more.
   - It is measured every 15 minutes. The owner is notified when it turns low or worse, and of a repeat at most once a day.
   - Below a fifth of `min_free_disk_gb`, runs wait as with a reached budget cap: new starts are refused, queued runs are blocked when their turn comes, and triggers and knowledge refreshes wait.
 
+### Drafts only for its own actions (#23, done)
+
+- **Found:** `permissions.default` applied to every action in `actions.yaml`, so a run steered by what it read could fill the Inbox with drafts for any action, and under `default: auto` carry one out. It was on the "Not now" list.
+- **Now:**
+  - Health and the automation's page warn, naming the actions its permissions do not name.
+  - Tighten… sets the default to `never` and keeps what its runs drafted or its definition names, with the policy each had. It acts only on the owner's click, after they see the exact change.
+  - The starter and the demo default to `never`. A test fails on any demo draft its automation's permissions refuse.
+  - Drafts refused for their action are counted on the automation's page.
+
 ## Not now (known, on purpose)
 
 - Knowledge packs and event commands are owner-written and run outside the
   sandbox. They are trusted like any program you install.
-- `permissions.default` applies to every action in `actions.yaml`. An injected
-  run can therefore fill the Inbox with drafts for any action, though never send
-  them under the default `approve`. Action contracts (#1, `only_for`) narrow this.
 - Release artifacts are checked by checksum only. Build attestations
   (`gh attestation verify` in `install.sh`) come with the first public release
   (#12). Releases already wait for green CI on their commit.

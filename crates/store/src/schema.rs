@@ -403,6 +403,10 @@ const MIGRATIONS: &[&str] = &[
     CREATE UNIQUE INDEX skip_offers_open ON skip_offers (element, family) WHERE status IN ('pending', 'applying');
     CREATE INDEX skip_offers_element ON skip_offers (element, created_at);
     "#,
+    // 28: an automation's drafts per action, for the actions it uses (#23)
+    r#"
+    CREATE INDEX drafts_by_automation ON drafts (automation_id, created_at);
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -427,6 +431,7 @@ mod tests {
         for (sql, index) in [
             ("SELECT count(*) FROM drafts WHERE run_id = 'r'", "drafts_by_run"),
             ("SELECT id FROM drafts WHERE action = 'a' AND created_at >= '2026'", "drafts_by_action"),
+            ("SELECT action FROM drafts WHERE automation_id = 'a' AND created_at >= '2026'", "drafts_by_automation"),
             ("SELECT subject FROM audit WHERE action IN ('run.tripped', 'run.flagged') AND at >= '2026'", "audit_by_action"),
             ("SELECT id FROM audit WHERE action >= 'definition.' AND action < 'definition/' ORDER BY at DESC", "audit_by_action"),
         ] {

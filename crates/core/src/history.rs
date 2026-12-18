@@ -19,6 +19,7 @@ pub const SHOWN: &[&str] = &[
     "definition.tuned",
     "definition.untuned",
     "definition.granted",
+    "definition.tightened",
     "definition.limit_raised",
     "definition.agent_changed",
     "definition.fixed",
@@ -155,6 +156,7 @@ pub fn words(e: &AuditEntry) -> String {
             };
             format!("Grant added: {kind} {}", s("value"))
         }
+        "tightened" => format!("Default {} → never; kept: {}", text(d, "from").map_or_else(|| "?".into(), cut), words_list_of(d, "kept")),
         "limit_raised" => format!("{} raised: {}", text(d, "field").map_or_else(|| "A limit".into(), facet_words), from_to(d)),
         "agent_changed" => {
             let agent = s("agent");

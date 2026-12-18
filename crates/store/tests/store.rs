@@ -605,3 +605,87 @@ fn the_knowledge_index_migrates_to_ordered_nodes_and_keeps_approvals() {
     assert_eq!(ix.docs("p").expect("docs")["0/a.rs"].split, 2);
     assert_eq!(ix.document_sections("p", "0/a.rs").expect("nodes").len(), 3);
 }
+
+#[tokio::test]
+async fn an_automations_drafts_are_counted_per_action_from_its_kept_runs_only() {
+    let s = Store::in_memory().expect("store");
+    let now = Utc::now();
+    let draft = |run: &Run,
+                 action: &str,
+                 policy: Policy,
+                 status: DraftStatus,
+                 decided: Option<chrono::DateTime<Utc>>,
+                 at: chrono::DateTime<Utc>| Draft {
+        id: new_id(),
+        run_id: run.id.clone(),
+        automation_id: run.automation_id.clone(),
+        action: action.into(),
+        target: None,
+        subject: None,
+        body: "b".into(),
+        rationale: None,
+        policy,
+        status,
+        outcome: None,
+        created_at: at,
+        decided_at: decided,
+        send_at: None,
+        nothing_sent: false,
+        changed: vec![],
+        delivery: None,
+        shadow: false,
+    };
+    let kept = run("a", RunStatus::Succeeded);
+    let mut eval = run("a", RunStatus::Succeeded);
+    eval.eval = Some("set".into());
+    let tripped = run("a", RunStatus::Succeeded);
+    let mut on_flagged = run("a", RunStatus::Succeeded);
+    let case = Case {
+        id: new_id(),
+        automation_id: "a".into(),
+        key: "k".into(),
+        title: "t".into(),
+        url: None,
+        status: CaseStatus::Active,
+        created_at: now,
+        updated_at: now,
+        closed: None,
+        deadline: None,
+        flag: None,
+    };
+    s.save_case(case.clone()).await.expect("case");
+    s.set_case_flag(&case.id, Some("tripped".into())).await.expect("flag");
+    on_flagged.case_id = Some(case.id.clone());
+    let other = run("b", RunStatus::Succeeded);
+    for r in [&kept, &eval, &tripped, &on_flagged, &other] {
+        s.save_run(r.clone()).await.expect("run");
+    }
+    s.audit(AuditEntry::new("hangar", "run.tripped", format!("run:{}", tripped.id), json!({}))).await.expect("audit");
+    let old = now - Duration::days(100);
+    let earlier = now - Duration::days(2);
+    for d in [
+        draft(&kept, "reply", Policy::Approve, DraftStatus::Pending, None, earlier),
+        draft(&kept, "reply", Policy::Approve, DraftStatus::Rejected, Some(now), now - Duration::hours(1)),
+        draft(&kept, "comment", Policy::Approve, DraftStatus::Rejected, Some(now), now),
+        draft(&kept, "post", Policy::Never, DraftStatus::Rejected, Some(earlier), earlier),
+        draft(&tripped, "post", Policy::Never, DraftStatus::Rejected, Some(now), now),
+        draft(&tripped, "reply", Policy::Approve, DraftStatus::Pending, None, now),
+        draft(&on_flagged, "reply", Policy::Auto, DraftStatus::Approved, Some(now), now),
+        draft(&eval, "reply", Policy::Approve, DraftStatus::Pending, None, now),
+        draft(&eval, "post", Policy::Never, DraftStatus::Rejected, Some(now), now),
+        draft(&kept, "note", Policy::Approve, DraftStatus::Pending, None, old),
+        draft(&other, "reply", Policy::Approve, DraftStatus::Pending, None, now),
+    ] {
+        s.save_draft(d).await.expect("draft");
+    }
+    let counts = s.automation_action_counts("a", now - Duration::days(90)).await.expect("counts");
+    let by: std::collections::BTreeMap<&str, &ActionCount> = counts.iter().map(|c| (c.action.as_str(), c)).collect();
+    assert_eq!(by.keys().copied().collect::<Vec<_>>(), ["comment", "post", "reply"], "old drafts and other automations are out");
+    let reply = by["reply"];
+    assert_eq!(reply.used, 2, "the owner's later rejection counts; suspect runs, flagged cases and evals do not");
+    assert_eq!(reply.last_used.map(|t| t.timestamp()), Some((now - Duration::hours(1)).timestamp()));
+    assert_eq!((by["comment"].used, by["comment"].last_used), (0, None), "refused at ingest");
+    assert_eq!((by["post"].used, by["post"].refused), (0, 2), "refused by policy, the tripped run included, never the eval");
+    assert_eq!(by["post"].last_refused_run.as_deref(), Some(tripped.id.as_str()));
+    assert_eq!(by["post"].last_refused.map(|t| t.timestamp()), Some(now.timestamp()));
+}

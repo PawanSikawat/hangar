@@ -5,6 +5,7 @@ trigger: { type: manual }
 executor: { type: command, command: [sh, ./run.sh] }
 inputs:
   - { name: topic, description: What to write about, default: hangar }
-permissions:
-  default: approve
+permissions:                 # only what it drafts; any other action is refused
+  default: never
+  reply-by-hand: approve
 lifecycle: single

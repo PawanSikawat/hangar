@@ -117,6 +117,32 @@ pub async fn grant(State(e): State<Engine>, Path(id): Path<String>, Json(b): Jso
     Ok(Json(json!({ "diff": diff, "file": file, "applied": !b.dry_run })))
 }
 
+/// The actions it may draft (#23): what its default lets it draft for
+/// unnamed, what its runs used, and whether Tighten… is offered.
+pub async fn scope(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::scope::ScopeView> {
+    Ok(Json(e.action_scope(&id).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TightenBody {
+    keep: Vec<String>,
+    #[serde(default)]
+    hash: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// Tighten…: `default: never` plus the actions kept. `dry_run` shows the
+/// change and the file's hash; applying needs that hash and the same list.
+pub async fn tighten(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    Json(b): Json<TightenBody>,
+) -> ApiResult<hangar_engine::scope::TightenPreview> {
+    Ok(Json(e.tighten(&id, &b.keep, b.hash.as_deref(), b.dry_run).await?))
+}
+
 /// Change the automation's AI tool (rewrites its `executor:` entry).
 pub async fn set_agent(State(e): State<Engine>, Path(id): Path<String>, Json(b): Json<AgentBody>) -> ApiResult<Value> {
     let spec = e.set_automation_agent(&id, b.agent, b.model, b.effort).await?;

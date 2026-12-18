@@ -21,7 +21,7 @@ capabilities:
       commands:
         - { id: utc, description: "The time now in UTC, to compare with a thread's deadline.", args: [-u, "+%Y-%m-%dT%H:%MZ"] }
   network: [lists.example.org]
-permissions: { default: approve, list-reply: auto }
+permissions: { default: never, list-reply: auto, github-comment: approve }
 # New, so its replies wait for you until you have approved 5 runs' drafts as written.
 shadow: 5
 lifecycle:

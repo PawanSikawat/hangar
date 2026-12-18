@@ -86,6 +86,9 @@ mod tests {
         assert_eq!(grants.writable().count(), 0, "the tour only reads");
         for a in reg.automations.values() {
             assert!(a.spec.lifecycle.is_some(), "{} describes its lifecycle", a.id);
+            // Drafts only for its own actions (#23): Health has nothing to warn about.
+            let check = hangar_engine::health::scope_check(&a.spec.permissions, &reg);
+            assert_eq!(check.status, hangar_core::enums::CheckStatus::Pass, "{}: {}", a.id, check.detail);
         }
     }
 
@@ -108,5 +111,6 @@ mod tests {
         assert_eq!(run.closure, hangar_core::enums::Closure::ClosedWithOpenItems);
         let drafts = engine.store().list_drafts(Default::default()).await.expect("drafts");
         assert_eq!(drafts[0].status, hangar_core::enums::DraftStatus::Pending);
+        assert_eq!(drafts[0].policy, hangar_core::enums::Policy::Approve, "its permissions name the action it drafts");
     }
 }

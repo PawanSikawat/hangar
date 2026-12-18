@@ -58,7 +58,8 @@ round. Always ask about them unless the person already answered.
   earlier runs did); steps that say what a follow-up does differently
   ("on a reply to your answer, answer the question or draft a correction").
 - **Outward** → drafts through `actions.yaml` actions, each with a policy in
-  `permissions` (`approve` by default, `never` for what must never be proposed;
+  `permissions` (`default: never`, each action it drafts named, usually
+  `approve`; `never` for what must never be proposed;
   an `auto` policy on a new automation comes with `shadow: 5`),
   and a `contract:` on the action for what must always hold (who it goes to,
   which links, `only_for`). Messaging apps (Slack, GitHub comments, mail) are

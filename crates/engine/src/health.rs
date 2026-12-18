@@ -98,6 +98,33 @@ fn result(
     CheckResult { id, category: category.into(), label: label.into(), status, detail: detail.into(), remedy }
 }
 
+/// Drafts only for its own actions (#23): a default of `approve` or `auto`
+/// lets a run draft for every action in `actions.yaml`. A warning, never a
+/// failure: a failing check would block runs the owner set up on purpose.
+pub fn scope_check(p: &hangar_core::spec::automation::PermissionsSpec, reg: &Registry) -> CheckResult {
+    use hangar_core::enums::Policy;
+    let unnamed = hangar_core::scope::unnamed(p, reg.actions.keys());
+    let label = "Drafts only for its own actions";
+    if unnamed.is_empty() {
+        let detail = if p.default == Policy::Never {
+            "only the actions its permissions name"
+        } else if reg.actions.is_empty() {
+            "no actions are defined yet; an action added later is covered by its default"
+        } else {
+            "its permissions name every action"
+        };
+        return result("permissions:scope".into(), "permissions", label, CheckStatus::Pass, detail, None);
+    }
+    let names = hangar_core::scope::names_text(&unnamed);
+    let detail = if p.default == Policy::Auto {
+        format!("default auto: a run could carry out {names} without you, which its permissions never name")
+    } else {
+        format!("default approve: it may also draft {names}, which its permissions never name")
+    };
+    let remedy = "Tighten… on the automation, or set permissions.default: never and name the actions it uses";
+    result("permissions:scope".into(), "permissions", label, CheckStatus::Warn, detail, Some(remedy.into()))
+}
+
 /// Run a command check.
 async fn command_check(id: String, category: &str, spec: &CheckSpec, base: &Path) -> CheckResult {
     let status_on_fail = if spec.warn_only { CheckStatus::Warn } else { CheckStatus::Fail };
@@ -204,6 +231,7 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str) -> HealthReport
             Some("Drop it from capabilities.secrets unless the job needs it; a Hangar-run tool (#16) avoids it".into()),
         ));
     }
+    checks.push(scope_check(&spec.permissions, reg));
     checks.push(match &spec.lifecycle {
         None => result(
             "lifecycle".into(),

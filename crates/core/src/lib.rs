@@ -41,6 +41,7 @@ pub mod profile;
 pub mod reference;
 pub mod registry;
 pub mod result;
+pub mod scope;
 pub mod secrets;
 pub mod skip_edit;
 pub mod slug;

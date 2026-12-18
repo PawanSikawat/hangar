@@ -91,7 +91,7 @@ knowledge: [project-repo]
 guidelines: [public-voice]             # global guidelines; local ones are always attached
 
 permissions:                           # what it may do outward, per action
-  default: approve                     # auto | approve | never
+  default: never                       # auto | approve | never (approve when left out)
   list-reply: approve
   merge: never
 
@@ -203,6 +203,19 @@ An event source prints JSON objects, one per line:
 - An event matching `lifecycle.close` closes the case; events on a closed case are ignored. (`trigger.closes_case` is the older spelling and still works; use one, not both.)
 - Other fields are kept and shown to the agent. The source gets `HANGAR_LAST_POLLED_AT` in its environment.
 - A source that fails (its command exits with an error, or cannot run) is shown on the automation's page, and Health warns while it keeps failing. After half an hour of failing you get one required item, "Event source failing: <name>", and a notification. That happens once per spell of failing, even if you drop the item. The item closes itself when a poll works again. Output lines Hangar ignored are only shown on the page.
+
+### Actions it may draft
+
+`permissions.default` applies to every action in `actions.yaml` that `permissions` does not name. With `approve` (the default when it is left out) or `auto`, any run can draft for any action, including ones this automation has no business with: a run steered by what it read could fill the Inbox with them, or, under `auto`, carry one out. Health warns about it ("Drafts only for its own actions", with the actions it does not name), and so does the automation's page. It stays a warning: a failing check would block runs you set up on purpose.
+
+Write `default: never` and name each action the automation uses. An action whose policy is `never` is not even offered to its agent, and a draft for it is refused and counted on the automation's page.
+
+**Tighten…** on the automation's page does this for you, on your click. It lists each action `permissions` does not name:
+
+- **ticked:** an action its runs drafted in the last 90 days (with the count and the last date), or one its steps, runbook, finding rules or skills name as code (`` `reply-by-hand` ``; an id in plain prose does not count). It keeps the policy the default gave it, except that a default of `auto` keeps it at `approve`: an action a run drafted may have been one a steered run reached for.
+- **not ticked:** the rest. They will no longer be offered to its agent.
+
+Drafts from evals, runs that tripped or were flagged, flagged cases, and drafts refused when they were made do not count as use. A draft you rejected does. Tighten shows the exact change, and applies it only to the file as it was shown and the actions you ticked (one hash covers both). A one-line `permissions: { … }` becomes a block, one action per line. A form it cannot edit (a flow over several lines, nested values, Windows line endings) is refused, with the lines to write yourself. It is not offered to an automation with no runs in 90 days. It is audited (`definition.tightened`) and shown in the History card. It only ever narrows, and Hangar never does it on its own.
 
 ### Lifecycle
 

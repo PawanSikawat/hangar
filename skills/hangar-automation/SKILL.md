@@ -76,9 +76,11 @@ never from memory: run `hangar docs automation` (and `hangar docs home`,
 - **Connectors**: the lowest level (`read` before `draft` before `write`).
 - **Network**: only the hosts the job fetches from (each AI tool's sandbox
   enforces the list); `network: any` only when it truly needs the open web.
-- **Permissions**: `default: approve`. `auto` only for internal, reversible
-  actions. `never` for anything irreversible or public that the automation
-  should not even propose (for example a merge or a public comment).
+- **Permissions**: `default: never`, then name each action it drafts:
+  `approve` for most, `auto` only for internal, reversible actions. With
+  `default: approve`, any run could draft for every action in `actions.yaml`,
+  and Health warns. Name `never` for anything irreversible or public that the
+  automation should not even propose (for example a merge or a public comment).
 - **Knowledge** sources are read-only to agents; keep big context there,
   not in the prompt.
 

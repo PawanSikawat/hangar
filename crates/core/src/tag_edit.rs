@@ -230,6 +230,45 @@ pub fn scalar_entry(key: &str, value: &str) -> String {
     if plain { format!("{key}: {v}") } else { format!("{key}: {}", serde_json::to_string(&v).unwrap_or_default()) }
 }
 
+/// Rewrite a top-level one-line flow mapping (`entry: { a: x, b: y }  # note`)
+/// as a block, one key per line in the order written, the comment kept on the
+/// entry's line (#23). An entry already in block form comes back unchanged.
+/// Refused for a missing entry, a flow over several lines, nested values or
+/// a quoted value with a comma, as [`set_entry_key`] refuses them.
+pub fn flow_to_block(src: &str, entry: &str) -> Result<String, String> {
+    let had_newline = src.ends_with('\n');
+    let mut lines: Vec<String> = src.lines().map(String::from).collect();
+    let start = lines.iter().position(|l| is_top_key(l, entry)).ok_or_else(|| format!("there is no `{entry}:` entry"))?;
+    let head = lines[start][entry.len() + 1..].to_string();
+    let (code, comment) = match head.find(" #") {
+        Some(c) => {
+            let code = head[..c].trim_end();
+            (code.to_string(), head[code.len()..].to_string())
+        }
+        None => (head.clone(), String::new()),
+    };
+    let code = code.trim();
+    if code.is_empty() {
+        return Ok(src.to_string());
+    }
+    let inner = code.strip_prefix('{').ok_or_else(|| format!("`{entry}:` is not a mapping"))?;
+    let inner = inner.strip_suffix('}').ok_or_else(|| format!("`{entry}:` spans several lines"))?;
+    if inner.contains(['\'', '"']) && quoted_comma(inner) {
+        return Err(format!("`{entry}:` has a quoted value with a comma, which Hangar does not edit"));
+    }
+    let parts: Vec<&str> = inner.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
+    if parts.iter().any(|p| p.contains('{') || p.contains('[') || !p.contains(':')) {
+        return Err(format!("`{entry}:` has values Hangar does not edit"));
+    }
+    let block: Vec<String> = std::iter::once(format!("{entry}:{comment}")).chain(parts.iter().map(|p| format!("  {p}"))).collect();
+    lines.splice(start..=start, block);
+    let mut out = lines.join("\n");
+    if had_newline {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 /// Set one key inside a top-level mapping entry, leaving everything else in
 /// it as written (#14): `executor: { type: claude, max_budget_usd: 5 }` or the
 /// same in block form. Refused when the entry is missing, or written in a form
@@ -453,6 +492,20 @@ fn quoted_comma(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::flow_to_block;
+
+    #[test]
+    fn a_one_line_flow_mapping_becomes_a_block() {
+        assert_eq!(flow_to_block("a: { b: 1, c: x }  # n\nd: 2\n", "a"), Ok("a:  # n\n  b: 1\n  c: x\nd: 2\n".to_string()));
+        assert_eq!(flow_to_block("a: { b: 1 }", "a"), Ok("a:\n  b: 1".to_string()), "no newline added");
+        assert_eq!(flow_to_block("a:\n  b: 1\n", "a"), Ok("a:\n  b: 1\n".to_string()), "a block stays as it is");
+        assert!(flow_to_block("b: 1\n", "a").is_err(), "no entry");
+        assert!(flow_to_block("a: [x]\n", "a").is_err(), "not a mapping");
+        assert!(flow_to_block("a: { b: 1,\n  c: 2 }\n", "a").is_err(), "several lines");
+        assert!(flow_to_block("a: { b: 'x, y' }\n", "a").is_err(), "a quoted comma");
+        assert!(flow_to_block("a: { b: { c: 1 } }\n", "a").is_err(), "nested");
+        assert!(flow_to_block("a: { b }\n", "a").is_err(), "a key without a value");
+    }
 
     #[test]
     fn a_nested_key_changes_alone() {
