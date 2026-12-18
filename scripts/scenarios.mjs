@@ -47,6 +47,10 @@ async function scenario(n, name, fn, { skip = "" } = {}) {
 
 function cli(args, home, opts = {}) {
   const r = spawnSync(HANGAR, home ? ["--home", home, ...args] : args, { encoding: "utf8", timeout: opts.timeout || 120000, input: opts.input });
+  // Runs wait on a nearly full disk (#19); CI's runners have little room, and that is not what these test.
+  if (args[0] === "init" && home && existsSync(`${home}/hangar.yaml`)) {
+    writeFileSync(`${home}/hangar.yaml`, readFileSync(`${home}/hangar.yaml`, "utf8").replace(/^min_free_disk_gb: .*$/m, "min_free_disk_gb: 0"));
+  }
   return { code: r.status, out: (r.stdout || "") + (r.stderr || ""), stdout: r.stdout || "" };
 }
 function fresh(name) {
