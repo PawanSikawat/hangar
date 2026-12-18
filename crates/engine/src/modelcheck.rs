@@ -13,6 +13,7 @@
 //! hash and Undo.
 
 use chrono::Utc;
+use hangar_core::alerts::{Alert, Kind as AlertKind};
 use hangar_core::analyse::EXECUTOR_MODEL;
 use hangar_core::enums::RunStatus;
 use hangar_core::eval::{Arm, EvalResult, EvalSet, ModelEval, ModelOutcome, SetStatus, judge_model};
@@ -502,7 +503,7 @@ impl Engine {
             }
             self.audit("hangar", "model.worse", subject, json!({ "from": s.from, "to": s.to, "measure": m.approvals })).await;
             let name = self.registry().automations.get(automation_id).map_or_else(|| automation_id.to_string(), |a| a.spec.name.clone());
-            self.notify(
+            self.alert(Alert::new(AlertKind::Learning).of(automation_id).at(format!("automations/{automation_id}")), 
                 &format!("{name} drafts got worse on {}", s.to),
                 &format!(
                     "{} of the last {} drafts were approved as written on {}, {} of {} before. Undo it from the Learning card if you agree.",
@@ -541,7 +542,8 @@ impl Engine {
             json!({ "automation": automation_id, "facet": s.facet, "from": FROM, "to": TO, "set": set_id }),
         )
         .await;
-        self.notify(
+        self.alert(
+            Alert::new(AlertKind::Learning).of(automation_id).at(format!("inbox/{}", s.id)),
             &format!("Use sonnet for {name}?"),
             &format!("No difference found in {informative} of its evals, about ${saving_per_run:.2} less a run. Decide in the Inbox."),
         );

@@ -114,6 +114,10 @@ Sets live in `eval_sets`, where a unique index allows one `running` set per auto
 
 Fix… (#14 slice 16, `engine/src/fix.rs`) repairs a definition that does not load. Hangar's own fixes are pure (`core::yaml_fix`). A model's fix sees only a window of lines (`core::deffix::window`) and answers replacements that Hangar splices in. `core::deffix::syntax_problem` re-checks a text as its file's real type. `apply_fix` writes under the edits lock and puts the old text back unless the clicked problem is gone and nothing that loaded before stops loading.
 
+## Alerts (#26)
+
+`Engine::alert(Alert, title, body)` is the one way Hangar tells the owner anything. The title and body go to this Mac's notifier only; the alert is kept (`alerts` table) in Hangar's own words (`hangar_core::alerts::outward`, from typed fields), and each channel routed its kind gets a delivery (`alert_deliveries`, resumed at `serve` start). A sender (`alerts::AlertSender`) does the HTTP: `CurlSender` in Hangar, `RecordingSender` in tests and the demo. Settings and secrets are in `state/alerts.json`.
+
 ## Soft limits (#25)
 
 A run stops at its hard limits (`max_budget_usd`, `per_run_usd`, `timeout_secs`). `limits:` adds soft ones that only warn. `hangar_core::limits` parses them and judges a window of measured runs; `hangar_engine::limits` picks those runs (succeeded, not stopped, not evals, twins, re-runs or suspect, on the current tool), adds Health checks, tells the owner once (`limit.passed`/`limit.cleared` audit rows, after each run and from `check_suggestions`), and suggests a new soft limit through `tune.rs` (Change, Keep as is, Undo). The automation page shows them on its Limits card (`ui/limits.js`).

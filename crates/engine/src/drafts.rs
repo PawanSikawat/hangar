@@ -4,6 +4,7 @@
 //! atomically), and an approved draft is carried out by its action from
 //! `actions.yaml`, never by the agent. Every step is audited with the final text.
 
+use hangar_core::alerts::{Alert, Kind as AlertKind};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -484,7 +485,11 @@ impl Engine {
                 d.nothing_sent = nothing_sent;
                 self.audit(actor, "draft.failed", format!("draft:{}", d.id), json!({ "action": d.action, "error": msg })).await;
                 self.follow_up_failed_action(&d, &msg).await;
-                self.notify("An approved action failed", &msg);
+                self.alert(
+                    Alert::new(AlertKind::Delivery).of(&d.automation_id).at(format!("inbox/{}", d.id)),
+                    "An approved action failed",
+                    &msg,
+                );
             }
         }
         // Only an approved draft is carried out; nothing else may have moved it.
@@ -526,7 +531,11 @@ impl Engine {
         if self.inner.store.save_item(item).await.is_ok() {
             self.refresh_closure(&d.run_id).await;
         }
-        self.notify("Sent, but the outbox changed the text", &what);
+        self.alert(
+            Alert::new(AlertKind::Delivery).of(&d.automation_id).at(format!("inbox/{}", d.id)),
+            "Sent, but the outbox changed the text",
+            &what,
+        );
     }
 
     async fn follow_up_failed_action(&self, d: &Draft, msg: &str) {

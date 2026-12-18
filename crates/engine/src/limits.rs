@@ -10,6 +10,7 @@
 //! only ever writes `limits.<kind>.soft`, stays below the hard limit and moves
 //! at most one bounded step: it can only move a warning.
 
+use hangar_core::alerts::{Alert, Kind as AlertKind};
 use std::collections::HashSet;
 
 use chrono::{Duration, Utc};
@@ -274,7 +275,11 @@ impl Engine {
                     Some(s) if repeated && !told => {
                         let detail = json!({ "facet": kind.facet(), "over": s.judgement.over, "measured": s.judgement.measured });
                         self.audit("hangar", PASSED, subject.clone(), detail).await;
-                        self.notify(&format!("{name}: soft {} limit passed again and again", kind.key()), &passed_words(s));
+                        self.alert(
+                            Alert::new(AlertKind::Limits).of(id).at(format!("automations/{id}")),
+                            &format!("{name}: soft {} limit passed again and again", kind.key()),
+                            &passed_words(s),
+                        );
                     }
                     // Back under it, or the limit is gone: a later warning is told again.
                     _ if !repeated && told => self.audit("hangar", CLEARED, subject.clone(), json!({ "facet": kind.facet() })).await,

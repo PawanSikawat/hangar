@@ -1,6 +1,7 @@
 //! `/api` routes, one module per area.
 
 mod agents;
+mod alerts;
 mod automations;
 mod drafts;
 mod items;
@@ -133,6 +134,11 @@ pub fn routes() -> Router<Engine> {
         .route("/automations/{id}/model/trial/stop", post(automations::stop_trial))
         .route("/automations/{id}/gaps", get(automations::gaps))
         .route("/automations/{id}/grants", get(automations::grant_notes))
+        .route("/alerts", get(alerts::list))
+        .route("/alerts/settings", get(alerts::settings))
+        .route("/alerts/macos", put(alerts::set_muted))
+        .route("/alerts/channels/{ch}", put(alerts::set_channel).delete(alerts::remove_channel))
+        .route("/alerts/channels/{ch}/test", post(alerts::test_channel))
         .route("/automations/{id}/scope", get(automations::scope))
         .route("/automations/{id}/limits", get(automations::limits))
         .route("/automations/{id}/tighten", post(automations::tighten))

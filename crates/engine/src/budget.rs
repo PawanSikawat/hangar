@@ -9,6 +9,7 @@
 //! Runs and background calls (triage, descriptions, analyses) are stopped
 //! by a cap; Verify safety and approved deliveries are only counted.
 
+use hangar_core::alerts::{Alert, Kind as AlertKind};
 use std::sync::{Arc, Mutex};
 
 use chrono::{Datelike, Local, Utc};
@@ -234,7 +235,7 @@ impl Engine {
             resolved_at: None,
         };
         let _ = self.inner.store.save_items(vec![item]).await;
-        self.notify("Budget reached", &r.message);
+        self.alert(Alert::new(AlertKind::Budget).at("settings"), "Budget reached", &r.message);
         self.inner.bus.publish("item", None);
     }
 
@@ -355,7 +356,15 @@ impl Engine {
             }
             self.audit("hangar", "budget.warned", subject, json!({ "spent": t.usd, "cap": cap.monthly_usd })).await;
             let scope = cap.automation_id.clone().unwrap_or_else(|| "This home".into());
-            self.notify("Budget at 80%", &format!("{scope} spent ${:.2} of ${:.2} this month.", t.usd, cap.monthly_usd));
+            self.alert(
+                cap.automation_id
+                    .as_deref()
+                    .map_or_else(|| Alert::new(AlertKind::Budget), |id| Alert::new(AlertKind::Budget).of(id))
+                    .usd(t.usd)
+                    .at("settings"),
+                "Budget at 80%",
+                &format!("{scope} spent ${:.2} of ${:.2} this month.", t.usd, cap.monthly_usd),
+            );
         }
     }
 

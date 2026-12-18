@@ -13,6 +13,7 @@
 //!
 //! The crate is pure: apart from reading the definition files it performs no I/O.
 
+pub mod alerts;
 pub mod analyse;
 pub mod answers;
 pub mod cap_tune;

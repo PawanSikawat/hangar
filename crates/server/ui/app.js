@@ -19,6 +19,7 @@ import { renderAutomations } from "./views/automations.js";
 import { renderDocs, renderKnowledge, renderConnectors, renderActions } from "./views/library.js";
 import { renderHealth } from "./views/health.js";
 import { renderAudit } from "./views/audit.js";
+import { renderAlerts } from "./views/alerts.js";
 import { renderSettings } from "./views/settings.js";
 import { renderAgents } from "./views/agents.js";
 
@@ -42,6 +43,7 @@ route("#/connectors", renderConnectors);
 route("#/actions", renderActions);
 route("#/health", renderHealth);
 route("#/audit", renderAudit);
+route("#/alerts", renderAlerts);
 route("#/agents", renderAgents);
 route("#/settings", renderSettings);
 

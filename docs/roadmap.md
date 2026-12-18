@@ -402,7 +402,7 @@ Landed so far:
 
 Asked for by the owner. Hard limits exist (`max_budget_usd`, `budget.per_run_usd`, `timeout_secs`); `limits:` adds soft ones. A run past one is marked; when that happens in 3 of the last 10 measured runs on 3 days, Health warns, the owner is told once, and Hangar may suggest a new soft limit (the highest run over it, at most 1.5x, below 90% of the hard limit). Cost limits apply where the tool reports cost; otherwise time. A soft limit never stops a run, never blocks one, and never marks evals changed.
 
-### Alerts: a page and outside channels (#26)
+### Alerts: a page and outside channels (#26, done)
 
 Asked for by the owner. Every notification becomes one alert record on an Alerts page, routable per kind to Slack, Telegram or a webhook (Teams later; WhatsApp not planned). Alerts carry only Hangar's own text, never an agent's, and channel secrets stay in `state/`.
 

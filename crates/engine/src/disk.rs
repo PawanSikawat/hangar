@@ -7,6 +7,7 @@
 //! nothing is written to a disk that is nearly full. A run already going
 //! is #18's.
 
+use hangar_core::alerts::{Alert, Kind as AlertKind};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -98,7 +99,11 @@ impl Engine {
             due
         });
         if due.unwrap_or(false) && self.inner.watch_disk {
-            self.notify("Disk space low", &format!("{} on the disk that holds the Hangar home. Free some disk space.", check.detail));
+            self.alert(
+                Alert::new(AlertKind::Disk).at("health"),
+                "Disk space low",
+                &format!("{} on the disk that holds the Hangar home. Free some disk space.", check.detail),
+            );
         }
     }
 }

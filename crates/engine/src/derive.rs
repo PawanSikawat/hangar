@@ -13,6 +13,7 @@
 //! - a value is written only if the document is still what was read
 //!   (compare-and-set), and values live apart from the index.
 
+use hangar_core::alerts::{Alert, Kind as AlertKind};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -344,7 +345,8 @@ impl Engine {
             return;
         }
         self.audit("hangar", "knowledge.derive_waiting", subject, json!({ "pack": k.id })).await;
-        self.notify(
+        self.alert(
+            Alert::new(AlertKind::Knowledge).at(format!("knowledge/{}", k.id)),
             &format!("{}: derived values wait for budget", k.spec.name),
             "This month's budget for them is spent; the rest are made next month, or when you raise derive.max_usd_per_month.",
         );

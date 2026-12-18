@@ -1378,3 +1378,33 @@ async fn soft_limits_and_a_runs_mark_through_the_api() {
     }
     assert!(d["over_soft"].is_array(), "{d}");
 }
+
+#[tokio::test]
+async fn alert_channels_and_history_through_the_api() {
+    let a = app();
+    assert_eq!(a.get("/api/alerts").await, json!([]));
+    let v = a.get("/api/alerts/settings").await;
+    assert_eq!(v["channels"].as_array().map(Vec::len), Some(3), "{v}");
+    let url = "https://hooks.slack.com/services/T0/B0/secretpart";
+    let body = json!({ "secret": { "type": "slack", "url": url }, "kinds": ["held", "run_failed"] });
+    let (s, v) = a.send("PUT", "/api/alerts/channels/slack", Some(body)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(!v.to_string().contains("secretpart"), "the secret never comes back: {v}");
+    assert_eq!(v["channels"][0]["masked"], "hooks.slack.com/…/•••••");
+    let (s, _) = a
+        .send(
+            "PUT",
+            "/api/alerts/channels/slack",
+            Some(json!({ "secret": { "type": "slack", "url": "https://example.org/x" }, "kinds": [] })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "not a Slack webhook");
+    assert_eq!(a.send("PUT", "/api/alerts/channels/pager", Some(json!({ "kinds": [] }))).await.0, StatusCode::NOT_FOUND);
+    let (s, v) = a.send("PUT", "/api/alerts/macos", Some(json!({ "muted": ["learning"] }))).await;
+    assert_eq!((s, v["macos_muted"].clone()), (StatusCode::OK, json!(["learning"])));
+    assert_eq!(a.send("GET", "/api/alerts?kind=nope", None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(a.get("/api/alerts?kind=held&automation=vote").await, json!([]));
+    assert_eq!(a.send("POST", "/api/alerts/channels/webhook/test", None).await.0, StatusCode::NOT_FOUND, "not set up");
+    assert_eq!(a.send("DELETE", "/api/alerts/channels/slack", None).await.0, StatusCode::OK);
+    assert_eq!(a.send("DELETE", "/api/alerts/channels/slack", None).await.0, StatusCode::NOT_FOUND);
+}

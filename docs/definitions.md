@@ -1090,6 +1090,16 @@ Every automation, skill, guideline and knowledge pack has a `description` that s
 
 Automations, skills, guidelines and knowledge packs take `tags`, a list of words made of letters, digits, `-`, `_`, `.` or `/` (Hangar lowercases them and drops a leading `#`). Every Build page can be filtered by tag, and "Go to…" finds `#tag`. Tags can be edited in the app: it rewrites only the `tags:` line of the file (adding front matter to a Markdown file that has none), and the rest of the file, including its comments, stays as it was.
 
+## Alerts
+
+Everything Hangar tells you is one **alert**, of a fixed kind: `approval`, `run_failed`, `run_blocked`, `held`, `budget`, `disk`, `source`, `delivery`, `deadline`, `limits`, `evals`, `knowledge`, `learning` or `system`. The **Alerts** page (Govern) keeps them for 90 days and sends them on.
+
+- **This Mac** gets a notification with the full detail, as before (`notifications: false` in `hangar.yaml` turns them off). Kinds can be muted from the page.
+- **Channels:** Slack (an incoming webhook), Telegram (a bot token and a chat id) and a webhook (any `https` address that takes JSON: ntfy, Discord, your own). Each gets the kinds you pick; a new channel gets every kind but `learning`. Microsoft Teams is planned; WhatsApp is not.
+- **What leaves the Mac is only Hangar's own words:** the automation's id, what happened, numbers and a link back to this app, for example `pr-review: a run failed. Open: http://127.0.0.1:7878/#/runs/…`. Never a run's title, text, errors, a draft or an event. The link works only on this Mac. The webhook gets JSON: `kind`, `severity`, `automation`, `text`, `link`, `at`.
+- **Secrets** (a webhook address, a bot token) are entered on the page, kept in `state/alerts.json` (0600; runs can never read `state/`), shown masked, and never in a definition, the audit log or an error. An address must be `https`, on port 443, a public host name (no IP address, no user or password); a Slack one must be on `hooks.slack.com`. A webhook is a third party: whoever runs it sees what you route to it.
+- **Sending:** Hangar's own `curl`, resolving the host each time and refusing a private address, with no proxy and no redirects; only the HTTP status is kept. Each send is tried 3 times. At most 5 alerts of one kind go to a channel in an hour; the next one after that says how many were held back. A channel that keeps failing is told about once on this Mac, never to itself. Alerts waiting when Hangar stopped are sent when it starts again. **Test** sends a fixed message.
+
 ## hangar.yaml
 
 ```yaml

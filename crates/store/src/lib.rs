@@ -6,6 +6,7 @@
 //! The API is async: each call runs its SQL on tokio's blocking pool while holding
 //! the single connection, so the async runtime never blocks on disk.
 
+mod alerts;
 mod analyse;
 mod answers;
 mod audit;
@@ -30,6 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 
+pub use alerts::{AlertRow, ChannelStatus, Delivery};
 pub use audit::{AuditFilter, ChainCheck};
 pub use cases::CaseFilter;
 pub use derived::{Derived, DerivedStore};

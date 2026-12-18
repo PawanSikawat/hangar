@@ -407,6 +407,40 @@ const MIGRATIONS: &[&str] = &[
     r#"
     CREATE INDEX drafts_by_automation ON drafts (automation_id, created_at);
     "#,
+    // 29: alerts (#26): Hangar's own words for each, their deliveries to
+    // channels, and each channel's status
+    r#"
+    CREATE TABLE alerts (
+        id         TEXT PRIMARY KEY,
+        at         TEXT NOT NULL,
+        kind       TEXT NOT NULL,
+        automation TEXT,
+        link       TEXT,
+        text       TEXT NOT NULL,
+        sent_to    TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX alerts_by_time ON alerts (at DESC);
+    CREATE TABLE alert_deliveries (
+        id       TEXT PRIMARY KEY,
+        alert_id TEXT NOT NULL,
+        channel  TEXT NOT NULL,
+        kind     TEXT NOT NULL,
+        state    TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        code     INTEGER NOT NULL DEFAULT 0,
+        at       TEXT NOT NULL,
+        next_try TEXT
+    );
+    CREATE INDEX alert_deliveries_by_channel ON alert_deliveries (channel, kind, at);
+    CREATE INDEX alert_deliveries_pending ON alert_deliveries (state);
+    CREATE TABLE alert_channels (
+        channel       TEXT PRIMARY KEY,
+        last_sent     TEXT,
+        last_code     INTEGER,
+        failing_since TEXT,
+        told          INTEGER NOT NULL DEFAULT 0
+    );
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

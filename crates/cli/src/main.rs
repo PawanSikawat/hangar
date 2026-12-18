@@ -335,6 +335,14 @@ async fn serve(home: PathBuf, listen: Option<SocketAddr>, open: bool) -> Result<
     };
     // Before anything runs: runs left "running" by the last shutdown are over.
     let recovered = engine.recover().await?;
+    // Alerts a stopped Hangar left waiting for a channel (#26).
+    let resumer = engine.clone();
+    tokio::spawn(async move {
+        let n = resumer.resume_alerts().await;
+        if n > 0 {
+            tracing::info!("sent {n} alert(s) left waiting by the last shutdown");
+        }
+    });
     if recovered > 0 {
         tracing::warn!("{recovered} run(s) were interrupted by the last shutdown and are marked failed");
     }
@@ -397,6 +405,8 @@ async fn test(dir: Option<PathBuf>, listen: SocketAddr, open: bool, serve: bool)
         .auto_describe(serve)
         .analyse(serve)
         .evals_on_change(serve)
+        // Offline: alerts to a channel set up in the demo are recorded, never sent (#26).
+        .alert_sender(std::sync::Arc::new(hangar_engine::alerts::RecordingSender::answering(200)))
         .build()
         .with_context(|| format!("cannot open {}", dir.display()))?;
     println!("Seeding the demo…");

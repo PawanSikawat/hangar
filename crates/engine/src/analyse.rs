@@ -14,6 +14,7 @@
 //!   that tripped (#2) are never evidence;
 //! - nothing is written without the owner; statuses move by compare-and-set.
 
+use hangar_core::alerts::{Alert, Kind as AlertKind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -279,7 +280,8 @@ impl Engine {
             }
             self.audit("hangar", "rule.worse", subject, json!({ "rule": r.proposal.rule, "measure": r.measure })).await;
             let name = self.registry().automations.get(automation_id).map_or_else(|| automation_id.to_string(), |a| a.spec.name.clone());
-            self.notify(
+            self.alert(
+                Alert::new(AlertKind::Learning).of(automation_id).at(format!("automations/{automation_id}")),
                 &format!("A learned rule made drafts worse: {name}"),
                 &format!("{} (Revert it from the automation's Learning card.)", r.proposal.rule),
             );

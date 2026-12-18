@@ -30,6 +30,7 @@ export const NAV = [
     ["actions", "send", "Actions", "#/actions"],
     ["health", "pulse", "Health", "#/health", "automations_unhealthy"],
     ["audit", "audit", "Audit log", "#/audit"],
+    ["alerts", "bell", "Alerts", "#/alerts"],
   ]],
   ["App", [
     ["agents", "sparkle", "AI tools", "#/agents"],

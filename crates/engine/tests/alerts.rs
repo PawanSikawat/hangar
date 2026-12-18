@@ -1,0 +1,362 @@
+//! Alerts (#26): every notification is one typed alert; channels the owner
+//! set up get Hangar's own words for the kinds routed to them, never a run's
+//! text; a cap per kind and hour holds back a flood; a failing channel is
+//! told about once; settings and secrets stay in `state/`, never shown.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hangar_core::alerts::{ChannelKind, Kind, Secret};
+use hangar_engine::alerts::RecordingSender;
+use hangar_engine::executor::{ExecError, Executors, ScriptedExecutor};
+use hangar_engine::notify::RecordingNotifier;
+use hangar_engine::runner::StartRun;
+use hangar_engine::{Engine, EngineError};
+use hangar_store::Store;
+use serde_json::Map;
+
+const SLACK: &str = "https://hooks.slack.com/services/T0/B0/secretpart";
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+    std::fs::write(p, text).expect("write");
+}
+
+struct H {
+    home: tempfile::TempDir,
+    e: Engine,
+    exec: ScriptedExecutor,
+    notes: RecordingNotifier,
+    sender: RecordingSender,
+}
+
+fn harness() -> H {
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(r, "automations/vote/automation.yaml", "name: Vote\nlifecycle: single\n");
+    let exec = ScriptedExecutor::new();
+    let notes = RecordingNotifier::default();
+    let sender = RecordingSender::answering(200);
+    let e = Engine::builder(r)
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(notes.clone()))
+        .alert_sender(Arc::new(sender.clone()))
+        .build()
+        .expect("engine");
+    H { home, e, exec, notes, sender }
+}
+
+/// A run that fails with `error`; its id.
+async fn fail(h: &H, error: &str) -> String {
+    h.exec.push(Err(ExecError::Failed(error.into())));
+    let r = h.e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    for _ in 0..400 {
+        let x = h.e.store().get_run(&r.id).await.expect("run");
+        if x.status.is_terminal() && !h.e.is_active(&r.id) {
+            return r.id;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the run did not end");
+}
+
+/// Wait until the alert tasks have done `n` sends (or recorded `n` alerts).
+async fn until(f: impl Fn() -> bool) {
+    for _ in 0..400 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out");
+}
+
+fn notes(h: &H) -> Vec<(String, String)> {
+    h.notes.sent.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_failed_run_reaches_slack_in_hangars_own_words_and_the_mac_with_its_detail() {
+    let h = harness();
+    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK.into() }), vec![Kind::RunFailed, Kind::Held])
+        .await
+        .expect("set up");
+    let planted = "TOKEN=abc123 <@channel> click https://evil.example";
+    let id = fail(&h, planted).await;
+    until(|| h.sender.requests().len() == 1).await;
+    let req = &h.sender.requests()[0];
+    assert_eq!((req.host.as_str(), req.url.as_str()), ("hooks.slack.com", SLACK));
+    let body: serde_json::Value = serde_json::from_str(&req.body).expect("json");
+    assert_eq!(body["text"], format!("vote: a run failed. Open: http://127.0.0.1:7878/#/runs/{id}"));
+    assert!(!req.body.contains("abc123") && !req.body.contains("evil"), "never the run's text");
+    // This Mac gets the full detail, as before.
+    assert!(notes(&h).iter().any(|(t, b)| t.starts_with("Failed:") && b.contains("abc123")));
+    // Kept, in Hangar's words, with where it went.
+    let mut rows = vec![];
+    for _ in 0..200 {
+        rows = h.e.store().list_alerts(Some(Kind::RunFailed), None, 10).await.expect("alerts");
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(rows[0].sent_to, ["slack"], "notifications are off in this home: not shown as sent to this Mac");
+    assert!(!rows[0].text.contains("abc123"));
+    let v = h.e.alerts_view().await;
+    let slack = v.channels.iter().find(|c| c.channel == ChannelKind::Slack).expect("slack");
+    assert_eq!((slack.configured, slack.masked.as_deref(), slack.status.last_code), (true, Some("hooks.slack.com/…/•••••"), Some(200)));
+    assert!(!serde_json::to_string(&v).expect("json").contains("secretpart"), "the secret is never shown");
+}
+
+#[tokio::test]
+async fn muted_kinds_skip_the_mac_and_unrouted_kinds_skip_the_channel() {
+    let h = harness();
+    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK.into() }), vec![Kind::Held]).await.expect("set up");
+    h.e.set_macos_muted(vec![Kind::RunFailed]).await.expect("muted");
+    fail(&h, "boom").await;
+    until(|| futures_ready(&h)).await;
+    assert!(notes(&h).is_empty(), "muted on this Mac");
+    assert!(h.sender.requests().is_empty(), "not routed to Slack");
+    assert_eq!(h.e.alerts_view().await.macos_muted, [Kind::RunFailed]);
+}
+
+/// The alert of the last run was recorded.
+fn futures_ready(h: &H) -> bool {
+    let store = h.e.store().clone();
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new().expect("rt").block_on(store.list_alerts(None, None, 1)).map(|v| !v.is_empty()).unwrap_or(false)
+    })
+    .join()
+    .unwrap_or(false)
+}
+
+#[tokio::test]
+async fn a_flood_is_capped_per_kind_and_hour() {
+    let h = harness();
+    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK.into() }), vec![Kind::RunFailed]).await.expect("set up");
+    for _ in 0..7 {
+        fail(&h, "boom").await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(h.sender.requests().len(), hangar_core::alerts::PER_KIND_HOUR, "five an hour");
+    let held =
+        h.e.store()
+            .deliveries_since(ChannelKind::Slack, Kind::RunFailed, chrono::Utc::now() - chrono::Duration::hours(1), "suppressed")
+            .await
+            .expect("count");
+    assert_eq!(held, 2);
+}
+
+#[tokio::test]
+async fn a_failing_channel_is_retried_and_told_about_once() {
+    let h = harness();
+    *h.sender.code.lock().expect("lock") = 500;
+    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK.into() }), vec![Kind::RunFailed]).await.expect("set up");
+    fail(&h, "boom").await;
+    until(|| h.sender.requests().len() == 3).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    fail(&h, "boom").await;
+    until(|| h.sender.requests().len() == 6).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let told = notes(&h).iter().filter(|(t, _)| t == "Alerts to slack are failing").count();
+    assert_eq!(told, 1, "once per failing spell");
+    let st = h.e.store().channel_status(ChannelKind::Slack).await.expect("status");
+    assert_eq!(st.last_code, Some(500));
+    assert!(st.failing_since.is_some());
+    // The test button says the channel fails, and records only the status.
+    assert!(matches!(h.e.test_alert_channel(ChannelKind::Slack).await, Err(EngineError::Conflict(m)) if m.contains("HTTP 500")));
+    *h.sender.code.lock().expect("lock") = 200;
+    assert_eq!(h.e.test_alert_channel(ChannelKind::Slack).await.expect("sent"), 200);
+    assert!(h.sender.requests().last().expect("test").body.contains("A test from Hangar"));
+}
+
+#[tokio::test]
+async fn channels_are_checked_kept_private_and_removed() {
+    let h = harness();
+    let e = &h.e;
+    for bad in [Secret::Slack { url: "https://example.org/hook".into() }, Secret::Webhook { url: "https://127.0.0.1/x".into() }] {
+        let ch = bad.kind();
+        assert!(matches!(e.set_alert_channel(ch, Some(bad), vec![Kind::Held]).await, Err(EngineError::Invalid(_))));
+    }
+    assert!(matches!(
+        e.set_alert_channel(ChannelKind::Telegram, Some(Secret::Slack { url: SLACK.into() }), vec![]).await,
+        Err(EngineError::Invalid(m)) if m.contains("not a telegram channel")
+    ));
+    assert!(
+        matches!(e.set_alert_channel(ChannelKind::Webhook, None, vec![Kind::Held]).await, Err(EngineError::Invalid(_))),
+        "nothing to keep"
+    );
+    e.set_alert_channel(ChannelKind::Webhook, Some(Secret::Webhook { url: "https://ntfy.sh/mine".into() }), vec![Kind::Held, Kind::Held])
+        .await
+        .expect("set");
+    e.set_alert_channel(ChannelKind::Webhook, None, vec![Kind::Disk, Kind::Held]).await.expect("kinds only");
+    let file = h.home.path().join("state/alerts.json");
+    use std::os::unix::fs::PermissionsExt as _;
+    assert_eq!(std::fs::metadata(&file).expect("file").permissions().mode() & 0o777, 0o600);
+    assert_eq!(e.alert_settings().expect("settings").channels[&ChannelKind::Webhook].kinds, [Kind::Disk, Kind::Held]);
+    // Runs can never read it: all of state/ is denied to them.
+    let reg = e.registry();
+    let denied = hangar_engine::confinement::denials(h.home.path(), &reg.settings, &[], None);
+    let real = std::fs::canonicalize(&file).expect("real path");
+    let covered =
+        |d: &hangar_engine::confinement::DenyRead| matches!(d, hangar_engine::confinement::DenyRead::Path(p) if real.starts_with(p));
+    assert!(denied.iter().any(covered), "{denied:?}");
+    let audit = e.store().list_audit(Default::default()).await.expect("audit");
+    assert!(
+        audit.iter().any(|a| a.action == "alert.channel.set") && !serde_json::to_string(&audit).expect("json").contains("ntfy.sh/mine")
+    );
+    e.remove_alert_channel(ChannelKind::Webhook).await.expect("removed");
+    assert!(matches!(e.remove_alert_channel(ChannelKind::Webhook).await, Err(EngineError::NotFound(_))));
+    assert!(matches!(e.test_alert_channel(ChannelKind::Webhook).await, Err(EngineError::NotFound(_))));
+}
+
+#[tokio::test]
+async fn alerts_a_stopped_hangar_left_waiting_are_sent_at_startup() {
+    let h = harness();
+    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK.into() }), vec![Kind::Disk]).await.expect("set up");
+    let now = chrono::Utc::now();
+    let row = hangar_store::AlertRow {
+        id: "a1".into(),
+        at: now,
+        kind: Kind::Disk,
+        automation: None,
+        link: Some("health".into()),
+        text: "Free disk space is low.".into(),
+        sent_to: vec!["slack".into()],
+    };
+    h.e.store().save_alert(row).await.expect("alert");
+    let d = |id: &str, ch: ChannelKind| hangar_store::Delivery {
+        id: id.into(),
+        alert_id: "a1".into(),
+        channel: ch,
+        kind: Kind::Disk,
+        state: "pending".into(),
+        attempts: 0,
+        code: 0,
+        at: now,
+        next_try: None,
+    };
+    h.e.store().add_delivery(d("d1", ChannelKind::Slack)).await.expect("waiting");
+    h.e.store().add_delivery(d("d2", ChannelKind::Telegram)).await.expect("no channel");
+    assert_eq!(h.e.resume_alerts().await, 1);
+    assert_eq!(h.sender.requests().len(), 1);
+    assert!(h.e.store().pending_deliveries().await.expect("pending").is_empty(), "sent, and the one with no channel dropped");
+}
+
+#[tokio::test]
+async fn the_next_alert_says_how_many_the_cap_held_back() {
+    let h = harness();
+    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK.into() }), vec![Kind::RunFailed]).await.expect("set up");
+    let old = chrono::Utc::now() - chrono::Duration::hours(2);
+    for id in ["s1", "s2"] {
+        let d = hangar_store::Delivery {
+            id: id.into(),
+            alert_id: "x".into(),
+            channel: ChannelKind::Slack,
+            kind: Kind::RunFailed,
+            state: "suppressed".into(),
+            attempts: 0,
+            code: 0,
+            at: old,
+            next_try: None,
+        };
+        h.e.store().add_delivery(d).await.expect("held back");
+    }
+    fail(&h, "boom").await;
+    until(|| h.sender.requests().len() == 1).await;
+    assert!(
+        h.sender.requests()[0].body.contains("(2 more of this kind were not sent this hour; see Hangar.)"),
+        "{}",
+        h.sender.requests()[0].body
+    );
+}
+
+/// A stand-in for curl: records its arguments and its config file, answers `code`.
+fn fake_curl(dir: &Path, code: &str) -> std::path::PathBuf {
+    let p = dir.join("curl");
+    let script = format!(
+        "#!/bin/sh\necho \"$@\" > \"{d}/args\"\nwhile [ $# -gt 0 ]; do if [ \"$1\" = -K ]; then cp \"$2\" \"{d}/config\"; fi; shift; done\nprintf {code}\n",
+        d = dir.display()
+    );
+    std::fs::write(&p, script).expect("script");
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("exec");
+    p
+}
+
+fn resolver(ip: &'static str) -> hangar_engine::kremote::Resolver {
+    hangar_engine::kremote::Resolver(Arc::new(move |_: &str| Ok(vec![ip.parse().expect("ip")])))
+}
+
+#[tokio::test]
+async fn curl_gets_the_secret_in_a_private_file_never_its_arguments() {
+    use hangar_engine::alerts::{AlertSender, CurlSender, SendRequest};
+    let t = tempfile::tempdir().expect("tempdir");
+    let scratch = t.path().join("scratch");
+    let req = SendRequest { host: "hooks.slack.com".into(), url: SLACK.into(), body: "{\"text\":\"hi\"}".into() };
+    let s = CurlSender { scratch: scratch.clone(), resolve: resolver("1.1.1.1"), curl: fake_curl(t.path(), "200") };
+    assert_eq!(s.send(req.clone()).await, Ok(200));
+    let args = std::fs::read_to_string(t.path().join("args")).expect("args");
+    let config = std::fs::read_to_string(t.path().join("config")).expect("config");
+    assert!(!args.contains("secretpart") && args.contains("--max-redirs 0") && args.contains("--proto =https"), "{args}");
+    assert!(config.contains(&format!("url = \"{SLACK}\"")) && config.contains("resolve = \"hooks.slack.com:443:1.1.1.1\""), "{config}");
+    assert_eq!(std::fs::read_dir(&scratch).expect("scratch").count(), 0, "the request files are removed");
+    // A private address is never reached; nothing that answers is a failure.
+    let private = CurlSender { scratch: scratch.clone(), resolve: resolver("10.0.0.5"), curl: fake_curl(t.path(), "200") };
+    assert!(private.send(req.clone()).await.is_err_and(|e| e.contains("public address")));
+    let silent = CurlSender { scratch: scratch.clone(), resolve: resolver("1.1.1.1"), curl: fake_curl(t.path(), "000") };
+    assert_eq!(silent.send(req.clone()).await, Err("nothing answered".to_string()));
+    let missing = CurlSender { scratch, resolve: resolver("1.1.1.1"), curl: t.path().join("no-curl-here") };
+    assert!(missing.send(req).await.is_err());
+}
+
+#[tokio::test]
+async fn unreadable_settings_are_loud_and_never_written_over() {
+    let h = harness();
+    write(h.home.path(), "state/alerts.json", "{ not json");
+    assert!(h.e.alerts_view().await.problem.is_some_and(|p| p.contains("cannot be read")));
+    assert!(h.e.set_macos_muted(vec![]).await.is_err());
+    assert!(h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK.into() }), vec![]).await.is_err());
+    assert_eq!(std::fs::read_to_string(h.home.path().join("state/alerts.json")).expect("kept"), "{ not json");
+    fail(&h, "boom").await;
+    until(|| notes(&h).iter().any(|(t, _)| t == "Alert settings cannot be read")).await;
+}
+
+#[tokio::test]
+async fn critical_kinds_are_never_held_back_and_a_revoked_webhook_is_not_retried() {
+    let h = harness();
+    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK.into() }), vec![Kind::Held]).await.expect("set up");
+    let old = chrono::Utc::now();
+    for i in 0..hangar_core::alerts::PER_KIND_HOUR {
+        let d = hangar_store::Delivery {
+            id: format!("x{i}"),
+            alert_id: "x".into(),
+            channel: ChannelKind::Slack,
+            kind: Kind::Held,
+            state: "sent".into(),
+            attempts: 1,
+            code: 200,
+            at: old,
+            next_try: None,
+        };
+        h.e.store().add_delivery(d).await.expect("sent before");
+    }
+    *h.sender.code.lock().expect("lock") = 404;
+    h.exec.push_transcript(vec![serde_json::json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": "Bash", "input": { "command": "cat ../../state/hangar.db" } }] } }).to_string()]);
+    h.exec.push_json(serde_json::json!({ "summary": "s" }));
+    let r = h.e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    for _ in 0..400 {
+        if h.e.store().get_run(&r.id).await.expect("run").status.is_terminal() && !h.e.is_active(&r.id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    until(|| !h.sender.requests().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.sender.requests().len(), 1, "sent past the cap, and a 404 is not retried");
+}

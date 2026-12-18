@@ -1380,6 +1380,36 @@ await step("runs-over-soft", async () => {
   await shoot("runs-over-soft");
 });
 
+// Alerts (#26): the history the demo raised, and a channel set up, tested,
+// routed and removed (the demo records sends; nothing leaves the machine).
+await step("alerts-default", async () => {
+  await go("#/alerts");
+  await b.until("document.getElementById('alert-history')", 8000);
+  await expect(() => b.eval("document.getElementById('alert-history').textContent.includes('a run failed') && !!document.getElementById('channel-slack')"), "the history in Hangar's words, and the channels");
+  await shoot("alerts-default");
+});
+await step("alerts-setup-webhook", async () => {
+  await b.click('[data-setup="webhook"]');
+  await b.until("document.querySelector('.dialog input[name=url]')");
+  await b.type("https://ntfy.sh/hangar-demo", ".dialog input[name=url]");
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('A webhook is a third party') && !document.querySelector('.dialog input[name=learning]').checked"), "a third party; learning off by default");
+  await shoot("alerts-setup-webhook");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('a test reached Webhook'))"), "saved and tested");
+  await b.until("document.getElementById('channel-webhook')?.textContent.includes('ntfy.sh/…')", 8000);
+  await expect(() => b.eval("!document.body.textContent.includes('hangar-demo')"), "the address is shown masked");
+  await shoot("alerts-tested");
+});
+await step("alerts-kinds", async () => {
+  await b.click('[data-kinds="webhook"]');
+  await b.until("document.querySelector('.dialog input[name=held]')");
+  await b.click('.dialog input[name="run_failed"]');
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Webhook kinds saved'))"), "kinds saved");
+  await b.click('[data-remove="webhook"]');
+  await b.until("document.querySelector('[data-setup=\"webhook\"]')", 8000);
+});
+
 // Drafts only for its own actions (#23): the discussions automation set back to
 // the old default, then tightened from its page.
 await step("automations-scope-warn", async () => {

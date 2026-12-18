@@ -17,6 +17,7 @@
 //! reading twice makes nothing new. A preview (`dry_run`) writes nothing.
 
 use chrono::{Duration, Utc};
+use hangar_core::alerts::{Alert, Kind as AlertKind};
 use hangar_core::answers::{
     self as core, Answer, PROPOSAL_FACETS, RULES_FILE, STREAK_FAMILIES, SkipOffer, SkipStatus, Tally, check_rules, streak, tally,
 };
@@ -96,7 +97,11 @@ impl Engine {
         let mut told = self.inner.rules_told.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if told.as_deref() != Some(why) {
             *told = Some(why.to_string());
-            self.notify("Proposals are failing", &format!("{why}. Fix it in Settings → What Hangar suggests."));
+            self.alert(
+                Alert::new(AlertKind::Learning).at("settings"),
+                "Proposals are failing",
+                &format!("{why}. Fix it in Settings → What Hangar suggests."),
+            );
         }
     }
 
@@ -236,7 +241,7 @@ impl Engine {
             if self.inner.store.save_skip_offer(o.clone()).await? {
                 let what = if family == PROPOSALS { "proposing rules" } else { "suggesting these" };
                 let name = self.element_name(element);
-                self.notify("Stop suggesting this?", &format!("You turned down Hangar's suggestions for {name} several times in a row. Its Learning card offers to stop {what} there."));
+                self.alert(Alert::new(AlertKind::Learning).at("inbox"), "Stop suggesting this?", &format!("You turned down Hangar's suggestions for {name} several times in a row. Its Learning card offers to stop {what} there."));
                 self.audit("hangar", "skip.offered", element.to_string(), json!({ "family": family, "words": o.words })).await;
                 self.inner.bus.publish("proposal", None);
             }

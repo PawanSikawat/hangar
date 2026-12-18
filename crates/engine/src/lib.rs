@@ -14,6 +14,7 @@
 //! | [`overview`] | the counts the overview and sidebar show |
 
 pub mod agents;
+pub mod alerts;
 // The confinement crate (#6), under its old paths so callers stay the same.
 pub use hangar_confine::{approver, confinement, executor, probe, process, tools};
 pub mod analyse;

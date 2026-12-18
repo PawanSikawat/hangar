@@ -7,6 +7,7 @@
 //! go back to the Inbox. The signals themselves are in `tripwire.rs`.
 
 use chrono::Utc;
+use hangar_core::alerts::{Alert, Kind as AlertKind};
 use hangar_core::enums::{DraftStatus, ItemStatus, Priority};
 use hangar_core::model::{Draft, Run};
 use hangar_core::spec::action::ActionKind;
@@ -155,7 +156,8 @@ impl Engine {
             json!({ "signals": signals }),
         )
         .await;
-        self.notify(
+        self.alert(
+            Alert::new(AlertKind::Held).of(&run.automation_id).at(format!("runs/{}", run.id)),
             &format!("Possible prompt injection: {}", run.title),
             &if trips {
                 format!("{} is held until you look at the run.", run.automation_id)

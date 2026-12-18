@@ -1,0 +1,501 @@
+//! Alerts (#26): every notification Hangar raises becomes one typed alert.
+//! This Mac gets the full title and body (never stored or sent on); the
+//! alert itself keeps only Hangar's own words (`hangar_core::alerts::outward`),
+//! and each channel the owner set up gets that text for the kinds routed to
+//! it.
+//!
+//! Sending is Hangar's own `curl`, outside any sandbox, with remote
+//! knowledge's hardening: the host is resolved and must be public, the
+//! address is pinned, the environment is cleared (no proxy), `https` only, no
+//! redirects. The URL and body go in a 0600 config file in a private scratch
+//! folder, never in a process's arguments. Only the HTTP status is kept.
+//! Settings and secrets live in `state/alerts.json` (0600), written only
+//! from the page.
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use hangar_core::alerts::{self as core, Alert, Channel, ChannelKind, Kind, Secret, Severity};
+use hangar_core::model::new_id;
+use hangar_store::{AlertRow, ChannelStatus, Delivery};
+use serde::Serialize;
+use serde_json::json;
+
+use crate::process;
+use crate::{Engine, EngineError, Result};
+
+/// The settings file, under `state/`.
+pub const FILE: &str = "alerts.json";
+/// Attempts per delivery, and the waits between them.
+const ATTEMPTS: u32 = 3;
+const BACKOFF: [u64; 3] = [5, 30, 120];
+
+/// One request a sender makes: the host to pin, the address and a JSON body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SendRequest {
+    pub host: String,
+    pub url: String,
+    pub body: String,
+}
+
+/// What sends alerts out: `curl` in Hangar, a recorder in tests.
+pub trait AlertSender: Send + Sync + std::fmt::Debug {
+    /// The HTTP status, or why nothing answered.
+    fn send(&self, r: SendRequest) -> Pin<Box<dyn Future<Output = std::result::Result<u16, String>> + Send + '_>>;
+}
+
+/// Records what it was asked to send and answers `code` (tests).
+#[derive(Debug, Clone, Default)]
+pub struct RecordingSender {
+    pub sent: Arc<Mutex<Vec<SendRequest>>>,
+    pub code: Arc<Mutex<u16>>,
+}
+
+impl RecordingSender {
+    pub fn answering(code: u16) -> Self {
+        RecordingSender { sent: Arc::default(), code: Arc::new(Mutex::new(code)) }
+    }
+
+    pub fn requests(&self) -> Vec<SendRequest> {
+        self.sent.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+}
+
+impl AlertSender for RecordingSender {
+    fn send(&self, r: SendRequest) -> Pin<Box<dyn Future<Output = std::result::Result<u16, String>> + Send + '_>> {
+        Box::pin(async move {
+            if let Ok(mut s) = self.sent.lock() {
+                s.push(r);
+            }
+            Ok(self.code.lock().map(|c| *c).unwrap_or(200))
+        })
+    }
+}
+
+/// Hangar's own `curl`, hardened as remote knowledge fetches are.
+pub struct CurlSender {
+    pub scratch: PathBuf,
+    pub resolve: crate::kremote::Resolver,
+    /// The program: `curl` on `PATH` (a test points it at a stand-in).
+    pub curl: PathBuf,
+}
+
+impl std::fmt::Debug for CurlSender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CurlSender").field("scratch", &self.scratch).finish()
+    }
+}
+
+/// A value inside a curl config file's double quotes.
+fn quoted(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+impl AlertSender for CurlSender {
+    fn send(&self, r: SendRequest) -> Pin<Box<dyn Future<Output = std::result::Result<u16, String>> + Send + '_>> {
+        Box::pin(async move {
+            let host = r.host.clone();
+            let resolve = self.resolve.clone();
+            let addrs: Vec<std::net::IpAddr> =
+                tokio::time::timeout(Duration::from_secs(10), tokio::task::spawn_blocking(move || (resolve.0)(&host)))
+                    .await
+                    .map_err(|_| "the host did not resolve in time".to_string())?
+                    .map_err(|_| "the host could not be resolved".to_string())?
+                    .map_err(|_| "the host does not resolve".to_string())?;
+            if addrs.is_empty() || addrs.iter().any(|a| !hangar_core::kindex::public_ip(*a)) {
+                return Err("the host does not resolve to a public address".into());
+            }
+            let program = process::locate(&self.curl).ok_or("curl was not found")?;
+            let dir = self.scratch.join(new_id());
+            hangar_confine::private_dir(&dir).map_err(|_| "no private folder for the request".to_string())?;
+            let body = dir.join("body.json");
+            let config = dir.join("request.conf");
+            let pins = addrs
+                .iter()
+                .map(|a| match a {
+                    std::net::IpAddr::V6(v) => format!("[{v}]"),
+                    std::net::IpAddr::V4(v) => v.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let text = format!(
+                "url = \"{}\"\nheader = \"Content-Type: application/json\"\ndata-binary = \"@{}\"\nresolve = \"{}:443:{pins}\"\n",
+                quoted(&r.url),
+                quoted(&body.display().to_string()),
+                quoted(&r.host)
+            );
+            let written = crate::authority::write_private(&body, &r.body).and_then(|_| crate::authority::write_private(&config, &text));
+            if written.is_err() {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err("the request could not be written".into());
+            }
+            let args: Vec<String> = [
+                "-q",
+                "--globoff",
+                "--silent",
+                "--proto",
+                "=https",
+                "--max-redirs",
+                "0",
+                "--connect-timeout",
+                "8",
+                "--max-time",
+                "10",
+                "--output",
+                "/dev/null",
+                "--write-out",
+                "%{http_code}",
+                "-K",
+            ]
+            .iter()
+            .map(|s| (*s).to_string())
+            .chain([config.display().to_string()])
+            .collect();
+            let env = vec![
+                ("PATH".to_string(), std::env::var("PATH").unwrap_or_default()),
+                ("HOME".to_string(), dir.display().to_string()),
+                ("LANG".to_string(), "C".to_string()),
+            ];
+            let spec = process::Spec {
+                program,
+                args,
+                cwd: Some(dir.clone()),
+                env: Default::default(),
+                clear_env: Some(env),
+                stdin: None,
+                timeout: Duration::from_secs(20),
+            };
+            let out = process::run_capped(spec, 4096).await;
+            let _ = std::fs::remove_dir_all(&dir);
+            let out = out.map_err(|_| "curl could not run".to_string())?;
+            // Only the status: curl's stderr can hold the address, and with it a token.
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|c| *c != 0)
+                .ok_or_else(|| "nothing answered".to_string())
+        })
+    }
+}
+
+/// A channel as the page shows it: never its secret.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChannelView {
+    pub channel: ChannelKind,
+    pub configured: bool,
+    pub masked: Option<String>,
+    pub kinds: Vec<Kind>,
+    pub status: ChannelStatus,
+}
+
+/// The Alerts page.
+#[derive(Debug, Clone, Serialize)]
+pub struct AlertsView {
+    /// Why the settings file cannot be read, when it cannot.
+    pub problem: Option<String>,
+    pub channels: Vec<ChannelView>,
+    pub macos_muted: Vec<Kind>,
+    pub notifications: bool,
+    pub kinds: Vec<(Kind, &'static str)>,
+}
+
+impl Engine {
+    fn alerts_path(&self) -> PathBuf {
+        self.layout().root().join(hangar_core::layout::STATE_DIR).join(FILE)
+    }
+
+    /// The owner's alert settings: none when the file is missing; an error
+    /// when it is there but cannot be read, so nothing writes over it.
+    pub fn alert_settings(&self) -> Result<core::Settings> {
+        match std::fs::read_to_string(self.alerts_path()) {
+            Ok(t) => serde_json::from_str(&t).map_err(|e| {
+                EngineError::Invalid(format!("state/{FILE} cannot be read ({e}); alerts go to this Mac only until it is fixed or removed"))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(core::Settings::default()),
+            Err(e) => Err(EngineError::Io(format!("state/{FILE}: {e}"))),
+        }
+    }
+
+    fn save_alert_settings(&self, s: &core::Settings) -> Result<()> {
+        let text = serde_json::to_string_pretty(s).map_err(|e| EngineError::Invalid(e.to_string()))?;
+        crate::authority::write_private(&self.alerts_path(), &text).map_err(|e| EngineError::Io(format!("state/{FILE}: {e}")))
+    }
+
+    /// The link base for alerts: this app, as it listens.
+    fn alert_base(&self) -> String {
+        format!("http://{}", self.registry().settings.listen)
+    }
+
+    /// Raise an alert: this Mac's notification (unless muted or off) with the
+    /// full detail, the record in Hangar's own words, and a delivery to each
+    /// channel routed its kind. Never waits on the network.
+    pub(crate) fn alert(&self, a: Alert, title: &str, body: &str) {
+        let settings = match self.alert_settings() {
+            Ok(s) => s,
+            Err(e) => {
+                // Loud, on this Mac: channels get nothing until it is fixed.
+                self.inner.notifier.notify("Alert settings cannot be read", &e.to_string());
+                core::Settings::default()
+            }
+        };
+        let shown = !settings.macos_muted.contains(&a.kind);
+        if shown {
+            // With `notifications: false` the notifier only records, as before.
+            self.inner.notifier.notify(title, body);
+        }
+        let mac = shown && self.registry().settings.notifications;
+        let routed: Vec<(ChannelKind, Channel)> = settings.channels.into_iter().filter(|(_, c)| c.kinds.contains(&a.kind)).collect();
+        let e = self.clone();
+        let task = async move {
+            let mut to: Vec<String> = if mac { vec!["macos".into()] } else { vec![] };
+            to.extend(routed.iter().map(|(k, _)| k.as_str().to_string()));
+            let row = AlertRow {
+                id: new_id(),
+                at: Utc::now(),
+                kind: a.kind,
+                automation: a.automation.clone(),
+                link: a.link.clone(),
+                text: core::outward(&a, &e.alert_base()),
+                sent_to: to,
+            };
+            let id = row.id.clone();
+            // Recorded first, so a delivery left waiting can be resumed; a
+            // record that cannot be written (a full disk) still goes out.
+            let _ = e.inner.store.save_alert(row).await;
+            for (channel, ch) in routed {
+                e.deliver_new(&id, &a, channel, &ch.secret).await;
+            }
+            e.inner.bus.publish("alert", Some(&id));
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) => {
+                h.spawn(task);
+            }
+            Err(_) => tracing::warn!("an alert could not be recorded outside the runtime"),
+        }
+    }
+
+    /// One delivery, within the hour's cap for its kind (critical kinds are
+    /// never held back); counting and recording happen under one lock, so a
+    /// burst cannot slip past the cap.
+    async fn deliver_new(&self, alert_id: &str, a: &Alert, channel: ChannelKind, secret: &Secret) {
+        let store = &self.inner.store;
+        let mut d = Delivery {
+            id: new_id(),
+            alert_id: alert_id.to_string(),
+            channel,
+            kind: a.kind,
+            state: "pending".into(),
+            attempts: 0,
+            code: 0,
+            at: Utc::now(),
+            next_try: None,
+        };
+        {
+            let _gate = self.inner.alert_gate.lock().await;
+            let since = Utc::now() - chrono::Duration::hours(1);
+            let used = store.capped_since(channel, a.kind, since).await.unwrap_or(0);
+            if a.kind.severity() != Severity::Critical && used >= core::PER_KIND_HOUR {
+                d.state = "suppressed".into();
+                let _ = store.add_delivery(d).await;
+                return;
+            }
+            let _ = store.add_delivery(d.clone()).await;
+        }
+        let held = store.held_back(channel, a.kind).await.unwrap_or(0);
+        self.attempt(d, a, secret, held).await;
+    }
+
+    /// Send one delivery, with retries; record the outcome and the channel's
+    /// status. `held`: the alerts of this kind the cap held back, told here
+    /// and marked told only once this one is sent.
+    async fn attempt(&self, mut d: Delivery, a: &Alert, secret: &Secret, held: usize) {
+        let (url, mut body) = secret.request(a, &self.alert_base(), &Utc::now().to_rfc3339());
+        if held > 0 {
+            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&body) {
+                let more = format!(" ({held} more of this kind were not sent this hour; see Hangar.)");
+                if let Some(t) = v.get("text").and_then(|t| t.as_str()).map(|t| format!("{t}{more}")) {
+                    v["text"] = json!(t);
+                }
+                body = v.to_string();
+            }
+        }
+        let req = SendRequest { host: secret.host(), url, body };
+        let mut code = 0u16;
+        let mut gone = false;
+        while d.attempts < ATTEMPTS {
+            // A channel removed or replaced meanwhile gets nothing more.
+            if d.attempts > 0
+                && self.alert_settings().ok().and_then(|s| s.channels.get(&d.channel).map(|c| c.secret.clone())).as_ref() != Some(secret)
+            {
+                gone = true;
+                break;
+            }
+            d.attempts += 1;
+            code = self.inner.alert_sender.send(req.clone()).await.unwrap_or(0);
+            // Done: sent, or refused for good (a revoked webhook will not come back).
+            let final_refusal = (400..500).contains(&code) && code != 408 && code != 429;
+            if (200..300).contains(&code) || final_refusal {
+                break;
+            }
+            if d.attempts < ATTEMPTS {
+                let wait = BACKOFF[(d.attempts as usize - 1).min(BACKOFF.len() - 1)];
+                tokio::time::sleep(Duration::from_millis(if self.inner.fast_alerts { 1 } else { wait * 1000 })).await;
+            }
+        }
+        let ok = (200..300).contains(&code);
+        let state = if gone {
+            "dropped"
+        } else if ok {
+            "sent"
+        } else {
+            "failed"
+        };
+        let _ = self.inner.store.update_delivery(&d.id, state, d.attempts, u32::from(code), None).await;
+        if gone {
+            return;
+        }
+        if ok && held > 0 {
+            let _ = self.inner.store.settle_suppressed(d.channel, d.kind).await;
+        }
+        let mut st = self.inner.store.channel_status(d.channel).await.unwrap_or_default();
+        st.last_code = Some(u32::from(code));
+        if ok {
+            st.last_sent = Some(Utc::now());
+            st.failing_since = None;
+            st.told = false;
+        } else {
+            st.failing_since = st.failing_since.or(Some(Utc::now()));
+            if !st.told {
+                st.told = true;
+                // Never an alert to itself: this Mac only, once per failing spell.
+                self.inner.notifier.notify(
+                    &format!("Alerts to {} are failing", d.channel),
+                    &format!(
+                        "The last one got {}. Alerts wait on the Alerts page; check the channel there.",
+                        if code == 0 { "no answer".to_string() } else { format!("HTTP {code}") }
+                    ),
+                );
+            }
+        }
+        let _ = self.inner.store.set_channel_status(d.channel, st).await;
+        self.inner.bus.publish("alert", None);
+    }
+
+    /// At startup (`serve`): send what a stopped Hangar left waiting.
+    pub async fn resume_alerts(&self) -> usize {
+        let pending = self.inner.store.pending_deliveries().await.unwrap_or_default();
+        let settings = self.alert_settings().unwrap_or_default();
+        let mut n = 0;
+        for d in pending {
+            let row = self.inner.store.get_alert(&d.alert_id).await.ok().flatten();
+            let (Some(ch), Some(row)) = (settings.channels.get(&d.channel), row) else {
+                let _ = self.inner.store.update_delivery(&d.id, "dropped", d.attempts, d.code, None).await;
+                continue;
+            };
+            let a = Alert { kind: row.kind, automation: row.automation, link: row.link, count: None, usd: None };
+            let secret = ch.secret.clone();
+            self.attempt(Delivery { attempts: 0, ..d }, &a, &secret, 0).await;
+            n += 1;
+        }
+        n
+    }
+
+    /// The Alerts page: channels (masked), the mutes, the kinds.
+    pub async fn alerts_view(&self) -> AlertsView {
+        let (s, problem) = match self.alert_settings() {
+            Ok(s) => (s, None),
+            Err(e) => (core::Settings::default(), Some(e.to_string())),
+        };
+        let mut channels = Vec::new();
+        for kind in ChannelKind::ALL {
+            let c = s.channels.get(kind);
+            channels.push(ChannelView {
+                channel: *kind,
+                configured: c.is_some(),
+                masked: c.map(|c| c.secret.masked()),
+                kinds: c.map(|c| c.kinds.clone()).unwrap_or_default(),
+                status: self.inner.store.channel_status(*kind).await.unwrap_or_default(),
+            });
+        }
+        AlertsView {
+            channels,
+            macos_muted: s.macos_muted,
+            notifications: self.registry().settings.notifications,
+            problem,
+            kinds: Kind::ALL.iter().map(|k| (*k, k.label())).collect(),
+        }
+    }
+
+    /// Set up or change a channel. A secret of `None` keeps the stored one
+    /// (changing its kinds only).
+    pub async fn set_alert_channel(&self, channel: ChannelKind, secret: Option<Secret>, kinds: Vec<Kind>) -> Result<()> {
+        let _one = self.inner.edits.lock().await;
+        let mut s = self.alert_settings()?;
+        let secret = match (secret, s.channels.get(&channel)) {
+            (Some(sec), _) => {
+                if sec.kind() != channel {
+                    return Err(EngineError::Invalid(format!("that is not a {channel} channel")));
+                }
+                sec.validate().map_err(EngineError::Invalid)?;
+                sec
+            }
+            (None, Some(c)) => c.secret.clone(),
+            (None, None) => return Err(EngineError::Invalid(format!("{channel} is not set up yet"))),
+        };
+        let mut kinds = kinds;
+        kinds.sort_by_key(|k| k.as_str());
+        kinds.dedup();
+        s.channels.insert(channel, Channel { secret, kinds: kinds.clone() });
+        self.save_alert_settings(&s)?;
+        self.audit("me", "alert.channel.set", format!("alerts:{channel}"), json!({ "kinds": kinds })).await;
+        self.inner.bus.publish("alert", None);
+        Ok(())
+    }
+
+    /// Remove a channel and drop what waited for it.
+    pub async fn remove_alert_channel(&self, channel: ChannelKind) -> Result<()> {
+        let _one = self.inner.edits.lock().await;
+        let mut s = self.alert_settings()?;
+        if s.channels.remove(&channel).is_none() {
+            return Err(EngineError::NotFound(format!("{channel} is not set up")));
+        }
+        self.save_alert_settings(&s)?;
+        self.inner.store.forget_channel(channel).await?;
+        self.audit("me", "alert.channel.removed", format!("alerts:{channel}"), json!({})).await;
+        self.inner.bus.publish("alert", None);
+        Ok(())
+    }
+
+    /// Send a fixed test message to a channel, through the same path.
+    pub async fn test_alert_channel(&self, channel: ChannelKind) -> Result<u16> {
+        let s = self.alert_settings()?;
+        let c = s.channels.get(&channel).ok_or_else(|| EngineError::NotFound(format!("{channel} is not set up")))?;
+        let a = Alert::new(Kind::System).at("alerts");
+        let (url, body) = c.secret.request(&a, &self.alert_base(), &Utc::now().to_rfc3339());
+        let body = body.replace("Hangar needs your attention.", "A test from Hangar: alerts reach this channel.");
+        let code = self.inner.alert_sender.send(SendRequest { host: c.secret.host(), url, body }).await.unwrap_or(0);
+        self.audit("me", "alert.channel.test", format!("alerts:{channel}"), json!({ "code": code })).await;
+        if (200..300).contains(&code) {
+            Ok(code)
+        } else {
+            Err(EngineError::Conflict(if code == 0 { "nothing answered".into() } else { format!("the channel answered HTTP {code}") }))
+        }
+    }
+
+    /// Kinds this Mac's notifications leave out.
+    pub async fn set_macos_muted(&self, muted: Vec<Kind>) -> Result<()> {
+        let _one = self.inner.edits.lock().await;
+        let mut s = self.alert_settings()?;
+        s.macos_muted = muted;
+        self.save_alert_settings(&s)?;
+        self.audit("me", "alert.macos.muted", "alerts:macos".into(), json!({ "muted": s.macos_muted })).await;
+        self.inner.bus.publish("alert", None);
+        Ok(())
+    }
+}

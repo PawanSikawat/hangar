@@ -13,6 +13,7 @@
 //! A set runs its evals one after another (one run slot at most), one set
 //! per automation at a time (a unique index in the store).
 
+use hangar_core::alerts::{Alert, Kind as AlertKind};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -486,7 +487,11 @@ impl Engine {
         // Told and audited before the set is marked finished: whoever waits
         // for it sees everything the set did.
         if failed > 0 && actor == "hangar" {
-            self.notify(&format!("Evals failed: {automation_id}"), &format!("{failed} of {} evals failed after a change.", results.len()));
+            self.alert(
+                Alert::new(AlertKind::Evals).of(automation_id).count(failed).at(format!("automations/{automation_id}")),
+                &format!("Evals failed: {automation_id}"),
+                &format!("{failed} of {} evals failed after a change.", results.len()),
+            );
         }
         self.audit(
             "hangar",

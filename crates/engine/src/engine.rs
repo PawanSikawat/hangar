@@ -29,6 +29,12 @@ pub(crate) struct Inner {
     pub bus: Bus,
     pub executors: Executors,
     pub notifier: Arc<dyn Notifier>,
+    /// What sends alerts to channels (#26): `curl`, or a recorder in tests.
+    pub alert_sender: Arc<dyn crate::alerts::AlertSender>,
+    /// Retries without waiting (an injected sender, in tests).
+    pub fast_alerts: bool,
+    /// Held while a delivery is counted against the hour's cap and recorded.
+    pub alert_gate: tokio::sync::Mutex<()>,
     /// Cancellation for runs that are queued or executing.
     pub active: Mutex<HashMap<String, CancellationToken>>,
     /// Bounds how many runs execute at once.
@@ -97,6 +103,7 @@ pub struct EngineBuilder {
     store: Option<Store>,
     executors: Executors,
     notifier: Option<Arc<dyn Notifier>>,
+    alert_sender: Option<Arc<dyn crate::alerts::AlertSender>>,
     auto_describe: bool,
     analyse: bool,
     evals_on_change: bool,
@@ -131,6 +138,12 @@ impl EngineBuilder {
 
     pub fn notifier(mut self, notifier: Arc<dyn Notifier>) -> Self {
         self.notifier = Some(notifier);
+        self
+    }
+
+    /// Send alerts with this instead of `curl` (tests: nothing reaches the network).
+    pub fn alert_sender(mut self, s: Arc<dyn crate::alerts::AlertSender>) -> Self {
+        self.alert_sender = Some(s);
         self
     }
 
@@ -191,6 +204,16 @@ impl EngineBuilder {
             None => Arc::new(RecordingNotifier::default()),
         };
         let slots = Arc::new(Semaphore::new(registry.settings.max_concurrent_runs.max(1)));
+        let resolver = self.resolver.unwrap_or_else(crate::kremote::system_resolver);
+        let fast_alerts = self.alert_sender.is_some();
+        let alert_sender: Arc<dyn crate::alerts::AlertSender> = match self.alert_sender {
+            Some(s) => s,
+            None => Arc::new(crate::alerts::CurlSender {
+                scratch: layout.root().join(hangar_core::layout::STATE_DIR).join("scratch").join("alerts"),
+                resolve: resolver.clone(),
+                curl: PathBuf::from("curl"),
+            }),
+        };
         Ok(Engine {
             inner: Arc::new(Inner {
                 layout,
@@ -199,6 +222,9 @@ impl EngineBuilder {
                 bus: Bus::default(),
                 executors: self.executors,
                 notifier,
+                alert_sender,
+                fast_alerts,
+                alert_gate: tokio::sync::Mutex::new(()),
                 active: Mutex::new(HashMap::new()),
                 slots,
                 health: RwLock::new(BTreeMap::new()),
@@ -224,7 +250,7 @@ impl EngineBuilder {
                 live: std::sync::atomic::AtomicUsize::new(0),
                 derived,
                 deriving: Mutex::new(HashSet::new()),
-                resolver: self.resolver.unwrap_or_else(crate::kremote::system_resolver),
+                resolver,
                 fixes: Mutex::new(Vec::new()),
                 fix_asking: Mutex::new(HashSet::new()),
                 rules_told: Mutex::new(None),
@@ -241,6 +267,7 @@ impl Engine {
             store: None,
             executors: Executors::default(),
             notifier: None,
+            alert_sender: None,
             auto_describe: false,
             analyse: false,
             evals_on_change: false,
@@ -346,10 +373,6 @@ impl Engine {
 
     pub fn layout(&self) -> &Layout {
         &self.inner.layout
-    }
-
-    pub(crate) fn notify(&self, title: &str, body: &str) {
-        self.inner.notifier.notify(title, body);
     }
 
     /// Record an audit entry. Auditing never fails the operation it records.

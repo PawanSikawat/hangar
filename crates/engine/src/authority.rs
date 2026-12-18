@@ -65,7 +65,7 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 /// Write a private file atomically (0600, then renamed into place).
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     hangar_store::private_dir(path.parent().unwrap_or(path))?;

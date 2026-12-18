@@ -11,6 +11,7 @@
 //! Every terminal run gets its closure derived from its action items. Failed and
 //! blocked runs get a required item, so they stay open until someone looks.
 
+use hangar_core::alerts::{Alert, Kind as AlertKind};
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::time::Duration;
@@ -327,7 +328,11 @@ impl Engine {
             drop(permit);
             if !run.is_eval() {
                 self.attach_failure_item(&run, run.error.as_deref().unwrap_or_default()).await;
-                self.notify(&format!("Failed: {}", run.title), run.error.as_deref().unwrap_or(""));
+                self.alert(
+                    Alert::new(AlertKind::RunFailed).of(&run.automation_id).at(format!("runs/{}", run.id)),
+                    &format!("Failed: {}", run.title),
+                    run.error.as_deref().unwrap_or(""),
+                );
             }
             return self.finish(run).await;
         }
@@ -362,7 +367,11 @@ impl Engine {
                 if let Err(e) = self.inner.store.save_items(items).await {
                     tracing::warn!("could not save items: {e}");
                 }
-                self.notify(&format!("Blocked: {}", run.title), "Preflight checks failed; see the run for fixes.");
+                self.alert(
+                    Alert::new(AlertKind::RunBlocked).of(&run.automation_id).at(format!("runs/{}", run.id)),
+                    &format!("Blocked: {}", run.title),
+                    "Preflight checks failed; see the run for fixes.",
+                );
             }
             return self.finish(run).await;
         }
@@ -399,7 +408,11 @@ impl Engine {
         }
         if run.status == RunStatus::Failed && !run.is_eval() {
             self.attach_failure_item(&run, run.error.as_deref().unwrap_or("unknown error")).await;
-            self.notify(&format!("Failed: {}", run.title), run.error.as_deref().unwrap_or(""));
+            self.alert(
+                Alert::new(AlertKind::RunFailed).of(&run.automation_id).at(format!("runs/{}", run.id)),
+                &format!("Failed: {}", run.title),
+                run.error.as_deref().unwrap_or(""),
+            );
         }
         if run.status == RunStatus::Succeeded {
             if let Some(old) = retry_of {
@@ -851,7 +864,8 @@ impl Engine {
                     if d.delivery.as_ref().is_some_and(hangar_core::model::DeliveryTarget::checking) {
                         self.spawn_resolve(&d.id);
                     }
-                    self.notify(
+                    self.alert(
+                        Alert::new(AlertKind::Approval).of(&run.automation_id).at(format!("inbox/{}", d.id)),
                         &format!("Approval needed: {}", run.title),
                         &format!("{} draft for `{}`", d.subject.as_deref().unwrap_or("A"), d.action),
                     )
@@ -893,7 +907,7 @@ impl Engine {
             due
         });
         if due.unwrap_or(true) {
-            self.notify("Hangar could not save its records", body);
+            self.alert(Alert::new(AlertKind::System).at("health"), "Hangar could not save its records", body);
         }
     }
 
