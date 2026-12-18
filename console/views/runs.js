@@ -113,7 +113,7 @@ const STOPS = {
   month: ["Stopped at what this month left: $0.40.", html`pr-review has spent $29.60 of its $30.00 this month (<span class="mono">budget.monthly_usd</span>). It runs again on 1 January, or when you raise the monthly budget.`, null],
 };
 
-function runDetail(r, { prompt = false, released = false, stop = "", lookups = false } = {}) {
+function runDetail(r, { prompt = false, released = false, stop = "", lookups = false, overSoft = false } = {}) {
   const active = ["queued", "running"].includes(r.status);
   const codex = r.auto === "issue-triage";
   const tool = codex ? "Codex · gpt-5.5" : r.auto === "example-script" ? "script" : "Claude Code · opus";
@@ -133,6 +133,7 @@ function runDetail(r, { prompt = false, released = false, stop = "", lookups = f
     ${r.eval && !r.twin ? alert("An eval run: nothing it proposed was acted on.", html`Run by ${lnk("the failing-tests eval", "#")} of pr-review, with the event in <span class="mono">evals/failing-tests.yaml</span> and connectors read-only. Its drafts and items are kept only in the eval's result: none reached the Inbox or your action items, and it is not in the Runs list.`, "info") : ""}
     ${r.tripped ? tripCard({ released }) : ""}
     ${r.deadlineSoon ? alert("Deadline in 5 h: the merge window closes Thu 17 Dec 18:00 UTC.", html`Your review draft is still waiting in the Inbox. ${lnk("Open it", "#")}`, "warn") : ""}
+    ${overSoft ? alert("Over its soft cost limit: $1.80, against today's $1.50.", html`Only marked: the run went on (its hard limit is $5.00). ${lnk("See its limits", "#")}.`, "warn") : ""}
     ${r.overview ? overview({ refused: r.refused }) : ""}
     ${r.refused ? refusedCard() : ""}
     ${r.status === "failed" && stop ? alert(STOPS[stop][0], STOPS[stop][1], "bad", STOPS[stop][2] ? btn(STOPS[stop][2][0], { cls: "sm", icon: "plus" }) : "") : r.status === "failed" ? alert("The run failed.", "Claude stopped after 48 turns: it reached its budget (max_budget_usd)", "bad") : ""}
@@ -173,6 +174,7 @@ view("runs", {
     list: { label: "All runs", covers: ["GET /runs", "status rings", "closure in meta"], render: () => page("all", "") },
     running: { label: "Running, live transcript", sel: true, covers: ["SSE transcript", "Cancel"], render: () => page("all", "r1") },
     succeeded: { label: "Succeeded with findings, items, drafts", sel: true, covers: ["summary", "case", "findings", "items", "tools", "drafts", "event"], tall: true, render: () => page("all", "r2") },
+    "over-soft": { label: "Over its soft cost limit: marked, not stopped", sel: true, covers: ["over_soft in the run view"], render: () => page("all", "r1", { overSoft: true }) },
     "stopped-timeout": { label: "Timed out: raise its timeout (one click, the exact change shown)", sel: true, covers: ["Run.stop = timeout (structured)", "double, at most 4 h"], render: () => page("all", "r4", { stop: "timeout" }) },
     "stopped-budget": { label: "Stopped at its own run cap: raise it", sel: true, covers: ["Run.stop = budget, source own", "by half, never above the home's per-run cap"], render: () => page("all", "r4", { stop: "own" }) },
     "stopped-home-cap": { label: "Stopped at the home's per-run cap: no button, the file named", sel: true, covers: ["source per_run", "home-wide settings stay deliberate edits"], render: () => page("all", "r4", { stop: "per_run" }) },

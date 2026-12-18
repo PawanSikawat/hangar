@@ -195,6 +195,27 @@ function evalsConfirm() {
     dialogActions("Run evals", { icon: "flask" }), { icon: "flask" });
 }
 
+/** #25: soft and hard limits for a run's cost and time. Hard limits are the
+ * existing keys; `limits:` holds the soft ones. `mode`: "within", "warn",
+ * "near-hard", "codex". */
+function limitsCard(mode = "within") {
+  const codex = mode === "codex";
+  const recent = { within: ["0 of its last 10 runs over", "1 of its last 10 runs over"], warn: [html`<span class="warn">4 of its last 10 runs over · median $1.80</span>`, "1 of its last 10 runs over"], "near-hard": [html`<span class="warn">6 of its last 10 runs over · median $4.40</span>`, "0 of its last 10 runs over"], codex: [html`<span class="muted">not reported by Codex</span>`, "0 of its last 10 runs over"] }[mode];
+  const rows = [
+    [html`<b>Cost</b> <span class="muted">per run</span>`, codex ? html`<span class="muted">$1.50 · not applied</span>` : "$1.50", html`$5.00 <div class="sub2 mono">executor.max_budget_usd</div>`, recent[0]],
+    [html`<b>Time</b> <span class="muted">per run</span>`, "20 min", html`2 h <div class="sub2 mono">timeout_secs</div>`, recent[1]],
+  ];
+  const warn = mode === "warn"
+    ? html`<div class="pad stack">${alert("Its soft cost limit is passed again and again.", "$1.50 was passed in 4 of its last 10 measured runs on Claude Code, on 4 different days (median of those $1.80, highest $2.30). The hard limit, $5.00, was never reached.", "warn")}
+        <div class="tune-row"><div>${pill("suggested", "info")} Raise the soft cost limit to <b>$1.80</b> <span class="muted">· the median of the runs over it, at most 1.5× today's and under the hard limit; it only moves the warning</span>${diff([["-", "  cost: { soft: 1.50 }"], ["+", "  cost: { soft: 1.80 }"]])}</div><div class="tune-btns">${btn("Keep as is", { cls: "sm" })}${btn("Change…", { cls: "sm", kind: "primary" })}</div></div></div>`
+    : mode === "near-hard"
+      ? html`<div class="pad">${alert("Its runs come close to the hard cost limit.", html`$1.50 was passed in 6 of its last 10 measured runs (median of those $4.40); a soft limit near the hard limit, $5.00, would warn too late, so Hangar does not suggest one. ${lnk("Check a cheaper model", "#")} with its evals, or raise the hard limit yourself.`, "warn")}</div>`
+      : codex ? html`<div class="pad">${alert("Codex does not report a run's cost.", html`Only the time limit applies to this automation; <span class="mono">limits.cost</span> is ignored while it runs on Codex.`, "info")}</div>` : "";
+  return card({ icon: "clock", title: "Limits", aside: mode === "within" ? checkPill("pass") : checkPill("warn"), id: "limits-card",
+    body: html`${tbl(["", "Soft", "Hard", "Recent runs"], rows)}${warn}`,
+    note: html`A run stops at its hard limit. Past its soft limit it is only marked; when that happens in 3 of its last 10 measured runs on 3 different days, Health warns and Hangar may suggest a new soft limit, never a hard one. Time is wall-clock, from start to finish. Soft limits are in <span class="mono">limits:</span>.` });
+}
+
 function voteDetail(opts = {}) {
   const paused = !!opts.paused;
   const facts = [
@@ -209,6 +230,7 @@ function voteDetail(opts = {}) {
     ${tagLine([...AUTOMATIONS[0].tags, ...(opts.extraTag ? [opts.extraTag] : [])], { editing: opts.tagEdit ?? null, file: "automations/pr-review/automation.yaml" })}
     ${opts.model ? modelCard(opts.model) : ""}
     ${opts.tune ? settingsCard(opts.tune) : ""}
+    ${opts.limits ? limitsCard(opts.limits) : ""}
     ${opts.broken ? alert("1 problem in the definition", html`<div>mapping values are not allowed in this context at line 9 column 24 <span class="muted">(automations/pr-review/automation.yaml)</span> ${btn("Fix…", { cls: "sm", icon: "check" })}</div><div class="sub2 ok">Hangar can fix this: quote the value on line 9.</div><div class="muted">It does not run while its file does not load.</div>`, "bad") : ""}
     ${opts.profileMissing ? alert("This automation cannot run: a profile value is missing or wrong.", html`<div>steps[3]: <span class="mono">{{profile.sign_off}}</span> is not in profile.yaml <span class="muted">(automations/pr-review/automation.yaml)</span></div><div class="muted">Add it in ${lnk("Settings → Profile", "#")}, or change the definition.</div>`, "bad") : ""}
     ${opts.lastError ? alert("The trigger's last attempt failed.", "event source exited 1: lists.example.org answered 503. It will try again in 15 min.", "warn") : ""}
@@ -586,6 +608,10 @@ view("automations", {
     "analyse-skip": { label: "A facet you told Hangar not to suggest", sel: true, tall: true, covers: ["analyse: { skip: [...] }", "the line on the Learning card"], render: () => page("pr-digest", { skip: true }) },
     "steps": { label: "A step you keep re-running, with your notes", sel: true, tall: true, covers: ["your re-runs with focus and a note", "Propose a rule for this step"], render: () => page("pr-review", { steps: "hint" }) },
     "steps-proposed": { label: "A rule for the step, waiting in the Inbox", sel: true, tall: true, covers: ["When doing “…”: …", "learned.md on Accept"], render: () => page("pr-review", { steps: "proposed" }) },
+    "limits": { label: "Limits: soft and hard, cost and time, all within", sel: true, tall: true, covers: ["limits.cost.soft", "limits.time.soft", "hard from the existing keys"], render: () => page("pr-review", { limits: "within" }) },
+    "limits-warn": { label: "A soft limit passed again and again: warned, a new soft limit suggested", sel: true, tall: true, covers: ["3 of 10 runs on 3 days", "Change / Keep as is", "never above hard"], render: () => page("pr-review", { limits: "warn" }) },
+    "limits-near-hard": { label: "Runs near the hard limit: no suggestion, the cheaper model", sel: true, tall: true, covers: ["no soft at or above hard"], render: () => page("pr-review", { limits: "near-hard" }) },
+    "limits-codex": { label: "Cost not reported by its tool: only time applies", sel: true, tall: true, covers: ["Codex and Antigravity"], render: () => page("pr-review", { limits: "codex" }) },
     "grants": { label: "Grants its runs never used: a connector level, two programs noted", sel: true, tall: true, covers: ["capabilities.connectors suggestion", "program notes, no edit", "interpreter warning"], render: () => page("ci-watch", { grants: "suggest" }) },
     "grants-applied": { label: "A lower connector level, measured", sel: true, tall: true, covers: ["Undo", "runs since"], render: () => page("ci-watch", { grants: "applied" }) },
     "grants-refused": { label: "A run tried a write tool after the change", sel: true, tall: true, covers: ["notified once", "Undo offered"], render: () => page("ci-watch", { grants: "refused" }) },
