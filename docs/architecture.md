@@ -84,7 +84,7 @@ One scheduler loop (`tick_secs`):
 1. reloads changed definitions;
 2. does nothing else while everything is paused;
 3. fires due schedules (`catch_up` decides what happens to missed ticks; the first sighting of a schedule only records a starting point);
-4. polls due event sources (never two polls of one source at once), dedups events by id, and routes each one: close its case, follow up on it, or open a new case;
+4. polls due event sources (never two polls of one source at once), dedups events by id, and routes each one: close its case, follow up on it, or open a new case. A poll writes only what it owns (`Store::record_poll`: last poll, last error, `failing_since`), so a pause set while it runs stands. A source that keeps failing (#22, `sources.rs`, migration 26) is raised once per spell of failing after `SOURCE_FAILING_AFTER` (30 minutes): one required item and one notification, claimed by compare-and-set (`claim_failing_raised`), whatever the owner did with the item. A gap in polling longer than the larger of 30 minutes and two intervals starts a new spell. A poll that works closes the item first, then clears the failing (`clear_failing`);
 5. refreshes due knowledge packs.
 
 ## Budgets and the spend ledger

@@ -192,6 +192,7 @@ An event source prints JSON objects, one per line:
 - `case` groups events into a thread (default: the id). The first matching event opens a case and runs. Later events on the same case start **follow-up** runs even if they do not match (a reply is not itself a `[VOTE]` mail), and their prompt lists what earlier runs on the case did.
 - An event matching `lifecycle.close` closes the case; events on a closed case are ignored. (`trigger.closes_case` is the older spelling and still works; use one, not both.)
 - Other fields are kept and shown to the agent. The source gets `HANGAR_LAST_POLLED_AT` in its environment.
+- A source that fails (its command exits with an error, or cannot run) is shown on the automation's page, and Health warns while it keeps failing. After half an hour of failing you get one required item, "Event source failing: <name>", and a notification. That happens once per spell of failing, even if you drop the item. The item closes itself when a poll works again. Output lines Hangar ignored are only shown on the page.
 
 ### Lifecycle
 

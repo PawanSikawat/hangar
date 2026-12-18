@@ -224,10 +224,11 @@ impl Engine {
         let a = reg.automations.get(id).ok_or_else(|| EngineError::NotFound(format!("automation {id}")))?;
         // Held after possible prompt injection: events wait at their source.
         self.refuse_if_held(id).await?;
-        let TriggerSpec::Event { source: EventSourceSpec::Command { command, .. }, first_poll, .. } = &a.spec.trigger else {
+        let TriggerSpec::Event { source, first_poll, .. } = &a.spec.trigger else {
             return Err(EngineError::Invalid(format!("{id} has no event trigger")));
         };
-        let mut state = self.inner.store.trigger_state(id).await?;
+        let EventSourceSpec::Command { command, .. } = source;
+        let state = self.inner.store.trigger_state(id).await?;
         let mut spec = process::Spec::from_argv(command, &a.dir, POLL_TIMEOUT).map_err(EngineError::Invalid)?;
         spec.env.insert("HANGAR_AUTOMATION".into(), id.to_string());
         if let Some(t) = state.last_polled_at {
@@ -235,26 +236,26 @@ impl Engine {
         }
         let started = Utc::now();
         let out = process::run(spec, None).await;
-        state.last_polled_at = Some(started);
-        let out = match out {
-            Ok(o) if o.success() => o,
-            Ok(o) => {
-                state.last_error = Some(format!("the event source failed: {}", o.summary()));
-                self.inner.store.set_trigger_state(id, state).await?;
-                self.inner.bus.publish("trigger", Some(id));
-                return Ok(vec![]);
-            }
-            Err(e) => {
-                state.last_error = Some(format!("could not run the event source: {e}"));
-                self.inner.store.set_trigger_state(id, state).await?;
-                self.inner.bus.publish("trigger", Some(id));
-                return Ok(vec![]);
-            }
+        let interval = source.interval_secs();
+        // Only what a poll owns is written (a pause set meanwhile stands, #22).
+        let failed = match &out {
+            Ok(o) if o.success() => None,
+            Ok(o) => Some(format!("the event source failed: {}", o.summary())),
+            Err(e) => Some(format!("could not run the event source: {e}")),
         };
+        if let Some(error) = failed {
+            self.source_failed(id, started, error, interval).await?;
+            self.inner.bus.publish("trigger", Some(id));
+            return Ok(vec![]);
+        }
+        let out = out.map_err(|e| EngineError::Io(e.to_string()))?;
         let (events, problems) = parse_events(&out.stdout);
-        state.last_error = (!problems.is_empty()).then(|| format!("ignored output: {}", problems.join("; ")));
+        let ignored = (!problems.is_empty()).then(|| format!("ignored output: {}", problems.join("; ")));
+        let (was_failing, _) = self.inner.store.record_poll(id, started, ignored, false, started).await?;
+        if was_failing.is_some() {
+            self.source_works(id).await?;
+        }
         let seeding = *first_poll == FirstPoll::Seed && !self.inner.store.has_seen_events(id).await?;
-        self.inner.store.set_trigger_state(id, state).await?;
         let mut started_runs = Vec::new();
         for event in events {
             let event_id = field(&event, "id").unwrap_or_default();

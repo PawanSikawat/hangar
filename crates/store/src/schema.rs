@@ -382,6 +382,11 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX drafts_by_action ON drafts (action, created_at);
     CREATE INDEX audit_by_action ON audit (action, at);
     "#,
+    // 26: since when an event source has failed, poll after poll (#22)
+    r#"
+    ALTER TABLE trigger_state ADD COLUMN failing_since TEXT;
+    ALTER TABLE trigger_state ADD COLUMN failing_raised INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

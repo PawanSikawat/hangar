@@ -2148,6 +2148,88 @@ async fn a_call_without_its_own_cap_reserves_nothing_but_still_cannot_pass_the_m
 }
 
 #[tokio::test]
+async fn an_event_source_that_keeps_failing_is_raised_once_and_closes_itself() {
+    let h = harness(|r| {
+        write(
+            r,
+            "automations/watch/automation.yaml",
+            "name: Watch\ntrigger:\n  type: event\n  source: { type: command, command: [cat, events.jsonl], interval_secs: 60 }\nlifecycle: single\n",
+        )
+    });
+    let e = &h.engine;
+    let failing = async || {
+        e.store()
+            .list_items(ItemFilter { automation_id: Some("watch".into()), ..ItemFilter::unresolved() })
+            .await
+            .expect("items")
+            .into_iter()
+            .filter(|i| i.title == "Event source failing: Watch")
+            .collect::<Vec<_>>()
+    };
+    let told = || h.notes.sent.lock().expect("sent").iter().filter(|(t, _)| t == "Event source failing: Watch").count();
+    let events = h._home.path().join("automations/watch/events.jsonl");
+    let ago = |m: i64| chrono::Utc::now() - chrono::Duration::minutes(m);
+    // Earlier polls failed too, a few minutes apart, as the scheduler would.
+    let failed_at = |m: i64| e.store().record_poll("watch", ago(m), Some("the event source failed".into()), true, ago(m + 30));
+
+    // A blip: shown on its page and in Health, then gone when a poll works.
+    assert!(e.poll("watch").await.expect("polls").is_empty());
+    let state = e.store().trigger_state("watch").await.expect("state");
+    assert!(state.failing_since.is_some() && state.last_error.is_some(), "{state:?}");
+    let check = e.automation_health("watch").await.checks.into_iter().find(|c| c.id == "trigger:failing").expect("warned");
+    assert!(check.status == CheckStatus::Warn && check.detail.contains("failing since"), "{check:?}");
+    std::fs::write(&events, "").expect("works");
+    e.poll("watch").await.expect("polls");
+    assert_eq!(e.store().trigger_state("watch").await.expect("state").failing_since, None);
+    assert!(failing().await.is_empty() && told() == 0, "a blip raises nothing");
+
+    // Half an hour of it: one item, one notification, however many polls fail,
+    // and none again when the owner drops the item while it still fails.
+    std::fs::remove_file(&events).expect("breaks");
+    failed_at(31).await.expect("poll");
+    failed_at(15).await.expect("poll");
+    e.poll("watch").await.expect("polls");
+    e.poll("watch").await.expect("polls");
+    let items = failing().await;
+    assert_eq!((items.len(), told()), (1, 1), "{items:?}");
+    assert!(items[0].priority == Priority::Required && items[0].detail.contains("the event source failed"), "{:?}", items[0]);
+    e.patch_item_by_owner(
+        &items[0].id,
+        ItemPatch { status: Some(ItemStatus::Dropped), drop_reason: Some(Some("I know".into())), ..Default::default() },
+    )
+    .await
+    .expect("dropped");
+    e.poll("watch").await.expect("polls");
+    assert_eq!((failing().await.len(), told()), (0, 1), "raised once per spell of failing");
+
+    // It works again: the failing clears, and a later spell is news again.
+    std::fs::write(&events, "").expect("works");
+    e.poll("watch").await.expect("polls");
+    assert_eq!(e.store().trigger_state("watch").await.expect("state").failing_since, None);
+    assert!(!e.automation_health("watch").await.checks.iter().any(|c| c.id == "trigger:failing"));
+
+    // An open item closes itself when the source works.
+    std::fs::remove_file(&events).expect("breaks");
+    failed_at(45).await.expect("poll");
+    failed_at(20).await.expect("poll");
+    e.poll("watch").await.expect("polls");
+    let items = failing().await;
+    assert_eq!((items.len(), told()), (1, 2));
+    std::fs::write(&events, "").expect("works");
+    e.poll("watch").await.expect("polls");
+    assert!(failing().await.is_empty());
+    assert_eq!(e.store().get_item(&items[0].id).await.expect("item").status, ItemStatus::Done);
+
+    // Polling that stopped (paused for days) starts the count again: one failure is a blip.
+    failed_at(3000).await.expect("poll");
+    std::fs::remove_file(&events).expect("breaks");
+    e.poll("watch").await.expect("polls");
+    let since = e.store().trigger_state("watch").await.expect("state").failing_since.expect("failing");
+    assert!(chrono::Utc::now() - since < chrono::Duration::minutes(1), "counted from now, not from days ago");
+    assert_eq!(told(), 2);
+}
+
+#[tokio::test]
 async fn a_restart_stops_what_the_last_hangar_left_running() {
     use std::os::unix::process::CommandExt as _;
     let h = harness(|_| {});

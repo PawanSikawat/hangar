@@ -16,6 +16,9 @@ pub struct TriggerState {
     pub last_fired_at: Option<DateTime<Utc>>,
     pub last_polled_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    /// Since when its event source has failed, poll after poll (#22).
+    /// Written only by [`Store::record_poll`] and [`Store::clear_failing`].
+    pub failing_since: Option<DateTime<Utc>>,
     pub paused: bool,
     /// The run this automation is held for after a possible prompt
     /// injection. Separate from `paused` (the owner's own switch); changed
@@ -67,7 +70,7 @@ impl Store {
         let id = automation_id.to_string();
         self.call(move |c| {
             Ok(c.query_row(
-                "SELECT last_fired_at, last_polled_at, last_error, paused, tripped_by FROM trigger_state WHERE automation_id = ?",
+                "SELECT last_fired_at, last_polled_at, last_error, paused, tripped_by, failing_since FROM trigger_state WHERE automation_id = ?",
                 [&id],
                 |r| {
                     Ok(TriggerState {
@@ -76,6 +79,7 @@ impl Store {
                         last_error: r.get(2)?,
                         paused: r.get(3)?,
                         tripped_by: r.get(4)?,
+                        failing_since: r.get(5)?,
                     })
                 },
             )
@@ -95,6 +99,67 @@ impl Store {
                    last_polled_at = excluded.last_polled_at, last_error = excluded.last_error, paused = excluded.paused",
                 params![id, s.last_fired_at, s.last_polled_at, s.last_error, s.paused],
             )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Record a poll's outcome (#22), touching only what a poll owns, so a
+    /// pause the owner set meanwhile stands. A failure (`failed`) keeps the
+    /// time its failing began, or starts it at `at` when there was none or
+    /// the previous poll was before `gap_before` (polling had stopped). A
+    /// poll that worked leaves it for [`Store::clear_failing`]. Returns
+    /// since when it has failed and whether that was raised.
+    pub async fn record_poll(
+        &self,
+        automation_id: &str,
+        at: DateTime<Utc>,
+        error: Option<String>,
+        failed: bool,
+        gap_before: DateTime<Utc>,
+    ) -> Result<(Option<DateTime<Utc>>, bool)> {
+        let id = automation_id.to_string();
+        self.call(move |c| {
+            Ok(c.query_row(
+                "INSERT INTO trigger_state (automation_id, last_polled_at, last_error, paused, failing_since)
+                 VALUES (?1, ?2, ?3, 0, CASE WHEN ?4 THEN ?2 END)
+                 ON CONFLICT(automation_id) DO UPDATE SET
+                   failing_since = CASE
+                     WHEN NOT ?4 THEN trigger_state.failing_since
+                     WHEN trigger_state.failing_since IS NULL OR trigger_state.last_polled_at IS NULL
+                          OR trigger_state.last_polled_at < ?5 THEN ?2
+                     ELSE trigger_state.failing_since END,
+                   failing_raised = CASE
+                     WHEN ?4 AND (trigger_state.failing_since IS NULL OR trigger_state.last_polled_at IS NULL
+                          OR trigger_state.last_polled_at < ?5) THEN 0
+                     ELSE trigger_state.failing_raised END,
+                   last_polled_at = excluded.last_polled_at, last_error = excluded.last_error
+                 RETURNING failing_since, failing_raised",
+                params![id, at, error, failed, gap_before],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .await
+    }
+
+    /// Claim the one raise of a failing source (#22): true only for the
+    /// first caller while it keeps failing, whatever happened to its item.
+    pub async fn claim_failing_raised(&self, automation_id: &str, raised: bool) -> Result<bool> {
+        let id = automation_id.to_string();
+        self.call(move |c| {
+            Ok(c.execute(
+                "UPDATE trigger_state SET failing_raised = ?2 WHERE automation_id = ?1 AND failing_raised = ?3 AND failing_since IS NOT NULL",
+                params![id, raised, !raised],
+            )? == 1)
+        })
+        .await
+    }
+
+    /// A failing source works again (#22): no longer failing, nothing raised.
+    pub async fn clear_failing(&self, automation_id: &str) -> Result<()> {
+        let id = automation_id.to_string();
+        self.call(move |c| {
+            c.execute("UPDATE trigger_state SET failing_since = NULL, failing_raised = 0 WHERE automation_id = ?1", params![id])?;
             Ok(())
         })
         .await

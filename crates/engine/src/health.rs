@@ -225,6 +225,20 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str) -> HealthReport
             None,
         ),
     });
+    // An event source that keeps failing (#22): no events arrive meanwhile.
+    if matches!(spec.trigger, hangar_core::spec::automation::TriggerSpec::Event { .. }) {
+        let state = store.trigger_state(id).await.unwrap_or_default();
+        if let Some(since) = state.failing_since {
+            checks.push(result(
+                "trigger:failing".into(),
+                "trigger",
+                "Event source",
+                CheckStatus::Warn,
+                format!("failing since {}: {}", since.format("%Y-%m-%d %H:%M UTC"), state.last_error.unwrap_or_default()),
+                Some("Run the trigger's command from the automation's folder to see why".into()),
+            ));
+        }
+    }
     // An AI tool's readiness (installed, verified, able to run this) is added
     // by the engine, which knows the tools; see `Engine::automation_health`.
     if let Some(ExecutorSpec::Command { command }) = &spec.executor {

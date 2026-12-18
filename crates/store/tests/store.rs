@@ -236,6 +236,33 @@ async fn audit_lists_newest_first_and_by_subject_prefix() {
 }
 
 #[tokio::test]
+async fn a_poll_records_only_what_it_owns_and_failing_is_raised_once() {
+    let s = Store::in_memory().expect("store");
+    let now = Utc::now();
+    let mins = |m: i64| now - Duration::minutes(m);
+    // The owner's pause stands whatever a poll records.
+    s.set_trigger_state("w", TriggerState { paused: true, ..Default::default() }).await.expect("pause");
+    assert_eq!(s.record_poll("w", mins(20), Some("down".into()), true, mins(50)).await.expect("poll"), (Some(mins(20)), false));
+    let st = s.trigger_state("w").await.expect("state");
+    assert!(st.paused && st.last_error.as_deref() == Some("down") && st.last_polled_at == Some(mins(20)));
+    // Still failing: the start stays; a raise is claimed once.
+    assert_eq!(s.record_poll("w", mins(10), Some("down".into()), true, mins(40)).await.expect("poll"), (Some(mins(20)), false));
+    assert!(s.claim_failing_raised("w", true).await.expect("claim"));
+    assert!(!s.claim_failing_raised("w", true).await.expect("again"), "one raise per spell");
+    assert_eq!(s.record_poll("w", now, Some("down".into()), true, mins(30)).await.expect("poll"), (Some(mins(20)), true));
+    // A poll that works keeps it until it is cleared.
+    assert_eq!(s.record_poll("w", now, None, false, now).await.expect("poll"), (Some(mins(20)), true));
+    s.clear_failing("w").await.expect("clear");
+    assert_eq!(s.trigger_state("w").await.expect("state").failing_since, None);
+    assert!(!s.claim_failing_raised("w", true).await.expect("nothing to raise"));
+    // After a gap in polling, a failure starts a new spell.
+    s.record_poll("w", mins(100), Some("down".into()), true, mins(130)).await.expect("poll");
+    assert!(s.claim_failing_raised("w", true).await.expect("claim"));
+    assert_eq!(s.record_poll("w", now, Some("down".into()), true, mins(30)).await.expect("poll"), (Some(now), false));
+    assert!(s.claim_failing_raised("w", true).await.expect("claim") && s.claim_failing_raised("w", false).await.expect("unclaim"));
+}
+
+#[tokio::test]
 async fn engine_state_round_trips() {
     let s = Store::in_memory().expect("store");
     assert_eq!(s.trigger_state("vote").await.expect("get"), TriggerState::default());

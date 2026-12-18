@@ -469,6 +469,11 @@ tail. It shows edits in the middle, nothing more.
 - **Found:** after a `kill -9` and a restart, a run's program kept going: an agent unsupervised, with no timeout, writing into records recovery had already filed.
 - **Now:** every served or foreground Hangar records the programs it starts (`state/children/`). A restart first stops each one whose Hangar is dead, identified by the kernel's own start time, and also what an ended leader left in its group. A program `ps` cannot verify is never killed.
 
+### An event source that keeps failing (#22, done)
+
+- **Found:** a failing source was only a warning on its automation's page, so an expired login meant no events and no word to the owner.
+- **Now:** after half an hour of failing there is one required item and a notification, and Health warns while it fails. The item closes itself when a poll works again.
+
 ### Free disk in Health (#19, done)
 
 - **Asked for by the owner:** disk space left as part of the health check. The check existed, but it only warned, and only when health was refreshed.
