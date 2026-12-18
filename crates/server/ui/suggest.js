@@ -14,6 +14,9 @@ export const isModel = (x) => x.facet === "executor.model";
 export const isContract = (x) => x.facet.startsWith("action.contract.");
 /** #14 slice 11: a lower connector level, from what its runs used. */
 export const isGrant = (x) => x.facet.startsWith("capabilities.connectors.");
+/** #25: a soft limit for a run's cost or time, from runs that keep passing it. */
+export const isLimit = (x) => x.facet.startsWith("limits.");
+const limitWord = (x) => (x.facet === "limits.cost.soft" ? "cost" : "time");
 /** An action's id, for a contract rule. */
 export const actionOf = (x) => x.automation_id.replace(/^action:/, "");
 
@@ -25,7 +28,9 @@ export async function changeSetting(x) {
   try {
     dry = await post(`/suggestions/${x.id}/apply`, { dry_run: true });
   } catch (e) { toast(`Not changed: ${e.message}`, "bad"); return false; }
-  const after = isGrant(x)
+  const after = isLimit(x)
+    ? html`<div class="muted">Its runs only warn past ${x.to_words} instead of ${x.from_words}: they still stop at the hard limit, which this does not change. Undo it from the automation's Limits card.</div>`
+    : isGrant(x)
     ? html`<div class="muted">Its runs get the tools of ${x.to} only. A run that reaches for one of ${x.from}'s tools is refused, and you are told (an outward one also holds the automation). Its evals will read as changed. Undo it from the automation's Learning card.</div>`
     : isContract(x)
     ? html`<div class="muted">Every draft of ${actionOf(x)}, from any automation, must then pass “${x.to_words}”: a draft that breaks it is refused, whatever the policy. Undo it from Actions.</div>`
@@ -34,13 +39,13 @@ export async function changeSetting(x) {
     : isModel(x)
       ? html`<div class="muted">Its runs will use ${x.to} instead of ${x.from}; effort and its cap stay. Its evals found no difference, but they only cover what they check. Undo it from the automation's Learning card.</div>`
       : html`<div class="muted">About ${x.per_day[1]} runs a day instead of ${x.per_day[0]}. Undo it from the automation's Learning card.</div>`;
-  const title = isGrant(x) ? `Lower ${x.to_words.split(":")[0]} for ${x.name}?` : isContract(x) ? `Tighten ${x.name}?` : isReminder(x) ? `Remind about ${x.name} cases ${x.to_words}?` : isModel(x) ? `Use ${x.to} for ${x.name}?` : `Run ${x.name} ${x.to_words}?`;
+  const title = isLimit(x) ? `Raise ${x.name}'s soft ${limitWord(x)} limit to ${x.to_words}?` : isGrant(x) ? `Lower ${x.to_words.split(":")[0]} for ${x.name}?` : isContract(x) ? `Tighten ${x.name}?` : isReminder(x) ? `Remind about ${x.name} cases ${x.to_words}?` : isModel(x) ? `Use ${x.to} for ${x.name}?` : `Run ${x.name} ${x.to_words}?`;
   const d = await dialog(title, html`<div>Hangar changes one line in <span class="mono">${dry.file}</span>:</div>${diff(lines(dry.diff))}${after}`,
     html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Change", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "clock", wide: true });
   if (d?.act !== "yes") return false;
   try {
     const done = await post(`/suggestions/${x.id}/apply`, { hash: dry.hash });
-    toast(isGrant(x) ? `Now ${x.to_words} · saved to ${done.file}` : isContract(x) ? `Contract tightened: ${x.to_words} · saved to ${done.file}` : isReminder(x) ? `Reminders now ${x.to_words} · saved to ${done.file}` : isModel(x) ? `Now on ${x.to} · saved to ${done.file}` : `Schedule changed to ${x.to_words} · saved to ${done.file}`, "ok");
+    toast(isLimit(x) ? `Soft ${limitWord(x)} limit now ${x.to_words} · saved to ${done.file}` : isGrant(x) ? `Now ${x.to_words} · saved to ${done.file}` : isContract(x) ? `Contract tightened: ${x.to_words} · saved to ${done.file}` : isReminder(x) ? `Reminders now ${x.to_words} · saved to ${done.file}` : isModel(x) ? `Now on ${x.to} · saved to ${done.file}` : `Schedule changed to ${x.to_words} · saved to ${done.file}`, "ok");
     return true;
   } catch (e) { toast(`Not changed: ${e.message}`, "bad"); return false; }
 }
@@ -58,7 +63,7 @@ export async function keepSetting(x) {
 export async function undoSetting(x) {
   try {
     await post(`/suggestions/${x.id}/undo`);
-    toast(isGrant(x) ? `Undone: ${x.name} has ${x.from_words} again` : isContract(x) ? `Undone: ${x.name}'s contract no longer says ${x.to_words}` : isReminder(x) ? `Undone: ${x.name} reminds ${x.from_words} again` : isModel(x) ? `Undone: ${x.name} uses ${x.from} again` : `Undone: ${x.name} runs ${x.from_words} again`, "ok");
+    toast(isLimit(x) ? `Undone: ${x.name}'s soft ${limitWord(x)} limit is ${x.from_words} again` : isGrant(x) ? `Undone: ${x.name} has ${x.from_words} again` : isContract(x) ? `Undone: ${x.name}'s contract no longer says ${x.to_words}` : isReminder(x) ? `Undone: ${x.name} reminds ${x.from_words} again` : isModel(x) ? `Undone: ${x.name} uses ${x.from} again` : `Undone: ${x.name} runs ${x.from_words} again`, "ok");
     return true;
   } catch (e) { toast(`Not undone: ${e.message}`, "bad"); return false; }
 }

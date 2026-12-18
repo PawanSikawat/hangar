@@ -116,6 +116,8 @@ fn facet_words(f: &str) -> String {
         "executor.model" => "Model".into(),
         "executor.max_budget_usd" => "Run cap".into(),
         "timeout_secs" => "Timeout".into(),
+        "limits.cost.soft" => "Soft cost limit".into(),
+        "limits.time.soft" => "Soft time limit".into(),
         _ => match f.strip_prefix("capabilities.connectors.") {
             Some(c) => format!("Connector level: {c}"),
             None => match f.strip_prefix("action.contract.") {
@@ -133,6 +135,16 @@ fn from_to(d: &Value) -> String {
     }
 }
 
+/// `from → to`, in words for a soft limit (stored in cents or seconds, #25).
+fn from_to_of(d: &Value) -> String {
+    let kind = text(d, "facet").and_then(crate::limits::Kind::of_facet);
+    let as_words = |k: &str| d.get(k).and_then(|v| v.as_str()?.parse::<u64>().ok());
+    match (kind, as_words("from"), as_words("to")) {
+        (Some(k), Some(a), Some(b)) => format!("{} → {}", k.words(a), k.words(b)),
+        _ => from_to(d),
+    }
+}
+
 fn scalar(v: &Value) -> String {
     cut(&v.as_str().map_or_else(|| v.to_string(), String::from))
 }
@@ -146,8 +158,8 @@ pub fn words(e: &AuditEntry) -> String {
         "reverted" => format!("Rule reverted: {}", s("rule")),
         "tuned" if text(d, "facet") == Some("analyse.skip") => format!("Hangar stops suggesting: {}", words_list(d)),
         "untuned" if text(d, "facet") == Some("analyse.skip") => format!("Suggesting again: {}", words_list(d)),
-        "tuned" => format!("{}: {}", text(d, "facet").map_or_else(|| "A setting".into(), facet_words), from_to(d)),
-        "untuned" => format!("{} undone: {}", text(d, "facet").map_or_else(|| "A setting".into(), facet_words), from_to(d)),
+        "tuned" => format!("{}: {}", text(d, "facet").map_or_else(|| "A setting".into(), facet_words), from_to_of(d)),
+        "untuned" => format!("{} undone: {}", text(d, "facet").map_or_else(|| "A setting".into(), facet_words), from_to_of(d)),
         "granted" => {
             let kind = match text(d, "kind") {
                 Some("tools") => "program".to_string(),

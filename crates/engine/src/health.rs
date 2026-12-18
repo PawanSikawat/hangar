@@ -232,6 +232,8 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str) -> HealthReport
         ));
     }
     checks.push(scope_check(&spec.permissions, reg));
+    // Soft limits passed again and again (#25): warnings only.
+    checks.extend(crate::limits::checks(store, reg, id).await);
     checks.push(match &spec.lifecycle {
         None => result(
             "lifecycle".into(),

@@ -1345,6 +1345,41 @@ await step("inbox-suggestion-grant", async () => {
   await go("#/agents");
 });
 
+// Soft limits (#25): the review automation's card, and a run over its soft cost limit.
+await step("automations-limits", async () => {
+  await go("#/automations/pr-review");
+  await b.until("document.getElementById('limits-card')", 8000);
+  await expect(() => b.eval("document.getElementById('limits-card').textContent.includes('$1.50') && document.getElementById('limits-card').textContent.includes('max_budget_usd or per_run_usd') && document.getElementById('limits-card').textContent.includes('20 min')"), "soft and hard, cost and time");
+  await b.eval("document.getElementById('limits-card').scrollIntoView()");
+  await shoot("automations-limits");
+});
+await step("inbox-suggestion-limit", async () => {
+  const x = (await api("GET", "/suggestions?status=pending")).find((y) => y.facet === "limits.cost.soft");
+  await go(`#/inbox/${x.id}`);
+  await expect(() => b.eval("document.body.textContent.includes(\"Raise Lumen pull-request review's soft cost limit\") && document.body.textContent.includes('Runs over it')"), "the new soft limit, from the runs over it");
+  await shoot("inbox-suggestion-limit");
+});
+await step("automations-limits-change", async () => {
+  await go("#/automations/pr-review");
+  await b.until("document.querySelector('[data-limitchange]')", 8000);
+  await expect(() => b.eval("document.getElementById('limits-card').textContent.includes('passed again and again')"), "the warning, with the suggestion");
+  await b.click("[data-limitchange]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('soft cost limit to $2.20')", 8000);
+  await shoot("automations-limits-change");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Soft cost limit now $2.20'))"), "changed");
+  if (!readFileSync(join(home, "automations/pr-review/automation.yaml"), "utf8").includes("cost: { soft: 2.20 }")) throw new Error("only the soft limit changed");
+  await b.until("document.querySelector('[data-limitundo]')", 8000);
+  await b.click("[data-limitundo]");
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('soft cost limit is $1.50 again'))"), "undone");
+  if (!readFileSync(join(home, "automations/pr-review/automation.yaml"), "utf8").includes("cost: { soft: 1.50 }")) throw new Error("undo puts it back");
+});
+await step("runs-over-soft", async () => {
+  await go(`#/runs/${await runId(/^\[PR #405\]/)}`);
+  await expect(() => b.eval("document.body.textContent.includes('Over its soft cost limit') && document.body.textContent.includes(\"against today's $1.50\")"), "marked, against today's limit");
+  await shoot("runs-over-soft");
+});
+
 // Drafts only for its own actions (#23): the discussions automation set back to
 // the old default, then tightened from its page.
 await step("automations-scope-warn", async () => {

@@ -34,6 +34,7 @@ pub mod kindex;
 pub mod klinks;
 pub mod ksplit;
 pub mod layout;
+pub mod limits;
 pub mod model;
 pub mod names;
 pub mod outside;

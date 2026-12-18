@@ -251,6 +251,7 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     // and were reminded; you said "Too early" on three of them, so Hangar
     // suggests reminding after 21 days. The fourth reminder is open.
     quiet_threads(engine).await?;
+    review_costs(engine).await?;
 
     // Your decisions on earlier review drafts (#4): two edits and a rejection,
     // from which Hangar proposes one rule for the review's guidelines.
@@ -350,6 +351,54 @@ async fn ci_watch(engine: &Engine) -> Result<()> {
         engine.store().save_run(run).await?;
     }
     engine.check_suggestions().await;
+    Ok(())
+}
+
+/// Three earlier reviews, as records (they happened before the demo began),
+/// each over the review's soft cost limit on a different day (#25): with
+/// today's storage review that is a soft limit passed again and again, so
+/// Health warns and a new soft limit is suggested.
+async fn review_costs(engine: &Engine) -> Result<()> {
+    use hangar_core::enums::{Closure, TriggerKind};
+    let now = chrono::Utc::now();
+    for (i, (title, usd)) in [
+        ("[PR #366] An admin command-line tool", 1.80),
+        ("[PR #377] A typed client for the REST API", 2.10),
+        ("[PR #371] Speed up the scheduler loop", 1.95),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let at = now - chrono::Duration::days(2 + i as i64);
+        let run = hangar_core::model::Run {
+            id: hangar_core::model::new_id(),
+            automation_id: "pr-review".into(),
+            case_id: None,
+            trigger: TriggerKind::Event,
+            title: (*title).into(),
+            status: RunStatus::Succeeded,
+            closure: Closure::Closed,
+            summary: None,
+            error: None,
+            inputs: json!({}),
+            event: None,
+            findings: vec![],
+            cost_usd: Some(*usd),
+            agent: Some(Agent::Claude),
+            model: Some("opus".into()),
+            tokens: None,
+            steps: vec![],
+            deadline: None,
+            context: Default::default(),
+            created_at: at,
+            started_at: Some(at),
+            finished_at: Some(at + chrono::Duration::minutes(9)),
+            eval: None,
+            stop: None,
+        };
+        engine.store().save_run(run).await?;
+    }
+    engine.check_limits("pr-review").await;
     Ok(())
 }
 

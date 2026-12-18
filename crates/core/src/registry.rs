@@ -182,6 +182,17 @@ impl Registry {
         spec.executor.clone().unwrap_or_else(|| self.settings.default_executor())
     }
 
+    /// A run's hard cost limit from the definitions: the tighter of its own
+    /// `max_budget_usd` and the home's `budget.per_run_usd`, on Claude Code
+    /// only (the other tools report no dollar cost). What the month leaves and
+    /// a re-run's own cap can lower it further when the run starts.
+    pub fn run_cap_usd(&self, spec: &AutomationSpec) -> Option<f64> {
+        let exec = self.executor_of(spec);
+        (exec.agent() == Some(crate::enums::Agent::Claude))
+            .then(|| [exec.max_budget_usd(), self.settings.budget.per_run_usd].into_iter().flatten().reduce(f64::min))
+            .flatten()
+    }
+
     /// The profile keys an automation's runs see (#17): its own, its linked
     /// skills' and guidelines', and every action's (runs are offered actions).
     pub fn profile_keys_for(&self, automation_id: &str) -> BTreeSet<&str> {

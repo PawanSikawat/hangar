@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{Timelike, Utc};
 use hangar_core::cap_tune::{Finding, Usage};
 use hangar_core::enums::{AccessLevel, Closure, RunStatus, TriggerKind};
 use hangar_core::model::{Run, RunContext, new_id};
@@ -79,7 +79,12 @@ async fn run(h: &H, lines: Vec<String>, found: bool) -> String {
 /// Twelve finished runs over six days that only read with gh (one found something).
 async fn twelve(h: &H) {
     for i in 0..12 {
-        let at = Utc::now() - chrono::Duration::days((i % 6) as i64) - chrono::Duration::hours(1);
+        // An hour back, but never across midnight (UTC or local): today's
+        // runs must fall on the same day as the real run.
+        let now = Utc::now();
+        let since_midnight = |t: chrono::NaiveTime| chrono::Duration::seconds(i64::from(t.num_seconds_from_midnight()));
+        let back = chrono::Duration::hours(1).min(since_midnight(now.time())).min(since_midnight(now.with_timezone(&chrono::Local).time()));
+        let at = now - chrono::Duration::days((i % 6) as i64) - (back - chrono::Duration::seconds(1)).max(chrono::Duration::zero());
         let usage = Usage {
             programs: vec!["jq".into(), "python3".into(), "gh".into()],
             used_programs: vec!["gh".into()],

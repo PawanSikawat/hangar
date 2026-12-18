@@ -65,6 +65,8 @@ pub struct RunDetail {
     items: Vec<ActionItem>,
     drafts: Vec<Draft>,
     case: Option<Case>,
+    /// Over a soft limit, against today's limits (#25).
+    over_soft: Vec<hangar_engine::limits::OverSoft>,
 }
 
 pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<RunDetail> {
@@ -78,7 +80,12 @@ pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResul
     let tool_calls = hangar_engine::tools::calls(e.layout().root(), &id).into_iter().filter(|c| c.phase != "started").collect();
     let trip = e.run_trip(&run).await?;
     let lookups = hangar_engine::kindex::lookups(e.layout().root(), &id);
-    Ok(Json(RunDetail { active: e.is_active(&id), run, items, drafts, case, tool_calls, lookups, trip }))
+    let over_soft = if run.status == hangar_core::enums::RunStatus::Succeeded && run.stop.is_none() && !run.is_eval() {
+        hangar_engine::limits::over_soft(&e.registry(), &run)
+    } else {
+        vec![]
+    };
+    Ok(Json(RunDetail { active: e.is_active(&id), run, items, drafts, case, tool_calls, lookups, trip, over_soft }))
 }
 
 #[derive(Deserialize)]

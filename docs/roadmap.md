@@ -398,9 +398,9 @@ Landed so far:
 - **Derived facts** (summaries, known issues) record their inputs' hashes and are recomputed only where an input changed.
 - **Lookup:** runs look knowledge up through a read-only Hangar tool (search, a node, its neighbours, what changed since a version) instead of reading whole folders, and follow-ups evaluate only the delta.
 
-### Soft and hard limits for a run's cost and time (#25)
+### Soft and hard limits for a run's cost and time (#25, done)
 
-Asked for by the owner. Hard limits exist (`max_budget_usd`, `budget.per_run_usd`, `timeout_secs`); a soft limit marks a run that passes it, and Analyse raises one notice when it keeps happening, with what to do (raise it, try a cheaper model, keep as is). Cost limits apply where the tool reports cost; otherwise time.
+Asked for by the owner. Hard limits exist (`max_budget_usd`, `budget.per_run_usd`, `timeout_secs`); `limits:` adds soft ones. A run past one is marked; when that happens in 3 of the last 10 measured runs on 3 days, Health warns, the owner is told once, and Hangar may suggest a new soft limit (the highest run over it, at most 1.5x, below 90% of the hard limit). Cost limits apply where the tool reports cost; otherwise time. A soft limit never stops a run, never blocks one, and never marks evals changed.
 
 ### Alerts: a page and outside channels (#26)
 

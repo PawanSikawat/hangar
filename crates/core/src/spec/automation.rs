@@ -70,6 +70,11 @@ pub struct AutomationSpec {
     /// What this automation may spend (#5); the home's caps apply too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<AutomationBudget>,
+    /// Soft limits for a run's cost and time (#25): passing one only marks
+    /// the run. The hard limits are `executor.max_budget_usd`,
+    /// `budget.per_run_usd` and `timeout_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<LimitsSpec>,
     /// Shadow mode (#3): until this many of its runs had drafts the owner
     /// approved as written, an `auto` draft waits in the Inbox instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,6 +123,11 @@ impl AutomationSpec {
         self.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS)
     }
 
+    /// A soft limit as written and valid, in cents or seconds (#25).
+    pub fn soft_limit(&self, kind: crate::limits::Kind) -> Option<u64> {
+        self.limits.as_ref()?.of(kind)?.soft.as_ref().and_then(|v| kind.parse(v).ok())
+    }
+
     /// Every problem in the spec itself (links to other definitions are checked
     /// by the registry).
     pub fn validate(&self) -> Vec<String> {
@@ -133,6 +143,9 @@ impl AutomationSpec {
         }
         if self.timeout_secs == Some(0) {
             p.push("`timeout_secs` must be above 0".into());
+        }
+        if let Some(l) = &self.limits {
+            l.validate(&mut p);
         }
         self.trigger.validate(&mut p);
         if let Some(e) = &self.executor {
@@ -729,6 +742,56 @@ impl PermissionsSpec {
     }
 }
 
+/// `limits:` (#25): soft limits for a run's cost and time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<LimitSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<LimitSpec>,
+}
+
+/// One limit. `hard` is read only to say where the hard limit is set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct LimitSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft: Option<crate::yaml::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard: Option<crate::yaml::Value>,
+}
+
+impl LimitsSpec {
+    pub fn of(&self, kind: crate::limits::Kind) -> Option<&LimitSpec> {
+        match kind {
+            crate::limits::Kind::Cost => self.cost.as_ref(),
+            crate::limits::Kind::Time => self.time.as_ref(),
+        }
+    }
+
+    /// Only what the block says by itself: whether a soft limit sits below
+    /// its hard one depends on the home and is a health warning, never a
+    /// load problem (a soft limit must never stop runs).
+    fn validate(&self, p: &mut Vec<String>) {
+        for kind in crate::limits::Kind::ALL {
+            let Some(l) = self.of(kind) else { continue };
+            let at = format!("limits.{}", kind.key());
+            if l.hard.is_some() {
+                p.push(format!("{at}.hard: the hard limit is {}; `limits:` holds soft limits only", kind.hard_keys()));
+            }
+            match &l.soft {
+                None => p.push(format!("{at} needs `soft`")),
+                Some(v) => {
+                    if let Err(e) = kind.parse(v) {
+                        p.push(format!("{at}.soft {e}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// "When <kind of finding>, then <what to do>". Given to the agent verbatim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -901,5 +964,22 @@ inputs: [{ name: a }, { name: a }]
         let spec: AutomationSpec =
             yaml::from_str("name: x\ntrigger: { type: event, source: { type: command, command: [a], interval_secs: 5 } }").expect("parses");
         assert!(spec.validate().iter().any(|p| p.contains("interval_secs")));
+    }
+
+    #[test]
+    fn soft_limits_load_and_say_where_hard_ones_are() {
+        let spec: AutomationSpec =
+            crate::yaml::from_str("name: x\nlimits:\n  cost: { soft: 1.5 }\n  time: { soft: 20m }\n").expect("parses");
+        assert!(spec.validate().is_empty(), "{:?}", spec.validate());
+        assert_eq!(spec.soft_limit(crate::limits::Kind::Cost), Some(150));
+        assert_eq!(spec.soft_limit(crate::limits::Kind::Time), Some(1200));
+        let none: AutomationSpec = crate::yaml::from_str("name: x\n").expect("parses");
+        assert_eq!(none.soft_limit(crate::limits::Kind::Cost), None);
+        let bad: AutomationSpec = crate::yaml::from_str("name: x\nlimits:\n  cost: { soft: 0, hard: 3 }\n  time: {}\n").expect("parses");
+        let p = bad.validate();
+        assert!(p.iter().any(|m| m.starts_with("limits.cost.hard") && m.contains("executor.max_budget_usd")), "{p:?}");
+        assert!(p.iter().any(|m| m == "limits.cost.soft must be above 0"), "{p:?}");
+        assert!(p.iter().any(|m| m == "limits.time needs `soft`"), "{p:?}");
+        assert!(crate::yaml::from_str::<AutomationSpec>("name: x\nlimits: { memory: { soft: 1 } }\n").is_err());
     }
 }

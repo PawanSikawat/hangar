@@ -48,6 +48,7 @@ pub mod kindex;
 pub mod klinks;
 pub mod knowledge;
 pub mod kremote;
+pub mod limits;
 pub mod modelcheck;
 pub mod modeltrial;
 pub mod notify;

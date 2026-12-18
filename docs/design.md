@@ -36,6 +36,8 @@ At 1100 px and below, the sidebar becomes icons and a split page shows one pane 
 
 `components.js` has one function per component (`row`, `card`, `tbl`, `stats`, `tabs`, `dhead`, `head`, `kv`, `grid`, `btn`, `ibtn`, `input`, `select`, `pill`, `chip`, `tag`, `alert`, `empty`, skeletons, `code`, `menu`), plus Hangar's vocabulary chips (`pri`, `own`, `itemStatus`, `runPill`, `closurePill`, `checkRing`). Every argument is escaped unless it is markup from `html\`…\``; never build markup by concatenating strings with data in them. Page-level CSS goes in `views.css`, using tokens only.
 
+**Limits** (`ui/limits.js`): each soft limit beside its hard one, with how many of the last measured runs passed it; a run over one says so on its page, against today's limit.
+
 **A change to a definition file is shown before it is written.** Raising a limit, a one-click grant, a suggested setting, Tighten… (`ui/scope.js`: every tick asks for a new preview, so the diff is always for what is ticked) and Fix… on a broken definition all open a dialog with the exact line diff (`diff`). Apply sends the hash the owner saw, so a file changed since is refused, not overwritten. Fix… (`ui/fix.js`) also shows:
 - the lines an AI tool would be sent, before it is asked;
 - the tool's own explanation, labelled as not checked;

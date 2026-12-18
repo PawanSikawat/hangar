@@ -91,6 +91,11 @@ fn each_change_in_words_with_text_cut() {
     );
     assert_eq!(w("definition.tightened", json!({ "from": "auto", "kept": [] })), "Default auto → never; kept: none");
     assert_eq!(w("definition.tightened", json!({})), "Default ? → never; kept: none");
+    assert_eq!(w("definition.tuned", json!({ "facet": "limits.cost.soft", "from": "150", "to": "200" })), "Soft cost limit: $1.50 → $2.00");
+    assert_eq!(
+        w("definition.untuned", json!({ "facet": "limits.time.soft", "from": "1200", "to": "1500" })),
+        "Soft time limit undone: 20 min → 25 min"
+    );
     assert_eq!(
         w("definition.limit_raised", json!({ "field": "timeout_secs", "from": "7200", "to": "14400" })),
         "Timeout raised: 7200 → 14400"

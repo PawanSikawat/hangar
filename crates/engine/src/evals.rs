@@ -103,7 +103,8 @@ fn hash_without_analyse(h: &mut impl sha2::Digest, path: &Path, per_entry: bool)
             inside = None;
         }
         let starts = if per_entry { indent(line) > 0 } else { indent(line) == 0 };
-        if starts && line.trim_start().starts_with("analyse:") {
+        // `limits:` (#25) only moves a warning: nothing a run does changes.
+        if starts && (line.trim_start().starts_with("analyse:") || (!per_entry && line.starts_with("limits:"))) {
             inside = Some(indent(line));
             continue;
         }

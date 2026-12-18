@@ -32,6 +32,9 @@ capabilities:
   network: [downloads.example.org, registry.example.org]
 permissions: { default: never, list-reply: approve, github-comment: never }
 budget: { monthly_usd: 150 }           # USD this automation may spend per month
+limits:                                # past a soft limit a run is only marked; it stops at max_budget_usd and timeout_secs
+  cost: { soft: 1.50 }
+  time: { soft: 20m }
 on_finding:
   - { when: a required check fails, then: "draft a request for changes, for approval, with the failing output, and a required item" }
   - { when: a missing licence header, then: a recommended item for Claude to open a follow-up PR }

@@ -110,6 +110,9 @@ lifecycle:                             # what one case is and when it is done (o
 
 remind_before_hours: 6                 # a reported deadline gets a reminder this long before (default 6)
 budget: { monthly_usd: 15 }            # USD this automation may spend per calendar month (the home's cap applies too)
+limits:                                # soft limits: past one a run is only marked (see "Soft limits")
+  cost: { soft: 1.50 }                 # USD per run (Claude Code reports cost; other tools do not)
+  time: { soft: 20m }                  # 90s, 20m, 1h30m or seconds; wall-clock, from start to finish
 shadow: 5                              # new: `auto` drafts wait for you until 5 runs' drafts were approved as written
 evals: manual                          # manual (default) | on_change: `hangar serve` runs its evals after each change
 
@@ -262,6 +265,14 @@ A run already going finishes. Verify safety and approved deliveries are counted 
 - **Codex** reports tokens only when it is done, and **Antigravity** reports nothing. Their runs are bounded by `timeout_secs`, and the ledger shows their tokens or "cost unknown". Their spend never moves a USD cap. The automation page says how its tool is limited.
 
 The cost comes from the tool's own final report, also for a run that failed or stopped at its budget. A call cut off before its report (Hangar stopped, say) counts at what it reserved, its own per-run cap, until it is settled. A cap is checked and the call reserved in one step, so two calls starting together cannot both pass a cap that only one fits.
+
+### Soft limits: a warning before the hard limit
+
+A run stops at its **hard** limits: `executor.max_budget_usd` (and the home's `budget.per_run_usd`) for cost on Claude Code, and `timeout_secs` for time. `limits:` adds a **soft** limit for each: past it a run goes on and is only marked, on its page ("over its soft cost limit: $1.80, against today's $1.50").
+
+- **Passed again and again:** when a soft limit is passed in at least 3 of the automation's last 10 measured runs, on at least 3 different days, Health warns, the automation's Limits card says so, and you are notified once (again only after it cleared). A measured run succeeded, was not stopped by a limit, is not an eval, a twin, a re-run or a run with a note, showed no signs of prompt injection, is not on a flagged case, and ran on the automation's current AI tool. For cost, it reported one: Codex and Antigravity report no dollar cost, so on them only `time` applies (Health says so).
+- **A new soft limit:** Hangar may suggest one: the highest of the runs over it, rounded up (so the warning does not come straight back) (to $0.10, or a minute), at most 1.5× today's and below 90% of the hard limit. Change writes only `limits.<cost|time>.soft`, with the file as you saw it, and checks the hard limit again; Keep as is means that value is not suggested again; Undo puts the old one back. It never changes a hard limit. When no value fits, only the warning shows: check a cheaper model, or raise the hard limit yourself. `analyse: { skip: [limits.cost.soft] }` stops the suggestion, never the warning.
+- **What is checked when it loads:** a value that does not parse or is not above 0, or a `hard:` key (the hard limits are the keys above). A soft limit at or above its hard one is a health warning, never a load problem: a soft limit never stops runs. `limits:` never marks evals as changed.
 
 ### A run stopped by its own limit
 

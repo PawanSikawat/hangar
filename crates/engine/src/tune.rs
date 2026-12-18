@@ -25,6 +25,7 @@ use chrono::{DateTime, Duration, Local, Utc};
 use hangar_core::analyse::{EXECUTOR_MODEL, LIFECYCLE_STALE, TRIGGER_SCHEDULE};
 use hangar_core::enums::RunStatus;
 use hangar_core::layout;
+use hangar_core::limits::Kind;
 use hangar_core::model::new_id;
 use hangar_core::spec::automation::{AutomationSpec, ExecutorSpec, LifecycleSpec, TriggerSpec};
 use hangar_core::tag_edit::{line_diff, set_entry_key};
@@ -187,8 +188,12 @@ fn rewrite_facet(s: &Suggestion, text: &str, from: &str, to: &str, rel: &str) ->
         rewrite_stale(text, from, to, rel)
     } else if facet == EXECUTOR_MODEL.id {
         rewrite_model(text, from, to, rel)
-    } else {
+    } else if let Some(kind) = Kind::of_facet(facet) {
+        crate::limits::rewrite(kind, text, from, to, rel)
+    } else if facet == TRIGGER_SCHEDULE.id {
         rewrite(text, from, to, rel)
+    } else {
+        Err(EngineError::Invalid(format!("Hangar does not change `{facet}`")))
     }
 }
 
@@ -203,8 +208,12 @@ fn value_in(s: &Suggestion, text: &str) -> Option<String> {
         stale_in(text).map(|d| d.to_string())
     } else if facet == EXECUTOR_MODEL.id {
         model_in(text)
-    } else {
+    } else if let Some(kind) = Kind::of_facet(facet) {
+        crate::limits::value_in(kind, text)
+    } else if facet == TRIGGER_SCHEDULE.id {
         cron_in(text)
+    } else {
+        None
     }
 }
 
@@ -218,8 +227,12 @@ fn words(facet: &str, value: &str) -> String {
         format!("after {value} days")
     } else if facet == EXECUTOR_MODEL.id {
         value.to_string()
-    } else {
+    } else if let Some(kind) = Kind::of_facet(facet) {
+        crate::limits::words(kind, value)
+    } else if facet == TRIGGER_SCHEDULE.id {
         core::describe_cron(value)
+    } else {
+        value.to_string()
     }
 }
 
@@ -263,6 +276,7 @@ impl Engine {
                 Ok(s) => made += s.len(),
                 Err(e) => tracing::warn!("could not judge {id}'s grants: {e}"),
             }
+            self.check_limits(&id).await;
         }
         made + self.check_contracts().await
     }
@@ -549,6 +563,9 @@ impl Engine {
         if crate::cap_tune::connector_of(s).is_some() {
             return self.grant_no_longer(s).await;
         }
+        if let Some(kind) = Kind::of_facet(&s.facet) {
+            return self.limit_no_longer(s, kind).await;
+        }
         let reg = self.registry();
         let Some(a) = reg.automations.get(&s.automation_id) else { return Some("the automation is gone".into()) };
         if s.facet == EXECUTOR_MODEL.id {
@@ -596,6 +613,9 @@ impl Engine {
                 }
             };
         }
+        if s.facet != TRIGGER_SCHEDULE.id {
+            return Some(format!("Hangar no longer suggests `{}`", s.facet));
+        }
         let TriggerSpec::Schedule { cron, .. } = &a.spec.trigger else { return Some("it no longer runs on a schedule".into()) };
         if *cron != s.from {
             return Some(format!("its schedule is '{cron}' now"));
@@ -624,6 +644,10 @@ impl Engine {
         if hash != Some(sha(&original).as_str()) {
             return Err(EngineError::Conflict(format!("{rel} changed since this was shown: look at the change again")));
         }
+        // A soft limit stays below the hard one, checked again now (#25).
+        if let Some(kind) = Kind::of_facet(&s.facet) {
+            self.limit_apply_check(&s, kind)?;
+        }
         if !self.inner.store.transition_suggestion(id, SuggestionStatus::Pending, SuggestionStatus::Applying, None).await? {
             return Err(EngineError::Conflict("this suggestion was just decided".into()));
         }
@@ -636,6 +660,8 @@ impl Engine {
             "this reminder"
         } else if facet == EXECUTOR_MODEL.id {
             "this model"
+        } else if Kind::of_facet(&facet).is_some() {
+            "this soft limit"
         } else {
             "this schedule"
         };
@@ -685,6 +711,8 @@ impl Engine {
             "the old reminder"
         } else if s.facet == EXECUTOR_MODEL.id {
             "the old model"
+        } else if Kind::of_facet(&s.facet).is_some() {
+            "the old soft limit"
         } else {
             "the old schedule"
         };

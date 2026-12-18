@@ -564,3 +564,53 @@ async fn a_change_that_waited_for_a_check_runs_its_evals_after() {
     assert_eq!(sets.len(), 1, "run once the check ended");
     finished(&e, &sets[0].id).await;
 }
+
+#[tokio::test]
+async fn eval_runs_never_count_toward_a_soft_limit() {
+    let h = harness(|r| {
+        write(r, "automations/vote/automation.yaml", &format!("{VOTE}executor: {{ type: claude }}\nlimits:\n  cost: {{ soft: 0.10 }}\n"))
+    });
+    let e = &h.engine;
+    for days in 1..=4 {
+        let start = chrono::Utc::now() - chrono::Duration::days(days);
+        let mut r = settle_free_run(start);
+        r.eval = Some("set".into());
+        e.store().save_run(r).await.expect("run");
+    }
+    e.check_limits("vote").await;
+    assert!(sent(&h.notes).is_empty(), "{:?}", sent(&h.notes));
+    assert!(e.store().suggestions(Some("vote"), &[]).await.expect("suggestions").is_empty());
+    let report = e.automation_health("vote").await;
+    let c = report.checks.iter().find(|c| c.id == "limits:cost").expect("check");
+    assert_eq!((c.status, c.detail.as_str()), (CheckStatus::Pass, "0 of its last 0 measured runs over $0.10"));
+}
+
+/// A finished, costly run of the vote automation.
+fn settle_free_run(start: chrono::DateTime<chrono::Utc>) -> hangar_core::model::Run {
+    hangar_core::model::Run {
+        id: hangar_core::model::new_id(),
+        automation_id: "vote".into(),
+        case_id: None,
+        trigger: TriggerKind::Manual,
+        title: "Vote".into(),
+        status: RunStatus::Succeeded,
+        closure: Closure::Closed,
+        summary: None,
+        error: None,
+        inputs: json!({}),
+        event: None,
+        findings: vec![],
+        cost_usd: Some(2.0),
+        agent: Some(Agent::Claude),
+        model: None,
+        tokens: None,
+        steps: vec![],
+        deadline: None,
+        context: Default::default(),
+        created_at: start,
+        started_at: Some(start),
+        finished_at: Some(start + chrono::Duration::minutes(5)),
+        eval: None,
+        stop: None,
+    }
+}

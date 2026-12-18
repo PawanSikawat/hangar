@@ -990,6 +990,7 @@ impl Engine {
             }
         }
         self.after_run_grants(&run).await;
+        self.after_run_limits(&run).await;
         self.inner.bus.publish("item", None);
         // A scheduled run is new evidence about its schedule (#14 slice 5).
         if run.trigger == TriggerKind::Schedule && !run.is_eval() {

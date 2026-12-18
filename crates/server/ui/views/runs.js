@@ -12,6 +12,7 @@ import { setCrumbs } from "../shell.js";
 import { fmtDuration, usd } from "../utils.js";
 import { md } from "../md.js";
 import { applyGrant } from "../grants.js";
+import { overSoftAlert } from "../limits.js";
 
 const FILTERS = [
   ["All", "all", ""],
@@ -251,6 +252,7 @@ function renderRun(el, r, { back, keepTranscript = null }) {
     ${r.trip ? tripCard(r) : ""}
     <div id="deadline-slot"></div>
     <div id="ov-slot"></div>
+    ${overSoftAlert(r)}
     ${r.stop ? stopAlert(r) : r.error ? alert(r.status === "blocked" ? "Blocked before it started." : "The run failed.", ticks(r.error), r.status === "blocked" ? "warn" : "bad") : ""}
     ${r.summary ? card({ icon: "info", title: "Summary", body: html`<div class="md">${md(r.summary)}</div>` }) : active ? card({ title: "Summary", body: html`<div class="empty-line">Running… the transcript below updates live.</div>` }) : ""}
     ${r.case ? card({ icon: "case", title: "Case", aside: r.case.title, right: html`${r.case.flag ? pill("flagged", "bad") : ""}${pill(r.case.status, r.case.status === "active" ? "info" : "")}${lnk("open the case", `#/cases/${r.case.id}`)}` }) : ""}

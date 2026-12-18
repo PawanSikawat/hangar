@@ -134,6 +134,7 @@ pub fn routes() -> Router<Engine> {
         .route("/automations/{id}/gaps", get(automations::gaps))
         .route("/automations/{id}/grants", get(automations::grant_notes))
         .route("/automations/{id}/scope", get(automations::scope))
+        .route("/automations/{id}/limits", get(automations::limits))
         .route("/automations/{id}/tighten", post(automations::tighten))
         .route("/automations/{id}/steps", get(automations::steps))
         .route("/automations/{id}/steps/propose", post(automations::propose_step))

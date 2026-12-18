@@ -117,6 +117,11 @@ pub async fn grant(State(e): State<Engine>, Path(id): Path<String>, Json(b): Jso
     Ok(Json(json!({ "diff": diff, "file": file, "applied": !b.dry_run })))
 }
 
+/// Its soft limits with their hard ones and recent runs (#25).
+pub async fn limits(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Vec<hangar_engine::limits::LimitState>> {
+    Ok(Json(e.limit_states(&id).await?))
+}
+
 /// The actions it may draft (#23): what its default lets it draft for
 /// unnamed, what its runs used, and whether Tighten… is offered.
 pub async fn scope(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::scope::ScopeView> {

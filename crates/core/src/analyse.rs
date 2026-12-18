@@ -165,8 +165,17 @@ pub const AUTOMATION_STEPS: Facet = Facet {
     metric: "drafts approved as written (re-runs of the step are shown, never judged)",
 };
 
+/// A soft limit for a run's cost or time (#25): higher, one bounded step,
+/// when its runs pass it again and again. It only moves a warning: the run
+/// still stops at its hard limit.
+pub const LIMITS_COST_SOFT: Facet =
+    Facet { id: "limits.cost.soft", kind: "automation", signals: &[], risk: Risk::Low, metric: "measured runs over the soft cost limit" };
+pub const LIMITS_TIME_SOFT: Facet =
+    Facet { id: "limits.time.soft", kind: "automation", signals: &[], risk: Risk::Low, metric: "measured runs over the soft time limit" };
+
 /// Every facet Hangar can evolve today.
-pub const FACETS: &[Facet] = &[GUIDELINE_TEXT, TRIGGER_SCHEDULE, LIFECYCLE_STALE, EXECUTOR_MODEL, AUTOMATION_STEPS];
+pub const FACETS: &[Facet] =
+    &[GUIDELINE_TEXT, TRIGGER_SCHEDULE, LIFECYCLE_STALE, EXECUTOR_MODEL, AUTOMATION_STEPS, LIMITS_COST_SOFT, LIMITS_TIME_SOFT];
 
 /// What an automation (or action) lets Hangar suggest for it (#14 slice 13):
 /// `analyse: { skip: [trigger.schedule], min_signals: 5 }`. Values are read
@@ -202,6 +211,8 @@ pub const AUTOMATION_SKIPPABLE: &[&str] = &[
     "executor.model",
     "capabilities.connectors",
     "knowledge.gaps",
+    "limits.cost.soft",
+    "limits.time.soft",
 ];
 /// What an action may skip (also one rule: `action.contract.links`).
 pub const ACTION_SKIPPABLE: &[&str] = &["action.contract"];

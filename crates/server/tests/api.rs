@@ -1350,3 +1350,31 @@ async fn actions_it_may_draft_and_tighten_through_the_api() {
     assert_eq!(a.send("POST", "/api/automations/vote/tighten", Some(json!({ "nope": 1 }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(a.send("GET", "/api/automations/nope/scope", None).await.0, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn soft_limits_and_a_runs_mark_through_the_api() {
+    let a = app();
+    assert_eq!(a.get("/api/automations/vote/limits").await, json!([]), "no limits: nothing to show");
+    let file = a._home.path().join("automations/vote/automation.yaml");
+    let text = std::fs::read_to_string(&file).expect("read");
+    std::fs::write(&file, format!("{text}executor: {{ type: claude }}\nlimits:\n  time: {{ soft: 1s }}\n  cost: {{ soft: 0.01 }}\n"))
+        .expect("write");
+    a.engine.reload();
+    let v = a.get("/api/automations/vote/limits").await;
+    assert_eq!((v[0]["kind"].as_str(), v[0]["soft"].as_u64(), v[0]["applies"].as_bool()), (Some("cost"), Some(1), Some(true)), "{v}");
+    assert_eq!((v[1]["kind"].as_str(), v[1]["hard"].as_u64()), (Some("time"), Some(7200)), "{v}");
+    assert_eq!(a.send("GET", "/api/automations/nope/limits", None).await.0, StatusCode::NOT_FOUND);
+    // A run over its soft cost limit is marked on its page.
+    a.exec.push_json(json!({ "summary": "s" }));
+    let (_, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
+    let id = run["id"].as_str().expect("id").to_string();
+    let mut d = Value::Null;
+    for _ in 0..300 {
+        d = a.get(&format!("/api/runs/{id}")).await;
+        if d["status"] == "succeeded" && d["active"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(d["over_soft"].is_array(), "{d}");
+}

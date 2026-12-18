@@ -8,7 +8,7 @@ import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys } from "../p
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { copyText } from "../utils.js";
-import { changeSetting, keepSetting, isReminder, isModel, isContract, isGrant, actionOf } from "../suggest.js";
+import { changeSetting, keepSetting, isReminder, isModel, isContract, isGrant, isLimit, actionOf } from "../suggest.js";
 
 /** The action's contract, each rule ticked against the draft's text (Hangar checks it, not the agent). */
 const contractCard = (d) => {
@@ -120,9 +120,9 @@ export async function renderInbox(host, params) {
       { on: x.id === p.id, id: x.id },
     )), ...suggestions.map((x) => row(
       runRing("queued"),
-      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">${isGrant(x) ? `Lower ${x.to_words.split(":")[0]} for ${x.name}` : isContract(x) ? `Tighten ${x.name}: ${x.to_words}` : isReminder(x) ? `Remind later about ${x.name} cases` : isModel(x) ? `Use ${x.to} for ${x.name}` : `Run ${x.automation_id} less often`}</a>`,
+      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">${isLimit(x) ? `Raise ${x.name}'s soft ${x.facet.split(".")[1]} limit` : isGrant(x) ? `Lower ${x.to_words.split(":")[0]} for ${x.name}` : isContract(x) ? `Tighten ${x.name}: ${x.to_words}` : isReminder(x) ? `Remind later about ${x.name} cases` : isModel(x) ? `Use ${x.to} for ${x.name}` : `Run ${x.automation_id} less often`}</a>`,
       ago(x.created_at),
-      meta([html`<span class="info">${isContract(x) ? "tighter contract" : isGrant(x) ? "narrower grant" : "suggested setting"}</span>`, isGrant(x) ? `its last ${x.runs} runs used ${x.to} at most` : isContract(x) ? (x.runs ? `would have caught ${x.runs} of your refusals` : `from ${x.days} drafts it kept`) : isReminder(x) ? `from your Too early on ${x.days} cases` : isModel(x) ? `from ${x.runs} of its evals` : `from ${x.runs} of its runs`]),
+      meta([html`<span class="info">${isContract(x) ? "tighter contract" : isGrant(x) ? "narrower grant" : "suggested setting"}</span>`, isLimit(x) ? `${x.runs} measured runs over it` : isGrant(x) ? `its last ${x.runs} runs used ${x.to} at most` : isContract(x) ? (x.runs ? `would have caught ${x.runs} of your refusals` : `from ${x.days} drafts it kept`) : isReminder(x) ? `from your Too early on ${x.days} cases` : isModel(x) ? `from ${x.runs} of its evals` : `from ${x.runs} of its runs`]),
       { on: x.id === p.id, id: x.id },
     )), ...drafts.map((d) => row(
       runRing(RING[d.status] || "cancelled"),
@@ -210,6 +210,34 @@ export async function renderInbox(host, params) {
     detail.querySelector("[data-preject]").onclick = () => rejectProposal(x);
     detail.querySelector("[data-snooze]").onclick = () => snooze(x);
     detail.querySelector("[data-pedit]")?.addEventListener("click", () => { renderProposal(x, { editing: true }); detail.querySelector('input[name="rule"]')?.focus(); });
+  }
+
+  /** A new soft limit (#25), from runs that keep passing the current one. */
+  function renderLimit(x) {
+    shown = x;
+    const kind = x.facet.split(".")[1];
+    const title = `Raise ${x.name}'s soft ${kind} limit`;
+    setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, title]);
+    const pending = x.status === "pending";
+    const runs = x.evidence_runs || [];
+    detail.innerHTML = v(html`
+      ${dhead(html`${pill(pending ? "suggested setting" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : "")}<span class="muted">from its own runs · low risk</span>`,
+        pending ? html`${btn("Keep as is", { icon: "x", data: { keep: "1" }, kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", data: { change: "1" }, kbd: "a" })}` : "",
+        { href: hashFor("#/inbox", p.query), label: "Inbox" })}
+      ${head(title, [lnk(x.automation_id, `#/automations/${x.automation_id}`), `${x.runs} measured runs over it`, html`suggested ${ago(x.created_at, " ago")}`])}
+      ${x.status === "applied" ? alert(`Changed: its soft ${kind} limit is now ${x.to_words}.`, html`Undo it from ${lnk("the automation's Limits card", `#/automations/${x.automation_id}`)} while the file still says ${x.to_words}.`, "ok") : ""}
+      ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
+      ${x.status === "dismissed" ? alert("Kept as is.", `Hangar will not suggest ${x.to_words} for ${x.name} again.`) : ""}
+      ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${x.file}</span>`,
+        body: html`<div class="pad"><div class="mono ev-diff"><div class="del">− ${kind}: { soft: ${x.from_words} }</div><div class="add">+ ${kind}: { soft: ${x.to_words} }</div></div></div>`,
+        note: html`Only <span class="mono">soft</span> inside <span class="mono">limits.${kind}</span> changes, when you click Change: the highest of the runs over it, at most 1.5× today's, and below the hard limit, which never changes.` })}
+      ${alert("Why:", `Its soft ${kind} limit, ${x.from_words}, was passed in ${x.runs} of its last measured runs, on ${x.days} different days. Runs on another tool, evals, re-runs, runs a limit stopped and runs that showed signs of prompt injection never count.`)}
+      ${alert("Expected:", `Its runs warn past ${x.to_words} instead of ${x.from_words}. They still stop at their hard limit. If its runs keep growing, the warning comes back.`, "warn")}
+      ${card({ icon: "runs", title: "Runs over it", tag: runs.length,
+        body: runs.length ? tbl(["Run", "Cost", "Started"], runs.map((r) => [lnk(r.title, `#/runs/${r.id}`), r.cost_usd == null ? "—" : `$${r.cost_usd.toFixed(2)}`, ago(r.created_at, " ago")])) : html`<div class="empty-line">Those runs are no longer kept.</div>` })}`);
+    if (!pending) return;
+    detail.querySelector("[data-change]").onclick = async () => { if (await changeSetting(x)) next(x.id); };
+    detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };
   }
 
   /** A suggested setting (#14 slice 6): a later case reminder, from the owner's own Too early clicks. */
@@ -337,6 +365,7 @@ export async function renderInbox(host, params) {
     if (isGrant(x)) return renderGrant(x);
     if (isReminder(x)) return renderReminder(x);
     if (isModel(x)) return renderModel(x);
+    if (isLimit(x)) return renderLimit(x);
     shown = x;
     setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, `Run ${x.automation_id} less often`]);
     const pending = x.status === "pending";
