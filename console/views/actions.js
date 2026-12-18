@@ -1,4 +1,4 @@
-import { view, layout, top, html, head, card, tbl, empty, pill, lnk, btn } from "../mock.js";
+import { view, layout, top, html, head, card, tbl, empty, pill, lnk, btn, alert, dialog, dialogActions, diff } from "../mock.js";
 
 const ACTIONS = [
   { id: "dev-list-reply", name: "Reply on the dev list", desc: "A reply in the thread through Gmail; Send waits a minute so you can undo.", kind: "agent", cmd: null, delivery: "Claude Code sends it through Gmail with mcp__claude_ai_Gmail__reply, or a draft with mcp__claude_ai_Gmail__create_draft; 60 s to undo", pol: { "release-vote": "approve", "lumen-discuss": "approve" }, contract: ["recipients only dev@lumen.example.org", "links only to github.com, example.org, *.example.org", "at most 4000 characters", "never contains “(binding)”"] },
@@ -28,8 +28,14 @@ function learningCard(mode) {
       [pill("applied", "ok"), html`Team note: links only to github.com<div class="sub2">since: 6 drafts, 1 refused by this rule · applied 5d ago</div>`, btn("Undo", { cls: "sm", icon: "refresh" })],
       [pill("kept as is"), html`Team note: only for team-note<div class="sub2">kept as is 2w ago: not suggested again until its evidence or contract changes</div>`, ""],
     ],
+    stop: [
+      [pill("kept as is"), html`Team note: no longer than 1,200 characters<div class="sub2">kept as is 1d ago</div>`, ""],
+      [pill("undone"), html`Team note: links only to github.com<div class="sub2">applied 6d ago, undone 3d ago</div>`, ""],
+      [pill("kept as is"), html`Team note: only for team-note<div class="sub2">kept as is 2w ago</div>`, ""],
+    ],
   }[mode];
-  return card({ icon: "sparkle", title: "Learning", aside: "tighter contracts, from your decisions", body: tbl(["Status", "Contract", ""], rows),
+  const offer = mode === "stop" ? html`<div class="pad">${alert("You turned down the last three contract suggestions for Team note.", "Hangar can stop suggesting contract rules for this action. Other actions, and everything else, are not affected.", "info", html`${btn("Keep suggesting", { cls: "sm" })}${btn("Stop suggesting here…", { cls: "sm", kind: "primary", icon: "x" })}`)}</div>` : "";
+  return card({ icon: "sparkle", title: "Learning", aside: "tighter contracts, from your decisions", body: html`${offer}${tbl(["Status", "Contract", ""], rows)}`,
     note: html`When you reject or edit out what a contract rule would have refused, in at least two runs, and the rule passes every draft the action kept in 90 days (sent on their own too), Hangar suggests it. It only ever tightens, and only one key inside <span class="mono">contract:</span> changes, when you click Change.` });
 }
 
@@ -39,6 +45,8 @@ view("actions", {
     default: { label: "Actions", covers: ["GET /actions", "policies", "contracts"], render: () => page() },
     empty: { label: "Empty", render: () => page([]) },
     learning: { label: "A tighter contract suggested", covers: ["action.contract.* suggestions", "Change, Keep as is"], render: () => page(ACTIONS, "pending") },
+    "learning-stop": { label: "Three contract suggestions turned down: Stop suggesting here", covers: ["action.contract family, per action", "kept as is and undone count; applied breaks it"], render: () => page(ACTIONS, "stop") },
+    "learning-stop-confirm": { label: "Stop suggesting contract rules: the exact change first", covers: ["<action>: analyse: skip in actions.yaml"], render: () => { page(ACTIONS, "stop"); dialog("Stop suggesting contract rules for Team note?", html`<div>Hangar adds one line to <span class="mono">team-note</span> in <span class="mono">actions.yaml</span>:</div>${diff([["@", "team-note:"], ["+", "  analyse: { skip: [action.contract] }"]])}<div class="muted">A rule already applied keeps its Undo. Undo removes exactly this line.</div>`, dialogActions("Stop suggesting", { icon: "x" }), { icon: "sparkle" }); } },
     "learning-applied": { label: "A tighter contract, applied and measured", covers: ["drafts since, refused by the rule", "Undo"], render: () => page(ACTIONS, "applied") },
   },
 });

@@ -104,24 +104,24 @@ function learningCard(mode = "history") {
   }[mode];
   const rows = mode === "new" ? [] : [
     [pill("pending", "info"), html`${lnk("Name the checks you ran in one line before the vote, then the vote itself.", "#")}`, "1h", ""],
-    ...(mode === "paused" ? [
+    ...(mode === "paused" || mode === "stop" ? [
       [pill("rejected"), html`Keep votes under five lines.<div class="sub2">“Some RCs need the full list”</div>`, "3d", ""],
       [pill("rejected"), html`Leave out the platform line.<div class="sub2">“The RM asks for it”</div>`, "5d", ""],
     ] : [
       [pill(auto ? "applied by Hangar" : "accepted", "ok"), html`Say (non-binding) after the +1.<div class="sub2">${auto ? html`after its 3 evals passed: fixes 1, breaks none · ` : ""}${pill(accepted[0], accepted[1])} ${accepted[2]}</div>`, auto ? "2h" : "6d", btn("Revert", { cls: "sm", icon: "refresh", kind: mode === "worse" ? "primary" : "" })],
       [pill("rejected"), html`Keep votes under five lines.<div class="sub2">“Some RCs need the full list”</div>`, "9d", ""],
     ]),
-  ].filter((r) => !((mode === "paused" || mode === "measuring" || mode === "worse") && r[0] && String(r[0]).includes("pending")));
+  ].filter((r) => !((mode === "paused" || mode === "stop" || mode === "measuring" || mode === "worse") && r[0] && String(r[0]).includes("pending")));
   return card({
     icon: "sparkle", title: "Learning", aside: "from your decisions on its drafts",
-    right: mode === "paused" ? btn("Propose again", { cls: "sm", icon: "refresh" }) : "",
-    body: html`${mode === "worse" ? html`<div class="pad">${alert("A learned rule made drafts worse.", "Since you accepted “Say (non-binding) after the +1.”, you approved 1 of 5 drafts as written, down from 4 of 5. Nothing was changed: Revert removes that line.", "warn")}</div>` : ""}${grid(2, [
+    right: mode === "paused" || mode === "stop" ? btn("Propose again", { cls: "sm", icon: "refresh" }) : "",
+    body: html`${mode === "stop" ? html`<div class="pad">${alert("You rejected the last two proposals here.", html`Your reasons: “Some RCs need the full list” · “The RM asks for it”. Hangar can stop proposing rules for this automation; schedules, reminders and other suggestions are not affected.`, "info", html`${btn("Keep suggesting", { cls: "sm" })}${btn("Stop proposing here…", { cls: "sm", kind: "primary", icon: "x" })}`)}</div>` : ""}${mode === "worse" ? html`<div class="pad">${alert("A learned rule made drafts worse.", "Since you accepted “Say (non-binding) after the +1.”, you approved 1 of 5 drafts as written, down from 4 of 5. Nothing was changed: Revert removes that line.", "warn")}</div>` : ""}${grid(2, [
       kv("Approved as written", mode === "new" ? html`<span class="muted">needs 10 decisions</span>` : "7 of 12", mode === "new" ? "4 so far, in 30 days" : "58% in 30 days"),
       kv("Unused evidence", mode === "new" ? "2 of 3" : "1", mode === "new" ? "a proposal after 3 edits or rejections" : "edits and rejections not yet learned from"),
     ])}
     ${rows.length ? tbl(["Status", "Rule", ["When", "nw"], ""], rows) : html`<div class="empty-line">No proposals yet.</div>`}`,
     note: auto ? html`<span class="mono">analyse: { auto: low }</span>: Hangar checks each rule it proposes with this automation's evals and applies it only when every eval passes with it and none is flaky. Revert removes exactly that line, and Hangar then applies nothing itself here for 30 days.`
-      : mode === "paused" ? "You rejected the last two proposals, so Hangar waits until you ask again." : html`Hangar proposes at most one rule a day. Accepted rules go into this automation's own <span class="mono">guidelines/learned.md</span>, one line each; Revert removes exactly that line.`,
+      : mode === "paused" ? "You rejected the last two proposals, so Hangar waits until you ask again." : mode === "stop" ? html`Stop writes <span class="mono">analyse: { skip: [guideline.text, automation.steps] }</span> to its automation.yaml, after showing the change; Undo removes exactly those words. Keep suggesting asks again only after two more rejections.` : html`Hangar proposes at most one rule a day. Accepted rules go into this automation's own <span class="mono">guidelines/learned.md</span>, one line each; Revert removes exactly that line.`,
   });
 }
 
@@ -292,8 +292,10 @@ function digestDetail(opts = {}) {
       ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["blocked", "Weekly PR digest · 15 Dec", "schedule", "open", "3h"], ["cancelled", "Weekly PR digest · 8 Dec", "schedule", "closed", "1w"]]) })}
       ${opts.trial ? trialCard(opts.trial) : ""}
       ${opts.skip ? card({ icon: "sparkle", title: "Learning", aside: "what Hangar may suggest", id: "skip-card",
-        body: html`<div class="pad">Hangar does not suggest <b>a slower schedule</b> for this automation (<span class="mono">analyse: skip</span>). Everything else it may still suggest, each waiting for you.</div>`,
-        note: html`Set in <span class="mono">automations/pr-digest/automation.yaml</span>: <span class="mono">analyse: { skip: [trigger.schedule] }</span>. A suggestion already applied keeps its Undo.` }) : ""}
+        body: opts.skip === "hangar"
+          ? html`<div class="pad">Hangar does not propose <b>rules</b> for this automation (<span class="mono">analyse: skip</span>): you stopped it after rejecting two proposals, 2h ago. ${btn("Undo", { cls: "sm", icon: "refresh" })}</div>`
+          : html`<div class="pad">Hangar does not suggest <b>a slower schedule</b> for this automation (<span class="mono">analyse: skip</span>). Everything else it may still suggest, each waiting for you.</div>`,
+        note: opts.skip === "hangar" ? html`Written by Hangar: <span class="mono">analyse: { skip: [guideline.text, automation.steps] }</span>. Undo removes exactly those words, and is refused if you changed the list since.` : html`Set in <span class="mono">automations/pr-digest/automation.yaml</span>: <span class="mono">analyse: { skip: [trigger.schedule] }</span>. A suggestion already applied keeps its Undo.` }) : ""}
     </div><div class="stack">
       ${card({ icon: "book", title: "Skills", tag: 1, body: html`<div class="links">${docRow("Summarize a thread", false, "Summarize a mailing-list or GitHub thread: positions, open questions, who decides.")}</div>` })}
       ${card({ icon: "plug", title: "Connectors", tag: 1, body: html`<div class="links"><div class="link-row"><b>GitHub</b>${pill("read")}<div class="tools">${chip("Bash(gh search prs *)", "mono")}</div></div></div>` })}
@@ -492,6 +494,8 @@ view("automations", {
     shadow: { label: "Shadow mode: auto drafts wait for you", sel: true, covers: ["shadow: 5", "2 of 5 confirmed runs", "pill in the header"], render: () => page("release-vote", { shadow: true }) },
     learning: { label: "Learning: what it learned from your decisions", sel: true, tall: true, covers: ["GET /automations/:id/learning", "approved-as-written rate with its count", "proposal history", "Revert (POST /proposals/:id/revert)"], render: () => page("release-vote") },
     "learning-paused": { label: "Learning paused after two rejected proposals", sel: true, tall: true, covers: ["Propose again (POST /automations/:id/learn)"], render: () => page("release-vote", { learning: "paused" }) },
+    "learning-stop": { label: "Two rejected in a row: Stop proposing here, or keep suggesting", sel: true, tall: true, covers: ["the pause's own count (2)", "your reasons as text", "no model"], render: () => page("release-vote", { learning: "stop" }) },
+    "learning-stop-confirm": { label: "Stop proposing: the exact change first", sel: true, tall: true, covers: ["POST /automations/:id/skip {dry_run}", "one list, two words", "hash, compare-and-set, audited"], render: () => { page("release-vote", { learning: "stop" }); dialog("Stop proposing rules for Lumen release vote?", html`<div>Hangar adds one line to <span class="mono">automations/release-vote/automation.yaml</span>:</div>${diff([["+", "analyse: { skip: [guideline.text, automation.steps] }"]])}<div class="muted">Its evidence is still recorded, and a rule already accepted keeps its Revert. Undo removes exactly these words.</div>`, dialogActions("Stop proposing", { icon: "x" }), { icon: "sparkle" }); } },
     "learning-measuring": { label: "Learning: a rule is being measured", sel: true, tall: true, covers: ["decisions on drafts written since it was accepted", "no new rule while one is measured"], render: () => page("release-vote", { learning: "measuring" }) },
     "learning-worse": { label: "Learning: a rule made drafts worse", sel: true, tall: true, covers: ["by a clear margin over 5 decisions", "notified once", "Revert suggested, nothing changed"], render: () => page("release-vote", { learning: "worse" }) },
     "learning-auto": { label: "Learning: a rule Hangar applied after its evals passed", sel: true, tall: true, covers: ["analyse: { auto: low }", "applied by Hangar", "measured like any rule", "Revert"], render: () => { page("release-vote", { learning: "auto" }); toasts([["Hangar applied a learned rule to release-vote after its 3 evals passed. Revert it from the Learning card.", "ok"]]); } },
@@ -505,6 +509,7 @@ view("automations", {
     "gaps-checked": { label: "Knowledge gaps after Check again", sel: true, tall: true, covers: ["POST /automations/:id/gaps/check", "answered now", "untrusted only", "can't check", "missed again"], render: () => page("release-vote", { gaps: "checked" }) },
     "gaps-none": { label: "Knowledge gaps: none yet", sel: true, tall: true, covers: ["the empty line"], render: () => page("release-vote", { gaps: "none" }) },
     "gaps-conflict": { label: "Dismiss refused: it missed again", sel: true, tall: true, covers: ["compare-and-set on the case count"], render: () => { page("release-vote", { gaps: "gaps" }); gapsConflict(); } },
+    "analyse-skip-undo": { label: "A skip Hangar wrote, with Undo", sel: true, covers: ["skip_offers applied", "Undo: compare-and-set on the words"], render: () => page("pr-digest", { skip: "hangar" }) },
     "analyse-skip": { label: "A facet you told Hangar not to suggest", sel: true, tall: true, covers: ["analyse: { skip: [...] }", "the line on the Learning card"], render: () => page("pr-digest", { skip: true }) },
     "steps": { label: "A step you keep re-running, with your notes", sel: true, tall: true, covers: ["your re-runs with focus and a note", "Propose a rule for this step"], render: () => page("release-vote", { steps: "hint" }) },
     "steps-proposed": { label: "A rule for the step, waiting in the Inbox", sel: true, tall: true, covers: ["When doing “…”: …", "learned.md on Accept"], render: () => page("release-vote", { steps: "proposed" }) },

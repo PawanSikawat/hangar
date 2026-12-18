@@ -4,6 +4,7 @@ const LAYOUT = [
   ["hangar.yaml", "these settings"],
   ["profile.yaml", "your named values: addresses, names, handles"],
   ["triage.md", "your rules for triaging items you capture"],
+  ["analyse.md", "your rules for what Hangar proposes"],
   ["connectors.yaml", "services and what each access level grants"],
   ["actions.yaml", "outward actions an approved draft can run"],
   ["automations/<id>/automation.yaml", "an automation (+ runbook, local skills/ and guidelines/)"],
@@ -72,7 +73,34 @@ The owner of a reply to a vote thread is me.</textarea><div class="tune-btns" st
     note: "Your rules go into every triage as yours; the item's own text stays fenced as data. Only your own edit of one item counts as a disagreement: bulk changes, runs and Hangar never do. Nothing is written for you." });
 }
 
-function page({ paused = false, reloaded = false, profile = {}, triage = null } = {}) {
+/** #14 slice 17: what Hangar suggested and what you answered, and your rules for proposals. */
+const ARULES = "Never propose rules about greetings or sign-offs.\nStep rules only about format, never about what to check.";
+function analyseCard(mode = "default") {
+  const rows = [
+    ["Rules from your edits", html`<span class="mono">guideline.text</span>`, "6", "3", "2", "1", ""],
+    ["Rules for a step", html`<span class="mono">automation.steps</span>`, "2", "1", "1", "", ""],
+    ["A slower schedule", html`<span class="mono">trigger.schedule</span>`, "3", "2", "1", "", ""],
+    ["A later reminder", html`<span class="mono">lifecycle.stale_after_days</span>`, "1", "1", "", "", ""],
+    ["A cheaper model", html`<span class="mono">executor.model</span>`, "1", "", "", "", "1"],
+    ["Tighter contracts", html`<span class="mono">action.contract.*</span>`, "5", "1", "3", "1", ""],
+    ["Lower connector levels", html`<span class="mono">capabilities.connectors.*</span>`, "2", "2", "", "", ""],
+  ].map(([what, facet, ...n]) => [html`${what}<div class="sub2">${facet}</div>`, ...n]);
+  const reasons = html`<div class="pad"><b>Your last reasons</b> <span class="muted">(as you wrote them)</span><div class="sub2">“Some RCs need the full list” · “The RM asks for it” · “We do link the mirror”</div></div>`;
+  const rules = mode === "editing"
+    ? html`<div class="pad"><textarea class="area sans" rows="3">${ARULES}
+Never propose a rule that shortens a vote.</textarea><div class="tune-btns" style="margin-top:8px">${btn("Cancel", { cls: "sm" })}${btn("Save…", { cls: "sm", kind: "primary" })}</div></div>`
+    : mode === "none"
+      ? html`<div class="empty-line">No rules yet: proposals follow only each automation's own evidence.${btn("Write rules", { cls: "sm", icon: "edit" })}</div>`
+      : mode === "broken"
+        ? html`<div class="pad">${alert("analyse.md cannot be used.", "It holds a hidden character (U+202E) on line 2. Proposals fail, with this reason, until you remove it.", "bad")}</div>`
+        : html`<div class="pad"><div class="mono" style="white-space:pre-wrap">${ARULES}</div><div class="tune-btns" style="margin-top:8px">${btn("Edit rules", { cls: "sm", icon: "edit" })}</div></div>`;
+  return card({ icon: "sparkle", title: "What Hangar suggests", aside: "and what you answered, last 180 days", id: "analyse-card",
+    body: html`${tbl(["Suggestion", ["Offered", "nw"], ["Taken", "nw"], ["Turned down", "nw"], ["Put back", "nw"], ["Waiting", "nw"]], rows)}${reasons}
+      <div class="pad"><b>Your rules for proposals</b> <span class="muted">· analyse.md · version 7c21</span></div>${rules}`,
+    note: html`Your rules go into every proposal Hangar asks a model for (rules from your edits, rules for a step) as yours. Schedules, reminders, models, contracts and connector levels are worked out from records with no model, so these rules do not change them: turn one off for an automation with <span class="mono">analyse: skip</span>. Counts come from your own clicks only.` });
+}
+
+function page({ paused = false, reloaded = false, profile = {}, triage = null, analyse = null } = {}) {
   top(["App", "Settings"]);
   layout("canvas").detail(html`
     ${head("Settings", [html`<span class="mono">~/Hangar</span>`, "v0.1.0"], "Hangar is local-first: definitions are files in this folder (keep it in a local git repository if you like), and everything it records stays on this machine.")}
@@ -83,6 +111,7 @@ function page({ paused = false, reloaded = false, profile = {}, triage = null } 
     ]) })}
     ${profileCard(profile)}
     ${triageCard(triage || "default")}
+    ${analyseCard(analyse || "default")}
     ${card({ icon: "shield", title: "Sessions", tag: 2, right: btn("Sign out everywhere", { icon: "x", cls: "sm" }), body: tbl(["Browser", ["Opened", "nw"], ["Last used", "nw"], ""], [["Safari", "16 Dec", "now", html`<span class="muted">this one</span>`], ["Chrome", "2 Dec", "3d ago", ""]]), note: html`A browser gets a session from <span class="mono">hangar open</span>; one idle for 30 days ends. Signing out everywhere includes this browser.` })}
     ${card({ icon: "folder", title: "Where things live", body: tbl(["Path", "Holds"], LAYOUT.map(([p, h]) => [html`<span class="mono">${p}</span>`, h])) })}
     ${card({ icon: "terminal", title: "From the terminal", body: html`<div class="pad">${code("hangar open              # this app, signed in (--rotate signs every browser out)\nhangar serve --open      # start Hangar and open it\nhangar check             # validate definitions and run every health check\nhangar run <automation>  # start a run and wait for it\nhangar init              # a starter home with two examples", { lang: "text" })}</div>` })}`);
@@ -105,6 +134,11 @@ view("settings", {
     "triage-edit": { tall: true, label: "Editing your triage rules", covers: ["PUT /triage/rules {text, hash}"], render: () => page({ triage: "editing" }) },
     "triage-confirm": { tall: true, label: "Save: the change first", covers: ["the diff", "atomic, audited"], render: () => { page({ triage: "editing" }); dialog("Save your triage rules?", html`<div>Hangar writes <span class="mono">triage.md</span>; the next triage uses it.</div>${diff([["+", "The owner of a reply to a vote thread is me."]])}`, dialogActions("Save", { icon: "check" }), { icon: "edit" }); } },
     "triage-none": { tall: true, label: "Triage: no rules yet", render: () => page({ triage: "none" }) },
+    analyse: { tall: true, label: "What Hangar suggests: your answers, and your rules for proposals", covers: ["GET /analyse/answers", "by family", "your reasons as text"], render: () => page() },
+    "analyse-edit": { tall: true, label: "Editing your rules for proposals", covers: ["POST /analyse/rules {text, hash, dry_run}"], render: () => page({ analyse: "editing" }) },
+    "analyse-confirm": { tall: true, label: "Save analyse.md: the change first", render: () => { page({ analyse: "editing" }); dialog("Save your rules for proposals?", html`<div>Hangar writes <span class="mono">analyse.md</span>; the next proposal uses it.</div>${diff([["+", "Never propose a rule that shortens a vote."]])}`, dialogActions("Save", { icon: "check" }), { icon: "edit" }); } },
+    "analyse-none": { tall: true, label: "No rules for proposals yet", render: () => page({ analyse: "none" }) },
+    "analyse-broken": { tall: true, label: "analyse.md that cannot be used: loud", covers: ["hidden character → proposals fail, with why"], render: () => page({ analyse: "broken" }) },
     "triage-broken": { tall: true, label: "Triage rules that cannot be used: loud", covers: ["over 4 KB → triage failed, with why"], render: () => page({ triage: "broken" }) },
     "profile-none": { label: "No profile yet", covers: ["what it is for", "an example reference"], render: () => page({ profile: { none: true } }) },
   },
