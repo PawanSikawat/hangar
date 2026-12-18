@@ -2,7 +2,7 @@
 name: hangar-automation
 description: >-
   Use when creating or changing a Hangar automation: turning a recurring job
-  ("vote on every release candidate", "brief me on each [DISCUSS] thread",
+  ("review every pull request", "brief me on each [DISCUSS] thread",
   "weekly PR digest") into an automations/<id>/automation.yaml with the right
   trigger (manual, schedule, event), steps, linked skills, knowledge and
   guidelines, least-privilege capabilities, per-action permissions, finding
@@ -45,7 +45,7 @@ never from memory: run `hangar docs automation` (and `hangar docs home`,
   (`on_update`), and after how many quiet days you want to be asked
   (`stale_after_days`). One-shot jobs: `lifecycle: single`. Ask about replies
   and feedback explicitly; they are what a first draft forgets.
-- **Inputs**: what varies between runs (a PR, an RC version)? Declare them
+- **Inputs**: what varies between runs (a PR, a version)? Declare them
   with descriptions and defaults; event runs get the event instead.
 - **What it reads and runs**: connectors (and the lowest level that works),
   local programs, folders, hosts.
@@ -78,7 +78,7 @@ never from memory: run `hangar docs automation` (and `hangar docs home`,
   enforces the list); `network: any` only when it truly needs the open web.
 - **Permissions**: `default: approve`. `auto` only for internal, reversible
   actions. `never` for anything irreversible or public that the automation
-  should not even propose (for example a `-1` vote or a public comment).
+  should not even propose (for example a merge or a public comment).
 - **Knowledge** sources are read-only to agents; keep big context there,
   not in the prompt.
 
@@ -106,7 +106,7 @@ never from memory: run `hangar docs automation` (and `hangar docs home`,
   evals that check the drafts). `hangar docs automation` lists the facets;
   an unknown one is a health warning, not a load error.
 - YAML traps: quote a value containing `: `, or use a `>` block; quote
-  regexes (`match: { title: '^\[VOTE\]' }`).
+  regexes (`match: { title: '^\[PR #' }`).
 
 ## Step 4: validate, then try it cheaply
 

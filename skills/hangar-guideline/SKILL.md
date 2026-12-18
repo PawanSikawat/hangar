@@ -23,7 +23,7 @@ Format facts come from the binary: `hangar docs guidelines`.
 - "Never post publicly" → a permission (`never`), not a guideline.
 - "Only touch ~/work" → a path grant, not a guideline.
 - "Replies are plain, specific and never mention AI" → a guideline.
-- A procedure ("first verify the signatures, then…") → a skill.
+- A procedure ("first run the tests, then…") → a skill.
 
 ## Step 2: write it
 

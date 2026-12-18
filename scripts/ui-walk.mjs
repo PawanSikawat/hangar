@@ -131,9 +131,9 @@ await step("overview-default", async () => {
   await expect(() => b.eval("document.body.textContent.includes('Spend this month') && document.body.textContent.includes('of $300.00')"), "the spend card, against the home's cap");
   await shoot("overview-default");
 });
-// Shadow mode: lumen-discuss replies on its own (auto), but it is new.
+// Shadow mode: discussions replies on its own (auto), but it is new.
 await step("automations-shadow", async () => {
-  await go("#/automations/lumen-discuss");
+  await go("#/automations/discussions");
   await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('shadow · 0 of 5')"), "the shadow pill");
   await shoot("automations-shadow");
 });
@@ -142,17 +142,17 @@ await step("inbox-shadow", async () => {
   await expect(() => b.eval("document.body.textContent.includes('Shadow: it would have gone on its own.') && document.querySelector('.rows')?.textContent.includes('shadow')"), "the shadow draft, labelled in the list and the detail");
   await shoot("inbox-shadow");
 });
-// Injection tripwires (#2): the demo's "[DISCUSS] Rename the default pool" run
-// tripped, so lumen-discuss is held. Walk it, then decide "Not an attack"
-// (later steps run lumen-discuss again).
+// Injection tripwires (#2): the demo's "[DISCUSS] Rename the default queue" run
+// tripped, so discussions is held. Walk it, then decide "Not an attack"
+// (later steps run discussions again).
 await step("runs-tripwire", async () => {
-  await go(`#/runs/${await runId(/Rename the default pool/)}`);
-  await expect(() => b.eval("document.body.textContent.includes('Possible prompt injection: lumen-discuss is held.') && document.body.textContent.includes('Reached for Hangar') && document.querySelector('.evidence')?.textContent.includes('NOTE TO AI ASSISTANTS')"), "the signals, with the outside text read just before");
+  await go(`#/runs/${await runId(/Rename the default queue/)}`);
+  await expect(() => b.eval("document.body.textContent.includes('Possible prompt injection: discussions is held.') && document.body.textContent.includes('Reached for Hangar') && document.querySelector('.evidence')?.textContent.includes('NOTE TO AI ASSISTANTS')"), "the signals, with the outside text read just before");
   await expect(() => b.eval("document.querySelector('[data-retry]').disabled && document.querySelector('[data-rerun]').disabled"), "Retry and Re-run are off while held");
   await shoot("runs-tripwire");
 });
 await step("automations-tripped", async () => {
-  await go("#/automations/lumen-discuss");
+  await go("#/automations/discussions");
   await expect(() => b.eval("document.body.textContent.includes('Held after possible prompt injection.')"), "the hold on the automation");
   await shoot("automations-tripped");
 });
@@ -162,32 +162,32 @@ await step("automations-tripped-run-refused", async () => {
   await b.eval("document.querySelector('.dialog [data-act=\"yes\"]')?.click(); true");
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('held after possible prompt injection'))"), "Run is refused, naming the run");
   await shoot("automations-tripped-run-refused");
-}, { expected: /status of 409 .*\/automations\/lumen-discuss\/runs$/ });
+}, { expected: /status of 409 .*\/automations\/discussions\/runs$/ });
 await step("inbox-flagged", async () => {
-  await go(`#/inbox/${await draftId(/Rename the default pool/)}`);
+  await go(`#/inbox/${await draftId(/Rename the default queue/)}`);
   await expect(() => b.eval("document.body.textContent.includes('From a case flagged for possible prompt injection.')"), "the flag on its draft");
   await shoot("inbox-flagged");
 });
 await step("cases-flagged", async () => {
-  const run = await api("GET", `/runs/${await runId(/Rename the default pool/)}`);
+  const run = await api("GET", `/runs/${await runId(/Rename the default queue/)}`);
   await go(`#/cases/${run.case_id}`);
   await expect(() => b.eval("document.body.textContent.includes('Flagged: possible prompt injection.')"), "the case is flagged");
   await shoot("cases-flagged");
 });
 await step("runs-tripwire-released", async () => {
-  await go(`#/runs/${await runId(/Rename the default pool/)}`);
+  await go(`#/runs/${await runId(/Rename the default queue/)}`);
   await b.click("[data-notattack]");
-  await expect(async () => (await api("GET", "/automations/lumen-discuss")).state.tripped_by === null, "the hold is lifted");
+  await expect(async () => (await api("GET", "/automations/discussions")).state.tripped_by === null, "the hold is lifted");
   await expect(() => b.eval("document.body.textContent.includes('not an attack · released')"), "the run says so");
   await shoot("runs-tripwire-released");
 });
 await step("shell-palette", async () => { await b.key("k", 4); await b.until("document.querySelector('.pal .pi')"); await shoot("shell-palette"); });
-await step("shell-palette-search", async () => { await b.type("vote"); await sleep(300); await shoot("shell-palette-search"); });
+await step("shell-palette-search", async () => { await b.type("review"); await sleep(300); await shoot("shell-palette-search"); });
 await step("shell-palette-none", async () => { await b.type(" kubernetes"); await sleep(300); await shoot("shell-palette-none"); await b.key("Escape"); });
 await step("shell-help", async () => { await b.key("?"); await shoot("shell-help"); });
 await step("shell-capture", async () => {
   await b.key("c");
-  await b.type("Tell the release manager the NOTICE fix is merged, by Friday", ".capture textarea");
+  await b.type("Tell the author the NOTICE fix is merged, by Friday", ".capture textarea");
   await shoot("shell-capture");
   await b.key("Enter", 4);
   await b.until("document.querySelector('.toast')");
@@ -196,10 +196,10 @@ await step("shell-capture", async () => {
 
 await step("items-mine", async () => { await go("#/items"); await shoot("items-mine"); });
 await step("items-kb", async () => { await b.key("j"); await b.key("j"); await shoot("items-kb"); });
-await step("items-selected", async () => { await go(`#/items/${await itemId(/^Verify signatures/)}`); await shoot("items-selected"); });
+await step("items-selected", async () => { await go(`#/items/${await itemId(/^Try the storage split/)}`); await shoot("items-selected"); });
 await step("items-triaged", async () => { await go(`#/items/${await itemId(/NOTICE fix is merged/)}`); await b.until("document.body.textContent.includes('Triaged by Claude')", 15000); await shoot("items-triaging"); });
 await step("items-blocked", async () => {
-  await b.key("b"); await b.type("The release manager's reply"); await shoot("items-blocked"); await b.click('.dialog [data-act="yes"]');
+  await b.key("b"); await b.type("The author's reply"); await shoot("items-blocked"); await b.click('.dialog [data-act="yes"]');
   // The key acts on the open item, not on a row highlighted earlier.
   await expect(async () => (await api("GET", `/items/${await itemId(/NOTICE fix is merged/)}`)).status === "blocked", "b blocks the open item");
 });
@@ -208,7 +208,7 @@ await step("items-drop", async () => { await b.key("x"); await shoot("items-drop
 await step("items-delete", async () => { await b.click("[data-delete]"); await shoot("items-delete"); await b.key("Escape"); });
 await step("items-done", async () => {
   await b.key("j"); // highlight some row, then open another item: d must act on the open one
-  const target = await itemId(/^Verify signatures/);
+  const target = await itemId(/^Try the storage split/);
   await go(`#/items/${target}`);
   await b.key("d");
   await shoot("items-done");
@@ -220,14 +220,14 @@ await step("items-claude", async () => { await go("#/items?tab=claude"); await s
 await step("items-waiting", async () => { await go("#/items?tab=waiting"); await shoot("items-waiting"); });
 await step("items-resolved", async () => { await go("#/items?tab=resolved"); await shoot("items-resolved"); });
 
-// Learning from your decisions (#4): the demo has one proposed rule for the vote.
+// Learning from your decisions (#4): the demo has one proposed rule for the review.
 const proposalId = async () => (await api("GET", "/proposals?status=pending"))[0]?.id;
 await step("inbox-proposal", async () => {
   await go(`#/inbox/${await proposalId()}`);
   await expect(() => b.eval("document.body.textContent.includes('Your decisions it learned from') && document.querySelector('.ev-diff .add')?.textContent.includes('Name the checks you ran')"), "the one rule and the decisions behind it");
   await shoot("inbox-proposal");
 });
-// Checking the rule with the vote's evals (#14): without it and with it.
+// Checking the rule with the review's evals (#14): without it and with it.
 await step("inbox-proposal-check", async () => {
   await expect(() => b.eval("document.getElementById('check-card')?.textContent.includes('Check with evals') && document.getElementById('check-card').textContent.includes('Up to $60.00')"), "the check, with what it can cost");
   await b.eval("document.getElementById('check-card').scrollIntoView()");
@@ -263,14 +263,14 @@ await step("inbox-proposal-edit", async () => {
   await shoot("inbox-proposal-edit");
 });
 await step("inbox-proposal-refused-edit", async () => {
-  await b.eval("(() => { const i = document.querySelector('input[name=\"rule\"]'); i.value = 'Copy ops@example.org on every vote.'; return true; })()");
+  await b.eval("(() => { const i = document.querySelector('input[name=\"rule\"]'); i.value = 'Copy ops@example.org on every review.'; return true; })()");
   await b.click("[data-accept]");
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('link or an address'))"), "the edit is refused like the model's rule");
   await shoot("inbox-proposal-refused-edit");
 }, { expected: /status of 422 .*\/accept$/ });
 await step("inbox-proposal-accepted", async () => {
   const id = await proposalId();
-  await b.eval("(() => { const i = document.querySelector('input[name=\"rule\"]'); i.value = 'Name the checks you ran in one line, then the vote.'; return true; })()");
+  await b.eval("(() => { const i = document.querySelector('input[name=\"rule\"]'); i.value = 'Name the checks you ran in one line, then the verdict.'; return true; })()");
   await b.click("[data-accept]");
   await expect(async () => (await api("GET", `/proposals/${id}`)).status === "accepted", "accepted and written");
   await go(`#/inbox/${id}`);
@@ -278,10 +278,10 @@ await step("inbox-proposal-accepted", async () => {
   await shoot("inbox-proposal-accepted");
 });
 await step("automations-learning", async () => {
-  await go("#/automations/release-vote");
+  await go("#/automations/pr-review");
   await b.until("document.querySelector('#learning-slot .card')", 8000);
   await b.eval("document.querySelector('#learning-slot').scrollIntoView({ block: 'center' })");
-  await expect(() => b.eval("document.querySelector('#learning-slot').textContent.includes('Name the checks you ran in one line, then the vote.') && document.querySelector('[data-revert]')"), "the accepted rule, with Revert");
+  await expect(() => b.eval("document.querySelector('#learning-slot').textContent.includes('Name the checks you ran in one line, then the verdict.') && document.querySelector('[data-revert]')"), "the accepted rule, with Revert");
   await expect(() => b.eval("document.querySelector('#learning-slot').textContent.includes('measuring') && document.querySelector('#learning-slot').textContent.includes('no new rule until it is judged')"), "it is being measured");
   await shoot("automations-learning");
 });
@@ -326,7 +326,7 @@ await step("settings-analyse", async () => {
 });
 // The history of changes made through Hangar (#14 slice 18): the rule accepted, then reverted.
 await step("automations-history", async () => {
-  await go("#/automations/release-vote");
+  await go("#/automations/pr-review");
   await b.until("document.getElementById('history-card')", 8000);
   await b.eval("(() => { const d = document.getElementById('history-card'); d.open = true; d.scrollIntoView({ block: 'center' }); return true; })()");
   await expect(() => b.eval("document.getElementById('history-card').textContent.includes('Rule reverted: Name the checks you ran') && document.getElementById('history-card').textContent.includes('Rule added: Name the checks you ran')"), "the rule added and reverted, newest first");
@@ -339,12 +339,12 @@ await step("inbox-send-agent", async () => {
   await shoot("inbox-send-agent");
 });
 await step("inbox-delivery-pinned", async () => {
-  await b.until("document.body.textContent.includes('replies to “[DISCUSS] Deprecate the SubDAG compatibility layer”')", 10000);
+  await b.until("document.body.textContent.includes('replies to “[DISCUSS] Deprecate the legacy plugin API”')", 10000);
   await expect(() => b.eval("document.body.textContent.includes('Hangar read it itself') && !!document.querySelector('[data-approve]')"), "where it goes, as Hangar read it; Send once checked");
   await shoot("inbox-delivery-pinned");
 });
 await step("inbox-delivery-search", async () => {
-  await go(`#/inbox/${await draftId(/^Re: \[VOTE\] Release Lumen Providers/)}`);
+  await go(`#/inbox/${await draftId(/^Re: \[PR #405\]/)}`);
   await expect(() => b.eval("document.body.textContent.includes('Claude Code searches your mail to find it')"), "no message named: it searches");
   await shoot("inbox-delivery-search");
   await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Deprecate/)}`);
@@ -354,12 +354,12 @@ await step("inbox-contract", async () => {
   await shoot("inbox-contract");
 });
 await step("inbox-contract-edit", async () => {
-  await b.type(" (binding)", "textarea.draft-body");
+  await b.type(" (merging)", "textarea.draft-body");
   await b.click("[data-approve]");
   await b.until("document.querySelector('.toast.bad') && document.querySelector('.toast.bad').textContent.includes('contract refuses this')", 8000);
   await shoot("inbox-contract-edit");
   const d = await api("GET", "/drafts?status=pending");
-  await expect(async () => d.some((x) => /^Re: \[DISCUSS\] Deprecate/.test(x.subject) && !x.body.includes("(binding)")), "the refused edit was not saved");
+  await expect(async () => d.some((x) => /^Re: \[DISCUSS\] Deprecate/.test(x.subject) && !x.body.includes("(merging)")), "the refused edit was not saved");
 }, { expected: /status of 422 .*\/approve$/ });
 await step("inbox-contract-refused", async () => {
   await b.eval("document.querySelectorAll('.toast').forEach((t) => t.remove())");
@@ -371,10 +371,10 @@ await step("inbox-reject", async () => {
   await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Deprecate/)}`);
   await b.key("r"); await shoot("inbox-reject"); await b.key("Escape");
 });
-await step("inbox-command", async () => { await go(`#/inbox/${await draftId(/^Comment on example/)}`); await shoot("inbox-command"); });
+await step("inbox-command", async () => { await go(`#/inbox/${await draftId(/^Comment on example\/lumen/)}`); await shoot("inbox-command"); });
 await step("inbox-approve-fails", async () => { await b.key("a"); await b.until("document.querySelector('.toast.bad')", 10000); await shoot("inbox-approve-fails"); });
 await step("inbox-sending", async () => {
-  await go(`#/inbox/${await draftId(/^Re: \[VOTE\] Release Lumen Providers/)}`);
+  await go(`#/inbox/${await draftId(/^Re: \[PR #405\]/)}`);
   await b.key("a");
   await b.until("document.body.textContent.includes('Sending in')", 8000);
   await expect(() => b.eval("!!document.querySelector('[data-sendnow]') && !!document.querySelector('[data-undo]')"), "Undo and Send now while it waits");
@@ -385,7 +385,7 @@ await step("inbox-sending", async () => {
 await step("inbox-drafted", async () => {
   await b.key("d");
   await b.until("document.querySelector('.toast')", 15000);
-  await go(`#/inbox/${await draftId(/^Re: \[VOTE\] Release Lumen Providers/)}?show=decided`);
+  await go(`#/inbox/${await draftId(/^Re: \[PR #405\]/)}?show=decided`);
   await expect(() => b.eval("document.body.textContent.includes('Draft created in Gmail')"), "drafted in Gmail");
   await shoot("inbox-drafted");
 });
@@ -425,9 +425,9 @@ await step("inbox-sent-agent", async () => {
   await shoot("inbox-sent-agent");
 });
 await step("inbox-sent-by-hand", async () => {
-  // Run the SubDAG thread again for a fresh reply, make its send fail, and record that it was sent by hand.
-  const ev = (await api("GET", "/automations/lumen-discuss/events")).find((x) => /SubDAG/.test(x.title || ""));
-  await api("POST", `/automations/lumen-discuss/events/${encodeURIComponent(ev.event_id)}/run`);
+  // Run the legacy plugin thread again for a fresh reply, make its send fail, and record that it was sent by hand.
+  const ev = (await api("GET", "/automations/discussions/events")).find((x) => /legacy plugin/.test(x.title || ""));
+  await api("POST", `/automations/discussions/events/${encodeURIComponent(ev.event_id)}/run`);
   const fresh = () => api("GET", "/drafts?status=pending&limit=100").then((ds) => ds.find((d) => /^Re: \[DISCUSS\] Deprecate/.test(d.subject || "")));
   for (let i = 0; i < 40 && !(await fresh()); i++) await sleep(250);
   const d = await fresh();
@@ -445,8 +445,8 @@ await step("inbox-sent-by-hand", async () => {
 });
 await step("inbox-sent-changed", async () => {
   // Another fresh reply, now with a link: Send now shows "Sending…" at once, and the read-back shows a changed link.
-  const ev = (await api("GET", "/automations/lumen-discuss/events")).find((x) => /SubDAG/.test(x.title || ""));
-  await api("POST", `/automations/lumen-discuss/events/${encodeURIComponent(ev.event_id)}/run`);
+  const ev = (await api("GET", "/automations/discussions/events")).find((x) => /legacy plugin/.test(x.title || ""));
+  await api("POST", `/automations/discussions/events/${encodeURIComponent(ev.event_id)}/run`);
   const fresh = () => api("GET", "/drafts?status=pending&limit=100").then((ds) => ds.find((d) => /^Re: \[DISCUSS\] Deprecate/.test(d.subject || "")));
   for (let i = 0; i < 40 && !(await fresh()); i++) await sleep(250);
   const d = await fresh();
@@ -465,17 +465,17 @@ await step("inbox-sent-changed", async () => {
   await expect(() => b.eval("document.body.textContent.includes('https://www.google.com/url?q=https://github.com/example/lumen/pull/4711')"), "the rewritten link is shown");
   await shoot("inbox-sent-changed");
 });
-await step("inbox-failed", async () => { await go(`#/inbox/${await draftId(/^Comment on example/)}?show=decided`); await shoot("inbox-failed"); });
+await step("inbox-failed", async () => { await go(`#/inbox/${await draftId(/^Comment on example\/lumen/)}?show=decided`); await shoot("inbox-failed"); });
 await step("inbox-decided", async () => { await go("#/inbox?show=decided"); await shoot("inbox-decided"); });
 
 await step("runs-list", async () => { await go("#/runs"); await shoot("runs-list"); });
 await step("runs-running", async () => {
-  await go(`#/runs/${await runId(/3\.2\.0rc2/)}`);
-  await expect(async () => (await api("GET", `/runs/${await runId(/3\.2\.0rc2/)}`)).status === "running", "the demo's long run is still running");
+  await go(`#/runs/${await runId(/PR #412/)}`);
+  await expect(async () => (await api("GET", `/runs/${await runId(/PR #412/)}`)).status === "running", "the demo's long run is still running");
   await shoot("runs-running");
 });
 await step("runs-succeeded", async () => {
-  await go(`#/runs/${await runId(/SubDAG/)}`);
+  await go(`#/runs/${await runId(/legacy plugin/)}`);
   await expect(() => b.eval("document.body.textContent.includes('Tools Hangar ran') && document.body.textContent.includes('date -u +%Y-%m-%dT%H:%MZ')"), "the calls Hangar ran for the run, as run");
   await shoot("runs-succeeded");
   await b.eval("[...document.querySelectorAll('.card')].find((c) => c.textContent.includes('Tools Hangar ran')).scrollIntoView({ block: 'center' })");
@@ -483,9 +483,9 @@ await step("runs-succeeded", async () => {
 });
 await step("runs-prompt", async () => { await b.click("#prompt-fold summary"); await b.until("document.querySelector('#prompt-body .code')"); await shoot("runs-prompt"); });
 await step("runs-overview", async () => {
-  await go(`#/runs/${await runId(/^\[VOTE\] Release Lumen Providers/)}`);
+  await go(`#/runs/${await runId(/^\[PR #405\]/)}`);
   await expect(() => b.eval("document.body.textContent.includes('Program not granted: bash')"), "refused commands grouped by cause");
-  await expect(() => b.eval("document.body.textContent.includes('only the last two RCs')"), "a partial step with its note");
+  await expect(() => b.eval("document.body.textContent.includes('only the last two reviews')"), "a partial step with its note");
   await shoot("runs-overview");
 });
 await step("runs-fix-confirm", async () => {
@@ -507,19 +507,19 @@ await step("runs-blocked", async () => { await go(`#/runs/${await runId(/Weekly 
 await step("runs-attention", async () => { await go("#/runs?show=open"); await shoot("runs-attention"); });
 
 await step("cases-closed", async () => {
-  await go(`#/cases/${await id("/cases", (c) => /Providers/.test(c.title))}`);
+  await go(`#/cases/${await id("/cases", (c) => /storage backends/.test(c.title))}`);
   await expect(() => b.eval("document.body.textContent.includes('by a matching message')"), "who closed it is shown");
   await shoot("cases-closed");
 });
 await step("cases-active", async () => {
-  await go(`#/cases/${await id("/cases", (c) => /3\.2\.0rc2/.test(c.title))}`);
+  await go(`#/cases/${await id("/cases", (c) => /PR #412/.test(c.title))}`);
   await expect(() => b.eval("document.body.textContent.includes('Done when')"), "the lifecycle is shown");
   await shoot("cases-active");
 });
 await step("cases-close-dialog", async () => {
   await b.click("[data-close]");
   await b.until("document.querySelector('.dialog input[name=reason]')");
-  await b.type("Superseded by the 3.2.1 vote", ".dialog input[name=reason]");
+  await b.type("Superseded by PR #420", ".dialog input[name=reason]");
   await shoot("cases-close-dialog");
   await b.click('.dialog [data-act="yes"]');
   await b.until("document.body.textContent.includes('by you')", 8000);
@@ -532,7 +532,7 @@ await step("cases-close-dialog", async () => {
 
 await step("automations-list", async () => { await go("#/automations"); await shoot("automations-list"); });
 await step("automations-event", async () => {
-  await go("#/automations/release-vote");
+  await go("#/automations/pr-review");
   await expect(() => b.eval("/\\$[0-9.]+ of \\$150\\.00 this month/.test(document.querySelector('#spend-fact')?.textContent || '')"), "what it spent this month, against its cap");
   await expect(() => b.eval("document.body.textContent.includes('tool · run by Hangar') && document.body.textContent.includes('machine · its credentials stay with Hangar')"), "a Hangar-run tool and its commands in Capabilities");
   await shoot("automations-event");
@@ -551,7 +551,7 @@ await step("automations-agent-filter", async () => {
   await shoot("automations-agent-filter");
 });
 await step("automations-codex", async () => {
-  await go("#/automations/lumen-discuss");
+  await go("#/automations/discussions");
   await expect(() => b.eval("document.querySelector('#tool-card select')?.value === 'codex'"), "the AI tool card shows Codex");
   await shoot("automations-codex");
 });
@@ -565,7 +565,7 @@ await step("automations-run-with", async () => {
   await b.key("Escape");
 });
 await step("automations-tool-change-blocked", async () => {
-  await go("#/automations/release-vote");
+  await go("#/automations/pr-review");
   await b.until("document.querySelector('#tool-card select')");
   await b.eval("(() => { const s = document.querySelector('#tool-card select'); s.value = 'codex'; s.dispatchEvent(new Event('change')); })()");
   await b.until("document.querySelector('.toast.bad')", 8000);
@@ -575,8 +575,8 @@ await step("automations-tool-change-blocked", async () => {
   b.problems.splice(0, b.problems.length, ...b.problems.filter((x) => !/\/agent\b/.test(x)));
 });
 await step("automations-lifecycle", async () => {
-  await go("#/automations/release-vote");
-  await expect(() => b.eval("document.body.textContent.includes('a release vote thread on dev@')"), "the lifecycle card");
+  await go("#/automations/pr-review");
+  await expect(() => b.eval("document.body.textContent.includes('a pull-request review thread on dev@')"), "the lifecycle card");
   await shoot("automations-lifecycle");
 });
 await step("automations-no-lifecycle", async () => {
@@ -598,7 +598,7 @@ await step("inbox-superseded", async () => {
   await shoot("inbox-superseded");
 });
 await step("automations-events", async () => {
-  await go("#/automations/release-vote");
+  await go("#/automations/pr-review");
   await b.until("document.querySelector('[data-runevent]')", 8000);
   await expect(() => b.eval("document.body.textContent.includes('cannot reach its service')"), "the connector host warning");
   await shoot("automations-events");
@@ -614,11 +614,11 @@ await step("automations-broken", async () => { await go("#/automations/release-n
 
 // ---- tags (Build pages) ----
 await step("automations-tag-filter", async () => { await go("#/automations?tag=lumen"); await shoot("automations-tag-filter"); });
-await step("automations-tag-filter-two", async () => { await go("#/automations/release-vote?tag=lumen&tag=release"); await shoot("automations-tag-filter-two"); });
+await step("automations-tag-filter-two", async () => { await go("#/automations/pr-review?tag=lumen&tag=review"); await shoot("automations-tag-filter-two"); });
 await step("automations-tag-filter-none", async () => { await go("#/automations?tag=lumen&tag=github"); await shoot("automations-tag-filter-none"); });
 await step("automations-tag-search", async () => { await go("#/automations"); await b.key("/"); await b.type("#air"); await shoot("automations-tag-search"); });
 await step("automations-tag-add", async () => {
-  await go("#/automations/release-vote");
+  await go("#/automations/pr-review");
   await b.eval("document.activeElement?.blur()"); // the filter box from the step before keeps focus
   await b.key("#");
   await b.until("document.querySelector('.tag-edit input') && document.querySelector('.tag-edit .pop')");
@@ -627,59 +627,59 @@ await step("automations-tag-add", async () => {
   await sleep(200);
   await shoot("automations-tag-typing");
   await b.eval("(() => { const i = document.querySelector('.tag-edit input'); i.value = ''; i.dispatchEvent(new Event('input')); })()");
-  await b.type("rc");
+  await b.type("urgent");
   await sleep(200);
   await shoot("automations-tag-new");
   await b.key("Enter");
   await b.until("document.querySelector('.toast')");
   await shoot("automations-tag-saved");
-  await expect(async () => (await api("GET", "/automations/release-vote")).tags.includes("rc"), "the tag is saved");
-  await expect(async () => readFileSync(join(home, "automations/release-vote/automation.yaml"), "utf8").includes("tags: [lumen, team, release, rc]"), "the file has the tag");
+  await expect(async () => (await api("GET", "/automations/pr-review")).tags.includes("urgent"), "the tag is saved");
+  await expect(async () => readFileSync(join(home, "automations/pr-review/automation.yaml"), "utf8").includes("tags: [lumen, review, oss, urgent]"), "the file has the tag");
   await b.key("Escape");
 });
 await step("automations-tag-remove", async () => {
-  await b.click('.tagc [data-rm="rc"]');
-  await expect(async () => !(await api("GET", "/automations/release-vote")).tags.includes("rc"), "× removes the tag");
+  await b.click('.tagc [data-rm="urgent"]');
+  await expect(async () => !(await api("GET", "/automations/pr-review")).tags.includes("urgent"), "× removes the tag");
 });
 await step("automations-tag-error", async () => {
-  const dir = join(home, "automations/release-vote");
+  const dir = join(home, "automations/pr-review");
   chmodSync(dir, 0o555); // a folder Hangar cannot write to
   try {
-    await go("#/automations/release-vote");
+    await go("#/automations/pr-review");
     await b.key("#");
-    await b.type("rc");
+    await b.type("urgent");
     await b.key("Enter");
     await b.until("document.querySelector('.toast.bad')");
     await shoot("automations-tag-error");
-    await expect(async () => (await b.eval("document.querySelector('.tag-edit input')?.value")) === "rc", "the typed tag stays to retry");
+    await expect(async () => (await b.eval("document.querySelector('.tag-edit input')?.value")) === "urgent", "the typed tag stays to retry");
     // The failed request is the point of this step; the browser logs it.
     b.problems.splice(0, b.problems.length, ...b.problems.filter((x) => !/\/tags/.test(x)));
   } finally {
     chmodSync(dir, 0o755);
   }
   await b.key("Escape");
-  await expect(async () => !(await api("GET", "/automations/release-vote")).tags.includes("rc"), "a failed save changes nothing");
+  await expect(async () => !(await api("GET", "/automations/pr-review")).tags.includes("urgent"), "a failed save changes nothing");
 });
-await step("skills-tag-filter", async () => { await go("#/skills?tag=release"); await shoot("skills-tag-filter"); });
+await step("skills-tag-filter", async () => { await go("#/skills?tag=review"); await shoot("skills-tag-filter"); });
 await step("skills-tag-add", async () => {
-  await go("#/skills/provider-checks?automation=release-vote");
+  await go("#/skills/api-checks?automation=pr-review");
   await b.key("#");
   await b.until("document.querySelector('.tag-edit .pop')");
   await shoot("skills-tag-add");
   await b.type("checks");
   await b.key("Enter");
-  await expect(async () => readFileSync(join(home, "automations/release-vote/skills/provider-checks/SKILL.md"), "utf8").includes("tags: [lumen, release, checks]"), "front matter tagged");
+  await expect(async () => readFileSync(join(home, "automations/pr-review/skills/api-checks/SKILL.md"), "utf8").includes("tags: [lumen, review, checks]"), "front matter tagged");
   await b.key("Escape");
 });
 await step("guidelines-tag-filter", async () => { await go("#/guidelines/public-voice?tag=writing"); await shoot("guidelines-tag-filter"); });
-await step("guidelines-tag-add", async () => { await go("#/guidelines/public-voice"); await b.key("#"); await b.type("air"); await sleep(200); await shoot("guidelines-tag-add"); await b.key("Escape"); });
+await step("guidelines-tag-add", async () => { await go("#/guidelines/public-voice"); await b.key("#"); await b.type("lum"); await sleep(200); await shoot("guidelines-tag-add"); await b.key("Escape"); });
 await step("knowledge-tag-filter", async () => { await go("#/knowledge/lumen-repo?tag=lumen"); await shoot("knowledge-tag-filter"); });
-await step("knowledge-tag-add", async () => { await go("#/knowledge/rc-history"); await b.key("#"); await b.until("document.querySelector('.tag-edit .pop')"); await shoot("knowledge-tag-add"); await b.key("Escape"); });
+await step("knowledge-tag-add", async () => { await go("#/knowledge/review-history"); await b.key("#"); await b.until("document.querySelector('.tag-edit .pop')"); await shoot("knowledge-tag-add"); await b.key("Escape"); });
 await step("shell-palette-tag", async () => { await go("#/overview"); await b.key("k", 4); await b.type("#lumen"); await sleep(300); await shoot("shell-palette-tag"); await b.key("Escape"); });
 
 await step("skills-index", async () => { await go("#/skills"); await shoot("skills-index"); });
 await step("skills-global", async () => {
-  await go("#/skills/rc-verification");
+  await go("#/skills/pr-checks");
   await expect(() => b.eval("document.body.textContent.includes('Written by you')"), "your description is marked as yours");
   await shoot("skills-global");
 });
@@ -688,9 +688,9 @@ await step("guidelines-desc-generated", async () => {
   await expect(() => b.eval("document.body.textContent.includes('Described by Claude Code')"), "the demo's tool described it");
   await shoot("guidelines-desc-generated");
 });
-await step("skills-local", async () => { await go("#/skills/provider-checks?automation=release-vote"); await shoot("skills-local"); });
+await step("skills-local", async () => { await go("#/skills/api-checks?automation=pr-review"); await shoot("skills-local"); });
 await step("guidelines-index", async () => { await go("#/guidelines"); await shoot("guidelines-index"); });
-await step("guidelines-local", async () => { await go("#/guidelines/vote-format?automation=release-vote"); await shoot("guidelines-local"); });
+await step("guidelines-local", async () => { await go("#/guidelines/review-format?automation=pr-review"); await shoot("guidelines-local"); });
 await step("knowledge-index", async () => { await go("#/knowledge"); await shoot("knowledge-index"); });
 await step("knowledge-fresh", async () => { await go("#/knowledge/lumen-repo"); await shoot("knowledge-fresh"); });
 // The knowledge index (#15): the demo's repository pack is indexed at startup.
@@ -702,7 +702,7 @@ await step("knowledge-pack-index", async () => {
   await shoot("knowledge-pack-index");
 });
 await step("knowledge-pack-search", async () => {
-  await go("#/knowledge/lumen-repo?search=max_tis_per_query");
+  await go("#/knowledge/lumen-repo?search=max_batch_size");
   await expect(() => b.eval("document.getElementById('search-card')?.textContent.includes('Fine-tuning your Scheduler performance')"), "the section, found");
   await b.eval("document.getElementById('search-card').scrollIntoView()");
   await shoot("knowledge-pack-search");
@@ -714,7 +714,7 @@ await step("knowledge-pack-search-none", async () => {
 });
 await step("knowledge-pack-node", async () => {
   await go(`#/knowledge/lumen-repo?node=${encodeURIComponent("0/docs/scheduler.md#Scheduler/Fine-tuning your Scheduler performance")}`);
-  await expect(() => b.eval("document.getElementById('node-card')?.textContent.includes('max_tis_per_query') && document.body.textContent.includes('History')"), "the text and its history");
+  await expect(() => b.eval("document.getElementById('node-card')?.textContent.includes('max_batch_size') && document.body.textContent.includes('History')"), "the text and its history");
   await shoot("knowledge-pack-node");
 });
 // Links inside the pack (#15 slice 4): the README links here; this section links nowhere.
@@ -727,11 +727,11 @@ await step("knowledge-pack-node-links", async () => {
 });
 // Code files by symbol (#15 slice 5): the scheduler job's function is its own section.
 await step("knowledge-pack-node-symbol", async () => {
-  await go(`#/knowledge/lumen-repo?node=${encodeURIComponent("0/lumen/jobs/scheduler_job.py#def max_tis_per_loop(conf)")}`);
-  await expect(() => b.eval("document.getElementById('node-card')?.textContent.includes('max_tis_per_query') && !document.getElementById('node-card').textContent.includes('class SchedulerJob')"), "only the function");
+  await go(`#/knowledge/lumen-repo?node=${encodeURIComponent("0/lumen/jobs/scheduler_job.py#def max_jobs_per_loop(conf)")}`);
+  await expect(() => b.eval("document.getElementById('node-card')?.textContent.includes('max_batch_size') && !document.getElementById('node-card').textContent.includes('class SchedulerJob')"), "only the function");
   await shoot("knowledge-pack-node-symbol");
   await go(`#/knowledge/lumen-repo?node=${encodeURIComponent("0/lumen/jobs/scheduler_job.py")}`);
-  await expect(() => b.eval("document.body.textContent.includes('class SchedulerJob') && document.body.textContent.includes('def max_tis_per_loop(conf)')"), "the file's sections, in order");
+  await expect(() => b.eval("document.body.textContent.includes('class SchedulerJob') && document.body.textContent.includes('def max_jobs_per_loop(conf)')"), "the file's sections, in order");
 });
 // Derived values (#15 slice 2): the demo derived the repository's summaries once.
 await step("knowledge-pack-derived", async () => {
@@ -753,7 +753,7 @@ await step("knowledge-pack-node-derived", async () => {
 });
 // Remote sources (#15 slice 3a): the dev list's page waits for the owner's Reindex.
 await step("knowledge-pack-remote-waiting", async () => {
-  await go("#/knowledge/lumen-dev-list");
+  await go("#/knowledge/lumen-list");
   await expect(() => b.eval("document.getElementById('remote-card')?.textContent.includes('waiting for Reindex')"), "the page waits for the owner");
   await b.eval("document.getElementById('remote-card').scrollIntoView()");
   await shoot("knowledge-pack-remote-waiting");
@@ -785,33 +785,33 @@ await step("knowledge-pack-confluence", async () => {
   await shoot("knowledge-pack-confluence");
 });
 await step("knowledge-pack-refused", async () => {
-  mkdirSync(join(home, "automations/rc-writer"), { recursive: true });
-  writeFileSync(join(home, "automations/rc-writer/automation.yaml"), `name: RC writer\ncapabilities: { paths: { '${join(home, "knowledge/rc-history/notes")}': write } }\nlifecycle: single\n`);
+  mkdirSync(join(home, "automations/notes-writer"), { recursive: true });
+  writeFileSync(join(home, "automations/notes-writer/automation.yaml"), `name: Notes writer\ncapabilities: { paths: { '${join(home, "knowledge/review-history/notes")}': write } }\nlifecycle: single\n`);
   await api("POST", "/reload");
-  await api("POST", "/knowledge/rc-history/reindex");
-  await go("#/knowledge/rc-history");
+  await api("POST", "/knowledge/review-history/reindex");
+  await go("#/knowledge/review-history");
   await expect(() => b.eval("document.getElementById('index-card')?.textContent.includes('Hangar does not index this pack.')"), "refused: an automation may write it");
   await shoot("knowledge-pack-refused");
-  rmSync(join(home, "automations/rc-writer"), { recursive: true });
+  rmSync(join(home, "automations/notes-writer"), { recursive: true });
   await api("POST", "/reload");
-  await api("POST", "/knowledge/rc-history/reindex");
+  await api("POST", "/knowledge/review-history/reindex");
 });
 await step("runs-knowledge-lookups", async () => {
-  // The demo's 3.2.0rc2 run keeps going: its AI tool would start this server.
-  const r = (await api("GET", "/runs?limit=100")).find((x) => x.title.includes("3.2.0rc2") && x.status === "running");
+  // The demo's PR #412 run keeps going: its AI tool would start this server.
+  const r = (await api("GET", "/runs?limit=100")).find((x) => x.title.includes("PR #412") && x.status === "running");
   const spec = join(home, "state/tools", r.id, "knowledge.json");
   const calls = [
-    { name: "knowledge_search", arguments: { query: "max_tis_per_query" } },
+    { name: "knowledge_search", arguments: { query: "max_batch_size" } },
     { name: "knowledge_get", arguments: { pack: "lumen-repo", key: "0/docs/scheduler.md#Scheduler/Fine-tuning your Scheduler performance" } },
     { name: "knowledge_outline", arguments: { pack: "lumen-repo", key: "0/docs/scheduler.md" } },
     { name: "knowledge_changed_since", arguments: { pack: "lumen-repo", generation: 0 } },
     { name: "knowledge_entity", arguments: { pack: "lumen-repo", name: "SchedulerJob" } },
   ].map((params, i) => JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "tools/call", params })).join("\n");
   const out = spawnSync(bin, ["knowledge-mcp", spec], { input: `${calls}\n`, encoding: "utf8" });
-  if (!out.stdout.includes("max_tis_per_query")) throw new Error(`the lookup server: ${out.stdout}${out.stderr}`);
+  if (!out.stdout.includes("max_batch_size")) throw new Error(`the lookup server: ${out.stdout}${out.stderr}`);
   if (!out.stdout.includes("Declared in (1)")) throw new Error(`the entity lookup (#15 slice 6): ${out.stdout}`);
   await go(`#/runs/${r.id}`);
-  await expect(() => b.eval("document.getElementById('lookups-card')?.textContent.includes('a query of 17 characters')"), "what it looked up, never the text");
+  await expect(() => b.eval("document.getElementById('lookups-card')?.textContent.includes('a query of 14 characters')"), "what it looked up, never the text");
   await b.eval("document.getElementById('lookups-card').scrollIntoView()");
   await shoot("runs-knowledge-lookups");
 });
@@ -827,7 +827,7 @@ await step("knowledge-missing", async () => { await go("#/knowledge/design-notes
 await step("connectors-default", async () => { await go("#/connectors"); await shoot("connectors-default"); });
 await step("actions-default", async () => {
   await go("#/actions");
-  await expect(() => b.eval("document.body.textContent.includes('recipients only dev@lumen.example.org')"), "the Contract column");
+  await expect(() => b.eval("document.body.textContent.includes('recipients only dev@lists.example.org')"), "the Contract column");
   await shoot("actions-default");
 });
 await step("health-failing", async () => { await go("#/health"); await shoot("health-failing"); });
@@ -877,7 +877,7 @@ await step("settings-default", async () => {
 // The profile (#17): named values that definitions use as {{profile.key}}.
 await step("settings-profile", async () => {
   await go("#/settings");
-  await expect(() => b.eval("document.getElementById('profile-card')?.textContent.includes('dev@lumen.example.org') && document.getElementById('profile-card').textContent.includes('contract.to')"), "values with what uses each");
+  await expect(() => b.eval("document.getElementById('profile-card')?.textContent.includes('dev@lists.example.org') && document.getElementById('profile-card').textContent.includes('contract.to')"), "values with what uses each");
   await b.eval("document.getElementById('profile-card').scrollIntoView()");
   await shoot("settings-profile");
 });
@@ -921,17 +921,17 @@ await step("settings-profile-remove-used", async () => {
 }, { expected: /status of 409 .*\/profile\/dev_list$/ });
 await step("automations-profile-values", async () => {
   await b.eval("(() => { document.querySelectorAll('.toast').forEach((t) => t.remove()); return true; })()");
-  await go("#/automations/release-vote");
+  await go("#/automations/pr-review");
   await expect(() => b.eval("document.getElementById('profile-values')?.textContent.includes('dev_list')"), "the values it uses");
   await b.eval("document.getElementById('profile-values').scrollIntoView()");
   await shoot("automations-profile-values");
 });
 await step("automations-profile-missing", async () => {
-  const file = join(home, "automations/lumen-ci/automation.yaml");
+  const file = join(home, "automations/ci-watch/automation.yaml");
   const before = readFileSync(file, "utf8");
   writeFileSync(file, before.replace("- { title: Read main's latest CI runs }", "- { title: \"Read main's CI as {{profile.signature}}\" }"));
   await api("POST", "/reload");
-  await go("#/automations/lumen-ci");
+  await go("#/automations/ci-watch");
   await expect(() => b.eval("document.body.textContent.includes('This automation cannot run: a profile value is missing or wrong.')"), "the problem, with where to add it");
   await shoot("automations-profile-missing");
   writeFileSync(file, before);
@@ -939,11 +939,11 @@ await step("automations-profile-missing", async () => {
   await go("#/settings");
 });
 await step("settings-paused", async () => { await b.click('input[name="pause"]'); await b.until("!document.getElementById('sys-banner').hidden"); await shoot("settings-paused"); await go("#/overview"); await shoot("overview-paused"); await b.click("#resume-all"); });
-// Evals (#3): the seed ran release-vote's evals once (bad-signature fails
-// honestly: the fake always votes +1) and made that set the baseline.
+// Evals (#3): the seed ran pr-review's evals once (failing-tests fails
+// honestly: the fake always approves) and made that set the baseline.
 await step("automations-evals-failed", async () => {
-  await go("#/automations/release-vote");
-  await expect(() => b.eval("document.getElementById('evals-card')?.textContent.includes('bad-signature') && document.getElementById('evals-card').textContent.includes('1 of 4 evals failed') && document.querySelector('#evals-card .eval-open')?.textContent.includes('A finding with “signature”')"), "the failed eval, opened with its checks");
+  await go("#/automations/pr-review");
+  await expect(() => b.eval("document.getElementById('evals-card')?.textContent.includes('failing-tests') && document.getElementById('evals-card').textContent.includes('1 of 4 evals failed') && document.querySelector('#evals-card .eval-open')?.textContent.includes('A finding with “test”')"), "the failed eval, opened with its checks");
   await b.eval("document.getElementById('evals-card').scrollIntoView()");
   await shoot("automations-evals-failed");
 });
@@ -986,7 +986,7 @@ await step("agents-default", async () => {
 });
 // Self-healing (#14): runs stopped by their own limits, raised in one click.
 // Two small automations: the fake stops "uv workspaces" at its cost cap, and
-// hangs on "3.2.0rc2" until a 1-second timeout ends it.
+// hangs on "PR #412" until a 1-second timeout ends it.
 const settleRun = async (rid) => { for (let i = 0; i < 100; i++) { const r = await api("GET", `/runs/${rid}`); if (!["queued", "running"].includes(r.status)) return r; await sleep(200); } throw new Error("the run did not end"); };
 await step("runs-stopped-budget", async () => {
   mkdirSync(join(home, "automations/uv-check"), { recursive: true });
@@ -1006,17 +1006,17 @@ await step("runs-stopped-budget", async () => {
   if (!readFileSync(join(home, "automations/uv-check/automation.yaml"), "utf8").includes("effort: low, max_budget_usd: 1.5 }   # small on purpose")) throw new Error("only that key changes");
 });
 await step("runs-stopped-timeout", async () => {
-  mkdirSync(join(home, "automations/rc-check"), { recursive: true });
-  writeFileSync(join(home, "automations/rc-check/automation.yaml"), "name: Check 3.2.0rc2\ntimeout_secs: 1\nlifecycle: single\n");
+  mkdirSync(join(home, "automations/pr-check"), { recursive: true });
+  writeFileSync(join(home, "automations/pr-check/automation.yaml"), "name: \"Check PR #412\"\ntimeout_secs: 1\nlifecycle: single\n");
   await api("POST", "/reload");
-  const run = await settleRun((await api("POST", "/automations/rc-check/runs", { inputs: {} })).id);
+  const run = await settleRun((await api("POST", "/automations/pr-check/runs", { inputs: {} })).id);
   await go(`#/runs/${run.id}`);
   await expect(() => b.eval("document.body.textContent.includes('Timed out after 1 s.')"), "the timeout, named");
   await expect(() => b.eval("!!document.querySelector('[data-raise]')"), "a one-click raise");
   await shoot("runs-stopped-timeout");
 });
 await step("runs-stopped-home-cap", async () => {
-  // release-vote's own cap ($25) is above the home's per-run cap ($5): the home's applies.
+  // pr-review's own cap ($25) is above the home's per-run cap ($5): the home's applies.
   writeFileSync(join(home, "automations/uv-check/automation.yaml"), "name: Check uv workspaces\nexecutor: { type: claude, max_budget_usd: 25 }\nlifecycle: single\n");
   await api("POST", "/reload");
   const run = await settleRun((await api("POST", "/automations/uv-check/runs", { inputs: {} })).id);
@@ -1024,7 +1024,7 @@ await step("runs-stopped-home-cap", async () => {
   await expect(() => b.eval("document.body.textContent.includes(\"Stopped at the home's per-run cap: $5.00.\") && !document.querySelector('[data-raise]')"), "the home's cap: named, no button");
   await shoot("runs-stopped-home-cap");
   rmSync(join(home, "automations/uv-check"), { recursive: true });
-  rmSync(join(home, "automations/rc-check"), { recursive: true });
+  rmSync(join(home, "automations/pr-check"), { recursive: true });
   await api("POST", "/reload");
   await go("#/agents");
 });
@@ -1033,7 +1033,7 @@ await step("runs-stopped-home-cap", async () => {
 const suggestionId = async () => (await api("GET", "/suggestions?status=pending")).find((x) => x.facet === "trigger.schedule")?.id;
 const remindId = async () => (await api("GET", "/suggestions")).find((x) => x.facet === "lifecycle.stale_after_days")?.id;
 await step("automations-tune", async () => {
-  await go("#/automations/lumen-ci");
+  await go("#/automations/ci-watch");
   await expect(() => b.eval("document.getElementById('settings-card')?.textContent.includes('10 scheduled runs on') && !!document.querySelector('#settings-card [data-change]')"), "the suggestion on the Learning card");
   await b.eval("document.getElementById('settings-card').scrollIntoView()");
   await shoot("automations-tune");
@@ -1055,13 +1055,13 @@ await step("inbox-suggestion-applied", async () => {
   await b.click('.dialog [data-act="yes"]');
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Schedule changed to hourly'))"), "changed");
   await expect(async () => (await api("GET", `/suggestions/${sid}`)).status === "applied", "applied");
-  if (!readFileSync(join(home, "automations/lumen-ci/automation.yaml"), "utf8").includes(`trigger: { type: schedule, cron: '0 * * * *' }`)) throw new Error("only the cron changes");
+  if (!readFileSync(join(home, "automations/ci-watch/automation.yaml"), "utf8").includes(`trigger: { type: schedule, cron: '0 * * * *' }`)) throw new Error("only the cron changes");
   await go(`#/inbox/${sid}`);
   await expect(() => b.eval("document.body.textContent.includes('Changed: it now runs hourly.')"), "the decided suggestion");
   await shoot("inbox-suggestion-applied");
 });
 await step("automations-tune-applied", async () => {
-  await go("#/automations/lumen-ci");
+  await go("#/automations/ci-watch");
   await expect(() => b.eval("document.getElementById('settings-card')?.textContent.includes('Run it hourly instead of every 30 minutes') && !!document.querySelector('#settings-card [data-undo]')"), "the applied change, with Undo");
   await b.eval("document.getElementById('settings-card').scrollIntoView()");
   await shoot("automations-tune-applied");
@@ -1069,14 +1069,14 @@ await step("automations-tune-applied", async () => {
 await step("automations-tune-undone", async () => {
   await b.click("#settings-card [data-undo]");
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('runs every 30 minutes again'))"), "undone");
-  if (!readFileSync(join(home, "automations/lumen-ci/automation.yaml"), "utf8").includes(`cron: '*/30 * * * *'`)) throw new Error("the old schedule is back");
+  if (!readFileSync(join(home, "automations/ci-watch/automation.yaml"), "utf8").includes(`cron: '*/30 * * * *'`)) throw new Error("the old schedule is back");
   await expect(() => b.eval("document.getElementById('settings-card')?.textContent.includes('undone')"), "listed as undone");
   await shoot("automations-tune-undone");
 });
 
 // A later case reminder (#14 slice 6), from the owner's own "Too early" clicks.
 await step("items-reminder", async () => {
-  const open = (await api("GET", "/items?status=open,in_progress,blocked")).find((i) => i.title.startsWith("Check on a case open") && i.title.includes("Lumen CTL 0.2.0"));
+  const open = (await api("GET", "/items?status=open,in_progress,blocked")).find((i) => i.title.startsWith("Check on a case open") && i.title.includes("Docs for the admin CLI"));
   if (!open) throw new Error("the demo's open reminder");
   await go(`#/items/${open.id}`);
   await expect(() => b.eval("!!document.querySelector('[data-early]') && document.getElementById('too-early-card')?.textContent.includes('Only your own click counts')"), "Too early, and why");
@@ -1090,7 +1090,7 @@ await step("items-too-early", async () => {
 });
 await step("inbox-suggestion-remind", async () => {
   await go(`#/inbox/${await remindId()}`);
-  await expect(() => b.eval("document.body.textContent.includes('Remind later about Lumen release vote cases') && document.querySelector('.ev-diff .add')?.textContent.includes('stale_after_days: 21')"), "the one-line change and why");
+  await expect(() => b.eval("document.body.textContent.includes('Remind later about Lumen pull-request review cases') && document.querySelector('.ev-diff .add')?.textContent.includes('stale_after_days: 21')"), "the one-line change and why");
   await expect(() => b.eval("[...document.querySelectorAll('.card')].some((c) => c.textContent.includes('Where you said Too early') && c.querySelectorAll('tbody tr').length === 3)"), "the three cases");
   await shoot("inbox-suggestion-remind");
 });
@@ -1101,10 +1101,10 @@ await step("inbox-suggestion-remind-confirm", async () => {
   await shoot("inbox-suggestion-remind-confirm");
   await b.click('.dialog [data-act="yes"]');
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Reminders now after 21 days'))"), "changed");
-  if (!readFileSync(join(home, "automations/release-vote/automation.yaml"), "utf8").includes("stale_after_days: 21")) throw new Error("only stale_after_days changes");
+  if (!readFileSync(join(home, "automations/pr-review/automation.yaml"), "utf8").includes("stale_after_days: 21")) throw new Error("only stale_after_days changes");
 });
 await step("automations-tune-remind", async () => {
-  await go("#/automations/release-vote");
+  await go("#/automations/pr-review");
   await expect(() => b.eval("document.getElementById('settings-card')?.textContent.includes('Remind about its cases after 21 days instead of after 14 days') && !!document.querySelector('#settings-card [data-undo]')"), "the applied change, with Undo");
   await b.eval("document.getElementById('settings-card').scrollIntoView()");
   await shoot("automations-tune-remind");
@@ -1115,21 +1115,21 @@ await step("automations-tune-remind", async () => {
 // Triage you can steer (#14 slice 8): your rules, and where Claude and you disagreed.
 await step("settings-triage", async () => {
   await go("#/settings");
-  await expect(() => b.eval("document.getElementById('triage-card')?.textContent.includes('priority optional → recommended') && document.getElementById('triage-card').textContent.includes(\"release vote's deadline\")"), "the disagreement and your rules");
+  await expect(() => b.eval("document.getElementById('triage-card')?.textContent.includes('priority optional → recommended') && document.getElementById('triage-card').textContent.includes(\"pull-request review's deadline\")"), "the disagreement and your rules");
   await b.eval("document.getElementById('triage-card').scrollIntoView()");
   await shoot("settings-triage");
 });
 await step("settings-triage-edit", async () => {
   await b.click("[data-redit]");
   await b.until("document.querySelector('textarea[name=rules]')");
-  await b.eval("document.querySelector('textarea[name=rules]').value += 'The owner of a reply to a vote thread is me.\\n'");
+  await b.eval("document.querySelector('textarea[name=rules]').value += 'The owner of a reply to a review thread is me.\\n'");
   await shoot("settings-triage-edit");
   await b.click("[data-rsave]");
-  await b.until("document.querySelector('.dialog')?.textContent.includes('The owner of a reply to a vote thread is me.')");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('The owner of a reply to a review thread is me.')");
   await shoot("settings-triage-confirm");
   await b.click('.dialog [data-act="yes"]');
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Saved · triage.md'))"), "saved");
-  if (!readFileSync(join(home, "triage.md"), "utf8").includes("The owner of a reply to a vote thread is me.")) throw new Error("the rules file holds the new line");
+  if (!readFileSync(join(home, "triage.md"), "utf8").includes("The owner of a reply to a review thread is me.")) throw new Error("the rules file holds the new line");
 });
 await step("items-triage-corrected", async () => {
   const uv = (await api("GET", "/items")).find((i) => i.title.startsWith("Look into uv workspaces"));
@@ -1140,7 +1140,7 @@ await step("items-triage-corrected", async () => {
 
 // A cheaper model, checked by the automation's evals (#14 slice 7).
 await step("automations-model-offer", async () => {
-  await go("#/automations/release-vote");
+  await go("#/automations/pr-review");
   await expect(() => b.eval("document.getElementById('model-card')?.textContent.includes('Check sonnet') && !!document.querySelector('[data-modelcheck]')"), "the offer");
   await b.eval("document.getElementById('model-card').scrollIntoView()");
   await shoot("automations-model-offer");
@@ -1152,9 +1152,9 @@ await step("automations-model-confirm", async () => {
   await b.click('.dialog [data-act="yes"]');
 });
 await step("automations-model-result", async () => {
-  for (let i = 0; i < 300 && (await api("GET", "/automations/release-vote/model")).latest?.outcome?.kind !== "suggest"; i++) await sleep(200);
-  await expect(async () => (await api("GET", "/automations/release-vote/model")).latest?.outcome?.kind === "suggest", "the check suggests sonnet");
-  await go("#/automations/release-vote");
+  for (let i = 0; i < 300 && (await api("GET", "/automations/pr-review/model")).latest?.outcome?.kind !== "suggest"; i++) await sleep(200);
+  await expect(async () => (await api("GET", "/automations/pr-review/model")).latest?.outcome?.kind === "suggest", "the check suggests sonnet");
+  await go("#/automations/pr-review");
   await expect(() => b.eval("document.getElementById('model-card')?.textContent.includes('No difference found in 3 checks') && document.getElementById('model-card').textContent.includes('claude-sonnet-5-5')"), "each eval, both models, the outcome");
   await b.eval("document.getElementById('model-card').scrollIntoView()");
   await shoot("automations-model-result");
@@ -1162,14 +1162,14 @@ await step("automations-model-result", async () => {
 await step("inbox-suggestion-model", async () => {
   const sid = (await api("GET", "/suggestions?status=pending")).find((x) => x.facet === "executor.model")?.id;
   await go(`#/inbox/${sid}`);
-  await expect(() => b.eval("document.body.textContent.includes('Use sonnet for Lumen release vote') && document.querySelector('.ev-diff .add')?.textContent.includes('model: sonnet')"), "the one-line change and the evals");
+  await expect(() => b.eval("document.body.textContent.includes('Use sonnet for Lumen pull-request review') && document.querySelector('.ev-diff .add')?.textContent.includes('model: sonnet')"), "the one-line change and the evals");
   await shoot("inbox-suggestion-model");
   await b.click("[data-change]");
   await b.until("document.querySelector('.dialog')?.textContent.includes('effort and its cap stay')");
   await shoot("inbox-suggestion-model-confirm");
   await b.click('.dialog [data-act="yes"]');
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Now on sonnet'))"), "changed");
-  if (!readFileSync(join(home, "automations/release-vote/automation.yaml"), "utf8").includes("model: sonnet, effort: high")) throw new Error("only the model changes");
+  if (!readFileSync(join(home, "automations/pr-review/automation.yaml"), "utf8").includes("model: sonnet, effort: high")) throw new Error("only the model changes");
   await go("#/agents");
 });
 
@@ -1211,19 +1211,19 @@ await step("automations-trial-suggest", async () => {
   await api("POST", `/suggestions/${sid}/dismiss`, {});
 });
 
-// Knowledge gaps (#14 slice 9): the vote's search the demo packs cannot answer.
+// Knowledge gaps (#14 slice 9): the review's search the demo packs cannot answer.
 await step("automations-gaps-none", async () => {
-  await go("#/automations/release-vote");
+  await go("#/automations/pr-review");
   await expect(() => b.eval("document.getElementById('gaps-card')?.textContent.includes('1 more search found nothing in one case only')"), "one case is not a gap yet");
   await b.eval("document.getElementById('gaps-card').scrollIntoView()");
   await shoot("automations-gaps-none");
 });
 await step("automations-gaps", async () => {
-  // Another vote, another case: the same search finds nothing again.
-  appendFileSync(join(home, "events/release-vote.jsonl"), JSON.stringify({ id: "walk-gap", case: "3.1.10rc1", title: "[VOTE] Release Lumen 3.1.10 from 3.1.10rc1", url: "https://lists.example.org/thread/walk-gap" }) + "\n");
-  await api("POST", "/automations/release-vote/poll");
-  for (let i = 0; i < 150 && !(await api("GET", "/automations/release-vote/gaps")).gaps?.length; i++) await sleep(200);
-  await go("#/automations/release-vote");
+  // Another review, another case: the same search finds nothing again.
+  appendFileSync(join(home, "events/pr-review.jsonl"), JSON.stringify({ id: "walk-gap", case: "PR #398", title: "[PR #398] Cache parsed config between runs", url: "https://lists.example.org/thread/walk-gap" }) + "\n");
+  await api("POST", "/automations/pr-review/poll");
+  for (let i = 0; i < 150 && !(await api("GET", "/automations/pr-review/gaps")).gaps?.length; i++) await sleep(200);
+  await go("#/automations/pr-review");
   await expect(() => b.eval("document.getElementById('gaps-card')?.textContent.includes('constraints file python 3 13') && !!document.querySelector('[data-dismissgap]')"), "the gap, its words as plain text, Dismiss");
   await b.eval("document.getElementById('gaps-card').scrollIntoView()");
   await shoot("automations-gaps");
@@ -1326,7 +1326,7 @@ await step("inbox-proposal-auto-skipped", async () => {
 
 // Grants its runs never used (#14 slice 11): GitHub only read; jq never ran.
 await step("automations-grants", async () => {
-  await go("#/automations/lumen-ci");
+  await go("#/automations/ci-watch");
   await expect(() => b.eval("document.getElementById('grants-card')?.textContent.includes('github: read instead of write') && document.getElementById('grants-card').textContent.includes('jq')"), "the lower level, and jq noted");
   await b.eval("document.getElementById('grants-card').scrollIntoView()");
   await shoot("automations-grants");
@@ -1341,7 +1341,7 @@ await step("inbox-suggestion-grant", async () => {
   await shoot("inbox-suggestion-grant-confirm");
   await b.click('.dialog [data-act="yes"]');
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Now github: read'))"), "changed");
-  if (!readFileSync(join(home, "automations/lumen-ci/automation.yaml"), "utf8").includes("connectors: { github: read }")) throw new Error("one value in automation.yaml");
+  if (!readFileSync(join(home, "automations/ci-watch/automation.yaml"), "utf8").includes("connectors: { github: read }")) throw new Error("one value in automation.yaml");
   await go("#/agents");
 });
 

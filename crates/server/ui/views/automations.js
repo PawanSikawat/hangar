@@ -50,7 +50,7 @@ function lifecycleCard(a) {
   const event = a.trigger.kind === "event";
   if (!l) {
     const example = event
-      ? "lifecycle:\n  case: one release vote thread\n  done_when: the [RESULT] mail arrives\n  close: { title: '\\[RESULT\\]' }\n  on_update: follow_up\n  stale_after_days: 14"
+      ? "lifecycle:\n  case: one pull-request thread\n  done_when: the [MERGED] mail arrives\n  close: { title: '\\[MERGED\\]' }\n  on_update: follow_up\n  stale_after_days: 14"
       : "lifecycle: single";
     return card({ icon: "case", title: "Lifecycle", aside: html`<span class="warn">not described</span>`, body: html`<div class="pad stack"><span class="muted">Hangar cannot tell what one case of this automation is, or when it is done, so open cases never close on their own and nobody notices one that stalls. Add a <code>lifecycle:</code> block (the hangar-design skill asks you the questions).</span>${code(example, { lang: "yaml" })}</div>` });
   }

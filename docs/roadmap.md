@@ -48,7 +48,7 @@ A declarative `contract:` on each action in `actions.yaml`:
 - allowed recipients or repos;
 - link domains the text may contain;
 - a maximum length;
-- required phrases, such as `(non-binding)`;
+- required phrases, such as `(review only)`;
 - forbidden ones.
 
 Hangar checks a draft against its contract when the run proposes it, so a
@@ -130,7 +130,7 @@ What landed, after an adversarial review:
 
 Every edit the owner makes to a draft before approving it, and every rejection
 reason, is a signal. Hangar collects them per automation. After a few, it
-proposes a guideline or skill diff, for example "votes always say which OS was
+proposes a guideline or skill diff, for example "reviews always say which OS was
 used". The diff goes through the same atomic, undo-on-break edit as tags.
 
 The automation page shows an "approved as written" rate. It is the measure of

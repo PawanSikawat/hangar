@@ -1,8 +1,8 @@
 ---
 name: hangar-design
 description: >-
-  Use when someone describes work they repeat ("every time a release vote
-  starts I check the RC and vote", "each Monday I go through open PRs", "when
+  Use when someone describes work they repeat ("every time a new issue
+  comes in I reproduce it and reply", "each Monday I go through open PRs", "when
   someone reviews my PR I fix and push again") and wants Hangar to take it
   over, or wants an existing automation to handle more of it. Maps the problem
   onto Hangar's pieces (automation, trigger, steps, skills, knowledge,
@@ -41,12 +41,12 @@ row is either known from what they said, or a question for Step 3.
 | **First pass** | What should the first run do and leave behind (summary, findings, items, drafts)? |
 | **Updates** | What new things arrive while it is open (replies, review comments, CI results, feedback on your draft), and what should happen for each? |
 | **Outward** | What does it say or do in the world, where, and who approves it? |
-| **Done** | When is it finished (merged, `[RESULT]` posted, decision made)? Who can tell: a message that matches a pattern, the agent on a later run, or you? |
+| **Done** | When is it finished (merged, `[MERGED]` posted, decision made)? Who can tell: a message that matches a pattern, the agent on a later run, or you? |
 | **Stalls** | What if nothing happens for days? After how long should you be asked? |
 
-The **Updates** and **Done** rows are the ones people forget: a vote automation
-written for the first message is useless when the release manager replies to
-your vote; a PR automation that stops at the first push misses every review
+The **Updates** and **Done** rows are the ones people forget: an issue automation
+written for the first message is useless when the reporter replies to
+your answer; a PR automation that stops at the first push misses every review
 round. Always ask about them unless the person already answered.
 
 ## Step 2: map stages to Hangar
@@ -56,7 +56,7 @@ round. Always ask about them unless the person already answered.
 - **First pass** → `steps` (3–7, each saying what to produce), `on_finding`.
 - **Updates** → `lifecycle.on_update: follow_up` (a follow-up run sees what
   earlier runs did); steps that say what a follow-up does differently
-  ("on a reply to your vote, answer the question or draft a correction").
+  ("on a reply to your answer, answer the question or draft a correction").
 - **Outward** → drafts through `actions.yaml` actions, each with a policy in
   `permissions` (`approve` by default, `never` for what must never be proposed;
   an `auto` policy on a new automation comes with `shadow: 5`),
@@ -65,7 +65,7 @@ round. Always ask about them unless the person already answered.
   `command` or `agent` actions.
 - **Done** → `lifecycle.done_when` in plain words (every run is told it and can
   close the case with a reason) and `lifecycle.close` when a message pattern
-  says it (`{ title: '\[RESULT\]' }`). One-shot jobs (a weekly digest) are
+  says it (`{ title: '\[MERGED\]' }`). One-shot jobs (a weekly digest) are
   `lifecycle: single`.
 - **Stalls** → `lifecycle.stale_after_days`.
 - **What Hangar may suggest** → `analyse: { skip: [...] }` in the file, and the
@@ -101,7 +101,7 @@ round. Always ask about them unless the person already answered.
      from?" (event source)
    - "When someone replies to your draft, should it answer, or just tell you?"
    - "When is one of these done, and can a message tell (for example a
-     `[RESULT]` subject)?"
+     `[MERGED]` subject)?"
    - "After how many quiet days should Hangar ask you to check on it?"
    - "Which of these may it post on its own, and which wait for you?"
 4. Wait for answers. Do not invent a schedule, a channel or a policy.
@@ -113,8 +113,9 @@ round. Always ask about them unless the person already answered.
 - Edits to existing files: change only what the plan says; keep comments and
   order. Never rewrite a whole file to change one block.
 - Every definition gets a `description` that says **what it is for and where
-  it helps**, not what it contains ("Catches signature and licence problems in
-  a release candidate before you vote", not "Runs gpg, shasum and RAT").
+  it helps**, not what it contains ("Catches failing tests and missing licence
+  headers in a pull request before you review it", not "Runs make test and a
+  header check").
   Leave it out only if the person prefers: Hangar then writes one itself.
 - Every automation gets a `lifecycle`.
 - Addresses, names and handles go in the profile, never in a definition: when

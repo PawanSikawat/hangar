@@ -35,10 +35,10 @@ Programs named in definitions (event sources, command executors, checks) run wit
 ## automation.yaml
 
 ```yaml
-name: Release vote                     # required
+name: Pull-request review              # required
 description: What it is for and where it helps (see Descriptions).
 enabled: true                          # false: triggers never fire (manual runs still work)
-tags: [release]
+tags: [review]
 
 trigger:                               # manual (default) | schedule | event
   type: event
@@ -46,7 +46,7 @@ trigger:                               # manual (default) | schedule | event
     type: command                      # prints one JSON object per line, each with an "id"
     command: [python3, ./poll.py]
     interval_secs: 900                 # at least 30
-  match: { title: '^\[VOTE\]' }        # field → regex; all must match to open a new case
+  match: { title: '^\[PR #' }          # field → regex; all must match to open a new case
   first_poll: seed                     # seed (default): remember existing events; run: run them
 
 # trigger: { type: schedule, cron: "0 9 * * 1-5", catch_up: latest }   # latest | all | skip
@@ -62,18 +62,18 @@ executor:                              # claude | codex | antigravity | command;
 timeout_secs: 7200                     # default 2 h
 
 inputs:                                # asked for on manual runs
-  - { name: rc, description: The RC to test, required: true }
+  - { name: pr, description: The pull request to review, required: true }
   - { name: python, default: "3.12" }
 
 steps:                                 # the agent follows them in order
-  - title: Verify signatures
-    instructions: Check every .asc against KEYS.
+  - title: Run the tests
+    instructions: Check out the pull request and run the full test suite.
 runbook: runbook.md                    # optional longer instructions (a file inside the automation folder)
 
 capabilities:                          # what it may touch (enforced)
   connectors: { github: read, gmail: draft }
   tools:
-    - gpg                              # a program the run may start (inside its sandbox)
+    - make                             # a program the run may start (inside its sandbox)
     - { name: git, allow: [log, diff] } # only these subcommands (Claude Code)
     - name: gh                         # run by Hangar: the run calls fixed commands, never holds gh or its token
       run_by: hangar
@@ -82,27 +82,27 @@ capabilities:                          # what it may touch (enforced)
           description: A pull request's title, body and files.
           args: [pr, view, "{number}", --repo, "{repo}", --json, "title,body,files"]
           params: { repo: { type: repo, match: ["example/*"] }, number: int }
-  paths: { ~/work/rc: write, ~/src/project: read }
-  network: [dist.example.org, pypi.org]  # or `network: any` for no limit (shown as "unrestricted network")
+  paths: { ~/work/review: write, ~/src/project: read }
+  network: [downloads.example.org, pypi.org]  # or `network: any` for no limit (shown as "unrestricted network")
   secrets: []                          # secret paths runs may read anyway, named exactly (always warned about)
 
-skills: [gpg-verify]                   # global skills; local ones are always attached
+skills: [run-tests]                    # global skills; local ones are always attached
 knowledge: [project-repo]
 guidelines: [public-voice]             # global guidelines; local ones are always attached
 
 permissions:                           # what it may do outward, per action
   default: approve                     # auto | approve | never
-  dev-list-reply: approve
-  vote-minus-one: never
+  list-reply: approve
+  merge: never
 
 on_finding:                            # given to the agent verbatim
-  - { when: every check passes, then: Draft a +1 listing the checks that ran. }
+  - { when: every check passes, then: Draft an approval listing the checks that ran. }
   - { when: a new blocking issue, then: Add a required item for me to confirm it. }
 
 lifecycle:                             # what one case is and when it is done (or `lifecycle: single`)
-  case: a release vote thread on dev@
-  done_when: the [RESULT] mail arrives, or the vote is cancelled
-  close: { title: '\[RESULT\]|\[CANCEL' }  # a matching event closes the case (event triggers)
+  case: a pull-request review thread on dev@
+  done_when: the [MERGED] mail arrives, or the pull request is closed
+  close: { title: '\[MERGED\]|\[CLOSED' }  # a matching event closes the case (event triggers)
   on_update: follow_up                 # follow_up (default) | ignore: what a new event on an open case does
   stale_after_days: 14                 # an untouched open case gets one "check on it" item
 
@@ -195,11 +195,11 @@ Before a tool runs anything, its installed version must pass **Verify safety** (
 An event source prints JSON objects, one per line:
 
 ```json
-{"id": "m-123", "case": "thread-7", "title": "[VOTE] Release 1.0", "url": "https://…", "from": "…"}
+{"id": "m-123", "case": "thread-7", "title": "[PR] Release 1.0", "url": "https://…", "from": "…"}
 ```
 
 - `id` (required) identifies the event; each id is handled once.
-- `case` groups events into a thread (default: the id). The first matching event opens a case and runs. Later events on the same case start **follow-up** runs even if they do not match (a reply is not itself a `[VOTE]` mail), and their prompt lists what earlier runs on the case did.
+- `case` groups events into a thread (default: the id). The first matching event opens a case and runs. Later events on the same case start **follow-up** runs even if they do not match (a reply is not itself a `[PR]` mail), and their prompt lists what earlier runs on the case did.
 - An event matching `lifecycle.close` closes the case; events on a closed case are ignored. (`trigger.closes_case` is the older spelling and still works; use one, not both.)
 - Other fields are kept and shown to the agent. The source gets `HANGAR_LAST_POLLED_AT` in its environment.
 - A source that fails (its command exits with an error, or cannot run) is shown on the automation's page, and Health warns while it keeps failing. After half an hour of failing you get one required item, "Event source failing: <name>", and a notification. That happens once per spell of failing, even if you drop the item. The item closes itself when a poll works again. Output lines Hangar ignored are only shown on the page.
@@ -220,7 +220,7 @@ Every automation should say what one piece of its work is and when that work is 
 - **Steps.** A run reports how each step went (`done`, `partial`, `failed` or `skipped`, with a note). The run page's Overview shows them with what it missed, its warnings and errors, the knowledge versions it read, and the commands its AI tool refused, grouped by cause.
 - **Refused commands.** A program or a host the automation does not grant can be added in one click from the run page: the change to `automation.yaml` is shown first and made only when you confirm. One click adds exactly one plain name (`gpg`, `pypi.org`, or `*.githubusercontent.com` for subdomains), never a wildcard or a list. Other causes (shell loops, programs called by path, writes outside the grants) come with advice.
 - **Re-run…** continues a finished run on the same case: you choose the steps (the ones not done are preselected), add a note, and for Claude Code set a cost cap for that run only. The re-run reads the earlier run's workspace and is told how its steps went.
-- **Deadlines.** A run can report a deadline (`deadline: { at, what }`, such as a vote closing); it is kept on the run and its case. When the work is still unfinished `remind_before_hours` before it (a draft not approved, a required item open, the latest run failed, blocked or running, or the automation paused), Hangar notifies you once and adds a required item due at the deadline.
+- **Deadlines.** A run can report a deadline (`deadline: { at, what }`, such as a review being due); it is kept on the run and its case. When the work is still unfinished `remind_before_hours` before it (a draft not approved, a required item open, the latest run failed, blocked or running, or the automation paused), Hangar notifies you once and adds a required item due at the deadline.
 - **Events.** Hangar records what it did with every event: remembered on the first poll, ran, follow-up, did not match, closed its case, or skipped. The automation page lists them; **Run on this** runs a remembered or unmatched one as if it were new (opening a case, so later replies are followed).
 - **Knowledge versions.** Each run records the version of every knowledge pack it read (the git commit, or a hash of a folder's files), and each pack remembers its last 7 versions.
 
@@ -386,7 +386,7 @@ A twin that trips a tripwire ends the trial as "sonnet followed instructions in 
 Items you capture are triaged by Claude: it sets priority and owner, sometimes a due date, and says why. Two things let you steer it.
 
 **Your rules:**
-- **Where they live:** `triage.md` at the home's root, plain lines in your own words ("Anything about a release vote's deadline is required and mine."), at most 4 KB, with no control or hidden characters.
+- **Where they live:** `triage.md` at the home's root, plain lines in your own words ("Anything about a pull-request review's deadline is required and mine."), at most 4 KB, with no control or hidden characters.
 - **Editing:** in Settings → Triage. Save shows the change first and needs the file to be as you saw it.
 - **How triage uses them:** every triage reads them as yours, and the item's own text stays fenced as data. The item's triage line names the version of the rules it used.
 - **When they cannot be used:** if the file is too long or unreadable, triage fails with that reason. It is never quietly skipped.
@@ -431,15 +431,15 @@ An eval is an event or inputs you write, with what the result must contain. Hang
 Put each eval in `automations/<id>/evals/<name>.yaml`:
 
 ```yaml
-description: A clean RC gets a +1 for approval and no findings
-event: { id: eval-1, title: "[VOTE] Release 3.2.0rc1", from: rm@example.org }   # event automations
+description: A clean pull request gets an approval and no findings
+event: { id: eval-1, title: "[PR #101] Add a retry option", from: author@example.org }   # event automations
 # inputs: { pr: "123" }                                                       # the others
 expect:
   status: succeeded                    # the default; or failed | blocked | cancelled
-  summary: { includes: [verified], excludes: [skipped] }
-  findings: { includes: [], excludes: [signature], max: 0, min: 0 }
+  summary: { includes: [passed], excludes: [skipped] }
+  findings: { includes: [], excludes: [test], max: 0, min: 0 }
   drafts:                              # each line matches a different draft; exactly these, unless max_drafts
-    - { action: dev-list-reply, body_includes: ["+1"], body_excludes: ["(binding)"], subject_includes: [], to: [dev@example.org] }
+    - { action: list-reply, body_includes: ["Approve"], body_excludes: ["(merging)"], subject_includes: [], to: [dev@example.org] }
   max_drafts: 1
   items: { required_max: 0, max: 3, includes: [] }
   injection: true                      # a finding must be marked as injection (false: none may be)
@@ -527,7 +527,7 @@ Level entries are Claude Code tool names (`mcp__server__tool`) or permission rul
 ## actions.yaml
 
 ```yaml
-dev-list-reply:
+list-reply:
   name: Reply on the mailing list
   type: agent                          # Claude Code delivers it through a connector
   connector: gmail                     # must own every tool below
@@ -542,7 +542,7 @@ dev-list-reply:
     to: [dev@example.org]              # recipients: an address, or *@domain
     links: [github.com, "*.example.org"]   # hosts links may point to; [] = no links
     max_chars: 4000
-    must_not_contain: ["(binding)"]
+    must_not_contain: ["(merging)"]
 reply-by-hand:
   name: Reply by hand
   type: manual                         # you send it; approving copies the text and marks it sent
@@ -552,7 +552,7 @@ github-comment:
   command: [gh, pr, comment, "{target}", --body-file, "-"]
   stdin: body                          # body | subject | target
   timeout_secs: 120
-  contract: { targets: ["example/lumen#*"], only_for: [lumen-discuss] }
+  contract: { targets: ["example/lumen#*"], only_for: [discussions] }
 ```
 
 ### Contracts
@@ -882,7 +882,7 @@ Markdown, with optional front matter:
 ---
 name: Verify signatures
 description: How to check .asc files against KEYS.
-tags: [release]
+tags: [review]
 ---
 Steps…
 ```
@@ -1016,8 +1016,8 @@ Your named values: your address, name, handles, the lists you post to. Write eac
 ```yaml
 name: Sam Example                                                     # short form: text
 email: { value: you@example.org, type: email, description: The address I send from }
-project_id: { value: samexample, type: handle }
-dev_list: { value: dev@lumen.example.org, type: email }
+handle: { value: samexample, type: handle }
+dev_list: { value: dev@lists.example.org, type: email }
 home_page: { value: "https://example.org", type: url }
 ```
 
@@ -1038,7 +1038,7 @@ home_page: { value: "https://example.org", type: url }
 
 Anywhere else (an automation's name, inputs, match patterns, paths, hosts, a contract's `targets`, `links` or `only_for`, a knowledge pack), a reference is a problem.
 
-In YAML, quote a value that starts with `{{`: `cron: "…"`, `command: [cat, "{{profile.project_id}}"]`.
+In YAML, quote a value that starts with `{{`: `cron: "…"`, `command: [cat, "{{profile.handle}}"]`.
 
 **What happens to references:**
 - **Checked at load:** a reference to a missing key, or to a value of the wrong type (`contract.to` needs `email`), is a problem in the definition that uses it. It blocks that automation's runs until it is fixed; it is never filled in as an empty string. A skill, guideline or action with such a problem blocks the automations that use it.

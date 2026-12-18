@@ -4,7 +4,7 @@
 import { api, post } from "../api.js";
 import { html, raw, v, ic, join, row, dhead, head, card, kv, grid, btn, empty, alert, skelRows, skelDetail, tbl, pill, tag, lnk, meta, chip, checkRing, ticks, input } from "../components.js";
 
-/** "release-vote, pr-digest" as links to the automations. */
+/** "pr-review, pr-digest" as links to the automations. */
 const autoLinks = (ids) => join(ids.map((a) => lnk(a, `#/automations/${a}`)), ", ");
 import { layout, load, patch, ago, at, toast, hashFor, pageKeys, dialog } from "../page.js";
 import { tagQuery, filterDefs, renderFilterBar, noMatch, wireNoMatch, tagLine, tagHref } from "../tags.js";

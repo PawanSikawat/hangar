@@ -3,7 +3,7 @@ description: Writes a critical briefing for each [DISCUSS] thread, and drafts a 
 tags: [lumen]
 trigger:
   type: event
-  source: { type: command, command: [cat, ../../events/lumen-discuss.jsonl], interval_secs: 30 }
+  source: { type: command, command: [cat, ../../events/discussions.jsonl], interval_secs: 30 }
   match: { title: '^\[DISCUSS\]' }
   first_poll: run
 executor: { type: codex, effort: medium }
@@ -11,7 +11,7 @@ steps:
   - { title: Read the thread and any linked PR }
   - { title: Brief me, instructions: Lead with the decision being asked for. }
 skills: [summarize-thread]
-knowledge: [lumen-repo, lumen-dev-list]
+knowledge: [lumen-repo, lumen-list]
 guidelines: [public-voice, lumen-naming, briefing]
 capabilities:
   tools:
@@ -21,10 +21,10 @@ capabilities:
       commands:
         - { id: utc, description: "The time now in UTC, to compare with a thread's deadline.", args: [-u, "+%Y-%m-%dT%H:%MZ"] }
   network: [lists.example.org]
-permissions: { default: approve, dev-list-reply: auto }
+permissions: { default: approve, list-reply: auto }
 # New, so its replies wait for you until you have approved 5 runs' drafts as written.
 shadow: 5
 lifecycle:
   case: one [DISCUSS] thread on dev@
-  done_when: the thread reaches a decision, moves to a [VOTE], or goes quiet for two weeks
+  done_when: the thread reaches a decision, moves to a [PR], or goes quiet for two weeks
   stale_after_days: 14

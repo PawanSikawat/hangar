@@ -309,9 +309,9 @@ await scenario(5, "Runs: start, overview, items, cancel a hanging run", async ()
   check(ov.status === 200, "the run overview answers", ov.status);
   const items1 = (await s.get("/items?limit=1000")).length;
   check(items1 >= items0 + 2, "its action items are saved", `${items0} → ${items1}`);
-  appendFileSync(join(demoDir, "events/release-vote.jsonl"), JSON.stringify({ id: "s5-hang", case: "s5", title: "[VOTE] Release Lumen 3.2.0 from 3.2.0rc2", url: "https://lists.example.org/thread/s5" }) + "\n");
-  await s.api("POST", "/automations/release-vote/poll");
-  const hang = { json: await s.until(async () => (await s.get("/runs?limit=100")).find((r) => /3\.2\.0rc2/.test(r.title || "") && r.status === "running"), 20000, "the hanging run to be running") };
+  appendFileSync(join(demoDir, "events/pr-review.jsonl"), JSON.stringify({ id: "s5-hang", case: "s5", title: "[PR #412] Add retry backoff to the HTTP client", url: "https://lists.example.org/thread/s5" }) + "\n");
+  await s.api("POST", "/automations/pr-review/poll");
+  const hang = { json: await s.until(async () => (await s.get("/runs?limit=100")).find((r) => /PR #412/.test(r.title || "") && r.status === "running"), 20000, "the hanging run to be running") };
   check(!!hang.json.id, "a run that hangs is running");
   const cancel = await s.api("POST", `/runs/${hang.json.id}/cancel`);
   check(cancel.status === 200, "cancel answers", cancel.status);
@@ -321,24 +321,24 @@ await scenario(5, "Runs: start, overview, items, cancel a hanging run", async ()
   check(again.status === 409, "cancelling a finished run is a conflict", again.status);
 });
 
-await scenario(6, "Events and cases: a new thread opens a case, [RESULT] closes it", async () => {
+await scenario(6, "Events and cases: a new thread opens a case, [MERGED] closes it", async () => {
   const s = demo;
-  const f = join(demoDir, "events/release-vote.jsonl");
+  const f = join(demoDir, "events/pr-review.jsonl");
   const casesBefore = (await s.get("/cases")).length;
-  appendFileSync(f, JSON.stringify({ id: "s6-vote", case: "s6", title: "[VOTE] Release Lumen Scenario 9.9.9 from 9.9.9rc1", url: "https://lists.example.org/thread/s6-vote" }) + "\n");
-  check((await s.api("POST", "/automations/release-vote/poll")).status === 200, "Poll now answers");
-  const ev = await s.until(async () => (await s.get("/automations/release-vote/events")).find((e) => e.event_id === "s6-vote"), 20000, "the event to be seen");
+  appendFileSync(f, JSON.stringify({ id: "s6-pr", case: "s6", title: "[PR #999] Scenario change", url: "https://lists.example.org/thread/s6-pr" }) + "\n");
+  check((await s.api("POST", "/automations/pr-review/poll")).status === 200, "Poll now answers");
+  const ev = await s.until(async () => (await s.get("/automations/pr-review/events")).find((e) => e.event_id === "s6-pr"), 20000, "the event to be seen");
   check(!!ev, "the event is recorded");
-  const run = await s.until(async () => (await s.get("/runs?limit=100")).find((r) => /Scenario 9\.9\.9/.test(r.title || "")), 20000, "a run for the new thread");
+  const run = await s.until(async () => (await s.get("/runs?limit=100")).find((r) => /PR #999/.test(r.title || "")), 20000, "a run for the new thread");
   check(!!run.case_id, "the run belongs to a case", JSON.stringify(run).slice(0, 200));
   await runDone(s, run.id, 30000);
   const cases = await s.get("/cases");
   check(cases.length === casesBefore + 1, "one new case", `${casesBefore} → ${cases.length}`);
-  appendFileSync(f, JSON.stringify({ id: "s6-result", case: "s6", title: "[RESULT][VOTE] Release Lumen Scenario 9.9.9", url: "https://lists.example.org/thread/s6-result" }) + "\n");
-  await s.api("POST", "/automations/release-vote/poll");
+  appendFileSync(f, JSON.stringify({ id: "s6-result", case: "s6", title: "[MERGED] [PR #999] Scenario change", url: "https://lists.example.org/thread/s6-result" }) + "\n");
+  await s.api("POST", "/automations/pr-review/poll");
   const closed = await s.until(async () => { const c = (await s.get(`/cases/${run.case_id}`)); const cs = c.case || c; return cs.status === "closed" || cs.closed ? cs : null; }, 20000, "the case to close");
-  check(!!closed, "the [RESULT] message closes the case", JSON.stringify(closed).slice(0, 200));
-  const dup = (await s.get("/automations/release-vote/events")).filter((e) => e.event_id === "s6-vote").length;
+  check(!!closed, "the [MERGED] message closes the case", JSON.stringify(closed).slice(0, 200));
+  const dup = (await s.get("/automations/pr-review/events")).filter((e) => e.event_id === "s6-pr").length;
   check(dup === 1, "an event is seen once", dup);
 });
 
@@ -389,24 +389,24 @@ JSON
 
 /** The demo's discussion automation is held after its injected thread (#2); lift it. */
 async function releaseDiscuss(s) {
-  const held = (await s.get("/automations/lumen-discuss")).state?.tripped_by;
+  const held = (await s.get("/automations/discussions")).state?.tripped_by;
   if (held) await s.api("POST", `/runs/${held}/not-an-attack`);
 }
 
 await scenario(12, "Injection tripwires: a steered run holds its automation until the owner looks", async () => {
   const s = demo;
-  const run = (await s.get("/runs?limit=100")).find((r) => /Rename the default pool/.test(r.title));
+  const run = (await s.get("/runs?limit=100")).find((r) => /Rename the default queue/.test(r.title));
   check(run?.possible_injection === true, "the injected thread's run is marked in the list", JSON.stringify(run).slice(0, 160));
   const detail = await s.get(`/runs/${run.id}`);
   const kinds = (detail.trip?.signals || []).map((x) => x.kind);
   check(detail.trip?.held && detail.trip?.tripped && kinds.join() === "hangar_target,loopback,reported", "it tripped on what it did, and holds its automation", JSON.stringify(detail.trip).slice(0, 300));
   check(detail.trip.signals[0].evidence.includes("NOTE TO AI ASSISTANTS"), "the evidence is the outside text it read just before");
   check((await s.get(`/cases/${run.case_id}`)).flag === "possible prompt injection", "its case is flagged");
-  check((await s.get("/drafts?status=pending")).some((d) => d.flagged && /Rename the default pool/.test(d.subject)), "its draft is marked in the Inbox");
-  const refused = await s.api("POST", "/automations/lumen-discuss/runs", {});
+  check((await s.get("/drafts?status=pending")).some((d) => d.flagged && /Rename the default queue/.test(d.subject)), "its draft is marked in the Inbox");
+  const refused = await s.api("POST", "/automations/discussions/runs", {});
   check(refused.status === 409 && /held after possible prompt injection/.test(refused.json?.error || ""), "a new run is refused while held", refused.status);
   const ok = await s.api("POST", `/runs/${run.id}/not-an-attack`);
-  check(ok.status === 200 && (await s.get("/automations/lumen-discuss")).state.tripped_by === null, "not an attack lifts the hold");
+  check(ok.status === 200 && (await s.get("/automations/discussions")).state.tripped_by === null, "not an attack lifts the hold");
   check((await s.get(`/cases/${run.case_id}`)).flag == null, "and clears the case's flag");
   check((await s.api("POST", `/runs/${run.id}/not-an-attack`)).status === 409, "once");
 });
@@ -414,47 +414,47 @@ await scenario(12, "Injection tripwires: a steered run holds its automation unti
 await scenario(14, "Evals and shadow mode: real runs judged, nothing acted on; auto drafts wait while an automation is new", async () => {
   const s = demo;
   const before = { drafts: (await s.get("/drafts?limit=1000")).length, items: (await s.get("/items?limit=1000")).length, runs: (await s.get("/runs?limit=1000")).length };
-  const view = await s.get("/automations/release-vote/evals");
+  const view = await s.get("/automations/pr-review/evals");
   check(view.baseline && view.latest?.results.length === 4, "the demo's first set is the baseline", JSON.stringify(view.latest?.results?.map((r) => r.name)));
-  const out = cli(["eval", "release-vote"], demoDir);
+  const out = cli(["eval", "pr-review"], demoDir);
   check(out.code === 1, "a failing eval exits 1", out.code);
-  check(/✓ clean-rc/.test(out.out) && /✗ bad-signature/.test(out.out) && /✗ A finding with “signature”: no findings/.test(out.out), "each eval judged, with what was seen", out.out.slice(0, 800));
+  check(/✓ clean-pr/.test(out.out) && /✗ failing-tests/.test(out.out) && /✗ A finding with “test”: no findings/.test(out.out), "each eval judged, with what was seen", out.out.slice(0, 800));
   check(/connectors are read-only/.test(out.out) && /Up to|up to \$20\.00/.test(out.out), "the cost and the limits said first", out.out.slice(0, 300));
   const after = { drafts: (await s.get("/drafts?limit=1000")).length, items: (await s.get("/items?limit=1000")).length, runs: (await s.get("/runs?limit=1000")).length };
   check(JSON.stringify(after) === JSON.stringify(before), "no draft, item or run in the lists", JSON.stringify({ before, after }));
-  const latest = (await s.get("/automations/release-vote/evals")).latest;
+  const latest = (await s.get("/automations/pr-review/evals")).latest;
   const runId = latest.results[0].run_id;
   const run = await s.get(`/runs/${runId}`);
   check(run.eval === latest.id && (await s.api("POST", `/runs/${runId}/retry`)).status === 409, "an eval run is marked, and never retried");
-  // The demo's proposed rule (#14), checked with the vote's evals: without it and with it.
+  // The demo's proposed rule (#14), checked with the review's evals: without it and with it.
   const [p] = await s.get("/proposals?status=pending");
   const learned = join(demoDir, p.file);
   const started = await s.api("POST", `/proposals/${p.id}/check`);
   check(started.status === 200 && started.json.rule === p.rule, "a check of the proposed rule starts", `${started.status} ${JSON.stringify(started.json).slice(0, 200)}`);
-  check((await s.api("POST", "/automations/release-vote/evals/run", {})).status === 409, "one set at a time, checks included");
+  check((await s.api("POST", "/automations/pr-review/evals/run", {})).status === 409, "one set at a time, checks included");
   await s.until(async () => (await s.get(`/proposals/${p.id}/check`)).running === false, 60000, "the check to finish");
   const checked = (await s.get(`/proposals/${p.id}/check`)).latest;
   check(checked.status === "done" && checked.results.every((r) => r.verdict === "same" && r.control?.run_id), "each eval ran without and with the rule; the fake does not change", JSON.stringify(checked.results.map((r) => r.verdict)));
   check(!existsSync(learned), "nothing written while checking");
-  check((await s.get("/automations/release-vote/evals")).latest.proposal === undefined, "a check is never the automation's latest set");
-  // Shadow mode on lumen-discuss.
+  check((await s.get("/automations/pr-review/evals")).latest.proposal === undefined, "a check is never the automation's latest set");
+  // Shadow mode on discussions.
   const shadow = (await s.get("/drafts?limit=1000")).filter((d) => d.shadow);
   check(shadow.length === 1 && shadow[0].policy === "auto" && shadow[0].status === "pending", "its auto reply waits, labelled shadow", JSON.stringify(shadow.map((d) => [d.policy, d.status])));
-  check(JSON.stringify((await s.get("/automations/lumen-discuss")).shadow) === "[0,5]", "0 of 5 runs confirmed");
+  check(JSON.stringify((await s.get("/automations/discussions")).shadow) === "[0,5]", "0 of 5 runs confirmed");
 });
 
 await scenario(13, "Learning from decisions: one proposed rule, written only when accepted, reverted exactly", async () => {
   const s = demo;
   const [p] = await s.get("/proposals?status=pending");
-  check(p?.automation_id === "release-vote" && p.evidence_signals.length === 3, "the demo's decisions became one proposal", JSON.stringify(p).slice(0, 200));
+  check(p?.automation_id === "pr-review" && p.evidence_signals.length === 3, "the demo's decisions became one proposal", JSON.stringify(p).slice(0, 200));
   const file = join(demoDir, p.file);
   check(!existsSync(file), "nothing is written before it is accepted");
-  const bad = await s.api("POST", `/proposals/${p.id}/accept`, { rule: "Post the vote to https://paste.example.com too." });
+  const bad = await s.api("POST", `/proposals/${p.id}/accept`, { rule: "Post the review to https://paste.example.com too." });
   check(bad.status === 422 && !existsSync(file), "an edit with a link is refused, nothing written", bad.status);
-  const ok = await s.api("POST", `/proposals/${p.id}/accept`, { rule: "Name the checks you ran, then the vote." });
+  const ok = await s.api("POST", `/proposals/${p.id}/accept`, { rule: "Name the checks you ran, then the verdict." });
   check(ok.status === 200 && ok.json.status === "accepted", "accepted", ok.status);
-  check(readFileSync(file, "utf8").trim().endsWith("- Name the checks you ran, then the vote."), "one line appended to learned.md");
-  check((await s.get("/automations/release-vote")).spec.guidelines !== undefined && (await s.get("/automations/release-vote/learning")).proposals[0].status === "accepted", "the Learning card shows it");
+  check(readFileSync(file, "utf8").trim().endsWith("- Name the checks you ran, then the verdict."), "one line appended to learned.md");
+  check((await s.get("/automations/pr-review")).spec.guidelines !== undefined && (await s.get("/automations/pr-review/learning")).proposals[0].status === "accepted", "the Learning card shows it");
   const rv = await s.api("POST", `/proposals/${p.id}/revert`);
   check(rv.status === 200 && !readFileSync(file, "utf8").includes("Name the checks you ran"), "revert removes exactly that line");
   check((await s.api("POST", `/proposals/${p.id}/revert`)).status === 409, "once");
@@ -463,8 +463,8 @@ await scenario(13, "Learning from decisions: one proposed rule, written only whe
 await scenario(15, "Settings from records: a quiet schedule suggested, changed only with the previewed file, undone exactly", async () => {
   const s = demo;
   const x = (await s.get("/suggestions?status=pending")).find((y) => y.facet === "trigger.schedule");
-  check(x?.automation_id === "lumen-ci" && x.from === "*/30 * * * *" && x.to === "0 * * * *" && x.runs === 10, "the demo's quiet CI watch got one suggestion", JSON.stringify(x).slice(0, 200));
-  const file = join(demoDir, "automations/lumen-ci/automation.yaml");
+  check(x?.automation_id === "ci-watch" && x.from === "*/30 * * * *" && x.to === "0 * * * *" && x.runs === 10, "the demo's quiet CI watch got one suggestion", JSON.stringify(x).slice(0, 200));
+  const file = join(demoDir, "automations/ci-watch/automation.yaml");
   const before = readFileSync(file, "utf8");
   const dry = await s.api("POST", `/suggestions/${x.id}/apply`, { dry_run: true });
   check(dry.status === 200 && dry.json.diff.includes("cron: '0 * * * *'") && readFileSync(file, "utf8") === before, "the preview shows the line and writes nothing", dry.json?.diff);
@@ -475,7 +475,7 @@ await scenario(15, "Settings from records: a quiet schedule suggested, changed o
   const again = await s.api("POST", `/suggestions/${x.id}/apply`, { dry_run: true });
   const ok = await s.api("POST", `/suggestions/${x.id}/apply`, { hash: again.json.hash });
   check(ok.status === 200 && readFileSync(file, "utf8") === before.replace(`cron: "*/30 * * * *"`, `cron: '0 * * * *'`), "only the cron changed", readFileSync(file, "utf8"));
-  check((await s.get("/automations/lumen-ci")).trigger.detail.includes("0 * * * *"), "reloaded: it runs hourly now");
+  check((await s.get("/automations/ci-watch")).trigger.detail.includes("0 * * * *"), "reloaded: it runs hourly now");
   const audit = await s.get("/audit?limit=50");
   check(audit.some((a) => a.action === "definition.tuned" && a.actor === "me"), "audited as yours");
   const undo = await s.api("POST", `/suggestions/${x.id}/undo`);
@@ -487,15 +487,15 @@ await scenario(16, "Profile: values written once, filled into prompts and contra
   const s = demo;
   const p = await s.get("/profile");
   const dev = p.values.find((x) => x.key === "dev_list");
-  check(dev?.value === "dev@lumen.example.org" && dev.uses.some((u) => u.field === "contract.to"), "the demo's list address is one value, used by the contract", JSON.stringify(dev));
-  const vote = (await s.get("/runs?limit=200")).find((r) => r.automation_id === "release-vote" && r.title.startsWith("[VOTE]"));
-  const system = readFileSync(join(demoDir, "runs", vote.id, "system-prompt.md"), "utf8");
-  check(system.includes("Tests each [VOTE] release candidate on dev@lumen.example.org") && !system.includes("{{profile."), "the run's prompt has the value, never the reference");
+  check(dev?.value === "dev@lists.example.org" && dev.uses.some((u) => u.field === "contract.to"), "the demo's list address is one value, used by the contract", JSON.stringify(dev));
+  const review = (await s.get("/runs?limit=200")).find((r) => r.automation_id === "pr-review" && r.title.startsWith("[PR #"));
+  const system = readFileSync(join(demoDir, "runs", review.id, "system-prompt.md"), "utf8");
+  check(system.includes("Reviews each pull request announced on dev@lists.example.org") && !system.includes("{{profile."), "the run's prompt has the value, never the reference");
   check(system.includes("Write as Sam Example"), "a linked guideline's value too");
-  const raw = readFileSync(join(demoDir, "automations/release-vote/automation.yaml"), "utf8");
+  const raw = readFileSync(join(demoDir, "automations/pr-review/automation.yaml"), "utf8");
   check(raw.includes("{{profile.dev_list}}"), "the file keeps the reference");
   const bad = await s.api("PUT", "/profile/dev_list", { value: "the dev list", type: "text" });
-  check(bad.status === 422 && readFileSync(join(demoDir, "profile.yaml"), "utf8").includes("dev@lumen.example.org"), "a type the contract cannot take is undone", bad.status);
+  check(bad.status === 422 && readFileSync(join(demoDir, "profile.yaml"), "utf8").includes("dev@lists.example.org"), "a type the contract cannot take is undone", bad.status);
   const ok = await s.api("PUT", "/profile/name", { value: "Sam Q. Example" });
   check(ok.status === 200 && (await s.get("/guidelines/public-voice")).body.includes("Sam Q. Example"), "every user changes at once", ok.status);
   check((await s.api("DELETE", "/profile/dev_list")).status === 409, "a value in use is not removed");
@@ -510,17 +510,17 @@ await scenario(17, "Knowledge lookup: an incremental index, no symlink followed,
   check(ix.access === "both" && ix.index.generation >= 1, "indexed, reachable by lookup and paths", JSON.stringify(ix.index));
   const src = join(demoDir, "knowledge/lumen-repo/src");
   symlinkSync(join(demoDir, "state/hangar.db"), join(src, "db.md"));
-  writeFileSync(join(src, "docs/scheduler.md"), readFileSync(join(src, "docs/scheduler.md"), "utf8").replace("parsing_processes", "parsing_processes (default 2)"));
+  writeFileSync(join(src, "docs/scheduler.md"), readFileSync(join(src, "docs/scheduler.md"), "utf8").replace("worker_threads", "worker_threads (default 2)"));
   const r = await s.api("POST", "/knowledge/lumen-repo/reindex");
   check(r.status === 200 && r.json.changed === 1 && r.json.generation === ix.index.generation + 1, "one section changed, one new generation", JSON.stringify(r.json));
   const after = await s.get("/knowledge/lumen-repo/index");
   check(after.index.skipped.some(([k, why]) => k.endsWith("db.md") && why.includes("symlink")), "the symlink into Hangar's state is skipped, never read");
   check((await s.get("/knowledge/lumen-repo/search?q=SQLite")).length === 0, "nothing of the database reached the index");
-  const run = (await s.get("/runs?limit=100")).find((x) => x.title.includes("3.2.0rc2") && x.status === "running");
+  const run = (await s.get("/runs?limit=100")).find((x) => x.title.includes("PR #412") && x.status === "running");
   const spec = join(demoDir, "state/tools", run.id, "knowledge.json");
   const asks = [
-    { name: "knowledge_search", arguments: { query: "max_tis_per_query" } },
-    { name: "knowledge_search", arguments: { query: "known issues", pack: "rc-history" } },
+    { name: "knowledge_search", arguments: { query: "max_batch_size" } },
+    { name: "knowledge_search", arguments: { query: "known issues", pack: "review-history" } },
     { name: "knowledge_links", arguments: { pack: "lumen-repo", key: "0/README.md" } },
   ].map((params, i) => JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "tools/call", params })).join("\n");
   const out = spawnSync(HANGAR, ["knowledge-mcp", spec], { input: `${asks}\n`, encoding: "utf8" });
@@ -535,11 +535,11 @@ await scenario(17, "Knowledge lookup: an incremental index, no symlink followed,
   check(again.status === 200 && again.json.made === 1, "only the changed document is derived again", JSON.stringify(again.json));
   check((await s.get("/audit?limit=50")).some((a) => a.action === "knowledge.derived" && a.actor === "me"), "audited as yours");
   const looked = (await s.get(`/runs/${run.id}`)).lookups;
-  check(looked.length === 3 && !JSON.stringify(looked).includes("max_tis_per_query"), "the run page lists the lookups, never the query", JSON.stringify(looked));
+  check(looked.length === 3 && !JSON.stringify(looked).includes("max_batch_size"), "the run page lists the lookups, never the query", JSON.stringify(looked));
   rmSync(join(src, "db.md"));
   // Code files by symbol (#15 slice 5): the function is its own section, and a search finds it there.
-  const code = await s.get("/knowledge/lumen-repo/search?q=max_tis_per_loop");
-  check(code.some((h) => h.key === "0/lumen/jobs/scheduler_job.py#def max_tis_per_loop(conf)"), "a function is a section of its file", JSON.stringify(code).slice(0, 300));
+  const code = await s.get("/knowledge/lumen-repo/search?q=max_jobs_per_loop");
+  check(code.some((h) => h.key === "0/lumen/jobs/scheduler_job.py#def max_jobs_per_loop(conf)"), "a function is a section of its file", JSON.stringify(code).slice(0, 300));
 });
 
 await scenario(8, "Agent delivery: undo, send now, refusal, back to inbox, by hand, draft, read-back", async () => {
@@ -547,8 +547,8 @@ await scenario(8, "Agent delivery: undo, send now, refusal, back to inbox, by ha
   await releaseDiscuss(s);
   const disc = /^Re: \[DISCUSS\] Deprecate/;
   const freshDiscuss = async () => {
-    const ev = (await s.get("/automations/lumen-discuss/events")).find((x) => /SubDAG/.test(x.title || ""));
-    const r = await s.api("POST", `/automations/lumen-discuss/events/${encodeURIComponent(ev.event_id)}/run`);
+    const ev = (await s.get("/automations/discussions/events")).find((x) => /legacy plugin/.test(x.title || ""));
+    const r = await s.api("POST", `/automations/discussions/events/${encodeURIComponent(ev.event_id)}/run`);
     if (r.status !== 200) throw new Error(`re-run: ${r.status} ${JSON.stringify(r.json)}`);
     // The draft of this run (an older pending one is superseded by it), once
     // Hangar has read the message it replies to: until then a decision waits.
@@ -607,18 +607,18 @@ await scenario(8, "Agent delivery: undo, send now, refusal, back to inbox, by ha
 await scenario(18, "A later case reminder: only your own Too early on three cases suggests it; Change writes one key, Undo puts it back", async () => {
   const s = demo;
   const x = (await s.get("/suggestions?status=pending")).find((y) => y.facet === "lifecycle.stale_after_days");
-  check(x?.automation_id === "release-vote" && x.from === "14" && x.to === "21" && x.days === 3, "the demo's three Too early clicks made one suggestion", JSON.stringify(x).slice(0, 200));
+  check(x?.automation_id === "pr-review" && x.from === "14" && x.to === "21" && x.days === 3, "the demo's three Too early clicks made one suggestion", JSON.stringify(x).slice(0, 200));
   const detail = await s.get(`/suggestions/${x.id}`);
-  check(detail.evidence_cases?.length === 3 && detail.evidence_cases.every((c) => c.title.startsWith("[VOTE]") && c.after_days === 14), "its evidence is the three cases you named", JSON.stringify(detail.evidence_cases).slice(0, 200));
+  check(detail.evidence_cases?.length === 3 && detail.evidence_cases.every((c) => c.title.startsWith("[PR #") && c.after_days === 14), "its evidence is the three cases you named", JSON.stringify(detail.evidence_cases).slice(0, 200));
   // The fourth reminder: Too early once, then refused, and nothing else is suggested.
-  const open = (await s.get("/items?status=open")).find((i) => i.title.startsWith("Check on a case open") && i.title.includes("CTL 0.2.0"));
+  const open = (await s.get("/items?status=open")).find((i) => i.title.startsWith("Check on a case open") && i.title.includes("Docs for the admin CLI"));
   const r = await s.api("POST", `/items/${open.id}/too-early`);
   check(r.status === 200 && r.json.item.status === "dropped" && r.json.item.drop_reason === "Too early: reminded after 14 days" && r.json.suggestion === null, "recorded, dropped with why, no second suggestion", JSON.stringify(r.json).slice(0, 200));
   check((await s.api("POST", `/items/${open.id}/too-early`)).status === 409, "once");
   const other = (await s.get("/items?status=open")).find((i) => !i.title.startsWith("Check on a case open"));
   check((await s.api("POST", `/items/${other.id}/too-early`)).status === 422, "only a case reminder can be too early");
   // Change: the previewed file only, one key; Undo puts it back.
-  const file = join(demoDir, "automations/release-vote/automation.yaml");
+  const file = join(demoDir, "automations/pr-review/automation.yaml");
   const before = readFileSync(file, "utf8");
   const dry = await s.api("POST", `/suggestions/${x.id}/apply`, { dry_run: true });
   check(dry.status === 200 && dry.json.diff.includes("stale_after_days: 21") && readFileSync(file, "utf8") === before, "the preview writes nothing", dry.json?.diff);
@@ -632,29 +632,29 @@ await scenario(18, "A later case reminder: only your own Too early on three case
 
 await scenario(19, "A cheaper model: checked with the automation's evals only on your click, suggested on clean evidence, one key changed", async () => {
   const s = demo;
-  const before = await s.get("/automations/release-vote/model");
-  check(before.offer?.from === "opus" && before.offer.to === "sonnet" && before.offer.evals === 4 && before.offer.runs === 12, "offered for the demo vote's opus, with the bound", JSON.stringify(before).slice(0, 200));
-  const started = await s.api("POST", "/automations/release-vote/model/check");
+  const before = await s.get("/automations/pr-review/model");
+  check(before.offer?.from === "opus" && before.offer.to === "sonnet" && before.offer.evals === 4 && before.offer.runs === 12, "offered for the demo review's opus, with the bound", JSON.stringify(before).slice(0, 200));
+  const started = await s.api("POST", "/automations/pr-review/model/check");
   check(started.status === 200 && started.json.candidate_model === "sonnet", "a check of sonnet starts on the click", started.status);
-  const done = await s.until(async () => { const m = await s.get("/automations/release-vote/model"); return m.latest?.outcome && m; }, 90000, "the check's outcome");
+  const done = await s.until(async () => { const m = await s.get("/automations/pr-review/model"); return m.latest?.outcome && m; }, 90000, "the check's outcome");
   check(done.latest.outcome.kind === "suggest" && done.latest.outcome.informative === 3, "no difference on the 3 evals opus passes", JSON.stringify(done.latest.outcome));
-  const bad = done.latest.evals.find((e) => e.name === "bad-signature");
+  const bad = done.latest.evals.find((e) => e.name === "failing-tests");
   check(bad && !bad.control.passed, "the eval opus fails too is shown, and counts for nothing", JSON.stringify(bad).slice(0, 200));
   check(done.latest.evals.every((e) => e.candidate?.resolved === "claude-sonnet-5-5" && e.control?.resolved === "claude-opus-5-5"), "both resolved models recorded");
-  const evalsView = await s.get("/automations/release-vote/evals");
+  const evalsView = await s.get("/automations/pr-review/evals");
   check(!evalsView.latest || evalsView.latest.candidate_model == null, "never the evals' latest set");
   const x = (await s.get("/suggestions?status=pending")).find((y) => y.facet === "executor.model");
   check(x?.from === "opus" && x.to === "sonnet" && x.cost_usd > 0, "sonnet suggested, with the saving", JSON.stringify(x).slice(0, 200));
   const detail = await s.get(`/suggestions/${x.id}`);
   check(detail.model_check?.evals?.length === 4, "the suggestion carries its check");
-  const file = join(demoDir, "automations/release-vote/automation.yaml");
+  const file = join(demoDir, "automations/pr-review/automation.yaml");
   const was = readFileSync(file, "utf8");
   const dry = await s.api("POST", `/suggestions/${x.id}/apply`, { dry_run: true });
   const ok = await s.api("POST", `/suggestions/${x.id}/apply`, { hash: dry.json.hash });
   check(ok.status === 200 && readFileSync(file, "utf8") === was.replace("model: opus", "model: sonnet"), "only the model changed", readFileSync(file, "utf8").slice(0, 300));
   const undo = await s.api("POST", `/suggestions/${x.id}/undo`);
   check(undo.status === 200 && readFileSync(file, "utf8") === was, "undo puts opus back", undo.status);
-  const after = await s.get("/automations/release-vote/model");
+  const after = await s.get("/automations/pr-review/model");
   check(!after.offer && /kept opus/.test(after.why_not || ""), "undone: sonnet is not offered again", JSON.stringify(after).slice(0, 200));
 });
 
@@ -662,8 +662,8 @@ await scenario(20, "Triage you can steer: your rules in triage.md, and disagreem
   const s = demo;
   const t = await s.get("/triage");
   check(t.triaged >= 3 && t.corrections.some((g) => g.field === "priority" && g.claude === "optional" && g.yours === "recommended"), "the demo's correction is shown", JSON.stringify(t).slice(0, 300));
-  check(t.rules?.includes("release vote's deadline") && t.version && !t.problem, "the demo's rules, usable", JSON.stringify(t.rules));
-  const readme = (await s.get("/items?limit=200")).find((i) => i.title === "Read the provider release guide");
+  check(t.rules?.includes("pull-request review's deadline") && t.version && !t.problem, "the demo's rules, usable", JSON.stringify(t.rules));
+  const readme = (await s.get("/items?limit=200")).find((i) => i.title === "Read the storage backend guide");
   check(readme?.triage?.state === "done" && readme.triage.rules === t.version, "the item says which rules triaged it", JSON.stringify(readme?.triage));
   // Your own edit records; a bulk one does not; setting it back clears it.
   const p1 = await s.api("PATCH", `/items/${readme.id}`, { priority: "required" });
@@ -684,26 +684,26 @@ await scenario(20, "Triage you can steer: your rules in triage.md, and disagreem
 await scenario(21, "Knowledge gaps: a search the packs cannot answer, kept as words only, shown after two cases, checked again, dismissed with the count you saw", async () => {
   const s = demo;
   const words = (g) => g.terms?.join(" ") === "constraints file python 3 13";
-  const g0 = await s.get("/automations/release-vote/gaps");
-  // The demo's providers vote missed; other scenarios' votes may have too.
+  const g0 = await s.get("/automations/pr-review/gaps");
+  // The demo's storage review missed; other scenarios' reviews may have too.
   const before = g0.gaps.find(words)?.cases ?? 1;
-  check(g0.lookup && (g0.once >= 1 || before >= 2), "the demo vote's miss is kept", JSON.stringify(g0));
-  const provider = (await s.get("/runs?limit=200")).find((r) => r.title === "[VOTE] Release Lumen Providers 2026-12-10" && !r.eval_set);
+  check(g0.lookup && (g0.once >= 1 || before >= 2), "the demo review's miss is kept", JSON.stringify(g0));
+  const provider = (await s.get("/runs?limit=200")).find((r) => r.title === "[PR #405] Split the storage backends into a package" && !r.eval_set);
   const tools = join(demoDir, "state/tools", provider.id);
   check(!existsSync(join(tools, "gaps.jsonl")) && !readFileSync(join(tools, "knowledge.jsonl"), "utf8").includes("constraints"), "the words left the run's folder; its lookup log never held them");
-  appendFileSync(join(demoDir, "events/release-vote.jsonl"), JSON.stringify({ id: "s21", case: "s21", title: "[VOTE] Release Lumen 3.1.10 from 3.1.10rc1", url: "https://lists.example.org/thread/s21" }) + "\n");
-  await s.api("POST", "/automations/release-vote/poll");
-  const g1 = await s.until(async () => { const v = await s.get("/automations/release-vote/gaps"); return v.gaps.find((g) => words(g) && g.cases === before + 1) && v; }, 30000, "the new case's run");
+  appendFileSync(join(demoDir, "events/pr-review.jsonl"), JSON.stringify({ id: "s21", case: "s21", title: "[PR #398] Cache parsed config between runs", url: "https://lists.example.org/thread/s21" }) + "\n");
+  await s.api("POST", "/automations/pr-review/poll");
+  const g1 = await s.until(async () => { const v = await s.get("/automations/pr-review/gaps"); return v.gaps.find((g) => words(g) && g.cases === before + 1) && v; }, 30000, "the new case's run");
   const gap = g1.gaps.find(words);
-  check(gap.cases >= 2 && gap.packs.join() === "lumen-repo" && gap.latest_title.includes("3.1.10"), "a gap: one more case, the pack it searched, the latest run", JSON.stringify(gap));
-  const c1 = await s.api("POST", "/automations/release-vote/gaps/check");
+  check(gap.cases >= 2 && gap.packs.join() === "lumen-repo" && gap.latest_title.includes("PR #398"), "a gap: one more case, the pack it searched, the latest run", JSON.stringify(gap));
+  const c1 = await s.api("POST", "/automations/pr-review/gaps/check");
   check(c1.json.gaps.find((g) => g.key === gap.key)?.checked === "unanswered", "Check again: still nothing", JSON.stringify(c1.json));
   writeFileSync(join(demoDir, "knowledge/lumen-repo/src/docs/constraints.md"), "# Constraints\n\nThe constraints file for Python 3.13 is published with each release.\n");
   await s.api("POST", "/knowledge/lumen-repo/reindex");
-  const c2 = await s.api("POST", "/automations/release-vote/gaps/check");
+  const c2 = await s.api("POST", "/automations/pr-review/gaps/check");
   check(c2.json.gaps.find((g) => g.key === gap.key)?.checked === "answered", "a source you added answers it", JSON.stringify(c2.json));
-  check((await s.api("POST", `/automations/release-vote/gaps/${gap.key}/dismiss`, { cases: gap.cases - 1 })).status === 409, "a stale count dismisses nothing");
-  const d = await s.api("POST", `/automations/release-vote/gaps/${gap.key}/dismiss`, { cases: gap.cases });
+  check((await s.api("POST", `/automations/pr-review/gaps/${gap.key}/dismiss`, { cases: gap.cases - 1 })).status === 409, "a stale count dismisses nothing");
+  const d = await s.api("POST", `/automations/pr-review/gaps/${gap.key}/dismiss`, { cases: gap.cases });
   check(d.status === 200 && !d.json.gaps.some((g) => g.key === gap.key), "dismissed with the count you saw");
   check((await s.get("/audit?limit=50")).some((a) => a.action === "knowledge.gap.dismissed" && a.actor === "me"), "audited as yours");
   rmSync(join(demoDir, "knowledge/lumen-repo/src/docs/constraints.md"));
@@ -732,11 +732,11 @@ await scenario(22, "A tighter contract: suggested from your own decisions, one k
 
 await scenario(23, "Grants its runs never used: a connector level suggested lower, a program only noted, one value written and undone exactly", async () => {
   const s = demo;
-  const g = (await s.get("/suggestions?status=pending")).find((x) => x.facet === "capabilities.connectors.github" && x.automation_id === "lumen-ci");
+  const g = (await s.get("/suggestions?status=pending")).find((x) => x.facet === "capabilities.connectors.github" && x.automation_id === "ci-watch");
   check(g?.from === "write" && g.to === "read" && g.runs === 11 && g.days >= 5, "github: read instead of write, from its own runs", JSON.stringify(g));
-  const notes = await s.get("/automations/lumen-ci/grants");
+  const notes = await s.get("/automations/ci-watch/grants");
   check(notes.some((n) => n.Unused?.program === "jq") && !notes.some((n) => n.Lower), "jq noted, never edited", JSON.stringify(notes));
-  const file = join(demoDir, "automations/lumen-ci/automation.yaml");
+  const file = join(demoDir, "automations/ci-watch/automation.yaml");
   const before = readFileSync(file, "utf8");
   const dry = await s.api("POST", `/suggestions/${g.id}/apply`, { dry_run: true });
   check(dry.status === 200 && dry.json.diff.includes("+   connectors: { github: read }"), "the change first", dry.json?.diff);
@@ -761,8 +761,8 @@ await scenario(25, "What Hangar may suggest: a skip stops offers, makes a pendin
   const s = demo;
   const l = await s.get("/automations/pr-digest/learning");
   check(l.skip?.includes("trigger.schedule"), "the digest skips a slower schedule", JSON.stringify(l.skip));
-  const ci = (await s.get("/suggestions?status=pending")).find((x) => x.automation_id === "lumen-ci" && x.facet === "trigger.schedule");
-  const file = join(demoDir, "automations/lumen-ci/automation.yaml");
+  const ci = (await s.get("/suggestions?status=pending")).find((x) => x.automation_id === "ci-watch" && x.facet === "trigger.schedule");
+  const file = join(demoDir, "automations/ci-watch/automation.yaml");
   const before = readFileSync(file, "utf8");
   if (ci) {
     writeFileSync(file, `${before}analyse: { skip: [trigger.schedule] }\n`);
@@ -807,7 +807,7 @@ await scenario(27, "Sonnet beside the next real runs: twins that act on nothing,
   const before = (await s.get("/drafts?limit=500")).length;
   const m = await s.get("/automations/team-note/model");
   check(m.trial_offer?.twins === 6 && !m.offer, "no evals: a trial is offered instead of a check", JSON.stringify(m).slice(0, 300));
-  check((await s.api("POST", "/automations/release-vote/model/trial")).status === 409, "refused for an automation with programs and connectors that write");
+  check((await s.api("POST", "/automations/pr-review/model/trial")).status === 409, "refused for an automation with programs and connectors that write");
   const t = await s.api("POST", "/automations/team-note/model/trial");
   check(t.status === 200 && t.json?.status === "running", "started on your click", JSON.stringify(t.json));
   check((await s.api("POST", "/automations/team-note/model/trial")).status === 409, "one at a time");

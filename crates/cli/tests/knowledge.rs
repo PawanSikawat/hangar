@@ -14,7 +14,7 @@ async fn the_lookup_server_answers_over_stdio_from_the_snapshot() {
     std::fs::create_dir_all(home.join("knowledge/notes")).expect("mkdir");
     std::fs::create_dir_all(&notes).expect("mkdir");
     std::fs::write(home.join("hangar.yaml"), "notifications: false\n").expect("settings");
-    std::fs::write(notes.join("guide.md"), "# Scheduler\nmax_tis_per_query sets the batch.\n").expect("notes");
+    std::fs::write(notes.join("guide.md"), "# Scheduler\nmax_batch_size sets the batch.\n").expect("notes");
     std::fs::write(
         home.join("knowledge/notes/knowledge.yaml"),
         format!("name: Notes\nsources: [{{ type: dir, path: {} }}]\naccess: lookup\n", notes.display()),
@@ -37,7 +37,7 @@ async fn the_lookup_server_answers_over_stdio_from_the_snapshot() {
     let msgs = [
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } }),
         json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
-        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "knowledge_search", "arguments": { "query": "max_tis_per_query" } } }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "knowledge_search", "arguments": { "query": "max_batch_size" } } }),
         json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "knowledge_get", "arguments": { "pack": "notes", "key": "0/guide.md#Scheduler" } } }),
     ];
     {

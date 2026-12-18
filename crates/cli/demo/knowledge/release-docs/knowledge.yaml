@@ -1,6 +1,6 @@
 name: Release docs
 description: The release process and runbooks the release managers keep in Google Drive.
-purpose: how a release is cut and voted on
+purpose: how a release is cut and reviewed
 tags: [release]
 # Read through your Drive connector in Claude: Hangar allows only the exact
 # reads it planned. Fetched the first time only when you click Reindex.

@@ -1,0 +1,7 @@
+name: Review history
+description: Earlier reviews, their checks and the known issues.
+purpose: what was decided before
+tags: [review]
+sources:
+  - { type: dir, path: notes }
+trust: high

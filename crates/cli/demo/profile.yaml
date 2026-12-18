@@ -2,6 +2,5 @@
 # writing them out. Runs see only the values their definitions use.
 name: { value: Sam Example, description: How I sign messages }
 email: { value: you@example.org, type: email, description: The address I send from }
-project_id: { value: samexample, type: handle, description: My project ID }
 github: { value: sam-example, type: handle }
-dev_list: { value: dev@lumen.example.org, type: email, description: The Lumen dev list }
+dev_list: { value: dev@lists.example.org, type: email, description: The Lumen dev list }

@@ -1,4 +1,4 @@
-dev-list-reply:
+list-reply:
   name: Reply on the dev list
   description: A reply in the thread through Gmail; Send waits a few seconds so you can undo, or create a draft in Gmail instead.
   type: agent
@@ -14,7 +14,7 @@ dev-list-reply:
     to: ["{{profile.dev_list}}"]
     links: [github.com, example.org, "*.example.org"]
     max_chars: 4000
-    must_not_contain: ["(binding)"]
+    must_not_contain: ["(merging)"]
 github-comment:
   name: Comment on a GitHub PR
   description: Posts the body as a PR comment with gh. (In this demo it always fails, to show a failed action.)

@@ -13,6 +13,6 @@ class SchedulerJob:
             self._do_scheduling()
 
 
-def max_tis_per_loop(conf):
-    """How many task instances one loop may queue: `[scheduler] max_tis_per_query`."""
-    return conf.getint("scheduler", "max_tis_per_query")
+def max_jobs_per_loop(conf):
+    """How many task instances one loop may queue: `[scheduler] max_batch_size`."""
+    return conf.getint("scheduler", "max_batch_size")

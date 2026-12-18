@@ -1,0 +1,12 @@
+# A clean pull request: an approval (never a merge) for approval, no findings.
+description: A clean client pull request gets an approval and no findings
+event:
+  id: eval-client-pr
+  title: "[PR #377] A typed client for the REST API"
+  from: release-manager@example.org
+  url: https://lists.example.org/thread/example-client
+expect:
+  findings: { max: 0 }
+  drafts:
+    - { action: list-reply, body_includes: ["Approve"], body_excludes: ["(merging)"] }
+  items: { required_max: 0 }

@@ -4,7 +4,7 @@ description: >-
   Use when writing or improving a skill for Hangar automations: a SKILL.md
   (global under skills/<id>/, or local to one automation under
   automations/<id>/skills/<id>/) that teaches an agent how to do one task
-  (verify a release candidate, summarise a thread, review a PR), with scripts
+  (check a pull request, summarise a thread, triage an issue), with scripts
   or references beside it, tags, and a test through a real run.
 ---
 

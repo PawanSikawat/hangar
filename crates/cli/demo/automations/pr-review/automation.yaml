@@ -1,0 +1,43 @@
+name: Lumen pull-request review
+description: "Reviews each pull request announced on {{profile.dev_list}}, drafts my review and follows the thread until it is [MERGED]."
+tags: [lumen, review, oss]
+trigger:
+  type: event
+  source: { type: command, command: [cat, ../../events/pr-review.jsonl], interval_secs: 30 }
+  match: { title: '^\[PR #' }
+  first_poll: run
+executor: { type: claude, model: opus, effort: high, max_budget_usd: 25 }
+steps:
+  - { title: Read the thread, instructions: "Find the pull request, its branch and what it changes in the [PR] message." }
+  - { title: Check the change, instructions: "Use the pr-checks skill: the tests, lint, licence headers, a clean build." }
+  - { title: Check against history, instructions: Compare with earlier reviews in the review-history knowledge pack. }
+  - { title: Draft the review, instructions: "Draft a reply in the review-format guideline. Approve only if every required check passed." }
+skills: [pr-checks, api-checks]
+knowledge: [lumen-repo, review-history]
+guidelines: [public-voice, review-format]
+capabilities:
+  connectors: { github: read, gmail: read }
+  tools:
+    - make
+    - git
+    - python3
+    - diff
+    - tar
+    # Run by Hangar, outside the sandbox: the run calls fixed commands and
+    # never holds the program (here harmless; in real homes, `gh` and its token).
+    - name: uname
+      run_by: hangar
+      commands:
+        - { id: machine, description: "The OS and CPU of this machine, for the platform line of the review.", args: [-sm] }
+  network: [downloads.example.org, registry.example.org]
+permissions: { default: approve, list-reply: approve, github-comment: never }
+budget: { monthly_usd: 150 }           # USD this automation may spend per month
+on_finding:
+  - { when: a required check fails, then: "draft a request for changes, for approval, with the failing output, and a required item" }
+  - { when: a missing licence header, then: a recommended item for Claude to open a follow-up PR }
+lifecycle:
+  case: a pull-request review thread on dev@
+  done_when: the [MERGED] mail arrives, or the pull request is closed
+  close: { title: '\[MERGED\]|\[CLOSED' }
+  on_update: follow_up
+  stale_after_days: 14

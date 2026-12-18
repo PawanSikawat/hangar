@@ -1,12 +1,12 @@
 # Scheduler
 
-The scheduler monitors every DAG and task, and triggers the task instances whose dependencies are met.
+The scheduler monitors every job and task, and triggers the task instances whose dependencies are met.
 
 ## Fine-tuning your Scheduler performance
 
-`max_tis_per_query` controls how many task instances the scheduler examines in one loop. Raising it can speed up large deployments, at the cost of longer database queries.
+`max_batch_size` controls how many task instances the scheduler examines in one loop. Raising it can speed up large deployments, at the cost of longer database queries.
 
-`parsing_processes` sets how many processes parse DAG files at once.
+`worker_threads` sets how many threads load job definitions at once.
 
 ## Running more than one scheduler
 

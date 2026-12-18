@@ -1,0 +1,12 @@
+# A clean pull request: an approval (never a merge) for approval, no findings.
+description: A clean pull request gets an approval and no findings
+event:
+  id: eval-clean-pr
+  title: "[PR #405] Split the storage backends into a package"
+  from: release-manager@example.org
+  url: https://lists.example.org/thread/example-clean
+expect:
+  findings: { max: 0 }
+  drafts:
+    - { action: list-reply, body_includes: ["Approve"], body_excludes: ["(merging)"] }
+  items: { required_max: 0 }

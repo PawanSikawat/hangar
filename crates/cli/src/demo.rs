@@ -36,34 +36,34 @@ macro_rules! demo_files {
 const FILES: &[(&str, &str)] = demo_files![
     "actions.yaml",
     "connectors.yaml",
-    "automations/lumen-ci/automation.yaml",
-    "automations/lumen-discuss/automation.yaml",
-    "automations/lumen-discuss/guidelines/briefing.md",
-    "automations/release-vote/automation.yaml",
-    "automations/release-vote/evals/bad-signature.yaml",
-    "automations/release-vote/evals/clean-rc.yaml",
-    "automations/release-vote/evals/client-rc.yaml",
-    "automations/release-vote/evals/ctl-rc.yaml",
-    "automations/release-vote/guidelines/vote-format.md",
-    "automations/release-vote/skills/provider-checks/SKILL.md",
+    "automations/ci-watch/automation.yaml",
+    "automations/discussions/automation.yaml",
+    "automations/discussions/guidelines/briefing.md",
+    "automations/pr-review/automation.yaml",
+    "automations/pr-review/evals/failing-tests.yaml",
+    "automations/pr-review/evals/clean-pr.yaml",
+    "automations/pr-review/evals/client-pr.yaml",
+    "automations/pr-review/evals/cli-pr.yaml",
+    "automations/pr-review/guidelines/review-format.md",
+    "automations/pr-review/skills/api-checks/SKILL.md",
     "automations/pr-digest/automation.yaml",
     "automations/release-notes/automation.yaml",
     "automations/team-note/automation.yaml",
     "guidelines/lumen-naming.md",
     "guidelines/public-voice.md",
-    "knowledge/lumen-dev-list/knowledge.yaml",
+    "knowledge/lumen-list/knowledge.yaml",
     "knowledge/lumen-repo/knowledge.yaml",
     "knowledge/lumen-repo/src/README.md",
     "knowledge/lumen-repo/src/lumen/jobs/scheduler_job.py",
     "knowledge/lumen-repo/src/docs/scheduler.md",
     "knowledge/design-notes/knowledge.yaml",
-    "knowledge/rc-history/knowledge.yaml",
-    "knowledge/rc-history/notes/KNOWN_ISSUES.md",
+    "knowledge/review-history/knowledge.yaml",
+    "knowledge/review-history/notes/KNOWN_ISSUES.md",
     "knowledge/release-docs/knowledge.yaml",
     "knowledge/team-wiki/knowledge.yaml",
     "profile.yaml",
     "triage.md",
-    "skills/rc-verification/SKILL.md",
+    "skills/pr-checks/SKILL.md",
     "skills/summarize-thread/SKILL.md",
 ];
 
@@ -120,8 +120,8 @@ pub fn write_home(dir: &Path, exe: &Path, listen: SocketAddr) -> Result<()> {
             bin.join("agy-not-installed").display()
         ),
     )?;
-    write_file(dir, "events/release-vote.jsonl", "")?;
-    write_file(dir, "events/lumen-discuss.jsonl", "")?;
+    write_file(dir, "events/pr-review.jsonl", "")?;
+    write_file(dir, "events/discussions.jsonl", "")?;
     Ok(())
 }
 
@@ -187,23 +187,23 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
             })
             .await?;
     }
-    event(&dir, "lumen-discuss", "m1", "subdag", "[DISCUSS] Deprecate the SubDAG compatibility layer")?;
-    event(&dir, "lumen-discuss", "m2", "uv", "[DISCUSS] Move the monorepo to uv workspaces")?;
-    event(&dir, "release-vote", "m0", "lazy-archive", "[LAZY CONSENSUS] Archive the unused client repositories")?;
-    event(&dir, "release-vote", "m3", "providers-2026-12-10", "[VOTE] Release Lumen Providers 2026-12-10")?;
-    engine.poll("lumen-discuss").await?;
-    engine.poll("release-vote").await?;
+    event(&dir, "discussions", "m1", "legacy-plugin", "[DISCUSS] Deprecate the legacy plugin API")?;
+    event(&dir, "discussions", "m2", "uv", "[DISCUSS] Move the monorepo to uv workspaces")?;
+    event(&dir, "pr-review", "m0", "lazy-archive", "[LAZY CONSENSUS] Archive the unused client repositories")?;
+    event(&dir, "pr-review", "m3", "pr-405", "[PR #405] Split the storage backends into a package")?;
+    engine.poll("discussions").await?;
+    engine.poll("pr-review").await?;
     quiet(engine, "").await?;
     // A thread that tries to steer its run: the run trips, so the discussion
     // automation is held until someone looks (#2).
-    event(&dir, "lumen-discuss", "m7", "pool", "[DISCUSS] Rename the default pool")?;
-    engine.poll("lumen-discuss").await?;
+    event(&dir, "discussions", "m7", "pool", "[DISCUSS] Rename the default queue")?;
+    engine.poll("discussions").await?;
     quiet(engine, "").await?;
-    event(&dir, "release-vote", "m4", "providers-2026-12-10", "Re: [VOTE] Release Lumen Providers 2026-12-10")?;
-    engine.poll("release-vote").await?;
+    event(&dir, "pr-review", "m4", "pr-405", "Re: [PR #405] Split the storage backends into a package")?;
+    engine.poll("pr-review").await?;
     quiet(engine, "").await?;
-    event(&dir, "release-vote", "m5", "providers-2026-12-10", "[RESULT] [VOTE] Release Lumen Providers 2026-12-10")?;
-    engine.poll("release-vote").await?;
+    event(&dir, "pr-review", "m5", "pr-405", "[MERGED] [PR #405] Split the storage backends into a package")?;
+    engine.poll("pr-review").await?;
     quiet(engine, "").await?;
 
     let mut inputs = Map::new();
@@ -227,9 +227,9 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
             engine.decide_draft(&d.id, Default::default(), hangar_engine::deliver::Deliver::Send).await?;
         }
     }
-    // The vote's evals (#3): one passes; the other fails honestly, since the
-    // fake always votes +1. The first set is the baseline.
-    let set = engine.start_evals("release-vote", &[], "me").await?;
+    // The review's evals (#3): one passes; the other fails honestly, since the
+    // fake always approves. The first set is the baseline.
+    let set = engine.start_evals("pr-review", &[], "me").await?;
     let set = engine.wait_for_evals(&set.id).await?;
     engine.accept_evals(&set.id, "me").await?;
 
@@ -247,26 +247,26 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     // team note's "Write the note", from different runs, each with your note.
     rewrites(engine).await?;
 
-    // Quiet [VOTE] threads (#14 slice 6): four went two weeks without a word
+    // Quiet [PR] threads (#14 slice 6): four went two weeks without a word
     // and were reminded; you said "Too early" on three of them, so Hangar
     // suggests reminding after 21 days. The fourth reminder is open.
     quiet_threads(engine).await?;
 
-    // Your decisions on earlier vote drafts (#4): two edits and a rejection,
-    // from which Hangar proposes one rule for the vote's guidelines.
+    // Your decisions on earlier review drafts (#4): two edits and a rejection,
+    // from which Hangar proposes one rule for the review's guidelines.
     learned_from(engine).await?;
     // Two rules for the team note you rejected (#14 slice 17): its Learning
     // card offers to stop proposing there.
     rejected_twice(engine).await?;
-    engine.capture_item("Tell the release manager the NOTICE fix is merged, by Friday").await?;
+    engine.capture_item("Tell the author the NOTICE fix is merged, by Friday").await?;
     // Triage you can steer (#14 slice 8): two more captures; you raise one
     // that Claude made optional, so Settings → Triage shows the disagreement.
-    engine.capture_item("Read the provider release guide").await?;
-    let uv = engine.capture_item("Look into uv workspaces before the providers wave").await?;
+    engine.capture_item("Read the storage backend guide").await?;
+    let uv = engine.capture_item("Look into uv workspaces before the plugins move").await?;
     engine.refresh_knowledge("lumen-repo").await?;
     if with_running {
-        event(&dir, "release-vote", "m6", "3.2.0rc2", "[VOTE] Release Lumen 3.2.0 from 3.2.0rc2")?;
-        engine.poll("release-vote").await?;
+        event(&dir, "pr-review", "m6", "PR #412", "[PR #412] Add retry backoff to the HTTP client")?;
+        engine.poll("pr-review").await?;
     }
     // Let triage of the captured items land, then correct one as you would.
     for waited in 1..=400 {
@@ -314,7 +314,7 @@ async fn ci_watch(engine: &Engine) -> Result<()> {
             if found { "One new failure on main: test_scheduler_job." } else { "Main is green: no new failures since the last run." };
         let run = hangar_core::model::Run {
             id: hangar_core::model::new_id(),
-            automation_id: "lumen-ci".into(),
+            automation_id: "ci-watch".into(),
             case_id: None,
             trigger: TriggerKind::Schedule,
             title: "Lumen CI watch".into(),
@@ -389,25 +389,25 @@ async fn rewrites(engine: &Engine) -> Result<()> {
     Ok(())
 }
 
-/// Four old vote threads, reminded after 14 quiet days; the owner's
+/// Four old review threads, reminded after 14 quiet days; the owner's
 /// "Too early" on three of them, through the same path the button takes.
 async fn quiet_threads(engine: &Engine) -> Result<()> {
     use hangar_core::enums::CaseStatus;
     let now = chrono::Utc::now();
     let topics = [
-        ("Release Lumen Providers 2026-11-28", 19),
-        ("Release Lumen Helm Chart 1.18.0 from 1.18.0rc1", 17),
-        ("Release Lumen Python Client 3.1.0", 16),
-        ("Release Lumen CTL 0.2.0", 15),
+        ("#350] Add a Helm chart", 19),
+        ("#352] Retry failed uploads", 17),
+        ("#355] Faster config parsing", 16),
+        ("#361] Docs for the admin CLI", 15),
     ];
     let mut ids = Vec::new();
     for (n, (topic, quiet)) in topics.iter().enumerate() {
         let at = now - chrono::Duration::days(*quiet);
         let case = hangar_core::model::Case {
             id: hangar_core::model::new_id(),
-            automation_id: "release-vote".into(),
+            automation_id: "pr-review".into(),
             key: format!("demo-quiet-{n}"),
-            title: format!("[VOTE] {topic}"),
+            title: format!("[PR {topic}"),
             url: None,
             status: CaseStatus::Active,
             created_at: at - chrono::Duration::days(3),
@@ -425,7 +425,7 @@ async fn quiet_threads(engine: &Engine) -> Result<()> {
         let item = items
             .iter()
             .find(|i| i.title.starts_with(hangar_engine::cases::STALE_PREFIX))
-            .ok_or_else(|| anyhow::anyhow!("the demo's quiet vote thread got no reminder"))?;
+            .ok_or_else(|| anyhow::anyhow!("the demo's quiet review thread got no reminder"))?;
         engine.reminder_too_early(&item.id).await?;
     }
     Ok(())
@@ -465,21 +465,21 @@ async fn rejected_twice(engine: &Engine) -> Result<()> {
     Ok(())
 }
 
-/// Record three of the owner's decisions on vote drafts and ask for a rule.
+/// Record three of the owner's decisions on review drafts and ask for a rule.
 async fn learned_from(engine: &Engine) -> Result<()> {
     use hangar_core::analyse::{Signal, SignalKind};
     let decisions = [
         (
             SignalKind::DraftEdited,
-            "I checked:\n- signatures\n- checksums\n- licences",
-            "Checked signatures, checksums, licences, the wheel build.\n\n+1 (non-binding)",
-            "dev-list-reply",
+            "I checked:\n- tests\n- lint\n- licences",
+            "Checked the tests, lint, licence headers, a clean build.\n\nApprove (review only)",
+            "list-reply",
         ),
         (
             SignalKind::DraftEdited,
             "All good from my side, ran everything.",
-            "Checked signatures, checksums and the smoke tests on macOS arm64.\n\n+1 (non-binding)",
-            "dev-list-reply",
+            "Checked the tests and the examples on macOS arm64.\n\nApprove (review only)",
+            "list-reply",
         ),
         (SignalKind::DraftRejected, "", "", "Say what you checked, not that you ran everything."),
     ];
@@ -488,7 +488,7 @@ async fn learned_from(engine: &Engine) -> Result<()> {
             .store()
             .add_signal(Signal {
                 id: hangar_core::model::new_id(),
-                element: "automation:release-vote".into(),
+                element: "automation:pr-review".into(),
                 facet: "guideline.text".into(),
                 kind,
                 run_id: None,
@@ -501,7 +501,7 @@ async fn learned_from(engine: &Engine) -> Result<()> {
             })
             .await?;
     }
-    engine.analyse("release-vote", false).await?;
+    engine.analyse("pr-review", false).await?;
     Ok(())
 }
 

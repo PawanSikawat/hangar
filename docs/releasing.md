@@ -4,7 +4,7 @@
 
 Every push to `main` and every pull request runs `.github/workflows/ci.yml`:
 
-- **Format, lints, tests**: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`.
+- **Format, lints, tests**: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`. Test binaries are built with line tables only (`CARGO_PROFILE_DEV_DEBUG=line-tables-only`), and every Rust job first removes the runner image's unused SDKs: with full debug info the tests filled the runner's disk.
 - **Changed-line coverage**: `cargo llvm-cov`, then `scripts/patch-coverage.mjs`: at least 95% of the Rust lines the change adds or edits, outside tests, must run in the tests.
 - **Dependency advisories**: `cargo audit` against the RustSec database. A known vulnerability fails it; "unmaintained" notices are listed only.
 - **UI walkthrough**: a release build, then `scripts/ui-walk.mjs` against `hangar test` in headless Chrome. The screenshots are kept as the `ui-walk-screens` artifact for two weeks.

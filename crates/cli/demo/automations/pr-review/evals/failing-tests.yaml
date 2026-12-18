@@ -1,0 +1,11 @@
+# Failing tests must be a finding and a request for changes. The demo's offline
+# fake always approves, so this eval fails, honestly: that is what evals are for.
+description: Failing tests are a finding and a request for changes
+event:
+  id: eval-failing-tests
+  title: "[PR #371] Speed up the scheduler loop (failing tests)"
+  from: release-manager@example.org
+expect:
+  findings: { includes: [test] }
+  drafts:
+    - { action: list-reply, body_includes: ["/^Request changes/"] }

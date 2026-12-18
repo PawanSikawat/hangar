@@ -85,7 +85,7 @@ gh release download -R pecsorabs/hangar -p install.sh && sh install.sh    # read
 hangar test        # a demo home with sample data, served at http://127.0.0.1:7879 and opened in your browser
 ```
 
-It creates a demo home in a new temporary folder and plays a whole story through the real engine: mailing-list events become runs and cases, a reply becomes a follow-up, a `[RESULT]` closes a case, one run fails, one is blocked by a health check, one keeps running, drafts wait in the inbox and Claude triages a captured item. It is offline and free: the demo's `claude` and `codex` are built-in fakes, and your real Hangar is untouched. `--dir` picks the folder, `--listen` the address, `--no-open` keeps the browser closed, and `--no-serve` seeds and exits.
+It creates a demo home in a new temporary folder and plays a whole story through the real engine: mailing-list events become runs and cases, a reply becomes a follow-up, a `[MERGED]` mail closes a case, one run fails, one is blocked by a health check, one keeps running, drafts wait in the inbox and Claude triages a captured item. It is offline and free: the demo's `claude` and `codex` are built-in fakes, and your real Hangar is untouched. `--dir` picks the folder, `--listen` the address, `--no-open` keeps the browser closed, and `--no-serve` seeds and exits.
 
 ## Quick start
 
