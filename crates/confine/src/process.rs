@@ -565,7 +565,8 @@ mod tests {
         assert!(ended(&mut v) && !record.exists());
         // The process-wide recorder, as `serve` sets it: a program's record exists while it runs.
         record_children_in(dir.path()).expect("set");
-        let out = run(sh(&format!("echo $$; ls {}", dir.path().display()), 5000), None).await.expect("ran");
+        // (The record is written just after the program starts: it looks a moment later.)
+        let out = run(sh(&format!("echo $$; sleep 0.5; ls {}", dir.path().display()), 5000), None).await.expect("ran");
         let mut lines = out.stdout.lines();
         let pid = lines.next().expect("pid").to_string();
         assert!(lines.any(|l| l == pid), "{out:?}");

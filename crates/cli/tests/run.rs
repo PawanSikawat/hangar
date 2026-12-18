@@ -11,7 +11,8 @@ fn a_foreground_run_prints_its_status_and_summary() {
     let home = t.path().join("home");
     let init = Command::new(BIN).args(["init", "--home"]).arg(&home).output().expect("init");
     assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
-    std::fs::write(home.join("hangar.yaml"), "notifications: false\n").expect("settings");
+    // A foreground run waits on a nearly full disk (#19): not this test's subject.
+    std::fs::write(home.join("hangar.yaml"), "notifications: false\nmin_free_disk_gb: 0\n").expect("settings");
     let out = Command::new(BIN).arg("--home").arg(&home).args(["run", "example-script", "-i", "topic=hangar"]).output().expect("run");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
