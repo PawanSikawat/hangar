@@ -1,6 +1,6 @@
 import {
   view, layout, top, html, raw, v, row, dhead, head, card, btn, input, empty, alert, skelRows, skelDetail, tbl, pill, tag, lnk, meta, chip,
-  checkRing, checkPill, runPill, closurePill, field, keys, fold, dialog, dialogActions, toasts, select, code, grid, kv, diff,
+  checkRing, checkPill, runPill, closurePill, field, keys, fold, dialog, dialogActions, toasts, select, code, grid, kv, diff, check,
 } from "../mock.js";
 import { AUTOMATIONS } from "../data.js";
 import { tagBar, tagLine, withTags } from "../tags.js";
@@ -130,6 +130,7 @@ function historyCard(mode = "default") {
   if (mode === "empty") return fold("History", "changes made through Hangar", html`<div class="empty-line">No changes made through Hangar yet. Edits you make in an editor are not recorded here.</div>`, true);
   const who = (w) => (w === "you" ? pill("you") : w === "auto" ? pill("Hangar · auto: low", "info") : pill("finished at startup", "warn"));
   const rows = [
+    ...(mode === "tightened" ? [[who("you"), html`Default <b>approve → never</b>; kept: github-comment, reply-by-hand<div class="sub2">just now · automation.yaml</div>`, html`<span class="muted">not measured</span>`]] : []),
     [who("you"), html`Rule reverted<div class="sub2 mono">2h ago · guidelines/learned.md</div>`, html`<span class="muted">—</span>`],
     [who("auto"), html`Rule added: Say (review only) after Approve.<div class="sub2">6d ago · from ${lnk("a proposal", "#")} · 3 decisions · guidelines/learned.md</div>`, html`${pill("kept", "ok")} 4 of 5 approved as written since, was 2 of 5`],
     [who("you"), html`Connector level: github <b>write → read</b><div class="sub2">9d ago · from ${lnk("a suggestion", "#")} · automation.yaml</div>`, html`no refusals since`],
@@ -249,6 +250,56 @@ function voteDetail(opts = {}) {
     </div>`;
 }
 
+/** #23: an automation whose default lets it draft for actions it never
+ * names. `mode`: "warn", "auto", "none" (no kept runs), "tightened". */
+function scopeCard(mode = "warn") {
+  const unnamed = html`<span class="mono">github-comment</span>, <span class="mono">reply-by-hand</span> and <span class="mono">team-note</span>`;
+  if (mode === "tightened") {
+    return card({ icon: "shield", title: "Actions it may draft", aside: html`${checkPill("pass")}`, id: "scope-card",
+      body: html`<div class="pad stack"><div>Only the actions its <span class="mono">permissions</span> name: <span class="mono">list-reply</span> (auto), <span class="mono">github-comment</span> and <span class="mono">reply-by-hand</span> (approve). Every other action is refused.</div>
+        <div class="warn">Since: 1 draft for an action it may not use was refused · ${lnk("the run", "#")}</div></div>`,
+      note: "A run that drafts for an action it may not use may have been steered by what it read; the refused draft is kept on its run." });
+  }
+  const body = mode === "none"
+    ? html`<div class="pad stack">${alert(html`Its default <span class="mono">approve</span> lets any run draft for ${unnamed}, which its permissions never name.`, "A draft still waits for you, but a run steered by what it read could fill the Inbox with them.", "warn")}
+        <div>It has no runs yet to show which actions it uses, so Hangar does not offer to change it. To allow only what it names, write:</div>${code("permissions: { default: never, list-reply: auto }", { lang: "yaml" })}</div>`
+    : html`<div class="pad stack">${alert(mode === "auto"
+        ? html`Its default <span class="mono">auto</span> lets any run carry out ${unnamed} without you.`
+        : html`Its default <span class="mono">approve</span> lets any run draft for ${unnamed}, which its permissions never name.`,
+        mode === "auto" ? "A run steered by what it read could act in your name through an action this automation has no business with." : "A draft still waits for you, but a run steered by what it read could fill the Inbox with them.", mode === "auto" ? "bad" : "warn")}
+        <div class="tune-btns">${btn("Tighten…", { cls: "sm", kind: "primary", icon: "shield" })}</div></div>`;
+  return card({ icon: "shield", title: "Actions it may draft", aside: html`${checkPill("warn")}`, id: "scope-card", body,
+    note: "Tighten sets its default to never and keeps each action you tick, with the policy it has now. It only ever narrows; nothing changes until you apply it." });
+}
+
+/** #23: Tighten…: what to keep, from its own drafts and definition, then the exact change. */
+export function tightenDialog(mode = "pick") {
+  const file = "automations/issue-triage/automation.yaml";
+  if (mode === "uneditable") {
+    dialog("Tighten Lumen discussions?", html`<div class="stack">${alert("Hangar cannot edit this permissions block.", html`It is written across several lines in one flow (<span class="mono">{ … }</span>). Nothing was written.`, "warn")}
+      <div>To allow only what you ticked, make it:</div>${code("permissions:\n  default: never\n  list-reply: auto\n  github-comment: approve\n  reply-by-hand: approve", { lang: "yaml" })}</div>`,
+      html`${btn("Close", { kind: "quiet" })}`, { icon: "shield", wide: true });
+    return;
+  }
+  if (mode === "changed") {
+    dialog("Tighten Lumen discussions?", html`<div class="stack">${alert("The file changed since this preview.", "Nothing was written. Open Tighten… again to see it as it is now.", "bad")}</div>`, html`${btn("Close", { kind: "quiet" })}`, { icon: "shield", wide: true });
+    return;
+  }
+  const rows = [
+    ["github-comment", true, html`its runs drafted it 4 times · last 2d ago · keeps <span class="mono">approve</span>`],
+    ["reply-by-hand", true, html`named in its steps · keeps <span class="mono">approve</span>`],
+    ["team-note", false, html`<span class="warn">no draft, not named: it will no longer be offered to its agent</span>`],
+  ];
+  dialog("Tighten Lumen discussions?", html`<div class="stack">
+    <div>Its default becomes <span class="mono">never</span>. Keep these actions it does not name yet:</div>
+    <div class="stack">${rows.map(([id, on, why]) => check(html`<span class="mono">${id}</span> <span class="muted">· ${why}</span>`, on, { name: id }))}</div>
+    <div class="muted"><span class="mono">list-reply</span> is named already and keeps <span class="mono">auto</span>.</div>
+    <div>Hangar rewrites the <span class="mono">permissions</span> line of <span class="mono">${file}</span>, one action per line:</div>
+    ${diff([["-", "permissions: { default: approve, list-reply: auto }"], ["+", "permissions:"], ["+", "  default: never"], ["+", "  list-reply: auto"], ["+", "  github-comment: approve"], ["+", "  reply-by-hand: approve"]])}
+    <div class="muted">Counted from its runs in the last 90 days, never evals, runs that tripped or were flagged, or flagged cases. Audited, and shown in its History.</div></div>`,
+    dialogActions("Tighten", { icon: "shield" }), { icon: "shield", wide: true });
+}
+
 function discussDetail(opts = {}) {
   const facts = [AUTOMATIONS[1].detail, "Codex · gpt-5.5 · medium effort", opts.held ? html`<span class="bad">held</span>` : "", "polled 4m ago", html`<span class="mono">~/Hangar/automations/issue-triage</span>`];
   return html`
@@ -261,6 +312,8 @@ function discussDetail(opts = {}) {
     <div class="two">
       <div class="stack">
         ${card({ icon: "logs", title: "Steps", tag: 2, body: html`<div class="steplist"><div class="st-i"><b>Read the thread and any linked PR</b></div><div class="st-i"><b>Brief me</b><p>Lead with the decision being asked for.</p></div></div>` })}
+        ${opts.scope ? scopeCard(opts.scope) : ""}
+        ${opts.history ? historyCard(opts.history) : ""}
         ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["succeeded", "[DISCUSS] Deprecate the legacy plugin API", "event", "open", "2h"], ["failed", "[DISCUSS] Move the monorepo to uv workspaces", "event", "open", "5h"]]) })}
       </div>
       <div class="stack">
@@ -566,6 +619,13 @@ view("automations", {
     broken: { label: "Cannot load", sel: true, covers: ["YAML error with a hint"], render: () => page("release-notes", { broken: true }) },
     "agent-filter": { label: "Filtered by AI tool (Codex)", covers: ["?agent=codex"], render: () => page("", { agent: "Codex" }) },
     codex: { label: "An automation on Codex", sel: true, covers: ["AI tool card", "works with", "sandbox-enforced network"], render: () => page("issue-triage") },
+    "scope-warn": { label: "May draft for actions it never names", sel: true, tall: true, covers: ["health: drafts only for its own actions", "the unnamed actions", "Tighten…"], render: () => page("issue-triage", { scope: "warn" }) },
+    "scope-auto": { label: "Under default auto: could act without you", sel: true, tall: true, covers: ["auto named as the risk"], render: () => page("issue-triage", { scope: "auto" }) },
+    "scope-none": { label: "No runs yet: the line to write, no offer", sel: true, tall: true, covers: ["not offered without kept runs"], render: () => page("issue-triage", { scope: "none" }) },
+    "tighten": { label: "Tighten…: what to keep, then the exact change", sel: true, tall: true, covers: ["used actions pre-checked with counts", "named in steps pre-checked", "unchecked: no longer offered", "the diff"], render: () => { page("issue-triage", { scope: "warn" }); tightenDialog("pick"); } },
+    "tighten-uneditable": { label: "Tighten…: a form Hangar cannot edit", sel: true, tall: true, covers: ["the lines to write"], render: () => { page("issue-triage", { scope: "warn" }); tightenDialog("uneditable"); } },
+    "tighten-changed": { label: "Tighten…: the file changed since the preview", sel: true, tall: true, covers: ["hash and action list checked"], render: () => { page("issue-triage", { scope: "warn" }); tightenDialog("changed"); } },
+    "tightened": { label: "Tightened: only its own actions, a refusal counted", sel: true, tall: true, covers: ["definition.tightened in History", "refused drafts counted"], render: () => { page("issue-triage", { scope: "tightened", history: "tightened" }); toasts([["Tightened · Lumen discussions drafts only for its own actions", "ok"]]); } },
     tripped: { label: "Held after a possible prompt injection", sel: true, covers: ["tripped_by", "held in list meta", "link to the run", "separate from Pause"], render: () => page("issue-triage", { held: true, autos: AUTOMATIONS.map((a) => (a.id === "issue-triage" ? { ...a, held: true } : a)) }) },
     "tripped-run-refused": { label: "Run refused while held", sel: true, covers: ["POST /automations/:id/runs → 409", "names the run to decide on"], render: () => { page("issue-triage", { held: true, autos: AUTOMATIONS.map((a) => (a.id === "issue-triage" ? { ...a, held: true } : a)) }); toasts([["Not started: issue-triage is held after possible prompt injection in run “[DISCUSS] Rename the default queue”. Open that run to decide.", "bad", "Open"]]); } },
     "codex-confinement": { label: "What Codex may do, expanded", sel: true, covers: ["per-tool enforcement, in words"], render: () => page("issue-triage", { confinement: true }) },
