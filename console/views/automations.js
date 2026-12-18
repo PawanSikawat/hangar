@@ -192,6 +192,7 @@ function voteDetail(opts = {}) {
     ${tagLine([...AUTOMATIONS[0].tags, ...(opts.extraTag ? [opts.extraTag] : [])], { editing: opts.tagEdit ?? null, file: "automations/release-vote/automation.yaml" })}
     ${opts.model ? modelCard(opts.model) : ""}
     ${opts.tune ? settingsCard(opts.tune) : ""}
+    ${opts.broken ? alert("1 problem in the definition", html`<div>mapping values are not allowed in this context at line 9 column 24 <span class="muted">(automations/release-vote/automation.yaml)</span> ${btn("Fix…", { cls: "sm", icon: "check" })}</div><div class="sub2 ok">Hangar can fix this: quote the value on line 9.</div><div class="muted">It does not run while its file does not load.</div>`, "bad") : ""}
     ${opts.profileMissing ? alert("This automation cannot run: a profile value is missing or wrong.", html`<div>steps[3]: <span class="mono">{{profile.signature}}</span> is not in profile.yaml <span class="muted">(automations/release-vote/automation.yaml)</span></div><div class="muted">Add it in ${lnk("Settings → Profile", "#")}, or change the definition.</div>`, "bad") : ""}
     ${opts.lastError ? alert("The trigger's last attempt failed.", "event source exited 1: lists.example.org answered 503. It will try again in 15 min.", "warn") : ""}
     <div class="two">
@@ -527,6 +528,7 @@ view("automations", {
     "model-applied": { label: "Changed to sonnet: measured since, with Undo", sel: true, tall: true, covers: ["by model", "model.worse"], render: () => page("release-vote", { model: "applied" }) },
     "tune-none": { label: "Settings: nothing to suggest", sel: true, tall: true, covers: ["why nothing is suggested"], render: () => page("lumen-ci", { tune: "none" }) },
     "profile-values": { label: "Profile values it uses", sel: true, covers: ["keys, values and where"], render: () => page("release-vote") },
+    "definition-broken": { label: "A definition that does not load, with Fix…", sel: true, covers: ["problem alert", "Fix… per problem (#14 slice 16)"], render: () => page("release-vote", { broken: true }) },
     "profile-missing": { label: "A reference to a missing profile value blocks its runs", sel: true, covers: ["a definition problem", "where to add it"], render: () => page("release-vote", { profileMissing: true }) },
     "budget-reached": { label: "Its monthly budget is reached: Run is refused", sel: true, covers: ["POST /automations/:id/runs → 409", "the file to edit", "events wait"], render: () => { page("release-vote", { budget: true }); toasts([["Budget reached: release-vote spent $150.20 of $150.00 this month. Raise budget.monthly_usd in automations/release-vote/automation.yaml, or wait until 1 January.", "bad"]]); } },
     confinement: { label: "What Claude may do, expanded", sel: true, covers: ["allow / deny rules", "add_dirs"], render: () => page("release-vote", { confinement: true }) },

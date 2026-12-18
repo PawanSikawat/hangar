@@ -1,4 +1,4 @@
-import { view, layout, top, html, head, card, btn, tbl, lnk, checkRing, checkPill, stats, skelDetail, toasts } from "../mock.js";
+import { view, layout, top, html, head, card, btn, tbl, lnk, checkRing, checkPill, stats, skelDetail, toasts, dialog, dialogActions, diff, alert } from "../mock.js";
 
 const row = (status, label, cat, det, fix = "") => html`<div class="check-row">${checkRing(status)}<span class="lab">${label}<small>${cat}</small></span><span class="det">${det}</span>${fix && status !== "pass" ? html`<span class="fix">Fix: <code>${fix}</code></span>` : ""}</div>`;
 const checks = (rows) => html`<div class="checks">${rows}</div>`;
@@ -20,17 +20,74 @@ function page({ allGood = false, problems = false, loading = false, checked = fa
   detail(html`
     ${head("Health", ["Checks come from each automation's definition: its executor, tools, paths, connectors, knowledge and extra checks. A failing check blocks runs."])}
     <div class="note-act">${stats([["Healthy", count("pass"), "ok"], ["Warnings", count("warn"), count("warn") ? "warn" : ""], ["Failing", count("fail"), count("fail") ? "bad" : ""], ["Definition problems", problems ? 2 : 0, problems ? "bad" : ""]])}${btn("Re-check everything", { icon: "refresh" })}</div>
-    ${problems ? card({ icon: "alert", title: "Definition problems", tag: 2, body: tbl(["File", "Problem"], [[html`<span class="mono">automations/release-notes/automation.yaml</span>`, "line 9, column 14: mapping values are not allowed here. A value containing “: ” needs quotes, or a folded block (>)."], [html`<span class="mono">automations/lumen-discuss/automation.yaml</span>`, "links guideline “tone” which does not exist (global or local)"]]), note: "Fix the file and save; Hangar reloads definitions on its own." }) : ""}
+    ${problems ? card({ icon: "alert", title: "Definition problems", tag: 2, body: tbl(["File", "Problem", ""], [
+      [html`<span class="mono">automations/release-notes/automation.yaml</span>`, html`mapping values are not allowed in this context at line 9 column 24 <span class="muted">(a value containing “: ” must be quoted, or written as a <code>></code> or <code>|</code> block)</span><div class="sub2 ok">Hangar can fix this: quote the value on line 9.</div>`, btn("Fix…", { cls: "sm", icon: "check" })],
+      [html`<span class="mono">automations/lumen-discuss/automation.yaml</span>`, html`mapping values are not allowed in this context at line 14 column 19`, btn("Fix…", { cls: "sm" })]]),
+      note: "Fix… shows the exact change before anything is written. Or fix the file yourself; Hangar reloads definitions on its own." }) : ""}
     ${card({ icon: "server", title: "Hangar", right: checkPill("pass"), body: checks(APP) })}
     ${Object.entries(reports).sort(([, [a]], [, [b]]) => ["fail", "warn", "skip", "pass"].indexOf(a) - ["fail", "warn", "skip", "pass"].indexOf(b)).map(([id, [st, rows]]) => card({ icon: "bot", title: id, right: html`${checkPill(st)}${lnk("open", "#")}`, body: checks(rows) }))}`);
   if (checked) toasts([["Checked"]]);
+}
+
+const REL = "automations/release-notes/automation.yaml";
+const AIR = "automations/lumen-discuss/automation.yaml";
+function fixDialog(kind) {
+  const problem = (f, m) => html`<div><span class="mono">${f}</span> does not load:</div><div class="muted">${m}</div>`;
+  if (kind === "auto") {
+    dialog("Fix release-notes's definition?", html`<div class="stack">${problem(REL, "mapping values are not allowed in this context at line 9 column 24")}
+      <div>Hangar's fix: quote the value on line 9.</div>
+      ${diff([["@", "line 9"], ["-", "    instructions: Summarise each merged PR: title, author, why it matters."], ["+", '    instructions: "Summarise each merged PR: title, author, why it matters."']])}
+      <div class="sub2 ok">The file then loads.</div>
+      <div class="muted">Hangar checks it again when you apply. If the file changed since, nothing is written.</div></div>`, dialogActions("Apply", { icon: "check" }), { icon: "check", wide: true });
+  } else if (kind === "chain") {
+    dialog("Fix release-notes's definition?", html`<div class="stack">${problem(REL, "mapping values are not allowed in this context at line 9 column 24")}
+      <div>Hangar's fix, 2 changes: quote the value on line 9, and rename <code>titel</code> to <code>title</code> on line 12.</div>
+      ${diff([["@", "line 9"], ["-", "    instructions: Summarise each merged PR: title, author, why it matters."], ["+", '    instructions: "Summarise each merged PR: title, author, why it matters."'], ["@", "line 12"], ["-", "  - titel: Draft"], ["+", "  - title: Draft"]])}
+      ${alert("Then one problem is left, which Hangar cannot fix by itself:", html`<span class="mono">missing field \`instructions\` at line 12 column 5</span>`, "warn")}
+      <div class="muted">Applying keeps these two changes; you can then fix the rest, or ask Claude Code.</div></div>`, dialogActions("Apply 2 changes", { icon: "check" }), { icon: "check", wide: true });
+  } else if (kind === "ask") {
+    dialog("Fix lumen-discuss's definition?", html`<div class="stack">${problem(AIR, "mapping values are not allowed in this context at line 14 column 19")}
+      <div>Hangar has no fix of its own for this one: the colon at column 19 is the key's own, so the line is probably indented wrongly.</div>
+      <div>Claude Code (your default tool) can suggest one. It gets only these lines, with no tools, and answers with replacements for them:</div>
+      ${diff([["@", "lines 11–17, sent as they are"], ["", "steps:"], ["", "  - title: Read the thread"], ["", "    instructions: Read every message in the thread."], ["", "  - title: List open questions"], ["", "     instructions: Read the thread and list the open questions."], ["", "  - title: Draft"], ["", "    instructions: Propose one reply draft."]])}
+      <div class="muted">At most $0.05, counted in this month's budget. Nothing is written until you apply its change.</div></div>`, dialogActions("Ask Claude Code", { icon: "sparkle" }), { icon: "check", wide: true });
+  } else if (kind === "asking") {
+    dialog("Fix lumen-discuss's definition?", html`<div class="stack">${problem(AIR, "mapping values are not allowed in this context at line 14 column 19")}<div class="muted">Asking Claude Code… (up to 3 minutes)</div></div>`, html`${btn("Cancel", { kind: "quiet" })}`, { icon: "check", wide: true });
+  } else if (kind === "answer") {
+    dialog("Fix lumen-discuss's definition?", html`<div class="stack">${problem(AIR, "mapping values are not allowed in this context at line 14 column 19")}
+      ${diff([["@", "line 15"], ["-", "     instructions: Read the thread and list the open questions."], ["+", "    instructions: Read the thread and list the open questions."]])}
+      <div class="muted">The tool's description, not checked: “Line 15 was indented one space too far.”</div>
+      <div class="sub2 ok">Hangar checked it: the file then loads. Only lines 11–17 can change.</div>
+      <div class="muted">lumen-discuss has not been running while its file did not load. Applying makes it live again on its trigger.</div></div>`, dialogActions("Apply", { icon: "check" }), { icon: "check", wide: true });
+  } else if (kind === "access") {
+    dialog("Fix lumen-discuss's definition?", html`<div class="stack">${problem(AIR, "did not find expected ',' or ']' at line 30 column 3, while parsing a flow sequence at line 29 column 10")}
+      ${diff([["@", "line 29"], ["-", "  tools: [gh, rg"], ["+", "  tools: [gh, rg]"]])}
+      <div class="muted">The tool's description, not checked: “The tools list was missing its closing bracket.”</div>
+      ${alert("This can change what lumen-discuss does or may do.", "A changed line is under capabilities. Read it before you apply.", "warn")}
+      <div class="sub2 ok">Hangar checked it: the file then loads.</div></div>`, dialogActions("Apply", { icon: "check" }), { icon: "check", wide: true });
+  } else if (kind === "refused") {
+    dialog("Fix lumen-discuss's definition?", html`<div class="stack">${problem(AIR, "mapping values are not allowed in this context at line 14 column 19")}
+      ${alert("Claude Code's suggestion was not offered.", "With its change the file still does not load: did not find expected key at line 16 column 5. Nothing was written.", "bad")}
+      <div class="muted">You can ask again, or fix the file yourself.</div></div>`, html`${btn("Close", { kind: "quiet" })}${btn("Ask again", { icon: "sparkle" })}`, { icon: "check", wide: true });
+  } else if (kind === "changed") {
+    dialog("Fix release-notes's definition?", html`<div class="stack">${alert("The file or its problem changed since this fix was worked out.", "Nothing was written. Open Fix… again to see the problem as it is now.", "bad")}</div>`, html`${btn("Close", { kind: "quiet" })}`, { icon: "check" });
+  }
 }
 
 view("health", {
   label: "Health", icon: "pulse", shape: "canvas", summary: "Can each automation run right now? Every failing check comes with its fix.",
   states: {
     failing: { label: "Failing and warnings", covers: ["GET /health", "remedies", "skip is neutral"], render: () => page() },
-    problems: { label: "Definition problems", covers: ["registry problems"], render: () => page({ problems: true }) },
+    problems: { label: "Definition problems, each with Fix…", covers: ["registry problems", "a deterministic fix named in the row"], render: () => page({ problems: true }) },
+    "fix-auto": { label: "Fix…: Hangar's own fix, the exact change first", sel: true, covers: ["GET /definitions/fix", "yaml_fix: quote a value", "the file then loads"], render: () => { page({ problems: true }); fixDialog("auto"); } },
+    "fix-chain": { label: "Fix…: two fixes in a row, one problem left", sel: true, covers: ["chained fixes (up to 5)", "the next problem shown"], render: () => { page({ problems: true }); fixDialog("chain"); } },
+    "fix-ask": { label: "Fix…: no fix of its own, ask the default tool", sel: true, covers: ["the indentation case", "cost shown first"], render: () => { page({ problems: true }); fixDialog("ask"); } },
+    "fix-asking": { label: "Fix…: asking", sel: true, render: () => { page({ problems: true }); fixDialog("asking"); } },
+    "fix-answer": { label: "Fix…: the tool's fix, checked by Hangar", sel: true, covers: ["POST /definitions/fix/ask", "syntax and window checks"], render: () => { page({ problems: true }); fixDialog("answer"); } },
+    "fix-access": { label: "Fix…: a fix that touches capabilities is named", sel: true, covers: ["access sections flagged"], render: () => { page({ problems: true }); fixDialog("access"); } },
+    "fix-refused": { label: "Fix…: the tool's answer changed too much", sel: true, covers: ["refused answers", "nothing written"], render: () => { page({ problems: true }); fixDialog("refused"); } },
+    "fix-changed": { label: "Fix…: the file changed since the preview", sel: true, covers: ["hash check"], render: () => { page({ problems: true }); fixDialog("changed"); } },
+    fixed: { label: "Fixed: the file loads, audited", sel: true, render: () => { page({ allGood: true }); toasts([[html`Fixed · automations/release-notes/automation.yaml loads again`, "ok"]]); } },
     healthy: { label: "All healthy", badges: { health: 0 }, render: () => page({ allGood: true, checked: true }) },
     checking: { label: "Re-checking", render: () => page({ loading: true }) },
   },
