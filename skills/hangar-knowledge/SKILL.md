@@ -43,7 +43,9 @@ Format facts come from the binary: `hangar docs knowledge`.
   follow-up asks for what changed since its last generation. It needs Claude
   Code or Codex. A pack an automation may write is never indexed. Markdown
   is split by heading; Rust, Python, Go and JS/TS files by top-level symbol,
-  so a code repository under `lookup` lets a run find and read one function.
+  so a code repository under `lookup` lets a run find and read one function,
+  and ask where a name its code declares is defined and mentioned
+  (`knowledge_entity`).
 - Remote sources: `{ type: url, url: https://… }` (indexed by Hangar: https,
   public hosts only) and `{ type: github, repo: o/r, path: docs, ref: main }`
   (read with the owner's `gh` login; needs `access: lookup` or `both`). Hangar

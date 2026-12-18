@@ -374,6 +374,18 @@ Landed so far:
   - outside text cannot make Markdown structure;
   - tables are capped visibly.
 
+**Slice 6 (landed): entities, names from the code.**
+- A name declared at the top level of a file-tree source's code file is an entity, read by `kentity::declared_name` from the splitter's own declaration rule.
+- `knowledge_entity` answers its declarations and up to 50 mentions (code anywhere, Markdown only in code), confirmed in the text from at most 2,000 search hits. `knowledge_entities` lists names by prefix.
+- Computed when asked, with nothing stored. A run's server builds each pack's name map once.
+- **After a review:**
+  - single-declaration files count;
+  - assignments, impl blocks and grouped declarations do not;
+  - mentions use their own capped query, not search's;
+  - every line is fenced with its node's trust;
+  - search now keeps a hit's title inside its fence.
+- **#15 is complete.**
+
 - **Packs become graphs:** sources → documents → sections and chunks → entities and derived facts.
 - **Stable keys and content hashes:** every node has a stable key, a content hash and its own history.
 - **Change feeds:** each source uses its own history, so a refresh touches only what changed. This is done for every source except `url` pages:

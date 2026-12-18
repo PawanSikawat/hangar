@@ -233,7 +233,7 @@ function renderRun(el, r, { back, keepTranscript = null }) {
   const tm = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const looked = (r.lookups || []).map((l) => [
     html`<span class="mono">${l.tool.replace(/^knowledge_/, "")}</span>`,
-    l.query ? html`<span class="muted">a query of ${l.query[0]} characters</span>` : l.key ? (l.pack ? lnk(html`<span class="mono">${l.key.replace(/^\d+\//, "")}</span>`, `#/knowledge/${l.pack}?node=${encodeURIComponent(l.key)}`) : html`<span class="mono">${l.key}</span>`) : l.after != null ? `generation ${l.after}` : l.pack || "",
+    l.query ? html`<span class="muted">${l.tool === "knowledge_entity" ? "a name" : "a query"} of ${l.query[0]} characters</span>` : l.key ? (l.pack ? lnk(html`<span class="mono">${l.key.replace(/^\d+\//, "")}</span>`, `#/knowledge/${l.pack}?node=${encodeURIComponent(l.key)}`) : html`<span class="mono">${l.key}</span>`) : l.after != null ? `generation ${l.after}` : l.pack || "",
     l.refused ? pill("refused", "warn") : `${l.results} result${l.results === 1 ? "" : "s"} · ${size(l.bytes)}`,
     tm(l.at),
   ]);

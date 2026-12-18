@@ -167,6 +167,23 @@ function searchCard(k, q, hits) {
       ${q ? (hits.length ? tbl(["Section", "Where"], hits.map((h) => [html`${lnk(h.title, nodeLink(k, h.key))}<div class="sub2">${h.snippet}</div>`, html`<span class="mono muted">${h.key.replace(/^\d+\//, "")}</span>`])) : html`<div class="empty-line">Nothing matches “${q}”.</div>`) : ""}` });
 }
 
+/** #15 slice 6: names declared at the top level of its code files, and where they are mentioned. */
+function entitiesCard(k, count, name, ent) {
+  const key = (x) => html`<span class="mono muted">${x.replace(/^\d+\//, "")}</span>`;
+  const n = count ? `${count.cut ? "at least " : ""}${count.names.toLocaleString()} name${count.names === 1 ? "" : "s"} declared at the top level of its code files` : "";
+  let body = "";
+  if (name && ent) {
+    body = !ent.defs.length && !ent.mentions.length
+      ? html`<div class="empty-line">No code in this pack declares “${name}”, and no section mentions it.</div>`
+      : html`${tbl([`Declared in · ${ent.defs.length}`], ent.defs.length ? ent.defs.map((d) => [html`${lnk(d.title, nodeLink(k, d.key))}<div class="sub2">${key(d.key)}</div>`]) : [[html`<span class="muted">No top-level declaration${ent.map_cut ? " among the files read: the pack is large" : ""}.</span>`]])}
+        ${tbl([`Mentioned in · ${ent.at_least ? "at least " : ""}${ent.mentions.length}`, ""], ent.mentions.map((m) => [html`${lnk(m.title, nodeLink(k, m.key))}<div class="sub2">${m.line}</div>`, key(m.key)]))}
+        ${ent.at_least ? html`<div class="pad muted">The name is common: only the best search hits were read, so more mentions may exist.</div>` : ""}`;
+  }
+  return card({ icon: "search", title: "Entities", aside: n, id: "entities-card",
+    body: html`<div class="pad">${input(name, { ph: "A name from its code: a class, function, type or constant", icon: "search", type: "search", name: "kentity" })}</div>${body}`,
+    note: "Names are read from each code file's top-level declarations, as Hangar's splitter reads them (not parsed: a docstring line that looks like a declaration can add one). A Markdown mention counts only in code (backticks or a fenced block). A run asks with knowledge_entity and knowledge_entities." });
+}
+
 /** #15 slice 2: values derived per document, made only on the owner's click the first time. */
 function derivedCard(dv) {
   const usd = (x) => `$${x.toFixed(2)}`;
@@ -303,6 +320,7 @@ export async function renderKnowledge(host, params) {
     if (!slot) return;
     const node = p.query.get("node");
     const q = p.query.get("search") || "";
+    const en = p.query.get("entity") || "";
     try {
       if (node) {
         const nd = await api(`/knowledge/${k.id}/node?key=${encodeURIComponent(node)}`);
@@ -311,7 +329,10 @@ export async function renderKnowledge(host, params) {
       }
       const [x, hits] = await Promise.all([api(`/knowledge/${k.id}/index`), q ? api(`/knowledge/${k.id}/search?q=${encodeURIComponent(q)}`) : Promise.resolve([])]);
       const dv = k.derive ? await api(`/knowledge/${k.id}/derived`).catch(() => null) : null;
-      slot.innerHTML = v(html`${indexCard(k, x)}${x.index && !x.index.refused ? searchCard(k, q, hits) : ""}${remoteCard(k, x)}${changesCard(k, x)}${dv ? derivedCard(dv) : ""}`);
+      const indexed = x.index && !x.index.refused;
+      const count = indexed ? await api(`/knowledge/${k.id}/entities`).catch(() => null) : null;
+      const ent = indexed && en ? await api(`/knowledge/${k.id}/entity?name=${encodeURIComponent(en)}`).catch((e) => { toast(e.message, "bad"); return null; }) : null;
+      slot.innerHTML = v(html`${indexCard(k, x)}${indexed ? searchCard(k, q, hits) : ""}${indexed && count?.names ? entitiesCard(k, count, en, ent) : ""}${remoteCard(k, x)}${changesCard(k, x)}${dv ? derivedCard(dv) : ""}`);
       slot.querySelector("[data-derive]")?.addEventListener("click", () => deriveNow(k, dv));
     } catch (e) {
       slot.innerHTML = v(alert("Couldn’t load the index.", e.message, "warn"));
@@ -326,6 +347,8 @@ export async function renderKnowledge(host, params) {
     });
     const box = slot.querySelector('input[name="ksearch"]');
     if (box) box.onkeydown = (e) => { if (e.key === "Enter") location.hash = hashFor(`#/knowledge/${k.id}`, { search: box.value.trim() }); };
+    const ebox = slot.querySelector('input[name="kentity"]');
+    if (ebox) ebox.onkeydown = (e) => { if (e.key === "Enter") location.hash = hashFor(`#/knowledge/${k.id}`, { entity: ebox.value.trim() }); };
   }
 
   rowsEl.innerHTML = v(skelRows(3));

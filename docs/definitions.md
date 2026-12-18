@@ -684,7 +684,7 @@ Hangar indexes `git` and `dir` sources as documents and their sections: one sect
 
 **How runs reach a pack (`access`):**
 - `paths`, the default: runs get its folders read-only, as before.
-- `lookup`: runs get only Hangar's knowledge tools, and no folder grant: `knowledge_search`, `knowledge_get` (a document or section, at most 32 KB), `knowledge_outline`, `knowledge_changed_since` and `knowledge_links`. A follow-up asks for only what changed since the generation it saw.
+- `lookup`: runs get only Hangar's knowledge tools, and no folder grant: `knowledge_search`, `knowledge_get` (a document or section, at most 32 KB), `knowledge_outline`, `knowledge_changed_since`, `knowledge_links`, `knowledge_entity` and `knowledge_entities`. A follow-up asks for only what changed since the generation it saw.
 - `both`: the folders and the tools.
 
 **Links between documents (`knowledge_links`):**
@@ -699,6 +699,22 @@ Hangar indexes `git` and `dir` sources as documents and their sections: one sect
   - which documents link to it, at most 50, with five sections each.
 - **How they are found:** when asked, from the indexed text. Hangar follows no link and keeps no URL. Names are compared as written, so a link that spells a file name in another Unicode form reads as missing.
 - **Where you see them:** the same lists are on each section's page under Knowledge. A section also lists the sections of its own document that link to it by `#anchor`.
+
+**Entities: names from the code (`knowledge_entity`, `knowledge_entities`):**
+- **What an entity is:** a name declared at the top level of a code file of a `dir`, `git` or `github` source, as Hangar's splitter reads declarations:
+  - **Rust:** `fn`, `struct`, `enum`, `trait`, `type`, `const`, `static`, `mod`, `union`, `macro_rules!`;
+  - **Python:** `def`, `class`;
+  - **Go:** `func` (a method's own name), `type`;
+  - **JS/TS:** `function`, `class`, `interface`, `type`, `enum`, `const`/`let`/`var` (a plain name, not a destructuring).
+- **What is not an entity:** methods inside a class or `impl`, Python assignments (`NAME = …`), an anonymous `class extends …`, grouped `var (`/`const (` blocks, and non-ASCII names.
+- **Not a parser:** a line inside a docstring that looks like a declaration can add one.
+- **`knowledge_entity(pack, name)`** answers where `name` is declared, and up to 50 sections that mention it (3 per document), each with a short line around it:
+  - a code or text file counts the name anywhere, as a whole identifier;
+  - a Markdown file counts it only in code: an inline span, or a fenced block.
+- **A common name:** only the 2,000 best search hits are read, and the answer says "at least".
+- **`knowledge_entities(pack, prefix)`** lists declared names starting with a prefix (at most 100).
+- **Computed when asked** from the run's snapshot. Nothing is stored.
+- **On the pack's page,** under Knowledge, the Entities card counts the names its code declares and finds one by name.
 
 **The snapshot:**
 - A run that looks packs up reads a **snapshot of only the packs its automation links**, taken when it starts and opened read-only. Another pack reads as if it did not exist, and an index during the run changes nothing it sees.

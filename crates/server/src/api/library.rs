@@ -163,6 +163,32 @@ pub async fn reindex_knowledge(State(e): State<Engine>, Path(id): Path<String>) 
 
 #[derive(serde::Deserialize, Default)]
 #[serde(default)]
+pub struct EntityQuery {
+    name: String,
+}
+
+/// How many names a pack's code declares (#15 slice 6).
+pub async fn knowledge_entities(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::kentity::EntityCount> {
+    // A first count scans the pack's code: off the async workers.
+    let count =
+        tokio::task::spawn_blocking(move || e.entity_count(&id)).await.map_err(|err| hangar_engine::EngineError::Io(err.to_string()))?;
+    Ok(Json(count?))
+}
+
+/// Where a name is declared in a pack's code, and where the pack mentions it.
+pub async fn knowledge_entity(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    Query(q): Query<EntityQuery>,
+) -> ApiResult<hangar_engine::kentity::Entity> {
+    let found = tokio::task::spawn_blocking(move || e.knowledge_entity(&id, &q.name))
+        .await
+        .map_err(|err| hangar_engine::EngineError::Io(err.to_string()))?;
+    Ok(Json(found?))
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
 pub struct SearchQuery {
     q: String,
 }

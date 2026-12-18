@@ -58,7 +58,7 @@ pub fn lang_of(path: &str) -> Option<Lang> {
 }
 
 /// Strip any of these prefixes (with what follows them up to a space), repeatedly.
-fn strip_words<'a>(mut s: &'a str, words: &[&str]) -> &'a str {
+pub(crate) fn strip_words<'a>(mut s: &'a str, words: &[&str]) -> &'a str {
     loop {
         let before = s;
         for w in words {
@@ -82,12 +82,12 @@ fn strip_words<'a>(mut s: &'a str, words: &[&str]) -> &'a str {
 }
 
 /// Whether `s` starts with keyword `k` as a whole word.
-fn starts_word(s: &str, k: &str) -> bool {
+pub(crate) fn starts_word(s: &str, k: &str) -> bool {
     s.strip_prefix(k).is_some_and(|r| r.is_empty() || !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
 }
 
 /// Whether a column-0 line declares a symbol.
-fn is_decl(lang: Lang, line: &str) -> bool {
+pub(crate) fn is_decl(lang: Lang, line: &str) -> bool {
     match lang {
         Lang::Rust => {
             let s = strip_words(line, &["pub", "async", "unsafe", "default"]);

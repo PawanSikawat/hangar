@@ -86,6 +86,8 @@ pub(crate) struct Inner {
     pub fix_asking: Mutex<HashSet<String>>,
     /// The last `analyse.md` problem the owner was told about (told once).
     pub rules_told: Mutex<Option<String>>,
+    /// Packs' declared names, per pack generation (#15 slice 6).
+    pub entity_maps: Mutex<HashMap<String, Arc<crate::kentity::NameMap>>>,
 }
 
 /// Configures an [`Engine`].
@@ -226,6 +228,7 @@ impl EngineBuilder {
                 fixes: Mutex::new(Vec::new()),
                 fix_asking: Mutex::new(HashSet::new()),
                 rules_told: Mutex::new(None),
+                entity_maps: Mutex::new(HashMap::new()),
             }),
         })
     }

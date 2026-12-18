@@ -19,6 +19,9 @@ use crate::{Result, StoreError};
 
 /// 2: remote sources (#15 slice 3a): the approved signature and each source's last fetch.
 const VERSION: i64 = 3;
+/// A node's key, document, title and text.
+pub type NodeText = (String, String, String, String);
+
 /// The version every later one migrates from in place (an older one is rebuilt).
 const MIGRATES_FROM: i64 = 2;
 /// Hits kept per document in one search.
@@ -516,6 +519,51 @@ impl KnowledgeIndex {
                 Ok(Hit { pack: r.get(0)?, key: r.get(1)?, title: r.get(2)?, snippet: r.get(3)?, generation: r.get(4)? })
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// Live nodes of `pack` whose text matches `query` (from
+    /// `hangar_core::kindex::fts_query`), best first, at most `cap`: the
+    /// candidates an entity's mentions are confirmed from (#15 slice 6).
+    /// `(key, doc, title, text)`.
+    pub fn mention_candidates(&self, pack: &str, query: &str, cap: usize) -> Result<Vec<NodeText>> {
+        self.with(|c| {
+            let mut q = c.prepare(
+                "SELECT n.key, n.doc, n.title, n.text FROM kn_fts JOIN kn_nodes n ON n.id = kn_fts.rowid
+                 WHERE kn_fts MATCH ?1 AND n.pack = ?2 AND n.deleted_gen IS NULL ORDER BY rank LIMIT ?3",
+            )?;
+            let rows = q.query_map(params![query, pack, cap as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// Visit live nodes of `pack` whose document `keep` accepts, in key
+    /// order, at most `budget`, one at a time (`(key, doc, title, text)`):
+    /// nothing is held but the row being read. `true` when more were left.
+    pub fn visit_nodes(
+        &self,
+        pack: &str,
+        budget: usize,
+        keep: impl Fn(&str) -> bool,
+        mut visit: impl FnMut(&str, &str, &str, &str),
+    ) -> Result<bool> {
+        self.with(|c| {
+            let mut q = c.prepare("SELECT key, doc, title, text FROM kn_nodes WHERE pack = ?1 AND deleted_gen IS NULL ORDER BY key")?;
+            let mut rows = q.query(params![pack])?;
+            let mut seen = 0;
+            while let Some(r) = rows.next()? {
+                let doc: String = r.get(1)?;
+                if !keep(&doc) {
+                    continue;
+                }
+                if seen == budget {
+                    return Ok(true);
+                }
+                seen += 1;
+                let (key, title, text): (String, String, String) = (r.get(0)?, r.get(2)?, r.get(3)?);
+                visit(&key, &doc, &title, &text);
+            }
+            Ok(false)
         })
     }
 

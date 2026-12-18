@@ -977,7 +977,8 @@ async fn a_pack_is_indexed_searched_and_read_through_the_api() {
     let a = app();
     let notes = a._home.path().join("notes-src");
     std::fs::create_dir_all(&notes).expect("mkdir");
-    std::fs::write(notes.join("guide.md"), "# Scheduler\nmax_tis_per_query sets the batch.\n").expect("write");
+    std::fs::write(notes.join("guide.md"), "# Scheduler\nmax_tis_per_query sets the batch, as `run_loop` does.\n").expect("write");
+    std::fs::write(notes.join("loop.py"), "def run_loop():\n    pass\n\n\ndef stop_loop():\n    pass\n").expect("write");
     write(
         a._home.path(),
         "knowledge/docs/knowledge.yaml",
@@ -989,7 +990,7 @@ async fn a_pack_is_indexed_searched_and_read_through_the_api() {
     let (s, r) = a.send("POST", "/api/knowledge/docs/reindex", None).await;
     assert_eq!((s, r["generation"].as_i64()), (StatusCode::OK, Some(1)), "{r}");
     let ix = a.get("/api/knowledge/docs/index").await;
-    assert_eq!((ix["index"]["docs"].as_i64(), ix["changes"].as_array().map(Vec::len)), (Some(1), Some(2)), "{ix}");
+    assert_eq!((ix["index"]["docs"].as_i64(), ix["changes"].as_array().map(Vec::len)), (Some(2), Some(5)), "{ix}");
     let hits = a.get("/api/knowledge/docs/search?q=max_tis_per_query").await;
     assert_eq!(hits[0]["key"], "0/guide.md#Scheduler");
     let node = a.get("/api/knowledge/docs/node?key=0%2Fguide.md%23Scheduler").await;
@@ -997,6 +998,12 @@ async fn a_pack_is_indexed_searched_and_read_through_the_api() {
     assert_eq!(a.send("GET", "/api/knowledge/docs/node?key=nope", None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(a.send("GET", "/api/knowledge/nope/index", None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(a.send("POST", "/api/knowledge/nope/reindex", None).await.0, StatusCode::NOT_FOUND);
+    let ents = a.get("/api/knowledge/docs/entities").await;
+    assert_eq!((ents["names"].as_u64(), ents["cut"].as_bool()), (Some(2), Some(false)), "{ents}");
+    let ent = a.get("/api/knowledge/docs/entity?name=run_loop").await;
+    assert_eq!(ent["defs"][0]["key"], "0/loop.py#def run_loop()", "{ent}");
+    assert_eq!(ent["mentions"][0]["key"], "0/guide.md#Scheduler", "{ent}");
+    assert_eq!(a.send("GET", "/api/knowledge/docs/entity?name=a%20b", None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     let run = a.get("/api/runs").await;
     assert!(run.is_array());
 }

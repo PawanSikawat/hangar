@@ -10,6 +10,6 @@ The scheduler monitors every DAG and task, and triggers the task instances whose
 
 ## Running more than one scheduler
 
-Several schedulers can run at once for high availability; they coordinate through row-level locks in the metadata database.
+Several schedulers can run at once for high availability, each with its own `SchedulerJob` loop; they coordinate through row-level locks in the metadata database.
 
 Back to the [README](../README.md).

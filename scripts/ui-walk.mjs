@@ -805,13 +805,23 @@ await step("runs-knowledge-lookups", async () => {
     { name: "knowledge_get", arguments: { pack: "lumen-repo", key: "0/docs/scheduler.md#Scheduler/Fine-tuning your Scheduler performance" } },
     { name: "knowledge_outline", arguments: { pack: "lumen-repo", key: "0/docs/scheduler.md" } },
     { name: "knowledge_changed_since", arguments: { pack: "lumen-repo", generation: 0 } },
+    { name: "knowledge_entity", arguments: { pack: "lumen-repo", name: "SchedulerJob" } },
   ].map((params, i) => JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "tools/call", params })).join("\n");
   const out = spawnSync(bin, ["knowledge-mcp", spec], { input: `${calls}\n`, encoding: "utf8" });
   if (!out.stdout.includes("max_tis_per_query")) throw new Error(`the lookup server: ${out.stdout}${out.stderr}`);
+  if (!out.stdout.includes("Declared in (1)")) throw new Error(`the entity lookup (#15 slice 6): ${out.stdout}`);
   await go(`#/runs/${r.id}`);
   await expect(() => b.eval("document.getElementById('lookups-card')?.textContent.includes('a query of 17 characters')"), "what it looked up, never the text");
   await b.eval("document.getElementById('lookups-card').scrollIntoView()");
   await shoot("runs-knowledge-lookups");
+});
+// Entities (#15 slice 6): where SchedulerJob is declared, and where the pack mentions it.
+await step("knowledge-pack-entity", async () => {
+  await go("#/knowledge/lumen-repo?entity=SchedulerJob");
+  await b.until("document.getElementById('entities-card')", 8000);
+  await expect(() => b.eval("document.getElementById('entities-card').textContent.includes('class SchedulerJob') && document.getElementById('entities-card').textContent.includes('Running more than one scheduler')"), "its declaration and its backticked mention");
+  await b.eval("document.getElementById('entities-card').scrollIntoView()");
+  await shoot("knowledge-pack-entity");
 });
 await step("knowledge-missing", async () => { await go("#/knowledge/design-notes"); await shoot("knowledge-missing"); });
 await step("connectors-default", async () => { await go("#/connectors"); await shoot("connectors-default"); });

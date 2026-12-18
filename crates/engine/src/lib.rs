@@ -43,6 +43,7 @@ pub mod hold;
 pub mod items;
 pub mod kconfluence;
 pub mod kdrive;
+pub mod kentity;
 pub mod kindex;
 pub mod klinks;
 pub mod knowledge;
