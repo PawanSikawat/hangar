@@ -943,6 +943,39 @@ mod tests {
         assert_eq!(a.output["drafts"][0]["action"], "list-reply");
     }
 
+    /// The demo's runs reach the fake through an AI tool's cleared environment,
+    /// so coverage never sees them; each story the title picks is pinned here.
+    #[test]
+    fn each_review_title_picks_its_story() {
+        let long = scenario("# [PR #412] Add retry backoff to the HTTP client\n\nReview it.");
+        assert!(long.hang && long.steps.iter().any(|s| matches!(s, Step::Tool(_, i) if i["command"] == "make test")));
+        let review = scenario("# [PR #405] Split the storage backends into a package\n\nReview it.");
+        assert!(review.output["drafts"][0]["body"].as_str().is_some_and(|b| b.starts_with("Approve (review only)")));
+        assert_eq!(review.output["steps"][2]["status"], "partial");
+        assert_eq!(review.denials, [("Bash", "bash scripts/recheck_all.sh")]);
+        let follow = scenario("# Re: [PR #405] Split the storage backends into a package\n\nA reply.");
+        assert_eq!(follow.output["action_items"][0]["owner"], "claude");
+        let merged = scenario("# [MERGED] [PR #405] Split the storage backends into a package\n\nDone.");
+        assert!(merged.output["summary"].as_str().is_some_and(|s| s.contains("Merged")));
+        let budget = scenario("# [DISCUSS] Move the monorepo to uv workspaces\n\nA thread.");
+        assert_eq!(budget.subtype, "error_max_budget_usd");
+    }
+
+    #[test]
+    fn a_captured_notice_item_is_triaged_as_yours() {
+        let a = triage("Triage this item.\n\nTell the author the NOTICE fix is merged, by Friday");
+        assert_eq!((a.output["priority"].as_str(), a.output["tags"][0].as_str()), (Some("recommended"), Some("lumen")));
+        let b = triage("Triage this item.\n\nRead the storage backend guide");
+        assert_eq!(b.output["priority"], "optional");
+    }
+
+    #[test]
+    fn the_demo_mailbox_holds_only_the_legacy_plugin_thread() {
+        let mut out = Vec::new();
+        read_message(&mut out, &format!("Call `x__get_message` with messageId `{DEMO_MESSAGE}`.")).expect("read");
+        assert!(String::from_utf8(out).expect("utf8").contains("Deprecate the legacy plugin API"));
+    }
+
     #[test]
     fn day_is_an_iso_date() {
         let d = day(2);
