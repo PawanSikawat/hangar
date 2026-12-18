@@ -53,6 +53,7 @@ fn harness_with(delay: Option<Duration>, settings: &str) -> H {
         .store(Store::in_memory().expect("store"))
         .executors(Executors::default().with("claude", Arc::new(exec.clone())))
         .notifier(Arc::new(notes.clone()))
+        .watch_disk(true)
         .build()
         .expect("engine");
     assert!(e.registry().problems.is_empty(), "{:#?}", e.registry().problems);

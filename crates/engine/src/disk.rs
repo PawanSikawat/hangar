@@ -37,6 +37,9 @@ impl Engine {
     /// never full, and a refusal is measured fresh, so space just freed
     /// counts at once.
     pub(crate) async fn disk_refusal(&self) -> Option<String> {
+        if !self.inner.watch_disk {
+            return None;
+        }
         let floor = disk_floor_gb(self.registry().settings.min_free_disk_gb);
         if self.free_disk(false).await? >= floor {
             return None;
@@ -94,7 +97,7 @@ impl Engine {
             };
             due
         });
-        if due.unwrap_or(false) {
+        if due.unwrap_or(false) && self.inner.watch_disk {
             self.notify("Disk space low", &format!("{} on the disk that holds the Hangar home. Free some disk space.", check.detail));
         }
     }

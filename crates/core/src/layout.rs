@@ -93,6 +93,11 @@ impl Layout {
     pub fn run_dir(&self, run_id: &str) -> PathBuf {
         self.runs().join(run_id)
     }
+    /// Records of the programs this home's Hangar started and has not yet
+    /// stopped (#21), so a restart can stop what a crash left running.
+    pub fn children(&self) -> PathBuf {
+        self.root.join(STATE_DIR).join("children")
+    }
     /// Where runs work while they are running (`live/<run id>`); a run's
     /// folder moves to `runs/<run id>/workspace` when it ends, where no other
     /// run can read it.

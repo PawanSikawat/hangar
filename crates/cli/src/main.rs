@@ -316,6 +316,7 @@ async fn serve(home: PathBuf, listen: Option<SocketAddr>, open: bool) -> Result<
         .auto_describe(true)
         .analyse(true)
         .evals_on_change(true)
+        .watch_disk(true)
         .build()
         .with_context(|| format!("cannot open {}", home.display()))?;
     let addr = match listen {
@@ -332,6 +333,8 @@ async fn serve(home: PathBuf, listen: Option<SocketAddr>, open: bool) -> Result<
 
 /// Start the scheduler and health checks, and serve until stopped.
 async fn start(engine: Engine, addr: SocketAddr, open: bool) -> Result<()> {
+    // Every served Hangar (the demo too) records what it starts (#21).
+    engine.record_children();
     let reg = engine.registry();
     if !addr.ip().is_loopback() {
         bail!("Hangar only listens on a loopback address (got {addr})");
@@ -582,7 +585,8 @@ async fn verify(home: PathBuf, tool: Option<Agent>) -> Result<()> {
 }
 
 async fn run(home: PathBuf, automation: &str, inputs: Vec<(String, String)>) -> Result<()> {
-    let engine = Engine::builder(&home).build()?;
+    let engine = Engine::builder(&home).watch_disk(true).build()?;
+    engine.record_children();
     let inputs: Map<String, Value> = inputs.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
     let run = engine.start_run(automation, StartRun::manual(inputs)).await?;
     println!("Run {} started: {}", run.id, run.title);

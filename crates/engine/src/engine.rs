@@ -49,6 +49,8 @@ pub(crate) struct Inner {
     pub analysing: Mutex<Option<String>>,
     /// Whether `evals: on_change` automations run their evals after a change (#3).
     pub evals_on_change: bool,
+    /// Whether runs wait when the disk is nearly full (#19).
+    pub watch_disk: bool,
     /// When the scheduler last looked for stalled cases.
     pub stale_checked: Mutex<Option<std::time::Instant>>,
     /// When the owner was last told Hangar could not save its records (#18).
@@ -90,6 +92,7 @@ pub struct EngineBuilder {
     auto_describe: bool,
     analyse: bool,
     evals_on_change: bool,
+    watch_disk: bool,
     resolver: Option<crate::kremote::Resolver>,
     kindex: Option<hangar_store::KnowledgeIndex>,
 }
@@ -134,6 +137,15 @@ impl EngineBuilder {
     /// (for `hangar serve`; off by default so tools and tests never spend on it).
     pub fn analyse(mut self, on: bool) -> Self {
         self.analyse = on;
+        self
+    }
+
+    /// Make runs wait while the home's disk is nearly full, and tell the
+    /// owner when it is low (#19): for a long-lived Hangar (`serve`, the
+    /// served demo, a foreground `run`); off by default so tools and tests
+    /// do not depend on the machine's free space.
+    pub fn watch_disk(mut self, on: bool) -> Self {
+        self.watch_disk = on;
         self
     }
 
@@ -190,6 +202,7 @@ impl EngineBuilder {
                 analyse: self.analyse,
                 analysing: Mutex::new(None),
                 evals_on_change: self.evals_on_change,
+                watch_disk: self.watch_disk,
                 stale_checked: Mutex::new(None),
                 records_alarm: Mutex::new(None),
                 edits: tokio::sync::Mutex::new(()),
@@ -219,6 +232,7 @@ impl Engine {
             auto_describe: false,
             analyse: false,
             evals_on_change: false,
+            watch_disk: false,
             resolver: None,
             kindex: None,
         }
@@ -333,6 +347,15 @@ impl Engine {
         }
     }
 
+    /// Record every program this process starts from now on (#21), so a
+    /// restart after a crash can stop what it left running. For a
+    /// long-lived Hangar: `serve` (through `recover`) and a foreground run.
+    pub fn record_children(&self) {
+        if let Err(e) = crate::process::record_children_in(&self.inner.layout.children()) {
+            tracing::warn!("cannot record the programs Hangar starts: {e}");
+        }
+    }
+
     /// The cached health report for a subject, if one was computed.
     pub fn cached_health(&self, subject: &str) -> Option<HealthReport> {
         self.inner.health.read().ok().and_then(|h| h.get(subject).cloned())
@@ -429,6 +452,20 @@ impl Engine {
 
     /// Fail runs interrupted by a restart and attach an investigate item to each.
     pub async fn recover(&self) -> crate::Result<usize> {
+        // First: what a Hangar that died left running is stopped (#21), and
+        // what this one starts is recorded from now on.
+        let children = self.inner.layout.children();
+        let reaped = crate::process::reap_orphans(&children);
+        if reaped.stopped > 0 {
+            tracing::warn!(
+                "{} program(s) the last Hangar started were still running after it stopped; they are stopped now",
+                reaped.stopped
+            );
+        }
+        if reaped.unknown > 0 {
+            tracing::warn!("could not check {} program(s) the last Hangar started (`ps` failed); they were left alone", reaped.unknown);
+        }
+        self.record_children();
         let restored = self.restore_sending_drafts().await;
         if restored > 0 {
             tracing::warn!("{restored} draft(s) were in their undo window when Hangar stopped; they are back in the Inbox, unsent");

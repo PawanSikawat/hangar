@@ -459,6 +459,16 @@ tail. It shows edits in the middle, nothing more.
   - A run's end that could not be recorded (its status, its workspace's move) is retried until it lands, never over a status settled meanwhile. The owner is notified at most every ten minutes.
 - **Tested:** `engine/tests/full.rs` makes writes fail with SQLite's own "database or disk is full" (`Store::fail_writes`), and the disk-image run was repeated.
 
+### Two edits at once (#20, done)
+
+- **Found:** racing a tag edit and a model edit on one `automation.yaml` through a real server. In 17 of 60 rounds both answered 200 while one silently undid the other.
+- **Now:** definition edits run one at a time (`Inner.edits`), and a file changed outside Hangar meanwhile is a 409. The same 60 rounds lose nothing.
+
+### A Hangar killed mid-run (#21, done)
+
+- **Found:** after a `kill -9` and a restart, a run's program kept going: an agent unsupervised, with no timeout, writing into records recovery had already filed.
+- **Now:** every served or foreground Hangar records the programs it starts (`state/children/`). A restart first stops each one whose Hangar is dead, identified by the kernel's own start time, and also what an ended leader left in its group. A program `ps` cannot verify is never killed.
+
 ### Free disk in Health (#19, done)
 
 - **Asked for by the owner:** disk space left as part of the health check. The check existed, but it only warned, and only when health was refreshed.

@@ -2147,6 +2147,40 @@ async fn a_call_without_its_own_cap_reserves_nothing_but_still_cannot_pass_the_m
     assert_eq!(h.exec.requests().pop().expect("run").spec.max_budget_usd(), Some(10.0), "but the run is told it");
 }
 
+#[tokio::test]
+async fn a_restart_stops_what_the_last_hangar_left_running() {
+    use std::os::unix::process::CommandExt as _;
+    let h = harness(|_| {});
+    let e = &h.engine;
+    // A program a Hangar that died started: its record names a pid no Hangar has now.
+    let mut orphan = std::process::Command::new("sleep").arg("30").process_group(0).spawn().expect("spawn");
+    let ps = |pid: u32| {
+        let out = std::process::Command::new("ps").env("LC_ALL", "C").args(["-o", "lstart=", "-p", &pid.to_string()]).output().expect("ps");
+        String::from_utf8_lossy(&out.stdout).split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let mut gone = std::process::Command::new("true").spawn().expect("spawn");
+    let gone_pid = gone.id();
+    gone.wait().expect("wait");
+    let dir = e.layout().children();
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(
+        dir.join(orphan.id().to_string()),
+        format!("{}\n{}\n{gone_pid}\nThu Jan 1 00:00:00 2026\n", orphan.id(), ps(orphan.id())),
+    )
+    .expect("record");
+    e.recover().await.expect("recovers");
+    let mut stopped = false;
+    for _ in 0..100 {
+        if orphan.try_wait().expect("wait").is_some() {
+            stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(stopped, "the orphan was stopped before anything else started");
+    assert!(!dir.join(orphan.id().to_string()).exists());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn edits_of_one_file_at_the_same_moment_all_land() {
     let h = harness(|_| {});

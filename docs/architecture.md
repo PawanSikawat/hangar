@@ -34,7 +34,7 @@ start_run ─► queued ─► (a slot frees) ─► running ─► preflight he
 - **Ingest**: action items are saved; each draft gets its automation's policy for its action. `never` is rejected at once, `auto` is carried out at once, `approve` waits in the inbox and notifies. Tools the agent was denied become an optional review item.
 - **Closure** is derived from items whenever one changes (`hangar_core::closure`).
 - **Failures** get a required "investigate" item. When a retry succeeds, the engine-created items (tag `hangar`) of the original run are resolved.
-- **Restart**: runs that were queued or running when Hangar stopped are marked failed on startup, with an investigate item.
+- **Restart**: runs that were queued or running when Hangar stopped are marked failed on startup, with an investigate item. Before that, `recover` stops what the dead Hangar left running (#21). `serve` and a foreground `run` record every program they start in `state/children/` (`process::record_children_in`), and `process::reap_orphans` kills the group of each recorded program whose Hangar is dead, after checking with `ps` that it started when recorded and leads its group. Without this, an agent kept working after a `kill -9`, unsupervised and with no timeout.
 - **A full disk** (#18):
   - Ingest saves every draft before carrying any out. An `auto` draft is saved `pending` and approved by compare-and-set only once the whole result is recorded.
   - If an item or draft cannot be saved, the run fails with an error saying what was not recorded. Nothing is sent on its own, and a case the run found done stays open.
@@ -43,7 +43,7 @@ start_run ─► queued ─► (a slot frees) ─► running ─► preflight he
   - Edits to definitions and the profile are refused and leave the file as it was.
 - **Free disk** (#19, `disk.rs`):
   - The scheduler's 15-minute pass (`check_disk`) refreshes only the app report's Free disk row. The owner is notified when it turns low or worse; a repeat of the same level is notified at most once a day.
-  - Below a fifth of `min_free_disk_gb`, `disk_refusal` stops runs, as with a reached budget cap: `start_run` refuses the owner's starts, `execute` blocks a queued run when its slot frees, and the scheduler (`disk_waits`, logged on change) fires no trigger and refreshes no pack.
+  - In engines built with `watch_disk(true)` (`hangar serve`, a foreground `hangar run`; never tests, tools or the demo), below a fifth of `min_free_disk_gb`, `disk_refusal` stops runs, as with a reached budget cap: `start_run` refuses the owner's starts, `execute` blocks a queued run when its slot frees, and the scheduler (`disk_waits`, logged on change) fires no trigger and refreshes no pack.
   - The measurement (`df -Pk`) is reused for ten seconds. A refusal is always measured fresh, and an unmeasured disk never refuses.
 
 ## Confinement

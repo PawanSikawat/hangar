@@ -95,24 +95,177 @@ pub async fn run(spec: Spec, cancel: Option<&CancellationToken>) -> std::io::Res
 }
 
 /// Kills a child's whole process group (the agent and everything it started,
-/// such as a background shell command) unless the child was seen to exit.
-struct Group(Option<u32>);
+/// such as a background shell command) unless the child was seen to exit,
+/// then drops its record (#21).
+struct Group(Option<u32>, Option<PathBuf>);
 
 impl Group {
+    /// A group just started, recorded when this process records its children.
+    async fn started(pid: Option<u32>) -> Group {
+        let record = match (pid, CHILDREN.get()) {
+            (Some(pid), Some(c)) => tokio::task::spawn_blocking(move || record_child(c, "ps", pid)).await.ok().flatten(),
+            _ => None,
+        };
+        Group(pid, record)
+    }
+
     fn kill(&mut self) {
         if let Some(pid) = self.0.take() {
             // Before the leader is reaped its pid cannot be reused; after a
             // normal exit the group id stays taken while any member lives.
-            let _ =
-                std::process::Command::new("kill").args(["-KILL", &format!("-{pid}")]).stderr(Stdio::null()).stdout(Stdio::null()).status();
+            kill_group(pid);
+        }
+        if let Some(record) = self.1.take() {
+            let _ = std::fs::remove_file(record);
         }
     }
 }
 
-impl Drop for Group {
-    fn drop(&mut self) {
-        self.kill();
+fn kill_group(pid: u32) {
+    let _ = std::process::Command::new("kill").args(["-KILL", &format!("-{pid}")]).stderr(Stdio::null()).stdout(Stdio::null()).status();
+}
+
+/// Where this process records the programs it starts (#21), and who it is.
+#[derive(Debug, Clone)]
+struct Children {
+    dir: PathBuf,
+    me: u32,
+    /// When the kernel says this process started (`ps`'s `lstart`).
+    me_started: String,
+}
+
+static CHILDREN: std::sync::OnceLock<Children> = std::sync::OnceLock::new();
+
+/// Record every program this process starts from now on in `dir` (a
+/// long-lived Hangar: `serve`, a foreground `run`, the served demo), so
+/// that if it dies without stopping them the next start can
+/// ([`reap_orphans`]). The first call wins.
+pub fn record_children_in(dir: &Path) -> std::io::Result<()> {
+    let c = children(dir, "ps")?;
+    let _ = CHILDREN.set(c);
+    Ok(())
+}
+
+fn children(dir: &Path, ps: &str) -> std::io::Result<Children> {
+    crate::private_dir(dir)?;
+    let me = std::process::id();
+    // Without its own start, a record could make this Hangar look dead to
+    // the next one while it lives: then nothing is recorded.
+    let Ok(Some(p)) = process(ps, me) else {
+        return Err(std::io::Error::other("`ps` could not tell when Hangar started"));
+    };
+    Ok(Children { dir: dir.to_path_buf(), me, me_started: p.started })
+}
+
+/// Write a child's record (0600), four lines: its pid, when it started, its
+/// Hangar's pid, when that started. `None` when it cannot be told or written.
+fn record_child(c: &Children, ps: &str, pid: u32) -> Option<PathBuf> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let p = process(ps, pid).ok().flatten()?;
+    let path = c.dir.join(pid.to_string());
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path).ok()?;
+    f.write_all(format!("{pid}\n{}\n{}\n{}\n", p.started, c.me, c.me_started).as_bytes()).ok()?;
+    Some(path)
+}
+
+/// A process as `ps` sees it: its group and when the kernel says it started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Proc {
+    pid: u32,
+    pgid: u32,
+    started: String,
+}
+
+/// `ps` lines of `pid pgid lstart`, in the C locale.
+fn ps_lines(ps: &str, args: &[&str]) -> Result<Vec<Proc>, ()> {
+    let out = std::process::Command::new(ps).env("LC_ALL", "C").args(args).stderr(Stdio::null()).output().map_err(|_| ())?;
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (pid, pgid) = (f.next()?.parse().ok()?, f.next()?.parse().ok()?);
+            let started = f.collect::<Vec<_>>().join(" ");
+            (!started.is_empty()).then_some(Proc { pid, pgid, started })
+        })
+        .collect())
+}
+
+/// One process; `Ok(None)` when there is none, `Err` when `ps` could not be asked.
+fn process(ps: &str, pid: u32) -> Result<Option<Proc>, ()> {
+    Ok(ps_lines(ps, &["-o", "pid=,pgid=,lstart=", "-p", &pid.to_string()])?.into_iter().find(|p| p.pid == pid))
+}
+
+/// `lstart` as a time, to order two starts.
+fn start_time(lstart: &str) -> Option<chrono::NaiveDateTime> {
+    chrono::NaiveDateTime::parse_from_str(lstart, "%a %b %e %H:%M:%S %Y").ok()
+}
+
+/// What [`reap_orphans`] did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Reaped {
+    /// Groups stopped: their Hangar had died without stopping them.
+    pub stopped: usize,
+    /// Records kept: `ps` could not be asked.
+    pub unknown: usize,
+}
+
+/// Stop what a Hangar that died left running (#21). For each record in
+/// `dir` whose Hangar no longer runs (no process with its pid and start):
+/// the group is killed when its leader still runs with the recorded start,
+/// or when the leader ended but members it left in its group, all started
+/// since, still run. A pid that now names another program is left alone,
+/// and nothing is killed when `ps` cannot be asked. Call it before
+/// recording children.
+pub fn reap_orphans(dir: &Path) -> Reaped {
+    reap_with(dir, "ps")
+}
+
+fn reap_with(dir: &Path, ps: &str) -> Reaped {
+    let mut out = Reaped::default();
+    let Ok(entries) = std::fs::read_dir(dir) else { return out };
+    let records: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    if records.is_empty() {
+        return out;
     }
+    let Ok(all) = ps_lines(ps, &["-A", "-o", "pid=,pgid=,lstart="]).and_then(|a| if a.is_empty() { Err(()) } else { Ok(a) }) else {
+        out.unknown = records.len();
+        return out;
+    };
+    for path in records {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        let named = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let parsed = match lines.as_slice() {
+            [pid, started, parent, parent_started] if *pid == named => {
+                pid.parse::<u32>().ok().zip(parent.parse::<u32>().ok()).map(|(p, q)| (p, *started, q, *parent_started))
+            }
+            _ => None,
+        };
+        let Some((pid, started, parent, parent_started)) = parsed.filter(|(pid, ..)| *pid > 1 && *pid != std::process::id()) else {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        };
+        // Its Hangar runs (this one, or another on this home): its own.
+        if all.iter().any(|p| p.pid == parent && p.started == parent_started) {
+            continue;
+        }
+        let orphaned = match all.iter().find(|p| p.pid == pid) {
+            Some(leader) => leader.started == started && leader.pgid == pid,
+            // The leader ended; what it left in its group keeps the group.
+            None => {
+                let since = start_time(started);
+                let members: Vec<&Proc> = all.iter().filter(|p| p.pgid == pid).collect();
+                !members.is_empty() && members.iter().all(|m| since.is_some_and(|s| start_time(&m.started).is_some_and(|t| t >= s)))
+            }
+        };
+        if orphaned {
+            kill_group(pid);
+            out.stopped += 1;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    out
 }
 
 /// Run to completion, calling `on_line` for each stdout line as it arrives.
@@ -137,7 +290,7 @@ pub async fn run_streaming(
         cmd.current_dir(cwd);
     }
     let mut child = cmd.spawn()?;
-    let mut group = Group(child.id());
+    let mut group = Group::started(child.id()).await;
 
     if let (Some(text), Some(mut stdin)) = (spec.stdin, child.stdin.take()) {
         tokio::spawn(async move {
@@ -233,7 +386,7 @@ pub async fn run_capped(spec: Spec, max: usize) -> std::io::Result<Captured> {
         cmd.current_dir(cwd);
     }
     let mut child = cmd.spawn()?;
-    let mut group = Group(child.id());
+    let mut group = Group::started(child.id()).await;
     let stderr = child.stderr.take();
     let err_task = tokio::spawn(async move {
         let mut buf = Vec::new();
@@ -289,6 +442,135 @@ pub async fn run_capped(spec: Spec, max: usize) -> std::io::Result<Captured> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_times_from_ps_order_two_starts() {
+        let a = start_time("Fri Dec 18 08:42:43 2026").expect("parsed");
+        let b = start_time("Tue Dec 8 08:42:43 2026").expect("a one-digit day");
+        assert!(a > b);
+        assert_eq!(start_time("yesterday"), None);
+    }
+
+    /// A program in its own group, as Hangar starts them, that runs until killed.
+    fn victim() -> std::process::Child {
+        use std::os::unix::process::CommandExt as _;
+        std::process::Command::new("sleep").arg("30").process_group(0).spawn().expect("spawn")
+    }
+
+    /// A pid nothing uses now: a program that already ended.
+    fn dead_pid() -> u32 {
+        let mut c = std::process::Command::new("true").spawn().expect("spawn");
+        let pid = c.id();
+        c.wait().expect("wait");
+        pid
+    }
+
+    fn ended(c: &mut std::process::Child) -> bool {
+        for _ in 0..100 {
+            if c.try_wait().expect("wait").is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn lstart(pid: u32) -> String {
+        process("ps", pid).expect("ps").expect("running").started
+    }
+
+    fn write(dir: &Path, pid: u32, started: &str, parent: u32, parent_started: &str) {
+        std::fs::write(dir.join(pid.to_string()), format!("{pid}\n{started}\n{parent}\n{parent_started}\n")).expect("record");
+    }
+
+    #[test]
+    fn what_a_dead_hangar_left_running_is_stopped_and_nothing_else() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let d = dir.path();
+        let me = std::process::id();
+        let gone_hangar = dead_pid();
+        // Its Hangar died: stopped, with its group.
+        let mut orphan = victim();
+        write(d, orphan.id(), &lstart(orphan.id()), gone_hangar, "Thu Jan 1 00:00:00 2026");
+        // Its Hangar runs (this process): left alone, record kept.
+        let mut mine = victim();
+        write(d, mine.id(), &lstart(mine.id()), me, &lstart(me));
+        // The pid names a program that started at another time: never killed.
+        let mut reused = victim();
+        write(d, reused.id(), "Thu Jan 1 00:00:00 2026", gone_hangar, "Thu Jan 1 00:00:00 2026");
+        // Not a record, or one for a program long gone with nothing left in its group: removed.
+        std::fs::write(d.join("42"), "garbage").expect("write");
+        let gone = dead_pid();
+        write(d, gone, "Thu Jan 1 00:00:00 2026", gone_hangar, "Thu Jan 1 00:00:00 2026");
+
+        assert_eq!(reap_with(d, "/nowhere/ps"), Reaped { stopped: 0, unknown: 5 }, "nothing killed when ps cannot be asked");
+        assert!(orphan.try_wait().expect("wait").is_none());
+        assert_eq!(reap_orphans(d), Reaped { stopped: 1, unknown: 0 });
+        assert!(ended(&mut orphan), "the orphan was stopped");
+        assert!(mine.try_wait().expect("wait").is_none() && reused.try_wait().expect("wait").is_none(), "nothing else was");
+        let left: Vec<String> = std::fs::read_dir(d).expect("dir").map(|e| e.expect("e").file_name().to_string_lossy().into()).collect();
+        assert_eq!(left, [mine.id().to_string()], "only the live Hangar's record stays");
+        for mut c in [mine, reused] {
+            c.kill().expect("kill");
+            c.wait().expect("wait");
+        }
+        assert_eq!(reap_orphans(&d.join("missing")), Reaped::default());
+    }
+
+    #[test]
+    fn what_an_ended_leader_left_in_its_group_is_stopped() {
+        use std::os::unix::process::CommandExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        // The leader starts a background job and ends (its record says when it started).
+        let leader = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 >/dev/null 2>&1 & echo $!"])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("spawn");
+        let pgid = leader.id();
+        let started = lstart(pgid);
+        let out = leader.wait_with_output().expect("ended");
+        let job: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().expect("job pid");
+        write(dir.path(), pgid, &started, dead_pid(), "Thu Jan 1 00:00:00 2026");
+        assert_eq!(reap_orphans(dir.path()), Reaped { stopped: 1, unknown: 0 });
+        let mut alive = true;
+        for _ in 0..100 {
+            alive = process("ps", job).expect("ps").is_some();
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive, "the background job went with its group");
+    }
+
+    #[tokio::test]
+    async fn a_program_is_recorded_while_it_runs_and_not_after() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let c = children(dir.path(), "ps").expect("recording");
+        assert_eq!((c.me, c.me_started.clone()), (std::process::id(), lstart(std::process::id())));
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(dir.path()).expect("dir").permissions().mode() & 0o777, 0o700);
+        assert!(children(dir.path(), "/nowhere/ps").is_err(), "no start, no records");
+        let mut v = victim();
+        let record = record_child(&c, "ps", v.id()).expect("recorded");
+        assert_eq!(std::fs::metadata(&record).expect("record").permissions().mode() & 0o777, 0o600);
+        let text = std::fs::read_to_string(&record).expect("read");
+        assert_eq!(text, format!("{}\n{}\n{}\n{}\n", v.id(), lstart(v.id()), c.me, c.me_started));
+        assert_eq!(record_child(&c, "/nowhere/ps", v.id()), None);
+        // Stopping the group drops the record.
+        let mut g = Group(Some(v.id()), Some(record.clone()));
+        g.kill();
+        assert!(ended(&mut v) && !record.exists());
+        // The process-wide recorder, as `serve` sets it: a program's record exists while it runs.
+        record_children_in(dir.path()).expect("set");
+        let out = run(sh(&format!("echo $$; ls {}", dir.path().display()), 5000), None).await.expect("ran");
+        let mut lines = out.stdout.lines();
+        let pid = lines.next().expect("pid").to_string();
+        assert!(lines.any(|l| l == pid), "{out:?}");
+        assert!(!dir.path().join(&pid).exists(), "removed once it ended");
+    }
 
     fn sh(script: &str, timeout_ms: u64) -> Spec {
         Spec {
