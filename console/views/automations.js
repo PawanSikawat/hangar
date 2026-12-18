@@ -125,6 +125,22 @@ function learningCard(mode = "history") {
   });
 }
 
+/** #14 slice 18: the changes made through Hangar to this automation's files. */
+function historyCard(mode = "default") {
+  if (mode === "empty") return fold("History", "changes made through Hangar", html`<div class="empty-line">No changes made through Hangar yet. Edits you make in an editor are not recorded here.</div>`, true);
+  const who = (w) => (w === "you" ? pill("you") : w === "auto" ? pill("Hangar · auto: low", "info") : pill("finished at startup", "warn"));
+  const rows = [
+    [who("you"), html`Rule reverted<div class="sub2 mono">2h ago · guidelines/learned.md</div>`, html`<span class="muted">—</span>`],
+    [who("auto"), html`Rule added: Say (non-binding) after the +1.<div class="sub2">6d ago · from ${lnk("a proposal", "#")} · 3 decisions · guidelines/learned.md</div>`, html`${pill("kept", "ok")} 4 of 5 approved as written since, was 2 of 5`],
+    [who("you"), html`Connector level: github <b>write → read</b><div class="sub2">9d ago · from ${lnk("a suggestion", "#")} · automation.yaml</div>`, html`no refusals since`],
+    [who("you"), html`Timeout raised: <b>2 h → 4 h</b><div class="sub2">12d ago · from ${lnk("a run it stopped", "#")} · automation.yaml</div>`, html`<span class="muted">not measured</span>`],
+    [who("you"), html`Fixed: quote the value on line 9<div class="sub2">2w ago · automation.yaml</div>`, html`<span class="muted">not measured</span>`],
+    [who("startup"), html`Schedule: <b>every 15 min → every 30 min</b><div class="sub2">3w ago · from ${lnk("a suggestion", "#")} · your Change, written when Hangar started again</div>`, html`<span class="muted">not measured</span>`],
+    [who("you"), html`AI tool: <b>Claude Code · opus</b><div class="sub2">1mo ago · automation.yaml · ${lnk("its model card", "#")}</div>`, html`<span class="muted">not measured</span>`],
+  ];
+  return fold("History", "changes made through Hangar, newest first", html`${mode === "broken" ? html`<div class="pad">${alert("The audit log's chain is broken.", "This history may not be trustworthy: see Health.", "bad")}</div>` : ""}${tbl(["By", "Change", "Since"], rows)}<div class="pad">${btn("Older…", { cls: "sm" })} <span class="muted">Edits you make in an editor are not recorded here. Undo and Revert stay on their own cards.</span></div>`, true);
+}
+
 /** Evals (#3): the owner's test events for this automation, run on its real tool, judged by Hangar. */
 const EVALS = [
   ["clean-rc", "A clean RC gets a +1 for approval and no findings", "pass", "5 of 5", "same"],
@@ -205,6 +221,7 @@ function voteDetail(opts = {}) {
         ${opts.gaps ? gapsCard(opts.gaps) : ""}
         ${opts.steps ? stepsCard(opts.steps) : ""}
         ${learningCard(opts.learning || "history")}
+        ${opts.history ? historyCard(opts.history) : ""}
         ${evalsCard(opts.evals || "passing")}
         ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["running", "[VOTE] Release Lumen 3.2.0 from 3.2.0rc2", "event", "", "14m"], ["succeeded", "Re: [VOTE] Release Lumen Providers 2026-12-10", "follow up", "closed", "3d"], ["succeeded", "[VOTE] Release Lumen Providers 2026-12-10", "event", "closed", "4d"]]) })}
         ${card({ icon: "case", title: "Active cases", tag: 1, body: tbl(["Case", "Updated"], [[lnk("[VOTE] Release Lumen 3.2.0 from 3.2.0rc2", "#"), "14m"]]) })}
@@ -494,6 +511,9 @@ view("automations", {
     shadow: { label: "Shadow mode: auto drafts wait for you", sel: true, covers: ["shadow: 5", "2 of 5 confirmed runs", "pill in the header"], render: () => page("release-vote", { shadow: true }) },
     learning: { label: "Learning: what it learned from your decisions", sel: true, tall: true, covers: ["GET /automations/:id/learning", "approved-as-written rate with its count", "proposal history", "Revert (POST /proposals/:id/revert)"], render: () => page("release-vote") },
     "learning-paused": { label: "Learning paused after two rejected proposals", sel: true, tall: true, covers: ["Propose again (POST /automations/:id/learn)"], render: () => page("release-vote", { learning: "paused" }) },
+    history: { label: "History: the changes made through Hangar", sel: true, tall: true, covers: ["GET /automations/:id/history", "by whom", "measured where Hangar measures", "Older… by time"], render: () => page("release-vote", { history: "default" }) },
+    "history-empty": { label: "History: none yet", sel: true, tall: true, render: () => page("release-vote", { history: "empty" }) },
+    "history-broken": { label: "History when the audit chain is broken", sel: true, tall: true, covers: ["cached app health"], render: () => page("release-vote", { history: "broken" }) },
     "learning-stop": { label: "Two rejected in a row: Stop proposing here, or keep suggesting", sel: true, tall: true, covers: ["the pause's own count (2)", "your reasons as text", "no model"], render: () => page("release-vote", { learning: "stop" }) },
     "learning-stop-confirm": { label: "Stop proposing: the exact change first", sel: true, tall: true, covers: ["POST /automations/:id/skip {dry_run}", "one list, two words", "hash, compare-and-set, audited"], render: () => { page("release-vote", { learning: "stop" }); dialog("Stop proposing rules for Lumen release vote?", html`<div>Hangar adds one line to <span class="mono">automations/release-vote/automation.yaml</span>:</div>${diff([["+", "analyse: { skip: [guideline.text, automation.steps] }"]])}<div class="muted">Its evidence is still recorded, and a rule already accepted keeps its Revert. Undo removes exactly these words.</div>`, dialogActions("Stop proposing", { icon: "x" }), { icon: "sparkle" }); } },
     "learning-measuring": { label: "Learning: a rule is being measured", sel: true, tall: true, covers: ["decisions on drafts written since it was accepted", "no new rule while one is measured"], render: () => page("release-vote", { learning: "measuring" }) },
