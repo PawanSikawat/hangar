@@ -678,7 +678,7 @@ impl Engine {
             .store
             .transition_proposal(id, ProposalStatus::Accepted, ProposalStatus::Reverted, Some("Reverted by you.".into()), None)
             .await?;
-        let mut detail = json!({ "file": p.file, "rule": p.rule });
+        let mut detail = json!({ "file": p.file, "rule": p.rule, "element": p.element });
         if let Some(by) = &p.applied_by {
             detail["applied_by"] = json!(by);
         }
@@ -707,7 +707,7 @@ impl Engine {
                 "hangar",
                 if written { "definition.evolved" } else { "proposal.failed" },
                 format!("proposal:{}", p.id),
-                json!({ "file": p.file, "rule": p.rule, "after_stop": true }),
+                json!({ "file": p.file, "rule": p.rule, "after_stop": true, "element": p.element }),
             )
             .await;
         }
@@ -715,7 +715,6 @@ impl Engine {
     }
 }
 
-/// Proposals rejected in a row, newest first (pending ones do not count).
 /// The text of `learned.md` after adding `rule`: the header and the line for
 /// a new file, else the line appended. The one place both an accept and a
 /// check of a proposed rule build it (#14).
@@ -730,6 +729,7 @@ pub(crate) fn learned_text(existing: Option<&str>, rule: &str) -> std::result::R
     }
 }
 
+/// Proposals rejected in a row, newest first (pending ones do not count).
 pub(crate) fn rejected_in_a_row(proposals: &[Proposal]) -> usize {
     proposals.iter().filter(|p| p.status != ProposalStatus::Pending).take_while(|p| p.status == ProposalStatus::Rejected).count()
 }

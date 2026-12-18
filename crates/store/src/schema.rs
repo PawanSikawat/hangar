@@ -428,6 +428,7 @@ mod tests {
             ("SELECT count(*) FROM drafts WHERE run_id = 'r'", "drafts_by_run"),
             ("SELECT id FROM drafts WHERE action = 'a' AND created_at >= '2026'", "drafts_by_action"),
             ("SELECT subject FROM audit WHERE action IN ('run.tripped', 'run.flagged') AND at >= '2026'", "audit_by_action"),
+            ("SELECT id FROM audit WHERE action >= 'definition.' AND action < 'definition/' ORDER BY at DESC", "audit_by_action"),
         ] {
             let plan: Vec<String> = c
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))

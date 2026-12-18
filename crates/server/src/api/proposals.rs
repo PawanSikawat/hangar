@@ -166,3 +166,24 @@ pub async fn keep_suggesting(State(e): State<Engine>, Path(id): Path<String>) ->
 pub async fn undo_skip(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::answers::SkipChange> {
     Ok(Json(e.undo_skip(&id).await?))
 }
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct HistoryQuery {
+    /// The last row the owner saw (its id): the page after it.
+    before: Option<String>,
+}
+
+/// The changes made through Hangar to an automation's files (#14 slice 18).
+pub async fn automation_history(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    Query(q): Query<HistoryQuery>,
+) -> ApiResult<hangar_engine::history::History> {
+    Ok(Json(e.history(&format!("automation:{id}"), q.before.as_deref()).await?))
+}
+
+/// The changes made through Hangar to actions.yaml, per action.
+pub async fn actions_history(State(e): State<Engine>, Query(q): Query<HistoryQuery>) -> ApiResult<hangar_engine::history::History> {
+    Ok(Json(e.history(hangar_core::history::ALL_ACTIONS, q.before.as_deref()).await?))
+}

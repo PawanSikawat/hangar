@@ -324,6 +324,14 @@ await step("settings-analyse", async () => {
   await b.eval("document.getElementById('analyse-card').scrollIntoView()");
   await shoot("settings-analyse");
 });
+// The history of changes made through Hangar (#14 slice 18): the rule accepted, then reverted.
+await step("automations-history", async () => {
+  await go("#/automations/release-vote");
+  await b.until("document.getElementById('history-card')", 8000);
+  await b.eval("(() => { const d = document.getElementById('history-card'); d.open = true; d.scrollIntoView({ block: 'center' }); return true; })()");
+  await expect(() => b.eval("document.getElementById('history-card').textContent.includes('Rule reverted: Name the checks you ran') && document.getElementById('history-card').textContent.includes('Rule added: Name the checks you ran')"), "the rule added and reverted, newest first");
+  await shoot("automations-history");
+});
 await step("inbox-list", async () => { await go("#/inbox"); await shoot("inbox-list"); });
 await step("inbox-send-agent", async () => {
   await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Deprecate/)}`);
@@ -1246,6 +1254,10 @@ await step("actions-learning", async () => {
   await expect(() => b.eval("document.getElementById('contract-card')?.textContent.includes('applied') && document.getElementById('contract-card').textContent.includes('only for team-note')"), "the applied rule with Undo, the other still suggested");
   await b.eval("document.getElementById('contract-card').scrollIntoView()");
   await shoot("actions-learning");
+  await b.until("document.getElementById('history-card')", 8000);
+  await b.eval("(() => { const d = document.getElementById('history-card'); d.open = true; d.scrollIntoView({ block: 'center' }); return true; })()");
+  await expect(() => b.eval("document.getElementById('history-card').textContent.includes('Contract rule')"), "the contract rule applied, by action");
+  await shoot("actions-history");
   await go("#/agents");
 });
 

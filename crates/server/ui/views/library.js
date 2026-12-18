@@ -20,6 +20,7 @@ import { md } from "../md.js";
 import { descLine } from "../describe.js";
 import { changeSetting, keepSetting, undoSetting, isContract } from "../suggest.js";
 import { loadOffers, offersBlock, wireOffers } from "../skipoffer.js";
+import { showHistory } from "../history.js";
 
 const TITLES = {
   skill: ["Skills", "How to do a task. Global skills are shared; local skills belong to one automation (in its skills/ folder). Each is a Claude Code skill, copied into every run that links it."],
@@ -366,7 +367,9 @@ export async function renderActions(host) {
         a.contract.length ? html`<span class="chipset">${a.contract.map((r) => html`<span class="chip">${r}</span>`)}</span>` : html`<span class="muted">none</span>`,
         html`<span class="chipset">${Object.entries(a.policies).map(([auto, pol]) => html`<span class="chip">${auto}: <b class="${pol === "auto" ? "warn" : ""}">${pol}</b></span>`)}</span>`,
       ])) }) : empty("No actions.", "Define outward actions in actions.yaml.", { icon: "send" })}
-      <div id="contract-learning"></div>`);
+      <div id="contract-learning"></div>
+      <div id="actions-history"></div>`);
+    showHistory(detail.querySelector("#actions-history"), "/actions/history", { named: true, aside: "changes made through Hangar to actions.yaml" });
     // #14 slice 10: tighter contracts, suggested from your own decisions.
     const slot = detail.querySelector("#contract-learning");
     const all = (await api("/suggestions").catch(() => [])).filter(isContract).filter((x) => ["pending", "applied", "dismissed"].includes(x.status));

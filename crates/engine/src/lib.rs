@@ -38,6 +38,7 @@ pub mod evals;
 pub mod fix;
 pub mod gaps;
 pub mod health;
+pub mod history;
 pub mod hold;
 pub mod items;
 pub mod kconfluence;

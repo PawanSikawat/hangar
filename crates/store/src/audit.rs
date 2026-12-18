@@ -12,6 +12,8 @@ pub struct AuditFilter {
     /// `<kind>:<id>`, or a `<kind>:` prefix.
     pub subject: Option<String>,
     pub actor: Option<String>,
+    /// Actions starting with this (`definition.`), served by the action index.
+    pub action_prefix: Option<String>,
     pub limit: Option<usize>,
 }
 
@@ -127,6 +129,12 @@ impl Store {
     }
 
     pub async fn list_audit(&self, f: AuditFilter) -> Result<Vec<AuditEntry>> {
+        // A prefix query with no limit (History) reads every matching row:
+        // `definition.*` rows are few next to runs and drafts.
+        let cap = match (f.limit, &f.action_prefix) {
+            (None, Some(_)) => i64::MAX,
+            (l, _) => l.unwrap_or(300).min(5000) as i64,
+        };
         self.call(move |c| {
             let mut sql = "SELECT id, at, actor, action, subject, detail FROM audit WHERE 1 = 1".to_string();
             let mut args: Vec<Sql> = Vec::new();
@@ -143,8 +151,18 @@ impl Store {
                 sql.push_str(" AND actor = ?");
                 args.push(Sql::Text(a));
             }
+            if let Some(p) = f.action_prefix.filter(|p| !p.is_empty()) {
+                // A range, not LIKE, so the action index serves it: the
+                // upper bound is the prefix with its last character raised.
+                let mut upper = p.clone();
+                let last = upper.pop().map_or('\u{0}', |c| char::from_u32(u32::from(c) + 1).unwrap_or(char::MAX));
+                upper.push(last);
+                sql.push_str(" AND action >= ? AND action < ?");
+                args.push(Sql::Text(p));
+                args.push(Sql::Text(upper));
+            }
             sql.push_str(" ORDER BY at DESC, id DESC LIMIT ?");
-            args.push(Sql::Integer(f.limit.unwrap_or(300).min(5000) as i64));
+            args.push(Sql::Integer(cap));
             let mut stmt = c.prepare(&sql)?;
             Ok(stmt.query_map(params_from_iter(args), from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
         })
@@ -166,6 +184,20 @@ mod tests {
             subject: format!("draft:{n}"),
             detail: serde_json::json!({ "n": n }),
         }
+    }
+
+    #[tokio::test]
+    async fn entries_are_filtered_by_action_prefix() {
+        let s = Store::in_memory().expect("store");
+        for (n, action) in ["definition.tuned", "draft.approved", "definition.evolved", "definitions.other"].iter().enumerate() {
+            let mut e = entry(n as u32);
+            e.action = (*action).into();
+            s.audit(e).await.expect("audit");
+        }
+        let got = s.list_audit(AuditFilter { action_prefix: Some("definition.".into()), ..Default::default() }).await.expect("list");
+        let mut actions: Vec<String> = got.into_iter().map(|e| e.action).collect();
+        actions.sort();
+        assert_eq!(actions, ["definition.evolved", "definition.tuned"]);
     }
 
     #[tokio::test]

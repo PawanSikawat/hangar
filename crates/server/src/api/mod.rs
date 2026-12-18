@@ -115,6 +115,8 @@ pub fn routes() -> Router<Engine> {
         .route("/proposals/{id}/revert", post(proposals::revert))
         .route("/proposals/{id}/check", get(proposals::check).post(proposals::start_check))
         .route("/automations/{id}/learning", get(proposals::learning))
+        .route("/automations/{id}/history", get(proposals::automation_history))
+        .route("/actions/history", get(proposals::actions_history))
         .route("/suggestions", get(suggestions::list))
         .route("/suggestions/{id}", get(suggestions::get))
         .route("/suggestions/{id}/apply", post(suggestions::apply))

@@ -297,7 +297,13 @@ Landed so far:
     - actions get their own entry;
     - the offers move by compare-and-set and are settled at startup;
     - no Inbox item.
-- **Next:** the epic's per-element history (what changed, when, from which evidence, and its measured effect), mostly on the Learning cards already.
+- **Slice 18 (landed): History.**
+  - **What it shows:** each automation's and the Actions page's changes made through Hangar, from the audit log's `definition.*` entries. Each row has who made it, the change in words, where it came from, and its measured effect where Hangar already measures one.
+  - **After a review:**
+    - **Owners resolved in order:** the entry's own `element`, its subject, the proposal or suggestion in the store, the file. New entries now carry their owner.
+    - **A prefix filter** that the action index serves.
+    - **Plain, cut text** throughout.
+- **#14 is complete:** every facet of the issue's design is built, the self-healing paths included, as is the per-element history.
 
 ### Profile: the owner's named values (#17, done)
 

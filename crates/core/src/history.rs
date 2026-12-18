@@ -1,0 +1,206 @@
+//! A history of the changes made through Hangar to one automation's or one
+//! action's files (#14 slice 18), read from the audit log's `definition.*`
+//! entries. Pure: which element a row belongs to, who made it, and the
+//! change in words. Text an entry carries (a learned rule, a problem) is
+//! cut and returned as plain text, never rendered.
+
+use serde_json::Value;
+
+use crate::model::AuditEntry;
+
+/// The audit actions a history shows.
+pub const ACTION_PREFIX: &str = "definition.";
+/// The Actions page's element: every action, and `actions.yaml` as a whole.
+pub const ALL_ACTIONS: &str = "action:*";
+/// The changes a history shows; others (a kept description) change no file.
+pub const SHOWN: &[&str] = &[
+    "definition.evolved",
+    "definition.reverted",
+    "definition.tuned",
+    "definition.untuned",
+    "definition.granted",
+    "definition.limit_raised",
+    "definition.agent_changed",
+    "definition.fixed",
+    "definition.tagged",
+    "definition.described",
+];
+/// Rows per page.
+pub const PAGE: usize = 50;
+/// The longest text a row carries.
+const MAX_TEXT: usize = 200;
+
+/// Where a row's owner comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Owner {
+    /// `automation:<id>` or `action:<id>`.
+    Element(String),
+    /// A proposal or suggestion to look up in the store.
+    Lookup(&'static str, String),
+    /// Nothing names one.
+    Unknown,
+}
+
+/// `automation:<id>` for a plain id; `automation:` and `action:` ids stay.
+pub fn element(id: &str) -> String {
+    if id.starts_with("automation:") || id.starts_with("action:") { id.to_string() } else { format!("automation:{id}") }
+}
+
+/// The automation a home-relative file belongs to, by path segment.
+pub fn file_owner(file: &str) -> Option<String> {
+    let f = file.trim_start_matches("./").replace('\\', "/");
+    let mut parts = f.split('/');
+    (parts.next() == Some(crate::layout::AUTOMATIONS_DIR))
+        .then(|| parts.next())
+        .flatten()
+        .filter(|id| !id.is_empty() && parts.next().is_some())
+        .map(|id| format!("automation:{id}"))
+}
+
+fn text<'a>(d: &'a Value, k: &str) -> Option<&'a str> {
+    d.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// Which element an entry belongs to, in order: the detail's `element` or
+/// `automation`; an `automation:`/`action:` subject; a proposal or
+/// suggestion to look up; the file's automation folder. `actions.yaml`
+/// alone names no action.
+pub fn owner(e: &AuditEntry) -> Owner {
+    if let Some(id) = text(&e.detail, "element").or_else(|| text(&e.detail, "automation")) {
+        return Owner::Element(element(id));
+    }
+    if e.subject.starts_with("automation:") || e.subject.starts_with("action:") {
+        return Owner::Element(e.subject.clone());
+    }
+    if let Some(id) = e.subject.strip_prefix("proposal:") {
+        return Owner::Lookup("proposal", id.to_string());
+    }
+    if let Some(id) = e.subject.strip_prefix("suggestion:") {
+        return Owner::Lookup("suggestion", id.to_string());
+    }
+    if let Some(f) = text(&e.detail, "file") {
+        if let Some(a) = file_owner(f) {
+            return Owner::Element(a);
+        }
+        // The whole actions file (a fix of it): its page, not one action.
+        if f == crate::layout::ACTIONS_FILE {
+            return Owner::Element(ALL_ACTIONS.into());
+        }
+    }
+    Owner::Unknown
+}
+
+/// Who made the change: `you`, `auto` (Hangar with `auto: low`), `startup`
+/// (your click, written when Hangar started again), or `hangar`.
+pub fn by(e: &AuditEntry) -> &'static str {
+    match e.actor.as_str() {
+        "me" => "you",
+        _ if e.detail.get("auto").and_then(Value::as_bool) == Some(true) => "auto",
+        _ if e.detail.get("after_stop").and_then(Value::as_bool) == Some(true) => "startup",
+        _ => "hangar",
+    }
+}
+
+/// `s` cut to [`MAX_TEXT`] characters on one line.
+pub fn cut(s: &str) -> String {
+    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() <= MAX_TEXT { one } else { format!("{}…", one.chars().take(MAX_TEXT - 1).collect::<String>()) }
+}
+
+/// A facet in words.
+fn facet_words(f: &str) -> String {
+    match f {
+        "trigger.schedule" => "Schedule".into(),
+        "lifecycle.stale_after_days" => "Case reminder (days)".into(),
+        "executor.model" => "Model".into(),
+        "executor.max_budget_usd" => "Run cap".into(),
+        "timeout_secs" => "Timeout".into(),
+        _ => match f.strip_prefix("capabilities.connectors.") {
+            Some(c) => format!("Connector level: {c}"),
+            None => match f.strip_prefix("action.contract.") {
+                Some(k) => format!("Contract rule {k}"),
+                None => f.to_string(),
+            },
+        },
+    }
+}
+
+fn from_to(d: &Value) -> String {
+    match (d.get("from"), d.get("to")) {
+        (Some(a), Some(b)) => format!("{} → {}", scalar(a), scalar(b)),
+        _ => String::new(),
+    }
+}
+
+fn scalar(v: &Value) -> String {
+    cut(&v.as_str().map_or_else(|| v.to_string(), String::from))
+}
+
+/// The change in words.
+pub fn words(e: &AuditEntry) -> String {
+    let d = &e.detail;
+    let s = |k: &str| text(d, k).map(cut).unwrap_or_default();
+    match e.action.trim_start_matches(ACTION_PREFIX) {
+        "evolved" => format!("Rule added: {}", s("rule")),
+        "reverted" => format!("Rule reverted: {}", s("rule")),
+        "tuned" if text(d, "facet") == Some("analyse.skip") => format!("Hangar stops suggesting: {}", words_list(d)),
+        "untuned" if text(d, "facet") == Some("analyse.skip") => format!("Suggesting again: {}", words_list(d)),
+        "tuned" => format!("{}: {}", text(d, "facet").map_or_else(|| "A setting".into(), facet_words), from_to(d)),
+        "untuned" => format!("{} undone: {}", text(d, "facet").map_or_else(|| "A setting".into(), facet_words), from_to(d)),
+        "granted" => {
+            let kind = match text(d, "kind") {
+                Some("tools") => "program".to_string(),
+                Some("network") => "host".to_string(),
+                _ => s("kind"),
+            };
+            format!("Grant added: {kind} {}", s("value"))
+        }
+        "limit_raised" => format!("{} raised: {}", text(d, "field").map_or_else(|| "A limit".into(), facet_words), from_to(d)),
+        "agent_changed" => {
+            let agent = s("agent");
+            let model = s("model");
+            format!("AI tool: {agent}{}", if model.is_empty() { String::new() } else { format!(" · {model}") })
+        }
+        "fixed" => {
+            let fixes: Vec<String> =
+                d.get("fixes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(cut).collect();
+            if fixes.is_empty() { format!("Fixed with {}'s suggestion", s("source")) } else { format!("Fixed: {}", fixes.join(", then ")) }
+        }
+        "tagged" => format!("Tags set: {}", words_list_of(d, "tags")),
+        "described" => "Description written by Hangar".into(),
+        other => cut(other),
+    }
+}
+
+fn words_list(d: &Value) -> String {
+    words_list_of(d, "words")
+}
+
+fn words_list_of(d: &Value, k: &str) -> String {
+    let v: Vec<String> = d.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(cut).collect();
+    if v.is_empty() { "none".into() } else { v.join(", ") }
+}
+
+/// The file a row names, as shown: its path inside the element's folder.
+pub fn shown_file(e: &AuditEntry) -> Option<String> {
+    let f = text(&e.detail, "file")?.trim_start_matches("./").replace('\\', "/");
+    let mut parts = f.splitn(3, '/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(crate::layout::AUTOMATIONS_DIR), Some(_), Some(rest)) => Some(rest.to_string()),
+        _ => Some(f),
+    }
+}
+
+/// The proposal or suggestion (or run) a row came from: `(kind, id)`.
+pub fn source(e: &AuditEntry) -> Option<(&'static str, String)> {
+    if let Some(id) = e.subject.strip_prefix("proposal:") {
+        return Some(("proposal", id.to_string()));
+    }
+    if let Some(id) = e.subject.strip_prefix("suggestion:") {
+        return Some(("suggestion", id.to_string()));
+    }
+    text(&e.detail, "run").map(|r| ("run", r.to_string()))
+}
+
+#[cfg(test)]
+mod tests;

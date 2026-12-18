@@ -24,6 +24,7 @@ pub mod deffix;
 pub mod enums;
 pub mod eval;
 pub mod hangar_tool;
+pub mod history;
 pub mod kconfluence;
 pub mod kdrive;
 pub mod kgap;

@@ -913,6 +913,21 @@ analyse: { skip: [action.contract] }          # or one rule: action.contract.lin
 - **Not offered for:** a schedule, a reminder or a model. Turning one down is already final for that value.
 - **What counts:** only your own answers. Hangar's own applies are not counted. A rule it applied (`auto: low`) that you reverted never counts towards Stop.
 
+**History: what changed, and how it did.** Each automation's page and the Actions page have a **History** card: every change made through Hangar to their files, newest first.
+- **Covered:** rules added and reverted, settings changed and undone, skips, grants, raised limits, the AI tool, fixes, tags and descriptions Hangar wrote.
+- **Each row says who made it:**
+  - **you**;
+  - **Hangar** with `auto: low`;
+  - **finished at startup**: your click, written when Hangar started again.
+
+  It also says what changed, and where it came from (linked while that still exists).
+- **How it did,** where Hangar measures it: a learned rule's measure, a contract rule's drafts and refusals since, a lower connector level's runs and refusals since. Anything else says "not measured".
+- **Not included:** edits made in an editor.
+- **On the Actions page,** a change of `actions.yaml` as a whole (a fix) is listed as the file, never as one action.
+- **Opening the card changes nothing.**
+- **Undo and Revert** stay on their own cards.
+- **If the audit log's chain is broken,** the card says the history may not be trustworthy.
+
 **Your rules for proposals: `analyse.md`.** A Markdown file at the home's root, like `triage.md`: "Never propose rules about greetings." It goes into every proposal Hangar asks a model for (rules from your edits, rules for a step), as yours.
 - Schedules, reminders, models, contracts and connector levels are worked out from records, with no model, so it does not change them. `skip` is the lever there.
 - It is at most 4 KB, with no hidden characters. One that cannot be used makes proposals fail, saying why, and Settings shows it; you are told once.

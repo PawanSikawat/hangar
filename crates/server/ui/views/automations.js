@@ -10,6 +10,7 @@ import { descLine } from "../describe.js";
 import { applyGrant } from "../grants.js";
 import { fixProblem } from "../fix.js";
 import { loadOffers, offersBlock, wireOffers } from "../skipoffer.js";
+import { showHistory } from "../history.js";
 import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isGrant } from "../suggest.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, setQuery } from "../page.js";
 import { put } from "../api.js";
@@ -549,6 +550,7 @@ export async function renderAutomations(host, params) {
           ${a.runbook ? html`<details class="card fold"><summary class="h">${raw('<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>')}<b>Runbook</b><span class="muted">${s.runbook}</span></summary><div class="md">${md(a.runbook)}</div></details>` : ""}
           ${s.on_finding.length ? card({ icon: "alert", title: "When it finds something", body: tbl(["When", "Then"], s.on_finding.map((f) => [f.when, f.then])) }) : ""}
           ${a.agent || a.trigger.kind === "schedule" ? html`<div id="learning-slot"></div>` : ""}
+          <div id="history-slot"></div>
           ${a.broken ? "" : html`<div id="evals-slot"></div>`}
           ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", hashFor("#/runs", { automation: a.id })), body: runs.length ? tbl(["Status", "Run", ["Started", "nw"]], runs) : html`<div class="empty-line">Never run.</div>` })}
           ${a.cases.length ? card({ icon: "case", title: "Active cases", tag: a.cases.length, body: tbl(["Case", "Updated"], a.cases.map((c) => ({ cells: [lnk(c.title, `#/cases/${c.id}`), ago(c.updated_at)], href: `#/cases/${c.id}` }))) }) : ""}
@@ -606,6 +608,7 @@ export async function renderAutomations(host, params) {
         spendFact.textContent = cap != null ? `${amount} of $${cap.toFixed(2)} this month` : `${amount} this month`;
       }).catch(() => {});
     }
+    showHistory(detail.querySelector("#history-slot"), `/automations/${a.id}/history`);
     const learnSlot = detail.querySelector("#learning-slot");
     if (learnSlot) {
       api(`/automations/${a.id}/learning`).then(async (l) => {

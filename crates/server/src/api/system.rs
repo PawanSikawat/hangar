@@ -88,7 +88,7 @@ pub struct AuditQuery {
 }
 
 pub async fn audit(State(e): State<Engine>, Query(q): Query<AuditQuery>) -> ApiResult<Vec<hangar_core::model::AuditEntry>> {
-    Ok(Json(e.store().list_audit(AuditFilter { subject: q.subject, actor: q.actor, limit: q.limit }).await?))
+    Ok(Json(e.store().list_audit(AuditFilter { subject: q.subject, actor: q.actor, limit: q.limit, action_prefix: None }).await?))
 }
 
 pub async fn reload(State(e): State<Engine>) -> Json<Value> {

@@ -1,0 +1,44 @@
+// History (#14 slice 18): the changes made through Hangar to an automation's
+// files, or to actions.yaml, newest first: who, the change in words (plain
+// text), where it came from, and how it did where Hangar measures it.
+
+import { api } from "./api.js";
+import { html, v, raw, tbl, pill, lnk, btn, alert } from "./components.js";
+import { ago, toast } from "./page.js";
+
+const FOLD = raw('<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>');
+const WHO = { you: () => pill("you"), auto: () => pill("Hangar · auto: low", "info"), startup: () => pill("finished at startup", "warn"), hangar: () => pill("Hangar") };
+const FROM = { proposal: (id) => lnk("a proposal", `#/inbox/${id}`), suggestion: (id) => lnk("a suggestion", `#/inbox/${id}`), run: (id) => lnk("a run it stopped", `#/runs/${id}`) };
+
+function rowsOf(h, named) {
+  return h.rows.map((r) => [
+    (WHO[r.by] || WHO.hangar)(),
+    html`${named ? html`<b>${r.name}</b>: ` : ""}${r.what}<div class="sub2">${ago(r.at)} ago${r.from ? html` · from ${FROM[r.from[0]](r.from[1])}` : ""}${r.file ? html` · <span class="mono">${r.file}</span>` : ""}</div>`,
+    r.since ? html`<span class="${r.since[1]}">${r.since[0]}</span>` : html`<span class="muted">not measured</span>`,
+  ]);
+}
+
+/** Fill `slot` with the History fold for `path` (`/automations/<id>/history` or `/actions/history`). */
+export async function showHistory(slot, path, { named = false, aside = "changes made through Hangar, newest first" } = {}) {
+  if (!slot) return;
+  let h;
+  try { h = await api(path); } catch (e) {
+    slot.innerHTML = v(html`<details class="card fold" id="history-card" open><summary class="h">${FOLD}<b>History</b><span class="muted">${aside}</span></summary><div class="pad">${alert("The history could not be loaded.", e.message, "bad")}</div></details>`);
+    return;
+  }
+  const rows = rowsOf(h, named);
+  const body = h.rows.length
+    ? html`${h.chain_broken ? html`<div class="pad">${alert("The audit log's chain is broken.", "This history may not be trustworthy: see Health.", "bad")}</div>` : ""}${tbl(["By", "Change", "Since"], rows)}<div class="pad">${h.more ? btn("Older…", { cls: "sm", data: { older: "1" } }) : ""} <span class="muted">Edits you make in an editor are not recorded here. Undo and Revert stay on their own cards.</span></div>`
+    : html`<div class="empty-line">No changes made through Hangar yet. Edits you make in an editor are not recorded here.</div>`;
+  slot.innerHTML = v(html`<details class="card fold" id="history-card"><summary class="h">${FOLD}<b>History</b><span class="muted">${aside}</span></summary>${body}</details>`);
+  const older = slot.querySelector("[data-older]");
+  let last = h.rows[h.rows.length - 1];
+  if (older) older.onclick = async () => {
+    let more;
+    try { more = await api(`${path}?before=${encodeURIComponent(last.id)}`); } catch (e) { toast(`Older changes could not be loaded: ${e.message}`, "bad"); return; }
+    const tbody = slot.querySelector("tbody");
+    tbody?.insertAdjacentHTML("beforeend", v(html`${rowsOf(more, named).map((cells) => html`<tr>${cells.map((c) => html`<td>${c}</td>`)}</tr>`)}`));
+    last = more.rows[more.rows.length - 1] || last;
+    if (!more.more) older.remove();
+  };
+}

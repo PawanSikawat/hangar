@@ -1294,3 +1294,17 @@ async fn what_you_answered_your_rules_and_stop_suggesting_through_the_api() {
     let (s, undone) = a.send("POST", &format!("/api/skip-offers/{id}/undo"), Some(json!({}))).await;
     assert_eq!(s, StatusCode::OK, "{undone}");
 }
+
+#[tokio::test]
+async fn the_history_of_changes_through_the_api() {
+    let a = app();
+    let (s, _) = a.send("PUT", "/api/automations/vote/tags", Some(json!({ "tags": ["team"] }))).await;
+    assert_eq!(s, StatusCode::OK);
+    let h = a.get("/api/automations/vote/history").await;
+    assert_eq!(h["rows"][0]["what"], "Tags set: team");
+    assert_eq!(h["rows"][0]["by"], "you");
+    assert_eq!(h["more"], false);
+    let older = a.get(&format!("/api/automations/vote/history?before={}", h["rows"][0]["id"].as_str().expect("id"))).await;
+    assert!(older["rows"].as_array().expect("rows").is_empty());
+    assert!(a.get("/api/actions/history").await["rows"].as_array().expect("rows").is_empty());
+}

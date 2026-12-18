@@ -496,7 +496,7 @@ impl Engine {
         self.view(self.inner.store.get_suggestion(id).await?).await
     }
 
-    async fn view(&self, s: Suggestion) -> Result<SuggestionView> {
+    pub(crate) async fn view(&self, s: Suggestion) -> Result<SuggestionView> {
         if let Some(action) = crate::contract_tune::action_of(&s) {
             let contract = self.contract_view(&s).await;
             return Ok(SuggestionView {
@@ -697,7 +697,13 @@ impl Engine {
         {
             return Err(EngineError::Conflict("this change was just undone".into()));
         }
-        self.audit("me", "definition.untuned", format!("suggestion:{id}"), json!({ "file": rel, "from": s.to, "to": s.from })).await;
+        self.audit(
+            "me",
+            "definition.untuned",
+            format!("suggestion:{id}"),
+            json!({ "file": rel, "from": s.to, "to": s.from, "automation": s.automation_id, "facet": s.facet }),
+        )
+        .await;
         self.inner.bus.publish("suggestion", Some(id));
         self.inner.store.get_suggestion(id).await.map_err(Into::into)
     }
@@ -716,7 +722,14 @@ impl Engine {
                     "hangar",
                     "definition.tuned",
                     format!("suggestion:{}", s.id),
-                    json!({ "from": s.from, "to": s.to, "after_stop": true }),
+                    json!({
+                        "from": s.from,
+                        "to": s.to,
+                        "after_stop": true,
+                        "automation": s.automation_id,
+                        "facet": s.facet,
+                        "file": self.suggestion_file(s).ok().map(|p| self.layout().relative(&p)),
+                    }),
                 )
                 .await;
             }
