@@ -160,8 +160,8 @@ Each tool confines a run with its own controls, built from the same capabilities
 
 | | Claude Code | Codex | Antigravity |
 |---|---|---|---|
-| Writes | OS sandbox + path-scoped `Edit` rules (they cover every file tool): workspace and write grants, never the workspace's `.claude/` | OS sandbox: workspace and write grants (`/tmp` excluded) | terminal sandbox: `write_file` grants |
-| Network | sandbox allowlist: only `network` hosts (and knowledge URLs) | sandbox proxy: only those hosts | `read_url` rules: only those hosts |
+| Writes | OS sandbox + path-scoped `Edit` rules (they cover every file tool): workspace and write grants, never the workspace's `.claude/` | OS sandbox: workspace and write grants (`/tmp` excluded) | terminal sandbox and its own file tools: workspace and `write_file` grants |
+| Network | sandbox allowlist: only `network` hosts (and knowledge URLs) | sandbox proxy: only those hosts | `read_url` rules: only those hosts (its proxy answers the others with a refusal) |
 | Programs | only `tools` (and their `allow` subcommands) | any program, inside the sandbox | any program, inside the sandbox |
 | Your own settings | ignored (`--setting-sources project`) | ignored (`--ignore-user-config --ignore-rules`) | merged; Hangar refuses to run it while they allow `command(…)` |
 | Cost | dollars, `max_budget_usd` | tokens; the timeout bounds it | tokens; the timeout bounds it |

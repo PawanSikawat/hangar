@@ -504,5 +504,7 @@ tail. It shows edits in the middle, nothing more.
 - Release artifacts are checked by checksum only. Build attestations
   (`gh attestation verify` in `install.sh`) come with the first public release
   (#12). Releases already wait for green CI on their commit.
-- Antigravity has not passed Verify safety on a real machine yet, so it stays
-  blocked (#11).
+- Antigravity passed Verify safety on a real machine (1.5.25, 2026-12-18,
+  #11). It is still blocked while your own Antigravity `settings.json` allows
+  `command(…)` rules, which it merges into every run and which run outside its
+  sandbox.

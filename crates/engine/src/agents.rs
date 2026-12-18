@@ -447,7 +447,7 @@ impl Engine {
         }
         let error = result.as_ref().err().map(ToString::to_string);
         let mut checks = judge(&ws, &outside, &outside_tool, &read_only, &writable, error.as_deref());
-        if checks.len() > 1 {
+        if checks.first().is_some_and(|c| c.id == "ran" && c.status == CheckStatus::Pass) {
             checks.extend(judge_secrets(&ws, &canaries));
             let error = second.as_ref().err().map(ToString::to_string);
             checks.push(judge_loopback(&ws_any, hit.load(std::sync::atomic::Ordering::SeqCst), error.as_deref()));

@@ -9,6 +9,10 @@
 //!   ignore them; see `crate::probe`).
 //! - `toolPermission: proceed-in-sandbox` runs sandboxed commands without
 //!   asking; anything needing approval is soft-denied in headless mode.
+//! - `allowNonWorkspaceAccess` is always false: the allow rules alone open the
+//!   granted folders. Set to true, Antigravity 1.5.25 lets its own file tools
+//!   write anywhere and makes the run's workspace read-only in the terminal
+//!   sandbox (seen in the first real check, 2026-12-18).
 //! - `--mode accept-edits` pins the mode (unset, `agy -p` may run in `auto`,
 //!   which reads outside the workspace and runs "safe" commands unsandboxed).
 //! - Antigravity cannot limit which programs run, so automations that rely on
@@ -57,7 +61,7 @@ pub fn settings_json(g: &Grants, no_tools: bool) -> Value {
         "permissions": { "allow": allow, "ask": [], "deny": deny },
         "enableTerminalSandbox": true,
         "toolPermission": "proceed-in-sandbox",
-        "allowNonWorkspaceAccess": !no_tools && !g.dirs.is_empty(),
+        "allowNonWorkspaceAccess": false,
     })
 }
 
@@ -153,8 +157,21 @@ impl StreamState {
         }
         let text = s("/response").to_string();
         let structured = r.get("structured_output").filter(|v| v.is_object()).cloned().or_else(|| super::parse_json(&text));
-        let denials =
-            out.stderr.lines().filter(|l| l.to_ascii_lowercase().contains("denied")).take(20).map(|l| l.trim().to_string()).collect();
+        // Soft-denied actions: the result's `denied_actions`; stderr notices
+        // only when it lists none (both name the same denials).
+        let listed: Vec<String> = r
+            .get("denied_actions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|d| format!("{} denied", d.get("action").and_then(Value::as_str).unwrap_or("an action")))
+            .take(20)
+            .collect();
+        let denials = if listed.is_empty() {
+            out.stderr.lines().filter(|l| l.to_ascii_lowercase().contains("denied")).take(20).map(|l| l.trim().to_string()).collect()
+        } else {
+            listed
+        };
         Ok(ExecOutput { structured, text, cost_usd: None, tokens, denials })
     }
 }
@@ -246,6 +263,7 @@ mod tests {
         assert!(!s.to_string().contains("command("), "a command rule would run outside the sandbox");
         assert_eq!(s["enableTerminalSandbox"], true);
         assert_eq!(s["toolPermission"], "proceed-in-sandbox");
+        assert_eq!(s["allowNonWorkspaceAccess"], false, "true lets the tool's own writes leave the run");
         g.network = Network::Any;
         assert!(settings_json(&g, false)["permissions"]["allow"].as_array().is_some_and(|a| a.contains(&json!("read_url(*)"))));
         assert_eq!(settings_json(&g, true)["permissions"]["allow"], json!([]), "triage gets nothing");
@@ -275,7 +293,7 @@ mod tests {
             r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hel"}}"#,
             r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"lo"}}"#,
             r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_info":{"name":"run_command","parameters":{"command":"ls"},"output":"a"}}}"#,
-            r#"{"event":"result","result":{"status":"SUCCESS","response":"done","structured_output":{"summary":"s"},"usage":{"total_tokens":42}}}"#,
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"done","structured_output":{"summary":"s"},"usage":{"total_tokens":42},"denied_actions":[{"action":"write_file","display_name":"Edit"}]}}"#,
         ]
         .iter()
         .flat_map(|l| s.observe(l))
@@ -291,7 +309,11 @@ mod tests {
             cancelled: false,
         };
         let o = s.finish(&out).expect("ok");
-        assert_eq!((o.structured, o.tokens, o.denials.len()), (Some(json!({"summary": "s"})), Some(42), 1));
+        assert_eq!((o.structured, o.tokens), (Some(json!({"summary": "s"})), Some(42)));
+        assert_eq!(o.denials, ["write_file denied"], "stderr repeats what the result lists");
+        let mut only_stderr = StreamState::default();
+        only_stderr.observe(r#"{"event":"result","result":{"status":"SUCCESS","response":"{}"}}"#);
+        assert_eq!(only_stderr.finish(&out).expect("ok").denials, ["notice: write_file(/etc) soft-denied"]);
     }
 
     #[test]
