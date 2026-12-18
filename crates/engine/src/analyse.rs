@@ -424,13 +424,22 @@ impl Engine {
         }
         let executor =
             self.inner.executors.get(agent.as_str()).ok_or_else(|| EngineError::Invalid(format!("no executor for {}", agent.name())))?;
+        // The owner's own rules for proposals (#14 slice 17), as theirs.
+        let system = match self.analyse_rules() {
+            Ok(Some(rules)) => format!("{system}\n\n## The owner's rules for what you propose (their analyse.md)\n\n{}", rules.trim()),
+            Ok(None) => system.to_string(),
+            Err(why) => {
+                self.notify_once_rules(&why);
+                return Err(EngineError::Invalid(why));
+            }
+        };
         let dir = self.scratch_dir("analyse");
         let req = ExecRequest {
             run_id: format!("analyse-{automation_id}"),
             workdir: dir.clone(),
             run_dir: dir.clone(),
             prompt,
-            system_prompt: system.into(),
+            system_prompt: system,
             grants: self.confined(Default::default()),
             schema: json!({ "type": "object", "required": ["rule", "rationale", "expected"], "additionalProperties": false, "properties": {
                 "rule": { "type": "string", "description": "One new rule of at most 200 characters, or empty when nothing should change." },
@@ -721,7 +730,7 @@ pub(crate) fn learned_text(existing: Option<&str>, rule: &str) -> std::result::R
     }
 }
 
-fn rejected_in_a_row(proposals: &[Proposal]) -> usize {
+pub(crate) fn rejected_in_a_row(proposals: &[Proposal]) -> usize {
     proposals.iter().filter(|p| p.status != ProposalStatus::Pending).take_while(|p| p.status == ProposalStatus::Rejected).count()
 }
 

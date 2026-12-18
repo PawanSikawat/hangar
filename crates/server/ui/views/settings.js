@@ -12,6 +12,7 @@ const LAYOUT = [
   ["hangar.yaml", "these settings"],
   ["profile.yaml", "your named values: addresses, names, handles"],
   ["triage.md", "your rules for triaging items you capture"],
+  ["analyse.md", "your rules for what Hangar proposes"],
   ["connectors.yaml", "services and what each access level grants"],
   ["actions.yaml", "outward actions an approved draft can run"],
   ["automations/<id>/automation.yaml", "an automation (+ runbook, local skills/ and guidelines/)"],
@@ -141,10 +142,56 @@ function wireTriage(slot, t) {
   });
 }
 
+/** #14 slice 17: what Hangar suggested and what you answered, and your rules for proposals. */
+const FAMILY = {
+  "guideline.text": "Rules from your edits",
+  "automation.steps": "Rules for a step",
+  "trigger.schedule": "A slower schedule",
+  "lifecycle.stale_after_days": "A later reminder",
+  "executor.model": "A cheaper model",
+  "action.contract": "Tighter contracts",
+  "capabilities.connectors": "Lower connector levels",
+};
+function analyseCard(a, editing = false) {
+  const n = (x) => (x ? String(x) : "");
+  const rows = a.tally.map((t) => [html`${FAMILY[t.family] || t.family}<div class="sub2 mono">${t.family}${t.family.includes(".contract") || t.family.includes(".connectors") ? ".*" : ""}</div>`, n(t.offered), n(t.taken), n(t.turned_down), n(t.put_back), n(t.waiting)]);
+  const table = rows.length ? tbl(["Suggestion", ["Offered", "nw"], ["Taken", "nw"], ["Turned down", "nw"], ["Put back", "nw"], ["Waiting", "nw"]], rows) : html`<div class="empty-line">Hangar has suggested nothing in the last 180 days.</div>`;
+  const reasons = a.reasons.length ? html`<div class="pad"><b>Your last reasons</b> <span class="muted">(as you wrote them)</span><div class="sub2">${a.reasons.map((r, i) => html`${i ? " · " : ""}“${r}”`)}</div></div>` : "";
+  const rules = editing
+    ? html`<div class="pad"><textarea class="area sans" name="arules" rows="4">${a.rules || ""}</textarea><div class="tune-btns" style="margin-top:8px">${btn("Cancel", { cls: "sm", data: { acancel: "1" } })}${btn("Save…", { cls: "sm", kind: "primary", data: { asave: "1" } })}</div></div>`
+    : a.problem
+      ? html`<div class="pad">${alert("analyse.md cannot be used.", `${a.problem}. Proposals fail, with this reason, until you fix it.`, "bad")}${btn("Edit rules", { cls: "sm", icon: "edit", data: { aedit: "1" } })}</div>`
+      : a.rules && a.rules.trim()
+        ? html`<div class="pad"><div class="mono" style="white-space:pre-wrap">${a.rules}</div><div class="tune-btns" style="margin-top:8px">${btn("Edit rules", { cls: "sm", icon: "edit", data: { aedit: "1" } })}</div></div>`
+        : html`<div class="empty-line">No rules yet: proposals follow only each automation's own evidence. ${btn("Write rules", { cls: "sm", icon: "edit", data: { aedit: "1" } })}</div>`;
+  return card({ icon: "sparkle", title: "What Hangar suggests", aside: "and what you answered, last 180 days", id: "analyse-card",
+    body: html`${table}${reasons}<div class="pad"><b>Your rules for proposals</b> <span class="muted">· analyse.md${a.version ? ` · version ${a.version}` : ""}</span></div>${rules}`,
+    note: html`Your rules go into every proposal Hangar asks a model for (rules from your edits, rules for a step) as yours. Schedules, reminders, models, contracts and connector levels are worked out from records with no model, so these rules do not change them: turn one off for an automation with <span class="mono">analyse: skip</span>. Counts come from your own clicks only.` });
+}
+
+function wireAnalyse(slot, a) {
+  const redraw = async (editing = false) => { const fresh = await api("/analyse/answers"); slot.innerHTML = v(analyseCard(fresh, editing)); wireAnalyse(slot, fresh); };
+  slot.querySelector("[data-aedit]")?.addEventListener("click", () => { slot.innerHTML = v(analyseCard(a, true)); wireAnalyse(slot, a); slot.querySelector('textarea[name="arules"]')?.focus(); });
+  slot.querySelector("[data-acancel]")?.addEventListener("click", () => redraw());
+  slot.querySelector("[data-asave]")?.addEventListener("click", async () => {
+    const text = slot.querySelector('textarea[name="arules"]').value;
+    try {
+      const dry = await post("/analyse/rules", { text, dry_run: true });
+      const lines = dry.diff.split("\n").filter(Boolean).map((l) => [l[0] === "+" || l[0] === "-" ? l[0] : "", l.replace(/^[+-] ?/, "")]);
+      const d = await dialog("Save your rules for proposals?", html`<div>Hangar writes <span class="mono">analyse.md</span>; the next proposal uses it.</div>${diff(lines)}`,
+        html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Save", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "edit" });
+      if (d?.act !== "yes") return;
+      const done = await post("/analyse/rules", { text, hash: dry.hash });
+      toast(`Saved · analyse.md${done.version ? ` · version ${done.version}` : ""}`, "ok");
+      redraw();
+    } catch (e) { toast(e.message, "bad"); }
+  });
+}
+
 export async function renderSettings(host) {
   const { detail } = layout(host, "canvas");
   const draw = async () => {
-    const [meta, overview, sessions, profile, triage] = await Promise.all([api("/meta"), api("/overview"), api("/sessions"), api("/profile"), api("/triage")]);
+    const [meta, overview, sessions, profile, triage, answers] = await Promise.all([api("/meta"), api("/overview"), api("/sessions"), api("/profile"), api("/triage"), api("/analyse/answers")]);
     const s = meta.settings;
     detail.innerHTML = v(html`
       ${head("Settings", [html`<span class="mono">${meta.home}</span>`, `v${meta.version}`], "Hangar is local-first: definitions are files in this folder (keep it in a local git repository if you like), and everything it records stays on this machine.")}
@@ -155,6 +202,7 @@ export async function renderSettings(host) {
       ]) })}
       <div id="profile-slot">${profileCard(profile)}</div>
       <div id="triage-slot">${triageCard(triage)}</div>
+      <div id="analyse-slot">${analyseCard(answers)}</div>
       ${card({ icon: "shield", title: "Sessions", tag: sessions.length, id: "sessions", right: btn("Sign out everywhere", { icon: "x", cls: "sm", data: { rotate: "1" } }), body: tbl(["Browser", ["Opened", "nw"], ["Last used", "nw"], ""], sessions.map((x) => [x.label, day(x.created_at), x.current ? "now" : `${fmtAge(x.last_used)} ago`, x.current ? html`<span class="muted">this one</span>` : ""])), note: html`A browser gets a session from <span class="mono">hangar open</span>; one idle for 30 days ends. Signing out everywhere includes this browser.` })}
       ${card({ icon: "folder", title: "Where things live", body: tbl(["Path", "Holds"], LAYOUT.map(([p, h]) => [html`<span class="mono">${p}</span>`, h])) })}
       ${card({ icon: "terminal", title: "From the terminal", body: html`<div class="pad">${code("hangar open              # this app, signed in (--rotate signs every browser out)\nhangar serve --open      # start Hangar and open it\nhangar check             # validate definitions and run every health check\nhangar verify [tool]     # what each AI tool enforces; check one on this machine\nhangar run <automation> -i name=value\nhangar init              # add the example definitions (keeps your files)", { lang: "text" })}</div>` })}`);
@@ -176,6 +224,7 @@ export async function renderSettings(host) {
     };
     wireProfile(detail.querySelector("#profile-slot"), profile);
     wireTriage(detail.querySelector("#triage-slot"), triage);
+    wireAnalyse(detail.querySelector("#analyse-slot"), answers);
     detail.querySelector("[data-reload]").onclick = async () => {
       const r = await post("/reload");
       toast(`Reloaded: ${r.automations} automation(s), ${r.problems.length} problem(s)`, r.problems.length ? "warn" : "ok");

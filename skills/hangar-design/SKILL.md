@@ -68,6 +68,8 @@ round. Always ask about them unless the person already answered.
   says it (`{ title: '\[RESULT\]' }`). One-shot jobs (a weekly digest) are
   `lifecycle: single`.
 - **Stalls** → `lifecycle.stale_after_days`.
+- **What Hangar may suggest** → `analyse: { skip: [...] }` in the file, and the
+  home's own `analyse.md` for rules about what it proposes (both the owner's).
 - **How-to knowledge** → a skill (reuse one whose description fits); **rules of
   tone or format** → a guideline; **big changing context** (a repository, an
   archive) → a knowledge pack.

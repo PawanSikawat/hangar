@@ -19,6 +19,7 @@ import { setCrumbs } from "../shell.js";
 import { md } from "../md.js";
 import { descLine } from "../describe.js";
 import { changeSetting, keepSetting, undoSetting, isContract } from "../suggest.js";
+import { loadOffers, offersBlock, wireOffers } from "../skipoffer.js";
 
 const TITLES = {
   skill: ["Skills", "How to do a task. Global skills are shared; local skills belong to one automation (in its skills/ folder). Each is a Claude Code skill, copied into every run that links it."],
@@ -369,7 +370,9 @@ export async function renderActions(host) {
     // #14 slice 10: tighter contracts, suggested from your own decisions.
     const slot = detail.querySelector("#contract-learning");
     const all = (await api("/suggestions").catch(() => [])).filter(isContract).filter((x) => ["pending", "applied", "dismissed"].includes(x.status));
-    if (!all.length || !slot) return;
+    // #14 slice 17: Stop suggesting contract rules for an action you keep turning down.
+    const offers = await loadOffers("action:*");
+    if ((!all.length && !offers.length) || !slot) return;
     const rows = all.map((x) => {
       const c = x.contract || {};
       const status = x.status === "pending" ? pill("suggested", "info") : x.status === "applied" ? pill("applied", "ok") : pill("kept as is");
@@ -380,13 +383,14 @@ export async function renderActions(host) {
         : x.status === "applied" ? btn("Undo", { cls: "sm", icon: "refresh", data: { undo: x.id } }) : "";
       return [status, html`${x.status === "pending" ? lnk(`${x.name}: ${x.to_words}`, `#/inbox/${x.id}`) : `${x.name}: ${x.to_words}`}<div class="sub2">${sub}</div>`, act];
     });
-    slot.innerHTML = v(card({ icon: "sparkle", title: "Learning", aside: "tighter contracts, from your decisions", id: "contract-card", body: tbl(["Status", "Contract", ""], rows),
+    slot.innerHTML = v(card({ icon: "sparkle", title: "Learning", aside: "tighter contracts, from your decisions", id: "contract-card", body: html`${offersBlock(offers)}${rows.length ? tbl(["Status", "Contract", ""], rows) : ""}`,
       note: html`When you reject or edit out what a contract rule would have refused, in at least two runs, and the rule passes every draft the action kept in 90 days (sent on their own too), Hangar suggests it. It only ever tightens, and only one key inside <span class="mono">contract:</span> changes, when you click Change.` }));
     const byId = (id) => all.find((x) => x.id === id);
     for (const [attr, act] of [["change", changeSetting], ["keep", keepSetting], ["undo", undoSetting]]) {
       slot.querySelectorAll(`[data-${attr}]`).forEach((b) => (b.onclick = async () => { if (await act(byId(b.dataset[attr]))) draw(); }));
     }
+    wireOffers(slot, offers, () => draw());
   };
   await draw();
-  return onChange(["registry", "suggestion"], draw);
+  return onChange(["registry", "suggestion", "proposal"], draw);
 }

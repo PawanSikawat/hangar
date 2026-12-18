@@ -1245,3 +1245,52 @@ async fn a_broken_definition_is_fixed_through_the_api() {
     assert!(ids.contains(&"colon".to_string()) && ids.contains(&"broken".to_string()));
     assert!(a.get("/api/definitions/problems").await.as_array().expect("array").is_empty());
 }
+
+#[tokio::test]
+async fn what_you_answered_your_rules_and_stop_suggesting_through_the_api() {
+    let a = app();
+    for (rule, days) in [("A", 3), ("B", 1)] {
+        let at = chrono::Utc::now() - chrono::Duration::days(days);
+        a.engine
+            .store()
+            .save_proposal(hangar_core::analyse::Proposal {
+                id: hangar_core::model::new_id(),
+                element: "automation:vote".into(),
+                facet: "guideline.text".into(),
+                file: "automations/vote/guidelines/learned.md".into(),
+                rule: rule.into(),
+                rationale: "r".into(),
+                expected: "e".into(),
+                evidence: vec![],
+                risk: hangar_core::analyse::Risk::Low,
+                status: hangar_core::analyse::ProposalStatus::Rejected,
+                reason: Some("not like that".into()),
+                created_at: at,
+                decided_at: Some(at),
+                snooze_until: None,
+                accepted_at: None,
+                applied_by: None,
+            })
+            .await
+            .expect("saved");
+    }
+    let v = a.get("/api/analyse/answers").await;
+    assert_eq!(v["tally"][0]["family"], "guideline.text");
+    assert_eq!(v["tally"][0]["turned_down"], 2);
+    let (s, dry) = a.send("POST", "/api/analyse/rules", Some(json!({ "text": "Never about greetings.", "dry_run": true }))).await;
+    assert_eq!(s, StatusCode::OK, "{dry}");
+    let (s, _) = a.send("POST", "/api/analyse/rules", Some(json!({ "text": "Never about greetings.", "hash": dry["hash"] }))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(a.get("/api/analyse/answers").await["rules"], "Never about greetings.\n");
+
+    let offers = a.get("/api/skip-offers?element=automation:vote").await;
+    let id = offers[0]["id"].as_str().expect("offer").to_string();
+    assert_eq!(offers[0]["family"], "proposals");
+    let (s, dry) = a.send("POST", &format!("/api/skip-offers/{id}/apply"), Some(json!({ "dry_run": true }))).await;
+    assert_eq!(s, StatusCode::OK, "{dry}");
+    let (s, done) = a.send("POST", &format!("/api/skip-offers/{id}/apply"), Some(json!({ "hash": dry["hash"] }))).await;
+    assert_eq!(s, StatusCode::OK, "{done}");
+    assert_eq!(a.send("POST", &format!("/api/skip-offers/{id}/keep"), Some(json!({}))).await.0, StatusCode::CONFLICT, "already applied");
+    let (s, undone) = a.send("POST", &format!("/api/skip-offers/{id}/undo"), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{undone}");
+}

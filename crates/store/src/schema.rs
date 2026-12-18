@@ -387,6 +387,22 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE trigger_state ADD COLUMN failing_since TEXT;
     ALTER TABLE trigger_state ADD COLUMN failing_raised INTEGER NOT NULL DEFAULT 0;
     "#,
+    // 27: offers to stop suggesting a family on one element (#14 slice 17)
+    r#"
+    CREATE TABLE skip_offers (
+        id         TEXT PRIMARY KEY,
+        element    TEXT NOT NULL,
+        family     TEXT NOT NULL,
+        words      TEXT NOT NULL DEFAULT '[]',
+        status     TEXT NOT NULL,
+        upto       TEXT NOT NULL,
+        reason     TEXT,
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+    );
+    CREATE UNIQUE INDEX skip_offers_open ON skip_offers (element, family) WHERE status IN ('pending', 'applying');
+    CREATE INDEX skip_offers_element ON skip_offers (element, created_at);
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

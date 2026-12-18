@@ -145,10 +145,13 @@ pub fn denials(
     if profile.exists() {
         out.push(DenyRead::Path(profile));
     }
-    // The owner's triage rules (#14 slice 8): theirs, read only by triage.
-    let rules = root.join(hangar_core::triage::RULES_FILE);
-    if rules.exists() {
-        out.push(DenyRead::Path(rules));
+    // The owner's triage rules (#14 slice 8) and rules for proposals (#14
+    // slice 17): theirs, read only by triage and the analyser.
+    for file in [hangar_core::triage::RULES_FILE, hangar_core::answers::RULES_FILE] {
+        let rules = root.join(file);
+        if rules.exists() {
+            out.push(DenyRead::Path(rules));
+        }
     }
     for pattern in [
         "runs/*/workspace/**",
@@ -353,6 +356,11 @@ mod denial_tests {
         assert!(!paths(&denials(home, &settings, &[], None)).iter().any(|x| x.ends_with("triage.md")), "no rules yet");
         std::fs::write(home.join("triage.md"), "Deadlines are required.\n").expect("rules");
         assert!(paths(&denials(home, &settings, &[], None)).contains(&real(&home.join("triage.md"))), "the owner's triage rules (#14)");
+        std::fs::write(home.join("analyse.md"), "Never propose rules about greetings.\n").expect("rules");
+        assert!(
+            paths(&denials(home, &settings, &[], None)).contains(&real(&home.join("analyse.md"))),
+            "the owner's rules for proposals (#14)"
+        );
         assert!(d.contains(&DenyRead::Pattern(real(home).join("runs/*/workspace/**").display().to_string())), "finished workspaces");
 
         // Only an exact `secrets` entry lifts a denial; a grant that contains it does nothing here.

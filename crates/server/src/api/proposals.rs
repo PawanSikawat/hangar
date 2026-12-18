@@ -105,3 +105,64 @@ pub async fn check(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult
 pub async fn start_check(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_core::eval::EvalSet> {
     Ok(Json(e.check_proposal(&id, "me").await?))
 }
+
+/// What Hangar offered and what you answered, and your rules for proposals (#14 slice 17).
+pub async fn answers(State(e): State<Engine>) -> ApiResult<hangar_engine::answers::AnswersView> {
+    Ok(Json(e.answers_view().await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalyseRulesBody {
+    text: String,
+    #[serde(default)]
+    hash: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// Save your rules for proposals: the change first, then the file's hash back.
+pub async fn analyse_rules(State(e): State<Engine>, Json(b): Json<AnalyseRulesBody>) -> ApiResult<hangar_engine::triage::RulesPreview> {
+    Ok(Json(e.set_analyse_rules(&b.text, b.hash.as_deref(), b.dry_run).await?))
+}
+
+#[derive(Deserialize)]
+pub struct OfferQuery {
+    /// `automation:<id>` or `action:<id>`; `action:*` for every action.
+    element: String,
+}
+
+/// Offers to stop suggesting a family on one element: pending, and applied (with Undo).
+pub async fn skip_offers(State(e): State<Engine>, Query(q): Query<OfferQuery>) -> ApiResult<Vec<hangar_engine::answers::OfferView>> {
+    if q.element == "action:*" {
+        return Ok(Json(e.action_skip_offers().await?));
+    }
+    Ok(Json(e.skip_offers(&q.element).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct SkipBody {
+    dry_run: bool,
+    hash: Option<String>,
+}
+
+/// Stop suggesting: the exact change with `dry_run`, else written with the previewed hash.
+pub async fn apply_skip(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    Json(b): Json<SkipBody>,
+) -> ApiResult<hangar_engine::answers::SkipChange> {
+    Ok(Json(e.apply_skip(&id, b.dry_run, b.hash.as_deref()).await?))
+}
+
+/// Keep suggesting: the offer comes back only after a new streak.
+pub async fn keep_suggesting(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<serde_json::Value> {
+    e.keep_suggesting(&id).await?;
+    Ok(Json(serde_json::json!({ "kept": true })))
+}
+
+/// Undo a skip Hangar wrote: exactly its words.
+pub async fn undo_skip(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::answers::SkipChange> {
+    Ok(Json(e.undo_skip(&id).await?))
+}

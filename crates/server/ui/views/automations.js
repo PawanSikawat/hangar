@@ -9,6 +9,7 @@ import {
 import { descLine } from "../describe.js";
 import { applyGrant } from "../grants.js";
 import { fixProblem } from "../fix.js";
+import { loadOffers, offersBlock, wireOffers } from "../skipoffer.js";
 import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isGrant } from "../suggest.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, setQuery } from "../page.js";
 import { put } from "../api.js";
@@ -124,7 +125,7 @@ const MEASURE = {
 };
 
 /** What the automation learned from your decisions on its drafts (#4), each accepted rule measured (#14). */
-function learningCard(l) {
+function learningCard(l, offers = []) {
   const decisions = l.as_written + l.edited + l.rejected;
   // You told Hangar not to suggest guideline rules here (#14 slice 13).
   const off = (l.skip || []).some((s) => s === "guideline.text" || s === "guideline");
@@ -138,7 +139,7 @@ function learningCard(l) {
   return card({
     icon: "sparkle", title: "Learning", aside: "from your decisions on its drafts",
     right: l.paused && !off ? btn("Propose again", { cls: "sm", icon: "refresh", data: { learn: "1" } }) : "",
-    body: html`${l.blocked ? html`<div class="pad">${alert("Hangar cannot propose rules for it.", l.blocked, "warn")}</div>` : ""}${worse ? html`<div class="pad">${alert("A learned rule made drafts worse.", `Since you accepted “${worse.rule}”, you approved ${worse.measure.after.as_written} of ${worse.measure.after.of} drafts as written, down from ${worse.measure.before.as_written} of ${worse.measure.before.of}. Nothing was changed: Revert removes that line.`, "warn")}</div>` : ""}${grid(2, [
+    body: html`${offers.length ? html`<div id="skip-offers">${offersBlock(offers)}</div>` : ""}${l.blocked ? html`<div class="pad">${alert("Hangar cannot propose rules for it.", l.blocked, "warn")}</div>` : ""}${worse ? html`<div class="pad">${alert("A learned rule made drafts worse.", `Since you accepted “${worse.rule}”, you approved ${worse.measure.after.as_written} of ${worse.measure.after.of} drafts as written, down from ${worse.measure.before.as_written} of ${worse.measure.before.of}. Nothing was changed: Revert removes that line.`, "warn")}</div>` : ""}${grid(2, [
       kv("Approved as written", l.rate == null ? html`<span class="muted">needs 10 decisions</span>` : `${l.as_written} of ${decisions}`, l.rate == null ? `${decisions} so far, in 30 days` : `${Math.round(l.rate * 100)}% in 30 days`),
       kv("Unused evidence", l.unused < l.needed ? `${l.unused} of ${l.needed}` : String(l.unused), l.unused < l.needed ? `a proposal after ${l.needed} edits or rejections` : "edits and rejections not yet learned from"),
     ])}
@@ -614,9 +615,12 @@ export async function renderAutomations(host, params) {
         const gv = await api(`/automations/${a.id}/gaps`).catch(() => null);
         const notes = await api(`/automations/${a.id}/grants`).catch(() => []);
         const hints = await api(`/automations/${a.id}/steps`).catch(() => []);
+        const offers = await loadOffers(`automation:${a.id}`);
         const grants = l.suggestions.filter(isGrant);
         const settings = { ...l, suggestions: l.suggestions.filter((x) => !isGrant(x)) };
-        learnSlot.innerHTML = v(html`${!scheduled || decided ? learningCard(l) : ""}${m ? modelCard(m) : ""}${scheduled || settings.suggestions.length ? settingsCard(settings) : ""}${l.skip?.length ? skipCard(a, l.skip) : ""}${hints.length ? stepsCard(hints) : ""}${grants.length || notes.length ? grantsCard(grants, notes) : ""}${gv?.lookup ? gapsCard(gv) : ""}`);
+        const inCard = !scheduled || decided;
+        learnSlot.innerHTML = v(html`${offers.length && !inCard ? html`<div id="skip-offers">${offersBlock(offers)}</div>` : ""}${inCard ? learningCard(l, offers) : ""}${m ? modelCard(m) : ""}${scheduled || settings.suggestions.length ? settingsCard(settings) : ""}${l.skip?.length ? skipCard(a, l.skip) : ""}${hints.length ? stepsCard(hints) : ""}${grants.length || notes.length ? grantsCard(grants, notes) : ""}${gv?.lookup ? gapsCard(gv) : ""}`);
+        wireOffers(learnSlot, offers, () => showDetail());
         learnSlot.querySelectorAll("[data-proposestep]").forEach((b) => (b.onclick = async () => {
           b.disabled = true;
           try {

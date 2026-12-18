@@ -287,7 +287,17 @@ Landed so far:
   - **Checks and labels:** the file must then load. A change beyond wording is marked.
   - **Applying** needs the previewed hash, and the change is kept only when the problem goes and nothing else stops loading.
   - **After a review:** windowed asks instead of whole files, an allow-list for what counts as plain wording, a fixed per-ask cap, problem keys without numbers, per-entry checks for map files, and no access-touching fix from the CLI without `--yes`.
-- **Next:** the analyser learning from the owner's answers to its suggestions, then the epic's per-element history.
+- **Slice 17 (landed): Hangar learns which suggestions you want.**
+  - **Settings' "What Hangar suggests":** what was offered per family over 180 days, and what you answered (from the proposals and suggestions tables, your clicks only).
+  - **Stop suggesting this here:** offered at the proposals' pause, or after three contract rules or connector levels turned down in a row. It adds words to `analyse.skip` with the change shown first, and Undo removes exactly them.
+  - **`analyse.md`:** your rules for proposals, read into every proposal call.
+  - **After a review:**
+    - the offer follows what can repeat (single-shot suggestions are already final);
+    - text edits of the skip list refuse forms they cannot keep exact;
+    - actions get their own entry;
+    - the offers move by compare-and-set and are settled at startup;
+    - no Inbox item.
+- **Next:** the epic's per-element history (what changed, when, from which evidence, and its measured effect), mostly on the Learning cards already.
 
 ### Profile: the owner's named values (#17, done)
 

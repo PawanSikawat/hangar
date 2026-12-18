@@ -84,6 +84,8 @@ pub(crate) struct Inner {
     pub fixes: Mutex<Vec<crate::fix::Kept>>,
     /// Problems whose fix is being asked for right now (one ask each).
     pub fix_asking: Mutex<HashSet<String>>,
+    /// The last `analyse.md` problem the owner was told about (told once).
+    pub rules_told: Mutex<Option<String>>,
 }
 
 /// Configures an [`Engine`].
@@ -223,6 +225,7 @@ impl EngineBuilder {
                 resolver: self.resolver.unwrap_or_else(crate::kremote::system_resolver),
                 fixes: Mutex::new(Vec::new()),
                 fix_asking: Mutex::new(HashSet::new()),
+                rules_told: Mutex::new(None),
             }),
         })
     }
@@ -489,6 +492,10 @@ impl Engine {
         let settled = self.settle_applying_proposals().await;
         if settled > 0 {
             tracing::warn!("{settled} proposed change(s) were being written when Hangar stopped; settled from the files");
+        }
+        let skips = self.settle_applying_skips().await;
+        if skips > 0 {
+            tracing::warn!("{skips} skip(s) were being written when Hangar stopped; settled from the files");
         }
         let tuned = self.settle_applying_suggestions().await;
         if tuned > 0 {

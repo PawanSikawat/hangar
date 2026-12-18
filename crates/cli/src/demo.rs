@@ -255,6 +255,9 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     // Your decisions on earlier vote drafts (#4): two edits and a rejection,
     // from which Hangar proposes one rule for the vote's guidelines.
     learned_from(engine).await?;
+    // Two rules for the team note you rejected (#14 slice 17): its Learning
+    // card offers to stop proposing there.
+    rejected_twice(engine).await?;
     engine.capture_item("Tell the release manager the NOTICE fix is merged, by Friday").await?;
     // Triage you can steer (#14 slice 8): two more captures; you raise one
     // that Claude made optional, so Settings → Triage shows the disagreement.
@@ -424,6 +427,40 @@ async fn quiet_threads(engine: &Engine) -> Result<()> {
             .find(|i| i.title.starts_with(hangar_engine::cases::STALE_PREFIX))
             .ok_or_else(|| anyhow::anyhow!("the demo's quiet vote thread got no reminder"))?;
         engine.reminder_too_early(&item.id).await?;
+    }
+    Ok(())
+}
+
+/// Two proposals for the team note, rejected with your reasons, as records.
+async fn rejected_twice(engine: &Engine) -> Result<()> {
+    use hangar_core::analyse::{Proposal, ProposalStatus, Risk};
+    for (i, (rule, reason)) in
+        [("Open with the week's number.", "We never number weeks"), ("End with a list of open PRs.", "The digest already has them")]
+            .into_iter()
+            .enumerate()
+    {
+        let at = chrono::Utc::now() - chrono::Duration::days(4 - i as i64);
+        engine
+            .store()
+            .save_proposal(Proposal {
+                id: hangar_core::model::new_id(),
+                element: "automation:team-note".into(),
+                facet: "guideline.text".into(),
+                file: "automations/team-note/guidelines/learned.md".into(),
+                rule: rule.into(),
+                rationale: "From your edits of the last notes.".into(),
+                expected: "Notes you approve as written.".into(),
+                evidence: vec![],
+                risk: Risk::Low,
+                status: ProposalStatus::Rejected,
+                reason: Some(reason.into()),
+                created_at: at,
+                decided_at: Some(at),
+                snooze_until: None,
+                accepted_at: None,
+                applied_by: None,
+            })
+            .await?;
     }
     Ok(())
 }

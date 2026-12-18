@@ -14,6 +14,9 @@ A Hangar home is a folder of plain files. Hangar watches it: edit a file and the
   skills/<id>/SKILL.md            global skills
   guidelines/<id>.md              global guidelines
   knowledge/<id>/knowledge.yaml   knowledge packs
+  profile.yaml                    your named values (optional)
+  triage.md                       your rules for triaging items you capture (optional)
+  analyse.md                      your rules for what Hangar proposes (optional)
   state/hangar.db                 runtime records (do not edit)
   runs/<run-id>/                  each run's prompt, transcript and workspace
 ```
@@ -894,6 +897,26 @@ analyse: { skip: [action.contract] }          # or one rule: action.contract.lin
   - A change already applied keeps its Undo, and warnings about it still reach you.
 - **A value Hangar does not know** is ignored with a health warning, never a load error. That covers a misspelt facet or member (an unknown connector or contract rule), `min_signals` outside 3–20, or a value of the wrong kind. A misspelt key inside the block is a load error, as in any block.
 - **Evals:** adding, editing or removing `analyse:` does not mark them changed.
+
+**Stop suggesting this here.** When you keep turning the same kind of suggestion down, Hangar offers to write the skip for you:
+
+| Where | When | It adds |
+|---|---|---|
+| an automation's rules | at the pause: two proposals rejected in a row | `guideline.text` and `automation.steps` |
+| an action's contract | three contract rules turned down (kept as is, or undone) in a row | `action.contract` |
+| an automation's connector levels | three turned down in a row | `capabilities.connectors` |
+
+- **How it is offered:** on that automation's or action's Learning card, with your reasons as you wrote them. You are told once.
+- **Stop shows the exact change first.** It adds the words to the `skip` list (or adds the `analyse:` line) and keeps the rest of the file as written. A form it cannot edit safely (a list written one item per line, an anchor) is refused with the line to write yourself.
+- **Undo** removes exactly those words, and is refused if you changed the list since.
+- **Keep suggesting** asks again only after a new streak.
+- **Not offered for:** a schedule, a reminder or a model. Turning one down is already final for that value.
+- **What counts:** only your own answers. Hangar's own applies are not counted. A rule it applied (`auto: low`) that you reverted never counts towards Stop.
+
+**Your rules for proposals: `analyse.md`.** A Markdown file at the home's root, like `triage.md`: "Never propose rules about greetings." It goes into every proposal Hangar asks a model for (rules from your edits, rules for a step), as yours.
+- Schedules, reminders, models, contracts and connector levels are worked out from records, with no model, so it does not change them. `skip` is the lever there.
+- It is at most 4 KB, with no hidden characters. One that cannot be used makes proposals fail, saying why, and Settings shows it; you are told once.
+- Runs never read it. Edit it in Settings → What Hangar suggests, which also counts, per kind of suggestion over 180 days, what was offered and what you answered.
 
 **`auto: low`: a rule applied for you when your evals agree.** Only for an automation, and only for Low-risk rules: a guideline rule (`guideline.text`) or a step rule (`automation.steps`), one line in its own `learned.md`. Settings (schedule, model, connector level, contract) are never applied this way.
 

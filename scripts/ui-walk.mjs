@@ -292,6 +292,38 @@ await step("automations-learning-reverted", async () => {
   await shoot("automations-learning-reverted");
   await b.eval("document.querySelector('#view .detail').scrollTop = 0");
 });
+// Hangar learns which suggestions you want (#14 slice 17): two rules for the
+// team note were rejected, so its Learning card offers to stop proposing.
+await step("automations-learning-stop", async () => {
+  await go("#/automations/team-note");
+  await b.until("document.getElementById('skip-offers')", 8000);
+  await expect(() => b.eval("document.getElementById('skip-offers').textContent.includes('You rejected the last two proposals here.') && document.getElementById('skip-offers').textContent.includes('We never number weeks')"), "the offer, with your reasons");
+  await b.eval("document.getElementById('skip-offers').scrollIntoView({ block: 'center' })");
+  await shoot("automations-learning-stop");
+  await b.click("[data-skipstop]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('analyse: { skip: [guideline.text, automation.steps] }')");
+  await shoot("automations-learning-stop-confirm");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(async () => readFileSync(join(home, "automations/team-note/automation.yaml"), "utf8").includes("analyse: { skip: [guideline.text, automation.steps] }"), "the skip is written");
+  await expect(() => b.eval("!!document.querySelector('[data-skipundo]')"), "Undo is offered");
+  await shoot("automations-analyse-skip-undo");
+  await b.click("[data-skipundo]");
+  await expect(async () => !readFileSync(join(home, "automations/team-note/automation.yaml"), "utf8").includes("analyse:"), "Undo removes exactly that line");
+});
+await step("settings-analyse", async () => {
+  await go("#/settings");
+  await expect(() => b.eval("document.getElementById('analyse-card')?.textContent.includes('Rules from your edits') && document.getElementById('analyse-card').textContent.includes('We never number weeks')"), "the tally and your reasons");
+  await b.click("[data-aedit]");
+  await b.eval("(() => { document.querySelector('textarea[name=\"arules\"]').value = 'Never propose rules about greetings.'; return true; })()");
+  await b.click("[data-asave]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('analyse.md')");
+  await shoot("settings-analyse-confirm");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(async () => readFileSync(join(home, "analyse.md"), "utf8").includes("Never propose rules about greetings."), "saved");
+  await expect(() => b.eval("document.getElementById('analyse-card')?.textContent.includes('version')"), "shown with its version");
+  await b.eval("document.getElementById('analyse-card').scrollIntoView()");
+  await shoot("settings-analyse");
+});
 await step("inbox-list", async () => { await go("#/inbox"); await shoot("inbox-list"); });
 await step("inbox-send-agent", async () => {
   await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Deprecate/)}`);
@@ -782,9 +814,11 @@ await step("actions-default", async () => {
 });
 await step("health-failing", async () => { await go("#/health"); await shoot("health-failing"); });
 // #14 slice 16: Fix… on a definition that does not load.
+// The demo's release-notes file does not load (an unquoted ": "); kept as it was afterwards.
+const notesFile = join(home, "automations/release-notes/automation.yaml");
+const notesOriginal = readFileSync(notesFile, "utf8");
 await step("health-fix-auto", async () => {
-  mkdirSync(join(home, "automations/release-notes"), { recursive: true });
-  writeFileSync(join(home, "automations/release-notes/automation.yaml"), "name: Release notes\ndescription: Notes for each release\nsteps:\n  - title: Summarise\n    instructions: Summarise each merged PR: title, author, why it matters.\nlifecycle: single\n");
+  writeFileSync(notesFile, "name: Release notes\ndescription: Notes for each release\nsteps:\n  - title: Summarise\n    instructions: Summarise each merged PR: title, author, why it matters.\nlifecycle: single\n");
   await api("POST", "/reload");
   await go("#/health");
   await expect(() => b.eval("document.body.textContent.includes('Hangar can fix this: quote the value on line 5')"), "the row names Hangar's fix");
@@ -812,7 +846,7 @@ await step("automations-definition-broken", async () => {
   await shoot("health-fix-answer");
   await b.click('.dialog [data-act="apply"]');
   await expect(async () => readFileSync(join(home, "automations/release-notes/automation.yaml"), "utf8").includes("\n    instructions: Summarise"), "the model's fix is written");
-  rmSync(join(home, "automations/release-notes"), { recursive: true });
+  writeFileSync(notesFile, notesOriginal);
   await api("POST", "/reload");
 });
 await step("audit-everything", async () => { await go("#/audit"); await shoot("audit-everything"); });
