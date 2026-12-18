@@ -31,7 +31,9 @@ struct H {
 
 /// One run at a time; each call takes `delay`.
 fn harness(delay: Option<Duration>) -> H {
-    harness_with(delay, "")
+    // The disk gate is on (as in `serve`) but inert until a test sets a threshold:
+    // CI's runners have little free space.
+    harness_with(delay, "min_free_disk_gb: 0\n")
 }
 
 /// With more `hangar.yaml` settings.
