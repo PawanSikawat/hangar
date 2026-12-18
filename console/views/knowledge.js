@@ -58,6 +58,25 @@ function searchCard(q = "", { none = false } = {}) {
   return card({ icon: "search", title: "Search this pack", body: html`<div class="pad">${input(q, { ph: "Words to find, as a run would look them up", icon: "search", type: "search" })}</div>
     ${q ? (hits.length ? tbl(["Section", "Where"], hits.map(([key, title, snip]) => [html`${lnk(title, "#")}<div class="sub2">${snip.replace(/<\/?b>/g, "")}</div>`, html`<span class="mono muted">${key}</span>`])) : html`<div class="empty-line">Nothing matches “${q}”.</div>`) : ""}` });
 }
+/** #15 slice 6: names declared at the top level of its code files, and where they are mentioned. */
+function entitiesCard(q = "", mode = "found") {
+  const key = (k) => html`<span class="mono muted">${k}</span>`;
+  const defs = [[html`${lnk("class SchedulerJob(BaseJob)", "#")}<div class="sub2">${key("lumen-core/src/lumen/jobs/scheduler_job.py#class SchedulerJob(BaseJob)")}</div>`, "Python"]];
+  const mentions = [
+    [html`${lnk("Fine-tuning your Scheduler performance", "#")}<div class="sub2">… the <code>SchedulerJob</code> loop examines at most max_tis_per_query task instances …</div>`, key("docs/…/scheduler.rst")],
+    [html`${lnk("def _run_scheduler_loop(self)", "#")}<div class="sub2">… SchedulerJob._critical_section_enqueue_task_instances …</div>`, key("…/scheduler_job.py")],
+    [html`${lnk("Upgrading to Lumen 3", "#")}<div class="sub2">… <code>SchedulerJob</code> is now a job runner …</div>`, key("docs/upgrading.md")],
+  ];
+  const body = {
+    found: html`${tbl(["Declared in · 1", ""], defs)}${tbl(["Mentioned in · 3 sections, 3 documents", ""], mentions)}`,
+    cut: html`${tbl(["Declared in · 1", ""], defs)}${tbl(["Mentioned in · at least 50", ""], mentions)}<div class="pad muted">The name is common: only the 2,000 best search hits were read, so more mentions may exist.</div>`,
+    none: html`<div class="empty-line">No code in this pack declares “${q}”, and no section mentions it.</div>`,
+  }[mode];
+  return card({ icon: "search", title: "Entities", aside: "1,284 names declared at the top level of its code files", id: "entities-card",
+    body: html`<div class="pad">${input(q, { ph: "A name from its code: a class, function, type or constant", icon: "search", type: "search" })}</div>${q ? body : ""}`,
+    note: "Names are read from each code file's top-level declarations, as Hangar's splitter reads them (not parsed: a docstring line that looks like a declaration can add one). A Markdown mention counts only in code (backticks or a fenced block). A run asks with knowledge_entity and knowledge_entities." });
+}
+
 /** #15 slice 4: links inside the pack, computed when asked (never followed out). */
 function linksCard(mode = "links") {
   const key = (k) => html`<span class="mono muted">${k}</span>`;
@@ -159,7 +178,7 @@ function page(sel, opts = {}) {
     ${tagLine(k.tags || [], { editing: tagEdit, file: `knowledge/${k.id}/knowledge.yaml` })}
     ${k.error ? alert("The last refresh failed.", k.error, "warn") : ""}
     ${missing ? alert("A source is missing.", "Automations that link this pack fail their health check until it is back.", "bad") : ""}
-    ${opts.node ? nodeView(opts) : html`${k.id === "lumen-repo" ? indexCard(opts) : k.id === "release-docs" ? driveIndexCard(opts.drive) : k.id === "team-wiki" ? wikiIndexCard(opts.confluence) : ""}${opts.search !== undefined ? searchCard(opts.search, opts) : ""}${k.id === "lumen-repo" && !opts.indexing && !opts.refused ? changesCard() : ""}${k.id === "lumen-repo" && opts.derived ? derivedCard(opts.derived) : ""}`}
+    ${opts.node ? nodeView(opts) : html`${k.id === "lumen-repo" ? indexCard(opts) : k.id === "release-docs" ? driveIndexCard(opts.drive) : k.id === "team-wiki" ? wikiIndexCard(opts.confluence) : ""}${opts.search !== undefined ? searchCard(opts.search, opts) : ""}${opts.entity !== undefined ? entitiesCard(opts.entity, opts.entityMode) : ""}${k.id === "lumen-repo" && !opts.indexing && !opts.refused ? changesCard() : ""}${k.id === "lumen-repo" && opts.derived ? derivedCard(opts.derived) : ""}`}
     ${remoteCard}${card({ icon: "folder", title: "Sources", body: tbl(["Kind", "Where", "Present"], sources), note: k.id === "lumen-repo" ? html`<span class="mono">access: both</span>: runs get the folder read-only and can look the index up. With <span class="mono">lookup</span> they get only the lookup, never the folder.` : "" })}
     ${card({ icon: "bot", title: "Used by", body: k.used.length ? html`<div class="pad chipset">${k.used.map((a) => lnk(a, "#"))}</div>` : html`<div class="empty-line">No automation links this pack yet.</div>` })}
     ${opts.versions ? card({ icon: "layers", title: "Versions", aside: "the last 7; runs record the one they read", body: tbl(["Version", "Since", "Read by"], [[html`<span class="mono">60ace4c</span> ${pill("current", "ok")}`, "2026-12-15 08:00", "3 runs"], [html`<span class="mono">9b1e0d2</span>`, "2026-12-14 08:00", "1 run"], [html`<span class="mono">4f77a10</span>`, "2026-12-13 08:00", "—"]]) }) : ""}
@@ -180,6 +199,9 @@ view("knowledge", {
     versions: { label: "Versions read by runs", sel: true, covers: ["knowledge version ids", "last 7 kept"], render: () => page("lumen-repo", { versions: true }) },
     "pack-index": { label: "Index: documents, sections, what changed", sel: true, tall: true, covers: ["GET /knowledge/:id/index", "changed at the last refresh", "Reindex"], render: () => page("lumen-repo") },
     "pack-search": { label: "Searching the pack, as a run would", sel: true, tall: true, covers: ["GET /knowledge/:id/search?q=", "FTS5 ranked"], render: () => page("lumen-repo", { search: "max_tis_per_query" }) },
+    "pack-entity": { label: "An entity: where it is declared and mentioned", sel: true, tall: true, covers: ["GET /knowledge/:id/entity?name=", "definitions and mentions, each fenced per node"], render: () => page("lumen-repo", { entity: "SchedulerJob" }) },
+    "pack-entity-cut": { label: "A common name: mentions cut at the search cap", sel: true, tall: true, covers: ["at least N", "2,000 hits read"], render: () => page("lumen-repo", { entity: "SchedulerJob", entityMode: "cut" }) },
+    "pack-entity-none": { label: "No entity by that name", sel: true, tall: true, render: () => page("lumen-repo", { entity: "kubernetes_pod", entityMode: "none" }) },
     "pack-search-none": { label: "Nothing matches", sel: true, covers: ["empty result"], render: () => page("lumen-repo", { search: "kubernetes executor", none: true }) },
     "pack-node": { label: "One section: its text and history", sel: true, tall: true, covers: ["GET /knowledge/:id/nodes?key=", "versions kept"], render: () => page("lumen-repo", { node: true }) },
     "pack-skipped": { label: "A pack past its limits", sel: true, tall: true, covers: ["20,000 files / 64 MB", "skipped counted"], render: () => page("lumen-repo", { skipped: true }) },
