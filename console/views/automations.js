@@ -202,12 +202,12 @@ function limitsCard(mode = "within") {
   const codex = mode === "codex";
   const recent = { within: ["0 of its last 10 runs over", "1 of its last 10 runs over"], warn: [html`<span class="warn">4 of its last 10 runs over · median $1.80</span>`, "1 of its last 10 runs over"], "near-hard": [html`<span class="warn">6 of its last 10 runs over · median $4.40</span>`, "0 of its last 10 runs over"], codex: [html`<span class="muted">not reported by Codex</span>`, "0 of its last 10 runs over"] }[mode];
   const rows = [
-    [html`<b>Cost</b> <span class="muted">per run</span>`, codex ? html`<span class="muted">$1.50 · not applied</span>` : "$1.50", html`$5.00 <div class="sub2 mono">executor.max_budget_usd</div>`, recent[0]],
+    [html`<b>Cost</b> <span class="muted">per run</span>`, codex ? html`<span class="muted">$1.50 · not applied</span>` : "$1.50", html`$5.00 <div class="sub2 mono">max_budget_usd or per_run_usd, the tighter</div>`, recent[0]],
     [html`<b>Time</b> <span class="muted">per run</span>`, "20 min", html`2 h <div class="sub2 mono">timeout_secs</div>`, recent[1]],
   ];
   const warn = mode === "warn"
     ? html`<div class="pad stack">${alert("Its soft cost limit is passed again and again.", "$1.50 was passed in 4 of its last 10 measured runs on Claude Code, on 4 different days (median of those $1.80, highest $2.30). The hard limit, $5.00, was never reached.", "warn")}
-        <div class="tune-row"><div>${pill("suggested", "info")} Raise the soft cost limit to <b>$1.80</b> <span class="muted">· the median of the runs over it, at most 1.5× today's and under the hard limit; it only moves the warning</span>${diff([["-", "  cost: { soft: 1.50 }"], ["+", "  cost: { soft: 1.80 }"]])}</div><div class="tune-btns">${btn("Keep as is", { cls: "sm" })}${btn("Change…", { cls: "sm", kind: "primary" })}</div></div></div>`
+        <div class="tune-row"><div>${pill("suggested", "info")} Raise the soft cost limit to <b>$1.80</b> <span class="muted">· the highest of the runs over it, at most 1.5× today's and under the hard limit; it only moves the warning</span>${diff([["-", "  cost: { soft: 1.50 }"], ["+", "  cost: { soft: 1.80 }"]])}</div><div class="tune-btns">${btn("Keep as is", { cls: "sm" })}${btn("Change…", { cls: "sm", kind: "primary" })}</div></div></div>`
     : mode === "near-hard"
       ? html`<div class="pad">${alert("Its runs come close to the hard cost limit.", html`$1.50 was passed in 6 of its last 10 measured runs (median of those $4.40); a soft limit near the hard limit, $5.00, would warn too late, so Hangar does not suggest one. ${lnk("Check a cheaper model", "#")} with its evals, or raise the hard limit yourself.`, "warn")}</div>`
       : codex ? html`<div class="pad">${alert("Codex does not report a run's cost.", html`Only the time limit applies to this automation; <span class="mono">limits.cost</span> is ignored while it runs on Codex.`, "info")}</div>` : "";
