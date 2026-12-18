@@ -24,6 +24,7 @@
 //! | `Re: [VOTE]` | a follow-up with an item for Claude |
 //! | `[VOTE]` | +1 drafted |
 //! | `# Derive \`…\`` (a derived value, #15) | one short note about the document |
+//! | `# Fix a Hangar definition` (#14 slice 16) | the lines back, an odd indent moved one space left |
 //! | anything else | a short success |
 //!
 //! Claude runs also call Hangar's servers named in `--mcp-config`: each
@@ -79,6 +80,21 @@ fn describe(prompt: &str) -> Answer {
     answer(vec![], json!({ "description": format!("Demo description of {file}, written offline by the demo's fake AI tool.") }), 0.001, 1)
 }
 
+/// "# Fix a Hangar definition" (#14 slice 16): the numbered lines back, each
+/// indented an odd number of spaces moved one to the left.
+fn fix_window(prompt: &str) -> Answer {
+    let lines: Vec<String> = prompt
+        .lines()
+        .filter_map(|l| {
+            let (n, rest) = l.split_once(" | ")?;
+            n.trim().parse::<usize>().ok()?;
+            let ind = rest.len() - rest.trim_start_matches(' ').len();
+            Some(if ind % 2 == 1 { rest[1..].to_string() } else { rest.to_string() })
+        })
+        .collect();
+    answer(vec![], json!({ "lines": lines, "summary": "One line was indented one space too far." }), 0.002, 1)
+}
+
 fn triage(prompt: &str) -> Answer {
     if prompt.contains("Write the description of this Hangar definition") {
         return describe(prompt);
@@ -92,6 +108,9 @@ fn triage(prompt: &str) -> Answer {
             0.002,
             1,
         );
+    }
+    if prompt.starts_with("# Fix a Hangar definition") {
+        return fix_window(prompt);
     }
     if prompt.starts_with("# Learn from the owner's re-runs of a step") {
         // #14 slice 12: one rule for the step, from the owner's notes.
@@ -890,6 +909,13 @@ mod tests {
         assert!(d.output["text"].as_str().is_some_and(|t| t.starts_with("docs/x.md:")), "{:?}", d.output);
         let a = triage("# Learn from the owner's decisions on \"Vote\"\n...");
         assert!(hangar_core::analyse::check_rule(a.output["rule"].as_str().expect("rule"), "").is_ok());
+    }
+
+    #[test]
+    fn a_fix_request_gets_its_window_back_reindented() {
+        let a = triage("# Fix a Hangar definition\n\n```\n   3 | steps:\n   4 |   - title: Read\n   5 |      instructions: x\n```\n");
+        assert_eq!(a.output["lines"], json!(["steps:", "  - title: Read", "    instructions: x"]));
+        assert!(a.output["summary"].as_str().is_some_and(|s| !s.is_empty()));
     }
 
     #[test]

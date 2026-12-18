@@ -381,7 +381,7 @@ impl Loader {
                 s
             }
             Err(e) => {
-                self.problem(&path, Some("settings"), None, e.to_string());
+                self.problem(&path, Some("settings"), None, yaml_hint(&e.to_string(), &text));
                 Settings::default()
             }
         }
@@ -396,7 +396,7 @@ impl Loader {
         let parsed = match yaml::from_str::<Option<F>>(&text) {
             Ok(m) => m,
             Err(e) => {
-                self.problem(path, Some(kind), None, yaml_hint(&e.to_string()));
+                self.problem(path, Some(kind), None, yaml_hint(&e.to_string(), &text));
                 return BTreeMap::new();
             }
         };
@@ -474,7 +474,7 @@ impl Loader {
                         }
                     }
                 }
-                Err(e) => self.problem(&path, Some("knowledge"), Some(&id), yaml_hint(&e.to_string())),
+                Err(e) => self.problem(&path, Some("knowledge"), Some(&id), yaml_hint(&e.to_string(), &text)),
             }
         }
         out
@@ -491,7 +491,7 @@ impl Loader {
             let spec = match yaml::from_str::<AutomationSpec>(&text) {
                 Ok(s) => s,
                 Err(e) => {
-                    self.problem(&path, Some("automation"), Some(&id), yaml_hint(&e.to_string()));
+                    self.problem(&path, Some("automation"), Some(&id), yaml_hint(&e.to_string(), &text));
                     continue;
                 }
             };
@@ -545,12 +545,18 @@ impl Loader {
     }
 }
 
-/// Add a fix to YAML errors whose cause is not obvious from the parser's message.
-fn yaml_hint(message: &str) -> String {
-    if message.contains("mapping values are not allowed") {
+/// Add a fix to YAML errors whose cause is not obvious from the parser's
+/// message. "Mapping values are not allowed" means an unquoted `: ` inside a
+/// value, or a line indented wrongly: when Hangar's own fix applies, `text`
+/// shows it is the first.
+pub(crate) fn yaml_hint(message: &str, text: &str) -> String {
+    if !message.contains("mapping values are not allowed") {
+        return message.to_string();
+    }
+    if crate::yaml_fix::fix(message, text).is_some() {
         format!("{message} (a value containing \": \" must be quoted, or written as a `>` or `|` block)")
     } else {
-        message.to_string()
+        format!("{message} (an unquoted \": \" inside a value, or a line indented wrongly)")
     }
 }
 

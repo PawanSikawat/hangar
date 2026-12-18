@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use hangar_core::Problem;
 use hangar_core::enums::Agent;
 use hangar_core::enums::{AccessLevel, CheckStatus, Policy, Trust};
 use hangar_core::model::{Case, HealthReport, Run};
@@ -360,7 +359,7 @@ pub struct AutomationDetail {
     pub confinement: ConfinementView,
     /// Each AI tool: can it run this automation, and is it ready to.
     pub tools: Vec<ToolChoice>,
-    pub problems: Vec<Problem>,
+    pub problems: Vec<hangar_engine::fix::ProblemView>,
     pub missing: Vec<String>,
     /// The profile values (#17) its own file, its local and linked skills and
     /// guidelines use, with where; `value` is `None` for a key not in the profile.
@@ -417,6 +416,7 @@ pub fn action_kind(k: &ActionKind) -> &'static str {
 
 pub fn automation_detail(
     reg: &Registry,
+    problems: Vec<hangar_engine::fix::ProblemView>,
     summary: AutomationSummary,
     health: Option<HealthReport>,
     runs: Vec<Run>,
@@ -460,7 +460,7 @@ pub fn automation_detail(
             .collect(),
         confinement,
         tools,
-        problems: reg.problems_for("automation", &a.id).into_iter().cloned().collect(),
+        problems,
         missing: r.missing.clone(),
         profile: profile_of(reg, a),
         health_report: health,

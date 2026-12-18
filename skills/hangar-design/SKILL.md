@@ -123,6 +123,8 @@ round. Always ask about them unless the person already answered.
 ## Step 5: validate and show
 
 1. `hangar check`: nothing may mention the new or edited files; fix and re-run.
+   A `fix:` line under a problem is a fix Hangar can make itself (`hangar check --fix`
+   applies it; read a fix that touches more than wording before adding `--yes`).
 2. `hangar catalog` to confirm the new pieces read well next to the old ones.
 3. Offer one cheap run (`hangar run <id>`), and say what it will cost.
 4. Report: the lifecycle table filled in, each file created or changed (with

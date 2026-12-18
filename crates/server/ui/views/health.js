@@ -4,6 +4,7 @@ import { api, post } from "../api.js";
 import { html, v, head, card, btn, empty, skelDetail, tbl, lnk, checkPill, checkRows, stats, ticks } from "../components.js";
 import { layout, load, setQuery, toast } from "../page.js";
 import { onChange } from "../live.js";
+import { fixProblem } from "../fix.js";
 
 function checksHtml(report) {
   return checkRows(report.checks);
@@ -18,13 +19,14 @@ export async function renderHealth(host, params) {
     detail.innerHTML = v(html`
       ${head("Health", ["Checks are derived from each automation's definition: its executor, tools, paths, connectors, knowledge and extra checks. A failing check blocks runs."], "")}
       <div class="note-act">${stats([["Healthy", count("pass"), "ok"], ["Warnings", count("warn"), count("warn") ? "warn" : ""], ["Failing", count("fail"), count("fail") ? "bad" : ""], ["Definition problems", data.problems.length, data.problems.length ? "bad" : ""]])}${btn("Re-check everything", { icon: "refresh", data: { recheck: "1" } })}</div>
-      ${data.problems.length ? card({ icon: "alert", title: "Definition problems", tag: data.problems.length, body: tbl(["File", "Problem"], data.problems.map((p) => [html`<span class="mono">${p.file}</span>`, ticks(p.message)])), note: "Fix the file; Hangar reloads definitions automatically." }) : ""}
+      ${data.problems.length ? card({ icon: "alert", title: "Definition problems", tag: data.problems.length, body: tbl(["File", "Problem", ""], data.problems.map((p, i) => [html`<span class="mono">${p.file}</span>`, html`${ticks(p.message)}${p.fix ? html`<div class="sub2 ok">Hangar can fix this: ${p.fix}.</div>` : ""}`, p.fixable ? btn("Fix…", { cls: "sm", icon: p.fix ? "check" : "", data: { fix: String(i) } }) : ""])), note: "Fix… shows the exact change before anything is written. Or fix the file yourself; Hangar reloads definitions on its own." }) : ""}
       ${sorted.map((r) => {
         const id = r.subject.replace(/^automation:/, "");
         return card({ icon: r.subject === "app" ? "server" : "bot", title: r.subject === "app" ? "Hangar" : id, right: html`${checkPill(r.status)}${r.subject !== "app" ? lnk("open", `#/automations/${id}`) : ""}`, body: checksHtml(r) });
       })}
       ${!reports.length ? empty("Nothing to check yet.", "", { icon: "pulse" }) : ""}`);
     detail.querySelector("[data-recheck]").onclick = recheck;
+    detail.querySelectorAll("[data-fix]").forEach((b) => { b.onclick = () => fixProblem(data.problems[Number(b.dataset.fix)]); });
   };
   const recheck = async () => {
     toast("Re-checking…", "info");

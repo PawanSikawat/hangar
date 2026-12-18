@@ -281,7 +281,13 @@ Landed so far:
     - a narrow fingerprint;
     - the budget re-checked per twin, without an Inbox item;
     - no twin beside evals.
-- **Next:** #14's per-facet slices are done; what remains is listed under the epic.
+- **Slice 16 (landed): Fix… on a definition that does not load.**
+  - **Hangar's own fixes** (no model): quote a value holding `: `, or rename a misspelt key to its one close match. They are offered only when the line has exactly the shape the fix assumes, chained up to 5, and applied from the app or `hangar check --fix`.
+  - **Otherwise the default tool is asked, on a click.** It sees only the lines around the problem (±3, at most 20), shown first, and answers replacements Hangar splices in. It has no tools and at most $0.05 on Claude Code (other tools: the 3-minute timeout), and never sees `profile.yaml` or `hangar.yaml`.
+  - **Checks and labels:** the file must then load. A change beyond wording is marked.
+  - **Applying** needs the previewed hash, and the change is kept only when the problem goes and nothing else stops loading.
+  - **After a review:** windowed asks instead of whole files, an allow-list for what counts as plain wording, a fixed per-ask cap, problem keys without numbers, per-entry checks for map files, and no access-touching fix from the CLI without `--yes`.
+- **Next:** the analyser learning from the owner's answers to its suggestions, then the epic's per-element history.
 
 ### Profile: the owner's named values (#17, done)
 

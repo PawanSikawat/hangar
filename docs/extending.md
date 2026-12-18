@@ -52,6 +52,15 @@ A facet is one part of a definition that Hangar may suggest changing from eviden
 5. **Make security facets only tighten.** Check that the new value allows nothing the old one refused.
 6. **Do the rest of the surface:** the Inbox detail (`ui/suggest.js`, `ui/views/inbox.js`), a Learning card, `docs/definitions.md`, `.claude/rules/security.md`, the roadmap, the demo, an engine flow test, a walk state and a scenario.
 
+### A new fix for a definition that does not load (#14 slice 16)
+
+Hangar's own fixes live in `hangar_core::yaml_fix`. A new one is a pure function from the loader's message and the file's text to the fixed text.
+1. **Match one message.** Match only a message that names its line (`yaml_fix::position`).
+2. **Check the shape.** Return `None` unless the line has exactly the shape the fix assumes. A wrong guess is worse than none: the owner then asks their AI tool instead.
+3. **Prove it in the tests.** Each test parses the fixed text with the file's real type, and covers every shape the fix refuses.
+
+`deffix::syntax_problem` re-checks the result. `engine::fix::chain` keeps a fix only when its error goes away. Whether a changed line counts as plain wording comes from `deffix::plain_line`, an allow-list: a new wording field goes there, and everything else is marked as touching access.
+
 ### A new API route
 
 Add the handler to the module for its area under `crates/server/src/api/` and register it in `api/mod.rs`. Return `ApiResult<T>`; engine errors map to statuses (`NotFound` 404, `Invalid` 422, `Conflict` 409). Cover it in `crates/server/tests/api.rs`.

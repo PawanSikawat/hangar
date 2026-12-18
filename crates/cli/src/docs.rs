@@ -6,8 +6,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-/// The definitions reference (`docs/definitions.md`).
-const DEFINITIONS: &str = include_str!("../../../docs/definitions.md");
+use hangar_core::reference::DEFINITIONS;
 
 /// Topic → the `## ` heading of its section in the reference.
 const TOPICS: &[(&str, &str, &str)] = &[
@@ -30,15 +29,7 @@ pub fn section(topic: Option<&str>) -> Result<String> {
     let Some((_, heading, _)) = TOPICS.iter().find(|(t, ..)| *t == topic) else {
         bail!("no topic `{topic}`; topics: {}", TOPICS.iter().map(|(t, ..)| *t).collect::<Vec<_>>().join(", "));
     };
-    let mut parts = DEFINITIONS.split("\n## ");
-    let intro = parts.next().unwrap_or_default();
-    if heading.is_empty() {
-        return Ok(intro.trim_end().to_string());
-    }
-    parts
-        .find(|p| p.lines().next().is_some_and(|h| h.trim() == *heading))
-        .map(|p| format!("## {}", p.trim_end()))
-        .with_context(|| format!("the reference has no `## {heading}` section"))
+    hangar_core::reference::section(heading).with_context(|| format!("the reference has no `## {heading}` section"))
 }
 
 /// `topic  what it covers`, one per line.

@@ -58,7 +58,7 @@ pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResul
             });
         }
     }
-    let view = views::automation_detail(&reg, s, health, runs, cases, tools)
+    let view = views::automation_detail(&reg, e.problem_views(Some(("automation", &id))), s, health, runs, cases, tools)
         .ok_or_else(|| ApiError::not_found(format!("automation {id} not found")))?;
     Ok(Json(super::library::with_desc(&e, &hangar_engine::definitions::TagTarget::Automation(id), view).await))
 }

@@ -8,6 +8,7 @@ import {
 } from "../components.js";
 import { descLine } from "../describe.js";
 import { applyGrant } from "../grants.js";
+import { fixProblem } from "../fix.js";
 import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isGrant } from "../suggest.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, setQuery } from "../page.js";
 import { put } from "../api.js";
@@ -536,7 +537,7 @@ export async function renderAutomations(host, params) {
       <div class="descline-host"></div>
       <div class="tagline-host"></div>
       ${report && report.status === "fail" ? alert("Runs are blocked until the failing checks pass.", failingChecks(report.checks), "bad", btn("Check again", { icon: "refresh", cls: "sm", data: { health: "1" } })) : ""}
-      ${a.problems.length ? alert(a.problems.some((x) => x.message.includes("{{profile.")) ? "This automation cannot run: a profile value is missing or wrong." : `${a.problems.length} problem(s) in the definition`, html`${a.problems.map((x) => html`<div>${ticks(x.message)} <span class="muted">(${x.file})</span></div>`)}${a.problems.some((x) => x.message.includes("{{profile.")) ? html`<div class="muted">Add it in ${lnk("Settings → Profile", "#/settings")}, or change the definition.</div>` : ""}`, "bad") : ""}
+      ${a.problems.length ? alert(a.problems.some((x) => x.message.includes("{{profile.")) ? "This automation cannot run: a profile value is missing or wrong." : `${a.problems.length} problem(s) in the definition`, html`${a.problems.map((x, i) => html`<div>${ticks(x.message)} <span class="muted">(${x.file})</span> ${x.fixable && !x.message.includes("{{profile.") ? btn("Fix…", { cls: "sm", icon: x.fix ? "check" : "", data: { fixp: String(i) } }) : ""}</div>${x.fix ? html`<div class="sub2 ok">Hangar can fix this: ${x.fix}.</div>` : ""}`)}${a.problems.some((x) => x.message.includes("{{profile.")) ? html`<div class="muted">Add it in ${lnk("Settings → Profile", "#/settings")}, or change the definition.</div>` : ""}`, "bad") : ""}
       ${a.state.tripped_by ? alert("Held after possible prompt injection.", html`Run ${lnk(a.runs.find((r) => r.id === a.state.tripped_by)?.title || "that tripped", `#/runs/${a.state.tripped_by}`)} did something only a steered run would, after reading outside text. Until you decide on that run, nothing from this automation runs or is carried out on its own: new events wait, Run and Retry are refused, and auto drafts wait in the Inbox. Your own Pause is separate and unchanged.`, "bad") : ""}
       ${a.state.last_error ? alert("The trigger's last attempt failed.", ticks(a.state.last_error), "warn") : ""}
       <div class="two">
@@ -587,6 +588,7 @@ export async function renderAutomations(host, params) {
       refresh();
     });
     detail.querySelectorAll("[data-health]").forEach((b) => (b.onclick = () => checkHealth(a.id)));
+    detail.querySelectorAll("[data-fixp]").forEach((b) => (b.onclick = () => fixProblem(a.problems[Number(b.dataset.fixp)])));
     descLine(detail.querySelector(".descline-host"), a.description_status, { kind: "automation", id: a.id }, { onChange: () => showDetail() });
     detail.querySelectorAll("[data-addhost]").forEach((b) => (b.onclick = async () => {
       if (await applyGrant(a.id, { kind: "host", value: b.dataset.addhost, warning: `Every program a run may start can then reach ${b.dataset.addhost}.` })) { await post(`/automations/${a.id}/health`).catch(() => {}); showDetail(); }
@@ -726,7 +728,9 @@ export async function renderAutomations(host, params) {
     if (broken) {
       setCrumbs(["Build", { label: "Automations", href: "#/automations" }, p.id]);
       const h = await post(`/automations/${p.id}/health`).catch(() => null);
-      detail.innerHTML = v(html`${head(p.id, ["cannot load"])}${alert("This automation's definition cannot be loaded.", h ? html`${h.checks.map((c) => html`<div>${ticks(c.detail)}${c.remedy ? html` <span class="muted">${ticks(c.remedy)}</span>` : ""}</div>`)}` : "", "bad")}`);
+      const probs = ((await api("/definitions/problems").catch(() => [])) || []).filter((x) => x.file.startsWith(`automations/${p.id}/`) && x.fixable);
+      detail.innerHTML = v(html`${head(p.id, ["cannot load"])}${alert("This automation's definition cannot be loaded.", html`${h ? h.checks.map((c) => html`<div>${ticks(c.detail)}${c.remedy ? html` <span class="muted">${ticks(c.remedy)}</span>` : ""}</div>`) : ""}${probs.map((x, i) => html`<div>${x.fix ? html`<span class="sub2 ok">Hangar can fix this: ${x.fix}.</span> ` : ""}${btn("Fix…", { cls: "sm", icon: x.fix ? "check" : "", data: { fixb: String(i) } })}</div>`)}<div class="muted">It does not run while its file does not load.</div>`, "bad")}`);
+      detail.querySelectorAll("[data-fixb]").forEach((b) => { b.onclick = () => fixProblem(probs[Number(b.dataset.fixb)], () => showDetail()); });
       return;
     }
     const a = await load(detail, () => api(`/automations/${p.id}`), { skel: skelDetail(4), what: "this automation" });

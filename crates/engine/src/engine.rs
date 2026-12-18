@@ -80,6 +80,10 @@ pub(crate) struct Inner {
     pub deriving: Mutex<HashSet<String>>,
     /// How remote knowledge sources' hosts are resolved (#15).
     pub resolver: crate::kremote::Resolver,
+    /// Model fixes waiting for the owner's Apply (#14 slice 16).
+    pub fixes: Mutex<Vec<crate::fix::Kept>>,
+    /// Problems whose fix is being asked for right now (one ask each).
+    pub fix_asking: Mutex<HashSet<String>>,
 }
 
 /// Configures an [`Engine`].
@@ -217,6 +221,8 @@ impl EngineBuilder {
                 derived,
                 deriving: Mutex::new(HashSet::new()),
                 resolver: self.resolver.unwrap_or_else(crate::kremote::system_resolver),
+                fixes: Mutex::new(Vec::new()),
+                fix_asking: Mutex::new(HashSet::new()),
             }),
         })
     }

@@ -1184,3 +1184,64 @@ async fn step_hints_and_propose_through_the_api() {
     assert_eq!(a.send("POST", "/api/automations/vote/steps/propose", Some(json!({ "nope": 1 }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(a.send("GET", "/api/automations/nope/steps", None).await.0, StatusCode::NOT_FOUND);
 }
+
+fn enc(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+#[tokio::test]
+async fn a_broken_definition_is_fixed_through_the_api() {
+    let a = app();
+    write(a._home.path(), "automations/colon/automation.yaml", "name: Colon: here\n");
+    a.engine.reload();
+    let problems = a.get("/api/definitions/problems").await;
+    let p = problems.as_array().expect("array").iter().find(|p| p["file"] == "automations/colon/automation.yaml").expect("problem");
+    assert_eq!(p["fix"], "quote the value on line 1");
+    assert_eq!(p["fixable"], true);
+    let key = p["key"].as_str().expect("key").to_string();
+    let health = a.get("/api/health").await;
+    assert!(health["problems"].as_array().expect("problems").iter().any(|q| q["key"] == key.as_str()), "health carries keys");
+    let (s, rechecked) = a.send("POST", "/api/health", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(rechecked["problems"].as_array().expect("problems").iter().any(|q| q["key"] == key.as_str()));
+
+    let file = enc("automations/colon/automation.yaml");
+    let v = a.get(&format!("/api/definitions/fix?file={file}&key={}", enc(&key))).await;
+    assert_eq!(v["fixes"][0], "quote the value on line 1");
+    assert_eq!(v["ask"]["possible"], true);
+    let (s, _) = a.send("GET", &format!("/api/definitions/fix?file={file}&key=nope"), None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    // The model's path: the broken automation from the app's home, `name: [`.
+    let broken = a.get("/api/definitions/problems").await;
+    let b = broken.as_array().expect("array").iter().find(|p| p["file"] == "automations/broken/automation.yaml").expect("broken");
+    a.exec.push_json(json!({ "lines": ["name: Broken"], "summary": "The list was never closed." }));
+    let (s, asked) =
+        a.send("POST", "/api/definitions/fix/ask", Some(json!({ "file": "automations/broken/automation.yaml", "key": b["key"] }))).await;
+    assert_eq!(s, StatusCode::OK, "{asked}");
+    assert_eq!(asked["summary"], "The list was never closed.");
+    let (s, done) = a
+        .send(
+            "POST",
+            "/api/definitions/fix/apply",
+            Some(
+                json!({ "file": "automations/broken/automation.yaml", "key": b["key"], "hash": asked["hash"], "fix_id": asked["fix_id"] }),
+            ),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{done}");
+
+    let (s, done) = a
+        .send(
+            "POST",
+            "/api/definitions/fix/apply",
+            Some(json!({ "file": "automations/colon/automation.yaml", "key": key, "hash": v["hash"] })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{done}");
+    assert_eq!(done["loads"], true);
+    let ids: Vec<String> =
+        a.get("/api/automations").await.as_array().expect("array").iter().filter_map(|x| x["id"].as_str().map(String::from)).collect();
+    assert!(ids.contains(&"colon".to_string()) && ids.contains(&"broken".to_string()));
+    assert!(a.get("/api/definitions/problems").await.as_array().expect("array").is_empty());
+}

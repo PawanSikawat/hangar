@@ -781,6 +781,40 @@ await step("actions-default", async () => {
   await shoot("actions-default");
 });
 await step("health-failing", async () => { await go("#/health"); await shoot("health-failing"); });
+// #14 slice 16: Fix… on a definition that does not load.
+await step("health-fix-auto", async () => {
+  mkdirSync(join(home, "automations/release-notes"), { recursive: true });
+  writeFileSync(join(home, "automations/release-notes/automation.yaml"), "name: Release notes\ndescription: Notes for each release\nsteps:\n  - title: Summarise\n    instructions: Summarise each merged PR: title, author, why it matters.\nlifecycle: single\n");
+  await api("POST", "/reload");
+  await go("#/health");
+  await expect(() => b.eval("document.body.textContent.includes('Hangar can fix this: quote the value on line 5')"), "the row names Hangar's fix");
+  await b.eval("document.querySelector('[data-fix]').click(); true");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('The file then loads')");
+  await expect(() => b.eval("document.querySelector('.dialog .diff').textContent.includes('\"Summarise each merged PR: title, author, why it matters.\"')"), "the exact change first");
+  await shoot("health-fix-auto");
+  await b.click('.dialog [data-act="apply"]');
+  await expect(async () => readFileSync(join(home, "automations/release-notes/automation.yaml"), "utf8").includes('instructions: "Summarise'), "the file is fixed");
+  await expect(() => b.eval("document.body.textContent.includes('loads again')"), "the toast");
+  await shoot("health-fixed");
+});
+await step("automations-definition-broken", async () => {
+  writeFileSync(join(home, "automations/release-notes/automation.yaml"), "name: Release notes\ndescription: Notes for each release\nsteps:\n  - title: Summarise\n     instructions: Summarise each merged PR.\nlifecycle: single\n");
+  await api("POST", "/reload");
+  await go("#/automations/release-notes");
+  await expect(() => b.eval("document.body.textContent.includes('cannot be loaded') && !!document.querySelector('[data-fixb]')"), "the broken page offers Fix…");
+  await shoot("automations-definition-broken");
+  await b.eval("document.querySelector('[data-fixb]').click(); true");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('sent as they are')");
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('instructions: Summarise each merged PR.')"), "the lines that would be sent are shown");
+  await shoot("health-fix-ask");
+  await b.click('.dialog [data-act="ask"]');
+  await b.until("document.querySelector('.dialog')?.textContent.includes(\"The tool's description, not checked\")", 15000);
+  await shoot("health-fix-answer");
+  await b.click('.dialog [data-act="apply"]');
+  await expect(async () => readFileSync(join(home, "automations/release-notes/automation.yaml"), "utf8").includes("\n    instructions: Summarise"), "the model's fix is written");
+  rmSync(join(home, "automations/release-notes"), { recursive: true });
+  await api("POST", "/reload");
+});
 await step("audit-everything", async () => { await go("#/audit"); await shoot("audit-everything"); });
 await step("audit-drafts", async () => { await go("#/audit?subject=draft:"); await b.click("#view details summary"); await shoot("audit-drafts"); });
 await step("settings-default", async () => {

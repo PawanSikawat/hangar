@@ -112,6 +112,8 @@ Sets live in `eval_sets`, where a unique index allows one `running` set per auto
 
 `ExecError::TimedOut` and `ExecError::BudgetStopped` (Claude's `error_max_budget_usd` result subtype, never parsed from text) become `Run.stop`. `Engine::metered` adds the cap that applied and its source (`own`, `per_run`, `month`, `run`). `Engine::raise_limit` (`definitions.rs`) turns an own limit into a one-key edit: `set_top_entry` for `timeout_secs`, `tag_edit::set_entry_key` for `executor.max_budget_usd`. It always shows the change first.
 
+Fix… (#14 slice 16, `engine/src/fix.rs`) repairs a definition that does not load. Hangar's own fixes are pure (`core::yaml_fix`). A model's fix sees only a window of lines (`core::deffix::window`) and answers replacements that Hangar splices in. `core::deffix::syntax_problem` re-checks a text as its file's real type. `apply_fix` writes under the edits lock and puts the old text back unless the clicked problem is gone and nothing that loaded before stops loading.
+
 ## Learning from decisions (Analyse)
 
 `hangar_engine::analyse` records each of the owner's decisions on a draft as a signal (`signals` table): approved as written, edited (the removed lines and the approved text) or rejected (the reason). After enough of them, the default AI tool, with no tools, proposes one rule. Hangar checks it (`hangar_core::analyse::check_rule`) and keeps it as a proposal (`proposals` table) in the Inbox. Accepting appends the rule to the automation's own `guidelines/learned.md` through the same atomic, undo-on-break edit as other definition changes. Facets and risk levels (`hangar_core::analyse::Facet`) describe what may evolve, so more kinds of change can plug into the same loop (#14).

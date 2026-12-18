@@ -51,8 +51,18 @@ enum Command {
     },
     /// Create a home with example definitions (existing files are kept).
     Init,
-    /// Validate the definitions and run every health check.
-    Check,
+    /// Validate the definitions and run every health check. Each definition
+    /// problem Hangar can fix by itself shows its fix.
+    Check {
+        /// Apply Hangar's own fixes (each shown as a diff). Fixes that touch
+        /// more than wording (capabilities, triggers, permissions…) are only
+        /// shown, unless `--yes` is also given.
+        #[arg(long)]
+        fix: bool,
+        /// With `--fix`: also apply fixes that touch more than wording.
+        #[arg(long, requires = "fix")]
+        yes: bool,
+    },
     /// Show the AI tools and what each enforces; with a tool, run its safety
     /// check (one short run in a scratch folder, about a cent).
     Verify {
@@ -205,7 +215,7 @@ async fn main() -> Result<()> {
         Command::Serve { listen, open } => serve(home, listen, open).await,
         Command::Open { print, rotate } => open(&home, print, rotate).await,
         Command::Init => init(&home),
-        Command::Check => check(home).await,
+        Command::Check { fix, yes } => check(home, fix, yes).await,
         Command::Verify { tool } => verify(home, tool).await,
         Command::Catalog { json } => catalog(home, json).await,
         Command::Run { automation, inputs } => run(home, &automation, inputs).await,
@@ -451,8 +461,11 @@ fn init(home: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-async fn check(home: PathBuf) -> Result<()> {
+async fn check(home: PathBuf, fix: bool, yes: bool) -> Result<()> {
     let engine = Engine::builder(&home).build()?;
+    if fix {
+        fix_definitions(&engine, yes).await;
+    }
     let reg = engine.registry();
     println!("Hangar home: {}", home.display());
     println!(
@@ -466,8 +479,11 @@ async fn check(home: PathBuf) -> Result<()> {
     );
     if !reg.problems.is_empty() {
         println!("\nProblems:");
-        for p in &reg.problems {
-            println!("  ✗ {}: {}", p.file, p.message);
+        for p in engine.problem_views(None) {
+            println!("  ✗ {}: {}", p.problem.file, p.problem.message);
+            if let Some(f) = &p.fix {
+                println!("      fix: {f} (hangar check --fix applies it)");
+            }
         }
     }
     let mut worst = CheckStatus::Pass;
@@ -491,6 +507,46 @@ async fn check(home: PathBuf) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// `check --fix`: apply Hangar's own fix to every problem that has one,
+/// printing each change. A fix that touches more than wording is only shown
+/// without `yes`.
+async fn fix_definitions(engine: &Engine, yes: bool) {
+    // One fix per file: its chain clears every problem it can, so the file's
+    // other problems are done with it (or still there, and shown by the check).
+    let mut done_files = std::collections::BTreeSet::new();
+    for p in engine.problem_views(None) {
+        if p.fix.is_none() || !done_files.insert(p.problem.file.clone()) {
+            continue;
+        }
+        let file = &p.problem.file;
+        let v = match engine.fix_preview(file, &p.key).await {
+            Ok(v) if !v.fixes.is_empty() => v,
+            Ok(_) => continue,
+            Err(e) => {
+                println!("✗ {file}: {e}");
+                continue;
+            }
+        };
+        let diff: String = v.diff.iter().map(|[op, t]| if op == "@" { format!("    {t}\n") } else { format!("    {op} {t}\n") }).collect();
+        if v.access && !yes {
+            println!(
+                "! {file}: not applied, it touches more than wording ({}):\n{diff}  Read it, then run hangar check --fix --yes.",
+                v.fixes.join(", then ")
+            );
+            continue;
+        }
+        match engine.apply_fix(file, &p.key, &v.hash, None).await {
+            Ok(done) => {
+                println!("✓ {file}: {}\n{diff}", v.fixes.join(", then "));
+                if let Some(left) = done.left {
+                    println!("  still: {left}");
+                }
+            }
+            Err(e) => println!("✗ {file}: {e}"),
+        }
+    }
 }
 
 async fn catalog(home: PathBuf, json: bool) -> Result<()> {

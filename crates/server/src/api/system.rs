@@ -6,7 +6,6 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use hangar_core::Problem;
 use hangar_core::model::HealthReport;
 use hangar_engine::Engine;
 use hangar_engine::overview::Overview;
@@ -60,7 +59,7 @@ pub async fn events(State(e): State<Engine>, req: axum::extract::Request) -> axu
 #[derive(Serialize)]
 pub struct HealthView {
     reports: Vec<HealthReport>,
-    problems: Vec<Problem>,
+    problems: Vec<hangar_engine::fix::ProblemView>,
 }
 
 /// Cached reports, computing any that are missing.
@@ -73,12 +72,12 @@ pub async fn health(State(e): State<Engine>) -> Json<HealthView> {
     } else {
         e.health_all().await
     };
-    Json(HealthView { reports, problems: reg.problems.clone() })
+    Json(HealthView { reports, problems: e.problem_views(None) })
 }
 
 pub async fn recheck_health(State(e): State<Engine>) -> Json<HealthView> {
     let reports = e.health_all().await;
-    Json(HealthView { reports, problems: e.registry().problems.clone() })
+    Json(HealthView { reports, problems: e.problem_views(None) })
 }
 
 #[derive(Deserialize)]
@@ -188,4 +187,39 @@ pub async fn verify_audit(
     axum::extract::State(e): axum::extract::State<hangar_engine::Engine>,
 ) -> crate::error::ApiResult<hangar_store::ChainCheck> {
     Ok(axum::Json(e.store().verify_audit().await.map_err(hangar_engine::EngineError::from)?))
+}
+
+/// Every definition problem, with its key and Hangar's own fix in words (#14 slice 16).
+pub async fn problems(State(e): State<Engine>) -> Json<Vec<hangar_engine::fix::ProblemView>> {
+    Json(e.problem_views(None))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FixQuery {
+    file: String,
+    key: String,
+}
+
+/// Fix…: Hangar's own fix as the exact change, and what asking would send.
+pub async fn fix_preview(State(e): State<Engine>, Query(q): Query<FixQuery>) -> ApiResult<hangar_engine::fix::FixView> {
+    Ok(Json(e.fix_preview(&q.file, &q.key).await?))
+}
+
+/// Ask the default AI tool for a fix of the lines around the problem (a spend).
+pub async fn fix_ask(State(e): State<Engine>, Json(b): Json<FixQuery>) -> ApiResult<hangar_engine::fix::FixView> {
+    Ok(Json(e.ask_fix(&b.file, &b.key).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FixApply {
+    file: String,
+    key: String,
+    hash: String,
+    #[serde(default)]
+    fix_id: Option<String>,
+}
+
+/// Apply the previewed fix; kept only if the problem goes and nothing else breaks.
+pub async fn fix_apply(State(e): State<Engine>, Json(b): Json<FixApply>) -> ApiResult<hangar_engine::fix::FixView> {
+    Ok(Json(e.apply_fix(&b.file, &b.key, &b.hash, b.fix_id.as_deref()).await?))
 }

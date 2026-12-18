@@ -63,7 +63,7 @@ It creates a demo home in a new temporary folder and plays a whole story through
 
 ```sh
 hangar init            # example definitions in ~/Hangar (keeps existing files)
-hangar check           # validate definitions and run every health check
+hangar check           # validate definitions and run every health check (--fix applies Hangar's own fixes)
 hangar serve --open    # the app, at http://127.0.0.1:7878
 ```
 
