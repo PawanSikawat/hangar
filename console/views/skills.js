@@ -8,8 +8,8 @@ const TEXT = {
   guideline: ["Guidelines", "compass", "How an automation must behave. They go into the agent's system prompt. Hard limits belong in an automation's capabilities and permissions, not here.", "Add guidelines/<id>.md to your Hangar home."],
 };
 const BODY = {
-  "rc-verification": html`<h1>RC verification</h1><p>Verify a release candidate before voting. Work in <code>~/rc-checks/&lt;version&gt;</code>.</p><h2>1. Fetch</h2><pre><code>svn co https://dist.example.org/repos/dist/dev/lumen/&lt;version&gt; rc</code></pre><h2>2. Signatures and checksums</h2><ul><li><code>gpg --verify</code> every <code>.asc</code> against the KEYS file</li><li><code>shasum -a 512 -c</code> every <code>.sha512</code></li></ul><h2>3. Licences</h2><p>Run RAT on the source tarball; any unapproved file is a blocker.</p><h2>4. Build and smoke-test</h2><p>Build the wheel with <code>uvx hatch build</code>, install it in a fresh venv, run <code>lumen standalone</code> for one example DAG.</p>`,
-  "vote-format": html`<p>A vote reply has three parts, in this order:</p><ol><li><b>The vote</b> on its own line: <code>+1 (non-binding)</code>.</li><li><b>What was checked</b>, as a short list.</li><li><b>On what</b>: OS, architecture, Python version.</li></ol><blockquote>Never explain a +1 at length. A -1 states the failing check and the exact output.</blockquote>`,
+  "pr-checks": html`<h1>PR checks</h1><p>Check a pull request before approving it. Work in <code>~/pr-checks/&lt;pr-number&gt;</code>.</p><h2>1. Fetch</h2><pre><code>git fetch origin pull/&lt;pr-number&gt;/head:pr</code></pre><h2>2. Tests and lint</h2><ul><li><code>make test</code> must pass</li><li><code>make lint</code> must be clean</li></ul><h2>3. Licences</h2><p>Check licence headers on every changed file; a missing header is a blocker.</p><h2>4. Build and smoke-test</h2><p>Build with <code>make build</code>, install it in a fresh venv and run one of the storage examples.</p>`,
+  "review-format": html`<p>A review reply has three parts, in this order:</p><ol><li><b>The verdict</b> on its own line: <code>Approve (review only)</code>.</li><li><b>What was checked</b>, as a short list.</li><li><b>On what</b>: OS, architecture, Python version.</li></ol><blockquote>Never explain an Approve at length. Request changes states the failing check and the exact output.</blockquote>`,
 };
 
 function listPane(kind, sel, all, tags = []) {
@@ -40,17 +40,17 @@ view("skills", {
   label: "Skills", icon: "book", summary: "How to do a task. Global, or local to one automation.",
   states: {
     index: { label: "Index", covers: ["GET /skills"], render: () => docsPage("skill", "") },
-    global: { label: "Global skill", sel: true, covers: ["SKILL.md rendered", "used by"], render: () => docsPage("skill", "rc-verification") },
-    local: { label: "Local skill", sel: true, render: () => docsPage("skill", "provider-checks") },
+    global: { label: "Global skill", sel: true, covers: ["SKILL.md rendered", "used by"], render: () => docsPage("skill", "pr-checks") },
+    local: { label: "Local skill", sel: true, render: () => docsPage("skill", "api-checks") },
     empty: { label: "Empty", render: () => docsPage("skill", "", { docs: [] }) },
     loading: { label: "Loading", sel: true, render: () => docsPage("skill", "", { loading: true }) },
-    "tag-filter": { label: "Filtered by #release", covers: ["tag strip", "?tag=release"], render: () => docsPage("skill", "", { tags: ["release"] }) },
-    "desc-yours": { label: "Description written by you", sel: true, covers: ["never overwritten"], render: () => docsPage("skill", "rc-verification", { desc: "yours" }) },
-    "desc-updating": { label: "File changed: description updating", sel: true, covers: ["regenerated on content change"], render: () => docsPage("skill", "rc-verification", { desc: "updating" }) },
-    "desc-stale": { label: "Your description may be stale", sel: true, covers: ["Describe it for me", "Keep mine"], render: () => docsPage("skill", "rc-verification", { desc: "yours-stale" }) },
-    "desc-missing": { label: "No description yet: being written", sel: true, render: () => docsPage("skill", "provider-checks", { desc: "missing", descText: "" }) },
-    "desc-failed": { label: "Writing one failed", sel: true, covers: ["error shown", "Try again"], render: () => docsPage("skill", "provider-checks", { desc: "failed", descText: "" }) },
-    "desc-no-tool": { label: "No description, no AI tool ready", sel: true, render: () => docsPage("skill", "provider-checks", { desc: "no-tool", descText: "" }) },
-    "tag-add": { label: "Tagging a local skill", sel: true, covers: ["front matter tags", "PUT /skills/:id/tags?automation="], render: () => docsPage("skill", "provider-checks", { tagEdit: "" }) },
+    "tag-filter": { label: "Filtered by #review", covers: ["tag strip", "?tag=review"], render: () => docsPage("skill", "", { tags: ["review"] }) },
+    "desc-yours": { label: "Description written by you", sel: true, covers: ["never overwritten"], render: () => docsPage("skill", "pr-checks", { desc: "yours" }) },
+    "desc-updating": { label: "File changed: description updating", sel: true, covers: ["regenerated on content change"], render: () => docsPage("skill", "pr-checks", { desc: "updating" }) },
+    "desc-stale": { label: "Your description may be stale", sel: true, covers: ["Describe it for me", "Keep mine"], render: () => docsPage("skill", "pr-checks", { desc: "yours-stale" }) },
+    "desc-missing": { label: "No description yet: being written", sel: true, render: () => docsPage("skill", "api-checks", { desc: "missing", descText: "" }) },
+    "desc-failed": { label: "Writing one failed", sel: true, covers: ["error shown", "Try again"], render: () => docsPage("skill", "api-checks", { desc: "failed", descText: "" }) },
+    "desc-no-tool": { label: "No description, no AI tool ready", sel: true, render: () => docsPage("skill", "api-checks", { desc: "no-tool", descText: "" }) },
+    "tag-add": { label: "Tagging a local skill", sel: true, covers: ["front matter tags", "PUT /skills/:id/tags?automation="], render: () => docsPage("skill", "api-checks", { tagEdit: "" }) },
   },
 });

@@ -17,8 +17,8 @@ const LAYOUT = [
 
 /** #17: the owner's named values, referenced from definitions as {{profile.key}}. */
 const PROFILE = [
-  ["project_id", "samexample", "handle", "My project ID", []],
-  ["dev_list", "dev@lumen.example.org", "email", "The Lumen dev list", [["actions.yaml · dev-list-reply", "instructions"], ["actions.yaml · dev-list-reply", "contract.to"], ["release-vote", "description"]]],
+  ["handle", "samexample", "handle", "My project handle", []],
+  ["dev_list", "dev@lists.example.org", "email", "The Lumen dev list", [["actions.yaml · list-reply", "instructions"], ["actions.yaml · list-reply", "contract.to"], ["pr-review", "description"]]],
   ["email", "you@example.org", "email", "The address I send from", []],
   ["github", "sam-example", "handle", "", []],
   ["name", "Sam Example", "text", "How I sign messages", [["guidelines/public-voice.md", "body"]]],
@@ -44,22 +44,22 @@ function profileCard({ editing = "", none = false } = {}) {
 
 function addDialog() {
   dialog("Add a profile value", html`<div class="form one" style="padding:0">
-    <div class="field"><label>Key</label>${input("signature_line", { name: "key", mono: true })}<span class="help">Lowercase letters, digits and _; used as <span class="mono">{{profile.signature_line}}</span>.</span></div>
+    <div class="field"><label>Key</label>${input("sign_off", { name: "key", mono: true })}<span class="help">Lowercase letters, digits and _; used as <span class="mono">{{profile.sign_off}}</span>.</span></div>
     <div class="field"><label>Value</label>${input("Sam · Lumen contributor", { name: "value" })}<span class="help">One line. No { or }.</span></div>
     <div class="field"><label>Type</label>${select([["text", "text"], ["email", "email: one address"], ["url", "url: an http(s) link"], ["handle", "handle: a user name"]], "text", { name: "type" })}</div>
     <div class="field"><label>What it is for</label>${input("", { name: "description", ph: "Optional" })}</div></div>`, dialogActions("Add", { icon: "plus" }), { icon: "user" });
 }
 
 /** #14 slice 8: triage you can steer. `mode`: "default", "editing", "none", "broken". */
-const RULES = "Anything about a release vote's deadline is required and mine.\nReading lists and \"look into\" notes are optional unless they name a date.";
+const RULES = "Anything about a pull-request review's deadline is required and mine.\nReading lists and \"look into\" notes are optional unless they name a date.";
 function triageCard(mode = "default") {
   const corrections = [
-    [html`priority <b>optional → recommended</b>`, "1", lnk("Look into uv workspaces before the providers wave", "#")],
+    [html`priority <b>optional → recommended</b>`, "1", lnk("Look into uv workspaces before the next wave of reviews", "#")],
   ];
   const stats = grid(3, [kv("Triaged", "4 items", "captured by you, last 30 days"), kv("Kept as Claude set them", "3 of 4", "no change within 48 hours"), kv("Model", "Claude Code · haiku", "triage_model in hangar.yaml")]);
   const rules = mode === "editing"
     ? html`<div class="pad"><textarea class="area sans" rows="4">${RULES}
-The owner of a reply to a vote thread is me.</textarea><div class="tune-btns" style="margin-top:8px">${btn("Cancel", { cls: "sm" })}${btn("Save…", { cls: "sm", kind: "primary" })}</div></div>`
+The owner of a reply on a review thread is me.</textarea><div class="tune-btns" style="margin-top:8px">${btn("Cancel", { cls: "sm" })}${btn("Save…", { cls: "sm", kind: "primary" })}</div></div>`
     : mode === "none"
       ? html`<div class="empty-line">No rules yet: Claude triages by its own judgement. Write one when you see it get something wrong below.${btn("Write rules", { cls: "sm", icon: "edit" })}</div>`
       : mode === "broken"
@@ -85,10 +85,10 @@ function analyseCard(mode = "default") {
     ["Tighter contracts", html`<span class="mono">action.contract.*</span>`, "5", "1", "3", "1", ""],
     ["Lower connector levels", html`<span class="mono">capabilities.connectors.*</span>`, "2", "2", "", "", ""],
   ].map(([what, facet, ...n]) => [html`${what}<div class="sub2">${facet}</div>`, ...n]);
-  const reasons = html`<div class="pad"><b>Your last reasons</b> <span class="muted">(as you wrote them)</span><div class="sub2">“Some RCs need the full list” · “The RM asks for it” · “We do link the mirror”</div></div>`;
+  const reasons = html`<div class="pad"><b>Your last reasons</b> <span class="muted">(as you wrote them)</span><div class="sub2">“Some pull requests need the full list” · “The author asks for it” · “We do link the mirror”</div></div>`;
   const rules = mode === "editing"
     ? html`<div class="pad"><textarea class="area sans" rows="3">${ARULES}
-Never propose a rule that shortens a vote.</textarea><div class="tune-btns" style="margin-top:8px">${btn("Cancel", { cls: "sm" })}${btn("Save…", { cls: "sm", kind: "primary" })}</div></div>`
+Never propose a rule that shortens a review.</textarea><div class="tune-btns" style="margin-top:8px">${btn("Cancel", { cls: "sm" })}${btn("Save…", { cls: "sm", kind: "primary" })}</div></div>`
     : mode === "none"
       ? html`<div class="empty-line">No rules yet: proposals follow only each automation's own evidence.${btn("Write rules", { cls: "sm", icon: "edit" })}</div>`
       : mode === "broken"
@@ -128,15 +128,15 @@ view("settings", {
     "profile-saved": { label: "Saved: every definition that uses it changes at once", render: () => { page(); toasts([[html`<b>name</b> saved · profile.yaml · used by 1 definition`, "ok"]]); } },
     "profile-invalid": { label: "A value of the wrong type is refused", covers: ["nothing written"], render: () => { page({ profile: { editing: "email" } }); toasts([["Not saved: `email` must be one plain address: `sam at example` is not", "bad"]]); } },
     "profile-add": { label: "Adding a value", covers: ["POST /profile"], render: () => { page(); addDialog(); } },
-    "profile-remove-used": { label: "Removing a value that is still used is refused", covers: ["DELETE /profile/:key → 409", "names the users"], render: () => { page(); toasts([["Not removed: `dev_list` is used by dev-list-reply (instructions), dev-list-reply (contract.to), release-vote (description): remove those references first", "bad"]]); } },
+    "profile-remove-used": { label: "Removing a value that is still used is refused", covers: ["DELETE /profile/:key → 409", "names the users"], render: () => { page(); toasts([["Not removed: `dev_list` is used by list-reply (instructions), list-reply (contract.to), pr-review (description): remove those references first", "bad"]]); } },
     "profile-secret": { label: "A secret is refused", covers: ["key or value that looks like a credential"], render: () => { page(); toasts([["Not added: github_token looks like a credential. A profile is read into prompts; give credentials to a Hangar-run tool instead.", "bad"]]); } },
     triage: { tall: true, label: "Triage: where Claude and you disagreed, and your rules", covers: ["GET /triage", "corrections by change", "kept as set"], render: () => page() },
     "triage-edit": { tall: true, label: "Editing your triage rules", covers: ["PUT /triage/rules {text, hash}"], render: () => page({ triage: "editing" }) },
-    "triage-confirm": { tall: true, label: "Save: the change first", covers: ["the diff", "atomic, audited"], render: () => { page({ triage: "editing" }); dialog("Save your triage rules?", html`<div>Hangar writes <span class="mono">triage.md</span>; the next triage uses it.</div>${diff([["+", "The owner of a reply to a vote thread is me."]])}`, dialogActions("Save", { icon: "check" }), { icon: "edit" }); } },
+    "triage-confirm": { tall: true, label: "Save: the change first", covers: ["the diff", "atomic, audited"], render: () => { page({ triage: "editing" }); dialog("Save your triage rules?", html`<div>Hangar writes <span class="mono">triage.md</span>; the next triage uses it.</div>${diff([["+", "The owner of a reply on a review thread is me."]])}`, dialogActions("Save", { icon: "check" }), { icon: "edit" }); } },
     "triage-none": { tall: true, label: "Triage: no rules yet", render: () => page({ triage: "none" }) },
     analyse: { tall: true, label: "What Hangar suggests: your answers, and your rules for proposals", covers: ["GET /analyse/answers", "by family", "your reasons as text"], render: () => page() },
     "analyse-edit": { tall: true, label: "Editing your rules for proposals", covers: ["POST /analyse/rules {text, hash, dry_run}"], render: () => page({ analyse: "editing" }) },
-    "analyse-confirm": { tall: true, label: "Save analyse.md: the change first", render: () => { page({ analyse: "editing" }); dialog("Save your rules for proposals?", html`<div>Hangar writes <span class="mono">analyse.md</span>; the next proposal uses it.</div>${diff([["+", "Never propose a rule that shortens a vote."]])}`, dialogActions("Save", { icon: "check" }), { icon: "edit" }); } },
+    "analyse-confirm": { tall: true, label: "Save analyse.md: the change first", render: () => { page({ analyse: "editing" }); dialog("Save your rules for proposals?", html`<div>Hangar writes <span class="mono">analyse.md</span>; the next proposal uses it.</div>${diff([["+", "Never propose a rule that shortens a review."]])}`, dialogActions("Save", { icon: "check" }), { icon: "edit" }); } },
     "analyse-none": { tall: true, label: "No rules for proposals yet", render: () => page({ analyse: "none" }) },
     "analyse-broken": { tall: true, label: "analyse.md that cannot be used: loud", covers: ["hidden character → proposals fail, with why"], render: () => page({ analyse: "broken" }) },
     "triage-broken": { tall: true, label: "Triage rules that cannot be used: loud", covers: ["over 4 KB → triage failed, with why"], render: () => page({ triage: "broken" }) },

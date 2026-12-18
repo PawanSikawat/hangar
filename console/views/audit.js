@@ -3,8 +3,8 @@ import { view, layout, top, html, raw, head, card, tbl, tabs, empty, lnk, code, 
 const FILTERS = [["Everything", ""], ["Drafts", "draft:"], ["Runs", "run:"], ["Items", "item:"], ["Triggers", "automation:"], ["Knowledge", "knowledge:"]];
 const ROWS = [
   ["2m", "hangar", "run.started", "run:0193b4…e1", {}],
-  ["14m", "trigger", "event.received", "automation:release-vote", { case: "release lumen 3.2.0 from 3.2.0rc2", id: "<CAF…@mail.gmail.com>" }],
-  ["2h", "me", "draft.approved", "draft:0193a9…7c", { action: "dev-list-reply", body: "Thanks for writing this up.\n\nI'm +1 on deprecating …" }],
+  ["14m", "trigger", "event.received", "automation:pr-review", { case: "[PR #412] Add retry backoff to the HTTP client", id: "<CAF…@mail.gmail.com>" }],
+  ["2h", "me", "draft.approved", "draft:0193a9…7c", { action: "list-reply", body: "Thanks for writing this up.\n\nI'm in favour of deprecating …" }],
   ["2h", "me", "item.updated", "item:0193a9…02", { priority: ["recommended", "required"] }],
   ["3h", "hangar", "run.blocked", "run:0193a1…44", { check: "Connector: github", detail: "gh is not authenticated" }],
   ["5h", "hangar", "run.failed", "run:01939f…b0", { error: "claude exited 1: reached max_budget_usd 6.00" }],

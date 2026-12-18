@@ -38,7 +38,7 @@ function listPane(tab, { sel = "", kb = "", q = "", priority = "", tag = "", ite
 }
 
 const TRIAGE = {
-  done: html`<div><span class="muted">Triaged by Claude (85% sure) with your rules (3a9f): you are the voter of record and only you can run the RC check on your machine.</span></div>`,
+  done: html`<div><span class="muted">Triaged by Claude (85% sure) with your rules (3a9f): you are the reviewer of record and only you can re-run the tests on your machine.</span></div>`,
   corrected: html`<div><span class="muted">Triaged by Claude (70% sure) with your rules (3a9f): set priority required. You changed it to optional: noted under Settings → Triage.</span></div>`,
   pending: html`<div><span class="muted">${ic("sparkle")} Claude is triaging…</span></div>`,
   failed: html`<div><span class="bad">Triage failed: claude exited 1 (not logged in). Set owner and priority yourself, or retry with t.</span></div>`,
@@ -50,30 +50,30 @@ function reminderPane(i) {
     ${dhead(html`<span class="chipset">${btn("Done", { icon: "check", cls: "sm", kbd: "d" })}${btn("Too early", { icon: "clock", cls: "sm", kbd: "w" })}</span>`,
       html`${btn("Open the case", { icon: "ext", cls: "sm", kbd: "o" })}${btn("Drop", { icon: "x", cls: "sm", kbd: "x" })}`, { href: "#", label: "Items" })}
     ${head(i.title, [pri(i.priority), own(i.owner), itemStatus(i.status), `created ${i.age} ago`, tag("from the lifecycle")])}
-    ${card({ title: "Detail", body: html`<div class="md"><p>Its lifecycle says it is done when the [RESULT] is posted or the vote is cancelled; nothing has happened on it for 15 days (the limit is 14).</p></div>` })}
+    ${card({ title: "Detail", body: html`<div class="md"><p>Its lifecycle says it is done when the [MERGED] is posted or the pull request is closed; nothing has happened on it for 15 days (the limit is 14).</p></div>` })}
     ${card({ icon: "user", title: "How to do it", body: html`<div class="md"><p>Close the case if it is done (with why), or leave it open to keep following it.</p></div>` })}
-    ${card({ icon: "clock", title: "Was this reminder too early?", body: html`<div class="pad">If waiting longer was fine, click <b>Too early</b>. When you say so for three different cases of <span class="mono">release-vote</span> while it reminds after 14 days, Hangar suggests 21 days in the Inbox; nothing changes until you click Change there. This case is reminded again one week later.</div>`,
+    ${card({ icon: "clock", title: "Was this reminder too early?", body: html`<div class="pad">If waiting longer was fine, click <b>Too early</b>. When you say so for three different cases of <span class="mono">pr-review</span> while it reminds after 14 days, Hangar suggests 21 days in the Inbox; nothing changes until you click Change there. This case is reminded again one week later.</div>`,
       note: "Only your own click counts: new messages on the thread, runs and triage never do." })}`;
 }
 
 function detailPane(i, { triage = "done" } = {}) {
   if (i.reminder) return reminderPane(i);
   const seg = (vals, cur, key) => html`<span class="seg" role="group">${vals.map((s, n) => html`<span class="${s === cur ? "on" : ""}" role="button" title="${key === "priority" ? n + 1 : ""}">${label(s)}</span>`)}</span>`;
-  const prompt = "Re-run the RC verification for lumen 3.2.0rc2 with JAVA_HOME pointing at Temurin 21. Use the rc-verification skill; report only what differs from the Java 17 run.";
+  const prompt = "Re-run PR #412's tests with Python 3.13 using the pr-checks skill; report only what differs from the Python 3.12 run.";
   return html`
     ${dhead(html`<span class="chipset">${btn("Edit", { icon: "edit", cls: "sm", kbd: "e" })}${btn("Triage", { icon: "sparkle", cls: "sm", kbd: "t" })}</span>`,
       html`${btn("Source", { icon: "ext", cls: "sm", kbd: "o" })}${btn("Drop", { icon: "x", cls: "sm", kbd: "x" })}${btn("", { icon: "trash", cls: "sm quiet", title: "Delete" })}`,
       { href: "#", label: "Items" })}
     ${head(i.title, [pri(i.priority), own(i.owner), itemStatus(i.status), i.due || "", `created ${i.age || "3h"} ago`])}
     ${TRIAGE[triage]}
-    ${card({ title: "Status and priority", body: html`<div class="pad chipset">${seg(ITEM_STATUSES, i.status, "status")}${seg(PRIORITIES, i.priority, "priority")}${i.status === "blocked" ? html`<span class="muted">blocked on the release manager's reply</span>` : ""}</div>` })}
+    ${card({ title: "Status and priority", body: html`<div class="pad chipset">${seg(ITEM_STATUSES, i.status, "status")}${seg(PRIORITIES, i.priority, "priority")}${i.status === "blocked" ? html`<span class="muted">blocked on the author's reply</span>` : ""}</div>` })}
     ${card({ title: "Owner, due date and tags", body: grid(3, [
       kv("Owner", select(OWNERS.map((o) => [o, { me: "Me", claude: "Claude", automation: "An automation", someone: "Someone else" }[o]]), i.owner)),
       kv("Due", html`<input class="input" type="date" value="2026-12-15">`),
       kv("Tags", html`<span class="chipset">${i.tags.map((t) => html`<a class="chip" href="#">#${t}</a>`)}${input("", { ph: "add ↵" })}</span>`),
     ]) })}
-    ${card({ title: "Detail", body: html`<div class="md"><p>The run passed on Java 17. The 3.2.0 release notes say Java 21 is now supported for the Java SDK, and nobody on the thread has checked it yet.</p></div>` })}
-    ${card({ icon: "user", title: "How to do it", body: html`<div class="md"><ol><li>Install Temurin 21: <code>brew install --cask temurin@21</code></li><li>Re-run step 5 of the runbook with <code>JAVA_HOME</code> set.</li><li>Add the result to the vote draft.</li></ol></div>` })}
+    ${card({ title: "Detail", body: html`<div class="md"><p>The run passed on Python 3.12. The PR description says Python 3.13 is now supported, and nobody on the thread has checked it yet.</p></div>` })}
+    ${card({ icon: "user", title: "How to do it", body: html`<div class="md"><ol><li>Install Python 3.13: <code>uv python install 3.13</code></li><li>Re-run the tests with <code>--python 3.13</code>.</li><li>Add the result to the review draft.</li></ol></div>` })}
     ${card({ icon: "terminal", title: "Prompt for Claude", right: btn("Copy as a claude command", { icon: "copy", cls: "sm" }), body: html`<div class="code box" style="margin:12px 16px;white-space:pre-wrap">${prompt}</div>` })}
     ${card({ title: "Where it came from", body: grid(3, [kv("Run", lnk("open the run", "#")), kv("Automation", lnk(i.auto, "#")), kv("Source", lnk("lists.example.org/thread/7k2…", "#"))]) })}`;
 }
@@ -86,17 +86,17 @@ function page(tab, opts = {}) {
   detail(i ? detailPane(i, opts) : empty("Select an item", "Or press c to capture a new one.", { icon: "todo" }));
 }
 
-const BLOCKED = () => dialog("What is it blocked on?", input("The release manager's reply", { name: "blocked_on", ph: "A maintainer's reply, a release, …" }), dialogActions("Mark blocked"), { icon: "pause" });
+const BLOCKED = () => dialog("What is it blocked on?", input("The author's reply", { name: "blocked_on", ph: "A maintainer's reply, a merge, …" }), dialogActions("Mark blocked"), { icon: "pause" });
 
 view("items", {
   label: "Action items", icon: "todo", nav: "items", summary: "Everything someone has to do: from runs, or captured by hand. Keyboard-first.",
   states: {
     mine: { label: "Mine", covers: ["GET /items?owner=me", "priority stats", "check to complete"], render: () => page("mine", { kb: "i3" }) },
     selected: { label: "Item open", sel: true, covers: ["status and priority segments", "owner, due, tags", "how", "prompt"], render: () => page("mine", { sel: "i3" }) },
-    triaging: { label: "Captured, Claude triaging", sel: true, covers: ["POST /items/capture", "triage pending"], render: () => { const items = [{ id: "c1", priority: "recommended", owner: "me", status: "open", title: "Tell the release manager the NOTICE fix is merged", age: "0s", tags: [], auto: "—" }, ...ITEMS]; top(["Work", "Action items", items[0].title]); const { list, detail } = layout("split", { sel: true }); list(listPane("mine", { sel: "c1", items, triaging: "c1" })); detail(detailPane(items[0], { triage: "pending" })); toasts([["Captured; Claude is triaging it", "ok", "Open"]]); } },
+    triaging: { label: "Captured, Claude triaging", sel: true, covers: ["POST /items/capture", "triage pending"], render: () => { const items = [{ id: "c1", priority: "recommended", owner: "me", status: "open", title: "Tell the author the NOTICE fix is merged", age: "0s", tags: [], auto: "—" }, ...ITEMS]; top(["Work", "Action items", items[0].title]); const { list, detail } = layout("split", { sel: true }); list(listPane("mine", { sel: "c1", items, triaging: "c1" })); detail(detailPane(items[0], { triage: "pending" })); toasts([["Captured; Claude is triaging it", "ok", "Open"]]); } },
     "triage-corrected": { label: "You changed what triage set: noted", sel: true, covers: ["triage_corrections", "within 48 hours, your own edit"], render: () => page("mine", { sel: "i6", triage: "corrected" }) },
     "triage-failed": { label: "Triage failed", sel: true, render: () => page("mine", { sel: "i6", triage: "failed" }) },
-    filtered: { label: "Filtered: required, #lumen, search", covers: ["stat filter", "tag chip", "search"], render: () => page("open", { priority: "required", tag: "lumen", q: "rc" }) },
+    filtered: { label: "Filtered: required, #lumen, search", covers: ["stat filter", "tag chip", "search"], render: () => page("open", { priority: "required", tag: "lumen", q: "tests" }) },
     "no-match": { label: "Filter matches nothing", render: () => page("mine", { q: "kubernetes" }) },
     claude: { label: "Claude's items", render: () => page("claude", { kb: "i7" }) },
     waiting: { label: "Waiting on someone", render: () => page("waiting", {}) },
@@ -104,10 +104,10 @@ view("items", {
     blocked: { label: "Mark blocked (b)", sel: true, covers: ["blocked_on"], render: () => { page("mine", { sel: "i4" }); BLOCKED(); } },
     drop: { label: "Drop (x), reason required", sel: true, render: () => { page("mine", { sel: "i6" }); dialog("Drop this item?", html`<div>Dropping records that you decided not to do it. Say why, for later.</div>${input("", { name: "reason", ph: "Reported upstream already, not worth it, …" })}`, dialogActions("Drop", { kind: "danger" }), { icon: "x" }); } },
     edit: { label: "Edit (e)", sel: true, covers: ["title", "detail", "how", "prompt", "source link"], render: () => { page("mine", { sel: "i3" }); dialog("Edit item", html`<div class="form one" style="padding:0">
-        <div class="field"><label>Title</label>${input("Re-run the RC check on Java 21 before voting")}</div>
-        <div class="field"><label>Detail</label><textarea class="area sans" rows="4">The run passed on Java 17. The 3.2.0 release notes say Java 21 is now supported for the Java SDK.</textarea></div>
-        <div class="field"><label>How (for a person)</label><textarea class="area sans" rows="3">1. Install Temurin 21\n2. Re-run step 5 with JAVA_HOME set</textarea></div>
-        <div class="field"><label>Prompt (for Claude)</label><textarea class="area sans" rows="3">Re-run the RC verification for lumen 3.2.0rc2 with JAVA_HOME pointing at Temurin 21.</textarea></div>
+        <div class="field"><label>Title</label>${input("Re-run the tests on Python 3.13 before approving")}</div>
+        <div class="field"><label>Detail</label><textarea class="area sans" rows="4">The run passed on Python 3.12. The PR description says Python 3.13 is now supported.</textarea></div>
+        <div class="field"><label>How (for a person)</label><textarea class="area sans" rows="3">1. Install Python 3.13\n2. Re-run the tests with --python 3.13</textarea></div>
+        <div class="field"><label>Prompt (for Claude)</label><textarea class="area sans" rows="3">Re-run PR #412's tests with Python 3.13 using the pr-checks skill.</textarea></div>
         <div class="field"><label>Source link</label>${input("https://lists.example.org/thread/7k2…")}</div></div>`, dialogActions("Save"), { icon: "edit", wide: true }); } },
     delete: { label: "Delete confirmation", sel: true, render: () => { page("mine", { sel: "i6" }); dialog("Delete this item?", html`<div>It is removed for good. To keep a record, drop it instead.</div>`, dialogActions("Delete", { kind: "danger" }), { icon: "alert" }); } },
     reminder: { label: "A case reminder: Done, Too early (w) or Drop", sel: true, covers: ["engine reminder item", "POST /items/:id/too-early"], render: () => page("mine", { sel: "i12" }) },

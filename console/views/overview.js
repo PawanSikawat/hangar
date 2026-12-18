@@ -16,8 +16,8 @@ function spendCard(state = "ok") {
       <div><b class="${tone}">$${spent.toFixed(2)}</b> <span class="muted">of $50.00 · ${pct}%</span><div class="meter"><i style="width:${pct}%;background:${fill}"></i></div><span class="muted">3.2M tokens · 4 calls with unknown cost (Codex reports tokens only) · 2 skipped by a cap</span></div>
     </div>
     ${tbl(["Automation", ["This month", "nw"], ["Its cap", "nw"]], [
-      ["release-vote", "$12.50", "$30.00"],
-      ["lumen-discuss", html`<span class="muted">2.9M tokens · cost unknown</span>`, "—"],
+      ["pr-review", "$12.50", "$30.00"],
+      ["issue-triage", html`<span class="muted">2.9M tokens · cost unknown</span>`, "—"],
       [html`<span class="muted">Hangar itself (triage, descriptions, analyses, Verify safety)</span>`, "$1.30", "—"],
     ])}
     <div class="pad muted">By tool: Claude Code $13.80 · Codex 2.9M tokens. By kind: runs $11.90 · deliveries $0.60 (never capped) · Hangar's own calls $1.30.</div>`,

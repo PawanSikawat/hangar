@@ -1,8 +1,8 @@
 import { view, layout, top, html, head, card, tbl, empty, pill, lnk, btn, alert, dialog, dialogActions, diff, fold } from "../mock.js";
 
 const ACTIONS = [
-  { id: "dev-list-reply", name: "Reply on the dev list", desc: "A reply in the thread through Gmail; Send waits a minute so you can undo.", kind: "agent", cmd: null, delivery: "Claude Code sends it through Gmail with mcp__claude_ai_Gmail__reply, or a draft with mcp__claude_ai_Gmail__create_draft; 60 s to undo", pol: { "release-vote": "approve", "lumen-discuss": "approve" }, contract: ["recipients only dev@lumen.example.org", "links only to github.com, example.org, *.example.org", "at most 4000 characters", "never contains “(binding)”"] },
-  { id: "github-comment", name: "Comment on a GitHub PR", desc: "Posts the body as a PR comment with gh.", kind: "command", cmd: "gh pr comment {target} --body {body}", pol: { "release-vote": "never", "lumen-discuss": "approve" }, contract: ["only for lumen-discuss", "no links"] },
+  { id: "list-reply", name: "Reply on the dev list", desc: "A reply in the thread through Gmail; Send waits a minute so you can undo.", kind: "agent", cmd: null, delivery: "Claude Code sends it through Gmail with mcp__claude_ai_Gmail__reply, or a draft with mcp__claude_ai_Gmail__create_draft; 60 s to undo", pol: { "pr-review": "approve", "issue-triage": "approve" }, contract: ["recipients only dev@lists.example.org", "links only to github.com, example.org, *.example.org", "at most 4000 characters", "never contains “(merging)”"] },
+  { id: "github-comment", name: "Comment on a GitHub PR", desc: "Posts the body as a PR comment with gh.", kind: "command", cmd: "gh pr comment {target} --body {body}", pol: { "pr-review": "never", "issue-triage": "approve" }, contract: ["only for issue-triage", "no links"] },
   { id: "reply-by-hand", name: "Reply by hand", desc: "Anything you carry out yourself.", kind: "manual", cmd: null, pol: { "example-script": "approve" } },
 ];
 
@@ -10,7 +10,7 @@ function historyCard() {
   const rows = [
     [pill("you"), html`<b>Team note</b>: contract rule <b>links only to github.com</b> added<div class="sub2">6d ago · from ${lnk("a suggestion", "#")}</div>`, "6 drafts since, 1 refused by it"],
     [pill("you"), html`<b>Team note</b>: Hangar stops suggesting contract rules<div class="sub2">2d ago · analyse: skip · from ${lnk("its offer", "#")}</div>`, html`<span class="muted">not measured</span>`],
-    [pill("you"), html`<b>Reply on the dev list</b>: tags set<div class="sub2">3w ago · #lumen, #team</div>`, html`<span class="muted">not measured</span>`],
+    [pill("you"), html`<b>Reply on the dev list</b>: tags set<div class="sub2">3w ago · #lumen, #oss</div>`, html`<span class="muted">not measured</span>`],
   ];
   return fold("History", "changes made through Hangar to actions.yaml", html`${tbl(["By", "Change", "Since"], rows)}<div class="pad muted">Edits you make in an editor are not recorded here.</div>`, true);
 }

@@ -5,22 +5,22 @@ import { tagBar, tagLine, withTags } from "../tags.js";
 const LEDE = "Deep, changing context an automation can consult: a codebase, a project's principles, notes. Sources are read-only to agents, unless an automation grants the folder write itself. Git sources can refresh on a schedule.";
 const SOURCES = {
   "lumen-repo": [["git", "~/lumen", true]],
-  "rc-history": [["folder", "~/rc-checks", true], ["file", "~/rc-checks/NOTES.md", true]],
-  "lumen-dev-list": [["url", "https://lists.example.org/list.html?dev@lumen.example.org", null]],
+  "review-history": [["folder", "~/pr-checks", true], ["file", "~/pr-checks/NOTES.md", true]],
+  "lumen-list": [["url", "https://lists.example.org/archive?dev@lists.example.org", null]],
   "release-docs": [["gdoc", "Google Doc demo-release-process · via gdrive", null], ["gdrive", "Drive folder demo-runbooks · via gdrive", null]],
   "team-wiki": [["confluence", "page 5767522 on example.atlassian.net · via atlassian", null], ["confluence", "page 5767501 and the pages under it on example.atlassian.net · via atlassian", null]],
 };
 
 /** #15: the pack's index: documents and sections, refreshed incrementally, with history. */
 const CHANGES = [
-  ["changed", "docs/lumen/administration-and-deployment/scheduler.rst#Fine-tuning your Scheduler performance", "42"],
+  ["changed", "docs/scheduler.md#Fine-tuning your Scheduler performance", "42"],
   ["changed", "lumen-core/src/lumen/jobs/scheduler_job_runner.py", "42"],
-  ["added", "docs/lumen/howto/dynamic-dag-generation.rst#Registering dynamic DAGs", "42"],
-  ["removed", "docs/lumen/core-concepts/subdags.rst", "42"],
+  ["added", "docs/howto/dynamic-jobs.md#Registering jobs at runtime", "42"],
+  ["removed", "docs/plugins/legacy.md", "42"],
 ];
 function indexCard({ skipped = false, indexing = false, refused = false } = {}) {
   if (refused) {
-    return card({ icon: "layers", title: "Index", aside: "not indexed", body: html`<div class="pad">${alert("Hangar does not index this pack.", html`<span class="mono">rc-checker</span> may write <span class="mono">~/rc-checks</span>, so a run could plant what Hangar's own reader would then serve. Runs still read it through their folder grant. Drop that write grant to index it.`, "warn")}</div>` });
+    return card({ icon: "layers", title: "Index", aside: "not indexed", body: html`<div class="pad">${alert("Hangar does not index this pack.", html`<span class="mono">rc-checker</span> may write <span class="mono">~/pr-checks</span>, so a run could plant what Hangar's own reader would then serve. Runs still read it through their folder grant. Drop that write grant to index it.`, "warn")}</div>` });
   }
   return card({ icon: "layers", title: "Index", aside: indexing ? "indexing…" : "indexed 2026-12-15 08:01 · generation 42 (60ace4c)",
     right: btn(indexing ? "Indexing…" : "Reindex", { icon: "refresh", cls: "sm", disabled: indexing }),
@@ -52,8 +52,8 @@ function changesCard() {
 }
 function searchCard(q = "", { none = false } = {}) {
   const hits = none ? [] : [
-    ["docs/…/scheduler.rst#Fine-tuning your Scheduler performance", "Fine-tuning your Scheduler performance", "… <b>max_tis_per_query</b> controls how many task instances the scheduler examines in one loop …"],
-    ["lumen-core/src/lumen/config_templates/config.yml#scheduler/max_tis_per_query", "max_tis_per_query", "… The batch size of queries in the scheduling main loop. If this is too high …"],
+    ["docs/…/scheduler.rst#Fine-tuning your Scheduler performance", "Fine-tuning your Scheduler performance", "… <b>max_batch_size</b> controls how many jobs the scheduler examines in one loop …"],
+    ["lumen-core/src/lumen/config_templates/config.yml#scheduler/max_batch_size", "max_batch_size", "… The batch size of queries in the scheduling main loop. If this is too high …"],
   ];
   return card({ icon: "search", title: "Search this pack", body: html`<div class="pad">${input(q, { ph: "Words to find, as a run would look them up", icon: "search", type: "search" })}</div>
     ${q ? (hits.length ? tbl(["Section", "Where"], hits.map(([key, title, snip]) => [html`${lnk(title, "#")}<div class="sub2">${snip.replace(/<\/?b>/g, "")}</div>`, html`<span class="mono muted">${key}</span>`])) : html`<div class="empty-line">Nothing matches “${q}”.</div>`) : ""}` });
@@ -63,7 +63,7 @@ function entitiesCard(q = "", mode = "found") {
   const key = (k) => html`<span class="mono muted">${k}</span>`;
   const defs = [[html`${lnk("class SchedulerJob(BaseJob)", "#")}<div class="sub2">${key("lumen-core/src/lumen/jobs/scheduler_job.py#class SchedulerJob(BaseJob)")}</div>`, "Python"]];
   const mentions = [
-    [html`${lnk("Fine-tuning your Scheduler performance", "#")}<div class="sub2">… the <code>SchedulerJob</code> loop examines at most max_tis_per_query task instances …</div>`, key("docs/…/scheduler.rst")],
+    [html`${lnk("Fine-tuning your Scheduler performance", "#")}<div class="sub2">… the <code>SchedulerJob</code> loop examines at most max_batch_size jobs …</div>`, key("docs/scheduler.md")],
     [html`${lnk("def _run_scheduler_loop(self)", "#")}<div class="sub2">… SchedulerJob._critical_section_enqueue_task_instances …</div>`, key("…/scheduler_job.py")],
     [html`${lnk("Upgrading to Lumen 3", "#")}<div class="sub2">… <code>SchedulerJob</code> is now a job runner …</div>`, key("docs/upgrading.md")],
   ];
@@ -82,7 +82,7 @@ function linksCard(mode = "links") {
   const key = (k) => html`<span class="mono muted">${k}</span>`;
   const to = [
     [html`${lnk("Configuration reference: scheduler", "#")}<div class="sub2">${key("docs/configurations-ref.md#scheduler")}</div>`, ""],
-    [html`${lnk("DAG file processing", "#")}<div class="sub2">${key("docs/dagfile-processing.md")}</div>`, ""],
+    [html`${lnk("Job file processing", "#")}<div class="sub2">${key("docs/job-file-processing.md")}</div>`, ""],
     [html`<span class="muted">docs/howto/tuning.md</span>`, pill("missing", "warn")],
   ];
   const from = [
@@ -99,9 +99,9 @@ function linksCard(mode = "links") {
 }
 
 function nodeView({ derived = false, links = "" } = {}) {
-  return html`${derived ? card({ icon: "sparkle", title: "summary", aside: "derived at generation 42 · current", body: html`<div class="pad md"><p>Tuning the scheduler: <code>max_tis_per_query</code> sets how many task instances one loop examines; raising it helps large deployments at the cost of longer queries. <code>parsing_processes</code> sets parallel DAG parsing. Several schedulers can run for high availability.</p></div>`, note: "Written by the default AI tool from this document; runs read it as outside data, trust low." }) : ""}
-    ${card({ icon: "book", title: "Fine-tuning your Scheduler performance", aside: html`<span class="mono">docs/lumen/administration-and-deployment/scheduler.rst</span>`,
-      body: html`<div class="pad md"><p>What impacts scheduler's performance: the number of DAG files, their complexity, the scheduler's configuration …</p><p><code>max_tis_per_query</code> controls how many task instances the scheduler examines in one loop. Raising it can …</p></div>`,
+  return html`${derived ? card({ icon: "sparkle", title: "summary", aside: "derived at generation 42 · current", body: html`<div class="pad md"><p>Tuning the scheduler: <code>max_batch_size</code> sets how many jobs one loop examines; raising it helps large deployments at the cost of longer queries. <code>worker_threads</code> sets parallel job parsing. Several schedulers can run for high availability.</p></div>`, note: "Written by the default AI tool from this document; runs read it as outside data, trust low." }) : ""}
+    ${card({ icon: "book", title: "Fine-tuning your Scheduler performance", aside: html`<span class="mono">docs/scheduler.md</span>`,
+      body: html`<div class="pad md"><p>What impacts scheduler's performance: the number of job files, their complexity, the scheduler's configuration …</p><p><code>max_batch_size</code> controls how many jobs the scheduler examines in one loop. Raising it can …</p></div>`,
       note: "As indexed at generation 42. Runs get it fenced as data from the pack, whatever its trust." })}
     ${card({ icon: "clock", title: "History", tag: 3, body: tbl(["Generation", "When", "Change"], [[html`42 <span class="mono muted">60ace4c</span> ${pill("current", "ok")}`, "2026-12-15 08:01", "changed"], [html`39 <span class="mono muted">4f77a10</span>`, "2026-12-13 08:00", "changed"], [html`31 <span class="mono muted">2c0d9e1</span>`, "2026-12-02 08:00", "added"]]) })}
     ${links ? linksCard(links) : ""}`;
@@ -174,7 +174,7 @@ function page(sel, opts = {}) {
   const sources = SOURCES[k.id].map(([kind, where, ok], i) => [kind, html`<span class="mono">${where}</span>`, missing && i === 0 ? html`<span class="bad">missing</span>` : ok == null ? "—" : html`<span class="ok">yes</span>`]);
   detail(html`
     ${dhead(html`${pill(k.stale ? "stale" : "fresh", k.stale ? "warn" : "ok")}${tag(`trust ${k.trust}`)}`, btn("Refresh now", { icon: "refresh" }), { href: "#", label: "Knowledge" })}
-    ${head(k.name, [`fresh as of ${k.stale ? "2026-12-12 09:00" : "2026-12-15 08:00"}`, k.id === "lumen-repo" ? html`refreshes on <span class="mono">0 */6 * * *</span>` : k.id === "lumen-dev-list" ? html`refreshes on <span class="mono">0 8 * * *</span>` : k.id === "release-docs" || k.id === "team-wiki" ? html`refreshes on <span class="mono">0 9 * * *</span>` : "no refresh schedule", "stale after 48 h"], k.id === "lumen-repo" ? "The example/lumen checkout: code, docs and ADRs. Pulled is off; I keep it current myself." : "")}
+    ${head(k.name, [`fresh as of ${k.stale ? "2026-12-12 09:00" : "2026-12-15 08:00"}`, k.id === "lumen-repo" ? html`refreshes on <span class="mono">0 */6 * * *</span>` : k.id === "lumen-list" ? html`refreshes on <span class="mono">0 8 * * *</span>` : k.id === "release-docs" || k.id === "team-wiki" ? html`refreshes on <span class="mono">0 9 * * *</span>` : "no refresh schedule", "stale after 48 h"], k.id === "lumen-repo" ? "The example/lumen checkout: code, docs and ADRs. Pulled is off; I keep it current myself." : "")}
     ${tagLine(k.tags || [], { editing: tagEdit, file: `knowledge/${k.id}/knowledge.yaml` })}
     ${k.error ? alert("The last refresh failed.", k.error, "warn") : ""}
     ${missing ? alert("A source is missing.", "Automations that link this pack fail their health check until it is back.", "bad") : ""}
@@ -191,14 +191,14 @@ view("knowledge", {
   states: {
     index: { label: "Index", covers: ["GET /knowledge", "freshness rings"], render: () => page("") },
     fresh: { label: "Fresh pack", sel: true, covers: ["sources", "used by", "Refresh now"], render: () => page("lumen-repo") },
-    stale: { label: "Stale, refresh failed", sel: true, render: () => page("lumen-dev-list") },
+    stale: { label: "Stale, refresh failed", sel: true, render: () => page("lumen-list") },
     missing: { label: "Source missing", sel: true, render: () => page("lumen-repo", { missing: true }) },
     refreshed: { label: "Refreshed", sel: true, render: () => page("lumen-repo", { refreshed: true }) },
     empty: { label: "Empty", render: () => page("", { packs: [] }) },
     "tag-filter": { label: "Filtered by #lumen", covers: ["tag strip"], render: () => page("lumen-repo", { tags: ["lumen"] }) },
     versions: { label: "Versions read by runs", sel: true, covers: ["knowledge version ids", "last 7 kept"], render: () => page("lumen-repo", { versions: true }) },
     "pack-index": { label: "Index: documents, sections, what changed", sel: true, tall: true, covers: ["GET /knowledge/:id/index", "changed at the last refresh", "Reindex"], render: () => page("lumen-repo") },
-    "pack-search": { label: "Searching the pack, as a run would", sel: true, tall: true, covers: ["GET /knowledge/:id/search?q=", "FTS5 ranked"], render: () => page("lumen-repo", { search: "max_tis_per_query" }) },
+    "pack-search": { label: "Searching the pack, as a run would", sel: true, tall: true, covers: ["GET /knowledge/:id/search?q=", "FTS5 ranked"], render: () => page("lumen-repo", { search: "max_batch_size" }) },
     "pack-entity": { label: "An entity: where it is declared and mentioned", sel: true, tall: true, covers: ["GET /knowledge/:id/entity?name=", "definitions and mentions, each fenced per node"], render: () => page("lumen-repo", { entity: "SchedulerJob" }) },
     "pack-entity-cut": { label: "A common name: mentions cut at the search cap", sel: true, tall: true, covers: ["at least N", "2,000 hits read"], render: () => page("lumen-repo", { entity: "SchedulerJob", entityMode: "cut" }) },
     "pack-entity-none": { label: "No entity by that name", sel: true, tall: true, render: () => page("lumen-repo", { entity: "kubernetes_pod", entityMode: "none" }) },
@@ -229,6 +229,6 @@ view("knowledge", {
     "pack-confluence-gone": { label: "A page that is gone or no longer shared is removed", sel: true, tall: true, covers: ["confidentiality over keeping a copy"], render: () => page("team-wiki", { confluence: "gone" }) },
     "pack-remote-failed": { label: "A fetch that failed keeps the last index", sel: true, tall: true, covers: ["curl error named", "the last index kept"], render: () => page("lumen-repo", { remote: "failed" }) },
     "pack-indexing": { label: "Indexing", sel: true, covers: ["one job per pack"], render: () => page("lumen-repo", { indexing: true }) },
-    "tag-add": { label: "Tagging a pack", sel: true, covers: ["knowledge.yaml tags", "PUT /knowledge/:id/tags"], render: () => page("rc-history", { tagEdit: "" }) },
+    "tag-add": { label: "Tagging a pack", sel: true, covers: ["knowledge.yaml tags", "PUT /knowledge/:id/tags"], render: () => page("review-history", { tagEdit: "" }) },
   },
 });

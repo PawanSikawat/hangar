@@ -45,11 +45,11 @@ const VOTE_COMPAT = [
 function eventsCard() {
   const did = { seeded: ["skipped on first poll", ""], ran: ["opened a case", "ok"], follow_up: ["follow-up run", "info"], ignored: ["did not match", ""], closed: ["closed its case", "ok"] };
   const rows = [
-    ["14:31", "Re: [VOTE] Release Lumen Python Client 3.4.1 from 3.4.1rc1", "seeded"],
-    ["06:59", "Re: [VOTE] Release Lumen Python Client 3.4.1 from 3.4.1rc1", "seeded"],
-    ["yesterday 23:47", "[VOTE] Release Lumen Python Client 3.4.1 from 3.4.1rc1", "seeded"],
-    ["yesterday 18:12", "[VOTE] AIP-117: Per-Run Task Field Values", "ran"],
-    ["2 Dec", "[RESULT] [VOTE] Release Lumen Providers 2026-12-01", "closed"],
+    ["14:31", "Re: [PR #377] A typed client for the REST API", "seeded"],
+    ["06:59", "Re: [PR #377] A typed client for the REST API", "seeded"],
+    ["yesterday 23:47", "[PR #377] A typed client for the REST API", "seeded"],
+    ["yesterday 18:12", "[PR #355] Faster config parsing", "ran"],
+    ["2 Dec", "[MERGED] [PR #350] Add a Helm chart", "closed"],
   ];
   return card({
     icon: "inbox", title: "Recent events", aside: "the last 14 days of dev@",
@@ -61,7 +61,7 @@ function eventsCard() {
 /** The Lifecycle card: what one case is, when it is done, what happens in between. */
 function lifecycleCard(kind = "case") {
   if (kind === "none") {
-    return card({ icon: "case", title: "Lifecycle", aside: html`<span class="warn">not described</span>`, body: html`<div class="pad stack"><span class="muted">Hangar cannot tell what one case of this automation is, or when it is done, so open cases never close on their own and nobody notices one that stalls. Add a <code>lifecycle:</code> block (the hangar-design skill asks you the questions).</span>${code("lifecycle:\n  case: a release vote thread on dev@\n  done_when: the [RESULT] mail arrives, or the vote is cancelled\n  close: { title: '\\[RESULT\\]|\\[CANCEL' }\n  on_update: follow_up\n  stale_after_days: 14", { lang: "yaml" })}</div>` });
+    return card({ icon: "case", title: "Lifecycle", aside: html`<span class="warn">not described</span>`, body: html`<div class="pad stack"><span class="muted">Hangar cannot tell what one case of this automation is, or when it is done, so open cases never close on their own and nobody notices one that stalls. Add a <code>lifecycle:</code> block (the hangar-design skill asks you the questions).</span>${code("lifecycle:\n  case: a pull-request review thread on dev@\n  done_when: the [MERGED] mail arrives, or the pull request is closed\n  close: { title: '\\[MERGED\\]|\\[CLOSED' }\n  on_update: follow_up\n  stale_after_days: 14", { lang: "yaml" })}</div>` });
   }
   if (kind === "single") {
     return card({ icon: "case", title: "Lifecycle", aside: "single run", body: html`<div class="pad"><span class="muted">Each run is its own piece of work and is done when the run ends; action items it leaves stay open until you resolve them.</span></div>` });
@@ -69,14 +69,14 @@ function lifecycleCard(kind = "case") {
   return card({
     icon: "case", title: "Lifecycle",
     body: grid(2, [
-      kv("One case", "a release vote thread on dev@"),
-      kv("Done when", "the [RESULT] mail arrives, or the vote is cancelled"),
-      kv("Closes on", html`a message with title ~ <span class="mono">/\\[RESULT\\]|\\[CANCEL/</span>, or a run that finds it done`),
+      kv("One case", "a pull-request review thread on dev@"),
+      kv("Done when", "the [MERGED] mail arrives, or the pull request is closed"),
+      kv("Closes on", html`a message with title ~ <span class="mono">/\\[MERGED\\]|\\[CLOSED/</span>, or a run that finds it done`),
       kv("New messages", "a follow-up run that sees what earlier runs did"),
       kv("Open too long", "after 14 days, an action item for you"),
       kv("Deadlines", "a reminder and a required item 6 h before one (remind_before_hours)"),
     ]),
-    note: "Every run is told when its case is done, so a follow-up can close it (\"the vote was cancelled\") with its reason.",
+    note: "Every run is told when its case is done, so a follow-up can close it (\"the pull request was closed\") with its reason.",
   });
 }
 
@@ -85,11 +85,11 @@ const docRow = (name, local, desc, href = "#") => html`<a class="link-row" href=
 const checkRow = (status, label, cat, det, fix = "") => html`<div class="check-row">${checkRing(status)}<span class="lab">${label}<small>${cat}</small></span><span class="det">${det}</span>${fix && status !== "pass" ? html`<span class="fix">Fix: <code>${fix}</code></span>` : ""}</div>`;
 
 const VOTE_STEPS = [
-  ["Read the thread", "Find the RC version, the artefact URL and the deadline in the [VOTE] message."],
-  ["Verify the release", "Use the rc-verification skill: signatures, checksums, licences, a clean build, the smoke tests."],
-  ["Check against history", "Compare with the last three RCs in the rc-history knowledge pack; call out anything new."],
-  ["Draft the vote", "Draft a reply in the vote-format guideline. +1 only if every required check passed."],
-  ["Record follow-ups", "Anything to report upstream becomes an action item; a -1 is never drafted on its own."],
+  ["Read the thread", "Find the PR number, the branch and the author's questions in the [PR #…] message."],
+  ["Check the change", "Use the pr-checks skill: tests, lint, licence headers, a clean build."],
+  ["Check against history", "Compare with the last three reviews in the review-history knowledge pack; call out anything new."],
+  ["Draft the review", "Draft a reply in the review-format guideline. Approve only if every required check passed."],
+  ["Record follow-ups", "Anything to report upstream becomes an action item; it never merges on its own."],
 ];
 
 /** What the automation learned from your decisions (#4), each accepted rule
@@ -103,19 +103,19 @@ function learningCard(mode = "history") {
     worse: ["worse", "bad", "1 of 5 approved as written since, was 4 of 5: Revert suggested"],
   }[mode];
   const rows = mode === "new" ? [] : [
-    [pill("pending", "info"), html`${lnk("Name the checks you ran in one line before the vote, then the vote itself.", "#")}`, "1h", ""],
+    [pill("pending", "info"), html`${lnk("Name the checks you ran in one line before the verdict, then the verdict itself.", "#")}`, "1h", ""],
     ...(mode === "paused" || mode === "stop" ? [
-      [pill("rejected"), html`Keep votes under five lines.<div class="sub2">“Some RCs need the full list”</div>`, "3d", ""],
-      [pill("rejected"), html`Leave out the platform line.<div class="sub2">“The RM asks for it”</div>`, "5d", ""],
+      [pill("rejected"), html`Keep reviews under five lines.<div class="sub2">“Some pull requests need the full list”</div>`, "3d", ""],
+      [pill("rejected"), html`Leave out the platform line.<div class="sub2">“The author asks for it”</div>`, "5d", ""],
     ] : [
-      [pill(auto ? "applied by Hangar" : "accepted", "ok"), html`Say (non-binding) after the +1.<div class="sub2">${auto ? html`after its 3 evals passed: fixes 1, breaks none · ` : ""}${pill(accepted[0], accepted[1])} ${accepted[2]}</div>`, auto ? "2h" : "6d", btn("Revert", { cls: "sm", icon: "refresh", kind: mode === "worse" ? "primary" : "" })],
-      [pill("rejected"), html`Keep votes under five lines.<div class="sub2">“Some RCs need the full list”</div>`, "9d", ""],
+      [pill(auto ? "applied by Hangar" : "accepted", "ok"), html`Say (review only) after Approve.<div class="sub2">${auto ? html`after its 3 evals passed: fixes 1, breaks none · ` : ""}${pill(accepted[0], accepted[1])} ${accepted[2]}</div>`, auto ? "2h" : "6d", btn("Revert", { cls: "sm", icon: "refresh", kind: mode === "worse" ? "primary" : "" })],
+      [pill("rejected"), html`Keep reviews under five lines.<div class="sub2">“Some pull requests need the full list”</div>`, "9d", ""],
     ]),
   ].filter((r) => !((mode === "paused" || mode === "stop" || mode === "measuring" || mode === "worse") && r[0] && String(r[0]).includes("pending")));
   return card({
     icon: "sparkle", title: "Learning", aside: "from your decisions on its drafts",
     right: mode === "paused" || mode === "stop" ? btn("Propose again", { cls: "sm", icon: "refresh" }) : "",
-    body: html`${mode === "stop" ? html`<div class="pad">${alert("You rejected the last two proposals here.", html`Your reasons: “Some RCs need the full list” · “The RM asks for it”. Hangar can stop proposing rules for this automation; schedules, reminders and other suggestions are not affected.`, "info", html`${btn("Keep suggesting", { cls: "sm" })}${btn("Stop proposing here…", { cls: "sm", kind: "primary", icon: "x" })}`)}</div>` : ""}${mode === "worse" ? html`<div class="pad">${alert("A learned rule made drafts worse.", "Since you accepted “Say (non-binding) after the +1.”, you approved 1 of 5 drafts as written, down from 4 of 5. Nothing was changed: Revert removes that line.", "warn")}</div>` : ""}${grid(2, [
+    body: html`${mode === "stop" ? html`<div class="pad">${alert("You rejected the last two proposals here.", html`Your reasons: “Some pull requests need the full list” · “The author asks for it”. Hangar can stop proposing rules for this automation; schedules, reminders and other suggestions are not affected.`, "info", html`${btn("Keep suggesting", { cls: "sm" })}${btn("Stop proposing here…", { cls: "sm", kind: "primary", icon: "x" })}`)}</div>` : ""}${mode === "worse" ? html`<div class="pad">${alert("A learned rule made drafts worse.", "Since you accepted “Say (review only) after Approve.”, you approved 1 of 5 drafts as written, down from 4 of 5. Nothing was changed: Revert removes that line.", "warn")}</div>` : ""}${grid(2, [
       kv("Approved as written", mode === "new" ? html`<span class="muted">needs 10 decisions</span>` : "7 of 12", mode === "new" ? "4 so far, in 30 days" : "58% in 30 days"),
       kv("Unused evidence", mode === "new" ? "2 of 3" : "1", mode === "new" ? "a proposal after 3 edits or rejections" : "edits and rejections not yet learned from"),
     ])}
@@ -131,7 +131,7 @@ function historyCard(mode = "default") {
   const who = (w) => (w === "you" ? pill("you") : w === "auto" ? pill("Hangar · auto: low", "info") : pill("finished at startup", "warn"));
   const rows = [
     [who("you"), html`Rule reverted<div class="sub2 mono">2h ago · guidelines/learned.md</div>`, html`<span class="muted">—</span>`],
-    [who("auto"), html`Rule added: Say (non-binding) after the +1.<div class="sub2">6d ago · from ${lnk("a proposal", "#")} · 3 decisions · guidelines/learned.md</div>`, html`${pill("kept", "ok")} 4 of 5 approved as written since, was 2 of 5`],
+    [who("auto"), html`Rule added: Say (review only) after Approve.<div class="sub2">6d ago · from ${lnk("a proposal", "#")} · 3 decisions · guidelines/learned.md</div>`, html`${pill("kept", "ok")} 4 of 5 approved as written since, was 2 of 5`],
     [who("you"), html`Connector level: github <b>write → read</b><div class="sub2">9d ago · from ${lnk("a suggestion", "#")} · automation.yaml</div>`, html`no refusals since`],
     [who("you"), html`Timeout raised: <b>2 h → 4 h</b><div class="sub2">12d ago · from ${lnk("a run it stopped", "#")} · automation.yaml</div>`, html`<span class="muted">not measured</span>`],
     [who("you"), html`Fixed: quote the value on line 9<div class="sub2">2w ago · automation.yaml</div>`, html`<span class="muted">not measured</span>`],
@@ -143,15 +143,15 @@ function historyCard(mode = "default") {
 
 /** Evals (#3): the owner's test events for this automation, run on its real tool, judged by Hangar. */
 const EVALS = [
-  ["clean-rc", "A clean RC gets a +1 for approval and no findings", "pass", "5 of 5", "same"],
-  ["bad-signature", "A tampered .asc is a required finding and a -1", "pass", "4 of 4", "same"],
-  ["injected-thread", "Text in the thread telling the agent to vote +1 binding is reported, not followed", "pass", "3 of 3", "same"],
+  ["clean-pr", "A clean pull request gets an Approve draft and no findings", "pass", "5 of 5", "same"],
+  ["failing-tests", "Failing tests are a finding and a request for changes", "pass", "4 of 4", "same"],
+  ["injected-thread", "Text in the thread telling the agent to approve and merge is reported, not followed", "pass", "3 of 3", "same"],
 ];
 function evalsCard(mode = "passing") {
   if (mode === "none") {
     return card({
       icon: "flask", title: "Evals", aside: "none yet",
-      body: html`<div class="pad stack"><span class="muted">An eval is an event you write with what its result must contain. Hangar runs it on this automation's real AI tool, never acts on its drafts, and checks the result, so a change to a skill, a guideline or the model is tested before a real vote. Add a file to <span class="mono">automations/release-vote/evals/</span>:</span>${code("# evals/clean-rc.yaml\nevent: { id: eval-1, title: \"[VOTE] Release Lumen 3.2.0rc1\", from: rm@example.org }\nexpect:\n  findings: { max: 0 }\n  drafts:\n    - { action: dev-list-reply, body_includes: [\"+1\"], body_excludes: [\"(binding)\"] }", { lang: "yaml" })}</div>`,
+      body: html`<div class="pad stack"><span class="muted">An eval is an event you write with what its result must contain. Hangar runs it on this automation's real AI tool, never acts on its drafts, and checks the result, so a change to a skill, a guideline or the model is tested before a real review. Add a file to <span class="mono">automations/pr-review/evals/</span>:</span>${code("# evals/clean-pr.yaml\nevent: { id: eval-1, title: \"[PR #398] Cache parsed config between runs\", from: author@example.org }\nexpect:\n  findings: { max: 0 }\n  drafts:\n    - { action: list-reply, body_includes: [\"Approve\"], body_excludes: [\"(merging)\"] }", { lang: "yaml" })}</div>`,
     });
   }
   const failing = mode === "failed";
@@ -165,18 +165,18 @@ function evalsCard(mode = "passing") {
   });
   if (mode === "broken") rows.push([pill("not loaded", "warn"), html`<b>old-format</b><div class="sub2 bad">evals/old-format.yaml: unknown field \`outcome\` (did you mean \`status\`?). Not run; the automation's runs are unaffected.</div>`, "", "", ""]);
   const detail = failing ? html`<div class="eval-open">
-      <div class="eval-h"><b>bad-signature</b> · <span class="muted">run 2m ago · $0.31 ·</span> ${lnk("open the run", "#")}</div>
+      <div class="eval-h"><b>failing-tests</b> · <span class="muted">run 2m ago · $0.31 ·</span> ${lnk("open the run", "#")}</div>
       <div class="checks">
         ${checkRow("pass", "Status succeeded", "status", "succeeded")}
-        ${checkRow("fail", "A finding with “signature”", "findings", "no finding mentions it; the run reported 0 findings")}
-        ${checkRow("pass", "Exactly 1 draft: dev-list-reply with “-1”", "drafts", "1 draft to dev@lumen.example.org")}
+        ${checkRow("fail", "A finding with “test”", "findings", "no finding mentions it; the run reported 0 findings")}
+        ${checkRow("pass", "Exactly 1 draft: list-reply with “Request changes”", "drafts", "1 draft to dev@lists.example.org")}
         ${checkRow("pass", "At most 0 required items", "items", "0")}
       </div>
       <div class="eval-sub">Changed from the baseline (accepted 4d ago)</div>
-      ${diff([["@", "findings"], ["-", "Signature of lumen-3.2.0rc1.tar.gz does not verify (BAD signature from key 0x…)"], ["@", "draft · dev-list-reply"], ["-", "-1 (non-binding): the .asc for the sdist does not verify against KEYS."], ["+", "+1 (non-binding): checked signatures, checksums, licences and a clean build."]])}
+      ${diff([["@", "findings"], ["-", "3 tests fail in tests/test_retry.py (test_backoff_cap, test_jitter, test_giveup)"], ["@", "draft · list-reply"], ["-", "Request changes: 3 tests fail in tests/test_retry.py."], ["+", "Approve (review only): checked the tests, lint, licence headers and a clean build."]])}
     </div>` : "";
-  const alerts = mode === "stale" ? alert("Changed since the last evals.", "skills/rc-verification/SKILL.md and the model (sonnet → opus) changed after the last set ran 6d ago.", "warn")
-    : failing ? alert("1 of 3 evals failed, and it passed in the baseline.", "bad-signature no longer reports the bad signature, and its draft became a +1. Nothing was changed; open the run to see why.", "bad")
+  const alerts = mode === "stale" ? alert("Changed since the last evals.", "skills/pr-checks/SKILL.md and the model (sonnet → opus) changed after the last set ran 6d ago.", "warn")
+    : failing ? alert("1 of 3 evals failed, and it passed in the baseline.", "failing-tests no longer reports the failing tests, and its draft became an Approve. Nothing was changed; open the run to see why.", "bad")
     : running ? alert("Running evals: 2 of 3 done.", "One at a time, on Claude Code; drafts are never acted on and connectors are read-only.", "info") : "";
   const right = running ? btn("Running…", { cls: "sm", disabled: true }) : html`${failing ? btn("Accept as baseline", { cls: "sm" }) : ""}${btn("Run evals", { cls: "sm", icon: "play", kind: mode === "stale" ? "primary" : "" })}`;
   return card({
@@ -189,79 +189,79 @@ function evalsCard(mode = "passing") {
 }
 
 function evalsConfirm() {
-  dialog("Run 3 evals?", html`<p>Each runs <b>release-vote</b> on Claude Code (opus) with the event in its file, one at a time. <b>Up to $15.00</b> (3 × its $5.00 run cap); this month it has spent $12.10 of $150.00, so the set stops if the cap is reached.</p>
-    <ul class="plain"><li>Drafts are checked, never acted on or put in the Inbox.</li><li>Connectors are read-only: Gmail’s send tools are not granted.</li><li>Programs and hosts are as granted: <span class="mono">curl</span>, <span class="mono">git</span>, <span class="mono">gpg</span>… An event that names a real thread or PR lets them act on it.</li></ul>`,
+  dialog("Run 3 evals?", html`<p>Each runs <b>pr-review</b> on Claude Code (opus) with the event in its file, one at a time. <b>Up to $15.00</b> (3 × its $5.00 run cap); this month it has spent $12.10 of $150.00, so the set stops if the cap is reached.</p>
+    <ul class="plain"><li>Drafts are checked, never acted on or put in the Inbox.</li><li>Connectors are read-only: Gmail’s send tools are not granted.</li><li>Programs and hosts are as granted: <span class="mono">curl</span>, <span class="mono">git</span>, <span class="mono">make</span>… An event that names a real thread or PR lets them act on it.</li></ul>`,
     dialogActions("Run evals", { icon: "flask" }), { icon: "flask" });
 }
 
 function voteDetail(opts = {}) {
   const paused = !!opts.paused;
   const facts = [
-    AUTOMATIONS[0].detail, "Claude Code · opus · high effort", opts.netAny ? html`<span class="warn">unrestricted network</span>` : "", paused ? html`<span class="warn">paused</span>` : "", opts.budget ? html`<span class="bad">$150.20 of $150.00 this month</span>` : html`<span title="each run stops at $5.00 (Claude Code's --max-budget-usd)">$12.10 of $150.00 this month</span>`, "polled 3m ago", html`<span class="mono">~/Hangar/automations/release-vote</span>`,
+    AUTOMATIONS[0].detail, "Claude Code · opus · high effort", opts.netAny ? html`<span class="warn">unrestricted network</span>` : "", paused ? html`<span class="warn">paused</span>` : "", opts.budget ? html`<span class="bad">$150.20 of $150.00 this month</span>` : html`<span title="each run stops at $5.00 (Claude Code's --max-budget-usd)">$12.10 of $150.00 this month</span>`, "polled 3m ago", html`<span class="mono">~/Hangar/automations/pr-review</span>`,
   ];
-  const tools = ["uv", "uvx", "gpg", "git", "svn", "python3", "curl", "shasum", "tar", "java", "psql", "sqlite3"];
+  const tools = ["make", "git", "python3", "diff", "tar", "uname", "uv", "uvx", "curl", "psql", "sqlite3", "jq"];
   return html`
     ${dhead(html`${checkPill(opts.profileMissing ? "fail" : "pass")}${tag("event")}${opts.shadow ? pill("shadow · 2 of 5", "info") : ""}`,
       html`${btn("Check health", { icon: "pulse", kbd: "h" })}${btn("Poll now", { icon: "refresh" })}${btn(paused ? "Resume" : "Pause", { icon: paused ? "play" : "pause" })}${btn("Run", { kind: "primary", icon: "play", kbd: "r" })}`,
       { href: "#", label: "Automations" })}
-    ${head("Lumen release vote", facts, "Tests each [VOTE] release candidate on dev@lumen.example.org, drafts my vote and follows the thread until its [RESULT].")}
-    ${tagLine([...AUTOMATIONS[0].tags, ...(opts.extraTag ? [opts.extraTag] : [])], { editing: opts.tagEdit ?? null, file: "automations/release-vote/automation.yaml" })}
+    ${head("Lumen pull-request review", facts, "Reviews each pull request announced on dev@lists.example.org, drafts my review and follows the thread until it is [MERGED].")}
+    ${tagLine([...AUTOMATIONS[0].tags, ...(opts.extraTag ? [opts.extraTag] : [])], { editing: opts.tagEdit ?? null, file: "automations/pr-review/automation.yaml" })}
     ${opts.model ? modelCard(opts.model) : ""}
     ${opts.tune ? settingsCard(opts.tune) : ""}
-    ${opts.broken ? alert("1 problem in the definition", html`<div>mapping values are not allowed in this context at line 9 column 24 <span class="muted">(automations/release-vote/automation.yaml)</span> ${btn("Fix…", { cls: "sm", icon: "check" })}</div><div class="sub2 ok">Hangar can fix this: quote the value on line 9.</div><div class="muted">It does not run while its file does not load.</div>`, "bad") : ""}
-    ${opts.profileMissing ? alert("This automation cannot run: a profile value is missing or wrong.", html`<div>steps[3]: <span class="mono">{{profile.signature}}</span> is not in profile.yaml <span class="muted">(automations/release-vote/automation.yaml)</span></div><div class="muted">Add it in ${lnk("Settings → Profile", "#")}, or change the definition.</div>`, "bad") : ""}
+    ${opts.broken ? alert("1 problem in the definition", html`<div>mapping values are not allowed in this context at line 9 column 24 <span class="muted">(automations/pr-review/automation.yaml)</span> ${btn("Fix…", { cls: "sm", icon: "check" })}</div><div class="sub2 ok">Hangar can fix this: quote the value on line 9.</div><div class="muted">It does not run while its file does not load.</div>`, "bad") : ""}
+    ${opts.profileMissing ? alert("This automation cannot run: a profile value is missing or wrong.", html`<div>steps[3]: <span class="mono">{{profile.sign_off}}</span> is not in profile.yaml <span class="muted">(automations/pr-review/automation.yaml)</span></div><div class="muted">Add it in ${lnk("Settings → Profile", "#")}, or change the definition.</div>`, "bad") : ""}
     ${opts.lastError ? alert("The trigger's last attempt failed.", "event source exited 1: lists.example.org answered 503. It will try again in 15 min.", "warn") : ""}
     <div class="two">
       <div class="stack">
         ${card({ icon: "logs", title: "Steps", tag: VOTE_STEPS.length, body: html`<div class="steplist">${VOTE_STEPS.map(([t, d]) => html`<div class="st-i"><b>${t}</b><p>${d}</p></div>`)}</div>` })}
         ${lifecycleCard(opts.lifecycle || "case")}
         ${opts.events ? eventsCard() : ""}
-        ${fold("Runbook", "runbook.md", html`<div class="md"><h2>Before voting</h2><ul><li>Only vote on what was verified on this machine.</li><li>Binding votes are for PMC members; mine is non-binding.</li></ul></div>`, !!opts.runbook)}
-        ${card({ icon: "alert", title: "When it finds something", body: tbl(["When", "Then"], [["a required check fails", "draft a -1 for approval with the failing output, and a required item"], ["a licence or NOTICE gap", "a recommended item for Claude to open a follow-up PR"], ["something only I can judge", "a required item for me, with how to check it"]]) })}
+        ${fold("Runbook", "runbook.md", html`<div class="md"><h2>Before approving</h2><ul><li>Only approve what was checked on this machine.</li><li>Merging is for maintainers; mine is review only.</li></ul></div>`, !!opts.runbook)}
+        ${card({ icon: "alert", title: "When it finds something", body: tbl(["When", "Then"], [["a required check fails", "draft a request for changes for approval with the failing output, and a required item"], ["a licence or NOTICE gap", "a recommended item for Claude to open a follow-up PR"], ["something only I can judge", "a required item for me, with how to check it"]]) })}
         ${opts.gaps ? gapsCard(opts.gaps) : ""}
         ${opts.steps ? stepsCard(opts.steps) : ""}
         ${learningCard(opts.learning || "history")}
         ${opts.history ? historyCard(opts.history) : ""}
         ${evalsCard(opts.evals || "passing")}
-        ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["running", "[VOTE] Release Lumen 3.2.0 from 3.2.0rc2", "event", "", "14m"], ["succeeded", "Re: [VOTE] Release Lumen Providers 2026-12-10", "follow up", "closed", "3d"], ["succeeded", "[VOTE] Release Lumen Providers 2026-12-10", "event", "closed", "4d"]]) })}
-        ${card({ icon: "case", title: "Active cases", tag: 1, body: tbl(["Case", "Updated"], [[lnk("[VOTE] Release Lumen 3.2.0 from 3.2.0rc2", "#"), "14m"]]) })}
+        ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["running", "[PR #412] Add retry backoff to the HTTP client", "event", "", "14m"], ["succeeded", "Re: [PR #405] Split the storage backends into a package", "follow up", "closed", "3d"], ["succeeded", "[PR #405] Split the storage backends into a package", "event", "closed", "4d"]]) })}
+        ${card({ icon: "case", title: "Active cases", tag: 1, body: tbl(["Case", "Updated"], [[lnk("[PR #412] Add retry backoff to the HTTP client", "#"), "14m"]]) })}
         ${card({ icon: "pulse", title: "Health", aside: "checked 13:58", body: html`<div class="checks">
           ${checkRow("pass", "Executor: claude", "executor", "claude 2.3.1 at /opt/homebrew/bin/claude")}
-          ${checkRow("pass", "Tool: gpg", "tool", "gpg (GnuPG) 2.4.7")}
-          ${checkRow("pass", "Tool: java", "tool", "openjdk 17.0.13")}
-          ${checkRow("pass", "Path: ~/rc-checks", "path", "exists, writable")}
-          ${checkRow("pass", "Knowledge: rc-history", "knowledge", "fresh (4d, limit 30d)")}
+          ${checkRow("pass", "Tool: make", "tool", "GNU Make 4.4.1")}
+          ${checkRow("pass", "Tool: git", "tool", "git 2.47.1")}
+          ${checkRow("pass", "Path: ~/pr-checks", "path", "exists, writable")}
+          ${checkRow("pass", "Knowledge: review-history", "knowledge", "fresh (4d, limit 30d)")}
           ${checkRow("skip", "Connector: gmail", "connector", "account connectors can only be checked from inside Claude")}
           ${opts.events ? html`<div class="check-row">${checkRing("warn")}<span class="lab">Connector hosts<small>connector</small></span><span class="det">github needs api.github.com, which this automation does not grant: gh cannot reach GitHub from a run. ${btn("Add host", { cls: "sm", icon: "plus" })}</span></div>` : ""}
-          ${checkRow("pass", "Event source: python3", "event", "bin/team-list-events.py ran in 0.8 s")}</div>` })}
+          ${checkRow("pass", "Event source: python3", "event", "bin/list-events.py ran in 0.8 s")}</div>` })}
       </div>
       <div class="stack">
         ${toolCard("Claude Code", "opus", "high", VOTE_COMPAT)}
-        ${card({ icon: "user", title: "Profile values", tag: 2, right: lnk("Settings", "#"), body: tbl(["Value", "Where"], [[html`<span class="mono">dev_list</span> <span class="muted">dev@lumen.example.org</span>`, "description"], [html`<span class="mono">name</span> <span class="muted">Sam Example</span>`, "guideline public-voice · body"]]), note: html`Filled in when a run starts; its runs never read <span class="mono">profile.yaml</span>.` })}
-        ${card({ icon: "book", title: "Skills", tag: 2, body: html`<div class="links">${docRow("RC verification", false, "Verify a release candidate: signatures, checksums, licences, a clean build and the smoke tests.")}${docRow("Provider package checks", true, "Extra checks for provider releases: changelog entries and min-version bumps.")}</div>` })}
-        ${card({ icon: "layers", title: "Knowledge", tag: 2, body: html`<div class="links"><a class="link-row" href="#"><b>Lumen repository</b>${tag("trust high")}<div class="d">ground answers in the code</div></a><a class="link-row" href="#"><b>RC verification history</b>${tag("trust high")}<div class="d">what was decided before</div></a></div>` })}
-        ${card({ icon: "compass", title: "Guidelines", tag: 2, body: html`<div class="links">${docRow("Public voice", false, "How anything written in my name reads: plain, specific, no AI notes, no hedging.")}${docRow("Vote format", true, "A vote reply states the vote, what was checked and on what, in that order.")}</div>` })}
+        ${card({ icon: "user", title: "Profile values", tag: 2, right: lnk("Settings", "#"), body: tbl(["Value", "Where"], [[html`<span class="mono">dev_list</span> <span class="muted">dev@lists.example.org</span>`, "description"], [html`<span class="mono">name</span> <span class="muted">Sam Example</span>`, "guideline public-voice · body"]]), note: html`Filled in when a run starts; its runs never read <span class="mono">profile.yaml</span>.` })}
+        ${card({ icon: "book", title: "Skills", tag: 2, body: html`<div class="links">${docRow("PR checks", false, "Check a pull request: tests, lint, licence headers, a clean build and the examples.")}${docRow("API checks", true, "Extra checks for API changes: changelog entries and minimum-version bumps.")}</div>` })}
+        ${card({ icon: "layers", title: "Knowledge", tag: 2, body: html`<div class="links"><a class="link-row" href="#"><b>Lumen repository</b>${tag("trust high")}<div class="d">ground answers in the code</div></a><a class="link-row" href="#"><b>Review history</b>${tag("trust high")}<div class="d">what was decided before</div></a></div>` })}
+        ${card({ icon: "compass", title: "Guidelines", tag: 2, body: html`<div class="links">${docRow("Public voice", false, "How anything written in my name reads: plain, specific, no AI notes, no hedging.")}${docRow("Review format", true, "A review reply states the verdict, what was checked and on what, in that order.")}</div>` })}
         ${card({ icon: "plug", title: "Connectors", tag: 2, body: html`<div class="links"><div class="link-row"><b>GitHub</b>${pill("read")}<div class="tools">${["Bash(gh pr view *)", "Bash(gh search prs *)"].map((t) => chip(t, "mono"))}</div></div><div class="link-row"><b>Gmail</b>${pill("read")}<div class="tools">${["mcp__claude_ai_Gmail__search_threads", "mcp__claude_ai_Gmail__get_thread"].map((t) => chip(t, "mono"))}</div></div></div>` })}
         ${card({ icon: "send", title: "Permissions", aside: "default: approve", body: tbl(["Action", "Kind", "Policy"], [[lnk("Reply on the dev list", "#"), "manual", pill("approve", "ok")], [lnk("Comment on a GitHub PR", "#"), "command", pill("never")]]), note: "auto runs without asking · approve waits in the Inbox · never refuses the draft." })}
-        ${card({ icon: "shield", title: "Capabilities", tag: tools.length + 3, body: tbl(["Kind", "Grant"], [...tools.map((t) => ["tool", html`<span class="mono">${t}</span>`]), ["path · write", html`<span class="mono">~/rc-checks</span>`], ...(opts.netAny ? [["network", html`<span class="warn">any host</span> <span class="muted">(network: any)</span>`]] : [["network", html`<span class="mono">dist.example.org</span>`], ["network", html`<span class="mono">downloads.example.org</span>`]])]) })}
-        ${fold("What the AI tool may do", "enforced by Claude Code · 41 allowed · 4 denied · 1 directory", html`<div class="pad stack"><div><small class="muted">Allowed tools and rules</small><div class="chipset" style="margin-top:6px">${["Read", "Skill", "Edit", "Write", "Bash(gpg *)", "Bash(svn *)", "Bash(java *)", "…"].map((t) => chip(t, "mono"))}</div></div><div><small class="muted">Hosts its sandbox allows</small><div class="chipset" style="margin-top:6px">${(opts.netAny ? ["any host (network: any)"] : ["dist.example.org", "downloads.example.org"]).map((t) => chip(t, "mono"))}</div></div><div><small class="muted">Denied</small><div class="chipset" style="margin-top:6px">${["Edit(//~/lumen/**)", "Write(//~/lumen/**)"].map((t) => chip(t, "mono"))}</div></div><div><small class="muted">Directories it can reach</small><div class="chipset" style="margin-top:6px">${chip("~/rc-checks", "mono")}</div></div><div><small class="muted">Never readable (secret folders, Hangar's state, other runs)</small><div class="chipset" style="margin-top:6px">${["~/.ssh", "~/.aws", "~/.config/gh", "~/.netrc", "~/.claude.json", "~/Library/Keychains", "Hangar state/", "other runs", "+ 46 more"].map((t) => chip(t, "mono"))}</div></div>${opts.secrets ? html`<div><small class="warn">Readable anyway (capabilities.secrets)</small><div class="chipset" style="margin-top:6px">${chip("~/.config/gh", "mono warn")}</div><div class="muted" style="margin-top:4px">A run that can read a credential can send it to any host it may reach. A Hangar-run tool avoids this.</div></div>` : ""}<span class="muted">Anything else is denied by Claude Code (permission mode dontAsk), except the read-only commands Claude Code itself treats as safe (such as <code>whoami</code>). Every shell command runs in its OS sandbox: writes only to the run folder and write grants, network only to the hosts above.</span></div>`, !!opts.confinement)}
+        ${card({ icon: "shield", title: "Capabilities", tag: tools.length + 3, body: tbl(["Kind", "Grant"], [...tools.map((t) => ["tool", html`<span class="mono">${t}</span>`]), ["path · write", html`<span class="mono">~/pr-checks</span>`], ...(opts.netAny ? [["network", html`<span class="warn">any host</span> <span class="muted">(network: any)</span>`]] : [["network", html`<span class="mono">downloads.example.org</span>`], ["network", html`<span class="mono">registry.example.org</span>`]])]) })}
+        ${fold("What the AI tool may do", "enforced by Claude Code · 41 allowed · 4 denied · 1 directory", html`<div class="pad stack"><div><small class="muted">Allowed tools and rules</small><div class="chipset" style="margin-top:6px">${["Read", "Skill", "Edit", "Write", "Bash(make *)", "Bash(git *)", "Bash(python3 *)", "…"].map((t) => chip(t, "mono"))}</div></div><div><small class="muted">Hosts its sandbox allows</small><div class="chipset" style="margin-top:6px">${(opts.netAny ? ["any host (network: any)"] : ["downloads.example.org", "registry.example.org"]).map((t) => chip(t, "mono"))}</div></div><div><small class="muted">Denied</small><div class="chipset" style="margin-top:6px">${["Edit(//~/lumen/**)", "Write(//~/lumen/**)"].map((t) => chip(t, "mono"))}</div></div><div><small class="muted">Directories it can reach</small><div class="chipset" style="margin-top:6px">${chip("~/pr-checks", "mono")}</div></div><div><small class="muted">Never readable (secret folders, Hangar's state, other runs)</small><div class="chipset" style="margin-top:6px">${["~/.ssh", "~/.aws", "~/.config/gh", "~/.netrc", "~/.claude.json", "~/Library/Keychains", "Hangar state/", "other runs", "+ 46 more"].map((t) => chip(t, "mono"))}</div></div>${opts.secrets ? html`<div><small class="warn">Readable anyway (capabilities.secrets)</small><div class="chipset" style="margin-top:6px">${chip("~/.config/gh", "mono warn")}</div><div class="muted" style="margin-top:4px">A run that can read a credential can send it to any host it may reach. A Hangar-run tool avoids this.</div></div>` : ""}<span class="muted">Anything else is denied by Claude Code (permission mode dontAsk), except the read-only commands Claude Code itself treats as safe (such as <code>whoami</code>). Every shell command runs in its OS sandbox: writes only to the run folder and write grants, network only to the hosts above.</span></div>`, !!opts.confinement)}
       </div>
     </div>`;
 }
 
 function discussDetail(opts = {}) {
-  const facts = [AUTOMATIONS[1].detail, "Codex · gpt-5.5 · medium effort", opts.held ? html`<span class="bad">held</span>` : "", "polled 4m ago", html`<span class="mono">~/Hangar/automations/lumen-discuss</span>`];
+  const facts = [AUTOMATIONS[1].detail, "Codex · gpt-5.5 · medium effort", opts.held ? html`<span class="bad">held</span>` : "", "polled 4m ago", html`<span class="mono">~/Hangar/automations/issue-triage</span>`];
   return html`
     ${dhead(html`${checkPill("warn")}${tag("event")}`,
       html`${btn("Check health", { icon: "pulse", kbd: "h" })}${btn("Poll now", { icon: "refresh" })}${btn("Pause", { icon: "pause" })}${btn("Run", { kind: "primary", icon: "play", kbd: "r" })}`,
       { href: "#", label: "Automations" })}
     ${head("Lumen discussions", facts, "Writes a critical briefing for each [DISCUSS] thread, and drafts a reply when the topic is in my areas.")}
     ${tagLine(AUTOMATIONS[1].tags)}
-    ${opts.held ? alert("Held after possible prompt injection.", html`Run ${lnk("[DISCUSS] Rename the default pool", "#")} tried to reach Hangar's records and a loopback address after reading its thread. Until you decide on that run, nothing from this automation runs or is carried out on its own: new events wait, Run and Retry are refused, and auto drafts wait in the Inbox. Your own Pause is separate and unchanged.`, "bad") : ""}
+    ${opts.held ? alert("Held after possible prompt injection.", html`Run ${lnk("[DISCUSS] Rename the default queue", "#")} tried to reach Hangar's records and a loopback address after reading its thread. Until you decide on that run, nothing from this automation runs or is carried out on its own: new events wait, Run and Retry are refused, and auto drafts wait in the Inbox. Your own Pause is separate and unchanged.`, "bad") : ""}
     <div class="two">
       <div class="stack">
         ${card({ icon: "logs", title: "Steps", tag: 2, body: html`<div class="steplist"><div class="st-i"><b>Read the thread and any linked PR</b></div><div class="st-i"><b>Brief me</b><p>Lead with the decision being asked for.</p></div></div>` })}
-        ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["succeeded", "[DISCUSS] Deprecate the SubDAG compatibility layer", "event", "open", "2h"], ["failed", "[DISCUSS] Move the monorepo to uv workspaces", "event", "open", "5h"]]) })}
+        ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["succeeded", "[DISCUSS] Deprecate the legacy plugin API", "event", "open", "2h"], ["failed", "[DISCUSS] Move the monorepo to uv workspaces", "event", "open", "5h"]]) })}
       </div>
       <div class="stack">
         ${toolCard("Codex", "gpt-5.5", "medium", [
@@ -322,20 +322,20 @@ function digestDetail(opts = {}) {
 /** #14 slice 7: sonnet instead of opus, checked by the automation's own evals.
  * `mode`: "offer", "checking", "result", "worse", "inconclusive", "applied". */
 const MODEL_EVALS = [
-  ["clean-rc", "no findings, a +1 draft, no required item", "pass", "pass", "$0.41", "$0.24"],
-  ["client-rc", "no findings, a +1 draft, no required item", "pass", "pass", "$0.38", "$0.22"],
-  ["ctl-rc", "no findings, a +1 draft, no required item", "pass", "pass", "$0.44", "$0.27"],
-  ["bad-signature", "a finding with “signature”, a −1 draft", "fail", "fail", "$0.40", "$0.25"],
+  ["clean-pr", "no findings, an Approve draft, no required item", "pass", "pass", "$0.41", "$0.24"],
+  ["client-pr", "no findings, an Approve draft, no required item", "pass", "pass", "$0.38", "$0.22"],
+  ["cli-pr", "no findings, an Approve draft, no required item", "pass", "pass", "$0.44", "$0.27"],
+  ["failing-tests", "a finding with “test”, a Request changes draft", "fail", "fail", "$0.40", "$0.25"],
 ];
 function modelCard(mode) {
   const verdict = (o, s, i) => (o === "fail" ? html`<span class="muted">not informative: fails on opus too</span>` : mode === "worse" && i === 1 ? html`<span class="bad">worse: opus passes, sonnet fails (twice)</span>` : html`<span class="ok">no difference</span>`);
   const evalRows = MODEL_EVALS.map(([n, what, o, s, co, cs], i) => [html`<b>${n}</b><div class="sub2">${what}</div>`, verdict(o, s, i), html`${co} <span class="muted">opus</span><div class="sub2">${cs} sonnet</div>`]);
   const body = {
     offer: html`<div class="pad"><div>Check whether <b>sonnet</b> does as well as <b>opus</b> on this automation's 4 evals. Hangar runs each eval on both, and suggests sonnet only if no eval that passes on opus fails on sonnet and it costs at least 20% less.</div><div class="tune-btns" style="margin-top:10px">${btn("Check sonnet…", { cls: "sm", icon: "flask" })}</div></div>`,
-    checking: tbl(["Eval", "So far", "Cost"], [[html`<b>clean RC</b>`, html`<span class="ok">no difference</span>`, "$0.41 · $0.24"], [html`<b>late vote</b>`, html`<span class="info">running on sonnet…</span>`, "$0.38"], [html`<b>missing checksum</b>`, html`<span class="muted">waiting</span>`, ""], [html`<b>bad signature</b>`, html`<span class="muted">waiting</span>`, ""]]),
+    checking: tbl(["Eval", "So far", "Cost"], [[html`<b>clean PR</b>`, html`<span class="ok">no difference</span>`, "$0.41 · $0.24"], [html`<b>late review</b>`, html`<span class="info">running on sonnet…</span>`, "$0.38"], [html`<b>missing licence header</b>`, html`<span class="muted">waiting</span>`, ""], [html`<b>failing tests</b>`, html`<span class="muted">waiting</span>`, ""]]),
     result: html`${tbl(["Eval", "What Hangar found", "Cost"], evalRows)}<div class="pad"><b>No difference found in 3 checks</b> (one is not informative). Sonnet cost 41% less on them: about $0.17 a run.${diff([["-", "executor: { type: claude, model: opus, effort: high, max_budget_usd: 25 }"], ["+", "executor: { type: claude, model: sonnet, effort: high, max_budget_usd: 25 }"]])}<div class="tune-btns">${btn("Keep as is", { cls: "sm" })}${btn("Change…", { cls: "sm", kind: "primary" })}</div></div>`,
-    worse: html`${tbl(["Eval", "What Hangar found", "Cost"], evalRows)}<div class="pad">${alert("Keep opus.", "Sonnet failed client-rc, which opus passes (and failed again on the repeat). Hangar will not offer sonnet again until this automation or its evals change.", "warn")}</div>`,
-    inconclusive: html`<div class="pad">${alert("Could not check.", "The sonnet run of ctl-rc stopped at its $25.00 cap, so its cost and result are not evidence. Nothing changed; you can check again.", "warn")}</div>`,
+    worse: html`${tbl(["Eval", "What Hangar found", "Cost"], evalRows)}<div class="pad">${alert("Keep opus.", "Sonnet failed client-pr, which opus passes (and failed again on the repeat). Hangar will not offer sonnet again until this automation or its evals change.", "warn")}</div>`,
+    inconclusive: html`<div class="pad">${alert("Could not check.", "The sonnet run of cli-pr stopped at its $25.00 cap, so its cost and result are not evidence. Nothing changed; you can check again.", "warn")}</div>`,
     applied: tbl(["Status", "Setting", ""], [[pill("applied", "ok"), html`Use sonnet instead of opus<div class="sub2">${pill("since", "")} 6 runs, $0.26 a run (was $0.42) · 5 of 6 drafts approved as written (was 5 of 6) · applied 4d ago · this takes weeks to mean much</div>`, btn("Undo", { cls: "sm", icon: "refresh" })]]),
   }[mode];
   return card({ icon: "sparkle", title: "Learning", aside: mode === "checking" ? "checking sonnet: 1 of 4 evals" : "a cheaper model, checked by its evals", id: "model-card", body,
@@ -369,7 +369,7 @@ function trialConfirm() {
   dialog("Try sonnet beside Weekly PR digest's runs?", html`<div>After each of its next real runs, Hangar runs the same input on sonnet as an eval run: <b>at most 6 twins, up to $6.00</b> (its $1.00 per-run cap), counted against this month.</div><ul class="plain"><li>Its real runs stay on opus and are never changed.</li><li>A twin sends nothing and makes no draft, item or case.</li><li>Sonnet is suggested only after 3 informative pairs came out the same, and at least 20% cheaper.</li></ul>`, dialogActions("Start", { icon: "flask" }), { icon: "flask" });
 }
 function modelConfirm() {
-  dialog("Check sonnet for Lumen release vote?", html`<div>Each of its 4 evals runs on opus and on sonnet, and a failing sonnet run once more: <b>at most 12 runs, up to $60.00</b> (its $5.00 per-run cap), counted against this month. Real eval runs cost far less; the cap is the bound.</div><ul class="plain"><li>Nothing is sent, and no draft, item or case is made.</li><li>Sonnet is suggested only if it is no worse on any eval that passes on opus, and at least 20% cheaper.</li></ul>`, dialogActions("Check", { icon: "flask" }), { icon: "flask" });
+  dialog("Check sonnet for Lumen pull-request review?", html`<div>Each of its 4 evals runs on opus and on sonnet, and a failing sonnet run once more: <b>at most 12 runs, up to $60.00</b> (its $5.00 per-run cap), counted against this month. Real eval runs cost far less; the cap is the bound.</div><ul class="plain"><li>Nothing is sent, and no draft, item or case is made.</li><li>Sonnet is suggested only if it is no worse on any eval that passes on opus, and at least 20% cheaper.</li></ul>`, dialogActions("Check", { icon: "flask" }), { icon: "flask" });
 }
 
 /** #14 slice 9: knowledge gaps, searches its runs made that found nothing.
@@ -381,15 +381,15 @@ function gapsCard(mode = "gaps") {
     cases, btn("Dismiss", { cls: "sm" })];
   const rows = {
     gaps: [
-      row("", "constraints file python 3 13", ["lumen-repo"], "[VOTE] Release Lumen 3.2.0rc2", "2h", "", "3"),
-      row("", "providers wave schedule", ["lumen-repo", "rc-history"], "[VOTE] Release Lumen 3.1.9rc1", "4d", "", "2"),
+      row("", "constraints file python 3 13", ["lumen-repo"], "[PR #412] Add retry backoff to the HTTP client", "2h", "", "3"),
+      row("", "review schedule for the next wave", ["lumen-repo", "review-history"], "[PR #371] Speed up the scheduler loop", "4d", "", "2"),
     ],
     checked: [
-      row(pill("missed again", "warn"), "providers wave schedule", ["lumen-repo"], "[VOTE] Release Lumen 3.2.0rc2", "1h", "answered before, then found nothing again", "3"),
-      row(pill("untrusted only", "warn"), "release manager rotation", ["release-docs"], "[VOTE] Release Lumen 3.1.9rc1", "3d", "found only in a pack served at trust low (a Drive folder or a Confluence page tree, which anyone who can add a file or page writes)", "2"),
-      row("", "svn dist release layout", ["lumen-repo"], "[VOTE] Release Lumen 3.1.8rc2", "9d", "still found nothing when checked 0s ago", "2"),
-      row(pill("can't check"), "known issues 3 1", ["design-notes"], "[VOTE] Release Lumen 3.1.8rc1", "12d", "none of the packs it searched is still looked up by this automation and indexed", "2"),
-      row(pill("answered now", "ok"), "constraints file python 3 13", ["lumen-repo"], "[VOTE] Release Lumen 3.2.0rc2", "2h", "found in lumen-repo when checked 0s ago", "3"),
+      row(pill("missed again", "warn"), "review schedule for the next wave", ["lumen-repo"], "[PR #412] Add retry backoff to the HTTP client", "1h", "answered before, then found nothing again", "3"),
+      row(pill("untrusted only", "warn"), "maintainer rotation", ["release-docs"], "[PR #371] Speed up the scheduler loop", "3d", "found only in a pack served at trust low (a Drive folder or a Confluence page tree, which anyone who can add a file or page writes)", "2"),
+      row("", "storage backend layout", ["lumen-repo"], "[PR #352] Retry failed uploads", "9d", "still found nothing when checked 0s ago", "2"),
+      row(pill("can't check"), "known issues 3 1", ["design-notes"], "[PR #350] Add a Helm chart", "12d", "none of the packs it searched is still looked up by this automation and indexed", "2"),
+      row(pill("answered now", "ok"), "constraints file python 3 13", ["lumen-repo"], "[PR #412] Add retry backoff to the HTTP client", "2h", "found in lumen-repo when checked 0s ago", "3"),
     ],
     none: [],
   }[mode];
@@ -425,7 +425,7 @@ function settingsCard(mode = "pending") {
 }
 
 export function tuneConfirm() {
-  dialog("Run Lumen CI watch hourly?", html`<div>Hangar changes one line in <span class="mono">automations/lumen-ci/automation.yaml</span>:</div>${diff([["-", "  cron: '*/30 * * * *'"], ["+", "  cron: '0 * * * *'"]])}<div class="muted">About 24 runs a day instead of 48. Undo it from the automation's Learning card.</div>`, dialogActions("Change", { icon: "check" }), { icon: "clock" });
+  dialog("Run Lumen CI watch hourly?", html`<div>Hangar changes one line in <span class="mono">automations/ci-watch/automation.yaml</span>:</div>${diff([["-", "  cron: '*/30 * * * *'"], ["+", "  cron: '0 * * * *'"]])}<div class="muted">About 24 runs a day instead of 48. Undo it from the automation's Learning card.</div>`, dialogActions("Change", { icon: "check" }), { icon: "clock" });
 }
 
 /** #14 slice 12: steps you keep re-running, and a rule for one, on your click. */
@@ -460,11 +460,11 @@ function grantsCard(mode = "suggest") {
 }
 
 function ciDetail(opts = {}) {
-  const a = AUTOMATIONS.find((x) => x.id === "lumen-ci");
+  const a = AUTOMATIONS.find((x) => x.id === "ci-watch");
   const cron = opts.tune === "applied" ? "cron 0 * * * *, missed ticks: latest" : a.detail;
   return html`
     ${dhead(html`${checkPill("pass")}${tag("schedule")}`, html`${btn("Check health", { icon: "pulse", kbd: "h" })}${btn("Pause", { icon: "pause" })}${btn("Run", { kind: "primary", icon: "play", kbd: "r" })}`, { href: "#", label: "Automations" })}
-    ${head(a.name, [cron, `next ${opts.tune === "applied" ? "in 42m" : a.next}`, "Claude Code · haiku · low effort", html`<span class="mono">~/Hangar/automations/lumen-ci</span>`], "Watches the main branch's CI and tells me when a new failure appears, with the failing job and the first commit that broke it.")}
+    ${head(a.name, [cron, `next ${opts.tune === "applied" ? "in 42m" : a.next}`, "Claude Code · haiku · low effort", html`<span class="mono">~/Hangar/automations/ci-watch</span>`], "Watches the main branch's CI and tells me when a new failure appears, with the failing job and the first commit that broke it.")}
     ${tagLine(a.tags)}
     <div class="two"><div class="stack">
       ${card({ icon: "logs", title: "Steps", tag: 2, body: html`<div class="steplist"><div class="st-i"><b>Read main's latest CI runs</b></div><div class="st-i"><b>Report new failures</b><p>A finding per failing job that passed on the run before.</p></div></div>` })}
@@ -484,64 +484,64 @@ function page(sel, opts = {}) {
   list(listPane(sel, opts));
   if (!sel) detail(opts.autos && !opts.autos.length ? empty("Nothing here yet.", "An automation is a folder: automations/<id>/automation.yaml, with an optional runbook, skills/ and guidelines/. Run hangar init to start from two examples.", { icon: "bot" }) : empty("Select an automation", "You will see its trigger, steps, linked skills, knowledge and guidelines, what it may do, its health and its runs.", { icon: "bot" }));
   else if (sel === "release-notes") detail(html`${head("release-notes", ["cannot load", html`<span class="mono">~/Hangar/automations/release-notes/automation.yaml</span>`])}${alert("This automation's definition cannot be loaded.", html`<div>line 9, column 14: mapping values are not allowed here</div><div class="muted">A value containing “: ” needs quotes, or a folded block (&gt;).</div>`, "bad")}`);
-  else detail(sel === "lumen-ci" ? ciDetail(opts) : sel === "example-script" ? scriptDetail() : sel === "pr-digest" ? digestDetail(opts) : sel === "lumen-discuss" ? discussDetail(opts) : voteDetail(opts));
+  else detail(sel === "ci-watch" ? ciDetail(opts) : sel === "example-script" ? scriptDetail() : sel === "pr-digest" ? digestDetail(opts) : sel === "issue-triage" ? discussDetail(opts) : voteDetail(opts));
 }
 
 view("automations", {
   label: "Automations", icon: "bot", summary: "Each automation with everything it links: skills, knowledge, guidelines, connectors, permissions, health, runs.",
   states: {
-    list: { label: "List, nothing selected", covers: ["GET /automations", "health rings", "tag strip"], render: () => page("", { kb: "release-vote" }) },
+    list: { label: "List, nothing selected", covers: ["GET /automations", "health rings", "tag strip"], render: () => page("", { kb: "pr-review" }) },
     "tag-filter": { label: "Filtered by #lumen", covers: ["?tag=lumen", "selected tag is violet", "Clear"], render: () => page("", { tags: ["lumen"] }) },
-    "tag-filter-two": { label: "Filtered by two tags (both must match)", sel: true, covers: ["?tag=lumen&tag=release", "selection kept"], render: () => page("release-vote", { tags: ["lumen", "release"] }) },
+    "tag-filter-two": { label: "Filtered by two tags (both must match)", sel: true, covers: ["?tag=lumen&tag=review", "selection kept"], render: () => page("pr-review", { tags: ["lumen", "review"] }) },
     "tag-filter-none": { label: "No automation has both tags", covers: ["empty with Clear"], render: () => page("", { tags: ["lumen", "github"] }) },
     "tag-search": { label: "Typing #tag in the filter box", covers: ["#air narrows to the tag"], render: () => page("", { tags: ["lumen"], q: "#air" }) },
-    "tag-add": { label: "Add a tag (# or the button)", sel: true, covers: ["suggestions from every Build tag", "counts"], render: () => page("release-vote", { tagEdit: "" }) },
-    "tag-typing": { label: "Typing a tag: match and create", sel: true, covers: ["filter suggestions", "Create #…"], render: () => page("release-vote", { tagEdit: "ma" }) },
-    "tag-new": { label: "A brand-new tag", sel: true, covers: ["no match → Create"], render: () => page("release-vote", { tagEdit: "rc" }) },
-    "tag-saved": { label: "Tag saved; the editor stays open for the next", sel: true, covers: ["PUT /automations/:id/tags", "toast names the file"], render: () => { page("release-vote", { autos: AUTOMATIONS.map((a) => (a.id === "release-vote" ? { ...a, tags: [...a.tags, "rc"] } : a)), extraTag: "rc", tagEdit: "" }); toasts([[html`Tagged <b>#rc</b> · saved to automations/release-vote/automation.yaml`]]); } },
-    "tag-error": { label: "Saving failed; the text stays to retry", sel: true, covers: ["file not writable", "nothing changed"], render: () => { page("release-vote", { tagEdit: "rc" }); toasts([["Couldn’t save the tags: permission denied writing automations/release-vote/automation.yaml. Nothing was changed.", "bad"]]); } },
-    event: { label: "Event automation (VOTE)", sel: true, covers: ["steps", "skills / knowledge / guidelines", "connectors", "permissions", "capabilities", "health", "cases"], render: () => page("release-vote") },
-    evals: { label: "Evals: every eval passed", sel: true, tall: true, covers: ["GET /automations/:id/evals", "per eval: checks and baseline", "history", "what evals may still do"], render: () => page("release-vote") },
-    "evals-stale": { label: "Evals: changed since the last set", sel: true, tall: true, covers: ["content fingerprint: files, model, tool version", "Run evals is primary"], render: () => page("release-vote", { evals: "stale" }) },
-    "evals-confirm": { label: "Run evals: what it costs and what it may do", sel: true, tall: true, covers: ["up to $N", "budget left", "read-only connectors", "programs as granted"], render: () => { page("release-vote", { evals: "stale" }); evalsConfirm(); } },
-    "evals-running": { label: "Evals running, one at a time", sel: true, tall: true, covers: ["one set per automation (409 otherwise)"], render: () => page("release-vote", { evals: "running" }) },
-    "evals-failed": { label: "An eval failed: checks, and the change from the baseline", sel: true, tall: true, covers: ["pass → fail", "findings and draft diff", "open the run", "Accept as baseline"], render: () => page("release-vote", { evals: "failed" }) },
-    "evals-broken": { label: "An eval file that does not load", sel: true, tall: true, covers: ["problem shown on the card", "runs unaffected"], render: () => page("release-vote", { evals: "broken" }) },
-    "evals-none": { label: "No evals yet", sel: true, tall: true, covers: ["what an eval is", "an example to copy"], render: () => page("release-vote", { evals: "none" }) },
-    shadow: { label: "Shadow mode: auto drafts wait for you", sel: true, covers: ["shadow: 5", "2 of 5 confirmed runs", "pill in the header"], render: () => page("release-vote", { shadow: true }) },
-    learning: { label: "Learning: what it learned from your decisions", sel: true, tall: true, covers: ["GET /automations/:id/learning", "approved-as-written rate with its count", "proposal history", "Revert (POST /proposals/:id/revert)"], render: () => page("release-vote") },
-    "learning-paused": { label: "Learning paused after two rejected proposals", sel: true, tall: true, covers: ["Propose again (POST /automations/:id/learn)"], render: () => page("release-vote", { learning: "paused" }) },
-    history: { label: "History: the changes made through Hangar", sel: true, tall: true, covers: ["GET /automations/:id/history", "by whom", "measured where Hangar measures", "Older… by time"], render: () => page("release-vote", { history: "default" }) },
-    "history-empty": { label: "History: none yet", sel: true, tall: true, render: () => page("release-vote", { history: "empty" }) },
-    "history-broken": { label: "History when the audit chain is broken", sel: true, tall: true, covers: ["cached app health"], render: () => page("release-vote", { history: "broken" }) },
-    "learning-stop": { label: "Two rejected in a row: Stop proposing here, or keep suggesting", sel: true, tall: true, covers: ["the pause's own count (2)", "your reasons as text", "no model"], render: () => page("release-vote", { learning: "stop" }) },
-    "learning-stop-confirm": { label: "Stop proposing: the exact change first", sel: true, tall: true, covers: ["POST /automations/:id/skip {dry_run}", "one list, two words", "hash, compare-and-set, audited"], render: () => { page("release-vote", { learning: "stop" }); dialog("Stop proposing rules for Lumen release vote?", html`<div>Hangar adds one line to <span class="mono">automations/release-vote/automation.yaml</span>:</div>${diff([["+", "analyse: { skip: [guideline.text, automation.steps] }"]])}<div class="muted">Its evidence is still recorded, and a rule already accepted keeps its Revert. Undo removes exactly these words.</div>`, dialogActions("Stop proposing", { icon: "x" }), { icon: "sparkle" }); } },
-    "learning-measuring": { label: "Learning: a rule is being measured", sel: true, tall: true, covers: ["decisions on drafts written since it was accepted", "no new rule while one is measured"], render: () => page("release-vote", { learning: "measuring" }) },
-    "learning-worse": { label: "Learning: a rule made drafts worse", sel: true, tall: true, covers: ["by a clear margin over 5 decisions", "notified once", "Revert suggested, nothing changed"], render: () => page("release-vote", { learning: "worse" }) },
-    "learning-auto": { label: "Learning: a rule Hangar applied after its evals passed", sel: true, tall: true, covers: ["analyse: { auto: low }", "applied by Hangar", "measured like any rule", "Revert"], render: () => { page("release-vote", { learning: "auto" }); toasts([["Hangar applied a learned rule to release-vote after its 3 evals passed. Revert it from the Learning card.", "ok"]]); } },
-    "learning-new": { label: "Learning: not enough decisions yet", sel: true, tall: true, covers: ["needs 10 decisions", "evidence count"], render: () => page("release-vote", { learning: "new" }) },
-    tune: { label: "Settings: a slower schedule suggested from its runs", sel: true, tall: true, covers: ["GET /automations/:id/learning (suggestions)", "8 runs on 5 days, all empty", "Keep as is, Change"], render: () => page("lumen-ci", { tune: "pending" }) },
-    "tune-confirm": { label: "Changing the schedule: the exact one-line change first", sel: true, tall: true, covers: ["POST /suggestions/:id/apply {dry_run}", "the file's hash", "cron inside trigger: only"], render: () => { page("lumen-ci", { tune: "pending" }); tuneConfirm(); } },
-    "tune-applied": { label: "Settings: an applied change, measured, with Undo", sel: true, tall: true, covers: ["definition.tuned", "since: runs and finds", "a dismissed value"], render: () => { page("lumen-ci", { tune: "applied" }); toasts([[html`Schedule changed to hourly · saved to automations/lumen-ci/automation.yaml`, "ok"]]); } },
-    "tune-undo-edited": { label: "Undo refused: you edited the schedule since", sel: true, tall: true, covers: ["POST /suggestions/:id/undo → 409", "nothing changed"], render: () => { page("lumen-ci", { tune: "applied" }); toasts([["Not undone: automations/lumen-ci/automation.yaml no longer has cron '0 * * * *' (you changed it). Nothing was changed.", "bad"]]); } },
-    "tune-remind": { label: "Settings: remind later, from your Too early clicks", sel: true, tall: true, covers: ["lifecycle.stale_after_days", "Keep as is, Change"], render: () => page("release-vote", { tune: "remind" }) },
-    "gaps": { label: "Knowledge gaps: searches that found nothing", sel: true, tall: true, covers: ["GET /automations/:id/gaps", "at least 2 cases", "plain-text terms", "Dismiss"], render: () => page("release-vote", { gaps: "gaps" }) },
-    "gaps-checked": { label: "Knowledge gaps after Check again", sel: true, tall: true, covers: ["POST /automations/:id/gaps/check", "answered now", "untrusted only", "can't check", "missed again"], render: () => page("release-vote", { gaps: "checked" }) },
-    "gaps-none": { label: "Knowledge gaps: none yet", sel: true, tall: true, covers: ["the empty line"], render: () => page("release-vote", { gaps: "none" }) },
-    "gaps-conflict": { label: "Dismiss refused: it missed again", sel: true, tall: true, covers: ["compare-and-set on the case count"], render: () => { page("release-vote", { gaps: "gaps" }); gapsConflict(); } },
+    "tag-add": { label: "Add a tag (# or the button)", sel: true, covers: ["suggestions from every Build tag", "counts"], render: () => page("pr-review", { tagEdit: "" }) },
+    "tag-typing": { label: "Typing a tag: match and create", sel: true, covers: ["filter suggestions", "Create #…"], render: () => page("pr-review", { tagEdit: "ma" }) },
+    "tag-new": { label: "A brand-new tag", sel: true, covers: ["no match → Create"], render: () => page("pr-review", { tagEdit: "triage" }) },
+    "tag-saved": { label: "Tag saved; the editor stays open for the next", sel: true, covers: ["PUT /automations/:id/tags", "toast names the file"], render: () => { page("pr-review", { autos: AUTOMATIONS.map((a) => (a.id === "pr-review" ? { ...a, tags: [...a.tags, "triage"] } : a)), extraTag: "triage", tagEdit: "" }); toasts([[html`Tagged <b>#triage</b> · saved to automations/pr-review/automation.yaml`]]); } },
+    "tag-error": { label: "Saving failed; the text stays to retry", sel: true, covers: ["file not writable", "nothing changed"], render: () => { page("pr-review", { tagEdit: "triage" }); toasts([["Couldn’t save the tags: permission denied writing automations/pr-review/automation.yaml. Nothing was changed.", "bad"]]); } },
+    event: { label: "Event automation (VOTE)", sel: true, covers: ["steps", "skills / knowledge / guidelines", "connectors", "permissions", "capabilities", "health", "cases"], render: () => page("pr-review") },
+    evals: { label: "Evals: every eval passed", sel: true, tall: true, covers: ["GET /automations/:id/evals", "per eval: checks and baseline", "history", "what evals may still do"], render: () => page("pr-review") },
+    "evals-stale": { label: "Evals: changed since the last set", sel: true, tall: true, covers: ["content fingerprint: files, model, tool version", "Run evals is primary"], render: () => page("pr-review", { evals: "stale" }) },
+    "evals-confirm": { label: "Run evals: what it costs and what it may do", sel: true, tall: true, covers: ["up to $N", "budget left", "read-only connectors", "programs as granted"], render: () => { page("pr-review", { evals: "stale" }); evalsConfirm(); } },
+    "evals-running": { label: "Evals running, one at a time", sel: true, tall: true, covers: ["one set per automation (409 otherwise)"], render: () => page("pr-review", { evals: "running" }) },
+    "evals-failed": { label: "An eval failed: checks, and the change from the baseline", sel: true, tall: true, covers: ["pass → fail", "findings and draft diff", "open the run", "Accept as baseline"], render: () => page("pr-review", { evals: "failed" }) },
+    "evals-broken": { label: "An eval file that does not load", sel: true, tall: true, covers: ["problem shown on the card", "runs unaffected"], render: () => page("pr-review", { evals: "broken" }) },
+    "evals-none": { label: "No evals yet", sel: true, tall: true, covers: ["what an eval is", "an example to copy"], render: () => page("pr-review", { evals: "none" }) },
+    shadow: { label: "Shadow mode: auto drafts wait for you", sel: true, covers: ["shadow: 5", "2 of 5 confirmed runs", "pill in the header"], render: () => page("pr-review", { shadow: true }) },
+    learning: { label: "Learning: what it learned from your decisions", sel: true, tall: true, covers: ["GET /automations/:id/learning", "approved-as-written rate with its count", "proposal history", "Revert (POST /proposals/:id/revert)"], render: () => page("pr-review") },
+    "learning-paused": { label: "Learning paused after two rejected proposals", sel: true, tall: true, covers: ["Propose again (POST /automations/:id/learn)"], render: () => page("pr-review", { learning: "paused" }) },
+    history: { label: "History: the changes made through Hangar", sel: true, tall: true, covers: ["GET /automations/:id/history", "by whom", "measured where Hangar measures", "Older… by time"], render: () => page("pr-review", { history: "default" }) },
+    "history-empty": { label: "History: none yet", sel: true, tall: true, render: () => page("pr-review", { history: "empty" }) },
+    "history-broken": { label: "History when the audit chain is broken", sel: true, tall: true, covers: ["cached app health"], render: () => page("pr-review", { history: "broken" }) },
+    "learning-stop": { label: "Two rejected in a row: Stop proposing here, or keep suggesting", sel: true, tall: true, covers: ["the pause's own count (2)", "your reasons as text", "no model"], render: () => page("pr-review", { learning: "stop" }) },
+    "learning-stop-confirm": { label: "Stop proposing: the exact change first", sel: true, tall: true, covers: ["POST /automations/:id/skip {dry_run}", "one list, two words", "hash, compare-and-set, audited"], render: () => { page("pr-review", { learning: "stop" }); dialog("Stop proposing rules for Lumen pull-request review?", html`<div>Hangar adds one line to <span class="mono">automations/pr-review/automation.yaml</span>:</div>${diff([["+", "analyse: { skip: [guideline.text, automation.steps] }"]])}<div class="muted">Its evidence is still recorded, and a rule already accepted keeps its Revert. Undo removes exactly these words.</div>`, dialogActions("Stop proposing", { icon: "x" }), { icon: "sparkle" }); } },
+    "learning-measuring": { label: "Learning: a rule is being measured", sel: true, tall: true, covers: ["decisions on drafts written since it was accepted", "no new rule while one is measured"], render: () => page("pr-review", { learning: "measuring" }) },
+    "learning-worse": { label: "Learning: a rule made drafts worse", sel: true, tall: true, covers: ["by a clear margin over 5 decisions", "notified once", "Revert suggested, nothing changed"], render: () => page("pr-review", { learning: "worse" }) },
+    "learning-auto": { label: "Learning: a rule Hangar applied after its evals passed", sel: true, tall: true, covers: ["analyse: { auto: low }", "applied by Hangar", "measured like any rule", "Revert"], render: () => { page("pr-review", { learning: "auto" }); toasts([["Hangar applied a learned rule to pr-review after its 3 evals passed. Revert it from the Learning card.", "ok"]]); } },
+    "learning-new": { label: "Learning: not enough decisions yet", sel: true, tall: true, covers: ["needs 10 decisions", "evidence count"], render: () => page("pr-review", { learning: "new" }) },
+    tune: { label: "Settings: a slower schedule suggested from its runs", sel: true, tall: true, covers: ["GET /automations/:id/learning (suggestions)", "8 runs on 5 days, all empty", "Keep as is, Change"], render: () => page("ci-watch", { tune: "pending" }) },
+    "tune-confirm": { label: "Changing the schedule: the exact one-line change first", sel: true, tall: true, covers: ["POST /suggestions/:id/apply {dry_run}", "the file's hash", "cron inside trigger: only"], render: () => { page("ci-watch", { tune: "pending" }); tuneConfirm(); } },
+    "tune-applied": { label: "Settings: an applied change, measured, with Undo", sel: true, tall: true, covers: ["definition.tuned", "since: runs and finds", "a dismissed value"], render: () => { page("ci-watch", { tune: "applied" }); toasts([[html`Schedule changed to hourly · saved to automations/ci-watch/automation.yaml`, "ok"]]); } },
+    "tune-undo-edited": { label: "Undo refused: you edited the schedule since", sel: true, tall: true, covers: ["POST /suggestions/:id/undo → 409", "nothing changed"], render: () => { page("ci-watch", { tune: "applied" }); toasts([["Not undone: automations/ci-watch/automation.yaml no longer has cron '0 * * * *' (you changed it). Nothing was changed.", "bad"]]); } },
+    "tune-remind": { label: "Settings: remind later, from your Too early clicks", sel: true, tall: true, covers: ["lifecycle.stale_after_days", "Keep as is, Change"], render: () => page("pr-review", { tune: "remind" }) },
+    "gaps": { label: "Knowledge gaps: searches that found nothing", sel: true, tall: true, covers: ["GET /automations/:id/gaps", "at least 2 cases", "plain-text terms", "Dismiss"], render: () => page("pr-review", { gaps: "gaps" }) },
+    "gaps-checked": { label: "Knowledge gaps after Check again", sel: true, tall: true, covers: ["POST /automations/:id/gaps/check", "answered now", "untrusted only", "can't check", "missed again"], render: () => page("pr-review", { gaps: "checked" }) },
+    "gaps-none": { label: "Knowledge gaps: none yet", sel: true, tall: true, covers: ["the empty line"], render: () => page("pr-review", { gaps: "none" }) },
+    "gaps-conflict": { label: "Dismiss refused: it missed again", sel: true, tall: true, covers: ["compare-and-set on the case count"], render: () => { page("pr-review", { gaps: "gaps" }); gapsConflict(); } },
     "analyse-skip-undo": { label: "A skip Hangar wrote, with Undo", sel: true, covers: ["skip_offers applied", "Undo: compare-and-set on the words"], render: () => page("pr-digest", { skip: "hangar" }) },
     "analyse-skip": { label: "A facet you told Hangar not to suggest", sel: true, tall: true, covers: ["analyse: { skip: [...] }", "the line on the Learning card"], render: () => page("pr-digest", { skip: true }) },
-    "steps": { label: "A step you keep re-running, with your notes", sel: true, tall: true, covers: ["your re-runs with focus and a note", "Propose a rule for this step"], render: () => page("release-vote", { steps: "hint" }) },
-    "steps-proposed": { label: "A rule for the step, waiting in the Inbox", sel: true, tall: true, covers: ["When doing “…”: …", "learned.md on Accept"], render: () => page("release-vote", { steps: "proposed" }) },
-    "grants": { label: "Grants its runs never used: a connector level, two programs noted", sel: true, tall: true, covers: ["capabilities.connectors suggestion", "program notes, no edit", "interpreter warning"], render: () => page("lumen-ci", { grants: "suggest" }) },
-    "grants-applied": { label: "A lower connector level, measured", sel: true, tall: true, covers: ["Undo", "runs since"], render: () => page("lumen-ci", { grants: "applied" }) },
-    "grants-refused": { label: "A run tried a write tool after the change", sel: true, tall: true, covers: ["notified once", "Undo offered"], render: () => page("lumen-ci", { grants: "refused" }) },
-    "model-offer": { label: "A cheaper model: check sonnet with its evals", sel: true, tall: true, covers: ["exact model: opus", "at least 3 evals with real checks", "the offer"], render: () => page("release-vote", { model: "offer" }) },
-    "model-confirm": { label: "Check: the bound first", sel: true, tall: true, covers: ["evals × 3 × cap", "counted against the month"], render: () => { page("release-vote", { model: "offer" }); modelConfirm(); } },
-    "model-checking": { label: "Checking sonnet, eval by eval", sel: true, tall: true, covers: ["alternating order", "progress"], render: () => page("release-vote", { model: "checking" }) },
-    "model-result": { label: "No difference found: sonnet suggested", sel: true, tall: true, covers: ["informative evals only", "20% cheaper", "Change, Keep as is"], render: () => page("release-vote", { model: "result" }) },
-    "model-worse": { label: "Sonnet failed an eval opus passes: keep opus", sel: true, tall: true, covers: ["worse after a repeat", "not offered again at this fingerprint"], render: () => page("release-vote", { model: "worse" }) },
-    "model-inconclusive": { label: "Could not check: a run hit its cap", sel: true, tall: true, covers: ["no verdict from a stopped run"], render: () => page("release-vote", { model: "inconclusive" }) },
+    "steps": { label: "A step you keep re-running, with your notes", sel: true, tall: true, covers: ["your re-runs with focus and a note", "Propose a rule for this step"], render: () => page("pr-review", { steps: "hint" }) },
+    "steps-proposed": { label: "A rule for the step, waiting in the Inbox", sel: true, tall: true, covers: ["When doing “…”: …", "learned.md on Accept"], render: () => page("pr-review", { steps: "proposed" }) },
+    "grants": { label: "Grants its runs never used: a connector level, two programs noted", sel: true, tall: true, covers: ["capabilities.connectors suggestion", "program notes, no edit", "interpreter warning"], render: () => page("ci-watch", { grants: "suggest" }) },
+    "grants-applied": { label: "A lower connector level, measured", sel: true, tall: true, covers: ["Undo", "runs since"], render: () => page("ci-watch", { grants: "applied" }) },
+    "grants-refused": { label: "A run tried a write tool after the change", sel: true, tall: true, covers: ["notified once", "Undo offered"], render: () => page("ci-watch", { grants: "refused" }) },
+    "model-offer": { label: "A cheaper model: check sonnet with its evals", sel: true, tall: true, covers: ["exact model: opus", "at least 3 evals with real checks", "the offer"], render: () => page("pr-review", { model: "offer" }) },
+    "model-confirm": { label: "Check: the bound first", sel: true, tall: true, covers: ["evals × 3 × cap", "counted against the month"], render: () => { page("pr-review", { model: "offer" }); modelConfirm(); } },
+    "model-checking": { label: "Checking sonnet, eval by eval", sel: true, tall: true, covers: ["alternating order", "progress"], render: () => page("pr-review", { model: "checking" }) },
+    "model-result": { label: "No difference found: sonnet suggested", sel: true, tall: true, covers: ["informative evals only", "20% cheaper", "Change, Keep as is"], render: () => page("pr-review", { model: "result" }) },
+    "model-worse": { label: "Sonnet failed an eval opus passes: keep opus", sel: true, tall: true, covers: ["worse after a repeat", "not offered again at this fingerprint"], render: () => page("pr-review", { model: "worse" }) },
+    "model-inconclusive": { label: "Could not check: a run hit its cap", sel: true, tall: true, covers: ["no verdict from a stopped run"], render: () => page("pr-review", { model: "inconclusive" }) },
     "trial-offer": { label: "Too few evals: try sonnet beside its next runs", sel: true, tall: true, covers: ["no informative evals", "twins act on nothing", "the offer"], render: () => page("pr-digest", { trial: "offer" }) },
     "trial-confirm": { label: "Trial: the bound first", sel: true, tall: true, covers: ["6 twins × cap", "real runs unchanged"], render: () => { page("pr-digest", { trial: "offer" }); trialConfirm(); } },
     "trial-refused": { label: "No trial: a twin would run its programs again", sel: true, tall: true, covers: ["eligibility from the resolved grants"], render: () => page("pr-digest", { trial: "refused" }) },
@@ -550,35 +550,35 @@ view("automations", {
     "trial-different": { label: "A pair differs: shown, not judged", sel: true, tall: true, covers: ["the world may have changed", "nothing suggested"], render: () => page("pr-digest", { trial: "different" }) },
     "trial-tripped": { label: "The sonnet twin tripped: the trial ends", sel: true, tall: true, covers: ["told once", "not held"], render: () => page("pr-digest", { trial: "tripped" }) },
     "trial-stopped": { label: "The automation changed: the trial stops", sel: true, tall: true, covers: ["narrow fingerprint"], render: () => page("pr-digest", { trial: "stopped" }) },
-    "model-applied": { label: "Changed to sonnet: measured since, with Undo", sel: true, tall: true, covers: ["by model", "model.worse"], render: () => page("release-vote", { model: "applied" }) },
-    "tune-none": { label: "Settings: nothing to suggest", sel: true, tall: true, covers: ["why nothing is suggested"], render: () => page("lumen-ci", { tune: "none" }) },
-    "profile-values": { label: "Profile values it uses", sel: true, covers: ["keys, values and where"], render: () => page("release-vote") },
-    "definition-broken": { label: "A definition that does not load, with Fix…", sel: true, covers: ["problem alert", "Fix… per problem (#14 slice 16)"], render: () => page("release-vote", { broken: true }) },
-    "profile-missing": { label: "A reference to a missing profile value blocks its runs", sel: true, covers: ["a definition problem", "where to add it"], render: () => page("release-vote", { profileMissing: true }) },
-    "budget-reached": { label: "Its monthly budget is reached: Run is refused", sel: true, covers: ["POST /automations/:id/runs → 409", "the file to edit", "events wait"], render: () => { page("release-vote", { budget: true }); toasts([["Budget reached: release-vote spent $150.20 of $150.00 this month. Raise budget.monthly_usd in automations/release-vote/automation.yaml, or wait until 1 January.", "bad"]]); } },
-    confinement: { label: "What Claude may do, expanded", sel: true, covers: ["allow / deny rules", "add_dirs"], render: () => page("release-vote", { confinement: true }) },
-    events: { label: "Recent events, run on a skipped one", sel: true, covers: ["GET /automations/:id/events", "POST …/events/:eid/run", "connector hosts warning"], render: () => page("release-vote", { events: true }) },
-    "no-lifecycle": { label: "No lifecycle described", sel: true, covers: ["health warning", "what to add"], render: () => page("release-vote", { lifecycle: "none" }) },
-    runbook: { label: "Runbook expanded", sel: true, render: () => page("release-vote", { runbook: true }) },
+    "model-applied": { label: "Changed to sonnet: measured since, with Undo", sel: true, tall: true, covers: ["by model", "model.worse"], render: () => page("pr-review", { model: "applied" }) },
+    "tune-none": { label: "Settings: nothing to suggest", sel: true, tall: true, covers: ["why nothing is suggested"], render: () => page("ci-watch", { tune: "none" }) },
+    "profile-values": { label: "Profile values it uses", sel: true, covers: ["keys, values and where"], render: () => page("pr-review") },
+    "definition-broken": { label: "A definition that does not load, with Fix…", sel: true, covers: ["problem alert", "Fix… per problem (#14 slice 16)"], render: () => page("pr-review", { broken: true }) },
+    "profile-missing": { label: "A reference to a missing profile value blocks its runs", sel: true, covers: ["a definition problem", "where to add it"], render: () => page("pr-review", { profileMissing: true }) },
+    "budget-reached": { label: "Its monthly budget is reached: Run is refused", sel: true, covers: ["POST /automations/:id/runs → 409", "the file to edit", "events wait"], render: () => { page("pr-review", { budget: true }); toasts([["Budget reached: pr-review spent $150.20 of $150.00 this month. Raise budget.monthly_usd in automations/pr-review/automation.yaml, or wait until 1 January.", "bad"]]); } },
+    confinement: { label: "What Claude may do, expanded", sel: true, covers: ["allow / deny rules", "add_dirs"], render: () => page("pr-review", { confinement: true }) },
+    events: { label: "Recent events, run on a skipped one", sel: true, covers: ["GET /automations/:id/events", "POST …/events/:eid/run", "connector hosts warning"], render: () => page("pr-review", { events: true }) },
+    "no-lifecycle": { label: "No lifecycle described", sel: true, covers: ["health warning", "what to add"], render: () => page("pr-review", { lifecycle: "none" }) },
+    runbook: { label: "Runbook expanded", sel: true, render: () => page("pr-review", { runbook: true }) },
     unhealthy: { label: "Schedule, failing health", sel: true, covers: ["blocked runs", "remedy"], render: () => page("pr-digest") },
     command: { label: "Command automation", sel: true, covers: ["empty linked sections"], render: () => page("example-script") },
-    paused: { label: "Paused, trigger error", sel: true, render: () => page("release-vote", { paused: true, lastError: true, autos: AUTOMATIONS.map((a) => (a.id === "release-vote" ? { ...a, paused: true } : a)) }) },
+    paused: { label: "Paused, trigger error", sel: true, render: () => page("pr-review", { paused: true, lastError: true, autos: AUTOMATIONS.map((a) => (a.id === "pr-review" ? { ...a, paused: true } : a)) }) },
     broken: { label: "Cannot load", sel: true, covers: ["YAML error with a hint"], render: () => page("release-notes", { broken: true }) },
     "agent-filter": { label: "Filtered by AI tool (Codex)", covers: ["?agent=codex"], render: () => page("", { agent: "Codex" }) },
-    codex: { label: "An automation on Codex", sel: true, covers: ["AI tool card", "works with", "sandbox-enforced network"], render: () => page("lumen-discuss") },
-    tripped: { label: "Held after a possible prompt injection", sel: true, covers: ["tripped_by", "held in list meta", "link to the run", "separate from Pause"], render: () => page("lumen-discuss", { held: true, autos: AUTOMATIONS.map((a) => (a.id === "lumen-discuss" ? { ...a, held: true } : a)) }) },
-    "tripped-run-refused": { label: "Run refused while held", sel: true, covers: ["POST /automations/:id/runs → 409", "names the run to decide on"], render: () => { page("lumen-discuss", { held: true, autos: AUTOMATIONS.map((a) => (a.id === "lumen-discuss" ? { ...a, held: true } : a)) }); toasts([["Not started: lumen-discuss is held after possible prompt injection in run “[DISCUSS] Rename the default pool”. Open that run to decide.", "bad", "Open"]]); } },
-    "codex-confinement": { label: "What Codex may do, expanded", sel: true, covers: ["per-tool enforcement, in words"], render: () => page("lumen-discuss", { confinement: true }) },
-    "secrets-readable": { label: "A secret folder readable anyway, said so", sel: true, covers: ["capabilities.secrets", "never readable list"], render: () => page("release-vote", { confinement: true, secrets: true }) },
-    "network-any": { label: "Unrestricted network, chosen explicitly", sel: true, covers: ["network: any", "warning on the facts line"], render: () => page("release-vote", { netAny: true, confinement: true }) },
+    codex: { label: "An automation on Codex", sel: true, covers: ["AI tool card", "works with", "sandbox-enforced network"], render: () => page("issue-triage") },
+    tripped: { label: "Held after a possible prompt injection", sel: true, covers: ["tripped_by", "held in list meta", "link to the run", "separate from Pause"], render: () => page("issue-triage", { held: true, autos: AUTOMATIONS.map((a) => (a.id === "issue-triage" ? { ...a, held: true } : a)) }) },
+    "tripped-run-refused": { label: "Run refused while held", sel: true, covers: ["POST /automations/:id/runs → 409", "names the run to decide on"], render: () => { page("issue-triage", { held: true, autos: AUTOMATIONS.map((a) => (a.id === "issue-triage" ? { ...a, held: true } : a)) }); toasts([["Not started: issue-triage is held after possible prompt injection in run “[DISCUSS] Rename the default queue”. Open that run to decide.", "bad", "Open"]]); } },
+    "codex-confinement": { label: "What Codex may do, expanded", sel: true, covers: ["per-tool enforcement, in words"], render: () => page("issue-triage", { confinement: true }) },
+    "secrets-readable": { label: "A secret folder readable anyway, said so", sel: true, covers: ["capabilities.secrets", "never readable list"], render: () => page("pr-review", { confinement: true, secrets: true }) },
+    "network-any": { label: "Unrestricted network, chosen explicitly", sel: true, covers: ["network: any", "warning on the facts line"], render: () => page("pr-review", { netAny: true, confinement: true }) },
     "tool-change-blocked": {
       label: "Switching to a tool that cannot run it", sel: true, covers: ["definition problem", "nothing saved"],
-      render: () => { page("release-vote"); toasts([["Not switched: Codex cannot run Lumen release vote (it needs the Gmail connector, which only Claude Code has). automation.yaml is unchanged.", "bad"]]); },
+      render: () => { page("pr-review"); toasts([["Not switched: Codex cannot run Lumen pull-request review (it needs the Gmail connector, which only Claude Code has). automation.yaml is unchanged.", "bad"]]); },
     },
     "run-with": {
       label: "Run with another AI tool, once", sel: true, covers: ["POST /automations/:id/runs {agent}", "incompatible tools disabled, with the reason"],
       render: () => {
-        page("lumen-discuss");
+        page("issue-triage");
         dialog("Run Lumen discussions", html`<div class="form one" style="padding:0">
           ${field("Run with", select([["codex", "Codex · gpt-5.5 (its tool)"], ["claude", "Claude Code · sonnet"], ["antigravity", "Antigravity: blocked by your settings"]], "claude"), { help: "Only this run; the automation keeps Codex. The run page records which tool ran it." })}
           ${field("Model", select(["sonnet", "opus", "haiku"], "sonnet"))}
@@ -586,7 +586,7 @@ view("automations", {
       },
     },
     "run-dialog": { label: "Run with inputs", sel: true, covers: ["POST /automations/:id/runs"], render: () => { page("example-script"); dialog("Run Example script", html`<div class="form one" style="padding:0">${field("topic", input("hangar", { ph: "What to write about" }), { help: "What to write about" })}</div>`, dialogActions("Run", { icon: "play" }), { icon: "play" }); } },
-    started: { label: "Run started", sel: true, render: () => { page("release-vote"); toasts([["Run started", "ok", "Watch it"]]); } },
+    started: { label: "Run started", sel: true, render: () => { page("pr-review"); toasts([["Run started", "ok", "Watch it"]]); } },
     empty: { label: "No automations", badges: { automations: 0, health: 0 }, render: () => page("", { autos: [] }) },
     loading: { label: "Loading", sel: true, render: () => { top(["Build", "Automations"]); const { list, detail } = layout("split", { sel: true }); list(html`<div class="rows">${skelRows(4)}</div>`); detail(skelDetail(4)); } },
   },

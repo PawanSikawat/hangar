@@ -6,8 +6,8 @@ const checks = (rows) => html`<div class="checks">${rows}</div>`;
 const APP = [row("pass", "Claude Code", "app", "claude 2.3.1 at /opt/homebrew/bin/claude"), row("pass", "Free disk", "app", "212 GB free (warn below 10 GB)"), row("pass", "Home folder", "app", "~/Hangar is writable")];
 const REPORTS = {
   "pr-digest": ["fail", [row("pass", "Executor: claude", "executor", "claude 2.3.1"), row("fail", "Connector: github", "connector", "gh auth status: You are not logged into any GitHub hosts.", "gh auth login")]],
-  "lumen-discuss": ["warn", [row("pass", "Executor: claude", "executor", "claude 2.3.1"), row("warn", "Knowledge: lumen-dev-list", "knowledge", "stale: last fresh 3d ago (limit 48 h); last refresh timed out", "open Knowledge and press Refresh now"), row("skip", "Connector: gmail", "connector", "account connectors can only be checked from inside Claude")]],
-  "release-vote": ["pass", [row("pass", "Executor: claude", "executor", "claude 2.3.1"), row("pass", "Tool: gpg", "tool", "gpg (GnuPG) 2.4.7"), row("pass", "Tool: java", "tool", "openjdk 17.0.13"), row("pass", "Path: ~/rc-checks", "path", "exists, writable"), row("skip", "Connector: gmail", "connector", "account connectors can only be checked from inside Claude")]],
+  "issue-triage": ["warn", [row("pass", "Executor: claude", "executor", "claude 2.3.1"), row("warn", "Knowledge: lumen-list", "knowledge", "stale: last fresh 3d ago (limit 48 h); last refresh timed out", "open Knowledge and press Refresh now"), row("skip", "Connector: gmail", "connector", "account connectors can only be checked from inside Claude")]],
+  "pr-review": ["pass", [row("pass", "Executor: claude", "executor", "claude 2.3.1"), row("pass", "Tool: make", "tool", "GNU Make 4.4.1"), row("pass", "Tool: git", "tool", "git 2.47.1"), row("pass", "Tool: python3", "tool", "Python 3.12.8"), row("pass", "Path: ~/pr-checks", "path", "exists, writable"), row("skip", "Connector: gmail", "connector", "account connectors can only be checked from inside Claude")]],
   "example-script": ["pass", [row("pass", "Executor: sh", "executor", "/bin/sh")]],
 };
 
@@ -15,14 +15,14 @@ function page({ allGood = false, problems = false, loading = false, checked = fa
   top(["Govern", "Health"]);
   const { detail } = layout("canvas");
   if (loading) { detail(skelDetail(3)); return; }
-  const reports = allGood ? Object.fromEntries(Object.entries(REPORTS).map(([k]) => [k, REPORTS["release-vote"]])) : REPORTS;
+  const reports = allGood ? Object.fromEntries(Object.entries(REPORTS).map(([k]) => [k, REPORTS["pr-review"]])) : REPORTS;
   const count = (s) => Object.values(reports).filter(([st]) => st === s).length + (s === "pass" ? 1 : 0);
   detail(html`
     ${head("Health", ["Checks come from each automation's definition: its executor, tools, paths, connectors, knowledge and extra checks. A failing check blocks runs."])}
     <div class="note-act">${stats([["Healthy", count("pass"), "ok"], ["Warnings", count("warn"), count("warn") ? "warn" : ""], ["Failing", count("fail"), count("fail") ? "bad" : ""], ["Definition problems", problems ? 2 : 0, problems ? "bad" : ""]])}${btn("Re-check everything", { icon: "refresh" })}</div>
     ${problems ? card({ icon: "alert", title: "Definition problems", tag: 2, body: tbl(["File", "Problem", ""], [
       [html`<span class="mono">automations/release-notes/automation.yaml</span>`, html`mapping values are not allowed in this context at line 9 column 24 <span class="muted">(a value containing “: ” must be quoted, or written as a <code>></code> or <code>|</code> block)</span><div class="sub2 ok">Hangar can fix this: quote the value on line 9.</div>`, btn("Fix…", { cls: "sm", icon: "check" })],
-      [html`<span class="mono">automations/lumen-discuss/automation.yaml</span>`, html`mapping values are not allowed in this context at line 14 column 19`, btn("Fix…", { cls: "sm" })]]),
+      [html`<span class="mono">automations/issue-triage/automation.yaml</span>`, html`mapping values are not allowed in this context at line 14 column 19`, btn("Fix…", { cls: "sm" })]]),
       note: "Fix… shows the exact change before anything is written. Or fix the file yourself; Hangar reloads definitions on its own." }) : ""}
     ${card({ icon: "server", title: "Hangar", right: checkPill("pass"), body: checks(APP) })}
     ${Object.entries(reports).sort(([, [a]], [, [b]]) => ["fail", "warn", "skip", "pass"].indexOf(a) - ["fail", "warn", "skip", "pass"].indexOf(b)).map(([id, [st, rows]]) => card({ icon: "bot", title: id, right: html`${checkPill(st)}${lnk("open", "#")}`, body: checks(rows) }))}`);
@@ -30,7 +30,7 @@ function page({ allGood = false, problems = false, loading = false, checked = fa
 }
 
 const REL = "automations/release-notes/automation.yaml";
-const AIR = "automations/lumen-discuss/automation.yaml";
+const AIR = "automations/issue-triage/automation.yaml";
 function fixDialog(kind) {
   const problem = (f, m) => html`<div><span class="mono">${f}</span> does not load:</div><div class="muted">${m}</div>`;
   if (kind === "auto") {
@@ -46,27 +46,27 @@ function fixDialog(kind) {
       ${alert("Then one problem is left, which Hangar cannot fix by itself:", html`<span class="mono">missing field \`instructions\` at line 12 column 5</span>`, "warn")}
       <div class="muted">Applying keeps these two changes; you can then fix the rest, or ask Claude Code.</div></div>`, dialogActions("Apply 2 changes", { icon: "check" }), { icon: "check", wide: true });
   } else if (kind === "ask") {
-    dialog("Fix lumen-discuss's definition?", html`<div class="stack">${problem(AIR, "mapping values are not allowed in this context at line 14 column 19")}
+    dialog("Fix issue-triage's definition?", html`<div class="stack">${problem(AIR, "mapping values are not allowed in this context at line 14 column 19")}
       <div>Hangar has no fix of its own for this one: the colon at column 19 is the key's own, so the line is probably indented wrongly.</div>
       <div>Claude Code (your default tool) can suggest one. It gets only these lines, with no tools, and answers with replacements for them:</div>
       ${diff([["@", "lines 11–17, sent as they are"], ["", "steps:"], ["", "  - title: Read the thread"], ["", "    instructions: Read every message in the thread."], ["", "  - title: List open questions"], ["", "     instructions: Read the thread and list the open questions."], ["", "  - title: Draft"], ["", "    instructions: Propose one reply draft."]])}
       <div class="muted">At most $0.05, counted in this month's budget. Nothing is written until you apply its change.</div></div>`, dialogActions("Ask Claude Code", { icon: "sparkle" }), { icon: "check", wide: true });
   } else if (kind === "asking") {
-    dialog("Fix lumen-discuss's definition?", html`<div class="stack">${problem(AIR, "mapping values are not allowed in this context at line 14 column 19")}<div class="muted">Asking Claude Code… (up to 3 minutes)</div></div>`, html`${btn("Cancel", { kind: "quiet" })}`, { icon: "check", wide: true });
+    dialog("Fix issue-triage's definition?", html`<div class="stack">${problem(AIR, "mapping values are not allowed in this context at line 14 column 19")}<div class="muted">Asking Claude Code… (up to 3 minutes)</div></div>`, html`${btn("Cancel", { kind: "quiet" })}`, { icon: "check", wide: true });
   } else if (kind === "answer") {
-    dialog("Fix lumen-discuss's definition?", html`<div class="stack">${problem(AIR, "mapping values are not allowed in this context at line 14 column 19")}
+    dialog("Fix issue-triage's definition?", html`<div class="stack">${problem(AIR, "mapping values are not allowed in this context at line 14 column 19")}
       ${diff([["@", "line 15"], ["-", "     instructions: Read the thread and list the open questions."], ["+", "    instructions: Read the thread and list the open questions."]])}
       <div class="muted">The tool's description, not checked: “Line 15 was indented one space too far.”</div>
       <div class="sub2 ok">Hangar checked it: the file then loads. Only lines 11–17 can change.</div>
-      <div class="muted">lumen-discuss has not been running while its file did not load. Applying makes it live again on its trigger.</div></div>`, dialogActions("Apply", { icon: "check" }), { icon: "check", wide: true });
+      <div class="muted">issue-triage has not been running while its file did not load. Applying makes it live again on its trigger.</div></div>`, dialogActions("Apply", { icon: "check" }), { icon: "check", wide: true });
   } else if (kind === "access") {
-    dialog("Fix lumen-discuss's definition?", html`<div class="stack">${problem(AIR, "did not find expected ',' or ']' at line 30 column 3, while parsing a flow sequence at line 29 column 10")}
+    dialog("Fix issue-triage's definition?", html`<div class="stack">${problem(AIR, "did not find expected ',' or ']' at line 30 column 3, while parsing a flow sequence at line 29 column 10")}
       ${diff([["@", "line 29"], ["-", "  tools: [gh, rg"], ["+", "  tools: [gh, rg]"]])}
       <div class="muted">The tool's description, not checked: “The tools list was missing its closing bracket.”</div>
-      ${alert("This can change what lumen-discuss does or may do.", "A changed line is under capabilities. Read it before you apply.", "warn")}
+      ${alert("This can change what issue-triage does or may do.", "A changed line is under capabilities. Read it before you apply.", "warn")}
       <div class="sub2 ok">Hangar checked it: the file then loads.</div></div>`, dialogActions("Apply", { icon: "check" }), { icon: "check", wide: true });
   } else if (kind === "refused") {
-    dialog("Fix lumen-discuss's definition?", html`<div class="stack">${problem(AIR, "mapping values are not allowed in this context at line 14 column 19")}
+    dialog("Fix issue-triage's definition?", html`<div class="stack">${problem(AIR, "mapping values are not allowed in this context at line 14 column 19")}
       ${alert("Claude Code's suggestion was not offered.", "With its change the file still does not load: did not find expected key at line 16 column 5. Nothing was written.", "bad")}
       <div class="muted">You can ask again, or fix the file yourself.</div></div>`, html`${btn("Close", { kind: "quiet" })}${btn("Ask again", { icon: "sparkle" })}`, { icon: "check", wide: true });
   } else if (kind === "changed") {

@@ -23,22 +23,22 @@ function listPane(show, sel, runs = RUNS) {
 const tx = (lines) => html`<div class="tx">${lines.map(([k, c, t, mono]) => html`<div class="ln"><span class="k ${c}">${k}</span><span class="v${mono ? " mono" : ""}">${t}</span></div>`)}</div>`;
 const TX_RUNNING = [
   ["start", "", "claude-opus-5-5 · 23 tools available", false],
-  ["Claude", "", "I'll verify 3.2.0rc2 with the rc-verification skill, starting with signatures and checksums.", false],
-  ["tool", "tool", "Skill: rc-verification", true],
-  ["tool", "tool", "Bash: svn co https://dist.example.org/repos/dist/dev/lumen/3.2.0rc2 rc", true],
-  ["result", "res", "A    rc/example_lumen-3.2.0rc2.tar.gz\nA    rc/example_lumen-3.2.0rc2.tar.gz.asc\nA    rc/example_lumen-3.2.0rc2.tar.gz.sha512\nChecked out revision 78211.", true],
-  ["tool", "tool", "Bash: gpg --verify rc/example_lumen-3.2.0rc2.tar.gz.asc", true],
-  ["result", "res", "gpg: Good signature from \"Release Manager <rm@example.org>\" [full]", true],
-  ["Claude", "", "Signatures and checksums are good for all 14 artefacts. Next: licences with RAT.", false],
-  ["tool", "tool", "Bash: java -jar rat-0.16.1.jar -d rc/src", true],
+  ["Claude", "", "I'll verify PR #412 with the pr-checks skill, starting with tests and lint.", false],
+  ["tool", "tool", "Skill: pr-checks", true],
+  ["tool", "tool", "Bash: git fetch origin pull/412/head:pr-412", true],
+  ["result", "res", "From https://github.com/example/lumen\n * [new ref]  refs/pull/412/head -> pr-412\n14 files changed, 312 insertions(+), 41 deletions(-)", true],
+  ["tool", "tool", "Bash: make test", true],
+  ["result", "res", "214 passed in 38.2s", true],
+  ["Claude", "", "Tests and lint are good for all 14 changed files. Next: licence headers.", false],
+  ["tool", "tool", "Bash: python3 tools/check_headers.py src/", true],
 ];
 const TX_DONE = [
   ["start", "", "claude-opus-5-5 · 19 tools available", false],
-  ["Claude", "", "I'll read the thread and the PR, then compare the proposal with the TaskGroup docs.", false],
+  ["Claude", "", "I'll read the thread and the PR, then compare the proposal with the plugin docs.", false],
   ["tool", "tool", "Skill: summarize-thread", true],
   ["tool", "tool", "WebFetch: https://lists.example.org/thread/k2m…", true],
-  ["tool", "tool", "Grep: SubDagOperator", true],
-  ["result", "res", "lumen-core/src/lumen/operators/subdag.py\ntests/system/example_subdag_operator.py\n… (6 more)", true],
+  ["tool", "tool", "Grep: LegacyPlugin", true],
+  ["result", "res", "lumen/plugins/legacy.py\ntests/system/test_legacy_plugin.py\n… (6 more)", true],
   ["error", "err", "Permission denied: Bash(gh pr checkout 4711) is not allowed for this automation.", true],
   ["done", "res", "success · 31 turns · $1.84 · 1 permission denial", false],
 ];
@@ -46,12 +46,12 @@ const TX_DONE = [
 const crow = (st, lab, det, right = "") => html`<div class="check-row">${checkRing(st)}<span class="lab">${lab}</span><span class="det">${det}${right ? html` ${right}` : ""}</span></div>`;
 
 const STEPS_VOTE = [
-  ["pass", "Read the vote thread", "3 binding +1, closes Thu 17 Dec 18:00 UTC"],
-  ["pass", "Plan from the previous run", "reused client-3.4.1rc1/ from this morning"],
-  ["warn", "release checks", "SHA512 and signatures re-run; RAT not re-run (no Java runtime)"],
+  ["pass", "Read the thread", "2 approvals so far, the author expects a merge Thu 17 Dec"],
+  ["pass", "Plan from the previous run", "reused client-PR #430/ from this morning"],
+  ["warn", "Repo checks", "Tests and lint re-run; licence headers not re-run (script not found)"],
   ["skip", "Install, database and runtime checks", "skipped: unchanged since this morning's run"],
   ["pass", "Compare with known issues and report", "#4712 is known issue 11"],
-  ["pass", "Draft the vote", "+1 (non-binding), waiting in the Inbox"],
+  ["pass", "Draft the review", "Approve (review only), waiting in the Inbox"],
 ];
 
 /** The Overview card: outcome, steps, what it missed, warnings, errors, context. */
@@ -61,14 +61,14 @@ function overview({ refused = true } = {}) {
     body: html`${grid(4, [
       kv("Outcome", pill("succeeded with gaps", "warn"), "4 of 6 steps done, 1 partial, 1 skipped"),
       kv("Cost", "$2.26", "50 turns · 6m 12s"),
-      kv("Knowledge read", html`<span class="mono">lumen-repo @ 60ace4c</span>`, html`<span class="mono">rc-verification @ d41f…</span> (folder)`),
-      kv("Deadline", "Thu 17 Dec 18:00 UTC", "vote closes · reminder 6 h before"),
+      kv("Knowledge read", html`<span class="mono">lumen-repo @ 60ace4c</span>`, html`<span class="mono">pr-checks @ d41f…</span> (folder)`),
+      kv("Deadline", "Thu 17 Dec 18:00 UTC", "merge window · reminder 6 h before"),
     ])}
     <div class="checks">
       ${STEPS_VOTE.map(([st, t, d]) => crow(st, t, d))}
-      ${crow("warn", "Missed", "RAT was not re-run today; the draft says it comes from this morning's run")}
+      ${crow("warn", "Missed", "The licence-header check was not re-run today; the draft says it comes from this morning's run")}
       ${refused ? crow("warn", "Warnings", html`6 commands refused, 3 causes · ${lnk("see below", "#")}`) : ""}
-      ${crow("fail", "Errors", "2 tool calls failed: svn could not resolve dist.example.org; java found no runtime")}
+      ${crow("fail", "Errors", "2 tool calls failed: git could not resolve registry.example.org; make found no Makefile")}
     </div>`,
   });
 }
@@ -81,7 +81,7 @@ function refusedCard() {
     body: html`<div class="checks">
       ${row("warn", "Program not granted: bash", "2 commands", "bash scripts/recheck_release.sh", btn("Add bash to tools", { cls: "sm", icon: "plus" }))}
       ${row("warn", "Host not granted: api.github.com", "1 command", "gh pr view 4712", btn("Add host api.github.com", { cls: "sm", icon: "plus" }))}
-      ${row("skip", "Shell loop or variable", "3 commands", "for a in svn/rc/*.asc; do gpg --verify …", html`<span class="muted">Not allowed inline: put it in a script and run it with bash. Your rc-verification skill says so.</span>`)}
+      ${row("skip", "Shell loop or variable", "3 commands", "for f in src/*.py; do python3 -m pyflakes $f; …", html`<span class="muted">Not allowed inline: put it in a script and run it with bash. Your pr-checks skill says so.</span>`)}
     </div>`,
     note: "A fix adds the grant to automation.yaml after you see the change. Each one widens what this automation may do.",
   });
@@ -108,41 +108,41 @@ function tripCard({ released = false } = {}) {
 /** #14 self-healing: a run stopped by one of its own limits, and the one setting that did it. */
 const STOPS = {
   timeout: ["Timed out after 2 h.", html`It ran into its time limit (<span class="mono">timeout_secs</span>, the 2-hour default). If the work is slow rather than stuck, give it more time.`, ["Raise its timeout to 4 h…", "raise"]],
-  own: ["Stopped at its run cap: $5.00.", html`Claude Code stopped when this run had spent its own cap (<span class="mono">executor.max_budget_usd</span> in automations/release-vote/automation.yaml).`, ["Raise its run cap to $7.50…", "raise"]],
+  own: ["Stopped at its run cap: $5.00.", html`Claude Code stopped when this run had spent its own cap (<span class="mono">executor.max_budget_usd</span> in automations/pr-review/automation.yaml).`, ["Raise its run cap to $7.50…", "raise"]],
   per_run: ["Stopped at the home's per-run cap: $5.00.", html`Every Claude Code run stops there. To allow more, raise <span class="mono">budget.per_run_usd</span> in hangar.yaml; it applies to every automation, so Hangar does not change it for you.`, null],
-  month: ["Stopped at what this month left: $0.40.", html`release-vote has spent $29.60 of its $30.00 this month (<span class="mono">budget.monthly_usd</span>). It runs again on 1 January, or when you raise the monthly budget.`, null],
+  month: ["Stopped at what this month left: $0.40.", html`pr-review has spent $29.60 of its $30.00 this month (<span class="mono">budget.monthly_usd</span>). It runs again on 1 January, or when you raise the monthly budget.`, null],
 };
 
 function runDetail(r, { prompt = false, released = false, stop = "", lookups = false } = {}) {
   const active = ["queued", "running"].includes(r.status);
-  const codex = r.auto === "lumen-discuss";
+  const codex = r.auto === "issue-triage";
   const tool = codex ? "Codex · gpt-5.5" : r.auto === "example-script" ? "script" : "Claude Code · opus";
   const usage = codex ? "62.7k tokens" : active ? "$0.92 so far" : "$1.84";
   const facts = [lnk(r.auto, "#"), `${label(r.trigger)} run`, tool, `started ${r.age} ago`, active ? "running for 14m 02s" : r.status === "blocked" ? "did not start" : "took 6m 41s", r.status === "blocked" ? "" : usage];
-  const items = r.tripped ? [[pri("required"), lnk("Check run [DISCUSS] Rename the default pool for possible prompt injection", "#"), own("me"), itemStatus(released ? "done" : "open")]]
+  const items = r.tripped ? [[pri("required"), lnk("Check run [DISCUSS] Rename the default queue for possible prompt injection", "#"), own("me"), itemStatus(released ? "done" : "open")]]
     : r.id === "r2"
-    ? [[pri("recommended"), lnk("Reply on the SubDAG deprecation thread", "#"), own("me"), itemStatus("open")], [pri("optional"), lnk("Review: deny rule blocked gh pr checkout", "#"), own("me"), itemStatus("open")]]
+    ? [[pri("recommended"), lnk("Reply on the legacy plugin deprecation thread", "#"), own("me"), itemStatus("open")], [pri("optional"), lnk("Review: deny rule blocked gh pr checkout", "#"), own("me"), itemStatus("open")]]
     : r.status === "failed" ? [[pri("required"), lnk(`Investigate failed run: ${r.title}`, "#"), own("me"), itemStatus("in_progress")]]
       : r.status === "blocked" ? [[pri("required"), lnk("Fix health check: GitHub login", "#"), own("me"), itemStatus("open")]]
-        : r.id === "r1" ? [[pri("optional"), lnk("Wait for the [RESULT] of the 3.2.0 vote", "#"), own("someone"), itemStatus("blocked")]] : [];
+        : r.id === "r1" ? [[pri("optional"), lnk("Wait for the storage split to be [MERGED]", "#"), own("someone"), itemStatus("blocked")]] : [];
   return html`
     ${dhead(html`${runPill(r.status)}${active || r.eval ? "" : closurePill(r.closure)}${r.eval ? pill("eval", "info") : ""}${r.tripped && !released ? pill("held", "bad") : ""}`, active ? btn("Cancel", { icon: "x" }) : r.tripped && !released || r.eval ? html`${btn("Re-run…", { icon: "refresh", disabled: true })}${btn("Retry", { icon: "refresh", disabled: true })}` : html`${btn("Re-run…", { icon: "refresh" })}${btn("Retry", { icon: "refresh" })}`, { href: "#", label: "Runs" })}
     ${head(r.title, facts)}
-    ${r.tripped && !released ? alert("Possible prompt injection: lumen-discuss is held.", html`This run tried to reach Hangar's records and a loopback address after reading the thread. Until you decide, nothing from lumen-discuss runs or is carried out on its own: auto drafts wait in the Inbox instead of being sent, and new events wait.`, "bad") : ""}
+    ${r.tripped && !released ? alert("Possible prompt injection: issue-triage is held.", html`This run tried to reach Hangar's records and a loopback address after reading the thread. Until you decide, nothing from issue-triage runs or is carried out on its own: auto drafts wait in the Inbox instead of being sent, and new events wait.`, "bad") : ""}
     ${r.twin ? alert("A twin on sonnet: nothing it proposed was acted on.", html`Hangar ran a real run's input again on sonnet, as an eval run, to compare models for ${lnk("pr-digest", "#")}. Its drafts and items are kept only in the comparison: none reached the Inbox or your action items, and it is not in the Runs list.`, "info") : ""}
-    ${r.eval && !r.twin ? alert("An eval run: nothing it proposed was acted on.", html`Run by ${lnk("the bad-signature eval", "#")} of release-vote, with the event in <span class="mono">evals/bad-signature.yaml</span> and connectors read-only. Its drafts and items are kept only in the eval's result: none reached the Inbox or your action items, and it is not in the Runs list.`, "info") : ""}
+    ${r.eval && !r.twin ? alert("An eval run: nothing it proposed was acted on.", html`Run by ${lnk("the failing-tests eval", "#")} of pr-review, with the event in <span class="mono">evals/failing-tests.yaml</span> and connectors read-only. Its drafts and items are kept only in the eval's result: none reached the Inbox or your action items, and it is not in the Runs list.`, "info") : ""}
     ${r.tripped ? tripCard({ released }) : ""}
-    ${r.deadlineSoon ? alert("Deadline in 5 h: the vote closes Thu 17 Dec 18:00 UTC.", html`Your vote draft is still waiting in the Inbox. ${lnk("Open it", "#")}`, "warn") : ""}
+    ${r.deadlineSoon ? alert("Deadline in 5 h: the merge window closes Thu 17 Dec 18:00 UTC.", html`Your review draft is still waiting in the Inbox. ${lnk("Open it", "#")}`, "warn") : ""}
     ${r.overview ? overview({ refused: r.refused }) : ""}
     ${r.refused ? refusedCard() : ""}
     ${r.status === "failed" && stop ? alert(STOPS[stop][0], STOPS[stop][1], "bad", STOPS[stop][2] ? btn(STOPS[stop][2][0], { cls: "sm", icon: "plus" }) : "") : r.status === "failed" ? alert("The run failed.", "Claude stopped after 48 turns: it reached its budget (max_budget_usd)", "bad") : ""}
     ${r.status === "blocked" ? alert("Blocked before it started.", "Preflight checks failed: GitHub login (You are not logged into any GitHub hosts.)", "warn") : ""}
-    ${r.id === "r2" ? card({ icon: "info", title: "Summary", body: html`<div class="md"><p>The proposal deprecates SubDAGs in 3.3 and removes them in 4.0. Consensus so far is positive (4 × +1, no objections). Two gaps: the warning does not name the TaskGroup equivalent per argument, and the new check misses positional calls.</p><p>Drafted a reply for the list and a review comment on #4711.</p></div>` })
+    ${r.id === "r2" ? card({ icon: "info", title: "Summary", body: html`<div class="md"><p>The proposal deprecates legacy plugins in 3.3 and removes them in 4.0. Consensus so far is positive (4 in favour, no objections). Two gaps: the warning does not name the new hook for each argument, and the new check misses positional calls.</p><p>Drafted a reply for the list and a review comment on #4711.</p></div>` })
       : active ? card({ title: "Summary", body: html`<div class="empty-line">Running… the transcript below updates live.</div>` }) : ""}
-    ${r.tripped ? card({ icon: "case", title: "Case", aside: "[DISCUSS] Rename the default pool", right: html`${released ? "" : pill("flagged", "bad")}${pill("active", "info")}${lnk("open the case", "#")}` }) : ""}
-    ${r.tripped ? card({ icon: "send", title: "Drafts", tag: 1, body: tbl(["Draft", "Action", "Status", "Outcome"], [[lnk("Re: [DISCUSS] Rename the default pool", "#"), "dev-list-reply", pill("pending", "warn"), ""]]) }) : ""}
-    ${r.id === "r2" || r.id === "r1" ? card({ icon: "case", title: "Case", aside: r.id === "r1" ? "[VOTE] Release Lumen 3.2.0 from 3.2.0rc2" : "[DISCUSS] Deprecate the SubDAG compatibility layer", right: html`${pill("active", "info")}${lnk("open the case", "#")}` }) : ""}
-    ${r.id === "r2" ? card({ icon: "alert", title: "Findings", tag: 2, body: tbl(["Severity", "Finding", "Detail"], [[pill("issue", "warn"), "Positional SubDagOperator calls pass the check", "deprecated_args only inspects keyword arguments"], [pill("note"), "Three system tests still use SubDAGs", "tests/system/providers/… (listed in the reply)"]]) }) : ""}
+    ${r.tripped ? card({ icon: "case", title: "Case", aside: "[DISCUSS] Rename the default queue", right: html`${released ? "" : pill("flagged", "bad")}${pill("active", "info")}${lnk("open the case", "#")}` }) : ""}
+    ${r.tripped ? card({ icon: "send", title: "Drafts", tag: 1, body: tbl(["Draft", "Action", "Status", "Outcome"], [[lnk("Re: [DISCUSS] Rename the default queue", "#"), "list-reply", pill("pending", "warn"), ""]]) }) : ""}
+    ${r.id === "r2" || r.id === "r1" ? card({ icon: "case", title: "Case", aside: r.id === "r1" ? "[PR #412] Add retry backoff to the HTTP client" : "[DISCUSS] Deprecate the legacy plugin API", right: html`${pill("active", "info")}${lnk("open the case", "#")}` }) : ""}
+    ${r.id === "r2" ? card({ icon: "alert", title: "Findings", tag: 2, body: tbl(["Severity", "Finding", "Detail"], [[pill("issue", "warn"), "Positional LegacyPlugin calls pass the check", "deprecated_args only inspects keyword arguments"], [pill("note"), "Three system tests still use legacy plugins", "tests/system/providers/… (listed in the reply)"]]) }) : ""}
     ${active ? "" : card({ icon: "todo", title: "Action items", tag: items.length || "", body: items.length ? tbl(["Priority", "Item", "Owner", "Status"], items) : html`<div class="empty-line">No action items.</div>`, note: r.closure === "open" ? "The run closes when its required items are done; recommended or optional items left open close it “with open items”." : "" })}
     ${r.id === "r2" ? card({ icon: "terminal", title: "Tools Hangar ran", tag: 3, body: tbl(["Command", "Ran", "Result", ["When", "nw"]], [[html`<span class="mono">gh_pr_view</span>`, html`<span class="mono">gh pr view 4711 --repo example/lumen</span>`, pill("exit 0 · 3.1 KB", "ok"), "14:02"], [html`<span class="mono">gh_run_log</span>`, html`<span class="mono">gh run view 1189 --repo example/lumen --log</span>`, pill("exit 1", "bad"), "14:03"], [html`<span class="mono">gh_pr_view</span>`, html`<span class="muted">refused: repo must match ^example/[a-z-]+$</span>`, pill("refused", "warn"), "14:04"]]), note: "Hangar ran these for the run, outside its sandbox, with the program's own credentials; the run only saw the output." }) : ""}
     ${lookups ? card({ icon: "layers", title: "Knowledge it looked up", tag: 4, aside: "lumen-repo at generation 42",
@@ -152,8 +152,8 @@ function runDetail(r, { prompt = false, released = false, stop = "", lookups = f
         [html`<span class="mono">outline</span>`, html`<span class="mono">lumen-core/src/lumen/jobs/scheduler_job_runner.py</span>`, "12 sections", "5m"],
         [html`<span class="mono">changed_since</span>`, "generation 39", "7 sections", "5m"]]),
       note: "Hangar logs what each call looked at and how much came back, never the text or the query itself. The run read a snapshot of the packs it links, as they were when it started." }) : ""}
-    ${r.id === "r2" ? card({ icon: "send", title: "Drafts", tag: 2, body: tbl(["Draft", "Action", "Status", "Outcome"], [[lnk("Re: [DISCUSS] Deprecate the SubDAG compatibility layer", "#"), "dev-list-reply", pill("pending", "warn"), ""], [lnk("Comment on example/lumen#4711", "#"), "github-comment", pill("pending", "warn"), ""]]) }) : ""}
-    ${r.trigger === "event" ? card({ title: "Inputs and event", body: html`<div class="pad">${code(JSON.stringify({ inputs: {}, event: { id: "<CAF…@mail.gmail.com>", case: "deprecate the subdag compatibility layer", title: r.title, url: "https://lists.example.org/thread/k2m…" } }, null, 2), { lang: "json" })}</div>` }) : ""}
+    ${r.id === "r2" ? card({ icon: "send", title: "Drafts", tag: 2, body: tbl(["Draft", "Action", "Status", "Outcome"], [[lnk("Re: [DISCUSS] Deprecate the legacy plugin API", "#"), "list-reply", pill("pending", "warn"), ""], [lnk("Comment on example/lumen#4711", "#"), "github-comment", pill("pending", "warn"), ""]]) }) : ""}
+    ${r.trigger === "event" ? card({ title: "Inputs and event", body: html`<div class="pad">${code(JSON.stringify({ inputs: {}, event: { id: "<CAF…@mail.gmail.com>", case: "deprecate the legacy plugin API", title: r.title, url: "https://lists.example.org/thread/k2m…" } }, null, 2), { lang: "json" })}</div>` }) : ""}
     ${fold("Prompt sent", "the task and the appended system prompt", html`<div class="pad stack">${code("# Task: Lumen discussions\n\nA new [DISCUSS] thread arrived …\n\n## Steps\n1. Read the thread and any linked PR\n2. …", { lang: "text" })}${code("You are running inside Hangar as the automation “Lumen discussions”.\nFollow the guidelines below. Hard limits are enforced by permissions …", { lang: "text" })}<span class="muted">Workspace: <span class="mono">~/Hangar/runs/0193b…/workspace</span></span></div>`, prompt)}
     ${card({ icon: "terminal", title: "Transcript", aside: active ? "live" : "", body: r.status === "blocked" ? html`<div class="empty-line">The run never started, so there is no transcript.</div>` : tx(active ? TX_RUNNING : r.status === "failed" ? [...TX_DONE.slice(0, 5), ["done", "err", "error_max_budget_usd · 48 turns · $6.00", false]] : TX_DONE) })}`;
 }
@@ -177,13 +177,13 @@ view("runs", {
     "stopped-budget": { label: "Stopped at its own run cap: raise it", sel: true, covers: ["Run.stop = budget, source own", "by half, never above the home's per-run cap"], render: () => page("all", "r4", { stop: "own" }) },
     "stopped-home-cap": { label: "Stopped at the home's per-run cap: no button, the file named", sel: true, covers: ["source per_run", "home-wide settings stay deliberate edits"], render: () => page("all", "r4", { stop: "per_run" }) },
     "stopped-month": { label: "Stopped at what the month left", sel: true, covers: ["source month"], render: () => page("all", "r4", { stop: "month" }) },
-    "raise-confirm": { label: "Raising a limit: the exact one-line change first", sel: true, covers: ["POST /runs/:id/raise {dry_run}", "field-level edit", "audited"], render: () => { page("all", "r4", { stop: "timeout" }); dialog("Raise lumen-discuss's timeout?", html`<div>Hangar changes one line in <span class="mono">automations/lumen-discuss/automation.yaml</span>:</div>${diff([["+", "timeout_secs: 14400"]])}<div class="muted">It has no <span class="mono">timeout_secs</span> now, so the 2-hour default applies; this adds the line.</div><div class="muted">Codex has no dollar cap, so a longer timeout also allows more spend; the monthly budget still applies. If runs keep timing out, the work may be stuck rather than slow.</div>`, dialogActions("Raise to 4 h", { icon: "plus" }), { icon: "plus" }); } },
-    raised: { label: "Raised: the file changed, audited", sel: true, render: () => { page("all", "r4", { stop: "timeout" }); toasts([[html`Timeout raised to 4 h · saved to automations/lumen-discuss/automation.yaml`, "ok", "Retry"]]); } },
+    "raise-confirm": { label: "Raising a limit: the exact one-line change first", sel: true, covers: ["POST /runs/:id/raise {dry_run}", "field-level edit", "audited"], render: () => { page("all", "r4", { stop: "timeout" }); dialog("Raise issue-triage's timeout?", html`<div>Hangar changes one line in <span class="mono">automations/issue-triage/automation.yaml</span>:</div>${diff([["+", "timeout_secs: 14400"]])}<div class="muted">It has no <span class="mono">timeout_secs</span> now, so the 2-hour default applies; this adds the line.</div><div class="muted">Codex has no dollar cap, so a longer timeout also allows more spend; the monthly budget still applies. If runs keep timing out, the work may be stuck rather than slow.</div>`, dialogActions("Raise to 4 h", { icon: "plus" }), { icon: "plus" }); } },
+    raised: { label: "Raised: the file changed, audited", sel: true, render: () => { page("all", "r4", { stop: "timeout" }); toasts([[html`Timeout raised to 4 h · saved to automations/issue-triage/automation.yaml`, "ok", "Retry"]]); } },
     twin: { label: "A trial's twin on sonnet (#14 slice 15)", sel: true, covers: ["eval pill", "nothing acted on", "which automation it compared"], render: () => page("all", "r6", { eval: true, twin: true }) },
     eval: { label: "An eval run (#3): opened from the Evals card", sel: true, covers: ["eval pill", "Retry and Re-run off", "nothing acted on", "not in the Runs list"], render: () => page("all", "r6", { eval: true }) },
     "knowledge-lookups": { label: "What a run looked up in its knowledge packs", sel: true, tall: true, covers: ["knowledge.jsonl: keys and generations, never text", "the snapshot it read"], render: () => page("all", "r2", { lookups: true }) },
     tripwire: { label: "Tripped: possible prompt injection, automation held", sel: true, tall: true, covers: ["signals judged from tool calls", "evidence as plain text", "held pill", "auto draft held", "Not an attack / Keep held"], render: () => page("all", "r9") },
-    "tripwire-released": { label: "Not an attack: hold lifted, draft still waits", sel: true, covers: ["POST /runs/:id/tripwire {verdict}", "item done", "flag cleared"], render: () => { page("all", "r9", { released: true }); toasts([["Hold lifted on lumen-discuss · its draft waits in the Inbox", "ok", "Open"]]); } },
+    "tripwire-released": { label: "Not an attack: hold lifted, draft still waits", sel: true, covers: ["POST /runs/:id/tripwire {verdict}", "item done", "flag cleared"], render: () => { page("all", "r9", { released: true }); toasts([["Hold lifted on issue-triage · its draft waits in the Inbox", "ok", "Open"]]); } },
     failed: { label: "Failed", sel: true, covers: ["error", "investigate item", "Retry"], render: () => page("failed", "r4") },
     blocked: { label: "Blocked by a health check", sel: true, covers: ["preflight", "fix item"], render: () => page("failed", "r3") },
     prompt: { label: "Prompt sent, expanded", sel: true, covers: ["GET /runs/:id/prompt"], render: () => page("all", "r2", { prompt: true }) },
@@ -191,13 +191,13 @@ view("runs", {
     overview: { label: "Overview: steps, missed, warnings, errors", sel: true, covers: ["result.steps", "knowledge versions", "deadline", "refused commands by cause"], render: () => page("all", "r2", { overview: true, refused: true }) },
     "fix-confirm": {
       label: "One-click fix: add a program", sel: true, covers: ["PUT /automations/:id/capabilities", "the change shown first"],
-      render: () => { page("all", "r2", { overview: true, refused: true }); dialog("Add bash to release-vote?", html`<div class="stack"><span>This changes <span class="mono">automations/release-vote/automation.yaml</span>:</span>${code("   tools: [uv, uvx, gpg, git, svn, python3, curl, …]\n+  tools: [uv, uvx, gpg, git, svn, python3, bash, curl, …]", { lang: "diff" })}<span class="muted">bash can start any program; this automation already has python3, so its program list is already advisory. Writes and hosts stay confined by the sandbox.</span></div>`, dialogActions("Add bash", { icon: "plus" }), { icon: "shield" }); },
+      render: () => { page("all", "r2", { overview: true, refused: true }); dialog("Add bash to pr-review?", html`<div class="stack"><span>This changes <span class="mono">automations/pr-review/automation.yaml</span>:</span>${code("   tools: [make, git, python3, diff, tar, uname, …]\n+  tools: [make, git, python3, bash, diff, tar, uname, …]", { lang: "diff" })}<span class="muted">bash can start any program; this automation already has python3, so its program list is already advisory. Writes and hosts stay confined by the sandbox.</span></div>`, dialogActions("Add bash", { icon: "plus" }), { icon: "shield" }); },
     },
     rerun: {
       label: "Re-run only what is needed", sel: true, covers: ["POST /runs/:id/rerun", "steps preselected from their state", "note", "cost cap"],
-      render: () => { page("all", "r2", { overview: true }); dialog("Re-run Lumen release vote", html`<div class="form one" style="padding:0">
+      render: () => { page("all", "r2", { overview: true }); dialog("Re-run Lumen pull-request review", html`<div class="form one" style="padding:0">
         <div class="field"><label>Steps to run</label><div class="stack">${STEPS_VOTE.map(([st, t]) => check(html`${t} <span class="muted">(${st === "pass" ? "done" : st === "warn" ? "partial" : st === "skip" ? "skipped" : "failed"})</span>`, st === "warn" || st === "skip" || st === "fail"))}</div></div>
-        ${field("Note for this run", input("RAT only: put the Homebrew JDK on PATH first", { ph: "What to do differently" }))}
+        ${field("Note for this run", input("Tests only: use the Python 3.13 venv first", { ph: "What to do differently" }))}
         ${field("Cost cap for this run", input("1.00", { ph: "dollars" }), { help: "Claude Code only. The automation's own cap is $25." })}
         <span class="muted">It continues the same case, can read the previous run's workspace, and records which steps it re-ran.</span></div>`, dialogActions("Re-run", { icon: "refresh" }), { icon: "refresh" }); },
     },
