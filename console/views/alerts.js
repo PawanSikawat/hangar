@@ -1,0 +1,69 @@
+// #26: Alerts. Every notification is one typed alert, kept here; channels
+// (macOS, Slack, Telegram, a webhook) get the kinds the owner routes to them.
+// What leaves the Mac is only Hangar's own words: the automation's id, the
+// kind, numbers and a link back to this app.
+import { view, layout, top, html, head, card, tbl, tabs, empty, lnk, btn, pill, alert, field, input, check, dialog, dialogActions, toasts, skelDetail, checkPill } from "../mock.js";
+
+const KINDS = [
+  ["approval", "A draft waits"], ["run_failed", "A run failed"], ["run_blocked", "A run was blocked"], ["held", "Possible prompt injection"],
+  ["budget", "Budget"], ["disk", "Disk space"], ["source", "An event source fails"], ["delivery", "An approved action failed"],
+  ["deadline", "A deadline nears"], ["limits", "A soft limit keeps being passed"], ["evals", "Evals failed"], ["knowledge", "Knowledge waits"],
+  ["learning", "Suggestions and proposals"], ["system", "Hangar itself"],
+];
+const ROWS = [
+  ["4m", "held", "issue-triage", "issue-triage: a run showed signs of prompt injection; the automation is held.", ["macOS", "Slack"]],
+  ["40m", "run_failed", "issue-triage", "issue-triage: a run failed.", ["macOS", "Slack"]],
+  ["2h", "approval", "pr-review", "pr-review: a draft waits for your approval.", ["macOS"]],
+  ["3h", "limits", "pr-review", "pr-review: its soft cost limit was passed in 4 of its last 10 measured runs.", ["macOS", "Slack"]],
+  ["1d", "budget", "", "This month's spend reached 80% of $150.00.", ["macOS", "Slack", "Telegram"]],
+  ["2d", "learning", "ci-watch", "ci-watch: Hangar suggests a slower schedule.", ["macOS"]],
+];
+
+function channels({ failing = false, slack = true } = {}) {
+  const row = (name, status, kinds, last, actions) => card({ icon: "bell", title: name, aside: status, body: html`<div class="pad stack"><div>${kinds}</div><div class="muted">${last}</div><div class="tune-btns">${actions}</div></div>` });
+  return html`<div class="grid two">
+    ${row("macOS notifications", checkPill("pass"), html`Every kind but <span class="mono">learning</span> · muted: learning`, "On this Mac only, with the full detail.", btn("Kinds…", { cls: "sm" }))}
+    ${slack ? row("Slack", failing ? checkPill("fail") : checkPill("pass"), html`held, run_failed, budget, disk, source, delivery, limits · <span class="mono">hooks.slack.com/…/•••••</span>`, failing ? html`<span class="bad">Last 3 sends failed: HTTP 404. Alerts wait; you were told once on this Mac.</span>` : "Last sent 4m ago.", html`${btn("Test", { cls: "sm" })}${btn("Kinds…", { cls: "sm" })}${btn("Remove", { cls: "sm" })}`)
+      : row("Slack", pill("not set up"), html`<span class="muted">An incoming webhook in your workspace.</span>`, "", btn("Set up…", { cls: "sm", kind: "primary" }))}
+    ${row("Telegram", checkPill("pass"), html`budget, disk, held · bot <span class="mono">•••••:AAE…</span>, chat <span class="mono">5123…</span>`, "Last sent 1d ago.", html`${btn("Test", { cls: "sm" })}${btn("Kinds…", { cls: "sm" })}${btn("Remove", { cls: "sm" })}`)}
+    ${row("Webhook", pill("not set up"), html`<span class="muted">Any https address that takes JSON (ntfy, Discord, your own).</span>`, "", btn("Set up…", { cls: "sm", kind: "primary" }))}
+  </div>`;
+}
+
+function page({ kind = "", none = false, loading = false, failing = false, slack = true } = {}) {
+  top(["Govern", "Alerts"]);
+  const { detail } = layout("canvas");
+  if (loading) { detail(skelDetail(3)); return; }
+  const rows = none ? [] : ROWS.filter((r) => !kind || r[1] === kind);
+  detail(html`
+    ${head("Alerts", ["kept 90 days", "the text sent out is Hangar's own"], "Everything Hangar tells you, and where it goes. What leaves this Mac names the automation, what happened and a link back here; never a run's title, text or errors.")}
+    ${channels({ failing, slack })}
+    ${tabs([["Everything", null, ""], ["Runs", null, "run_failed"], ["Held", null, "held"], ["Budget", null, "budget"], ["Limits", null, "limits"], ["Learning", null, "learning"]], kind, "", { hrefFor: () => "#" })}
+    ${rows.length ? card({ icon: "bell", title: "History", body: tbl([["When", "nw"], "Kind", "Automation", "Sent", "To"], rows.map(([when, k, auto, text, to]) => [
+      `${when} ago`, html`<span class="mono">${k}</span>`, auto ? lnk(auto, "#") : html`<span class="muted">—</span>`, text, to.join(", "),
+    ])), note: "The links in an alert open this app, so they work on this Mac only." }) : empty("No alerts yet.", "When Hangar has something to tell you, it is kept here, and sent to the channels you set up.", { icon: "bell" })}`);
+}
+
+function setup(kind = "slack") {
+  const body = kind === "slack"
+    ? html`<div class="stack">${field("Incoming webhook URL", input("", { ph: "https://hooks.slack.com/services/…" }), { help: "Kept in Hangar's private state, never in a definition, and shown masked from now on." })}
+      <div><b>Kinds to send</b></div><div class="grid two">${KINDS.map(([k, l]) => check(html`${l} <span class="muted mono">${k}</span>`, ["held", "run_failed", "budget", "disk", "source", "delivery", "limits"].includes(k)))}</div>
+      ${alert("What Slack will see.", "Only Hangar's own words: the automation's id, what happened, and a link to this app. A held alert tells the channel that an automation was flagged.", "info")}</div>`
+    : html`<div class="stack">${field("Address", input("", { ph: "https://ntfy.sh/your-topic" }))}<div class="muted">https on port 443, a host name (no IP address), no user or password in it. Hangar posts JSON: kind, severity, automation, text, link, time.</div>
+      ${alert("A webhook is a third party.", "Whoever runs that address sees every alert you route to it.", "warn")}</div>`;
+  dialog(kind === "slack" ? "Send alerts to Slack" : "Send alerts to a webhook", body, dialogActions("Save and send a test", { icon: "check" }), { icon: "bell", wide: true });
+}
+
+view("alerts", {
+  label: "Alerts", icon: "bell", summary: "Every alert Hangar raised, and the channels it goes to.", shape: "canvas",
+  states: {
+    default: { label: "History and channels", covers: ["GET /alerts", "typed alerts", "per-channel status"], render: () => page() },
+    "filter-held": { label: "Filtered by kind", covers: ["?kind=held"], render: () => page({ kind: "held" }) },
+    "setup-slack": { label: "Set up Slack: the webhook, its kinds, what it will see", covers: ["POST /alerts/channels/slack", "secret masked", "learning off by default"], render: () => { page({ slack: false }); setup("slack"); } },
+    "setup-webhook": { label: "Set up a webhook: a third party", covers: ["public_url rules"], render: () => { page(); setup("webhook"); } },
+    failing: { label: "A channel failing: told once, alerts wait", covers: ["status code only", "retries"], render: () => page({ failing: true }) },
+    tested: { label: "Test sent", covers: ["alert.channel.test"], render: () => { page(); toasts([["Test sent to Slack", "ok"]]); } },
+    empty: { label: "No alerts yet", render: () => page({ none: true }) },
+    loading: { label: "Loading", render: () => page({ loading: true }) },
+  },
+});

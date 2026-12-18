@@ -12,7 +12,7 @@ export * from "./components.js";
 /** Every page file; the gallery and the renderer load them all. */
 export const VIEW_FILES = [
   "overview", "inbox", "items", "runs", "cases", "automations", "skills", "guidelines", "knowledge",
-  "connectors", "actions", "health", "audit", "agents", "settings", "shell", "system", "brand",
+  "connectors", "actions", "health", "audit", "alerts", "agents", "settings", "shell", "system", "brand",
 ];
 
 export const VIEWS = {};
@@ -47,6 +47,7 @@ export const NAV = [
     ["actions", "send", "Actions"],
     ["health", "pulse", "Health", "health"],
     ["audit", "audit", "Audit log"],
+    ["alerts", "bell", "Alerts"],
   ]],
   ["App", [["agents", "sparkle", "AI tools"], ["settings", "settings", "Settings"]]],
 ];
