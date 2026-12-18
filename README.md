@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+  <img alt="Hangar: a local-first control plane for your agentic automations" src="docs/assets/banner-light.svg" width="100%">
+</picture>
+
 # Hangar
 
 A local-first control plane for your agentic automations, running on your Mac.
