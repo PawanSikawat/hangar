@@ -267,8 +267,16 @@ async fn the_owner_hears_when_the_disk_turns_low_and_again_when_runs_wait() {
         let sent = h.notes.sent.lock().expect("sent").clone();
         assert_eq!(sent.iter().filter(|(t, _)| t == "Disk space low").count(), n, "{sent:?}");
     };
-    // Low but runs go on: told once, not again at the next check.
-    set_min(&h, (free_gb(h.home.path()) * 2.0).ceil() as u64 + 1);
+    // Low but runs go on: told once, not again at the next check. With so
+    // little free that whole gigabytes cannot put it between the floor and
+    // the minimum (a nearly full runner), this story cannot be told.
+    let free = free_gb(h.home.path());
+    let min = (free * 2.0).ceil() as u64 + 1;
+    if free <= hangar_engine::health::disk_floor_gb(min) {
+        eprintln!("skipped: only {free:.2} GB free, too little for a warning-only state");
+        return;
+    }
+    set_min(&h, min);
     h.e.check_disk().await;
     h.e.check_disk().await;
     low(1);
