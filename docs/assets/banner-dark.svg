@@ -40,15 +40,15 @@
     <g transform="translate(816 70)">
       <rect width="392" height="58" rx="10" fill="#14161c" stroke="#262a33"/>
       <circle cx="22" cy="29" r="5" fill="#4ade80"/>
-      <text x="40" y="25" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#f3f4f6">release-vote · succeeded</text>
-      <text x="40" y="44" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#9aa1ad">verified 3.2.1rc1 · 4 findings</text>
+      <text x="40" y="25" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#f3f4f6">weekly-digest · succeeded</text>
+      <text x="40" y="44" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#9aa1ad">12 pull requests read · 4 findings</text>
     </g>
 
     <g transform="translate(816 138)">
       <rect width="392" height="58" rx="10" fill="#14161c" stroke="#262a33"/>
       <circle cx="22" cy="29" r="5" fill="#fbbf24"/>
       <text x="40" y="25" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#f3f4f6">Draft waiting for you</text>
-      <text x="40" y="44" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#9aa1ad">+1 (binding) · approve / reject</text>
+      <text x="40" y="44" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#9aa1ad">reply to issue #482 · approve / reject</text>
     </g>
 
     <g transform="translate(816 206)">
