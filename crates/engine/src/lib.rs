@@ -38,6 +38,7 @@ pub mod gaps;
 pub mod health;
 pub mod hold;
 pub mod items;
+pub mod kconfluence;
 pub mod kdrive;
 pub mod kindex;
 pub mod klinks;

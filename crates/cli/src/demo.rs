@@ -60,6 +60,7 @@ const FILES: &[(&str, &str)] = demo_files![
     "knowledge/rc-history/knowledge.yaml",
     "knowledge/rc-history/notes/KNOWN_ISSUES.md",
     "knowledge/release-docs/knowledge.yaml",
+    "knowledge/team-wiki/knowledge.yaml",
     "profile.yaml",
     "triage.md",
     "skills/rc-verification/SKILL.md",

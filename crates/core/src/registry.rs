@@ -293,20 +293,26 @@ impl Registry {
                 }
             }
         }
-        // A Drive source's connector must exist and list the Drive tools under `read`.
+        // A Drive or Confluence source's connector must exist and list its tools under `read`.
         for (id, k) in &self.knowledge {
             let file = self.layout.relative(&k.dir.join("knowledge.yaml"));
             for (i, s) in k.spec.sources.iter().enumerate() {
                 let Some(c) = s.connector() else { continue };
                 let message = match self.connectors.get(c) {
                     None => format!("sources[{i}]: connector `{c}` is not in connectors.yaml"),
-                    Some(spec) => match crate::kdrive::drive_tools(
-                        c,
-                        spec.levels.get(&crate::enums::AccessLevel::Read).map(Vec::as_slice).unwrap_or_default(),
-                    ) {
-                        Ok(_) => continue,
-                        Err(e) => format!("sources[{i}]: {e}"),
-                    },
+                    Some(spec) => {
+                        let read = spec.levels.get(&crate::enums::AccessLevel::Read).map(Vec::as_slice).unwrap_or_default();
+                        let found = match s {
+                            crate::spec::knowledge::SourceSpec::Confluence { tree, .. } => {
+                                crate::kconfluence::confluence_tools(c, read, *tree).map(|_| ())
+                            }
+                            _ => crate::kdrive::drive_tools(c, read).map(|_| ()),
+                        };
+                        match found {
+                            Ok(()) => continue,
+                            Err(e) => format!("sources[{i}]: {e}"),
+                        }
+                    }
                 };
                 found.push(Problem { file: file.clone(), kind: Some("knowledge"), id: Some(id.clone()), message });
             }

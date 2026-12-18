@@ -1,0 +1,13 @@
+name: Team wiki
+description: The release pages the team keeps in Confluence.
+purpose: the team's release pages in Confluence
+tags: [release]
+# Read through your Atlassian connector in Claude: Hangar allows only the
+# exact reads it planned, and checks every answer came from this site.
+# Fetched the first time only when you click Reindex.
+sources:
+  - { type: confluence, connector: atlassian, site: example.atlassian.net, page: "1001" }
+  - { type: confluence, connector: atlassian, site: example.atlassian.net, page: "2001", tree: true }
+trust: medium
+access: lookup
+refresh: "0 9 * * *"

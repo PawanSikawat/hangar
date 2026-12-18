@@ -731,6 +731,19 @@ await step("knowledge-pack-drive", async () => {
   await b.eval("document.getElementById('remote-card').scrollIntoView()");
   await shoot("knowledge-pack-drive");
 });
+// A Confluence page and a page tree (#15 slice 3c): waiting, then read through pinned calls on Reindex.
+await step("knowledge-pack-confluence", async () => {
+  await go("#/knowledge/team-wiki");
+  await expect(() => b.eval("document.getElementById('remote-card')?.textContent.includes('waiting for Reindex')"), "the Confluence sources wait for the owner");
+  await b.eval("document.querySelector('[data-reindex]').click()");
+  await expect(() => b.eval("document.getElementById('remote-card')?.textContent.includes('Release engineering')"), "the tree's title after Reindex");
+  const text = await b.eval("document.getElementById('remote-card').textContent");
+  for (const want of ["Release checklist", "via atlassian", "trust low", "3 pages, 3 read", "skipped: 1 whiteboards", "checks every answer came from the source's site"]) {
+    if (!text.includes(want)) throw new Error(`the remote card lacks ${want}: ${text.slice(0, 600)}`);
+  }
+  await b.eval("document.getElementById('remote-card').scrollIntoView()");
+  await shoot("knowledge-pack-confluence");
+});
 await step("knowledge-pack-refused", async () => {
   mkdirSync(join(home, "automations/rc-writer"), { recursive: true });
   writeFileSync(join(home, "automations/rc-writer/automation.yaml"), `name: RC writer\ncapabilities: { paths: { '${join(home, "knowledge/rc-history/notes")}': write } }\nlifecycle: single\n`);

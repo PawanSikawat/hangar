@@ -53,6 +53,11 @@ Format facts come from the binary: `hangar docs knowledge`.
   owner's Drive connector (its `read` level must list `get_file_metadata`,
   `search_files` and `read_file_content`); `access: lookup` or `both`. A
   folder's documents are served at trust low.
+- Confluence: `{ type: confluence, connector: atlassian, site: <name>.atlassian.net, page: "<id>" }`,
+  with `tree: true` for the page and the pages under it, read through the
+  owner's Atlassian connector (its `read` level must list `getConfluencePage`,
+  and `getConfluencePageDescendants` for a tree); `access: lookup` or `both`.
+  A tree's pages are served at trust low, and hold whatever the owner can see.
 - `derive` (optional): one value per document (a summary) by the default AI
   tool, with `max_usd_per_month` and `max_values`. Nothing is made until the
   owner clicks Derive now on the Knowledge page; then only changed documents

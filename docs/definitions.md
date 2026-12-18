@@ -408,7 +408,7 @@ An automation that looks its knowledge up (`access: lookup` or `both`) shows, on
 - **Add a source to the pack, or link another pack, and reindex.** Hangar never does this for you: it would widen what runs read, and a run's searches can be steered by what it read.
 - **Check again** searches each gap's words in the current index, the way a run would, over the packs the automation still looks up. A gap then reads:
   - **answered now** when the search finds something;
-  - **untrusted only** when it is found only in a pack served at trust low (a Drive folder), since an outsider could plant the words there;
+  - **untrusted only** when it is found only in a pack served at trust low (a Drive folder or a Confluence page tree), since an outsider could plant the words there;
   - **can't check** when none of its packs is looked up any more.
   
   If an answered gap misses again later, it says so.
@@ -629,6 +629,8 @@ sources:
   - { type: github, repo: owner/name, path: docs, ref: main }   # indexed with your gh login (lookup only)
   - { type: gdoc, connector: gdrive, file: 1AbC… }              # a Google Doc, through your Drive connector (lookup only)
   - { type: gdrive, connector: gdrive, folder: 0BcD… }          # the documents in one Drive folder (trust low)
+  - { type: confluence, connector: atlassian, site: example.atlassian.net, page: "5767522" }             # one Confluence page (lookup only)
+  - { type: confluence, connector: atlassian, site: example.atlassian.net, page: "5767501", tree: true } # the page and the pages under it (trust low)
 refresh: "0 2 * * *"                   # when to refresh (cron)
 max_staleness_hours: 24                # older than this, health warns
 trust: high                            # high | medium | low
@@ -681,7 +683,7 @@ Hangar indexes `git` and `dir` sources as documents and their sections: one sect
   - anything with a scheme (`https:`, `file:`, `mailto:`), an absolute path or a backslash;
   - a path that climbs above the source's root;
   - images, and links inside code.
-- **Where links are read:** only from Markdown documents of `dir`, `git` and `github` sources. A `url` page and Google Docs and Drive files have none.
+- **Where links are read:** only from Markdown documents of `dir`, `git` and `github` sources. A `url` page, Google Docs and Drive files, and Confluence pages have none.
 - **What a key's links show:**
   - what it links to, with a dead link marked `missing`;
   - which documents link to it, at most 50, with five sections each.
@@ -763,7 +765,52 @@ Hangar indexes two kinds of remote source itself:
 
 **Like every remote source,** a new or changed Drive source is fetched only after you click Reindex, then on the pack's `refresh`, and never at startup. Changing the connector's tools in `connectors.yaml` asks for Reindex again.
 
-**Confluence** is not supported yet: its connector's answers must be checked first (#15 slice 3c).
+### Confluence pages
+
+`confluence` reads one page, or with `tree: true` a page and every page under it (up to 10 levels down), through your Atlassian connector in Claude. Hangar has no Atlassian login of its own.
+
+**What they need:**
+- `connector` names an entry in `connectors.yaml` whose `read` level lists the connector's `getConfluencePage` tool and, for a tree, `getConfluencePageDescendants`, by full name and from one server. For the claude.ai connector:
+
+  ```yaml
+  atlassian:
+    name: Atlassian
+    levels:
+      read: [mcp__claude_ai_Atlassian__getConfluencePage, mcp__claude_ai_Atlassian__getConfluencePageDescendants]
+  ```
+- `site` is your Confluence site, `<name>.atlassian.net`. Every answer must come from it: page ids repeat across sites.
+- `page` is the page id, the digits after `/pages/` in its link. A short `/x/…` link does not work.
+- `access: lookup` or `both`, and Claude Code ready, as for Drive.
+
+**Every call is pinned by Hangar,** as for Drive: no tool is allowed in advance, the approver allows only the planned calls, and Hangar reads the connector's own answers.
+
+**How a fetch goes:**
+- A tree is listed first: titles and dates, no page text. The listing has up to 1,000 pages, in parts of 250.
+- Each changed page is then read in its own session. A listed page's version is its last-modified date, so an unchanged page is not read again.
+- Confluence gives no version when a page is read. So a single page, and a tree's root, are read at every refresh and compared by their text: the same text changes nothing.
+- Hangar asks for the page's structured content (ADF) and writes the Markdown itself. Panels, expands, tables, task lists and macros all keep their text. Headings inside panels and tables do not start sections. The connector's own Markdown drops some of this.
+- At most 25 pages are read a refresh. The rest follow at the next one, or at once when you click **Reindex** again.
+- Only current pages are indexed. Folders, whiteboards, databases and embeds are counted as skipped.
+
+**Removals:**
+- A page the connector says it cannot find is removed. So is a page no longer in the tree, or no longer current.
+- A refresh that would remove more than half of a tree's pages (or all of them) removes nothing until you click **Reindex**.
+- A tree with more than 1,000 pages under it removes nothing at all, and the page says so.
+
+**Failures:**
+- Errors that may pass keep the last index and are tried at the next refresh. These are rate limits, outages, an expired login, or a session that did not answer.
+- Failures that would happen again wait. These are an answer from another site, a page too large for one read, or a page that made the session call anything else. A listed page waits until it changes. A single page or a tree's root waits a day. **Reindex** tries again at once.
+
+**Size:** the connector's answer must fit Claude Code's tool output, about 100 KB of page text. A larger page is not indexed, and the page says why.
+
+**Trust:**
+- A tree's pages are served at trust low whatever the pack's `trust`: anyone who can add a page under it adds a document.
+- A tree holds what **you** can see, restricted pages included, and every automation that links the pack can look them up. Trust low does not limit who reads.
+
+**Cost and timing:**
+- Each session is a metered call on the cheapest model.
+- A refresh with nothing changed costs one listing per tree, plus one read per single page or tree root.
+- Fetched at most hourly, except when you click Reindex. Like every remote source, a new or changed one waits for Reindex.
 
 ### Derived values
 

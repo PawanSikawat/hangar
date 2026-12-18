@@ -386,7 +386,7 @@ pub fn run_claude(args: &[String]) -> std::io::Result<()> {
     if prompt.contains("messageFormat `MINIMAL`") {
         return read_message(&mut out, &prompt);
     }
-    if prompt.starts_with("# Fetch Drive files") {
+    if prompt.starts_with("# Fetch files for Hangar") {
         return drive_fetch(&mut out, &prompt, args);
     }
     let a = if args.windows(2).any(|w| w[0] == "--tools" && w[1].is_empty()) {
@@ -570,8 +570,42 @@ fn read_message(out: &mut impl Write, prompt: &str) -> std::io::Result<()> {
     )
 }
 
-/// The demo Drive (#15 slice 3b): one Google Doc and a folder of runbooks.
+/// The demo Confluence (#15 slice 3c): one page, and a tree with two pages
+/// and a whiteboard under its root, on `example.atlassian.net`.
+fn confluence_answer(name: &str, input: &Value) -> Result<String, String> {
+    let id = input["pageId"].as_str().unwrap_or_default();
+    let base = json!({ "base": "https://example.atlassian.net/wiki" });
+    let page = |title: &str, heading: &str, text: &str| {
+        // As the claude.ai Atlassian connector answers in ADF (checked 2026-12-18).
+        json!({ "content": { "totalCount": 1, "nodes": [{ "id": id, "type": "page", "status": "current", "title": title, "lastModified": "",
+            "_links": base, "body": { "type": "doc", "version": 1, "content": [
+                { "type": "heading", "attrs": { "level": 2 }, "content": [{ "type": "text", "text": heading }] },
+                { "type": "paragraph", "content": [{ "type": "text", "text": text }] },
+                { "type": "panel", "attrs": { "panelType": "note" }, "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "Kept current by the release managers." }] }] }
+            ] } }] } })
+        .to_string()
+    };
+    match (name, id) {
+        ("getConfluencePage", "1001") => Ok(page("Release checklist", "Before the vote", "Check signatures, checksums and the licence headers.")),
+        ("getConfluencePage", "2001") => Ok(page("Release engineering", "How we release", "Every release starts from a release branch.")),
+        ("getConfluencePage", "2002") => Ok(page("Release manager rotation", "This quarter", "Who is the release manager, and who backs them up.")),
+        ("getConfluencePage", "2003") => Ok(page("Vote rules", "Binding votes", "The vote runs at least 72 hours; three binding +1 votes pass it.")),
+        ("getConfluencePageDescendants", "2001") => Ok(json!({ "results": [
+            { "id": "2002", "status": "current", "title": "Release manager rotation", "type": "page", "lastModified": "2026-12-14T09:00:00.000Z" },
+            { "id": "2003", "status": "current", "title": "Vote rules", "type": "page", "lastModified": "2026-12-14T09:00:00.000Z" },
+            { "id": "2004", "status": "current", "title": "Planning board", "type": "whiteboard", "lastModified": "2026-12-14T09:00:00.000Z" }
+        ], "_links": base })
+        .to_string()),
+        _ => Err(format!("Failed to get page: 404 Not Found. Details: Cannot find a page with id [{id}]")),
+    }
+}
+
+/// The demo Drive (#15 slice 3b): one Google Doc and a folder of runbooks;
+/// and the demo Confluence.
 fn drive_answer(tool: &str, input: &Value) -> Result<String, String> {
+    if let Some(name) = tool.rsplit("__").next().filter(|n| n.starts_with("getConfluence")) {
+        return confluence_answer(name, input);
+    }
     let id = input["fileId"].as_str().unwrap_or_default();
     let doc = |id: &str, title: &str, mime: &str| json!({ "id": id, "title": title, "mimeType": mime, "modifiedTime": "2026-12-14T09:00:00.000Z", "trashed": false });
     let name = tool.rsplit("__").next().unwrap_or_default();
@@ -906,7 +940,7 @@ mod tests {
             json!({ "mcpServers": { "hangar_approver": { "command": "hangar", "args": ["approve-mcp", expect, log] } } }).to_string(),
         ];
         let prompt = format!(
-            "# Fetch Drive files for Hangar\n\n1. `{meta}` with exactly this input: {planned}\n2. `mcp__claude_ai_Google_Drive__read_file_content` with exactly this input: {{\"fileId\":\"demo-rotation\"}}\n"
+            "# Fetch files for Hangar\n\n1. `{meta}` with exactly this input: {planned}\n2. `mcp__claude_ai_Google_Drive__read_file_content` with exactly this input: {{\"fileId\":\"demo-rotation\"}}\n"
         );
         let mut out = Vec::new();
         drive_fetch(&mut out, &prompt, &args).expect("fetched");
@@ -925,6 +959,16 @@ mod tests {
         }
         assert!(drive_answer("x__search_files", &json!({})).expect("listing").contains("demo-budget"));
         assert_eq!(drive_answer("x__get_file_metadata", &json!({ "fileId": "nope" })), Err("Item not found: nope.".into()));
+        // The demo Confluence answers as the connector does, and Hangar reads it.
+        let site = "example.atlassian.net";
+        for id in ["1001", "2001", "2002", "2003"] {
+            let a = drive_answer("x__getConfluencePage", &json!({ "pageId": id })).expect("page");
+            assert!(hangar_core::kconfluence::parse_page(&a, site, id).is_ok_and(|p| p.is_some()), "{id}");
+        }
+        let l = drive_answer("x__getConfluencePageDescendants", &json!({ "pageId": "2001" })).expect("listing");
+        assert_eq!(hangar_core::kconfluence::parse_listing(&l, site).expect("parsed").pages.len(), 2);
+        let gone = drive_answer("x__getConfluencePage", &json!({ "pageId": "9" })).expect_err("gone");
+        assert!(hangar_core::kconfluence::gone(&gone, "9"));
     }
 
     #[test]

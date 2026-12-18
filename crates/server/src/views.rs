@@ -476,8 +476,10 @@ pub struct SourceView {
     pub label: String,
     pub path: Option<String>,
     pub exists: Option<bool>,
-    /// The connector a Drive source is read through (#15 slice 3b).
+    /// The connector a Drive or Confluence source is read through (#15 slice 3b, 3c).
     pub connector: Option<String>,
+    /// Anyone who can write the place adds a document: served at trust low.
+    pub shared: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -527,6 +529,7 @@ pub fn knowledge_view(reg: &Registry, k: &Knowledge, state: KnowledgeState) -> K
                     exists: path.as_ref().map(|p| p.exists()),
                     path: path.map(|p| p.display().to_string()),
                     connector: s.connector().map(String::from),
+                    shared: s.shared(),
                 }
             })
             .collect(),

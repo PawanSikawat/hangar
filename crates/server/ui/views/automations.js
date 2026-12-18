@@ -366,7 +366,7 @@ function evalsCard(a, ev) {
  * The words are the run's own query: shown as plain text, never a link. */
 const GAP_STATE = {
   answered: [pill("answered now", "ok"), (g) => html`found in ${g.packs.join(", ")} when checked ${ago(g.checked_at)} ago`],
-  untrusted: [pill("untrusted only", "warn"), () => "found only in a pack served at trust low (a Drive folder anyone who can add a file writes)"],
+  untrusted: [pill("untrusted only", "warn"), () => "found only in a pack served at trust low (a Drive folder or a Confluence page tree, which anyone who can add a file or page writes)"],
   unanswered: ["", (g) => html`still found nothing when checked ${ago(g.checked_at)} ago`],
   unchecked: [pill("can't check"), () => "none of the packs it searched is still looked up by this automation and indexed"],
 };

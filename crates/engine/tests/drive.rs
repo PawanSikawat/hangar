@@ -97,6 +97,9 @@ fn an_hour_later(h: &H) {
     ix.set_pack(&row).expect("write");
 }
 
+/// Claude Code's notice in place of an answer it cut: fails the document at this version.
+const CUT: &str = "Output too large (2.1MB). Full output saved to: /tmp/x/tool-results/abc.txt";
+
 const GDOC: &str = "  - { type: gdoc, connector: gdrive, file: DOC1 }\n";
 
 #[tokio::test]
@@ -199,7 +202,15 @@ async fn a_doc_that_is_gone_or_not_a_document_or_misanswered_is_never_kept() {
     session(&h, &[(READ, json!({ "fileId": "DOC1" }), Err("Internal error".into()))]);
     h.e.reindex_pack("docs").await.expect("read failed");
     assert!(fetches(&h)[0].detail.contains("Internal error"), "{:?}", fetches(&h));
-    // The refresh does not spend a read on it again until it changes.
+    // An outage is tried again at the next refresh.
+    an_hour_later(&h);
+    session(&h, &[(META, meta("DOC1"), Ok(file("DOC1", "Release process", DOC, "T9")))]);
+    session(&h, &[(READ, json!({ "fileId": "DOC1" }), Ok(CUT.into()))]);
+    let before = h.exec.requests().len();
+    h.e.index_pack("docs").await.expect("tried again");
+    assert_eq!(h.exec.requests().len(), before + 2, "read again after a transient error");
+    assert!(fetches(&h)[0].detail.contains("cut"), "{:?}", fetches(&h));
+    // A failure that would happen again does not spend a read until the document changes.
     an_hour_later(&h);
     session(&h, &[(META, meta("DOC1"), Ok(file("DOC1", "Release process", DOC, "T9")))]);
     let before = h.exec.requests().len();
@@ -284,11 +295,11 @@ async fn a_folder_that_is_not_one_or_a_document_that_fails_keeps_the_index() {
     h.e.reindex_pack("docs").await.expect("indexed");
     // One document cannot be read: the other is, and it keeps its last version.
     folder_session(&h, &[file("A", "Rotation", DOC, "T2"), file("B", "Checklist", DOC, "T2")], false);
-    session(&h, &[(READ, json!({ "fileId": "A" }), Err("Internal error".into()))]);
+    session(&h, &[(READ, json!({ "fileId": "A" }), Ok(CUT.into()))]);
     session(&h, &[(READ, json!({ "fileId": "B" }), Ok("sign and hash the tarball".into()))]);
     h.e.reindex_pack("docs").await.expect("partly");
     let f = &fetches(&h)[0];
-    assert!(f.status == "failed" && f.detail.contains("1 not read") && f.detail.contains("Internal error"), "{f:?}");
+    assert!(f.status == "failed" && f.detail.contains("1 not read") && f.detail.contains("cut"), "{f:?}");
     assert_eq!((found(&h, "on call"), found(&h, "hash")), (1, 1));
     // Next refresh: the failed document waits for a change, the folder is not "failed" again.
     an_hour_later(&h);
@@ -312,6 +323,20 @@ async fn a_folder_that_is_not_one_or_a_document_that_fails_keeps_the_index() {
         f.status == "unchanged" && f.detail.contains("1 that could not be read wait") && f.detail.contains("1 entries that are not files"),
         "{f:?}"
     );
+    // An outage on a changed document is not remembered: the next refresh reads it again.
+    an_hour_later(&h);
+    folder_session(&h, &[file("A", "Rotation", DOC, "T2"), file("B", "Checklist", DOC, "T3")], false);
+    session(&h, &[(READ, json!({ "fileId": "B" }), Err("Rate limit exceeded".into()))]);
+    h.e.index_pack("docs").await.expect("limited");
+    let f = &fetches(&h)[0];
+    assert!(f.status == "failed" && f.detail.contains("Rate limit") && f.version.as_deref() == Some("A@T2"), "{f:?}");
+    an_hour_later(&h);
+    folder_session(&h, &[file("A", "Rotation", DOC, "T2"), file("B", "Checklist", DOC, "T3")], false);
+    session(&h, &[(READ, json!({ "fileId": "B" }), Ok("sign, hash and upload the tarball".into()))]);
+    let before = h.exec.requests().len();
+    h.e.index_pack("docs").await.expect("read again");
+    assert_eq!(h.exec.requests().len(), before + 2, "the folder, then B again");
+    assert_eq!(found(&h, "upload"), 1);
     // The id is not a folder, the folder answer is someone else's, or the listing is not one.
     session(&h, &[(META, meta("F1"), Ok(file("F1", "A doc", DOC, "T0")))]);
     h.e.reindex_pack("docs").await.expect("not a folder");

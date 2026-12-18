@@ -461,25 +461,37 @@ impl Engine {
     async fn fetch_remote(&self, k: &Knowledge, owner: bool, remote: bool) -> (Vec<crate::kremote::Fetched>, Option<String>) {
         use crate::kremote::{Fetched, fetch_github, fetch_url, remote_signature};
         use hangar_core::spec::knowledge::SourceSpec;
-        // Drive sources (#15 slice 3b): their connector's tools, by full name.
+        // Drive (#15 slice 3b) and Confluence (slice 3c) sources: their connector's tools, by full name.
         let reg = self.registry();
-        let drive: Vec<(usize, hangar_core::kdrive::DriveTools)> = k
-            .spec
-            .sources
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| {
-                let c = reg.connectors.get(s.connector()?)?;
-                let read = c.levels.get(&hangar_core::enums::AccessLevel::Read).map(Vec::as_slice).unwrap_or_default();
-                hangar_core::kdrive::drive_tools(s.connector()?, read).ok().map(|t| (i, t))
-            })
-            .collect();
+        let read_level = |s: &SourceSpec| {
+            reg.connectors.get(s.connector()?).map(|c| c.levels.get(&hangar_core::enums::AccessLevel::Read).cloned().unwrap_or_default())
+        };
+        let mut drive: Vec<(usize, hangar_core::kdrive::DriveTools)> = Vec::new();
+        let mut confluence: Vec<(usize, hangar_core::kconfluence::ConfluenceTools)> = Vec::new();
+        for (i, s) in k.spec.sources.iter().enumerate() {
+            let (Some(c), Some(read)) = (s.connector(), read_level(s)) else { continue };
+            match s {
+                SourceSpec::Confluence { tree, .. } => {
+                    if let Ok(t) = hangar_core::kconfluence::confluence_tools(c, &read, *tree) {
+                        confluence.push((i, t));
+                    }
+                }
+                _ => {
+                    if let Ok(t) = hangar_core::kdrive::drive_tools(c, &read) {
+                        drive.push((i, t));
+                    }
+                }
+            }
+        }
         let sig = remote_signature(&k.spec.sources);
         if sig.is_empty() {
             return (vec![], None);
         }
-        // Changing a Drive connector's tools asks for the owner again.
-        let sig = if drive.is_empty() { sig } else { format!("{sig}|{}", crate::kdrive::tools_signature(&drive)) };
+        // Changing a connector's tools asks for the owner again.
+        let mut named: Vec<(usize, Vec<&str>)> = drive.iter().map(|(i, t)| (*i, t.names().to_vec())).collect();
+        named.extend(confluence.iter().map(|(i, t)| (*i, t.names())));
+        named.sort();
+        let sig = if named.is_empty() { sig } else { format!("{sig}|{}", crate::kdrive::tools_signature(&named)) };
         let row = self.inner.kindex.pack(&k.id).ok().flatten();
         let approved = row.as_ref().and_then(|r| r.approved.as_deref()) == Some(sig.as_str());
         // When the pack's sources changed, the index is rebuilt: nothing
@@ -540,6 +552,37 @@ impl Engine {
                     let what =
                         if matches!(s, SourceSpec::Gdoc { .. }) { crate::kdrive::Drive::Doc(id) } else { crate::kdrive::Drive::Folder(id) };
                     self.fetch_drive(&src, what).await
+                }
+                SourceSpec::Confluence { site, page, tree, .. } => {
+                    let Some((_, tools)) = confluence.iter().find(|(j, _)| *j == i) else {
+                        out.push(Fetched::Keep(crate::kremote::fetch(
+                            i,
+                            "skipped",
+                            "its connector does not list the Confluence tools",
+                            None,
+                        )));
+                        continue;
+                    };
+                    // Each fetch costs model calls: at most hourly, unless the owner asks.
+                    if let Some(last) = prev_fetch(i).filter(|f| !owner && crate::kdrive::too_soon(Some(f))) {
+                        out.push(Fetched::Keep(last));
+                        continue;
+                    }
+                    let mine: std::collections::HashMap<String, DocStat> =
+                        old.iter().filter(|(key, _)| key.starts_with(&format!("{i}/"))).map(|(a, b)| (a.clone(), b.clone())).collect();
+                    let last = prev_fetch(i);
+                    let src = crate::kconfluence::ConfluenceSource {
+                        pack: &k.id,
+                        i,
+                        tools,
+                        site,
+                        page,
+                        tree: *tree,
+                        prev: &mine,
+                        prev_fetch: last.as_ref(),
+                        owner,
+                    };
+                    self.fetch_confluence(&src).await
                 }
                 _ => continue,
             };
@@ -662,7 +705,7 @@ impl Engine {
                     id: k.id.clone(),
                     name: k.spec.name.clone(),
                     trust: k.spec.trust.to_string(),
-                    low: k.spec.sources.iter().enumerate().filter(|(_, s)| s.kind() == "gdrive").map(|(i, _)| format!("{i}/")).collect(),
+                    low: k.spec.sources.iter().enumerate().filter(|(_, s)| s.shared()).map(|(i, _)| format!("{i}/")).collect(),
                     linkable: crate::klinks::linkable_prefixes(&k.spec.sources),
                 })
                 .collect(),

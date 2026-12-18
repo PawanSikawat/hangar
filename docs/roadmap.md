@@ -338,14 +338,27 @@ Landed so far:
   - Java and Kotlin dropped (one class per file gains nothing);
   - links into code files resolve to the file.
 
-**Next (slice 3c):** Confluence pages, once the Atlassian connector's answers are checked (it must be signed in).
+**Slice 3c (landed): Confluence pages and page trees through the owner's Atlassian connector.**
+- The connector's answers were checked first (2026-12-18). Its Markdown drops panels, so Hangar converts ADF itself. A page read has no version, so roots and single pages are compared by the hash of their text.
+- **Same pinning as Drive:**
+  - every answer is checked against the source's site;
+  - listings follow up to 1,000 pages;
+  - large removals wait for the owner;
+  - a tree is served at trust low.
+- **After a review:**
+  - only deterministic failures wait, and an outage is tried again (Drive too);
+  - only the exact 404 removes;
+  - versions carry the converter's version;
+  - outside text cannot make Markdown structure;
+  - tables are capped visibly.
 
 - **Packs become graphs:** sources → documents → sections and chunks → entities and derived facts.
 - **Stable keys and content hashes:** every node has a stable key, a content hash and its own history.
 - **Change feeds:** each source uses its own history, so a refresh touches only what changed. This is done for every source except `url` pages:
   - local files: size, mtime and inode;
   - GitHub: the tree SHA, then only changed blobs;
-  - Drive: `modifiedTime`.
+  - Drive: `modifiedTime`;
+  - Confluence: a listed page's `lastModified`, and a root or single page's text hash.
   
   For `url` pages, a conditional fetch (ETag) was considered and dropped on 2026-12-17. It would put server-chosen strings into curl's arguments and add a way to go stale, to save at most a 2 MB download. The text hash already keeps an unchanged page from touching the index.
 - **Derived facts** (summaries, known issues) record their inputs' hashes and are recomputed only where an input changed.

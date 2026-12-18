@@ -1,0 +1,9 @@
+{
+  "results": [
+    {"id": "5767513", "status": "current", "title": "How-to article", "parentId": "5767501", "depth": 1, "childPosition": 459, "type": "page", "lastModified": "2022-05-02T20:04:01.131Z"}
+  ],
+  "_links": {
+    "next": "/wiki/api/v2/pages/5767501/descendants?limit=1&cursor=eyJpZCI6IjU3Njc1MTMiLCJwYXRoIjpbNjg0LDQ1OV19",
+    "base": "https://example.atlassian.net/wiki"
+  }
+}

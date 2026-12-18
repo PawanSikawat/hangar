@@ -18,3 +18,8 @@ gdrive:
   description: Your Drive, through the claude.ai Google Drive connector.
   levels:
     read: [mcp__claude_ai_Google_Drive__get_file_metadata, mcp__claude_ai_Google_Drive__search_files, mcp__claude_ai_Google_Drive__read_file_content]
+atlassian:
+  name: Atlassian
+  description: Your Confluence, through the claude.ai Atlassian connector.
+  levels:
+    read: [mcp__claude_ai_Atlassian__getConfluencePage, mcp__claude_ai_Atlassian__getConfluencePageDescendants]

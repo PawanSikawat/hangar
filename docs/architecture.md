@@ -202,6 +202,15 @@ Slice 6 adds the facet `lifecycle.stale_after_days`. Its only evidence is `remin
 - `pinned_session` runs one Claude Code session with no allow rule and Hangar's approver given a plan (`approver::Expect.plan`): the exact calls, each once. `planned_answers` reads the answers from the transcript by `tool_use_id`. The session's folder, transcript included, is removed once read.
 - Metadata (and a folder's listing) in one session; each changed document in its own. A removal of most of a folder waits for the owner's Reindex.
 - Lookup serves a folder's documents at trust low (`LookupPack.low`).
+- Read failures are `ReadError::Fixed` (remembered at that version) or `Transient` (tried again at the next refresh).
+
+**Confluence (`hangar_engine::kconfluence`, pure parts in `hangar_core::kconfluence`):**
+- `fetch_remote` calls `fetch_confluence` for `confluence` sources, with `getConfluencePage` (and `getConfluencePageDescendants` for a tree) from the connector's `read` level.
+- It uses the same `pinned_session`. A tree's listing follows `_links.next` up to four answers, with the cursor validated. Then each changed page is read in its own session.
+- Every answer's `_links.base` must be the source's site.
+- `adf_markdown` writes the Markdown from ADF. Outside text cannot start a block, a heading or a fence.
+- Versions: `a1:<lastModified>` for listed pages, `a1:<sha256>` for the root and single pages. `a1` is the converter's version.
+- Lookup serves a tree's pages at trust low (`SourceSpec::shared`).
 
 **Derived values (`hangar_engine::derive`):**
 - They are stored in `state/derived.db` (`hangar_store::DerivedStore`), keyed by pack, derivation and document, with the hash of the inputs each was made from.

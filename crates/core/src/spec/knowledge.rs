@@ -42,10 +42,11 @@ pub struct KnowledgeSpec {
 }
 
 impl KnowledgeSpec {
-    /// The trust its text is served with: low when a Drive folder feeds it
-    /// (anyone who can add a file to the folder adds a document).
+    /// The trust its text is served with: low when a Drive folder or a
+    /// Confluence page tree feeds it (anyone who can add a file to the
+    /// folder, or a page under the tree, adds a document).
     pub fn served_trust(&self) -> Trust {
-        if self.sources.iter().any(|s| matches!(s, SourceSpec::Gdrive { .. })) { Trust::Low } else { self.trust }
+        if self.sources.iter().any(SourceSpec::shared) { Trust::Low } else { self.trust }
     }
 
     pub fn validate(&self) -> Vec<String> {
@@ -71,7 +72,7 @@ impl KnowledgeSpec {
             d.validate(&mut p);
         }
         if self.access == Access::Paths {
-            for kind in ["github", "gdoc", "gdrive"] {
+            for kind in ["github", "gdoc", "gdrive", "confluence"] {
                 if self.sources.iter().any(|s| s.kind() == kind) {
                     p.push(format!("a `{kind}` source is read only through Hangar's index: set `access: lookup` or `both`"));
                 }
@@ -117,6 +118,19 @@ pub enum SourceSpec {
     /// The documents directly in one Drive folder, through the same
     /// connector; served at trust low (anyone who can add a file adds one).
     Gdrive { connector: String, folder: String },
+    /// One Confluence page, or with `tree` the page and the pages under it,
+    /// read through the owner's Atlassian connector, every call pinned by
+    /// Hangar (#15 slice 3c). A tree is served at trust low.
+    Confluence {
+        /// An entry of `connectors.yaml` whose `read` level lists the Confluence tools.
+        connector: String,
+        /// `<name>.atlassian.net`: every answer must come from it.
+        site: String,
+        /// The page id (digits).
+        page: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tree: bool,
+    },
 }
 
 fn main_ref() -> String {
@@ -227,7 +241,11 @@ impl SourceSpec {
     pub fn path(&self) -> Option<&str> {
         match self {
             SourceSpec::Git { path, .. } | SourceSpec::Dir { path } => Some(path),
-            SourceSpec::Url { .. } | SourceSpec::Github { .. } | SourceSpec::Gdoc { .. } | SourceSpec::Gdrive { .. } => None,
+            SourceSpec::Url { .. }
+            | SourceSpec::Github { .. }
+            | SourceSpec::Gdoc { .. }
+            | SourceSpec::Gdrive { .. }
+            | SourceSpec::Confluence { .. } => None,
         }
     }
 
@@ -239,6 +257,7 @@ impl SourceSpec {
             SourceSpec::Github { .. } => "github",
             SourceSpec::Gdoc { .. } => "gdoc",
             SourceSpec::Gdrive { .. } => "gdrive",
+            SourceSpec::Confluence { .. } => "confluence",
         }
     }
 
@@ -247,10 +266,19 @@ impl SourceSpec {
         !matches!(self, SourceSpec::Git { .. } | SourceSpec::Dir { .. })
     }
 
+    /// Whether anyone with write access to the place can add a document: a
+    /// Drive folder, a Confluence page tree. Its documents are served at
+    /// trust low, whatever the pack says.
+    pub fn shared(&self) -> bool {
+        matches!(self, SourceSpec::Gdrive { .. } | SourceSpec::Confluence { tree: true, .. })
+    }
+
     /// The connector it is read through (#15 slice 3b).
     pub fn connector(&self) -> Option<&str> {
         match self {
-            SourceSpec::Gdoc { connector, .. } | SourceSpec::Gdrive { connector, .. } => Some(connector),
+            SourceSpec::Gdoc { connector, .. } | SourceSpec::Gdrive { connector, .. } | SourceSpec::Confluence { connector, .. } => {
+                Some(connector)
+            }
             _ => None,
         }
     }
@@ -266,6 +294,8 @@ impl SourceSpec {
             }
             SourceSpec::Gdoc { file, .. } => format!("Google Doc {file}"),
             SourceSpec::Gdrive { folder, .. } => format!("Drive folder {folder}"),
+            SourceSpec::Confluence { site, page, tree: false, .. } => format!("Confluence page {page} on {site}"),
+            SourceSpec::Confluence { site, page, tree: true, .. } => format!("Confluence page {page} and the pages under it on {site}"),
         }
     }
 
@@ -290,6 +320,14 @@ impl SourceSpec {
                     p.push(format!("{field}: `connector` is empty; name the Drive connector in connectors.yaml"));
                 }
                 if let Err(e) = crate::kdrive::drive_id(id) {
+                    p.push(format!("{field}: {e}"));
+                }
+            }
+            SourceSpec::Confluence { connector, site, page, .. } => {
+                if connector.trim().is_empty() {
+                    p.push(format!("{field}: `connector` is empty; name the Atlassian connector in connectors.yaml"));
+                }
+                for e in [crate::kconfluence::site(site).err(), crate::kconfluence::page_id(page).err()].into_iter().flatten() {
                     p.push(format!("{field}: {e}"));
                 }
             }
@@ -322,6 +360,36 @@ trust: high
         assert!(k.validate().is_empty(), "{:?}", k.validate());
         assert_eq!(k.sources[0], SourceSpec::Git { path: "~/src/project".into(), pull: true });
         assert_eq!(k.sources[2].path(), None);
+    }
+
+    #[test]
+    fn confluence_sources_name_a_connector_a_site_and_a_page() {
+        let k: KnowledgeSpec = yaml::from_str(
+            "name: K\nsources:\n  - { type: confluence, connector: atlassian, site: example.atlassian.net, page: '12' }\n  - { type: confluence, connector: atlassian, site: example.atlassian.net, page: '34', tree: true }\naccess: lookup\ntrust: high\n",
+        )
+        .expect("parses");
+        assert!(k.validate().is_empty(), "{:?}", k.validate());
+        assert_eq!(k.served_trust(), Trust::Low, "a tree makes the pack low");
+        assert_eq!((k.sources[0].kind(), k.sources[1].connector(), k.sources[0].path()), ("confluence", Some("atlassian"), None));
+        assert!(k.sources[0].remote());
+        assert_eq!(k.sources[0].label(), "Confluence page 12 on example.atlassian.net");
+        assert_eq!(k.sources[1].label(), "Confluence page 34 and the pages under it on example.atlassian.net");
+        let one: KnowledgeSpec = yaml::from_str(
+            "name: K\nsources: [{ type: confluence, connector: atlassian, site: example.atlassian.net, page: '12' }]\naccess: lookup\ntrust: high\n",
+        )
+        .expect("parses");
+        assert_eq!(one.served_trust(), Trust::High, "one page keeps the pack's trust");
+        let bad: KnowledgeSpec =
+            yaml::from_str("name: K\nsources: [{ type: confluence, connector: ' ', site: evil.io, page: TQFY }]\n").expect("parses");
+        let v = bad.validate().join("\n");
+        for needle in [
+            "`connector` is empty",
+            "is not a Confluence site",
+            "is not a Confluence page id",
+            "`confluence` source is read only through Hangar's index",
+        ] {
+            assert!(v.contains(needle), "{needle}: {v}");
+        }
     }
 
     #[test]
