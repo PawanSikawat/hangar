@@ -73,6 +73,7 @@ export const KNOWLEDGE = [
   { id: "lumen-repo", name: "Lumen repository", trust: "high", sources: 1, fresh: "6h", stale: false, used: ["release-vote", "lumen-discuss"], tags: ["lumen", "code"] },
   { id: "rc-history", name: "RC verification history", trust: "high", sources: 2, fresh: "4d", stale: false, used: ["release-vote"], tags: ["release"] },
   { id: "release-docs", name: "Release docs", trust: "medium", sources: 2, fresh: "1h", stale: false, used: [], tags: ["release"] },
+  { id: "team-wiki", name: "Team wiki", trust: "medium", sources: 2, fresh: "1h", stale: false, used: [], tags: ["release"] },
   { id: "lumen-dev-list", name: "Lumen dev list", trust: "medium", sources: 1, fresh: "3d", stale: true, used: ["lumen-discuss"], tags: ["lumen", "mail"], error: "fetch https://lists.example.org/… timed out after 30 s" },
 ];
 

@@ -8,6 +8,7 @@ const SOURCES = {
   "rc-history": [["folder", "~/rc-checks", true], ["file", "~/rc-checks/NOTES.md", true]],
   "lumen-dev-list": [["url", "https://lists.example.org/list.html?dev@lumen.example.org", null]],
   "release-docs": [["gdoc", "Google Doc demo-release-process · via gdrive", null], ["gdrive", "Drive folder demo-runbooks · via gdrive", null]],
+  "team-wiki": [["confluence", "page 5767522 on example.atlassian.net · via atlassian", null], ["confluence", "page 5767501 and the pages under it on example.atlassian.net · via atlassian", null]],
 };
 
 /** #15: the pack's index: documents and sections, refreshed incrementally, with history. */
@@ -35,6 +36,14 @@ function driveIndexCard(d) {
     right: btn("Reindex", { icon: "refresh", cls: "sm" }),
     body: grid(4, [kv("Documents", docs), kv("Sections", d === "waiting" ? "0" : "7"), kv("Runs reach it by", "lookup"), kv("Skipped", "0 files")]),
     note: "Reindex fetches the Drive sources now (and confirms a removal that is waiting); the pack's refresh fetches them on its schedule." });
+}
+/** #15 slice 3c: the Team wiki pack's index: Confluence pages, looked up only. */
+function wikiIndexCard(c) {
+  const docs = c === "waiting" ? "0" : "13";
+  return card({ icon: "layers", title: "Index", aside: c === "waiting" ? "nothing fetched yet" : "indexed 2026-12-18 08:00 · generation 5",
+    right: btn("Reindex", { icon: "refresh", cls: "sm" }),
+    body: grid(4, [kv("Documents", docs), kv("Sections", c === "waiting" ? "0" : "61"), kv("Runs reach it by", "lookup"), kv("Skipped", c === "waiting" ? "0" : "2 entries", "a folder and a whiteboard")]),
+    note: "Reindex fetches the Confluence sources now (and confirms a removal that is waiting); the pack's refresh fetches them on its schedule." });
 }
 function changesCard() {
   return card({ icon: "refresh", title: "Changed at the last refresh", aside: "generation 41 → 42 · 4 of 21,904 sections",
@@ -125,20 +134,36 @@ function page(sel, opts = {}) {
           : d === "refused" ? html`<span class="bad">failed 08:00</span><div class="sub2">“Rotation notes” asked for a call Hangar did not plan (<span class="mono">share_file</span>): refused before it ran; this document keeps its last version</div>`
           : html`<span class="ok">changed 08:00</span><div class="sub2">2 documents, 2 read · skipped: 1 Sheets · $0.01</div>`]);
   }
-  const remoteCard = opts.remote || d ? card({ icon: "refresh", title: "Remote sources", aside: "fetched by Hangar on Reindex and the pack's refresh", body: tbl(["Kind", "Where", "Last fetch"], remoteRows),
-    note: html`Hangar fetches a new or changed remote source only when you click Reindex; then on the pack's refresh, never at startup.${opts.remote ? " Pages: https only, never a private address, at most 2 MB, no redirects followed. GitHub folders are read with your GitHub login (gh), only the files that changed." : ""}${d ? " Google Docs and Drive folders are read through your Drive connector in Claude: Hangar allows only the exact reads it planned (one session per document), and refuses every other call before it runs. A Drive folder's documents are served at trust low: anyone who can add a file to it adds a document." : ""}` }) : "";
+  // #15 slice 3c: Confluence pages through the owner's Atlassian connector, every call pinned by Hangar.
+  const c = opts.confluence;
+  if (c) {
+    const wait = html`<span class="warn">waiting</span><div class="sub2">waiting for Reindex: Hangar fetches a new or changed remote source only when you start it</div>`;
+    remoteRows.push(
+      ["confluence", html`<b>Release checklist</b><div class="sub2 mono">page 5767522 · example.atlassian.net · via atlassian</div>`,
+        c === "waiting" ? wait
+          : c === "site" ? html`<span class="bad">failed 08:00</span><div class="sub2">the connector answered from another site (other.atlassian.net): nothing indexed, the last version kept</div>`
+          : c === "gone" ? html`<span class="bad">removed 08:00</span><div class="sub2">the page is not on example.atlassian.net, or no longer shared with you: its text is no longer served</div>`
+          : html`<span class="ok">unchanged 08:00</span><div class="sub2">read to compare: same text as 2026-12-17 · under $0.01</div>`],
+      ["confluence", html`<b>Release engineering</b> ${tag("trust low")}<div class="sub2 mono">page 5767501 and the pages under it · example.atlassian.net · via atlassian</div>`,
+        c === "waiting" ? wait
+          : c === "removals" ? html`<span class="warn">waiting 08:00</span><div class="sub2">12 of 12 pages would be removed: nothing removed yet; click Reindex to confirm</div><div class="sub2">${btn("Reindex to confirm", { icon: "refresh", cls: "sm" })}</div>`
+          : c === "more" ? html`<span class="warn">changed 08:00</span><div class="sub2">250 pages, 4 read · more than 250 pages under it: only the first 250 are indexed, nothing removed · $0.03</div>`
+          : html`<span class="ok">changed 08:00</span><div class="sub2">12 pages, 2 read · skipped: 1 folders, 1 whiteboards · $0.02</div>`]);
+  }
+  const remoteCard = opts.remote || d || c ? card({ icon: "refresh", title: "Remote sources", aside: "fetched by Hangar on Reindex and the pack's refresh", body: tbl(["Kind", "Where", "Last fetch"], remoteRows),
+    note: html`Hangar fetches a new or changed remote source only when you click Reindex; then on the pack's refresh, never at startup.${opts.remote ? " Pages: https only, never a private address, at most 2 MB, no redirects followed. GitHub folders are read with your GitHub login (gh), only the files that changed." : ""}${d ? " Google Docs and Drive folders are read through your Drive connector in Claude: Hangar allows only the exact reads it planned (one session per document), and refuses every other call before it runs. A Drive folder's documents are served at trust low: anyone who can add a file to it adds a document." : ""}${c ? " Confluence pages are read through your Atlassian connector in Claude: Hangar allows only the exact reads it planned (one session per page), and checks every answer came from the source's site. A page alone is read at each refresh to compare (Confluence gives no version for it); pages under a tree's root are read only when they changed. A tree's pages are served at trust low: anyone who can add a page under it adds a document." : ""}` }) : "";
   const sources = SOURCES[k.id].map(([kind, where, ok], i) => [kind, html`<span class="mono">${where}</span>`, missing && i === 0 ? html`<span class="bad">missing</span>` : ok == null ? "—" : html`<span class="ok">yes</span>`]);
   detail(html`
     ${dhead(html`${pill(k.stale ? "stale" : "fresh", k.stale ? "warn" : "ok")}${tag(`trust ${k.trust}`)}`, btn("Refresh now", { icon: "refresh" }), { href: "#", label: "Knowledge" })}
-    ${head(k.name, [`fresh as of ${k.stale ? "2026-12-12 09:00" : "2026-12-15 08:00"}`, k.id === "lumen-repo" ? html`refreshes on <span class="mono">0 */6 * * *</span>` : k.id === "lumen-dev-list" ? html`refreshes on <span class="mono">0 8 * * *</span>` : k.id === "release-docs" ? html`refreshes on <span class="mono">0 9 * * *</span>` : "no refresh schedule", "stale after 48 h"], k.id === "lumen-repo" ? "The example/lumen checkout: code, docs and ADRs. Pulled is off; I keep it current myself." : "")}
+    ${head(k.name, [`fresh as of ${k.stale ? "2026-12-12 09:00" : "2026-12-15 08:00"}`, k.id === "lumen-repo" ? html`refreshes on <span class="mono">0 */6 * * *</span>` : k.id === "lumen-dev-list" ? html`refreshes on <span class="mono">0 8 * * *</span>` : k.id === "release-docs" || k.id === "team-wiki" ? html`refreshes on <span class="mono">0 9 * * *</span>` : "no refresh schedule", "stale after 48 h"], k.id === "lumen-repo" ? "The example/lumen checkout: code, docs and ADRs. Pulled is off; I keep it current myself." : "")}
     ${tagLine(k.tags || [], { editing: tagEdit, file: `knowledge/${k.id}/knowledge.yaml` })}
     ${k.error ? alert("The last refresh failed.", k.error, "warn") : ""}
     ${missing ? alert("A source is missing.", "Automations that link this pack fail their health check until it is back.", "bad") : ""}
-    ${opts.node ? nodeView(opts) : html`${k.id === "lumen-repo" ? indexCard(opts) : k.id === "release-docs" ? driveIndexCard(opts.drive) : ""}${opts.search !== undefined ? searchCard(opts.search, opts) : ""}${k.id === "lumen-repo" && !opts.indexing && !opts.refused ? changesCard() : ""}${k.id === "lumen-repo" && opts.derived ? derivedCard(opts.derived) : ""}`}
+    ${opts.node ? nodeView(opts) : html`${k.id === "lumen-repo" ? indexCard(opts) : k.id === "release-docs" ? driveIndexCard(opts.drive) : k.id === "team-wiki" ? wikiIndexCard(opts.confluence) : ""}${opts.search !== undefined ? searchCard(opts.search, opts) : ""}${k.id === "lumen-repo" && !opts.indexing && !opts.refused ? changesCard() : ""}${k.id === "lumen-repo" && opts.derived ? derivedCard(opts.derived) : ""}`}
     ${remoteCard}${card({ icon: "folder", title: "Sources", body: tbl(["Kind", "Where", "Present"], sources), note: k.id === "lumen-repo" ? html`<span class="mono">access: both</span>: runs get the folder read-only and can look the index up. With <span class="mono">lookup</span> they get only the lookup, never the folder.` : "" })}
     ${card({ icon: "bot", title: "Used by", body: k.used.length ? html`<div class="pad chipset">${k.used.map((a) => lnk(a, "#"))}</div>` : html`<div class="empty-line">No automation links this pack yet.</div>` })}
     ${opts.versions ? card({ icon: "layers", title: "Versions", aside: "the last 7; runs record the one they read", body: tbl(["Version", "Since", "Read by"], [[html`<span class="mono">60ace4c</span> ${pill("current", "ok")}`, "2026-12-15 08:00", "3 runs"], [html`<span class="mono">9b1e0d2</span>`, "2026-12-14 08:00", "1 run"], [html`<span class="mono">4f77a10</span>`, "2026-12-13 08:00", "—"]]) }) : ""}
-    ${card({ title: "Refresh history", body: grid(3, [kv("Last attempt", at(k.error ? "2026-12-15 08:00" : "2026-12-15 08:00")), kv("Last success", at(k.stale ? "2026-12-12 09:00" : "2026-12-15 08:00")), kv("Purpose", k.id === "lumen-repo" ? "ground answers in the code" : k.id === "release-docs" ? "how a release is cut and voted on" : "what was decided before")]) })}`);
+    ${card({ title: "Refresh history", body: grid(3, [kv("Last attempt", at(k.error ? "2026-12-15 08:00" : "2026-12-15 08:00")), kv("Last success", at(k.stale ? "2026-12-12 09:00" : "2026-12-15 08:00")), kv("Purpose", k.id === "lumen-repo" ? "ground answers in the code" : k.id === "release-docs" ? "how a release is cut and voted on" : k.id === "team-wiki" ? "the team's release pages in Confluence" : "what was decided before")]) })}`);
   if (refreshed) toasts([["Pulled 14 new commits"]]);
 }
 
@@ -174,6 +199,12 @@ view("knowledge", {
     "pack-drive-refused": { label: "A document asked for an unplanned call: refused before it ran", sel: true, tall: true, covers: ["one poisoned document fails only itself"], render: () => page("release-docs", { drive: "refused" }) },
     "pack-drive-docfail": { label: "A cut answer is never indexed as the whole document", sel: true, tall: true, covers: ["truncation fails the document"], render: () => page("release-docs", { drive: "docfail" }) },
     "pack-drive-trashed": { label: "A trashed Google Doc is removed", sel: true, tall: true, covers: ["confidentiality over keeping a copy"], render: () => page("release-docs", { drive: "trashed" }) },
+    "pack-confluence-waiting": { label: "New Confluence sources wait for Reindex", sel: true, tall: true, covers: ["the owner starts every remote source"], render: () => page("team-wiki", { confluence: "waiting" }) },
+    "pack-confluence": { label: "A Confluence page and a page tree, read through the connector", sel: true, tall: true, covers: ["title, site, connector, cost", "skipped by kind", "trust low for a tree", "a page alone is read to compare"], render: () => page("team-wiki", { confluence: "ok" }) },
+    "pack-confluence-removals": { label: "A tree whose pages all vanished waits for Reindex", sel: true, tall: true, covers: ["nothing removed until the owner confirms"], render: () => page("team-wiki", { confluence: "removals" }) },
+    "pack-confluence-more": { label: "A tree past 250 pages", sel: true, tall: true, covers: ["the listing is incomplete: nothing removed"], render: () => page("team-wiki", { confluence: "more" }) },
+    "pack-confluence-site": { label: "An answer from another site is refused", sel: true, tall: true, covers: ["page ids repeat across sites"], render: () => page("team-wiki", { confluence: "site" }) },
+    "pack-confluence-gone": { label: "A page that is gone or no longer shared is removed", sel: true, tall: true, covers: ["confidentiality over keeping a copy"], render: () => page("team-wiki", { confluence: "gone" }) },
     "pack-remote-failed": { label: "A fetch that failed keeps the last index", sel: true, tall: true, covers: ["curl error named", "the last index kept"], render: () => page("lumen-repo", { remote: "failed" }) },
     "pack-indexing": { label: "Indexing", sel: true, covers: ["one job per pack"], render: () => page("lumen-repo", { indexing: true }) },
     "tag-add": { label: "Tagging a pack", sel: true, covers: ["knowledge.yaml tags", "PUT /knowledge/:id/tags"], render: () => page("rc-history", { tagEdit: "" }) },
