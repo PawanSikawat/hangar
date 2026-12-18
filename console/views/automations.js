@@ -366,7 +366,7 @@ function gapsCard(mode = "gaps") {
     ],
     checked: [
       row(pill("missed again", "warn"), "providers wave schedule", ["lumen-repo"], "[VOTE] Release Lumen 3.2.0rc2", "1h", "answered before, then found nothing again", "3"),
-      row(pill("untrusted only", "warn"), "release manager rotation", ["release-docs"], "[VOTE] Release Lumen 3.1.9rc1", "3d", "found only in a pack served at trust low (a Drive folder anyone who can add a file writes)", "2"),
+      row(pill("untrusted only", "warn"), "release manager rotation", ["release-docs"], "[VOTE] Release Lumen 3.1.9rc1", "3d", "found only in a pack served at trust low (a Drive folder or a Confluence page tree, which anyone who can add a file or page writes)", "2"),
       row("", "svn dist release layout", ["lumen-repo"], "[VOTE] Release Lumen 3.1.8rc2", "9d", "still found nothing when checked 0s ago", "2"),
       row(pill("can't check"), "known issues 3 1", ["design-notes"], "[VOTE] Release Lumen 3.1.8rc1", "12d", "none of the packs it searched is still looked up by this automation and indexed", "2"),
       row(pill("answered now", "ok"), "constraints file python 3 13", ["lumen-repo"], "[VOTE] Release Lumen 3.2.0rc2", "2h", "found in lumen-repo when checked 0s ago", "3"),
