@@ -109,6 +109,7 @@ impl Engine {
     pub async fn set_triage_rules(&self, text: &str, hash: Option<&str>, dry_run: bool) -> Result<RulesPreview> {
         let text = format!("{}\n", text.replace("\r\n", "\n").trim_end());
         check_rules(&text).map_err(|why| EngineError::Invalid(format!("not saved: {why}")))?;
+        let _one_at_a_time = self.inner.edits.lock().await;
         let path = self.rules_path();
         let current = match std::fs::read_to_string(&path) {
             Ok(t) => t,
@@ -123,7 +124,7 @@ impl Engine {
         if hash != Some(sha(&current).as_str()) {
             return Err(EngineError::Conflict(format!("{RULES_FILE} changed since this was shown: look at the change again")));
         }
-        crate::definitions::write_atomic(&path, &text, &current).map_err(|e| EngineError::Io(format!("not saved: {e}")))?;
+        crate::definitions::write_atomic(&path, &text, &current).map_err(|e| crate::definitions::file_error(RULES_FILE, e))?;
         self.audit("me", "triage.rules", RULES_FILE.to_string(), json!({ "version": version })).await;
         self.inner.bus.publish("triage", None);
         Ok(preview)

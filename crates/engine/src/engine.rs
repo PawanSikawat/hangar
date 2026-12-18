@@ -53,6 +53,9 @@ pub(crate) struct Inner {
     pub stale_checked: Mutex<Option<std::time::Instant>>,
     /// When the owner was last told Hangar could not save its records (#18).
     pub records_alarm: Mutex<Option<std::time::Instant>>,
+    /// Held by every edit of a definition file, from reading it to keeping
+    /// or undoing the change: two edits never interleave and lose one.
+    pub edits: tokio::sync::Mutex<()>,
     /// Free GB on the home's disk and when it was measured (#19).
     pub disk: Mutex<Option<(std::time::Instant, Option<f64>)>>,
     /// When the owner was last told the disk is low, and how low (#19).
@@ -189,6 +192,7 @@ impl EngineBuilder {
                 evals_on_change: self.evals_on_change,
                 stale_checked: Mutex::new(None),
                 records_alarm: Mutex::new(None),
+                edits: tokio::sync::Mutex::new(()),
                 disk: Mutex::new(None),
                 disk_alarm: Mutex::new(None),
                 disk_waiting: std::sync::atomic::AtomicBool::new(false),

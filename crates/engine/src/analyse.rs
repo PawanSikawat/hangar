@@ -548,6 +548,7 @@ impl Engine {
         let path = self.learned_path(automation_id)?;
         let rel = self.layout().relative(&path);
         if !path.exists() {
+            let _one_at_a_time = self.inner.edits.lock().await;
             let text = learned_text(None, rule).map_err(EngineError::Invalid)?;
             let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
             std::fs::create_dir_all(&dir).map_err(|e| EngineError::Io(format!("{rel}: {e}")))?;

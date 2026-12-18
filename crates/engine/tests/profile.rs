@@ -166,6 +166,19 @@ async fn values_are_edited_one_at_a_time_and_never_break_a_definition() {
     assert!(matches!(e.remove_profile_value("spare").await, Err(EngineError::NotFound(_))));
     assert!(matches!(e.set_profile_value("api_token", "x", None, None, true).await, Err(EngineError::Invalid(_))), "a credential");
 
+    // A profile Hangar cannot read is an error, and nothing is written.
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |m: u32| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(m)).expect("chmod");
+        mode(0o000);
+        let unreadable = std::fs::read_to_string(&file).is_err();
+        let res = e.set_profile_value("name", "y", None, None, false).await;
+        mode(0o600);
+        if unreadable {
+            assert!(matches!(&res, Err(EngineError::Io(m)) if m.starts_with("profile.yaml: ")), "{res:?}");
+        }
+    }
+
     // The audit keeps keys and types, never values.
     let audit =
         e.store().list_audit(hangar_store::AuditFilter { subject: Some("profile:".into()), ..Default::default() }).await.expect("audit");

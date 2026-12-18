@@ -16,6 +16,7 @@ The dependency direction is strict: core is pure (no I/O apart from reading defi
 ## Data
 
 - **Definitions** are files, loaded into an immutable `Registry` snapshot (`Arc<Registry>`). A reload swaps the snapshot; work in flight keeps the one it started with. The scheduler reloads when a fingerprint of the definition files (path, size, mtime) changes.
+- **Edits to definitions** (`definitions::edit_definition`, the profile, triage rules, a first `learned.md`) run one at a time under `Inner.edits`, from reading the file to keeping or undoing the change. Without it, two edits at once both answered 200 while one silently undid the other. Each is written atomically, only if the file is still what was read (`write_atomic`); a change made outside Hangar meanwhile is a 409 and nothing is written.
 - **Runtime records** are in `state/hangar.db` (SQLite, WAL), with schema migrations tracked by `user_version`. Every store call runs on tokio's blocking pool. Enum columns store the same spelling as YAML and JSON (one `str_enum!` declaration each).
 - **Run directories** (`runs/<id>/`) hold the prompts as sent, the transcript (`transcript.jsonl`) and the workspace with a copy of every linked skill, so each run records the exact versions it used.
 

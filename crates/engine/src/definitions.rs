@@ -115,6 +115,16 @@ fn find_doc<'a>(
 /// leaves half a definition behind, but only if the file still holds
 /// `expected` (the owner may have saved it in an editor meanwhile). A
 /// symlinked definition is written where it points, with its permissions.
+/// A definition file that could not be written: a conflict when it changed
+/// on disk meanwhile (an edit outside Hangar), else an I/O error.
+pub(crate) fn file_error(rel: &str, e: std::io::Error) -> EngineError {
+    if e.kind() == std::io::ErrorKind::ResourceBusy {
+        EngineError::Conflict(format!("{rel}: {e}"))
+    } else {
+        EngineError::Io(format!("{rel}: {e}"))
+    }
+}
+
 pub(crate) fn write_atomic(path: &Path, text: &str, expected: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -124,7 +134,7 @@ pub(crate) fn write_atomic(path: &Path, text: &str, expected: &str) -> std::io::
         Err(e) => return Err(e),
     };
     if current != expected {
-        return Err(std::io::Error::other("the file changed on disk meanwhile; nothing was written"));
+        return Err(std::io::Error::new(std::io::ErrorKind::ResourceBusy, "the file changed on disk meanwhile; nothing was written"));
     }
     let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("definition");
     let tmp = target.with_file_name(format!(".{name}.{}.hangar-tmp", hangar_core::model::new_id()));
@@ -223,9 +233,10 @@ impl Engine {
     /// Rewrite one definition file: `edit` gets the text and returns the new
     /// text. Written atomically; undone if the file then has new problems.
     pub(crate) async fn edit_definition(&self, path: &Path, edit: impl FnOnce(&str) -> Result<String>, what: &str) -> Result<String> {
+        let _one_at_a_time = self.inner.edits.lock().await;
         let before = self.registry();
         let rel = self.layout().relative(path);
-        let io = |e: std::io::Error| EngineError::Io(format!("{rel}: {e}"));
+        let io = |e: std::io::Error| file_error(&rel, e);
         let original = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && rel == layout::SETTINGS_FILE => String::new(),
@@ -504,4 +515,21 @@ pub struct Raise {
 
 fn hours(secs: u64) -> String {
     if secs % 3600 == 0 { format!("{} h", secs / 3600) } else { format!("{} min", secs / 60) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_changed_outside_hangar_is_a_conflict_and_is_left_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("automation.yaml");
+        std::fs::write(&path, "name: Mine\n").expect("write");
+        let err = write_atomic(&path, "name: Hangar's\n", "name: What Hangar read\n").expect_err("refused");
+        assert!(matches!(file_error("automation.yaml", err), EngineError::Conflict(m) if m.contains("changed on disk meanwhile")));
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "name: Mine\n");
+        let other = std::io::Error::other("disk on fire");
+        assert!(matches!(file_error("automation.yaml", other), EngineError::Io(_)));
+    }
 }

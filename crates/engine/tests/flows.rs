@@ -2147,6 +2147,22 @@ async fn a_call_without_its_own_cap_reserves_nothing_but_still_cannot_pass_the_m
     assert_eq!(h.exec.requests().pop().expect("run").spec.max_budget_usd(), Some(10.0), "but the run is told it");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edits_of_one_file_at_the_same_moment_all_land() {
+    let h = harness(|_| {});
+    let e = h.engine.clone();
+    for i in 0..20 {
+        let (a, b) = (e.clone(), e.clone());
+        let model = if i % 2 == 0 { "opus" } else { "sonnet" };
+        let tags = tokio::spawn(async move { a.set_tags(&TagTarget::Automation("vote".into()), vec![format!("round{i}")]).await });
+        let agent = tokio::spawn(async move { b.set_automation_agent("vote", Agent::Claude, Some(model.into()), None).await });
+        let (tags, agent) = (tags.await.expect("task"), agent.await.expect("task"));
+        assert!(tags.is_ok() && agent.is_ok(), "{tags:?} {agent:?}");
+        let text = std::fs::read_to_string(h._home.path().join("automations/vote/automation.yaml")).expect("read");
+        assert!(text.contains(&format!("round{i}")) && text.contains(&format!("model: {model}")), "round {i} lost an edit:\n{text}");
+    }
+}
+
 #[tokio::test]
 async fn the_scheduler_skips_an_automation_over_its_budget_and_says_so_once() {
     let h = harness(|r| {

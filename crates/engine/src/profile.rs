@@ -177,8 +177,9 @@ impl Engine {
 
     /// Edit `profile.yaml` as text and keep it only if no definition gains a problem.
     async fn edit_profile(&self, edit: impl FnOnce(&str) -> Result<String>) -> Result<()> {
+        let _one_at_a_time = self.inner.edits.lock().await;
         let path = self.layout().root().join(PROFILE_FILE);
-        let io = |e: std::io::Error| EngineError::Io(format!("{PROFILE_FILE}: {e}"));
+        let io = |e: std::io::Error| crate::definitions::file_error(PROFILE_FILE, e);
         let original = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
