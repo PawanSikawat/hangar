@@ -71,8 +71,10 @@ impl Doc {
     }
 }
 
-/// Split `---` front matter from the body. Text without front matter is all body.
+/// Split `---` front matter from the body. Text without front matter is all
+/// body. A leading byte-order mark is not part of the text (#24).
 fn split_front_matter(text: &str) -> Result<(Option<yaml::Value>, &str), String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let Some(rest) = text.strip_prefix("---").filter(|r| r.starts_with('\n') || r.starts_with("\r\n")) else {
         return Ok((None, text));
     };

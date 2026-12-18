@@ -358,7 +358,7 @@ impl Engine {
         }
         let reg = self.registry();
         let r = reg.resolve(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
-        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        let current = hangar_core::endings::normalized(&std::fs::read_to_string(&path).unwrap_or_default());
         let rejected = self.inner.store.unused_signals(el, &[SignalKind::ProposalRejected]).await?;
         let prompt = analyse_prompt(
             &r.automation.spec.name,
@@ -535,7 +535,8 @@ impl Engine {
     /// from the file on disk; nothing is written.
     pub(crate) fn candidate_learned(&self, automation_id: &str, rule: &str) -> Result<hangar_core::spec::Doc> {
         let path = self.learned_path(automation_id)?;
-        let existing = if path.exists() { Some(std::fs::read_to_string(&path).map_err(|e| EngineError::Io(e.to_string()))?) } else { None };
+        // A file the accept could not write is refused before any check runs (#24).
+        let existing = if path.exists() { Some(crate::definitions::read_lf(&path, &self.layout().relative(&path))?) } else { None };
         let text = learned_text(existing.as_deref(), rule).map_err(EngineError::Invalid)?;
         let scope = hangar_core::spec::doc::Scope::Local { automation: automation_id.to_string() };
         hangar_core::spec::Doc::parse(LEARNED_ID, hangar_core::spec::DocKind::Guideline, scope, path, &text)

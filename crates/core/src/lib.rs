@@ -21,6 +21,7 @@ pub mod compat;
 pub mod contract;
 pub mod contract_tune;
 pub mod deffix;
+pub mod endings;
 pub mod enums;
 pub mod eval;
 pub mod hangar_tool;

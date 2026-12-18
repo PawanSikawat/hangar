@@ -398,6 +398,14 @@ Landed so far:
 - **Derived facts** (summaries, known issues) record their inputs' hashes and are recomputed only where an input changed.
 - **Lookup:** runs look knowledge up through a read-only Hangar tool (search, a node, its neighbours, what changed since a version) instead of reading whole folders, and follow-ups evaluate only the delta.
 
+### Soft and hard limits for a run's cost and time (#25)
+
+Asked for by the owner. Hard limits exist (`max_budget_usd`, `budget.per_run_usd`, `timeout_secs`); a soft limit marks a run that passes it, and Analyse raises one notice when it keeps happening, with what to do (raise it, try a cheaper model, keep as is). Cost limits apply where the tool reports cost; otherwise time.
+
+### Alerts: a page and outside channels (#26)
+
+Asked for by the owner. Every notification becomes one alert record on an Alerts page, routable per kind to Slack, Telegram or a webhook (Teams later; WhatsApp not planned). Alerts carry only Hangar's own text, never an agent's, and channel secrets stay in `state/`.
+
 ## Five splits
 
 ### 1. A confinement crate (#6, done)
@@ -536,6 +544,11 @@ tail. It shows edits in the middle, nothing more.
   - Tighten… sets the default to `never` and keeps what its runs drafted or its definition names, with the policy each had. It acts only on the owner's click, after they see the exact change.
   - The starter and the demo default to `never`. A test fails on any demo draft its automation's permissions refuse.
   - Drafts refused for their action are counted on the automation's page.
+
+### Line endings kept by every edit (#24, done)
+
+- **Found** by the review of #23: one-click edits rewrote every line of a Windows-saved file with `\n`, and the preview never showed it.
+- **Now:** every edit keeps the file's line endings and a leading byte-order mark. A file with mixed endings is refused with the reason, before an AI tool is asked for anything that would be written into it.
 
 ## Not now (known, on purpose)
 

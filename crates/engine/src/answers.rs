@@ -77,7 +77,7 @@ impl Engine {
     pub(crate) fn analyse_rules(&self) -> std::result::Result<Option<String>, String> {
         match std::fs::read_to_string(self.analyse_rules_path()) {
             Ok(t) => {
-                let t = t.replace("\r\n", "\n");
+                let t = hangar_core::endings::normalized(&t);
                 check_rules(&t).map_err(|why| format!("{RULES_FILE} cannot be used: {why}"))?;
                 // Usable again: a later problem is told again, even the same one.
                 *self.inner.rules_told.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -135,7 +135,7 @@ impl Engine {
             Ok(r) => (r, None),
             Err(why) => (std::fs::read_to_string(self.analyse_rules_path()).ok(), Some(why)),
         };
-        let hash = sha(&std::fs::read_to_string(self.analyse_rules_path()).unwrap_or_default());
+        let hash = sha(&hangar_core::endings::normalized(&std::fs::read_to_string(self.analyse_rules_path()).unwrap_or_default()));
         let version = rules.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(hangar_core::triage::rules_version);
         Ok(AnswersView { tally: tally(&ds), reasons, rules, hash, version, problem })
     }
@@ -143,7 +143,7 @@ impl Engine {
     /// Save your rules for proposals: `dry_run` shows the change and the
     /// file's hash; otherwise `hash` must be that hash.
     pub async fn set_analyse_rules(&self, text: &str, hash: Option<&str>, dry_run: bool) -> Result<RulesPreview> {
-        let text = format!("{}\n", text.replace("\r\n", "\n").trim_end());
+        let text = format!("{}\n", crate::definitions::typed(text).trim_end());
         check_rules(&text).map_err(|why| EngineError::Invalid(format!("not saved: {why}")))?;
         let _one_at_a_time = self.inner.edits.lock().await;
         let path = self.analyse_rules_path();
@@ -153,14 +153,20 @@ impl Engine {
             Err(e) => return Err(e.into()),
         };
         let version = Some(text.trim()).filter(|t| !t.is_empty()).map(hangar_core::triage::rules_version);
-        let preview = RulesPreview { diff: line_diff(&current, &text), hash: sha(&current), version: version.clone() };
+        let preview = RulesPreview {
+            diff: line_diff(&hangar_core::endings::normalized(&current), &text),
+            hash: sha(&hangar_core::endings::normalized(&current)),
+            version: version.clone(),
+        };
+        // A file no one shape would keep is refused before it is shown as savable (#24).
+        let written = crate::definitions::keep_endings(RULES_FILE, &text, &current)?;
         if dry_run {
             return Ok(preview);
         }
-        if hash != Some(sha(&current).as_str()) {
+        if hash != Some(preview.hash.as_str()) {
             return Err(EngineError::Conflict(format!("{RULES_FILE} changed since this was shown: look at the change again")));
         }
-        crate::definitions::write_atomic(&path, &text, &current).map_err(|e| crate::definitions::file_error(RULES_FILE, e))?;
+        crate::definitions::write_atomic(&path, &written, &current).map_err(|e| crate::definitions::file_error(RULES_FILE, e))?;
         self.audit("me", "analyse.rules", RULES_FILE.to_string(), json!({ "version": version })).await;
         self.inner.bus.publish("analyse", None);
         Ok(preview)
@@ -299,7 +305,7 @@ impl Engine {
             return Err(EngineError::Conflict("the skip list changed since: nothing was written".into()));
         }
         let rel = self.layout().relative(&path);
-        let text = std::fs::read_to_string(&path).map_err(|e| crate::definitions::file_error(&rel, e))?;
+        let text = crate::definitions::read_lf(&path, &rel)?;
         let new = skip_edit::add_skip(&text, owner, &o.words).map_err(EngineError::Invalid)?;
         let change = SkipChange { file: rel.clone(), diff: line_diff(&text, &new), hash: sha(&text), words: o.words.clone() };
         if dry_run {
@@ -362,7 +368,7 @@ impl Engine {
         let (path, entry) = self.skip_target(&o.element)?;
         let owner = if o.element.starts_with("action:") { Owner::Entry(&entry) } else { Owner::Top };
         let rel = self.layout().relative(&path);
-        let text = std::fs::read_to_string(&path).map_err(|e| crate::definitions::file_error(&rel, e))?;
+        let text = crate::definitions::read_lf(&path, &rel)?;
         let words = o.words.clone();
         let new = skip_edit::remove_skip(&text, owner, &words).map_err(EngineError::Conflict)?;
         self.edit_definition(&path, |t| skip_edit::remove_skip(t, owner, &words).map_err(EngineError::Conflict), "this undo").await?;

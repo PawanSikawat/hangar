@@ -198,3 +198,27 @@ async fn an_unreadable_rules_file_fails_triage_and_cannot_be_saved_over() {
     let again = h.e.set_triage_rules("Two.", None, true).await.expect("dry");
     assert!(again.diff.contains("- One.") && again.diff.contains("+ Two."), "{}", again.diff);
 }
+
+#[tokio::test]
+async fn windows_saved_rules_with_a_bom_triage_and_save_as_they_were() {
+    let h = harness();
+    write(h.home.path(), "triage.md", "\u{feff}Reading lists are optional.\r\n");
+    h.exec.push_json(answer("optional", "me"));
+    let item = h.e.capture_item("read the hangar readme").await.expect("captures");
+    let done = triaged(&h.e, &item.id).await;
+    assert_eq!(done.triage.state, TriageState::Done, "{:?}", done.triage);
+    // The page's view shows no problem; a save keeps the BOM and the endings, and
+    // its preview shows only the line that changed.
+    let v = h.e.triage_view().await.expect("view");
+    assert!(v.problem.is_none(), "{:?}", v.problem);
+    let p = h.e.set_triage_rules("Reading lists are optional.\rTalks are optional.", Some(&v.hash), true).await.expect("preview");
+    assert_eq!(p.diff, "+ Talks are optional.", "a pasted lone carriage return is a line break");
+    h.e.set_triage_rules("Reading lists are optional.\rTalks are optional.", Some(&p.hash), false).await.expect("saved");
+    let saved = std::fs::read_to_string(h.home.path().join("triage.md")).expect("read");
+    assert_eq!(saved, "\u{feff}Reading lists are optional.\r\nTalks are optional.\r\n");
+    // A file no one shape would keep is refused, even for a preview, and left as it was.
+    write(h.home.path(), "triage.md", "One.\r\nTwo.\n");
+    let err = h.e.set_triage_rules("One.", None, true).await.expect_err("refused");
+    assert!(err.to_string().contains("mixes Windows and Unix"), "{err}");
+    assert_eq!(std::fs::read_to_string(h.home.path().join("triage.md")).expect("read"), "One.\r\nTwo.\n");
+}

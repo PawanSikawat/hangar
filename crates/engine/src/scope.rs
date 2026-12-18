@@ -169,7 +169,7 @@ impl Engine {
         let a = reg.automations.get(id).ok_or_else(|| EngineError::NotFound(format!("automation {id}")))?;
         let path = a.dir.join(layout::AUTOMATION_FILE);
         let rel = self.layout().relative(&path);
-        let original = std::fs::read_to_string(&path)?;
+        let original = crate::definitions::read_lf(&path, &rel)?;
         let edit = |t: &str| scope::tighten(t, &keep).map_err(|e| EngineError::Invalid(format!("{rel}: {e}")));
         let edited = edit(&original)?;
         let preview =

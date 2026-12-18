@@ -297,7 +297,7 @@ impl Engine {
         // Only what Change can write.
         let path = a.dir.join(layout::AUTOMATION_FILE);
         let rel = self.layout().relative(&path);
-        if std::fs::read_to_string(&path).map_err(EngineError::from).and_then(|t| rewrite(&t, cron, &to, &rel)).is_err() {
+        if crate::definitions::read_lf(&path, &rel).and_then(|t| rewrite(&t, cron, &to, &rel)).is_err() {
             return Ok(None);
         }
         let s = Suggestion {
@@ -428,7 +428,7 @@ impl Engine {
         // Only what Change can write.
         let path = a.dir.join(layout::AUTOMATION_FILE);
         let rel = self.layout().relative(&path);
-        if std::fs::read_to_string(&path).map_err(EngineError::from).and_then(|t| rewrite_stale(&t, &from, &to, &rel)).is_err() {
+        if crate::definitions::read_lf(&path, &rel).and_then(|t| rewrite_stale(&t, &from, &to, &rel)).is_err() {
             return Ok(None);
         }
         let clicks = rows.iter().filter(|r| r.after_days == days).count();
@@ -615,7 +615,7 @@ impl Engine {
         }
         let path = self.suggestion_file(&s)?;
         let rel = self.layout().relative(&path);
-        let original = std::fs::read_to_string(&path)?;
+        let original = crate::definitions::read_lf(&path, &rel)?;
         let edited = rewrite_facet(&s, &original, &s.from, &s.to, &rel)?;
         let preview = |suggestion| TunePreview { file: rel.clone(), diff: line_diff(&original, &edited), hash: sha(&original), suggestion };
         if dry_run {
@@ -714,7 +714,7 @@ impl Engine {
         let applying = self.inner.store.suggestions(None, &[SuggestionStatus::Applying]).await.unwrap_or_default();
         for s in &applying {
             let text = self.suggestion_file(s).ok().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-            let written = value_in(s, &text).as_deref() == Some(s.to.as_str());
+            let written = value_in(s, &hangar_core::endings::normalized(&text)).as_deref() == Some(s.to.as_str());
             let to = if written { SuggestionStatus::Applied } else { SuggestionStatus::Pending };
             let _ = self.inner.store.transition_suggestion(&s.id, SuggestionStatus::Applying, to, None).await;
             if written {

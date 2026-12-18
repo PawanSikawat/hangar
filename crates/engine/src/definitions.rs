@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use hangar_core::endings;
 use hangar_core::enums::Agent;
 use hangar_core::layout;
 use hangar_core::registry::{Automation, Registry};
@@ -213,6 +214,39 @@ fn agents_entry(agents: &BTreeMap<Agent, AgentSettings>) -> Option<String> {
     (!lines.is_empty()).then(|| format!("agents:\n{}", lines.join("\n")))
 }
 
+/// A definition's text with `\n` line endings and no byte-order mark, and
+/// the shape to put back (#24): what an edit and its preview see. Refused
+/// when its line endings are mixed or it holds a stray carriage return.
+pub(crate) fn lf_text(rel: &str, raw: &str) -> Result<(String, endings::Shape)> {
+    endings::split(raw).map_err(|m| EngineError::Invalid(format!("{rel} {m}")))
+}
+
+/// An edit's result (with `\n` endings) in the file's own shape.
+pub(crate) fn in_shape(rel: &str, text: &str, shape: endings::Shape) -> Result<String> {
+    endings::restore(text, shape).map_err(|m| EngineError::Invalid(format!("{rel}: {m}")))
+}
+
+/// The owner's whole new text for a file (a rules file from the page, with
+/// `\n` endings), in the shape of the file it replaces. A file no one shape
+/// would keep is refused, as every other edit refuses it.
+pub(crate) fn keep_endings(rel: &str, text: &str, current: &str) -> Result<String> {
+    let (_, shape) = lf_text(rel, current)?;
+    in_shape(rel, text, shape)
+}
+
+/// Text the owner typed or pasted on the page, with `\n` line endings: a
+/// lone carriage return (an old Mac or terminal paste) is a line break too.
+pub(crate) fn typed(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// A definition file read as [`lf_text`] sees it, for a preview whose hash
+/// an edit compares under the edits lock.
+pub(crate) fn read_lf(path: &Path, rel: &str) -> Result<String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| file_error(rel, e))?;
+    lf_text(rel, &raw).map(|(t, _)| t)
+}
+
 /// A model name as typed: trimmed, `None` when empty; one word that cannot
 /// be taken for an option (`ModelName`, #8).
 pub(crate) fn clean_model(model: Option<String>) -> Result<Option<String>> {
@@ -232,6 +266,8 @@ fn clean_effort(agent: Agent, effort: Option<String>) -> Result<Option<String>> 
 impl Engine {
     /// Rewrite one definition file: `edit` gets the text and returns the new
     /// text. Written atomically; undone if the file then has new problems.
+    /// The edit sees `\n` line endings and its result keeps the file's own
+    /// (#24); a file that mixes both is refused before the edit runs.
     pub(crate) async fn edit_definition(&self, path: &Path, edit: impl FnOnce(&str) -> Result<String>, what: &str) -> Result<String> {
         let _one_at_a_time = self.inner.edits.lock().await;
         let before = self.registry();
@@ -242,7 +278,8 @@ impl Engine {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && rel == layout::SETTINGS_FILE => String::new(),
             Err(e) => return Err(io(e)),
         };
-        let edited = edit(&original)?;
+        let (text, shape) = lf_text(&rel, &original)?;
+        let edited = in_shape(&rel, &edit(&text)?, shape)?;
         if edited != original {
             write_atomic(path, &edited, &original).map_err(io)?;
             let after = self.reload();
@@ -368,7 +405,7 @@ impl Engine {
         let a = reg.automations.get(id).ok_or_else(|| EngineError::NotFound(format!("automation {id}")))?;
         let path = a.dir.join(layout::AUTOMATION_FILE);
         let rel = self.layout().relative(&path);
-        let original = std::fs::read_to_string(&path)?;
+        let original = read_lf(&path, &rel)?;
         let key = if kind == GrantKind::Tool { "tools" } else { "network" };
         let edited = add_capability(&original, key, value).map_err(|e| EngineError::Invalid(format!("{rel}: {e}")))?;
         let diff = line_diff(&original, &edited);
@@ -462,7 +499,7 @@ impl Engine {
                     .map_err(|e| EngineError::Invalid(format!("{rel}: {e}")))
             }
         };
-        let original = std::fs::read_to_string(&path)?;
+        let original = read_lf(&path, &rel)?;
         let diff = line_diff(&original, &edit(&original)?);
         let raise = Raise { field, from, to: to.clone(), file: rel.clone(), diff, note };
         if dry_run {

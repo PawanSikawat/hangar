@@ -106,6 +106,7 @@ fn splicing_keeps_line_endings_and_the_last_newline() {
 fn mixed_line_endings_are_seen() {
     assert!(mixed_endings("a\r\nb\nc"));
     assert!(!mixed_endings("a\r\nb\r\n") && !mixed_endings("a\nb\n") && !mixed_endings("a"));
+    assert!(mixed_endings("a\rb\n"), "a carriage return that ends no line");
     assert_eq!(crate::yaml_fix::fix("mapping values are not allowed in this context at line 1 column 12", "name: Note: x\r\nb: c\n"), None);
 }
 

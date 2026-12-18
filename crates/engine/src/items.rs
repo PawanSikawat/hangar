@@ -214,8 +214,8 @@ impl Engine {
         let reg = self.registry();
         // The owner's rules (#14 slice 8): read now, never half-used.
         let rules = match std::fs::read_to_string(self.layout().root().join(hangar_core::triage::RULES_FILE)) {
-            Ok(t) => match hangar_core::triage::check_rules(&t.replace("\r\n", "\n")) {
-                Ok(()) => Some(t.replace("\r\n", "\n")),
+            Ok(t) => match hangar_core::triage::check_rules(&hangar_core::endings::normalized(&t)) {
+                Ok(()) => Some(hangar_core::endings::normalized(&t)),
                 Err(why) => return self.triage_failed(id, format!("{} cannot be used: {why}", hangar_core::triage::RULES_FILE)).await,
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,

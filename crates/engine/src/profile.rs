@@ -185,7 +185,9 @@ impl Engine {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(io(e)),
         };
-        let edited = edit(&original)?;
+        // The edit sees `\n` endings; the file keeps its own (#24).
+        let (text, shape) = crate::definitions::lf_text(PROFILE_FILE, &original)?;
+        let edited = crate::definitions::in_shape(PROFILE_FILE, &edit(&text)?, shape)?;
         let before = self.registry();
         let key = |p: &Problem| (p.file.clone(), p.message.clone());
         let old: std::collections::BTreeSet<_> = before.problems.iter().map(key).collect();

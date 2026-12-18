@@ -92,7 +92,7 @@ impl Engine {
         corrections.sort_by_key(|g| std::cmp::Reverse(g.items.len()));
         let (rules, problem) = match std::fs::read_to_string(self.rules_path()) {
             Ok(t) => {
-                let t = t.replace("\r\n", "\n");
+                let t = hangar_core::endings::normalized(&t);
                 let problem = check_rules(&t).err();
                 (Some(t), problem)
             }
@@ -107,7 +107,7 @@ impl Engine {
     /// Save your triage rules: `dry_run` shows the change and the file's hash;
     /// otherwise `hash` must be that hash (the file is what you saw).
     pub async fn set_triage_rules(&self, text: &str, hash: Option<&str>, dry_run: bool) -> Result<RulesPreview> {
-        let text = format!("{}\n", text.replace("\r\n", "\n").trim_end());
+        let text = format!("{}\n", crate::definitions::typed(text).trim_end());
         check_rules(&text).map_err(|why| EngineError::Invalid(format!("not saved: {why}")))?;
         let _one_at_a_time = self.inner.edits.lock().await;
         let path = self.rules_path();
@@ -117,14 +117,20 @@ impl Engine {
             Err(e) => return Err(e.into()),
         };
         let version = Some(text.trim()).filter(|t| !t.is_empty()).map(rules_version);
-        let preview = RulesPreview { diff: line_diff(&current, &text), hash: sha(&current), version: version.clone() };
+        let preview = RulesPreview {
+            diff: line_diff(&hangar_core::endings::normalized(&current), &text),
+            hash: sha(&hangar_core::endings::normalized(&current)),
+            version: version.clone(),
+        };
+        // A file no one shape would keep is refused before it is shown as savable (#24).
+        let written = crate::definitions::keep_endings(RULES_FILE, &text, &current)?;
         if dry_run {
             return Ok(preview);
         }
-        if hash != Some(sha(&current).as_str()) {
+        if hash != Some(preview.hash.as_str()) {
             return Err(EngineError::Conflict(format!("{RULES_FILE} changed since this was shown: look at the change again")));
         }
-        crate::definitions::write_atomic(&path, &text, &current).map_err(|e| crate::definitions::file_error(RULES_FILE, e))?;
+        crate::definitions::write_atomic(&path, &written, &current).map_err(|e| crate::definitions::file_error(RULES_FILE, e))?;
         self.audit("me", "triage.rules", RULES_FILE.to_string(), json!({ "version": version })).await;
         self.inner.bus.publish("triage", None);
         Ok(preview)

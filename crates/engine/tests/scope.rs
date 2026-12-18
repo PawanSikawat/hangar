@@ -227,3 +227,14 @@ fn a_home_without_actions_names_nothing_and_says_so() {
         (CheckStatus::Pass, "no actions are defined yet; an action added later is covered by its default")
     );
 }
+
+#[tokio::test]
+async fn a_windows_saved_file_is_tightened_and_keeps_its_endings() {
+    let h = harness(&TRIAGE.replace('\n', "\r\n"));
+    run(&h, &["comment"]).await;
+    let p = h.e.tighten("triage", &["comment".into()], None, true).await.expect("preview");
+    h.e.tighten("triage", &["comment".into()], Some(&p.hash), false).await.expect("tightened");
+    let t = text(&h);
+    assert!(t.contains("permissions:  # mine\r\n  default: never\r\n  reply: auto\r\n  comment: approve\r\n"), "{t:?}");
+    assert_eq!(t.matches('\n').count(), t.matches("\r\n").count(), "every line keeps \\r\\n");
+}

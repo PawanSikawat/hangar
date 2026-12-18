@@ -277,7 +277,7 @@ impl Engine {
         } else if window.is_none() {
             Some("the problem names no line, so there is nothing small to send".to_string())
         } else if deffix::mixed_endings(text) {
-            Some("the file mixes line endings; make them one kind first".to_string())
+            Some("the file mixes line endings or has a carriage return that ends no line; save it with one kind first".to_string())
         } else {
             None
         };

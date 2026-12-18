@@ -73,7 +73,24 @@ fn fnv(text: &str) -> String {
 }
 
 /// The file without its description, hashed.
+/// How its lines end does not count (#24): an editor that saves it with
+/// other endings has not changed what it says.
 pub fn content_hash(text: &str, front_matter: bool) -> String {
+    raw_hash(&hangar_core::endings::normalized(text), front_matter)
+}
+
+/// The hash compared with a stored record: [`content_hash`], or the one
+/// Hangar stored before #24 (over the raw text) when that is what matches,
+/// so an upgrade does not make a Windows-saved file's description stale.
+fn current_hash(rec: Option<&DescRecord>, text: &str, front_matter: bool) -> String {
+    let now = content_hash(text, front_matter);
+    match rec {
+        Some(r) if r.content_hash != now && r.content_hash == raw_hash(text, front_matter) => r.content_hash.clone(),
+        _ => now,
+    }
+}
+
+fn raw_hash(text: &str, front_matter: bool) -> String {
     let without = if front_matter {
         set_front_matter_entry(text, "description", None, &[]).unwrap_or_else(|_| text.to_string())
     } else {
@@ -174,8 +191,13 @@ impl Engine {
             let Ok(text) = std::fs::read_to_string(&path) else { continue };
             let key = t.key();
             let rec = records.get(&key);
-            let state =
-                state_of(written_description(&text, fm).is_some(), rec, &content_hash(&text, fm), writing.as_deref() == Some(&key), can);
+            let state = state_of(
+                written_description(&text, fm).is_some(),
+                rec,
+                &current_hash(rec, &text, fm),
+                writing.as_deref() == Some(&key),
+                can,
+            );
             out.insert(key, DescStatus { state, written_at: rec.map(|r| r.written_at), error: rec.and_then(|r| r.error.clone()) });
         }
         out
@@ -215,8 +237,8 @@ impl Engine {
             let Ok((path, fm)) = t.file(&reg) else { continue };
             let Ok(text) = std::fs::read_to_string(&path) else { continue };
             let key = t.key();
-            let hash = content_hash(&text, fm);
             let rec = self.inner.store.description(&key).await.ok().flatten();
+            let hash = current_hash(rec.as_ref(), &text, fm);
             let written = written_description(&text, fm).is_some();
             let recently_failed = rec.as_ref().is_some_and(|r| {
                 r.error.is_some() && r.content_hash == hash && r.attempted_at.is_some_and(|a| Utc::now() - a < RETRY_AFTER)
@@ -261,6 +283,12 @@ impl Engine {
             self.inner.executors.get(agent.as_str()).ok_or_else(|| EngineError::Invalid(format!("no executor for {}", agent.name())))?;
         let text = std::fs::read_to_string(&path)?;
         let rel = self.layout().relative(&path);
+        // A file whose endings Hangar could not keep is refused before any AI call (#24).
+        if let Err(e) = crate::definitions::lf_text(&rel, &text) {
+            self.describe_failed(&key, &text, fm, &e.to_string()).await;
+            self.inner.bus.publish("description", Some(&key));
+            return Err(e);
+        }
         if let Ok(mut w) = self.inner.describing.lock() {
             *w = Some(key.clone());
         }
@@ -271,7 +299,7 @@ impl Engine {
             run_id: format!("describe-{key}"),
             workdir: dir.clone(),
             run_dir: dir,
-            prompt: prompt(t.kind(), &rel, &text),
+            prompt: prompt(t.kind(), &rel, &hangar_core::endings::normalized(&text)),
             system_prompt: SYSTEM.into(),
             grants: self.confined(Default::default()),
             schema: json!({ "type": "object", "required": ["description"], "additionalProperties": false, "properties": { "description": { "type": "string" } } }),
@@ -336,22 +364,27 @@ impl Engine {
             Err(e) => Err(e),
         };
         if let Err(e) = &outcome {
-            let prev = self.inner.store.description(&key).await.ok().flatten();
-            let rec = DescRecord {
-                subject: key.clone(),
-                source: prev.as_ref().map_or(DescSource::Generated, |p| p.source),
-                content_hash: content_hash(&text, fm),
-                written_at: prev.as_ref().map_or_else(Utc::now, |p| p.written_at),
-                error: Some(e.clone()),
-                attempted_at: Some(Utc::now()),
-            };
-            let _ = self.inner.store.save_description(rec).await;
+            self.describe_failed(&key, &text, fm, e).await;
         }
         if let Ok(mut w) = self.inner.describing.lock() {
             *w = None;
         }
         self.inner.bus.publish("description", Some(&key));
         outcome.map_err(EngineError::Invalid)
+    }
+
+    /// Record why a description could not be written, so the Catalog shows it.
+    async fn describe_failed(&self, key: &str, text: &str, fm: bool, why: &str) {
+        let prev = self.inner.store.description(key).await.ok().flatten();
+        let rec = DescRecord {
+            subject: key.to_string(),
+            source: prev.as_ref().map_or(DescSource::Generated, |p| p.source),
+            content_hash: content_hash(text, fm),
+            written_at: prev.as_ref().map_or_else(Utc::now, |p| p.written_at),
+            error: Some(why.to_string()),
+            attempted_at: Some(Utc::now()),
+        };
+        let _ = self.inner.store.save_description(rec).await;
     }
 
     /// "Keep mine": your description still fits the changed file.
@@ -401,6 +434,19 @@ mod tests {
         let d = content_hash("---\nname: S\ndescription: one\n---\nBody\n", true);
         assert_eq!(d, content_hash("---\nname: S\n---\nBody\n", true));
         assert_ne!(d, content_hash("---\nname: S\n---\nOther body\n", true));
+        // How the lines end does not count (#24).
+        assert_eq!(content_hash("\u{feff}name: A\r\nsteps: []\r\n", false), a);
+        assert_eq!(content_hash("---\r\nname: S\r\n---\r\nBody\r\n", true), d);
+    }
+
+    #[test]
+    fn a_hash_stored_before_line_endings_counted_still_matches() {
+        let crlf = "name: A\r\nsteps: []\r\n";
+        let old = rec(DescSource::Yours, &raw_hash(crlf, false), None);
+        assert_eq!(current_hash(Some(&old), crlf, false), old.content_hash, "not stale after the upgrade");
+        let new = rec(DescSource::Yours, &content_hash(crlf, false), None);
+        assert_eq!(current_hash(Some(&new), crlf, false), content_hash(crlf, false));
+        assert_eq!(current_hash(None, crlf, false), content_hash(crlf, false));
     }
 
     #[test]

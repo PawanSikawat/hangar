@@ -131,11 +131,11 @@ pub fn window(message: &str, line_count: usize) -> Option<(usize, usize)> {
     (lo <= hi && hi - lo < MAX_WINDOW).then_some((lo, hi))
 }
 
-/// Whether `text` has both CRLF and bare LF line endings: a fix would have
-/// to pick one for every line, so none is offered.
+/// Whether `text` has line endings a fix cannot keep (#24): CRLF and bare LF
+/// both, or a carriage return that ends no line. A fix would have to pick
+/// one form for every line, so none is offered.
 pub fn mixed_endings(text: &str) -> bool {
-    let crlf = text.matches("\r\n").count();
-    crlf > 0 && crlf != text.matches('\n').count()
+    crate::endings::split(text).is_err()
 }
 
 /// The file's lines, without line endings.
