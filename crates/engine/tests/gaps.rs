@@ -41,9 +41,9 @@ fn harness(trust: &str) -> H {
         &format!("name: Notes\nsources: [{{ type: dir, path: {} }}]\naccess: lookup\ntrust: {trust}\n", n.display()),
     );
     write(r, "automations/a/automation.yaml", "name: A\nknowledge: [notes]\n");
-    let mut exec = ScriptedExecutor::new();
-    // Long enough to search through the run's lookup server while it runs.
-    exec.delay = Some(Duration::from_millis(400));
+    // Each run waits for `release`, so the test searches through the run's
+    // lookup server while it runs, however slow the machine.
+    let exec = ScriptedExecutor::holding();
     let e = Engine::builder(r)
         .store(Store::in_memory().expect("store"))
         .executors(Executors::default().with("claude", Arc::new(exec.clone())))
@@ -55,7 +55,7 @@ fn harness(trust: &str) -> H {
 }
 
 async fn settle(e: &Engine, id: &str) -> Run {
-    for _ in 0..400 {
+    for _ in 0..3000 {
         let r = e.store().get_run(id).await.expect("run");
         if r.status.is_terminal() && !e.is_active(id) {
             return r;
@@ -76,11 +76,15 @@ async fn run_searching(h: &H, searches: &[(&str, Option<&str>)]) -> Run {
 async fn search_during(h: &H, run: Run, searches: &[(&str, Option<&str>)]) -> Run {
     let dir = h.e.layout().root().join("state/tools").join(&run.id);
     let spec_path = dir.join("knowledge.json");
-    for _ in 0..200 {
+    for _ in 0..3000 {
         if spec_path.exists() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if !spec_path.exists() {
+        let r = h.e.store().get_run(&run.id).await.expect("run");
+        panic!("run {} never opened its lookup server: {r:?}", run.id);
     }
     let spec: hangar_engine::kindex::LookupSpec = serde_json::from_slice(&std::fs::read(&spec_path).expect("spec")).expect("json");
     let ix = hangar_store::KnowledgeIndex::open_read_only(&spec.db).expect("snapshot");
@@ -91,6 +95,7 @@ async fn search_during(h: &H, run: Run, searches: &[(&str, Option<&str>)]) -> Ru
         }
         hangar_engine::kindex::call(&spec, &ix, "knowledge_search", args.as_object().expect("object"));
     }
+    h.exec.release();
     let run = settle(&h.e, &run.id).await;
     assert!(!dir.join(hangar_engine::kindex::GAPS_FILE).exists(), "the words leave the run's folder when it ends");
     run

@@ -19,11 +19,30 @@ pub struct ScriptedExecutor {
     pub delay: Option<std::time::Duration>,
     /// Act like a real AI tool: runs need a passed safety check.
     pub needs_verification: bool,
+    /// When set, each call waits for one [`release`](Self::release) before
+    /// answering, so a test can act while a run is in flight without racing
+    /// a clock.
+    hold: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl ScriptedExecutor {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An executor whose calls each wait for a [`release`](Self::release).
+    pub fn holding() -> Self {
+        Self { hold: Some(Arc::new(tokio::sync::Semaphore::new(0))), ..Self::default() }
+    }
+
+    /// Let one held call (now or the next one) answer. A release no call
+    /// takes is kept for the next call, so release once per call that
+    /// reaches the executor. Does nothing unless built with
+    /// [`holding`](Self::holding).
+    pub fn release(&self) {
+        if let Some(h) = &self.hold {
+            h.add_permits(1);
+        }
     }
 
     /// Queue the next answer.
@@ -73,7 +92,65 @@ impl Executor for ScriptedExecutor {
                 () = cancel.cancelled() => return Err(ExecError::Cancelled),
             }
         }
+        if let Some(h) = &self.hold {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ExecError::Cancelled),
+                p = h.acquire() => p.map(tokio::sync::SemaphorePermit::forget).unwrap_or_default(),
+            }
+        }
         let next = self.answers.lock().ok().and_then(|mut q| q.pop_front());
         next.unwrap_or_else(|| Ok(ExecOutput { structured: Some(serde_json::json!({"summary": "scripted"})), ..ExecOutput::default() }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req() -> ExecRequest {
+        ExecRequest {
+            run_id: "r1".into(),
+            workdir: "/nowhere".into(),
+            run_dir: "/nowhere".into(),
+            prompt: String::new(),
+            system_prompt: String::new(),
+            grants: crate::confinement::Grants::default(),
+            schema: serde_json::Value::Null,
+            timeout: std::time::Duration::from_secs(5),
+            spec: super::super::ExecutorSpec::Command { command: vec![] },
+            binary: String::new(),
+            env: Default::default(),
+            no_tools: false,
+            approver: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_call_answers_only_once_released_and_a_cancel_still_ends_it() {
+        let exec = ScriptedExecutor::holding();
+        exec.push_json(serde_json::json!({ "summary": "held" }));
+        let call = tokio::spawn({
+            let exec = exec.clone();
+            async move { exec.execute(req(), CancellationToken::new(), Box::new(|_| {})).await }
+        });
+        while exec.requests().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!call.is_finished(), "a call that reached the executor waits for its release");
+        exec.release();
+        let out = call.await.expect("joins").expect("answers");
+        assert_eq!(out.structured, Some(serde_json::json!({ "summary": "held" })));
+
+        // A release given before the call lets it through at once.
+        exec.release();
+        assert!(exec.execute(req(), CancellationToken::new(), Box::new(|_| {})).await.is_ok());
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(exec.execute(req(), cancel, Box::new(|_| {})).await, Err(ExecError::Cancelled)));
     }
 }
