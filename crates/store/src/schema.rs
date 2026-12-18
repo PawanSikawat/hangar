@@ -375,6 +375,13 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (trial_id, real_run)
     );
     "#,
+    // 25: lookups that scanned a whole table once per row on a long-used
+    // home (a run's drafts, an action's drafts, audit entries of one kind)
+    r#"
+    CREATE INDEX drafts_by_run ON drafts (run_id);
+    CREATE INDEX drafts_by_action ON drafts (action, created_at);
+    CREATE INDEX audit_by_action ON audit (action, at);
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -391,6 +398,26 @@ pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn per_row_lookups_use_an_index() {
+        let mut c = Connection::open_in_memory().expect("open");
+        migrate(&mut c).expect("migrate");
+        for (sql, index) in [
+            ("SELECT count(*) FROM drafts WHERE run_id = 'r'", "drafts_by_run"),
+            ("SELECT id FROM drafts WHERE action = 'a' AND created_at >= '2026'", "drafts_by_action"),
+            ("SELECT subject FROM audit WHERE action IN ('run.tripped', 'run.flagged') AND at >= '2026'", "audit_by_action"),
+        ] {
+            let plan: Vec<String> = c
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("plan")
+                .query_map([], |r| r.get::<_, String>(3))
+                .expect("rows")
+                .collect::<rusqlite::Result<_>>()
+                .expect("collect");
+            assert!(plan.iter().any(|p| p.contains(index)), "{sql}: {plan:?}");
+        }
+    }
 
     #[test]
     fn migrating_twice_is_a_no_op() {

@@ -85,6 +85,23 @@ async fn runs_round_trip_and_filter() {
 }
 
 #[tokio::test]
+async fn runs_are_looked_up_by_id_in_one_call_past_the_chunk_size() {
+    let s = Store::in_memory().expect("store");
+    let mut ids = Vec::new();
+    for _ in 0..501 {
+        let r = run("vote", RunStatus::Succeeded);
+        ids.push(r.id.clone());
+        s.save_run(r).await.expect("save");
+    }
+    let first = s.get_run(&ids[0]).await.expect("get");
+    ids.push("gone".into());
+    let found = s.runs_by_ids(ids).await.expect("lookup");
+    assert_eq!(found.len(), 501, "every kept run, across two chunks; a missing id is left out");
+    assert_eq!(found.get(&first.id), Some(&first));
+    assert!(s.runs_by_ids(vec![]).await.expect("none").is_empty());
+}
+
+#[tokio::test]
 async fn interrupted_runs_are_failed_on_restart() {
     let s = Store::in_memory().expect("store");
     s.save_run(run("vote", RunStatus::Running)).await.expect("save");

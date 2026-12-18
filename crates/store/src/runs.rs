@@ -24,6 +24,9 @@ pub struct RunFilter {
     pub eval_set: Option<String>,
 }
 
+/// Ids bound in one `IN (…)` lookup.
+const IDS_PER_QUERY: usize = 500;
+
 pub(crate) const COLUMNS: &str = "id, automation_id, case_id, trigger, title, status, closure, summary, error, inputs, event, findings, cost_usd, created_at, started_at, finished_at, agent, model, tokens, steps, deadline, context, eval_set, stop";
 
 pub(crate) fn from_row(r: &Row<'_>) -> rusqlite::Result<Run> {
@@ -109,6 +112,23 @@ impl Store {
     pub async fn get_run(&self, id: &str) -> Result<Run> {
         let id = id.to_string();
         self.call(move |c| get(c, &id)?.ok_or_else(|| StoreError::NotFound(format!("run {id}")))).await
+    }
+
+    /// The runs with these ids that still exist, in one call (ids are looked
+    /// up in chunks, under SQLite's limit on bound values).
+    pub async fn runs_by_ids(&self, ids: Vec<String>) -> Result<std::collections::HashMap<String, Run>> {
+        self.call(move |c| {
+            let mut out = std::collections::HashMap::new();
+            for chunk in ids.chunks(IDS_PER_QUERY) {
+                let mut q = c.prepare(&format!("SELECT {COLUMNS} FROM runs WHERE id IN ({})", placeholders(chunk.len())))?;
+                for r in q.query_map(params_from_iter(chunk), from_row)? {
+                    let r = r?;
+                    out.insert(r.id.clone(), r);
+                }
+            }
+            Ok(out)
+        })
+        .await
     }
 
     pub async fn list_runs(&self, f: RunFilter) -> Result<Vec<Run>> {

@@ -180,12 +180,10 @@ impl Engine {
             }
         }
         let mut ev = Evidence::default();
-        let mut runs: HashMap<String, Option<hangar_core::model::Run>> = HashMap::new();
+        let ids: HashSet<String> = drafts.iter().map(|d| d.run_id.clone()).collect();
+        let runs = self.inner.store.runs_by_ids(ids.into_iter().collect()).await?;
         for d in drafts {
-            if !runs.contains_key(&d.run_id) {
-                runs.insert(d.run_id.clone(), self.inner.store.get_run(&d.run_id).await.ok());
-            }
-            let run = runs.get(&d.run_id).cloned().flatten();
+            let run = runs.get(&d.run_id).cloned();
             // A run no longer kept: its draft still went out, so it still
             // must pass; it is never a catch.
             let unknown = run.is_none();

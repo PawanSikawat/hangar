@@ -120,6 +120,12 @@ async fn a_step_you_rerun_with_notes_gets_a_rule_on_your_click() {
     assert!(learned.contains("- When doing “Write the note”: Lead with what changed"), "{learned}");
     let hint = e.step_hints("note").await.expect("hints").remove(0);
     assert_eq!((hint.proposal.map(|p| p.status), hint.since), (Some(ProposalStatus::Accepted), Some(0)));
+    // Many re-runs: all counted, only the newest notes listed (the ones a proposal sends).
+    for i in 0..hangar_engine::steps::MAX_NOTES {
+        e.store().save_run(record(Some(&b.id), &["Write the note"], Some(&format!("Note {i}.")))).await.expect("save");
+    }
+    let hint = e.step_hints("note").await.expect("hints").remove(0);
+    assert_eq!((hint.reruns, hint.notes.len()), (3 + hangar_engine::steps::MAX_NOTES, hangar_engine::steps::MAX_NOTES));
 }
 
 #[tokio::test]

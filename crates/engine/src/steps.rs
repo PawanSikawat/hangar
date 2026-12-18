@@ -40,7 +40,7 @@ pub struct StepHint {
     /// Re-runs with it in focus and a note, and the different runs they re-ran.
     pub reruns: usize,
     pub runs: usize,
-    /// The owner's notes, newest first, with when.
+    /// The owner's newest notes (the [`MAX_NOTES`] a proposal sends), with when.
     pub notes: Vec<(String, DateTime<Utc>)>,
     /// The agent's own report: runs in the window that said this step failed
     /// or was skipped, of its runs in the window.
@@ -99,6 +99,7 @@ impl Engine {
                 runs: originals.len(),
                 notes: reruns
                     .iter()
+                    .take(MAX_NOTES)
                     .filter_map(|r| r.context.note.clone().map(|n| (core::cut(&n, core::MAX_TEXT), r.created_at)))
                     .collect(),
                 reported: (failed, own.len()),
