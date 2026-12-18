@@ -483,6 +483,8 @@ await step("cases-close-dialog", async () => {
   await shoot("cases-close-dialog");
   await b.click('.dialog [data-act="yes"]');
   await b.until("document.body.textContent.includes('by you')", 8000);
+  // "by you" can show (a toast) before the case redraws with its Reopen button.
+  await b.until("document.querySelector('[data-reopen]')", 8000);
   await shoot("cases-closed-by-you");
   await b.click("[data-reopen]");
   await b.until("document.querySelector('[data-close]')", 8000);

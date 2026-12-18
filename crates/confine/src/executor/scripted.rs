@@ -128,6 +128,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_held_call_answers_only_once_released_and_a_cancel_still_ends_it() {
+        // Without a hold, a release does nothing and calls answer at once.
+        ScriptedExecutor::new().release();
         let exec = ScriptedExecutor::holding();
         exec.push_json(serde_json::json!({ "summary": "held" }));
         let call = tokio::spawn({
