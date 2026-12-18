@@ -51,6 +51,8 @@ pub(crate) struct Inner {
     pub evals_on_change: bool,
     /// When the scheduler last looked for stalled cases.
     pub stale_checked: Mutex<Option<std::time::Instant>>,
+    /// When the owner was last told Hangar could not save its records (#18).
+    pub records_alarm: Mutex<Option<std::time::Instant>>,
     /// AI tools whose safety check is running.
     pub verifying: Mutex<HashSet<hangar_core::enums::Agent>>,
     /// What [`crate::agents::detect`] found, and when.
@@ -180,6 +182,7 @@ impl EngineBuilder {
                 analysing: Mutex::new(None),
                 evals_on_change: self.evals_on_change,
                 stale_checked: Mutex::new(None),
+                records_alarm: Mutex::new(None),
                 verifying: Mutex::new(HashSet::new()),
                 detected: Mutex::new(HashMap::new()),
                 kindex,

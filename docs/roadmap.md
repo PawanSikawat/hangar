@@ -447,6 +447,18 @@ Health fails when a link breaks. Its limit is stated in the docs: whoever can
 write the database (the owner's own account) can rebuild the chain or cut its
 tail. It shows edits in the middle, nothing more.
 
+## Failure modes, tested for real
+
+### A full disk (#18, done)
+
+- **Found:** a demo home on an 80 MB disk image, filled with `dd` while a run was in progress. The run's items and drafts were dropped with only a log line, and its status stayed `running` until a restart. Edits to definitions, the profile, the database and `hangar open` already failed loudly and left files intact, and everything worked again once space was freed.
+- **Now:**
+  - A result Hangar cannot fully record fails the run and says what was lost.
+  - Drafts are all saved before any is carried out, so nothing goes out on its own and a Retry cannot send twice.
+  - A case closes only once the whole result is recorded.
+  - A run's end that could not be recorded (its status, its workspace's move) is retried until it lands, never over a status settled meanwhile. The owner is notified at most every ten minutes.
+- **Tested:** `engine/tests/full.rs` makes writes fail with SQLite's own "database or disk is full" (`Store::fail_writes`), and the disk-image run was repeated.
+
 ## Not now (known, on purpose)
 
 - Knowledge packs and event commands are owner-written and run outside the

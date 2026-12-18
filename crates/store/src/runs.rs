@@ -109,6 +109,22 @@ impl Store {
         self.call(move |c| Ok(save(c, &run)?)).await
     }
 
+    /// Save a run only while its stored status is not final yet (or it is
+    /// not stored), in one call: a late save never overwrites a status a
+    /// restart's recovery or the owner set meanwhile. Whether it saved.
+    pub async fn save_run_if_open(&self, run: Run) -> Result<bool> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            if get(&tx, &run.id)?.is_some_and(|r| r.status.is_terminal()) {
+                return Ok(false);
+            }
+            save(&tx, &run)?;
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
     pub async fn get_run(&self, id: &str) -> Result<Run> {
         let id = id.to_string();
         self.call(move |c| get(c, &id)?.ok_or_else(|| StoreError::NotFound(format!("run {id}")))).await

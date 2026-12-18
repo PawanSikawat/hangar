@@ -34,6 +34,12 @@ start_run ─► queued ─► (a slot frees) ─► running ─► preflight he
 - **Closure** is derived from items whenever one changes (`hangar_core::closure`).
 - **Failures** get a required "investigate" item. When a retry succeeds, the engine-created items (tag `hangar`) of the original run are resolved.
 - **Restart**: runs that were queued or running when Hangar stopped are marked failed on startup, with an investigate item.
+- **A full disk** (#18):
+  - Ingest saves every draft before carrying any out. An `auto` draft is saved `pending` and approved by compare-and-set only once the whole result is recorded.
+  - If an item or draft cannot be saved, the run fails with an error saying what was not recorded. Nothing is sent on its own, and a case the run found done stays open.
+  - A run whose start cannot be recorded fails without running.
+  - When a run's end cannot be recorded (its status, or the move of its workspace out of `live/`), `finish_later` keeps trying with backoff for a day. It adds the required item a failed run could not save, and notifies the owner at most every ten minutes. The status is written with `Store::save_run_if_open`, so it never overwrites one a restart or the owner set meanwhile.
+  - Edits to definitions and the profile are refused and leave the file as it was.
 
 ## Confinement
 

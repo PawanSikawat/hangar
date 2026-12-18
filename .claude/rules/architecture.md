@@ -10,7 +10,7 @@
 | Rewriting part of a definition file (tags) | `crates/core/src/tag_edit.rs` (pure text edits), `crates/engine/src/definitions.rs` (write, reload, undo) |
 | Runtime records | `crates/store/src/` (one file per table; migrations in `schema.rs`) |
 | The confinement crate (#6): everything a run may do and how each tool enforces it | `crates/confine/` (`hangar-confine`, depends on `hangar-core` only): `confinement.rs`, `executor/`, `process.rs`, `approver.rs`, `tools.rs`, `probe.rs` (Verify safety's script and judging). The engine re-exports these modules under their old paths (`hangar_engine::confinement`, …) |
-| Starting, running, ingesting a run | `crates/engine/src/runner.rs`; executors in `crates/confine/src/executor/` |
+| Starting, running, ingesting a run | `crates/engine/src/runner.rs`; executors in `crates/confine/src/executor/`; a run end that could not be recorded (a full disk, #18) in `runner.rs` (`finish_later`, `Store::save_run_if_open`), tested in `engine/tests/full.rs` with `Store::fail_writes` (feature `test-support`) |
 | What an agent may do | `crates/confine/src/confinement.rs` (the tool-neutral plan); each tool's controls in `crates/confine/src/executor/{claude,codex,antigravity}.rs`; which tool can run what in `crates/core/src/compat.rs` |
 | AI tools: detection, Verify safety, preflight | `crates/engine/src/agents.rs` (the probe itself in `crates/confine/src/probe.rs`); editing `executor:` and `hangar.yaml` in `definitions.rs` |
 | Triggers, events, cases, knowledge refresh | `crates/engine/src/triggers.rs`; closing, reopening and stalled cases (the lifecycle) in `cases.rs` |

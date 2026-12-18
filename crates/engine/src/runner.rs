@@ -40,6 +40,15 @@ pub const ENGINE_TAG: &str = "hangar";
 /// The largest event also given inline as `HANGAR_EVENT` (all of them are in
 /// `HANGAR_EVENT_FILE`).
 const MAX_INLINE_EVENT: usize = 32 * 1024;
+/// Recording a finished run that could not be saved (#18): the first wait,
+/// the longest, and how long Hangar keeps trying before a restart settles it.
+const SAVE_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
+const SAVE_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+/// At most one "could not save its records" notification in this long.
+const RECORDS_ALARM_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// The start of a failed run's required item's title.
+const FAILURE_ITEM: &str = "Investigate failed run: ";
+const SAVE_RETRY_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// How a run is being started.
 #[derive(Debug, Clone)]
@@ -294,8 +303,19 @@ impl Engine {
         }
         run.status = RunStatus::Running;
         run.started_at = Some(Utc::now());
-        if self.save_run(&run).await.is_err() {
-            return;
+        if let Err(e) = self.save_run(&run).await {
+            // Not left `queued`: it ends failed, saved once Hangar can write (#18).
+            run.status = RunStatus::Failed;
+            run.started_at = None;
+            run.error = Some(format!(
+                "Hangar could not record that this run started ({e}), so it did not run. If the disk is full, free some space, then Retry."
+            ));
+            drop(permit);
+            if !run.is_eval() {
+                self.attach_failure_item(&run, run.error.as_deref().unwrap_or_default()).await;
+                self.notify(&format!("Failed: {}", run.title), run.error.as_deref().unwrap_or(""));
+            }
+            return self.finish(run).await;
         }
         self.audit("hangar", "run.started", format!("run:{run_id}"), json!({})).await;
 
@@ -616,14 +636,7 @@ impl Engine {
             run.error =
                 Some(if result.summary.is_blank() { "The agent reported that it failed.".into() } else { failure_text(&result.summary) });
         }
-        if let (Some(case_id), Some(v)) = (&run.case_id, &result.case) {
-            if v.done && run.status == RunStatus::Succeeded {
-                let reason = if v.reason.trim().is_empty() { "the run found it done" } else { v.reason.as_str() };
-                if let Err(e) = self.close_case(case_id, CaseCloser::Run, reason, Some(run.id.clone())).await {
-                    tracing::warn!("could not close case {case_id}: {e}");
-                }
-            }
-        }
+        let verdict = result.case.clone();
 
         let now = Utc::now();
         let mut items: Vec<ActionItem> = result
@@ -667,8 +680,13 @@ impl Engine {
             i.priority = Priority::Optional;
             items.push(i);
         }
+        // What could not be recorded (a full disk): the run fails, never a
+        // silent success, and an unsaved draft is never carried out (#18).
+        let mut unsaved: Vec<String> = Vec::new();
+        let n_items = items.len();
         if let Err(e) = self.inner.store.save_items(items).await {
             tracing::warn!("could not save items: {e}");
+            unsaved.push(format!("{n_items} action item{} ({e})", if n_items == 1 { "" } else { "s" }));
         }
 
         let reg = self.registry();
@@ -764,19 +782,34 @@ impl Engine {
         // Shadow mode (#3): until the owner has approved this automation's
         // drafts as written on enough runs, an `auto` draft waits for them.
         let shadow = self.in_shadow(&run.automation_id).await;
+        // Every draft is saved before any is carried out: an `auto` one is
+        // saved waiting and carried out only once the whole result is
+        // recorded, so a run that could not record part of it sends nothing
+        // on its own, and a Retry cannot send anything twice (#18).
+        let mut saved = Vec::new();
         for (mut d, policy, broken, refused) in classified {
             let auto = policy == Policy::Auto && !refused;
+            let go = auto && !held && !shadow;
             if auto && held {
                 d.outcome = Some(HELD_OUTCOME.into());
             } else if auto && shadow {
                 d.shadow = true;
-            } else if auto {
-                d.status = DraftStatus::Approved;
-                d.decided_at = Some(now);
             }
             if let Err(e) = self.inner.store.save_draft(d.clone()).await {
                 tracing::warn!("could not save a draft: {e}");
+                let name = if reg.actions.contains_key(&d.action) { format!("`{}`", d.action) } else { "an unknown action".into() };
+                unsaved.push(format!("a draft for {name} ({e})"));
                 continue;
+            }
+            saved.push((d, policy, broken, refused, go));
+        }
+        for (mut d, policy, broken, refused, go) in saved {
+            let approved = go
+                && unsaved.is_empty()
+                && self.inner.store.transition_draft(&d.id, DraftStatus::Pending, DraftStatus::Approved).await.unwrap_or(false);
+            if approved {
+                d.status = DraftStatus::Approved;
+                d.decided_at = Some(now);
             }
             if d.status != DraftStatus::Rejected {
                 self.supersede_older(&d).await;
@@ -791,7 +824,7 @@ impl Engine {
             self.inner.bus.publish("draft", Some(&d.id));
             match policy {
                 _ if refused => {}
-                Policy::Auto if !held && !d.shadow => {
+                _ if approved => {
                     // An outbox that can only draft gets a draft, never a failure.
                     let draft_only = matches!(
                         self.registry().actions.get(&d.action).map(|a| &a.kind),
@@ -812,6 +845,48 @@ impl Engine {
                 Policy::Never => {}
             }
         }
+        if !unsaved.is_empty() {
+            let note = format!(
+                "Hangar could not record part of this run's result: {}. Nothing it could not record will be sent, and its other drafts wait for your approval. If the disk is full, free some space, then Retry.",
+                unsaved.join("; ")
+            );
+            // The agent's own failure stays first.
+            run.error = Some(match (run.status, run.error.take()) {
+                (RunStatus::Failed, Some(own)) => format!("{own}\n\n{note}"),
+                _ => note,
+            });
+            run.status = RunStatus::Failed;
+        }
+        // A case the run found done closes only once all of it is recorded.
+        if let (Some(case_id), Some(v)) = (&run.case_id, &verdict) {
+            if v.done && run.status == RunStatus::Succeeded {
+                let reason = if v.reason.trim().is_empty() { "the run found it done" } else { v.reason.as_str() };
+                if let Err(e) = self.close_case(case_id, CaseCloser::Run, reason, Some(run.id.clone())).await {
+                    tracing::warn!("could not close case {case_id}: {e}");
+                }
+            }
+        }
+    }
+
+    /// Tell the owner Hangar could not save its records, at most once in
+    /// ten minutes (a full disk fails every write at once).
+    fn alarm_records(&self, body: &str) {
+        let due = self.inner.records_alarm.lock().map(|mut last| {
+            let due = last.is_none_or(|at| at.elapsed() >= RECORDS_ALARM_EVERY);
+            if due {
+                *last = Some(std::time::Instant::now());
+            }
+            due
+        });
+        if due.unwrap_or(true) {
+            self.notify("Hangar could not save its records", body);
+        }
+    }
+
+    /// Whether a run already has its "investigate" item.
+    async fn has_failure_item(&self, run_id: &str) -> bool {
+        let filter = hangar_store::ItemFilter { run_id: Some(run_id.to_string()), tag: Some(ENGINE_TAG.into()), ..Default::default() };
+        self.inner.store.list_items(filter).await.is_ok_and(|items| items.iter().any(|i| i.title.starts_with(FAILURE_ITEM)))
     }
 
     /// A required "investigate" item for a failed run.
@@ -820,7 +895,7 @@ impl Engine {
             detail: error.to_string(),
             ..engine_item(
                 run,
-                format!("Investigate failed run: {}", first_line(&run.title)),
+                format!("{FAILURE_ITEM}{}", first_line(&run.title)),
                 Some("Open the run's transcript, fix the cause, then retry the run.".into()),
             )
         };
@@ -855,9 +930,13 @@ impl Engine {
 
     async fn finish(&self, mut run: Run) {
         run.finished_at = Some(Utc::now());
-        if let Err(e) = RunDir::settle(&self.inner.layout.live_dir(&run.id), &self.inner.layout.run_dir(&run.id)) {
-            tracing::warn!("could not move run {}'s workspace into its records: {e}", run.id);
-        }
+        let settled = match RunDir::settle(&self.inner.layout.live_dir(&run.id), &self.inner.layout.run_dir(&run.id)) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("could not move run {}'s workspace into its records: {e}", run.id);
+                false
+            }
+        };
         // Hangar-run tools: the spec (with any token) goes; each call is audited.
         crate::tools::finish(self.inner.layout.root(), &run.id);
         // Searches that found nothing (#14 slice 9): kept or not, the file goes.
@@ -880,8 +959,22 @@ impl Engine {
         }
         // What it was granted and used (#14 slice 11), read once from its transcript.
         self.record_usage(&mut run);
-        let _ = self.save_run(&run).await;
-        self.audit("hangar", "run.finished", format!("run:{}", run.id), json!({ "status": run.status, "cost_usd": run.cost_usd })).await;
+        let unsaved = match self.save_run(&run).await {
+            Ok(()) => {
+                let detail = json!({ "status": run.status, "cost_usd": run.cost_usd });
+                self.audit("hangar", "run.finished", format!("run:{}", run.id), detail).await;
+                None
+            }
+            Err(e) => Some(e),
+        };
+        if unsaved.is_some() || !settled {
+            let unrecorded = unsaved.is_some();
+            self.finish_later(run.clone(), unsaved, settled);
+            if unrecorded {
+                // What follows reads the stored run, which does not say it ended yet.
+                return;
+            }
+        }
         self.after_run_grants(&run).await;
         self.inner.bus.publish("item", None);
         // A scheduled run is new evidence about its schedule (#14 slice 5).
@@ -890,6 +983,57 @@ impl Engine {
         }
         // A trial of a cheaper model (#14 slice 15): this run's twin.
         self.after_real_run(&run).await;
+    }
+
+    /// The end of a run Hangar could not record (a full disk): its status,
+    /// which would stay `running`, and its workspace, which would stay in
+    /// `live/`. Keep trying with backoff and tell the owner once. A stored
+    /// status that is already final (a restart's recovery, the owner's
+    /// cancel) is never overwritten (#18).
+    fn finish_later(&self, run: Run, unsaved: Option<EngineError>, mut settled: bool) {
+        let why = match &unsaved {
+            Some(e) => format!("could not record that run {} ended: {e}", run.id),
+            None => format!("could not move run {}'s workspace into its records", run.id),
+        };
+        tracing::warn!("{why}");
+        let what = unsaved.as_ref().map_or_else(|| "A run's workspace could not be moved".to_string(), ToString::to_string);
+        self.alarm_records(&format!(
+            "{what}. A run that ended is recorded once Hangar can write again: if the disk is full, free some space."
+        ));
+        let mut saved = unsaved.is_none();
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let mut wait = SAVE_RETRY_FIRST;
+            let deadline = std::time::Instant::now() + SAVE_RETRY_FOR;
+            while std::time::Instant::now() < deadline {
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(SAVE_RETRY_MAX);
+                let layout = &engine.inner.layout;
+                settled = settled || RunDir::settle(&layout.live_dir(&run.id), &layout.run_dir(&run.id)).is_ok();
+                if !saved {
+                    match engine.inner.store.save_run_if_open(run.clone()).await {
+                        Ok(true) => {
+                            saved = true;
+                            engine.inner.bus.publish("run", Some(&run.id));
+                            let detail = json!({ "status": run.status, "cost_usd": run.cost_usd, "saved_late": true });
+                            engine.audit("hangar", "run.finished", format!("run:{}", run.id), detail).await;
+                            // Its required item could not be saved when it failed.
+                            if run.status == RunStatus::Failed && !run.is_eval() && !engine.has_failure_item(&run.id).await {
+                                engine.attach_failure_item(&run, run.error.as_deref().unwrap_or("unknown error")).await;
+                                engine.inner.bus.publish("item", None);
+                            }
+                        }
+                        // Settled meanwhile: that status stands.
+                        Ok(false) => saved = true,
+                        Err(_) => {}
+                    }
+                }
+                if saved && settled {
+                    return;
+                }
+            }
+            tracing::warn!("gave up: {why}; a restart settles it");
+        });
     }
 
     pub(crate) async fn save_run(&self, run: &Run) -> Result<()> {

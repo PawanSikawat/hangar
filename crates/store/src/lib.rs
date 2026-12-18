@@ -111,6 +111,29 @@ impl Store {
         Ok(Store { conn: Arc::new(Mutex::new(conn)) })
     }
 
+    /// Tests only: make every insert or update of these tables fail with
+    /// SQLite's own "database or disk is full", as on a full disk (`true`),
+    /// or stop doing so (`false`).
+    #[cfg(feature = "test-support")]
+    pub async fn fail_writes(&self, tables: &[&str], fail: bool) -> Result<()> {
+        let tables: Vec<String> = tables.iter().map(|t| t.to_string()).collect();
+        self.call(move |c| {
+            for t in &tables {
+                for op in ["INSERT", "UPDATE"] {
+                    let name = format!("full_{t}_{}", op.to_lowercase());
+                    c.execute_batch(&format!("DROP TRIGGER IF EXISTS temp.{name}"))?;
+                    if fail {
+                        c.execute_batch(&format!(
+                            "CREATE TEMP TRIGGER {name} BEFORE {op} ON main.{t} BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END"
+                        ))?;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Run `f` with the connection on the blocking pool.
     pub(crate) async fn call<T, F>(&self, f: F) -> Result<T>
     where
