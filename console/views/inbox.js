@@ -172,6 +172,20 @@ function remindDetail({ status = "pending" } = {}) {
       note: "Counted: the last 90 days, reminders made at 14 days, one per case. Cases flagged by a tripwire never count." })}`;
 }
 
+/** #25: a new soft limit, from runs that keep passing the current one. */
+function limitDetail() {
+  return html`
+    ${dhead(html`${pill("suggested setting", "info")}<span class="muted">from its own runs · low risk</span>`,
+      html`${btn("Keep as is", { icon: "x", kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", kbd: "a" })}`, { href: "#", label: "Inbox" })}
+    ${head("Raise pr-review's soft cost limit", [lnk("pr-review", "#"), "4 of its last 10 measured runs over it", "suggested 2h ago"])}
+    ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">automations/pr-review/automation.yaml</span>`,
+      body: html`<div class="pad"><div class="mono ev-diff"><div class="del">−   cost: { soft: 1.50 }</div><div class="add">+   cost: { soft: 1.80 }</div></div></div>`,
+      note: html`Only <span class="mono">soft</span> inside <span class="mono">limits.cost</span> changes, when you click Change: at most 1.5× today's, and below the hard limit ($5.00), which never changes.` })}
+    ${alert("Why:", "Its soft cost limit, $1.50, was passed in 4 of its last 10 measured runs on 4 different days (median of those $1.80). Runs on another tool, evals, re-runs, runs a limit stopped and runs that showed signs of prompt injection never count.")}
+    ${alert("Expected:", "Its runs warn past $1.80 instead of $1.50. They still stop at $5.00. If its runs keep growing, the warning comes back.", "warn")}
+    ${card({ icon: "runs", title: "Runs over it", tag: 4, body: tbl(["Run", "Cost", "Started"], [["[PR #412] Add retry backoff…", "$2.30", "1d ago"], ["[PR #405] Split the storage…", "$1.90", "3d ago"], ["[PR #398] Cache parsed config…", "$1.80", "5d ago"], ["[PR #371] Speed up the scheduler…", "$1.70", "8d ago"]].map(([t, c, w]) => [lnk(t, "#"), c, w])) })}`;
+}
+
 // A tighter contract (#14 slice 10): from the owner's own decisions on its drafts.
 const CONTRACT_SUG = { id: "s4", action: "team-note", name: "Team note", age: "2h" };
 function contractRow(on) {
@@ -393,6 +407,7 @@ view("inbox", {
     "suggestion-contract-confirm": { label: "Change: one key in actions.yaml", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}"], render: () => { contractPage(); contractConfirm(); } },
     "suggestion-contract-applied": { label: "Changed: the contract is tighter", sel: true, covers: ["definition.tuned", "Undo from Actions"], render: () => { contractPage({ status: "applied" }); toasts([["Contract tightened · saved to actions.yaml", "ok"]]); } },
     "suggestion-contract-stale": { label: "No longer suggested: the contract changed", sel: true, covers: ["re-checked on read"], render: () => contractPage({ status: "stale" }) },
+    "suggestion-limit": { label: "A new soft limit, from runs that keep passing it", sel: true, covers: ["facet limits.cost.soft", "at most 1.5x, below hard", "the runs over it"], render: () => { top(["Work", "Inbox", "Raise pr-review's soft cost limit"]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", "s2", { remind: true })); D(limitDetail()); } },
     "suggestion-remind": { label: "A suggested setting: remind later, from your Too early clicks", sel: true, covers: ["facet lifecycle.stale_after_days", "three distinct cases", "the one-line diff"], render: () => remindPage() },
     "suggestion-remind-confirm": { label: "Change: says the safety net gets quieter", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}"], render: () => { remindPage(); remindConfirm(); } },
     "suggestion-remind-applied": { label: "Changed: reminders after 21 days", sel: true, covers: ["definition.tuned", "Undo"], render: () => { remindPage({ status: "applied" }); toasts([["Reminders now after 21 days · saved to automations/issue-triage/automation.yaml", "ok"]]); } },
