@@ -128,6 +128,13 @@ impl Engine {
             self.check_stale_cases().await;
             self.check_deadlines().await;
             self.check_suggestions().await;
+            self.check_disk().await;
+        }
+        // A nearly full disk (#19): nothing fires and no knowledge pack is
+        // refreshed, so events wait at their source and schedules catch up
+        // as they are set to.
+        if self.disk_waits().await {
+            return;
         }
         let reg = self.registry();
         let now = Utc::now();

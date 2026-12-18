@@ -31,9 +31,15 @@ struct H {
 
 /// One run at a time; each call takes `delay`.
 fn harness(delay: Option<Duration>) -> H {
+    harness_with(delay, "")
+}
+
+/// With more `hangar.yaml` settings.
+fn harness_with(delay: Option<Duration>, settings: &str) -> H {
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
-    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\nmax_concurrent_runs: 1\n");
+    write(r, "hangar.yaml", &format!("notifications: false\nclaude_binary: sh\nmax_concurrent_runs: 1\n{settings}"));
+    write(r, "automations/daily/automation.yaml", "name: Daily\ntrigger: { type: schedule, cron: '* * * * *' }\n");
     write(
         r,
         "actions.yaml",
@@ -209,4 +215,86 @@ async fn a_workspace_that_could_not_be_moved_is_moved_once_hangar_can_write() {
     assert!(h.notes.sent.lock().expect("sent").iter().any(|(t, _)| t == "Hangar could not save its records"));
     mode(0o700);
     until("the workspace to move", async || !live.exists() && records.join("workspace").exists()).await;
+}
+
+#[tokio::test]
+async fn a_nearly_full_disk_refuses_starts_fires_nothing_and_says_so_once() {
+    // More than any test machine has: every disk is "nearly full" here (#19).
+    let h = harness_with(None, "min_free_disk_gb: 100000000000\n");
+    let err = h.e.start_run("vote", StartRun::manual(Map::new())).await.expect_err("refused");
+    assert!(matches!(&err, hangar_engine::EngineError::Conflict(m) if m.contains("runs wait until there is at least")), "{err:?}");
+    h.e.tick().await;
+    h.e.tick().await;
+    assert!(h.e.store().trigger_state("daily").await.expect("state").last_fired_at.is_none(), "nothing fired");
+    assert!(h.e.store().list_runs(Default::default()).await.expect("runs").is_empty(), "no blocked runs written either");
+    let app = h.e.cached_health("app").expect("measured with the periodic check");
+    let disk = app.checks.iter().find(|c| c.id == "disk").expect("disk");
+    assert_eq!(disk.status, CheckStatus::Fail, "{disk:?}");
+    h.e.check_disk().await;
+    let sent = h.notes.sent.lock().expect("sent").clone();
+    assert_eq!(sent.iter().filter(|(t, b)| t == "Disk space low" && b.contains("runs wait")).count(), 1, "once: {sent:?}");
+}
+
+/// Free GB on the disk holding `dir`, as `df` says.
+fn free_gb(dir: &Path) -> f64 {
+    let out = std::process::Command::new("df").arg("-Pk").arg(dir).output().expect("df");
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let kb: f64 = text.lines().nth(1).and_then(|l| l.split_whitespace().nth(3)).and_then(|v| v.parse().ok()).expect("available");
+    kb / 1024.0 / 1024.0
+}
+
+/// Set `min_free_disk_gb` and reload, as an edit of `hangar.yaml` would.
+fn set_min(h: &H, gb: u64) {
+    write(
+        h.home.path(),
+        "hangar.yaml",
+        &format!("notifications: false\nclaude_binary: sh\nmax_concurrent_runs: 1\nmin_free_disk_gb: {gb}\n"),
+    );
+    assert!(h.e.reload_if_changed(), "reloaded");
+}
+
+#[tokio::test]
+async fn the_owner_hears_when_the_disk_turns_low_and_again_when_runs_wait() {
+    let h = harness(None);
+    let low = |n: usize| {
+        let sent = h.notes.sent.lock().expect("sent").clone();
+        assert_eq!(sent.iter().filter(|(t, _)| t == "Disk space low").count(), n, "{sent:?}");
+    };
+    // Low but runs go on: told once, not again at the next check.
+    set_min(&h, (free_gb(h.home.path()) * 2.0).ceil() as u64 + 1);
+    h.e.check_disk().await;
+    h.e.check_disk().await;
+    low(1);
+    let disk = |h: &H| h.e.cached_health("app").and_then(|r| r.checks.into_iter().find(|c| c.id == "disk")).expect("disk");
+    assert_eq!(disk(&h).status, CheckStatus::Warn);
+    // Worse the same day: runs wait, and the owner hears it.
+    set_min(&h, 100_000_000_000);
+    h.e.check_disk().await;
+    low(2);
+    assert!(h.e.cached_health("app").is_some_and(|r| r.status == CheckStatus::Fail), "the report's verdict follows its row");
+    h.e.tick().await;
+    // Room again, then low again: that is news.
+    set_min(&h, 0);
+    h.e.check_disk().await;
+    assert_eq!(disk(&h).status, CheckStatus::Pass);
+    h.e.tick().await;
+    assert!(h.e.store().trigger_state("daily").await.expect("state").last_fired_at.is_some(), "the scheduler goes on");
+    set_min(&h, 100_000_000_000);
+    h.e.check_disk().await;
+    low(3);
+}
+
+#[tokio::test]
+async fn a_run_queued_before_the_disk_filled_is_blocked_when_its_turn_comes() {
+    let h = harness(Some(Duration::from_millis(300)));
+    let first = h.e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    until("the first run to be running", async || stored(&h.e, &first.id).await.status == RunStatus::Running).await;
+    let second = h.e.start_run("vote", StartRun::manual(Map::new())).await.expect("queued");
+    set_min(&h, 100_000_000_000);
+    until("both runs to end", async || !h.e.is_active(&first.id) && !h.e.is_active(&second.id)).await;
+    assert_eq!(stored(&h.e, &first.id).await.status, RunStatus::Succeeded, "a run already going is #18's");
+    let second = stored(&h.e, &second.id).await;
+    assert_eq!(second.status, RunStatus::Blocked);
+    assert!(second.error.as_deref().is_some_and(|e| e.contains("runs wait until there is at least")), "{:?}", second.error);
+    assert_eq!(h.exec.requests().len(), 1);
 }

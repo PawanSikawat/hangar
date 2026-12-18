@@ -40,6 +40,10 @@ start_run ─► queued ─► (a slot frees) ─► running ─► preflight he
   - A run whose start cannot be recorded fails without running.
   - When a run's end cannot be recorded (its status, or the move of its workspace out of `live/`), `finish_later` keeps trying with backoff for a day. It adds the required item a failed run could not save, and notifies the owner at most every ten minutes. The status is written with `Store::save_run_if_open`, so it never overwrites one a restart or the owner set meanwhile.
   - Edits to definitions and the profile are refused and leave the file as it was.
+- **Free disk** (#19, `disk.rs`):
+  - The scheduler's 15-minute pass (`check_disk`) refreshes only the app report's Free disk row. The owner is notified when it turns low or worse; a repeat of the same level is notified at most once a day.
+  - Below a fifth of `min_free_disk_gb`, `disk_refusal` stops runs, as with a reached budget cap: `start_run` refuses the owner's starts, `execute` blocks a queued run when its slot frees, and the scheduler (`disk_waits`, logged on change) fires no trigger and refreshes no pack.
+  - The measurement (`df -Pk`) is reused for ten seconds. A refusal is always measured fresh, and an unmeasured disk never refuses.
 
 ## Confinement
 

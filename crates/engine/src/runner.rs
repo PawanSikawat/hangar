@@ -109,6 +109,13 @@ impl Engine {
             }
             return Err(EngineError::Conflict(r.message));
         }
+        // A nearly full disk (#19): refused before any run exists. The
+        // scheduler checked it already this tick (its own starts).
+        if req.actor != "hangar" {
+            if let Some(why) = self.disk_refusal().await {
+                return Err(EngineError::Conflict(why));
+            }
+        }
         let inputs = resolve_inputs(&a.spec.inputs, req.inputs)?;
         let title = req.title.unwrap_or_else(|| default_title(&a.spec.name, &inputs));
         let declared = reg.executor_of(&a.spec);
@@ -299,6 +306,13 @@ impl Engine {
         if permit.is_none() {
             run.status = RunStatus::Cancelled;
             run.error = Some("Cancelled before it started.".into());
+            return self.finish(run).await;
+        }
+        // Queued before the disk filled (#19): it does not start now.
+        if let Some(why) = self.disk_refusal().await {
+            run.status = RunStatus::Blocked;
+            run.error = Some(why);
+            drop(permit);
             return self.finish(run).await;
         }
         run.status = RunStatus::Running;

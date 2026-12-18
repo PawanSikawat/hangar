@@ -53,6 +53,12 @@ pub(crate) struct Inner {
     pub stale_checked: Mutex<Option<std::time::Instant>>,
     /// When the owner was last told Hangar could not save its records (#18).
     pub records_alarm: Mutex<Option<std::time::Instant>>,
+    /// Free GB on the home's disk and when it was measured (#19).
+    pub disk: Mutex<Option<(std::time::Instant, Option<f64>)>>,
+    /// When the owner was last told the disk is low, and how low (#19).
+    pub disk_alarm: Mutex<Option<(std::time::Instant, hangar_core::enums::CheckStatus)>>,
+    /// Whether the scheduler is waiting for room on the disk (#19).
+    pub disk_waiting: std::sync::atomic::AtomicBool,
     /// AI tools whose safety check is running.
     pub verifying: Mutex<HashSet<hangar_core::enums::Agent>>,
     /// What [`crate::agents::detect`] found, and when.
@@ -183,6 +189,9 @@ impl EngineBuilder {
                 evals_on_change: self.evals_on_change,
                 stale_checked: Mutex::new(None),
                 records_alarm: Mutex::new(None),
+                disk: Mutex::new(None),
+                disk_alarm: Mutex::new(None),
+                disk_waiting: std::sync::atomic::AtomicBool::new(false),
                 verifying: Mutex::new(HashSet::new()),
                 detected: Mutex::new(HashMap::new()),
                 kindex,
@@ -385,8 +394,8 @@ impl Engine {
     }
 
     /// App-wide checks, with the default AI tool's readiness.
-    async fn app_health(&self, reg: &Registry) -> HealthReport {
-        let report = crate::health::app(reg).await;
+    pub(crate) async fn app_health(&self, reg: &Registry) -> HealthReport {
+        let report = crate::health::app(reg, self.free_disk(true).await).await;
         let agent = reg.settings.default_agent;
         let blockers = self.agent_ready(agent).await;
         let check = match blockers.first() {

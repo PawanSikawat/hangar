@@ -459,6 +459,13 @@ tail. It shows edits in the middle, nothing more.
   - A run's end that could not be recorded (its status, its workspace's move) is retried until it lands, never over a status settled meanwhile. The owner is notified at most every ten minutes.
 - **Tested:** `engine/tests/full.rs` makes writes fail with SQLite's own "database or disk is full" (`Store::fail_writes`), and the disk-image run was repeated.
 
+### Free disk in Health (#19, done)
+
+- **Asked for by the owner:** disk space left as part of the health check. The check existed, but it only warned, and only when health was refreshed.
+- **Now:**
+  - It is measured every 15 minutes. The owner is notified when it turns low or worse, and of a repeat at most once a day.
+  - Below a fifth of `min_free_disk_gb`, runs wait as with a reached budget cap: new starts are refused, queued runs are blocked when their turn comes, and triggers and knowledge refreshes wait.
+
 ## Not now (known, on purpose)
 
 - Knowledge packs and event commands are owner-written and run outside the

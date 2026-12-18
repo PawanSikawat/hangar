@@ -1,0 +1,101 @@
+//! Free disk space on the home's disk (#19). Health's Free disk row is
+//! refreshed with the scheduler's 15-minute pass, and the owner is told when
+//! it turns low or worse (a repeat of the same level at most once a day).
+//! Below a fifth of `min_free_disk_gb`, runs wait, as with a reached budget
+//! cap: new starts are refused, a queued run that gets its slot is blocked,
+//! and the scheduler fires no trigger and refreshes no knowledge pack, so
+//! nothing is written to a disk that is nearly full. A run already going
+//! is #18's.
+
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use hangar_core::enums::CheckStatus;
+
+use crate::Engine;
+use crate::health::{disk_check, disk_floor_gb, space_text};
+
+/// How long one measurement is used (a refusal always measures again).
+const DISK_CACHE: Duration = Duration::from_secs(10);
+/// A repeat of the same "disk space low" level at most this often.
+const DISK_ALARM_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+impl Engine {
+    /// Free GB on the home's disk (`None`: it could not be measured), from a
+    /// measurement under ten seconds old unless `fresh`.
+    pub(crate) async fn free_disk(&self, fresh: bool) -> Option<f64> {
+        let cached = self.inner.disk.lock().ok().and_then(|c| *c).filter(|(at, _)| !fresh && at.elapsed() < DISK_CACHE);
+        if let Some((_, free)) = cached {
+            return free;
+        }
+        let free = crate::health::free_disk_gb(self.layout().root()).await;
+        let _ = self.inner.disk.lock().map(|mut c| *c = Some((Instant::now(), free)));
+        free
+    }
+
+    /// Why runs wait now, if the home's disk is nearly full. Unmeasured is
+    /// never full, and a refusal is measured fresh, so space just freed
+    /// counts at once.
+    pub(crate) async fn disk_refusal(&self) -> Option<String> {
+        let floor = disk_floor_gb(self.registry().settings.min_free_disk_gb);
+        if self.free_disk(false).await? >= floor {
+            return None;
+        }
+        let free = self.free_disk(true).await?;
+        (free < floor).then(|| {
+            format!(
+                "Only {} free on the disk that holds the Hangar home: runs wait until there is at least {}. Free some disk space.",
+                space_text(free),
+                space_text(floor)
+            )
+        })
+    }
+
+    /// The scheduler's gate: whether runs wait now. The log says so when
+    /// that changes, not on every tick.
+    pub(crate) async fn disk_waits(&self) -> bool {
+        let why = self.disk_refusal().await;
+        if self.inner.disk_waiting.swap(why.is_some(), Ordering::SeqCst) != why.is_some() {
+            match &why {
+                Some(why) => tracing::warn!("{why} Triggers and knowledge refreshes wait too."),
+                None => tracing::info!("there is room on the disk again: triggers fire"),
+            }
+        }
+        why.is_some()
+    }
+
+    /// The scheduler's periodic pass: Health's Free disk row as it is now
+    /// (the rest of the app's report is kept), and the owner told when it
+    /// turns low or worse.
+    pub async fn check_disk(&self) {
+        let check = disk_check(self.registry().settings.min_free_disk_gb, self.free_disk(true).await);
+        let mut checks = match self.cached_health("app") {
+            Some(r) => r.checks,
+            None => self.app_health(&self.registry()).await.checks,
+        };
+        checks.retain(|c| c.id != "disk");
+        checks.insert(0, check.clone());
+        self.cache_health(&hangar_core::model::HealthReport::new("app", checks));
+        let level = check.status;
+        let due = self.inner.disk_alarm.lock().map(|mut last| {
+            let worse = |s: CheckStatus| matches!((s, level), (CheckStatus::Warn, CheckStatus::Fail));
+            let due = match *last {
+                _ if !matches!(level, CheckStatus::Warn | CheckStatus::Fail) => false,
+                None => true,
+                Some((at, was)) => worse(was) || at.elapsed() >= DISK_ALARM_EVERY,
+            };
+            // Room again: the next low is news.
+            *last = if due {
+                Some((Instant::now(), level))
+            } else if matches!(level, CheckStatus::Pass) {
+                None
+            } else {
+                *last
+            };
+            due
+        });
+        if due.unwrap_or(false) {
+            self.notify("Disk space low", &format!("{} on the disk that holds the Hangar home. Free some disk space.", check.detail));
+        }
+    }
+}

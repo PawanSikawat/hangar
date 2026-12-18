@@ -28,7 +28,7 @@
 | Budgets and the spend ledger: every AI-tool call metered, monthly USD caps (#5) | `crates/engine/src/budget.rs` (`Engine::metered` is the only way to call an executor); the ledger in `crates/store/src/spend.rs`; caps in `HomeBudget` (`spec/settings.rs`) and `AutomationBudget` (`spec/automation.rs`) |
 | Outside text and its validators (`Outside<T>`, `WebUrl`, `ProgramName`, `HostName`, `ModelName`) (#8) | `crates/core/src/outside.rs`; fenced into prompts by `prompt::outside`; raw reads listed by `grep -rn disallowed_methods crates` |
 | Evals and shadow mode (#3): eval files, judging, sets, the baseline, "changed since", shadow drafts | the format and `judge` in `crates/core/src/eval.rs`; running, fingerprint, `note_eval` (ingest's cut-off) and `in_shadow` in `crates/engine/src/evals.rs`; sets and `shadow_confirmed` in `crates/store/src/evals.rs`; HTTP in `api/automations.rs`; `hangar eval` in `main.rs` |
-| Health checks | `crates/engine/src/health.rs` |
+| Health checks | `crates/engine/src/health.rs`; free disk (#19: the check, the 15-minute measure, runs waiting when nearly full) in `health.rs` (`disk_check`) and `disk.rs` |
 | Who may use the API: `hangar open` codes, browser sessions, Sign out everywhere (#10) | `crates/engine/src/authority.rs`; the check in `crates/server/src/guard.rs`; the page side in `ui/api.js` (`signIn`, `whenLocked`) and `ui/views/locked.js`; the CLI in `main.rs` (`open`) |
 | The audit log's hash chain | `crates/store/src/audit.rs` (`link`, `verify_audit`); the Health check `health::audit_chain` |
 | HTTP routes | `crates/server/src/api/mod.rs` (one module per area); view shapes in `views.rs` |

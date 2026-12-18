@@ -29,6 +29,7 @@ pub mod definitions;
 pub mod deliver;
 pub mod derive;
 pub mod describe;
+pub mod disk;
 pub mod drafts;
 mod engine;
 pub mod error;

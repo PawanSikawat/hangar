@@ -406,17 +406,11 @@ async fn knowledge_checks(k: &hangar_core::registry::Knowledge, store: &Store) -
     out
 }
 
-/// App-wide checks: disk space and definition problems (the engine adds the
-/// default AI tool's readiness).
-pub async fn app(reg: &Registry) -> HealthReport {
+/// App-wide checks: disk space (`free_gb`, measured by the engine) and
+/// definition problems (the engine adds the default AI tool's readiness).
+pub async fn app(reg: &Registry, free_gb: Option<f64>) -> HealthReport {
     let mut checks = Vec::new();
-    checks.push(match free_disk_gb(reg.layout.root()).await {
-        Some(gb) if gb < reg.settings.min_free_disk_gb as f64 => {
-            result("disk".into(), "disk", "Free disk", CheckStatus::Warn, format!("{gb:.1} GB free"), Some("Free some disk space".into()))
-        }
-        Some(gb) => result("disk".into(), "disk", "Free disk", CheckStatus::Pass, format!("{gb:.1} GB free"), None),
-        None => result("disk".into(), "disk", "Free disk", CheckStatus::Skip, "could not measure", None),
-    });
+    checks.push(disk_check(reg.settings.min_free_disk_gb, free_gb));
     let passed: Vec<&str> = reg.settings.pass_env.iter().map(String::as_str).filter(|v| hangar_core::secrets::looks_secret(v)).collect();
     if !passed.is_empty() {
         checks.push(result(
@@ -482,8 +476,44 @@ pub fn audit_chain(check: Result<hangar_store::ChainCheck, String>) -> CheckResu
     }
 }
 
+/// Below this share of `min_free_disk_gb`, runs wait (#19).
+pub const DISK_FLOOR_SHARE: f64 = 0.2;
+
+/// The free space under which runs wait, in GB (0: never).
+pub fn disk_floor_gb(min_free_disk_gb: u64) -> f64 {
+    min_free_disk_gb as f64 * DISK_FLOOR_SHARE
+}
+
+/// An amount of disk space as people read it: MB under 1 GB, rounded down,
+/// so an amount under a floor never reads as the floor.
+pub fn space_text(gb: f64) -> String {
+    if gb < 1.0 { format!("{:.0} MB", (gb * 1024.0).floor()) } else { format!("{:.2} GB", (gb * 100.0).floor() / 100.0) }
+}
+
+/// The Free disk check (#19): warn below `min_free_disk_gb`, fail below a
+/// fifth of it (runs wait), skip when it could not be measured.
+pub fn disk_check(min_free_disk_gb: u64, free_gb: Option<f64>) -> CheckResult {
+    let floor = disk_floor_gb(min_free_disk_gb);
+    let remedy = || Some("Free some disk space".to_string());
+    match free_gb {
+        None => result("disk".into(), "disk", "Free disk", CheckStatus::Skip, "could not measure", None),
+        Some(gb) if gb < floor => result(
+            "disk".into(),
+            "disk",
+            "Free disk",
+            CheckStatus::Fail,
+            format!("{} free: runs wait until there is at least {}", space_text(gb), space_text(floor)),
+            remedy(),
+        ),
+        Some(gb) if gb < min_free_disk_gb as f64 => {
+            result("disk".into(), "disk", "Free disk", CheckStatus::Warn, format!("{} free", space_text(gb)), remedy())
+        }
+        Some(gb) => result("disk".into(), "disk", "Free disk", CheckStatus::Pass, format!("{} free", space_text(gb)), None),
+    }
+}
+
 /// Free space on the filesystem holding `path`, in GB (`df -Pk`).
-async fn free_disk_gb(path: &Path) -> Option<f64> {
+pub(crate) async fn free_disk_gb(path: &Path) -> Option<f64> {
     let probe = path.ancestors().find(|p| p.exists())?;
     let spec = process::Spec {
         clear_env: None,
@@ -505,6 +535,21 @@ fn parse_df_available_kb(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_disk_warns_below_the_setting_and_fails_below_a_fifth_of_it() {
+        let check = |min, free| {
+            let c = disk_check(min, free);
+            (c.status, c.detail)
+        };
+        assert_eq!(check(5, Some(42.257)), (CheckStatus::Pass, "42.25 GB free".into()));
+        assert_eq!(check(5, Some(3.0)), (CheckStatus::Warn, "3.00 GB free".into()));
+        assert_eq!(check(5, Some(0.5)), (CheckStatus::Fail, "512 MB free: runs wait until there is at least 1.00 GB".into()));
+        assert_eq!(check(50, Some(9.999)).1, "9.99 GB free: runs wait until there is at least 10.00 GB", "never the floor itself");
+        assert_eq!(check(0, Some(0.01)), (CheckStatus::Pass, "10 MB free".into()), "0 turns both off");
+        assert_eq!(check(5, None).0, CheckStatus::Skip, "unmeasured is never full");
+        assert_eq!((disk_floor_gb(5), disk_floor_gb(0)), (1.0, 0.0));
+    }
 
     #[test]
     fn a_broken_audit_chain_fails_and_says_where() {

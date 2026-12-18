@@ -970,7 +970,7 @@ claude_binary: claude                  # older spelling of agents.claude.binary
 triage_model: haiku                    # model for triaging action items (default: the tool's)
 notifications: true                    # macOS notifications for approvals and failures
 tick_secs: 15                          # how often the scheduler wakes
-min_free_disk_gb: 5
+min_free_disk_gb: 5                    # below: Health warns and tells you; below a fifth: runs wait (0: off)
 baseline_tools: [ls, cat, head, tail, wc, grep, rg, find, diff, sort, uniq, pwd, echo, date, which, file, shasum,
                  cd, mkdir, cp, mv, touch, tee, printf, test, tr, cut, basename, dirname, realpath]
 pass_env: []                           # more of Hangar's environment variables AI tools get (warned if they look secret)
@@ -978,5 +978,12 @@ secret_paths_extra: [~/notes/private]  # more paths no run may read (the built-i
 budget: { monthly_usd: 50, per_run_usd: 2 }  # USD caps: every AI-tool call per month; Claude Code runs' default per-run cap
                                        # every Claude Code run; none can start another program
 ```
+
+**Free disk.** Health measures the free space on the disk that holds the home every 15 minutes. Below `min_free_disk_gb` it warns and you are notified. You are notified again if it gets worse, and otherwise at most once a day. Below a fifth of it (1 GB by default), runs wait, as with a reached budget:
+- new starts are refused with the reason;
+- a run queued earlier is blocked when its turn comes;
+- triggers do not fire and knowledge packs are not refreshed, so events wait at their source and schedules catch up as they are set to.
+
+`min_free_disk_gb: 0` turns both off. A run already in progress when the disk fills fails with what it could not record, and sends nothing on its own.
 
 **Who can use the app.** Hangar listens on loopback only, and even there it answers only a browser you signed in from the terminal: `hangar open` (or `hangar serve --open`) opens it with a one-time link, good for 30 seconds, and that browser keeps its own session until it sits unused for 30 days. `hangar open --print` prints the link instead; Settings → Sessions, or `hangar open --rotate`, signs every browser out. Sessions live in `state/authority` (only their hashes), which runs cannot read.
