@@ -162,8 +162,12 @@ async fn runs_that_end_on_a_full_disk_are_saved_once_hangar_can_write_again() {
     assert_eq!(second.status, RunStatus::Failed, "a run whose start could not be recorded did not run");
     assert!(second.error.as_deref().is_some_and(|e| e.contains("could not record that this run started")), "{:?}", second.error);
     assert_eq!((second.started_at, h.exec.requests().len()), (None, 1), "only the first run called its tool");
-    let items = h.e.store().list_items(ItemFilter { run_id: Some(second.id.clone()), ..Default::default() }).await.expect("items");
-    assert!(items.iter().any(|i| i.title == "Investigate failed run: Vote"), "its required item, once Hangar could write: {items:?}");
+    // Its required item, once Hangar could write (added after the late save and its audit).
+    until("the failed run's item", async || {
+        let items = h.e.store().list_items(ItemFilter { run_id: Some(second.id.clone()), ..Default::default() }).await.expect("items");
+        items.iter().any(|i| i.title == "Investigate failed run: Vote")
+    })
+    .await;
     for id in [&first.id, &second.id] {
         let audit = h.e.store().list_audit(Default::default()).await.expect("audit");
         let subject = format!("run:{id}");
