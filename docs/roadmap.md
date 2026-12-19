@@ -426,6 +426,8 @@ Asked for by the owner (2026-12-19): every feature works with Claude Code, Codex
 
 - **No-tools calls read nothing on Codex and Antigravity (#33):** Fix…, triage, descriptions, Describe it and analyses ask the default tool with no tools. On Claude Code that reads nothing; the other two still can. The fix goes in their executors, verified for real, with a Verify safety line.
 - **Antigravity runs read like the others (#34, done):** its executor writes its calls in the shape every reader knows. Before this, its calls were invisible to the grants card and to the tripwires: its own tool and field names, and refused calls dropped. The grants card now works on all three tools.
+- **The demo runs Antigravity too (#35, done):** `hangar test` has an offline fake `agy` (`hangar fake-agy`, speaking agy 1.5.25's stream) and a Docs link check automation on it. A scenario and the walkthrough run it end to end, so CI checks a run on each of the three tools.
+- **Not possible on Antigravity (checked 2026-12-19, 1.5.25):** Hangar-run tools and knowledge lookup need a per-run MCP server, and Antigravity reads MCP servers only from the owner's own config.
 
 Claude-only by the tools' own limits, and staying so:
 - connectors, deliveries and Drive/Confluence knowledge (Claude's account connectors and Hangar's approver);

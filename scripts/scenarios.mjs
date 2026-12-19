@@ -293,7 +293,7 @@ await scenario(11, "Hangar-run tools: fixed commands over MCP, typed values, sec
 
 // One demo home for S5, S6, S8 and S12 (the fake claude answers offline).
 const demoDir = fresh("demo");
-const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13, 14, 15, 16, 17, 18, 19, 20].includes(n));
+const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13, 14, 15, 16, 17, 18, 19, 20, 28].includes(n));
 const demo = needDemo && await new Server(["test", "--dir", demoDir, "--listen", `127.0.0.1:${PORT + 1}`, "--no-open"], PORT + 1).start();
 if (demo) await demo.until(async () => (await demo.get("/runs?limit=50")).every?.((r) => !["queued", "running"].includes(r.status)) ?? true, 60000, "the demo's seed runs").catch(() => {});
 
@@ -827,6 +827,30 @@ await scenario(27, "Sonnet beside the next real runs: twins that act on nothing,
   check(d.model_trial?.pairs?.length === 3 && !d.model_check, "its detail shows the pairs");
   check((await s.api("POST", `/suggestions/${sug.id}/dismiss`, {})).status === 200, "kept as is");
 });
+
+// The demo's Antigravity is checked against your own Antigravity settings like a real one (#35).
+const agyBlocked = demo ? ((await demo.get("/agents")).find?.((a) => a.id === "antigravity")?.user_settings_problem || "") : "";
+await scenario(28, "Antigravity: a run on the demo's agy reads like the other tools: its calls, the refused one, its finding", async () => {
+  const s = demo;
+  const agy = (await s.get("/agents")).find((a) => a.id === "antigravity");
+  check(agy?.status === "ready", "the demo's Antigravity is ready", JSON.stringify(agy).slice(0, 300));
+  const start = await s.api("POST", "/automations/docs-links/runs", {});
+  check(start.status === 200, "a run on Antigravity starts", JSON.stringify(start.json).slice(0, 200));
+  const run = await runDone(s, start.json.id);
+  check(run.status === "succeeded" && run.agent === "antigravity", "it succeeds, on Antigravity", `${run.status} ${run.agent}`);
+  const detail = await s.get(`/runs/${start.json.id}`);
+  check((detail.run || detail).findings?.some((f) => /broken link in install\.md/.test(f.title)), "its finding is saved", JSON.stringify((detail.run || detail).findings));
+  const lines = (await s.get(`/runs/${start.json.id}/transcript`)).lines;
+  const calls = lines.flatMap((l) => (l.message?.content || []).filter((c) => c.type === "tool_use").map((c) => `${c.name} ${c.input.command || c.input.file_path || c.input.url}`));
+  check(calls.join(" | ") === "Shell ls docs | Read docs/install.md | Shell curl -sI https://example.org/releases/old-install | WebFetch https://example.org/releases/old-install", "its calls read like the other tools'", calls.join(" | "));
+  const ov = await s.get(`/runs/${start.json.id}/overview`);
+  check(ov.tool_calls === 4 && ov.failed_calls === 1, "four calls, one failed", `${ov.tool_calls} ${ov.failed_calls}`);
+  check(ov.refused.some((g) => g.examples.includes("curl -sI https://example.org/releases/old-install")), "the refused command is listed", JSON.stringify(ov.refused));
+  check(!ov.errors.some((e) => /permission check failed/.test(e)), "and not also counted as an error", JSON.stringify(ov.errors));
+  check(!(await s.get("/automations/docs-links")).state?.tripped_by, "a refused look-up is not a sign of injection");
+  const usage = (await s.get(`/runs/${start.json.id}`));
+  check(((usage.run || usage).context?.usage) != null, "what it used is recorded for the grants card", JSON.stringify((usage.run || usage).context).slice(0, 200));
+}, { skip: agyBlocked ? `your own Antigravity settings block it: ${agyBlocked}` : "" });
 
 if (demo) await demo.kill();
 

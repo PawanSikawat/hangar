@@ -156,6 +156,12 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// The demo's offline stand-in for `agy -p` (used by `hangar test`).
+    #[command(hide = true)]
+    FakeAgy {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -232,6 +238,7 @@ async fn main() -> Result<()> {
         Command::Skills { command } => skills(command),
         Command::FakeClaude { args } => Ok(fake_agent::run_claude(&args)?),
         Command::FakeCodex { args } => Ok(fake_agent::run_codex(&args)?),
+        Command::FakeAgy { args } => Ok(fake_agent::run_agy(&args)?),
         Command::ApproveMcp { expect, log } => Ok(hangar_engine::approver::serve(&expect, &log)?),
         Command::ProbeMcp { dir } => Ok(hangar_engine::probe::serve_marks(&dir)?),
         Command::ToolsMcp { spec } => Ok(hangar_engine::tools::serve(&spec).await?),

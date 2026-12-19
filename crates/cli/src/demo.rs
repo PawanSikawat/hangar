@@ -1,10 +1,10 @@
 //! `hangar test`: a demo home with sample data, to try the whole flow offline.
 //!
 //! The home has every kind of definition, two event sources fed from files in
-//! `events/`, and a fake `claude` and `codex` (this binary's hidden
-//! `fake-claude` and `fake-codex` subcommands), so runs on both tools, triage,
-//! drafts and cases all work without network or cost. Antigravity points at a
-//! program that does not exist, to show a tool that is not installed. [`seed`] then drives the engine through the same story every time:
+//! `events/`, and a fake `claude`, `codex` and `agy` (this binary's hidden
+//! `fake-claude`, `fake-codex` and `fake-agy` subcommands), so runs on all
+//! three tools, triage, drafts and cases work without network or cost.
+//! [`seed`] then drives the engine through the same story every time:
 //! events become runs and cases, a follow-up, a closing message, a failed run,
 //! a run blocked by a health check, a manual run, and a captured item.
 
@@ -39,6 +39,7 @@ const FILES: &[(&str, &str)] = demo_files![
     "automations/ci-watch/automation.yaml",
     "automations/discussions/automation.yaml",
     "automations/discussions/guidelines/briefing.md",
+    "automations/docs-links/automation.yaml",
     "automations/pr-review/automation.yaml",
     "automations/pr-review/evals/failing-tests.yaml",
     "automations/pr-review/evals/clean-pr.yaml",
@@ -93,7 +94,7 @@ pub fn write_home(dir: &Path, exe: &Path, listen: SocketAddr) -> Result<()> {
     for (rel, text) in starter::FILES.iter().filter(|(rel, _)| rel.starts_with("automations/example-script/")) {
         write_file(dir, rel, text)?;
     }
-    for (tool, sub) in [("claude", "fake-claude"), ("codex", "fake-codex")] {
+    for (tool, sub) in [("claude", "fake-claude"), ("codex", "fake-codex"), ("agy", "fake-agy")] {
         let rel = format!("bin/{tool}");
         write_file(
             dir,
@@ -114,10 +115,10 @@ pub fn write_home(dir: &Path, exe: &Path, listen: SocketAddr) -> Result<()> {
         dir,
         "hangar.yaml",
         &format!(
-            "# A demo home made by `hangar test`. Its `claude` and `codex` are fakes that answer offline.\nlisten: {listen}\nmax_concurrent_runs: 3\ndefault_agent: claude\nagents:\n  claude: {{ binary: {}, model: sonnet, effort: medium }}\n  codex: {{ binary: {}, model: gpt-6.2-sol, effort: medium }}\n  antigravity: {{ binary: {} }}\ntriage_model: haiku\nnotifications: false\ntick_secs: 2\nbudget: {{ monthly_usd: 300, per_run_usd: 5 }}\n",
+            "# A demo home made by `hangar test`. Its `claude`, `codex` and `agy` are fakes that answer offline.\nlisten: {listen}\nmax_concurrent_runs: 3\ndefault_agent: claude\nagents:\n  claude: {{ binary: {}, model: sonnet, effort: medium }}\n  codex: {{ binary: {}, model: gpt-6.2-sol, effort: medium }}\n  antigravity: {{ binary: {} }}\ntriage_model: haiku\nnotifications: false\ntick_secs: 2\nbudget: {{ monthly_usd: 300, per_run_usd: 5 }}\n",
             bin.join("claude").display(),
             bin.join("codex").display(),
-            bin.join("agy-not-installed").display()
+            bin.join("agy").display()
         ),
     )?;
     write_file(dir, "events/pr-review.jsonl", "")?;
@@ -161,7 +162,7 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     let dir = engine.layout().root().to_path_buf();
     // The fake tools cannot be checked for real; record that they were, clearly
     // labelled, so the demo's runs are not blocked.
-    for agent in [Agent::Claude, Agent::Codex] {
+    for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity] {
         let check = |id: &str, category: &str, label: &str| CheckResult {
             id: id.into(),
             category: category.into(),
@@ -560,7 +561,7 @@ pub fn summary(dir: &Path, s: &Seeded) -> String {
     let _ = writeln!(out, "Demo home: {}", dir.display());
     let _ = writeln!(
         out,
-        "Seeded {} runs, {} action items and {} drafts. Everything runs offline: its `claude` and `codex` are fakes.",
+        "Seeded {} runs, {} action items and {} drafts. Everything runs offline: its `claude`, `codex` and `agy` are fakes.",
         s.runs, s.items, s.drafts
     );
     out

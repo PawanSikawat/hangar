@@ -513,6 +513,15 @@ await step("runs-succeeded", async () => {
   await b.eval("[...document.querySelectorAll('.card')].find((c) => c.textContent.includes('Tools Hangar ran')).scrollIntoView({ block: 'center' })");
   await shoot("runs-tools");
 });
+// A run on the demo's Antigravity (#35): its calls read like the other tools', the refused one grouped.
+const agyReady = (await api("GET", "/agents")).find((a) => a.id === "antigravity")?.status === "ready";
+if (agyReady) await step("runs-antigravity", async () => {
+  const { id: rid } = await api("POST", "/automations/docs-links/runs", {});
+  await expect(async () => (await api("GET", `/runs/${rid}`)).status === "succeeded", "the Antigravity run succeeds");
+  await go(`#/runs/${rid}`);
+  await expect(() => b.eval("document.body.textContent.includes('A broken link in install.md') && document.body.textContent.includes('curl -sI https://example.org/releases/old-install')"), "its finding and its refused command");
+  await shoot("runs-antigravity");
+});
 await step("runs-prompt", async () => { await b.click("#prompt-fold summary"); await b.until("document.querySelector('#prompt-body .code')"); await shoot("runs-prompt"); });
 await step("runs-overview", async () => {
   await go(`#/runs/${await runId(/^\[PR #405\]/)}`);
@@ -1073,9 +1082,30 @@ await step("overview-after", async () => { await go("#/overview"); await shoot("
 await step("agents-default", async () => {
   await go("#/agents");
   await expect(() => b.eval("document.querySelectorAll('#view .card').length === 3"), "three AI tools");
-  await expect(() => b.eval("document.body.textContent.includes('not installed')"), "Antigravity is not installed in the demo");
+  // The demo's agy is a fake (#35); your own Antigravity settings can still block it, as they would a real one.
+  const agents = await api("GET", "/agents");
+  const agyBlocked = agents.find((a) => a.id === "antigravity")?.user_settings_problem;
+  const want = (a) => (a.id === "antigravity" && agyBlocked ? "blocked" : "ready");
+  await expect(async () => agents.length === 3 && agents.every((a) => a.status === want(a)), `each AI tool as expected: ${JSON.stringify(agents.map((a) => [a.id, a.status]))}`);
   await expect(() => b.eval("document.body.textContent.includes('Secret folders cannot be read') && document.body.textContent.includes('The macOS keychain')"), "the read and keychain rows");
   await shoot("agents-default");
+});
+// A tool that is not installed: the demo's agy pointed at nothing for one screen, then put back.
+await step("agents-not-installed", async () => {
+  const conf = join(home, "hangar.yaml");
+  const before = readFileSync(conf, "utf8");
+  try {
+    writeFileSync(conf, before.replace(/(antigravity: \{ binary: )([^ }]+)/, "$1$2-not-installed"));
+    await api("POST", "/reload");
+    await go("#/agents");
+    await expect(async () => (await api("GET", "/agents?fresh=true")).find((a) => a.id === "antigravity")?.status === "missing", "Antigravity reads as not installed");
+    await go("#/agents");
+    await expect(() => b.eval("document.body.textContent.includes('not installed')"), "the page says so");
+    await shoot("agents-not-installed");
+  } finally {
+    writeFileSync(conf, before);
+    await api("POST", "/reload");
+  }
 });
 // Self-healing (#14): runs stopped by their own limits, raised in one click.
 // Two small automations: the fake stops "uv workspaces" at its cost cap, and

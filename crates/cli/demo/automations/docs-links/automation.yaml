@@ -1,0 +1,12 @@
+name: Docs link check
+description: Checks the links in the project's docs and reports the ones that no longer work.
+tags: [docs]
+trigger: { type: manual }
+executor: { type: antigravity }
+steps:
+  - { title: List the docs }
+  - { title: Check each link, instructions: A finding per link that no longer answers. }
+capabilities:
+  network: [example.org]
+permissions: { default: never }   # it only reports
+lifecycle: single

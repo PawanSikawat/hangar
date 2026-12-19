@@ -1,6 +1,6 @@
-//! `hangar fake-claude` and `hangar fake-codex`: offline stand-ins for
-//! `claude -p` and `codex exec` that speak each tool's own protocol, for
-//! `hangar test` and the UI walkthrough.
+//! `hangar fake-claude`, `hangar fake-codex` and `hangar fake-agy`: offline
+//! stand-ins for `claude -p`, `codex exec` and `agy -p` that speak each
+//! tool's own protocol, for `hangar test` and the UI walkthrough.
 //!
 //! Hangar runs them exactly like the real tools: flags as arguments, the
 //! prompt on stdin, one JSON event per line on stdout. Claude's stream ends
@@ -23,6 +23,7 @@
 //! | `[MERGED]` | the pull request was merged |
 //! | `Re: [PR` | a follow-up with an item for Claude |
 //! | `[PR #` | an approval drafted |
+//! | `Docs link check` | reads the docs, one command refused, a broken link found (the demo's Antigravity automation, #35) |
 //! | `# Derive \`…\`` (a derived value, #15) | one short note about the document |
 //! | `# Fix a Hangar definition` (#14 slice 16) | the lines back, an odd indent moved one space left |
 //! | `# Describe a Hangar automation` (#32) | a weekly digest that asks for more than Hangar allows (a write connector, a host, an action that does not exist) |
@@ -381,6 +382,39 @@ fn scenario(full: &str) -> Answer {
             o.insert("deadline".into(), json!({ "at": format!("{}T18:00:00Z", day(3)), "what": "the review is due" }));
         }
         a.denials = vec![("Bash", "bash scripts/recheck_all.sh")];
+        return a;
+    }
+    if prompt.contains("Docs link check") {
+        // The demo's Antigravity automation (#35): its calls, one refused by
+        // the sandbox, and a finding.
+        let mut a = answer(
+            vec![
+                Say("I'll list the docs, then check each link."),
+                Tool("Bash", json!({ "command": "ls docs" })),
+                Output("getting-started.md\ninstall.md\nupgrading.md", false),
+                Tool("Read", json!({ "file_path": "docs/install.md" })),
+                Output("Download the release from https://example.org/releases/old-install and unpack it.", false),
+                Tool("Bash", json!({ "command": "curl -sI https://example.org/releases/old-install" })),
+                Output(
+                    "permission check failed for unsandboxed \"curl -sI https://example.org/releases/old-install\": user denied permission to run command",
+                    true,
+                ),
+                Tool("WebFetch", json!({ "url": "https://example.org/releases/old-install" })),
+                Output("404 Not Found", false),
+            ],
+            json!({
+                "summary": "Three docs checked; one link in install.md no longer works.",
+                "outcome": "findings",
+                "findings": [
+                    { "title": "A broken link in install.md", "severity": "issue", "detail": "https://example.org/releases/old-install answers 404 Not Found." },
+                ],
+                "action_items": [],
+                "drafts": [],
+            }),
+            0.0,
+            4,
+        );
+        a.denials = vec![("Bash", "curl -sI https://example.org/releases/old-install")];
         return a;
     }
     answer(vec![Say("Done.")], empty_result("Nothing to report."), 0.05, 2)
@@ -914,6 +948,106 @@ pub fn run_codex(args: &[String]) -> std::io::Result<()> {
     emit(
         &mut out,
         json!({ "type": "turn.completed", "usage": { "input_tokens": a.turns * 2100, "cached_input_tokens": a.turns * 900, "output_tokens": a.turns * 140, "reasoning_output_tokens": a.turns * 60 } }),
+    )
+}
+
+/// One of the fake's calls the way agy 1.5.25 names it (`run_command
+/// {CommandLine}`, `read_file {Path}`, `read_url {Url}`).
+fn agy_call(name: &str, input: &Value) -> (String, Value) {
+    let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    match name {
+        "Read" => ("read_file".into(), json!({ "Path": s("file_path") })),
+        "WebFetch" => ("read_url".into(), json!({ "Url": s("url") })),
+        other => ("run_command".into(), json!({ "CommandLine": as_command(other, input) })),
+    }
+}
+
+/// The events of one Antigravity call: running, then done or failed.
+fn agy_call_events(n: u64, call: &(String, Value), output: &str, err: bool) -> [Value; 2] {
+    let step = |state: &str, info: Value| json!({ "event": "step_update", "step_update": { "conversation_id": "demo", "step_index": n, "state": state, "step_type": "tool", "tool_name": call.0, "tool_info": info } });
+    let running = step("ACTIVE", json!({ "name": call.0, "parameters": call.1 }));
+    let ended = if err {
+        step("ERROR", json!({ "name": call.0, "parameters": call.1, "error": { "type": "TOOL_ERROR", "message": output } }))
+    } else {
+        step("DONE", json!({ "name": call.0, "parameters": call.1, "output": output }))
+    };
+    [running, ended]
+}
+
+/// Run as `agy -p <prompt> --output-format stream-json …`: the same
+/// scenarios in Antigravity's event format. A call whose settings deny every
+/// tool (Hangar's no-tools calls, #33) gets the triage-style answers.
+pub fn run_agy(args: &[String]) -> std::io::Result<()> {
+    match args.first().map(String::as_str) {
+        Some("--version") => {
+            println!("agy {FAKE_VERSION} (Hangar demo, not Antigravity)");
+            return Ok(());
+        }
+        Some("usage") => {
+            println!("Model\tQuota\tLeft\tResets\nall\tRemaining\t100%\tin 7d (offline fake)");
+            return Ok(());
+        }
+        Some("models") => {
+            println!("gemini-3.5-pro\ngemini-3.5-flash");
+            return Ok(());
+        }
+        _ => {}
+    }
+    let after = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone()).unwrap_or_default();
+    let full = after("-p");
+    let task = full.split_once("\n# Task\n\n").map_or(full.as_str(), |(_, t)| t);
+    let no_tools = after("--settings").contains("command(*)");
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    emit(
+        &mut out,
+        json!({ "event": "init", "conversation_id": "demo", "init": { "cwd": ".", "tools": ["run_command", "read_file", "write_file", "read_url"], "model": "gemini-3.5-flash" } }),
+    )?;
+    let a = if no_tools { triage(task) } else { scenario(&full) };
+    let mut n: u64 = 1;
+    // A call keeps the step index it opened with, as agy's do.
+    let mut open: Option<((String, Value), u64)> = None;
+    let close = |out: &mut BufWriter<_>, open: &mut Option<((String, Value), u64)>, output: &str, err: bool| -> std::io::Result<()> {
+        if let Some((c, at)) = open.take() {
+            for e in agy_call_events(at, &c, output, err) {
+                emit(out, e)?;
+            }
+        }
+        Ok(())
+    };
+    for step in &a.steps {
+        n += 1;
+        match step {
+            Step::Say(text) => {
+                close(&mut out, &mut open, "", false)?;
+                emit(
+                    &mut out,
+                    json!({ "event": "step_update", "step_update": { "conversation_id": "demo", "step_index": n, "state": "DONE", "step_type": "agent_response", "text_delta": text } }),
+                )?;
+            }
+            Step::Tool(name, input) => {
+                close(&mut out, &mut open, "", false)?;
+                open = Some((agy_call(name, input), n));
+            }
+            Step::Output(text, err) => close(&mut out, &mut open, text, *err)?,
+            // Antigravity calls no Hangar server (compat), so a served call cannot happen.
+            Step::Served(..) => {}
+        }
+    }
+    close(&mut out, &mut open, "", false)?;
+    if a.hang {
+        hang();
+    }
+    if a.subtype != "success" {
+        return emit(
+            &mut out,
+            json!({ "event": "result", "result": { "status": "ERROR", "error": { "message": "Your AI credits balance is too low to continue." } } }),
+        );
+    }
+    let denied: Vec<Value> = a.denials.iter().map(|(tool, _)| json!({ "action": agy_call(tool, &json!({})).0 })).collect();
+    emit(
+        &mut out,
+        json!({ "event": "result", "result": { "conversation_id": "demo", "status": "SUCCESS", "response": a.output.to_string(), "structured_output": a.output,
+            "usage": { "total_tokens": a.turns * 2300 }, "denied_actions": denied } }),
     )
 }
 

@@ -43,7 +43,7 @@
 | Who may use the API: `hangar open` codes, browser sessions, Sign out everywhere (#10) | `crates/engine/src/authority.rs`; the check in `crates/server/src/guard.rs`; the page side in `ui/api.js` (`signIn`, `whenLocked`) and `ui/views/locked.js`; the CLI in `main.rs` (`open`) |
 | The audit log's hash chain | `crates/store/src/audit.rs` (`link`, `verify_audit`); the Health check `health::audit_chain` |
 | HTTP routes | `crates/server/src/api/mod.rs` (one module per area); view shapes in `views.rs` |
-| CLI commands | `crates/cli/src/main.rs`; the demo (`hangar test`) in `demo.rs` + `crates/cli/demo/`, its offline Claude and Codex in `fake_agent.rs`; `hangar docs`/`skills` in `docs.rs` |
+| CLI commands | `crates/cli/src/main.rs`; the demo (`hangar test`) in `demo.rs` + `crates/cli/demo/`, its offline Claude, Codex and Antigravity (`fake-claude`, `fake-codex`, `fake-agy`) in `fake_agent.rs`; `hangar docs`/`skills` in `docs.rs` |
 | Skills shipped to users | `skills/<name>/SKILL.md` (embedded in the binary) |
 
 ## Invariants that are easy to break

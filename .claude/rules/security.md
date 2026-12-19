@@ -110,6 +110,7 @@
 
     The tripwires count a loopback `url` or `uri` given to any tool.
   - **Why:** until then, tripwires and the grants card never saw an Antigravity call.
+  - **MCP servers** (checked 2026-12-19, 1.5.25): Antigravity takes them only from the user's own `mcp_config.json` under `~/.gemini/config` (or a plugin installed there). `agy mcp add` writes that file, `--settings` takes only `settings.json` keys, and no flag names a session's own servers. A run's tool server would mean editing the owner's Antigravity config, which other sessions read too. So Hangar-run tools and knowledge lookup stay refused on Antigravity (`compat`): a limit of the tool.
   - **User hooks:** the user's own pre-tool hooks run in Hangar's runs and can rewrite a command (a hook did: "A pre-tool hook changed the arguments … Changed: CommandLine"). The stream shows the command as the model wrote it, and the rewritten one is still checked by the sandbox.
 - Claude account connectors (`mcp__claude_ai_…`) have a per-tool setting in Claude → Settings → Connectors (allow, Needs approval, blocked) that overrides allow rules: on Needs approval, Claude Code under `dontAsk` refuses the call even with an exact rule (checked 2026-12-16, 2.1.332; Gmail `reply` and `send_message` default to it). With `--permission-mode default --permission-prompts host --permission-prompt-tool <mcp tool>` the prompt goes to that tool instead (checked the same day). Deliveries use this with Hangar's approver; nothing else does.
 
