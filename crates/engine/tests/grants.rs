@@ -270,7 +270,8 @@ async fn analyse_skip_stops_the_lower_level_and_the_notes() {
 async fn an_antigravity_run_records_its_commands_and_gets_the_notes() {
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
-    write(r, "hangar.yaml", "notifications: false\n");
+    // Any installed program stands in for agy: the scripted executor answers.
+    write(r, "hangar.yaml", "notifications: false\nagents:\n  antigravity: { binary: sh }\n");
     write(
         r,
         "automations/ag/automation.yaml",
