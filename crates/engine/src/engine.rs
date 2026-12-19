@@ -407,8 +407,17 @@ impl Engine {
     pub async fn automation_health(&self, id: &str) -> HealthReport {
         let reg = self.registry();
         let report = self.full_automation_health(&reg, id).await;
-        self.cache_health(&report);
+        self.cache_if_current(&reg, &report);
         report
+    }
+
+    /// Cache a report only while the definitions it was computed from are
+    /// still the loaded ones: a check started before a reload must never
+    /// overwrite what the reload's own checks found (#28).
+    fn cache_if_current(&self, reg: &Arc<Registry>, report: &HealthReport) {
+        if Arc::ptr_eq(reg, &self.registry()) {
+            self.cache_health(report);
+        }
     }
 
     /// The derived checks plus whether its AI tool can run it right now.
@@ -450,7 +459,7 @@ impl Engine {
         let autos = futures::future::join_all(ids.iter().map(|id| self.full_automation_health(&reg, id))).await;
         reports.extend(autos);
         for r in &reports {
-            self.cache_health(r);
+            self.cache_if_current(&reg, r);
         }
         reports
     }
