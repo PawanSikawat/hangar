@@ -1,5 +1,5 @@
 // #26: Alerts. Every notification is one typed alert, kept here; channels
-// (macOS, Slack, Telegram, a webhook) get the kinds the owner routes to them.
+// (macOS, Slack, Microsoft Teams, Telegram, a webhook) get the kinds the owner routes to them.
 // What leaves the Mac is only Hangar's own words: the automation's id, the
 // kind, numbers and a link back to this app.
 import { view, layout, top, html, head, card, tbl, tabs, empty, lnk, btn, pill, alert, field, input, check, dialog, dialogActions, toasts, skelDetail, checkPill } from "../mock.js";
@@ -19,25 +19,27 @@ const ROWS = [
   ["2d", "learning", "ci-watch", "ci-watch: Hangar suggests a slower schedule.", ["macOS"]],
 ];
 
-function channels({ failing = false, slack = true } = {}) {
+function channels({ failing = false, slack = true, teams = false } = {}) {
   const row = (name, status, kinds, last, actions) => card({ icon: "bell", title: name, aside: status, body: html`<div class="pad stack"><div>${kinds}</div><div class="muted">${last}</div><div class="tune-btns">${actions}</div></div>` });
   return html`<div class="grid two">
     ${row("macOS notifications", checkPill("pass"), html`Every kind but <span class="mono">learning</span> · muted: learning`, "On this Mac only, with the full detail.", btn("Kinds…", { cls: "sm" }))}
     ${slack ? row("Slack", failing ? checkPill("fail") : checkPill("pass"), html`held, run_failed, budget, disk, source, delivery, limits · <span class="mono">hooks.slack.com/…/•••••</span>`, failing ? html`<span class="bad">Last 3 sends failed: HTTP 404. Alerts wait; you were told once on this Mac.</span>` : "Last sent 4m ago.", html`${btn("Test", { cls: "sm" })}${btn("Kinds…", { cls: "sm" })}${btn("Remove", { cls: "sm" })}`)
       : row("Slack", pill("not set up"), html`<span class="muted">An incoming webhook in your workspace.</span>`, "", btn("Set up…", { cls: "sm", kind: "primary" }))}
+    ${teams ? row("Microsoft Teams", checkPill("pass"), html`held, run_failed, budget, disk, source, delivery, limits · <span class="mono">logic.azure.com/…/•••••</span>`, html`Last sent 1m ago. <span class="muted">Teams answers before it posts; if a test does not appear, check the workflow's run history.</span>`, html`${btn("Test", { cls: "sm" })}${btn("Kinds…", { cls: "sm" })}${btn("Remove", { cls: "sm" })}`)
+      : row("Microsoft Teams", pill("not set up"), html`<span class="muted">A workflow in a channel, made from Teams' Workflows.</span>`, "", btn("Set up…", { cls: "sm", kind: "primary" }))}
     ${row("Telegram", checkPill("pass"), html`budget, disk, held · bot <span class="mono">•••••:AAE…</span>, chat <span class="mono">5123…</span>`, "Last sent 1d ago.", html`${btn("Test", { cls: "sm" })}${btn("Kinds…", { cls: "sm" })}${btn("Remove", { cls: "sm" })}`)}
     ${row("Webhook", pill("not set up"), html`<span class="muted">Any https address that takes JSON (ntfy, Discord, your own).</span>`, "", btn("Set up…", { cls: "sm", kind: "primary" }))}
   </div>`;
 }
 
-function page({ kind = "", none = false, loading = false, failing = false, slack = true } = {}) {
+function page({ kind = "", none = false, loading = false, failing = false, slack = true, teams = false } = {}) {
   top(["Govern", "Alerts"]);
   const { detail } = layout("canvas");
   if (loading) { detail(skelDetail(3)); return; }
   const rows = none ? [] : ROWS.filter((r) => !kind || r[1] === kind);
   detail(html`
     ${head("Alerts", ["kept 90 days", "the text sent out is Hangar's own"], "Everything Hangar tells you, and where it goes. What leaves this Mac names the automation, what happened and a link back here; never a run's title, text or errors.")}
-    ${channels({ failing, slack })}
+    ${channels({ failing, slack, teams })}
     ${tabs([["Everything", null, ""], ["Runs", null, "run_failed"], ["Held", null, "held"], ["Budget", null, "budget"], ["Limits", null, "limits"], ["Learning", null, "learning"]], kind, "", { hrefFor: () => "#" })}
     ${rows.length ? card({ icon: "bell", title: "History", body: tbl([["When", "nw"], "Kind", "Automation", "Sent", "To"], rows.map(([when, k, auto, text, to]) => [
       `${when} ago`, html`<span class="mono">${k}</span>`, auto ? lnk(auto, "#") : html`<span class="muted">—</span>`, text, to.join(", "),
@@ -45,6 +47,14 @@ function page({ kind = "", none = false, loading = false, failing = false, slack
 }
 
 function setup(kind = "slack") {
+  if (kind === "teams") {
+    const body = html`<div class="stack">${field("Workflow URL", input("", { ph: "https://….logic.azure.com:443/workflows/…" }), { help: "In a Teams channel: Workflows → “Post to a channel when a webhook request is received”, then copy its URL. Kept in Hangar's private state and shown masked from now on." })}
+      <div><b>Kinds to send</b></div><div class="grid two">${KINDS.map(([k, l]) => check(html`${l} <span class="muted mono">${k}</span>`, k !== "learning"))}</div>
+      ${alert("What Teams will see.", "A card with Hangar's own words: what happened, the automation's id, and a link to this app. A held alert tells the channel that an automation was flagged.", "info")}
+      <div class="muted">Teams answers before it posts. If the test does not appear in the channel, check the workflow's run history in Teams.</div></div>`;
+    dialog("Send alerts to Microsoft Teams", body, dialogActions("Save and send a test", { icon: "check" }), { icon: "bell", wide: true });
+    return;
+  }
   const body = kind === "slack"
     ? html`<div class="stack">${field("Incoming webhook URL", input("", { ph: "https://hooks.slack.com/services/…" }), { help: "Kept in Hangar's private state, never in a definition, and shown masked from now on." })}
       <div><b>Kinds to send</b></div><div class="grid two">${KINDS.map(([k, l]) => check(html`${l} <span class="muted mono">${k}</span>`, ["held", "run_failed", "budget", "disk", "source", "delivery", "limits"].includes(k)))}</div>
@@ -61,6 +71,8 @@ view("alerts", {
     "filter-held": { label: "Filtered by kind", covers: ["?kind=held"], render: () => page({ kind: "held" }) },
     "setup-slack": { label: "Set up Slack: the webhook, its kinds, what it will see", covers: ["POST /alerts/channels/slack", "secret masked", "learning off by default"], render: () => { page({ slack: false }); setup("slack"); } },
     "setup-webhook": { label: "Set up a webhook: a third party", covers: ["public_url rules"], render: () => { page(); setup("webhook"); } },
+    "setup-teams": { label: "Set up Teams: a workflow URL (#27)", covers: ["PUT /alerts/channels/teams", "workflow hosts only", "202 is not proof it posted"], render: () => { page(); setup("teams"); } },
+    "teams-set-up": { label: "Teams set up and tested (#27)", covers: ["masked workflow URL", "the 202 note"], render: () => { page({ teams: true }); toasts([["Saved · Teams accepted the test; it should appear in the channel shortly", "ok"]]); } },
     failing: { label: "A channel failing: told once, alerts wait", covers: ["status code only", "retries"], render: () => page({ failing: true }) },
     tested: { label: "Test sent", covers: ["alert.channel.test"], render: () => { page(); toasts([["Test sent to Slack", "ok"]]); } },
     empty: { label: "No alerts yet", render: () => page({ none: true }) },
