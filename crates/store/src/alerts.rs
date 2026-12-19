@@ -229,6 +229,25 @@ impl Store {
         .await
     }
 
+    /// The channels whose sends are failing now, and their status (#28).
+    pub async fn failing_channels(&self) -> Result<Vec<(String, ChannelStatus)>> {
+        self.call(move |c| {
+            let mut st = c.prepare(
+                "SELECT channel, last_sent, last_code, failing_since, told FROM alert_channels WHERE failing_since IS NOT NULL ORDER BY channel",
+            )?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        ChannelStatus { last_sent: r.get(1)?, last_code: r.get(2)?, failing_since: r.get(3)?, told: r.get::<_, i64>(4)? != 0 },
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
     pub async fn set_channel_status(&self, channel: ChannelKind, s: ChannelStatus) -> Result<()> {
         self.call(move |c| {
             c.execute(
@@ -324,7 +343,12 @@ mod tests {
         s.set_channel_status(ChannelKind::Telegram, st.clone()).await.expect("set");
         let got = s.channel_status(ChannelKind::Telegram).await.expect("got");
         assert_eq!((got.last_code, got.told), (Some(404), true));
+        s.set_channel_status(ChannelKind::Slack, ChannelStatus { last_code: Some(200), ..Default::default() }).await.expect("healthy");
+        let failing = s.failing_channels().await.expect("failing");
+        assert_eq!(failing.len(), 1, "only the failing one");
+        assert_eq!((failing[0].0.as_str(), failing[0].1.last_code), ("telegram", Some(404)));
         s.forget_channel(ChannelKind::Telegram).await.expect("forget");
+        assert!(s.failing_channels().await.expect("none").is_empty());
         assert_eq!(s.channel_status(ChannelKind::Telegram).await.expect("gone"), ChannelStatus::default());
     }
 }

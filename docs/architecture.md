@@ -114,6 +114,17 @@ Sets live in `eval_sets`, where a unique index allows one `running` set per auto
 
 Fix… (#14 slice 16, `engine/src/fix.rs`) repairs a definition that does not load. Hangar's own fixes are pure (`core::yaml_fix`). A model's fix sees only a window of lines (`core::deffix::window`) and answers replacements that Hangar splices in. `core::deffix::syntax_problem` re-checks a text as its file's real type. `apply_fix` writes under the edits lock and puts the old text back unless the clicked problem is gone and nothing that loaded before stops loading.
 
+## One Inbox (#28)
+
+`Engine::needs` (`needs.rs`) lists what waits on the owner besides drafts and suggestions. It is built from what Hangar already records, cheaply enough for every live event:
+- held automations (`Store::held_automations`);
+- the registry's problems;
+- each automation's cached health report (Fail checks outside `definition`, by label);
+- the app report (its `disk` row as its own need);
+- failing alert channels (`Store::failing_channels`).
+
+Kinds, keys and the order are `hangar_core::needs`. `Engine::overview` counts the Inbox with the same functions the page lists it with (`wake_snoozed`, `stale_skipped_proposals`, `Engine::suggestions`, `needs`), so the sidebar, the Overview and the list agree.
+
 ## Alerts (#26)
 
 `Engine::alert(Alert, title, body)` is the one way Hangar tells the owner anything. The title and body go to this Mac's notifier only; the alert is kept (`alerts` table) in Hangar's own words (`hangar_core::alerts::outward`, from typed fields), and each channel routed its kind gets a delivery (`alert_deliveries`, resumed at `serve` start). A sender (`alerts::AlertSender`) does the HTTP: `CurlSender` in Hangar, `RecordingSender` in tests and the demo. Settings and secrets are in `state/alerts.json`.
@@ -249,7 +260,7 @@ The audit log is hash-chained (`crates/store/src/audit.rs`): each row stores SHA
 
 | Area | Routes |
 |---|---|
-| App | `GET meta`, `GET overview`, `GET events`, `GET/POST health`, `GET audit`, `POST reload`, `POST pause` |
+| App | `GET meta`, `GET overview`, `GET needs`, `GET events`, `GET/POST health`, `GET audit`, `POST reload`, `POST pause` |
 | Automations | `GET automations`, `GET automations/{id}`, `POST automations/{id}/runs`, `POST …/health`, `POST …/pause`, `POST …/poll` |
 | Library | `GET skills[/{id}]`, `GET guidelines[/{id}]` (`?automation=` for local ones), `GET knowledge[/{id}]`, `POST knowledge/{id}/refresh`, `GET connectors`, `GET actions` |
 | Runs | `GET runs`, `GET runs/{id}`, `GET runs/{id}/transcript?from=`, `GET runs/{id}/prompt`, `POST runs/{id}/cancel`, `POST runs/{id}/retry`, `GET cases[/{id}]` |

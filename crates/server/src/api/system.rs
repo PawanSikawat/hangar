@@ -30,6 +30,11 @@ pub async fn overview(State(e): State<Engine>) -> ApiResult<Overview> {
     Ok(Json(e.overview().await?))
 }
 
+/// What waits on the owner besides drafts and suggestions (#28), critical first.
+pub async fn needs(State(e): State<Engine>) -> ApiResult<Vec<hangar_core::needs::Need>> {
+    Ok(Json(e.needs().await))
+}
+
 /// Server-sent events: `{kind, id}` per change. Lagging clients get a `resync`.
 /// Live connections open at once. The UI shares one across all its tabs, so
 /// this only stops a runaway client from holding unbounded subscriptions.

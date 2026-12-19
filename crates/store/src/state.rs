@@ -181,6 +181,18 @@ impl Store {
         .await
     }
 
+    /// Every held automation and the run it is held for, by automation (#28).
+    pub async fn held_automations(&self) -> Result<Vec<(String, String)>> {
+        self.call(move |c| {
+            let mut st =
+                c.prepare("SELECT automation_id, tripped_by FROM trigger_state WHERE tripped_by IS NOT NULL ORDER BY automation_id")?;
+            let rows =
+                st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
     /// Release an automation's hold, or hand it to `next` (another run still
     /// waiting for a look), atomically.
     pub async fn release_trip(&self, automation_id: &str, next: Option<String>) -> Result<()> {

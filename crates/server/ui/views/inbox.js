@@ -1,12 +1,17 @@
-// The inbox: outward actions automations proposed, waiting for a decision.
-// Nothing leaves Hangar without passing through here (unless an automation's
-// permissions say `auto`). Edit the text, then approve (a) or reject (r).
+// The inbox: everything waiting on you. Outward actions automations proposed,
+// waiting for a decision: nothing leaves Hangar without passing through here
+// (unless an automation's permissions say `auto`). Edit the text, then approve
+// (a) or reject (r). Above them (#28), whatever else needs you: a held
+// automation, a definition that does not load, a failing health check or
+// alert channel, low disk; each with the one button that deals with it, and
+// gone once its cause is.
 
 import { api, post } from "../api.js";
 import { html, v, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, skelDetail, pill, lnk, label, meta, runRing, alert, ticks, checkRing, tbl } from "../components.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys } from "../page.js";
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
+import { fixProblem } from "../fix.js";
 import { copyText } from "../utils.js";
 import { changeSetting, keepSetting, isReminder, isModel, isContract, isGrant, isLimit, actionOf } from "../suggest.js";
 
@@ -86,12 +91,16 @@ function evidenceRows(p) {
   ]);
 }
 
+const NEED_LABEL = { held: "held", disk: "disk space", problem: "does not load", health: "health check failing", channel: "alert channel" };
+const NEED_KEY = /^(held|problem|health|channel):|^disk$/;
+
 export async function renderInbox(host, params) {
   const { list, detail, select: selectPane } = layout(host, "split");
   let p = params;
   let drafts = [];
   let proposals = [];
   let suggestions = [];
+  let needs = [];
   const showing = () => p.query.get("show") || "pending";
 
   list.innerHTML = v(html`<div class="list-top"></div><div class="rows"></div><div class="keys"><span><kbd>j</kbd><kbd>k</kbd>move</span><span><kbd>a</kbd>approve</span><span><kbd>r</kbd>reject</span></div>`);
@@ -104,15 +113,22 @@ export async function renderInbox(host, params) {
 
   async function refresh() {
     const status = showing() === "pending" ? "pending,sending,failed" : "approved,sent,drafted,rejected,failed,superseded";
-    drafts = (await api(`/drafts?status=${status}&limit=300`)).filter((d) => waiting(d) === (showing() === "pending"));
+    drafts = (await api(`/drafts?status=${status}&limit=1000`)).filter((d) => waiting(d) === (showing() === "pending"));
     proposals = showing() === "pending" ? await api("/proposals?status=pending") : [];
     suggestions = showing() === "pending" ? await api("/suggestions?status=pending") : [];
+    needs = showing() === "pending" ? await api("/needs") : [];
     patch(top, tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], showing(), "", { hrefFor: (s) => hashFor("#/inbox", { show: s }) }));
-    if (!drafts.length && !proposals.length && !suggestions.length) {
-      patch(rowsEl, empty(showing() === "pending" ? "Nothing waiting for approval." : "No decisions yet.", "", { icon: "inbox" }));
+    if (!drafts.length && !proposals.length && !suggestions.length && !needs.length) {
+      patch(rowsEl, empty(showing() === "pending" ? "Nothing waits on you." : "No decisions yet.", "", { icon: "inbox" }));
       return;
     }
-    patch(rowsEl, [...proposals.map((x) => row(
+    patch(rowsEl, [...needs.map((n) => row(
+      checkRing(n.critical ? "fail" : "warn"),
+      html`<a href="${hashFor(`#/inbox/${n.key}`, p.query)}">${n.title}</a>`,
+      n.since ? ago(n.since) : "",
+      meta([html`<span class="${n.critical ? "bad" : "warn"}">${NEED_LABEL[n.kind]}</span>`, n.detail]),
+      { on: n.key === p.id, id: n.key },
+    )), ...proposals.map((x) => row(
       runRing("queued"),
       html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">Add a rule to ${x.automation_id}'s guidelines</a>`,
       ago(x.created_at),
@@ -131,6 +147,53 @@ export async function renderInbox(host, params) {
       meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.shadow ? html`<span class="info">shadow</span>` : "", d.action_name || d.action, d.run_title || d.automation_id, d.status === "failed" && d.nothing_sent ? "failed · nothing sent" : d.status !== "pending" ? label(d.status) : ""]),
       { on: d.id === p.id, id: d.id },
     ))]);
+  }
+
+  /** Something besides a draft that waits on you (#28): what happened, and the one button. */
+  function renderNeed(n) {
+    setCrumbs(["Work", "Inbox", n.title]);
+    const kind = NEED_LABEL[n.kind];
+    const open = (text, icon = "right") => btn(text, { kind: "primary", icon, data: { open: n.href } });
+    const buttons = {
+      held: open("Open the run", "runs"),
+      problem: html`${btn("Open Health", { data: { open: n.href } })}${btn("Fix…", { kind: "primary", icon: "edit", data: { fix: "1" } })}`,
+      health: html`${btn("Check again", { icon: "refresh", data: { recheck: "1" } })}${open(n.subject === "app" ? "Open Health" : "Open its checks", "pulse")}`,
+      channel: html`${btn("Open Alerts", { data: { open: n.href } })}${btn("Test again", { kind: "primary", icon: "send", data: { test: "1" } })}`,
+      disk: open("Open Health", "pulse"),
+    }[n.kind];
+    const why = {
+      held: "Review what it did. If it was not an attack, say so on the run: the hold ends and its drafts can go out again.",
+      problem: "It does not run until the file loads. Fix… shows the exact change first, and writes nothing until you agree.",
+      health: n.subject === "app"
+        ? "Hangar itself is affected until these pass. They run again on a reload, or now with Check again."
+        : "Its runs are blocked before they start until these pass. Checks run again after each run, on a reload, or now with Check again.",
+      channel: "A test that gets through clears this. Alerts still go to this Mac.",
+      disk: "Free some space on the disk that holds your Hangar home. Runs start again once there is enough.",
+    }[n.kind];
+    detail.innerHTML = v(html`
+      ${dhead(html`${pill(kind, n.critical ? "bad" : "warn")}<span class="muted">waiting on you${n.since ? ` since ${ago(n.since, " ago")}` : ""} · leaves when fixed</span>`, buttons, { href: hashFor("#/inbox", p.query), label: "Inbox" })}
+      ${head(n.title, [n.automation ? lnk(n.automation, `#/automations/${n.automation}`) : "Hangar"])}
+      ${alert(n.detail, why, n.critical ? "bad" : "warn")}`);
+    detail.querySelectorAll("[data-open]").forEach((b) => (b.onclick = () => (location.hash = b.dataset.open)));
+    detail.querySelector("[data-fix]")?.addEventListener("click", async () => {
+      const view = (await api("/definitions/problems")).find((x) => x.key === n.subject);
+      if (!view) { toast("This problem is gone or changed; the list will update.", "info"); await refresh(); return; }
+      if (!view.fixable) { location.hash = n.href; return; }
+      await fixProblem(view, async () => { await refresh(); await showDetail(); });
+    });
+    detail.querySelector("[data-recheck]")?.addEventListener("click", async () => {
+      try {
+        await post(n.subject === "app" ? "/health" : `/automations/${n.subject}/health`);
+        toast("Checked again", "ok");
+      } catch (e) { toast(e.message, "bad"); }
+      await refresh();
+      await showDetail();
+    });
+    detail.querySelector("[data-test]")?.addEventListener("click", async () => {
+      try { await post(`/alerts/channels/${n.subject}/test`); toast("The test got through", "ok"); } catch (e) { toast(`Test failed: ${e.message}`, "bad"); }
+      await refresh();
+      await showDetail();
+    });
   }
 
   const VERDICT = { same: ["same", ""], breaks: ["breaks", "bad"], fixes: ["fixes", "ok"], flaky: ["flaky", "muted"] };
@@ -616,6 +679,13 @@ export async function renderInbox(host, params) {
   async function showDetail() {
     selectPane(!!p.id);
     if (!p.id) return renderDetail(null);
+    const need = needs.find((n) => n.key === p.id);
+    if (need) return renderNeed(need);
+    if (NEED_KEY.test(p.id)) {
+      // Its cause is gone: nothing to look up elsewhere.
+      detail.innerHTML = v(empty("Nothing waits here any more.", "Whatever it was has been fixed or has gone.", { icon: "check" }));
+      return;
+    }
     const listed = proposals.find((x) => x.id === p.id);
     if (listed) return renderProposal(listed);
     if (suggestions.some((x) => x.id === p.id)) {
@@ -653,7 +723,9 @@ export async function renderInbox(host, params) {
   rowsEl.innerHTML = v(skelRows(4));
   await load(rowsEl, refresh, { what: "the inbox" });
   await showDetail();
-  const stop = onChange(["draft", "proposal", "eval", "suggestion"], async () => {
+  // Needs (#28) leave when their cause does: a trip or its release
+  // (automation), a reload, a health check, an alert channel.
+  const stop = onChange(["draft", "proposal", "eval", "suggestion", "health", "registry", "alert", "automation"], async () => {
     const editing = document.activeElement && detail.contains(document.activeElement);
     await refresh();
     if (!editing) await showDetail();

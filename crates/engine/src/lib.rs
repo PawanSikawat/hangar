@@ -52,6 +52,7 @@ pub mod kremote;
 pub mod limits;
 pub mod modelcheck;
 pub mod modeltrial;
+pub mod needs;
 pub mod notify;
 pub mod overview;
 pub mod overview_run;

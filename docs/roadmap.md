@@ -410,6 +410,16 @@ Asked for by the owner. Every notification becomes one alert record on an Alerts
 
 A follow-up to #26: a Teams channel through a workflow webhook, with an Adaptive Card body holding the same outward text. WhatsApp is not planned: its business API needs a Meta business account and pre-approved templates.
 
+### Simpler to use (#28–#32)
+
+Asked for by the owner (2026-12-19): five features that make Hangar simpler, not bigger. Built in this order:
+
+- **One Inbox for everything waiting on you (#28):** held automations, definitions that do not load, failing health checks, failing alert channels, blocked runs and low disk join drafts and suggestions, ordered by urgency, each with one button; one count in the sidebar.
+- **Why didn't it run? (#29):** one line on every automation, from Hangar's own records only.
+- **One Library page (#30):** Skills, Knowledge, Guidelines, Actions and Connectors behind one sidebar entry with a type filter; old links redirect.
+- **Alerts in a daily digest (#31):** per channel, now or one summary a day; critical kinds always at once.
+- **Describe it (#32):** a new automation from one sentence, drafted with the safest defaults that Hangar enforces after the model, previewed, saved paused.
+
 ## Five splits
 
 ### 1. A confinement crate (#6, done)

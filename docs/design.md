@@ -36,6 +36,17 @@ At 1100 px and below, the sidebar becomes icons and a split page shows one pane 
 
 `components.js` has one function per component (`row`, `card`, `tbl`, `stats`, `tabs`, `dhead`, `head`, `kv`, `grid`, `btn`, `ibtn`, `input`, `select`, `pill`, `chip`, `tag`, `alert`, `empty`, skeletons, `code`, `menu`), plus Hangar's vocabulary chips (`pri`, `own`, `itemStatus`, `runPill`, `closurePill`, `checkRing`). Every argument is escaped unless it is markup from `html\`…\``; never build markup by concatenating strings with data in them. Page-level CSS goes in `views.css`, using tokens only.
 
+**The Inbox** (`views/inbox.js`) is everything waiting on you (#28). On top, from `GET /needs`, are the things besides drafts, critical first:
+- a held automation;
+- low disk;
+- a definition that does not load;
+- a failing health check (its labels, never its output);
+- a failing alert channel.
+
+Each one's detail says what happened and has the one button that deals with it (Open the run, Fix…, Check again, Test again, Open Health). It leaves when its cause does, and cannot be dismissed. Below them come the proposals, suggestions and drafts. The sidebar's Inbox count, the Overview's "Waiting on you" tile and the list count the same things (`Overview.inbox`).
+
+**Overview** (`views/overview.js`): the "Waiting on you" tile (what it is made of) and card (needs first, then drafts), my next items, spend, recent runs.
+
 **Alerts** (`views/alerts.js`): this Mac and each channel as a card (configured or not, last sent or failing, Test, Kinds…, Remove), then the history in Hangar's own words. A secret is typed once in the Set up dialog and only ever shown masked.
 
 **Limits** (`ui/limits.js`): each soft limit beside its hard one, with how many of the last measured runs passed it; a run over one says so on its page, against today's limit.

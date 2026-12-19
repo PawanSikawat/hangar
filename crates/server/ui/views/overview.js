@@ -46,11 +46,31 @@ function spendCard(l, automations) {
   });
 }
 
+/** The tile's line: what the count is made of (#28). */
+function waitingParts(o) {
+  if (!o.inbox) return "nothing in the inbox";
+  const n = (k, one, many) => (k ? `${k} ${k === 1 ? one : many}` : "");
+  return [n(o.waiting_critical, "critical", "critical"), n(o.waiting_drafts, "draft", "drafts"), n(o.waiting_suggestions, "suggestion", "suggestions"), n(o.waiting_needs - o.waiting_critical, "problem", "problems")].filter(Boolean).join(" · ");
+}
+
+/** The Inbox at a glance (#28): what else needs you first, then drafts. */
+function waitingCard(o, needs, drafts) {
+  const shown = [
+    ...needs.map((n) => ({ cells: [html`<span class="${n.critical ? "bad" : "warn"}">${n.title}</span>`, n.automation || html`<span class="muted">—</span>`], href: `#/inbox/${n.key}` })),
+    ...drafts.map((d) => ({ cells: [d.subject || d.action_name || d.action, d.automation_id], href: `#/inbox/${d.id}` })),
+  ].slice(0, 6);
+  const more = o.inbox - shown.length;
+  return card({ icon: "inbox", title: "Waiting on you", right: lnk("open the inbox", "#/inbox"),
+    body: shown.length ? html`${tbl(["What", "Automation"], shown)}${more > 0 ? html`<div class="pad muted">and ${more} more in the inbox</div>` : ""}`
+      : o.inbox ? html`<div class="pad muted">${o.inbox} in the inbox · ${lnk("open it", "#/inbox")}</div>` : html`<div class="empty-line">Nothing waits on you.</div>` });
+}
+
 export async function renderOverview(host) {
   const { detail } = layout(host, "canvas");
   const draw = async () => {
-    const [o, drafts, mine, runs, meta, ledger, automations] = await Promise.all([
+    const [o, needs, drafts, mine, runs, meta, ledger, automations] = await Promise.all([
       api("/overview"),
+      api("/needs"),
       api("/drafts?status=pending&limit=5"),
       api("/items?owner=me&status=open,in_progress,blocked&limit=8"),
       api("/runs?limit=8"),
@@ -65,13 +85,13 @@ export async function renderOverview(host) {
       ${!o.automations ? alert("Welcome to Hangar.", html`Your home is <span class="mono">${home}</span>. Add a folder under <span class="mono">automations/</span> with an <span class="mono">automation.yaml</span>, or run <span class="mono">hangar init</span> for two examples.`, "", btn("Open Settings", { cls: "sm", icon: "settings", href: "#/settings" })) : ""}
       ${o.problems ? alert(`${o.problems} problem(s) in your definitions.`, html`${lnk("See them on the Health page", "#/health")}`, "warn") : ""}
       <div class="tiles">
-        ${tile("Waiting for approval", o.inbox, "#/inbox", "drafts in the inbox", o.inbox ? "warn" : "")}
+        ${tile("Waiting on you", o.inbox, "#/inbox", waitingParts(o), o.waiting_critical ? "bad" : o.inbox ? "warn" : "")}
         ${tile("My action items", o.items_mine, "#/items?tab=mine", `${o.items_required} required · ${o.items_overdue} overdue`, o.items_overdue ? "bad" : "")}
         ${tile("Waiting on others", o.items_waiting, "#/items?tab=waiting", "owned by someone or blocked")}
         ${tile("Runs needing attention", o.runs_open, "#/runs?show=open", `${o.runs_active} running now`, o.runs_open ? "warn" : "")}
       </div>
       <div class="pair">
-        ${card({ icon: "inbox", title: "Inbox", right: lnk("open", "#/inbox"), body: drafts.length ? tbl(["Draft", "From"], drafts.map((d) => ({ cells: [d.subject || d.action_name || d.action, d.automation_id], href: `#/inbox/${d.id}` }))) : html`<div class="empty-line">Nothing to approve.</div>` })}
+        ${waitingCard(o, needs, drafts)}
         ${card({ icon: "todo", title: "My next items", right: lnk("all", "#/items?tab=mine"), body: mine.length ? tbl([["Priority", "nw"], "Item", ["Due", "nw"]], mine.map((i) => ({ cells: [pri(i.priority), i.title, i.due ? html`<span class="${fmtDue(i.due).includes("late") ? "bad" : ""}">${fmtDue(i.due)}</span>` : ""], href: `#/items/${i.id}` }))) : html`<div class="empty-line">Nothing on your plate.</div>` })}
       </div>
       ${o.automations ? spendCard(ledger, automations) : ""}
@@ -79,6 +99,6 @@ export async function renderOverview(host) {
       ${card({ icon: "bot", title: "Automations", body: html`<div class="pad">${o.automations} automation(s)${o.automations_unhealthy ? html` · <span class="bad">${o.automations_unhealthy} failing health checks</span>` : ""} · ${lnk("open", "#/automations")}</div>` })}`);
   };
   await load(detail, draw, { skel: skelCards(3), what: "the overview" });
-  return onChange(["run", "item", "draft", "health", "registry", "trigger", "spend"], draw, 800);
+  return onChange(["run", "item", "draft", "health", "registry", "trigger", "spend", "proposal", "suggestion", "alert", "automation"], draw, 800);
 }
 

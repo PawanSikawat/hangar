@@ -1,0 +1,169 @@
+//! One Inbox (#28): everything besides drafts and suggestions that waits on
+//! the owner appears from its real cause, with Hangar's own words, and leaves
+//! when the cause is gone; the overview counts exactly what the Inbox lists.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use chrono::Utc;
+use hangar_core::alerts::{ChannelKind, Kind, Secret};
+use hangar_core::enums::CheckStatus;
+use hangar_core::needs::NeedKind;
+use hangar_engine::Engine;
+use hangar_engine::alerts::RecordingSender;
+use hangar_engine::executor::{Executors, ScriptedExecutor};
+use hangar_engine::notify::RecordingNotifier;
+use hangar_store::ChannelStatus;
+use hangar_store::Store;
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+    std::fs::write(p, text).expect("write");
+}
+
+const SETTINGS: &str = "notifications: false\nclaude_binary: sh\nmin_free_disk_gb: 0\n";
+
+fn engine(root: &Path) -> Engine {
+    Engine::builder(root)
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(ScriptedExecutor::new())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .alert_sender(Arc::new(RecordingSender::answering(200)))
+        .build()
+        .expect("engine")
+}
+
+fn home() -> (tempfile::TempDir, Engine) {
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", SETTINGS);
+    write(r, "automations/vote/automation.yaml", "name: Vote\nlifecycle: single\n");
+    let e = engine(r);
+    (home, e)
+}
+
+fn keys(e: &[hangar_core::needs::Need]) -> Vec<String> {
+    e.iter().map(|n| n.key.clone()).collect()
+}
+
+#[tokio::test]
+async fn a_held_automation_is_critical_until_released() {
+    let (_home, e) = home();
+    assert!(e.needs().await.is_empty(), "a calm home waits on nothing");
+    e.store().trip("vote", "run-1").await.expect("trip");
+    // A hold left on an automation that no longer exists is no row.
+    e.store().trip("gone", "run-2").await.expect("trip");
+    let needs = e.needs().await;
+    assert_eq!(keys(&needs), ["held:vote"]);
+    let n = &needs[0];
+    assert!(n.critical);
+    assert_eq!((n.kind, n.href.as_str(), n.subject.as_deref()), (NeedKind::Held, "#/runs/run-1", Some("run-1")));
+    assert_eq!(n.title, "vote is held: a run showed signs of prompt injection");
+    let o = e.overview().await.expect("overview");
+    assert_eq!((o.inbox, o.waiting_needs, o.waiting_critical), (1, 1, 1));
+    e.store().release_trip("vote", None).await.expect("release");
+    assert!(e.needs().await.is_empty(), "gone once released");
+}
+
+#[tokio::test]
+async fn a_definition_that_does_not_load_is_one_plain_row_until_fixed() {
+    let (home, e) = home();
+    write(home.path(), "automations/vote/automation.yaml", "name: Vote\nlifecycle: single\nschedul: daily\u{202e}\n");
+    assert!(e.reload_if_changed(), "reloaded");
+    let needs = e.needs().await;
+    let p = needs.iter().find(|n| n.kind == NeedKind::Problem).expect("a problem row");
+    assert!(p.key.starts_with("problem:") && !p.key.contains('/'), "{}", p.key);
+    assert_eq!(p.title, "automations/vote/automation.yaml does not load");
+    assert!(!p.detail.contains('\n') && !p.detail.contains('\u{202e}') && p.detail.chars().count() <= 160, "{}", p.detail);
+    // The subject is the key Fix… works with.
+    let views = e.problem_views(None);
+    assert!(views.iter().any(|v| Some(&v.key) == p.subject.as_ref()), "matches a problem view");
+    assert!(!needs.iter().any(|n| n.kind == NeedKind::Health && n.automation.as_deref() == Some("vote")), "not counted twice");
+    write(home.path(), "automations/vote/automation.yaml", "name: Vote\nlifecycle: single\n");
+    assert!(e.reload_if_changed(), "reloaded");
+    assert!(!e.needs().await.iter().any(|n| n.kind == NeedKind::Problem), "gone once it loads");
+}
+
+#[tokio::test]
+async fn a_failing_health_check_names_its_label_never_its_output() {
+    let (home, e) = home();
+    write(
+        home.path(),
+        "automations/vote/automation.yaml",
+        "name: Vote\nlifecycle: single\ncapabilities:\n  tools: [hangar-test-missing-program]\n",
+    );
+    assert!(e.reload_if_changed(), "reloaded");
+    let report = e.automation_health("vote").await;
+    assert!(report.checks.iter().any(|c| c.id == "tool:hangar-test-missing-program" && c.status == CheckStatus::Fail), "{report:?}");
+    let needs = e.needs().await;
+    let n = needs.iter().find(|n| n.key == "health:vote").expect("a health row");
+    assert_eq!((n.title.as_str(), n.href.as_str()), ("vote: 1 health check fails", "#/automations/vote"));
+    assert_eq!(n.detail, "hangar-test-missing-program", "the label only");
+    write(home.path(), "automations/vote/automation.yaml", "name: Vote\nlifecycle: single\n");
+    assert!(e.reload_if_changed(), "reloaded");
+    e.automation_health("vote").await;
+    assert!(!e.needs().await.iter().any(|n| n.key == "health:vote"), "gone once it passes");
+}
+
+#[tokio::test]
+async fn the_app_report_gives_one_row_and_disk_its_own() {
+    let home = tempfile::tempdir().expect("tempdir");
+    // More than any test machine has: every disk is "nearly full" here.
+    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: sh\nmin_free_disk_gb: 100000000000\n");
+    let e = engine(home.path());
+    e.check_disk().await;
+    let needs = e.needs().await;
+    let disk = needs.iter().find(|n| n.kind == NeedKind::Disk).expect("disk");
+    assert!(disk.critical, "nearly full: runs wait");
+    assert_eq!(disk.title, "The disk is nearly full: runs wait");
+    assert_eq!(needs[0].kind, NeedKind::Disk, "critical first");
+    let app = e.cached_health("app").expect("app");
+    let others = app.checks.iter().filter(|c| c.status == CheckStatus::Fail && c.id != "disk").count();
+    assert_eq!(needs.iter().any(|n| n.key == "health:app"), others > 0, "the app's other failing checks, once");
+}
+
+#[tokio::test]
+async fn a_failing_alert_channel_waits_until_a_test_gets_through() {
+    let (_home, e) = home();
+    e.set_alert_channel(
+        ChannelKind::Slack,
+        Some(Secret::Slack { url: "https://hooks.slack.com/services/T0/B0/x".into() }),
+        vec![Kind::Held],
+    )
+    .await
+    .expect("set up");
+    let since = Utc::now();
+    e.store()
+        .set_channel_status(
+            ChannelKind::Slack,
+            ChannelStatus { last_code: Some(404), failing_since: Some(since), told: true, last_sent: None },
+        )
+        .await
+        .expect("failing");
+    let needs = e.needs().await;
+    assert_eq!(keys(&needs), ["channel:slack"]);
+    assert_eq!(needs[0].title, "Alerts to Slack are failing");
+    assert!(needs[0].detail.starts_with("The last send got HTTP 404."));
+    assert_eq!(needs[0].since.map(|s| s.timestamp()), Some(since.timestamp()));
+    e.test_alert_channel(ChannelKind::Slack).await.expect("gets through");
+    assert!(e.needs().await.is_empty(), "a test that got through clears it");
+    e.store()
+        .set_channel_status(ChannelKind::Slack, ChannelStatus { failing_since: Some(since), ..Default::default() })
+        .await
+        .expect("again");
+    assert!(e.needs().await[0].detail.contains("no answer"));
+}
+
+#[tokio::test]
+async fn the_count_is_the_inbox_as_listed() {
+    let (home, e) = home();
+    e.store().trip("vote", "run-1").await.expect("trip");
+    write(home.path(), "automations/broken/automation.yaml", "name: [\n");
+    assert!(e.reload_if_changed(), "reloaded");
+    let o = e.overview().await.expect("overview");
+    let needs = e.needs().await;
+    assert_eq!(o.waiting_needs, needs.len());
+    assert_eq!(o.inbox, o.waiting_drafts + o.waiting_suggestions + o.waiting_needs);
+    assert_eq!((o.waiting_drafts, o.waiting_suggestions, o.waiting_critical), (0, 0, 1));
+}

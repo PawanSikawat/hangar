@@ -184,8 +184,32 @@ async fn a_manual_run_and_its_draft_flow_through_the_api() {
     let (s, _) = a.send("POST", &format!("/api/runs/{id}/cancel"), None).await;
     assert_eq!(s, StatusCode::CONFLICT);
     let overview = a.get("/api/overview").await;
-    assert_eq!(overview["inbox"], 0);
+    // No draft waits; the home's broken definition still does (#28).
+    assert_eq!(overview["waiting_drafts"], 0);
     assert!(a.get("/api/audit?subject=draft:").await.as_array().is_some_and(|x| x.len() >= 3));
+}
+
+#[tokio::test]
+async fn the_inbox_count_is_what_the_inbox_lists() {
+    let a = app();
+    let needs = a.get("/api/needs").await;
+    let rows = needs.as_array().expect("needs");
+    let broken = rows.iter().find(|n| n["kind"] == "problem").expect("the broken definition waits on you");
+    assert_eq!(broken["title"], "automations/broken/automation.yaml does not load");
+    assert_eq!(broken["href"], "#/health");
+    a.engine.store().trip("vote", "run-1").await.expect("trip");
+    let needs = a.get("/api/needs").await;
+    assert_eq!(needs[0]["key"], "held:vote", "critical first: {needs}");
+    assert_eq!(needs[0]["critical"], true);
+    // Counted exactly as the page lists: waiting drafts, proposals, suggestions, needs.
+    let drafts = a.get("/api/drafts?status=pending,sending,failed&limit=1000").await;
+    let waiting = drafts.as_array().expect("drafts").iter().filter(|d| d["status"] != "failed" || d["nothing_sent"] == true).count();
+    let proposals = a.get("/api/proposals?status=pending").await.as_array().map_or(0, Vec::len);
+    let suggestions = a.get("/api/suggestions?status=pending").await.as_array().map_or(0, Vec::len);
+    let o = a.get("/api/overview").await;
+    let listed = waiting + proposals + suggestions + needs.as_array().map_or(0, Vec::len);
+    assert_eq!(o["inbox"].as_u64(), Some(listed as u64), "{o}");
+    assert_eq!((o["waiting_needs"].as_u64(), o["waiting_critical"].as_u64()), (Some(needs.as_array().map_or(0, Vec::len) as u64), Some(1)));
 }
 
 #[tokio::test]

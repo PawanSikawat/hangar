@@ -38,6 +38,7 @@ pub mod layout;
 pub mod limits;
 pub mod model;
 pub mod names;
+pub mod needs;
 pub mod outside;
 pub mod paths;
 pub mod profile;

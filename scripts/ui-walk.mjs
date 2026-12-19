@@ -131,6 +131,38 @@ await step("overview-default", async () => {
   await expect(() => b.eval("document.body.textContent.includes('Spend this month') && document.body.textContent.includes('of $300.00')"), "the spend card, against the home's cap");
   await shoot("overview-default");
 });
+// One Inbox (#28): a definition that does not load waits on you above the
+// drafts, with Fix…; the sidebar, the Overview and the list count the same.
+await step("inbox-needs", async () => {
+  mkdirSync(join(home, "automations/typo"), { recursive: true });
+  writeFileSync(join(home, "automations/typo/automation.yaml"), "name: Typo\ndescriptio: A half-written automation with a typo in a key.\nlifecycle: single\n");
+  await api("POST", "/reload");
+  await go("#/inbox");
+  await expect(() => b.eval("(() => { const rows = [...document.querySelectorAll('.rows .row')].map((r) => r.textContent); const at = rows.findIndex((t) => t.includes('automations/typo/automation.yaml does not load')); const first = rows.findIndex((t) => t.includes('proposed change')); return at >= 0 && at < first && rows[0].includes('is held'); })()"), "held first, then the problem row, above suggestions and drafts");
+  const o = await api("GET", "/overview");
+  await expect(() => b.eval(`document.querySelector('#nav-inbox .n')?.textContent === '${o.inbox}'`), "the sidebar counts the whole list");
+  await shoot("inbox-needs");
+});
+await step("inbox-need-detail", async () => {
+  const key = (await api("GET", "/needs")).find((n) => n.kind === "problem" && n.title.startsWith("automations/typo/")).key;
+  await go(`#/inbox/${key}`);
+  await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('does not load') && !!document.querySelector('[data-fix]')"), "what happened, and Fix…");
+  await shoot("inbox-need-detail");
+  await b.click("[data-fix]");
+  await b.until("document.querySelector('.dialog [data-act=apply]')");
+  await b.click('.dialog [data-act="apply"]');
+  await expect(() => b.eval("document.body.textContent.includes('Nothing waits here any more') || !document.querySelector('.rows')?.textContent.includes('automations/typo/')"), "fixed: it leaves the Inbox");
+  await shoot("inbox-need-fixed");
+});
+await step("overview-waiting", async () => {
+  writeFileSync(join(home, "automations/typo/automation.yaml"), "name: Typo\ndescriptio: Broken again, for the Overview.\nlifecycle: single\n");
+  await api("POST", "/reload");
+  await go("#/overview");
+  await expect(() => b.eval("[...document.querySelectorAll('.tile')].some((t) => t.textContent.includes('Waiting on you')) && document.body.textContent.includes('automations/typo/automation.yaml does not load')"), "the tile and the card list it");
+  await shoot("overview-waiting");
+  rmSync(join(home, "automations/typo"), { recursive: true });
+  await api("POST", "/reload");
+});
 // Shadow mode: discussions replies on its own (auto), but it is new.
 await step("automations-shadow", async () => {
   await go("#/automations/discussions");

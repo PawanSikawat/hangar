@@ -8,8 +8,17 @@ use crate::{Engine, Result};
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct Overview {
-    /// Drafts waiting for a decision.
+    /// Everything in the Inbox's "Waiting for me" (#28): the sum of the four below.
     pub inbox: usize,
+    /// Drafts waiting for a decision (the Inbox's own rule).
+    pub waiting_drafts: usize,
+    /// Proposed rules and suggested settings.
+    pub waiting_suggestions: usize,
+    /// Held automations, definitions that do not load, failing health checks
+    /// and alert channels, low disk (`Engine::needs`).
+    pub waiting_needs: usize,
+    /// Of those, the critical ones (held, a nearly full disk).
+    pub waiting_critical: usize,
     /// Unresolved items, all owners.
     pub items_open: usize,
     /// Unresolved required items.
@@ -29,22 +38,38 @@ pub struct Overview {
     pub paused_all: bool,
 }
 
+/// The most drafts the Inbox lists, and so counts (#28).
+pub const INBOX_DRAFTS: usize = 1000;
+
 impl Engine {
     pub async fn overview(&self) -> Result<Overview> {
-        // An offer for a facet the owner now skips is not waiting for them.
+        // Counted as the Inbox lists them (#28): snoozed proposals that are
+        // due wake and offers for a facet the owner now skips are not
+        // waiting (both cheap). Suggestions are counted as stored: the
+        // Inbox's own fetch re-checks them, and one that went stale publishes
+        // `suggestion`, which recounts.
+        self.wake_snoozed().await;
         self.stale_skipped_proposals().await;
         let store = self.store();
         let reg = self.registry();
         let items = store.list_items(ItemFilter { limit: Some(5000), ..ItemFilter::unresolved() }).await?;
         let today = chrono::Local::now().date_naive();
-        // Everything that needs a decision: pending, and deliveries that failed without sending anything.
-        let inbox = store
-            .list_drafts(DraftFilter { statuses: vec![DraftStatus::Pending, DraftStatus::Failed], limit: Some(5000), ..Default::default() })
+        // Drafts that need a decision: pending, sending (Undo is still open),
+        // and deliveries that failed without sending anything.
+        let waiting_drafts = store
+            .list_drafts(DraftFilter {
+                statuses: vec![DraftStatus::Pending, DraftStatus::Sending, DraftStatus::Failed],
+                limit: Some(INBOX_DRAFTS),
+                ..Default::default()
+            })
             .await?
             .iter()
-            .filter(|d| d.status == DraftStatus::Pending || d.nothing_sent)
-            .count()
-            + store.proposals(None, &[hangar_core::analyse::ProposalStatus::Pending]).await?.len();
+            .filter(|d| d.status != DraftStatus::Failed || d.nothing_sent)
+            .count();
+        let waiting_suggestions = store.proposals(None, &[hangar_core::analyse::ProposalStatus::Pending]).await?.len()
+            + store.suggestions(None, &[hangar_core::tune::SuggestionStatus::Pending]).await?.len();
+        let needs = self.needs().await;
+        let waiting_critical = needs.iter().filter(|n| n.critical).count();
         let runs_active = store
             .list_runs(RunFilter { statuses: vec![RunStatus::Queued, RunStatus::Running], limit: Some(5000), ..Default::default() })
             .await?
@@ -64,7 +89,11 @@ impl Engine {
             .filter(|id| self.cached_health(&format!("automation:{id}")).is_some_and(|h| h.status == CheckStatus::Fail))
             .count();
         Ok(Overview {
-            inbox,
+            inbox: waiting_drafts + waiting_suggestions + needs.len(),
+            waiting_drafts,
+            waiting_suggestions,
+            waiting_needs: needs.len(),
+            waiting_critical,
             items_open: items.len(),
             items_required: items.iter().filter(|i| i.priority == Priority::Required).count(),
             items_mine: items.iter().filter(|i| i.owner == Owner::Me).count(),

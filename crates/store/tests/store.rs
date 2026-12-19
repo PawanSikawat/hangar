@@ -375,7 +375,10 @@ async fn a_hold_keeps_its_first_run_and_survives_trigger_updates() {
     assert_eq!((st.paused, st.tripped_by.as_deref()), (true, Some("r1")));
     s.release_trip("vote", Some("r2".into())).await.expect("hand on");
     assert_eq!(s.trigger_state("vote").await.expect("get").tripped_by.as_deref(), Some("r2"));
+    s.set_trigger_state("daily", Default::default()).await.expect("another, not held");
+    assert_eq!(s.held_automations().await.expect("held"), [("vote".to_string(), "r2".to_string())]);
     s.release_trip("vote", None).await.expect("release");
+    assert!(s.held_automations().await.expect("none").is_empty());
     let st = s.trigger_state("vote").await.expect("get");
     assert_eq!((st.paused, st.tripped_by), (true, None), "the owner's own pause is untouched");
 }

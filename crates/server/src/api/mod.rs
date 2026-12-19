@@ -21,6 +21,7 @@ pub fn routes() -> Router<Engine> {
         // system
         .route("/meta", get(system::meta))
         .route("/overview", get(system::overview))
+        .route("/needs", get(system::needs))
         .route("/events", get(system::events))
         .route("/health", get(system::health).post(system::recheck_health))
         .route("/audit", get(system::audit))

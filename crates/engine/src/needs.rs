@@ -1,0 +1,246 @@
+//! What waits on the owner besides drafts and suggestions (#28), built from
+//! what Hangar already records, cheaply enough to count on every event: the
+//! registry's problems, the cached health reports, two store queries. No
+//! check is run and no file is read here. A row's text is Hangar's own words;
+//! a problem's message and check labels are kept to one plain line, and a
+//! check's detail (which can be a program's output) is never shown.
+
+use hangar_core::enums::CheckStatus;
+use hangar_core::model::CheckResult;
+use hangar_core::needs::{self as core, Need, NeedKind};
+
+use crate::Engine;
+
+/// A channel as the page names it.
+fn channel_name(c: &str) -> &str {
+    match c {
+        "slack" => "Slack",
+        "teams" => "Microsoft Teams",
+        "telegram" => "Telegram",
+        "webhook" => "the webhook",
+        other => other,
+    }
+}
+
+fn labels(checks: &[&CheckResult]) -> String {
+    core::one_line(&checks.iter().map(|c| c.label.as_str()).collect::<Vec<_>>().join("; "), 200)
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+impl Engine {
+    /// Everything besides drafts and suggestions that waits on the owner,
+    /// critical first. A source that cannot be read is a row that says so.
+    pub async fn needs(&self) -> Vec<Need> {
+        let reg = self.registry();
+        let mut out = Vec::new();
+        let row = |kind,
+                   key: String,
+                   critical,
+                   automation: Option<String>,
+                   subject: Option<String>,
+                   title: String,
+                   detail: String,
+                   href: String| Need { kind, key, critical, automation, subject, title, detail, href, since: None };
+
+        let held = or_unreadable(&mut out, "holds", self.store().held_automations().await);
+        for (id, run) in held.into_iter().filter(|(id, _)| reg.automations.contains_key(id)) {
+            out.push(row(
+                NeedKind::Held,
+                format!("held:{id}"),
+                true,
+                Some(id.clone()),
+                Some(run.clone()),
+                format!("{id} is held: a run showed signs of prompt injection"),
+                "Nothing it triggers runs, and its auto drafts wait for you. Review the run; if it was not an attack, say so there.".into(),
+                format!("#/runs/{run}"),
+            ));
+        }
+
+        let fix_keys: Vec<String> = reg.problems.iter().map(hangar_core::deffix::problem_key).collect();
+        for ((p, key), url_key) in reg.problems.iter().zip(fix_keys.iter().cloned()).zip(core::problem_keys(&fix_keys)) {
+            let automation = (p.kind == Some("automation")).then(|| p.id.clone()).flatten();
+            out.push(row(
+                NeedKind::Problem,
+                url_key,
+                false,
+                automation,
+                Some(key),
+                format!("{} does not load", core::one_line(&p.file, 120)),
+                core::one_line(&p.message, 160),
+                "#/health".into(),
+            ));
+        }
+
+        for id in reg.automations.keys() {
+            let Some(report) = self.cached_health(&format!("automation:{id}")) else { continue };
+            // A definition problem has its own row.
+            let fails: Vec<&CheckResult> =
+                report.checks.iter().filter(|c| c.status == CheckStatus::Fail && c.category != "definition").collect();
+            if fails.is_empty() {
+                continue;
+            }
+            out.push(row(
+                NeedKind::Health,
+                format!("health:{id}"),
+                false,
+                Some(id.clone()),
+                Some(id.clone()),
+                format!(
+                    "{id}: {} {}",
+                    plural(fails.len(), "health check", "health checks"),
+                    if fails.len() == 1 { "fails" } else { "fail" }
+                ),
+                labels(&fails),
+                format!("#/automations/{id}"),
+            ));
+        }
+
+        if let Some(app) = self.cached_health("app") {
+            out.extend(app_needs(&app));
+        }
+
+        for (channel, st) in or_unreadable(&mut out, "alert channels", self.store().failing_channels().await) {
+            let got = match st.last_code {
+                Some(code) if code > 0 => format!("HTTP {code}"),
+                _ => "no answer".into(),
+            };
+            let mut n = row(
+                NeedKind::Channel,
+                format!("channel:{channel}"),
+                false,
+                None,
+                Some(channel.clone()),
+                format!("Alerts to {} are failing", channel_name(&channel)),
+                format!("The last send got {got}. Alerts to it wait; test it again once it is fixed."),
+                "#/alerts".into(),
+            );
+            n.since = st.failing_since;
+            out.push(n);
+        }
+
+        core::sort(&mut out);
+        out
+    }
+}
+
+/// The app report's rows: its failing checks but disk as one row, and the
+/// disk on its own when low (critical when runs wait).
+fn app_needs(app: &hangar_core::model::HealthReport) -> Vec<Need> {
+    let mut out = Vec::new();
+    let fails: Vec<&CheckResult> = app.checks.iter().filter(|c| c.status == CheckStatus::Fail && c.id != "disk").collect();
+    if !fails.is_empty() {
+        out.push(Need {
+            kind: NeedKind::Health,
+            key: "health:app".into(),
+            critical: false,
+            automation: None,
+            subject: Some("app".into()),
+            title: format!(
+                "Hangar: {} {}",
+                plural(fails.len(), "health check", "health checks"),
+                if fails.len() == 1 { "fails" } else { "fail" }
+            ),
+            detail: labels(&fails),
+            href: "#/health".into(),
+            since: None,
+        });
+    }
+    if let Some(disk) = app.checks.iter().find(|c| c.id == "disk" && matches!(c.status, CheckStatus::Warn | CheckStatus::Fail)) {
+        let full = disk.status == CheckStatus::Fail;
+        out.push(Need {
+            kind: NeedKind::Disk,
+            key: "disk".into(),
+            critical: full,
+            automation: None,
+            subject: None,
+            title: if full { "The disk is nearly full: runs wait".into() } else { "Free disk space is low".into() },
+            detail: core::one_line(&disk.detail, 120),
+            href: "#/health".into(),
+            since: None,
+        });
+    }
+    out
+}
+
+/// The rows of a read, or none and a row saying it could not be read.
+fn or_unreadable<T, E: std::fmt::Display>(out: &mut Vec<Need>, what: &str, r: std::result::Result<Vec<T>, E>) -> Vec<T> {
+    r.unwrap_or_else(|e| {
+        out.push(unreadable(what, &e.to_string()));
+        Vec::new()
+    })
+}
+
+/// A source that could not be read: said, never taken for "nothing to do".
+fn unreadable(what: &str, error: &str) -> Need {
+    Need {
+        kind: NeedKind::Health,
+        key: format!("health:unreadable-{}", what.replace(' ', "-")),
+        critical: false,
+        automation: None,
+        subject: Some("app".into()),
+        title: format!("Hangar could not read its {what}"),
+        detail: core::one_line(error, 160),
+        href: "#/health".into(),
+        since: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(id: &str, label: &str, status: CheckStatus) -> CheckResult {
+        CheckResult { id: id.into(), category: "app".into(), label: label.into(), status, detail: "12.0 GB free\n".into(), remedy: None }
+    }
+
+    #[test]
+    fn the_app_report_gives_its_failing_checks_once_and_disk_on_its_own() {
+        use hangar_core::model::HealthReport;
+        let calm = HealthReport::new(
+            "app",
+            vec![check("agent", "Default AI tool", CheckStatus::Pass), check("disk", "Free disk", CheckStatus::Pass)],
+        );
+        assert!(app_needs(&calm).is_empty());
+        let low = HealthReport::new(
+            "app",
+            vec![
+                check("agent", "Default AI tool", CheckStatus::Fail),
+                check("audit", "Audit log", CheckStatus::Fail),
+                check("disk", "Free disk", CheckStatus::Warn),
+            ],
+        );
+        let rows = app_needs(&low);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].key.as_str(), rows[0].title.as_str()), ("health:app", "Hangar: 2 health checks fail"));
+        assert_eq!(rows[0].detail, "Default AI tool; Audit log");
+        assert_eq!((rows[1].key.as_str(), rows[1].critical, rows[1].title.as_str()), ("disk", false, "Free disk space is low"));
+        assert_eq!(rows[1].detail, "12.0 GB free");
+        let full =
+            HealthReport::new("app", vec![check("audit", "Audit log", CheckStatus::Fail), check("disk", "Free disk", CheckStatus::Fail)]);
+        let rows = app_needs(&full);
+        assert_eq!(rows[0].title, "Hangar: 1 health check fails");
+        assert!(rows[1].critical);
+    }
+
+    #[test]
+    fn names_and_counts() {
+        assert_eq!(channel_name("teams"), "Microsoft Teams");
+        assert_eq!(channel_name("webhook"), "the webhook");
+        assert_eq!(channel_name("slack"), "Slack");
+        assert_eq!(channel_name("telegram"), "Telegram");
+        assert_eq!(channel_name("pager"), "pager");
+        assert_eq!(plural(1, "check", "checks"), "1 check");
+        assert_eq!(plural(2, "check", "checks"), "2 checks");
+        let mut out = Vec::new();
+        let rows: Vec<u8> = or_unreadable(&mut out, "alert channels", Err::<Vec<u8>, _>("database is locked\nretry"));
+        assert!(rows.is_empty());
+        let n = &out[0];
+        assert_eq!((n.key.as_str(), n.detail.as_str()), ("health:unreadable-alert-channels", "database is locked retry"));
+        assert_eq!(n.title, "Hangar could not read its alert channels");
+        assert_eq!(or_unreadable(&mut out, "holds", Ok::<_, String>(vec![1u8])), [1], "a read that works adds no row");
+        assert_eq!(out.len(), 1);
+    }
+}
