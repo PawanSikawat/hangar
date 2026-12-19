@@ -64,7 +64,7 @@ impl RunDir {
         for skill in &r.skills {
             if let Some(src) = skill.path.parent() {
                 let dst = skills.join(&skill.id);
-                copy_dir(src, &dst, secrets)?;
+                copy_dir(src, &dst, secrets, Links::Follow)?;
                 for e in std::fs::read_dir(&dst)?.flatten() {
                     let p = e.path();
                     if p.is_file() && p.extension().is_some_and(|x| x == "md") {
@@ -98,14 +98,28 @@ impl RunDir {
     }
 }
 
-/// Copy a directory tree (files and subdirectories; symlinks are followed,
-/// but a folder already being copied is skipped, so a symlink loop ends, and
-/// one whose real path is inside a secret path is skipped).
-pub(crate) fn copy_dir(src: &Path, dst: &Path, secrets: &[PathBuf]) -> std::io::Result<()> {
-    copy_tree(src, dst, &mut Vec::new(), secrets)
+/// How a copy treats a symlink it meets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Links {
+    /// Follow it (the owner's own skills): a folder already being copied is
+    /// skipped, so a loop ends, and one whose real path is inside a secret
+    /// path is skipped.
+    Follow,
+    /// Never follow it: recreate it as a link. For a tree an agent wrote (a
+    /// run's workspace, copied for a re-run), where following a link would
+    /// copy, with Hangar's own rights, files the run itself could not read
+    /// (#40 X2-F01).
+    Keep,
 }
 
-fn copy_tree(src: &Path, dst: &Path, open: &mut Vec<std::path::PathBuf>, secrets: &[PathBuf]) -> std::io::Result<()> {
+/// Copy a directory tree: folders, regular files and (as `links` says)
+/// symlinks. Pipes, sockets and devices are skipped: opening one can block
+/// the copy for good (#40 X2-F06).
+pub(crate) fn copy_dir(src: &Path, dst: &Path, secrets: &[PathBuf], links: Links) -> std::io::Result<()> {
+    copy_tree(src, dst, &mut Vec::new(), secrets, links)
+}
+
+fn copy_tree(src: &Path, dst: &Path, open: &mut Vec<std::path::PathBuf>, secrets: &[PathBuf], links: Links) -> std::io::Result<()> {
     let real = std::fs::canonicalize(src)?;
     if open.contains(&real) {
         return Ok(());
@@ -115,15 +129,22 @@ fn copy_tree(src: &Path, dst: &Path, open: &mut Vec<std::path::PathBuf>, secrets
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let to = dst.join(entry.file_name());
-        if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            if links == Links::Keep {
+                std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, &to)?;
+                continue;
+            }
             let target = std::fs::canonicalize(entry.path()).unwrap_or_else(|_| entry.path());
             if secrets.iter().any(|s| hangar_core::paths::within(&target, s)) {
                 continue;
             }
         }
-        if entry.path().is_dir() {
-            copy_tree(&entry.path(), &to, open, secrets)?;
-        } else {
+        // What the entry is, through a followed link.
+        let Ok(meta) = std::fs::metadata(entry.path()) else { continue };
+        if meta.is_dir() {
+            copy_tree(&entry.path(), &to, open, secrets, links)?;
+        } else if meta.is_file() {
             std::fs::copy(entry.path(), to)?;
         }
     }
@@ -203,5 +224,34 @@ mod tests {
         fs::write(&p, "a\nb\nc\n").expect("write");
         assert_eq!(read_transcript(&p, 1, 1).expect("reads"), (vec!["b".to_string()], 2));
         assert_eq!(read_transcript(&p, 3, 10).expect("reads"), (vec![], 3));
+    }
+
+    /// #40 X2-F01, X2-F06: a run's workspace is copied for a re-run without
+    /// following its links (Hangar would read, with its own rights, what the
+    /// run could not), and a pipe never blocks the copy.
+    #[test]
+    fn a_runs_workspace_is_copied_without_following_links_or_opening_pipes() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let (ws, outside, dst) = (d.path().join("ws"), d.path().join("outside"), d.path().join("copy"));
+        std::fs::create_dir_all(ws.join("sub")).expect("mkdir");
+        std::fs::create_dir_all(outside.join("dir")).expect("mkdir");
+        std::fs::write(outside.join("secret.txt"), "not the run's").expect("w");
+        std::fs::write(outside.join("dir/inner.txt"), "not the run's").expect("w");
+        std::fs::write(ws.join("sub/notes.md"), "the run's").expect("w");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("file-link")).expect("link");
+        std::os::unix::fs::symlink(outside.join("dir"), ws.join("dir-link")).expect("link");
+        assert!(std::process::Command::new("mkfifo").arg(ws.join("pipe")).status().expect("mkfifo").success());
+        copy_dir(&ws, &dst, &[], Links::Keep).expect("copies");
+        assert_eq!(std::fs::read_to_string(dst.join("sub/notes.md")).expect("r"), "the run's");
+        for link in ["file-link", "dir-link"] {
+            let m = std::fs::symlink_metadata(dst.join(link)).expect("there");
+            assert!(m.file_type().is_symlink(), "{link} stays a link: nothing behind it was copied");
+        }
+        assert!(!dst.join("pipe").exists(), "a pipe is skipped, not opened");
+        // The owner's own skills still follow their links.
+        let skills = d.path().join("skills-copy");
+        copy_dir(&ws, &skills, &[], Links::Follow).expect("copies");
+        assert_eq!(std::fs::read_to_string(skills.join("file-link")).expect("r"), "not the run's");
+        assert!(!std::fs::symlink_metadata(skills.join("dir-link")).expect("there").file_type().is_symlink());
     }
 }

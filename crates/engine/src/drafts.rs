@@ -44,15 +44,39 @@ pub(crate) fn same_message(d: &Draft) -> Option<(String, String, String)> {
 /// What `d` breaks of its action's contract: empty when the action has none,
 /// is unknown, or the draft passes.
 pub(crate) fn contract_violations(reg: &hangar_core::Registry, d: &Draft) -> Vec<String> {
-    let Some(c) = reg.actions.get(&d.action).and_then(|a| a.contract.as_ref()) else { return vec![] };
+    let mut out = hidden_text(d);
+    let Some(c) = reg.actions.get(&d.action).and_then(|a| a.contract.as_ref()) else { return out };
     let named: Vec<String> = d.delivery.iter().flat_map(|x| x.to.iter().chain(&x.cc)).cloned().collect();
-    c.violations(&hangar_core::contract::DraftText {
+    out.extend(c.violations(&hangar_core::contract::DraftText {
         automation: &d.automation_id,
         target: d.target.as_deref(),
         subject: d.subject.as_deref(),
         body: &d.body,
         recipients: &named,
-    })
+    }));
+    out
+}
+
+/// What a draft says that the owner cannot see: an invisible or reordering
+/// character (zero-width, bidi, Unicode tags, controls but newline and tab,
+/// line and paragraph separators) in its target, subject, body or
+/// recipients. Such a draft is refused for any action, contract or not: the
+/// Inbox would show one text and the action send another, and an address
+/// split by one slips past a contract's `to` (#40 X2-F02).
+pub(crate) fn hidden_text(d: &Draft) -> Vec<String> {
+    let hidden = |c: char| hangar_core::kindex::hidden_char(c) || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}');
+    let mut fields: Vec<(&str, &str)> = vec![("the body", d.body.as_str())];
+    fields.extend(d.target.as_deref().map(|t| ("the target", t)));
+    fields.extend(d.subject.as_deref().map(|t| ("the subject", t)));
+    if let Some(x) = &d.delivery {
+        fields.extend(x.to.iter().chain(&x.cc).map(|a| ("a recipient", a.as_str())));
+    }
+    fields
+        .into_iter()
+        .filter_map(|(what, text)| {
+            text.chars().find(|c| hidden(*c)).map(|c| format!("{what} has a hidden or reordering character (U+{:04X})", c as u32))
+        })
+        .collect()
 }
 
 /// What to do about an outward action that failed.
@@ -60,7 +84,8 @@ const FAILED_HOW: &str = "Carry it out by hand (the approved text is in the deta
 
 /// The outcome recorded for a draft its contract refused.
 pub(crate) fn contract_outcome(broken: &[String]) -> String {
-    format!("Refused by the action's contract: {}. Nothing was sent.", broken.join("; "))
+    let by = if broken.iter().all(|b| b.contains("hidden or reordering character")) { "Hangar" } else { "the action's contract" };
+    format!("Refused by {by}: {}. Nothing was sent.", broken.join("; "))
 }
 
 /// Whether an outcome is a refusal by Hangar (a contract, or where it goes):

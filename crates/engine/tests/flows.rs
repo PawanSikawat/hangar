@@ -825,6 +825,56 @@ async fn a_tripped_run_sends_nothing_even_if_its_hold_cannot_be_written() {
     assert!(!std::path::Path::new("/tmp/never-hangar-run-f10").exists(), "nothing was carried out");
 }
 
+/// #40 X2-F02: a draft whose target, subject or body holds a character the
+/// owner cannot see (bidi, zero-width, Unicode tags) is refused, whatever the
+/// action; so is an owner's edit that adds one.
+#[tokio::test]
+async fn a_draft_with_hidden_characters_is_refused() {
+    let h = harness(|_| {});
+    let cases = [
+        ("target", json!({ "action": "reply", "target": "https://lists/t\u{202e}gro.live", "body": "+1" }), "the target", "U+202E"),
+        (
+            "subject",
+            json!({ "action": "reply", "target": "https://lists/t1", "subject": "Re\u{200b}: vote", "body": "+1" }),
+            "the subject",
+            "U+200B",
+        ),
+        ("body", json!({ "action": "reply", "target": "https://lists/t1", "body": "+1\u{e0041}\u{e0042}" }), "the body", "U+E0041"),
+    ];
+    for (name, draft, field, code) in cases {
+        h.exec.push_json(json!({ "summary": "s", "drafts": [draft] }));
+        let run = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs(name))).await.expect("starts").id).await;
+        let d = h
+            .engine
+            .store()
+            .list_drafts(DraftFilter::default())
+            .await
+            .expect("drafts")
+            .into_iter()
+            .find(|d| d.run_id == run.id)
+            .expect("draft");
+        assert_ne!(d.status, DraftStatus::Pending, "{name}: never offered for approval");
+        let o = d.outcome.unwrap_or_default();
+        assert!(o.starts_with("Refused by Hangar") && o.contains(field) && o.contains(code), "{name}: {o}");
+    }
+    // A clean draft waits; an edit that adds a hidden character is refused.
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "target": "https://lists/t1", "body": "+1" }] }));
+    let run = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("clean"))).await.expect("starts").id).await;
+    let d = h
+        .engine
+        .store()
+        .list_drafts(DraftFilter::default())
+        .await
+        .expect("drafts")
+        .into_iter()
+        .find(|d| d.run_id == run.id)
+        .expect("draft");
+    assert_eq!(d.status, DraftStatus::Pending);
+    let edit = hangar_engine::drafts::DraftEdit { body: Some("+1\u{2066}hidden\u{2069}".into()), ..Default::default() };
+    assert!(h.engine.approve_draft(&d.id, edit).await.is_err(), "the owner's edit is checked the same way");
+    assert_eq!(h.engine.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending, "still waiting, nothing sent");
+}
+
 /// #40 OUT-F02: a draft left `approved` by a stop mid-delivery is found at
 /// startup and failed loudly, never left there nor sent again blindly.
 #[tokio::test]

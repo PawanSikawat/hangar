@@ -518,7 +518,7 @@ impl Engine {
             let earlier = self.inner.layout.run_dir(&prev.id).join(crate::workspace::WORKSPACE_DIR);
             // Never from a run that tripped: a planted file would carry over.
             if earlier.exists() && !self.tripped(&prev.id).await {
-                crate::workspace::copy_dir(&earlier, &workdir.join("previous"), &secrets)
+                crate::workspace::copy_dir(&earlier, &workdir.join("previous"), &secrets, crate::workspace::Links::Keep)
                     .map_err(|e| ExecError::Spawn(format!("cannot copy the earlier run's workspace: {e}")))?;
             }
         }

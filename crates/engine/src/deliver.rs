@@ -409,10 +409,16 @@ impl Engine {
         };
         let path = dir.join("transcript.jsonl");
         let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
+        // Whether any line was lost (the file could not be opened or written,
+        // a full disk): then "never called" cannot be told from the record,
+        // and it is never reported as "nothing was sent" (#40 X1-F01).
+        let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(file.is_none()));
+        let lost_in_sink = lost.clone();
         let sink: crate::executor::LineSink = Box::new(move |line: &str| {
-            if let Some(f) = file.as_mut() {
-                use std::io::Write as _;
-                let _ = writeln!(f, "{line}");
+            use std::io::Write as _;
+            let wrote = file.as_mut().is_some_and(|f| writeln!(f, "{line}").and_then(|()| f.flush()).is_ok());
+            if !wrote {
+                lost_in_sink.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         });
         let out = self
@@ -431,7 +437,15 @@ impl Engine {
         let reference = said.get("reference").and_then(Value::as_str).filter(|r| !r.is_empty()).map(String::from).or(output);
         let refused = crate::approver::read_log(&approvals).into_iter().find(|l| !l.allowed && l.tool_name == tool).and_then(|l| l.reason);
         let outcome = classify(
-            Seen { calls, answered, error, hangar_refused: refused, run_error: out.err().map(|e| e.to_string()), reference },
+            Seen {
+                calls,
+                answered,
+                error,
+                hangar_refused: refused,
+                run_error: out.err().map(|e| e.to_string()),
+                reference,
+                transcript_lost: lost.load(std::sync::atomic::Ordering::SeqCst),
+            },
             tool,
             &connector,
             mode,
@@ -456,15 +470,25 @@ struct Seen {
     hangar_refused: Option<String>,
     /// Why the run itself failed, if it did.
     run_error: Option<String>,
+    /// Some of the delivery's record could not be written: how many calls
+    /// were made is unknown.
+    transcript_lost: bool,
     /// What the tool (or the agent) said it created.
     reference: Option<String>,
 }
 
 /// What the transcript says happened.
 fn classify(seen: Seen, tool: &str, connector: &str, mode: Deliver) -> std::result::Result<String, Failure> {
-    let Seen { calls, answered, error, hangar_refused, run_error, reference } = seen;
+    let Seen { calls, answered, error, hangar_refused, run_error, reference, transcript_lost } = seen;
     let done = if mode == Deliver::Send { format!("Sent through {connector}") } else { format!("Draft created in {connector}") };
     match (calls, error) {
+        // No call on record, but the record is incomplete: it may have gone out.
+        (0, _) if transcript_lost => Err(Failure {
+            message: format!(
+                "Hangar could not record the delivery's calls, so whether {tool} was called is unknown; check {connector} to see whether it went out before doing anything else."
+            ),
+            nothing_sent: false,
+        }),
         (0, _) => Err(Failure::nothing_sent(match run_error {
             Some(e) => format!("{connector} was not reached: {e}. Nothing was sent."),
             None => format!("{connector} was not reached: the delivery never called {tool}. Nothing was sent."),
@@ -565,6 +589,17 @@ mod tests {
         let gmail = json!({ "htmlBody": "<div dir=\"auto\">+1, see <a href=\"https://www.google.com/url?q=https://github.com/example/lumen/issues/4712&amp;sa=E\">https://github.com/example/lumen/issues/4712</a><br><br>Thanks Rahul&#39;s team</div>",
             "plaintextBody": "+1, see [https://github.com/example/lumen/issues/4712](https://www.google.com/url?q=...)" });
         assert!(compare(approved, &read_back_text(&gmail.to_string())).is_empty(), "{}", read_back_text(&gmail.to_string()));
+    }
+
+    /// #40 X1-F01: with part of the record lost (a full disk), no call on
+    /// record is never "nothing was sent": it may have gone out.
+    #[test]
+    fn a_lost_record_is_never_taken_for_nothing_sent() {
+        let lost = classify(Seen { calls: 0, transcript_lost: true, ..Seen::default() }, "mcp__g__reply", "Gmail", Deliver::Send)
+            .expect_err("not a success");
+        assert!(!lost.nothing_sent && lost.message.contains("whether mcp__g__reply was called is unknown"), "{lost:?}");
+        let clean = classify(Seen::default(), "mcp__g__reply", "Gmail", Deliver::Send).expect_err("not a success");
+        assert!(clean.nothing_sent, "a complete record with no call is still nothing sent");
     }
 
     #[test]
