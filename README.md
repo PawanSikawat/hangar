@@ -125,7 +125,7 @@ HANGAR_HOME=/path/to/home hangar serve  # use another home
 | Inbox | Everything waiting on you: held automations, broken definitions, failing checks or alert channels, low disk (each with its fix), then suggestions and drafts. Edit a draft, then `a` approve or `r` reject |
 | Action items | Tabs for mine / Claude / waiting / all open / resolved. `d` done, `s` next status, `1` `2` `3` priority, `x` drop (with a reason), `b` blocked, `t` re-triage, `e` edit, `o` open the source |
 | Runs | Every run with its summary, findings, items, drafts, prompt and live transcript; retry or cancel |
-| Automations | Everything one automation links and may do, why it does or does not run, its health, runs and active cases; `r` run, `h` check health |
+| Automations | Everything one automation links and may do, why it does or does not run, its health, runs and active cases; `r` run, `h` check health. **New…** drafts one from a sentence: Hangar writes the file with safe defaults and saves it paused |
 | Library | Tabs for Skills, Knowledge, Guidelines (who uses what; refresh knowledge), Actions (each automation's policy per action) and Connectors (what each access level grants) |
 | Health | Every check, with its fix |
 | Audit log | Every run, decision and change |

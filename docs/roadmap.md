@@ -418,7 +418,7 @@ Asked for by the owner (2026-12-19): five features that make Hangar simpler, not
 - **Why didn't it run? (#29, done):** one line on every automation, from Hangar's own records only.
 - **One Library page (#30, done):** Skills, Knowledge, Guidelines, Actions and Connectors behind one sidebar entry, with a tab strip under the top bar; each page keeps its route, so old links still work.
 - **Alerts in a daily digest (#31, done):** per channel, now or one summary a day; critical kinds always at once.
-- **Describe it (#32):** a new automation from one sentence, drafted with the safest defaults that Hangar enforces after the model, previewed, saved paused.
+- **Describe it (#32, done):** a new automation from one sentence, drafted with the safest defaults that Hangar enforces after the model, previewed, saved paused.
 
 ## Five splits
 

@@ -50,6 +50,8 @@ At 1100 px and below, the sidebar becomes icons and a split page shows one pane 
 
 Each one's detail says what happened and has the one button that deals with it (Open the run, Fix…, Check again, Test again, Open Health). It leaves when its cause does, and cannot be dismissed. Below them come the proposals, suggestions and drafts. The sidebar's Inbox count, the Overview's "Waiting on you" tile and the list count the same things (`Overview.inbox`).
 
+**New… on Automations** (#32): a sentence, then the file Hangar would write, the actions to tick (none by default, each with or without a contract), what was left out, and Save, which opens the new automation paused.
+
 **Why it does (not) run** (`ui/why.js`, #29): one line under every automation's title, built only from Hangar's own records (`GET /automations/:id/why`):
 - the first reason it will not fire on its own, in the scheduler's order, or that Run is refused (held, a budget, the disk), with its button (Resume, Resume all, Check again, Poll now) or link;
 - otherwise when it runs next, and whether that run will be blocked by failing checks (as of the last check);

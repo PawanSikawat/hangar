@@ -625,6 +625,24 @@ await step("automations-why-blocked", async () => {
   await expect(() => b.eval("document.getElementById('why-line')?.textContent.includes('but it will be blocked before it starts')"), "it fires, but its run will be blocked");
   await shoot("automations-why-blocked");
 });
+// Describe it (#32): a sentence, the file Hangar would write, saved paused.
+await step("automations-describe", async () => {
+  await go("#/automations");
+  await b.click("[data-describe]");
+  await b.until("document.querySelector('.dialog textarea[name=sentence]')");
+  await b.type("Every Monday at 9, summarise my open pull requests and post a team note.", ".dialog textarea[name=sentence]");
+  await shoot("automations-describe");
+  await b.click('.dialog [data-act="yes"]');
+  await b.until("document.querySelector('.dialog')?.textContent.includes('weekly-pr-digest')", 15000);
+  await expect(() => b.eval("(() => { const t = document.querySelector('.dialog').textContent; return t.includes('default: never') && t.includes('github: read') && t.includes('Host api.example.org') && t.includes('notion-page') && t.includes('github at write'); })()"), "the file with Hangar's defaults, and what it left out");
+  await b.click('.dialog input[name="act-team-note"]');
+  await shoot("automations-describe-preview");
+  await b.click('.dialog [data-act="yes"]');
+  await b.until("location.hash.startsWith('#/automations/weekly-pr-digest') && document.getElementById('why-line')?.textContent.includes('You paused it')", 10000);
+  await shoot("automations-described");
+  rmSync(join(home, "automations/weekly-pr-digest"), { recursive: true });
+  await api("POST", "/reload");
+});
 await step("automations-lifecycle", async () => {
   await go("#/automations/pr-review");
   await expect(() => b.eval("document.body.textContent.includes('a pull-request review thread on dev@')"), "the lifecycle card");

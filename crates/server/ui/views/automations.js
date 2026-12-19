@@ -4,7 +4,7 @@
 import { api, post } from "../api.js";
 import {
   html, raw, v, row, dhead, head, card, btn, input, empty, alert, skelRows, skelDetail, tbl, pill, tag, lnk, label, meta, chip,
-  checkRing, checkPill, runPill, field, checkRows, failingChecks, ticks, select, code, grid, kv, diff,
+  checkRing, checkPill, runPill, field, checkRows, failingChecks, ticks, select, code, grid, kv, diff, check,
 } from "../components.js";
 import { descLine } from "../describe.js";
 import { applyGrant } from "../grants.js";
@@ -408,13 +408,48 @@ async function runEvals(a, ev) {
   } catch (e) { toast(e.message, "bad"); }
 }
 
+// Describe it (#32): a sentence in; the default AI tool drafts it, Hangar
+// writes the file with its own defaults and shows it; the owner ticks the
+// actions it may draft for; Save makes it paused.
+async function describeFlow(sentence = "") {
+  const r = await dialog("New automation", html`<div class="stack">
+    ${field("Describe the job", html`<textarea class="area sans" rows="4" name="sentence" maxlength="1000" placeholder="Every Monday at 9, summarise my open pull requests and post a team note.">${sentence}</textarea>`, { help: "Hangar asks your default AI tool (Claude Code) to draft it, with no tools, for at most $0.10. Nothing is written until you save." })}
+    ${alert("Hangar decides what it may do, not the AI tool.", "Every draft starts with nothing sent without your approval, read-only connectors, no programs, hosts or write access, at most 15 minutes and $5 a month, and paused. Anything more it asks for is listed for you to add yourself.", "info")}
+  </div>`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Draft it", { kind: "primary", icon: "sparkle", data: { act: "yes" } })}`, { icon: "plus", wide: true });
+  if (!r || r.act !== "yes") return;
+  const said = (r.values.sentence || "").trim();
+  let d;
+  try {
+    toast("Drafting…", "info");
+    d = await post("/automations/describe", { sentence: said });
+  } catch (e) { toast(`Not drafted: ${e.message}`, "bad"); return; }
+  const cost = d.cost_usd != null ? ` for $${d.cost_usd.toFixed(2)}` : "";
+  const p = await dialog(`New automation: ${d.id}`, html`<div class="stack">
+    <div class="muted">Drafted by ${d.tool}${cost} from your sentence. This is the file Hangar will write:</div>
+    ${code(d.text, { copy: false })}
+    ${d.actions.length ? html`<div><b>Actions it may draft for</b> <span class="muted">· each waits for your approval; none unless you tick it</span></div>
+      ${d.actions.map((a) => check(html`<span class="mono">${a.id}</span> · ${a.name} ${a.has_contract ? html`<span class="muted">· with a contract</span>` : html`<span class="warn">· no contract</span>`}`, false, { name: `act-${a.id}` }))}` : ""}
+    ${d.dropped.length ? alert("Hangar left these out; add them yourself if you want them:", html`<ul class="tight">${d.dropped.map((x) => html`<li>${x}</li>`)}</ul>`, "warn") : ""}
+    ${d.problem ? alert("This draft cannot be saved.", d.problem, "bad") : html`<div class="muted">It loads. It is saved <b>paused</b>: its first run is yours.</div>`}
+  </div>`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Draft again", { icon: "refresh", data: { act: "again" } })}${d.problem ? "" : btn("Save", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "plus", wide: true });
+  if (!p || p.act === "no") return;
+  if (p.act === "again") { describeFlow(said); return; }
+  const actions = d.actions.filter((a) => p.values[`act-${a.id}`] === true).map((a) => a.id);
+  try {
+    const { id } = await post("/automations/describe/save", { draft_id: d.draft_id, actions });
+    toast(`Saved ${id}, paused · automations/${id}/automation.yaml`, "ok");
+    location.hash = `#/automations/${id}`;
+  } catch (e) { toast(`Not saved: ${e.message}`, "bad"); }
+}
+
 export async function renderAutomations(host, params) {
   const { list, detail, select: selectPane } = layout(host, "split");
   let p = params;
   let autos = [];
 
-  list.innerHTML = v(html`<div class="list-top"></div><div class="rows"></div><div class="keys"><span><kbd>j</kbd><kbd>k</kbd>move</span><span><kbd>r</kbd>run</span><span><kbd>h</kbd>check health</span><span><kbd>#</kbd>tag</span></div>`);
+  list.innerHTML = v(html`<div class="list-head">${btn("New…", { icon: "plus", cls: "sm", data: { describe: "1" } })}</div><div class="list-top"></div><div class="rows"></div><div class="keys"><span><kbd>j</kbd><kbd>k</kbd>move</span><span><kbd>r</kbd>run</span><span><kbd>h</kbd>check health</span><span><kbd>#</kbd>tag</span></div>`);
   const topEl = list.querySelector(".list-top");
+  list.querySelector("[data-describe]").onclick = () => describeFlow();
   const rowsEl = list.querySelector(".rows");
   let tagEditor = null;
 

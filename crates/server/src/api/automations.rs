@@ -117,6 +117,31 @@ pub async fn grant(State(e): State<Engine>, Path(id): Path<String>, Json(b): Jso
     Ok(Json(json!({ "diff": diff, "file": file, "applied": !b.dry_run })))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DescribeBody {
+    sentence: String,
+}
+
+/// Describe it (#32): a draft from a sentence. Nothing is written.
+pub async fn describe(State(e): State<Engine>, Json(b): Json<DescribeBody>) -> ApiResult<hangar_engine::compose::DescribeView> {
+    Ok(Json(e.describe_automation(&b.sentence).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveDescribedBody {
+    draft_id: String,
+    #[serde(default)]
+    actions: Vec<String>,
+}
+
+/// Save a draft paused, with the actions the owner ticked. Returns its id.
+pub async fn save_described(State(e): State<Engine>, Json(b): Json<SaveDescribedBody>) -> ApiResult<Value> {
+    let id = e.save_described(&b.draft_id, b.actions).await?;
+    Ok(Json(json!({ "id": id })))
+}
+
 /// Why it does (not) run now, and when it runs next (#29).
 pub async fn why(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::why::WhyView> {
     Ok(Json(e.why(&id).await?))

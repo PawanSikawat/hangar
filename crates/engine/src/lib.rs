@@ -26,6 +26,7 @@ pub mod bus;
 pub mod cap_tune;
 pub mod cases;
 pub mod catalog;
+pub mod compose;
 pub mod contract_tune;
 pub mod definitions;
 pub mod deliver;

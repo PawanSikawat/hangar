@@ -35,6 +35,8 @@ pub(crate) struct Inner {
     pub fast_alerts: bool,
     /// Held while a delivery is counted against the hour's cap and recorded.
     pub alert_gate: tokio::sync::Mutex<()>,
+    /// Drafts from Describe it (#32), kept for Save.
+    pub described: Mutex<Vec<crate::compose::KeptDraft>>,
     /// A pass of daily summaries (#31) is going: `tick` starts at most one.
     pub digesting: std::sync::atomic::AtomicBool,
     /// Cancellation for runs that are queued or executing.
@@ -228,6 +230,7 @@ impl EngineBuilder {
                 fast_alerts,
                 alert_gate: tokio::sync::Mutex::new(()),
                 digesting: std::sync::atomic::AtomicBool::new(false),
+                described: Mutex::new(Vec::new()),
                 active: Mutex::new(HashMap::new()),
                 slots,
                 health: RwLock::new(BTreeMap::new()),

@@ -82,7 +82,7 @@ pub const INTERPRETERS: &[&str] = &[
 pub const METHOD_CLIENTS: &[&str] = &["gh api", "curl", "wget", "http", "xh"];
 
 /// The generic clients a connector rule lets through, if any.
-fn method_client(rule: &str) -> Option<&'static str> {
+pub(crate) fn method_client(rule: &str) -> Option<&'static str> {
     let cmd = rule.strip_prefix("Bash(")?.trim_start();
     METHOD_CLIENTS.iter().copied().find(|c| cmd == *c || cmd.strip_prefix(c).is_some_and(|r| r.starts_with([' ', ':', '*'])))
 }

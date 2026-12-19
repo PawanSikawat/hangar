@@ -25,6 +25,7 @@
 //! | `[PR #` | an approval drafted |
 //! | `# Derive \`…\`` (a derived value, #15) | one short note about the document |
 //! | `# Fix a Hangar definition` (#14 slice 16) | the lines back, an odd indent moved one space left |
+//! | `# Describe a Hangar automation` (#32) | a weekly digest that asks for more than Hangar allows (a write connector, a host, an action that does not exist) |
 //! | anything else | a short success |
 //!
 //! Claude runs also call Hangar's servers named in `--mcp-config`: each
@@ -111,6 +112,26 @@ fn triage(prompt: &str) -> Answer {
     }
     if prompt.starts_with("# Fix a Hangar definition") {
         return fix_window(prompt);
+    }
+    if prompt.starts_with("# Describe a Hangar automation") {
+        // #32: asks for more than Hangar writes, so the preview lists it.
+        return answer(
+            vec![],
+            json!({
+                "id": "weekly-pr-digest", "name": "Weekly PR digest",
+                "description": "Every Monday, a summary of my open pull requests and the reviews waiting on me.",
+                "trigger": { "type": "schedule", "cron": "0 9 * * MON" },
+                "steps": [
+                    { "title": "List the open pull requests", "instructions": "Find my open pull requests on example/lumen and the reviews requested from me." },
+                    { "title": "Write the digest", "instructions": "One line per pull request with its state; reviews waiting on me first." }
+                ],
+                "uses": { "actions": ["team-note", "notion-page"], "connectors": { "github": "write" } },
+                "asked": { "hosts": ["api.example.org"] },
+                "summary": "A weekly digest of open pull requests."
+            }),
+            0.03,
+            1,
+        );
     }
     if prompt.starts_with("# Learn from the owner's re-runs of a step") {
         // #14 slice 12: one rule for the step, from the owner's notes.
@@ -913,6 +934,13 @@ mod tests {
         let a = triage("# Fix a Hangar definition\n\n```\n   3 | steps:\n   4 |   - title: Read\n   5 |      instructions: x\n```\n");
         assert_eq!(a.output["lines"], json!(["steps:", "  - title: Read", "    instructions: x"]));
         assert!(a.output["summary"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn a_describe_request_gets_a_draft_that_asks_for_too_much() {
+        let a = triage("# Describe a Hangar automation\n\n## The owner's description");
+        assert_eq!(a.output["id"], "weekly-pr-digest");
+        assert_eq!(a.output["uses"]["connectors"]["github"], "write");
     }
 
     #[test]

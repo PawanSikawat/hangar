@@ -44,6 +44,8 @@ pub fn routes() -> Router<Engine> {
         .route("/agents/{id}", put(agents::set_defaults))
         .route("/agents/{id}/verify", post(agents::verify))
         .route("/automations", get(automations::list))
+        .route("/automations/describe", post(automations::describe))
+        .route("/automations/describe/save", post(automations::save_described))
         .route("/automations/{id}", get(automations::detail))
         .route("/automations/{id}/runs", post(automations::start))
         .route("/automations/{id}/health", post(automations::health))

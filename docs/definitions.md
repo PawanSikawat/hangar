@@ -1090,6 +1090,22 @@ Every automation, skill, guideline and knowledge pack has a `description` that s
 
 Automations, skills, guidelines and knowledge packs take `tags`, a list of words made of letters, digits, `-`, `_`, `.` or `/` (Hangar lowercases them and drops a leading `#`). Every Build page can be filtered by tag, and "Go to…" finds `#tag`. Tags can be edited in the app: it rewrites only the `tags:` line of the file (adding front matter to a Markdown file that has none), and the rest of the file, including its comments, stays as it was.
 
+## A new automation from a sentence
+
+On the Automations page, **New…** takes a sentence describing the job ("every Monday at 9, summarise my open pull requests and post a team note"). It needs Claude Code as the default AI tool.
+
+Claude Code is asked, with no tools and for at most $0.10, to draft it. It answers a fixed shape (name, trigger, steps, what it would use), and **Hangar writes the file itself**, with its own defaults whatever the answer said:
+- `permissions: { default: never }`, with only the actions you tick, at `approve`;
+- connectors at `read`, and only ones that are read-only;
+- no programs, hosts, folders, secrets, event source or executor;
+- `timeout_secs: 900` and `budget: { monthly_usd: 5 }`;
+- `lifecycle: single`;
+- a schedule at most hourly, with `catch_up: skip`.
+
+Anything more it asked for is listed for you to add yourself.
+
+The preview shows the exact file. **Save** writes `automations/<id>/automation.yaml` in a new folder, and the automation starts **paused**, so its first run is yours. A draft is kept 30 minutes, used once, and refused if the home changed since you saw it.
+
 ## Why it does (not) run
 
 Every automation's page says in one line why it does not run now (paused, held, a budget reached, the disk, its definition), or when it runs next and whether that run will be blocked by a failing health check, and what happened to its last run and, for an event source, its last event. Pausing and `enabled: false` stop it firing on its own; Run still works. A hold, a budget reached or a full disk refuse Run too.

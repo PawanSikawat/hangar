@@ -19,6 +19,7 @@ pub mod answers;
 pub mod cap_tune;
 pub mod closure;
 pub mod compat;
+pub mod compose;
 pub mod contract;
 pub mod contract_tune;
 pub mod deffix;

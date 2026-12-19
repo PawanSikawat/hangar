@@ -114,6 +114,20 @@ Sets live in `eval_sets`, where a unique index allows one `running` set per auto
 
 Fix… (#14 slice 16, `engine/src/fix.rs`) repairs a definition that does not load. Hangar's own fixes are pure (`core::yaml_fix`). A model's fix sees only a window of lines (`core::deffix::window`) and answers replacements that Hangar splices in. `core::deffix::syntax_problem` re-checks a text as its file's real type. `apply_fix` writes under the edits lock and puts the old text back unless the clicked problem is gone and nothing that loaded before stops loading.
 
+## Describe it (#32)
+
+`hangar_core::compose` turns the AI tool's typed answer (`Answer`) into the YAML Hangar writes. It applies the defaults after the model and lists what it left out. `verify` reads the text back and refuses anything wider (the drift guard).
+
+`Engine::describe_automation`:
+- asks Claude Code only, with no tools, capped, metered as Analyse;
+- keeps the answer (8, 30 minutes).
+
+`save_described`:
+- composes again against the home as it is now, and refuses a change since the preview;
+- pauses the id in the store before the file exists;
+- writes with `create_dir` and `create_new`, and reloads;
+- undoes only what it made if anything stops loading.
+
 ## Daily alert summaries (#31)
 
 A channel's `when` (`now`, or `{daily: "HH:MM"}`) and `macos_when` live in `state/alerts.json`. An alert a daily channel takes (not critical) is saved as a `digest` delivery, carrying its automation. `Engine::send_digests_at(now)` runs from the start of `tick`, at most one pass at a time.

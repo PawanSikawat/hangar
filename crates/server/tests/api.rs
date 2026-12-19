@@ -244,6 +244,30 @@ async fn the_library_tabs_count_what_each_page_lists() {
 }
 
 #[tokio::test]
+async fn describe_it_drafts_and_saves_a_paused_automation() {
+    let a = app();
+    let (s, _) = a.send("POST", "/api/automations/describe", Some(json!({ "sentence": "" }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    a.exec.push_json(json!({
+        "id": "weekly-notes", "name": "Weekly notes", "description": "A weekly note.",
+        "trigger": { "type": "manual" }, "steps": [{ "title": "Write it", "instructions": "One paragraph." }],
+        "uses": { "actions": ["reply"] }, "asked": {}, "summary": "Notes."
+    }));
+    let (s, v) = a.send("POST", "/api/automations/describe", Some(json!({ "sentence": "Write a weekly note." }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!((v["id"].as_str(), v["tool"].as_str()), (Some("weekly-notes"), Some("Claude Code")));
+    assert!(v["text"].as_str().is_some_and(|t| t.contains("default: never")), "{v}");
+    assert_eq!(v["actions"][0]["id"], "reply");
+    let (s, saved) =
+        a.send("POST", "/api/automations/describe/save", Some(json!({ "draft_id": v["draft_id"], "actions": ["reply"] }))).await;
+    assert_eq!(s, StatusCode::OK, "{saved}");
+    let d = a.get("/api/automations/weekly-notes").await;
+    assert_eq!(d["state"]["paused"], true, "{d}");
+    let (s, _) = a.send("POST", "/api/automations/describe/save", Some(json!({ "draft_id": v["draft_id"] }))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "used once");
+}
+
+#[tokio::test]
 async fn items_are_created_filtered_edited_in_bulk_and_deleted() {
     let a = app();
     let (s, first) = a.send("POST", "/api/items", Some(json!({ "title": "Book travel", "priority": "optional", "tags": ["Trip"] }))).await;
