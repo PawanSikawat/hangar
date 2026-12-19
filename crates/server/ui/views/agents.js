@@ -53,6 +53,7 @@ function agentCard(a) {
       ? html`<div class="pad stack">${alert(`${a.name} is not installed.`, html`Install it, then press Check again: ${code(INSTALL[a.id], { lang: "text" })}<span class="muted">Hangar looks for <span class="mono">${a.binary}</span>; set <span class="mono">agents.${a.id}.binary</span> in hangar.yaml if it lives elsewhere.</span>`)}</div>`
       : html`
         ${signedOut ? html`<div class="pad">${alert("Not signed in.", html`Sign in once in a terminal, then press Check again: <code>${LOGIN[a.id]}</code>`, "warn")}</div>` : ""}
+        ${a.unchecked?.length ? html`<div class="pad">${alert(`Verify safety has ${a.unchecked.length} ${a.unchecked.length === 1 ? "check" : "checks"} this version has not run.`, html`Added since it was last verified: ${a.unchecked.join("; ")}. Its runs are not blocked; press Verify safety to run them.`, "warn")}</div>` : ""}
         ${a.status === "blocked" && a.user_settings_problem ? html`<div class="pad">${alert(`Hangar will not run ${a.name} automations.`, a.user_settings_problem, "bad")}</div>` : ""}
         ${a.status === "blocked" && !a.user_settings_problem && a.problem ? html`<div class="pad">${alert(`Hangar will not run ${a.name} until its safety check passes.`, a.problem.replace(/^failed its safety check: /, ""), "bad")}</div>` : ""}
         ${a.status === "unverified" ? html`<div class="pad">${alert("Not verified on this machine yet.", "Runs on this tool wait until Verify safety passes for the installed version.", "warn")}</div>` : ""}

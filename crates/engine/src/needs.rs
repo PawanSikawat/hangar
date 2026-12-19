@@ -5,7 +5,7 @@
 //! a problem's message and check labels are kept to one plain line, and a
 //! check's detail (which can be a program's output) is never shown.
 
-use hangar_core::enums::CheckStatus;
+use hangar_core::enums::{Agent, CheckStatus};
 use hangar_core::model::CheckResult;
 use hangar_core::needs::{self as core, Need, NeedKind};
 
@@ -118,6 +118,44 @@ impl Engine {
                 "#/alerts".into(),
             );
             n.since = st.failing_since;
+            out.push(n);
+        }
+
+        // A tool in use whose passed check for this version predates newer
+        // checks (#39). From the stored check and the cached detection only:
+        // `needs` never starts a tool.
+        for agent in Agent::ALL.iter().copied() {
+            let used = reg.settings.default_agent == agent
+                || reg.automations.values().any(|a| a.spec.enabled && reg.executor_of(&a.spec).agent() == Some(agent));
+            let Some(info) = self.cached_detection(agent) else { continue };
+            if !used || info.path.is_none() || info.signed_in == Some(false) || info.user_settings_problem.is_some() {
+                continue;
+            }
+            let Some(v) = self.agent_verification(agent).await else { continue };
+            if Some(&v.version) != info.version.as_ref() || v.probe < crate::agents::PROBE {
+                continue;
+            }
+            let missing = crate::agents::unchecked_by(agent, &v);
+            if missing.is_empty() {
+                continue;
+            }
+            let mut n = row(
+                NeedKind::Verify,
+                format!("verify:{agent}"),
+                false,
+                None,
+                Some(agent.to_string()),
+                format!("{}: {} not run yet", agent.name(), plural(missing.len(), "safety check", "safety checks")),
+                format!(
+                    "Verify safety has gained {} since {} {} was verified: {}. Its runs are not blocked; verify it again to run them.",
+                    plural(missing.len(), "check", "checks"),
+                    agent.name(),
+                    v.version,
+                    missing.join("; ")
+                ),
+                "#/agents".into(),
+            );
+            n.since = Some(v.at);
             out.push(n);
         }
 

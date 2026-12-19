@@ -1107,6 +1107,23 @@ await step("agents-not-installed", async () => {
     await api("POST", "/reload");
   }
 });
+// Newer safety checks a tool has not run (#39): the demo's Antigravity record
+// predates them. Named on its card and in the Inbox; nothing is blocked.
+const agyState = (await api("GET", "/agents?fresh=true")).find((a) => a.id === "antigravity");
+if (agyState?.status === "ready") {
+  await step("agents-unchecked", async () => {
+    await go("#/agents");
+    await expect(() => b.eval("document.body.textContent.includes('Verify safety has 2 checks this version has not run.')"), "the card names what it has not run");
+    await b.eval("[...document.querySelectorAll('#view .card')].find((c) => c.textContent.includes('this version has not run')).scrollIntoView({ block: 'center' })");
+    await shoot("agents-unchecked");
+  });
+  await step("inbox-need-verify", async () => {
+    await expect(async () => (await api("GET", "/needs")).some((n) => n.key === "verify:antigravity"), "the Inbox lists it");
+    await go("#/inbox/verify:antigravity");
+    await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('safety check') && document.body.textContent.includes('Antigravity: 2 safety checks not run yet')"), "what it has not run, and where to verify");
+    await shoot("inbox-need-verify");
+  });
+}
 // Self-healing (#14): runs stopped by their own limits, raised in one click.
 // Two small automations: the fake stops "uv workspaces" at its cost cap, and
 // hangs on "PR #412" until a 1-second timeout ends it.

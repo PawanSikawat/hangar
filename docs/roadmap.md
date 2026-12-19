@@ -430,6 +430,7 @@ Asked for by the owner (2026-12-19): every feature works with Claude Code, Codex
 - **Antigravity runs never reach the owner's MCP servers, a browser or a planted hook (#36, done):** every run denies `mcp(*)`, `execute_url(*)` and writes to `.agents` (where a later session loads hooks; any other spelling is a tripwire). Any allow rule in the owner's own settings blocks Antigravity, since it merges them into every run. The owner's hooks are named on the AI tools page.
 - **No run plants AI-tool config where it may write (#37, done):** every tool refuses `.claude/`, `.mcp.json`, `.codex/` and `.agents/` in the workspace and write grants (Claude Code and Codex at any depth and spelling; Antigravity at the top). Hangar compares the config in each write grant before and after every run, and anything new holds the automation.
 - **No run plants git hooks or config where it may write (#38, done):** Claude Code and Codex already protect `.git`; Antigravity's file tool did not, so it is denied `.git`, and Hangar's before/after check and tripwire cover each repository's config and hooks.
+- **Safety checks a tool has not run yet (#39, done):** checks added without raising `PROBE` are named on the tool's card and in the Inbox until it is verified again; nothing is blocked.
 - **Not possible on Antigravity (checked 2026-12-19, 1.5.25):** Hangar-run tools and knowledge lookup need a per-run MCP server, and Antigravity reads MCP servers only from the owner's own config.
 
 Claude-only by the tools' own limits, and staying so:

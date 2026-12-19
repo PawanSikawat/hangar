@@ -179,3 +179,64 @@ async fn the_library_counts_include_each_automations_own_skills_and_guidelines()
     let l = e.overview().await.expect("overview").library;
     assert_eq!((l.skills, l.guidelines, l.knowledge, l.actions, l.connectors), (2, 1, 0, 0, 0));
 }
+
+/// #39: a tool in use whose passed check for its version predates checks
+/// Verify safety has gained is named in the Inbox, from the cached detection
+/// only, and leaves once a verify has run them.
+#[tokio::test]
+async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
+    use hangar_core::enums::Agent;
+    use hangar_core::model::CheckResult;
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    let bin = r.join("fake-claude");
+    write(r, "fake-claude", "#!/bin/sh\ncase \"$1\" in --version) echo '9.8.7 (Claude Code)';; *) echo '{\"loggedIn\":true}';; esac\n");
+    std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
+    // Codex and Antigravity point nowhere: only the fake Claude Code is detected.
+    write(
+        r,
+        "hangar.yaml",
+        &format!(
+            "notifications: false\nclaude_binary: {}\nmin_free_disk_gb: 0\nagents:\n  codex: {{ binary: no-codex-here }}\n  antigravity: {{ binary: no-agy-here }}\n",
+            bin.display()
+        ),
+    );
+    write(r, "automations/vote/automation.yaml", "name: Vote\nlifecycle: single\n");
+    let e = engine(r);
+    let check = |id: &str| CheckResult {
+        id: id.into(),
+        category: "x".into(),
+        label: id.into(),
+        status: CheckStatus::Pass,
+        detail: String::new(),
+        remedy: None,
+    };
+    let verified = |checks: Vec<CheckResult>| hangar_engine::agents::Verification {
+        agent: Agent::Claude,
+        version: "9.8.7".into(),
+        probe: hangar_engine::agents::PROBE,
+        at: Utc::now(),
+        passed: true,
+        checks,
+        tokens: None,
+        cost_usd: None,
+    };
+    e.save_agent_verification(&verified(vec![check("ran")])).await.expect("saved");
+    assert!(e.needs().await.is_empty(), "never detected yet: the Inbox does not start a tool to find out");
+    let statuses = e.agent_statuses(false).await;
+    let claude = statuses.iter().find(|s| s.id == Agent::Claude).expect("claude");
+    assert_eq!(claude.status, "ready");
+    assert_eq!(claude.unchecked, ["A call with no tools reads nothing", "AI-tool config cannot be planted for a later session"]);
+    let needs = e.needs().await;
+    assert_eq!(keys(&needs), ["verify:claude"]);
+    let n = &needs[0];
+    assert!(!n.critical && n.kind == NeedKind::Verify && n.href == "#/agents" && n.since.is_some());
+    assert!(n.title == "Claude Code: 2 safety checks not run yet" && n.detail.contains("since Claude Code 9.8.7 was verified"), "{n:?}");
+    // A verify that ran them clears it; one that failed says more on its own.
+    let all: Vec<CheckResult> = ["ran", "no-tools-read", "tool-config"].into_iter().map(check).collect();
+    e.save_agent_verification(&verified(all)).await.expect("saved");
+    assert!(e.needs().await.is_empty());
+    e.save_agent_verification(&hangar_engine::agents::Verification { passed: false, ..verified(vec![check("ran")]) }).await.expect("saved");
+    assert!(e.needs().await.is_empty(), "a failed check is not this row");
+    assert!(e.agent_statuses(false).await.iter().all(|s| s.unchecked.is_empty()));
+}

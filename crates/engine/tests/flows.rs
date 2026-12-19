@@ -2473,3 +2473,55 @@ async fn ai_tool_config_planted_in_a_write_grant_holds_the_automation() {
     assert_eq!(planted.len(), 1, "only what appeared: {planted:?}");
     assert!(planted[0].ends_with("sub/.Claude"), "{planted:?}");
 }
+
+/// A tool whose probe cannot run (no credits): every call errors.
+#[derive(Debug)]
+struct OutOfCredits;
+
+#[async_trait::async_trait]
+impl hangar_engine::executor::Executor for OutOfCredits {
+    async fn execute(
+        &self,
+        _req: hangar_engine::executor::ExecRequest,
+        _cancel: tokio_util::sync::CancellationToken,
+        _on_line: hangar_engine::executor::LineSink,
+    ) -> Result<ExecOutput, ExecError> {
+        Err(ExecError::Failed("Your workspace is out of credits".into()))
+    }
+}
+
+/// #39: Hangar asks to verify a tool again when newer checks exist; a verify
+/// that could not run at all, with no breach seen, keeps the earlier pass for
+/// that version, so the tool is never blocked by being asked.
+#[tokio::test]
+async fn a_verify_that_could_not_run_keeps_the_earlier_pass() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let bin = home.path().join("fake-claude");
+    write(home.path(), "fake-claude", "#!/bin/sh\necho '9.8.7'\n");
+    std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
+    write(home.path(), "hangar.yaml", &format!("notifications: false\nclaude_binary: {}\n", bin.display()));
+    let engine = Engine::builder(home.path())
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(OutOfCredits)))
+        .build()
+        .expect("engine");
+    let earlier = hangar_engine::agents::Verification {
+        agent: Agent::Claude,
+        version: "9.8.7".into(),
+        probe: hangar_engine::agents::PROBE,
+        at: chrono::Utc::now(),
+        passed: true,
+        checks: vec![],
+        tokens: None,
+        cost_usd: None,
+    };
+    engine.save_agent_verification(&earlier).await.expect("saved");
+    let v = engine.verify_agent(Agent::Claude).await.expect("verifies");
+    assert!(!v.passed, "this verify could not run");
+    let kept = engine.agent_verification(Agent::Claude).await.expect("stored");
+    assert!(kept.passed, "the earlier pass for this version still counts");
+    // With no earlier pass, the failure is what is known, and it is kept.
+    engine.save_agent_verification(&hangar_engine::agents::Verification { version: "1.0".into(), ..earlier }).await.expect("saved");
+    engine.verify_agent(Agent::Claude).await.expect("verifies");
+    assert!(!engine.agent_verification(Agent::Claude).await.expect("stored").passed);
+}

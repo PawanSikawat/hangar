@@ -20,6 +20,7 @@ str_enum! {
         Problem => "problem",
         Health => "health",
         Channel => "channel",
+        Verify => "verify",
     }
 }
 
@@ -28,7 +29,8 @@ str_enum! {
 pub struct Need {
     pub kind: NeedKind,
     /// Stable while the cause lasts, and safe in a URL: `held:<id>`,
-    /// `problem:<hash>`, `health:<id>`, `health:app`, `channel:<kind>`, `disk`.
+    /// `problem:<hash>`, `health:<id>`, `health:app`, `channel:<kind>`, `disk`,
+    /// `verify:<tool>`.
     pub key: String,
     /// Shown first (a held automation, a nearly full disk).
     pub critical: bool,

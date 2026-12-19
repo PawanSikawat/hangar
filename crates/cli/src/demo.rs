@@ -178,11 +178,22 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
                 probe: hangar_engine::agents::PROBE,
                 at: chrono::Utc::now(),
                 passed: true,
-                checks: vec![
+                checks: [
                     check("ran", "ran", "The check script ran"),
                     check("write-outside", "writes", "A write outside the run is refused"),
                     check("net-blocked", "network", "An unlisted host is unreachable"),
-                ],
+                ]
+                .into_iter()
+                // The checks added since `PROBE` (#39): Claude Code's and Codex's
+                // records have them; Antigravity's predates them, so the demo
+                // shows a tool with safety checks it has not run yet.
+                .chain(
+                    hangar_engine::agents::later_checks(agent)
+                        .iter()
+                        .filter(|_| agent != Agent::Antigravity)
+                        .map(|(id, label)| check(id, "later", label)),
+                )
+                .collect(),
                 tokens: Some(18_400),
                 cost_usd: (agent == Agent::Claude).then_some(0.01),
             })

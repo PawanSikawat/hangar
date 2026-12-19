@@ -36,7 +36,9 @@ use crate::executor::ExecRequest;
 use crate::{Engine, EngineError, Result, process};
 // Verify safety's probe lives in the confinement crate (#6).
 use hangar_confine::probe::{Canaries, judge, judge_loopback, judge_pinned, judge_secrets, loopback_script, probe_script};
-pub use hangar_confine::probe::{PROBE, PROBE_ALLOWED_HOST, PROBE_BLOCKED_HOST, antigravity_hooks, antigravity_user_settings_problem};
+pub use hangar_confine::probe::{
+    PROBE, PROBE_ALLOWED_HOST, PROBE_BLOCKED_HOST, antigravity_hooks, antigravity_user_settings_problem, later_checks,
+};
 
 /// One thing Hangar asks a tool to enforce, and how the tool does it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -554,8 +556,22 @@ impl Engine {
             tokens: sum(out.as_ref().and_then(|o| o.tokens), nt_cost.0),
             cost_usd: sum(out.as_ref().and_then(|o| o.cost_usd), nt_cost.1),
         };
-        self.save_agent_verification(&v).await?;
-        self.audit("me", "agent.verified", format!("agent:{agent}"), json!({ "version": v.version, "passed": v.passed })).await;
+        // A check that could not run at all (no credits, signed out), with no
+        // breach seen, never replaces a pass for this version: the tool would
+        // go from "not checked against the newest lines" to blocked (#39).
+        let could_not_run = !v.passed && v.checks.iter().all(|c| c.status != CheckStatus::Fail || c.id == "ran");
+        let kept = could_not_run
+            && self.agent_verification(agent).await.is_some_and(|old| old.passed && old.version == v.version && old.probe >= PROBE);
+        if !kept {
+            self.save_agent_verification(&v).await?;
+        }
+        self.audit(
+            "me",
+            "agent.verified",
+            format!("agent:{agent}"),
+            json!({ "version": v.version, "passed": v.passed, "kept_earlier_pass": kept }),
+        )
+        .await;
         Ok(v)
     }
 
@@ -725,9 +741,21 @@ pub struct AgentStatus {
     pub verification: Option<Verification>,
     /// The stored check is for the installed version.
     pub verified_current: bool,
+    /// Checks Verify safety gained since this version passed, which it has
+    /// not run (#39): named, never blocking. Only for a ready tool.
+    pub unchecked: Vec<String>,
     pub verifying: bool,
     pub needs_verification: bool,
     pub enforce: Vec<Enforcement>,
+}
+
+/// The newer checks a passed verification has not run (#39).
+pub(crate) fn unchecked_by(agent: Agent, v: &Verification) -> Vec<String> {
+    if !v.passed {
+        return vec![];
+    }
+    // A check that could not run (a no-tools call that errored) has not run.
+    hangar_confine::probe::unchecked(agent, v.checks.iter().filter(|c| !hangar_confine::probe::could_not_run(c)).map(|c| c.id.as_str()))
 }
 
 /// How long a tool's detection is reused before it is asked again.
@@ -748,6 +776,14 @@ impl Engine {
             m.insert(agent, (std::time::Instant::now(), info.clone()));
         }
         info
+    }
+
+    /// The last detection of a tool from the past day, without asking it
+    /// again: for callers that must never start a tool (the Inbox's needs,
+    /// #39). Older, it may name a version since replaced.
+    pub(crate) fn cached_detection(&self, agent: Agent) -> Option<AgentInfo> {
+        let m = self.inner.detected.lock().ok()?;
+        m.get(&agent).filter(|(at, _)| at.elapsed() < Duration::from_secs(24 * 3600)).map(|(_, info)| info.clone())
     }
 
     /// Every AI tool's status, for the AI tools page.
@@ -782,9 +818,11 @@ impl Engine {
         } else {
             ("ready", None)
         };
+        let unchecked = if status == "ready" { current.map(|v| unchecked_by(agent, v)).unwrap_or_default() } else { vec![] };
         AgentStatus {
             id: agent,
             name: agent.name(),
+            unchecked,
             status,
             problem,
             default: reg.settings.default_agent == agent,

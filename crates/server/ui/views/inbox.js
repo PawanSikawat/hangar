@@ -91,8 +91,8 @@ function evidenceRows(p) {
   ]);
 }
 
-const NEED_LABEL = { held: "held", disk: "disk space", problem: "does not load", health: "health check failing", channel: "alert channel" };
-const NEED_KEY = /^(held|problem|health|channel):|^disk$/;
+const NEED_LABEL = { held: "held", disk: "disk space", problem: "does not load", health: "health check failing", channel: "alert channel", verify: "safety check" };
+const NEED_KEY = /^(held|problem|health|channel|verify):|^disk$/;
 
 export async function renderInbox(host, params) {
   const { list, detail, select: selectPane } = layout(host, "split");
@@ -160,6 +160,7 @@ export async function renderInbox(host, params) {
       health: html`${btn("Check again", { icon: "refresh", data: { recheck: "1" } })}${open(n.subject === "app" ? "Open Health" : "Open its checks", "pulse")}`,
       channel: html`${btn("Open Alerts", { data: { open: n.href } })}${btn("Test again", { kind: "primary", icon: "send", data: { test: "1" } })}`,
       disk: open("Open Health", "pulse"),
+      verify: open("Open AI tools", "runs"),
     }[n.kind];
     const why = {
       held: "Review what it did. If it was not an attack, say so on the run: the hold ends and its drafts can go out again.",
@@ -169,9 +170,10 @@ export async function renderInbox(host, params) {
         : "Its runs are blocked before they start until these pass. Checks run again after each run, on a reload, or now with Check again.",
       channel: "A test that gets through clears this. Alerts still go to this Mac.",
       disk: "Free some space on the disk that holds your Hangar home. Runs start again once there is enough.",
+      verify: "Press Verify safety on its card: one short check run. This leaves once a check has run them.",
     }[n.kind];
     detail.innerHTML = v(html`
-      ${dhead(html`${pill(kind, n.critical ? "bad" : "warn")}<span class="muted">waiting on you${n.since ? ` since ${ago(n.since, " ago")}` : ""} · leaves when fixed</span>`, buttons, { href: hashFor("#/inbox", p.query), label: "Inbox" })}
+      ${dhead(html`${pill(kind, n.critical ? "bad" : "warn")}<span class="muted">waiting on you${n.since ? html` since ${ago(n.since, " ago")}` : ""} · leaves when fixed</span>`, buttons, { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(n.title, [n.automation ? lnk(n.automation, `#/automations/${n.automation}`) : "Hangar"])}
       ${alert(n.detail, why, n.critical ? "bad" : "warn")}`);
     detail.querySelectorAll("[data-open]").forEach((b) => (b.onclick = () => (location.hash = b.dataset.open)));
