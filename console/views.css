@@ -205,3 +205,7 @@ ul.plain li { margin: 2px 0; }
 .subnav .sub:hover { background: var(--panel-2); color: var(--text); }
 .subnav .sub.on { background: var(--sel-badge); color: var(--text); }
 .subnav .sub .n { font-size: 12px; color: var(--text-2); }
+
+/* #32: New… above the automations list */
+.list-head { display: flex; justify-content: flex-end; padding: 10px 12px 0; }
+ul.tight { margin: 4px 0 0; padding-left: 18px; }

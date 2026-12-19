@@ -8,7 +8,7 @@ import { tagBar, tagLine, withTags } from "../tags.js";
 function listPane(sel, { autos = AUTOMATIONS, broken = false, kb = "", tags = [], q = "", agent = "" } = {}) {
   const all = broken ? [...autos, { id: "release-notes", name: "release-notes", broken: true, health: "fail", tags: [], last: "" }] : autos;
   const shown = withTags(all, tags).filter((a) => !agent || agentOf(a) === agent);
-  return html`<div class="list-top"><div class="row-gap">${input(q, { ph: "Filter by name or #tag", icon: "search", type: "search" })}${btn("New…", { icon: "plus", cls: "sm" })}</div>${agentBar(all, agent)}${tagBar(all, tags)}</div>
+  return html`<div class="list-head">${btn("New…", { icon: "plus", cls: "sm" })}</div><div class="list-top">${input(q, { ph: "Filter by name or #tag", icon: "search", type: "search" })}${agentBar(all, agent)}${tagBar(all, tags)}</div>
   <div class="rows">${shown.length ? shown.map((a) => {
     const r = row(checkRing(a.broken ? "fail" : a.health), html`<a href="#">${a.name}</a>`, a.last, meta([a.broken ? "cannot load" : a.trigger, a.broken ? "" : agentOf(a), a.held ? html`<span class="bad">held</span>` : a.paused ? "paused" : "", ...a.tags.map((t) => `#${t}`)]), { on: a.id === sel, id: a.id });
     return a.id === kb ? raw(v(r).replace('class="row', 'class="row kb')) : r;
