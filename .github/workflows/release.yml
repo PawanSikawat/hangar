@@ -1,6 +1,8 @@
 # Push a tag `vX.Y.Z` (matching `version` in Cargo.toml) to publish a release:
 # binaries for macOS (Apple silicon, Intel) and Linux x86_64, each with a
-# SHA-256 checksum, plus install.sh. See docs/releasing.md.
+# SHA-256 checksum and a build attestation (#12), plus install.sh (attested
+# too). install.sh checks the attestation against this workflow and the tag.
+# Attestations need a public repository. See docs/releasing.md.
 name: Release
 
 on:
@@ -21,6 +23,11 @@ jobs:
       version: ${{ steps.v.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+      - name: Releases are attested, which needs a public repository
+        if: github.event.repository.private
+        run: |
+          echo "::error::$GITHUB_REPOSITORY is private: GitHub attests builds only for public repositories, and install.sh refuses a release without an attestation (#12)"
+          exit 1
       - id: v
         run: |
           crate="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
@@ -64,6 +71,10 @@ jobs:
           - { target: x86_64-apple-darwin, os: macos-14, native: false }
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, native: true }
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
       - name: Toolchain
@@ -83,12 +94,26 @@ jobs:
           cp "target/${{ matrix.target }}/release/hangar" README.md "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+      # The exact bytes just built, attested before they leave this job.
+      - name: Attest the build
+        id: attest
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/hangar-${{ matrix.target }}.tar.gz
+      - name: Keep the attestation beside the tarball
+        shell: bash
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          [ -s "$BUNDLE" ] || { echo "::error::the attestation step produced no bundle"; exit 1; }
+          cp "$BUNDLE" "dist/hangar-${{ matrix.target }}.tar.gz.sigstore.json"
       - uses: actions/upload-artifact@v7
         with:
           name: hangar-${{ matrix.target }}
           path: |
             dist/*.tar.gz
             dist/*.sha256
+            dist/*.sigstore.json
 
   publish:
     name: Publish the release
@@ -96,15 +121,32 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
+      # install.sh is attested too, so it can be checked before it is run.
+      - name: Attest install.sh
+        id: attest
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: install.sh
+      - name: Keep its attestation
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          [ -s "$BUNDLE" ] || { echo "::error::the attestation step produced no bundle"; exit 1; }
+          cp "$BUNDLE" dist/install.sh.sigstore.json
+          for t in dist/*.tar.gz; do
+            [ -s "$t.sigstore.json" ] || { echo "::error::$t has no attestation bundle"; exit 1; }
+          done
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --title "Hangar $GITHUB_REF_NAME" --generate-notes \
-            dist/*.tar.gz dist/*.sha256 install.sh
+            dist/*.tar.gz dist/*.sha256 dist/*.sigstore.json install.sh

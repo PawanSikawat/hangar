@@ -7,6 +7,7 @@ Every push to `main` and every pull request runs `.github/workflows/ci.yml`:
 - **Format, lints, tests**: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`. Test binaries are built with line tables only (`CARGO_PROFILE_DEV_DEBUG=line-tables-only`), and every Rust job first removes the runner image's unused SDKs: with full debug info the tests filled the runner's disk.
 - **Changed-line coverage**: `cargo llvm-cov`, then `scripts/patch-coverage.mjs`: at least 95% of the Rust lines the change adds or edits, outside tests, must run in the tests.
 - **Dependency advisories**: `cargo audit` against the RustSec database. A known vulnerability fails it; "unmaintained" notices are listed only.
+- **Install script**: `shellcheck`, then `scripts/install-test.sh` under the runner's `/bin/sh` (dash): `install.sh` against stand-in `gh` and `curl`, covering the verified, refused, signed-out, no-`gh`, pinned, changed, bundle-less and symlinked cases.
 - **UI walkthrough**: a release build, then `scripts/ui-walk.mjs` against `hangar test` in headless Chrome. The screenshots are kept as the `ui-walk-screens` artifact for two weeks.
 - **End-to-end scenarios**: `scripts/scenarios.mjs` on the same build (the real-mail scenario is skipped; it needs `HANGAR_SCENARIO_MAIL`).
 
@@ -28,13 +29,52 @@ Every push to `main` and every pull request runs `.github/workflows/ci.yml`:
    | `hangar-x86_64-apple-darwin.tar.gz` | macOS, Intel |
    | `hangar-x86_64-unknown-linux-gnu.tar.gz` | Linux x86_64 (glibc 2.35+) |
    | `*.sha256` | the checksum of each archive |
+   | `*.tar.gz.sigstore.json` | each archive's build attestation (provenance) |
    | `install.sh` | picks the right archive, checks it, installs it |
+   | `install.sh.sigstore.json` | the script's own attestation |
 
    Asset names carry no version, so `releases/latest/download/<asset>` always points at the newest release.
 
+4. A private repository cannot release: GitHub attests builds only for public repositories, and the `version` job stops with that reason rather than publish an unattested release.
+
+## Provenance (#12)
+
+Each archive is attested in the job that built it (`actions/attest-build-provenance`), after CI passed on the tagged commit, and `install.sh` is attested when the release is published. The attestation says which repository, workflow, tag and kind of runner made those exact bytes; it is signed through GitHub's OIDC identity for that workflow run, so a file swapped on the release page later has none that fits.
+
+`install.sh` resolves the release's tag first, downloads that tag's archive, checksum and bundle, and runs
+
+```sh
+gh attestation verify hangar-<target>.tar.gz --repo pecsorabs/hangar \
+  --bundle hangar-<target>.tar.gz.sigstore.json \
+  --signer-workflow pecsorabs/hangar/.github/workflows/release.yml \
+  --source-ref refs/tags/<tag> --deny-self-hosted-runners
+```
+
+offline against the bundle, so `gh` needs to be installed but not signed in (checked 2026-12-19 with gh 2.106.0 against another project's attested release: verified signed out; refused with one byte changed, another workflow, another repository or another ref). Pinning the tag means an older release's genuine files cannot be passed off as a newer one. Anything that does not verify is refused and nothing is installed, whatever is set; a `gh` too old to check (no `--source-ref`) is refused with "upgrade it". Without `gh` it refuses too, unless `HANGAR_ALLOW_UNVERIFIED=1`, which installs after the checksum only (no bundle needed) and says so: whoever could replace an archive could replace its checksum.
+
+`install.sh` itself is trusted on first use: check it before running it.
+
+```sh
+gh release download v0.2.0 -R pecsorabs/hangar -p install.sh -p install.sh.sigstore.json
+gh attestation verify install.sh --repo pecsorabs/hangar --bundle install.sh.sigstore.json \
+  --signer-workflow pecsorabs/hangar/.github/workflows/release.yml --source-ref refs/tags/v0.2.0
+```
+
+What it does not cover: anyone who can push a `v*` tag can release with an edited `release.yml`, and the attestation would still name that workflow. Restrict who can create `v*` tags with a tag ruleset (below).
+
+### First public release: checklist
+
+This is the end-to-end check #12 leaves open until the repository is public.
+
+1. Make the repository public. Add a tag ruleset for `v*`: only you may create, update or delete those tags.
+2. Cut the release as above; check that every archive has a `.sigstore.json`, and so does `install.sh`.
+3. On a Mac with `gh` installed and signed out (`gh auth logout`, or `GH_CONFIG_DIR` pointing at an empty folder), run the release's `install.sh`: it must print `Provenance verified`.
+4. Change one byte of a downloaded archive and run the `gh attestation verify` line above on it: it must be refused. Run it again with `--source-ref` set to another tag: refused.
+5. Tick the acceptance boxes on #12 and close it.
+
 ## Installing
 
-See the README's Install section. While the repository is private, downloads need the GitHub CLI signed in with access; `install.sh` uses it automatically and falls back to plain `curl` once the repository (or its releases) are public. Binaries installed this way are not quarantined by macOS, so they run without a Gatekeeper prompt; a binary downloaded with a browser needs `xattr -d com.apple.quarantine hangar` first.
+See the README's Install section. There are no releases while the repository is private (they cannot be attested). `install.sh` downloads through the GitHub CLI when it is signed in, otherwise with plain `curl`, and either way checks provenance as above. Binaries installed this way are not quarantined by macOS, so they run without a Gatekeeper prompt; a binary downloaded with a browser needs `xattr -d com.apple.quarantine hangar` first.
 
 ## Checking a release by hand
 

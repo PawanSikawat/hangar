@@ -1,12 +1,18 @@
 #!/bin/sh
-# Install the hangar binary from a GitHub release, after checking its SHA-256.
+# Install the hangar binary from a GitHub release, after checking its SHA-256
+# and where it was built (#12): the release's attestation must say this exact
+# file came from this repository's release workflow, for this release's tag,
+# on GitHub's own runners. The check runs offline against the attestation
+# bundle shipped with the release, so the GitHub CLI need not be signed in.
 #
 #   sh install.sh                     # the latest release, into ~/.local/bin
 #   HANGAR_VERSION=v0.2.0 sh install.sh
 #   HANGAR_INSTALL_DIR=/usr/local/bin sh install.sh
+#   HANGAR_ALLOW_UNVERIFIED=1 sh install.sh   # without the GitHub CLI: checksum only
 #
-# While the repository is private, downloads go through the GitHub CLI (`gh`,
-# signed in with access to the repo). For a public repository, curl is enough.
+# Releases are attested, which GitHub does only for public repositories, so
+# there are none while the repository is private (build from source). With a
+# signed-in GitHub CLI downloads go through it; otherwise curl.
 # Read this script before running it; do not pipe a download into a shell.
 set -eu
 
@@ -24,24 +30,60 @@ case "$(uname -s)/$(uname -m)" in
   *) fail "no release binary for $(uname -s) $(uname -m); build from source: cargo install --git https://github.com/$REPO hangar" ;;
 esac
 asset="hangar-$target.tar.gz"
+bundle="$asset.sigstore.json"
+
+# Without the GitHub CLI nothing can check where a build came from: someone
+# able to replace the release's files could replace the checksum too.
+have_gh=0
+command -v gh >/dev/null 2>&1 && have_gh=1
+if [ "$have_gh" = 0 ] && [ "${HANGAR_ALLOW_UNVERIFIED:-}" != 1 ]; then
+  fail "the GitHub CLI (gh) is needed to check where this build came from: install it (https://cli.github.com) and run install.sh again, or set HANGAR_ALLOW_UNVERIFIED=1 to install with only the checksum checked"
+fi
+# A gh too old to check is told apart from a check that fails: the first
+# means upgrading gh, the second that the build is not what it claims.
+if [ "$have_gh" = 1 ] && ! gh attestation verify --help 2>/dev/null | grep -q -- --source-ref; then
+  fail "your GitHub CLI is too old to check where this build came from ('gh attestation verify --source-ref'; see gh --version): upgrade it and run install.sh again"
+fi
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-  if [ "$VERSION" = latest ]; then
-    gh release download -R "$REPO" -p "$asset" -p "$asset.sha256" -D "$tmp"
-  else
-    gh release download "$VERSION" -R "$REPO" -p "$asset" -p "$asset.sha256" -D "$tmp"
-  fi
+signed_in=0
+[ "$have_gh" = 1 ] && gh auth status >/dev/null 2>&1 && signed_in=1
+get() { curl --proto '=https' --tlsv1.2 -fsSL "$@"; }
+
+# The release's tag, resolved once: the files come from it and the check pins
+# it, so an older release's genuine files cannot stand in for a newer one.
+if [ "$VERSION" != latest ]; then
+  tag="$VERSION"
+elif [ "$signed_in" = 1 ]; then
+  tag="$(gh release view -R "$REPO" --json tagName -q .tagName)" || fail "could not find the latest release of $REPO"
 else
-  if [ "$VERSION" = latest ]; then
-    url="https://github.com/$REPO/releases/latest/download"
-  else
-    url="https://github.com/$REPO/releases/download/$VERSION"
+  where="$(get -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")" \
+    || fail "could not find the latest release; for a private repository, install and sign in to the GitHub CLI (gh auth login) first"
+  tag="${where##*/releases/tag/}"
+fi
+case "$tag" in
+  v[0-9]*) ;;
+  *) fail "unexpected release tag '$tag'" ;;
+esac
+case "$tag" in
+  *[!A-Za-z0-9._-]*) fail "unexpected release tag '$tag'" ;;
+esac
+
+if [ "$signed_in" = 1 ]; then
+  gh release download "$tag" -R "$REPO" -p "$asset" -p "$asset.sha256" -p "$bundle" -D "$tmp"
+else
+  url="https://github.com/$REPO/releases/download/$tag"
+  get "$url/$asset" -o "$tmp/$asset" || fail "download failed; for a private repository, install and sign in to the GitHub CLI (gh auth login) first"
+  get "$url/$asset.sha256" -o "$tmp/$asset.sha256" || fail "could not download the checksum"
+  # The bundle is needed only to check it, which needs gh.
+  if [ "$have_gh" = 1 ]; then
+    get "$url/$bundle" -o "$tmp/$bundle" || fail "could not download the provenance bundle ($bundle)"
   fi
-  curl --proto '=https' --tlsv1.2 -fsSL "$url/$asset" -o "$tmp/$asset" || fail "download failed; for a private repository, install and sign in to the GitHub CLI (gh auth login) first"
-  curl --proto '=https' --tlsv1.2 -fsSL "$url/$asset.sha256" -o "$tmp/$asset.sha256" || fail "could not download the checksum"
+fi
+if [ "$have_gh" = 1 ]; then
+  [ -s "$tmp/$bundle" ] || fail "release $tag has no provenance bundle ($bundle); nothing was installed"
 fi
 
 cd "$tmp"
@@ -50,9 +92,23 @@ if command -v shasum >/dev/null 2>&1; then
 else
   sha256sum -c "$asset.sha256" >/dev/null || fail "checksum mismatch; nothing was installed"
 fi
-tar -xzf "$asset"
+
+if [ "$have_gh" = 1 ]; then
+  gh attestation verify "$asset" --repo "$REPO" --bundle "$bundle" \
+    --signer-workflow "$REPO/.github/workflows/release.yml" --source-ref "refs/tags/$tag" \
+    --deny-self-hosted-runners >/dev/null 2>verify.err \
+    || { cat verify.err >&2; fail "could not verify that $asset was built by $REPO's release workflow for $tag (changed since, or from another release); nothing was installed"; }
+  echo "Provenance verified: $asset was built by $REPO's release workflow for $tag."
+else
+  echo "install.sh: WARNING: HANGAR_ALLOW_UNVERIFIED=1: only the checksum was checked, not where this build came from." >&2
+fi
+
+# Only the binary is taken from the archive, and only as a regular file.
+tar -xzf "$asset" "hangar-$target/hangar"
+bin="hangar-$target/hangar"
+[ -f "$bin" ] && [ ! -L "$bin" ] || fail "the archive's hangar is not a regular file; nothing was installed"
 mkdir -p "$DEST"
-install -m 755 "hangar-$target/hangar" "$DEST/hangar"
+install -m 755 "$bin" "$DEST/hangar"
 
 echo "Installed $("$DEST/hangar" --version) to $DEST/hangar"
 case ":$PATH:" in

@@ -71,13 +71,13 @@ A run's **closure** follows from its items: it stays `open` while a required ite
 
 ## Install
 
-Download a release binary (macOS on Apple silicon or Intel, Linux x86_64). While the repository is private this needs the [GitHub CLI](https://cli.github.com) signed in with access to it:
+Download a release binary (macOS on Apple silicon or Intel, Linux x86_64). Releases are attested, which GitHub does only for public repositories, so while this one is private there are none: build from source (below). Once public, with the [GitHub CLI](https://cli.github.com) installed:
 
 ```sh
 gh release download -R pecsorabs/hangar -p install.sh && sh install.sh    # read it first; installs to ~/.local/bin
 ```
 
-`install.sh` picks the binary for your machine, checks its SHA-256, and installs it (`HANGAR_VERSION=v0.2.0` for a specific release, `HANGAR_INSTALL_DIR` for another folder). From source: `cargo install --git https://github.com/pecsorabs/hangar hangar`, or `cargo build --release` in a clone. Runs need an AI tool signed in: [Claude Code](https://claude.com/claude-code) (`claude`), [Codex](https://github.com/openai/codex) (`codex`) or Antigravity (`agy`). Each must pass `hangar verify <tool>` (or Verify safety on the AI tools page) once per installed version before it runs anything. The demo below needs none of them.
+`install.sh` picks the binary for your machine, checks its SHA-256 and where it was built (the release's attestation must say this exact file came from this repository's release workflow, for that release's tag), and installs it (`HANGAR_VERSION=v0.2.0` for a specific release, `HANGAR_INSTALL_DIR` for another folder). The check needs the GitHub CLI installed (a version with `gh attestation verify --source-ref`), not signed in. Without the GitHub CLI `install.sh` refuses unless you set `HANGAR_ALLOW_UNVERIFIED=1`, which checks the SHA-256 only; with it, a failed check always refuses. From source: `cargo install --git https://github.com/pecsorabs/hangar hangar`, or `cargo build --release` in a clone. Runs need an AI tool signed in: [Claude Code](https://claude.com/claude-code) (`claude`), [Codex](https://github.com/openai/codex) (`codex`) or Antigravity (`agy`). Each must pass `hangar verify <tool>` (or Verify safety on the AI tools page) once per installed version before it runs anything. The demo below needs none of them.
 
 ## Try it: `hangar test`
 

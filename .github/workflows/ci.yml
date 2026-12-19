@@ -1,6 +1,7 @@
 # Every push to main and every pull request: format, lints, tests, a RustSec
-# advisory audit, and a walk through every screen of the real app against the
-# offline demo (`hangar test`). A release waits for this to pass on its commit.
+# advisory audit, install.sh's checks, and a walk through every screen of the
+# real app against the offline demo (`hangar test`). A release waits for this
+# to pass on its commit.
 name: CI
 
 on:
@@ -90,6 +91,15 @@ jobs:
       # A known vulnerability fails the build; "unmaintained" notices are only listed.
       - run: command -v cargo-audit || cargo install --locked cargo-audit
       - run: cargo audit
+
+  install:
+    name: Install script
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: shellcheck install.sh scripts/install-test.sh
+      # Under the runner's /bin/sh (dash), with stand-ins for gh and curl (#12).
+      - run: sh scripts/install-test.sh
 
   ui:
     name: UI walkthrough

@@ -1,0 +1,202 @@
+#!/bin/sh
+# Tests for install.sh (#12): it runs against stand-in `gh`, `curl` and
+# `uname` on a PATH made only of the tools it needs, so a real `gh` on the
+# machine never takes part and nothing touches the network. The real
+# `gh attestation verify` is checked at the first public release
+# (docs/releasing.md); these check what install.sh asks of it and does
+# with the answer.
+#
+#   sh scripts/install-test.sh
+set -eu
+
+here="$(cd "$(dirname "$0")/.." && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+failures=0
+T=hangar-aarch64-apple-darwin.tar.gz
+
+# ---- a release: a tarball, its checksum, its provenance bundle ----
+rel="$work/release"
+mkdir -p "$rel/hangar-aarch64-apple-darwin"
+printf '#!/bin/sh\necho "hangar 9.9.9"\n' > "$rel/hangar-aarch64-apple-darwin/hangar"
+chmod +x "$rel/hangar-aarch64-apple-darwin/hangar"
+(cd "$rel" && tar -czf "$T" hangar-aarch64-apple-darwin)
+if command -v shasum >/dev/null 2>&1; then sum="shasum -a 256"; else sum="sha256sum"; fi
+(cd "$rel" && $sum "$T" > "$T.sha256")
+echo '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}' > "$rel/$T.sigstore.json"
+cp "$rel/$T" "$work/good.tar.gz"
+
+# ---- the PATH: the real tools install.sh uses, plus stand-ins ----
+tools="$work/tools"
+mkdir -p "$tools"
+for t in sh mktemp rm mkdir install tar gzip cat cp grep shasum sha256sum perl; do
+  p="$(command -v "$t" 2>/dev/null || true)"
+  [ -n "$p" ] && ln -s "$p" "$tools/$t"
+done
+# shellcheck disable=SC2016 # the stand-in's own "$1", expanded when it runs
+printf '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n' > "$tools/uname"
+
+# curl: answers /releases/latest with the tag in STUB_LATEST (as GitHub's
+# redirect does), serves the release folder for any tag, records each URL.
+cat > "$tools/curl" <<'STUB'
+#!/bin/sh
+out=""; url=""; effective=0
+while [ $# -gt 0 ]; do
+  case "$1" in -o) out="$2"; shift ;; -w) effective=1; shift ;; https://*) url="$1" ;; esac
+  shift
+done
+echo "curl $url" >> "$STUB_LOG"
+case "$url" in
+  */releases/latest) [ "$effective" = 1 ] && printf '%s' "${url%/latest}/tag/${STUB_LATEST:-v1.2.3}"; exit 0 ;;
+esac
+f="$RELEASE/${url##*/}"
+[ -f "$f" ] || exit 22
+cat "$f" > "$out"
+STUB
+
+# gh: signed in or not (STUB_GH_AUTHED), names the latest tag (STUB_LATEST),
+# serves the release folder, and answers `attestation verify` with
+# STUB_VERIFY, recording its arguments. STUB_GH_OLD=1: a gh without it.
+cat > "$tools/gh.stub" <<'STUB'
+#!/bin/sh
+case "$1 $2" in
+  "auth status") [ "${STUB_GH_AUTHED:-0}" = 1 ] ;;
+  "release view") echo "gh $*" >> "$STUB_LOG"; echo "${STUB_LATEST:-v1.2.3}" ;;
+  "release download")
+    echo "gh $*" >> "$STUB_LOG"
+    dir=""; pats=""
+    while [ $# -gt 0 ]; do
+      case "$1" in -D) dir="$2"; shift ;; -p) pats="$pats $2"; shift ;; esac
+      shift
+    done
+    for p in $pats; do if [ -f "$RELEASE/$p" ]; then cat "$RELEASE/$p" > "$dir/$p"; fi; done
+    exit 0 ;;
+  "attestation verify")
+    [ "${STUB_GH_OLD:-0}" = 0 ] || { echo 'unknown command "attestation" for "gh"' >&2; exit 1; }
+    [ "$3" = --help ] && { echo "      --source-ref string   Enforce that the git ref ..."; exit 0; }
+    echo "gh $*" >> "$STUB_LOG"
+    [ "${STUB_VERIFY:-0}" = 0 ] || { echo 'Error: verifying with issuer "sigstore.dev"' >&2; exit 1; }
+    ;;
+  *) exit 2 ;;
+esac
+STUB
+chmod +x "$tools/uname" "$tools/curl" "$tools/gh.stub"
+
+# run NAME EXPECTED_EXIT [VAR=value ...]: install.sh with that environment.
+# `gh=1` puts the stand-in gh on the PATH.
+run() {
+  case_name="$1"; want="$2"; shift 2
+  case_dir="$work/case-$case_name"
+  mkdir -p "$case_dir/bin" "$case_dir/home" "$case_dir/path"
+  for t in "$tools"/*; do ln -s "$t" "$case_dir/path/$(basename "$t")"; done
+  rm -f "$case_dir/path/gh.stub"
+  for kv in "$@"; do if [ "$kv" = gh=1 ]; then ln -s "$tools/gh.stub" "$case_dir/path/gh"; fi; done
+  : > "$case_dir/log"
+  set +e
+  env -i PATH="$case_dir/path" HOME="$case_dir/home" RELEASE="$rel" STUB_LOG="$case_dir/log" \
+    HANGAR_INSTALL_DIR="$case_dir/bin" "$@" sh "$here/install.sh" > "$case_dir/out" 2> "$case_dir/err"
+  got=$?
+  set -e
+  if [ "$got" != "$want" ]; then
+    echo "FAIL $case_name: exit $got, wanted $want"; sed 's/^/  | /' "$case_dir/err"; failures=$((failures + 1))
+  fi
+}
+ok() { if ! eval "$2"; then echo "FAIL $case_name: $1"; failures=$((failures + 1)); fi; }
+installed() { [ -x "$case_dir/bin/hangar" ]; }
+says() { cat "$case_dir/out" "$case_dir/err" | grep -q -- "$1"; }
+logged() { grep -q -- "$1" "$case_dir/log"; }
+VERIFY="attestation verify $T --repo pecsorabs/hangar --bundle $T.sigstore.json --signer-workflow pecsorabs/hangar/.github/workflows/release.yml"
+
+run verified 0 gh=1 STUB_GH_AUTHED=1
+ok "installed" installed
+ok "says verified, naming the tag" "says 'Provenance verified: .* for v1.2.3'"
+ok "no warning" "! says WARNING"
+ok "resolves the latest tag first" "logged 'gh release view -R pecsorabs/hangar'"
+ok "downloads that tag, bundle included" "logged 'release download v1.2.3 -R pecsorabs/hangar -p $T -p $T.sha256 -p $T.sigstore.json'"
+ok "verifies against the bundle: release workflow, that tag, GitHub's runners" \
+  "logged '$VERIFY --source-ref refs/tags/v1.2.3 --deny-self-hosted-runners'"
+
+run refused 1 gh=1 STUB_GH_AUTHED=1 STUB_VERIFY=1
+ok "nothing installed" "! installed"
+ok "says why" "says 'could not verify that $T was built'"
+ok "shows gh's error" "says 'verifying with issuer'"
+run refused-allowed 1 gh=1 STUB_VERIFY=1 HANGAR_ALLOW_UNVERIFIED=1
+ok "a failed check is never overridden" "! installed"
+
+run old-gh 1 gh=1 STUB_GH_OLD=1
+ok "nothing installed" "! installed"
+ok "says to upgrade gh" "says 'too old to check where this build came from.*upgrade it'"
+# shellcheck disable=SC2016 # expanded by ok's eval
+ok "downloads nothing" '[ ! -s "$case_dir/log" ]'
+run old-gh-allowed 1 gh=1 STUB_GH_OLD=1 HANGAR_ALLOW_UNVERIFIED=1
+ok "still refused: gh is there, so it must check" "! installed"
+
+run signed-out 0 gh=1
+ok "installed" installed
+ok "resolves the latest tag through its redirect" "logged 'curl https://github.com/pecsorabs/hangar/releases/latest'"
+ok "downloads that tag's files with curl" "logged 'curl https://github.com/pecsorabs/hangar/releases/download/v1.2.3/$T.sigstore.json'"
+ok "still verifies, offline, pinned to the tag" "logged '--source-ref refs/tags/v1.2.3'"
+
+run no-gh 1
+ok "nothing installed" "! installed"
+ok "says how to go on" "says 'HANGAR_ALLOW_UNVERIFIED=1'"
+# shellcheck disable=SC2016 # expanded by ok's eval
+ok "downloads nothing" '[ ! -s "$case_dir/log" ]'
+
+run no-gh-allowed 0 HANGAR_ALLOW_UNVERIFIED=1
+ok "installed" installed
+ok "warns that only the checksum was checked" "says 'WARNING: HANGAR_ALLOW_UNVERIFIED=1: only the checksum'"
+
+run pinned 0 gh=1 HANGAR_VERSION=v9.9.9
+ok "downloads that release" "logged 'curl https://github.com/pecsorabs/hangar/releases/download/v9.9.9/$T'"
+ok "pins its tag" "logged '--source-ref refs/tags/v9.9.9'"
+ok "never asks for the latest" "! logged 'releases/latest'"
+
+run odd-tag 1 gh=1 'STUB_LATEST=v1;rm'
+ok "nothing installed" "! installed"
+ok "says why" "says 'unexpected release tag'"
+run not-a-version 1 gh=1 HANGAR_VERSION=main
+ok "nothing installed" "! installed"
+
+run other-repo 0 gh=1 HANGAR_REPO=someone/hangar
+ok "warns" "says 'not the official repository'"
+ok "checks against that repository's workflow" "logged '--repo someone/hangar --bundle $T.sigstore.json --signer-workflow someone/hangar/.github/workflows/release.yml'"
+
+# A changed tarball: its checksum no longer matches.
+printf x >> "$rel/$T"
+run tampered 1 gh=1
+ok "nothing installed" "! installed"
+ok "says checksum" "says 'checksum mismatch'"
+cp "$work/good.tar.gz" "$rel/$T"
+
+# A release without a bundle, or an empty one: refused before anything is installed.
+mv "$rel/$T.sigstore.json" "$work/bundle"
+run no-bundle 1 gh=1
+ok "nothing installed" "! installed"
+ok "says why" "says 'provenance bundle'"
+run no-bundle-gh 1 gh=1 STUB_GH_AUTHED=1
+ok "nothing installed" "! installed"
+ok "says why" "says 'no provenance bundle'"
+: > "$rel/$T.sigstore.json"
+run empty-bundle 1 gh=1
+ok "nothing installed" "! installed"
+rm "$rel/$T.sigstore.json"
+run allowed-no-bundle 0 HANGAR_ALLOW_UNVERIFIED=1
+ok "without gh, checksum only: no bundle needed" installed
+ok "never asks for it" "! logged sigstore"
+mv "$work/bundle" "$rel/$T.sigstore.json"
+
+# An archive whose hangar is a symlink: never installed, even when it checks out.
+mkdir -p "$work/evil/hangar-aarch64-apple-darwin"
+ln -s /bin/sh "$work/evil/hangar-aarch64-apple-darwin/hangar"
+(cd "$work/evil" && tar -czf "$rel/$T" hangar-aarch64-apple-darwin)
+(cd "$rel" && $sum "$T" > "$T.sha256")
+run symlink 1 gh=1
+ok "nothing installed" "! installed"
+ok "says why" "says 'not a regular file'"
+
+if [ "$failures" -gt 0 ]; then
+  echo "install.sh: $failures check(s) failed"
+  exit 1
+fi
+echo "install.sh: every check passed"

@@ -558,9 +558,13 @@ tail. It shows edits in the middle, nothing more.
 
 - Knowledge packs and event commands are owner-written and run outside the
   sandbox. They are trusted like any program you install.
-- Release artifacts are checked by checksum only. Build attestations
-  (`gh attestation verify` in `install.sh`) come with the first public release
-  (#12). Releases already wait for green CI on their commit.
+- Release provenance (#12) is built: every archive and `install.sh` are
+  attested by the release workflow, and `install.sh` verifies the archive
+  offline against its bundle, pinned to the workflow and the release's tag,
+  refusing without the GitHub CLI unless told otherwise. It is checked end to
+  end only at the first public release (GitHub attests public repositories
+  only), with the checklist in `docs/releasing.md`; until then a private
+  repository cannot release.
 - Antigravity passed Verify safety on a real machine (1.5.25, 2026-12-18,
   #11). It is still blocked while your own Antigravity `settings.json` allows
   `command(…)` rules, which it merges into every run and which run outside its
