@@ -598,7 +598,7 @@ lifecycle: single
 function describeDialog() {
   dialog("New automation", html`<div class="stack">
     <div class="field"><label>Describe the job</label><textarea class="area sans" rows="4" name="sentence">Every Monday at 9, summarise my open PRs on example/lumen and the reviews waiting on me, and post it as a team note.</textarea>
-    <div class="help">Hangar asks your default AI tool (Claude Code) to draft it, with no tools, for at most $0.10. Nothing is written until you save.</div></div>
+    <div class="help">Hangar asks your default AI tool to draft it, with no tools: at most $0.10 on Claude Code; Codex and Antigravity report no cost, so three minutes bound them. Nothing is written until you save.</div></div>
     ${alert("Hangar decides what it may do, not the AI tool.", "Every draft starts with nothing sent without your approval, read-only connectors, no programs, hosts or write access, and starts paused. Anything more it asks for is listed for you to add yourself.", "info")}
   </div>`, dialogActions("Draft it", { icon: "sparkle" }), { icon: "plus", wide: true });
 }
