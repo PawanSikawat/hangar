@@ -55,6 +55,9 @@ pub(crate) fn contract_violations(reg: &hangar_core::Registry, d: &Draft) -> Vec
     })
 }
 
+/// What to do about an outward action that failed.
+const FAILED_HOW: &str = "Carry it out by hand (the approved text is in the detail), or fix the action and retry.";
+
 /// The outcome recorded for a draft its contract refused.
 pub(crate) fn contract_outcome(broken: &[String]) -> String {
     format!("Refused by the action's contract: {}. Nothing was sent.", broken.join("; "))
@@ -76,7 +79,14 @@ impl Engine {
             self.inner.store.list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Pending], ..Default::default() }).await;
         let mut n = 0;
         for old in pending.unwrap_or_default() {
-            if old.id == newer.id || old.created_at > newer.created_at || same_message(&old).as_ref() != Some(&key) {
+            // A run's own drafts are never versions of each other: they share
+            // one timestamp, so each took the other for older and both were
+            // lost (#40 OUT-F01).
+            if old.id == newer.id
+                || (!old.run_id.is_empty() && old.run_id == newer.run_id)
+                || old.created_at >= newer.created_at
+                || same_message(&old).as_ref() != Some(&key)
+            {
                 continue;
             }
             if !self.inner.store.transition_draft(&old.id, DraftStatus::Pending, DraftStatus::Superseded).await.unwrap_or(false) {
@@ -376,6 +386,48 @@ impl Engine {
         n
     }
 
+    /// At startup: a draft still `approved` was being carried out when Hangar
+    /// stopped. Whether it went out is unknown, so it is never sent again on
+    /// its own: it fails, loudly, telling the owner to check the outbox
+    /// (#40 OUT-F02). Compare-and-set, so only one recovery claims it.
+    pub async fn fail_interrupted_deliveries(&self) -> usize {
+        let approved = self
+            .inner
+            .store
+            .list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Approved], ..Default::default() })
+            .await
+            .unwrap_or_default();
+        let msg = "Hangar stopped while carrying this out, so it may or may not have gone out. Check the outbox before doing it again.";
+        let mut n = 0;
+        for mut d in approved {
+            if self.inner.store.transition_draft(&d.id, DraftStatus::Approved, DraftStatus::Failed).await.unwrap_or(false) {
+                d.status = DraftStatus::Failed;
+                d.outcome = Some(msg.into());
+                d.nothing_sent = false;
+                d.send_at = None;
+                let _ = self.inner.store.update_draft(d.clone(), DraftStatus::Failed).await;
+                self.audit("hangar", "draft.failed", format!("draft:{}", d.id), json!({ "action": d.action, "error": msg })).await;
+                self.follow_up_failed_action(
+                    &d,
+                    msg,
+                    "Check the outbox first: it may have gone out. Only if it did not, carry it out by hand (the approved text is in the detail).",
+                )
+                .await;
+                self.alert(
+                    Alert::new(AlertKind::Delivery).of(&d.automation_id).at(format!("inbox/{}", d.id)),
+                    "An approved action may not have gone out",
+                    msg,
+                );
+                self.inner.bus.publish("draft", Some(&d.id));
+                n += 1;
+            }
+        }
+        if n > 0 {
+            tracing::warn!("{n} approved action(s) were being carried out when Hangar stopped; each is marked failed, check its outbox");
+        }
+        n
+    }
+
     pub async fn reject_draft(&self, id: &str, reason: Option<String>) -> Result<Draft> {
         if !self.inner.store.transition_draft(id, DraftStatus::Pending, DraftStatus::Rejected).await? {
             let d = self.inner.store.get_draft(id).await?;
@@ -484,7 +536,7 @@ impl Engine {
                 d.outcome = Some(msg.clone());
                 d.nothing_sent = nothing_sent;
                 self.audit(actor, "draft.failed", format!("draft:{}", d.id), json!({ "action": d.action, "error": msg })).await;
-                self.follow_up_failed_action(&d, &msg).await;
+                self.follow_up_failed_action(&d, &msg, FAILED_HOW).await;
                 self.alert(
                     Alert::new(AlertKind::Delivery).of(&d.automation_id).at(format!("inbox/{}", d.id)),
                     "An approved action failed",
@@ -494,6 +546,7 @@ impl Engine {
         }
         // Only an approved draft is carried out; nothing else may have moved it.
         if let Err(e) = self.inner.store.update_draft(d.clone(), DraftStatus::Approved).await {
+            // Left `approved`: the next start fails it loudly (#40 OUT-F02).
             tracing::warn!("could not save a draft: {e}");
         }
         self.inner.bus.publish("draft", Some(&d.id));
@@ -538,7 +591,7 @@ impl Engine {
         );
     }
 
-    async fn follow_up_failed_action(&self, d: &Draft, msg: &str) {
+    async fn follow_up_failed_action(&self, d: &Draft, msg: &str, how: &str) {
         let now = Utc::now();
         let case_id = self.inner.store.get_run(&d.run_id).await.ok().and_then(|r| r.case_id);
         let item = ActionItem {
@@ -554,7 +607,7 @@ impl Engine {
             tags: vec![crate::runner::ENGINE_TAG.into()],
             due: None,
             source_url: None,
-            how: Some("Carry it out by hand (the approved text is in the detail), or fix the action and retry.".into()),
+            how: Some(how.into()),
             prompt: None,
             blocked_on: None,
             drop_reason: None,

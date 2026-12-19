@@ -293,7 +293,9 @@ impl Engine {
 
     /// Whether nothing from this run may be carried out on its own.
     pub(crate) async fn held(&self, run: &Run) -> bool {
-        let state = self.inner.store.trigger_state(&run.automation_id).await.unwrap_or_default();
+        // A state Hangar cannot read is taken as held: it fails closed, like
+        // the case flag below (#40 RUN-F10).
+        let Ok(state) = self.inner.store.trigger_state(&run.automation_id).await else { return true };
         let flagged = match &run.case_id {
             Some(c) => self.inner.store.get_case(c).await.map(|c| c.flag.is_some()).unwrap_or(true),
             None => false,

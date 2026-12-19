@@ -520,6 +520,7 @@ impl Engine {
         if restored > 0 {
             tracing::warn!("{restored} draft(s) were in their undo window when Hangar stopped; they are back in the Inbox, unsent");
         }
+        self.fail_interrupted_deliveries().await;
         let checks = self.resume_delivery_checks().await;
         if checks > 0 {
             tracing::info!("checking where {checks} draft(s) go again; a stop interrupted it");

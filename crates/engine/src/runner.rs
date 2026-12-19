@@ -825,8 +825,9 @@ impl Engine {
         }
         self.trip(run, &signals).await;
         // Held by this run or an earlier one, or a flagged case: nothing is
-        // carried out on its own.
-        let held = self.held(run).await;
+        // carried out on its own. This run's own tripping signals count
+        // whether or not the hold could be written (#40 RUN-F10).
+        let held = signals.iter().any(Tripwire::trips) || self.held(run).await;
         // Shadow mode (#3): until the owner has approved this automation's
         // drafts as written on enough runs, an `auto` draft waits for them.
         let shadow = self.in_shadow(&run.automation_id).await;

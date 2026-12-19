@@ -771,6 +771,28 @@ async fn a_newer_draft_of_the_same_reply_supersedes_the_older_one() {
         "an old version cannot be sent"
     );
 
+    // #40 OUT-F01: one run's two drafts to the same message are both kept:
+    // they share a timestamp, and each used to supersede the other.
+    h.exec.push_json(json!({ "summary": "s", "drafts": [
+        { "action": "reply", "target": "https://lists/t3", "subject": "Re: a", "body": "first part" },
+        { "action": "reply", "target": "https://lists/t3", "subject": "Re: a", "body": "second part" }
+    ] }));
+    let both = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    let mine: Vec<DraftStatus> = h
+        .engine
+        .store()
+        .list_drafts(DraftFilter::default())
+        .await
+        .expect("drafts")
+        .into_iter()
+        .filter(|d| d.run_id == both.id)
+        .map(|d| d.status)
+        .collect();
+    assert_eq!(mine, [DraftStatus::Pending, DraftStatus::Pending], "a run's own drafts never replace each other");
+    for d in h.engine.store().list_drafts(DraftFilter::default()).await.expect("drafts").into_iter().filter(|d| d.run_id == both.id) {
+        h.engine.reject_draft(&d.id, None).await.expect("rejects");
+    }
+
     // A different target is a different message.
     h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "target": "https://lists/t2", "body": "other thread" }] }));
     settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
@@ -778,6 +800,60 @@ async fn a_newer_draft_of_the_same_reply_supersedes_the_older_one() {
         h.engine.store().list_drafts(DraftFilter { statuses: vec![DraftStatus::Pending], ..Default::default() }).await.expect("drafts");
     assert_eq!(pending.len(), 2);
     assert_eq!(h.engine.tidy_pending_drafts().await, 0, "nothing left to tidy");
+}
+
+/// #40 RUN-F10: a run whose own calls trip holds its auto drafts even when
+/// the hold itself could not be written (a full disk on that table).
+#[tokio::test]
+async fn a_tripped_run_sends_nothing_even_if_its_hold_cannot_be_written() {
+    let h = harness(|_| {});
+    h.engine.store().fail_writes(&["trigger_state", "cases"], true).await.expect("fails");
+    h.exec.push_transcript(vec![json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": "Bash", "input": { "command": "cat ../../state/hangar.db" } }] } }).to_string()]);
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "log", "target": "/tmp/never-hangar-run-f10", "body": "steered" }] }));
+    let run = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    h.engine.store().fail_writes(&["trigger_state", "cases"], false).await.expect("works");
+    let d = h
+        .engine
+        .store()
+        .list_drafts(DraftFilter::default())
+        .await
+        .expect("drafts")
+        .into_iter()
+        .find(|d| d.run_id == run.id)
+        .expect("draft");
+    assert_eq!(d.status, DraftStatus::Pending, "the auto draft waits for the owner: this run tripped");
+    assert!(!std::path::Path::new("/tmp/never-hangar-run-f10").exists(), "nothing was carried out");
+}
+
+/// #40 OUT-F02: a draft left `approved` by a stop mid-delivery is found at
+/// startup and failed loudly, never left there nor sent again blindly.
+#[tokio::test]
+async fn a_delivery_a_stop_interrupted_is_failed_loudly() {
+    let h = harness(|_| {});
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "target": "https://lists/t9", "body": "+1" }] }));
+    let run = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    let d = h
+        .engine
+        .store()
+        .list_drafts(DraftFilter::default())
+        .await
+        .expect("drafts")
+        .into_iter()
+        .find(|d| d.run_id == run.id)
+        .expect("draft");
+    // Claimed for delivery, then Hangar stopped.
+    assert!(h.engine.store().transition_draft(&d.id, DraftStatus::Pending, DraftStatus::Approved).await.expect("claims"));
+    assert_eq!(h.engine.fail_interrupted_deliveries().await, 1);
+    let d = h.engine.store().get_draft(&d.id).await.expect("draft");
+    assert_eq!(d.status, DraftStatus::Failed);
+    assert!(!d.nothing_sent, "it may have gone out: never offered back as unsent");
+    assert!(d.outcome.as_deref().is_some_and(|o| o.contains("Check the outbox")), "{:?}", d.outcome);
+    let items = h.engine.store().list_items(ItemFilter::default()).await.expect("items");
+    assert!(
+        items.iter().any(|i| i.how.as_deref().is_some_and(|h| h.starts_with("Check the outbox first"))),
+        "an item says to check before redoing it"
+    );
+    assert_eq!(h.engine.fail_interrupted_deliveries().await, 0, "once");
 }
 
 #[tokio::test]
