@@ -183,6 +183,25 @@ impl DerivedStore {
         })
     }
 
+    /// Forget the values the index no longer serves: of `keys` (documents
+    /// that are gone), or every value of the pack (`None`: the pack was
+    /// refused or its sources changed). The owner's approvals stay.
+    pub fn forget(&self, pack: &str, keys: Option<&[String]>) -> Result<usize> {
+        self.with(|c| match keys {
+            None => Ok(c.execute("DELETE FROM kn_derived WHERE pack = ?1", params![pack])?),
+            Some(keys) => {
+                // One transaction: a large removal is one commit, and all or nothing.
+                let tx = c.transaction()?;
+                let mut n = 0;
+                for k in keys {
+                    n += tx.execute("DELETE FROM kn_derived WHERE pack = ?1 AND key = ?2", params![pack, k])?;
+                }
+                tx.commit()?;
+                Ok(n)
+            }
+        })
+    }
+
     /// Forget a derivation (its name is gone from the pack) or a whole pack.
     pub fn drop(&self, pack: &str, name: Option<&str>) -> Result<()> {
         self.with(|c| {

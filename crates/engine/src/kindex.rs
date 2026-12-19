@@ -175,6 +175,15 @@ fn read(f: &Found) -> std::result::Result<String, &'static str> {
     Ok(core::normalize(&String::from_utf8_lossy(&bytes)))
 }
 
+/// Derived values the index stopped serving are forgotten best-effort: a
+/// failure must not leave the index half refreshed, and `knowledge_derived`
+/// serves only documents the index still serves anyway.
+fn forget(r: hangar_store::Result<()>, pack: &str) {
+    if let Err(e) = r {
+        tracing::warn!(pack, error = %e, "could not forget derived values the index no longer serves");
+    }
+}
+
 /// What one refresh of the index did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct IndexReport {
@@ -188,8 +197,10 @@ pub struct IndexReport {
 }
 
 /// Index one pack (blocking). The caller holds the pack's job lock.
+#[allow(clippy::too_many_arguments)]
 fn index_blocking(
     ix: &KnowledgeIndex,
+    dv: &hangar_store::DerivedStore,
     k: &Knowledge,
     label: Option<String>,
     refused: Option<String>,
@@ -206,6 +217,9 @@ fn index_blocking(
         // generations carry on, so "changed since" stays true.
         carried = p.approved.clone();
         floor = ix.drop_pack(&k.id)?;
+        // Derived values follow the documents they were written from, and
+        // the owner's approval covered the cost of the old sources only.
+        forget(dv.drop(&k.id, None), &k.id);
     }
     let mut row =
         ix.pack(&k.id)?.unwrap_or_else(|| PackIndex { pack: k.id.clone(), approved: carried, generation: floor, ..Default::default() });
@@ -213,6 +227,8 @@ fn index_blocking(
     if let Some(why) = refused {
         // Not indexed: what was there is dropped, so nothing stale is served.
         let generation = ix.drop_pack(&k.id)?.max(row.generation);
+        // A model's summary of a refused pack's text is that text too.
+        forget(dv.forget(&k.id, None).map(drop), &k.id);
         let row = PackIndex {
             pack: k.id.clone(),
             refused: Some(why.clone()),
@@ -316,15 +332,21 @@ fn index_blocking(
     // The whole walk finished: files that are gone (or now skipped) are tombstoned;
     // a remote source that was not fully fetched keeps its documents.
     let skipped_keys: HashSet<&str> = skipped.iter().map(|(k, _)| k.as_str()).collect();
+    let mut gone = Vec::new();
     for (key, d) in &old {
         if keep.iter().any(|p| key.starts_with(p.as_str())) {
             continue;
         }
-        if !d.deleted && (!seen.contains(key.as_str()) || skipped_keys.contains(key.as_str())) {
+        if d.deleted {
+            // Gone before: a value left from then goes too.
+            gone.push(key.clone());
+        } else if !seen.contains(key.as_str()) || skipped_keys.contains(key.as_str()) {
             batch.push(DocChange::Removed { key: key.clone() });
+            gone.push(key.clone());
         }
     }
     changed += ix.apply(&k.id, next, &batch)?;
+    forget(dv.forget(&k.id, Some(&gone)).map(drop), &k.id);
     let (docs, nodes) = ix.counts(&k.id)?;
     if changed > 0 {
         row.generation = next;
@@ -439,9 +461,9 @@ impl Engine {
         let real_home = hangar_core::paths::real(&home);
         denied.extend(["state", "runs", "live"].iter().map(|d| real_home.join(d)));
         let label = crate::knowledge::version(&k).await;
-        let ix = self.inner.kindex.clone();
+        let (ix, dv) = (self.inner.kindex.clone(), self.inner.derived.clone());
         let (fetched, approve) = if refused.is_some() { (vec![], None) } else { self.fetch_remote(&k, owner, remote).await };
-        let res = tokio::task::spawn_blocking(move || index_blocking(&ix, &k, label, refused, &denied, fetched, approve))
+        let res = tokio::task::spawn_blocking(move || index_blocking(&ix, &dv, &k, label, refused, &denied, fetched, approve))
             .await
             .map_err(|e| EngineError::Io(e.to_string()))
             .and_then(|r| r);
@@ -1008,13 +1030,24 @@ pub fn call(spec: &LookupSpec, ix: &KnowledgeIndex, name: &str, args: &serde_jso
         }
         "knowledge_derived" => {
             let p = pack(s("pack").as_deref()).ok_or("there is no such knowledge pack here")?;
+            if let Some(why) = generation_of(p).and_then(|g| g.refused) {
+                return Err(format!("this pack is not indexed: {why}"));
+            }
             let (dname, key) = (s("name").unwrap_or_default(), s("key").unwrap_or_default());
             let v = derived
                 .as_ref()
                 .and_then(|d| d.get(&p.id, &dname, &key).ok().flatten())
                 .filter(|v| !v.text.is_empty())
                 .ok_or("there is no such derived value")?;
-            let now = ix.document_nodes(&p.id, &key).map_err(|e| e.to_string())?.iter().map(|n| n.2).max().unwrap_or(0);
+            // Only a document the index still serves: a value of one that is
+            // gone (removed, now denied) would outlive it.
+            let now = ix
+                .document_nodes(&p.id, &key)
+                .map_err(|e| e.to_string())?
+                .iter()
+                .map(|n| n.2)
+                .max()
+                .ok_or("there is no such derived value")?;
             let stale = if now > v.generation { format!(", stale: the document changed at generation {now}") } else { String::new() };
             entry.results = 1;
             // A model wrote it from the pack's text: never trusted more than low.
@@ -1126,6 +1159,13 @@ pub async fn serve(spec_path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #40 KNOW-F01: a derived store that cannot forget never stops a refresh.
+    #[test]
+    fn forgetting_derived_values_is_best_effort() {
+        forget(Err(hangar_store::StoreError::Task("locked".into())), "p");
+        forget(Ok(()), "p");
+    }
 
     #[test]
     fn a_drive_folders_text_is_served_at_trust_low() {

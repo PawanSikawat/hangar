@@ -886,7 +886,7 @@ derive:
 - **The first time, only on your click.** **Derive now** on the Knowledge page shows how many values it would make and what that can cost. After that, derivations run on the pack's `refresh` schedule, after the index.
 - **A changed prompt or model** needs Derive now again.
 - **Only when its inputs changed.** A value is recomputed only when its document's sections (their keys and text, whitespace aside), the prompt, or the tool and model changed. An unchanged document costs nothing.
-- **Gone:** a removed document's value goes.
+- **Gone:** a value goes with what it was written from, on the refresh that drops it: a removed or newly denied document, every value of a pack that is refused (a summary of text a run could plant carries that text), and every value when the pack's sources change. Your approval of the derivation stays, except when the sources change: new sources need **Derive now** again, since the cost you saw was for the old ones.
 
 **Limits:**
 - **Metering:** every call counts in the spend ledger (`knowledge`), and the home's caps apply.
@@ -904,6 +904,7 @@ derive:
 **How runs see them:**
 - Runs read values with `knowledge_derived`, fenced as outside data with **trust low**, whatever the pack's trust: a model wrote them from the pack's text.
 - A value whose document changed since is marked stale.
+- A value is served only while the index serves its document, and never from a refused pack.
 - `knowledge_get` names a document's derived values.
 
 ## Skills and guidelines

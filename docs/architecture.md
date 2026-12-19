@@ -277,6 +277,7 @@ Slice 6 adds the facet `lifecycle.stale_after_days`. Its only evidence is `remin
 - A derive job (one per pack, owner-approved spec hash) computes each document's inputs hash and calls the default tool with no tools through `Engine::metered` (`budget::Kind::Knowledge`) for the stale ones only. It writes a value compare-and-set against the document's current hash.
 - The pack's `max_usd_per_month` and the home's caps leave the rest waiting.
 - A run's snapshot copies the current values (`knowledge-derived.db`), served by `knowledge_derived` as trust low.
+- The index owns deletion too: `index_blocking` calls `DerivedStore::forget` for documents it tombstones (and ones tombstoned before) and for a refused pack, and `DerivedStore::drop` (values and approval) when the pack's sources change. Best-effort: a failure is logged, and `knowledge_derived` refuses a refused pack and any document the snapshot's index does not serve.
 
 ## The profile
 

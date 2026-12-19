@@ -386,11 +386,48 @@ async fn derived_values_are_made_once_by_the_owner_and_again_only_where_inputs_c
     let kept = e.derived_of("notes", "0/guide.md");
     assert!(!kept.is_empty() && kept.iter().all(|v| !v.text.is_empty()), "{kept:?}");
     assert_eq!(e.derive_pack("notes", true).await.expect("backed off").failed, 1, "not retried for a day");
-    // A removed document's value goes.
+    // A removed document's value goes with it, on the refresh (#40 KNOW-F01).
     std::fs::remove_file(n.join("src/main.rs")).expect("rm");
     e.index_pack("notes").await.expect("reindexed");
-    e.derive_pack("notes", true).await.expect("ran");
     assert!(e.derived_of("notes", "0/src/main.rs").is_empty());
+    assert!(!e.derived_of("notes", "0/guide.md").is_empty(), "the rest stays");
+    e.derive_pack("notes", true).await.expect("ran");
+    assert!(e.derived_of("notes", "0/src/main.rs").is_empty(), "and the derive job does not bring it back");
+    // A value whose document a run's snapshot does not hold is not served.
+    let dv = hangar_store::DerivedStore::open(spec.derived.as_ref().expect("derived")).expect("open");
+    let mut ghost = e.derived_of("notes", "0/guide.md")[0].clone();
+    ghost.key = "0/ghost.md".into();
+    dv.put(&ghost).expect("put");
+    assert!(call("knowledge_derived", json!({ "pack": "notes", "name": "summary", "key": "0/ghost.md" })).1, "no live document");
+    // A refused pack's values go too: a summary of planted text is that text.
+    write(r, "automations/w/automation.yaml", &format!("name: W\ncapabilities: {{ paths: {{ '{}': write }} }}\n", n.display()));
+    e.reload();
+    assert!(e.index_pack("notes").await.expect("refused").refused.is_some());
+    assert!(e.derived_of("notes", "0/guide.md").is_empty(), "nothing of a refused pack is served");
+    let ks = e.prepare_lookup("r10", &[&reg.knowledge["notes"]], "/bin/hangar".into()).await.expect("prepared").expect("server");
+    let spec: hangar_engine::kindex::LookupSpec = serde_json::from_slice(&std::fs::read(&ks.spec).expect("spec")).expect("json");
+    let ix = hangar_store::KnowledgeIndex::open_read_only(&spec.db).expect("snapshot");
+    let (text, err) = hangar_engine::kindex::call(
+        &spec,
+        &ix,
+        "knowledge_derived",
+        json!({ "pack": "notes", "name": "summary", "key": "0/guide.md" }).as_object().expect("object"),
+    );
+    assert!(err && text.contains("not indexed"), "{text}");
+    std::fs::remove_dir_all(r.join("automations/w")).expect("rm");
+    e.reload();
+    // New sources: the owner's approval covered the old ones' cost only.
+    e.index_pack("notes").await.expect("indexed again");
+    h.exec.push(answer("z", 0.01));
+    e.derive_pack("notes", true).await.expect("approved again");
+    assert!(e.derived("notes").expect("view").derivations[0].approved);
+    let moved = tempfile::tempdir().expect("tempdir");
+    write(moved.path(), "a.md", "# A\nText.\n");
+    write(r, "knowledge/notes/knowledge.yaml", &derive_yaml(moved.path(), "Three lines.", 1.0));
+    e.reload();
+    e.index_pack("notes").await.expect("new sources");
+    let v = e.derived("notes").expect("view");
+    assert!(!v.derivations[0].approved && e.derived_of("notes", "0/guide.md").is_empty(), "{v:?}");
     assert!(matches!(e.derived("other"), Err(EngineError::Invalid(_))), "no derive");
     assert!(matches!(e.derived("nope"), Err(EngineError::NotFound(_))));
 }
