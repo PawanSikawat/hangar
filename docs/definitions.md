@@ -52,6 +52,8 @@ trigger:                               # manual (default) | schedule | event
   first_poll: seed                     # seed (default): remember existing events; run: run them
 
 # trigger: { type: schedule, cron: "0 9 * * 1-5", catch_up: latest }   # latest | all | skip
+#   five fields are standard cron: minute hour day month weekday, 0 and 7 Sunday, 1 Monday;
+#   six or seven fields (seconds first) are the `cron` crate's format, where 1 is Sunday
 
 executor:                              # claude | codex | antigravity | command; leave out for the default tool
   type: claude
