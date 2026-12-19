@@ -31,6 +31,7 @@ function agentCard(a, { verifying = false, failed = false } = {}) {
       ? html`<div class="pad stack">${alert(`${a.name} is not installed.`, html`Install it, then press Check again: ${code(a.install || `brew install ${a.id}`, { lang: "text" })}`)}</div>`
       : html`
         ${signedOut ? html`<div class="pad">${alert("Not signed in.", html`Sign in once in a terminal, then press Check again: <code>${a.login || `${a.id} login`}</code>`, "warn")}</div>` : ""}
+        ${a.unchecked?.length ? html`<div class="pad">${alert(`Verify safety has ${a.unchecked.length} ${a.unchecked.length === 1 ? "check" : "checks"} this version has not run.`, html`Added since it was last verified: ${a.unchecked.join("; ")}. Its runs are not blocked; press Verify safety to run them.`, "warn")}</div>` : ""}
         ${a.status === "blocked" ? html`<div class="pad">${alert("Hangar will not run Antigravity automations.", "Your Antigravity settings hold allow rules, which Antigravity adds to every run. Remove the allow rules from ~/.gemini/antigravity-cli/settings.json, or keep them and use another tool.", "bad")}</div>` : ""}
         ${grid(3, [
           kv("Binary", html`<span class="mono">${a.binary}</span>`, `version ${a.version}`),
@@ -69,6 +70,7 @@ view("agents", {
     "signed-out": { label: "A tool not signed in", render: () => page({ agents: withStatus("codex", "signedout", { signedIn: "not signed in", login: "codex login" }) }) },
     default_changed: { label: "Default changed", render: () => page({ agents: AGENTS.map((a) => ({ ...a, default: a.id === "codex" })), toast: ["New automations and triage now use Codex", "ok"] }) },
     loading: { label: "Loading", render: () => page({ loading: true }) },
+    unchecked: { label: "Newer checks this version has not run: named, never blocking (#39)", tall: true, covers: ["AgentStatus.unchecked", "probe::LATER_CHECKS"], render: () => page({ agents: AGENTS.map((a) => (a.id === "codex" ? { ...a, unchecked: ["A call with no tools reads nothing", "AI-tool config cannot be planted for a later session"] } : a)) }) },
     "antigravity-own-config": { label: "Antigravity: your MCP servers denied in every run, your hooks named (#36)", tall: true, covers: ["mcp(*) denied", "mcp(…) allow rules block it", "hooks from ~/.gemini/config"], render: () => page() },
   },
 });
