@@ -237,7 +237,8 @@ pub(crate) fn scan(transcript: &str, granted: &[String]) -> (usize, usize, Vec<S
                     }
                     let denied = text.contains("Permission to use")
                         || text.contains("blocked by a deny rule")
-                        || text.contains("denied by your permission");
+                        || text.contains("denied by your permission")
+                        || text.contains("permission check failed");
                     if c.get("is_error").and_then(Value::as_bool) == Some(true) {
                         failed += 1;
                         let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_string();

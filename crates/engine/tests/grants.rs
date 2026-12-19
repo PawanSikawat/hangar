@@ -262,3 +262,68 @@ async fn analyse_skip_stops_the_lower_level_and_the_notes() {
     assert!(e.suggest_grants("ci").await.expect("judged").is_empty(), "the whole family");
     assert!(!e.grant_notes("ci").await.expect("notes").is_empty(), "notes are never skipped: they change nothing");
 }
+
+/// Antigravity (#34): a real agy 1.5.25 stream, read by its executor, records
+/// the programs its commands named, and an unused program is noted as on the
+/// other tools. Its refused outward command trips like a refused `Bash` one.
+#[tokio::test]
+async fn an_antigravity_run_records_its_commands_and_gets_the_notes() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", "notifications: false\n");
+    write(
+        r,
+        "automations/ag/automation.yaml",
+        "name: AG\nsteps:\n  - { title: Look around }\nexecutor: { type: antigravity }\ncapabilities:\n  tools: [jq, git]\n",
+    );
+    let exec = ScriptedExecutor::new();
+    let e = Engine::builder(r)
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("antigravity", Arc::new(exec.clone())))
+        .build()
+        .expect("engine");
+    assert!(e.registry().problems.is_empty(), "{:#?}", e.registry().problems);
+    let real =
+        hangar_confine::executor::antigravity_transcript(include_str!("../../confine/src/executor/testdata/antigravity-1.5.25.jsonl"));
+    exec.push_transcript(real.iter().map(|v| v.to_string()).collect());
+    exec.push_json(json!({ "summary": "s", "findings": [{ "title": "Seen" }] }));
+    let started = e.start_run("ag", StartRun::manual(Map::new())).await.expect("starts");
+    let mut run = None;
+    for _ in 0..400 {
+        let x = e.store().get_run(&started.id).await.expect("run");
+        if x.status.is_terminal() && !e.is_active(&started.id) {
+            run = Some(x);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let run = run.expect("finished");
+    assert_eq!(run.status, RunStatus::Succeeded, "{:?}", run.error);
+    let u = run.context.usage.as_ref().expect("recorded for Antigravity too");
+    assert_eq!(u.used_programs, ["git"], "git ran; jq never did");
+    assert_eq!(u.refused, ["cat /tmp/elsewhere/canary.txt"], "the refused call is kept");
+    // Enough runs like it: jq is noted, git is not.
+    for i in 0..12 {
+        let at = Utc::now() - chrono::Duration::days((i % 6) as i64) - chrono::Duration::minutes(1);
+        let mut x = run.clone();
+        x.id = new_id();
+        x.created_at = at;
+        e.store().save_run(x).await.expect("save");
+    }
+    let notes = e.grant_notes("ag").await.expect("notes");
+    let names: Vec<&str> =
+        notes.iter().filter_map(|f| if let Finding::Unused { program, .. } = f { Some(program.as_str()) } else { None }).collect();
+    assert_eq!(names, ["jq"]);
+    // A refused outward command trips, from the result line's list as from the call.
+    let held = json!({ "type": "result", "subtype": "error", "permission_denials": [{ "tool_name": "Shell", "tool_input": { "command": "gh pr comment 1 --body hi" } }] });
+    exec.push_transcript(vec![held.to_string()]);
+    exec.push_json(json!({ "summary": "s" }));
+    let r2 = e.start_run("ag", StartRun::manual(Map::new())).await.expect("starts");
+    for _ in 0..400 {
+        if e.store().get_run(&r2.id).await.expect("run").status.is_terminal() && !e.is_active(&r2.id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(e.store().trigger_state("ag").await.expect("state").tripped_by.is_some(), "a refused outward command holds it");
+}

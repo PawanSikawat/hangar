@@ -425,7 +425,7 @@ Asked for by the owner (2026-12-19): five features that make Hangar simpler, not
 Asked for by the owner (2026-12-19): every feature works with Claude Code, Codex and Antigravity unless a tool strictly cannot. Describe it (#32) now does.
 
 - **No-tools calls read nothing on Codex and Antigravity (#33):** Fix…, triage, descriptions, Describe it and analyses ask the default tool with no tools. On Claude Code that reads nothing; the other two still can. The fix goes in their executors, verified for real, with a Verify safety line.
-- **Unused-grant suggestions for Antigravity (#34):** Hangar reads the commands an Antigravity run used from its output, so the grants card works there too.
+- **Antigravity runs read like the others (#34, done):** its executor writes its calls in the shape every reader knows. Before this, its calls were invisible to the grants card and to the tripwires: its own tool and field names, and refused calls dropped. The grants card now works on all three tools.
 
 Claude-only by the tools' own limits, and staying so:
 - connectors, deliveries and Drive/Confluence knowledge (Claude's account connectors and Hangar's approver);

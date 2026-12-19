@@ -605,7 +605,7 @@ It is checked four times: when a run proposes the draft (one that breaks it is *
 - **Skills:** a skill is never edited, since a skill serves every step and automation that uses it.
 
 **Grants its runs never used (#14).** An automation's Learning card shows what its runs were granted but never used.
-- **Evidence:** each Claude Code or Codex run records, when it ends, what it was granted and used.
+- **Evidence:** each run, on any of the three AI tools, records when it ends what it was granted and used. Codex and Antigravity cannot limit programs, so there a program grant only says what the job is meant to use; the note still tells you whether it did.
   - A program counts as used when its name appears anywhere in a shell command.
   - A connector counts at the highest level whose own tools a call matched.
 

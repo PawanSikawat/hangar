@@ -27,7 +27,9 @@ use hangar_core::spec::automation::ExecutorSpec;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-pub use antigravity::{AntigravityExecutor, build_args as antigravity_args, settings_json as antigravity_settings};
+pub use antigravity::{
+    AntigravityExecutor, build_args as antigravity_args, settings_json as antigravity_settings, transcript_of as antigravity_transcript,
+};
 pub use claude::{ClaudeExecutor, build_args as claude_args, settings_json as claude_settings};
 pub use codex::{CodexExecutor, build_args as codex_args};
 pub use command::CommandExecutor;

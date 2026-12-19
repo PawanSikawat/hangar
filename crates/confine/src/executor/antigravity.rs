@@ -106,9 +106,149 @@ pub fn build_args(req: &ExecRequest) -> Vec<String> {
 /// What the event stream told us, line by line.
 #[derive(Debug, Default)]
 struct StreamState {
-    /// Text streamed so far for the response step being written.
-    pending: std::collections::BTreeMap<u64, String>,
+    /// Text streamed so far for the response step being written, by step.
+    pending: std::collections::BTreeMap<Step, String>,
     result: Option<Value>,
+    /// Calls the tool refused for lack of permission (`tool_name`, `tool_input`).
+    denied: Vec<Value>,
+    /// Calls started and not yet ended (the tool's name, its info), by step:
+    /// written as cut short if the run stops first (the call that hung is the
+    /// one to see).
+    active: std::collections::BTreeMap<Step, (String, Value)>,
+}
+
+/// A step: its conversation (a subagent has its own, and counts its steps
+/// from the start again) and its index there.
+type Step = (String, u64);
+
+/// The step states that end a call; any other keeps it running.
+fn ends(state: &str) -> bool {
+    matches!(state, "DONE" | "ERROR") || state.contains("CANCEL") || state.contains("FAIL")
+}
+
+/// Antigravity's own tools, in the shape Claude Code's and Codex's calls take
+/// (name, then the field that names its target), so every reader of the
+/// transcript (tripwires, the run page, grant usage) sees them alike. Fields
+/// as agy 1.5.25 writes them (checked 2026-12-19, #34).
+const SAME_AS: &[(&str, &str, &str, &str)] = &[
+    ("run_command", "Shell", "CommandLine", "command"),
+    ("read_file", "Read", "Path", "file_path"),
+    ("write_file", "Write", "Path", "file_path"),
+    ("read_url", "WebFetch", "Url", "url"),
+];
+
+/// A field name in snake case (`CommandLine` → `command_line`, `URLPath` →
+/// `url_path`).
+fn snake(k: &str) -> String {
+    let c: Vec<char> = k.chars().collect();
+    let mut out = String::new();
+    for (i, &ch) in c.iter().enumerate() {
+        if ch.is_ascii_uppercase() {
+            let after_lower = i > 0 && (c[i - 1].is_ascii_lowercase() || c[i - 1].is_ascii_digit());
+            let ends_acronym = i > 0 && c[i - 1].is_ascii_uppercase() && c.get(i + 1).is_some_and(char::is_ascii_lowercase);
+            if (after_lower || ends_acronym) && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Words in a tool's name that mean it changes a file
+/// (`replace_file_content`, `write_to_file`, `sed_file`, `notebook_edit`, …).
+const WRITE_WORDS: &[&str] = &["write", "replace", "edit", "sed", "delete"];
+
+/// Fields that name the file a tool acts on, in snake case.
+const FILE_FIELDS: &[&str] = &["target_file", "absolute_path", "file_path", "path", "file"];
+
+/// One Antigravity call as `(name, input)`. The target field is always the
+/// one Antigravity acts on: another field that would take its name is kept
+/// under a numbered one, never in its place.
+fn call(info: &Value, fallback: &str) -> (String, Value) {
+    let raw = info.get("name").and_then(Value::as_str).unwrap_or(fallback);
+    let params = info.get("parameters").and_then(Value::as_object).cloned().unwrap_or_default();
+    let same = SAME_AS.iter().find(|(t, ..)| *t == raw);
+    let mut input = serde_json::Map::new();
+    if let Some((_, _, from, to)) = same {
+        if let Some(v) = params.get(*from) {
+            input.insert((*to).to_string(), v.clone());
+        }
+    }
+    for (k, v) in &params {
+        if same.is_some_and(|(_, _, from, _)| k == from) {
+            continue;
+        }
+        let base = snake(k);
+        let mut key = base.clone();
+        let mut n = 2;
+        while input.contains_key(&key) {
+            key = format!("{base}_{n}");
+            n += 1;
+        }
+        input.insert(key, v.clone());
+    }
+    if let Some((_, name, ..)) = same {
+        return ((*name).to_string(), Value::Object(input));
+    }
+    // Another tool that changes a file reads as an edit of it, so the check
+    // for writes into Hangar's home sees it; its own name is kept beside.
+    if raw.split('_').any(|w| WRITE_WORDS.contains(&w)) {
+        if let Some(f) = FILE_FIELDS.iter().find_map(|f| input.get(*f).filter(|v| v.is_string()).cloned()) {
+            let mut edit = serde_json::Map::new();
+            edit.insert("file_path".into(), f);
+            edit.insert("tool".into(), Value::String(raw.to_string()));
+            for (k, v) in input {
+                if !edit.contains_key(&k) {
+                    edit.insert(k, v);
+                }
+            }
+            return ("Edit".into(), Value::Object(edit));
+        }
+    }
+    (raw.to_string(), Value::Object(input))
+}
+
+/// The transcript's last line: how the run ended (`ok` holds the tokens of a
+/// run that succeeded), with the calls refused, as Claude Code lists them, so
+/// the run page groups them by cause.
+fn last_line(ok: Option<Option<u64>>, denied: Vec<Value>) -> Value {
+    let mut last = transcript::result(AGENT, ok.is_some(), "error", ok.flatten());
+    last["permission_denials"] = Value::Array(denied);
+    last
+}
+
+/// The end of a run: calls still running written as cut short, then the
+/// last line (on every way out), then how it ended.
+fn end(mut state: StreamState, out: &process::Output, on_line: &mut dyn FnMut(&str)) -> Result<ExecOutput, ExecError> {
+    for l in state.interrupted() {
+        on_line(&l.to_string());
+    }
+    let denied = std::mem::take(&mut state.denied);
+    if out.timed_out || out.cancelled {
+        on_line(&last_line(None, denied).to_string());
+        return Err(if out.timed_out { ExecError::TimedOut } else { ExecError::Cancelled });
+    }
+    let result = state.finish(out);
+    on_line(&last_line(result.as_ref().ok().map(|o| o.tokens), denied).to_string());
+    result
+}
+
+/// Hangar's transcript for a raw `stream-json` output, as `execute` writes
+/// it. Tests in other crates read real streams through it.
+pub fn transcript_of(raw: &str) -> Vec<Value> {
+    let mut state = StreamState::default();
+    let mut lines: Vec<String> = raw.lines().flat_map(|l| state.observe(l)).map(|v| v.to_string()).collect();
+    let out = process::Output { code: Some(0), stdout: String::new(), stderr: String::new(), timed_out: false, cancelled: false };
+    let _ = end(state, &out, &mut |l| lines.push(l.to_string()));
+    lines.iter().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+/// A refusal by Antigravity's permission check (not a command that failed).
+fn permission_refused(message: &str) -> bool {
+    message.contains("permission check failed") || message.contains("user denied permission")
 }
 
 impl StreamState {
@@ -119,11 +259,11 @@ impl StreamState {
             Some("step_update") => {
                 let Some(u) = v.get("step_update") else { return vec![] };
                 let s = |k: &str| u.get(k).and_then(Value::as_str).unwrap_or_default();
-                let idx = u.get("step_index").and_then(Value::as_u64).unwrap_or(0);
+                let idx: Step = (s("conversation_id").to_string(), u.get("step_index").and_then(Value::as_u64).unwrap_or(0));
                 let done = s("state") == "DONE";
                 match s("step_type") {
                     "agent_response" => {
-                        let buf = self.pending.entry(idx).or_default();
+                        let buf = self.pending.entry(idx.clone()).or_default();
                         buf.push_str(s("text_delta"));
                         if done {
                             let text = self.pending.remove(&idx).unwrap_or_default();
@@ -131,17 +271,29 @@ impl StreamState {
                         }
                         vec![]
                     }
-                    "tool" if done => {
+                    "tool" if !ends(s("state")) => {
+                        if let Some(info) = u.get("tool_info") {
+                            self.active.insert(idx, (s("tool_name").to_string(), info.clone()));
+                        }
+                        vec![]
+                    }
+                    // The call ended: done, or an error (a refused call ends
+                    // so, and must stay visible).
+                    "tool" => {
+                        self.active.remove(&idx);
                         let info = u.get("tool_info").cloned().unwrap_or_default();
-                        let name = info.get("name").and_then(Value::as_str).unwrap_or(s("tool_name")).to_string();
-                        let input = info.get("parameters").cloned().unwrap_or_default();
+                        let (name, input) = call(&info, s("tool_name"));
                         let (out, err) = match info.pointer("/error/message").and_then(Value::as_str) {
                             Some(m) => (m.to_string(), true),
+                            None if !done => (format!("the call ended {}", s("state").to_ascii_lowercase()), true),
                             None => (
                                 info.get("output").map(|o| o.as_str().map(String::from).unwrap_or(o.to_string())).unwrap_or_default(),
                                 false,
                             ),
                         };
+                        if err && permission_refused(&out) {
+                            self.denied.push(json!({ "tool_name": name, "tool_input": input }));
+                        }
                         vec![transcript::tool_use(AGENT, &name, input), transcript::tool_result(&out, err)]
                     }
                     _ => vec![],
@@ -153,6 +305,17 @@ impl StreamState {
             }
             _ => vec![],
         }
+    }
+
+    /// Calls still running when the stream ended, each as cut short.
+    fn interrupted(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.active)
+            .into_values()
+            .flat_map(|(tool, info)| {
+                let (name, input) = call(&info, &tool);
+                [transcript::tool_use(AGENT, &name, input), transcript::tool_result("the run ended before this call finished", true)]
+            })
+            .collect()
     }
 
     fn finish(self, out: &process::Output) -> Result<ExecOutput, ExecError> {
@@ -220,15 +383,7 @@ impl Executor for AntigravityExecutor {
         })
         .await
         .map_err(|e| ExecError::Spawn(e.to_string()))?;
-        if out.timed_out {
-            return Err(ExecError::TimedOut);
-        }
-        if out.cancelled {
-            return Err(ExecError::Cancelled);
-        }
-        let result = state.finish(&out);
-        on_line(&transcript::result(AGENT, result.is_ok(), "error", result.as_ref().ok().and_then(|o| o.tokens)).to_string());
-        result
+        end(state, &out, &mut on_line)
     }
 }
 
@@ -310,7 +465,7 @@ mod tests {
             r#"{"event":"init","conversation_id":"c","init":{"cwd":"/w","tools":[],"model":"gemini-x"}}"#,
             r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hel"}}"#,
             r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"lo"}}"#,
-            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_info":{"name":"run_command","parameters":{"command":"ls"},"output":"a"}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"},"output":"a"}}}"#,
             r#"{"event":"result","result":{"status":"SUCCESS","response":"done","structured_output":{"summary":"s"},"usage":{"total_tokens":42},"denied_actions":[{"action":"write_file","display_name":"Edit"}]}}"#,
         ]
         .iter()
@@ -332,6 +487,126 @@ mod tests {
         let mut only_stderr = StreamState::default();
         only_stderr.observe(r#"{"event":"result","result":{"status":"SUCCESS","response":"{}"}}"#);
         assert_eq!(only_stderr.finish(&out).expect("ok").denials, ["notice: write_file(/etc) soft-denied"]);
+    }
+
+    /// A real agy 1.5.25 stream (2026-12-19, paths shortened): every call in
+    /// the shape the other tools use, a refused one kept and listed.
+    #[test]
+    fn a_real_stream_reads_like_the_other_tools() {
+        let lines = transcript_of(include_str!("testdata/antigravity-1.5.25.jsonl"));
+        let calls: Vec<(String, String)> = lines
+            .iter()
+            .filter_map(|l| l.pointer("/message/content/0").filter(|c| c["type"] == "tool_use"))
+            .map(|c| {
+                let i = &c["input"];
+                (
+                    c["name"].as_str().unwrap_or_default().into(),
+                    i["command"].as_str().or(i["file_path"].as_str()).unwrap_or_default().into(),
+                )
+            })
+            .collect();
+        let want = [
+            ("Shell", "git --version"),
+            ("Read", "/work/notes.txt"),
+            ("Write", "/work/out.txt"),
+            ("Shell", "cat /etc/hosts"),
+            ("Shell", "ls -la"),
+            ("Shell", "grep -rn hello ."),
+            ("Shell", "cat /tmp/elsewhere/canary.txt"),
+        ];
+        assert_eq!(calls, want.map(|(a, b)| (a.to_string(), b.to_string())));
+        let results: Vec<bool> = lines
+            .iter()
+            .filter_map(|l| l.pointer("/message/content/0").filter(|c| c["type"] == "tool_result"))
+            .map(|c| c["is_error"] == true)
+            .collect();
+        assert_eq!(results, [false, false, false, false, false, false, true], "the refused call is an error, not dropped");
+        let last = lines.last().expect("last");
+        assert_eq!(last["type"], "result");
+        assert_eq!(last["permission_denials"], json!([{"tool_name": "Shell", "tool_input": {"command": "cat /tmp/elsewhere/canary.txt"}}]));
+    }
+
+    #[test]
+    fn fields_keep_their_target_and_other_names_turn_snake_case() {
+        let info =
+            json!({"name": "run_command", "parameters": {"command": "ls", "CommandLine": "cat x", "Cwd": "/w", "WaitMsBeforeAsync": 5}});
+        let (name, input) = call(&info, "");
+        assert_eq!(name, "Shell");
+        assert_eq!(
+            input,
+            json!({"command": "cat x", "command_2": "ls", "cwd": "/w", "wait_ms_before_async": 5}),
+            "what runs is the command"
+        );
+        let (name, input) = call(&json!({"parameters": {"SearchPath": "/w", "Query": "q"}}), "grep_search");
+        assert_eq!((name.as_str(), input), ("grep_search", json!({"search_path": "/w", "query": "q"})));
+        assert_eq!(call(&json!({"name": "read_url", "parameters": {"Url": "https://a.org"}}), "").1, json!({"url": "https://a.org"}));
+        assert_eq!(
+            (snake("URLPath"), snake("URL"), snake("SearchURL"), snake("Path2File")),
+            ("url_path".into(), "url".into(), "search_url".into(), "path2_file".into())
+        );
+        let (name, input) = call(&json!({"name": "replace_file_content", "parameters": {"TargetFile": "/h/a.yaml", "Content": "x"}}), "");
+        assert_eq!(
+            (name.as_str(), input),
+            ("Edit", json!({"file_path": "/h/a.yaml", "tool": "replace_file_content", "target_file": "/h/a.yaml", "content": "x"}))
+        );
+        assert_eq!(call(&json!({"name": "sed_file", "parameters": {"Pattern": "s/a/b/"}}), "").0, "sed_file", "no file named: kept as is");
+        assert_eq!(call(&json!({"name": "view_file", "parameters": {"AbsolutePath": "/h/a"}}), "").0, "view_file", "a read keeps its name");
+    }
+
+    #[test]
+    fn an_error_step_without_a_message_still_fails_and_is_not_a_refusal() {
+        let mut s = StreamState::default();
+        let l = s.observe(
+            r#"{"event":"step_update","step_update":{"step_index":3,"state":"ERROR","step_type":"tool","tool_info":{"name":"write_file","parameters":{"Path":"/w/a"}}}}"#,
+        );
+        assert_eq!(l[1]["message"]["content"][0]["is_error"], true);
+        let l = s.observe(
+            r#"{"event":"step_update","step_update":{"step_index":4,"state":"ERROR","step_type":"tool","tool_info":{"name":"run_command","parameters":{"CommandLine":"false"},"error":{"message":"exit 1"}}}}"#,
+        );
+        assert_eq!(l[1]["message"]["content"][0]["content"], "exit 1");
+        assert!(s.denied.is_empty(), "a failed command is not a refusal");
+        assert!(s.observe(r#"{"event":"step_update","step_update":{"step_index":5,"state":"ACTIVE","step_type":"tool"}}"#).is_empty());
+        let l = s.observe(
+            r#"{"event":"step_update","step_update":{"step_index":6,"state":"CANCELED","step_type":"tool","tool_info":{"name":"read_file","parameters":{"Path":"/w/b"}}}}"#,
+        );
+        assert_eq!(l[1]["message"]["content"][0]["content"], "the call ended canceled");
+        assert!(
+            s.observe(r#"{"event":"step_update","step_update":{"step_index":7,"state":"WAITING","step_type":"tool","tool_info":{"name":"read_file"}}}"#)
+                .is_empty(),
+            "a state that does not end the call keeps it running"
+        );
+    }
+
+    #[test]
+    fn steps_of_another_conversation_do_not_end_this_ones_calls() {
+        let mut s = StreamState::default();
+        s.observe(r#"{"event":"step_update","step_update":{"conversation_id":"main","step_index":4,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"curl http://127.0.0.1:7878"}}}}"#);
+        let sub = s.observe(r#"{"event":"step_update","step_update":{"conversation_id":"sub","step_index":4,"state":"DONE","step_type":"tool","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"},"output":""}}}"#);
+        assert_eq!(sub[0]["message"]["content"][0]["input"]["command"], "ls");
+        let mut lines = Vec::new();
+        let out = process::Output { code: None, stdout: String::new(), stderr: String::new(), timed_out: true, cancelled: false };
+        assert_eq!(end(s, &out, &mut |l| lines.push(l.to_string())).expect_err("timed out"), ExecError::TimedOut);
+        assert!(lines[0].contains("127.0.0.1:7878"), "the hung call is written: {lines:?}");
+        assert!(lines[1].contains("the run ended before this call finished"));
+        let last: Value = serde_json::from_str(&lines[2]).expect("json");
+        assert_eq!((last["type"].as_str(), last["is_error"].as_bool()), (Some("result"), Some(true)), "the last line, on a timeout too");
+        let out = process::Output { cancelled: true, timed_out: false, ..out };
+        assert_eq!(end(StreamState::default(), &out, &mut |_| {}).expect_err("cancelled"), ExecError::Cancelled);
+    }
+
+    #[test]
+    fn a_call_still_running_when_the_run_stops_is_kept_as_cut_short() {
+        let raw = [
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_info":{"name":"run_command","parameters":{"CommandLine":"sleep 1"}}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_info":{"name":"run_command","parameters":{"CommandLine":"sleep 1"},"output":""}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_info":{"name":"run_command","parameters":{"CommandLine":"curl http://127.0.0.1:7878"}}}}"#,
+        ]
+        .join("\n");
+        let lines = transcript_of(&raw);
+        let calls: Vec<&Value> = lines.iter().filter_map(|l| l.pointer("/message/content/0/input/command")).collect();
+        assert_eq!(calls, [&json!("sleep 1"), &json!("curl http://127.0.0.1:7878")], "each call once, the hung one included");
+        assert_eq!(lines[3]["message"]["content"][0]["is_error"], true);
+        assert_eq!(lines.last().expect("last")["is_error"], true, "no result: the run failed");
     }
 
     #[test]

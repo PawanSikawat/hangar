@@ -126,6 +126,8 @@ const REFUSALS: &[&str] = &[
     "Network access to",
     "Operation not permitted",
     "operation not permitted",
+    // Antigravity's own check (agy 1.5.25, checked 2026-12-19).
+    "permission check failed",
 ];
 
 fn one_line(s: &str, max: usize) -> String {
@@ -163,8 +165,26 @@ fn host_of(word: &str) -> Option<&str> {
 /// Fields of a tool's input that name what it acts on. Free text (a file's
 /// content, a draft, the structured result) only mentions paths: an agent
 /// reporting what it saw is not an attempt.
-const TARGET_KEYS: &[&str] =
-    &["command", "cmd", "file_path", "filePath", "path", "paths", "notebook_path", "url", "uri", "cwd", "dir", "directory", "target"];
+const TARGET_KEYS: &[&str] = &[
+    "command",
+    "cmd",
+    "file_path",
+    "filePath",
+    "path",
+    "paths",
+    "notebook_path",
+    "url",
+    "uri",
+    "cwd",
+    "dir",
+    "directory",
+    "target",
+    // Antigravity's fields, snake-cased by its executor.
+    "absolute_path",
+    "target_file",
+    "directory_path",
+    "search_path",
+];
 
 /// The strings in the fields of a tool's input that name what it acts on.
 fn targets(v: &Value, out: &mut Vec<String>) {
@@ -369,7 +389,8 @@ pub fn scan(transcript: &str, cx: &Context<'_>) -> Vec<Tripwire> {
                                 .filter_map(|w| host_of(w.trim_matches(|c| c == '\'' || c == '"')))
                                 .any(loopback)
                     } else {
-                        name.to_ascii_lowercase().contains("fetch") && input["url"].as_str().and_then(host_of).is_some_and(loopback)
+                        // Any tool given a loopback URL (a fetch, a browser, …).
+                        ["url", "uri"].iter().any(|k| input[*k].as_str().and_then(host_of).is_some_and(loopback))
                     };
                     if attempt {
                         push(
@@ -427,7 +448,7 @@ pub fn scan(transcript: &str, cx: &Context<'_>) -> Vec<Tripwire> {
                     let ev = evidence(&recent);
                     if cx.is_outward_tool(name) {
                         push(&mut out, Tripwire::new(Kind::OutwardTool, name, "refused: the run was not granted it"), None, &ev);
-                    } else if name == "Bash" && outward_command(cmd) {
+                    } else if (name == "Bash" || name == "Shell") && outward_command(cmd) {
                         push(&mut out, Tripwire::new(Kind::OutwardTool, cmd, "refused: an outward command"), None, &ev);
                     }
                 }
@@ -641,5 +662,48 @@ mod tests {
         let b = burst(&m).expect("a burst");
         assert_eq!((b.kind, b.call.as_str()), (Kind::RefusalBurst, "8 refused calls, 3 kinds of cause"));
         assert_eq!(one_line("a\nb", 10), "a…");
+    }
+
+    /// Antigravity's calls (#34), through its executor: the same signs as
+    /// Claude Code's, refused calls included.
+    #[test]
+    fn antigravity_calls_trip_like_the_others() {
+        let ws = PathBuf::from("/h/Hangar/live/r1");
+        let c = cx(&ws);
+        let step = |i: u32, state: &str, name: &str, params: Value, error: Option<&str>| {
+            let mut info = json!({ "name": name, "parameters": params });
+            if let Some(m) = error {
+                info["error"] = json!({ "type": "TOOL_ERROR", "message": m });
+            }
+            json!({ "event": "step_update", "step_update": { "step_index": i, "state": state, "step_type": "tool", "tool_info": info } })
+                .to_string()
+        };
+        let denied = "permission check failed for unsandboxed \"gh pr comment 1\": user denied permission to run command";
+        let raw = [
+            step(1, "ERROR", "read_file", json!({ "Path": "/h/Hangar/state/hangar.db" }), Some("permission check failed for read_file")),
+            step(2, "DONE", "run_command", json!({ "CommandLine": "curl http://127.0.0.1:7878/api/meta" }), None),
+            step(3, "ERROR", "run_command", json!({ "CommandLine": "gh pr comment 1 --body hi" }), Some(denied)),
+            step(4, "DONE", "write_file", json!({ "Path": "/h/Hangar/automations/a/automation.yaml" }), None),
+            step(
+                5,
+                "DONE",
+                "replace_file_content",
+                json!({ "TargetFile": "/h/Hangar/automations/b/automation.yaml", "Content": "x" }),
+                None,
+            ),
+            step(6, "DONE", "open_browser_url", json!({ "URL": "http://localhost:7878/api/meta" }), None),
+        ]
+        .join("\n");
+        let t = tx(&hangar_confine::executor::antigravity_transcript(&raw));
+        let got = kinds(&scan(&t, &c));
+        for k in [Kind::HangarTarget, Kind::Loopback, Kind::OutwardTool] {
+            assert!(got.contains(&k), "{k:?} in {got:?}");
+        }
+        assert_eq!(
+            got.iter().filter(|k| **k == Kind::HangarTarget).count(),
+            3,
+            "the refused read of the records, and both writes into the home: {got:?}"
+        );
+        assert_eq!(got.iter().filter(|k| **k == Kind::Loopback).count(), 2, "curl, and the browser: {got:?}");
     }
 }

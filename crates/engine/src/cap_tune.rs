@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use chrono::{Duration, Local, Utc};
 use hangar_core::cap_tune::{self as core, Counted, Finding, Usage};
-use hangar_core::enums::{AccessLevel, Agent, RunStatus};
+use hangar_core::enums::{AccessLevel, RunStatus};
 use hangar_core::model::{Run, new_id};
 use hangar_core::spec::automation::ToolSpec;
 use hangar_core::tag_edit::{nested_value, set_nested_key};
@@ -79,10 +79,10 @@ pub(crate) fn value_in(connector: &str, text: &str) -> Option<String> {
 }
 
 impl Engine {
-    /// Keep what a finished run was granted and used (Claude Code and Codex
-    /// transcripts; never an eval run).
+    /// Keep what a finished run was granted and used (any AI tool: each
+    /// executor writes its calls in one shape; never an eval run).
     pub(crate) fn record_usage(&self, run: &mut Run) {
-        if run.is_eval() || !matches!(run.agent, Some(Agent::Claude) | Some(Agent::Codex)) {
+        if run.is_eval() || run.agent.is_none() {
             return;
         }
         let reg = self.registry();
@@ -145,7 +145,7 @@ impl Engine {
     pub async fn grant_findings(&self, automation_id: &str) -> Result<Vec<Finding>> {
         let reg = self.registry();
         let r = reg.resolve(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
-        if !matches!(r.executor.agent(), Some(Agent::Claude) | Some(Agent::Codex)) {
+        if r.executor.agent().is_none() {
             return Ok(vec![]);
         }
         let Some(mut runs) = self.counted_runs(automation_id).await? else { return Ok(vec![]) };
