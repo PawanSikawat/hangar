@@ -7,6 +7,7 @@ export const AUTOMATIONS = [
   { id: "issue-triage", name: "Lumen discussions", trigger: "event", detail: "polls python3 bin/list-events.py every 15 min, matching title ~ /^\\[DISCUSS\\]/", executor: "codex", agent: "codex", model: "gpt-5.5", effort: "medium", health: "warn", last: "2h", tags: ["lumen"] },
   { id: "pr-digest", name: "Weekly PR digest", trigger: "schedule", detail: "cron 0 9 * * MON, missed ticks: latest", next: "in 6d 21h", executor: "claude", agent: "claude", model: "sonnet", effort: "low", health: "fail", last: "3h", tags: ["github"] },
   { id: "example-script", name: "Example script", trigger: "manual", detail: "started by hand", executor: "command", health: "pass", last: "1d", tags: ["example"] },
+  { id: "docs-links", name: "Docs link check", trigger: "manual", detail: "started by hand", executor: "antigravity", agent: "antigravity", model: "gemini-3.5-flash", effort: "medium", health: "pass", last: "2h", tags: ["docs"] },
   { id: "ci-watch", name: "Lumen CI watch", trigger: "schedule", detail: "cron */30 * * * *, missed ticks: latest", next: "in 12m", executor: "claude", agent: "claude", model: "haiku", effort: "low", health: "pass", last: "18m", tags: ["lumen", "ci"] },
 ];
 
@@ -17,6 +18,7 @@ export const RUNS = [
   { id: "r2", status: "succeeded", closure: "open", title: "[DISCUSS] Deprecate the legacy plugin API", auto: "issue-triage", trigger: "event", age: "2h" },
   { id: "r3", status: "blocked", closure: "open", title: "Weekly PR digest · 15 Dec", auto: "pr-digest", trigger: "schedule", age: "3h" },
   { id: "r4", status: "failed", closure: "open", title: "[DISCUSS] Move the monorepo to uv workspaces", auto: "issue-triage", trigger: "event", age: "5h" },
+  { id: "r10", status: "succeeded", closure: "closed", title: "Docs link check", auto: "docs-links", trigger: "manual", age: "2h" },
   { id: "r5", status: "succeeded", closure: "closed_with_open_items", title: "Example script", auto: "example-script", trigger: "manual", age: "1d" },
   { id: "r6", status: "succeeded", closure: "closed", title: "[PR #405] Split the storage backends into a package", auto: "pr-review", trigger: "event", age: "4d" },
   { id: "r7", status: "succeeded", closure: "closed", title: "Re: [PR #405] Split the storage backends into a package", auto: "pr-review", trigger: "follow_up", age: "3d" },
