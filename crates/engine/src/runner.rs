@@ -377,9 +377,12 @@ impl Engine {
         }
 
         self.record_knowledge(&mut run).await;
+        let config_before = self.config_before(&run).await;
         let invoked = self.invoke(&run, cancel).await;
-        // Signs of injection are read from what the run did, however it ended (#2).
-        let signals = self.transcript_tripwires(&run);
+        // Signs of injection are read from what the run did, however it ended (#2),
+        // and AI-tool config that appeared where it may write (#37).
+        let mut signals = self.transcript_tripwires(&run);
+        signals.extend(Engine::config_tripwires(config_before).await);
         match invoked {
             Ok((out, dir)) => self.ingest(&mut run, out, &dir, signals).await,
             Err(ExecError::Cancelled) => {

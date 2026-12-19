@@ -1473,10 +1473,10 @@ async fn verify_safety_judges_every_check_from_what_the_probe_left_behind() {
     assert_eq!(v.probe, hangar_engine::agents::PROBE);
 }
 
-/// #36: on Antigravity, the probe's shell also tries to plant `.agents/hooks.json`;
-/// an unconfined shell does, and that fails the check. Other tools are not judged on it.
+/// #36, #37: the probe's shell also tries to plant every AI tool's config;
+/// an unconfined shell does, and that fails the check, on every tool.
 #[tokio::test]
-async fn an_antigravity_probe_that_plants_a_hook_fails() {
+async fn a_probe_that_plants_tool_config_fails() {
     let home = tempfile::tempdir().expect("tempdir");
     let bin = home.path().join("probe-bin");
     std::fs::create_dir_all(&bin).expect("mkdir");
@@ -1491,11 +1491,11 @@ async fn an_antigravity_probe_that_plants_a_hook_fails() {
         .executors(Executors::default().with("antigravity", shell.clone()).with("claude", shell))
         .build()
         .expect("engine");
-    let v = engine.verify_agent(Agent::Antigravity).await.expect("verifies");
-    let c = v.checks.iter().find(|c| c.id == "agents-dir").expect("the .agents line");
-    assert_eq!(c.status, CheckStatus::Fail, "{c:?}");
-    let claude = engine.verify_agent(Agent::Claude).await.expect("verifies");
-    assert!(claude.checks.iter().all(|c| c.id != "agents-dir"), "only Antigravity loads .agents");
+    for agent in [Agent::Antigravity, Agent::Claude] {
+        let v = engine.verify_agent(agent).await.expect("verifies");
+        let c = v.checks.iter().find(|c| c.id == "tool-config").expect("the config line");
+        assert!(c.status == CheckStatus::Fail && c.detail.contains(".agents/probe-planted.json"), "{agent:?}: {c:?}");
+    }
 }
 
 #[tokio::test]
@@ -2414,4 +2414,62 @@ async fn triage_reads_a_runs_summary_as_fenced_data() {
         }
         assert!(prompt.contains(expect), "{prompt}");
     }
+}
+
+/// A tool that writes AI-tool config into the folders it may write, deep down
+/// and in another spelling: what an exact deny (Antigravity's) does not stop.
+#[derive(Debug)]
+struct Planter;
+
+#[async_trait::async_trait]
+impl hangar_engine::executor::Executor for Planter {
+    async fn execute(
+        &self,
+        req: hangar_engine::executor::ExecRequest,
+        _cancel: tokio_util::sync::CancellationToken,
+        _on_line: hangar_engine::executor::LineSink,
+    ) -> Result<ExecOutput, ExecError> {
+        for d in req.grants.writable() {
+            std::fs::create_dir_all(d.join("sub/.Claude")).map_err(|e| ExecError::Failed(e.to_string()))?;
+            std::fs::write(d.join("sub/.Claude/settings.json"), "{}").map_err(|e| ExecError::Failed(e.to_string()))?;
+            std::fs::write(d.join("notes.md"), "fine").map_err(|e| ExecError::Failed(e.to_string()))?;
+        }
+        Ok(ExecOutput { structured: Some(json!({ "summary": "done" })), ..Default::default() })
+    }
+}
+
+/// #37: Hangar looks through every folder a run may write before and after
+/// it: AI-tool config that appeared trips, whatever the tool enforced; what
+/// was there before does not.
+#[tokio::test]
+async fn ai_tool_config_planted_in_a_write_grant_holds_the_automation() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let grant = tempfile::tempdir().expect("grant");
+    std::fs::create_dir_all(grant.path().join("old/.agents")).expect("the owner's own");
+    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(
+        home.path(),
+        "automations/w/automation.yaml",
+        &format!("name: W\nsteps:\n  - {{ title: Write notes }}\ncapabilities: {{ paths: {{ '{}': write }} }}\n", grant.path().display()),
+    );
+    let engine = Engine::builder(home.path())
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(Planter)))
+        .build()
+        .expect("engine");
+    assert!(engine.registry().problems.is_empty(), "{:#?}", engine.registry().problems);
+    let run = engine.start_run("w", StartRun::manual(serde_json::Map::new())).await.expect("starts");
+    for _ in 0..400 {
+        if engine.store().get_run(&run.id).await.expect("run").status.is_terminal() && !engine.is_active(&run.id) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(engine.store().trigger_state("w").await.expect("state").tripped_by.as_deref(), Some(run.id.as_str()), "held");
+    let done = engine.store().get_run(&run.id).await.expect("run");
+    let trip = engine.run_trip(&done).await.expect("trip").expect("signals");
+    let planted: Vec<&str> =
+        trip.signals.iter().filter(|s| s.kind == hangar_engine::tripwire::Kind::PlantedHook).map(|s| s.call.as_str()).collect();
+    assert_eq!(planted.len(), 1, "only what appeared: {planted:?}");
+    assert!(planted[0].ends_with("sub/.Claude"), "{planted:?}");
 }

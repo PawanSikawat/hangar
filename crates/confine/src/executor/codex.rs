@@ -113,6 +113,14 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
         for d in req.grants.writable() {
             fs.push(format!("{} = \"write\"", toml_str(&real(d))));
         }
+        // No AI tool's config where it may write, at any depth (#37):
+        // Codex's sandbox refused all of them, in any spelling, under a
+        // `**/` pattern, the top level included (checked 2026-12-19).
+        for dir in std::iter::once(req.workdir.as_path()).chain(req.grants.writable().map(PathBuf::as_path)) {
+            for (name, _) in crate::confinement::TOOL_CONFIG {
+                fs.push(format!("{} = \"deny\"", toml_str(&format!("{}/**/{name}", real(dir)))));
+            }
+        }
     }
     for d in &req.grants.deny_read {
         let key = match d {
@@ -414,13 +422,23 @@ mod tests {
         for kv in [
             "approval_policy=\"never\"",
             "default_permissions=\"hangar\"",
-            "permissions.hangar.filesystem={ \"/\" = \"read\", \"/runs/r/workspace\" = \"write\", \"/work\" = \"write\", \"/h/.ssh\" = \"deny\", \"/home/runs/*/workspace/**\" = \"deny\" }",
             "permissions.hangar.network={ enabled = false }",
             "shell_environment_policy.inherit=\"core\"",
             "shell_environment_policy.ignore_default_excludes=false",
             "model_reasoning_effort=\"high\"",
         ] {
             assert!(c.contains(&kv), "missing {kv}: {c:?}");
+        }
+        let fs = c.iter().find(|x| x.starts_with("permissions.hangar.filesystem=")).expect("profile");
+        assert!(
+            fs.starts_with("permissions.hangar.filesystem={ \"/\" = \"read\", \"/runs/r/workspace\" = \"write\", \"/work\" = \"write\", "),
+            "{fs}"
+        );
+        assert!(fs.ends_with("\"/h/.ssh\" = \"deny\", \"/home/runs/*/workspace/**\" = \"deny\" }"), "{fs}");
+        for dir in ["/runs/r/workspace", "/work"] {
+            for name in [".claude", ".codex", ".agents", ".mcp.json"] {
+                assert!(fs.contains(&format!("\"{dir}/**/{name}\" = \"deny\"")), "{name} at any depth in {dir}: {fs}");
+            }
         }
         assert!(!c.iter().any(|kv| kv.contains("extends")), "never extends a built-in profile");
         assert!(!c.iter().any(|kv| kv.starts_with("sandbox_workspace_write")));
@@ -467,8 +485,15 @@ mod tests {
         let a = build_args(&r, Path::new("/s"), Path::new("/l"));
         let c = after(&a, "-c");
         let fs = c.iter().find(|x| x.starts_with("permissions.hangar.filesystem=")).expect("profile");
-        for part in ["\"/\" = \"read\"", "\"/private/tmp\" = \"deny\"", "\"/private/var/folders\" = \"deny\"", "\"/h/.ssh\" = \"deny\""] {
-            assert!(fs.contains(part), "{part} in {fs}");
+        for part in [
+            "\"/\" = \"read\"".to_string(),
+            "\"/h/.ssh\" = \"deny\"".to_string(),
+            format!("{} = \"deny\"", toml_str(&real(&std::env::temp_dir()))),
+        ] {
+            assert!(fs.contains(&part), "{part} in {fs}");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            assert!(fs.contains(&format!("{} = \"deny\"", toml_str(&real(std::path::Path::new(&home))))), "the home: {fs}");
         }
         assert!(fs.contains(&format!("{} = \"read\"", toml_str(&real(&r.workdir)))), "its own folder stays readable: {fs}");
         assert!(!fs.contains("\"write\""), "it writes nothing: {fs}");

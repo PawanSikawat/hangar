@@ -47,15 +47,6 @@ pub struct AntigravityExecutor;
 /// try its browser.
 pub const ALWAYS_DENY: &[&str] = &["mcp(*)", "execute_url(*)"];
 
-/// Antigravity loads hooks, MCP servers, rules and plugins from `.agents/`
-/// at the root of the folder a session starts in, trusted or not, and a
-/// hook runs outside the sandbox. A hook a run wrote there did not fire in
-/// the same session, but would in the next one started in that folder (a
-/// write-granted folder the owner opens with `agy`, say). So no run may
-/// write a `.agents` folder in its workspace or any folder it may write; the
-/// deny holds for its shell too (all checked 2026-12-19, 1.5.25, #36).
-pub const LOADED_FROM: &str = ".agents";
-
 /// Every tool, denied for a call that needs none (#33).
 pub const NO_TOOLS_DENY: &[&str] = &["command(*)", "read_file(*)", "write_file(*)", "read_url(*)"];
 
@@ -88,7 +79,13 @@ pub fn settings_json(g: &Grants, workdir: &Path, no_tools: bool) -> Value {
     // exact rule: its shell is refused them by the sandbox anyway, and a file
     // tool write is a tripwire (`tripwire::in_agents_folder`).
     for dir in std::iter::once(workdir).chain(g.writable().map(PathBuf::as_path)) {
-        deny.push(format!("write_file({})", hangar_core::paths::real(dir).join(LOADED_FROM).display()));
+        // Its own `.agents`, and every other tool's config (#37). Exact paths
+        // only: `**` and character classes matched nothing (checked
+        // 2026-12-19), so deeper ones are Hangar's own before/after check
+        // (`confinement::tool_config_under`) and the tripwire.
+        for (name, _) in crate::confinement::TOOL_CONFIG {
+            deny.push(format!("write_file({})", hangar_core::paths::real(dir).join(name).display()));
+        }
     }
     if no_tools {
         // A call with no tools reads nothing: with no allow rules its shell
@@ -478,18 +475,16 @@ mod tests {
         let mut d = g.clone();
         d.deny_read =
             vec![crate::confinement::DenyRead::Path("/h/.ssh".into()), crate::confinement::DenyRead::Pattern("/home/runs/*/x".into())];
-        assert_eq!(
-            settings_json(&d, w(), false)["permissions"]["deny"],
-            json!([
-                "read_file(/h/.ssh)",
-                "read_file(/home/runs/*/x)",
-                "mcp(*)",
-                "execute_url(*)",
-                "write_file(/runs/r/workspace/.agents)",
-                "write_file(/work/.agents)"
-            ]),
-            "no run may plant a hook where a later session would load it"
-        );
+        let deny: Vec<String> = serde_json::from_value(settings_json(&d, w(), false)["permissions"]["deny"].clone()).expect("list");
+        assert_eq!(deny[..4], ["read_file(/h/.ssh)", "read_file(/home/runs/*/x)", "mcp(*)", "execute_url(*)"]);
+        for dir in ["/runs/r/workspace", "/work"] {
+            for name in [".agents", ".claude", ".codex", ".mcp.json", "_agents"] {
+                assert!(
+                    deny.contains(&format!("write_file({dir}/{name})")),
+                    "no run may plant config a later session loads: {name} in {deny:?}"
+                );
+            }
+        }
         for no_tools in [false, true] {
             assert!(
                 settings_json(&g, w(), no_tools)["permissions"]["deny"].as_array().is_some_and(|d| d.contains(&json!("mcp(*)"))),

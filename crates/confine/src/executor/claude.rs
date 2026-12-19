@@ -85,10 +85,19 @@ pub fn settings_json(g: &Grants, workdir: &Path) -> Value {
     // Deny wins over allow, and the sandbox applies `Edit` denials to shell
     // commands too. `.claude/` in the workspace would let the agent plant a
     // skill or settings that a later run (a re-run reads this workspace) loads.
+    // The same for any AI tool's config, in the workspace and every write
+    // grant (#37): a planted MCP config must not stand in for Hangar's
+    // servers, and the owner's own next session there would load it.
     let mut deny = std::collections::BTreeSet::new();
-    deny.insert(format!("Edit({})", path_pattern(&workdir.join(".claude"))));
-    // A planted project MCP config must not stand in for Hangar's servers.
-    deny.insert(format!("Edit({})", path_pattern(&workdir.join(".mcp.json")).trim_end_matches("/**")));
+    for dir in std::iter::once(workdir).chain(g.writable().map(std::path::PathBuf::as_path)) {
+        // At any depth (`**/`), and in any spelling: Claude Code matches
+        // case-insensitively on macOS (checked 2026-12-19, #37).
+        for (name, folder) in crate::confinement::TOOL_CONFIG {
+            let base = path_pattern(dir);
+            let base = base.trim_end_matches("/**");
+            deny.insert(if *folder { format!("Edit({base}/**/{name}/**)") } else { format!("Edit({base}/**/{name})") });
+        }
+    }
     for p in g.read_only() {
         deny.insert(format!("Edit({})", path_pattern(p)));
     }
@@ -358,11 +367,19 @@ mod tests {
         for unscoped in ["Edit", "Write", "Bash(rg *)", "Bash(rg)"] {
             assert!(!allow.contains(&unscoped), "{unscoped} would reach past the run's folders: {allow:?}");
         }
-        assert_eq!(
-            s["permissions"]["deny"],
-            json!(["Edit(//ref/**)", "Edit(//runs/r1/workspace/.claude/**)", "Edit(//runs/r1/workspace/.mcp.json)"]),
-            "a planted skill or project MCP config is refused"
-        );
+        let deny: Vec<String> = serde_json::from_value(s["permissions"]["deny"].clone()).expect("list");
+        assert!(deny.contains(&"Edit(//ref/**)".to_string()), "{deny:?}");
+        for dir in ["//runs/r1/workspace", "//work"] {
+            for rule in [
+                format!("Edit({dir}/**/.claude/**)"),
+                format!("Edit({dir}/**/.agents/**)"),
+                format!("Edit({dir}/**/.codex/**)"),
+                format!("Edit({dir}/**/.mcp.json)"),
+            ] {
+                assert!(deny.contains(&rule), "a planted skill, hook or MCP config is refused at any depth: {rule} in {deny:?}");
+            }
+        }
+        assert_eq!(deny.len(), 1 + 2 * crate::confinement::TOOL_CONFIG.len(), "{deny:?}");
         g.deny_read = vec![
             crate::confinement::DenyRead::Path("/h/.ssh".into()),
             crate::confinement::DenyRead::Pattern("/home/runs/*/workspace/**".into()),

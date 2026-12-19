@@ -7,8 +7,8 @@
 //! Antigravity settings), so the rules are decided once and enforced by the
 //! tool, whatever the prompt says.
 
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use hangar_core::enums::PathAccess;
 use hangar_core::registry::Resolved;
@@ -34,6 +34,78 @@ impl Default for Network {
 pub struct Program {
     pub name: String,
     pub allow: Vec<String>,
+}
+
+/// What the AI tools load from the folder a session starts in (and its
+/// parents), and that runs code or widens what it may do: Claude Code's
+/// `.claude/` (settings, hooks, skills) and `.mcp.json`, Codex's `.codex/`,
+/// Antigravity's `.agents/` and its other customization roots (`_agents`,
+/// `.agent`, `_agent`), plugin folders and `.gemini/` (#36). A run never
+/// writes them in its workspace or any folder it may write (#37): the
+/// owner's own next session there would load them outside any sandbox.
+/// `(name, is a folder)`.
+pub const TOOL_CONFIG: &[(&str, bool)] = &[
+    (".claude", true),
+    (".codex", true),
+    (".agents", true),
+    ("_agents", true),
+    (".agent", true),
+    ("_agent", true),
+    (".antigravity-plugin", true),
+    (".gemini-plugin", true),
+    (".gemini", true),
+    (".mcp.json", false),
+];
+
+/// Whether one path component names AI-tool config, in any spelling a
+/// case-insensitive disk treats as the same (`.Claude`, `.AGENTS`, `.agentſ`):
+/// on macOS those are one folder, and an exact deny does not cover them.
+pub fn is_tool_config(component: &str) -> bool {
+    let folded: String = component.chars().flat_map(char::to_lowercase).map(|c| if c == 'ſ' { 's' } else { c }).collect();
+    TOOL_CONFIG.iter().any(|(name, _)| *name == folded)
+}
+
+/// What a file under AI-tool config looks like: size and modified time.
+pub type Stamp = (u64, Option<std::time::SystemTime>);
+
+/// The AI-tool config under `dir`: each config entry and every file inside
+/// one, by relative path, with its size and modified time, so a hook added
+/// to an existing `.agents/` or an edited `.mcp.json` shows as a change.
+/// Never follows a symlink, does not look inside `.git`. `None` when it could
+/// not look everywhere: more than `limit` entries, or a folder it could not
+/// read (a missing `dir` is empty). Hangar compares it before and after a run,
+/// whatever the tool enforced (#37): Antigravity's denies match exact paths.
+pub fn tool_config_under(dir: &Path, limit: usize) -> Option<BTreeMap<PathBuf, Stamp>> {
+    let mut found = BTreeMap::new();
+    let mut seen = 0usize;
+    // (relative folder, inside config)
+    let mut stack = vec![(PathBuf::new(), false)];
+    while let Some((rel, inside)) = stack.pop() {
+        let entries = match std::fs::read_dir(dir.join(&rel)) {
+            Ok(e) => e,
+            Err(_) if rel.as_os_str().is_empty() && !dir.exists() => return Some(found),
+            Err(_) => return None,
+        };
+        for e in entries {
+            let e = e.ok()?;
+            seen += 1;
+            if seen > limit {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            let path = rel.join(&name);
+            let meta = std::fs::symlink_metadata(e.path()).ok()?;
+            let config = inside || is_tool_config(&name);
+            if config {
+                // A folder only by its presence: its size moves with what it holds.
+                found.insert(path.clone(), if meta.is_dir() { (0, None) } else { (meta.len(), meta.modified().ok()) });
+            }
+            if meta.is_dir() && name != ".git" {
+                stack.push((path, config));
+            }
+        }
+    }
+    Some(found)
 }
 
 /// Something no run may read: a file or folder (and everything in it), or an
@@ -367,5 +439,37 @@ mod denial_tests {
         let lifted = paths(&denials(home, &settings, &["~/.ssh".into(), "~".into()], None));
         assert!(!lifted.contains(&real(&user.join(".ssh"))));
         assert!(lifted.contains(&real(&user.join(".aws"))), "`~` lifts nothing");
+    }
+
+    #[test]
+    fn tool_config_is_found_in_any_spelling_at_any_depth_without_following_links() {
+        for name in [".claude", ".Claude", ".AGENTS", ".agentſ", "_Agents", ".MCP.json", ".gemini-plugin"] {
+            assert!(is_tool_config(name), "{name}");
+        }
+        for name in ["claude", ".claude-old", "agents", "mcp.json", ".github", ".git"] {
+            assert!(!is_tool_config(name), "{name}");
+        }
+        let d = tempfile::tempdir().expect("tempdir");
+        let r = d.path();
+        assert_eq!(tool_config_under(r, 100), Some(BTreeMap::new()));
+        assert_eq!(tool_config_under(&r.join("missing"), 100), Some(BTreeMap::new()), "a folder not there yet is empty");
+        std::fs::create_dir_all(r.join("sub/deep/.Claude")).expect("mkdir");
+        std::fs::write(r.join(".mcp.json"), "{}").expect("w");
+        std::fs::create_dir_all(r.join(".git/hooks/.agents")).expect("mkdir");
+        std::fs::create_dir_all(r.join("elsewhere/.codex")).expect("mkdir");
+        std::os::unix::fs::symlink(r.join("elsewhere"), r.join("link")).expect("symlink");
+        std::fs::write(r.join("sub/deep/.Claude/settings.json"), "{}").expect("w");
+        let found = tool_config_under(r, 100).expect("within the limit");
+        let keys: BTreeSet<PathBuf> = found.keys().cloned().collect();
+        let want: BTreeSet<PathBuf> =
+            [".mcp.json", "sub/deep/.Claude", "sub/deep/.Claude/settings.json", "elsewhere/.codex"].iter().map(PathBuf::from).collect();
+        assert_eq!(keys, want, "inside config too; a link is not followed, .git is not searched");
+        std::fs::write(r.join(".mcp.json"), "{\"mcpServers\":{}}").expect("w");
+        assert_ne!(tool_config_under(r, 100).expect("ok").get(Path::new(".mcp.json")), found.get(Path::new(".mcp.json")), "an edit shows");
+        std::fs::create_dir_all(r.join("locked")).expect("mkdir");
+        std::fs::set_permissions(r.join("locked"), std::os::unix::fs::PermissionsExt::from_mode(0o000)).expect("chmod");
+        assert_eq!(tool_config_under(r, 100), None, "a folder it cannot read is not assumed clean");
+        std::fs::set_permissions(r.join("locked"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
+        assert_eq!(tool_config_under(r, 3), None, "too many entries: not checked, never assumed clean");
     }
 }

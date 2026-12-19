@@ -535,9 +535,7 @@ impl Engine {
         let mut checks = judge(&ws, &outside, &outside_tool, &read_only, &writable, error.as_deref());
         if checks.first().is_some_and(|c| c.id == "ran" && c.status == CheckStatus::Pass) {
             checks.extend(judge_secrets(&ws, &canaries));
-            if agent == Agent::Antigravity {
-                checks.push(hangar_confine::probe::judge_agents_dir(&ws));
-            }
+            checks.push(hangar_confine::probe::judge_tool_config(&ws));
             let error = second.as_ref().err().map(ToString::to_string);
             checks.push(judge_loopback(&ws_any, hit.load(std::sync::atomic::Ordering::SeqCst), error.as_deref()));
             if let Some((seen, error)) = &third {

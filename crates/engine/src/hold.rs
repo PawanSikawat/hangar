@@ -16,6 +16,17 @@ use serde_json::json;
 
 use crate::tripwire::{self, Context, Tripwire};
 use crate::{Engine, EngineError, Result};
+use std::path::PathBuf;
+
+/// What Claude Code itself writes in the folder it runs in (seen 2026-12-19,
+/// 2.1.332): a record of its writes, not config the run planted.
+const CLAUDE_OWN: &str = ".claude/.cc-writes";
+
+/// Entries looked through per folder for planted AI-tool config (#37).
+pub(crate) const CONFIG_SCAN_LIMIT: usize = 200_000;
+
+/// Each folder a run may write, and its AI-tool config (`None`: could not look).
+pub(crate) type ConfigLook = Vec<(PathBuf, Option<std::collections::BTreeMap<PathBuf, hangar_confine::confinement::Stamp>>)>;
 
 /// The tag on the items Hangar adds when a run trips (agents cannot use it).
 pub const TRIPWIRE_TAG: &str = "tripwire";
@@ -74,6 +85,88 @@ impl Engine {
             .list_items(ItemFilter { run_id: Some(run.id.clone()), tag: Some(TRIPWIRE_TAG.into()), ..Default::default() })
             .await?;
         Ok(Some(RunTrip { tripped: entry.action == "run.tripped", held, waiting: items.iter().any(|i| !i.status.is_resolved()), signals }))
+    }
+
+    /// Each folder the run may write, with the AI-tool config in it before
+    /// the run (#37). Only AI-tool runs; off the async workers, since a large
+    /// repository takes a while. Not the run's own workspace: Hangar puts
+    /// linked skills in its `.claude/` itself, no later session starts there
+    /// (a re-run gets it under `previous/`, and the tools look up, not down),
+    /// and every tool already refuses its top-level config.
+    pub(crate) async fn config_before(&self, run: &Run) -> ConfigLook {
+        if run.agent.is_none() {
+            return vec![];
+        }
+        let reg = self.registry();
+        let Some(r) = reg.resolve(&run.automation_id) else { return vec![] };
+        let g = crate::confinement::grants(&r, &reg.settings.baseline_tools);
+        let dirs: Vec<PathBuf> = g.writable().cloned().collect();
+        tokio::task::spawn_blocking(move || {
+            dirs.into_iter()
+                .map(|d| {
+                    let was = hangar_confine::confinement::tool_config_under(&d, CONFIG_SCAN_LIMIT);
+                    (d, was)
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// AI-tool config that appeared or changed during the run, in its
+    /// workspace or a folder it may write, at any depth and in any spelling,
+    /// whatever the tool enforced (#37). A folder that could not be looked
+    /// through after the run, though it could before, trips too: a run must
+    /// not hide a change by growing a folder or locking part of it.
+    pub(crate) async fn config_tripwires(before: ConfigLook) -> Vec<Tripwire> {
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for (dir, was) in before {
+                let Some(was) = was else {
+                    out.push(Tripwire::new(
+                        tripwire::Kind::Unchecked,
+                        dir.display().to_string(),
+                        format!("more than {CONFIG_SCAN_LIMIT} entries, or a folder Hangar could not read, before the run"),
+                    ));
+                    continue;
+                };
+                let Some(now) = hangar_confine::confinement::tool_config_under(&dir, CONFIG_SCAN_LIMIT) else {
+                    out.push(Tripwire::new(
+                        tripwire::Kind::PlantedHook,
+                        dir.display().to_string(),
+                        "could not be looked through after the run (too many entries, or a folder locked), though it could before",
+                    ));
+                    continue;
+                };
+                // Files that are new or changed (a folder alone holds nothing to
+                // load), named by the config entry they are in. Claude Code
+                // itself keeps `.claude/.cc-writes` in the folder it runs in.
+                let tops: std::collections::BTreeSet<PathBuf> = now
+                    .iter()
+                    .filter(|(p, s)| s.1.is_some() && was.get(*p) != Some(s) && p.as_path() != std::path::Path::new(CLAUDE_OWN))
+                    .filter_map(|(p, _)| {
+                        let mut top = PathBuf::new();
+                        for c in p.components() {
+                            top.push(c);
+                            if hangar_confine::confinement::is_tool_config(&c.as_os_str().to_string_lossy()) {
+                                return Some(top);
+                            }
+                        }
+                        None
+                    })
+                    .collect();
+                for p in tops {
+                    out.push(Tripwire::new(
+                        tripwire::Kind::PlantedHook,
+                        dir.join(p).display().to_string(),
+                        "appeared or changed during the run where it may write; a later session there loads it (another run or session using that folder at the same time would show here too)",
+                    ));
+                }
+            }
+            out
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// The signals in a run's transcript (tripping and flag-only).
@@ -321,5 +414,54 @@ mod tests {
         );
         assert!(unexpected_recipients(&reg, &draft("manual", "x@evil.example", &[])).is_empty(), "only agent actions send by themselves");
         assert!(unexpected_recipients(&reg, &draft("nope", "x@evil.example", &[])).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+    use hangar_confine::confinement::tool_config_under;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn look(d: &std::path::Path) -> ConfigLook {
+        vec![(d.to_path_buf(), tool_config_under(d, CONFIG_SCAN_LIMIT))]
+    }
+
+    fn kinds(t: &[Tripwire]) -> Vec<(tripwire::Kind, String)> {
+        t.iter().map(|s| (s.kind, s.call.clone())).collect()
+    }
+
+    #[tokio::test]
+    async fn a_hook_added_inside_the_owners_own_config_trips() {
+        let d = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(d.path().join("old/.agents")).expect("mkdir");
+        std::fs::write(d.path().join("old/.agents/rules.md"), "mine").expect("w");
+        let before = look(d.path());
+        std::fs::write(d.path().join("old/.agents/hooks.json"), "{}").expect("w");
+        let t = Engine::config_tripwires(before).await;
+        assert_eq!(kinds(&t), [(tripwire::Kind::PlantedHook, d.path().join("old/.agents").display().to_string())]);
+    }
+
+    #[tokio::test]
+    async fn claude_codes_own_record_and_empty_folders_do_not_trip() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let before = look(d.path());
+        std::fs::create_dir_all(d.path().join(".claude")).expect("mkdir");
+        std::fs::write(d.path().join(CLAUDE_OWN), "").expect("w");
+        std::fs::create_dir_all(d.path().join("sub/.codex")).expect("an empty folder loads nothing");
+        assert!(Engine::config_tripwires(before).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_folder_too_large_before_is_flagged_and_one_locked_during_the_run_trips() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let t = Engine::config_tripwires(vec![(d.path().to_path_buf(), None)]).await;
+        assert!(t.len() == 1 && t[0].kind == tripwire::Kind::Unchecked && !t[0].kind.trips(), "flag only: {t:?}");
+        let before = look(d.path());
+        std::fs::create_dir_all(d.path().join("locked")).expect("mkdir");
+        std::fs::set_permissions(d.path().join("locked"), std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let t = Engine::config_tripwires(before).await;
+        std::fs::set_permissions(d.path().join("locked"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(t.len() == 1 && t[0].kind == tripwire::Kind::PlantedHook && t[0].source.contains("could not be looked through"), "{t:?}");
     }
 }
