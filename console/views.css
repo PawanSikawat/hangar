@@ -185,3 +185,16 @@ ul.plain li { margin: 2px 0; }
 .prof-edit .input { flex: 1; min-width: 160px; }
 /* #15: a knowledge section's text. */
 .node-text { white-space: pre-wrap; font-family: var(--mono); font-size: var(--fs-sm); line-height: 1.5; margin: 0; max-height: 480px; overflow: auto; }
+
+/* #29: why it does (not) run, under an automation's title */
+.why-line { display: flex; align-items: center; gap: 8px; padding: 8px 12px; margin: 4px 0 12px; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); }
+.why-line .i { flex: none; }
+.why-line.why-ok .i { color: var(--ok); }
+.why-line.why-warn { border-color: var(--line-strong); }
+.why-line.why-warn .i { color: var(--warn); }
+.why-line.why-bad { border-color: var(--bad); background: var(--tint-bad); }
+.why-line.why-bad .i { color: var(--bad); }
+.why-line > span:first-of-type { flex: 1; }
+.why-line .why-act { flex: none; }
+.why-line .linkish { background: none; border: 0; padding: 0; font: inherit; color: inherit; text-decoration: underline; cursor: pointer; }
+.why-more { margin: -6px 0 12px 32px; padding: 0; color: var(--text-2); }
