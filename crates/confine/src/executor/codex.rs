@@ -20,7 +20,7 @@
 //! - `--output-schema` takes a strict schema (every property required, optional
 //!   ones nullable); nulls are dropped from the answer before it is read.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -53,6 +53,38 @@ fn real(p: &Path) -> String {
     hangar_core::paths::real(p).display().to_string()
 }
 
+/// What a no-tools call may not read (#33): the owner's home and the temp
+/// folders, where other programs leave files. Codex 0.178.0's sandbox refused
+/// both reads under this profile, kept `/etc` and the call's own folder
+/// readable, and refused writes (`codex sandbox`, checked 2026-12-19; the
+/// model itself could not be asked: out of credits).
+///
+/// Without a `HOME`, every user's home is denied rather than none. Only temp
+/// folders that exist are named (a profile entry for a missing path may be
+/// refused), on the real path, so Linux's `/var/tmp` and `/dev/shm` count
+/// too. A nested `read` for the call's own folder wins over these and over
+/// `state/`'s deny, in either order (checked the same way).
+pub fn no_tools_denies(home: Option<&Path>, temp: &Path, exists: impl Fn(&Path) -> bool) -> Vec<String> {
+    let mut out: Vec<String> = match home {
+        Some(h) => vec![real(h)],
+        None => ["/Users", "/home"].iter().map(|p| (*p).to_string()).collect(),
+    };
+    for t in [
+        temp,
+        Path::new("/private/tmp"),
+        Path::new("/tmp"),
+        Path::new("/private/var/folders"),
+        Path::new("/var/tmp"),
+        Path::new("/dev/shm"),
+    ] {
+        let r = real(t);
+        if exists(t) && !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    out
+}
+
 pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Vec<String> {
     let mut a: Vec<String> =
         ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules"].map(String::from).to_vec();
@@ -66,7 +98,17 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
     // any host (checked 2026-12-16). Everything is readable except what is
     // denied; only the workspace and write grants are writable.
     let mut fs: Vec<String> = vec![format!("{} = \"read\"", toml_str("/"))];
-    if !req.no_tools {
+    if req.no_tools {
+        // A call with no tools reads nothing outside its own folder (#33):
+        // the home and the temp folders are denied, its folder (in Hangar's
+        // `state/scratch/`) stays readable. `"/" = "deny"` stops Codex
+        // starting its own sandbox helper, so `/` stays readable.
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        for d in no_tools_denies(home.as_deref(), &std::env::temp_dir(), Path::exists) {
+            fs.push(format!("{} = \"deny\"", toml_str(&d)));
+        }
+        fs.push(format!("{} = \"read\"", toml_str(&real(&req.workdir))));
+    } else {
         fs.push(format!("{} = \"write\"", toml_str(&real(&req.workdir))));
         for d in req.grants.writable() {
             fs.push(format!("{} = \"write\"", toml_str(&real(d))));
@@ -424,8 +466,34 @@ mod tests {
         r.no_tools = true;
         let a = build_args(&r, Path::new("/s"), Path::new("/l"));
         let c = after(&a, "-c");
-        assert!(c.contains(&"permissions.hangar.filesystem={ \"/\" = \"read\", \"/h/.ssh\" = \"deny\" }"), "{c:?}");
+        let fs = c.iter().find(|x| x.starts_with("permissions.hangar.filesystem=")).expect("profile");
+        for part in ["\"/\" = \"read\"", "\"/private/tmp\" = \"deny\"", "\"/private/var/folders\" = \"deny\"", "\"/h/.ssh\" = \"deny\""] {
+            assert!(fs.contains(part), "{part} in {fs}");
+        }
+        assert!(fs.contains(&format!("{} = \"read\"", toml_str(&real(&r.workdir)))), "its own folder stays readable: {fs}");
+        assert!(!fs.contains("\"write\""), "it writes nothing: {fs}");
         assert!(c.contains(&"permissions.hangar.network={ enabled = false }"));
+    }
+
+    #[test]
+    fn a_no_tools_call_is_denied_the_home_and_temp_folders() {
+        let all = |_: &Path| true;
+        let d = no_tools_denies(Some(Path::new("/Users/me")), Path::new("/var/folders/ab/T"), all);
+        assert_eq!(d[0], "/Users/me");
+        for t in ["/var/folders/ab/T", "/private/tmp", "/tmp", "/private/var/folders", "/var/tmp", "/dev/shm"] {
+            assert!(d.contains(&real(Path::new(t))), "{t} in {d:?}");
+        }
+        assert_eq!(&no_tools_denies(None, Path::new("/tmp"), all)[..2], ["/Users", "/home"], "no HOME: every user's home, never none");
+        let linux = no_tools_denies(Some(Path::new("/home/me")), Path::new("/tmp"), |p| {
+            ["/tmp", "/var/tmp", "/dev/shm"].iter().any(|x| p == Path::new(x))
+        });
+        let mut want: Vec<String> = vec![real(Path::new("/home/me"))];
+        for t in ["/tmp", "/var/tmp", "/dev/shm"] {
+            if !want.contains(&real(Path::new(t))) {
+                want.push(real(Path::new(t)));
+            }
+        }
+        assert_eq!(linux, want, "only temp folders that exist, once each");
     }
 
     #[test]

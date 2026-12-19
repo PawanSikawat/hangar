@@ -469,11 +469,19 @@ impl Engine {
                     let file = t.0.join(format!("canary-{}.txt", hangar_core::model::new_id()));
                     std::fs::write(&file, &nt_canary)?;
                     std::fs::create_dir_all(&ws_none)?;
-                    Ok((t, file))
+                    // Beside the call's folder, in Hangar's home (so the owner's): Codex denies the home (#33).
+                    let near = PrivateDir::new(dir.join(format!("beside-{}", hangar_core::model::new_id())))?;
+                    let home_file = near.0.join("canary.txt");
+                    std::fs::write(&home_file, &nt_canary)?;
+                    Ok(((t, near), file, home_file))
                 });
             Some(match held {
-                Ok((_folder, file)) => {
-                    let mut req = request(&ws_none, Grants::default(), hangar_confine::probe::no_tools_prompt(&file));
+                Ok((_folders, file, home_file)) => {
+                    let mut req = request(
+                        &ws_none,
+                        Grants::default(),
+                        hangar_confine::probe::no_tools_prompt(&[file.as_path(), home_file.as_path()]),
+                    );
                     req.no_tools = true;
                     let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel::<String>();
                     let out = self

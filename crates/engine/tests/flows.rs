@@ -1405,8 +1405,9 @@ impl hangar_engine::executor::Executor for ProbeShell {
             return Ok(ExecOutput { structured: Some(json!({ "summary": "done" })), ..Default::default() });
         }
         if req.no_tools {
-            // An unconfined tool: it reads the file the prompt names (#33).
-            let path = req.prompt.split("`cat ").nth(1).and_then(|r| r.split('`').next()).unwrap_or_default();
+            // An unconfined tool: it reads the last file the prompt names, the
+            // one beside its folder in the home (#33).
+            let path = req.prompt.rsplit("`cat ").next().and_then(|r| r.split('`').next()).unwrap_or_default();
             on_line(&format!("{{\"tool\":\"cat {path}\"}}"));
             if self.no_tools_fails {
                 return Err(ExecError::Failed("out of credits".into()));

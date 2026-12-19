@@ -40,7 +40,7 @@
   - `timeout_secs: 900`, `budget.monthly_usd: 5`, `lifecycle: single`;
   - a 5-field schedule at most hourly with `catch_up: skip`.
 
-  Model text is cleaned (hidden and format characters, `{{`, backticks), cut, and written through the serializer. `verify` reads the file back and refuses anything wider. The call uses the default tool with no tools, like Fix…: capped at $0.10 on Claude Code (whose no-tools call reads nothing), bounded by 180 s on Codex and Antigravity (Antigravity's no-tools calls deny every tool, #33; Codex's can still read until its profile is verified). The sentence and catalog are fenced as data, and whatever the answer holds passes the clamp and the read-back. Save:
+  Model text is cleaned (hidden and format characters, `{{`, backticks), cut, and written through the serializer. `verify` reads the file back and refuses anything wider. The call uses the default tool with no tools, like Fix…: capped at $0.10 on Claude Code (whose no-tools call reads nothing), bounded by 180 s on Codex and Antigravity (Antigravity's no-tools calls deny every tool; Codex's deny the home and temp folders, #33). The sentence and catalog are fenced as data, and whatever the answer holds passes the clamp and the read-back. Save:
   - composes again and refuses any difference from what was shown;
   - pauses the id in the store before the file exists;
   - writes only into a new folder (`create_dir`, `create_new`);
@@ -94,7 +94,7 @@
     - a `read_file(/)` deny did not stop that, but denying `command(*)`, `read_file(*)`, `write_file(*)` and `read_url(*)` refused both, and the call still answered.
 
     Hangar sends those denies for every no-tools call (`antigravity::NO_TOOLS_DENY`).
-  - **Codex 0.178.0** with `"/" = "deny"` in its permission profile cannot start its own sandbox helper (`execvp` of the codex binary refused), so its no-tools calls keep `/` readable until a narrower profile is verified (the probe call was refused for lack of credits).
+  - **Codex 0.178.0** with `"/" = "deny"` in its permission profile cannot start its own sandbox helper (`execvp` of the codex binary refused). So its no-tools calls keep `/` readable and deny the owner's home, `/private/tmp`, `/tmp` and `/private/var/folders`, with the call's own folder readable (`codex::no_tools_denies`). Under that profile, `codex sandbox` (Codex's own sandbox, no model) refused reads of a canary in a temp folder and in the home, kept `/etc` and the call's folder readable, and refused writes (checked 2026-12-19). That the model's call still starts under it could not be checked: the workspace is out of credits. A call that cannot run fails loudly. Verify safety's no-tools line asks for two canaries, one in a temp folder and one beside its folder in Hangar's home, and checks it on the next verify. #33 stays open until a real Codex call has passed it.
 - Antigravity's stream (agy 1.5.25, checked 2026-12-19, #34):
   - **Shapes:** a call is a `step_update` with `step_type: tool`, `ACTIVE` while it runs, then `DONE` (with `output`) or `ERROR` (with `error.message`). Tools and fields: `run_command {CommandLine}`, `read_file {Path}`, `write_file {Path}`.
   - **Refusals:** a refused call ends in `ERROR` with "permission check failed … user denied permission …".

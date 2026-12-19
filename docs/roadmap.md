@@ -420,11 +420,11 @@ Asked for by the owner (2026-12-19): five features that make Hangar simpler, not
 - **Alerts in a daily digest (#31, done):** per channel, now or one summary a day; critical kinds always at once.
 - **Describe it (#32, done):** a new automation from one sentence, drafted with the safest defaults that Hangar enforces after the model, previewed, saved paused.
 
-### All three AI tools, everywhere (#33, #34)
+### All three AI tools, everywhere (#33–#37)
 
 Asked for by the owner (2026-12-19): every feature works with Claude Code, Codex and Antigravity unless a tool strictly cannot. Describe it (#32) now does.
 
-- **No-tools calls read nothing on Codex and Antigravity (#33):** Fix…, triage, descriptions, Describe it and analyses ask the default tool with no tools. On Claude Code that reads nothing; the other two still can. The fix goes in their executors, verified for real, with a Verify safety line.
+- **No-tools calls read nothing on Codex and Antigravity (#33):** Fix…, triage, descriptions, Describe it and analyses ask the default tool with no tools. Antigravity's deny every tool (checked). Codex's deny the owner's home and the temp folders: checked in Codex's own sandbox (`codex sandbox`), but not yet with a real Codex call, which waits on credits. Verify safety's no-tools line, with a canary in a temp folder and one beside its folder in the home, checks it on the next verify; #33 stays open until then.
 - **Antigravity runs read like the others (#34, done):** its executor writes its calls in the shape every reader knows. Before this, its calls were invisible to the grants card and to the tripwires: its own tool and field names, and refused calls dropped. The grants card now works on all three tools.
 - **The demo runs Antigravity too (#35, done):** `hangar test` has an offline fake `agy` (`hangar fake-agy`, speaking agy 1.5.25's stream) and a Docs link check automation on it. A scenario and the walkthrough run it end to end, so CI checks a run on each of the three tools.
 - **Antigravity runs never reach the owner's MCP servers, a browser or a planted hook (#36, done):** every run denies `mcp(*)`, `execute_url(*)` and writes to `.agents` (where a later session loads hooks; any other spelling is a tripwire). Any allow rule in the owner's own settings blocks Antigravity, since it merges them into every run. The owner's hooks are named on the AI tools page.
