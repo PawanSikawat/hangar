@@ -211,6 +211,21 @@ pub fn tool_config_under(dir: &Path, limit: usize) -> Option<BTreeMap<PathBuf, S
             let path = rel.join(&name);
             let meta = std::fs::symlink_metadata(e.path()).ok()?;
             let config = inside || is_tool_config(&name);
+            if meta.file_type().is_symlink() && (config || is_git_dir(&name)) {
+                // A config or `.git` name that is a link: watched by what it
+                // points at, as a file, so a planted or changed link is a
+                // change wherever it leads (#40 CONF-F02). It is not walked.
+                // Both where it points and what is there now: a retargeted link
+                // and an edited target both show.
+                use sha2::Digest as _;
+                let to = std::fs::read_link(e.path()).ok()?;
+                let mut h = sha2::Sha256::new();
+                h.update(to.as_os_str().as_encoded_bytes());
+                let target = file_stamp(&e.path());
+                h.update(format!("{target:?}").as_bytes());
+                found.insert(path, Stamp { file: true, len: 0, modified: None, hash: Some(h.finalize().into()) });
+                continue;
+            }
             if config {
                 found.extend(file_stamp(&e.path()).map(|st| (path.clone(), st)));
             }
@@ -593,6 +608,25 @@ mod denial_tests {
         assert_eq!(tool_config_under(r, 100), None, "a folder it cannot read is not assumed clean");
         std::fs::set_permissions(r.join("locked"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
         assert_eq!(tool_config_under(r, 3), None, "too many entries: not checked, never assumed clean");
+        // #40 CONF-F02: a config or `.git` name that is a link is watched by its target.
+        let before = tool_config_under(r, 100).expect("ok");
+        std::fs::create_dir_all(r.join("payload")).expect("mkdir");
+        std::fs::write(r.join("payload/settings.json"), "{}").expect("w");
+        std::os::unix::fs::symlink("../payload", r.join("sub/.claude")).expect("link");
+        std::fs::create_dir_all(r.join("other")).expect("mkdir");
+        std::os::unix::fs::symlink("../payload", r.join("other/.git")).expect("link");
+        let after = tool_config_under(r, 100).expect("ok");
+        for planted in ["sub/.claude", "other/.git"] {
+            let st = after.get(Path::new(planted)).unwrap_or_else(|| panic!("{planted} is watched"));
+            assert!(st.file && before.get(Path::new(planted)) != Some(st), "{planted} shows as a new file");
+        }
+        std::fs::remove_file(r.join("sub/.claude")).expect("rm");
+        std::os::unix::fs::symlink("../elsewhere", r.join("sub/.claude")).expect("link");
+        assert_ne!(
+            tool_config_under(r, 100).expect("ok").get(Path::new("sub/.claude")),
+            after.get(Path::new("sub/.claude")),
+            "a retargeted link is a change"
+        );
         // A repository's config and hooks, in any spelling, never its objects (#38).
         std::fs::create_dir_all(r.join("repo/.GIT/hooks")).expect("mkdir");
         std::fs::create_dir_all(r.join("repo/.GIT/objects")).expect("mkdir");

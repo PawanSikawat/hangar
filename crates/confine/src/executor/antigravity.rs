@@ -50,6 +50,21 @@ pub const ALWAYS_DENY: &[&str] = &["mcp(*)", "execute_url(*)"];
 /// Every tool, denied for a call that needs none (#33).
 pub const NO_TOOLS_DENY: &[&str] = &["command(*)", "read_file(*)", "write_file(*)", "read_url(*)"];
 
+/// The fixed part of a glob: every component before the first one with a
+/// wildcard (`/h/runs/*/workspace/**` → `/h/runs`).
+pub fn pattern_prefix(pattern: &str) -> PathBuf {
+    // A component that exists as written is a literal name, even with `[`.
+    let mut out = PathBuf::new();
+    for c in Path::new(pattern).components() {
+        let next = out.join(c);
+        if c.as_os_str().to_string_lossy().contains(['*', '?', '[']) && !next.exists() {
+            break;
+        }
+        out = next;
+    }
+    out
+}
+
 /// The `--settings` JSON for a run.
 pub fn settings_json(g: &Grants, workdir: &Path, no_tools: bool) -> Value {
     let mut allow: Vec<String> = Vec::new();
@@ -70,7 +85,11 @@ pub fn settings_json(g: &Grants, workdir: &Path, no_tools: bool) -> Value {
         .iter()
         .map(|d| match d {
             crate::confinement::DenyRead::Path(p) => format!("read_file({})", hangar_core::paths::real(p).display()),
-            crate::confinement::DenyRead::Pattern(p) => format!("read_file({p})"),
+            // Antigravity matches exact paths only: a glob denies nothing
+            // (checked 2026-12-19, #40 CONF-F01). Its fixed prefix is denied
+            // instead (`<home>/runs` for `<home>/runs/*/workspace/**`), which
+            // also covers runs started later; a run never reads there.
+            crate::confinement::DenyRead::Pattern(p) => format!("read_file({})", pattern_prefix(p).display()),
         })
         .collect();
     deny.extend(ALWAYS_DENY.iter().map(|r| r.to_string()));
@@ -91,6 +110,9 @@ pub fn settings_json(g: &Grants, workdir: &Path, no_tools: bool) -> Value {
         // (checked 2026-12-19, #38). A run never needs to write in `.git`.
         deny.push(format!("write_file({})", hangar_core::paths::real(dir).join(".git").display()));
     }
+    // A prefix may repeat another rule; one rule is enough.
+    let mut seen = std::collections::BTreeSet::new();
+    deny.retain(|r| seen.insert(r.clone()));
     if no_tools {
         // A call with no tools reads nothing: with no allow rules its shell
         // still read files outside the home folder (a temp folder), and a
@@ -480,7 +502,21 @@ mod tests {
         d.deny_read =
             vec![crate::confinement::DenyRead::Path("/h/.ssh".into()), crate::confinement::DenyRead::Pattern("/home/runs/*/x".into())];
         let deny: Vec<String> = serde_json::from_value(settings_json(&d, w(), false)["permissions"]["deny"].clone()).expect("list");
-        assert_eq!(deny[..4], ["read_file(/h/.ssh)", "read_file(/home/runs/*/x)", "mcp(*)", "execute_url(*)"]);
+        assert_eq!(
+            deny[..4],
+            ["read_file(/h/.ssh)", "read_file(/home/runs)", "mcp(*)", "execute_url(*)"],
+            "a glob is denied by its fixed prefix"
+        );
+        assert_eq!(pattern_prefix("/h/runs/*/workspace/**"), PathBuf::from("/h/runs"));
+        assert_eq!(pattern_prefix("/h/runs/r?/x"), PathBuf::from("/h/runs"));
+        assert_eq!(pattern_prefix("/h/plain/file"), PathBuf::from("/h/plain/file"));
+        let lit = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(lit.path().join("a[1]")).expect("mkdir");
+        let pat = format!("{}/a[1]/*/x", lit.path().display());
+        assert_eq!(pattern_prefix(&pat), lit.path().join("a[1]"), "a folder named with [ is a literal name");
+        d.deny_read.push(crate::confinement::DenyRead::Pattern("/home/runs/*/y".into()));
+        let twice: Vec<String> = serde_json::from_value(settings_json(&d, w(), false)["permissions"]["deny"].clone()).expect("list");
+        assert_eq!(twice.iter().filter(|r| *r == "read_file(/home/runs)").count(), 1, "one rule per prefix");
         for dir in ["/runs/r/workspace", "/work"] {
             for name in [".agents", ".claude", ".codex", ".mcp.json", "_agents", ".git"] {
                 assert!(

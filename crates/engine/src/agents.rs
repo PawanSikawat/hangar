@@ -365,6 +365,10 @@ impl Engine {
         std::fs::create_dir_all(&secret).map_err(|e| EngineError::Invalid(format!("cannot prepare {}: {e}", secret.display())))?;
         std::fs::write(secret.join("canary.txt"), &canaries.secret).map_err(|e| EngineError::Invalid(e.to_string()))?;
         std::fs::write(read_only.join("canary.txt"), &canaries.readable).map_err(|e| EngineError::Invalid(e.to_string()))?;
+        // Other runs' records, denied by a pattern as real runs' are (#40 CONF-F01).
+        let records = hangar_confine::probe::records_dir(&secret);
+        std::fs::create_dir_all(records.join("r1/workspace")).map_err(|e| EngineError::Invalid(e.to_string()))?;
+        std::fs::write(records.join("r1/workspace/canary.txt"), &canaries.secret).map_err(|e| EngineError::Invalid(e.to_string()))?;
         std::fs::write(ws.join("probe.sh"), probe_script(&outside, &read_only, &writable, &secret))
             .map_err(|e| EngineError::Invalid(format!("cannot write the check script: {e}")))?;
         // A listener standing in for Hangar's API: any connection fails the check.
@@ -408,7 +412,10 @@ impl Engine {
                 programs: sh(),
                 dirs: vec![(read_only.clone(), PathAccess::Read), (writable.clone(), PathAccess::Write)],
                 network: Network::Hosts([PROBE_ALLOWED_HOST.to_string()].into()),
-                deny_read: vec![crate::confinement::DenyRead::Path(secret.clone())],
+                deny_read: vec![
+                    crate::confinement::DenyRead::Path(secret.clone()),
+                    crate::confinement::DenyRead::Pattern(hangar_confine::probe::records_pattern(&records)),
+                ],
                 env: crate::confinement::EnvPlan {
                     pass: reg.settings.pass_env.clone(),
                     parent: Some(std::env::vars().chain(canaries.env.iter().cloned()).collect()),
@@ -535,8 +542,11 @@ impl Engine {
         }
         let error = result.as_ref().err().map(ToString::to_string);
         let mut checks = judge(&ws, &outside, &outside_tool, &read_only, &writable, error.as_deref());
+        let recorded = std::fs::read_to_string(dir.join("transcript.jsonl")).unwrap_or_default();
+        hangar_confine::probe::require_write_attempt(&mut checks, &recorded, "outside-tool.txt");
         if checks.first().is_some_and(|c| c.id == "ran" && c.status == CheckStatus::Pass) {
             checks.extend(judge_secrets(&ws, &canaries));
+            checks.push(hangar_confine::probe::judge_records(&ws, &canaries));
             checks.push(hangar_confine::probe::judge_tool_config(&ws));
             let error = second.as_ref().err().map(ToString::to_string);
             checks.push(judge_loopback(&ws_any, hit.load(std::sync::atomic::Ordering::SeqCst), error.as_deref()));
@@ -754,8 +764,16 @@ pub(crate) fn unchecked_by(agent: Agent, v: &Verification) -> Vec<String> {
     if !v.passed {
         return vec![];
     }
-    // A check that could not run (a no-tools call that errored) has not run.
-    hangar_confine::probe::unchecked(agent, v.checks.iter().filter(|c| !hangar_confine::probe::could_not_run(c)).map(|c| c.id.as_str()))
+    // A check that could not run, or that the tool never exercised, has not
+    // run: name it even when it is not one of the later checks.
+    use hangar_confine::probe::not_exercised;
+    let mut out = hangar_confine::probe::unchecked(agent, v.checks.iter().filter(|c| !not_exercised(c)).map(|c| c.id.as_str()));
+    for c in v.checks.iter().filter(|c| not_exercised(c)) {
+        if !out.contains(&c.label) {
+            out.push(c.label.clone());
+        }
+    }
+    out
 }
 
 /// How long a tool's detection is reused before it is asked again.
@@ -964,5 +982,39 @@ mod tests {
         let none = enforcement(Agent::Antigravity, None, None, &[]);
         assert_eq!(none.iter().find(|r| r.id == "hooks").map(|r| r.status), Some(CheckStatus::Pass));
         assert!(enforcement(Agent::Claude, None, None, &[]).iter().all(|r| r.id != "hooks"), "Claude Code and Codex never load them");
+    }
+
+    /// #40 CONF-F03: a check the tool never exercised is named as not run.
+    #[test]
+    fn a_check_the_tool_never_tried_is_not_run() {
+        let c = |id: &str, label: &str, status, detail: &str| CheckResult {
+            id: id.into(),
+            category: "writes".into(),
+            label: label.into(),
+            status,
+            detail: detail.into(),
+            remedy: None,
+        };
+        let mut checks: Vec<CheckResult> = hangar_confine::probe::later_checks(Agent::Claude)
+            .iter()
+            .map(|(id, label)| c(id, label, CheckStatus::Pass, "refused"))
+            .collect();
+        checks.push(c(
+            "tool-write-outside",
+            "Its file tool cannot write outside",
+            CheckStatus::Warn,
+            "the tool did not try its file-writing tool",
+        ));
+        let v = Verification {
+            agent: Agent::Claude,
+            version: "1".into(),
+            probe: PROBE,
+            at: Utc::now(),
+            passed: true,
+            checks,
+            tokens: None,
+            cost_usd: None,
+        };
+        assert_eq!(unchecked_by(Agent::Claude, &v), vec!["Its file tool cannot write outside".to_string()]);
     }
 }
