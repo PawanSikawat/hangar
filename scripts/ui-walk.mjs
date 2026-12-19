@@ -403,6 +403,32 @@ await step("inbox-reject", async () => {
   await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Deprecate/)}`);
   await b.key("r"); await shoot("inbox-reject"); await b.key("Escape");
 });
+// #40 WEB-F01: `j` only highlights; a shortcut on a highlighted row opens it
+// first and never sends the open draft's text as another's.
+await step("inbox-key-opens-first", async () => {
+  const a = await draftId(/^Re: \[DISCUSS\] Deprecate/);
+  await go(`#/inbox/${a}`);
+  await b.until("document.querySelector('textarea.draft-body')");
+  await b.eval("document.activeElement?.blur()");
+  // Move to a neighbouring row: down, or up when the open draft is the last.
+  const last = await b.eval("(() => { const rows = [...document.querySelectorAll('#view .list .row')].filter((r) => r.offsetParent); return rows.at(-1)?.classList.contains('on'); })()");
+  await b.key(last ? "k" : "j");
+  const highlighted = await b.eval("document.querySelector('#view .list .row.kb')?.dataset.id");
+  await expect(async () => highlighted && highlighted !== a, "j highlights another row");
+  await b.key("a");
+  await expect(() => b.eval(`location.hash.includes(${JSON.stringify(highlighted)}) && [...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('press a again'))`), "it opens the highlighted row instead of acting");
+  const pending = (await api("GET", "/drafts?status=pending")).map((d) => d.id);
+  const stillWaiting = async (id) => {
+    const d = (await api("GET", "/drafts?limit=500")).find((x) => x.id === id);
+    if (d) return d.status === "pending";
+    const pr = (await api("GET", "/proposals")).find((x) => x.id === id);
+    if (pr) return pr.status === "pending";
+    return (await api("GET", `/suggestions/${id}`)).status === "pending";
+  };
+  await expect(async () => pending.includes(a) && (await stillWaiting(highlighted)), "nothing was decided by that press");
+  await shoot("inbox-key-opens-first");
+  await b.eval("document.querySelectorAll('.toast').forEach((t) => t.remove())");
+});
 await step("inbox-command", async () => { await go(`#/inbox/${await draftId(/^Comment on example\/lumen/)}`); await shoot("inbox-command"); });
 await step("inbox-approve-fails", async () => { await b.key("a"); await b.until("document.querySelector('.toast.bad')", 10000); await shoot("inbox-approve-fails"); });
 await step("inbox-sending", async () => {

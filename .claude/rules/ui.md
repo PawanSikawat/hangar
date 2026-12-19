@@ -15,6 +15,6 @@
 - The sidebar is `NAV` in `shell.js`; the Library's five pages are `LIBRARY` there (#30), shown as a tab strip (`#subnav`) and never as sidebar entries. A page under it sets crumbs with `libCrumbs(tab, …)`. The `.main` grid has a row for the strip: a new top-level element needs its own `grid-row`.
 - One page per `views/<page>.js`; shared behaviour in `page.js` (layout, URL state, overlays, keys), components in `components.js`, tag pieces in `tags.js`.
 - Filters, tabs and selection live in the URL hash. Opening an item keeps the list's filter.
-- Keyboard-first: every list has `j`/`k`; page keys via `pageKeys`. Shortcuts act on the open item (the router clears a stale highlight when the selection changes).
+- Keyboard-first: every list has `j`/`k`; page keys via `pageKeys`. Shortcuts act on the open item (the router clears a stale highlight when the selection changes). `j`/`k` only highlight: a shortcut pressed on a highlighted row other than the open one opens that row and says so, and the same key again acts. Never act on, or read a form for, an item the pane does not show (#40 WEB-F01: the Inbox sent the open draft's text as the highlighted one's).
 - A live refresh must not redraw a pane the user is typing in.
 - Violet marks only what is selected or primary.

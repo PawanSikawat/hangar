@@ -468,6 +468,7 @@ export async function renderInbox(host, params) {
   }
 
   async function accept(x) {
+    if (shown?.id !== x.id) return toast("Open it first: the pane shows another item", "info");
     const rule = detail.querySelector('input[name="rule"]')?.value;
     const set = x.check?.latest;
     const breaks = set && set.rule === (rule ?? x.rule) ? set.results.filter((r) => r.verdict === "breaks").map((r) => r.name) : [];
@@ -521,6 +522,9 @@ export async function renderInbox(host, params) {
 
   /** Approve: `send` (the default) or, for outboxes that can, `draft`. */
   async function approve(d, mode = "send") {
+    // The text, subject and target come from the pane: only ever for the
+    // draft it shows (#40 WEB-F01).
+    if (shown?.id !== d.id) return toast("Open it first: the pane shows another item", "info");
     const body = detail.querySelector('textarea[name="body"]')?.value ?? d.body;
     const subject = detail.querySelector('input[name="subject"]')?.value;
     const target = detail.querySelector('input[name="target"]')?.value;
@@ -708,18 +712,31 @@ export async function renderInbox(host, params) {
     const id = document.querySelector("#view .list .row.kb")?.dataset.id || p.id;
     return proposals.find((x) => x.id === id) || suggestions.find((x) => x.id === id) || drafts.find((d) => d.id === id) || (shown?.id === id ? shown : undefined);
   };
+  /** The item a shortcut acts on: the open one. A different highlighted row
+   *  is opened first, never acted on unseen; the same key again acts on it
+   *  (#40 WEB-F01). */
+  const acting = (key, verb) => {
+    const row = document.querySelector("#view .list .row.kb");
+    if (row?.dataset.id && row.dataset.id !== p.id) {
+      const name = (row.querySelector("a")?.textContent || "it").trim();
+      location.hash = hashFor(`#/inbox/${row.dataset.id}`, p.query);
+      toast(`Opened: ${name} · press ${key} again to ${verb} it`, "info");
+      return undefined;
+    }
+    return shown?.id === p.id ? current() : undefined;
+  };
   const isProposal = (x) => x && "rule" in x;
   const isSuggestion = (x) => x && "to_words" in x;
   const decideSetting = async (x, how) => { if (x.status === "pending" && await how(x)) next(x.id); };
   const stopKeys = pageKeys({
-    a: () => { const d = current(); if (isSuggestion(d)) { decideSetting(d, changeSetting); return; } if (isProposal(d)) { if (d.status === "pending") accept(d); return; } if (d && d.status === "pending" && d.can_send && !stillChecking(d)) approve(d); },
-    e: () => { const d = current(); if (isProposal(d) && d.status === "pending") { renderProposal(d, { editing: true }); detail.querySelector('input[name="rule"]')?.focus(); } },
-    d: () => { const d = current(); if (d && d.status === "pending" && d.can_draft && !stillChecking(d)) approve(d, "draft"); },
-    u: () => { const d = current(); if (d && d.status === "sending") undo(d); },
-    n: () => { const d = current(); if (d && d.status === "sending") sendNow(d); },
-    b: () => { const d = current(); if (d && d.status === "failed" && d.nothing_sent) reopen(d); },
-    h: () => { const d = current(); if (d && d.status === "failed" && d.nothing_sent) byHand(d); },
-    r: () => { const d = current(); if (isSuggestion(d)) { decideSetting(d, keepSetting); return; } if (isProposal(d)) { if (d.status === "pending") rejectProposal(d); return; } if (d && d.status === "pending") reject(d); },
+    a: () => { const d = acting("a", "approve"); if (isSuggestion(d)) { decideSetting(d, changeSetting); return; } if (isProposal(d)) { if (d.status === "pending") accept(d); return; } if (d && d.status === "pending" && d.can_send && !stillChecking(d)) approve(d); },
+    e: () => { const d = acting("e", "edit"); if (isProposal(d) && d.status === "pending") { renderProposal(d, { editing: true }); detail.querySelector('input[name="rule"]')?.focus(); } },
+    d: () => { const d = acting("d", "draft"); if (d && d.status === "pending" && d.can_draft && !stillChecking(d)) approve(d, "draft"); },
+    u: () => { const d = acting("u", "undo"); if (d && d.status === "sending") undo(d); },
+    n: () => { const d = acting("n", "send"); if (d && d.status === "sending") sendNow(d); },
+    b: () => { const d = acting("b", "reopen"); if (d && d.status === "failed" && d.nothing_sent) reopen(d); },
+    h: () => { const d = acting("h", "mark as sent by hand"); if (d && d.status === "failed" && d.nothing_sent) byHand(d); },
+    r: () => { const d = acting("r", "reject"); if (isSuggestion(d)) { decideSetting(d, keepSetting); return; } if (isProposal(d)) { if (d.status === "pending") rejectProposal(d); return; } if (d && d.status === "pending") reject(d); },
   });
 
   rowsEl.innerHTML = v(skelRows(4));
