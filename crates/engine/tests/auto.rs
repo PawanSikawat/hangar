@@ -99,8 +99,11 @@ impl Harness {
                 // The decision is made right after the set's last update.
                 for _ in 0..200 {
                     if !self.audit("proposal.checked").await.is_empty()
-                        && (self.engine.store().get_proposal(pid).await.expect("p").status != ProposalStatus::Pending
-                            || !self.audit("proposal.auto_held").await.is_empty())
+                        // Applying is not decided yet: the write is under way.
+                        && (!matches!(
+                            self.engine.store().get_proposal(pid).await.expect("p").status,
+                            ProposalStatus::Pending | ProposalStatus::Applying
+                        ) || !self.audit("proposal.auto_held").await.is_empty())
                     {
                         return s;
                     }
