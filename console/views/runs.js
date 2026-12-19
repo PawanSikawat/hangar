@@ -123,7 +123,7 @@ const STOPS = {
   month: ["Stopped at what this month left: $0.40.", html`pr-review has spent $29.60 of its $30.00 this month (<span class="mono">budget.monthly_usd</span>). It runs again on 1 January, or when you raise the monthly budget.`, null],
 };
 
-function runDetail(r, { prompt = false, released = false, stop = "", lookups = false, overSoft = false } = {}) {
+function runDetail(r, { transcript = "", prompt = false, released = false, stop = "", lookups = false, overSoft = false } = {}) {
   const active = ["queued", "running"].includes(r.status);
   const codex = r.auto === "issue-triage";
   const agy = r.auto === "docs-links";
@@ -168,7 +168,7 @@ function runDetail(r, { prompt = false, released = false, stop = "", lookups = f
     ${r.id === "r2" ? card({ icon: "send", title: "Drafts", tag: 2, body: tbl(["Draft", "Action", "Status", "Outcome"], [[lnk("Re: [DISCUSS] Deprecate the legacy plugin API", "#"), "list-reply", pill("pending", "warn"), ""], [lnk("Comment on example/lumen#4711", "#"), "github-comment", pill("pending", "warn"), ""]]) }) : ""}
     ${r.trigger === "event" ? card({ title: "Inputs and event", body: html`<div class="pad">${code(JSON.stringify({ inputs: {}, event: { id: "<CAF…@mail.gmail.com>", case: "deprecate the legacy plugin API", title: r.title, url: "https://lists.example.org/thread/k2m…" } }, null, 2), { lang: "json" })}</div>` }) : ""}
     ${fold("Prompt sent", "the task and the appended system prompt", html`<div class="pad stack">${code("# Task: Lumen discussions\n\nA new [DISCUSS] thread arrived …\n\n## Steps\n1. Read the thread and any linked PR\n2. …", { lang: "text" })}${code("You are running inside Hangar as the automation “Lumen discussions”.\nFollow the guidelines below. Hard limits are enforced by permissions …", { lang: "text" })}<span class="muted">Workspace: <span class="mono">~/Hangar/runs/0193b…/workspace</span></span></div>`, prompt)}
-    ${card({ icon: "terminal", title: "Transcript", aside: active ? "live" : "", body: r.status === "blocked" ? html`<div class="empty-line">The run never started, so there is no transcript.</div>` : tx(active ? TX_RUNNING : r.status === "failed" ? [...TX_DONE.slice(0, 5), ["done", "err", "error_max_budget_usd · 48 turns · $6.00", false]] : TX_DONE) })}`;
+    ${card({ icon: "terminal", title: "Transcript", aside: active ? "live" : "", body: r.status === "blocked" ? html`<div class="empty-line">The run never started, so there is no transcript.</div>` : tx([...(active ? TX_RUNNING : r.status === "failed" ? [...TX_DONE.slice(0, 5), ["done", "err", "error_max_budget_usd · 48 turns · $6.00", false]] : TX_DONE), ...(transcript === "loading" ? [["…", "", "Loading more lines…", false]] : transcript === "cut" ? [["cut", "err", "Showing the first 20,000 lines. The rest is in transcript.jsonl in this run's folder.", false]] : [])]) })}`;
 }
 
 function page(show, sel, opts = {}) {
@@ -184,6 +184,8 @@ view("runs", {
   label: "Runs", icon: "runs", summary: "Every execution: result, what it produced, the transcript.",
   states: {
     list: { label: "All runs", covers: ["GET /runs", "status rings", "closure in meta"], render: () => page("all", "") },
+    "transcript-loading": { label: "A long finished transcript: pages arrive one after another, nothing stops at 2,000 (#40 WEB-F05)", sel: true, covers: ["GET /runs/:id/transcript pages of 2,000", "loading more line", "count in the card header"], render: () => page("all", "r6", { transcript: "loading" }) },
+    "transcript-cut": { label: "A transcript past the viewer's cap says it was cut (#40 WEB-F05)", sel: true, covers: ["cap of 20,000 lines", "where the rest is"], render: () => page("all", "r6", { transcript: "cut" }) },
     running: { label: "Running, live transcript", sel: true, covers: ["SSE transcript", "Cancel"], render: () => page("all", "r1") },
     succeeded: { label: "Succeeded with findings, items, drafts", sel: true, covers: ["summary", "case", "findings", "items", "tools", "drafts", "event"], tall: true, render: () => page("all", "r2") },
     "over-soft": { label: "Over its soft cost limit: marked, not stopped", sel: true, covers: ["over_soft in the run view"], render: () => page("all", "r1", { overSoft: true }) },

@@ -56,7 +56,7 @@ function reminderPane(i) {
       note: "Only your own click counts: new messages on the thread, runs and triage never do." })}`;
 }
 
-function detailPane(i, { triage = "done" } = {}) {
+function detailPane(i, { triage = "done", typing = "" } = {}) {
   if (i.reminder) return reminderPane(i);
   const seg = (vals, cur, key) => html`<span class="seg" role="group">${vals.map((s, n) => html`<span class="${s === cur ? "on" : ""}" role="button" title="${key === "priority" ? n + 1 : ""}">${label(s)}</span>`)}</span>`;
   const prompt = "Re-run PR #412's tests with Python 3.13 using the pr-checks skill; report only what differs from the Python 3.12 run.";
@@ -70,7 +70,7 @@ function detailPane(i, { triage = "done" } = {}) {
     ${card({ title: "Owner, due date and tags", body: grid(3, [
       kv("Owner", select(OWNERS.map((o) => [o, { me: "Me", claude: "Claude", automation: "An automation", someone: "Someone else" }[o]]), i.owner)),
       kv("Due", html`<input class="input" type="date" value="2026-12-15">`),
-      kv("Tags", html`<span class="chipset">${i.tags.map((t) => html`<a class="chip" href="#">#${t}</a>`)}${input("", { ph: "add ↵" })}</span>`),
+      kv("Tags", html`<span class="chipset">${i.tags.map((t) => html`<a class="chip" href="#">#${t}</a>`)}${input(typing, { ph: "add ↵" })}</span>`),
     ]) })}
     ${card({ title: "Detail", body: html`<div class="md"><p>The run passed on Python 3.12. The PR description says Python 3.13 is now supported, and nobody on the thread has checked it yet.</p></div>` })}
     ${card({ icon: "user", title: "How to do it", body: html`<div class="md"><ol><li>Install Python 3.13: <code>uv python install 3.13</code></li><li>Re-run the tests with <code>--python 3.13</code>.</li><li>Add the result to the review draft.</li></ol></div>` })}
@@ -94,6 +94,7 @@ view("items", {
     mine: { label: "Mine", covers: ["GET /items?owner=me", "priority stats", "check to complete"], render: () => page("mine", { kb: "i3" }) },
     selected: { label: "Item open", sel: true, covers: ["status and priority segments", "owner, due, tags", "how", "prompt"], render: () => page("mine", { sel: "i3" }) },
     triaging: { label: "Captured, Claude triaging", sel: true, covers: ["POST /items/capture", "triage pending"], render: () => { const items = [{ id: "c1", priority: "recommended", owner: "me", status: "open", title: "Tell the author the NOTICE fix is merged", age: "0s", tags: [], auto: "—" }, ...ITEMS]; top(["Work", "Action items", items[0].title]); const { list, detail } = layout("split", { sel: true }); list(listPane("mine", { sel: "c1", items, triaging: "c1" })); detail(detailPane(items[0], { triage: "pending" })); toasts([["Captured; Claude is triaging it", "ok", "Open"]]); } },
+    "typing-kept": { label: "Typing a tag while triage finishes: the box keeps its text and focus (#40 WEB-F04)", sel: true, covers: ["live refresh skips the pane while a field holds text or focus", "redraws once you leave it"], render: () => { page("mine", { sel: "i3", typing: "py31", triage: "done" }); toasts([["Triage finished", "info"]]); } },
     "triage-corrected": { label: "You changed what triage set: noted", sel: true, covers: ["triage_corrections", "within 48 hours, your own edit"], render: () => page("mine", { sel: "i6", triage: "corrected" }) },
     "triage-failed": { label: "Triage failed", sel: true, render: () => page("mine", { sel: "i6", triage: "failed" }) },
     filtered: { label: "Filtered: required, #lumen, search", covers: ["stat filter", "tag chip", "search"], render: () => page("open", { priority: "required", tag: "lumen", q: "tests" }) },
