@@ -38,13 +38,9 @@ export const NAV = [
   ]],
   ["Build", [
     ["automations", "bot", "Automations", "automations"],
-    ["skills", "book", "Skills"],
-    ["knowledge", "layers", "Knowledge"],
-    ["guidelines", "compass", "Guidelines"],
+    ["library", "book", "Library"],
   ]],
   ["Govern", [
-    ["connectors", "plug", "Connectors"],
-    ["actions", "send", "Actions"],
     ["health", "pulse", "Health", "health"],
     ["audit", "audit", "Audit log"],
     ["alerts", "bell", "Alerts"],
@@ -57,7 +53,21 @@ const HOT = new Set(["inbox", "health"]);
 
 const LOGO = raw('<svg class="logo" viewBox="0 0 32 32" width="30" height="30" aria-hidden="true"><rect class="tile" width="32" height="32" rx="8"/><path class="mk" d="M7 23V15a9 9 0 0 1 18 0v8" fill="none" stroke-width="2.4" stroke-linecap="round"/><path class="mk" d="M12 23v-5h8v5" fill="none" stroke-width="2.4" stroke-linejoin="round"/><path class="mk" d="M5 23h22" stroke-width="2.4" stroke-linecap="round"/></svg>');
 
+// #30: Skills, Knowledge, Guidelines, Actions and Connectors are one sidebar
+// entry, Library, with a tab strip under the top bar; their URLs stay.
+export const LIBRARY = [["skills", "Skills", 4], ["knowledge", "Knowledge", 3], ["guidelines", "Guidelines", 2], ["actions", "Actions", 5], ["connectors", "Connectors", 3]];
+const LIB = new Set(LIBRARY.map(([k]) => k));
+
+function subnav(navKey) {
+  const el = document.getElementById("subnav");
+  if (!el) return;
+  el.hidden = !LIB.has(navKey);
+  el.innerHTML = LIB.has(navKey) ? v(html`${LIBRARY.map(([k, label, n]) => html`<a href="#" class="sub${k === navKey ? " on" : ""}"${raw(k === navKey ? ' aria-current="page"' : "")}>${label}<span class="n">${n}</span></a>`)}`) : "";
+}
+
 function side(navKey, st) {
+  subnav(navKey);
+  if (LIB.has(navKey)) navKey = "library";
   const badges = { ...BADGES, ...(st.badges || {}) };
   const closed = new Set(st.collapsed || []);
   const groups = NAV.map(([g, items]) => html`<div class="grp${closed.has(g) ? " closed" : ""}"><h6 role="button" tabindex="0">${g} ${ic("chev")}</h6>${items.map(([key, i, label, badge]) => {
@@ -74,6 +84,8 @@ function side(navKey, st) {
 
 /** The top bar: crumbs (last bold) and page chips on the right. */
 export function top(crumbs, chips = "") {
+  // #30: a Library page's crumbs name the Library.
+  if (["Build", "Govern"].includes(crumbs[0]) && LIBRARY.some(([, label]) => label === crumbs[1])) crumbs = ["Build", "Library", ...crumbs.slice(1)];
   const n = crumbs.length;
   document.getElementById("crumb").innerHTML = v(join(crumbs.map((c, i) => (i === n - 1 ? html`<b>${c}</b>` : html`<a href="#">${c}</a><span class="faint">/</span>`)), " "));
   document.getElementById("ctx").innerHTML = v(chips);
