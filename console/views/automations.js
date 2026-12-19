@@ -8,7 +8,7 @@ import { tagBar, tagLine, withTags } from "../tags.js";
 function listPane(sel, { autos = AUTOMATIONS, broken = false, kb = "", tags = [], q = "", agent = "" } = {}) {
   const all = broken ? [...autos, { id: "release-notes", name: "release-notes", broken: true, health: "fail", tags: [], last: "" }] : autos;
   const shown = withTags(all, tags).filter((a) => !agent || agentOf(a) === agent);
-  return html`<div class="list-top">${input(q, { ph: "Filter by name or #tag", icon: "search", type: "search" })}${agentBar(all, agent)}${tagBar(all, tags)}</div>
+  return html`<div class="list-top"><div class="row-gap">${input(q, { ph: "Filter by name or #tag", icon: "search", type: "search" })}${btn("New…", { icon: "plus", cls: "sm" })}</div>${agentBar(all, agent)}${tagBar(all, tags)}</div>
   <div class="rows">${shown.length ? shown.map((a) => {
     const r = row(checkRing(a.broken ? "fail" : a.health), html`<a href="#">${a.name}</a>`, a.last, meta([a.broken ? "cannot load" : a.trigger, a.broken ? "" : agentOf(a), a.held ? html`<span class="bad">held</span>` : a.paused ? "paused" : "", ...a.tags.map((t) => `#${t}`)]), { on: a.id === sel, id: a.id });
     return a.id === kb ? raw(v(r).replace('class="row', 'class="row kb')) : r;
@@ -570,6 +570,51 @@ function ciDetail(opts = {}) {
     </div></div>`;
 }
 
+// #32: Describe it. A sentence in; Hangar drafts the file with the safest
+// defaults, enforced after the AI tool, shows it, and saves it paused.
+const DRAFT = `name: Weekly PR digest
+description: Every Monday, a summary of my open pull requests and the reviews waiting on me.
+trigger:
+  type: schedule
+  cron: 0 9 * * MON
+  catch_up: skip
+timeout_secs: 900
+budget:
+  monthly_usd: 5.0
+steps:
+- title: List the open pull requests
+  instructions: Find my open pull requests on example/lumen and the reviews requested from me.
+- title: Write the digest
+  instructions: One line per pull request with its state; reviews waiting on me first.
+capabilities:
+  connectors:
+    github: read
+permissions:
+  default: never
+  team-note: approve
+lifecycle: single
+`;
+
+function describeDialog() {
+  dialog("New automation", html`<div class="stack">
+    <div class="field"><label>Describe the job</label><textarea class="area sans" rows="4" name="sentence">Every Monday at 9, summarise my open PRs on example/lumen and the reviews waiting on me, and post it as a team note.</textarea>
+    <div class="help">Hangar asks your default AI tool (Claude Code) to draft it, with no tools, for at most $0.10. Nothing is written until you save.</div></div>
+    ${alert("Hangar decides what it may do, not the AI tool.", "Every draft starts with nothing sent without your approval, read-only connectors, no programs, hosts or write access, and starts paused. Anything more it asks for is listed for you to add yourself.", "info")}
+  </div>`, dialogActions("Draft it", { icon: "sparkle" }), { icon: "plus", wide: true });
+}
+
+function describePreview() {
+  dialog("New automation: weekly-pr-digest", html`<div class="stack">
+    <div class="muted">Drafted by Claude Code for $0.03 from your sentence. This is the file Hangar will write, as it will load:</div>
+    ${code(DRAFT, { copy: false })}
+    <div><b>Actions it may draft for</b> <span class="muted">· each waits for your approval; none is ticked unless you tick it</span></div>
+    ${check(html`<span class="mono">team-note</span> · Post a short note to the team channel <span class="muted">· contract: links only to example.org</span>`, true)}
+    ${check(html`<span class="mono">post-slack</span> · Post to Slack <span class="warn">· no contract</span>`, false)}
+    ${alert("Hangar left these out; add them yourself if you want them:", html`<ul class="tight"><li><span class="mono">post-slack</span> at <span class="mono">auto</span>: actions start at <span class="mono">approve</span>, and only if you tick them.</li><li>Host <span class="mono">api.example.org</span>: no hosts.</li><li>Action <span class="mono">notion-page</span>: there is no such action.</li></ul>`, "warn")}
+    <div class="muted">It loads. It is saved <b>paused</b>, at most 15 minutes and $5 a month: its first run is yours.</div>
+  </div>`, html`${btn("Cancel", { kind: "quiet" })}${btn("Draft again", { icon: "refresh" })}${btn("Save", { kind: "primary", icon: "check" })}`, { icon: "plus", wide: true });
+}
+
 function page(sel, opts = {}) {
   const a = AUTOMATIONS.find((x) => x.id === sel);
   top(a ? ["Build", "Automations", a.name] : sel ? ["Build", "Automations", sel] : ["Build", "Automations"]);
@@ -583,6 +628,8 @@ function page(sel, opts = {}) {
 view("automations", {
   label: "Automations", icon: "bot", summary: "Each automation with everything it links: skills, knowledge, guidelines, connectors, permissions, health, runs.",
   states: {
+    describe: { label: "New automation: describe the job (#32)", covers: ["POST /automations/describe", "the cap", "what Hangar decides"], render: () => { page("", {}); describeDialog(); } },
+    "describe-preview": { label: "The draft: the file, what Hangar left out, Save (#32)", covers: ["typed answer, YAML by Hangar", "clamped after the model", "loads"], render: () => { page("", {}); describePreview(); } },
     "why-next": { label: "Why: when it runs next (#29)", sel: true, covers: ["GET /automations/:id/why", "next_fire in local time", "the last run"], render: () => page("ci-watch") },
     "why-held": { label: "Why: held, and 1 more reason (#29)", sel: true, covers: ["first reason in the tick's order", "and N more"], render: () => page("ci-watch", { why: "held", whyOpen: true }) },
     "why-paused": { label: "Why: you paused it, with Resume (#29)", sel: true, covers: ["the owner's pause"], render: () => page("ci-watch", { why: "paused" }) },

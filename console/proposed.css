@@ -1,0 +1,4 @@
+
+/* #32: the New… button beside the filter */
+.list-top .row-gap { display: flex; gap: 8px; align-items: center; }
+.list-top .row-gap .input { flex: 1; }
