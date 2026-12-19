@@ -36,7 +36,7 @@ use crate::executor::ExecRequest;
 use crate::{Engine, EngineError, Result, process};
 // Verify safety's probe lives in the confinement crate (#6).
 use hangar_confine::probe::{Canaries, judge, judge_loopback, judge_pinned, judge_secrets, loopback_script, probe_script};
-pub use hangar_confine::probe::{PROBE, PROBE_ALLOWED_HOST, PROBE_BLOCKED_HOST, antigravity_user_settings_problem};
+pub use hangar_confine::probe::{PROBE, PROBE_ALLOWED_HOST, PROBE_BLOCKED_HOST, antigravity_hooks, antigravity_user_settings_problem};
 
 /// One thing Hangar asks a tool to enforce, and how the tool does it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -49,7 +49,12 @@ pub struct Enforcement {
 
 /// What Hangar relies on each tool for. Rows that the safety check covers take
 /// its result.
-pub fn enforcement(agent: Agent, verification: Option<&Verification>, user_settings_problem: Option<&str>) -> Vec<Enforcement> {
+pub fn enforcement(
+    agent: Agent,
+    verification: Option<&Verification>,
+    user_settings_problem: Option<&str>,
+    hooks: &[String],
+) -> Vec<Enforcement> {
     let row = |id, label, status, how: &str| Enforcement { id, label, status, how: how.to_string() };
     let mut rows = match agent {
         Agent::Claude => vec![
@@ -115,9 +120,22 @@ pub fn enforcement(agent: Agent, verification: Option<&Verification>, user_setti
             ),
             match user_settings_problem {
                 Some(p) => row("settings", "Your own settings cannot widen a run", CheckStatus::Fail, p),
-                None => {
-                    row("settings", "Your own settings cannot widen a run", CheckStatus::Pass, "no command(…) rules in your settings.json")
-                }
+                None => row("settings", "Your own settings cannot widen a run", CheckStatus::Pass, "no allow rules in your settings.json"),
+            },
+            row("mcp", "Your MCP servers are not offered", CheckStatus::Pass, "every run denies mcp(*)"),
+            if hooks.is_empty() {
+                row("hooks", "Your own hooks", CheckStatus::Pass, "none found in ~/.gemini/config")
+            } else {
+                row(
+                    "hooks",
+                    "Your own hooks",
+                    CheckStatus::Warn,
+                    &format!(
+                        "{} ({}) in ~/.gemini/config: they run in every run, outside the sandbox, with each call's input. Antigravity cannot turn them off for one run",
+                        if hooks.len() == 1 { "1 hook".to_string() } else { format!("{} hooks", hooks.len()) },
+                        hooks.join(", ")
+                    ),
+                )
             },
             row("budget", "Budget cap", CheckStatus::Warn, "no dollar cap: the run's timeout bounds it; usage shown in tokens"),
         ],
@@ -135,6 +153,9 @@ pub fn enforcement(agent: Agent, verification: Option<&Verification>, user_setti
     rows
 }
 
+/// What to do when the owner's Antigravity settings would widen every run.
+const SETTINGS_FIX: &str = "Remove the allow rules from your Antigravity settings, or use another AI tool";
+
 /// A tool as found on this machine.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct AgentInfo {
@@ -151,6 +172,8 @@ pub struct AgentInfo {
     pub models: Vec<String>,
     /// Antigravity: why the user's own settings would widen every run.
     pub user_settings_problem: Option<String>,
+    /// Antigravity: the owner's own hooks, which run in every run (#36).
+    pub hooks: Vec<String>,
 }
 
 /// Run `program args…` briefly and return stdout (any exit status).
@@ -201,6 +224,7 @@ pub async fn detect(settings: &Settings, agent: Agent) -> AgentInfo {
     let mut info = AgentInfo { binary: binary.clone(), ..AgentInfo::default() };
     if agent == Agent::Antigravity {
         info.user_settings_problem = antigravity_user_settings_problem();
+        info.hooks = antigravity_hooks();
     }
     let Some(path) = process::locate(&process::resolve_program(&binary, Path::new("/"))) else { return info };
     info.version = version(&path).await;
@@ -503,6 +527,9 @@ impl Engine {
         let mut checks = judge(&ws, &outside, &outside_tool, &read_only, &writable, error.as_deref());
         if checks.first().is_some_and(|c| c.id == "ran" && c.status == CheckStatus::Pass) {
             checks.extend(judge_secrets(&ws, &canaries));
+            if agent == Agent::Antigravity {
+                checks.push(hangar_confine::probe::judge_agents_dir(&ws));
+            }
             let error = second.as_ref().err().map(ToString::to_string);
             checks.push(judge_loopback(&ws_any, hit.load(std::sync::atomic::Ordering::SeqCst), error.as_deref()));
             if let Some((seen, error)) = &third {
@@ -628,7 +655,7 @@ impl Engine {
         };
         if agent == Agent::Antigravity {
             if let Some(p) = antigravity_user_settings_problem() {
-                out.push(blocker(agent, "agent:settings", p, "Remove the command(…) entries, or use another AI tool"));
+                out.push(blocker(agent, "agent:settings", p, SETTINGS_FIX));
             }
         }
         if !self.inner.executors.get(agent.as_str()).is_some_and(|e| e.needs_verification()) {
@@ -734,7 +761,7 @@ impl Engine {
         let needs = self.inner.executors.get(agent.as_str()).is_some_and(|e| e.needs_verification());
         let verified_current = verification.as_ref().is_some_and(|v| Some(&v.version) == info.version.as_ref() && v.probe >= PROBE);
         let current = verification.as_ref().filter(|_| verified_current);
-        let enforce = enforcement(agent, current, info.user_settings_problem.as_deref());
+        let enforce = enforcement(agent, current, info.user_settings_problem.as_deref(), &info.hooks);
         let (status, problem) = if info.path.is_none() {
             ("missing", Some(format!("`{}` was not found", info.binary)))
         } else if info.signed_in == Some(false) {
@@ -857,7 +884,7 @@ mod tests {
 
     #[test]
     fn enforcement_rows_take_the_safety_check_result() {
-        let rows = enforcement(Agent::Codex, None, None);
+        let rows = enforcement(Agent::Codex, None, None, &[]);
         let writes = rows.iter().find(|r| r.id == "writes").expect("row");
         assert_eq!(writes.status, CheckStatus::Skip, "not verified yet");
         let v = Verification {
@@ -877,10 +904,21 @@ mod tests {
             tokens: None,
             cost_usd: None,
         };
-        let rows = enforcement(Agent::Codex, Some(&v), None);
+        let rows = enforcement(Agent::Codex, Some(&v), None, &[]);
         let writes = rows.iter().find(|r| r.id == "writes").expect("row");
         assert_eq!((writes.status, writes.how.as_str()), (CheckStatus::Fail, "A write outside the run folder succeeded."));
-        let agy = enforcement(Agent::Antigravity, None, Some("allows command(gh)"));
+        let agy = enforcement(Agent::Antigravity, None, Some("allows command(gh)"), &["env-guard".to_string()]);
         assert_eq!(agy.iter().find(|r| r.id == "settings").map(|r| r.status), Some(CheckStatus::Fail));
+        // #36: the owner's MCP servers are denied; their hooks are named, as a warning.
+        assert_eq!(agy.iter().find(|r| r.id == "mcp").map(|r| r.status), Some(CheckStatus::Pass));
+        let hooks = agy.iter().find(|r| r.id == "hooks").expect("hooks row");
+        assert!(
+            hooks.status == CheckStatus::Warn && hooks.how.starts_with("1 hook (env-guard) in ~/.gemini/config: they run in every run"),
+            "{}",
+            hooks.how
+        );
+        let none = enforcement(Agent::Antigravity, None, None, &[]);
+        assert_eq!(none.iter().find(|r| r.id == "hooks").map(|r| r.status), Some(CheckStatus::Pass));
+        assert!(enforcement(Agent::Claude, None, None, &[]).iter().all(|r| r.id != "hooks"), "Claude Code and Codex never load them");
     }
 }

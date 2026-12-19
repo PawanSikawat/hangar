@@ -292,8 +292,8 @@ pub fn confinement_view(
             (strs(&s["permissions"]["allow"]), strs(&s["permissions"]["deny"]), vec![])
         }
         Some(Agent::Antigravity) => {
-            let s = hangar_engine::executor::antigravity_settings(&g, false);
-            (strs(&s["permissions"]["allow"]), vec![], vec!["--sandbox".into(), "--mode accept-edits".into()])
+            let s = hangar_engine::executor::antigravity_settings(&g, std::path::Path::new("<workspace>"), false);
+            (strs(&s["permissions"]["allow"]), strs(&s["permissions"]["deny"]), vec!["--sandbox".into(), "--mode accept-edits".into()])
         }
         Some(Agent::Codex) => {
             let req = hangar_engine::executor::ExecRequest {

@@ -393,6 +393,17 @@ async fn ai_tools_are_listed_chosen_per_automation_and_per_run() {
     let unreadable = d["confinement"]["unreadable"].as_array().expect("unreadable").clone();
     assert!(unreadable.contains(&json!("~/.ssh")) && unreadable.contains(&json!("other runs' records and workspaces")), "{unreadable:?}");
     assert_eq!(d["confinement"]["hosts"], json!(["pypi.org"]));
+    // On Antigravity it shows what every run denies (#36): the owner's MCP servers, a browser, a planted `.agents`.
+    let (s, v) = a.send("PUT", "/api/automations/plain/agent", Some(json!({ "agent": "antigravity" }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let d = a.get("/api/automations/plain").await;
+    assert_eq!(d["confinement"]["agent"], "antigravity");
+    let deny = d["confinement"]["deny"].as_array().expect("deny").clone();
+    for rule in ["mcp(*)", "execute_url(*)", "write_file(<workspace>/.agents)"] {
+        assert!(deny.contains(&json!(rule)), "{rule} in {deny:?}");
+    }
+    let (s, v) = a.send("PUT", "/api/automations/plain/agent", Some(json!({ "agent": "codex", "effort": "low" }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
 
     // "Run with": refused for a tool that cannot confine it, recorded on the run otherwise.
     let (s, _) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "agent": "antigravity" }))).await;

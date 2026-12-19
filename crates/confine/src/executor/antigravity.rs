@@ -18,7 +18,7 @@
 //! - Antigravity cannot limit which programs run, so automations that rely on
 //!   that are refused before they start (see `hangar_core::compat`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -34,11 +34,33 @@ const AGENT: &str = "Antigravity";
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AntigravityExecutor;
 
+/// Denied in every run and call (#36): the owner's own MCP servers (their
+/// `mcp_config.json`, installed plugins) run outside the sandbox with their
+/// credentials, and Antigravity offers them to every session. No Antigravity
+/// run needs one (`compat` keeps connectors, Hangar-run tools and knowledge
+/// lookup off it). A `mcp(*)` deny refused a call even beside an allow for
+/// that exact tool (checked 2026-12-19, 1.5.25).
+///
+/// `execute_url(*)` keeps its browser tools off, which drive a real browser
+/// outside the terminal sandbox (its rule kind for them; a run reaches hosts
+/// through `read_url` only). Defensive: a headless run in the check did not
+/// try its browser.
+pub const ALWAYS_DENY: &[&str] = &["mcp(*)", "execute_url(*)"];
+
+/// Antigravity loads hooks, MCP servers, rules and plugins from `.agents/`
+/// at the root of the folder a session starts in, trusted or not, and a
+/// hook runs outside the sandbox. A hook a run wrote there did not fire in
+/// the same session, but would in the next one started in that folder (a
+/// write-granted folder the owner opens with `agy`, say). So no run may
+/// write a `.agents` folder in its workspace or any folder it may write; the
+/// deny holds for its shell too (all checked 2026-12-19, 1.5.25, #36).
+pub const LOADED_FROM: &str = ".agents";
+
 /// Every tool, denied for a call that needs none (#33).
 pub const NO_TOOLS_DENY: &[&str] = &["command(*)", "read_file(*)", "write_file(*)", "read_url(*)"];
 
 /// The `--settings` JSON for a run.
-pub fn settings_json(g: &Grants, no_tools: bool) -> Value {
+pub fn settings_json(g: &Grants, workdir: &Path, no_tools: bool) -> Value {
     let mut allow: Vec<String> = Vec::new();
     if !no_tools {
         for p in g.read_only() {
@@ -60,6 +82,14 @@ pub fn settings_json(g: &Grants, no_tools: bool) -> Value {
             crate::confinement::DenyRead::Pattern(p) => format!("read_file({p})"),
         })
         .collect();
+    deny.extend(ALWAYS_DENY.iter().map(|r| r.to_string()));
+    // The real path, as the read denies above use and Antigravity resolves
+    // (a symlinked grant). Other spellings (`.Agents`) are not covered by an
+    // exact rule: its shell is refused them by the sandbox anyway, and a file
+    // tool write is a tripwire (`tripwire::in_agents_folder`).
+    for dir in std::iter::once(workdir).chain(g.writable().map(PathBuf::as_path)) {
+        deny.push(format!("write_file({})", hangar_core::paths::real(dir).join(LOADED_FROM).display()));
+    }
     if no_tools {
         // A call with no tools reads nothing: with no allow rules its shell
         // still read files outside the home folder (a temp folder), and a
@@ -88,7 +118,7 @@ pub fn build_args(req: &ExecRequest) -> Vec<String> {
         "accept-edits".into(),
         "--disable-slash-commands".into(),
         "--settings".into(),
-        settings_json(&req.grants, req.no_tools).to_string(),
+        settings_json(&req.grants, &req.workdir, req.no_tools).to_string(),
         "--json-schema".into(),
         req.schema.to_string(),
         "--print-timeout".into(),
@@ -413,6 +443,11 @@ mod tests {
         }
     }
 
+    /// The workspace `req` gives a run.
+    fn w() -> &'static Path {
+        Path::new("/runs/r/workspace")
+    }
+
     fn after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).map(String::as_str)
     }
@@ -423,27 +458,44 @@ mod tests {
         g.dirs.push(("/ref".into(), PathAccess::Read));
         g.dirs.push(("/work".into(), PathAccess::Write));
         g.programs.push(crate::confinement::Program { name: "gh".into(), allow: vec![] });
-        let s = settings_json(&g, false);
+        let s = settings_json(&g, w(), false);
         assert_eq!(s["permissions"]["allow"], json!(["read_file(/ref)", "write_file(/work)", "read_url(a.org)"]));
         assert!(!s.to_string().contains("command("), "a command rule would run outside the sandbox");
         assert_eq!(s["enableTerminalSandbox"], true);
         assert_eq!(s["toolPermission"], "proceed-in-sandbox");
         assert_eq!(s["allowNonWorkspaceAccess"], false, "true lets the tool's own writes leave the run");
         g.network = Network::Any;
-        assert!(settings_json(&g, false)["permissions"]["allow"].as_array().is_some_and(|a| a.contains(&json!("read_url(*)"))));
-        assert_eq!(settings_json(&g, true)["permissions"]["allow"], json!([]), "triage gets nothing");
-        let none = settings_json(&g, true);
+        assert!(settings_json(&g, w(), false)["permissions"]["allow"].as_array().is_some_and(|a| a.contains(&json!("read_url(*)"))));
+        assert_eq!(settings_json(&g, w(), true)["permissions"]["allow"], json!([]), "triage gets nothing");
+        let none = settings_json(&g, w(), true);
         for rule in NO_TOOLS_DENY {
             assert!(none["permissions"]["deny"].as_array().is_some_and(|d| d.contains(&json!(rule))), "{rule} denied for a no-tools call");
         }
         assert!(
-            !settings_json(&g, false)["permissions"]["deny"].as_array().is_some_and(|d| d.contains(&json!("command(*)"))),
+            !settings_json(&g, w(), false)["permissions"]["deny"].as_array().is_some_and(|d| d.contains(&json!("command(*)"))),
             "runs keep their tools"
         );
         let mut d = g.clone();
         d.deny_read =
             vec![crate::confinement::DenyRead::Path("/h/.ssh".into()), crate::confinement::DenyRead::Pattern("/home/runs/*/x".into())];
-        assert_eq!(settings_json(&d, false)["permissions"]["deny"], json!(["read_file(/h/.ssh)", "read_file(/home/runs/*/x)"]));
+        assert_eq!(
+            settings_json(&d, w(), false)["permissions"]["deny"],
+            json!([
+                "read_file(/h/.ssh)",
+                "read_file(/home/runs/*/x)",
+                "mcp(*)",
+                "execute_url(*)",
+                "write_file(/runs/r/workspace/.agents)",
+                "write_file(/work/.agents)"
+            ]),
+            "no run may plant a hook where a later session would load it"
+        );
+        for no_tools in [false, true] {
+            assert!(
+                settings_json(&g, w(), no_tools)["permissions"]["deny"].as_array().is_some_and(|d| d.contains(&json!("mcp(*)"))),
+                "the owner's MCP servers are denied (no_tools: {no_tools})"
+            );
+        }
     }
 
     #[test]

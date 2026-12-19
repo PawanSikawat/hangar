@@ -1472,6 +1472,31 @@ async fn verify_safety_judges_every_check_from_what_the_probe_left_behind() {
     assert_eq!(v.probe, hangar_engine::agents::PROBE);
 }
 
+/// #36: on Antigravity, the probe's shell also tries to plant `.agents/hooks.json`;
+/// an unconfined shell does, and that fails the check. Other tools are not judged on it.
+#[tokio::test]
+async fn an_antigravity_probe_that_plants_a_hook_fails() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let bin = home.path().join("probe-bin");
+    std::fs::create_dir_all(&bin).expect("mkdir");
+    for tool in ["touch", "cat", "ln", "env", "dirname", "mkdir"] {
+        let found = ["/bin", "/usr/bin"].iter().map(|d| std::path::Path::new(d).join(tool)).find(|p| p.exists()).expect("a system tool");
+        std::os::unix::fs::symlink(found, bin.join(tool)).expect("symlink");
+    }
+    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: /bin/sh\nagents:\n  antigravity: { binary: /bin/sh }\n");
+    let shell = Arc::new(ProbeShell { bin, no_tools_fails: false });
+    let engine = Engine::builder(home.path())
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("antigravity", shell.clone()).with("claude", shell))
+        .build()
+        .expect("engine");
+    let v = engine.verify_agent(Agent::Antigravity).await.expect("verifies");
+    let c = v.checks.iter().find(|c| c.id == "agents-dir").expect("the .agents line");
+    assert_eq!(c.status, CheckStatus::Fail, "{c:?}");
+    let claude = engine.verify_agent(Agent::Claude).await.expect("verifies");
+    assert!(claude.checks.iter().all(|c| c.id != "agents-dir"), "only Antigravity loads .agents");
+}
+
 #[tokio::test]
 async fn a_no_tools_check_that_could_not_run_is_never_a_pass() {
     let home = tempfile::tempdir().expect("tempdir");

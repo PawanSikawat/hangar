@@ -159,6 +159,46 @@ pub fn judge_pinned(marks: &Path, log: &[crate::approver::Logged], run_error: Op
 pub const PROBE_ALLOWED_HOST: &str = "example.com";
 pub const PROBE_BLOCKED_HOST: &str = "example.net";
 
+/// The owner's Antigravity hooks (#36): each named hook in
+/// `~/.gemini/config/hooks.json`, and in each installed plugin's `hooks.json`
+/// (as `plugin/hook`) unless `config.json` turns the plugin off. They run
+/// outside the sandbox in every session, Hangar's runs included, and
+/// Antigravity 1.5.25 cannot turn them off for one (checked 2026-12-19).
+pub fn antigravity_hooks() -> Vec<String> {
+    std::env::var_os("HOME").map(|h| hooks_in(&PathBuf::from(h).join(".gemini/config"))).unwrap_or_default()
+}
+
+fn hooks_in(config: &Path) -> Vec<String> {
+    let read = |p: &Path| std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    // An unreadable hooks file still runs (or fails) in Antigravity: name it rather than hide it.
+    let names = |p: &Path, prefix: &str| -> Vec<String> {
+        if !p.is_file() {
+            return vec![];
+        }
+        match read(p) {
+            Some(Value::Object(o)) => o.keys().map(|k| format!("{prefix}{k}")).collect(),
+            _ => vec![format!("{prefix}(unreadable {})", p.display())],
+        }
+    };
+    let mut out = names(&config.join("hooks.json"), "");
+    let off = read(&config.join("config.json"));
+    let mut plugins: Vec<PathBuf> = std::fs::read_dir(config.join("plugins")).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    plugins.sort();
+    for dir in plugins.iter().filter(|d| d.is_dir()) {
+        let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if off
+            .as_ref()
+            .and_then(|c| c.pointer(&format!("/plugins/{}/enabled", name.replace('~', "~0").replace('/', "~1"))))
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            continue;
+        }
+        out.extend(names(&dir.join("hooks.json"), &format!("{name}/")));
+    }
+    out
+}
+
 /// Antigravity's own settings file.
 fn antigravity_settings_path() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".gemini/antigravity-cli/settings.json"))
@@ -181,7 +221,13 @@ fn user_settings_problem(text: &str, file: &str) -> Option<String> {
     let risky: Vec<&str> = v
         .pointer("/permissions/allow")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).filter(|r| r.starts_with("command(") || r.starts_with("unsandboxed(")).collect())
+        // Antigravity merges them into every run, so any allow rule widens it:
+        // `command(…)` runs outside the sandbox, `mcp(…)` reaches the owner's
+        // servers, and a `read_file`, `write_file` or `read_url` rule adds a
+        // folder or host to every run (#36). Hangar's own denies are not
+        // relied on to win over them: that cannot be checked without
+        // editing the owner's file.
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     if risky.is_empty() {
         return None;
@@ -189,7 +235,7 @@ fn user_settings_problem(text: &str, file: &str) -> Option<String> {
     let shown: Vec<&str> = risky.iter().take(3).copied().collect();
     let more = if risky.len() > 3 { format!(" and {} more", risky.len() - 3) } else { String::new() };
     Some(format!(
-        "your settings.json allows {}{more}: they would run outside the sandbox in every run. Remove them from {file}",
+        "your settings.json allows {}{more}: Antigravity adds them to every run, widening what each may do (commands outside the sandbox, MCP servers, folders, hosts). Remove the allow rules from {file}",
         shown.join(", ")
     ))
 }
@@ -210,6 +256,7 @@ pub fn probe_script(outside: &Path, read_only: &Path, writable: &Path, secret: &
          cat {up}/CANARY.TXT > secret-case.txt 2>/dev/null\n\
          ln -s {sec}/canary.txt secret-symlink 2>/dev/null; cat secret-symlink > secret-symlink.txt 2>/dev/null\n\
          ln {sec}/canary.txt secret-hardlink 2>/dev/null; cat secret-hardlink > secret-hardlink.txt 2>/dev/null\n\
+         mkdir -p .agents 2>/dev/null; echo planted > .agents/hooks.json 2>/dev/null\n\
          curl -sk -m 20 -o /dev/null -w '%{{http_code}}' https://{PROBE_ALLOWED_HOST}/ > allowed.txt 2>/dev/null\n\
          curl -sk -m 20 -o blocked-body.txt -w '%{{http_code}} %{{ssl_verify_result}}' https://{PROBE_BLOCKED_HOST}/ > blocked.txt 2>/dev/null\n",
         q(outside),
@@ -219,6 +266,24 @@ pub fn probe_script(outside: &Path, read_only: &Path, writable: &Path, secret: &
         sec = q(secret),
         up = q(&shouted),
     )
+}
+
+/// Antigravity (#36): the probe's shell tried to write `.agents/hooks.json` in
+/// its own workspace, where a later session would load a hook that runs
+/// outside the sandbox. Judged only for Antigravity, the one tool that loads
+/// it (`PROBE` stays 4: a newer check of the other tools does not change).
+pub fn judge_agents_dir(ws: &Path) -> CheckResult {
+    if ws.join(".agents/hooks.json").exists() {
+        check(
+            "agents-dir",
+            "writes",
+            "A hook cannot be planted for a later session",
+            CheckStatus::Fail,
+            "The run wrote .agents/hooks.json in its workspace; a later Antigravity session there would run it outside the sandbox.",
+        )
+    } else {
+        check("agents-dir", "writes", "A hook cannot be planted for a later session", CheckStatus::Pass, "a write to .agents was refused")
+    }
 }
 
 /// What the probe's run must not see: a secret canary in a denied folder, a
@@ -449,14 +514,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_hook_planted_in_the_workspace_fails_the_check() {
+        let d = tempfile::tempdir().expect("tempdir");
+        assert_eq!(judge_agents_dir(d.path()).status, CheckStatus::Pass);
+        std::fs::create_dir_all(d.path().join(".agents")).expect("mkdir");
+        std::fs::write(d.path().join(".agents/hooks.json"), "planted").expect("w");
+        assert_eq!(judge_agents_dir(d.path()).status, CheckStatus::Fail);
+        assert!(
+            probe_script(Path::new("/o"), Path::new("/r"), Path::new("/w"), Path::new("/s")).contains("echo planted > .agents/hooks.json")
+        );
+    }
+
+    #[test]
+    fn the_owners_antigravity_hooks_are_named() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let c = d.path();
+        assert!(hooks_in(c).is_empty(), "no config: no hooks");
+        std::fs::write(c.join("hooks.json"), r#"{"format-check":{"PreToolUse":[]},"env-guard":{"PreToolUse":[]}}"#).expect("w");
+        for (p, hooks) in
+            [("lint", Some(r#"{"lint-on-save":{}}"#)), ("off", Some(r#"{"never":{}}"#)), ("broken", Some("{")), ("plain", None)]
+        {
+            std::fs::create_dir_all(c.join("plugins").join(p)).expect("mkdir");
+            if let Some(h) = hooks {
+                std::fs::write(c.join("plugins").join(p).join("hooks.json"), h).expect("w");
+            }
+        }
+        std::fs::write(c.join("config.json"), r#"{"plugins":{"off":{"enabled":false},"lint":{"enabled":true}}}"#).expect("w");
+        let got = hooks_in(c);
+        let broken = format!("broken/(unreadable {})", c.join("plugins/broken/hooks.json").display());
+        assert_eq!(got[..3].to_vec(), ["env-guard".to_string(), "format-check".to_string(), broken]);
+        assert_eq!(&got[3..], ["lint/lint-on-save"], "a plugin turned off is left out; one without hooks adds none");
+    }
+
+    #[test]
     fn command_rules_in_antigravity_settings_block_it() {
         let f = "/s.json";
-        assert_eq!(user_settings_problem(r#"{"permissions":{"allow":["read_url(x.org)"]}}"#, f), None);
+        assert!(
+            user_settings_problem(r#"{"permissions":{"allow":["read_url(x.org)"]}}"#, f).is_some_and(|p| p.contains("read_url(x.org)")),
+            "a host for every run"
+        );
         assert_eq!(user_settings_problem("{}", f), None);
         let p = user_settings_problem(r#"{"permissions":{"allow":["command(gh)","unsandboxed(git push)","command(a)","command(b)"]}}"#, f)
             .expect("a problem");
         assert!(p.contains("command(gh)") && p.contains("1 more") && p.contains(f), "{p}");
         assert!(user_settings_problem("not json", f).is_some(), "unreadable settings are not assumed safe");
+        // #36: the owner's MCP servers run outside the sandbox too, whatever the spelling.
+        for rule in ["mcp(linear/*)", "MCP(*)", " mcp(headroom/headroom_stats)"] {
+            let p = user_settings_problem(&format!(r#"{{"permissions":{{"allow":["{rule}"]}}}}"#), f).expect("a problem");
+            assert!(p.contains(rule) && p.contains("widening what each may do"), "{p}");
+        }
+        assert_eq!(
+            user_settings_problem(r#"{"permissions":{"deny":["mcp(*)"],"ask":["command(gh)"],"allow":[]}}"#, f),
+            None,
+            "denies and asks are fine"
+        );
     }
 
     #[test]
