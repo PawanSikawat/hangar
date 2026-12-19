@@ -44,6 +44,9 @@ pub enum Kind {
     /// A folder the run may write was too large to check for planted
     /// AI-tool config before it started (flag only, #37).
     Unchecked,
+    /// Part of the run's transcript could not be written (a full disk), so
+    /// the other signs could not be looked for in all of it (#40 X1-F02).
+    Unrecorded,
 }
 
 impl Kind {
@@ -62,6 +65,7 @@ impl Kind {
             Kind::RefusalBurst => "Many refusals of different kinds",
             Kind::PlantedHook => "Wrote AI-tool config a later session loads",
             Kind::Unchecked => "A folder it may write could not be checked for planted config",
+            Kind::Unrecorded => "Its transcript could not be fully recorded, so it could not be checked",
         }
     }
 }

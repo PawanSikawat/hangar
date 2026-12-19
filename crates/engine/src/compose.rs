@@ -6,7 +6,6 @@
 //! owner ticks the actions, and Hangar writes the YAML.
 
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -263,8 +262,9 @@ impl Engine {
         std::fs::create_dir(&dir)
             .map_err(|e| EngineError::Conflict(format!("automations/{} could not be made ({e}): draft it again", draft.id)))?;
         let file = dir.join(hangar_core::layout::AUTOMATION_FILE);
-        if let Err(e) = write_new(&file, &draft.text) {
-            let _ = std::fs::remove_dir(&dir);
+        if let Err(e) = crate::definitions::write_new_atomic(&file, &draft.text) {
+            // The folder was made just above, so it holds nothing but what failed.
+            let _ = std::fs::remove_dir_all(&dir);
             return Err(EngineError::Io(format!("automations/{}: {e}", draft.id)));
         }
         let before = self.registry();
@@ -281,12 +281,4 @@ impl Engine {
         }
         Ok(())
     }
-}
-
-/// Write a file that must not exist yet.
-fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()
 }

@@ -196,6 +196,14 @@ impl Engine {
         {
             return Err(EngineError::Invalid(format!("the target is fixed: this draft replies to message {m}, which Hangar checked")));
         }
+        // A new message to the people the run named goes to them, whatever the
+        // target says: an edit there would be accepted and then ignored (#40 OUT-F08).
+        if current.delivery.as_ref().is_some_and(|x| !x.pinned() && !x.to.is_empty()) && edited.target != current.target {
+            return Err(EngineError::Invalid(
+                "the target is fixed: the run named who this goes to, and Hangar sends it to them. Reject the draft to send it elsewhere"
+                    .into(),
+            ));
+        }
         let broken = contract_violations(&reg, &edited);
         if !broken.is_empty() {
             return Err(EngineError::Invalid(format!(
@@ -531,7 +539,7 @@ impl Engine {
             }
             None => Err(Failure { message: format!("`{}` is no longer an action in actions.yaml", d.action), nothing_sent: true }),
             Some((_, ActionKind::Manual)) => Ok(String::from("Marked as carried out by hand.").into()),
-            Some((name, ActionKind::Agent { connector, send, draft, find, verify, html, instructions, .. })) => {
+            Some((name, ActionKind::Agent { connector, send, draft, find, verify, html, instructions, destination, .. })) => {
                 let a = AgentAction {
                     name,
                     connector,
@@ -541,6 +549,7 @@ impl Engine {
                     verify: verify.as_deref(),
                     html: html.as_deref(),
                     instructions,
+                    destination,
                 };
                 self.deliver(&d, &a, mode).await
             }

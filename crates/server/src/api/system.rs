@@ -50,7 +50,10 @@ pub async fn events(State(e): State<Engine>, req: axum::extract::Request) -> axu
     // Inside the nested router the path is `/events`: read the query itself.
     let token = crate::guard::query_token(req.uri()).unwrap_or_default();
     let root = e.layout().root().to_path_buf();
-    let live = BroadcastStream::new(e.bus().subscribe()).take_while(move |_| hangar_engine::authority::check(&root, &token));
+    let live = BroadcastStream::new(e.bus().subscribe()).take_while(move |msg| {
+        let stopping = matches!(msg, Ok(c) if c.kind == hangar_engine::bus::SHUTDOWN);
+        !stopping && hangar_engine::authority::check(&root, &token)
+    });
     let stream = live.map(move |msg| {
         let _held = &slot;
         Ok::<_, Infallible>(match msg {

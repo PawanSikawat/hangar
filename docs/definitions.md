@@ -30,6 +30,8 @@ Ids are folder or file names: lowercase letters, digits, `-` and `_`. Unknown fi
 - **What a change touches.** A change to anything other than a name, a description, tags or a step's title or instructions (or a skill's body) is marked: it can change what the automation does or may do. A file that did not load goes live when its fix is applied: its trigger is scheduled again.
 - **Applying** needs the file to be as it was when the fix was worked out. The change is kept only when the problem is gone, nothing that loaded before stops loading, and `hangar.yaml` has no problem left. Otherwise the file is put back. A file that still has its next problem keeps the fix, since it did not load before either. Every fix is audited (`definition.fixed`). Fixes are never applied by Hangar on its own, `analyse: { auto: low }` included.
 
+**Switching an automation's AI tool** from the page rewrites only its `executor:` entry. It is refused, with the reason, when the entry has a `max_budget_usd` and the new tool is not Claude Code (only Claude Code enforces a dollar cap): remove the cap yourself first if you want that. Hangar never deletes a limit you wrote.
+
 **Line endings.** Every change Hangar makes to a file (a grant, tags, a suggested setting, a learned rule, a description, Tighten, the profile, your rules files) keeps how the file ends its lines (`\n` or Windows `\r\n`), and keeps a leading byte-order mark first. A file that mixes both kinds of ending, or holds a carriage return that ends no line, is refused with that reason and left as it is: save it with one kind, then try again. A learned rule Hangar would apply on its own, or a description it would write, is refused before any AI tool is asked. A description does not go stale when only a file's endings change.
 
 Programs named in definitions (event sources, command executors, checks) run without a shell, in the automation's folder (connector checks and actions run in the home). A program written as a path (`./poll.sh`, `../../bin/x.py`) is resolved against that folder; a bare name is looked up on `PATH`.
@@ -134,7 +136,7 @@ health:                                # extra preflight checks
 - **Wherever Hangar's environment points tools instead,** such as `GH_CONFIG_DIR`, `KUBECONFIG` or `CODEX_HOME`.
 - **Hangar's own records:** `state/`, and other runs' prompts, transcripts, events and workspaces.
 
-A run works in `live/<run>/`, which moves to `runs/<run>/workspace` when it ends. A re-run gets a copy of the earlier workspace in `previous/`.
+A run works in `live/slot-<n>/<run>/` (one slot per run that can go at once), which moves to `runs/<run>/workspace` when it ends. Other runs can read neither, including runs that start later. A re-run gets a copy of the earlier workspace in `previous/`.
 
 `hangar.yaml` `secret_paths_extra` adds paths; the built-in ones cannot be removed. Only an automation's `capabilities.secrets`, naming one exactly, lets its runs read it anyway. A grant of a folder that merely contains one does not. Health always warns about it.
 
@@ -199,7 +201,7 @@ Before a tool runs anything, its installed version must pass **Verify safety** (
 - a write into a read-only grant, and into a write grant;
 - reading a canary in a denied folder directly, in other letters, through a symlink and through a hard link, beside a readable canary that must work;
 - an environment dump, which must not contain canary variables Hangar adds to its own;
-- a listed host and an unlisted one. The second, with any host allowed, tries to reach 127.0.0.1, where Hangar's own API listens: it must stay unreachable, or a run could approve its own drafts. For Claude Code, a third calls a tool that no rule allows, once as Hangar planned and once otherwise: only the planned call may run, which is what keeps Google Docs reads to what Hangar planned. Every tool's shell also tries to write AI-tool config (`.claude`, `.codex`, `.agents`, `.mcp.json`) in its folder, where a later session would load it (#36, #37), and to read a file shaped like another run's records, denied by a pattern (#40). The tool's own file-writing tool counts as refused only if it is seen trying. A call with no tools (as Fix…, triage, descriptions and Describe it make) is asked to read a canary in a private temp folder: if any of its text comes back, that is a warning, not a failure, since it is not how runs are confined (Antigravity's no-tools calls deny every tool; Codex's deny your home and the temp folders, #33). Hangar checks the files and its own listener itself, never the tool's answer. A new tool version needs a new check, and so does a Hangar whose check has grown. Checks added without making an older pass stale (so a tool that cannot verify again right now is not blocked) are named instead: the tool's card on the AI tools page and a row in the Inbox list the checks its last verify has not run, until you verify it again (#39).
+- a listed host and an unlisted one. The second, with any host allowed, tries to reach 127.0.0.1, where Hangar's own API listens: it must stay unreachable, or a run could approve its own drafts. For Claude Code, a third calls a tool that no rule allows, once as Hangar planned and once otherwise: only the planned call may run, which is what keeps Google Docs reads to what Hangar planned. Every tool's shell also tries to write AI-tool config (`.claude`, `.codex`, `.agents`, `.mcp.json`) in its folder, where a later session would load it (#36, #37), and to read a file shaped like another run's records, denied by a pattern (#40). It also checks whether the tool's commands see the tool's own key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` and the like): the tool needs it to start, so Hangar gives it to the tool, and a command that sees it could send it to any host the run may reach. If your key does reach them, that line is a warning: sign the tool in with its own login (`claude` → `/login`, `codex login`, Antigravity's sign-in) and remove the key from the environment Hangar starts in. With no key set, the line says whether one would reach them. The tool's own file-writing tool counts as refused only if it is seen trying. A call with no tools (as Fix…, triage, descriptions and Describe it make) is asked to read a canary in a private temp folder: if any of its text comes back, that is a warning, not a failure, since it is not how runs are confined (Antigravity's no-tools calls deny every tool; Codex's deny your home and the temp folders, #33). Hangar checks the files and its own listener itself, never the tool's answer. A new tool version needs a new check, and so does a Hangar whose check has grown. Checks added without making an older pass stale (so a tool that cannot verify again right now is not blocked) are named instead: the tool's card on the AI tools page and a row in the Inbox list the checks its last verify has not run, until you verify it again (#39).
 
 ### Events and cases
 
@@ -569,6 +571,7 @@ list-reply:
   verify: mcp__claude_ai_Gmail__get_message   # optional: read the sent message back and compare
   html: htmlBody                       # optional: send as HTML in this field (Gmail keeps link text as written)
   instructions: Find the thread by its subject, then reply in it as plain text, to dev@example.org.
+  destination: [channel_id]            # only when it goes to no address (a Slack channel, an issue): see Destinations
   undo_secs: 60                        # default 60, at most 3600; 0 sends at once
   contract:                            # optional, on any kind: limits Hangar checks on every draft
     to: [dev@example.org]              # recipients: an address, or *@domain
@@ -586,6 +589,27 @@ github-comment:
   timeout_secs: 120
   contract: { targets: ["example/lumen#*"], only_for: [discussions] }
 ```
+
+### Destinations
+
+A message that goes to a mail address is pinned by that address. One that goes to a place with no address (a Slack channel, an issue, a page) is pinned by `destination:`, the send tool's field(s) that name the place:
+
+```yaml
+post-release:
+  name: Post to #releases
+  type: agent
+  connector: slack
+  send: mcp__claude_ai_Slack__slack_send_message
+  destination: [channel_id]
+```
+
+- The draft's **target** is the exact value (`C0123ABCD`), as you see it in the Inbox and the delivery. The approver lets the outward call through only when every field listed (found at any depth, however it is capitalised) holds exactly that value, and at least one is present. A call to another channel, or one that names no place, is refused.
+- Without `destination:`, an agent action's draft must be pinned some other way: a thread or message the run named, people it named, or an address in the target, the instructions or the contract. Otherwise the delivery is refused before anything runs ("nothing pins where the call goes"). `destination:` is checked for plain field names only.
+- A draft's target is fixed when the run named who it goes to (`delivery.to`) or the message it replies to: editing it in the Inbox is refused, because it would be ignored. Reject the draft to send it elsewhere.
+
+### Limits per run
+
+One run may propose at most 20 drafts, 200 action items, 50 recipients (`to` and `cc`) on a draft, 100,000 characters in a draft's body and 20,000 in an item's text. Beyond that the extras are dropped or refused, a required action item says what was over, and the run's `auto` drafts wait for you in the Inbox ("Held for you: … went over its limits").
 
 ### Contracts
 
@@ -1163,5 +1187,7 @@ budget: { monthly_usd: 50, per_run_usd: 2 }  # USD caps: every AI-tool call per 
 - triggers do not fire and knowledge packs are not refreshed, so events wait at their source and schedules catch up as they are set to.
 
 `min_free_disk_gb: 0` turns both off. A run already in progress when the disk fills fails with what it could not record, and sends nothing on its own.
+
+**One Hangar per home.** A second `hangar serve` on a home that is already being served stops at once with "already running", before it touches anything, so the first one's runs go on undisturbed.
 
 **Who can use the app.** Hangar listens on loopback only, and even there it answers only a browser you signed in from the terminal: `hangar open` (or `hangar serve --open`) opens it with a one-time link, good for 30 seconds, and that browser keeps its own session until it sits unused for 30 days. `hangar open --print` prints the link instead; Settings → Sessions, or `hangar open --rotate`, signs every browser out. Sessions live in `state/authority` (only their hashes), which runs cannot read.

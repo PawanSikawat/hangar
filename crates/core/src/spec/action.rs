@@ -22,6 +22,7 @@
 //!   send: mcp__gmail__reply             # the one tool that sends
 //!   draft: mcp__gmail__create_draft     # optional: "Create draft" instead of sending
 //!   undo_secs: 60
+//!   destination: [channel_id]   # no address: the target is this field's exact value
 //!   contract:                   # optional, on any kind: see `crate::contract`
 //!     to: [dev@example.org]
 //!     links: [github.com]
@@ -96,6 +97,12 @@ pub enum ActionKind {
         /// plain text; in HTML the text readers see stays as written.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         html: Option<String>,
+        /// For a message that goes to no address (a Slack channel, an issue,
+        /// a page): the send tool's field(s) that name the place. The draft's
+        /// target is their exact value, and the approver lets the call name
+        /// nothing else there (#40 OUT-F07).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        destination: Vec<String>,
         /// How to deliver, in words (plain text, which thread to reply in).
         #[serde(default, skip_serializing_if = "String::is_empty")]
         instructions: String,
@@ -126,7 +133,12 @@ impl ActionSpec {
         if let Some(c) = &self.contract {
             p.extend(c.validate());
         }
-        if let ActionKind::Agent { connector, send, draft, verify, undo_secs, .. } = &self.kind {
+        if let ActionKind::Agent { connector, send, draft, verify, undo_secs, destination, .. } = &self.kind {
+            for f in destination {
+                if f.is_empty() || !f.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                    p.push(format!("`destination` field `{f}` must be a plain field name of the send tool"));
+                }
+            }
             if connector.trim().is_empty() {
                 p.push("an agent action needs `connector`".into());
             }
@@ -228,6 +240,15 @@ mod tests {
         assert_eq!(bad["r"].validate().len(), 2);
         let draft_only: ActionsFile = crate::yaml::from_str("r:\n  name: R\n  type: agent\n  connector: g\n  draft: d\n").expect("parses");
         assert!(draft_only["r"].validate().is_empty(), "an outbox may only draft");
+        let slack: ActionsFile =
+            crate::yaml::from_str("s:\n  name: S\n  type: agent\n  connector: slack\n  send: x\n  destination: [channel_id, thread_ts]\n")
+                .expect("parses");
+        assert!(slack["s"].validate().is_empty());
+        assert!(matches!(&slack["s"].kind, ActionKind::Agent { destination, .. } if destination == &["channel_id", "thread_ts"]));
+        let odd: ActionsFile =
+            crate::yaml::from_str("s:\n  name: S\n  type: agent\n  connector: slack\n  send: x\n  destination: ['a b', '']\n")
+                .expect("parses");
+        assert_eq!(odd["s"].validate().len(), 2, "a destination is a plain field name");
         let neither: ActionsFile = crate::yaml::from_str("r:\n  name: R\n  type: agent\n  connector: g\n").expect("parses");
         assert_eq!(neither["r"].validate(), ["an agent action needs `send`, `draft` or both".to_string()]);
     }

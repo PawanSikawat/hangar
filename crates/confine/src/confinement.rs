@@ -325,7 +325,8 @@ impl Grants {
 /// What no run may read: every secret path (`hangar_core::secrets`) except
 /// the ones this automation names exactly in `capabilities.secrets`, Hangar's
 /// state, other runs' records and finished workspaces, and other runs still
-/// working in `live/`. `own_live` is the run's own folder there, if any.
+/// working in `live/` (every slot but the run's own, started or not).
+/// `own_live` is the run's own folder there, if any.
 pub fn denials(
     home: &std::path::Path,
     settings: &hangar_core::spec::Settings,
@@ -369,13 +370,25 @@ pub fn denials(
     ] {
         out.push(DenyRead::Pattern(root.join(pattern).display().to_string()));
     }
+    // Every slot in `live/` but the run's own (and a folder an older Hangar
+    // left there). The slots all exist before any run starts, so a run
+    // started later is covered as well (#40 CONF-F04). Exact paths, not a
+    // pattern: Antigravity matches no glob, and a pattern over `live/` would
+    // deny the run's own folder, which sits under it.
+    let live = root.join("live");
     let own = own_live.map(real);
-    if let Ok(entries) = std::fs::read_dir(root.join("live")) {
-        for e in entries.flatten() {
-            let p = real(&e.path());
-            if Some(&p) != own.as_ref() {
-                out.push(DenyRead::Path(p));
-            }
+    let own_slot = own.as_ref().and_then(|o| o.parent()).filter(|p| p.parent() == Some(live.as_path())).map(PathBuf::from);
+    let others = |dir: &std::path::Path| -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+        entries.flatten().map(|e| real(&e.path())).filter(|p| Some(p) != own.as_ref()).collect()
+    };
+    for p in others(&live) {
+        if Some(&p) == own_slot.as_ref() {
+            // A folder an earlier run of this slot could not move out yet
+            // (`finish_later` keeps trying) stays out of reach as well.
+            out.extend(others(&p).into_iter().map(DenyRead::Path));
+        } else {
+            out.push(DenyRead::Path(p));
         }
     }
     out.sort();
@@ -537,6 +550,40 @@ pub(crate) mod tests {
 mod denial_tests {
     use super::*;
     use hangar_core::paths::real;
+
+    /// #40 CONF-F04: the slots exist before any run does, so a run that starts
+    /// after this one is already among the denials, and the run's own slot
+    /// (which holds its folder) is not.
+    #[test]
+    fn every_slot_but_the_runs_own_is_denied_before_the_other_runs_start() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let home = t.path();
+        let layout = hangar_core::layout::Layout::new(home);
+        for n in 0..3 {
+            std::fs::create_dir_all(layout.live_slot(n)).expect("slot");
+        }
+        std::fs::create_dir_all(layout.live_dir_in(1, "r-a")).expect("own folder");
+        let settings = hangar_core::spec::Settings::default();
+        let denied = |own: &std::path::Path| -> Vec<PathBuf> {
+            denials(home, &settings, &[], Some(own))
+                .into_iter()
+                .filter_map(|d| if let DenyRead::Path(p) = d { Some(p) } else { None })
+                .filter(|p| p.starts_with(real(&home.join("live"))))
+                .collect()
+        };
+        let d = denied(&layout.live_dir_in(1, "r-a"));
+        assert_eq!(d, [real(&layout.live_slot(0)), real(&layout.live_slot(2))], "the other slots, empty as they are");
+        // A run that starts into slot 0 afterwards changes nothing: it is already denied.
+        std::fs::create_dir_all(layout.live_dir_in(0, "r-b")).expect("later run");
+        assert_eq!(denied(&layout.live_dir_in(1, "r-a")), d);
+        assert!(denied(&layout.live_dir_in(0, "r-b")).contains(&real(&layout.live_slot(1))), "and it is denied the first run's slot");
+        // A folder an earlier run of the same slot left behind (its move out
+        // of `live/` is still being retried) is denied too.
+        std::fs::create_dir_all(layout.live_dir_in(0, "r-c")).expect("a later run in slot 0");
+        let d = denied(&layout.live_dir_in(0, "r-c"));
+        assert!(d.contains(&real(&layout.live_dir_in(0, "r-b"))) && !d.contains(&real(&layout.live_dir_in(0, "r-c"))), "{d:?}");
+        assert!(!d.contains(&real(&layout.live_slot(0))), "its own slot is not denied as a whole");
+    }
 
     #[test]
     fn secrets_are_denied_unless_named_exactly_and_other_runs_always() {

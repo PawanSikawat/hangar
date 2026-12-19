@@ -7,10 +7,14 @@
 use serde::Serialize;
 use tokio::sync::broadcast;
 
+/// The kind published once when the server is stopping: live feeds end on it
+/// (#40 X1-F08), so an open browser tab cannot hold the shutdown.
+pub const SHUTDOWN: &str = "shutdown";
+
 /// What changed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Change {
-    /// `run`, `item`, `draft`, `case`, `health`, `registry`, `knowledge`, `trigger`.
+    /// `run`, `item`, `draft`, `case`, `health`, `registry`, `knowledge`, `trigger`, or [`SHUTDOWN`].
     pub kind: &'static str,
     pub id: Option<String>,
 }

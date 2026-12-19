@@ -133,6 +133,44 @@ export function patch(el, markup) {
   return true;
 }
 
+/** Whether a field in `pane` holds something the user changed since it was drawn. */
+export function hasEdits(pane) {
+  return [...pane.querySelectorAll("input, textarea, select")].some((el) => {
+    if (el instanceof HTMLSelectElement) return [...el.options].some((o) => o.selected !== o.defaultSelected);
+    if (el.type === "checkbox" || el.type === "radio") return el.checked !== el.defaultChecked;
+    return el.value !== el.defaultValue;
+  });
+}
+
+/** Whether the user is in the middle of something in `pane`: focus is inside
+ *  it, or a field holds text that is not what was drawn. A live refresh must
+ *  not redraw such a pane (#40 WEB-F03, WEB-F04): focus moving to the page
+ *  body (a click on blank space) does not make the typed text safe to lose. */
+export function isEditing(pane) {
+  return (!!document.activeElement && pane.contains(document.activeElement)) || hasEdits(pane);
+}
+
+/** A live refresh of `pane`, held while the user is editing in it. Returns
+ *  `refresh(draw)`: it runs `draw` unless the pane is being edited, in which
+ *  case the redraw waits until the edit is over (focus left and nothing typed
+ *  and unsaved is left) and then runs the latest `draw` once. */
+export function heldWhileEditing(pane) {
+  let waiting = null;
+  const flush = () => setTimeout(() => {
+    if (!waiting || isEditing(pane)) return;
+    const draw = waiting;
+    waiting = null;
+    draw();
+  }, 0);
+  pane.addEventListener("focusout", flush);
+  pane.addEventListener("input", flush);
+  return (draw) => {
+    if (isEditing(pane)) { waiting = draw; return undefined; }
+    waiting = null;
+    return draw();
+  };
+}
+
 // ---- time ------------------------------------------------------------------------------
 
 /** Relative age ("14m") with the absolute time (display timezone) on hover. */

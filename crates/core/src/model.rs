@@ -434,6 +434,16 @@ pub struct ResolvedMessage {
     pub url: Option<WebUrl>,
 }
 
+/// What one run may produce (#40 X2-F03): over a cap, the extras are
+/// dropped or refused and the run's `auto` drafts wait for the owner.
+pub const MAX_DRAFTS_PER_RUN: usize = 20;
+/// Recipients (`to` and `cc`) one draft may name.
+pub const MAX_RECIPIENTS: usize = 50;
+pub const MAX_ITEMS_PER_RUN: usize = 200;
+/// Characters in a draft's body, and in an item's detail, how and prompt.
+pub const MAX_BODY_CHARS: usize = 100_000;
+pub const MAX_ITEM_CHARS: usize = 20_000;
+
 /// An id in an outbox's own terms: one plain token.
 pub fn is_outbox_id(v: &str) -> bool {
     (1..=128).contains(&v.len()) && v.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
@@ -468,6 +478,9 @@ impl DeliveryTarget {
             for a in list.iter_mut() {
                 *a = crate::names::parse_address(a).ok_or_else(|| format!("`{a}` is not a plain address"))?;
             }
+        }
+        if self.to.len() + self.cc.len() > MAX_RECIPIENTS {
+            return Err(format!("it names more than {MAX_RECIPIENTS} recipients"));
         }
         if self.pinned() && self.to.is_empty() {
             return Err("it names a message to reply to but not who it goes to (`to`)".into());

@@ -211,7 +211,8 @@ async fn a_workspace_that_could_not_be_moved_is_moved_once_hangar_can_write() {
     }
     let h = harness(Some(Duration::from_millis(300)));
     let run = h.e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
-    let (live, records) = (h.home.path().join("live").join(&run.id), h.home.path().join("runs").join(&run.id));
+    // One run at a time: it works in the only slot (#40 CONF-F04).
+    let (live, records) = (h.e.layout().live_dir_in(0, &run.id), h.home.path().join("runs").join(&run.id));
     until("the run to be working", async || live.exists() && records.exists()).await;
     let _restore = Writable(records.clone());
     let mode = |m: u32| std::fs::set_permissions(&records, std::fs::Permissions::from_mode(m)).expect("chmod");
@@ -299,6 +300,25 @@ async fn the_owner_hears_when_the_disk_turns_low_and_again_when_runs_wait() {
     low(3);
 }
 
+/// A queued run cancelled before a slot freed never starts, and its slot
+/// goes to the next run.
+#[tokio::test]
+async fn a_run_cancelled_while_queued_never_starts() {
+    let h = harness(Some(Duration::from_millis(300)));
+    let first = h.e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    until("the first run to be running", async || stored(&h.e, &first.id).await.status == RunStatus::Running).await;
+    let queued = h.e.start_run("vote", StartRun::manual(Map::new())).await.expect("queued");
+    h.e.cancel_run(&queued.id).await.expect("cancelled");
+    until("the queued run to end", async || !h.e.is_active(&queued.id)).await;
+    let queued = stored(&h.e, &queued.id).await;
+    assert_eq!((queued.status, queued.error.as_deref()), (RunStatus::Cancelled, Some("Cancelled before it started.")));
+    until("the first run to end", async || !h.e.is_active(&first.id)).await;
+    let third = h.e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    until("the third run to end", async || !h.e.is_active(&third.id)).await;
+    assert_eq!(stored(&h.e, &third.id).await.status, RunStatus::Succeeded, "the only slot is free again");
+    assert_eq!(h.exec.requests().len(), 2, "the cancelled run never ran");
+}
+
 #[tokio::test]
 async fn a_run_queued_before_the_disk_filled_is_blocked_when_its_turn_comes() {
     let h = harness(Some(Duration::from_millis(300)));
@@ -312,4 +332,12 @@ async fn a_run_queued_before_the_disk_filled_is_blocked_when_its_turn_comes() {
     assert_eq!(second.status, RunStatus::Blocked);
     assert!(second.error.as_deref().is_some_and(|e| e.contains("runs wait until there is at least")), "{:?}", second.error);
     assert_eq!(h.exec.requests().len(), 1);
+    // #40 RUN-F04: loud, not a silently closed run: a required item says which
+    // run was lost and how to fix it, the run stays open, and the owner is told.
+    let items = h.e.store().list_items(ItemFilter { run_id: Some(second.id.clone()), ..Default::default() }).await.expect("items");
+    let item = items.iter().find(|i| i.title == "Run blocked: Vote").expect("an item for the blocked run");
+    assert_eq!(item.priority, Priority::Required);
+    assert!(item.how.as_deref().is_some_and(|h| h.contains("Free disk space") && h.contains("Retry")), "{:?}", item.how);
+    assert_eq!(second.closure, Closure::Open);
+    assert!(h.notes.sent.lock().expect("sent").iter().any(|(t, _)| t == "Blocked: Vote"), "{:?}", h.notes.sent.lock().expect("sent"));
 }

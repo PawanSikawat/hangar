@@ -295,7 +295,7 @@ async fn profile(home: &std::path::Path, command: Option<ProfileCommand>) -> Res
         println!("missing: {{{{profile.{key}}}}} is used by {} but not in {}", who.join(", "), view.file);
     }
     for p in &view.problems {
-        println!("problem: {}: {}", p.file, p.message);
+        println!("problem: {}: {}", plain(&p.file), plain(&p.message));
     }
     Ok(())
 }
@@ -329,6 +329,8 @@ async fn open(home: &std::path::Path, print: bool, rotate: bool) -> Result<()> {
 }
 
 async fn serve(home: PathBuf, listen: Option<SocketAddr>, open: bool) -> Result<()> {
+    // One Hangar per home, before anything is recovered (#40 X1-F03).
+    let _lock = hangar_engine::authority::lock_home(&home)?;
     let engine = Engine::builder(&home)
         .auto_describe(true)
         .analyse(true)
@@ -388,7 +390,12 @@ async fn start(engine: Engine, addr: SocketAddr, open: bool) -> Result<()> {
             }
         });
     }
-    hangar_server::serve(engine, addr).await?;
+    hangar_server::serve(engine.clone(), addr).await?;
+    // Stopped by Ctrl+C or SIGTERM: runs end `cancelled` here, not as crashes.
+    let stopped = engine.stop_all_runs(Duration::from_secs(10)).await;
+    if stopped > 0 {
+        tracing::info!("stopped {stopped} running run(s)");
+    }
     Ok(())
 }
 
@@ -497,9 +504,9 @@ async fn check(home: PathBuf, fix: bool, yes: bool) -> Result<()> {
     if !reg.problems.is_empty() {
         println!("\nProblems:");
         for p in engine.problem_views(None) {
-            println!("  ✗ {}: {}", p.problem.file, p.problem.message);
+            println!("  ✗ {}: {}", plain(&p.problem.file), plain(&p.problem.message));
             if let Some(f) = &p.fix {
-                println!("      fix: {f} (hangar check --fix applies it)");
+                println!("      fix: {} (hangar check --fix applies it)", plain(f));
             }
         }
     }
@@ -513,9 +520,9 @@ async fn check(home: PathBuf, fix: bool, yes: bool) -> Result<()> {
                 CheckStatus::Warn => "!",
                 CheckStatus::Fail => "✗",
             };
-            println!("  {mark} {}: {}", c.label, c.detail);
+            println!("  {mark} {}: {}", plain(&c.label), plain(&c.detail));
             if let (Some(r), true) = (&c.remedy, c.status >= CheckStatus::Warn) {
-                println!("      fix: {r}");
+                println!("      fix: {}", plain(r));
             }
         }
         worst = worst.max(report.status);
@@ -623,7 +630,7 @@ async fn verify(home: PathBuf, tool: Option<Agent>) -> Result<()> {
                 CheckStatus::Warn => "!",
                 CheckStatus::Fail => "✗",
             };
-            println!("  {mark} {}: {}", c.label, c.detail);
+            println!("  {mark} {}: {}", plain(&c.label), plain(&c.detail));
         }
         println!(
             "{} {}: {}",
@@ -641,7 +648,7 @@ async fn verify(home: PathBuf, tool: Option<Agent>) -> Result<()> {
         let version = s.info.version.as_deref().unwrap_or("-");
         println!("\n{}{default}: {} · version {version}", s.name, s.status.replace('_', " "));
         if let Some(p) = &s.problem {
-            println!("  {p}");
+            println!("  {}", plain(p));
         }
         for r in &s.enforce {
             let mark = match r.status {
@@ -650,7 +657,7 @@ async fn verify(home: PathBuf, tool: Option<Agent>) -> Result<()> {
                 CheckStatus::Warn => "!",
                 CheckStatus::Fail => "✗",
             };
-            println!("  {mark} {}: {}", r.label, r.how);
+            println!("  {mark} {}: {}", plain(r.label), plain(&r.how));
         }
     }
     println!("\nRun `hangar verify <tool>` to check one on this machine.");
@@ -675,13 +682,13 @@ async fn run(home: PathBuf, automation: &str, inputs: Vec<(String, String)>) -> 
         println!("\n{}", terminal_safe(s));
     }
     if let Some(e) = &run.error {
-        println!("\nError: {e}");
+        println!("\nError: {}", plain(e));
     }
     let items = engine.store().list_items(hangar_store::ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await?;
     if !items.is_empty() {
         println!("\nAction items:");
         for i in items {
-            println!("  [{}] {} ({}, {})", i.status, i.title, i.priority, i.owner);
+            println!("  [{}] {} ({}, {})", i.status, plain(&i.title), i.priority, i.owner);
         }
     }
     if run.status != hangar_core::enums::RunStatus::Succeeded {

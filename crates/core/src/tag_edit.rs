@@ -99,17 +99,33 @@ pub fn set_yaml_tags(src: &str, tags: &[String]) -> String {
 /// Set (or remove) a top-level entry in a Markdown document's front matter,
 /// adding front matter if it has none (and there is something to write).
 pub fn set_front_matter_entry(text: &str, key: &str, entry: Option<&str>, after: &[&str]) -> Result<String, String> {
-    let Some(rest) = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")) else {
+    let Some((front, tail)) = split_front(text)? else {
         return Ok(match entry {
             Some(e) => format!("---\n{e}\n---\n{text}"),
             None => text.to_string(),
         });
     };
-    let end = rest.find("\n---").ok_or("front matter starts with `---` but never closes")?;
-    let front = &rest[..=end]; // keep the newline that ends the last front-matter line
-    let after_text = &rest[end + 1..];
+    if front.is_empty() && entry.is_none() {
+        return Ok(text.to_string());
+    }
     let front = set_top_entry(front, key, entry, after);
-    Ok(format!("---\n{front}{after_text}"))
+    Ok(format!("---\n{front}{tail}"))
+}
+
+/// A Markdown document split at its front matter, the way the loader splits
+/// it (`spec/doc.rs`): `Some((front, tail))` where `front` is the front-matter
+/// lines (empty for `---` straight followed by `---`, each line ending in its
+/// newline) and `tail` starts at the closing `---`; `None` without front
+/// matter; an error when it never closes (#40 EDIT-F02).
+pub fn split_front(text: &str) -> Result<Option<(&str, &str)>, String> {
+    let Some(after) = text.strip_prefix("---").filter(|r| r.starts_with('\n') || r.starts_with("\r\n")) else {
+        return Ok(None);
+    };
+    let nl = if after.starts_with("\r\n") { 2 } else { 1 };
+    let end = after.find("\n---").ok_or("front matter starts with `---` but never closes")?;
+    // An empty front matter: the closing fence is the line right after the opening one.
+    let front = if end < nl { "" } else { &after[nl..=end] };
+    Ok(Some((front, &after[end + 1..])))
 }
 
 /// Set `tags:` in a Markdown document's front matter, adding front matter if
@@ -174,7 +190,9 @@ pub fn add_capability(src: &str, key: &str, value: &str) -> Result<String, Strin
         if items.iter().any(|x| x == value) {
             return Err(format!("`{value}` is already in {key}"));
         }
-        let close = line.rfind(']').ok_or("the list has no closing `]`")?;
+        // The closing bracket of the list, never one inside a trailing comment (#40 EDIT-F03).
+        let code_end = line.find(" #").unwrap_or(line.len());
+        let close = line[..code_end].rfind(']').ok_or("the list has no closing `]`")?;
         let sep = if items.is_empty() { "" } else { ", " };
         lines[at] = format!("{}{sep}{value}{}", &line[..close], &line[close..]);
         return Ok(finish(lines));
@@ -492,6 +510,25 @@ fn quoted_comma(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn empty_front_matter_gets_the_entry_inside_it() {
+        let text = "---\n---\nbody\n\n---\nrule\n";
+        let out = set_front_matter_tags(text, &["a".to_string()]).expect("ok");
+        assert_eq!(out, "---\ntags: [a]\n---\nbody\n\n---\nrule\n");
+        let no_rule = set_front_matter_tags("---\n---\nbody\n", &["a".to_string()]).expect("ok");
+        assert_eq!(no_rule, "---\ntags: [a]\n---\nbody\n");
+        assert_eq!(set_front_matter_tags("---\n---\nbody\n", &[]).expect("ok"), "---\n---\nbody\n");
+        assert_eq!(split_front("---\r\n---\r\nb").expect("ok"), Some(("", "---\r\nb")));
+        assert_eq!(split_front("no front").expect("ok"), None);
+        assert!(split_front("---\nname: x\n").is_err());
+    }
+
+    #[test]
+    fn grant_to_an_inline_list_ignores_a_bracket_in_the_comment() {
+        let out = add_capability("name: x\ncapabilities:\n  tools: [gh] # see [docs]\n", "tools", "jq").expect("ok");
+        assert_eq!(out, "name: x\ncapabilities:\n  tools: [gh, jq] # see [docs]\n");
+    }
+
     use super::flow_to_block;
 
     #[test]

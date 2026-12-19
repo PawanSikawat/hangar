@@ -165,6 +165,15 @@ async fn a_manual_run_and_its_draft_flow_through_the_api() {
     assert_eq!((calls[0]["tool"].as_str(), calls[0]["phase"].as_str()), (Some("gh_pr_view"), Some("done")));
     let t = a.get(&format!("/api/runs/{id}/transcript")).await;
     assert_eq!(t["next"], 1);
+    // #40 WEB-F05: a long transcript comes in pages of 2,000 that chain by `next`, so a client can fetch all of it.
+    let file = a._home.path().join("runs").join(&id).join("transcript.jsonl");
+    let long: String = (0..2500).map(|n| format!("{{\"n\":{n}}}\n")).collect();
+    std::fs::write(&file, long).expect("long transcript");
+    let first = a.get(&format!("/api/runs/{id}/transcript")).await;
+    assert_eq!((first["lines"].as_array().map(Vec::len), first["next"].as_u64()), (Some(2000), Some(2000)));
+    let rest = a.get(&format!("/api/runs/{id}/transcript?from=2000")).await;
+    assert_eq!((rest["lines"].as_array().map(Vec::len), rest["next"].as_u64()), (Some(500), Some(2500)));
+    assert_eq!(rest["lines"][499]["n"], 2499);
     assert!(a.get(&format!("/api/runs/{id}/prompt")).await["system_prompt"].as_str().is_some_and(|s| s.contains("No filler.")));
 
     let inbox = a.get("/api/drafts?status=pending").await;
@@ -1525,4 +1534,68 @@ async fn alert_channels_and_history_through_the_api() {
     assert_eq!(a.send("POST", "/api/alerts/channels/webhook/test", None).await.0, StatusCode::NOT_FOUND, "not set up");
     assert_eq!(a.send("DELETE", "/api/alerts/channels/slack", None).await.0, StatusCode::OK);
     assert_eq!(a.send("DELETE", "/api/alerts/channels/slack", None).await.0, StatusCode::NOT_FOUND);
+}
+
+/// An open live feed must not hold the server up after a stop signal (#40 X1-F08).
+#[tokio::test]
+async fn an_open_live_feed_does_not_hold_a_stop() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let a = app();
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("port");
+    let addr = probe.local_addr().expect("addr");
+    drop(probe);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(hangar_server::serve_until(
+        a.engine.clone(),
+        addr,
+        async move {
+            let _ = stopped.await;
+        },
+        std::time::Duration::from_secs(20),
+    ));
+    let mut conn = loop {
+        match tokio::net::TcpStream::connect(addr).await {
+            Ok(c) => break c,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+        }
+    };
+    let req = format!("GET /api/events?token={} HTTP/1.1\r\nHost: {addr}\r\n\r\n", a.token);
+    conn.write_all(req.as_bytes()).await.expect("send");
+    let mut buf = [0u8; 256];
+    let n = conn.read(&mut buf).await.expect("headers");
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"), "the feed is open");
+    stop.send(()).expect("stop");
+    let done = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    assert!(done.is_ok(), "serve returns while the tab's feed is still connected");
+}
+
+/// A server whose connections never close still returns after the grace period.
+#[tokio::test]
+async fn a_stuck_connection_cannot_hold_a_stop_past_the_grace_period() {
+    use tokio::io::AsyncWriteExt as _;
+    let a = app();
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("port");
+    let addr = probe.local_addr().expect("addr");
+    drop(probe);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(hangar_server::serve_until(
+        a.engine.clone(),
+        addr,
+        async move {
+            let _ = stopped.await;
+        },
+        std::time::Duration::from_millis(300),
+    ));
+    let mut conn = loop {
+        match tokio::net::TcpStream::connect(addr).await {
+            Ok(c) => break c,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+        }
+    };
+    // A request that never finishes its headers keeps the connection busy.
+    conn.write_all(b"GET /api/runs HTTP/1.1\r\nHost: x\r\nX-Slow: ").await.expect("send");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    stop.send(()).expect("stop");
+    let done = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    assert!(done.is_ok(), "serve returns after the grace period");
 }

@@ -373,13 +373,13 @@ fn index_blocking(
 
 /// One pack's indexing job, claimed for as long as this lives: the claim ends
 /// even when the job panics or its request is dropped.
-struct Busy<'a> {
+pub(crate) struct Busy<'a> {
     set: &'a std::sync::Mutex<HashSet<String>>,
     id: String,
 }
 
 impl<'a> Busy<'a> {
-    fn claim(set: &'a std::sync::Mutex<HashSet<String>>, id: &str) -> Result<Self> {
+    pub(crate) fn claim(set: &'a std::sync::Mutex<HashSet<String>>, id: &str) -> Result<Self> {
         let Ok(mut busy) = set.lock() else { return Err(EngineError::Conflict("the index is busy".into())) };
         if !busy.insert(id.to_string()) {
             return Err(EngineError::Conflict(format!("{id} is being indexed")));
@@ -912,9 +912,15 @@ pub fn call(spec: &LookupSpec, ix: &KnowledgeIndex, name: &str, args: &serde_jso
             let mut out = String::new();
             for h in hits {
                 let Some(p) = pack(Some(&h.pack)) else { continue };
-                // The title is pack text too: inside the fence, never above it.
-                out.push_str(&format!("- key `{}` in pack `{}` (generation {}):\n", h.key, h.pack, h.generation));
-                out.push_str(&fenced(p, Some(&h.key), h.generation, &format!("{}\n{}", h.title.replace('\n', " "), h.snippet)));
+                // The key and title are pack text too (a file name, a heading): inside the
+                // fence, never above it (#40 KNOW-F02).
+                out.push_str(&format!("- in pack `{}` (generation {}):\n", h.pack, h.generation));
+                out.push_str(&fenced(
+                    p,
+                    Some(&h.key),
+                    h.generation,
+                    &format!("key: {}\n{}\n{}", h.key.replace('\n', " "), h.title.replace('\n', " "), h.snippet),
+                ));
                 out.push('\n');
             }
             Ok(out)
@@ -976,13 +982,10 @@ pub fn call(spec: &LookupSpec, ix: &KnowledgeIndex, name: &str, args: &serde_jso
             } else {
                 format!("\nDerived values of its document (knowledge_derived): {}", names.join(", "))
             };
-            Ok(format!(
-                "`{}`: {} (changed at generation {})\n{}{also}",
-                n.key,
-                n.title.replace('\n', " "),
-                n.changed_gen,
-                fenced(p, Some(&n.key), n.changed_gen, &text)
-            ))
+            // The key and title are pack text: inside the fence (#40 KNOW-F02).
+            let head =
+                format!("key: {}\n{} (changed at generation {})\n", n.key.replace('\n', " "), n.title.replace('\n', " "), n.changed_gen);
+            Ok(format!("{}{also}", fenced(p, Some(&n.key), n.changed_gen, &format!("{head}{text}"))))
         }
         "knowledge_outline" => {
             let p = pack(s("pack").as_deref()).ok_or("there is no such knowledge pack here")?;

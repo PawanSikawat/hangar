@@ -351,23 +351,44 @@ function lineHtml(line) {
   return rows.map(([k, c, text, mono]) => v(html`<div class="ln"><span class="k ${c}">${k}</span><span class="v${mono ? " mono" : ""}">${clip(String(text))}</span></div>`)).join("");
 }
 
-/** Load the transcript and keep appending as the run writes it. */
+/** The server sends a transcript in pages of this many lines. */
+const TRANSCRIPT_PAGE = 2000;
+/** The most lines the page draws; past it the view says it was cut. */
+const TRANSCRIPT_CAP = 20000;
+
+const noteLine = (id, kind, cls, text) => v(html`<div class="ln" id="${id}"><span class="k ${cls}">${kind}</span><span class="v">${text}</span></div>`);
+
+/** Load the transcript, page after page until it is all here, and keep
+ *  appending as the run writes it (#40 WEB-F05: a finished run's lines past
+ *  the first page were never asked for). */
 function streamTranscript(el, runId) {
   if (!el) return () => {};
   let next = 0;
   let busy = false;
+  let capped = false;
   const pull = async () => {
-    if (busy) return;
+    if (busy || capped) return;
     busy = true;
     try {
-      const t = await api(`/runs/${runId}/transcript?from=${next}`);
-      if (next === 0 && !t.lines.length) el.innerHTML = v(html`<div class="empty-line">Nothing yet.</div>`);
-      if (t.lines.length) {
-        if (next === 0) el.innerHTML = "";
-        el.insertAdjacentHTML("beforeend", t.lines.map(lineHtml).join(""));
+      for (;;) {
+        const t = await api(`/runs/${runId}/transcript?from=${next}`);
+        el.querySelector("#tx-more")?.remove();
+        if (next === 0 && !t.lines.length) el.innerHTML = v(html`<div class="empty-line">Nothing yet.</div>`);
+        if (t.lines.length) {
+          if (next === 0) el.innerHTML = "";
+          el.insertAdjacentHTML("beforeend", t.lines.map(lineHtml).join(""));
+        }
+        next = t.next;
+        if (t.lines.length < TRANSCRIPT_PAGE) break;
+        if (next >= TRANSCRIPT_CAP) {
+          capped = true;
+          el.insertAdjacentHTML("beforeend", noteLine("tx-cut", "cut", "err", `Showing the first ${TRANSCRIPT_CAP.toLocaleString("en-US")} lines. The rest is in transcript.jsonl in this run's folder.`));
+          break;
+        }
+        el.insertAdjacentHTML("beforeend", noteLine("tx-more", "…", "", "Loading more lines…"));
       }
-      next = t.next;
     } catch { /* try again on the next change */ }
+    el.querySelector("#tx-more")?.remove();
     busy = false;
   };
   pull();

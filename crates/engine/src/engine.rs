@@ -39,14 +39,21 @@ pub(crate) struct Inner {
     pub described: Mutex<Vec<crate::compose::KeptDraft>>,
     /// A pass of daily summaries (#31) is going: `tick` starts at most one.
     pub digesting: std::sync::atomic::AtomicBool,
+    /// Set once Hangar is stopping (`stop_all_runs`): no run starts after it.
+    pub stopping: std::sync::atomic::AtomicBool,
     /// Cancellation for runs that are queued or executing.
     pub active: Mutex<HashMap<String, CancellationToken>>,
     /// Bounds how many runs execute at once.
     pub slots: Arc<Semaphore>,
+    /// The slots (`live/slot-<n>`) no running run holds, and how many there are.
+    pub free_slots: Arc<Mutex<std::collections::BTreeSet<usize>>>,
+    pub slot_count: usize,
     /// The latest health report per subject (`app`, `automation:<id>`).
     pub health: RwLock<BTreeMap<String, HealthReport>>,
     /// Event sources being polled right now (never two polls of one source at once).
     pub polling: Mutex<HashSet<String>>,
+    /// Runs whose transcript lost a line (a full disk): held like unverifiable ones (#40 X1-F02).
+    pub transcript_lost: Mutex<HashSet<String>>,
     /// Whether this engine writes missing descriptions in the background.
     pub auto_describe: bool,
     pub describe_running: std::sync::atomic::AtomicBool,
@@ -82,6 +89,8 @@ pub(crate) struct Inner {
     pub kindex: hangar_store::KnowledgeIndex,
     /// Packs being indexed right now (one job per pack).
     pub indexing: Mutex<HashSet<String>>,
+    /// Knowledge packs being refreshed now (a slow pull is never started twice, #40 X1-F04).
+    pub refreshing: Mutex<HashSet<String>>,
     /// Live change feeds open on this engine (the server caps them).
     pub live: std::sync::atomic::AtomicUsize,
     /// Values derived from packs (#15), `state/derived.db`.
@@ -207,7 +216,9 @@ impl EngineBuilder {
             None if registry.settings.notifications => Arc::new(MacNotifier),
             None => Arc::new(RecordingNotifier::default()),
         };
-        let slots = Arc::new(Semaphore::new(registry.settings.max_concurrent_runs.max(1)));
+        let slot_count = registry.settings.max_concurrent_runs.max(1);
+        let slots = Arc::new(Semaphore::new(slot_count));
+        let free_slots = Arc::new(Mutex::new((0..slot_count).collect()));
         let resolver = self.resolver.unwrap_or_else(crate::kremote::system_resolver);
         let fast_alerts = self.alert_sender.is_some();
         let alert_sender: Arc<dyn crate::alerts::AlertSender> = match self.alert_sender {
@@ -230,11 +241,15 @@ impl EngineBuilder {
                 fast_alerts,
                 alert_gate: tokio::sync::Mutex::new(()),
                 digesting: std::sync::atomic::AtomicBool::new(false),
+                stopping: std::sync::atomic::AtomicBool::new(false),
                 described: Mutex::new(Vec::new()),
                 active: Mutex::new(HashMap::new()),
                 slots,
+                free_slots,
+                slot_count,
                 health: RwLock::new(BTreeMap::new()),
                 polling: Mutex::new(HashSet::new()),
+                transcript_lost: Mutex::new(HashSet::new()),
                 auto_describe: self.auto_describe,
                 describe_running: std::sync::atomic::AtomicBool::new(false),
                 describe_again: std::sync::atomic::AtomicBool::new(false),
@@ -253,6 +268,7 @@ impl EngineBuilder {
                 detected: Mutex::new(HashMap::new()),
                 kindex,
                 indexing: Mutex::new(HashSet::new()),
+                refreshing: Mutex::new(HashSet::new()),
                 live: std::sync::atomic::AtomicUsize::new(0),
                 derived,
                 deriving: Mutex::new(HashSet::new()),
@@ -548,12 +564,9 @@ impl Engine {
             tracing::info!("{tidied} older duplicate draft(s) marked superseded");
         }
         // Workspaces a stop left in `live/` move into their runs' records.
-        if let Ok(entries) = std::fs::read_dir(self.inner.layout.live()) {
-            for e in entries.flatten() {
-                let id = e.file_name().to_string_lossy().to_string();
-                if let Err(err) = crate::workspace::RunDir::settle(&e.path(), &self.inner.layout.run_dir(&id)) {
-                    tracing::warn!("could not move live/{id} into its run's records: {err}");
-                }
+        for (id, path) in self.inner.layout.live_runs() {
+            if let Err(err) = crate::workspace::RunDir::settle(&path, &self.inner.layout.run_dir(&id)) {
+                tracing::warn!("could not move live/{id} into its run's records: {err}");
             }
         }
         let runs = self.inner.store.fail_interrupted_runs().await?;
@@ -574,6 +587,37 @@ impl Engine {
             tracing::warn!("{sets} eval set(s) were interrupted by the last shutdown");
         }
         Ok(runs.iter().filter(|r| !r.is_eval()).count())
+    }
+}
+
+/// One running run's place: a permit to execute and the slot (`live/slot-<n>`)
+/// its working folder is in. The slot is free again when this is dropped, which
+/// `finish` does once it has tried to move the run's folder out of `live/`.
+pub(crate) struct RunSlot {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    index: usize,
+    free: Arc<Mutex<std::collections::BTreeSet<usize>>>,
+}
+
+impl RunSlot {
+    /// The lowest free slot, for a run that holds `permit`. The permits
+    /// number the slots, so one is always free while a permit is held.
+    pub(crate) fn take(permit: tokio::sync::OwnedSemaphorePermit, free: &Arc<Mutex<std::collections::BTreeSet<usize>>>) -> Option<Self> {
+        let index = free.lock().ok()?.pop_first()?;
+        Some(Self { _permit: permit, index, free: Arc::clone(free) })
+    }
+
+    /// The slot's number.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+}
+
+impl Drop for RunSlot {
+    fn drop(&mut self) {
+        if let Ok(mut free) = self.free.lock() {
+            free.insert(self.index);
+        }
     }
 }
 

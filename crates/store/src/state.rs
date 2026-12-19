@@ -308,6 +308,31 @@ impl Store {
         self.call(move |c| Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM seen_events WHERE automation_id = ?)", [&a], |r| r.get(0))?)).await
     }
 
+    /// Whether an event source's first successful poll is behind it (#40 RUN-F03).
+    pub async fn is_seeded(&self, automation_id: &str) -> Result<bool> {
+        let a = automation_id.to_string();
+        self.call(move |c| {
+            Ok(c.query_row("SELECT seeded FROM trigger_state WHERE automation_id = ?", [&a], |r| r.get::<_, bool>(0))
+                .optional()?
+                .unwrap_or(false))
+        })
+        .await
+    }
+
+    /// Remember that the first successful poll happened, however many events it found.
+    pub async fn mark_seeded(&self, automation_id: &str) -> Result<()> {
+        let a = automation_id.to_string();
+        self.call(move |c| {
+            c.execute(
+                "INSERT INTO trigger_state (automation_id, paused, seeded) VALUES (?1, 0, 1)
+                 ON CONFLICT(automation_id) DO UPDATE SET seeded = 1",
+                [&a],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn knowledge_state(&self, knowledge_id: &str) -> Result<KnowledgeState> {
         let id = knowledge_id.to_string();
         self.call(move |c| {

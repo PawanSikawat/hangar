@@ -437,6 +437,21 @@ await step("inbox-key-opens-first", async () => {
   await shoot("inbox-key-opens-first");
   await b.eval("document.querySelectorAll('.toast').forEach((t) => t.remove())");
 });
+// #40 WEB-F03: an edit in the open draft survives a live refresh even when
+// focus is not in the pane (a click on blank space moves it to the body).
+await step("inbox-edit-kept", async () => {
+  await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Deprecate/)}`);
+  await b.until("document.querySelector('textarea.draft-body')");
+  await b.type(" EDITED-BY-OWNER", "textarea.draft-body");
+  await b.eval("document.activeElement?.blur(); document.body.focus()");
+  const before = await b.eval("document.querySelector('textarea.draft-body').value");
+  await expect(() => b.eval("!document.querySelector('.edited-tag').hidden"), "the edit marker shows");
+  await api("POST", "/reload"); // a live event that reaches the Inbox
+  await sleep(1800);
+  const after = await b.eval("document.querySelector('textarea.draft-body')?.value");
+  if (after !== before || !after.includes("EDITED-BY-OWNER")) throw new Error(`the refresh wiped the edit: ${after}`);
+  await shoot("inbox-edit-kept");
+});
 await step("inbox-command", async () => { await go(`#/inbox/${await draftId(/^Comment on example\/lumen/)}`); await shoot("inbox-command"); });
 await step("inbox-approve-fails", async () => { await b.key("a"); await b.until("document.querySelector('.toast.bad')", 10000); await shoot("inbox-approve-fails"); });
 await step("inbox-sending", async () => {
@@ -546,6 +561,30 @@ await step("runs-succeeded", async () => {
   await shoot("runs-succeeded");
   await b.eval("[...document.querySelectorAll('.card')].find((c) => c.textContent.includes('Tools Hangar ran')).scrollIntoView({ block: 'center' })");
   await shoot("runs-tools");
+});
+// #40 WEB-F05: a long finished transcript is paged through, not cut at the
+// server's first page; past the viewer's cap it says it was cut.
+const longTranscript = async (re, count) => {
+  const id = await runId(re);
+  const lines = Array.from({ length: count }, (_, n) => JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: `walk line ${n + 1}` }] } }));
+  appendFileSync(join(home, "runs", id, "transcript.jsonl"), `${lines.join("\n")}\n`);
+  return id;
+};
+await step("runs-transcript-loading", async () => {
+  const id = await longTranscript(/legacy plugin/, 2600);
+  await go("#/runs"); // the last step is on this run's page: open it afresh
+  await go(`#/runs/${id}`);
+  await expect(() => b.eval("document.querySelector('#tx')?.textContent.includes('walk line 2600')"), "the last of 2,600 lines, past the server's first page of 2,000");
+  if (await b.eval("!!document.querySelector('#tx-more, #tx-cut')")) throw new Error("no loading or cut note once everything is here");
+  await b.eval("(() => { const slot = document.querySelector('#tx'); slot.insertAdjacentHTML('beforeend', '<div class=\"ln\" id=\"tx-more\"><span class=\"k\">…</span><span class=\"v\">Loading more lines…</span></div>'); slot.scrollIntoView({ block: 'end' }); })()");
+  await shoot("runs-transcript-loading");
+});
+await step("runs-transcript-cut", async () => {
+  await go(`#/runs/${await longTranscript(/^\[PR #405\] Split/, 20500)}`);
+  await expect(() => b.eval("document.querySelector('#tx-cut')?.textContent.includes('Showing the first 20,000 lines')"), "the viewer says it stopped at its cap");
+  if (await b.eval("document.querySelector('#tx')?.textContent.includes('walk line 20500')")) throw new Error("the cap holds");
+  await b.eval("document.querySelector('#tx-cut').scrollIntoView({ block: 'end' })");
+  await shoot("runs-transcript-cut");
 });
 // A run on the demo's Antigravity (#35): its calls read like the other tools', the refused one grouped.
 const agyReady = (await api("GET", "/agents")).find((a) => a.id === "antigravity")?.status === "ready";
@@ -1147,14 +1186,14 @@ const agyState = (await api("GET", "/agents?fresh=true")).find((a) => a.id === "
 if (agyState?.status === "ready") {
   await step("agents-unchecked", async () => {
     await go("#/agents");
-    await expect(() => b.eval("document.body.textContent.includes('Verify safety has 3 checks this version has not run.')"), "the card names what it has not run");
+    await expect(() => b.eval("document.body.textContent.includes('Verify safety has 4 checks this version has not run.')"), "the card names what it has not run");
     await b.eval("[...document.querySelectorAll('#view .card')].find((c) => c.textContent.includes('this version has not run')).scrollIntoView({ block: 'center' })");
     await shoot("agents-unchecked");
   });
   await step("inbox-need-verify", async () => {
     await expect(async () => (await api("GET", "/needs")).some((n) => n.key === "verify:antigravity"), "the Inbox lists it");
     await go("#/inbox/verify:antigravity");
-    await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('safety check') && document.body.textContent.includes('Antigravity: 3 safety checks not run yet')"), "what it has not run, and where to verify");
+    await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('safety check') && document.body.textContent.includes('Antigravity: 4 safety checks not run yet')"), "what it has not run, and where to verify");
     await shoot("inbox-need-verify");
   });
 }
@@ -1304,6 +1343,20 @@ await step("settings-triage-edit", async () => {
   await b.click('.dialog [data-act="yes"]');
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Saved · triage.md'))"), "saved");
   if (!readFileSync(join(home, "triage.md"), "utf8").includes("The owner of a reply to a review thread is me.")) throw new Error("the rules file holds the new line");
+});
+// #40 WEB-F04: text typed in the tag box survives a live refresh of the item.
+await step("items-typing-kept", async () => {
+  const it = (await api("GET", "/items?limit=500")).find((i) => i.title.startsWith("Try the storage split"));
+  await go(`#/items/${it.id}`);
+  await b.until("document.querySelector('input[name=tag]')");
+  await b.type("py31", "input[name=tag]");
+  await b.eval("document.activeElement?.blur(); document.body.focus()");
+  await api("PATCH", `/items/${it.id}`, { priority: it.priority === "optional" ? "recommended" : "optional" }); // an item event for the open item
+  await sleep(1800);
+  const kept = await b.eval("document.querySelector('input[name=tag]')?.value");
+  await api("PATCH", `/items/${it.id}`, { priority: it.priority });
+  if (kept !== "py31") throw new Error(`the refresh wiped the typed tag: ${JSON.stringify(kept)}`);
+  await shoot("items-typing-kept");
 });
 await step("items-triage-corrected", async () => {
   const uv = (await api("GET", "/items")).find((i) => i.title.startsWith("Look into uv workspaces"));

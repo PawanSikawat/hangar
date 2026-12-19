@@ -70,7 +70,8 @@ impl Executor for ByModel {
         }
         let reported = if *self.ignores_model.lock().expect("ignores") { "opus".to_string() } else { model.clone() };
         on_line(&json!({ "type": "system", "subtype": "init", "model": format!("claude-{reported}-5-5") }).to_string());
-        let title = req.prompt.lines().find(|l| l.starts_with("# ")).unwrap_or_default().to_string();
+        // The run's title, fenced as data under the heading (#40 X2-F04).
+        let title = req.prompt.lines().skip_while(|l| !l.starts_with("Title (data from outside")).nth(2).unwrap_or_default().to_string();
         let mut fails = self.fails.lock().expect("fails").iter().any(|(m, t)| *m == model && title.contains(t.as_str()));
         if model == "sonnet" {
             let mut f = self.flaky.lock().expect("flaky");

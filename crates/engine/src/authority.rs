@@ -92,6 +92,16 @@ pub fn sessions(home: &Path) -> Vec<Session> {
         .collect()
 }
 
+/// Every writer of the sessions file holds this while it reads, changes and
+/// saves, so a stale list is never written back over a newer one (#40 WEB-F09:
+/// a "last used" touch that read before "sign out everywhere" must not
+/// restore the revoked sessions). One `serve` process owns a home.
+static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn write_lock() -> std::sync::MutexGuard<'static, ()> {
+    WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn save(home: &Path, list: &[Session]) -> std::io::Result<()> {
     write_private(&sessions_path(home), &serde_json::to_string_pretty(list).unwrap_or_else(|_| "[]".into()))
 }
@@ -134,6 +144,7 @@ pub fn claim(home: &Path, code: &str, label: &str) -> Option<String> {
     let token = random_hex().ok()?;
     let now = Utc::now();
     let hash = sha256(&token);
+    let _w = write_lock();
     let mut list = sessions(home);
     list.push(Session { id: hash[..8].to_string(), hash, label: label.chars().take(60).collect(), created_at: now, last_used: now });
     save(home, &list).ok()?;
@@ -151,10 +162,14 @@ pub fn check(home: &Path, token: &str) -> bool {
         return false;
     }
     let hash = sha256(token);
-    let mut list = sessions(home);
-    let Some(s) = list.iter_mut().find(|s| same(&s.hash, &hash)) else { return false };
+    let Some(s) = sessions(home).into_iter().find(|s| same(&s.hash, &hash)) else { return false };
     if Utc::now() - s.last_used > Duration::minutes(TOUCH_MINUTES) {
-        s.last_used = Utc::now();
+        // Compare-and-set: re-read under the lock and write only if the
+        // session is still there, so a sign-out in between stays a sign-out.
+        let _w = write_lock();
+        let mut list = sessions(home);
+        let Some(live) = list.iter_mut().find(|s| same(&s.hash, &hash)) else { return false };
+        live.last_used = Utc::now();
         let _ = save(home, &list);
     }
     true
@@ -162,6 +177,7 @@ pub fn check(home: &Path, token: &str) -> bool {
 
 /// Sign every browser out.
 pub fn rotate(home: &Path) -> std::io::Result<usize> {
+    let _w = write_lock();
     let n = sessions(home).len();
     save(home, &[])?;
     let _ = std::fs::remove_file(home.join(CODE_FILE));
@@ -172,6 +188,43 @@ pub fn rotate(home: &Path) -> std::io::Result<usize> {
 pub fn started(home: &Path, listen: &str) -> std::io::Result<()> {
     let _ = std::fs::remove_file(home.join(CODE_FILE));
     write_private(&home.join(SERVE_FILE), &serde_json::json!({ "listen": listen, "pid": std::process::id() }).to_string())
+}
+
+/// The file `serve` holds locked while it runs (#40 X1-F03).
+pub const LOCK_FILE: &str = "state/hangar.lock";
+
+/// One Hangar per home: held for as long as `serve` runs. The operating
+/// system lets it go when the process ends, however it ends, so a killed
+/// Hangar leaves nothing to clean up.
+#[derive(Debug)]
+pub struct HomeLock {
+    _file: std::fs::File,
+}
+
+/// Why the home could not be locked.
+#[derive(Debug, thiserror::Error)]
+pub enum LockError {
+    #[error("another Hangar is already running on {0}; stop it first (its address is in state/serve.json)")]
+    Held(PathBuf),
+    #[error("cannot lock {0}: {1}")]
+    Io(PathBuf, std::io::Error),
+}
+
+/// Lock the home before anything recovers or runs: a second `serve` on the
+/// same home would otherwise fail the first one's live runs and move their
+/// working folders away.
+pub fn lock_home(home: &Path) -> Result<HomeLock, LockError> {
+    let path = home.join(LOCK_FILE);
+    let io = |e| LockError::Io(path.clone(), e);
+    if let Some(dir) = path.parent() {
+        hangar_store::private_dir(dir).map_err(io)?;
+    }
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(io)?;
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(HomeLock { _file: file }),
+        Err(e) if e == rustix::io::Errno::WOULDBLOCK => Err(LockError::Held(home.to_path_buf())),
+        Err(e) => Err(io(e.into())),
+    }
 }
 
 /// The address a running `serve` listens on, if it said.
@@ -201,6 +254,20 @@ impl crate::Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_home_is_locked_once_until_its_holder_lets_go() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let held = lock_home(t.path()).expect("the first one locks");
+        let second = lock_home(t.path()).expect_err("a second one is refused");
+        assert!(matches!(second, LockError::Held(_)) && second.to_string().contains("already running"), "{second}");
+        drop(held);
+        lock_home(t.path()).expect("free again once the first lets go");
+        // A home whose state folder cannot be made says so.
+        let file = t.path().join("not-a-folder");
+        std::fs::write(&file, "x").expect("file");
+        assert!(matches!(lock_home(&file), Err(LockError::Io(..))));
+    }
 
     #[test]
     fn a_code_works_once_and_a_token_is_checked_by_its_hash() {
@@ -264,5 +331,33 @@ mod tests {
         save(home, &[s]).expect("save");
         assert!(check(home, &token));
         assert!(Utc::now() - sessions(home)[0].last_used < Duration::minutes(1), "touched");
+    }
+
+    #[test]
+    fn a_stale_touch_never_restores_a_signed_out_session() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let home = t.path().to_path_buf();
+        let token = "b".repeat(64);
+        let idle = || Session {
+            hash: sha256(&token),
+            id: "x".into(),
+            label: String::new(),
+            created_at: Utc::now(),
+            last_used: Utc::now() - Duration::days(2),
+        };
+        for _ in 0..200 {
+            save(&home, &[idle()]).expect("save");
+            let h = home.clone();
+            let tk = token.clone();
+            let touch = std::thread::spawn(move || {
+                for _ in 0..20 {
+                    check(&h, &tk);
+                }
+            });
+            rotate(&home).expect("rotate");
+            touch.join().expect("touch thread");
+            assert!(sessions(&home).is_empty(), "no session survives a sign-out");
+            assert!(!check(&home, &token));
+        }
     }
 }

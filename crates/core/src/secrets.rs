@@ -183,6 +183,17 @@ pub fn tool_vars(agent: Agent) -> (&'static [&'static str], &'static [&'static s
     }
 }
 
+/// The variables that hold an AI tool's own credentials, which it needs to
+/// start and so is given (`tool_vars`). Whether its shell commands see them
+/// too is the tool's doing; Verify safety checks it (#40 CONF-F06).
+pub fn tool_key_names(agent: Agent) -> &'static [&'static str] {
+    match agent {
+        Agent::Claude => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"],
+        Agent::Codex => &["OPENAI_API_KEY"],
+        Agent::Antigravity => &["GEMINI_API_KEY"],
+    }
+}
+
 /// The environment an AI tool starts with: only the allowed variables from
 /// `parent` (Hangar's own), plus the owner's `pass_env`.
 pub fn tool_env(agent: Agent, parent: &[(String, String)], pass_env: &[String]) -> Vec<(String, String)> {
@@ -208,6 +219,18 @@ pub fn looks_secret(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #40 CONF-F06: each tool's key names are among the variables it is given.
+    #[test]
+    fn each_tool_is_given_its_own_key_names() {
+        for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity] {
+            let keys = tool_key_names(agent);
+            assert!(!keys.is_empty(), "{agent:?}");
+            let parent: Vec<(String, String)> = keys.iter().map(|k| ((*k).to_string(), "x".to_string())).collect();
+            assert_eq!(tool_env(agent, &parent, &[]).len(), keys.len(), "{agent:?}: every key reaches the tool itself");
+        }
+        assert!(tool_key_names(Agent::Codex).iter().all(|k| k.starts_with("OPENAI_")));
+    }
 
     fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()

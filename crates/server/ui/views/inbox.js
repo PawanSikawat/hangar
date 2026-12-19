@@ -8,7 +8,7 @@
 
 import { api, post } from "../api.js";
 import { html, v, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, skelDetail, pill, lnk, label, meta, runRing, alert, ticks, checkRing, tbl } from "../components.js";
-import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys } from "../page.js";
+import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, heldWhileEditing, hasEdits } from "../page.js";
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { fixProblem } from "../fix.js";
@@ -656,8 +656,8 @@ export async function renderInbox(host, params) {
       ${d.shadow && d.status === "pending" ? alert("Shadow: it would have gone on its own.", html`Its action's policy is <b>auto</b>, but ${d.automation_id} is in shadow mode until you have approved its drafts as written on enough runs. Approve it unchanged to count this run; edit or reject it and this run does not count.`, "info") : ""}
       ${d.flagged ? alert("From a case flagged for possible prompt injection.", html`${/^Held for you/.test(d.outcome || "") ? "Its action's policy is auto, but Hangar held it: " : ""}the run that wrote it ${lnk("tripped a check", `#/runs/${d.run_id}`)} after reading outside text. Read every word and where it goes before sending; the run may have been steered.`, "bad") : ""}
       ${status}
-      ${card({ title: pending ? "Text (edit before approving)" : "Text", right: btn("Copy", { icon: "copy", cls: "sm", data: { copy: d.body } }), body: pending
-        ? html`<div class="pad"><div class="form one" style="padding:0">${d.target != null && !d.delivery?.message_id ? html`<div class="field"><label>Target</label>${input(d.target || "", { name: "target" })}</div>` : ""}${d.subject != null ? html`<div class="field"><label>Subject</label>${input(d.subject || "", { name: "subject" })}</div>` : ""}<textarea class="draft-body" name="body">${d.body}</textarea></div></div>`
+      ${card({ title: pending ? "Text (edit before approving)" : "Text", right: html`${pending ? html`<span class="muted edited-tag" hidden>Edited · kept while this page updates</span>` : ""}${btn("Copy", { icon: "copy", cls: "sm", data: { copy: d.body } })}`, body: pending
+        ? html`<div class="pad"><div class="form one" style="padding:0">${d.target != null && !d.delivery?.message_id && !d.delivery?.to?.length ? html`<div class="field"><label>Target</label>${input(d.target || "", { name: "target" })}</div>` : ""}${d.subject != null ? html`<div class="field"><label>Subject</label>${input(d.subject || "", { name: "subject" })}</div>` : ""}<textarea class="draft-body" name="body">${d.body}</textarea></div></div>`
         : html`<div class="draft-text">${d.body}</div>` })}
       ${agent ? deliveryCard(d) : ""}
       ${d.contract?.length ? contractCard(d) : ""}
@@ -744,10 +744,16 @@ export async function renderInbox(host, params) {
   await showDetail();
   // Needs (#28) leave when their cause does: a trip or its release
   // (automation), a reload, a health check, an alert channel.
+  // A draft being edited is never redrawn from the stored text, whatever has
+  // focus (#40 WEB-F03); the redraw waits until the edit is over.
+  const refreshDetail = heldWhileEditing(detail);
+  detail.addEventListener("input", () => {
+    const tag = detail.querySelector(".edited-tag");
+    if (tag) tag.hidden = !hasEdits(detail);
+  });
   const stop = onChange(["draft", "proposal", "eval", "suggestion", "health", "registry", "alert", "automation"], async () => {
-    const editing = document.activeElement && detail.contains(document.activeElement);
     await refresh();
-    if (!editing) await showDetail();
+    await refreshDetail(showDetail);
   });
   return {
     async update(next) {

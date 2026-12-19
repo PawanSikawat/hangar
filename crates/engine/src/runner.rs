@@ -13,7 +13,6 @@
 
 use hangar_core::alerts::{Alert, Kind as AlertKind};
 use std::collections::BTreeMap;
-use std::io::Write as _;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -38,6 +37,12 @@ use crate::{Engine, EngineError, Result};
 /// Tag on items the engine creates itself (failures, blocked checks).
 pub const ENGINE_TAG: &str = "hangar";
 
+/// A tag only Hangar may put on an item: an agent or a triage answer cannot
+/// claim it (it decides how the engine resolves the item, #40 X2-F05).
+pub(crate) fn reserved_tag(t: &str) -> bool {
+    t == ENGINE_TAG || t == TRIPWIRE_TAG
+}
+
 /// The largest event also given inline as `HANGAR_EVENT` (all of them are in
 /// `HANGAR_EVENT_FILE`).
 const MAX_INLINE_EVENT: usize = 32 * 1024;
@@ -46,6 +51,8 @@ const MAX_INLINE_EVENT: usize = 32 * 1024;
 const SAVE_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
 const SAVE_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 /// At most one "could not save its records" notification in this long.
+/// What an `auto` draft says when its run went over the caps.
+const OVER_OUTCOME: &str = "Held for you: its policy is auto, but this run went over its limits (see its action item).";
 const RECORDS_ALARM_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// The start of a failed run's required item's title.
 const FAILURE_ITEM: &str = "Investigate failed run: ";
@@ -99,6 +106,9 @@ impl Engine {
     /// `evals.rs` starts eval runs.
     pub(crate) async fn start_run_in(&self, automation_id: &str, mut req: StartRun, eval: Option<String>) -> Result<Run> {
         req.model = crate::definitions::clean_model(req.model.take())?;
+        if self.inner.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(EngineError::Conflict("Hangar is stopping; start the run once it is running again".into()));
+        }
         let reg = self.registry();
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         self.refuse_if_held(automation_id).await?;
@@ -169,6 +179,11 @@ impl Engine {
 
         let token = CancellationToken::new();
         if let Ok(mut active) = self.inner.active.lock() {
+            // Under the lock `stop_all_runs` sets `stopping` in: a run that got
+            // past the check above while Hangar began to stop is cancelled here.
+            if self.inner.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                token.cancel();
+            }
             active.insert(run.id.clone(), token.clone());
         }
         let engine = self.clone();
@@ -292,6 +307,34 @@ impl Engine {
         }
     }
 
+    /// At shutdown (#40 X1-F08): ask every queued or running run to stop, then
+    /// wait up to `wait` for them to finish, so each ends `cancelled` with its
+    /// processes stopped instead of being left for the next start to recover.
+    /// Returns how many were asked.
+    pub async fn stop_all_runs(&self, wait: std::time::Duration) -> usize {
+        // No run starts from here on (`start_run_in`), so these are all of them.
+        let tokens: Vec<CancellationToken> = self
+            .inner
+            .active
+            .lock()
+            .map(|a| {
+                self.inner.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+                a.values().cloned().collect()
+            })
+            .unwrap_or_default();
+        for t in &tokens {
+            t.cancel();
+        }
+        let deadline = tokio::time::Instant::now() + wait;
+        while !tokens.is_empty() && tokio::time::Instant::now() < deadline {
+            if self.inner.active.lock().map(|a| a.is_empty()).unwrap_or(true) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        tokens.len()
+    }
+
     /// Whether a run is queued or executing in this process.
     pub fn is_active(&self, run_id: &str) -> bool {
         self.inner.active.lock().map(|a| a.contains_key(run_id)).unwrap_or(false)
@@ -303,18 +346,36 @@ impl Engine {
             p = slots.acquire_owned() => p.ok(),
             () = cancel.cancelled() => None,
         };
+        // The slot it works in (`live/slot-<n>`), held until its folder has
+        // left `live/`: a later run is denied every slot but its own.
+        let slot = permit.and_then(|permit| crate::engine::RunSlot::take(permit, &self.inner.free_slots));
         let Ok(mut run) = self.inner.store.get_run(run_id).await else { return };
-        if permit.is_none() {
+        let Some(slot) = slot else {
             run.status = RunStatus::Cancelled;
             run.error = Some("Cancelled before it started.".into());
-            return self.finish(run).await;
-        }
+            return self.finish(run, None).await;
+        };
         // Queued before the disk filled (#19): it does not start now.
         if let Some(why) = self.disk_refusal().await {
             run.status = RunStatus::Blocked;
             run.error = Some(why);
-            drop(permit);
-            return self.finish(run).await;
+            // Loud, as the preflight block is: which run was lost, and what to do (#40 RUN-F04).
+            if !run.is_eval() {
+                let how = "Free disk space, then Retry the run.";
+                let item = ActionItem {
+                    detail: run.error.clone().unwrap_or_default(),
+                    ..engine_item(&run, format!("Run blocked: {}", first_line(&run.title)), Some(how.into()))
+                };
+                if let Err(e) = self.inner.store.save_item(item).await {
+                    tracing::warn!("could not save an item: {e}");
+                }
+                self.alert(
+                    Alert::new(AlertKind::RunBlocked).of(&run.automation_id).at(format!("runs/{}", run.id)),
+                    &format!("Blocked: {}", run.title),
+                    run.error.as_deref().unwrap_or(""),
+                );
+            }
+            return self.finish(run, Some(slot)).await;
         }
         run.status = RunStatus::Running;
         run.started_at = Some(Utc::now());
@@ -325,7 +386,6 @@ impl Engine {
             run.error = Some(format!(
                 "Hangar could not record that this run started ({e}), so it did not run. If the disk is full, free some space, then Retry."
             ));
-            drop(permit);
             if !run.is_eval() {
                 self.attach_failure_item(&run, run.error.as_deref().unwrap_or_default()).await;
                 self.alert(
@@ -334,7 +394,7 @@ impl Engine {
                     run.error.as_deref().unwrap_or(""),
                 );
             }
-            return self.finish(run).await;
+            return self.finish(run, Some(slot)).await;
         }
         self.audit("hangar", "run.started", format!("run:{run_id}"), json!({})).await;
 
@@ -373,12 +433,12 @@ impl Engine {
                     "Preflight checks failed; see the run for fixes.",
                 );
             }
-            return self.finish(run).await;
+            return self.finish(run, Some(slot)).await;
         }
 
         self.record_knowledge(&mut run).await;
         let config_before = self.config_before(&run).await;
-        let invoked = self.invoke(&run, cancel).await;
+        let invoked = self.invoke(&run, cancel, slot.index()).await;
         // Signs of injection are read from what the run did, however it ended (#2),
         // and AI-tool config that appeared where it may write (#37).
         let mut signals = self.transcript_tripwires(&run);
@@ -422,12 +482,11 @@ impl Engine {
                 self.resolve_engine_items(&old).await;
             }
         }
-        drop(permit);
-        self.finish(run).await;
+        self.finish(run, Some(slot)).await;
     }
 
     /// Build the request and call the executor.
-    async fn invoke(&self, run: &Run, cancel: CancellationToken) -> std::result::Result<(ExecOutput, RunDir), ExecError> {
+    async fn invoke(&self, run: &Run, cancel: CancellationToken, slot: usize) -> std::result::Result<(ExecOutput, RunDir), ExecError> {
         let reg = self.registry();
         let mut r = reg.resolve(&run.automation_id).ok_or_else(|| ExecError::Failed("the automation no longer exists".into()))?;
         // A check of a proposed rule (#14): this run's guidelines are what an
@@ -489,7 +548,13 @@ impl Engine {
             .collect();
         // It works in `live/<id>` and moves into `runs/<id>/workspace` when it
         // ends, where no other run can read it.
-        let live = self.inner.layout.live_dir(&run.id);
+        let live = self.inner.layout.live_dir_in(slot, &run.id);
+        // Every slot exists before any run starts, so the denials below
+        // cover runs that start after this one (#40 CONF-F04).
+        for n in 0..self.inner.slot_count {
+            hangar_store::private_dir(&self.inner.layout.live_slot(n))
+                .map_err(|e| ExecError::Spawn(format!("cannot prepare the run's slot: {e}")))?;
+        }
         let dir = RunDir::live(self.inner.layout.run_dir(&run.id), live.clone());
         let workdir = dir.workspace();
         let denials =
@@ -526,7 +591,14 @@ impl Engine {
         let mut env = BTreeMap::new();
         env.insert("HANGAR_AUTOMATION".into(), run.automation_id.clone());
         env.insert("HANGAR_AUTOMATION_DIR".into(), r.automation.dir.display().to_string());
-        env.insert("HANGAR_INPUTS".into(), run.inputs.to_string());
+        // An AI tool's run already has its inputs and event in its prompt,
+        // and a process's environment, like its arguments, can be read by
+        // another run's shell on Codex and Antigravity (checked 2026-12-19,
+        // #40 CONF-F05): only a program the owner wrote gets them inline.
+        let inline = exec_spec.agent().is_none();
+        if inline {
+            env.insert("HANGAR_INPUTS".into(), run.inputs.to_string());
+        }
         if let Some(e) = &run.event {
             // Always as a file; also inline when small, since a large
             // environment makes the program fail to start at all.
@@ -534,7 +606,7 @@ impl Engine {
             let file = dir.root.join("event.json");
             std::fs::write(&file, &text).map_err(|e| ExecError::Spawn(format!("cannot write the run's event: {e}")))?;
             env.insert("HANGAR_EVENT_FILE".into(), file.display().to_string());
-            if text.len() <= MAX_INLINE_EVENT {
+            if inline && text.len() <= MAX_INLINE_EVENT {
                 env.insert("HANGAR_EVENT".into(), text);
             }
         }
@@ -589,21 +661,41 @@ impl Engine {
         Ok((out, dir))
     }
 
-    /// Append each transcript line to the run's file and nudge live views.
+    /// Append each transcript line to the run's file and nudge live views. A
+    /// line that cannot be written (a full disk, a file that cannot be opened)
+    /// is not lost silently: the run is marked, and its signs are held for
+    /// the owner, as a run that could not be checked (#40 X1-F02).
     fn transcript_sink(&self, run_id: &str, dir: &RunDir) -> crate::executor::LineSink {
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.transcript()).ok();
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.transcript());
+        self.recording_sink(run_id, file.inspect_err(|e| tracing::warn!("run {run_id}: cannot record its transcript: {e}")).ok())
+    }
+
+    /// [`Self::transcript_sink`] over any writer (`None`: it could not be opened).
+    fn recording_sink<W: std::io::Write + Send + 'static>(&self, run_id: &str, mut out: Option<W>) -> crate::executor::LineSink {
+        let engine = self.clone();
         let bus = self.inner.bus.clone();
         let id = run_id.to_string();
         let mut last_nudge = std::time::Instant::now() - Duration::from_secs(10);
+        if out.is_none() {
+            engine.note_transcript_lost(&id);
+        }
         Box::new(move |line: &str| {
-            if let Some(f) = file.as_mut() {
-                let _ = writeln!(f, "{line}");
+            if let Some(Err(e)) = out.as_mut().map(|f| writeln!(f, "{line}")) {
+                tracing::warn!("run {id}: a transcript line could not be written: {e}");
+                engine.note_transcript_lost(&id);
             }
             if last_nudge.elapsed() > Duration::from_millis(500) {
                 bus.publish("transcript", Some(&id));
                 last_nudge = std::time::Instant::now();
             }
         })
+    }
+
+    /// Remember that a run's transcript has a gap.
+    pub(crate) fn note_transcript_lost(&self, run_id: &str) {
+        if let Ok(mut s) = self.inner.transcript_lost.lock() {
+            s.insert(run_id.to_string());
+        }
     }
 
     /// Turn the executor's output into the run's summary, items and drafts.
@@ -669,10 +761,8 @@ impl Engine {
                 Ok(at) => {
                     let deadline = hangar_core::model::Deadline { at: at.with_timezone(&Utc), what: d.what.trim().to_string() };
                     if let Some(case_id) = &run.case_id {
-                        if let Ok(mut c) = self.inner.store.get_case(case_id).await {
-                            c.deadline = Some(deadline.clone());
-                            let _ = self.inner.store.save_case(c).await;
-                        }
+                        // Only the deadline: a close or reopen meanwhile stands (#40 RUN-F06).
+                        let _ = self.inner.store.set_case_deadline(case_id, Some(deadline.clone())).await;
                     }
                     run.deadline = Some(deadline);
                 }
@@ -687,27 +777,44 @@ impl Engine {
         let verdict = result.case.clone();
 
         let now = Utc::now();
+        // Over its caps, a run is cut down and its `auto` drafts wait (#40 X2-F03).
+        let mut over: Vec<String> = Vec::new();
+        let cut = |s: String, over: &mut Vec<String>| {
+            if s.chars().count() <= hangar_core::model::MAX_ITEM_CHARS {
+                return s;
+            }
+            over.push(format!("an item's text was cut at {} characters", hangar_core::model::MAX_ITEM_CHARS));
+            s.chars().take(hangar_core::model::MAX_ITEM_CHARS).collect()
+        };
+        let proposed_items = result.action_items.len();
+        if proposed_items > hangar_core::model::MAX_ITEMS_PER_RUN {
+            over.push(format!(
+                "it proposed {proposed_items} action items; only the first {} were kept",
+                hangar_core::model::MAX_ITEMS_PER_RUN
+            ));
+        }
         let mut items: Vec<ActionItem> = result
             .action_items
             .into_iter()
             .filter(|p| !p.title.trim().is_empty())
+            .take(hangar_core::model::MAX_ITEMS_PER_RUN)
             .map(|p| ActionItem {
                 id: new_id(),
                 run_id: Some(run.id.clone()),
                 case_id: run.case_id.clone(),
                 automation_id: Some(run.automation_id.clone()),
-                title: p.title.trim().to_string(),
-                detail: p.detail,
+                title: p.title.trim().chars().take(hangar_core::model::MAX_ITEM_CHARS).collect(),
+                detail: cut(p.detail, &mut over),
                 priority: p.priority,
                 owner: p.owner,
                 status: ItemStatus::Open,
                 // `hangar` marks items Hangar made itself (they are resolved on
                 // a retry); an agent cannot claim it.
-                tags: normalize_tags(p.tags).into_iter().filter(|t| t != ENGINE_TAG && t != TRIPWIRE_TAG).collect(),
+                tags: normalize_tags(p.tags).into_iter().filter(|t| !reserved_tag(t)).collect(),
                 due: parse_due(p.due.as_deref()),
                 source_url: p.source_url.as_ref().and_then(WebUrl::from_outside),
-                how: p.how,
-                prompt: p.prompt,
+                how: p.how.map(|h| cut(h, &mut over)),
+                prompt: p.prompt.map(|h| cut(h, &mut over)),
                 blocked_on: None,
                 drop_reason: None,
                 triage: Triage::default(),
@@ -740,7 +847,11 @@ impl Engine {
         let reg = self.registry();
         let permissions = reg.automations.get(&run.automation_id).map(|a| a.spec.permissions.clone()).unwrap_or_default();
         let mut classified: Vec<(Draft, Policy, Vec<String>, bool)> = Vec::new();
-        for p in result.drafts {
+        let proposed_drafts = result.drafts.len();
+        if proposed_drafts > hangar_core::model::MAX_DRAFTS_PER_RUN {
+            over.push(format!("it proposed {proposed_drafts} drafts; only the first {} were kept", hangar_core::model::MAX_DRAFTS_PER_RUN));
+        }
+        for p in result.drafts.into_iter().take(hangar_core::model::MAX_DRAFTS_PER_RUN) {
             let known = reg.actions.contains_key(&p.action);
             let policy = if known { permissions.policy_for(&p.action) } else { Policy::Never };
             let mut d = Draft {
@@ -773,10 +884,17 @@ impl Engine {
             // Without ids, an action with `find` tools searches mail for the
             // thread (the Inbox says so); one without them sends a new message.
             if let (Some(_), Some(t)) = (find, p.delivery.and_then(|x| x.into_target())) {
+                if t.to.len() + t.cc.len() > hangar_core::model::MAX_RECIPIENTS {
+                    over.push(format!("a draft for `{}` named more than {} recipients", d.action, hangar_core::model::MAX_RECIPIENTS));
+                }
                 match t.validate() {
                     Ok(t) => d.delivery = Some(t),
                     Err(e) => refusal = Some(format!("Refused: its delivery details are not valid: {e}. Nothing was sent.")),
                 }
+            }
+            if d.body.chars().count() > hangar_core::model::MAX_BODY_CHARS {
+                over.push(format!("a draft for `{}` had a body over {} characters", d.action, hangar_core::model::MAX_BODY_CHARS));
+                refusal = Some(format!("Refused: its body is over {} characters. Nothing was sent.", hangar_core::model::MAX_BODY_CHARS));
             }
             // The action's contract next: a draft that breaks it is refused
             // whatever the policy, so `auto` never carries it out.
@@ -828,6 +946,20 @@ impl Engine {
         // carried out on its own. This run's own tripping signals count
         // whether or not the hold could be written (#40 RUN-F10).
         let held = signals.iter().any(Tripwire::trips) || self.held(run).await;
+        over.sort();
+        over.dedup();
+        if !over.is_empty() {
+            let item = engine_item(
+                run,
+                format!("This run went over its limits: {}", over.join("; ")),
+                Some("What was over the limit was dropped or refused, and this run's `auto` drafts wait for you. Check what steered the run, then retry it.".into()),
+            );
+            if let Err(e) = self.inner.store.save_item(item).await {
+                tracing::warn!("could not save an item: {e}");
+                unsaved.push(format!("the action item about its limits ({e})"));
+            }
+        }
+        let over_limits = !over.is_empty();
         // Shadow mode (#3): until the owner has approved this automation's
         // drafts as written on enough runs, an `auto` draft waits for them.
         let shadow = self.in_shadow(&run.automation_id).await;
@@ -838,8 +970,10 @@ impl Engine {
         let mut saved = Vec::new();
         for (mut d, policy, broken, refused) in classified {
             let auto = policy == Policy::Auto && !refused;
-            let go = auto && !held && !shadow;
-            if auto && held {
+            let go = auto && !held && !shadow && !over_limits;
+            if auto && over_limits && !held {
+                d.outcome = Some(OVER_OUTCOME.into());
+            } else if auto && held {
                 d.outcome = Some(HELD_OUTCOME.into());
             } else if auto && shadow {
                 d.shadow = true;
@@ -978,8 +1112,16 @@ impl Engine {
         }
     }
 
-    async fn finish(&self, mut run: Run) {
+    /// End a run. `slot` is freed as soon as the run's folder has left
+    /// `live/`, not after the bookkeeping below, so a queued run starts at
+    /// once (a folder whose move is retried stays denied to the slot's next
+    /// run, `confinement::denials`).
+    async fn finish(&self, mut run: Run, slot: Option<crate::engine::RunSlot>) {
         run.finished_at = Some(Utc::now());
+        // A run that ended before its transcript was scanned leaves no mark behind.
+        if let Ok(mut lost) = self.inner.transcript_lost.lock() {
+            lost.remove(&run.id);
+        }
         let settled = match RunDir::settle(&self.inner.layout.live_dir(&run.id), &self.inner.layout.run_dir(&run.id)) {
             Ok(()) => true,
             Err(e) => {
@@ -987,6 +1129,7 @@ impl Engine {
                 false
             }
         };
+        drop(slot);
         // Hangar-run tools: the spec (with any token) goes; each call is audited.
         crate::tools::finish(self.inner.layout.root(), &run.id);
         // Searches that found nothing (#14 slice 9): kept or not, the file goes.
@@ -1223,5 +1366,62 @@ mod tests {
         assert_eq!(default_title("Vote", &Map::new()), "Vote");
         assert_eq!(default_title("Vote", json!({"rc": "1.0rc1"}).as_object().expect("object")), "Vote: 1.0rc1");
         assert_eq!(first_line("\n  boom\nmore"), "boom");
+    }
+
+    /// #40 X1-F02: a transcript that could not be fully written holds the run,
+    /// instead of scanning a truncated file and finding nothing.
+    #[test]
+    fn a_transcript_that_could_not_be_written_is_a_signal_that_holds() {
+        use std::sync::Arc;
+        let home = tempfile::tempdir().expect("tempdir");
+        let r = home.path();
+        std::fs::create_dir_all(r.join("automations/vote")).expect("mkdir");
+        std::fs::write(r.join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+        std::fs::write(r.join("automations/vote/automation.yaml"), "name: Vote\n").expect("automation");
+        let e = Engine::builder(r)
+            .store(hangar_store::Store::in_memory().expect("store"))
+            .notifier(Arc::new(crate::notify::RecordingNotifier::default()))
+            .build()
+            .expect("engine");
+        let run = |id: &str| Run {
+            id: id.into(),
+            automation_id: "vote".into(),
+            case_id: None,
+            trigger: hangar_core::enums::TriggerKind::Manual,
+            title: "t".into(),
+            status: RunStatus::Running,
+            closure: hangar_core::enums::Closure::Open,
+            summary: None,
+            error: None,
+            inputs: json!({}),
+            event: None,
+            findings: vec![],
+            cost_usd: None,
+            agent: None,
+            model: None,
+            tokens: None,
+            steps: vec![],
+            deadline: None,
+            context: Default::default(),
+            created_at: Utc::now(),
+            started_at: None,
+            finished_at: None,
+            eval: None,
+            stop: None,
+        };
+        // A writer that cannot write (a read-only handle): the line is lost, and said so.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ro = std::fs::File::open(dir.path()).expect("a handle that rejects writes");
+        let mut sink = e.recording_sink("r1", Some(ro));
+        sink("{\"line\":1}");
+        let signals = e.transcript_tripwires(&run("r1"));
+        assert_eq!(signals.iter().map(|s| (s.kind, s.trips())).collect::<Vec<_>>(), [(crate::tripwire::Kind::Unrecorded, true)]);
+        assert!(e.transcript_tripwires(&run("r1")).is_empty(), "said once, then forgotten");
+        // A transcript file that could not be opened counts the same; a writable one does not.
+        drop(e.recording_sink("r2", None::<std::fs::File>));
+        assert_eq!(e.transcript_tripwires(&run("r2")).len(), 1);
+        let mut ok = e.recording_sink("r3", Some(Vec::<u8>::new()));
+        ok("{}");
+        assert!(e.transcript_tripwires(&run("r3")).is_empty());
     }
 }

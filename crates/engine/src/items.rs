@@ -201,13 +201,13 @@ impl Engine {
     async fn triage(&self, id: &str) {
         let Ok(item) = self.inner.store.get_item(id).await else { return };
         let context = match &item.run_id {
-            Some(r) => self.inner.store.get_run(r).await.ok().map(|run| match &run.summary {
-                Some(sum) => format!(
-                    "From the run \"{}\".\n{}",
-                    run.title.split_whitespace().collect::<Vec<_>>().join(" "),
-                    crate::prompt::outside("Its summary", sum)
-                ),
-                None => format!("From the run \"{}\".", run.title.split_whitespace().collect::<Vec<_>>().join(" ")),
+            Some(r) => self.inner.store.get_run(r).await.ok().map(|run| {
+                // The run's title comes from an event: data, never inline (#40 X2-F04).
+                let title = crate::prompt::data_block("Run title", &run.title.split_whitespace().collect::<Vec<_>>().join(" "));
+                match &run.summary {
+                    Some(sum) => format!("From a run.\n{title}\n{}", crate::prompt::outside("Its summary", sum)),
+                    None => format!("From a run.\n{title}"),
+                }
             }),
             None => None,
         };
@@ -335,7 +335,8 @@ fn apply_suggestion(item: &mut ActionItem, s: TriageSuggestion) {
         (set_priority, set_owner) = (Some(s.priority), Some(s.owner));
     }
     let mut tags = item.tags.clone();
-    tags.extend(s.tags);
+    // A model that read outside text may not mark an item as Hangar's own (#40 X2-F05).
+    tags.extend(normalize_tags(s.tags).into_iter().filter(|t| !crate::runner::reserved_tag(t)));
     item.tags = normalize_tags(tags);
     if item.due.is_none() {
         item.due = parse_due(s.due.as_deref());
@@ -414,6 +415,15 @@ mod tests {
         assert_eq!(i.due.map(|d| d.to_string()).as_deref(), Some("2026-12-18"));
         assert_eq!(i.triage.state, TriageState::Done);
         assert_eq!(i.triage.confidence, Some(1.0));
+    }
+
+    #[test]
+    fn a_suggestion_cannot_add_the_reserved_tags() {
+        let mut i = item();
+        let mut s = suggestion();
+        s.tags = vec!["Hangar".into(), "#tripwire".into(), "ok".into()];
+        apply_suggestion(&mut i, s);
+        assert_eq!(i.tags, ["brief", "ok"]);
     }
 
     #[test]

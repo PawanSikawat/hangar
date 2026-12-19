@@ -452,6 +452,12 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE alert_channels ADD COLUMN digest_retry TEXT;
     CREATE INDEX alert_deliveries_by_state ON alert_deliveries (channel, state);
     "#,
+    // 31: whether an event source's first successful poll is behind it (#40
+    // RUN-F03); a source that already saw events is.
+    r#"
+    ALTER TABLE trigger_state ADD COLUMN seeded INTEGER NOT NULL DEFAULT 0;
+    UPDATE trigger_state SET seeded = 1 WHERE EXISTS (SELECT 1 FROM seen_events WHERE seen_events.automation_id = trigger_state.automation_id);
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

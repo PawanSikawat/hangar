@@ -170,6 +170,44 @@ async fn cases_are_unique_per_automation_and_key() {
     assert!(s.save_case(dup).await.is_err());
 }
 
+/// #40 RUN-F06: a case's status, activity time and deadline change by
+/// compare-and-set updates, so a stale reader cannot undo a close.
+#[tokio::test]
+async fn a_case_status_changes_only_from_the_status_it_was_read_in() {
+    let s = Store::in_memory().expect("store");
+    let now = Utc::now();
+    let c = Case {
+        id: new_id(),
+        automation_id: "vote".into(),
+        key: "k".into(),
+        title: "t".into(),
+        url: None,
+        status: CaseStatus::Active,
+        created_at: now,
+        updated_at: now,
+        closed: None,
+        deadline: None,
+        flag: None,
+    };
+    s.save_case(c.clone()).await.expect("save");
+    let closed = CaseClosed { at: now, by: CaseCloser::Me, reason: "done".into(), run_id: None };
+    assert!(s.set_case_status(&c.id, CaseStatus::Active, CaseStatus::Closed, Some(closed.clone()), now).await.expect("closes"));
+    // A second close, or one from a stale read, changes nothing.
+    assert!(!s.set_case_status(&c.id, CaseStatus::Active, CaseStatus::Closed, Some(closed.clone()), now).await.expect("no-op"));
+    // Activity on a case that closed meanwhile does not reopen it.
+    assert!(!s.touch_case(&c.id, now + Duration::minutes(1)).await.expect("touch"));
+    assert!(!s.set_case_deadline("missing", None).await.expect("no such case"));
+    let got = s.get_case(&c.id).await.expect("case");
+    assert_eq!((got.status, got.closed), (CaseStatus::Closed, Some(closed)));
+    assert!(s.set_case_status(&c.id, CaseStatus::Closed, CaseStatus::Active, None, now).await.expect("reopens"));
+    assert!(s.touch_case(&c.id, now + Duration::minutes(2)).await.expect("touch"));
+    let dl = Deadline { at: now, what: "vote ends".into() };
+    assert!(s.set_case_deadline(&c.id, Some(dl.clone())).await.expect("deadline"));
+    let got = s.get_case(&c.id).await.expect("case");
+    assert_eq!((got.status, got.closed, got.deadline), (CaseStatus::Active, None, Some(dl)));
+    assert_eq!(got.updated_at, now + Duration::minutes(2));
+}
+
 #[tokio::test]
 async fn drafts_are_decided_exactly_once() {
     let s = Store::in_memory().expect("store");

@@ -566,15 +566,7 @@ impl Engine {
             std::fs::create_dir_all(&dir).map_err(|e| EngineError::Io(format!("{rel}: {e}")))?;
             // The folder Hangar just made must still be inside the automation.
             self.learned_path(automation_id)?;
-            {
-                use std::io::Write as _;
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
-                    .map_err(|e| EngineError::Io(format!("{rel}: {e}")))?;
-                f.write_all(text.as_bytes()).map_err(|e| EngineError::Io(format!("{rel}: {e}")))?;
-            }
+            crate::definitions::write_new_atomic(&path, &text).map_err(|e| EngineError::Io(format!("{rel}: {e}")))?;
             let reg = self.reload();
             if let Some(p) = reg.problems.iter().find(|p| p.file == rel) {
                 let _ = std::fs::remove_file(&path);

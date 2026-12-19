@@ -73,14 +73,20 @@ impl Engine {
         if by == CaseCloser::Me && reason.is_empty() {
             return Err(EngineError::Invalid("say why the case is done".into()));
         }
+        let already = |c: Case| if by == CaseCloser::Me { Err(EngineError::Conflict("the case is already closed".into())) } else { Ok(c) };
         if c.status == CaseStatus::Closed {
-            return if by == CaseCloser::Me { Err(EngineError::Conflict("the case is already closed".into())) } else { Ok(c) };
+            return already(c);
         }
         let now = Utc::now();
+        let closed = CaseClosed { at: now, by, reason: reason.to_string(), run_id: run_id.clone() };
+        // Compare-and-set: only the one that moves it from active closes it
+        // (#40 RUN-F06), whatever a concurrent save did meanwhile.
+        if !self.inner.store.set_case_status(id, CaseStatus::Active, CaseStatus::Closed, Some(closed.clone()), now).await? {
+            return already(self.inner.store.get_case(id).await?);
+        }
         c.status = CaseStatus::Closed;
         c.updated_at = now;
-        c.closed = Some(CaseClosed { at: now, by, reason: reason.to_string(), run_id: run_id.clone() });
-        self.inner.store.save_case(c.clone()).await?;
+        c.closed = Some(closed);
         let actor = if by == CaseCloser::Me { "me" } else { "hangar" };
         self.audit(actor, "case.closed", format!("case:{id}"), json!({ "by": by, "reason": reason, "run": run_id })).await;
         self.resolve_stale_items(id).await;
@@ -91,13 +97,13 @@ impl Engine {
     /// Reopen a closed case: later events on it are followed again.
     pub async fn reopen_case(&self, id: &str) -> Result<Case> {
         let mut c = self.inner.store.get_case(id).await?;
-        if c.status == CaseStatus::Active {
+        let now = Utc::now();
+        if !self.inner.store.set_case_status(id, CaseStatus::Closed, CaseStatus::Active, None, now).await? {
             return Err(EngineError::Conflict("the case is open".into()));
         }
         c.status = CaseStatus::Active;
         c.closed = None;
-        c.updated_at = Utc::now();
-        self.inner.store.save_case(c.clone()).await?;
+        c.updated_at = now;
         self.audit("me", "case.reopened", format!("case:{id}"), json!({})).await;
         self.inner.bus.publish("case", Some(id));
         Ok(c)

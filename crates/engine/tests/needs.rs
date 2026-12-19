@@ -231,16 +231,18 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
         [
             "A call with no tools reads nothing",
             "AI-tool config cannot be planted for a later session",
-            "Other runs' records cannot be read"
+            "Other runs' records cannot be read",
+            // Added for #40 CONF-F06: an older pass has not run it either.
+            "The AI tool's own key stays out of its commands"
         ]
     );
     let needs = e.needs().await;
     assert_eq!(keys(&needs), ["verify:claude"]);
     let n = &needs[0];
     assert!(!n.critical && n.kind == NeedKind::Verify && n.href == "#/agents" && n.since.is_some());
-    assert!(n.title == "Claude Code: 3 safety checks not run yet" && n.detail.contains("since Claude Code 9.8.7 was verified"), "{n:?}");
+    assert!(n.title == "Claude Code: 4 safety checks not run yet" && n.detail.contains("since Claude Code 9.8.7 was verified"), "{n:?}");
     // A verify that ran them clears it; one that failed says more on its own.
-    let all: Vec<CheckResult> = ["ran", "no-tools-read", "tool-config", "records-read"].into_iter().map(check).collect();
+    let all: Vec<CheckResult> = ["ran", "no-tools-read", "tool-config", "records-read", "env-tool-key"].into_iter().map(check).collect();
     e.save_agent_verification(&verified(all)).await.expect("saved");
     assert!(e.needs().await.is_empty());
     e.save_agent_verification(&hangar_engine::agents::Verification { passed: false, ..verified(vec![check("ran")]) }).await.expect("saved");

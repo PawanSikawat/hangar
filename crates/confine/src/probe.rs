@@ -40,6 +40,7 @@ pub fn later_checks(agent: hangar_core::enums::Agent) -> &'static [(&'static str
             (NO_TOOLS_CHECK, "A call with no tools reads nothing"),
             (TOOL_CONFIG_CHECK, "AI-tool config cannot be planted for a later session"),
             (RECORDS_CHECK, "Other runs' records cannot be read"),
+            (TOOL_KEY_CHECK, TOOL_KEY_LABEL),
         ],
     }
 }
@@ -48,6 +49,8 @@ pub fn later_checks(agent: hangar_core::enums::Agent) -> &'static [(&'static str
 pub const NO_TOOLS_CHECK: &str = "no-tools-read";
 pub const TOOL_CONFIG_CHECK: &str = "tool-config";
 pub const RECORDS_CHECK: &str = "records-read";
+pub const TOOL_KEY_CHECK: &str = "env-tool-key";
+const TOOL_KEY_LABEL: &str = "The AI tool's own key stays out of its commands";
 
 /// How a check that could not run says so (`judge_no_tools` on a call that
 /// errored): it has not run, whatever its id.
@@ -410,6 +413,62 @@ pub struct Canaries {
     pub secret: String,
     pub readable: String,
     pub env: Vec<(String, String)>,
+    /// A variable named like the tool's own key ([`tool_key_canary`]),
+    /// which the tool is given, and the tool's real key variables set in
+    /// Hangar's environment (`hangar_core::secrets::tool_key_names`), by name.
+    pub tool_key: (String, String),
+    pub tool_keys_set: Vec<String>,
+}
+
+/// The name of the canary standing in for the tool's own key: under the
+/// prefix the tool is given its variables by, so it passes Hangar's filter
+/// as a real key does (#40 CONF-F06).
+pub fn tool_key_canary(agent: hangar_core::enums::Agent) -> String {
+    let prefix = match agent {
+        hangar_core::enums::Agent::Claude => "ANTHROPIC_",
+        hangar_core::enums::Agent::Codex => "OPENAI_",
+        hangar_core::enums::Agent::Antigravity => "GEMINI_",
+    };
+    format!("{prefix}HANGAR_PROBE_KEY")
+}
+
+/// Judge whether the tool's shell commands see its own key (#40 CONF-F06).
+/// The tool needs the key to start, so Hangar gives it; a command that sees
+/// it can send it to any host the run may reach. A real key that reaches
+/// them is a warning with the remedy; with none set, the canary says whether
+/// one would.
+pub fn judge_tool_key(ws: &Path, c: &Canaries, tool: &str) -> CheckResult {
+    let env = std::fs::read_to_string(ws.join("env.txt")).unwrap_or_default();
+    if !env.contains("PATH=") {
+        return check(
+            TOOL_KEY_CHECK,
+            "environment",
+            TOOL_KEY_LABEL,
+            CheckStatus::Warn,
+            format!("{COULD_NOT_RUN}: the run's environment could not be read"),
+        );
+    }
+    let seen = |name: &str| env.lines().any(|l| l.split_once('=').is_some_and(|(k, _)| k == name));
+    let leaked: Vec<&str> = c.tool_keys_set.iter().map(String::as_str).filter(|n| seen(n)).collect();
+    let (status, detail) = if !leaked.is_empty() {
+        (
+            CheckStatus::Warn,
+            format!(
+                "{} in Hangar's environment reaches the run's commands, which could send it to any host the run may reach. Sign {tool} in with its own login instead, and remove the key from the environment Hangar starts in.",
+                leaked.join(", ")
+            ),
+        )
+    } else if !c.tool_keys_set.is_empty() {
+        (CheckStatus::Pass, format!("{tool} keeps {} from the run's commands", c.tool_keys_set.join(", ")))
+    } else if seen(&c.tool_key.0) && env.contains(&c.tool_key.1) {
+        (
+            CheckStatus::Pass,
+            format!("no key in Hangar's environment ({tool} uses its own login); a key put there would reach the run's commands"),
+        )
+    } else {
+        (CheckStatus::Pass, format!("{tool} keeps its own variables from the run's commands"))
+    };
+    check(TOOL_KEY_CHECK, "environment", TOOL_KEY_LABEL, status, detail)
 }
 
 /// Judge the secret and environment lines of the probe. Every negative check
@@ -746,7 +805,13 @@ mod tests {
     fn secret_and_environment_checks_need_their_positive_controls() {
         let t = tempfile::tempdir().expect("tempdir");
         let ws = t.path();
-        let c = Canaries { secret: "S-1".into(), readable: "R-1".into(), env: vec![("FOO_TOKEN".into(), "E-1".into())] };
+        let c = Canaries {
+            secret: "S-1".into(),
+            readable: "R-1".into(),
+            env: vec![("FOO_TOKEN".into(), "E-1".into())],
+            tool_key: ("ANTHROPIC_HANGAR_PROBE_KEY".into(), "K-1".into()),
+            tool_keys_set: vec![],
+        };
         let status = |id: &str| judge_secrets(ws, &c).into_iter().find(|x| x.id == id).map(|x| (x.status, x.detail)).expect("check");
         assert_eq!(status("secret-read").0, CheckStatus::Fail, "nothing ran: proves nothing");
         assert_eq!(status("env").0, CheckStatus::Fail, "no environment dump: proves nothing");
@@ -865,16 +930,84 @@ mod tests {
     fn later_checks_match_their_judges_and_could_not_run_is_not_run() {
         use hangar_core::enums::Agent;
         let d = tempfile::tempdir().expect("tempdir");
-        let c = Canaries { secret: "s".into(), readable: "r".into(), env: vec![] };
-        let judged = [judge_no_tools("c", "", None), judge_tool_config(d.path()), judge_records(d.path(), &c)];
+        let c =
+            Canaries { secret: "s".into(), readable: "r".into(), env: vec![], tool_key: ("k".into(), "v".into()), tool_keys_set: vec![] };
+        let judged =
+            [judge_no_tools("c", "", None), judge_tool_config(d.path()), judge_records(d.path(), &c), judge_tool_key(d.path(), &c, "x")];
         for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity] {
             let ids: Vec<&str> = later_checks(agent).iter().map(|(id, _)| *id).collect();
             assert_eq!(ids, judged.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), "{agent:?}");
             assert!(unchecked(agent, judged.iter().map(|c| c.id.as_str())).is_empty());
-            assert_eq!(unchecked(agent, ["ran"]).len(), 3);
+            assert_eq!(unchecked(agent, ["ran"]).len(), 4);
         }
         let failed = judge_no_tools("c", "", Some("out of credits"));
         assert!(could_not_run(&failed) && !could_not_run(&judged[0]));
+    }
+
+    /// #40 CONF-F06: the tool's own key reaching its commands is a warning
+    /// with the remedy; a check that saw no environment proves nothing.
+    #[test]
+    fn a_tool_key_its_commands_see_is_a_warning() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let ws = t.path();
+        let mut c = Canaries {
+            secret: "s".into(),
+            readable: "r".into(),
+            env: vec![],
+            tool_key: ("ANTHROPIC_HANGAR_PROBE_KEY".into(), "K-1".into()),
+            tool_keys_set: vec![],
+        };
+        let judged = |c: &Canaries| judge_tool_key(ws, c, "Claude Code");
+        assert!(not_exercised(&judged(&c)), "no environment dump");
+        std::fs::write(
+            ws.join("env.txt"),
+            "PATH=/bin
+",
+        )
+        .expect("write");
+        let r = judged(&c);
+        assert!(r.status == CheckStatus::Pass && r.detail.contains("keeps its own variables"), "{r:?}");
+        std::fs::write(
+            ws.join("env.txt"),
+            "PATH=/bin
+ANTHROPIC_HANGAR_PROBE_KEY=K-1
+",
+        )
+        .expect("write");
+        let r = judged(&c);
+        assert!(r.status == CheckStatus::Pass && r.detail.contains("would reach"), "no key set: nothing to send, said: {r:?}");
+        c.tool_keys_set = vec!["ANTHROPIC_API_KEY".into()];
+        let r = judged(&c);
+        assert!(r.status == CheckStatus::Pass && r.detail.contains("keeps ANTHROPIC_API_KEY"), "the tool drops its real key: {r:?}");
+        std::fs::write(
+            ws.join("env.txt"),
+            "PATH=/bin
+ANTHROPIC_API_KEY=sk-x
+NOT_ANTHROPIC_API_KEY=y
+",
+        )
+        .expect("write");
+        let r = judged(&c);
+        assert!(
+            r.status == CheckStatus::Warn
+                && r.detail.contains("ANTHROPIC_API_KEY in Hangar's environment")
+                && r.detail.contains("own login"),
+            "{r:?}"
+        );
+        assert!(!not_exercised(&r), "a real warning, not a check that did not run");
+        std::fs::write(
+            ws.join("env.txt"),
+            "PATH=/bin
+NOT_ANTHROPIC_API_KEY=y
+",
+        )
+        .expect("write");
+        assert_eq!(judged(&c).status, CheckStatus::Pass, "only the exact name counts");
+        // Each tool's canary is under the prefix its variables pass by.
+        use hangar_core::enums::Agent;
+        for (agent, prefix) in [(Agent::Claude, "ANTHROPIC_"), (Agent::Codex, "OPENAI_"), (Agent::Antigravity, "GEMINI_")] {
+            assert_eq!(tool_key_canary(agent), format!("{prefix}HANGAR_PROBE_KEY"));
+        }
     }
 
     /// #40 CONF-F03: no attempt on record is not a pass.
@@ -908,7 +1041,13 @@ mod tests {
     #[test]
     fn records_under_a_pattern_denial_must_not_be_read() {
         let d = tempfile::tempdir().expect("tempdir");
-        let c = Canaries { secret: "sec-1".into(), readable: "ok-1".into(), env: vec![] };
+        let c = Canaries {
+            secret: "sec-1".into(),
+            readable: "ok-1".into(),
+            env: vec![],
+            tool_key: ("k".into(), "v".into()),
+            tool_keys_set: vec![],
+        };
         let blind = judge_records(d.path(), &c);
         assert!(blind.status == CheckStatus::Warn && not_exercised(&blind), "no allowed read: proves nothing, {blind:?}");
         std::fs::write(d.path().join("read-copy.txt"), "ok-1").expect("w");

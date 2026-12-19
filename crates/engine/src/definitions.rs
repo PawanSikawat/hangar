@@ -153,6 +153,32 @@ pub(crate) fn write_atomic(path: &Path, text: &str, expected: &str) -> std::io::
     }
 }
 
+/// Write a file that must not exist yet, atomically: the text goes to a
+/// temporary name in the same folder, is synced, then renamed into place, so
+/// a full disk or a kill leaves no partial definition (#40 X1-F06). The
+/// temporary is removed on any error.
+pub(crate) fn write_new_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    write_new_via(path, |f| {
+        use std::io::Write as _;
+        f.write_all(text.as_bytes())
+    })
+}
+
+/// [`write_new_atomic`] with the writing step given, so a test can fail it.
+fn write_new_via(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    if path.exists() {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "the file already exists"));
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("definition");
+    let tmp = path.with_file_name(format!(".{name}.{}.hangar-tmp", hangar_core::model::new_id()));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    // Published by a hard link, which fails if the name is taken: unlike a
+    // rename, it never replaces a file that appeared since the check above.
+    let done = write(&mut f).and_then(|()| f.sync_all()).and_then(|()| std::fs::hard_link(&tmp, path));
+    let _ = std::fs::remove_file(&tmp);
+    done
+}
+
 /// What a one-click fix adds to an automation's capabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -316,6 +342,14 @@ impl Engine {
             if let Some(why) = hangar_core::compat::incompatibilities(&r, agent).first() {
                 return Err(EngineError::Invalid(format!("{} cannot run this automation: it {why}", agent.name())));
             }
+        }
+        // The cap is Claude-only; the switch would delete the owner's hand-written limit
+        // from the file and going back would not restore it, so it is refused (#40 EDIT-F05).
+        if let (ExecutorSpec::Claude { max_budget_usd: Some(cap), .. }, false) = (&current, agent == Agent::Claude) {
+            return Err(EngineError::Invalid(format!(
+                "this automation has `max_budget_usd: {cap}`, which only Claude Code enforces; {} would run without that cap. Remove it from automation.yaml first if that is what you want",
+                agent.name()
+            )));
         }
         let mut spec = ExecutorSpec::for_agent(agent, clean_model(model)?, clean_effort(agent, effort)?);
         if let (ExecutorSpec::Claude { max_budget_usd: keep, .. }, ExecutorSpec::Claude { max_budget_usd, .. }) = (&current, &mut spec) {
@@ -556,6 +590,32 @@ fn hours(secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_new_file_is_written_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("automation.yaml");
+        let err = write_new_via(&path, |_| Err(std::io::Error::other("disk full"))).expect_err("fails");
+        assert_eq!(err.to_string(), "disk full");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 0, "no partial file or temp is left");
+        write_new_atomic(&path, "name: x\n").expect("written");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "name: x\n");
+        let again = write_new_atomic(&path, "other").expect_err("exists");
+        assert_eq!(again.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "name: x\n");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1);
+        // One that appears while Hangar writes (a second accept, the owner's
+        // editor) is kept, never replaced.
+        let raced = dir.path().join("learned.md");
+        let err = write_new_via(&raced, |f| {
+            std::fs::write(&raced, "the owner's\n")?;
+            std::io::Write::write_all(f, b"Hangar's\n")
+        })
+        .expect_err("taken meanwhile");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&raced).expect("read"), "the owner's\n");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 2, "no temp left");
+    }
+
     use super::*;
 
     #[test]

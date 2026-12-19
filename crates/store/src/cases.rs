@@ -1,7 +1,8 @@
 //! Cases: threads of related runs.
 
+use chrono::{DateTime, Utc};
 use hangar_core::enums::CaseStatus;
-use hangar_core::model::Case;
+use hangar_core::model::{Case, CaseClosed, Deadline};
 use rusqlite::types::Value as Sql;
 use rusqlite::{OptionalExtension, Row, params, params_from_iter};
 
@@ -44,6 +45,44 @@ impl Store {
             Ok(())
         })
         .await
+    }
+
+    /// Move a case from one status to another, only if it is still in `from`
+    /// (a compare-and-set, #40 RUN-F06). `closed` is the closing record (or
+    /// `None` when reopening). True if it moved.
+    pub async fn set_case_status(
+        &self,
+        case_id: &str,
+        from: CaseStatus,
+        to: CaseStatus,
+        closed: Option<CaseClosed>,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let id = case_id.to_string();
+        self.call(move |c| {
+            let n = c.execute(
+                "UPDATE cases SET status = ?3, closed = ?4, updated_at = ?5 WHERE id = ?1 AND status = ?2",
+                params![id, from.as_str(), to.as_str(), closed.as_ref().map(to_json), at],
+            )?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    /// Note activity on an open case. A case that closed meanwhile stays
+    /// closed; false then (#40 RUN-F06).
+    pub async fn touch_case(&self, case_id: &str, at: DateTime<Utc>) -> Result<bool> {
+        let id = case_id.to_string();
+        self.call(move |c| Ok(c.execute("UPDATE cases SET updated_at = ?2 WHERE id = ?1 AND status = 'active'", params![id, at])? == 1))
+            .await
+    }
+
+    /// Set (or clear) a case's deadline without touching its status. False if
+    /// the case is gone.
+    pub async fn set_case_deadline(&self, case_id: &str, deadline: Option<Deadline>) -> Result<bool> {
+        let id = case_id.to_string();
+        self.call(move |c| Ok(c.execute("UPDATE cases SET deadline = ?2 WHERE id = ?1", params![id, deadline.as_ref().map(to_json)])? == 1))
+            .await
     }
 
     /// Remove a case that was opened for an event whose run then could not

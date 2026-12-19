@@ -26,9 +26,10 @@ const STALE_EVERY: Duration = Duration::from_secs(15 * 60);
 /// The most runs one schedule fires to catch up (`catch_up: all`).
 pub const MAX_CATCH_UP: usize = 10;
 
-/// How many runs a schedule owes between `last` and `now`, in local time.
-pub fn due_runs(schedule: &cron::Schedule, last: DateTime<Utc>, now: DateTime<Utc>, catch_up: CatchUp) -> usize {
-    due_runs_in(&Local, schedule, last, now, catch_up)
+/// How many runs a schedule owes between `last` and `now`, in local time, when
+/// the scheduler wakes every `tick_secs`.
+pub fn due_runs(schedule: &cron::Schedule, last: DateTime<Utc>, now: DateTime<Utc>, catch_up: CatchUp, tick_secs: u64) -> usize {
+    due_runs_in(&Local, schedule, last, now, catch_up, tick_secs)
 }
 
 /// When the schedule `cron` next fires after `now`, in local time; `None` if
@@ -43,15 +44,28 @@ pub fn next_fire_in<Z: TimeZone>(tz: &Z, cron: &str, now: DateTime<Utc>) -> Opti
 }
 
 /// [`due_runs`] in a given time zone.
-pub fn due_runs_in<Z: TimeZone>(tz: &Z, schedule: &cron::Schedule, last: DateTime<Utc>, now: DateTime<Utc>, catch_up: CatchUp) -> usize {
+pub fn due_runs_in<Z: TimeZone>(
+    tz: &Z,
+    schedule: &cron::Schedule,
+    last: DateTime<Utc>,
+    now: DateTime<Utc>,
+    catch_up: CatchUp,
+    tick_secs: u64,
+) -> usize {
     let ticks: Vec<DateTime<Utc>> =
         schedule.after(&last.with_timezone(tz)).map(|t| t.with_timezone(&Utc)).take_while(|t| *t <= now).take(MAX_CATCH_UP + 1).collect();
     match (ticks.last(), catch_up) {
         (None, _) => 0,
         (Some(_), CatchUp::All) => ticks.len().min(MAX_CATCH_UP),
         (Some(_), CatchUp::Latest) => 1,
-        // Only a tick that just happened counts; older ones are skipped.
-        (Some(latest), CatchUp::Skip) => usize::from(now - *latest < chrono::Duration::minutes(2)),
+        // Only a tick that just happened counts; older ones are skipped. "Just"
+        // is two scheduler ticks (at least two minutes), so a long tick does not
+        // make every fire look old (#40 RUN-F05).
+        (Some(latest), CatchUp::Skip) => {
+            let window =
+                chrono::Duration::seconds(i64::try_from(tick_secs.saturating_mul(2)).unwrap_or(i64::MAX)).max(chrono::Duration::minutes(2));
+            usize::from(now - *latest < window)
+        }
     }
 }
 
@@ -176,7 +190,7 @@ impl Engine {
                     self.inner.store.set_knowledge_state(&k.id, hangar_store::KnowledgeState { last_attempt_at: Some(now), ..state }).await;
                 continue;
             };
-            if due_runs(&schedule, last, now, CatchUp::Latest) > 0 {
+            if due_runs(&schedule, last, now, CatchUp::Latest, self.registry().settings.tick_secs) > 0 {
                 let engine = self.clone();
                 let id = k.id.clone();
                 tokio::spawn(async move {
@@ -193,7 +207,7 @@ impl Engine {
             let _ = self.inner.store.set_trigger_state(id, state).await;
             return;
         };
-        let n = due_runs(&schedule, last, now, catch_up);
+        let n = due_runs(&schedule, last, now, catch_up, self.registry().settings.tick_secs);
         state.last_fired_at = Some(now);
         let _ = self.inner.store.set_trigger_state(id, state).await;
         for _ in 0..n {
@@ -258,7 +272,10 @@ impl Engine {
         if was_failing.is_some() {
             self.source_works(id).await?;
         }
-        let seeding = *first_poll == FirstPoll::Seed && !self.inner.store.has_seen_events(id).await?;
+        // The first successful poll seeds, even one that found nothing: the
+        // flag, not the presence of events, says it is behind us (#40 RUN-F03).
+        let first = !self.inner.store.is_seeded(id).await? && !self.inner.store.has_seen_events(id).await?;
+        let seeding = *first_poll == FirstPoll::Seed && first;
         let mut started_runs = Vec::new();
         for event in events {
             let event_id = field(&event, "id").unwrap_or_default();
@@ -283,6 +300,7 @@ impl Engine {
                 }
             }
         }
+        self.inner.store.mark_seeded(id).await?;
         if seeding {
             self.audit("hangar", "trigger.seeded", format!("automation:{id}"), json!({})).await;
         }
@@ -362,8 +380,12 @@ impl Engine {
         };
         let case = match existing {
             Some(mut c) => {
+                // Only the activity time, and only while open: a close that landed
+                // since `existing` was read stands (#40 RUN-F06).
+                if !self.inner.store.touch_case(&c.id, now).await? {
+                    return Ok((EventOutcome::Skipped, Some(c.id), None));
+                }
                 c.updated_at = now;
-                self.inner.store.save_case(c.clone()).await?;
                 c
             }
             None => {
@@ -426,6 +448,10 @@ impl Engine {
     pub async fn refresh_knowledge(&self, id: &str) -> Result<String> {
         let reg = self.registry();
         let k = reg.knowledge.get(id).ok_or_else(|| EngineError::NotFound(format!("knowledge {id}")))?;
+        // One refresh of a pack at a time: a slow pull must not be started again
+        // by every tick, nor write back a state read before it (#40 X1-F04).
+        let _busy = crate::kindex::Busy::claim(&self.inner.refreshing, id)
+            .map_err(|_| EngineError::Conflict(format!("{id} is already being refreshed")))?;
         let now = Utc::now();
         let mut state = self.inner.store.knowledge_state(id).await?;
         state.last_attempt_at = Some(now);
@@ -502,13 +528,18 @@ mod tests {
         let s = hourly();
         let last = Utc.with_ymd_and_hms(2026, 1, 1, 0, 30, 0).single().expect("valid date");
         let now = last + chrono::Duration::hours(3);
-        assert_eq!(due_runs_in(&Utc, &s, last, now, CatchUp::All), 3);
-        assert_eq!(due_runs_in(&Utc, &s, last, now, CatchUp::Latest), 1);
+        assert_eq!(due_runs_in(&Utc, &s, last, now, CatchUp::All, 15), 3);
+        assert_eq!(due_runs_in(&Utc, &s, last, now, CatchUp::Latest, 15), 1);
         // The latest tick was 30 minutes ago: too old to count when skipping.
-        assert_eq!(due_runs_in(&Utc, &s, last, now, CatchUp::Skip), 0);
-        assert_eq!(due_runs_in(&Utc, &s, last, last + chrono::Duration::minutes(31), CatchUp::Skip), 1);
-        assert_eq!(due_runs_in(&Utc, &s, last, last + chrono::Duration::minutes(10), CatchUp::All), 0);
-        assert_eq!(due_runs_in(&Utc, &s, last, last + chrono::Duration::days(3), CatchUp::All), MAX_CATCH_UP);
+        assert_eq!(due_runs_in(&Utc, &s, last, now, CatchUp::Skip, 15), 0);
+        assert_eq!(due_runs_in(&Utc, &s, last, last + chrono::Duration::minutes(31), CatchUp::Skip, 15), 1);
+        // #40 RUN-F05: with a 5 minute tick a fire seen 7 minutes late still runs, 11 does not.
+        assert_eq!(due_runs_in(&Utc, &s, last, last + chrono::Duration::minutes(37), CatchUp::Skip, 300), 1);
+        assert_eq!(due_runs_in(&Utc, &s, last, last + chrono::Duration::minutes(41), CatchUp::Skip, 300), 0);
+        assert_eq!(due_runs_in(&Utc, &s, last, last + chrono::Duration::minutes(10), CatchUp::All, 15), 0);
+        assert_eq!(due_runs_in(&Utc, &s, last, last + chrono::Duration::days(3), CatchUp::All, 15), MAX_CATCH_UP);
+        // In local time, as the scheduler counts: three hours owe three hourly runs anywhere.
+        assert_eq!(due_runs(&s, last, now, CatchUp::All, 15), 3);
     }
 
     #[test]
@@ -536,5 +567,24 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[1]["id"], "7");
         assert_eq!(problems.len(), 3);
+    }
+
+    /// #40 X1-F04: while a pack's refresh runs, another is refused (so a slow
+    /// pull is not started again by every tick), and it runs again afterwards.
+    #[tokio::test]
+    async fn a_pack_is_refreshed_one_at_a_time() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let r = home.path();
+        std::fs::create_dir_all(r.join("knowledge/notes")).expect("mkdir");
+        std::fs::write(r.join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+        std::fs::write(r.join("knowledge/notes/knowledge.yaml"), "name: Notes\nsources: [{ type: url, url: \"https://example.org\" }]\n")
+            .expect("pack");
+        let e = Engine::builder(r).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
+        let claim = crate::kindex::Busy::claim(&e.inner.refreshing, "notes").expect("claimed");
+        assert!(matches!(e.refresh_knowledge("notes").await, Err(EngineError::Conflict(m)) if m.contains("already being refreshed")));
+        assert!(e.inner.store.knowledge_state("notes").await.expect("state").last_attempt_at.is_none(), "the refused one wrote nothing");
+        drop(claim);
+        assert_eq!(e.refresh_knowledge("notes").await.expect("refreshes"), "nothing to refresh");
+        assert!(e.inner.refreshing.lock().expect("lock").is_empty(), "the claim ends with the refresh");
     }
 }

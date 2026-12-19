@@ -8,7 +8,7 @@ import {
   html, raw, ic, v, row, stats, tabs, dhead, head, card, kv, grid, btn, ibtn, input, select, empty, skelRows, skelDetail,
   pri, own, itemStatus, cp, lnk, label, PRIORITIES, OWNERS, ITEM_STATUSES, meta, chip, ticks, safeHref,
 } from "../components.js";
-import { layout, load, patch, setQuery, hashFor, ago, dialog, confirmAction, toast, pageKeys, currentRow } from "../page.js";
+import { layout, load, patch, setQuery, hashFor, ago, dialog, confirmAction, toast, pageKeys, currentRow, heldWhileEditing } from "../page.js";
 import { onChange } from "../live.js";
 import { setCrumbs, capture } from "../shell.js";
 import { fmtDue } from "../utils.js";
@@ -272,10 +272,15 @@ export async function renderItems(host, params) {
   rowsEl.innerHTML = v(skelRows(6));
   await load(rowsEl, refreshList, { what: "action items" });
   await showDetail();
+  // The open item is not redrawn under a tag, due date or owner being
+  // edited (#40 WEB-F04); the redraw waits until the edit is over.
+  const refreshDetail = heldWhileEditing(detail);
   const stopLive = onChange(["item"], async (c) => {
     await refreshList();
     if (p.id && (!c || !c.id || c.id === p.id)) {
-      try { renderDetail(await api(`/items/${p.id}`)); } catch { /* deleted */ }
+      await refreshDetail(async () => {
+        try { renderDetail(await api(`/items/${p.id}`)); } catch { /* deleted */ }
+      });
     }
   });
 

@@ -180,8 +180,18 @@ impl Engine {
         let reg = self.registry();
         let transcript =
             std::fs::read_to_string(self.inner.layout.run_dir(&run.id).join(crate::workspace::TRANSCRIPT_FILE)).unwrap_or_default();
+        // A line that could not be written is a sign that may be missing from
+        // what is scanned below: say so, and hold like an unverifiable run (#40 X1-F02).
+        let lost = self.inner.transcript_lost.lock().map(|mut s| s.remove(&run.id)).unwrap_or(false);
+        let gap = lost.then(|| {
+            Tripwire::new(
+                tripwire::Kind::Unrecorded,
+                "part of the transcript was not written",
+                "the disk may be full or the file unwritable: signs in the missing part could not be looked for",
+            )
+        });
         if transcript.is_empty() {
-            return vec![];
+            return gap.into_iter().collect();
         }
         let root = self.inner.layout.root().to_path_buf();
         let real = root.canonicalize().ok().filter(|r| *r != root);
@@ -211,6 +221,7 @@ impl Engine {
         let mut signals = tripwire::scan(&transcript, &cx);
         let (_, _, _, refused) = crate::overview_run::scan(&transcript, &crate::overview_run::granted_programs(&reg, &run.automation_id));
         signals.extend(tripwire::burst(&refused));
+        signals.extend(gap);
         signals
     }
 

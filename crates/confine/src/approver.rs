@@ -163,10 +163,24 @@ pub struct Expect {
     /// `recipients`; `bcc` none).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cc: Vec<String>,
+    /// Where a message that has no address goes (a Slack channel, an issue, a
+    /// page): the call must name it in each of these fields, exactly (#40
+    /// OUT-F07).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<Destination>,
     /// A knowledge fetch: the only calls allowed, each once. When set, `tool`
     /// and everything above are unused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plan: Vec<Planned>,
+}
+
+/// A non-address destination the owner saw in the draft's target.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Destination {
+    /// The call's fields that name it (compared by [`field_key`], at any depth).
+    pub fields: Vec<String>,
+    /// What every one of them must be.
+    pub value: String,
 }
 
 /// One call Hangar planned: this tool with exactly this input.
@@ -307,6 +321,27 @@ pub fn decide(e: &Expect, already: usize, tool_name: &str, input: &Value) -> Dec
         }
         if pinned == 0 {
             return Decision::Deny("it does not name the message you approved replying to, so it would start a new thread".into());
+        }
+    }
+    if let Some(dest) = &e.destination {
+        let mut found = Vec::new();
+        for f in &dest.fields {
+            fields_named(input, &field_key(f), &mut found);
+        }
+        if found.is_empty() {
+            return Decision::Deny(format!(
+                "it does not name where it goes ({}), which you approved as {}",
+                dest.fields.join(", "),
+                dest.value
+            ));
+        }
+        let same = |v: &Value| match v {
+            Value::String(s) => s.trim() == dest.value,
+            Value::Number(n) => n.to_string() == dest.value,
+            _ => false,
+        };
+        if let Some(other) = found.iter().find(|v| !same(v)) {
+            return Decision::Deny(format!("it goes to {other}, not to {} as you approved", dest.value));
         }
     }
     let mut named = 0;
@@ -505,6 +540,7 @@ mod tests {
             require_recipients: false,
             ids: None,
             cc: vec![],
+            destination: None,
             plan: vec![],
         };
         assert_eq!(decide(&e, 1, "mcp__g__search", &json!({ "q": "x" })), Decision::Allow, "finding the thread is always fine");
@@ -525,6 +561,43 @@ mod tests {
     }
 
     #[test]
+    fn a_place_that_is_no_address_is_pinned_to_the_approved_target() {
+        let e = Expect {
+            tool: "mcp__s__post".into(),
+            body: "released".into(),
+            find: vec![],
+            html: None,
+            recipients: vec![],
+            subject: None,
+            require_recipients: false,
+            ids: None,
+            cc: vec![],
+            destination: Some(Destination { fields: vec!["channel_id".into(), "thread_ts".into()], value: "C0123".into() }),
+            plan: vec![],
+        };
+        assert_eq!(decide(&e, 0, "mcp__s__post", &json!({ "channel_id": "C0123", "message": "released" })), Decision::Allow);
+        assert_eq!(
+            decide(&e, 0, "mcp__s__post", &json!({ "channelId": " C0123 ", "message": "released" })),
+            Decision::Allow,
+            "spelling and edges"
+        );
+        let other = decide(&e, 0, "mcp__s__post", &json!({ "channel_id": "C9999", "message": "released" }));
+        assert!(matches!(other, Decision::Deny(r) if r.contains("C9999")), "another channel");
+        let second = json!({ "channel_id": "C0123", "message": "released", "thread_ts": "1.2" });
+        assert!(matches!(decide(&e, 0, "mcp__s__post", &second), Decision::Deny(r) if r.contains("1.2")), "every declared field is pinned");
+        let hidden = json!({ "channel_id": "C0123", "message": "released", "opts": { "channel_id": "C9999" } });
+        assert!(matches!(decide(&e, 0, "mcp__s__post", &hidden), Decision::Deny(_)), "at any depth");
+        let none = decide(&e, 0, "mcp__s__post", &json!({ "message": "released" }));
+        assert!(matches!(none, Decision::Deny(r) if r.contains("does not name where it goes")), "a call that names no place");
+        assert!(
+            matches!(decide(&e, 0, "mcp__s__post", &json!({ "channel_id": ["C0123"], "message": "released" })), Decision::Deny(_)),
+            "one value"
+        );
+        let number = Expect { destination: Some(Destination { fields: vec!["issue".into()], value: "42".into() }), ..e };
+        assert_eq!(decide(&number, 0, "mcp__s__post", &json!({ "issue": 42, "message": "released" })), Decision::Allow, "a number");
+    }
+
+    #[test]
     fn a_pinned_reply_goes_to_that_message_and_those_people_only() {
         let e = Expect {
             tool: "mcp__g__send".into(),
@@ -536,6 +609,7 @@ mod tests {
             require_recipients: true,
             ids: Some(PinnedIds { message_id: "m1".into(), thread_id: Some("t1".into()) }),
             cc: vec!["me@example.org".into()],
+            destination: None,
             plan: vec![],
         };
         let call = |extra: Value| {
@@ -576,6 +650,7 @@ mod tests {
             require_recipients: true,
             ids: None,
             cc: vec![],
+            destination: None,
             plan: vec![],
         };
         let deny = |call: Value, why: &str| match decide(&e, 0, "mcp__g__send", &call) {
@@ -639,6 +714,7 @@ mod tests {
             require_recipients: false,
             ids: None,
             cc: vec![],
+            destination: None,
             plan: vec![],
         };
         assert_eq!(decide(&e, 0, "mcp__g__reply", &json!({ "messageId": "m", "htmlBody": html })), Decision::Allow);
@@ -670,6 +746,7 @@ mod tests {
                 require_recipients: false,
                 ids: None,
                 cc: vec![],
+                destination: None,
                 plan: vec![],
                 recipients: vec![],
             })
@@ -700,6 +777,7 @@ mod tests {
             require_recipients: false,
             ids: None,
             cc: vec![],
+            destination: None,
             plan: vec![Planned { tool: meta.into(), input: one.clone() }, Planned { tool: meta.into(), input: two.clone() }],
         };
         std::fs::write(&expect, serde_json::to_string(&e).expect("json")).expect("write");

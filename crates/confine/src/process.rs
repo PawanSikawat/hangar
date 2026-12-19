@@ -15,6 +15,41 @@ use tokio_util::sync::CancellationToken;
 /// The most output kept from a program, per stream.
 pub const MAX_CAPTURE: usize = 256 * 1024;
 
+/// The longest output line passed on whole. An AI tool's stream puts a whole
+/// tool result on one line, so this is far above [`MAX_CAPTURE`]; it only
+/// bounds memory.
+pub const MAX_LINE: usize = 32 * 1024 * 1024;
+
+/// The next line of `reader`, without its line ending, any bytes that are not
+/// UTF-8 replaced. A line longer than `limit` is read to its end and dropped,
+/// and a note stands in for it, never a fragment (which would read as broken
+/// JSON). `None` at the end of the output or on a read error.
+async fn next_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R, buf: &mut Vec<u8>, limit: usize) -> Option<String> {
+    buf.clear();
+    let n = (&mut *reader).take(limit as u64).read_until(b'\n', buf).await.ok()?;
+    if n == 0 {
+        return None;
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    } else if n == limit {
+        let mut rest = Vec::new();
+        let mut dropped = n;
+        while let Ok(m) = (&mut *reader).take(limit as u64).read_until(b'\n', &mut rest).await {
+            dropped += m;
+            if m == 0 || rest.last() == Some(&b'\n') {
+                break;
+            }
+            rest.clear();
+        }
+        return Some(format!("[Hangar dropped an output line of more than {limit} bytes ({dropped} bytes)]"));
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Some(String::from_utf8_lossy(buf).into_owned())
+}
+
 /// What a program did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
@@ -317,8 +352,11 @@ pub async fn run_streaming(
 
     let read_all = async {
         if let Some(out) = child.stdout.take() {
-            let mut lines = BufReader::new(out).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            // Bytes, not `lines()`: a line that is not UTF-8 (a latin-1 mail subject)
+            // must not end the reading and drop every line after it (#40 X3-F01).
+            let mut reader = BufReader::new(out);
+            let mut buf = Vec::new();
+            while let Some(line) = next_line(&mut reader, &mut buf, MAX_LINE).await {
                 on_line(&line);
                 if stdout_text.len() < MAX_CAPTURE {
                     stdout_text.push_str(&line);
@@ -543,6 +581,42 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!alive, "the background job went with its group");
+    }
+
+    /// #40 X3-F01: a line that is not UTF-8 does not end the output; one over-long
+    /// line is cut, and the lines after it are still read.
+    #[tokio::test]
+    async fn output_after_a_line_that_is_not_utf8_is_still_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let argv: Vec<String> = ["sh", "-c", "printf 'one\\n\\351two\\n'; head -c 300000 /dev/zero | tr '\\0' x; printf '\\nlast\\r\\n'"]
+            .map(String::from)
+            .to_vec();
+        let spec = Spec::from_argv(&argv, dir.path(), Duration::from_secs(10)).expect("spec");
+        let mut seen = Vec::new();
+        let out = run_streaming(spec, None, |l| seen.push(l.to_string())).await.expect("runs");
+        let lines: Vec<&str> = out.stdout.lines().collect();
+        assert_eq!(lines[0], "one");
+        assert_eq!(lines[1], "\u{fffd}two", "the bad byte is replaced, the line kept");
+        // A line longer than the capture (a big tool result) is still passed on whole.
+        assert!(seen[2].chars().all(|c| c == 'x') && seen[2].len() == 300_000, "passed on whole");
+        assert!(lines[2].starts_with("xxx"), "the capture keeps what fits");
+        // The capture is full by then, but every line was still read and streamed on.
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen[3], "last", "a trailing CR goes too");
+    }
+
+    /// A line over the limit is dropped whole, with a note in its place, and
+    /// the next line is read as itself.
+    #[tokio::test]
+    async fn a_line_over_the_limit_becomes_a_note_never_a_fragment() {
+        let input = b"{\"a\":1}\n0123456789abcdef-tail\n{\"b\":2}\nend";
+        let mut reader = BufReader::new(&input[..]);
+        let mut buf = Vec::new();
+        let mut got = Vec::new();
+        while let Some(l) = next_line(&mut reader, &mut buf, 8).await {
+            got.push(l);
+        }
+        assert_eq!(got, ["{\"a\":1}", "[Hangar dropped an output line of more than 8 bytes (22 bytes)]", "{\"b\":2}", "end"]);
     }
 
     #[tokio::test]

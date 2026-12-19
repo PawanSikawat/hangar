@@ -166,6 +166,7 @@ impl Engine {
             require_recipients: false,
             ids: None,
             cc: vec![],
+            destination: None,
             plan: plan.clone(),
         };
         if let Err(err) = crate::tools::write_private(&expect, &serde_json::to_vec(&e).unwrap_or_default()) {

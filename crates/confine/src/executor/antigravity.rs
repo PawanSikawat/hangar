@@ -128,12 +128,22 @@ pub fn settings_json(g: &Grants, workdir: &Path, no_tools: bool) -> Value {
     })
 }
 
-/// The arguments for `agy`. Pure, so the confinement can be tested.
+/// The prompt as `agy` reads it on stdin (`--input-format stream-json`): one
+/// `user` message. Never an argument: another run's shell reads every
+/// process's command line (#40 CONF-F05).
+pub fn stdin_message(req: &ExecRequest) -> String {
+    format!("{}\n", json!({ "event": "user", "message": { "content": super::codex::combined_prompt(req) } }))
+}
+
+/// The arguments for `agy`. Pure, so the confinement can be tested. The
+/// prompt is not among them (see [`stdin_message`]); `-p` takes an empty one
+/// when the input is a stream (checked 2026-12-19, 1.5.25).
 pub fn build_args(req: &ExecRequest) -> Vec<String> {
-    let prompt = super::codex::combined_prompt(req);
     let mut a: Vec<String> = vec![
         "-p".into(),
-        prompt,
+        String::new(),
+        "--input-format".into(),
+        "stream-json".into(),
         "--output-format".into(),
         "stream-json".into(),
         "--sandbox".into(),
@@ -420,7 +430,7 @@ impl Executor for AntigravityExecutor {
             cwd: Some(req.workdir.clone()),
             clear_env: Some(req.grants.env.for_tool(hangar_core::enums::Agent::Antigravity)),
             env: req.env.clone(),
-            stdin: None,
+            stdin: Some(stdin_message(&req)),
             timeout: req.timeout + std::time::Duration::from_secs(30),
         };
         let mut raw = std::fs::OpenOptions::new().create(true).append(true).open(req.run_dir.join(RAW_FILE)).ok();
@@ -536,7 +546,12 @@ mod tests {
     #[test]
     fn args_pin_the_mode_sandbox_and_timeout() {
         let a = build_args(&req(Grants::default()));
-        assert!(after(&a, "-p").is_some_and(|p| p.contains("rules") && p.contains("task")));
+        assert_eq!(after(&a, "-p"), Some(""), "the prompt is not an argument");
+        assert_eq!(after(&a, "--input-format"), Some("stream-json"));
+        assert!(!a.iter().any(|x| x.contains("rules") || x.contains("task")), "neither the instructions nor the task are in the arguments");
+        let message: Value = serde_json::from_str(stdin_message(&req(Grants::default())).trim()).expect("json");
+        assert_eq!(message["event"], "user");
+        assert!(message["message"]["content"].as_str().is_some_and(|p| p.contains("rules") && p.contains("task")));
         assert_eq!(after(&a, "--output-format"), Some("stream-json"));
         assert_eq!(after(&a, "--mode"), Some("accept-edits"));
         assert_eq!(after(&a, "--print-timeout"), Some("600s"));

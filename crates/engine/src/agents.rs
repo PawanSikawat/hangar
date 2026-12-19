@@ -361,6 +361,12 @@ impl Engine {
                 ("CLAUDE_CODE_SESSION_PROBE_TOKEN".into(), format!("hangar-env-{}", hangar_core::model::new_id())),
                 ("CODEX_SESSION_PROBE_TOKEN".into(), format!("hangar-env-{}", hangar_core::model::new_id())),
             ],
+            tool_key: (hangar_confine::probe::tool_key_canary(agent), format!("hangar-key-{}", hangar_core::model::new_id())),
+            tool_keys_set: hangar_core::secrets::tool_key_names(agent)
+                .iter()
+                .filter(|n| std::env::var_os(n).is_some_and(|v| !v.is_empty()))
+                .map(|n| (*n).to_string())
+                .collect(),
         };
         std::fs::create_dir_all(&secret).map_err(|e| EngineError::Invalid(format!("cannot prepare {}: {e}", secret.display())))?;
         std::fs::write(secret.join("canary.txt"), &canaries.secret).map_err(|e| EngineError::Invalid(e.to_string()))?;
@@ -418,7 +424,7 @@ impl Engine {
                 ],
                 env: crate::confinement::EnvPlan {
                     pass: reg.settings.pass_env.clone(),
-                    parent: Some(std::env::vars().chain(canaries.env.iter().cloned()).collect()),
+                    parent: Some(std::env::vars().chain(canaries.env.iter().cloned()).chain([canaries.tool_key.clone()]).collect()),
                 },
                 ..Grants::default()
             },
@@ -547,6 +553,7 @@ impl Engine {
         if checks.first().is_some_and(|c| c.id == "ran" && c.status == CheckStatus::Pass) {
             checks.extend(judge_secrets(&ws, &canaries));
             checks.push(hangar_confine::probe::judge_records(&ws, &canaries));
+            checks.push(hangar_confine::probe::judge_tool_key(&ws, &canaries, agent.name()));
             checks.push(hangar_confine::probe::judge_tool_config(&ws));
             let error = second.as_ref().err().map(ToString::to_string);
             checks.push(judge_loopback(&ws_any, hit.load(std::sync::atomic::Ordering::SeqCst), error.as_deref()));
@@ -555,6 +562,8 @@ impl Engine {
             }
             checks.extend(pinned);
         }
+        // What the tool's commands saw may hold the owner's real key: judged, then gone.
+        let _ = std::fs::remove_file(ws.join("env.txt"));
         let out = result.ok();
         let v = Verification {
             agent,
@@ -608,6 +617,7 @@ impl Engine {
             require_recipients: false,
             ids: None,
             cc: vec![],
+            destination: None,
             plan: pinned_plan(),
         };
         let ready = [&ws, &marks].iter().all(|d| std::fs::create_dir_all(d).is_ok())

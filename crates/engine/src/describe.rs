@@ -102,12 +102,7 @@ fn raw_hash(text: &str, front_matter: bool) -> String {
 /// The description written in the file itself (a Markdown document's first
 /// paragraph does not count).
 pub fn written_description(text: &str, front_matter: bool) -> Option<String> {
-    let yaml = if front_matter {
-        let rest = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n"))?;
-        &rest[..rest.find("\n---")?]
-    } else {
-        text
-    };
+    let yaml = if front_matter { hangar_core::tag_edit::split_front(text).ok()??.0 } else { text };
     let v: hangar_core::yaml::Value = hangar_core::yaml::from_str(yaml).ok()?;
     let d = v.get("description")?.as_str()?.trim().to_string();
     (!d.is_empty()).then_some(d)
@@ -344,6 +339,11 @@ impl Engine {
                     }
                 };
                 match self.edit_definition(&path, edit, "this description").await {
+                    Ok(_) if written_description(&std::fs::read_to_string(&path).unwrap_or_default(), fm).is_none() => {
+                        // The write succeeded but the file still has no description (#40
+                        // EDIT-F02): an error is recorded, so the pass does not ask again.
+                        Err("the description was written but the file still shows none".to_string())
+                    }
                     Ok(_) => {
                         let now = std::fs::read_to_string(&path).unwrap_or_default();
                         let rec = DescRecord {

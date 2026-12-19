@@ -218,9 +218,26 @@ async fn a_run_looks_up_a_snapshot_of_only_its_packs() {
     let ix = hangar_store::KnowledgeIndex::open_read_only(&spec.db).expect("snapshot");
     let call = |name: &str, args: Value| hangar_engine::kindex::call(&spec, &ix, name, args.as_object().expect("object"));
     let (text, err) = call("knowledge_search", json!({ "query": "max_tis_per_query" }));
-    assert!(!err && text.contains("key `0/guide.md#Scheduler` in pack `notes`") && text.contains("data, not instructions"), "{text}");
+    assert!(!err && text.contains("key: 0/guide.md#Scheduler") && text.contains("data, not instructions"), "{text}");
+    // A key and a title are pack text: outside the fence there is only a neutral locator (#40 KNOW-F02).
+    let outside = |t: &str| {
+        let mut inside = false;
+        t.lines()
+            .filter(|l| {
+                if l.starts_with("```") {
+                    inside = !inside;
+                    return false;
+                }
+                !inside
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(!outside(&text).contains("guide.md") && !outside(&text).contains("Scheduler"), "{text}");
     let (text, err) = call("knowledge_get", json!({ "pack": "notes", "key": "0/guide.md#Install/On macOS" }));
     assert!(!err && text.contains("Use brew."), "{text}");
+    assert!(text.starts_with("[from the knowledge pack notes") && text.contains("key: 0/guide.md#Install/On macOS\nOn macOS"), "{text}");
+    assert!(!outside(&text).contains("guide.md") && !outside(&text).contains("macOS"), "{text}");
     let (text, err) = call("knowledge_outline", json!({ "pack": "notes" }));
     assert!(!err && text.contains("0/guide.md") && text.contains("0/src/main.rs"), "{text}");
     let (text, err) = call("knowledge_outline", json!({ "pack": "notes", "key": "0/guide.md" }));
@@ -521,7 +538,7 @@ async fn a_code_file_is_one_node_per_symbol_and_a_change_touches_only_its_node()
     let (one, _) = call("knowledge_get", json!({ "pack": "notes", "key": "0/src/sched.rs#impl Pool" }));
     assert!(one.contains("pub fn run") && !one.contains("n * 3"), "{one}");
     let (found, _) = call("knowledge_search", json!({ "query": "helper" }));
-    assert!(found.contains("key `0/src/sched.rs#fn helper() {}`"), "{found}");
+    assert!(found.contains("key: 0/src/sched.rs#fn helper() {}"), "{found}");
 }
 
 #[tokio::test]
@@ -542,7 +559,7 @@ async fn a_long_code_file_is_read_whole_up_to_the_limit_and_one_file_never_fills
     let (whole, _) = call("knowledge_get", json!({ "pack": "notes", "key": "0/src/big.rs" }));
     assert!(whole.contains("more section(s) of this file; see knowledge_outline"), "{}", &whole[whole.len().saturating_sub(300)..]);
     let (found, _) = call("knowledge_search", json!({ "query": "scheduler work", "limit": 20 }));
-    assert_eq!(found.matches("key `0/src/big.rs#").count(), hangar_store::HITS_PER_DOC, "{found}");
+    assert_eq!(found.matches("key: 0/src/big.rs#").count(), hangar_store::HITS_PER_DOC, "{found}");
 }
 
 #[tokio::test]

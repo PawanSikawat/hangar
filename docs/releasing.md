@@ -23,7 +23,7 @@ Every push to `main` and every pull request runs `.github/workflows/ci.yml`:
    git push origin v0.2.0
    ```
 
-3. `.github/workflows/release.yml` waits until CI has passed on the tagged commit (push the commit to `main` first), checks the tag against the version, builds the binaries, runs `hangar --version` and `hangar test --no-serve` on the native ones, and publishes a GitHub release with notes generated from the merged changes:
+3. `.github/workflows/release.yml` requires the tagged commit to be on `main` (an ancestor of `origin/main`, so a tag on a pull-request branch fails) and waits until the CI run of the push to `main` for that commit has passed (a green pull-request run does not count; push or merge the commit to `main` first), checks the tag against the version, builds the binaries, runs `hangar --version` and `hangar test --no-serve` on the native ones, and publishes a GitHub release with notes generated from the merged changes:
 
    | Asset | For |
    |---|---|
@@ -41,7 +41,7 @@ Every push to `main` and every pull request runs `.github/workflows/ci.yml`:
 
 ## Provenance (#12)
 
-Each archive is attested in the job that built it (`actions/attest-build-provenance`), after CI passed on the tagged commit, and `install.sh` is attested when the release is published. The attestation says which repository, workflow, tag and kind of runner made those exact bytes; it is signed through GitHub's OIDC identity for that workflow run, so a file swapped on the release page later has none that fits.
+Each archive is attested in the job that built it (`actions/attest-build-provenance`), after CI passed on `main` for the tagged commit, and `install.sh` is attested when the release is published. The attestation says which repository, workflow, tag and kind of runner made those exact bytes; it is signed through GitHub's OIDC identity for that workflow run, so a file swapped on the release page later has none that fits.
 
 `install.sh` resolves the release's tag first, downloads that tag's archive, checksum and bundle, and runs
 

@@ -135,8 +135,14 @@ pub fn settings_json(g: &Grants, workdir: &Path) -> Value {
     })
 }
 
+/// The file the system prompt is read from, in the run's records: the same
+/// name Hangar's run directory keeps it under, which every other run is
+/// denied (`runs/*/system-prompt.md`). Never an argument: another run's shell
+/// may read every process's command line (#40 CONF-F05).
+pub const SYSTEM_PROMPT_FILE: &str = "system-prompt.md";
+
 /// The arguments for `claude`. Pure, so the confinement can be tested.
-pub fn build_args(req: &ExecRequest) -> Vec<String> {
+pub fn build_args(req: &ExecRequest, system_file: &Path) -> Vec<String> {
     let mut a: Vec<String> = [
         "-p",
         "--output-format",
@@ -175,8 +181,8 @@ pub fn build_args(req: &ExecRequest) -> Vec<String> {
     if !servers.is_empty() {
         a.extend(["--mcp-config".into(), json!({ "mcpServers": servers }).to_string()]);
     }
-    a.push("--append-system-prompt".into());
-    a.push(req.system_prompt.clone());
+    a.push("--append-system-prompt-file".into());
+    a.push(system_file.display().to_string());
     a.push("--json-schema".into());
     a.push(req.schema.to_string());
     if req.no_tools {
@@ -260,9 +266,13 @@ impl Executor for ClaudeExecutor {
         let program = Path::new(&req.binary);
         let program =
             process::locate(program).ok_or_else(|| ExecError::Spawn(format!("`{}` was not found; install Claude Code", req.binary)))?;
+        let system_file = req.run_dir.join(SYSTEM_PROMPT_FILE);
+        std::fs::create_dir_all(&req.run_dir)
+            .and_then(|()| crate::tools::write_private(&system_file, req.system_prompt.as_bytes()))
+            .map_err(|e| ExecError::Spawn(format!("cannot write {SYSTEM_PROMPT_FILE}: {e}")))?;
         let spec = process::Spec {
             program,
-            args: build_args(&req),
+            args: build_args(&req, &system_file),
             cwd: Some(req.workdir.clone()),
             clear_env: Some(req.grants.env.for_tool(hangar_core::enums::Agent::Claude)),
             env: req.env.clone(),
@@ -329,8 +339,16 @@ mod tests {
     }
 
     #[test]
+    fn the_system_prompt_is_a_file_never_an_argument() {
+        let a = build_args(&req(), Path::new("/runs/r/system-prompt.md"));
+        assert_eq!(after(&a, "--append-system-prompt-file"), Some("/runs/r/system-prompt.md"));
+        assert!(!a.contains(&"--append-system-prompt".to_string()));
+        assert!(!a.iter().any(|x| x == "sys"), "the text is not in the arguments");
+    }
+
+    #[test]
     fn args_carry_confinement_and_options() {
-        let a = build_args(&req());
+        let a = build_args(&req(), Path::new("/runs/r/system-prompt.md"));
         assert_eq!(after(&a, "--permission-mode"), Some("dontAsk"));
         assert_eq!(after(&a, "--setting-sources"), Some("project"));
         assert_eq!(after(&a, "--add-dir"), Some("/work"));
@@ -416,7 +434,7 @@ mod tests {
             program: "/bin/hangar".into(),
             command: "tools-mcp",
         });
-        let a = build_args(&r);
+        let a = build_args(&r, Path::new("/runs/r/system-prompt.md"));
         let config: Value = serde_json::from_str(after(&a, "--mcp-config").expect("mcp config")).expect("json");
         assert_eq!(
             config["mcpServers"]["hangar_tools_ab12cd34"],
@@ -443,7 +461,7 @@ mod tests {
             expect: "/d/expect.json".into(),
             log: "/d/approvals.jsonl".into(),
         });
-        let a = build_args(&r);
+        let a = build_args(&r, Path::new("/runs/r/system-prompt.md"));
         assert_eq!(after(&a, "--permission-mode"), Some("default"));
         assert_eq!(after(&a, "--permission-prompts"), Some("host"));
         assert_eq!(after(&a, "--permission-prompt-tool"), Some("mcp__hangar_approver__approve"));
@@ -454,14 +472,17 @@ mod tests {
         );
         assert!(!a.contains(&"--strict-mcp-config".to_string()), "the account's connectors stay available");
         assert!(after(&a, "--settings").is_some(), "the same rules and sandbox");
-        assert!(!build_args(&req()).contains(&"--permission-prompt-tool".to_string()), "runs never get it");
+        assert!(
+            !build_args(&req(), Path::new("/runs/r/system-prompt.md")).contains(&"--permission-prompt-tool".to_string()),
+            "runs never get it"
+        );
     }
 
     #[test]
     fn no_tools_drops_every_tool_and_directory() {
         let mut r = req();
         r.no_tools = true;
-        let a = build_args(&r);
+        let a = build_args(&r, Path::new("/runs/r/system-prompt.md"));
         assert_eq!(after(&a, "--tools"), Some(""));
         assert!(!a.contains(&"--add-dir".to_string()) && !a.contains(&"--settings".to_string()));
     }
