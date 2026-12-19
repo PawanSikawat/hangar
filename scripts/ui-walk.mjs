@@ -728,6 +728,30 @@ await step("knowledge-tag-filter", async () => { await go("#/knowledge/lumen-rep
 await step("knowledge-tag-add", async () => { await go("#/knowledge/review-history"); await b.key("#"); await b.until("document.querySelector('.tag-edit .pop')"); await shoot("knowledge-tag-add"); await b.key("Escape"); });
 await step("shell-palette-tag", async () => { await go("#/overview"); await b.key("k", 4); await b.type("#lumen"); await sleep(300); await shoot("shell-palette-tag"); await b.key("Escape"); });
 
+// One Library (#30): five pages behind one sidebar entry, with tabs.
+await step("library-tabs", async () => {
+  const o = await api("GET", "/overview");
+  for (const tab of ["skills", "knowledge", "guidelines", "actions", "connectors"]) {
+    await go(`#/${tab}`);
+    await expect(() => b.eval(`!document.getElementById('subnav').hidden && document.getElementById('lib-${tab}')?.getAttribute('aria-current') === 'page' && document.getElementById('nav-library')?.classList.contains('on') && document.getElementById('crumb').textContent.includes('Library') && document.querySelector('#lib-${tab} .n')?.textContent === '${o.library[tab]}'`), `${tab}: its tab marked, with its count; Library marked`);
+  }
+  await shoot("library-tabs");
+  await go("#/inbox");
+  await expect(() => b.eval("document.getElementById('subnav').hidden"), "no strip elsewhere");
+});
+await step("library-remembers", async () => {
+  await go("#/knowledge");
+  await go("#/inbox");
+  await b.click("#nav-library");
+  await expect(() => b.eval("location.hash.startsWith('#/knowledge') && document.getElementById('lib-knowledge')?.classList.contains('on')"), "Library reopens the last tab");
+});
+await step("library-narrow", async () => {
+  await b.size(900);
+  await go("#/skills");
+  await expect(() => b.eval("!document.getElementById('subnav').hidden && document.getElementById('subnav').getBoundingClientRect().height < 60"), "the strip at 900 px");
+  await shoot("library-narrow");
+  await b.size(1440, 900);
+});
 await step("skills-index", async () => { await go("#/skills"); await shoot("skills-index"); });
 await step("skills-global", async () => {
   await go("#/skills/pr-checks");

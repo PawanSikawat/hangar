@@ -15,7 +15,7 @@ const KEYS = html`<div class="keys"><span><kbd>j</kbd><kbd>k</kbd>move</span><sp
 /** Whether the user is typing in the detail pane (a live reload must not redraw it then). */
 const busy = (detail) => !!document.activeElement && detail.contains(document.activeElement);
 import { onChange } from "../live.js";
-import { setCrumbs } from "../shell.js";
+import { setCrumbs, libCrumbs } from "../shell.js";
 import { md } from "../md.js";
 import { descLine } from "../describe.js";
 import { changeSetting, keepSetting, undoSetting, isContract } from "../suggest.js";
@@ -71,14 +71,14 @@ export async function renderDocs(host, params, kind) {
     selectPane(!!p.id);
     if (!p.id) {
       tagEditor = null;
-      setCrumbs(["Build", title]);
+      setCrumbs(libCrumbs(plural));
       detail.innerHTML = v(html`${head(title, [], lede)}${docs.length ? empty(`Select a ${kind}`, "", { icon: kind === "skill" ? "book" : "compass" }) : empty(`No ${plural} yet`, kind === "skill" ? "Add skills/<id>/SKILL.md to your Hangar home, or skills/ inside an automation for a local one." : "Add guidelines/<id>.md to your Hangar home, or guidelines/ inside an automation for a local one.", { icon: kind === "skill" ? "book" : "compass" })}`);
       return;
     }
     const owner = p.query.get("automation");
     const d = await load(detail, () => api(`/${plural}/${p.id}${owner ? `?automation=${owner}` : ""}`), { skel: skelDetail(2), what: `this ${kind}` });
     if (!d) return;
-    setCrumbs(["Build", { label: title, href: `#/${plural}` }, d.name]);
+    setCrumbs(libCrumbs(plural, d.name));
     detail.innerHTML = v(html`
       ${dhead(html`${tag(d.local ? `local to ${d.automation}` : "global")}`, "", { href: `#/${plural}`, label: title })}
       ${head(d.name, [html`<span class="mono">${d.path}</span>`, d.used_by.length ? html`<span>used by ${autoLinks(d.used_by)}</span>` : "not used by any automation"], d.description)}
@@ -259,13 +259,13 @@ export async function renderKnowledge(host, params) {
     selectPane(!!p.id);
     if (!p.id) {
       tagEditor = null;
-      setCrumbs(["Build", "Knowledge"]);
+      setCrumbs(libCrumbs("knowledge"));
       detail.innerHTML = v(html`${head("Knowledge", [], "Deep, changing context an automation can consult: a codebase, a project's principles, notes. Sources are read-only to agents, unless an automation grants the folder write itself. Git sources can refresh on a schedule; distilling notes from them is an automation's job.")}${packs.length ? empty("Select a knowledge pack", "", { icon: "layers" }) : empty("No knowledge packs yet", "Add knowledge/<id>/knowledge.yaml naming its sources: git clones, folders or URLs.", { icon: "layers" })}`);
       return;
     }
     const k = await load(detail, () => api(`/knowledge/${p.id}`), { skel: skelDetail(2), what: "this knowledge pack" });
     if (!k) return;
-    setCrumbs(["Build", { label: "Knowledge", href: "#/knowledge" }, k.name]);
+    setCrumbs(libCrumbs("knowledge", k.name));
     detail.innerHTML = v(html`
       ${dhead(html`${k.sources.some((x) => x.exists === false) ? pill("source missing", "bad") : !k.last_fresh ? pill("never refreshed") : pill(k.stale ? "stale" : "fresh", k.stale ? "warn" : "ok")}${tag(`trust ${k.trust}`)}`, btn("Refresh now", { icon: "refresh", data: { refresh: "1" } }), { href: "#/knowledge", label: "Knowledge" })}
       ${head(k.name, [k.last_fresh ? html`fresh as of ${at(k.last_fresh)}` : "never refreshed", k.refresh ? html`refreshes on <span class="mono">${k.refresh}</span>` : "no refresh schedule", k.max_staleness_hours ? `stale after ${k.max_staleness_hours} h` : ""], k.description || k.purpose)}

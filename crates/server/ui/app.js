@@ -7,7 +7,7 @@
 import { route, startRouter } from "./router.js";
 import { installGlobalBehaviours } from "./page.js";
 import { installPalette } from "./palette.js";
-import { installShell, syncShell, refreshBadges } from "./shell.js";
+import { installShell, syncShell, refreshBadges, libraryHash } from "./shell.js";
 import { startLive, onChange } from "./live.js";
 import { signIn, whenLocked } from "./api.js";
 import { renderLocked } from "./views/locked.js";
@@ -33,6 +33,8 @@ route("#/runs/:id", renderRuns, { group: "runs" });
 route("#/cases/:id", renderCase);
 route("#/automations", renderAutomations, { group: "automations" });
 route("#/automations/:id", renderAutomations, { group: "automations" });
+// #30: the sidebar's Library opens the tab last used.
+route("#/library", () => { location.replace(libraryHash()); });
 route("#/skills", (h, p) => renderDocs(h, p, "skill"), { group: "skills" });
 route("#/skills/:id", (h, p) => renderDocs(h, p, "skill"), { group: "skills" });
 route("#/guidelines", (h, p) => renderDocs(h, p, "guideline"), { group: "guidelines" });
@@ -56,7 +58,7 @@ window.addEventListener("hashchange", syncShell);
 syncShell();
 const view = document.getElementById("view");
 let locked = false;
-const lock = (opts) => { locked = true; renderLocked(view, opts); };
+const lock = (opts) => { locked = true; document.getElementById("subnav").hidden = true; renderLocked(view, opts); };
 // Signed out while open (Sign out everywhere, a session that expired): every
 // later call is refused, so the page says how to get back in.
 whenLocked(() => lock());

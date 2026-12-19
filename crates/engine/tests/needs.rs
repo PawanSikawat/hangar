@@ -167,3 +167,15 @@ async fn the_count_is_the_inbox_as_listed() {
     assert_eq!(o.inbox, o.waiting_drafts + o.waiting_suggestions + o.waiting_needs);
     assert_eq!((o.waiting_drafts, o.waiting_suggestions, o.waiting_critical), (0, 0, 1));
 }
+
+#[tokio::test]
+async fn the_library_counts_include_each_automations_own_skills_and_guidelines() {
+    let (home, e) = home();
+    let r = home.path();
+    write(r, "skills/verify/SKILL.md", "---\nname: Verify\ndescription: Check.\n---\nSteps.");
+    write(r, "automations/vote/skills/local/SKILL.md", "---\nname: Local\ndescription: Its own.\n---\nSteps.");
+    write(r, "automations/vote/guidelines/tone.md", "# Tone\n\nPlain.");
+    assert!(e.reload_if_changed(), "reloaded");
+    let l = e.overview().await.expect("overview").library;
+    assert_eq!((l.skills, l.guidelines, l.knowledge, l.actions, l.connectors), (2, 1, 0, 0, 0));
+}

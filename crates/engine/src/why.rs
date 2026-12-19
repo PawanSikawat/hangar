@@ -84,7 +84,7 @@ impl Engine {
             paused: state.paused,
             held_run: state.tripped_by.clone(),
             disk: self.disk_refusal_measured(false).await,
-            budget: self.over_budget(Some(id)).await.map(|r| r.message),
+            budget: self.over_budget_read(Some(id)).await?.map(|r| r.message),
             blocking,
             checked,
             trigger,

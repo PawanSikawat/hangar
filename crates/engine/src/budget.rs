@@ -193,14 +193,20 @@ impl Engine {
 
     /// The cap an automation (or the home) is over this month, if any.
     pub async fn over_budget(&self, automation_id: Option<&str>) -> Option<Reached> {
+        self.over_budget_read(automation_id).await.ok().flatten()
+    }
+
+    /// [`Self::over_budget`], with a ledger that cannot be read said rather
+    /// than taken for "no cap reached" (#29's line shows it).
+    pub async fn over_budget_read(&self, automation_id: Option<&str>) -> Result<Option<Reached>> {
         let period = period_now();
         for cap in self.caps(automation_id) {
-            let spent = self.inner.store.spend_totals(&period, cap.automation_id.as_deref()).await.ok()?.usd;
+            let spent = self.inner.store.spend_totals(&period, cap.automation_id.as_deref()).await?.usd;
             if spent >= cap.monthly_usd {
-                return Some(self.reached(&cap, spent));
+                return Ok(Some(self.reached(&cap, spent)));
             }
         }
-        None
+        Ok(None)
     }
 
     /// Tell the owner, once per scope per month, that a cap stopped something:

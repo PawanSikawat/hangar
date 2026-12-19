@@ -21,13 +21,9 @@ export const NAV = [
   ]],
   ["Build", [
     ["automations", "bot", "Automations", "#/automations", "automations"],
-    ["skills", "book", "Skills", "#/skills"],
-    ["knowledge", "layers", "Knowledge", "#/knowledge"],
-    ["guidelines", "compass", "Guidelines", "#/guidelines"],
+    ["library", "book", "Library", "#/library"],
   ]],
   ["Govern", [
-    ["connectors", "plug", "Connectors", "#/connectors"],
-    ["actions", "send", "Actions", "#/actions"],
     ["health", "pulse", "Health", "#/health", "automations_unhealthy"],
     ["audit", "audit", "Audit log", "#/audit"],
     ["alerts", "bell", "Alerts", "#/alerts"],
@@ -67,10 +63,60 @@ function renderSide() {
   });
 }
 
+// #30: Skills, Knowledge, Guidelines, Actions and Connectors are one sidebar
+// entry, Library, with a tab strip under the top bar; their routes stay.
+export const LIBRARY = [
+  ["skills", "book", "Skills", "#/skills"],
+  ["knowledge", "layers", "Knowledge", "#/knowledge"],
+  ["guidelines", "compass", "Guidelines", "#/guidelines"],
+  ["actions", "send", "Actions", "#/actions"],
+  ["connectors", "plug", "Connectors", "#/connectors"],
+];
+let libCounts = null;
+let libDrawn = "";
+
+/** The Library tab to open: the last one used, if it still exists. */
+export function libraryHash() {
+  const key = pref.get("library.tab", "skills");
+  return (LIBRARY.find(([k]) => k === key) || LIBRARY[0])[3];
+}
+
+/** Crumbs for a Library page: Build / Library / <tab> / …rest. */
+export function libCrumbs(tab, ...rest) {
+  const t = LIBRARY.find(([k]) => k === tab) || LIBRARY[0];
+  return ["Build", { label: "Library", href: libraryHash() }, rest.length ? { label: t[2], href: t[3] } : t[2], ...rest];
+}
+
+function libTab(top) {
+  return LIBRARY.find(([, , , hash]) => hash === top) || null;
+}
+
 function entryFor(path) {
   const top = "#/" + (path.split("/")[1] || "overview");
+  const tab = libTab(top);
+  if (tab) return { group: "Build", key: "library", label: tab[2], hash: "#/library", tab: tab[0] };
   for (const [group, items] of NAV) for (const [key, , label, hash] of items) if (hash === top) return { group, key, label, hash };
   return null;
+}
+
+/** The tab strip under the top bar: shown on the five Library pages only. */
+function renderSubnav(entry) {
+  const el = document.getElementById("subnav");
+  if (!el) return;
+  const on = !!entry?.tab && !document.body.dataset.locked;
+  el.hidden = !on;
+  if (!on) { el.innerHTML = ""; libDrawn = ""; return; }
+  pref.set("library.tab", entry.tab);
+  const nav = document.getElementById("nav-library");
+  if (nav) nav.href = libraryHash();
+  // Rebuilt only when the tab or a count changed, so a focused tab keeps focus.
+  const drawn = `${entry.tab}|${JSON.stringify(libCounts)}`;
+  if (drawn === libDrawn) return;
+  libDrawn = drawn;
+  el.innerHTML = v(html`${LIBRARY.map(([key, , label, hash]) => {
+    const n = libCounts ? libCounts[key] : null;
+    return html`<a class="sub${key === entry.tab ? " on" : ""}" id="lib-${key}" href="${hash}"${raw(key === entry.tab ? ' aria-current="page"' : "")}>${label}${n != null ? html`<span class="n">${n}</span>` : ""}</a>`;
+  })}`);
 }
 
 /** Follow the route: active nav item, default crumbs and title, clear page chips. */
@@ -83,7 +129,10 @@ export function syncShell() {
     a.classList.toggle("on", on);
     if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   });
-  setCrumbs(entry ? [entry.group, entry.label] : ["Not found"]);
+  setCrumbs(entry ? (entry.tab ? libCrumbs(entry.tab) : [entry.group, entry.label]) : ["Not found"]);
+  const libNav = document.getElementById("nav-library");
+  if (libNav) libNav.href = libraryHash();
+  renderSubnav(entry);
   setContext("");
 }
 
@@ -109,6 +158,10 @@ export function setContext(markup) {
 export async function refreshBadges() {
   let o;
   try { o = await api("/overview"); } catch { return; }
+  if (o.library && JSON.stringify(o.library) !== JSON.stringify(libCounts)) {
+    libCounts = o.library;
+    renderSubnav(entryFor((location.hash || "#/overview").split("?")[0]));
+  }
   for (const [, items] of NAV) {
     for (const [key, , , , field] of items) {
       const el = document.querySelector(`#nav-${key} .n`);
@@ -173,7 +226,10 @@ export async function installShell() {
     c.title = ok ? "Live updates connected" : "Reconnecting to Hangar…";
   });
   configurePalette({
-    pages: NAV.flatMap(([group, items]) => items.map(([, icon, label, hash]) => ({ group: "Pages", icon, title: label, meta: group, go: hash }))),
+    pages: [
+      ...NAV.flatMap(([group, items]) => items.map(([, icon, label, hash]) => ({ group: "Pages", icon, title: label, meta: group, go: hash }))),
+      ...LIBRARY.map(([, icon, label, hash]) => ({ group: "Pages", icon, title: label, meta: "Library", go: hash })),
+    ],
     actions: [
       { group: "Actions", icon: "plus", title: "Capture an action item", meta: "c", run: () => capture() },
       { group: "Actions", icon: "pause", title: "Pause every trigger", run: async () => { await post("/pause", { paused: true }); refreshBadges(); toast("Paused", "warn"); } },

@@ -227,6 +227,23 @@ async fn why_an_automation_does_or_does_not_run() {
 }
 
 #[tokio::test]
+async fn the_library_tabs_count_what_each_page_lists() {
+    let a = app();
+    let o = a.get("/api/overview").await;
+    for (tab, route) in [
+        ("skills", "/api/skills"),
+        ("knowledge", "/api/knowledge"),
+        ("guidelines", "/api/guidelines"),
+        ("actions", "/api/actions"),
+        ("connectors", "/api/connectors"),
+    ] {
+        let listed = a.get(route).await.as_array().map_or(0, Vec::len) as u64;
+        assert_eq!(o["library"][tab].as_u64(), Some(listed), "{tab}: {o}");
+    }
+    assert_eq!(o["library"]["guidelines"], 2, "the home's and the automation's own");
+}
+
+#[tokio::test]
 async fn items_are_created_filtered_edited_in_bulk_and_deleted() {
     let a = app();
     let (s, first) = a.send("POST", "/api/items", Some(json!({ "title": "Book travel", "priority": "optional", "tags": ["Trip"] }))).await;

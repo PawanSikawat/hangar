@@ -28,6 +28,11 @@ All colours, sizes, spaces and radii are custom properties in `styles.css`. Dark
 - **Split** for anything you browse: a list (tabs, stats, search, rows, key hints) beside a detail (header with actions, title and facts, cards).
 - **Canvas** for overviews, reports and settings.
 
+**Navigation** (#30): the sidebar has Work (Overview, Inbox, Action items, Runs), Build (Automations, Library), Govern (Health, Audit log, Alerts) and App (AI tools, Settings).
+- **Library** is Skills, Knowledge, Guidelines, Actions and Connectors, each its own page at its own route (`#/skills`, …).
+- **A tab strip under the top bar** (`#subnav`, from `shell.js` `LIBRARY`) switches between them, with counts from `Overview.library`.
+- **The sidebar's Library** reopens the last tab used (`#/library` redirects to it), and the crumbs read "Build / Library / <tab>".
+
 Without a session (a browser not opened with `hangar open`, a used link, or after Sign out everywhere) every page shows one card instead: "Open Hangar from your terminal", with `hangar open` to copy. The sidebar says "signed out".
 
 At 1100 px and below, the sidebar becomes icons and a split page shows one pane at a time.

@@ -36,6 +36,30 @@ pub struct Overview {
     pub automations_unhealthy: usize,
     pub problems: usize,
     pub paused_all: bool,
+    /// What the Library's tabs count (#30), as each page lists it.
+    pub library: LibraryCounts,
+}
+
+/// The Library's tabs (#30): skills and guidelines include automations' own.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct LibraryCounts {
+    pub skills: usize,
+    pub knowledge: usize,
+    pub guidelines: usize,
+    pub actions: usize,
+    pub connectors: usize,
+}
+
+impl LibraryCounts {
+    pub fn of(reg: &hangar_core::Registry) -> Self {
+        LibraryCounts {
+            skills: reg.skills.len() + reg.automations.values().map(|a| a.local_skills.len()).sum::<usize>(),
+            knowledge: reg.knowledge.len(),
+            guidelines: reg.guidelines.len() + reg.automations.values().map(|a| a.local_guidelines.len()).sum::<usize>(),
+            actions: reg.actions.len(),
+            connectors: reg.connectors.len(),
+        }
+    }
 }
 
 /// The most drafts the Inbox lists, and so counts (#28).
@@ -105,6 +129,7 @@ impl Engine {
             automations_unhealthy: unhealthy,
             problems: reg.problems.len(),
             paused_all: store.paused_all().await?,
+            library: LibraryCounts::of(&reg),
         })
     }
 }
