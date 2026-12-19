@@ -249,6 +249,14 @@ await step("items-done", async () => {
 await step("items-filtered", async () => { await go("#/items?tab=open&priority=recommended&tag=lumen"); await shoot("items-filtered"); });
 await step("items-no-match", async () => { await go("#/items?q=kubernetes"); await shoot("items-no-match"); });
 await step("items-claude", async () => { await go("#/items?tab=claude"); await shoot("items-claude"); });
+// #40 WEB-F02: the copied command single-quotes the agent's prompt, so a
+// shell passes it as written (its own ' included) and expands nothing.
+await step("items-claude-command", async () => {
+  await go(`#/items/${await itemId(/^Open a follow-up PR adding the missing NOTICE entry/)}`);
+  await b.until("document.querySelector('[data-copy^=\"claude \"]')");
+  const cmd = await b.eval("document.querySelector('[data-copy^=\"claude \"]').dataset.copy");
+  await expect(async () => cmd === "claude 'In ~/lumen, add the missing NOTICE entry for jsonpath-ng and open a PR against main titled '\\''Add jsonpath-ng to NOTICE'\\''.'", `one quoted argument: ${cmd}`);
+});
 await step("items-waiting", async () => { await go("#/items?tab=waiting"); await shoot("items-waiting"); });
 await step("items-resolved", async () => { await go("#/items?tab=resolved"); await shoot("items-resolved"); });
 

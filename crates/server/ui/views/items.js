@@ -14,6 +14,16 @@ import { setCrumbs, capture } from "../shell.js";
 import { fmtDue } from "../utils.js";
 import { md } from "../md.js";
 
+/** One POSIX shell argument that the shell passes as written: single-quoted,
+ *  so `$(…)`, backticks and `$VAR` in agent-written text never run when the
+ *  owner pastes it (#40 WEB-F02); control characters (but newlines and tabs)
+ *  dropped, and a leading `-` kept from reading as an option. */
+export function shellArg(text) {
+  const clean = String(text).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "");
+  const safe = clean.startsWith("-") ? ` ${clean}` : clean;
+  return `'${safe.replaceAll("'", "'\\''")}'`;
+}
+
 const TABS = [
   ["Mine", "mine", { owner: "me", status: "open,in_progress,blocked" }],
   ["Claude", "claude", { owner: "claude", status: "open,in_progress,blocked" }],
@@ -185,7 +195,7 @@ export async function renderItems(host, params) {
     const triageNote = triage.state === "pending" ? html`<span class="muted">Claude is triaging…</span>`
       : triage.state === "done" ? html`<span class="muted">Triaged by Claude${triage.confidence != null ? ` (${Math.round(triage.confidence * 100)}% sure)` : ""}${triage.rules ? ` with your rules (${triage.rules})` : ""}: ${triage.rationale || ""}${changedByYou(it) ? html` <span class="info">You changed what it set (see ${lnk("Settings → Triage", "#/settings")}).</span>` : ""}</span>`
       : triage.state === "failed" ? html`<span class="bad">Triage failed: ${ticks(triage.error || "")}</span>` : "";
-    const claudeCmd = it.prompt ? `claude ${JSON.stringify(it.prompt)}` : "";
+    const claudeCmd = it.prompt ? `claude ${shellArg(it.prompt)}` : "";
     detail.innerHTML = v(html`
       ${dhead(html`<span class="chipset">${btn("Edit", { icon: "edit", cls: "sm", data: { edit: "1" }, kbd: "e" })}${btn("Triage", { icon: "sparkle", cls: "sm", data: { triage: "1" }, kbd: "t" })}${isReminder(it) ? btn("Too early", { icon: "clock", cls: "sm", data: { early: "1" }, kbd: "w" }) : ""}</span>`,
         html`${it.source_url ? btn("Source", { icon: "ext", cls: "sm", href: it.source_url, kbd: "o" }) : ""}${btn("Drop", { icon: "x", cls: "sm", data: { drop: "1" }, kbd: "x" })}${btn("", { icon: "trash", cls: "sm quiet", data: { delete: "1" }, title: "Delete" })}`,
