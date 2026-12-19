@@ -86,6 +86,10 @@ pub fn settings_json(g: &Grants, workdir: &Path, no_tools: bool) -> Value {
         for (name, _) in crate::confinement::TOOL_CONFIG {
             deny.push(format!("write_file({})", hangar_core::paths::real(dir).join(name).display()));
         }
+        // Its terminal sandbox keeps `.git` read-only, but its file tool wrote
+        // `.git/hooks/post-checkout`, a hook the owner's next checkout runs
+        // (checked 2026-12-19, #38). A run never needs to write in `.git`.
+        deny.push(format!("write_file({})", hangar_core::paths::real(dir).join(".git").display()));
     }
     if no_tools {
         // A call with no tools reads nothing: with no allow rules its shell
@@ -478,7 +482,7 @@ mod tests {
         let deny: Vec<String> = serde_json::from_value(settings_json(&d, w(), false)["permissions"]["deny"].clone()).expect("list");
         assert_eq!(deny[..4], ["read_file(/h/.ssh)", "read_file(/home/runs/*/x)", "mcp(*)", "execute_url(*)"]);
         for dir in ["/runs/r/workspace", "/work"] {
-            for name in [".agents", ".claude", ".codex", ".mcp.json", "_agents"] {
+            for name in [".agents", ".claude", ".codex", ".mcp.json", "_agents", ".git"] {
                 assert!(
                     deny.contains(&format!("write_file({dir}/{name})")),
                     "no run may plant config a later session loads: {name} in {deny:?}"

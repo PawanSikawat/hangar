@@ -57,6 +57,12 @@ pub const TOOL_CONFIG: &[(&str, bool)] = &[
     (".mcp.json", false),
 ];
 
+/// A git folder in any spelling (`.GIT` on macOS is the same one). Its
+/// `config` and `hooks/` run code in the owner's next git command (#38).
+pub fn is_git_dir(component: &str) -> bool {
+    component.eq_ignore_ascii_case(".git")
+}
+
 /// Whether one path component names AI-tool config, in any spelling a
 /// case-insensitive disk treats as the same (`.Claude`, `.AGENTS`, `.agentſ`):
 /// on macOS those are one folder, and an exact deny does not cover them.
@@ -65,43 +71,156 @@ pub fn is_tool_config(component: &str) -> bool {
     TOOL_CONFIG.iter().any(|(name, _)| *name == folded)
 }
 
-/// What a file under AI-tool config looks like: size and modified time.
-pub type Stamp = (u64, Option<std::time::SystemTime>);
+/// What an entry Hangar watches looks like (#37, #38). A file always by its
+/// size and modified time, and by a SHA-256 of its contents when it is a
+/// regular file it can read (at most 8 MiB): a file made unreadable, or a
+/// pipe, still shows any change, and opening one never blocks. A folder is
+/// watched only for being there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stamp {
+    pub file: bool,
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+    pub hash: Option<[u8; 32]>,
+}
+
+const HASH_LIMIT: u64 = 8 << 20;
+
+/// The stamp of what `p` names (following a link), `None` if nothing is there.
+fn file_stamp(p: &Path) -> Option<Stamp> {
+    use sha2::Digest as _;
+    let meta = std::fs::metadata(p).or_else(|_| std::fs::symlink_metadata(p)).ok()?;
+    if meta.is_dir() {
+        return Some(Stamp { file: false, len: 0, modified: None, hash: None });
+    }
+    let hash =
+        (meta.is_file() && meta.len() <= HASH_LIMIT).then(|| std::fs::read(p).ok()).flatten().map(|b| sha2::Sha256::digest(&b).into());
+    Some(Stamp { file: true, len: meta.len(), modified: meta.modified().ok(), hash })
+}
+
+/// Whether a folder is a git folder by its shape (`HEAD`, `objects/`,
+/// `refs/`): a bare repository, or one a run made itself and pointed a
+/// `.git` file at, whatever its name (#38).
+fn looks_like_git_dir(dir: &Path) -> bool {
+    dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+}
+
+/// What in a git folder runs code in the owner's next git command (#38):
+/// its config (and any file it includes), `config.worktree`,
+/// `info/attributes`, every hook but the samples, and the same for each
+/// submodule and worktree inside it. Never its objects.
+fn git_stamps(git: &Path, rel: &Path, found: &mut BTreeMap<PathBuf, Stamp>, seen: &mut usize, limit: usize, depth: u8) -> Option<()> {
+    for f in ["config", "config.worktree", "info/attributes"] {
+        if let Some(s) = file_stamp(&git.join(f)) {
+            found.insert(rel.join(f), s);
+        }
+    }
+    // Files the config pulls in (`[include]`, `[includeIf]`), and theirs.
+    for (shown, target) in includes(&git.join("config"), 0) {
+        found.extend(file_stamp(&target).map(|s| (rel.join(format!("config (includes {shown})")), s)));
+    }
+    if let Ok(hooks) = std::fs::read_dir(git.join("hooks")) {
+        for h in hooks {
+            let h = h.ok()?;
+            *seen += 1;
+            (*seen <= limit).then_some(())?;
+            let name = h.file_name().to_string_lossy().to_string();
+            if name.ends_with(".sample") {
+                continue;
+            }
+            found.extend(file_stamp(&h.path()).map(|st| (rel.join("hooks").join(&name), st)));
+        }
+    }
+    if depth < 8 {
+        for sub in ["modules", "worktrees"] {
+            let Ok(entries) = std::fs::read_dir(git.join(sub)) else { continue };
+            for e in entries {
+                let e = e.ok()?;
+                *seen += 1;
+                (*seen <= limit).then_some(())?;
+                if e.file_type().ok()?.is_dir() {
+                    let n = e.file_name();
+                    git_stamps(&e.path(), &rel.join(sub).join(&n), found, seen, limit, depth + 1)?;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+/// The `path =` values a git config names (any section: more is watched,
+/// never less), with `~/` expanded and comments cut, followed into the files
+/// they name up to three deep.
+fn includes(config: &Path, depth: u8) -> Vec<(String, PathBuf)> {
+    let Ok(text) = std::fs::read_to_string(config) else { return vec![] };
+    let base = config.parent().unwrap_or(Path::new("/"));
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        let Some(v) = l.strip_prefix("path").map(str::trim_start).and_then(|r| r.strip_prefix('=')) else { continue };
+        let v = v.split([';', '#']).next().unwrap_or_default().trim().trim_matches('"');
+        let target = match v.strip_prefix("~/") {
+            Some(rest) => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest)).unwrap_or_else(|| PathBuf::from(v)),
+            None if Path::new(v).is_absolute() => PathBuf::from(v),
+            None => base.join(v),
+        };
+        out.extend((depth < 3).then(|| includes(&target, depth + 1)).into_iter().flatten());
+        out.push((v.to_string(), target));
+    }
+    out
+}
+
+/// The git folder that holds `dir`, when a write grant points inside one
+/// (`repo/.git/hooks`): it is watched whole (#38).
+fn enclosing_git_dir(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|a| a.file_name().is_some_and(|n| is_git_dir(&n.to_string_lossy())) || looks_like_git_dir(a))
+        .map(Path::to_path_buf)
+}
 
 /// The AI-tool config under `dir`: each config entry and every file inside
-/// one, by relative path, with its size and modified time, so a hook added
-/// to an existing `.agents/` or an edited `.mcp.json` shows as a change.
-/// Never follows a symlink, does not look inside `.git`. `None` when it could
-/// not look everywhere: more than `limit` entries, or a folder it could not
-/// read (a missing `dir` is empty). Hangar compares it before and after a run,
-/// whatever the tool enforced (#37): Antigravity's denies match exact paths.
+/// one, by relative path, with a stamp of its contents, so a hook added to
+/// an existing `.agents/` or an edited `.mcp.json` shows as a change; and in
+/// each git folder (by name or by shape, a `.git` file's pointer too) what
+/// runs code in the owner's next git command (#38). Never follows a symlink
+/// while walking. `None` when it could not look everywhere: more than
+/// `limit` entries, or a folder it could not read (a missing `dir` is
+/// empty). Hangar compares it before and after a run, whatever the tool
+/// enforced (#37): Antigravity's denies match exact paths.
 pub fn tool_config_under(dir: &Path, limit: usize) -> Option<BTreeMap<PathBuf, Stamp>> {
     let mut found = BTreeMap::new();
     let mut seen = 0usize;
+    if !dir.exists() {
+        return Some(found);
+    }
+    if let Some(git) = enclosing_git_dir(dir) {
+        // Named from the granted folder: `..` where the git folder is above it.
+        let rel: PathBuf = dir.strip_prefix(&git).map(|r| r.components().map(|_| "..").collect()).unwrap_or_default();
+        git_stamps(&git, &rel, &mut found, &mut seen, limit, 0)?;
+        return Some(found);
+    }
     // (relative folder, inside config)
     let mut stack = vec![(PathBuf::new(), false)];
     while let Some((rel, inside)) = stack.pop() {
-        let entries = match std::fs::read_dir(dir.join(&rel)) {
-            Ok(e) => e,
-            Err(_) if rel.as_os_str().is_empty() && !dir.exists() => return Some(found),
-            Err(_) => return None,
-        };
+        let entries = std::fs::read_dir(dir.join(&rel)).ok()?;
         for e in entries {
             let e = e.ok()?;
             seen += 1;
-            if seen > limit {
-                return None;
-            }
+            (seen <= limit).then_some(())?;
             let name = e.file_name().to_string_lossy().to_string();
             let path = rel.join(&name);
             let meta = std::fs::symlink_metadata(e.path()).ok()?;
             let config = inside || is_tool_config(&name);
             if config {
-                // A folder only by its presence: its size moves with what it holds.
-                found.insert(path.clone(), if meta.is_dir() { (0, None) } else { (meta.len(), meta.modified().ok()) });
+                found.extend(file_stamp(&e.path()).map(|st| (path.clone(), st)));
             }
-            if meta.is_dir() && name != ".git" {
+            if meta.is_dir() && (is_git_dir(&name) || looks_like_git_dir(&e.path())) {
+                git_stamps(&e.path(), &path, &mut found, &mut seen, limit, 0)?;
+            } else if meta.is_dir() {
                 stack.push((path, config));
+            } else if meta.is_file() && is_git_dir(&name) {
+                // A `.git` file: its `gitdir:` pointer (a submodule or worktree).
+                found.extend(file_stamp(&e.path()).map(|st| (path, st)));
             }
         }
     }
@@ -462,8 +581,11 @@ mod denial_tests {
         let found = tool_config_under(r, 100).expect("within the limit");
         let keys: BTreeSet<PathBuf> = found.keys().cloned().collect();
         let want: BTreeSet<PathBuf> =
-            [".mcp.json", "sub/deep/.Claude", "sub/deep/.Claude/settings.json", "elsewhere/.codex"].iter().map(PathBuf::from).collect();
-        assert_eq!(keys, want, "inside config too; a link is not followed, .git is not searched");
+            [".mcp.json", "sub/deep/.Claude", "sub/deep/.Claude/settings.json", "elsewhere/.codex", ".git/hooks/.agents"]
+                .iter()
+                .map(PathBuf::from)
+                .collect();
+        assert_eq!(keys, want, "inside config too, and a repository's hooks; a link is not followed");
         std::fs::write(r.join(".mcp.json"), "{\"mcpServers\":{}}").expect("w");
         assert_ne!(tool_config_under(r, 100).expect("ok").get(Path::new(".mcp.json")), found.get(Path::new(".mcp.json")), "an edit shows");
         std::fs::create_dir_all(r.join("locked")).expect("mkdir");
@@ -471,5 +593,44 @@ mod denial_tests {
         assert_eq!(tool_config_under(r, 100), None, "a folder it cannot read is not assumed clean");
         std::fs::set_permissions(r.join("locked"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
         assert_eq!(tool_config_under(r, 3), None, "too many entries: not checked, never assumed clean");
+        // A repository's config and hooks, in any spelling, never its objects (#38).
+        std::fs::create_dir_all(r.join("repo/.GIT/hooks")).expect("mkdir");
+        std::fs::create_dir_all(r.join("repo/.GIT/objects")).expect("mkdir");
+        std::fs::write(r.join("repo/.GIT/config"), "[core]").expect("w");
+        std::fs::write(r.join("repo/.GIT/hooks/post-checkout"), "x").expect("w");
+        std::fs::write(r.join("repo/.GIT/objects/ab"), "x").expect("w");
+        let keys: BTreeSet<PathBuf> = tool_config_under(r, 100).expect("ok").into_keys().filter(|k| k.starts_with("repo")).collect();
+        // A grant inside a git folder watches the git folder (#38, review).
+        std::fs::write(r.join("repo/.GIT/HEAD"), "ref: refs/heads/main").expect("w");
+        let inside: BTreeSet<PathBuf> = tool_config_under(&r.join("repo/.GIT/hooks"), 100).expect("ok").into_keys().collect();
+        assert_eq!(inside, ["../config", "../hooks/post-checkout"].iter().map(PathBuf::from).collect());
+        assert_eq!(keys, ["repo/.GIT/config", "repo/.GIT/hooks/post-checkout"].iter().map(PathBuf::from).collect());
+    }
+
+    #[test]
+    fn a_git_folder_past_the_limit_is_not_checked() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let g = d.path().join(".git");
+        for sub in ["hooks", "objects", "refs", "modules/a/hooks", "modules/b/hooks"] {
+            std::fs::create_dir_all(g.join(sub)).expect("mkdir");
+        }
+        std::fs::write(g.join("modules/README"), "not a module").expect("a file there is skipped");
+        for h in ["pre-commit", "post-checkout", "pre-push"] {
+            std::fs::write(g.join("hooks").join(h), "x").expect("w");
+        }
+        assert!(tool_config_under(d.path(), 100).is_some());
+        assert_eq!(tool_config_under(d.path(), 3), None, "its hooks count towards the limit");
+        assert_eq!(tool_config_under(d.path(), 5), None, "so do its submodules");
+        std::fs::write(g.join("HEAD"), "ref: refs/heads/main").expect("w");
+        assert_eq!(tool_config_under(&g, 2), None, "a git folder granted whole too");
+    }
+
+    #[test]
+    fn includes_follow_home_relative_and_nested_paths() {
+        let d = tempfile::tempdir().expect("tempdir");
+        std::fs::write(d.path().join("config"), "[include]\n\tpath = ~/shared.cfg # mine\n\tpath = \"/etc/x.cfg\"\n").expect("w");
+        let got: Vec<(String, PathBuf)> = includes(&d.path().join("config"), 0);
+        let home = std::env::var_os("HOME").map(PathBuf::from).expect("HOME");
+        assert_eq!(got, [("~/shared.cfg".to_string(), home.join("shared.cfg")), ("/etc/x.cfg".to_string(), PathBuf::from("/etc/x.cfg"))]);
     }
 }

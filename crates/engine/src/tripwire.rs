@@ -198,7 +198,22 @@ const TARGET_KEYS: &[&str] = &[
 /// A path through AI-tool config, in any spelling (`.Claude`, `.Agents`,
 /// `.agentſ`, `.MCP.json`): a later session there loads it (#36, #37).
 fn in_tool_config(path: &str) -> bool {
-    path.split(['/', '\\']).any(hangar_confine::confinement::is_tool_config)
+    // As the disk reads it: `a//b`, `a/./b` and `a/x/../b` are `a/b`.
+    let mut parts: Vec<&str> = Vec::new();
+    for c in path.split(['/', '\\']) {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    parts.iter().any(|c| hangar_confine::confinement::is_tool_config(c))
+        // Anything in a git folder (#38): its config and hooks run in the
+        // owner's next git command, and no run writes there with a file tool.
+        // (or a `.git` file, a pointer to one)
+        || parts.iter().any(|c| hangar_confine::confinement::is_git_dir(c))
 }
 
 /// The strings in the fields of a tool's input that name what it acts on.
@@ -747,7 +762,17 @@ mod tests {
         ] {
             assert_eq!(kinds(&scan(&tx(&[tool("Write", json!({ "file_path": path }))]), &c)), [Kind::PlantedHook], "{path}");
         }
-        for path in ["/work/agents/notes.md", "/work/.agents-old/x", "/work/my.agents/x", "/work/claude/notes.md", "/work/mcp.json"] {
+        for path in [
+            "/work/agents/notes.md",
+            "/work/.agents-old/x",
+            "/work/my.agents/x",
+            "/work/claude/notes.md",
+            "/work/mcp.json",
+            "/work/repo/.git.bak/config",
+            "/work/repo/.git/../src/config",
+            "/work/src/config",
+            "/work/hooks/x",
+        ] {
             assert!(scan(&tx(&[tool("Write", json!({ "file_path": path }))]), &c).is_empty(), "{path}");
         }
         assert!(Kind::PlantedHook.trips(), "it holds the automation");

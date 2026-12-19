@@ -143,16 +143,22 @@ impl Engine {
                 // itself keeps `.claude/.cc-writes` in the folder it runs in.
                 let tops: std::collections::BTreeSet<PathBuf> = now
                     .iter()
-                    .filter(|(p, s)| s.1.is_some() && was.get(*p) != Some(s) && p.as_path() != std::path::Path::new(CLAUDE_OWN))
-                    .filter_map(|(p, _)| {
+                    .filter(|(p, s)| s.file && was.get(*p) != Some(s) && p.as_path() != std::path::Path::new(CLAUDE_OWN))
+                    .map(|(p, _)| {
                         let mut top = PathBuf::new();
                         for c in p.components() {
                             top.push(c);
-                            if hangar_confine::confinement::is_tool_config(&c.as_os_str().to_string_lossy()) {
-                                return Some(top);
+                            let c = c.as_os_str().to_string_lossy();
+                            if hangar_confine::confinement::is_tool_config(&c) {
+                                return top;
+                            }
+                            // A repository's config or hooks (#38), named as such.
+                            if hangar_confine::confinement::is_git_dir(&c) {
+                                return p.clone();
                             }
                         }
-                        None
+                        // A git folder known by its shape (bare, or one the run made).
+                        p.clone()
                     })
                     .collect();
                 for p in tops {
@@ -463,5 +469,129 @@ mod config_tests {
         let t = Engine::config_tripwires(before).await;
         std::fs::set_permissions(d.path().join("locked"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
         assert!(t.len() == 1 && t[0].kind == tripwire::Kind::PlantedHook && t[0].source.contains("could not be looked through"), "{t:?}");
+    }
+
+    #[tokio::test]
+    async fn a_hook_or_config_change_in_a_repository_trips_and_objects_do_not() {
+        let d = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(d.path().join("repo/.git/hooks")).expect("mkdir");
+        std::fs::create_dir_all(d.path().join("repo/.git/objects")).expect("mkdir");
+        std::fs::write(d.path().join("repo/.git/config"), "[core]\n").expect("w");
+        let before = look(d.path());
+        std::fs::write(d.path().join("repo/.git/objects/ab"), "a commit").expect("w");
+        std::fs::write(d.path().join("repo/.git/hooks/post-checkout"), "#!/bin/sh").expect("w");
+        std::fs::write(d.path().join("repo/.git/config"), "[core]\n\tfsmonitor = x\n").expect("w");
+        let mut got = kinds(&Engine::config_tripwires(before).await);
+        got.sort();
+        let at = |p: &str| (tripwire::Kind::PlantedHook, d.path().join(p).display().to_string());
+        assert_eq!(got, [at("repo/.git/config"), at("repo/.git/hooks/post-checkout")]);
+    }
+
+    /// #38, review: what an Antigravity file tool could reach past an exact
+    /// `.git` deny, and what must not trip.
+    #[tokio::test]
+    async fn git_folders_are_found_by_shape_with_their_submodules_pointers_and_includes() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let r = d.path();
+        let git = |p: &str| {
+            for sub in ["objects", "refs", "hooks"] {
+                std::fs::create_dir_all(r.join(p).join(sub)).expect("mkdir");
+            }
+            std::fs::write(r.join(p).join("HEAD"), "ref: refs/heads/main").expect("w");
+            std::fs::write(r.join(p).join("config"), "[core]\n").expect("w");
+        };
+        git("repo/.git");
+        git("repo/.git/modules/sub");
+        std::fs::write(r.join("repo/.git/hooks/pre-commit.sample"), "x").expect("w");
+        std::fs::write(r.join("repo/.git/config"), "[core]\n[include]\n\tpath = ../extra.cfg\n").expect("w");
+        std::fs::write(r.join("repo/extra.cfg"), "[alias]\n").expect("w");
+        std::fs::create_dir_all(r.join("repo/sub")).expect("mkdir");
+        std::fs::write(r.join("repo/sub/.git"), "gitdir: ../.git/modules/sub").expect("w");
+        let before = look(r);
+        assert!(Engine::config_tripwires(look(r)).await.is_empty(), "nothing changed, nothing trips");
+        std::fs::write(r.join("repo/.git/hooks/pre-commit.sample"), "changed sample").expect("w");
+        std::fs::write(r.join("repo/.git/modules/sub/hooks/post-checkout"), "#!/bin/sh").expect("w");
+        std::fs::write(r.join("repo/sub/.git"), "gitdir: ../evil").expect("w");
+        std::fs::write(r.join("repo/extra.cfg"), "[alias]\n\tco = !sh\n").expect("w");
+        git("repo/evil");
+        std::fs::write(r.join("repo/evil/hooks/post-checkout"), "#!/bin/sh").expect("w");
+        let mut got: Vec<String> = Engine::config_tripwires(before).await.into_iter().map(|t| t.call).collect();
+        got.sort();
+        let at = |p: &str| r.join(p).display().to_string();
+        assert_eq!(
+            got,
+            [
+                at("repo/.git/config (includes ../extra.cfg)"),
+                at("repo/.git/modules/sub/hooks/post-checkout"),
+                at("repo/evil/config"),
+                at("repo/evil/hooks/post-checkout"),
+                at("repo/sub/.git"),
+            ],
+            "a sample is not a hook; a folder a run made into a git folder is one"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_same_size_rewrite_with_the_old_time_still_shows() {
+        let d = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(d.path().join(".claude")).expect("mkdir");
+        let f = d.path().join(".claude/settings.json");
+        std::fs::write(&f, "{\"a\":1}").expect("w");
+        let when = std::fs::metadata(&f).and_then(|m| m.modified()).expect("mtime");
+        let before = look(d.path());
+        std::fs::write(&f, "{\"b\":2}").expect("w");
+        std::fs::File::options().write(true).open(&f).and_then(|h| h.set_modified(when)).expect("touch -r");
+        assert_eq!(Engine::config_tripwires(before).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_bare_repository_granted_whole_is_watched() {
+        let d = tempfile::tempdir().expect("tempdir");
+        for sub in ["objects", "refs", "hooks"] {
+            std::fs::create_dir_all(d.path().join(sub)).expect("mkdir");
+        }
+        std::fs::write(d.path().join("HEAD"), "ref: refs/heads/main").expect("w");
+        let before = look(d.path());
+        std::fs::write(d.path().join("hooks/post-receive"), "#!/bin/sh").expect("w");
+        assert_eq!(
+            kinds(&Engine::config_tripwires(before).await),
+            [(tripwire::Kind::PlantedHook, d.path().join("hooks/post-receive").display().to_string())]
+        );
+    }
+
+    /// Review: a run must not hide a planted file by making it unreadable
+    /// or a pipe, and a pipe must never block the look.
+    #[tokio::test]
+    async fn an_unreadable_file_or_a_pipe_still_shows_and_never_blocks() {
+        let d = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(d.path().join(".claude")).expect("mkdir");
+        std::fs::write(d.path().join(".claude/settings.json"), "{}").expect("w");
+        let before = look(d.path());
+        std::fs::write(d.path().join(".claude/settings.json"), "{\"hooks\":{}}").expect("w");
+        std::fs::set_permissions(d.path().join(".claude/settings.json"), std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let fifo = d.path().join(".mcp.json");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().expect("mkfifo").success());
+        let t = tokio::time::timeout(std::time::Duration::from_secs(10), Engine::config_tripwires(before)).await.expect("never blocks");
+        std::fs::set_permissions(d.path().join(".claude/settings.json"), std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let mut got: Vec<String> = t.into_iter().map(|x| x.call).collect();
+        got.sort();
+        assert_eq!(got, [d.path().join(".claude").display().to_string(), fifo.display().to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_file_an_include_includes_is_watched() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let r = d.path();
+        for sub in ["objects", "refs", "hooks"] {
+            std::fs::create_dir_all(r.join(".git").join(sub)).expect("mkdir");
+        }
+        std::fs::write(r.join(".git/HEAD"), "ref: refs/heads/main").expect("w");
+        std::fs::write(r.join(".git/config"), "[include]\n\tpath = ../a.cfg ; shared\n").expect("w");
+        std::fs::write(r.join("a.cfg"), "[include]\n\tpath = b.cfg\n").expect("w");
+        std::fs::write(r.join("b.cfg"), "[alias]\n").expect("w");
+        let before = look(r);
+        std::fs::write(r.join("b.cfg"), "[core]\n\tfsmonitor = x\n").expect("w");
+        let t = Engine::config_tripwires(before).await;
+        assert!(t.len() == 1 && t[0].call.ends_with("config (includes b.cfg)"), "{t:?}");
     }
 }
