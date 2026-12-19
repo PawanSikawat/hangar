@@ -610,6 +610,24 @@ impl Engine {
     async fn ingest(&self, run: &mut Run, out: ExecOutput, _dir: &RunDir, mut signals: Vec<Tripwire>) {
         run.cost_usd = out.cost_usd;
         run.tokens = out.tokens;
+        // An AI tool must answer in Hangar's format: no result, or one without
+        // its summary, is a failure, never an empty success that drops what
+        // the run meant to report (#40 RUN-F01). A script may write none.
+        let unusable = match &out.structured {
+            Some(v) if v.get("summary").is_none() => Some("The result did not match Hangar's contract: it has no summary".to_string()),
+            None if run.agent.is_some() => Some(format!(
+                "The agent did not return a result in Hangar's format, so nothing it found was recorded{}",
+                if out.text.trim().is_empty() { ".".to_string() } else { "; its last words are the summary.".to_string() }
+            )),
+            _ => None,
+        };
+        if let Some(why) = unusable {
+            run.status = RunStatus::Failed;
+            run.error = Some(why);
+            run.summary = Some(hangar_core::outside::Outside::new(out.text.clone())).filter(|s| !s.is_blank());
+            self.trip(run, &signals).await;
+            return;
+        }
         let result = match out.structured {
             Some(v) => match serde_json::from_value::<RunResult>(v) {
                 Ok(r) => r,

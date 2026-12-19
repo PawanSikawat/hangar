@@ -173,6 +173,26 @@ async fn failing_preflight_blocks_the_run_with_fix_items() {
     assert_eq!(items[0].how.as_deref(), Some("brew install definitely-not-installed-xyz"));
 }
 
+/// #40 RUN-F01: an AI tool that answers without Hangar's result format (plain
+/// text, or an object with no summary) fails the run loudly; it is never an
+/// empty success that drops what the run meant to report.
+#[tokio::test]
+async fn an_agent_answer_without_a_result_fails_the_run() {
+    let h = harness(|_| {});
+    h.exec.push(Ok(ExecOutput { structured: None, text: "I checked the RC and everything looks fine, +1".into(), ..Default::default() }));
+    let run = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    assert_eq!((run.status, run.closure), (RunStatus::Failed, Closure::Open));
+    assert!(run.error.as_deref().is_some_and(|e| e.contains("did not return a result in Hangar's format")), "{:?}", run.error);
+    assert!(run.summary.is_some(), "its last words are kept as the summary");
+    let items = h.engine.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("items");
+    assert!(items.iter().any(|i| i.title.starts_with("Investigate failed run")), "a required item, as for any failed run");
+
+    h.exec.push_json(json!({ "foo": 1 }));
+    let empty = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("2"))).await.expect("starts").id).await;
+    assert_eq!(empty.status, RunStatus::Failed);
+    assert!(empty.error.as_deref().is_some_and(|e| e.contains("no summary")), "{:?}", empty.error);
+}
+
 #[tokio::test]
 async fn a_failed_run_stays_open_until_a_retry_succeeds() {
     let h = harness(|_| {});
