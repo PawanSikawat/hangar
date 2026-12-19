@@ -1,6 +1,6 @@
 import {
   view, layout, top, html, raw, v, row, dhead, head, card, btn, input, empty, alert, skelRows, skelDetail, tbl, pill, tag, lnk, meta, chip,
-  checkRing, checkPill, runPill, closurePill, field, keys, fold, dialog, dialogActions, toasts, select, code, grid, kv, diff, check,
+  checkRing, checkPill, runPill, closurePill, field, keys, fold, dialog, dialogActions, toasts, select, code, grid, kv, diff, check, ic,
 } from "../mock.js";
 import { AUTOMATIONS } from "../data.js";
 import { tagBar, tagLine, withTags } from "../tags.js";
@@ -534,12 +534,30 @@ function grantsCard(mode = "suggest") {
     note: "Counted: its succeeded runs in the last 30 days that had the grant, at least 10 on 5 days, one with real output; never evals, re-runs, runs that tripped or were flagged, or runs on flagged cases. Runs started by events count. A grant its steps, runbook or skills name is never suggested: that is a path its runs have not taken yet." });
 }
 
+// #29: one line under the title: the first reason it does not run on its
+// own, or when it runs next; the last run beside it; "and N more" for the rest.
+const WHY = {
+  next: { tone: "ok", icon: "clock", line: html`Next run: <b>today 14:00</b> <span class="muted">(every hour)</span>`, last: "Last run 18m ago: succeeded", action: "" },
+  held: { tone: "bad", icon: "shield", line: html`<b>It is held:</b> a run showed signs of prompt injection.`, last: "", action: lnk("Open the run", "#"), more: ["You paused it."] },
+  paused: { tone: "warn", icon: "pause", line: html`<b>You paused it.</b> Its schedule does not fire.`, last: "Last run 2d ago: succeeded", action: btn("Resume", { cls: "sm", icon: "play" }) },
+  blocked: { tone: "bad", icon: "alert", line: html`Next run: <b>today 14:00</b>, <b>but it will be blocked</b> before it starts: Program jq <span class="muted">(as of the last check)</span>.`, last: "Last run 40m ago: blocked", action: btn("Check again", { cls: "sm", icon: "refresh" }) },
+  budget: { tone: "bad", icon: "alert", line: html`<b>This automation's budget is reached</b> ($30.00 of $30.00 this month): it does not fire, and Run is refused, until 1 Jan.`, last: "Last run 1d ago: succeeded", action: lnk("Its budget", "#") },
+  ignored: { tone: "ok", icon: "feed", line: html`It checks its source every 5 minutes; checked 2m ago. <span class="muted">The last event was ignored: it matched no rule.</span>`, last: "Last run 2d ago: succeeded", action: "" },
+};
+
+function whyLine(kind = "next", open = false) {
+  const w = WHY[kind];
+  const more = w.more || [];
+  return html`<div class="why-line${w.tone ? ` why-${w.tone}` : ""}">${ic(w.icon)}<span>${w.line}${w.last ? html` <span class="muted">· ${lnk(w.last, "#")}</span>` : ""}${more.length ? html` <a href="#" class="muted">and ${more.length} more</a>` : ""}</span>${w.action ? html`<span class="why-act">${w.action}</span>` : ""}</div>${open && more.length ? html`<ul class="why-more">${more.map((m) => html`<li>${m}</li>`)}</ul>` : ""}`;
+}
+
 function ciDetail(opts = {}) {
   const a = AUTOMATIONS.find((x) => x.id === "ci-watch");
   const cron = opts.tune === "applied" ? "cron 0 * * * *, missed ticks: latest" : a.detail;
   return html`
     ${dhead(html`${checkPill("pass")}${tag("schedule")}`, html`${btn("Check health", { icon: "pulse", kbd: "h" })}${btn("Pause", { icon: "pause" })}${btn("Run", { kind: "primary", icon: "play", kbd: "r" })}`, { href: "#", label: "Automations" })}
     ${head(a.name, [cron, `next ${opts.tune === "applied" ? "in 42m" : a.next}`, "Claude Code · haiku · low effort", html`<span class="mono">~/Hangar/automations/ci-watch</span>`], "Watches the main branch's CI and tells me when a new failure appears, with the failing job and the first commit that broke it.")}
+    ${whyLine(opts.why || "next", opts.whyOpen)}
     ${tagLine(a.tags)}
     <div class="two"><div class="stack">
       ${card({ icon: "logs", title: "Steps", tag: 2, body: html`<div class="steplist"><div class="st-i"><b>Read main's latest CI runs</b></div><div class="st-i"><b>Report new failures</b><p>A finding per failing job that passed on the run before.</p></div></div>` })}
@@ -565,6 +583,12 @@ function page(sel, opts = {}) {
 view("automations", {
   label: "Automations", icon: "bot", summary: "Each automation with everything it links: skills, knowledge, guidelines, connectors, permissions, health, runs.",
   states: {
+    "why-next": { label: "Why: when it runs next (#29)", sel: true, covers: ["GET /automations/:id/why", "next_fire in local time", "the last run"], render: () => page("ci-watch") },
+    "why-held": { label: "Why: held, and 1 more reason (#29)", sel: true, covers: ["first reason in the tick's order", "and N more"], render: () => page("ci-watch", { why: "held", whyOpen: true }) },
+    "why-paused": { label: "Why: you paused it, with Resume (#29)", sel: true, covers: ["the owner's pause"], render: () => page("ci-watch", { why: "paused" }) },
+    "why-blocked": { label: "Why: it fires, but failing checks will block it (#29)", sel: true, covers: ["not quiet: the run is made, then blocked", "labels, as of the last check", "Check again"], render: () => page("ci-watch", { why: "blocked" }) },
+    "why-budget": { label: "Why: its budget is reached; Run is refused too (#29)", sel: true, covers: ["over_budget: which cap", "manual or not"], render: () => page("ci-watch", { why: "budget" }) },
+    "why-ignored": { label: "Why: an event source, the last event ignored (#29)", sel: true, covers: ["the newest event record", "matched no rule"], render: () => page("ci-watch", { why: "ignored" }) },
     list: { label: "List, nothing selected", covers: ["GET /automations", "health rings", "tag strip"], render: () => page("", { kb: "pr-review" }) },
     "tag-filter": { label: "Filtered by #lumen", covers: ["?tag=lumen", "selected tag is violet", "Clear"], render: () => page("", { tags: ["lumen"] }) },
     "tag-filter-two": { label: "Filtered by two tags (both must match)", sel: true, covers: ["?tag=lumen&tag=review", "selection kept"], render: () => page("pr-review", { tags: ["lumen", "review"] }) },
