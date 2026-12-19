@@ -213,6 +213,20 @@ async fn the_inbox_count_is_what_the_inbox_lists() {
 }
 
 #[tokio::test]
+async fn why_an_automation_does_or_does_not_run() {
+    let a = app();
+    let w = a.get("/api/automations/vote/why").await;
+    assert_eq!(
+        (w["quiet"].as_bool(), w["tone"].as_str(), w["line"].as_str()),
+        (Some(false), Some("plain"), Some("It runs only when you press Run."))
+    );
+    assert_eq!(w["more"], json!([]));
+    let w = a.get("/api/automations/broken/why").await;
+    assert_eq!(w["line"], "It does not run: its definition does not load.");
+    assert_eq!(a.send("GET", "/api/automations/nope/why", None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn items_are_created_filtered_edited_in_bulk_and_deleted() {
     let a = app();
     let (s, first) = a.send("POST", "/api/items", Some(json!({ "title": "Book travel", "priority": "optional", "tags": ["Trip"] }))).await;

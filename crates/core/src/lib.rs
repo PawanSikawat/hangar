@@ -54,6 +54,7 @@ pub mod tag_edit;
 pub mod triage;
 pub mod trial;
 pub mod tune;
+pub mod why;
 pub mod yaml;
 pub mod yaml_fix;
 

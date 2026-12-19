@@ -114,6 +114,19 @@ Sets live in `eval_sets`, where a unique index allows one `running` set per auto
 
 Fix… (#14 slice 16, `engine/src/fix.rs`) repairs a definition that does not load. Hangar's own fixes are pure (`core::yaml_fix`). A model's fix sees only a window of lines (`core::deffix::window`) and answers replacements that Hangar splices in. `core::deffix::syntax_problem` re-checks a text as its file's real type. `apply_fix` writes under the edits lock and puts the old text back unless the clicked problem is gone and nothing that loaded before stops loading.
 
+## Why it does (not) run (#29)
+
+`hangar_core::why::explain` turns facts into one line, in the order `tick` and `start_run` apply them:
+- does not load;
+- everything paused;
+- the disk;
+- `enabled: false`;
+- held;
+- paused;
+- a budget.
+
+Two questions stay apart: what stops it firing on its own (`enabled`, pauses) and what also refuses Run (a hold, a budget, the disk). Failing health checks stop neither: the run is made, then blocked, so the line names the next tick and says so. `Engine::why` gathers the facts from reads Hangar already makes, and runs no check.
+
 ## One Inbox (#28)
 
 `Engine::needs` (`needs.rs`) lists what waits on the owner besides drafts and suggestions. It is built from what Hangar already records, cheaply enough for every live event:

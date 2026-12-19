@@ -1090,6 +1090,10 @@ Every automation, skill, guideline and knowledge pack has a `description` that s
 
 Automations, skills, guidelines and knowledge packs take `tags`, a list of words made of letters, digits, `-`, `_`, `.` or `/` (Hangar lowercases them and drops a leading `#`). Every Build page can be filtered by tag, and "Go to…" finds `#tag`. Tags can be edited in the app: it rewrites only the `tags:` line of the file (adding front matter to a Markdown file that has none), and the rest of the file, including its comments, stays as it was.
 
+## Why it does (not) run
+
+Every automation's page says in one line why it does not run now (paused, held, a budget reached, the disk, its definition), or when it runs next and whether that run will be blocked by a failing health check, and what happened to its last run and, for an event source, its last event. Pausing and `enabled: false` stop it firing on its own; Run still works. A hold, a budget reached or a full disk refuse Run too.
+
 ## Alerts
 
 Everything Hangar tells you is one **alert**, of a fixed kind: `approval`, `run_failed`, `run_blocked`, `held`, `budget`, `disk`, `source`, `delivery`, `deadline`, `limits`, `evals`, `knowledge`, `learning` or `system`. The **Alerts** page (Govern) keeps them for 90 days and sends them on.

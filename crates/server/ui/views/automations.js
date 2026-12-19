@@ -13,6 +13,7 @@ import { loadOffers, offersBlock, wireOffers } from "../skipoffer.js";
 import { showHistory } from "../history.js";
 import { showScope } from "../scope.js";
 import { showLimits } from "../limits.js";
+import { showWhy } from "../why.js";
 import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isGrant, isLimit } from "../suggest.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, setQuery } from "../page.js";
 import { put } from "../api.js";
@@ -538,6 +539,7 @@ export async function renderAutomations(host, params) {
         html`${btn("Check health", { icon: "pulse", data: { health: "1" }, kbd: "h" })}${a.trigger.kind === "event" ? btn("Poll now", { icon: "refresh", data: { poll: "1" } }) : ""}${a.trigger.kind !== "manual" ? btn(a.state.paused ? "Resume" : "Pause", { icon: a.state.paused ? "play" : "pause", data: { pause: "1" } }) : ""}${a.agent ? btn("Run with…", { icon: "sparkle", data: { runwith: "1" } }) : ""}${btn("Run", { kind: "primary", icon: "play", data: { run: "1" }, kbd: "r" })}`,
         { href: hashFor("#/automations", p.query), label: "Automations" })}
       ${head(a.name, facts, a.description)}
+      <div class="why-host"></div>
       <div class="descline-host"></div>
       <div class="tagline-host"></div>
       ${report && report.status === "fail" ? alert("Runs are blocked until the failing checks pass.", failingChecks(report.checks), "bad", btn("Check again", { icon: "refresh", cls: "sm", data: { health: "1" } })) : ""}
@@ -611,6 +613,7 @@ export async function renderAutomations(host, params) {
         spendFact.textContent = cap != null ? `${amount} of $${cap.toFixed(2)} this month` : `${amount} this month`;
       }).catch(() => {});
     }
+    showWhy(detail.querySelector(".why-host"), a.id, () => showDetail());
     showScope(detail.querySelector("#scope-slot"), a, () => showDetail());
     showLimits(detail.querySelector("#limits-slot"), a, () => showDetail());
     showHistory(detail.querySelector("#history-slot"), `/automations/${a.id}/history`);

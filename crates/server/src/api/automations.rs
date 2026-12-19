@@ -117,6 +117,11 @@ pub async fn grant(State(e): State<Engine>, Path(id): Path<String>, Json(b): Jso
     Ok(Json(json!({ "diff": diff, "file": file, "applied": !b.dry_run })))
 }
 
+/// Why it does (not) run now, and when it runs next (#29).
+pub async fn why(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::why::WhyView> {
+    Ok(Json(e.why(&id).await?))
+}
+
 /// Its soft limits with their hard ones and recent runs (#25).
 pub async fn limits(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Vec<hangar_engine::limits::LimitState>> {
     Ok(Json(e.limit_states(&id).await?))

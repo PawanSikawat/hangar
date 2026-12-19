@@ -606,6 +606,25 @@ await step("automations-tool-change-blocked", async () => {
   // The refused change is the point of this step.
   b.problems.splice(0, b.problems.length, ...b.problems.filter((x) => !/\/agent\b/.test(x)));
 });
+// Why it does (not) run (#29): one line under the title.
+await step("automations-why-next", async () => {
+  await go("#/automations/ci-watch");
+  await expect(() => b.eval("document.getElementById('why-line')?.textContent.includes('Next run:') && document.getElementById('why-line').textContent.includes('every 30 minutes')"), "when it runs next");
+  await shoot("automations-why-next");
+});
+await step("automations-why-paused", async () => {
+  await api("POST", "/automations/ci-watch/pause", { paused: true });
+  await go("#/automations/ci-watch");
+  await expect(() => b.eval("document.getElementById('why-line')?.textContent.includes('You paused it') && !!document.querySelector('[data-whyact=resume]')"), "paused, with Resume");
+  await shoot("automations-why-paused");
+  await b.click("[data-whyact=resume]");
+  await expect(() => b.eval("document.getElementById('why-line')?.textContent.includes('Next run:')"), "resumed from the line");
+});
+await step("automations-why-blocked", async () => {
+  await go("#/automations/pr-digest");
+  await expect(() => b.eval("document.getElementById('why-line')?.textContent.includes('but it will be blocked before it starts')"), "it fires, but its run will be blocked");
+  await shoot("automations-why-blocked");
+});
 await step("automations-lifecycle", async () => {
   await go("#/automations/pr-review");
   await expect(() => b.eval("document.body.textContent.includes('a pull-request review thread on dev@')"), "the lifecycle card");

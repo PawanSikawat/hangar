@@ -67,6 +67,7 @@ pub mod triage;
 pub mod triggers;
 pub mod tripwire;
 pub mod tune;
+pub mod why;
 pub mod workspace;
 
 pub use engine::{Engine, EngineBuilder, LiveFeed};

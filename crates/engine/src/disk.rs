@@ -38,6 +38,12 @@ impl Engine {
     /// never full, and a refusal is measured fresh, so space just freed
     /// counts at once.
     pub(crate) async fn disk_refusal(&self) -> Option<String> {
+        self.disk_refusal_measured(true).await
+    }
+
+    /// [`Self::disk_refusal`], from the last measurement unless `fresh`: a
+    /// page that only shows it (#29) never measures on every redraw.
+    pub(crate) async fn disk_refusal_measured(&self, fresh: bool) -> Option<String> {
         if !self.inner.watch_disk {
             return None;
         }
@@ -45,7 +51,7 @@ impl Engine {
         if self.free_disk(false).await? >= floor {
             return None;
         }
-        let free = self.free_disk(true).await?;
+        let free = self.free_disk(fresh).await?;
         (free < floor).then(|| {
             format!(
                 "Only {} free on the disk that holds the Hangar home: runs wait until there is at least {}. Free some disk space.",

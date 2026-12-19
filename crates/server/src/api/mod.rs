@@ -142,6 +142,7 @@ pub fn routes() -> Router<Engine> {
         .route("/alerts/channels/{ch}/test", post(alerts::test_channel))
         .route("/automations/{id}/scope", get(automations::scope))
         .route("/automations/{id}/limits", get(automations::limits))
+        .route("/automations/{id}/why", get(automations::why))
         .route("/automations/{id}/tighten", post(automations::tighten))
         .route("/automations/{id}/steps", get(automations::steps))
         .route("/automations/{id}/steps/propose", post(automations::propose_step))

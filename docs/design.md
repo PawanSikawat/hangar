@@ -45,6 +45,14 @@ At 1100 px and below, the sidebar becomes icons and a split page shows one pane 
 
 Each one's detail says what happened and has the one button that deals with it (Open the run, Fix…, Check again, Test again, Open Health). It leaves when its cause does, and cannot be dismissed. Below them come the proposals, suggestions and drafts. The sidebar's Inbox count, the Overview's "Waiting on you" tile and the list count the same things (`Overview.inbox`).
 
+**Why it does (not) run** (`ui/why.js`, #29): one line under every automation's title, built only from Hangar's own records (`GET /automations/:id/why`):
+- the first reason it will not fire on its own, in the scheduler's order, or that Run is refused (held, a budget, the disk), with its button (Resume, Resume all, Check again, Poll now) or link;
+- otherwise when it runs next, and whether that run will be blocked by failing checks (as of the last check);
+- for an event source, how often it looks and what happened to the last event;
+- the last run beside it, and "and N more" for the other reasons.
+
+It never shows a program's output or an event's text.
+
 **Overview** (`views/overview.js`): the "Waiting on you" tile (what it is made of) and card (needs first, then drafts), my next items, spend, recent runs.
 
 **Alerts** (`views/alerts.js`): this Mac and each channel as a card (configured or not, last sent or failing, Test, Kinds…, Remove), then the history in Hangar's own words. A secret is typed once in the Set up dialog and only ever shown masked.
