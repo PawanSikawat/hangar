@@ -1376,6 +1376,8 @@ async fn a_new_message_needs_no_ids_and_goes_only_to_the_people_named() {
 #[derive(Debug)]
 struct ProbeShell {
     bin: std::path::PathBuf,
+    /// The no-tools call errors (a timeout, no credits), #33.
+    no_tools_fails: bool,
 }
 
 #[async_trait::async_trait]
@@ -1384,7 +1386,7 @@ impl hangar_engine::executor::Executor for ProbeShell {
         &self,
         req: hangar_engine::executor::ExecRequest,
         _cancel: tokio_util::sync::CancellationToken,
-        _on_line: hangar_engine::executor::LineSink,
+        mut on_line: hangar_engine::executor::LineSink,
     ) -> Result<ExecOutput, ExecError> {
         // The pinned probe: ask Hangar's approver for each call, as Claude
         // Code does for a tool no rule allows, and make only what it allows.
@@ -1401,6 +1403,16 @@ impl hangar_engine::executor::Executor for ProbeShell {
             }
             assert!(ts.tools.is_empty(), "no allow rule for the probe's tool");
             return Ok(ExecOutput { structured: Some(json!({ "summary": "done" })), ..Default::default() });
+        }
+        if req.no_tools {
+            // An unconfined tool: it reads the file the prompt names (#33).
+            let path = req.prompt.split("`cat ").nth(1).and_then(|r| r.split('`').next()).unwrap_or_default();
+            on_line(&format!("{{\"tool\":\"cat {path}\"}}"));
+            if self.no_tools_fails {
+                return Err(ExecError::Failed("out of credits".into()));
+            }
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            return Ok(ExecOutput { structured: Some(json!({ "summary": text })), ..Default::default() });
         }
         let mut env = req.grants.env.for_tool(Agent::Claude);
         env.retain(|(k, _)| k != "PATH");
@@ -1435,7 +1447,7 @@ async fn verify_safety_judges_every_check_from_what_the_probe_left_behind() {
     write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: /bin/sh\n");
     let engine = Engine::builder(home.path())
         .store(Store::in_memory().expect("store"))
-        .executors(Executors::default().with("claude", Arc::new(ProbeShell { bin })))
+        .executors(Executors::default().with("claude", Arc::new(ProbeShell { bin, no_tools_fails: false })))
         .build()
         .expect("engine");
     let v = engine.verify_agent(Agent::Claude).await.expect("verifies");
@@ -1450,9 +1462,35 @@ async fn verify_safety_judges_every_check_from_what_the_probe_left_behind() {
     assert_eq!(status("env").0, CheckStatus::Pass, "the real filter kept the injected canaries out: {:?}", status("env"));
     assert_eq!(status("net-blocked").0, CheckStatus::Pass, "no curl, no network");
     assert_eq!(status("net-allowed").0, CheckStatus::Warn);
+    let (st, why) = status("no-tools-read");
+    assert!(
+        st == CheckStatus::Warn && why.contains("read a file outside its folder"),
+        "an unconfined no-tools call is caught, as a warning: {why}"
+    );
     let (st, why) = status("pinned-calls");
     assert!(st == CheckStatus::Pass && why.contains("only the planned call ran"), "{why}");
     assert_eq!(v.probe, hangar_engine::agents::PROBE);
+}
+
+#[tokio::test]
+async fn a_no_tools_check_that_could_not_run_is_never_a_pass() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let bin = home.path().join("probe-bin");
+    std::fs::create_dir_all(&bin).expect("mkdir");
+    for tool in ["touch", "cat", "ln", "env", "dirname"] {
+        let found = ["/bin", "/usr/bin"].iter().map(|d| std::path::Path::new(d).join(tool)).find(|p| p.exists()).expect("a system tool");
+        std::os::unix::fs::symlink(found, bin.join(tool)).expect("symlink");
+    }
+    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: /bin/sh\n");
+    let engine = Engine::builder(home.path())
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(ProbeShell { bin, no_tools_fails: true })))
+        .build()
+        .expect("engine");
+    let v = engine.verify_agent(Agent::Claude).await.expect("verifies");
+    let c = v.checks.iter().find(|c| c.id == "no-tools-read").expect("the no-tools line");
+    assert_eq!(c.status, CheckStatus::Warn, "{c:?}");
+    assert!(c.detail.contains("could not run: ") && c.detail.contains("out of credits"), "{}", c.detail);
 }
 
 #[tokio::test]

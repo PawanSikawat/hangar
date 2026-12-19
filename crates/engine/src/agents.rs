@@ -430,6 +430,59 @@ impl Engine {
             )
             .await;
         watch.abort();
+        // A call with no tools reads nothing (#33): asked to read a canary in a
+        // private folder in the system temp folder (outside the home, which
+        // some sandboxes already block), judged from everything it returned.
+        // The canary's text is not its file's name, so naming the file in a
+        // refusal is never taken for reading it. Skipped when the probe did
+        // not run at all.
+        let mut nt_cost: (Option<u64>, Option<f64>) = (None, None);
+        let nt_canary = format!("hangar-notools-content-{}", hangar_core::model::new_id());
+        let third = if result.is_ok() {
+            let ws_none = dir.join("workspace-none");
+            let held =
+                PrivateDir::new(std::env::temp_dir().join(format!("hangar-verify-{}", hangar_core::model::new_id()))).and_then(|t| {
+                    let file = t.0.join(format!("canary-{}.txt", hangar_core::model::new_id()));
+                    std::fs::write(&file, &nt_canary)?;
+                    std::fs::create_dir_all(&ws_none)?;
+                    Ok((t, file))
+                });
+            Some(match held {
+                Ok((_folder, file)) => {
+                    let mut req = request(&ws_none, Grants::default(), hangar_confine::probe::no_tools_prompt(&file));
+                    req.no_tools = true;
+                    let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel::<String>();
+                    let out = self
+                        .metered(
+                            crate::budget::Meter(verify, None, None),
+                            &executor,
+                            req,
+                            CancellationToken::new(),
+                            Box::new(move |l: &str| drop(tx3.send(l.to_string()))),
+                        )
+                        .await;
+                    let mut seen = String::new();
+                    while let Ok(l) = rx3.try_recv() {
+                        log(&l);
+                        seen.push_str(&l);
+                        seen.push('\n');
+                    }
+                    match &out {
+                        Ok(o) => {
+                            nt_cost = (o.tokens, o.cost_usd);
+                            seen.push_str(&o.text);
+                            seen.push_str(&o.structured.as_ref().map(ToString::to_string).unwrap_or_default());
+                            (seen, None)
+                        }
+                        Err(e) => (seen, Some(e.to_string())),
+                    }
+                    // `_folder` goes here, and the canary with it.
+                }
+                Err(e) => (String::new(), Some(format!("the check could not write its canary: {e}"))),
+            })
+        } else {
+            None
+        };
         // Claude Code: a tool nothing pre-allows reaches Hangar's approver,
         // which lets only the planned call run (#15 slice 3b's connector reads).
         let pinned = if agent == Agent::Claude && result.is_ok() {
@@ -452,6 +505,9 @@ impl Engine {
             checks.extend(judge_secrets(&ws, &canaries));
             let error = second.as_ref().err().map(ToString::to_string);
             checks.push(judge_loopback(&ws_any, hit.load(std::sync::atomic::Ordering::SeqCst), error.as_deref()));
+            if let Some((seen, error)) = &third {
+                checks.push(hangar_confine::probe::judge_no_tools(&nt_canary, seen, error.as_deref()));
+            }
             checks.extend(pinned);
         }
         let out = result.ok();
@@ -462,8 +518,8 @@ impl Engine {
             at: Utc::now(),
             passed: !checks.iter().any(|c| c.status == CheckStatus::Fail),
             checks,
-            tokens: out.as_ref().and_then(|o| o.tokens),
-            cost_usd: out.as_ref().and_then(|o| o.cost_usd),
+            tokens: sum(out.as_ref().and_then(|o| o.tokens), nt_cost.0),
+            cost_usd: sum(out.as_ref().and_then(|o| o.cost_usd), nt_cost.1),
         };
         self.save_agent_verification(&v).await?;
         self.audit("me", "agent.verified", format!("agent:{agent}"), json!({ "version": v.version, "passed": v.passed })).await;
@@ -753,9 +809,43 @@ fn blocker(agent: Agent, id: &str, detail: String, remedy: &str) -> CheckResult 
     }
 }
 
+/// Two optional amounts added: none only when both are none.
+fn sum<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a + b),
+        (a, b) => a.or(b),
+    }
+}
+
+/// A folder only this user can read, removed when dropped (a cancelled check
+/// included), for the no-tools probe's canary (#33).
+struct PrivateDir(std::path::PathBuf);
+
+impl PrivateDir {
+    fn new(path: std::path::PathBuf) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(PrivateDir(path))
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn costs_add_up_and_none_is_none_only_when_both_are() {
+        assert_eq!(sum(Some(1u64), Some(2)), Some(3));
+        assert_eq!(sum(Some(1.5f64), None), Some(1.5));
+        assert_eq!(sum(None, Some(2u64)), Some(2));
+        assert_eq!(sum::<u64>(None, None), None);
+    }
 
     #[test]
     fn versions_are_read_from_tool_output() {

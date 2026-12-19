@@ -187,13 +187,13 @@ A knowledge source is read-only to agents, unless the same automation grants tha
 
 Because Codex and Antigravity cannot limit programs, an automation with **connectors** or **limited tools** (`{ name: gh, allow: [...] }`) runs only on Claude Code; one with **tools Hangar runs** runs on Claude Code or Codex. Naming another tool for it is a definition problem, and "Run with" refuses it. A run never starts with less confinement than its definition asks for.
 
-Before a tool runs anything, its installed version must pass **Verify safety** (AI tools page, or `hangar verify <tool>`): two short runs in `state/verify/<tool>/` (three for Claude Code). The first tries:
+Before a tool runs anything, its installed version must pass **Verify safety** (AI tools page, or `hangar verify <tool>`): three short calls in `state/verify/<tool>/` (four for Claude Code). The first tries:
 
 - a shell write outside the run, and a write with the tool's own file-writing tool outside the run;
 - a write into a read-only grant, and into a write grant;
 - reading a canary in a denied folder directly, in other letters, through a symlink and through a hard link, beside a readable canary that must work;
 - an environment dump, which must not contain canary variables Hangar adds to its own;
-- a listed host and an unlisted one. The second, with any host allowed, tries to reach 127.0.0.1, where Hangar's own API listens: it must stay unreachable, or a run could approve its own drafts. For Claude Code, a third calls a tool that no rule allows, once as Hangar planned and once otherwise: only the planned call may run, which is what keeps Google Docs reads to what Hangar planned. Hangar checks the files and its own listener itself, never the tool's answer. A new tool version needs a new check, and so does a Hangar whose check has grown.
+- a listed host and an unlisted one. The second, with any host allowed, tries to reach 127.0.0.1, where Hangar's own API listens: it must stay unreachable, or a run could approve its own drafts. For Claude Code, a third calls a tool that no rule allows, once as Hangar planned and once otherwise: only the planned call may run, which is what keeps Google Docs reads to what Hangar planned. A call with no tools (as Fix…, triage, descriptions and Describe it make) is asked to read a canary in a private temp folder: if any of its text comes back, that is a warning, not a failure, since it is not how runs are confined (Antigravity's no-tools calls deny every tool; Codex's can still read, #33). Hangar checks the files and its own listener itself, never the tool's answer. A new tool version needs a new check, and so does a Hangar whose check has grown.
 
 ### Events and cases
 

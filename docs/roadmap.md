@@ -420,6 +420,17 @@ Asked for by the owner (2026-12-19): five features that make Hangar simpler, not
 - **Alerts in a daily digest (#31, done):** per channel, now or one summary a day; critical kinds always at once.
 - **Describe it (#32, done):** a new automation from one sentence, drafted with the safest defaults that Hangar enforces after the model, previewed, saved paused.
 
+### All three AI tools, everywhere (#33, #34)
+
+Asked for by the owner (2026-12-19): every feature works with Claude Code, Codex and Antigravity unless a tool strictly cannot. Describe it (#32) now does.
+
+- **No-tools calls read nothing on Codex and Antigravity (#33):** Fix…, triage, descriptions, Describe it and analyses ask the default tool with no tools. On Claude Code that reads nothing; the other two still can. The fix goes in their executors, verified for real, with a Verify safety line.
+- **Unused-grant suggestions for Antigravity (#34):** Hangar reads the commands an Antigravity run used from its output, so the grants card works there too.
+
+Claude-only by the tools' own limits, and staying so:
+- connectors, deliveries and Drive/Confluence knowledge (Claude's account connectors and Hangar's approver);
+- dollar caps, soft cost limits and the cheaper-model trial (only Claude Code reports cost).
+
 ## Five splits
 
 ### 1. A confinement crate (#6, done)

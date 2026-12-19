@@ -34,6 +34,9 @@ const AGENT: &str = "Antigravity";
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AntigravityExecutor;
 
+/// Every tool, denied for a call that needs none (#33).
+pub const NO_TOOLS_DENY: &[&str] = &["command(*)", "read_file(*)", "write_file(*)", "read_url(*)"];
+
 /// The `--settings` JSON for a run.
 pub fn settings_json(g: &Grants, no_tools: bool) -> Value {
     let mut allow: Vec<String> = Vec::new();
@@ -49,7 +52,7 @@ pub fn settings_json(g: &Grants, no_tools: bool) -> Value {
             Network::Hosts(h) => allow.extend(h.iter().map(|d| format!("read_url({d})"))),
         }
     }
-    let deny: Vec<String> = g
+    let mut deny: Vec<String> = g
         .deny_read
         .iter()
         .map(|d| match d {
@@ -57,6 +60,13 @@ pub fn settings_json(g: &Grants, no_tools: bool) -> Value {
             crate::confinement::DenyRead::Pattern(p) => format!("read_file({p})"),
         })
         .collect();
+    if no_tools {
+        // A call with no tools reads nothing: with no allow rules its shell
+        // still read files outside the home folder (a temp folder), and a
+        // deny on `read_file(/)` did not stop it; denying every tool did
+        // (checked 2026-12-19, 1.5.25, #33).
+        deny.extend(NO_TOOLS_DENY.iter().map(|r| r.to_string()));
+    }
     json!({
         "permissions": { "allow": allow, "ask": [], "deny": deny },
         "enableTerminalSandbox": true,
@@ -267,6 +277,14 @@ mod tests {
         g.network = Network::Any;
         assert!(settings_json(&g, false)["permissions"]["allow"].as_array().is_some_and(|a| a.contains(&json!("read_url(*)"))));
         assert_eq!(settings_json(&g, true)["permissions"]["allow"], json!([]), "triage gets nothing");
+        let none = settings_json(&g, true);
+        for rule in NO_TOOLS_DENY {
+            assert!(none["permissions"]["deny"].as_array().is_some_and(|d| d.contains(&json!(rule))), "{rule} denied for a no-tools call");
+        }
+        assert!(
+            !settings_json(&g, false)["permissions"]["deny"].as_array().is_some_and(|d| d.contains(&json!("command(*)"))),
+            "runs keep their tools"
+        );
         let mut d = g.clone();
         d.deny_read =
             vec![crate::confinement::DenyRead::Path("/h/.ssh".into()), crate::confinement::DenyRead::Pattern("/home/runs/*/x".into())];
