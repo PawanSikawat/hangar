@@ -206,6 +206,8 @@ ul.plain li { margin: 2px 0; }
 .subnav .sub.on { background: var(--sel-badge); color: var(--text); }
 .subnav .sub .n { font-size: 12px; color: var(--text-2); }
 
-/* #32: New… above the automations list */
-.list-head { display: flex; justify-content: flex-end; padding: 10px 12px 0; }
+/* #32: New… above the automations list (the list's own padding and gap place it) */
+.list-head { display: flex; justify-content: flex-end; flex: none; }
+
+/* #32: the "left out" list inside the describe dialog's alert */
 ul.tight { margin: 4px 0 0; padding-left: 18px; }
