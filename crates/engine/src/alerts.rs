@@ -315,16 +315,7 @@ impl Engine {
     /// status. `held`: the alerts of this kind the cap held back, told here
     /// and marked told only once this one is sent.
     async fn attempt(&self, mut d: Delivery, a: &Alert, secret: &Secret, held: usize) {
-        let (url, mut body) = secret.request(a, &self.alert_base(), &Utc::now().to_rfc3339());
-        if held > 0 {
-            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&body) {
-                let more = format!(" ({held} more of this kind were not sent this hour; see Hangar.)");
-                if let Some(t) = v.get("text").and_then(|t| t.as_str()).map(|t| format!("{t}{more}")) {
-                    v["text"] = json!(t);
-                }
-                body = v.to_string();
-            }
-        }
+        let (url, body) = secret.request(a, &self.alert_base(), &Utc::now().to_rfc3339(), held);
         let req = SendRequest { host: secret.host(), url, body };
         let mut code = 0u16;
         let mut gone = false;
@@ -348,6 +339,9 @@ impl Engine {
                 tokio::time::sleep(Duration::from_millis(if self.inner.fast_alerts { 1 } else { wait * 1000 })).await;
             }
         }
+        // A 2xx means the channel accepted it. A Teams workflow answers 202
+        // before it posts, and a later failure there never comes back; the
+        // page says so rather than claiming it was seen.
         let ok = (200..300).contains(&code);
         let state = if gone {
             "dropped"
@@ -476,12 +470,18 @@ impl Engine {
     pub async fn test_alert_channel(&self, channel: ChannelKind) -> Result<u16> {
         let s = self.alert_settings()?;
         let c = s.channels.get(&channel).ok_or_else(|| EngineError::NotFound(format!("{channel} is not set up")))?;
-        let a = Alert::new(Kind::System).at("alerts");
-        let (url, body) = c.secret.request(&a, &self.alert_base(), &Utc::now().to_rfc3339());
-        let body = body.replace("Hangar needs your attention.", "A test from Hangar: alerts reach this channel.");
+        let (url, body) = c.secret.test_request(&self.alert_base(), &Utc::now().to_rfc3339());
         let code = self.inner.alert_sender.send(SendRequest { host: c.secret.host(), url, body }).await.unwrap_or(0);
         self.audit("me", "alert.channel.test", format!("alerts:{channel}"), json!({ "code": code })).await;
         if (200..300).contains(&code) {
+            // A test that got through is the channel's last send: it is no longer failing.
+            let mut st = self.inner.store.channel_status(channel).await.unwrap_or_default();
+            st.last_code = Some(u32::from(code));
+            st.last_sent = Some(Utc::now());
+            st.failing_since = None;
+            st.told = false;
+            let _ = self.inner.store.set_channel_status(channel, st).await;
+            self.inner.bus.publish("alert", None);
             Ok(code)
         } else {
             Err(EngineError::Conflict(if code == 0 { "nothing answered".into() } else { format!("the channel answered HTTP {code}") }))

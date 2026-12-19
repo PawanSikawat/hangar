@@ -1409,6 +1409,27 @@ await step("alerts-kinds", async () => {
   await b.click('[data-remove="webhook"]');
   await b.until("document.querySelector('[data-setup=\"webhook\"]')", 8000);
 });
+// Teams (#27): a workflow address, refused when it is an old connector;
+// accepted is not "seen", so the page says so.
+await step("alerts-setup-teams", async () => {
+  await b.click('[data-setup="teams"]');
+  await b.until("document.querySelector('.dialog input[name=url]')");
+  await b.type("https://contoso.webhook.office.com/webhookb2/demo", ".dialog input[name=url]");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('retired'))"), "an old connector is refused");
+  await b.click('[data-setup="teams"]');
+  await b.until("document.querySelector('.dialog input[name=url]')");
+  await b.type("https://prod-1.westus.logic.azure.com:443/workflows/demo/triggers/manual/paths/invoke?sig=hangar-demo-sig", ".dialog input[name=url]");
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('What Teams will see') && document.querySelector('.dialog').textContent.includes('Teams answers before it posts')"), "what Teams sees; 202 is not proof");
+  await shoot("alerts-setup-teams");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Teams accepted the test'))"), "saved and accepted");
+  await b.until("document.getElementById('channel-teams')?.textContent.includes('logic.azure.com/…/•••••')", 8000);
+  await expect(() => b.eval("!document.body.textContent.includes('hangar-demo-sig') && document.getElementById('channel-teams').textContent.includes('check the workflow')"), "masked, with the note");
+  await shoot("alerts-teams");
+  await b.click('[data-remove="teams"]');
+  await b.until("document.querySelector('[data-setup=\"teams\"]')", 8000);
+}, { expected: /status of 422 .*\/alerts\/channels\/teams$/ });
 
 // Drafts only for its own actions (#23): the discussions automation set back to
 // the old default, then tightened from its page.

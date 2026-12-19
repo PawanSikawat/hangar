@@ -1384,7 +1384,7 @@ async fn alert_channels_and_history_through_the_api() {
     let a = app();
     assert_eq!(a.get("/api/alerts").await, json!([]));
     let v = a.get("/api/alerts/settings").await;
-    assert_eq!(v["channels"].as_array().map(Vec::len), Some(3), "{v}");
+    assert_eq!(v["channels"].as_array().map(Vec::len), Some(4), "{v}");
     let url = "https://hooks.slack.com/services/T0/B0/secretpart";
     let body = json!({ "secret": { "type": "slack", "url": url }, "kinds": ["held", "run_failed"] });
     let (s, v) = a.send("PUT", "/api/alerts/channels/slack", Some(body)).await;
@@ -1400,6 +1400,19 @@ async fn alert_channels_and_history_through_the_api() {
         .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "not a Slack webhook");
     assert_eq!(a.send("PUT", "/api/alerts/channels/pager", Some(json!({ "kinds": [] }))).await.0, StatusCode::NOT_FOUND);
+    // Teams (#27): only a workflow address; an old connector is refused with its reason.
+    let old = json!({ "secret": { "type": "teams", "url": "https://contoso.webhook.office.com/webhookb2/x" }, "kinds": [] });
+    let (s, v) = a.send("PUT", "/api/alerts/channels/teams", Some(old)).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(v.to_string().contains("retired"), "{v}");
+    let flow = "https://prod-1.westus.logic.azure.com:443/workflows/0a1b/triggers/manual/paths/invoke?sig=secretpart";
+    let (s, v) =
+        a.send("PUT", "/api/alerts/channels/teams", Some(json!({ "secret": { "type": "teams", "url": flow }, "kinds": ["held"] }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(!v.to_string().contains("secretpart"), "{v}");
+    let teams = v["channels"].as_array().and_then(|c| c.iter().find(|c| c["channel"] == "teams")).cloned().expect("teams");
+    assert_eq!(teams["masked"], "logic.azure.com/…/•••••");
+    assert_eq!(a.send("DELETE", "/api/alerts/channels/teams", None).await.0, StatusCode::OK);
     let (s, v) = a.send("PUT", "/api/alerts/macos", Some(json!({ "muted": ["learning"] }))).await;
     assert_eq!((s, v["macos_muted"].clone()), (StatusCode::OK, json!(["learning"])));
     assert_eq!(a.send("GET", "/api/alerts?kind=nope", None).await.0, StatusCode::UNPROCESSABLE_ENTITY);

@@ -147,6 +147,12 @@ fn sentence(a: &Alert) -> String {
 /// The text that leaves the Mac: Hangar's own words from the typed fields,
 /// with a link into the app at `base` (`http://127.0.0.1:7878`).
 pub fn outward(a: &Alert, base: &str) -> String {
+    outward_with(a, base, 0)
+}
+
+/// [`outward`], telling how many alerts of this kind the hourly cap held
+/// back before this one (`held`), so every channel says it the same way.
+pub fn outward_with(a: &Alert, base: &str, held: usize) -> String {
     let who = a.automation.as_deref().and_then(plain_id).map(|id| format!("{id}: ")).unwrap_or_default();
     let s = sentence(a);
     // An id stays as written; a sentence on its own starts with a capital.
@@ -159,6 +165,9 @@ pub fn outward(a: &Alert, base: &str) -> String {
     if let Some(l) = a.link.as_deref().and_then(plain_link) {
         text.push_str(&format!(" Open: {}/#/{l}", base.trim_end_matches('/')));
     }
+    if held > 0 {
+        text.push_str(&format!(" ({held} more of this kind were not sent this hour; see Hangar.)"));
+    }
     text
 }
 
@@ -167,6 +176,7 @@ str_enum! {
     #[derive(PartialOrd, Ord)]
     pub enum ChannelKind {
         Slack => "slack",
+        Teams => "teams",
         Telegram => "telegram",
         Webhook => "webhook",
     }
@@ -177,6 +187,7 @@ str_enum! {
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Secret {
     Slack { url: String },
+    Teams { url: String },
     Telegram { token: String, chat: String },
     Webhook { url: String },
 }
@@ -185,6 +196,7 @@ impl Secret {
     pub fn kind(&self) -> ChannelKind {
         match self {
             Secret::Slack { .. } => ChannelKind::Slack,
+            Secret::Teams { .. } => ChannelKind::Teams,
             Secret::Telegram { .. } => ChannelKind::Telegram,
             Secret::Webhook { .. } => ChannelKind::Webhook,
         }
@@ -197,6 +209,24 @@ impl Secret {
                 let host = crate::kindex::public_url(url)?;
                 if host != "hooks.slack.com" {
                     return Err("a Slack incoming webhook starts with https://hooks.slack.com/".into());
+                }
+                Ok(())
+            }
+            Secret::Teams { url } => {
+                let host = crate::kindex::public_url(url)?;
+                if host.ends_with(".webhook.office.com") || host == "outlook.office.com" || host == "outlook.office365.com" {
+                    return Err("Office 365 connector webhooks are being retired by Microsoft; make a workflow instead (in the channel: Workflows → \"Post to a channel when a webhook request is received\")".into());
+                }
+                if teams_suffix(&host).is_none() {
+                    return Err("a Teams workflow URL is on logic.azure.com or api.powerplatform.com (government and other national clouds are not supported)".into());
+                }
+                // The path is what follows the authority, up to a query or fragment;
+                // a `/workflows/` in either of those does not count.
+                let rest = url.split_once("://").map(|(_, r)| r).unwrap_or_default();
+                let after = &rest[rest.find(['/', '?', '#']).unwrap_or(rest.len())..];
+                let path = if after.starts_with('/') { after.split(['?', '#']).next().unwrap_or_default() } else { "" };
+                if !path.contains("/workflows/") {
+                    return Err("a Teams workflow URL has /workflows/ in its path".into());
                 }
                 Ok(())
             }
@@ -226,6 +256,10 @@ impl Secret {
         let tail = |s: &str| s.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>();
         match self {
             Secret::Slack { .. } => "hooks.slack.com/…/•••••".into(),
+            Secret::Teams { url } => {
+                let host = crate::kindex::public_url(url).unwrap_or_default();
+                format!("{}/…/•••••", teams_suffix(&host).unwrap_or("teams"))
+            }
             Secret::Webhook { url } => {
                 let host = url.trim_start_matches("https://").split(['/', '?', '#']).next().unwrap_or_default();
                 format!("{host}/…")
@@ -235,10 +269,21 @@ impl Secret {
     }
 
     /// The address and JSON body for one alert.
-    pub fn request(&self, a: &Alert, base: &str, at: &str) -> (String, String) {
-        let text = outward(a, base);
+    pub fn request(&self, a: &Alert, base: &str, at: &str, held: usize) -> (String, String) {
+        self.build(a, outward_with(a, base, held), false, base, at)
+    }
+
+    /// The message Test sends: fixed words, and a link to the Alerts page.
+    pub fn test_request(&self, base: &str, at: &str) -> (String, String) {
+        let a = Alert::new(Kind::System).at("alerts");
+        let text = format!("A test from Hangar: alerts reach this channel. Open: {}/#/alerts", base.trim_end_matches('/'));
+        self.build(&a, text, true, base, at)
+    }
+
+    fn build(&self, a: &Alert, text: String, test: bool, base: &str, at: &str) -> (String, String) {
         match self {
             Secret::Slack { url } => (url.clone(), serde_json::json!({ "text": slack_escape(&text) }).to_string()),
+            Secret::Teams { url } => (url.clone(), teams_card(a, test, &text).to_string()),
             Secret::Telegram { token, chat } => (
                 format!("https://api.telegram.org/bot{token}/sendMessage"),
                 serde_json::json!({ "chat_id": chat, "text": text }).to_string(),
@@ -262,9 +307,49 @@ impl Secret {
     pub fn host(&self) -> String {
         match self {
             Secret::Telegram { .. } => "api.telegram.org".into(),
-            Secret::Slack { url } | Secret::Webhook { url } => crate::kindex::public_url(url).unwrap_or_default(),
+            Secret::Slack { url } | Secret::Teams { url } | Secret::Webhook { url } => crate::kindex::public_url(url).unwrap_or_default(),
         }
     }
+}
+
+/// The hosts Teams workflows answer on, as the page shows them; `None` for
+/// any other host. A suffix matches only at a label boundary.
+fn teams_suffix(host: &str) -> Option<&'static str> {
+    ["logic.azure.com", "api.powerplatform.com"]
+        .into_iter()
+        .find(|s| host.strip_suffix(s).is_some_and(|rest| rest.ends_with('.') && rest.len() > 1))
+}
+
+/// A Teams workflow's message: an Adaptive Card with the kind's label as
+/// its heading (coloured by severity; plain for Test) and the outward text,
+/// nothing else. TextBlocks render a Markdown subset: the text holds no `[`,
+/// `(`, `<`, `*` or `@`, so no link, mention or bold can form, and ids
+/// (definition ids start with a letter or digit) put `_` only inside a word,
+/// where Markdown does not italicise.
+fn teams_card(a: &Alert, test: bool, text: &str) -> serde_json::Value {
+    let heading = if test { "Test" } else { a.kind.label() };
+    let color = match a.kind.severity() {
+        _ if test => "Default",
+        Severity::Critical => "Attention",
+        Severity::Warn => "Warning",
+        Severity::Info => "Default",
+    };
+    serde_json::json!({
+        "type": "message",
+        "attachments": [{
+            "contentType": "application/vnd.microsoft.card.adaptive",
+            "contentUrl": null,
+            "content": {
+                "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                "type": "AdaptiveCard",
+                "version": "1.4",
+                "body": [
+                    { "type": "TextBlock", "text": format!("Hangar · {heading}"), "weight": "Bolder", "color": color, "wrap": true },
+                    { "type": "TextBlock", "text": text, "wrap": true },
+                ],
+            },
+        }],
+    })
 }
 
 /// Slack's mrkdwn: `<`, `>` and `&` escaped, so nothing becomes a link or a mention.
@@ -360,14 +445,14 @@ mod tests {
         assert!(Secret::Telegram { token: "12:short".into(), chat: "1".into() }.validate().is_err());
 
         let a = Alert::new(Kind::Held).of("pr-review").at("runs/r1");
-        let (url, body) = slack.request(&a, BASE, "2026-12-19T10:00:00Z");
+        let (url, body) = slack.request(&a, BASE, "2026-12-19T10:00:00Z", 0);
         assert_eq!(url, "https://hooks.slack.com/services/T0/B0/xyz");
         let v: serde_json::Value = serde_json::from_str(&body).expect("json");
         assert!(v["text"].as_str().is_some_and(|t| t.starts_with("pr-review: a run showed signs")));
-        let (url, body) = tg.request(&a, BASE, "2026-12-19T10:00:00Z");
+        let (url, body) = tg.request(&a, BASE, "2026-12-19T10:00:00Z", 0);
         assert!(url.starts_with("https://api.telegram.org/bot123456789:"));
         assert_eq!(serde_json::from_str::<serde_json::Value>(&body).expect("json")["chat_id"], "-100123456");
-        let (_, body) = web.request(&a, BASE, "2026-12-19T10:00:00Z");
+        let (_, body) = web.request(&a, BASE, "2026-12-19T10:00:00Z", 0);
         let v: serde_json::Value = serde_json::from_str(&body).expect("json");
         assert_eq!(
             (v["kind"].as_str(), v["severity"].as_str(), v["automation"].as_str()),
@@ -379,6 +464,72 @@ mod tests {
         assert_eq!(slack.kind(), ChannelKind::Slack);
         assert_eq!(tg.kind(), ChannelKind::Telegram);
         assert_eq!(web.kind(), ChannelKind::Webhook);
+    }
+
+    #[test]
+    fn teams_workflows_are_checked_masked_and_sent_a_card() {
+        const LOGIC: &str =
+            "https://prod-12.westus.logic.azure.com:443/workflows/0a1b/triggers/manual/paths/invoke?api-version=2016-06-01&sig=s3cret";
+        const PP: &str = "https://default0a1b.0c.environment.api.powerplatform.com:443/powerautomate/automations/direct/workflows/0a1b/triggers/manual/paths/invoke?sig=s3cret";
+        let teams = Secret::Teams { url: LOGIC.into() };
+        assert!(teams.validate().is_ok());
+        assert_eq!(teams.masked(), "logic.azure.com/…/•••••");
+        assert_eq!(teams.host(), "prod-12.westus.logic.azure.com");
+        assert_eq!(teams.kind(), ChannelKind::Teams);
+        let pp = Secret::Teams { url: PP.into() };
+        assert!(pp.validate().is_ok());
+        assert_eq!(pp.masked(), "api.powerplatform.com/…/•••••");
+        assert!(!pp.masked().contains("s3cret") && !pp.masked().contains("default0a1b"));
+        for (bad, why) in [
+            ("https://contoso.webhook.office.com/webhookb2/x", "retired"),
+            ("https://outlook.office.com/webhook/x", "retired"),
+            ("https://logic.azure.com/workflows/x", "logic.azure.com or"),
+            ("https://evil.logic.azure.com.attacker.org/workflows/x", "logic.azure.com or"),
+            ("https://evil.org/?a=.logic.azure.com/workflows/x", "logic.azure.com or"),
+            ("https://evillogic.azure.com/workflows/x", "logic.azure.com or"),
+            ("https://usgov.api.powerplatform.us/workflows/x", "national clouds"),
+            ("https://prod-1.westus.logic.azure.com/apis/x?u=/workflows/", "/workflows/"),
+            ("https://prod-1.westus.logic.azure.com:443?sig=x/workflows/", "/workflows/"),
+            ("https://prod-1.westus.logic.azure.com#/workflows/", "/workflows/"),
+            ("https://*.logic.azure.com/workflows/x", "public host"),
+            ("https://prod-1.westus.logic.azure.com:8443/workflows/x", "port"),
+            ("http://prod-1.westus.logic.azure.com/workflows/x", "https"),
+        ] {
+            let e = Secret::Teams { url: bad.into() }.validate().expect_err(bad);
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        assert_eq!(Secret::Teams { url: "nope".into() }.masked(), "teams/…/•••••");
+
+        let a = Alert::new(Kind::Held).of("pr_review").at("runs/r1");
+        let (url, body) = teams.request(&a, BASE, "2026-12-19T10:00:00Z", 2);
+        assert_eq!(url, LOGIC);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["type"], "message");
+        let att = &v["attachments"][0];
+        assert_eq!(att["contentType"], "application/vnd.microsoft.card.adaptive");
+        let blocks = att["content"]["body"].as_array().expect("body");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["text"], "Hangar · Possible prompt injection");
+        assert_eq!(blocks[0]["color"], "Attention");
+        assert_eq!(
+            blocks[1]["text"],
+            "pr_review: a run showed signs of prompt injection; the automation is held. Open: http://127.0.0.1:7878/#/runs/r1 (2 more of this kind were not sent this hour; see Hangar.)"
+        );
+        let color = |k| {
+            let (_, b) = teams.request(&Alert::new(k), BASE, "t", 0);
+            serde_json::from_str::<serde_json::Value>(&b).expect("json")["attachments"][0]["content"]["body"][0]["color"].clone()
+        };
+        assert_eq!((color(Kind::RunFailed), color(Kind::Learning)), (serde_json::json!("Warning"), serde_json::json!("Default")));
+
+        let (_, body) = teams.test_request(BASE, "t");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let blocks = &v["attachments"][0]["content"]["body"];
+        assert_eq!((blocks[0]["text"].as_str(), blocks[0]["color"].as_str()), (Some("Hangar · Test"), Some("Default")));
+        assert_eq!(blocks[1]["text"], "A test from Hangar: alerts reach this channel. Open: http://127.0.0.1:7878/#/alerts");
+        // Every channel tells the held-back count in its text; the record never does.
+        let (_, body) = Secret::Webhook { url: "https://ntfy.sh/t".into() }.request(&a, BASE, "t", 3);
+        assert!(body.contains("(3 more of this kind"));
+        assert!(!outward(&a, BASE).contains("more of this kind"));
     }
 
     #[test]

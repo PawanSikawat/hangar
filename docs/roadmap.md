@@ -404,9 +404,9 @@ Asked for by the owner. Hard limits exist (`max_budget_usd`, `budget.per_run_usd
 
 ### Alerts: a page and outside channels (#26, done)
 
-Asked for by the owner. Every notification becomes one alert record on an Alerts page, routable per kind to Slack, Telegram or a webhook (Teams later; WhatsApp not planned). Alerts carry only Hangar's own text, never an agent's, and channel secrets stay in `state/`.
+Asked for by the owner. Every notification becomes one alert record on an Alerts page, routable per kind to Slack, Telegram or a webhook (Teams in #27; WhatsApp not planned). Alerts carry only Hangar's own text, never an agent's, and channel secrets stay in `state/`.
 
-### Alerts to Microsoft Teams (#27)
+### Alerts to Microsoft Teams (#27, done)
 
 A follow-up to #26: a Teams channel through a workflow webhook, with an Adaptive Card body holding the same outward text. WhatsApp is not planned: its business API needs a Meta business account and pre-approved templates.
 

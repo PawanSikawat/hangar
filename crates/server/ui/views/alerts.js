@@ -1,4 +1,4 @@
-// Alerts (#26): every alert Hangar raised, in its own words, and the
+// Alerts (#26, Teams #27): every alert Hangar raised, in its own words, and the
 // channels they go to. A channel's secret is entered here once and never
 // shown again; what leaves the Mac names the automation, what happened and
 // a link back to this app, never a run's text.
@@ -8,12 +8,17 @@ import { html, v, head, card, tbl, tabs, empty, skelDetail, lnk, btn, pill, aler
 import { layout, load, hashFor, ago, dialog, toast } from "../page.js";
 import { onChange } from "../live.js";
 
-const NAMES = { slack: "Slack", telegram: "Telegram", webhook: "Webhook" };
+const NAMES = { slack: "Slack", teams: "Microsoft Teams", telegram: "Telegram", webhook: "Webhook" };
 const BLURB = {
   slack: "An incoming webhook in your workspace.",
+  teams: "A workflow in a channel, made from Teams' Workflows.",
   telegram: "A bot you made with BotFather, and the chat it writes to.",
   webhook: "Any https address that takes JSON (ntfy, Discord, your own).",
 };
+// Teams answers before it posts, so a 2xx is "accepted", not "seen".
+const ACCEPTED = "Teams answers before it posts; if a test does not appear, check the workflow's run history.";
+const reached = (ch) => ch === "teams" ? "Teams accepted the test; it should appear in the channel shortly" : `a test reached ${NAMES[ch]}`;
+
 const FILTERS = [["Everything", ""], ["Runs", "run_failed"], ["Held", "held"], ["Budget", "budget"], ["Limits", "limits"], ["Learning", "learning"]];
 
 function kindsList(kinds) {
@@ -24,14 +29,17 @@ function channelCard(c) {
   const st = c.status || {};
   const failing = !!st.failing_since;
   const status = !c.configured ? pill("not set up") : failing ? checkPill("fail") : checkPill("pass");
+  const signIn = c.channel === "teams" && [401, 403].includes(st.last_code)
+    ? " This workflow asks for sign-in: in Teams, set who can trigger it to Anyone." : "";
   const last = failing
-    ? html`<span class="bad">Sends fail since ${ago(st.failing_since, " ago")}: ${st.last_code ? `HTTP ${st.last_code}` : "no answer"}. You were told once on this Mac.</span>`
+    ? html`<span class="bad">Sends fail since ${ago(st.failing_since, " ago")}: ${st.last_code ? `HTTP ${st.last_code}` : "no answer"}. You were told once on this Mac.${signIn}</span>`
     : st.last_sent ? `Last sent ${ago(st.last_sent, " ago")}.` : c.configured ? "Nothing sent yet." : "";
+  const note = c.configured && c.channel === "teams" && !failing ? html` <span class="muted">${ACCEPTED}</span>` : "";
   const actions = c.configured
     ? html`${btn("Test", { cls: "sm", data: { test: c.channel } })}${btn("Kinds…", { cls: "sm", data: { kinds: c.channel } })}${btn("Remove", { cls: "sm", data: { remove: c.channel } })}`
     : btn("Set up…", { cls: "sm", kind: "primary", data: { setup: c.channel } });
   return card({ icon: "bell", title: NAMES[c.channel], aside: status, id: `channel-${c.channel}`,
-    body: html`<div class="pad stack"><div>${c.configured ? html`${kindsList(c.kinds)} · <span class="mono">${c.masked}</span>` : html`<span class="muted">${BLURB[c.channel]}</span>`}</div>${last ? html`<div class="muted">${last}</div>` : ""}<div class="tune-btns">${actions}</div></div>` });
+    body: html`<div class="pad stack"><div>${c.configured ? html`${kindsList(c.kinds)} · <span class="mono">${c.masked}</span>` : html`<span class="muted">${BLURB[c.channel]}</span>`}</div>${last ? html`<div class="muted">${last}${note}</div>` : ""}<div class="tune-btns">${actions}</div></div>` });
 }
 
 function macCard(view) {
@@ -52,10 +60,15 @@ const chosen = (values, view) => view.kinds.map(([k]) => k).filter((k) => values
 async function setUp(ch, view, refresh) {
   const fields = ch === "telegram"
     ? html`${field("Bot token", input("", { name: "token", ph: "123456:ABC…" }))}${field("Chat id", input("", { name: "chat", ph: "-100123456 or @channel" }))}`
+    : ch === "teams"
+    ? field("Workflow URL", input("", { name: "url", ph: "https://….logic.azure.com:443/workflows/…" }),
+      { help: "In a Teams channel: Workflows → “Post to a channel when a webhook request is received”, then copy its URL." })
     : field(ch === "slack" ? "Incoming webhook URL" : "Address", input("", { name: "url", ph: ch === "slack" ? "https://hooks.slack.com/services/…" : "https://ntfy.sh/your-topic" }),
       { help: ch === "webhook" ? "https on port 443, a host name (no IP address), no user or password in it." : "" });
   const warn = ch === "webhook"
     ? alert("A webhook is a third party.", "Whoever runs that address sees every alert you route to it.", "warn")
+    : ch === "teams"
+    ? html`${alert("What Teams will see.", "A card with Hangar's own words: what happened, the automation's id, and a link to this app. A held alert tells the channel that an automation was flagged.", "info")}<div class="muted">Teams answers before it posts. If the test does not appear in the channel, check the workflow's run history in Teams.</div>`
     : alert(`What ${NAMES[ch]} will see.`, "Only Hangar's own words: the automation's id, what happened, and a link to this app. A held alert tells the channel that an automation was flagged.", "info");
   const r = await dialog(`Send alerts to ${NAMES[ch]}`, html`<div class="stack">${fields}<div class="muted">Kept in Hangar's private state, never in a definition, and shown masked from now on.</div><div><b>Kinds to send</b></div>${kindChecks(view, view.kinds.map(([k]) => k).filter((k) => k !== "learning"))}${warn}</div>`,
     html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Save and send a test", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "bell", wide: true });
@@ -66,7 +79,7 @@ async function setUp(ch, view, refresh) {
   } catch (e) { toast(`Not saved: ${e.message}`, "bad"); return; }
   try {
     await post(`/alerts/channels/${ch}/test`);
-    toast(`Saved · a test reached ${NAMES[ch]}`, "ok");
+    toast(`Saved · ${reached(ch)}`, "ok");
   } catch (e) { toast(`Saved, but the test failed: ${e.message}`, "bad"); }
   refresh();
 }
@@ -114,7 +127,7 @@ export async function renderAlerts(host, params) {
     detail.querySelectorAll("[data-kinds]").forEach((b) => (b.onclick = () => editKinds(b.dataset.kinds, view, draw)));
     detail.querySelector("[data-mutes]")?.addEventListener("click", () => editMutes(view, draw));
     detail.querySelectorAll("[data-test]").forEach((b) => (b.onclick = async () => {
-      try { await post(`/alerts/channels/${b.dataset.test}/test`); toast(`Test sent to ${NAMES[b.dataset.test]}`, "ok"); } catch (e) { toast(`Test failed: ${e.message}`, "bad"); }
+      try { await post(`/alerts/channels/${b.dataset.test}/test`); toast(b.dataset.test === "teams" ? "Teams accepted the test" : `Test sent to ${NAMES[b.dataset.test]}`, "ok"); } catch (e) { toast(`Test failed: ${e.message}`, "bad"); }
       draw();
     }));
     detail.querySelectorAll("[data-remove]").forEach((b) => (b.onclick = async () => {

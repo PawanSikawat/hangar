@@ -360,3 +360,44 @@ async fn critical_kinds_are_never_held_back_and_a_revoked_webhook_is_not_retried
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(h.sender.requests().len(), 1, "sent past the cap, and a 404 is not retried");
 }
+
+#[tokio::test]
+async fn a_teams_workflow_gets_a_card_in_hangars_own_words_and_can_be_tested_and_removed() {
+    const TEAMS: &str = "https://prod-12.westus.logic.azure.com:443/workflows/0a1b/triggers/manual/paths/invoke?sig=secretpart";
+    let h = harness();
+    // An old connector address is refused at entry, and nothing is written.
+    let refused = h
+        .e
+        .set_alert_channel(ChannelKind::Teams, Some(Secret::Teams { url: "https://contoso.webhook.office.com/webhookb2/x".into() }), vec![])
+        .await;
+    assert!(matches!(refused, Err(EngineError::Invalid(m)) if m.contains("retired")));
+    assert!(!h.e.alerts_view().await.channels.iter().any(|c| c.channel == ChannelKind::Teams && c.configured));
+
+    h.e.set_alert_channel(ChannelKind::Teams, Some(Secret::Teams { url: TEAMS.into() }), vec![Kind::RunFailed]).await.expect("set up");
+    let id = fail(&h, "TOKEN=abc123 [click](https://evil.example) **now**").await;
+    until(|| h.sender.requests().len() == 1).await;
+    let req = &h.sender.requests()[0];
+    assert_eq!((req.host.as_str(), req.url.as_str()), ("prod-12.westus.logic.azure.com", TEAMS));
+    let body: serde_json::Value = serde_json::from_str(&req.body).expect("json");
+    let blocks = &body["attachments"][0]["content"]["body"];
+    assert_eq!(blocks[0]["text"], "Hangar · A run failed");
+    assert_eq!(blocks[1]["text"], format!("vote: a run failed. Open: http://127.0.0.1:7878/#/runs/{id}"));
+    assert!(!req.body.contains("abc123") && !req.body.contains("evil") && !req.body.contains("**"), "never the run's text");
+
+    let v = h.e.alerts_view().await;
+    let teams = v.channels.iter().find(|c| c.channel == ChannelKind::Teams).expect("teams");
+    assert!(teams.configured);
+    assert_eq!(teams.masked.as_deref(), Some("logic.azure.com/…/•••••"));
+    let shown = serde_json::to_string(&v).expect("json");
+    assert!(!shown.contains("secretpart") && !shown.contains("0a1b"), "the workflow URL is never shown");
+
+    assert_eq!(h.e.test_alert_channel(ChannelKind::Teams).await.expect("tested"), 200);
+    let test = h.sender.requests().last().expect("test").body.clone();
+    assert!(test.contains("Hangar · Test") && test.contains("A test from Hangar: alerts reach this channel."));
+    let v = h.e.alerts_view().await;
+    let teams = v.channels.iter().find(|c| c.channel == ChannelKind::Teams).expect("teams");
+    assert!(teams.status.last_sent.is_some() && teams.status.failing_since.is_none(), "a test that got through counts as the last send");
+
+    h.e.remove_alert_channel(ChannelKind::Teams).await.expect("removed");
+    assert!(!h.e.alert_settings().expect("settings").channels.contains_key(&ChannelKind::Teams));
+}

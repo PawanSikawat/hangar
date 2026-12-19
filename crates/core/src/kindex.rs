@@ -253,7 +253,7 @@ pub fn gh_ref(r: &str) -> Result<(), String> {
 }
 
 /// A URL Hangar may fetch itself: `https`, no user or password, port 443,
-/// a plain host name (never an address). Returns the host.
+/// a plain host name (never an address, never a `*` wildcard). Returns the host.
 pub fn public_url(url: &str) -> Result<String, String> {
     let rest = url.strip_prefix("https://").ok_or("only https:// pages are indexed")?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -266,7 +266,12 @@ pub fn public_url(url: &str) -> Result<String, String> {
         None => authority,
     };
     let host = host.to_ascii_lowercase();
-    if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') || !crate::names::is_host_name(&host) || !host.contains('.') {
+    if host.parse::<std::net::IpAddr>().is_ok()
+        || host.starts_with('[')
+        || host.contains('*')
+        || !crate::names::is_host_name(&host)
+        || !host.contains('.')
+    {
         return Err(format!("`{host}` is not a public host name"));
     }
     if url.chars().any(|c| c.is_whitespace() || hidden_char(c)) {
@@ -665,6 +670,8 @@ mod tests {
             "https://127.0.0.1/",
             "https://[::1]/",
             "https://localhost/",
+            "https://*.example.org/",
+            "https://a.*.org/",
             "https://a.org/x y",
             "file:///etc/passwd",
         ] {
