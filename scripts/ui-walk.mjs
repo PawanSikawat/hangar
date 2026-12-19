@@ -1506,6 +1506,21 @@ await step("alerts-setup-teams", async () => {
   await b.until("document.querySelector('[data-setup=\"teams\"]')", 8000);
 }, { expected: /status of 422 .*\/alerts\/channels\/teams$/ });
 
+// Alerts in a daily summary (#31): Kinds and timing on a channel.
+await step("alerts-kinds-timing", async () => {
+  await api("PUT", "/alerts/channels/webhook", { secret: { type: "webhook", url: "https://ntfy.sh/hangar-demo" }, kinds: ["run_failed", "limits"] });
+  await go("#/alerts");
+  await b.click('[data-kinds="webhook"]');
+  await b.until("document.querySelector('.dialog select[name=when]')");
+  await b.eval("(() => { const s = document.querySelector('.dialog select[name=when]'); s.value = 'daily'; s.dispatchEvent(new Event('change')); document.querySelector('.dialog input[name=at]').value = '09:00'; return true; })()");
+  await shoot("alerts-kinds-timing");
+  await b.click('.dialog [data-act="yes"]');
+  await b.until("document.getElementById('channel-webhook')?.textContent.includes('Daily at 09:00')", 8000);
+  await expect(() => b.eval("document.getElementById('channel-webhook').textContent.includes('waiting for today') && document.getElementById('channel-webhook').textContent.includes('Kinds and timing')"), "daily, with what waits");
+  await shoot("alerts-daily");
+  await api("DELETE", "/alerts/channels/webhook");
+});
+
 // Drafts only for its own actions (#23): the discussions automation set back to
 // the old default, then tightened from its page.
 await step("automations-scope-warn", async () => {

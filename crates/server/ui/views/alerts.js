@@ -4,7 +4,7 @@
 // a link back to this app, never a run's text.
 
 import { api, post, put, del } from "../api.js";
-import { html, v, head, card, tbl, tabs, empty, skelDetail, lnk, btn, pill, alert, field, input, check, checkPill } from "../components.js";
+import { html, v, head, card, tbl, tabs, empty, skelDetail, lnk, btn, pill, alert, field, input, check, select, checkPill } from "../components.js";
 import { layout, load, hashFor, ago, dialog, toast } from "../page.js";
 import { onChange } from "../live.js";
 
@@ -25,6 +25,13 @@ function kindsList(kinds) {
   return kinds.length ? kinds.join(", ") : html`<span class="muted">no kinds</span>`;
 }
 
+// #31: each channel (and this Mac) takes alerts at once or in a daily summary.
+const timingText = (when, waiting) => when && when.daily
+  ? html`<b>Daily at ${when.daily}</b> · ${waiting} waiting for today's summary`
+  : "At once";
+const timingFields = (when) => html`<div class="grid two">${field("When", select([["now", "At once: each alert as it happens"], ["daily", "Daily: one summary"]], when && when.daily ? "daily" : "now", { name: "when" }))}${field("Summary at", input((when && when.daily) || "09:00", { name: "at", type: "time" }), { help: "Local time. Held, disk and system alerts always go at once." })}</div>`;
+const whenOf = (values) => (values.when === "daily" ? { daily: values.at || "09:00" } : "now");
+
 function channelCard(c) {
   const st = c.status || {};
   const failing = !!st.failing_since;
@@ -36,19 +43,19 @@ function channelCard(c) {
     : st.last_sent ? `Last sent ${ago(st.last_sent, " ago")}.` : c.configured ? "Nothing sent yet." : "";
   const note = c.configured && c.channel === "teams" && !failing ? html` <span class="muted">${ACCEPTED}</span>` : "";
   const actions = c.configured
-    ? html`${btn("Test", { cls: "sm", data: { test: c.channel } })}${btn("Kinds…", { cls: "sm", data: { kinds: c.channel } })}${btn("Remove", { cls: "sm", data: { remove: c.channel } })}`
+    ? html`${btn("Test", { cls: "sm", data: { test: c.channel } })}${btn("Kinds and timing…", { cls: "sm", data: { kinds: c.channel } })}${btn("Remove", { cls: "sm", data: { remove: c.channel } })}`
     : btn("Set up…", { cls: "sm", kind: "primary", data: { setup: c.channel } });
   return card({ icon: "bell", title: NAMES[c.channel], aside: status, id: `channel-${c.channel}`,
-    body: html`<div class="pad stack"><div>${c.configured ? html`${kindsList(c.kinds)} · <span class="mono">${c.masked}</span>` : html`<span class="muted">${BLURB[c.channel]}</span>`}</div>${last ? html`<div class="muted">${last}${note}</div>` : ""}<div class="tune-btns">${actions}</div></div>` });
+    body: html`<div class="pad stack"><div>${c.configured ? html`${timingText(c.when, c.waiting)} · ${kindsList(c.kinds)} · <span class="mono">${c.masked}</span>` : html`<span class="muted">${BLURB[c.channel]}</span>`}</div>${last ? html`<div class="muted">${last}${note}</div>` : ""}<div class="tune-btns">${actions}</div></div>` });
 }
 
 function macCard(view) {
   const muted = view.macos_muted;
   const body = view.notifications
-    ? html`${muted.length ? html`Every kind but ${muted.join(", ")}` : "Every kind"} <span class="muted">· on this Mac only, with the full detail</span>`
+    ? html`${timingText(view.macos_when, view.macos_waiting)} · ${muted.length ? html`every kind but ${muted.join(", ")}` : "every kind"} <span class="muted">· on this Mac only, with the full detail</span>`
     : html`<span class="muted">Off (<span class="mono">notifications: false</span> in hangar.yaml). Alerts are still kept here and sent to channels.</span>`;
   return card({ icon: "bell", title: "macOS notifications", aside: checkPill(view.notifications ? "pass" : "skip"), id: "channel-macos",
-    body: html`<div class="pad stack"><div>${body}</div><div class="tune-btns">${btn("Kinds…", { cls: "sm", data: { mutes: "1" } })}</div></div>` });
+    body: html`<div class="pad stack"><div>${body}</div><div class="tune-btns">${btn("Kinds and timing…", { cls: "sm", data: { mutes: "1" } })}</div></div>` });
 }
 
 function kindChecks(view, on) {
@@ -86,10 +93,10 @@ async function setUp(ch, view, refresh) {
 
 async function editKinds(ch, view, refresh) {
   const c = view.channels.find((x) => x.channel === ch);
-  const r = await dialog(`Kinds sent to ${NAMES[ch]}`, kindChecks(view, c.kinds), html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Save", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "bell", wide: true });
+  const r = await dialog(`Kinds and timing for ${NAMES[ch]}`, html`<div class="stack">${timingFields(c.when)}<div><b>Kinds to send</b></div>${kindChecks(view, c.kinds)}</div>`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Save", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "bell", wide: true });
   if (!r || r.act !== "yes") return;
   try {
-    await put(`/alerts/channels/${ch}`, { kinds: chosen(r.values, view) });
+    await put(`/alerts/channels/${ch}`, { kinds: chosen(r.values, view), when: whenOf(r.values) });
     toast(`${NAMES[ch]} kinds saved`, "ok");
     refresh();
   } catch (e) { toast(`Not saved: ${e.message}`, "bad"); }
@@ -97,11 +104,11 @@ async function editKinds(ch, view, refresh) {
 
 async function editMutes(view, refresh) {
   const on = view.kinds.map(([k]) => k).filter((k) => !view.macos_muted.includes(k));
-  const r = await dialog("Kinds shown on this Mac", kindChecks(view, on), html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Save", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "bell", wide: true });
+  const r = await dialog("Kinds and timing on this Mac", html`<div class="stack">${timingFields(view.macos_when)}<div><b>Kinds to show</b></div>${kindChecks(view, on)}</div>`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Save", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "bell", wide: true });
   if (!r || r.act !== "yes") return;
   const keep = chosen(r.values, view);
   try {
-    await put("/alerts/macos", { muted: view.kinds.map(([k]) => k).filter((k) => !keep.includes(k)) });
+    await put("/alerts/macos", { muted: view.kinds.map(([k]) => k).filter((k) => !keep.includes(k)), when: whenOf(r.values) });
     toast("This Mac's kinds saved", "ok");
     refresh();
   } catch (e) { toast(`Not saved: ${e.message}`, "bad"); }

@@ -3,7 +3,7 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use hangar_core::alerts::{ChannelKind, Kind, Secret};
+use hangar_core::alerts::{ChannelKind, Kind, Secret, When};
 use hangar_engine::Engine;
 use hangar_engine::alerts::AlertsView;
 use hangar_store::AlertRow;
@@ -42,11 +42,15 @@ pub struct ChannelBody {
     #[serde(default)]
     secret: Option<Secret>,
     kinds: Vec<Kind>,
+    /// At once or a daily summary (#31); left out, it stays as it was.
+    #[serde(default)]
+    when: Option<When>,
 }
 
-/// Set up a channel, or change its kinds (no secret: the stored one stays).
+/// Set up a channel, or change its kinds (no secret: the stored one stays)
+/// and its timing.
 pub async fn set_channel(State(e): State<Engine>, Path(ch): Path<String>, Json(b): Json<ChannelBody>) -> ApiResult<AlertsView> {
-    e.set_alert_channel(channel(&ch)?, b.secret, b.kinds).await?;
+    e.set_alert_channel_with(channel(&ch)?, b.secret, b.kinds, b.when).await?;
     Ok(Json(e.alerts_view().await))
 }
 
@@ -64,10 +68,22 @@ pub async fn test_channel(State(e): State<Engine>, Path(ch): Path<String>) -> Ap
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MutedBody {
-    muted: Vec<Kind>,
+    #[serde(default)]
+    muted: Option<Vec<Kind>>,
+    /// When this Mac shows alerts (#31).
+    #[serde(default)]
+    when: Option<When>,
 }
 
 pub async fn set_muted(State(e): State<Engine>, Json(b): Json<MutedBody>) -> ApiResult<AlertsView> {
-    e.set_macos_muted(b.muted).await?;
+    if let Some(w) = &b.when {
+        w.validate().map_err(|m| ApiError::from(hangar_engine::EngineError::Invalid(m)))?;
+    }
+    if let Some(m) = b.muted {
+        e.set_macos_muted(m).await?;
+    }
+    if let Some(w) = b.when {
+        e.set_alert_when(None, w).await?;
+    }
     Ok(Json(e.alerts_view().await))
 }

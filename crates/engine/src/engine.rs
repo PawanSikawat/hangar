@@ -35,6 +35,8 @@ pub(crate) struct Inner {
     pub fast_alerts: bool,
     /// Held while a delivery is counted against the hour's cap and recorded.
     pub alert_gate: tokio::sync::Mutex<()>,
+    /// A pass of daily summaries (#31) is going: `tick` starts at most one.
+    pub digesting: std::sync::atomic::AtomicBool,
     /// Cancellation for runs that are queued or executing.
     pub active: Mutex<HashMap<String, CancellationToken>>,
     /// Bounds how many runs execute at once.
@@ -225,6 +227,7 @@ impl EngineBuilder {
                 alert_sender,
                 fast_alerts,
                 alert_gate: tokio::sync::Mutex::new(()),
+                digesting: std::sync::atomic::AtomicBool::new(false),
                 active: Mutex::new(HashMap::new()),
                 slots,
                 health: RwLock::new(BTreeMap::new()),

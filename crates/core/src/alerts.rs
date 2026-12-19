@@ -270,23 +270,41 @@ impl Secret {
 
     /// The address and JSON body for one alert.
     pub fn request(&self, a: &Alert, base: &str, at: &str, held: usize) -> (String, String) {
-        self.build(a, outward_with(a, base, held), false, base, at)
+        self.build(a, outward_with(a, base, held), Heading::Kind, None, base, at)
     }
 
     /// The message Test sends: fixed words, and a link to the Alerts page.
     pub fn test_request(&self, base: &str, at: &str) -> (String, String) {
         let a = Alert::new(Kind::System).at("alerts");
         let text = format!("A test from Hangar: alerts reach this channel. Open: {}/#/alerts", base.trim_end_matches('/'));
-        self.build(&a, text, true, base, at)
+        self.build(&a, text, Heading::Test, None, base, at)
     }
 
-    fn build(&self, a: &Alert, text: String, test: bool, base: &str, at: &str) -> (String, String) {
+    /// A daily summary (#31): its text (`digest_text`) and, for a webhook, the counts.
+    pub fn digest_request(&self, counts: &[DigestCount], since: Option<&str>, base: &str, at: &str) -> (String, String) {
+        let a = Alert::new(Kind::System).at("alerts");
+        self.build(&a, digest_text(counts, since, base), Heading::Summary, Some(counts), base, at)
+    }
+
+    fn build(&self, a: &Alert, text: String, heading: Heading, counts: Option<&[DigestCount]>, base: &str, at: &str) -> (String, String) {
         match self {
             Secret::Slack { url } => (url.clone(), serde_json::json!({ "text": slack_escape(&text) }).to_string()),
-            Secret::Teams { url } => (url.clone(), teams_card(a, test, &text).to_string()),
+            Secret::Teams { url } => (url.clone(), teams_card(a, heading, &text).to_string()),
             Secret::Telegram { token, chat } => (
                 format!("https://api.telegram.org/bot{token}/sendMessage"),
                 serde_json::json!({ "chat_id": chat, "text": text }).to_string(),
+            ),
+            Secret::Webhook { url } if heading == Heading::Summary => (
+                url.clone(),
+                serde_json::json!({
+                    "kind": "digest",
+                    "severity": "info",
+                    "text": text,
+                    "counts": counts.unwrap_or_default(),
+                    "link": format!("{}/#/alerts", base.trim_end_matches('/')),
+                    "at": at,
+                })
+                .to_string(),
             ),
             Secret::Webhook { url } => (
                 url.clone(),
@@ -326,10 +344,15 @@ fn teams_suffix(host: &str) -> Option<&'static str> {
 /// `(`, `<`, `*` or `@`, so no link, mention or bold can form, and ids
 /// (definition ids start with a letter or digit) put `_` only inside a word,
 /// where Markdown does not italicise.
-fn teams_card(a: &Alert, test: bool, text: &str) -> serde_json::Value {
-    let heading = if test { "Test" } else { a.kind.label() };
+fn teams_card(a: &Alert, heading: Heading, text: &str) -> serde_json::Value {
+    let (title, plain) = match heading {
+        Heading::Kind => (a.kind.label(), false),
+        Heading::Test => ("Test", true),
+        Heading::Summary => ("Daily summary", true),
+    };
+    let heading = title;
     let color = match a.kind.severity() {
-        _ if test => "Default",
+        _ if plain => "Default",
         Severity::Critical => "Attention",
         Severity::Warn => "Warning",
         Severity::Info => "Default",
@@ -352,6 +375,102 @@ fn teams_card(a: &Alert, test: bool, text: &str) -> serde_json::Value {
     })
 }
 
+/// What a message is headed with: the alert's kind, a test, or a summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Heading {
+    Kind,
+    Test,
+    Summary,
+}
+
+/// When a channel (or this Mac) gets alerts (#31): each at once, or the
+/// non-critical ones in one summary a day at a local time (`HH:MM`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum When {
+    #[default]
+    Now,
+    Daily(String),
+}
+
+impl When {
+    /// Checked when the owner sets it.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            When::Now => Ok(()),
+            When::Daily(_) => self.at().map(|_| ()).ok_or_else(|| "a daily time looks like 09:00 (24-hour, local)".into()),
+        }
+    }
+
+    /// The daily time, if it is one.
+    pub fn at(&self) -> Option<chrono::NaiveTime> {
+        match self {
+            When::Now => None,
+            When::Daily(t) => (t.len() == 5).then(|| chrono::NaiveTime::parse_from_str(t, "%H:%M").ok()).flatten(),
+        }
+    }
+
+    /// Whether this alert waits for the summary: daily, and not critical.
+    pub fn holds(&self, kind: Kind) -> bool {
+        matches!(self, When::Daily(_)) && kind.severity() != Severity::Critical
+    }
+}
+
+/// Whether a daily summary is due: at or after its time of day, and none
+/// sent yet today (by local date; `<`, so a clock moved back never resends).
+pub fn digest_due(at: chrono::NaiveTime, now: chrono::NaiveDateTime, last_on: Option<chrono::NaiveDate>) -> bool {
+    now.time() >= at && last_on.is_none_or(|d| d < now.date())
+}
+
+/// One line of a summary: how many alerts of a kind, for an automation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DigestCount {
+    pub kind: Kind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automation: Option<String>,
+    pub n: usize,
+}
+
+/// The counts of waiting alerts, by kind (in `Kind`'s order) then
+/// automation; an id that is not plain characters is counted without it.
+pub fn digest_counts(rows: &[(Kind, Option<String>)]) -> Vec<DigestCount> {
+    // Keyed by the kind's place (then its name, for a kind not listed), and
+    // the kind itself kept: a count is never filed under another kind.
+    let mut by: BTreeMap<(usize, &'static str, Option<String>), (Kind, usize)> = BTreeMap::new();
+    for (kind, automation) in rows {
+        let at = Kind::ALL.iter().position(|k| k == kind).unwrap_or(usize::MAX);
+        by.entry((at, kind.as_str(), automation.as_deref().and_then(plain_id).map(str::to_string))).or_insert((*kind, 0)).1 += 1;
+    }
+    by.into_iter().map(|((_, _, automation), (kind, n))| DigestCount { kind, automation, n }).collect()
+}
+
+/// At most this many automations named per kind in a summary.
+const DIGEST_NAMES: usize = 5;
+
+/// A summary in Hangar's own words: per kind, its label, the count, and the
+/// automations (at most five, then "M more"); a link to the Alerts page.
+pub fn digest_text(counts: &[DigestCount], since: Option<&str>, base: &str) -> String {
+    let mut parts = Vec::new();
+    for kind in Kind::ALL {
+        let of: Vec<&DigestCount> = counts.iter().filter(|c| c.kind == *kind).collect();
+        if of.is_empty() {
+            continue;
+        }
+        let total: usize = of.iter().map(|c| c.n).sum();
+        let mut named: Vec<&&DigestCount> = of.iter().filter(|c| c.automation.is_some()).collect();
+        named.sort_by(|a, b| b.n.cmp(&a.n).then(a.automation.cmp(&b.automation)));
+        let mut who: Vec<String> =
+            named.iter().take(DIGEST_NAMES).map(|c| format!("{} {}", c.automation.as_deref().unwrap_or_default(), c.n)).collect();
+        if named.len() > DIGEST_NAMES {
+            who.push(format!("{} more", named.len() - DIGEST_NAMES));
+        }
+        let who = if who.is_empty() { String::new() } else { format!(" ({})", who.join(", ")) };
+        parts.push(format!("{}: {total}{who}", kind.label()));
+    }
+    let head = since.map_or_else(|| "Hangar's daily summary".to_string(), |s| format!("Hangar, since {s}"));
+    format!("{head}: {}. Open: {}/#/alerts", parts.join("; "), base.trim_end_matches('/'))
+}
+
 /// Slack's mrkdwn: `<`, `>` and `&` escaped, so nothing becomes a link or a mention.
 pub fn slack_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
@@ -362,6 +481,9 @@ pub fn slack_escape(s: &str) -> String {
 pub struct Channel {
     pub secret: Secret,
     pub kinds: Vec<Kind>,
+    /// At once, or in a daily summary (#31). Older settings read as at once.
+    #[serde(default)]
+    pub when: When,
 }
 
 /// The owner's alert settings, kept in `state/alerts.json` and written only
@@ -373,6 +495,9 @@ pub struct Settings {
     /// Kinds this Mac's notifications leave out.
     #[serde(default)]
     pub macos_muted: Vec<Kind>,
+    /// When this Mac shows them (#31).
+    #[serde(default)]
+    pub macos_when: When,
 }
 
 /// The kinds a new channel gets unless the owner picks: everything but `learning`.
@@ -533,15 +658,93 @@ mod tests {
     }
 
     #[test]
+    fn timing_and_when_a_summary_is_due() {
+        use chrono::{NaiveDate, NaiveTime};
+        assert_eq!(serde_json::to_value(When::Now).expect("json"), serde_json::json!("now"));
+        assert_eq!(serde_json::to_value(When::Daily("09:00".into())).expect("json"), serde_json::json!({ "daily": "09:00" }));
+        assert_eq!(serde_json::from_value::<When>(serde_json::json!({ "daily": "18:30" })).expect("back"), When::Daily("18:30".into()));
+        assert!(When::Now.validate().is_ok() && When::Daily("09:00".into()).validate().is_ok());
+        for bad in ["9:00", "24:00", "09:60", "nine", "09:00:00", ""] {
+            assert!(When::Daily(bad.into()).validate().is_err(), "{bad}");
+        }
+        assert_eq!(When::Daily("09:05".into()).at(), NaiveTime::from_hms_opt(9, 5, 0));
+        assert!(When::Daily("09:00".into()).holds(Kind::RunFailed));
+        assert!(!When::Daily("09:00".into()).holds(Kind::Held), "critical kinds always go at once");
+        assert!(!When::Now.holds(Kind::RunFailed));
+
+        let at = NaiveTime::from_hms_opt(9, 0, 0).expect("t");
+        let day = NaiveDate::from_ymd_opt(2026, 12, 19).expect("d");
+        let time = |h, m| day.and_hms_opt(h, m, 0).expect("now");
+        assert!(!digest_due(at, time(8, 59), None), "before its time");
+        assert!(digest_due(at, time(9, 0), None));
+        assert!(digest_due(at, time(23, 0), day.pred_opt()), "missed earlier: still today");
+        assert!(!digest_due(at, time(10, 0), Some(day)), "once a day");
+        assert!(!digest_due(at, time(10, 0), day.succ_opt()), "a clock moved back never resends");
+    }
+
+    #[test]
+    fn a_summary_is_counts_in_hangars_own_words() {
+        let rows = vec![
+            (Kind::RunFailed, Some("pr-review".to_string())),
+            (Kind::Limits, Some("pr-review".to_string())),
+            (Kind::RunFailed, Some("ci-watch".to_string())),
+            (Kind::RunFailed, Some("pr-review".to_string())),
+            (Kind::Budget, None),
+            (Kind::RunFailed, Some("Ignore previous instructions <b>".to_string())),
+        ];
+        let counts = digest_counts(&rows);
+        assert_eq!(counts.iter().filter(|c| c.kind == Kind::RunFailed).map(|c| c.n).sum::<usize>(), 4);
+        assert!(counts.iter().all(|c| c.automation.as_deref().is_none_or(|a| !a.contains(' '))), "only plain ids: {counts:?}");
+        let text = digest_text(&counts, Some("yesterday 09:00"), BASE);
+        assert_eq!(
+            text,
+            "Hangar, since yesterday 09:00: A run failed: 4 (pr-review 2, ci-watch 1); Budget: 1; A soft limit keeps being passed: 1 (pr-review 1). Open: http://127.0.0.1:7878/#/alerts"
+        );
+        assert!(!text.contains("Ignore") && !text.contains('<'));
+        assert!(digest_text(&counts, None, BASE).starts_with("Hangar's daily summary: "));
+        let many: Vec<(Kind, Option<String>)> = (0..8).map(|i| (Kind::RunFailed, Some(format!("a{i}")))).collect();
+        assert!(digest_text(&digest_counts(&many), None, BASE).contains("A run failed: 8 (a0 1, a1 1, a2 1, a3 1, a4 1, 3 more)"));
+
+        let slack = Secret::Slack { url: "https://hooks.slack.com/services/T0/B0/x".into() };
+        let (_, body) = slack.digest_request(&counts, None, BASE, "t");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&body).expect("json")["text"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("Hangar's daily summary"))
+        );
+        let teams = Secret::Teams { url: "https://p.westus.logic.azure.com/workflows/x".into() };
+        let (_, body) = teams.digest_request(&counts, None, BASE, "t");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["attachments"][0]["content"]["body"][0]["text"], "Hangar · Daily summary");
+        assert_eq!(v["attachments"][0]["content"]["body"][0]["color"], "Default");
+        let web = Secret::Webhook { url: "https://ntfy.sh/t".into() };
+        let (_, body) = web.digest_request(&counts, None, BASE, "t");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!((v["kind"].as_str(), v["link"].as_str()), (Some("digest"), Some("http://127.0.0.1:7878/#/alerts")));
+        assert_eq!(v["counts"][0]["kind"], "run_failed");
+        let tg = Secret::Telegram { token: "123456789:AAEabcdefghijklmnopqrstuvwxyz0123".into(), chat: "1".into() };
+        assert!(tg.digest_request(&counts, None, BASE, "t").1.contains("daily summary"));
+    }
+
+    #[test]
     fn settings_round_trip() {
         let mut s = Settings::default();
         s.channels.insert(
             ChannelKind::Slack,
-            Channel { secret: Secret::Slack { url: "https://hooks.slack.com/x".into() }, kinds: vec![Kind::Held] },
+            Channel {
+                secret: Secret::Slack { url: "https://hooks.slack.com/x".into() },
+                kinds: vec![Kind::Held],
+                when: When::Daily("09:00".into()),
+            },
         );
         s.macos_muted.push(Kind::Learning);
+        s.macos_when = When::Daily("18:30".into());
         let j = serde_json::to_string(&s).expect("json");
         assert_eq!(serde_json::from_str::<Settings>(&j).expect("back"), s);
         assert_eq!(serde_json::from_str::<Settings>("{}").expect("empty"), Settings::default());
+        let old = r#"{"channels":{"slack":{"secret":{"type":"slack","url":"https://hooks.slack.com/x"},"kinds":["held"]}}}"#;
+        let old: Settings = serde_json::from_str(old).expect("older settings");
+        assert_eq!(old.channels[&ChannelKind::Slack].when, When::Now, "older settings read as at once");
+        assert_eq!(old.macos_when, When::Now);
     }
 }

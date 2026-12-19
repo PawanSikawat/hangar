@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 
-pub use alerts::{AlertRow, ChannelStatus, Delivery};
+pub use alerts::{AlertRow, ChannelStatus, Delivery, DigestOutcome, DigestState, MAC as MAC_CHANNEL};
 pub use audit::{AuditFilter, ChainCheck};
 pub use cases::CaseFilter;
 pub use derived::{Derived, DerivedStore};

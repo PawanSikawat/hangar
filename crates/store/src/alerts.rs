@@ -35,13 +35,29 @@ pub struct Delivery {
     pub alert_id: String,
     pub channel: ChannelKind,
     pub kind: Kind,
-    /// `pending`, `sent`, `failed` or `suppressed`.
+    /// `pending`, `sent`, `failed`, `suppressed`, `dropped`, or for a daily
+    /// summary (#31) `digest` (waiting), `digesting` (claimed) and `digested`.
     pub state: String,
     pub attempts: u32,
     /// The last HTTP status, or 0 when nothing answered.
     pub code: u32,
     pub at: DateTime<Utc>,
     pub next_try: Option<DateTime<Utc>>,
+    /// The alert's automation, kept so a summary never needs the alert row
+    /// (which the 90-day prune may remove first).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automation: Option<String>,
+}
+
+/// A channel's (or this Mac's, as `macos`) daily summaries (#31).
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct DigestState {
+    /// The local date of the last summary claimed.
+    pub on: Option<chrono::NaiveDate>,
+    /// When the last summary went.
+    pub at: Option<DateTime<Utc>>,
+    /// Not before this, after a summary that failed.
+    pub retry: Option<DateTime<Utc>>,
 }
 
 /// What the page shows for a channel.
@@ -82,6 +98,7 @@ fn delivery_from(r: &Row<'_>) -> rusqlite::Result<Delivery> {
         code: r.get("code")?,
         at: r.get("at")?,
         next_try: r.get("next_try")?,
+        automation: r.get("automation")?,
     })
 }
 
@@ -95,6 +112,11 @@ impl Store {
                 params![a.id, a.at, a.kind.as_str(), a.automation, a.link, a.text, a.sent_to.join(",")],
             )?;
             tx.execute("DELETE FROM alerts WHERE at < ?1", params![Utc::now() - Duration::days(KEEP_DAYS)])?;
+            // Finished deliveries go with them; waiting ones stay until sent or dropped.
+            tx.execute(
+                "DELETE FROM alert_deliveries WHERE at < ?1 AND state NOT IN ('pending', 'digest', 'digesting')",
+                params![Utc::now() - Duration::days(KEEP_DAYS)],
+            )?;
             tx.execute(
                 "DELETE FROM alerts WHERE id IN (SELECT id FROM alerts ORDER BY at DESC LIMIT -1 OFFSET ?1)",
                 params![MAX_ROWS as i64],
@@ -120,9 +142,9 @@ impl Store {
     pub async fn add_delivery(&self, d: Delivery) -> Result<()> {
         self.call(move |c| {
             c.execute(
-                "INSERT INTO alert_deliveries (id, alert_id, channel, kind, state, attempts, code, at, next_try)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![d.id, d.alert_id, d.channel.as_str(), d.kind.as_str(), d.state, d.attempts, d.code, d.at, d.next_try],
+                "INSERT INTO alert_deliveries (id, alert_id, channel, kind, state, attempts, code, at, next_try, automation)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![d.id, d.alert_id, d.channel.as_str(), d.kind.as_str(), d.state, d.attempts, d.code, d.at, d.next_try, d.automation],
             )?;
             Ok(())
         })
@@ -265,11 +287,193 @@ impl Store {
     pub async fn forget_channel(&self, channel: ChannelKind) -> Result<()> {
         self.call(move |c| {
             c.execute("DELETE FROM alert_channels WHERE channel = ?1", params![channel.as_str()])?;
-            c.execute("UPDATE alert_deliveries SET state = 'dropped' WHERE channel = ?1 AND state = 'pending'", params![channel.as_str()])?;
+            c.execute(
+                "UPDATE alert_deliveries SET state = 'dropped' WHERE channel = ?1 AND state IN ('pending', 'digest', 'digesting')",
+                params![channel.as_str()],
+            )?;
             Ok(())
         })
         .await
     }
+
+    // ---- daily summaries (#31) ----------------------------------------------------------
+
+    /// How many alerts wait for a channel's next summary.
+    pub async fn digest_waiting(&self, channel: ChannelKind) -> Result<usize> {
+        self.call(move |c| {
+            let n: i64 = c.query_row(
+                "SELECT count(*) FROM alert_deliveries WHERE channel = ?1 AND state = 'digest'",
+                params![channel.as_str()],
+                |r| r.get(0),
+            )?;
+            Ok(n as usize)
+        })
+        .await
+    }
+
+    /// Channels with alerts waiting for a summary, whatever their timing now.
+    pub async fn channels_waiting(&self) -> Result<Vec<ChannelKind>> {
+        self.call(move |c| {
+            let mut q = c.prepare("SELECT DISTINCT channel FROM alert_deliveries WHERE state = 'digest' ORDER BY channel")?;
+            let rows = q.query_map([], |r| parse::<ChannelKind>(r.get(0)?))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// A channel's (`slack`, …, or `macos`) summary record.
+    pub async fn digest_state(&self, channel: &str) -> Result<DigestState> {
+        let channel = channel.to_string();
+        self.call(move |c| {
+            Ok(c.query_row("SELECT digest_on, digest_at, digest_retry FROM alert_channels WHERE channel = ?1", params![channel], |r| {
+                Ok(DigestState { on: r.get(0)?, at: r.get(1)?, retry: r.get(2)? })
+            })
+            .optional()?
+            .unwrap_or_default())
+        })
+        .await
+    }
+
+    /// Claim a channel's waiting alerts for one summary, in one
+    /// transaction: they (and any held back by the hourly cap before it
+    /// turned daily) move to `digesting` under `batch`, and today is
+    /// recorded. Returns each claimed alert's kind and automation.
+    pub async fn claim_digest(&self, channel: ChannelKind, batch: &str, today: chrono::NaiveDate) -> Result<Vec<(Kind, Option<String>)>> {
+        let batch = batch.to_string();
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE alert_deliveries SET state = 'digesting', batch = ?2 WHERE channel = ?1 AND state IN ('digest', 'suppressed')",
+                params![channel.as_str(), batch],
+            )?;
+            mark_day(&tx, channel.as_str(), today)?;
+            let rows = {
+                let mut q = tx.prepare("SELECT kind, automation FROM alert_deliveries WHERE batch = ?1 ORDER BY at")?;
+                let rows = q.query_map(params![batch], |r| Ok((parse::<Kind>(r.get(0)?)?, r.get::<_, Option<String>>(1)?)))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            tx.commit()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Settle a claimed summary. Only rows still `digesting` under the
+    /// batch move (compare-and-set): never alerts that arrived meanwhile,
+    /// nor ones a removal dropped meanwhile.
+    pub async fn finish_digest(&self, channel: ChannelKind, batch: &str, outcome: DigestOutcome, at: DateTime<Utc>) -> Result<()> {
+        let batch = batch.to_string();
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            match outcome {
+                DigestOutcome::Sent => {
+                    tx.execute("UPDATE alert_deliveries SET state = 'digested' WHERE batch = ?1 AND state = 'digesting'", params![batch])?;
+                    tx.execute(
+                        "UPDATE alert_channels SET digest_at = ?2, digest_retry = NULL WHERE channel = ?1",
+                        params![channel.as_str(), at],
+                    )?;
+                }
+                DigestOutcome::Retry(retry) => {
+                    tx.execute(
+                        "UPDATE alert_deliveries SET state = 'digest', batch = NULL WHERE batch = ?1 AND state = 'digesting'",
+                        params![batch],
+                    )?;
+                    tx.execute(
+                        "UPDATE alert_channels SET digest_on = NULL, digest_retry = ?2 WHERE channel = ?1",
+                        params![channel.as_str(), retry],
+                    )?;
+                }
+                // Refused for good (a revoked webhook): these are not sent,
+                // and today's summary is done; tomorrow's tries again.
+                DigestOutcome::Refused => {
+                    tx.execute("UPDATE alert_deliveries SET state = 'failed' WHERE batch = ?1 AND state = 'digesting'", params![batch])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// At startup: a summary claimed but not settled when Hangar stopped
+    /// waits again and is sent again (at least once, never lost).
+    pub async fn reset_digesting(&self) -> Result<usize> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "UPDATE alert_channels SET digest_on = NULL
+                 WHERE channel IN (SELECT DISTINCT channel FROM alert_deliveries WHERE state = 'digesting')",
+                [],
+            )?;
+            let n = tx.execute("UPDATE alert_deliveries SET state = 'digest', batch = NULL WHERE state = 'digesting'", [])?;
+            tx.commit()?;
+            Ok(n)
+        })
+        .await
+    }
+
+    /// The alerts held for this Mac's summary (#31): kept with
+    /// `macos (summary)`, after `since` and up to `until` (read only).
+    pub async fn mac_held(&self, since: Option<DateTime<Utc>>, until: DateTime<Utc>) -> Result<Vec<(Kind, Option<String>)>> {
+        self.call(move |c| {
+            let mut q = c.prepare(
+                "SELECT kind, automation FROM alerts WHERE (',' || sent_to || ',') LIKE '%,macos (summary),%'
+                 AND (?1 IS NULL OR at > ?1) AND at <= ?2 ORDER BY at",
+            )?;
+            let rows = q.query_map(params![since, until], |r| Ok((parse::<Kind>(r.get(0)?)?, r.get::<_, Option<String>>(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// This Mac's summary was shown, covering alerts up to `until`: recorded
+    /// only after it was, so a stop in between shows it again.
+    pub async fn mac_digest_sent(&self, until: DateTime<Utc>, today: chrono::NaiveDate) -> Result<()> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            mark_day(&tx, MAC, today)?;
+            tx.execute("UPDATE alert_channels SET digest_at = ?2 WHERE channel = ?1", params![MAC, until])?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// How many alerts wait for this Mac's next summary.
+    pub async fn mac_waiting(&self, since: Option<DateTime<Utc>>) -> Result<usize> {
+        self.call(move |c| {
+            let n: i64 = c.query_row(
+                "SELECT count(*) FROM alerts WHERE (',' || sent_to || ',') LIKE '%,macos (summary),%' AND (?1 IS NULL OR at > ?1)",
+                params![since],
+                |r| r.get(0),
+            )?;
+            Ok(n as usize)
+        })
+        .await
+    }
+}
+
+/// How a claimed summary ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DigestOutcome {
+    Sent,
+    /// It waits again, tried after this.
+    Retry(DateTime<Utc>),
+    /// Refused for good: not sent, and today is done.
+    Refused,
+}
+
+/// This Mac's row in `alert_channels`: never a `ChannelKind`, so nothing that
+/// sends to channels ever reads it.
+pub const MAC: &str = "macos";
+
+fn mark_day(tx: &rusqlite::Transaction<'_>, channel: &str, today: chrono::NaiveDate) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO alert_channels (channel, told, digest_on) VALUES (?1, 0, ?2)
+         ON CONFLICT(channel) DO UPDATE SET digest_on = excluded.digest_on",
+        params![channel, today],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -318,6 +522,7 @@ mod tests {
             code: 0,
             at: now,
             next_try: None,
+            automation: None,
         };
         s.add_delivery(d("1", "pending")).await.expect("1");
         s.add_delivery(d("2", "sent")).await.expect("2");
@@ -350,5 +555,84 @@ mod tests {
         s.forget_channel(ChannelKind::Telegram).await.expect("forget");
         assert!(s.failing_channels().await.expect("none").is_empty());
         assert_eq!(s.channel_status(ChannelKind::Telegram).await.expect("gone"), ChannelStatus::default());
+    }
+
+    #[tokio::test]
+    async fn a_summary_is_claimed_settled_retried_and_never_lost() {
+        let s = Store::in_memory().expect("store");
+        let now = Utc::now();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 19).expect("d");
+        let d = |id: &str, state: &str, kind: Kind, auto: Option<&str>| Delivery {
+            id: id.into(),
+            alert_id: format!("a-{id}"),
+            channel: ChannelKind::Slack,
+            kind,
+            state: state.into(),
+            attempts: 0,
+            code: 0,
+            at: now,
+            next_try: None,
+            automation: auto.map(String::from),
+        };
+        s.add_delivery(d("1", "digest", Kind::RunFailed, Some("x"))).await.expect("1");
+        s.add_delivery(d("2", "digest", Kind::Limits, Some("y"))).await.expect("2");
+        s.add_delivery(d("3", "suppressed", Kind::RunFailed, Some("x"))).await.expect("held back before it turned daily");
+        s.add_delivery(d("4", "sent", Kind::Held, None)).await.expect("4");
+        assert_eq!(s.digest_waiting(ChannelKind::Slack).await.expect("waiting"), 2);
+        assert_eq!(s.channels_waiting().await.expect("channels"), [ChannelKind::Slack]);
+
+        let rows = s.claim_digest(ChannelKind::Slack, "b1", today).await.expect("claim");
+        assert_eq!(rows.len(), 3, "waiting and held back, not the sent one");
+        assert_eq!(s.digest_state("slack").await.expect("state").on, Some(today));
+        // Arriving while it is being sent: not part of this batch.
+        s.add_delivery(d("5", "digest", Kind::RunFailed, Some("z"))).await.expect("5");
+        s.finish_digest(ChannelKind::Slack, "b1", DigestOutcome::Retry(now + Duration::minutes(15)), now).await.expect("failed");
+        let st = s.digest_state("slack").await.expect("state");
+        assert_eq!((st.on, st.retry.is_some()), (None, true), "it goes again, after the retry");
+        assert_eq!(s.digest_waiting(ChannelKind::Slack).await.expect("waiting"), 4);
+
+        let rows = s.claim_digest(ChannelKind::Slack, "b2", today).await.expect("claim");
+        assert_eq!(rows.len(), 4);
+        // Stopped mid-send: at startup it waits again.
+        assert_eq!(s.reset_digesting().await.expect("reset"), 4);
+        assert_eq!(s.digest_state("slack").await.expect("state").on, None);
+        s.claim_digest(ChannelKind::Slack, "b3", today).await.expect("claim");
+        s.finish_digest(ChannelKind::Slack, "b3", DigestOutcome::Sent, now).await.expect("sent");
+        let st = s.digest_state("slack").await.expect("state");
+        assert_eq!((st.on, st.at.is_some(), st.retry), (Some(today), true, None));
+        assert_eq!(s.digest_waiting(ChannelKind::Slack).await.expect("waiting"), 0);
+        assert_eq!(s.held_back(ChannelKind::Slack, Kind::RunFailed).await.expect("held"), 0, "the held-back one went in it");
+
+        // Refused for good: not sent, today done, nothing left waiting.
+        s.add_delivery(d("7", "digest", Kind::RunFailed, None)).await.expect("7");
+        s.claim_digest(ChannelKind::Slack, "b4", today).await.expect("claim");
+        s.finish_digest(ChannelKind::Slack, "b4", DigestOutcome::Refused, now).await.expect("refused");
+        assert_eq!(s.digest_waiting(ChannelKind::Slack).await.expect("waiting"), 0);
+        assert_eq!(s.digest_state("slack").await.expect("state").on, Some(today));
+        // Removed while its summary was being sent: what it dropped stays dropped.
+        s.add_delivery(d("6", "digest", Kind::RunFailed, None)).await.expect("6");
+        s.claim_digest(ChannelKind::Slack, "b5", today).await.expect("claim");
+        s.forget_channel(ChannelKind::Slack).await.expect("forget");
+        s.finish_digest(ChannelKind::Slack, "b5", DigestOutcome::Retry(now), now).await.expect("settled after");
+        assert!(s.channels_waiting().await.expect("channels").is_empty(), "nothing comes back");
+    }
+
+    #[tokio::test]
+    async fn this_macs_summary_counts_the_alerts_held_for_it() {
+        let s = Store::in_memory().expect("store");
+        let now = Utc::now();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 19).expect("d");
+        let mut a = alert("m1", Kind::RunFailed, Some("x"), now - Duration::hours(2));
+        a.sent_to = vec!["macos (summary)".into(), "slack".into()];
+        s.save_alert(a).await.expect("m1");
+        s.save_alert(alert("m2", Kind::Held, None, now - Duration::hours(1))).await.expect("shown at once");
+        assert_eq!(s.mac_waiting(None).await.expect("waiting"), 1);
+        let rows = s.mac_held(None, now).await.expect("held");
+        assert_eq!(rows, [(Kind::RunFailed, Some("x".to_string()))]);
+        assert!(s.mac_held(None, now - Duration::hours(3)).await.expect("before").is_empty(), "only up to the claim");
+        s.mac_digest_sent(now, today).await.expect("sent");
+        let st = s.digest_state(MAC).await.expect("state");
+        assert_eq!((st.on, st.at.is_some()), (Some(today), true));
+        assert_eq!(s.mac_waiting(st.at).await.expect("none since"), 0);
     }
 }

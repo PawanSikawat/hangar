@@ -60,7 +60,7 @@ It never shows a program's output or an event's text.
 
 **Overview** (`views/overview.js`): the "Waiting on you" tile (what it is made of) and card (needs first, then drafts), my next items, spend, recent runs.
 
-**Alerts** (`views/alerts.js`): this Mac and each channel as a card (configured or not, last sent or failing, Test, Kinds…, Remove), then the history in Hangar's own words. A secret is typed once in the Set up dialog and only ever shown masked.
+**Alerts** (`views/alerts.js`): this Mac and each channel as a card (configured or not, at once or daily with what waits, last sent or failing, Test, Kinds and timing…, Remove), then the history in Hangar's own words. A secret is typed once in the Set up dialog and only ever shown masked.
 
 **Limits** (`ui/limits.js`): each soft limit beside its hard one, with how many of the last measured runs passed it; a run over one says so on its page, against today's limit.
 

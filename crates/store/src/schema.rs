@@ -441,6 +441,17 @@ const MIGRATIONS: &[&str] = &[
         told          INTEGER NOT NULL DEFAULT 0
     );
     "#,
+    // 30: alerts in a daily summary (#31). A waiting delivery keeps its
+    // automation (the alert row may be pruned first) and is claimed under a
+    // batch; a channel (or `macos`) records its last summary and next retry.
+    r#"
+    ALTER TABLE alert_deliveries ADD COLUMN automation TEXT;
+    ALTER TABLE alert_deliveries ADD COLUMN batch TEXT;
+    ALTER TABLE alert_channels ADD COLUMN digest_on TEXT;
+    ALTER TABLE alert_channels ADD COLUMN digest_at TEXT;
+    ALTER TABLE alert_channels ADD COLUMN digest_retry TEXT;
+    CREATE INDEX alert_deliveries_by_state ON alert_deliveries (channel, state);
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

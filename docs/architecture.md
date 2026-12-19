@@ -114,6 +114,14 @@ Sets live in `eval_sets`, where a unique index allows one `running` set per auto
 
 Fix… (#14 slice 16, `engine/src/fix.rs`) repairs a definition that does not load. Hangar's own fixes are pure (`core::yaml_fix`). A model's fix sees only a window of lines (`core::deffix::window`) and answers replacements that Hangar splices in. `core::deffix::syntax_problem` re-checks a text as its file's real type. `apply_fix` writes under the edits lock and puts the old text back unless the clicked problem is gone and nothing that loaded before stops loading.
 
+## Daily alert summaries (#31)
+
+A channel's `when` (`now`, or `{daily: "HH:MM"}`) and `macos_when` live in `state/alerts.json`. An alert a daily channel takes (not critical) is saved as a `digest` delivery, carrying its automation. `Engine::send_digests_at(now)` runs from the start of `tick`, at most one pass at a time.
+- **Claim:** it moves a channel's waiting rows to `digesting` under a batch, and records the local day (`claim_digest`).
+- **Send and settle:** one summary goes (`Secret::digest_request`), then the batch is settled (`finish_digest`). A failure waits again with a retry time.
+- **Startup:** `resume_alerts` puts `digesting` rows back (`reset_digesting`).
+- **This Mac:** its summary counts the alerts kept with `macos (summary)` since the last one.
+
 ## Why it does (not) run (#29)
 
 `hangar_core::why::explain` turns facts into one line, in the order `tick` and `start_run` apply them:

@@ -1470,6 +1470,21 @@ async fn alert_channels_and_history_through_the_api() {
     assert_eq!(a.send("DELETE", "/api/alerts/channels/teams", None).await.0, StatusCode::OK);
     let (s, v) = a.send("PUT", "/api/alerts/macos", Some(json!({ "muted": ["learning"] }))).await;
     assert_eq!((s, v["macos_muted"].clone()), (StatusCode::OK, json!(["learning"])));
+    // Timing (#31): a daily summary, checked; the Mac too.
+    let (s, v) = a.send("PUT", "/api/alerts/channels/slack", Some(json!({ "kinds": ["held"], "when": { "daily": "09:00" } }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["channels"][0]["when"], json!({ "daily": "09:00" }));
+    assert_eq!(v["channels"][0]["waiting"], 0);
+    let (s, _) = a.send("PUT", "/api/alerts/channels/slack", Some(json!({ "kinds": ["held"], "when": { "daily": "9am" } }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, v) = a.send("PUT", "/api/alerts/macos", Some(json!({ "when": { "daily": "18:30" } }))).await;
+    assert_eq!(
+        (s, v["macos_when"].clone(), v["macos_muted"].clone()),
+        (StatusCode::OK, json!({ "daily": "18:30" }), json!(["learning"])),
+        "mutes kept"
+    );
+    let (s, _) = a.send("PUT", "/api/alerts/macos", Some(json!({ "when": { "daily": "25:00" } }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(a.send("GET", "/api/alerts?kind=nope", None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(a.get("/api/alerts?kind=held&automation=vote").await, json!([]));
     assert_eq!(a.send("POST", "/api/alerts/channels/webhook/test", None).await.0, StatusCode::NOT_FOUND, "not set up");

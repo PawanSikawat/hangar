@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hangar_core::alerts::{ChannelKind, Kind, Secret};
+use hangar_core::alerts::{ChannelKind, Kind, Secret, When};
 use hangar_engine::alerts::RecordingSender;
 use hangar_engine::executor::{ExecError, Executors, ScriptedExecutor};
 use hangar_engine::notify::RecordingNotifier;
@@ -33,9 +33,13 @@ struct H {
 }
 
 fn harness() -> H {
+    harness_with("notifications: false\nclaude_binary: sh\n")
+}
+
+fn harness_with(settings: &str) -> H {
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
-    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(r, "hangar.yaml", settings);
     write(r, "automations/vote/automation.yaml", "name: Vote\nlifecycle: single\n");
     let exec = ScriptedExecutor::new();
     let notes = RecordingNotifier::default();
@@ -240,6 +244,7 @@ async fn alerts_a_stopped_hangar_left_waiting_are_sent_at_startup() {
         code: 0,
         at: now,
         next_try: None,
+        automation: None,
     };
     h.e.store().add_delivery(d("d1", ChannelKind::Slack)).await.expect("waiting");
     h.e.store().add_delivery(d("d2", ChannelKind::Telegram)).await.expect("no channel");
@@ -264,6 +269,7 @@ async fn the_next_alert_says_how_many_the_cap_held_back() {
             code: 0,
             at: old,
             next_try: None,
+            automation: None,
         };
         h.e.store().add_delivery(d).await.expect("held back");
     }
@@ -343,6 +349,7 @@ async fn critical_kinds_are_never_held_back_and_a_revoked_webhook_is_not_retried
             code: 200,
             at: old,
             next_try: None,
+            automation: None,
         };
         h.e.store().add_delivery(d).await.expect("sent before");
     }
@@ -400,4 +407,148 @@ async fn a_teams_workflow_gets_a_card_in_hangars_own_words_and_can_be_tested_and
 
     h.e.remove_alert_channel(ChannelKind::Teams).await.expect("removed");
     assert!(!h.e.alert_settings().expect("settings").channels.contains_key(&ChannelKind::Teams));
+}
+
+// ---- daily summaries (#31) --------------------------------------------------------------
+
+fn local(h: u32, m: u32) -> chrono::DateTime<chrono::Local> {
+    use chrono::TimeZone;
+    let day = chrono::Local::now().date_naive();
+    chrono::Local.from_local_datetime(&day.and_hms_opt(h, m, 0).expect("time")).single().expect("local")
+}
+
+async fn waiting(h: &H, n: usize) {
+    until(|| {
+        let e = h.e.clone();
+        futures::executor::block_on(async move { e.store().digest_waiting(ChannelKind::Slack).await.unwrap_or(0) }) == n
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_daily_channel_gets_one_summary_in_hangars_own_words() {
+    let h = harness();
+    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK.into() }), vec![Kind::RunFailed]).await.expect("set up");
+    h.e.set_alert_when(Some(ChannelKind::Slack), When::Daily("09:00".into())).await.expect("daily");
+    assert!(matches!(h.e.set_alert_when(Some(ChannelKind::Slack), When::Daily("9am".into())).await, Err(EngineError::Invalid(_))));
+    fail(&h, "TOKEN=abc123 planted").await;
+    fail(&h, "again").await;
+    waiting(&h, 2).await;
+    assert!(h.sender.requests().is_empty(), "nothing sent at once");
+    let rows = h.e.store().list_alerts(Some(Kind::RunFailed), None, 10).await.expect("alerts");
+    assert!(rows.iter().all(|r| r.sent_to == ["slack (summary)"]), "{rows:?}");
+
+    assert_eq!(h.e.send_digests_at(local(8, 59)).await, 0, "before its time");
+    assert_eq!(h.e.send_digests_at(local(9, 1)).await, 1);
+    let req = &h.sender.requests()[0];
+    let body: serde_json::Value = serde_json::from_str(&req.body).expect("json");
+    assert_eq!(body["text"], "Hangar's daily summary: A run failed: 2 (vote 2). Open: http://127.0.0.1:7878/#/alerts");
+    assert!(!req.body.contains("abc123"), "never a run's text");
+    assert_eq!(h.e.send_digests_at(local(23, 0)).await, 0, "once a day");
+    let v = h.e.alerts_view().await;
+    let slack = v.channels.iter().find(|c| c.channel == ChannelKind::Slack).expect("slack");
+    assert_eq!((slack.when.clone(), slack.waiting, slack.digest_at.is_some()), (When::Daily("09:00".into()), 0, true));
+    // Kinds changed later keep the timing.
+    h.e.set_alert_channel(ChannelKind::Slack, None, vec![Kind::RunFailed, Kind::Budget]).await.expect("kinds");
+    assert_eq!(h.e.alert_settings().expect("settings").channels[&ChannelKind::Slack].when, When::Daily("09:00".into()));
+}
+
+#[tokio::test]
+async fn a_summary_that_fails_waits_and_is_retried_and_a_stop_never_loses_it() {
+    let h = harness();
+    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK.into() }), vec![Kind::RunFailed]).await.expect("set up");
+    h.e.set_alert_when(Some(ChannelKind::Slack), When::Daily("00:00".into())).await.expect("daily");
+    fail(&h, "x").await;
+    waiting(&h, 1).await;
+    *h.sender.code.lock().expect("code") = 500;
+    let now = chrono::Local::now();
+    assert_eq!(h.e.send_digests_at(now).await, 0);
+    assert_eq!(h.sender.requests().len(), 3, "tried three times");
+    assert_eq!(h.e.store().digest_waiting(ChannelKind::Slack).await.expect("waiting"), 1, "it waits again");
+    assert!(notes(&h).iter().any(|(t, _)| t == "Alerts to slack are failing"), "told once on this Mac");
+    assert_eq!(h.e.send_digests_at(now + chrono::Duration::minutes(5)).await, 0, "not before the retry");
+    assert_eq!(h.sender.requests().len(), 3);
+    *h.sender.code.lock().expect("code") = 200;
+    // Claimed when Hangar stopped: sent again after the start.
+    h.e.store().claim_digest(ChannelKind::Slack, "stopped", now.date_naive()).await.expect("claim");
+    h.e.resume_alerts().await;
+    assert_eq!(h.e.store().digest_waiting(ChannelKind::Slack).await.expect("waiting"), 1);
+    assert_eq!(h.e.send_digests_at(now + chrono::Duration::minutes(16)).await, 1);
+    assert_eq!(h.e.store().digest_waiting(ChannelKind::Slack).await.expect("waiting"), 0);
+}
+
+#[tokio::test]
+async fn switched_to_at_once_what_waits_goes_and_a_paused_home_still_gets_its_summary() {
+    let h = harness();
+    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK.into() }), vec![Kind::RunFailed]).await.expect("set up");
+    h.e.set_alert_when(Some(ChannelKind::Slack), When::Daily("23:59".into())).await.expect("daily");
+    fail(&h, "x").await;
+    waiting(&h, 1).await;
+    h.e.set_alert_when(Some(ChannelKind::Slack), When::Now).await.expect("at once");
+    // The tick runs it, even with everything paused.
+    h.e.store().set_paused_all(true).await.expect("pause all");
+    h.e.tick().await;
+    until(|| h.sender.requests().len() == 1).await;
+    assert!(h.sender.requests()[0].body.contains("A run failed: 1 (vote 1)"));
+    assert!(matches!(h.e.set_alert_when(Some(ChannelKind::Teams), When::Now).await, Err(EngineError::NotFound(_))));
+}
+
+#[tokio::test]
+async fn this_mac_shows_a_daily_summary_instead_of_each_alert() {
+    let h = harness_with("notifications: true\nclaude_binary: sh\n");
+    h.e.set_alert_when(None, When::Daily("09:00".into())).await.expect("daily");
+    fail(&h, "x").await;
+    until(|| {
+        let e = h.e.clone();
+        futures::executor::block_on(async move { e.alerts_view().await.macos_waiting }) == 1
+    })
+    .await;
+    assert!(!notes(&h).iter().any(|(t, _)| t.starts_with("Failed:")), "not shown at once");
+    assert_eq!(h.e.send_digests_at(local(9, 5)).await, 1);
+    let (title, body) = notes(&h).last().cloned().expect("the summary");
+    assert_eq!(title, "Hangar: 1 alert today");
+    assert!(body.contains("A run failed: 1 (vote 1)"));
+    assert_eq!(h.e.send_digests_at(local(9, 30)).await, 0, "once a day");
+}
+
+#[tokio::test]
+async fn this_mac_switched_back_to_at_once_shows_what_it_held() {
+    let h = harness_with("notifications: true\nclaude_binary: sh\n");
+    h.e.set_alert_when(None, When::Daily("23:59".into())).await.expect("daily");
+    fail(&h, "x").await;
+    until(|| {
+        let e = h.e.clone();
+        futures::executor::block_on(async move { e.alerts_view().await.macos_waiting }) == 1
+    })
+    .await;
+    h.e.set_alert_when(None, When::Now).await.expect("at once");
+    assert_eq!(h.e.send_digests_at(local(10, 0)).await, 1, "what it held is shown");
+    assert!(notes(&h).last().is_some_and(|(t, _)| t == "Hangar: 1 alert today"));
+    assert_eq!(h.e.alerts_view().await.macos_waiting, 0);
+}
+
+#[tokio::test]
+async fn a_summary_refused_for_good_is_not_retried_every_hour() {
+    let h = harness();
+    h.e.set_alert_channel_with(
+        ChannelKind::Slack,
+        Some(Secret::Slack { url: SLACK.into() }),
+        vec![Kind::RunFailed],
+        Some(When::Daily("00:00".into())),
+    )
+    .await
+    .expect("set up daily, in one write");
+    assert!(matches!(
+        h.e.set_alert_channel_with(ChannelKind::Slack, None, vec![], Some(When::Daily("noon".into()))).await,
+        Err(EngineError::Invalid(_))
+    ));
+    fail(&h, "x").await;
+    waiting(&h, 1).await;
+    *h.sender.code.lock().expect("code") = 404;
+    let now = chrono::Local::now();
+    assert_eq!(h.e.send_digests_at(now).await, 0);
+    assert_eq!(h.sender.requests().len(), 1, "a 404 is final: not tried again now");
+    assert_eq!(h.e.store().digest_waiting(ChannelKind::Slack).await.expect("waiting"), 0, "not left to pile up");
+    assert_eq!(h.e.send_digests_at(now + chrono::Duration::hours(2)).await, 0, "today is done");
+    assert_eq!(h.sender.requests().len(), 1);
 }
