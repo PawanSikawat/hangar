@@ -1,5 +1,6 @@
 //! Describe it (#32): the owner's sentence, a draft from the default AI tool
-//! (Claude Code only: its no-tools call is real), composed and clamped by
+//! (any of the three, with no tools; capped in dollars where the tool reports
+//! cost, by its timeout otherwise, as Fix… is), composed and clamped by
 //! `hangar_core::compose`, kept in memory, and saved paused in a new folder.
 //! The model never writes the file and never picks what may go out: the
 //! owner ticks the actions, and Hangar writes the YAML.
@@ -99,12 +100,6 @@ impl Engine {
         }
         let reg = self.registry();
         let agent = reg.settings.default_agent;
-        if agent != Agent::Claude {
-            return Err(EngineError::Invalid(format!(
-                "Describe it needs Claude Code as the default AI tool: its call with no tools reads nothing, and {}'s does not. Write the automation yourself, or switch the default.",
-                agent.name()
-            )));
-        }
         if let Some(r) = self.over_budget(None).await {
             return Err(EngineError::Conflict(r.message));
         }

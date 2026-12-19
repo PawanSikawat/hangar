@@ -40,7 +40,7 @@
   - `timeout_secs: 900`, `budget.monthly_usd: 5`, `lifecycle: single`;
   - a 5-field schedule at most hourly with `catch_up: skip`.
 
-  Model text is cleaned (hidden and format characters, `{{`, backticks), cut, and written through the serializer. `verify` reads the file back and refuses anything wider. The call runs only when Claude Code is the default tool (its no-tools call reads nothing; Codex's and Antigravity's do), capped at $0.10, with the sentence and catalog fenced as data. Save:
+  Model text is cleaned (hidden and format characters, `{{`, backticks), cut, and written through the serializer. `verify` reads the file back and refuses anything wider. The call uses the default tool with no tools, like Fix…: capped at $0.10 on Claude Code (whose no-tools call reads nothing), bounded by 180 s on Codex and Antigravity (whose no-tools calls can still read; closing that is #33). The sentence and catalog are fenced as data, and whatever the answer holds passes the clamp and the read-back. Save:
   - composes again and refuses any difference from what was shown;
   - pauses the id in the store before the file exists;
   - writes only into a new folder (`create_dir`, `create_new`);

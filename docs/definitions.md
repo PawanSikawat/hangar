@@ -1092,9 +1092,7 @@ Automations, skills, guidelines and knowledge packs take `tags`, a list of words
 
 ## A new automation from a sentence
 
-On the Automations page, **New…** takes a sentence describing the job ("every Monday at 9, summarise my open pull requests and post a team note"). It needs Claude Code as the default AI tool.
-
-Claude Code is asked, with no tools and for at most $0.10, to draft it. It answers a fixed shape (name, trigger, steps, what it would use), and **Hangar writes the file itself**, with its own defaults whatever the answer said:
+On the Automations page, **New…** takes a sentence describing the job ("every Monday at 9, summarise my open pull requests and post a team note"). Your default AI tool (Claude Code, Codex or Antigravity) is asked, with no tools, to draft it: at most $0.10 on Claude Code; Codex and Antigravity report no cost, so a three-minute limit bounds them. Connectors are written only when the default tool is Claude Code, the one tool that can confine them. It answers a fixed shape (name, trigger, steps, what it would use), and **Hangar writes the file itself**, with its own defaults whatever the answer said:
 - `permissions: { default: never }`, with only the actions you tick, at `approve`;
 - connectors at `read`, and only ones that are read-only;
 - no programs, hosts, folders, secrets, event source or executor;

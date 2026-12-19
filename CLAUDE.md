@@ -31,6 +31,10 @@ An automation must never do anything its owner did not allow. Every decision ran
 
 When a choice trades the first three against convenience, the first three win. Do not hand the owner a safety-versus-convenience choice when a safe-by-construction option exists; take it and say so.
 
+## All three AI tools, everywhere
+
+Hangar supports Claude Code, Codex and Antigravity alike. Every feature uses the owner's default AI tool, whichever it is. A feature is limited to fewer tools only where a tool itself strictly cannot do it safely (connectors and limited tool grants can be confined only on Claude Code, `hangar_core::compat`), and then it says which limitation. Where a tool is weaker at something Hangar needs, close the gap in that tool's executor, verified for real, rather than leaving the tool out (owner, 2026-12-19).
+
 ## Security engineering rules
 
 The 2026-12-16 review found that every serious hole was a guarantee assumed instead of checked (`docs/roadmap.md`). So:

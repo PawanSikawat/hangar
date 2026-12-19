@@ -119,7 +119,7 @@ Fix… (#14 slice 16, `engine/src/fix.rs`) repairs a definition that does not lo
 `hangar_core::compose` turns the AI tool's typed answer (`Answer`) into the YAML Hangar writes. It applies the defaults after the model and lists what it left out. `verify` reads the text back and refuses anything wider (the drift guard).
 
 `Engine::describe_automation`:
-- asks Claude Code only, with no tools, capped, metered as Analyse;
+- asks the default AI tool with no tools (capped at $0.10 on Claude Code, by its timeout on Codex and Antigravity), metered as Analyse;
 - keeps the answer (8, 30 minutes).
 
 `save_described`:

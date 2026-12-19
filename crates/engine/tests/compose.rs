@@ -94,8 +94,6 @@ async fn a_sentence_becomes_a_paused_automation_with_only_what_the_owner_ticked(
 
 #[tokio::test]
 async fn refused_without_claude_code_a_sentence_a_readable_answer_or_a_kept_draft() {
-    let h = harness("notifications: false\nclaude_binary: sh\ndefault_agent: codex\nagents:\n  codex: { binary: sh }\n");
-    assert!(matches!(h.e.describe_automation("a job").await, Err(EngineError::Invalid(m)) if m.contains("needs Claude Code")));
     let h = harness("notifications: false\nclaude_binary: sh\n");
     assert!(matches!(h.e.describe_automation(" \u{200b} ").await, Err(EngineError::Invalid(m)) if m.contains("describe the job")));
     h.exec.push_json(json!("not an object"));
@@ -172,4 +170,29 @@ async fn a_contract_removed_after_the_preview_is_a_change() {
     assert!(
         matches!(h.e.save_described(&v.draft_id, vec!["team-note".into()]).await, Err(EngineError::Conflict(m)) if m.contains("changed since"))
     );
+}
+
+#[tokio::test]
+async fn codex_and_antigravity_draft_too_without_connectors() {
+    for (agent, settings) in [
+        ("codex", "notifications: false\nclaude_binary: sh\ndefault_agent: codex\nagents:\n  codex: { binary: sh }\n"),
+        ("antigravity", "notifications: false\nclaude_binary: sh\ndefault_agent: antigravity\nagents:\n  antigravity: { binary: sh }\n"),
+    ] {
+        let home = tempfile::tempdir().expect("tempdir");
+        let r = home.path();
+        write(r, "hangar.yaml", settings);
+        write(r, "connectors.yaml", "github:\n  name: GitHub\n  levels: { read: ['Bash(gh pr view *)'] }\n");
+        let exec = ScriptedExecutor::new();
+        let e = Engine::builder(r)
+            .store(Store::in_memory().expect("store"))
+            .executors(Executors::default().with(agent, Arc::new(exec.clone())))
+            .notifier(Arc::new(RecordingNotifier::default()))
+            .build()
+            .expect("engine");
+        exec.push_json(answer());
+        let v = e.describe_automation("a weekly digest").await.unwrap_or_else(|err| panic!("{agent}: {err}"));
+        assert!(exec.requests().pop().is_some_and(|q| q.no_tools), "{agent}: asked with no tools");
+        assert!(v.draft.dropped.iter().any(|d| d.contains("only Claude Code can confine connectors")), "{agent}: {:?}", v.draft.dropped);
+        assert!(!v.draft.text.contains("connectors"), "{agent}");
+    }
 }

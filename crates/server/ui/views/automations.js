@@ -413,7 +413,7 @@ async function runEvals(a, ev) {
 // actions it may draft for; Save makes it paused.
 async function describeFlow(sentence = "") {
   const r = await dialog("New automation", html`<div class="stack">
-    ${field("Describe the job", html`<textarea class="area sans" rows="4" name="sentence" maxlength="1000" placeholder="Every Monday at 9, summarise my open pull requests and post a team note.">${sentence}</textarea>`, { help: "Hangar asks your default AI tool (Claude Code) to draft it, with no tools, for at most $0.10. Nothing is written until you save." })}
+    ${field("Describe the job", html`<textarea class="area sans" rows="4" name="sentence" maxlength="1000" placeholder="Every Monday at 9, summarise my open pull requests and post a team note.">${sentence}</textarea>`, { help: "Hangar asks your default AI tool to draft it, with no tools: at most $0.10 on Claude Code; Codex and Antigravity report no cost, so three minutes bound them. Nothing is written until you save." })}
     ${alert("Hangar decides what it may do, not the AI tool.", "Every draft starts with nothing sent without your approval, read-only connectors, no programs, hosts or write access, at most 15 minutes and $5 a month, and paused. Anything more it asks for is listed for you to add yourself.", "info")}
   </div>`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Draft it", { kind: "primary", icon: "sparkle", data: { act: "yes" } })}`, { icon: "plus", wide: true });
   if (!r || r.act !== "yes") return;
