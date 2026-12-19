@@ -1535,6 +1535,52 @@ async fn a_reply_to_a_named_message_is_checked_by_hangar_and_delivered_without_r
     assert!(matches!(e.decide_draft(&d.id, edit, Deliver::Send).await, Err(EngineError::Invalid(m)) if m.contains("target is fixed")));
 }
 
+/// #40 OUT-F11: an automatic send whose message could not be checked waits for you.
+#[tokio::test]
+async fn an_automatic_reply_hangar_could_not_check_waits_for_you() {
+    let h = harness(|r| {
+        write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    write: [mcp__g__reply, mcp__g__draft]\n");
+        write(
+            r,
+            "actions.yaml",
+            "reply:\n  name: Reply\n  type: agent\n  connector: gmail\n  send: mcp__g__reply\n  contract: { to: [dev@example.org] }\n\
+             save:\n  name: Save\n  type: agent\n  connector: gmail\n  draft: mcp__g__draft\n  contract: { to: [dev@example.org] }\n",
+        );
+        write(
+            r,
+            "automations/vote/automation.yaml",
+            "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: auto }\n",
+        );
+        // An automation named like the owner is still an automation.
+        write(r, "automations/me/automation.yaml", "name: Me\ninputs: [{ name: rc, required: true }]\npermissions: { default: auto }\n");
+    });
+    let (e, exec) = (&h.engine, &h.exec);
+    let propose = |auto: &'static str, action: &'static str, rc: &'static str| async move {
+        exec.push_json(json!({ "summary": "s", "drafts": [{ "action": action, "target": "dev@example.org", "body": format!("+1 {rc}"), "delivery": { "message_id": "m1", "to": ["dev@example.org"] } }] }));
+        let run = settle(e, &e.start_run(auto, StartRun::manual(inputs(rc))).await.expect("starts").id).await;
+        e.store().list_drafts(DraftFilter { run_id: Some(run.id), ..Default::default() }).await.expect("drafts").remove(0)
+    };
+    for auto in ["vote", "me"] {
+        let n = h.exec.requests().len();
+        let d = propose(auto, "reply", "1").await;
+        assert_eq!(d.status, DraftStatus::Pending, "{auto}: {:?}", d.outcome);
+        assert_eq!(d.outcome.as_deref(), Some(hangar_engine::drafts::UNCHECKED_AUTO), "{auto}");
+        assert!(d.delivery.as_ref().and_then(|t| t.unchecked.as_deref()).is_some_and(|w| w.contains("verify")), "the Inbox says why");
+        assert_eq!(h.exec.requests().len(), n + 1, "{auto}: only the run, no delivery");
+    }
+    let d = propose("vote", "reply", "2").await;
+    // The owner sees "not checked" and may send it.
+    e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sending");
+    h.exec.push_transcript(called("mcp__g__reply", "sent", false));
+    let sent = e.send_now(&d.id).await.expect("sends");
+    assert_eq!(sent.status, DraftStatus::Sent, "{:?}", sent.outcome);
+    // A draft-only outbox sends nothing: it drafts as before.
+    h.exec.push_transcript(vec![]);
+    h.exec.push_transcript(called("mcp__g__draft", "draft-1", false));
+    let saved = propose("vote", "save", "3").await;
+    assert_eq!(saved.status, DraftStatus::Drafted, "{:?}", saved.outcome);
+}
+
 #[tokio::test]
 async fn a_new_message_needs_no_ids_and_goes_only_to_the_people_named() {
     let h = harness(|r| {

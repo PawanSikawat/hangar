@@ -880,7 +880,7 @@ impl Engine {
                         Some(hangar_core::spec::action::ActionKind::Agent { send: None, .. })
                     );
                     let mode = if draft_only { crate::deliver::Deliver::Draft } else { crate::deliver::Deliver::Send };
-                    self.carry_out(d, &run.automation_id, mode).await;
+                    self.carry_out(d, &run.automation_id, false, mode).await;
                 }
                 Policy::Approve | Policy::Auto => {
                     if d.delivery.as_ref().is_some_and(hangar_core::model::DeliveryTarget::checking) {

@@ -252,7 +252,7 @@ impl Engine {
             json!({ "action": d.action, "mode": mode, "target": d.target, "subject": d.subject, "body": d.body }),
         )
         .await;
-        let done = self.carry_out(d, "me", mode).await;
+        let done = self.carry_out(d, "me", true, mode).await;
         // Your decision, as saved, is evidence about the contract too (#14 slice 10).
         let _ = self.suggest_contract(&done.action).await;
         Ok(done)
@@ -273,7 +273,7 @@ impl Engine {
             engine.inner.bus.publish("draft", Some(&id));
             if let Ok(d) = engine.inner.store.get_draft(&id).await {
                 engine.audit("me", "draft.approved", format!("draft:{id}"), json!({ "action": d.action, "mode": Deliver::Send })).await;
-                engine.carry_out(d, "me", Deliver::Send).await;
+                engine.carry_out(d, "me", true, Deliver::Send).await;
             }
         });
     }
@@ -291,7 +291,7 @@ impl Engine {
         let d = self.inner.store.get_draft(id).await?;
         self.inner.bus.publish("draft", Some(id));
         self.audit("me", "draft.approved", format!("draft:{id}"), json!({ "action": d.action, "mode": Deliver::Send, "now": true })).await;
-        Ok(self.carry_out(d, "me", Deliver::Send).await)
+        Ok(self.carry_out(d, "me", true, Deliver::Send).await)
     }
 
     /// Put a failed draft that certainly sent nothing back in the Inbox, and
@@ -471,7 +471,29 @@ impl Engine {
     }
 
     /// Carry out an approved draft's action and record what happened.
-    pub(crate) async fn carry_out(&self, mut d: Draft, actor: &str, mode: Deliver) -> Draft {
+    /// An automatic send whose message Hangar could not check goes back to
+    /// the Inbox, where "not checked" is shown, with an approval alert.
+    async fn wait_for_owner(&self, mut d: Draft, actor: &str) -> Draft {
+        if !self.inner.store.transition_draft(&d.id, DraftStatus::Approved, DraftStatus::Pending).await.unwrap_or(false) {
+            return d;
+        }
+        d.status = DraftStatus::Pending;
+        d.decided_at = None;
+        d.outcome = Some(UNCHECKED_AUTO.into());
+        let _ = self.inner.store.update_draft(d.clone(), DraftStatus::Pending).await;
+        self.audit(actor, "draft.waiting", format!("draft:{}", d.id), json!({ "why": UNCHECKED_AUTO })).await;
+        self.inner.bus.publish("draft", Some(&d.id));
+        self.alert(
+            Alert::new(AlertKind::Approval).of(actor).at(format!("inbox/{}", d.id)),
+            "Approval needed: Hangar could not check where a reply goes",
+            &format!("{} draft for `{}`", d.subject.as_deref().unwrap_or("A"), d.action),
+        );
+        d
+    }
+
+    /// `by_owner`: the owner approved it (an automation's id is never taken
+    /// for the owner).
+    pub(crate) async fn carry_out(&self, mut d: Draft, actor: &str, by_owner: bool, mode: Deliver) -> Draft {
         let reg = self.registry();
         // The last check before anything runs: the contract may have been
         // tightened since the draft was proposed or approved.
@@ -490,6 +512,17 @@ impl Engine {
             if let Some(t) = &d.delivery {
                 let _ = self.inner.store.set_delivery(&d.id, t).await;
             }
+        }
+        // The Inbox shows "not checked" to the owner; an automatic send has
+        // nobody to see it, so it waits for the owner as if its policy were
+        // approve. A draft-only outbox sends nothing, so it goes on.
+        if !by_owner
+            && mode == Deliver::Send
+            && misdirected.is_none()
+            && broken.is_empty()
+            && d.delivery.as_ref().is_some_and(|t| t.unchecked.is_some())
+        {
+            return self.wait_for_owner(d, actor).await;
         }
         let outcome: std::result::Result<Delivered, Failure> = match reg.actions.get(&d.action).map(|a| (a.name.as_str(), &a.kind)) {
             _ if !broken.is_empty() => Err(Failure { message: contract_outcome(&broken), nothing_sent: true }),
@@ -648,6 +681,10 @@ impl Engine {
         }
     }
 }
+
+/// Why an automatic reply waits for the owner (#40 OUT-F11).
+pub const UNCHECKED_AUTO: &str =
+    "Waiting for you: its policy is auto, but Hangar could not check the message it replies to, and nobody would see that.";
 
 /// Whether an undo window's timer claimed its draft. A store error is logged
 /// and leaves the draft in `sending`: the next start puts it back in the Inbox.
