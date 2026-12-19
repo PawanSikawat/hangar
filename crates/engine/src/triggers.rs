@@ -399,7 +399,26 @@ impl Engine {
             actor: "hangar".into(),
             ..StartRun::manual(Map::new())
         };
-        let run = self.start_run(id, req).await?;
+        let opened = trigger == TriggerKind::Event;
+        let run = match self.start_run(id, req).await {
+            Ok(run) => run,
+            Err(e) => {
+                // A case opened for this event, whose run could not start, is
+                // not left behind empty: the retry would follow it up instead
+                // of opening it (#40 RUN-F02).
+                if opened && self.inner.store.discard_unstarted_case(&case.id).await.unwrap_or(false) {
+                    self.audit(
+                        "hangar",
+                        "case.discarded",
+                        format!("case:{}", case.id),
+                        json!({ "automation": id, "why": "its run could not start" }),
+                    )
+                    .await;
+                    self.inner.bus.publish("case", Some(&case.id));
+                }
+                return Err(e);
+            }
+        };
         Ok((outcome, Some(case.id), Some(run)))
     }
 

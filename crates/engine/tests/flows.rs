@@ -265,21 +265,36 @@ async fn cancelling_stops_a_running_run() {
 /// the next poll, once the cause is gone, runs it.
 #[tokio::test]
 async fn an_event_whose_run_cannot_start_is_tried_again() {
+    let auto = |budget: &str| {
+        format!(
+            "name: Thread\ntrigger:\n  type: event\n  source: {{ type: command, command: [sh, ./poll.sh] }}\n  first_poll: run\n{budget}"
+        )
+    };
     let h = harness(|r| {
         write(r, "automations/thread/poll.sh", "#!/bin/sh\ncat \"$(dirname \"$0\")/events.jsonl\"\n");
-        write(r, "automations/thread/events.jsonl", "");
-        write(
-            r,
-            "automations/thread/automation.yaml",
-            "name: Thread\ntrigger:\n  type: event\n  source: { type: command, command: [sh, ./poll.sh] }\n  first_poll: run\n",
-        );
+        write(r, "automations/thread/events.jsonl", "{\"id\":\"m1\",\"title\":\"[VOTE] 1.0\"}\n");
+        write(r, "automations/thread/automation.yaml", &auto("budget: { monthly_usd: 0.01 }\n"));
     });
     let e = &h.engine;
-    write(h._home.path(), "automations/thread/events.jsonl", "{\"id\":\"m1\",\"title\":\"[VOTE] 1.0\"}\n");
-    // Held: start_run refuses, so the event's run cannot start.
-    e.store().trip("thread", "run-x").await.expect("trip");
-    assert!(e.poll("thread").await.is_err(), "the refusal is reported");
-    e.store().release_trip("thread", None).await.expect("released");
+    // Its month's cap is already spent: start_run refuses, so the run cannot start.
+    let row = hangar_store::SpendRow {
+        id: "s1".into(),
+        at: chrono::Utc::now(),
+        period: chrono::Local::now().format("%Y-%m").to_string(),
+        kind: "run".into(),
+        automation_id: Some("thread".into()),
+        run_id: None,
+        tool: Some("claude".into()),
+        status: "done".into(),
+        reserved: 0.0,
+        cost_usd: Some(0.5),
+        tokens: None,
+    };
+    e.store().reserve(row, vec![], false).await.expect("spent");
+    assert!(matches!(e.poll("thread").await, Err(EngineError::Conflict(m)) if m.contains("Budget reached")), "the refusal is reported");
+    // The owner raises the cap: the next poll runs the event, once.
+    write(h._home.path(), "automations/thread/automation.yaml", &auto(""));
+    e.reload();
     let runs = e.poll("thread").await.expect("polls");
     assert_eq!(runs.len(), 1, "the event runs once its run can start");
     assert_eq!(settle(e, &runs[0].id).await.trigger, TriggerKind::Event);

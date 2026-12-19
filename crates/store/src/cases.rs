@@ -46,6 +46,17 @@ impl Store {
         .await
     }
 
+    /// Remove a case that was opened for an event whose run then could not
+    /// start: only while no run belongs to it (#40 RUN-F02). True if removed.
+    pub async fn discard_unstarted_case(&self, id: &str) -> Result<bool> {
+        let id = id.to_string();
+        self.call(move |c| {
+            let n = c.execute("DELETE FROM cases WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM runs WHERE case_id = ?1)", params![id])?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
     pub async fn save_case(&self, case: Case) -> Result<()> {
         self.call(move |c| {
             c.execute(
