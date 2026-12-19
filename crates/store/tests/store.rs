@@ -195,6 +195,16 @@ async fn drafts_are_decided_exactly_once() {
         delivery: None,
         shadow: false,
     };
+    // An undo window is claimed only by its own timer (#40 OUT-F03).
+    let mut w = d.clone();
+    w.id = "w1".into();
+    w.status = DraftStatus::Sending;
+    w.send_at = Some(Utc::now());
+    s.save_draft(w.clone()).await.expect("save");
+    assert!(!s.claim_send("w1", w.send_at.expect("at") - chrono::Duration::seconds(5)).await.expect("stale"), "an earlier window");
+    assert!(s.claim_send("w1", w.send_at.expect("at")).await.expect("own"), "its own window");
+    assert_eq!(s.get_draft("w1").await.expect("get").status, DraftStatus::Approved);
+    assert!(!s.claim_send("w1", w.send_at.expect("at")).await.expect("again"), "claimed once");
     s.save_draft(d.clone()).await.expect("save");
     assert!(s.transition_draft(&d.id, DraftStatus::Pending, DraftStatus::Approved).await.expect("first"));
     assert!(!s.transition_draft(&d.id, DraftStatus::Pending, DraftStatus::Rejected).await.expect("second"));

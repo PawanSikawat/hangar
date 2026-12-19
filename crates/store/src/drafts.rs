@@ -153,6 +153,21 @@ impl Store {
         .await
     }
 
+    /// The end of one undo window: move a draft from `sending` to `approved`
+    /// only while it is still waiting out that window (`send_at`). An Undo
+    /// and a new approval start another window, which this one never claims.
+    pub async fn claim_send(&self, id: &str, send_at: chrono::DateTime<chrono::Utc>) -> Result<bool> {
+        let id = id.to_string();
+        self.call(move |c| {
+            let n = c.execute(
+                "UPDATE drafts SET status = ?1, decided_at = COALESCE(decided_at, ?2) WHERE id = ?3 AND status = ?4 AND send_at = ?5",
+                params![DraftStatus::Approved.as_str(), chrono::Utc::now(), id, DraftStatus::Sending.as_str(), send_at],
+            )?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
     /// Every draft of one action created since `since`, newest first (never
     /// capped: a contract rule must be checked against all of them).
     pub async fn action_drafts(&self, action: &str, since: chrono::DateTime<chrono::Utc>) -> Result<Vec<Draft>> {

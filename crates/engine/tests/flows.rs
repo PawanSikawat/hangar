@@ -1156,6 +1156,14 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
     assert_eq!((back.status, back.send_at, back.decided_at), (DraftStatus::Pending, None, None), "undecided again");
     tokio::time::sleep(Duration::from_millis(1300)).await;
     assert_eq!(e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending, "nothing went out after Undo");
+    // Undo then approve again: the first window's timer never cuts the new one short (#40 OUT-F03).
+    e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sends");
+    e.undo_send(&d.id).await.expect("undone");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sends again");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Sending, "the new window is still open");
+    e.undo_send(&d.id).await.expect("undone again");
 
     h.exec.push_transcript(called("mcp__g__reply", "msg-9", false));
     e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sends");

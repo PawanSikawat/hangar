@@ -376,7 +376,9 @@ pub struct Draft {
     #[serde(default)]
     pub send_at: Option<DateTime<Utc>>,
     /// A failed delivery that certainly sent nothing (the tool was never
-    /// reached, or was refused): it may go back to the Inbox.
+    /// reached, Claude Code or Hangar refused the call, or the service
+    /// refused the request itself with a client-error status). A timeout, a
+    /// server error or any other error is not proof. It may go back to the Inbox.
     #[serde(default)]
     pub nothing_sent: bool,
     /// Sent, but the read-back differs from the approved text: what changed.

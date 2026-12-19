@@ -225,6 +225,43 @@ impl Failure {
     }
 }
 
+/// Words in a tool's error that leave open whether the service acted first:
+/// a timeout, a server error, a lost or broken connection.
+const UNSURE: &[&str] = &[
+    "timeout",
+    "timed out",
+    "deadline",
+    "connection",
+    "network",
+    "socket",
+    "broken pipe",
+    "reset",
+    "aborted",
+    "unavailable",
+    "overloaded",
+    "temporarily",
+    "gateway",
+    "internal",
+    "eof",
+    "after",
+];
+
+/// Whether an error leaves open that the service acted before it failed.
+fn unsure(error: &str) -> bool {
+    let e = error.to_lowercase();
+    UNSURE.iter().any(|w| e.contains(w)) || regex::Regex::new(r"\b5\d\d\b").is_ok_and(|r| r.is_match(&e))
+}
+
+/// Whether a tool's error proves the service refused the request before
+/// doing anything: an explicit client-error status (400, 401, 403, 404, 409,
+/// 422) or Google's "Insufficient scope", and nothing that leaves it open. Words alone ("invalid",
+/// "permission") are not proof: they also appear in errors after a send.
+fn refused_before_sending(error: &str) -> bool {
+    // Google's "Insufficient scope" is its refusal of the permission itself.
+    !unsure(error)
+        && (error.contains("Insufficient scope") || regex::Regex::new(r"\b4(00|01|03|04|09|22)\b").is_ok_and(|r| r.is_match(error)))
+}
+
 /// Claude Code's answer when it refuses a tool call itself (permission mode
 /// `dontAsk`), as opposed to the service refusing it.
 const DENIED: &str = "Permission to use ";
@@ -517,10 +554,20 @@ fn classify(seen: Seen, tool: &str, connector: &str, mode: Deliver) -> std::resu
             ),
             None => format!("Claude Code refused {tool} without asking Hangar (a deny rule or a blocked tool). Nothing was sent."),
         })),
-        (1, Some(e)) if e.contains("Insufficient scope") && claude_ai_tool(tool).is_some() => Err(Failure::nothing_sent(format!(
-            "Claude's {connector} connector does not have Google's permission for this (\"Insufficient scope\"). Nothing was sent. Reconnect {connector} in Claude → Settings → Connectors and allow everything it asks for, or copy the text, send it yourself, and press I sent it myself."
-        ))),
-        (1, Some(e)) => Err(Failure::nothing_sent(format!("{connector} refused it: {e}. Nothing was sent."))),
+        (1, Some(e)) if e.contains("Insufficient scope") && !unsure(&e) && claude_ai_tool(tool).is_some() => {
+            Err(Failure::nothing_sent(format!(
+                "Claude's {connector} connector does not have Google's permission for this (\"Insufficient scope\"). Nothing was sent. Reconnect {connector} in Claude → Settings → Connectors and allow everything it asks for, or copy the text, send it yourself, and press I sent it myself."
+            )))
+        }
+        (1, Some(e)) if refused_before_sending(&e) => Err(Failure::nothing_sent(format!("{connector} refused it: {e}. Nothing was sent."))),
+        // Any other error (a timeout, a server error, a dropped connection)
+        // may come after the service accepted it: never offered to send again.
+        (1, Some(e)) => Err(Failure {
+            message: format!(
+                "{tool} returned an error ({e}); it may or may not have gone out. Check {connector} to see whether it went out before doing anything else."
+            ),
+            nothing_sent: false,
+        }),
         (n, _) => Err(Failure {
             message: format!("{tool} was called {n} times; check {connector} for duplicates before doing anything else."),
             nothing_sent: false,
@@ -627,11 +674,33 @@ mod tests {
         let rule = c(1, Some(&denied), None, "mcp__g__reply").expect_err("fails");
         assert!(rule.nothing_sent && rule.message.starts_with("Claude Code refused mcp__g__reply without asking Hangar"), "{rule:?}");
         // The outbox itself refused.
-        let refused = c(1, Some("Insufficient scope"), None, "mcp__g__reply").expect_err("fails");
-        assert!(refused.nothing_sent && refused.message.starts_with("Gmail refused it: Insufficient scope"), "{refused:?}");
+        let refused = c(1, Some("403 Insufficient scope"), None, "mcp__g__reply").expect_err("fails");
+        assert!(refused.nothing_sent && refused.message.starts_with("Gmail refused it: 403 Insufficient scope"), "{refused:?}");
         let scope = c(1, Some("Insufficient scope: required \"https://mail.google.com/\""), None, "mcp__claude_ai_Gmail__reply")
             .expect_err("fails");
         assert!(scope.nothing_sent && scope.message.starts_with("Claude's Gmail connector does not have Google's permission"), "{scope:?}");
+        // Any other error may come after the outbox accepted it (#40 OUT-F04).
+        for e in ["Request timed out", "HTTP 503 Service Unavailable", "connection reset by peer", "404 but the gateway timed out", "boom"]
+        {
+            let unsure = c(1, Some(e), None, "mcp__g__reply").expect_err("fails");
+            assert!(!unsure.nothing_sent && unsure.message.contains("may or may not have gone out"), "{e}: {unsure:?}");
+        }
+        for e in [
+            "Network error: request failed while checking permission",
+            "Invalid response from server after submit",
+            "Thread not found",
+            "deadline exceeded",
+            "broken pipe",
+            "HTTP 502",
+            "400 after the message was accepted",
+        ] {
+            assert!(!c(1, Some(e), None, "mcp__g__reply").expect_err("fails").nothing_sent, "words alone prove nothing: {e}");
+        }
+        for e in ["400 Bad Request: invalid To header", "HTTP 404: thread", "403 Forbidden", "status 422"] {
+            assert!(c(1, Some(e), None, "mcp__g__reply").expect_err("fails").nothing_sent, "{e}");
+        }
+        let mixed = c(1, Some("Insufficient scope, then the gateway timed out"), None, "mcp__claude_ai_Gmail__reply").expect_err("fails");
+        assert!(!mixed.nothing_sent, "{mixed:?}");
         assert_eq!(claude_ai_tool("mcp__claude_ai_Gmail__create_draft"), Some("create_draft"));
         assert_eq!(claude_ai_tool("mcp__local__send"), None);
         assert!(c(0, None, None, "mcp__g__reply").expect_err("fails").nothing_sent);

@@ -236,7 +236,7 @@ impl Engine {
             )
             .await;
             self.inner.bus.publish("draft", Some(id));
-            self.send_after_undo_window(id.to_string(), Duration::from_secs(undo));
+            self.send_after_undo_window(id.to_string(), at, Duration::from_secs(undo));
             // Your decision, as saved, is evidence about the contract too (#14 slice 10).
             let _ = self.suggest_contract(&d.action).await;
             return Ok(d);
@@ -259,12 +259,14 @@ impl Engine {
     }
 
     /// When the undo window ends, send, unless Undo put the draft back.
-    fn send_after_undo_window(&self, id: String, wait: Duration) {
+    fn send_after_undo_window(&self, id: String, at: chrono::DateTime<Utc>, wait: Duration) {
         let engine = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
-            // Claimed atomically: an Undo that won the race left it `pending`.
-            if !engine.inner.store.transition_draft(&id, DraftStatus::Sending, DraftStatus::Approved).await.unwrap_or(false) {
+            // Claimed atomically, and only for this window: an Undo that won
+            // the race left it `pending`, and an Undo then a new approval
+            // started another window this timer must not cut short.
+            if !window_claimed(engine.inner.store.claim_send(&id, at).await, &id) {
                 return;
             }
             // The page swaps the countdown for "Sending now" at once.
@@ -644,5 +646,27 @@ impl Engine {
         if self.inner.store.save_item(item).await.is_ok() {
             self.refresh_closure(&d.run_id).await;
         }
+    }
+}
+
+/// Whether an undo window's timer claimed its draft. A store error is logged
+/// and leaves the draft in `sending`: the next start puts it back in the Inbox.
+fn window_claimed(r: hangar_store::Result<bool>, id: &str) -> bool {
+    r.unwrap_or_else(|e| {
+        tracing::error!(draft = %id, error = %e, "could not end the undo window");
+        false
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #40 OUT-F03: a timer that cannot claim its window sends nothing.
+    #[test]
+    fn a_window_the_store_cannot_claim_sends_nothing() {
+        assert!(window_claimed(Ok(true), "d"));
+        assert!(!window_claimed(Ok(false), "d"));
+        assert!(!window_claimed(Err(hangar_store::StoreError::Task("locked".into())), "d"));
     }
 }
