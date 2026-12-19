@@ -661,8 +661,14 @@ impl CapabilitiesSpec {
         }
         for tool in &self.tools {
             let name = tool.name();
-            if name.is_empty() || name.contains(char::is_whitespace) || name.contains('/') {
+            // `*` is not a program: unrestricted access is never a wildcard.
+            if !crate::names::is_program_name(name) {
                 p.push(format!("capabilities.tools: `{name}` is not a program name"));
+            }
+            for a in tool.allow() {
+                if a.trim().is_empty() || a.contains(['*', '(', ')', '\n', '\r']) {
+                    p.push(format!("capabilities.tools: `{name}` allows `{a}`, which is not a subcommand"));
+                }
             }
             if let Some(h) = tool.hangar() {
                 p.extend(h.validate().into_iter().map(|m| format!("capabilities.{m}")));
@@ -674,8 +680,12 @@ impl CapabilitiesSpec {
             }
         }
         for host in self.network.hosts() {
-            if host.is_empty() || host.contains("://") || host.contains('/') {
-                p.push(format!("capabilities.network: `{host}` should be a host name like `example.org`"));
+            // `*`, `*.com` or `a.org,b.org` would widen it past what it reads:
+            // all hosts are written `network: any`.
+            if !crate::names::is_host_name(host) {
+                p.push(format!(
+                    "capabilities.network: `{host}` should be a host name like `example.org` (or `*.example.org`); for every host write `network: any`"
+                ));
             }
         }
     }
@@ -922,6 +932,23 @@ inputs: [{ name: a }, { name: a }]
         assert_eq!(spec.capabilities.network.hosts(), ["a.org"]);
         assert!(yaml::from_str::<AutomationSpec>("name: x\ncapabilities: { network: everything }").is_err());
         assert_eq!(serde_json::to_value(NetworkSpec::Any).expect("json"), serde_json::json!("any"));
+        // #40 DATA-F02: a wildcard is never a way around writing `any`.
+        for (caps, why) in [
+            ("{ network: ['*'] }", "network"),
+            ("{ network: ['*.com'] }", "network"),
+            ("{ network: ['a.org,b.org'] }", "network"),
+            ("{ tools: ['*'] }", "tools"),
+            ("{ tools: [{ name: gh, allow: ['*'] }] }", "subcommand"),
+            ("{ tools: [{ name: gh, allow: [''] }] }", "subcommand"),
+        ] {
+            let spec: AutomationSpec = yaml::from_str(&format!("name: x\ncapabilities: {caps}")).expect("parses");
+            assert!(spec.validate().iter().any(|p| p.contains(why)), "{caps}: {:?}", spec.validate());
+        }
+        let ok: AutomationSpec = yaml::from_str(
+            "name: x\ncapabilities: { network: ['*.githubusercontent.com', pypi.org], tools: [git, { name: gh, allow: [pr view] }] }",
+        )
+        .expect("parses");
+        assert!(ok.validate().is_empty(), "{:?}", ok.validate());
     }
 
     #[test]
