@@ -217,6 +217,18 @@ impl Store {
         .await
     }
 
+    /// Undo a claim of an event that was not handled (its run could not
+    /// start): only while nothing is recorded for it, so the next poll sees
+    /// it as new (#40 RUN-F02).
+    pub async fn unmark_event_seen(&self, automation_id: &str, event_id: &str) -> Result<()> {
+        let (a, e) = (automation_id.to_string(), event_id.to_string());
+        self.call(move |c| {
+            c.execute("DELETE FROM seen_events WHERE automation_id = ?1 AND event_id = ?2 AND outcome IS NULL", params![a, e])?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Record what happened to a seen event (and the event itself).
     pub async fn record_event(&self, rec: EventRecord) -> Result<()> {
         self.call(move |c| {

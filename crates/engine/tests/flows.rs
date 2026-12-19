@@ -261,6 +261,31 @@ async fn cancelling_stops_a_running_run() {
     assert!(matches!(h.engine.cancel_run(&run.id).await, Err(EngineError::Conflict(_))));
 }
 
+/// #40 RUN-F02: an event whose run cannot start is not left seen but unrun:
+/// the next poll, once the cause is gone, runs it.
+#[tokio::test]
+async fn an_event_whose_run_cannot_start_is_tried_again() {
+    let h = harness(|r| {
+        write(r, "automations/thread/poll.sh", "#!/bin/sh\ncat \"$(dirname \"$0\")/events.jsonl\"\n");
+        write(r, "automations/thread/events.jsonl", "");
+        write(
+            r,
+            "automations/thread/automation.yaml",
+            "name: Thread\ntrigger:\n  type: event\n  source: { type: command, command: [sh, ./poll.sh] }\n  first_poll: run\n",
+        );
+    });
+    let e = &h.engine;
+    write(h._home.path(), "automations/thread/events.jsonl", "{\"id\":\"m1\",\"title\":\"[VOTE] 1.0\"}\n");
+    // Held: start_run refuses, so the event's run cannot start.
+    e.store().trip("thread", "run-x").await.expect("trip");
+    assert!(e.poll("thread").await.is_err(), "the refusal is reported");
+    e.store().release_trip("thread", None).await.expect("released");
+    let runs = e.poll("thread").await.expect("polls");
+    assert_eq!(runs.len(), 1, "the event runs once its run can start");
+    assert_eq!(settle(e, &runs[0].id).await.trigger, TriggerKind::Event);
+    assert!(e.poll("thread").await.expect("polls").is_empty(), "and only once");
+}
+
 #[tokio::test]
 async fn events_open_cases_follow_up_and_close() {
     let h = harness(|r| {

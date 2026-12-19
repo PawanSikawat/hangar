@@ -53,7 +53,8 @@ fn standard_weekdays(field: &str) -> Result<String, String> {
             Some((b, s)) => (b, s.parse::<u32>().ok().filter(|s| *s > 0).ok_or("the day of week has a bad step")?),
             None => (part, 1),
         };
-        let day = |t: &str| t.parse::<u32>().ok().filter(|d| *d <= 7).ok_or_else(|| format!("day of week `{t}` is not 0-7 (0 and 7 are Sunday)"));
+        let day =
+            |t: &str| t.parse::<u32>().ok().filter(|d| *d <= 7).ok_or_else(|| format!("day of week `{t}` is not 0-7 (0 and 7 are Sunday)"));
         let (from, to) = match base.split_once('-') {
             Some((a, b)) => (day(a)?, day(b)?),
             None if base == "*" => (0, 6),
@@ -88,9 +89,7 @@ mod tests {
     fn standard_weekdays_fire_on_the_days_they_name() {
         use chrono::{Datelike, TimeZone, Weekday};
         let monday = chrono::Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).single().expect("date");
-        let days = |cron: &str| -> Vec<Weekday> {
-            parse_cron(cron).expect("parses").after(&monday).take(7).map(|t| t.weekday()).collect()
-        };
+        let days = |cron: &str| -> Vec<Weekday> { parse_cron(cron).expect("parses").after(&monday).take(7).map(|t| t.weekday()).collect() };
         use Weekday::*;
         assert_eq!(days("0 9 * * 1-5"), [Mon, Tue, Wed, Thu, Fri, Mon, Tue], "weekdays, never the weekend");
         assert!(days("0 9 * * 0").iter().all(|d| *d == Sun));

@@ -271,8 +271,16 @@ impl Engine {
                 self.record_event(id, &event, EventOutcome::Seeded, None, None).await;
                 continue;
             }
-            if let Some(run) = self.handle_event(id, event).await? {
-                started_runs.push(run);
+            // The claim stops a second poll from handling it too; if its run
+            // cannot start, the claim is undone so the next poll tries again,
+            // never leaving it seen but unrun (#40 RUN-F02).
+            match self.handle_event(id, event).await {
+                Ok(Some(run)) => started_runs.push(run),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = self.inner.store.unmark_event_seen(id, &event_id).await;
+                    return Err(e);
+                }
             }
         }
         if seeding {
