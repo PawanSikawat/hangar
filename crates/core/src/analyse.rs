@@ -393,6 +393,11 @@ pub fn check_rule(rule: &str, existing: &str) -> Result<String, String> {
     if r.contains("```") || r.starts_with('#') || r.starts_with('>') || r.starts_with('<') {
         return Err("the rule has Markdown structure (a fence, heading, quote or tag)".into());
     }
+    // A `{{profile.…}}` reference is filled in when the guideline loads, so
+    // it could bring in an address or link the checks below never see.
+    if r.contains("{{") || r.contains("}}") {
+        return Err("the rule has a {{…}} reference".into());
+    }
     let lower = r.to_ascii_lowercase();
     if lower.contains("://") || lower.contains("www.") || !crate::names::addresses_in(&r).is_empty() || r.contains('@') {
         return Err("the rule has a link or an address".into());
@@ -506,6 +511,10 @@ mod tests {
             assert!(ok(bad).is_err(), "{bad:?}");
         }
         assert!(check_rule(&"x".repeat(MAX_RULE + 1), "").is_err());
+        // #40 EDIT-F01: a profile reference is filled in after the check.
+        for r in ["Cc {{profile.boss_email}} on every reply.", "Cc {{ profile.x }} too.", "End with }}"] {
+            assert!(check_rule(r, "").is_err_and(|e| e.contains("reference")), "{r}");
+        }
         assert_eq!(ok("say (non-binding) after a +1"), Ok("say (non-binding) after a +1".into()), "different words are a new rule");
         assert_eq!(ok("Say (non-binding) after a +1."), Err("the rule is already there".into()));
     }
