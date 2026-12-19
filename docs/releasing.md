@@ -11,6 +11,8 @@ Every push to `main` and every pull request runs `.github/workflows/ci.yml`:
 - **UI walkthrough**: a release build, then `scripts/ui-walk.mjs` against `hangar test` in headless Chrome. The screenshots are kept as the `ui-walk-screens` artifact for two weeks.
 - **End-to-end scenarios**: `scripts/scenarios.mjs` on the same build (the real-mail scenario is skipped; it needs `HANGAR_SCENARIO_MAIL`).
 
+**Locally:** `sh scripts/ci-local.sh [BASE]` runs every job above on the committed HEAD (uncommitted changes are refused), with coverage against `BASE` (default `origin/main`, so every unpushed commit counts). It runs every job even after one fails, prints each job's result by its CI name, and exits non-zero if any failed; logs are in `$TMPDIR/hangar-ci-local/`. Use it when GitHub Actions cannot run, and push only after it passes. On macOS without rustup's `llvm-tools`, set `LLVM_COV` and `LLVM_PROFDATA`.
+
 ## Cutting a release
 
 1. Set the new version in the root `Cargo.toml` (`[workspace.package] version`), run `cargo build` so `Cargo.lock` follows, and commit.
