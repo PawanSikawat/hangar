@@ -44,6 +44,31 @@ const EVIDENCE = [
   ["rejected", "", "Say what you checked, not that you ran everything.", "Re: [PR #350] Add a Helm chart"],
 ];
 
+// #28: everything else that waits on you, ordered by urgency, each with one
+// button. Computed from what Hangar already records; it leaves when fixed.
+const NEEDS = [
+  { key: "held:issue-triage", kind: "held", critical: true, title: "issue-triage is held: a run showed signs of prompt injection", auto: "issue-triage", since: "2h", sub: "its runs and auto drafts wait", what: "A run read outside text and then tried to reach Hangar's own state. Hangar held the automation: nothing it triggers runs, and its auto drafts wait for you.", button: "Open the run", second: "" },
+  { key: "blocked:pr-review", kind: "blocked", title: "pr-review: 2 runs blocked", auto: "pr-review", since: "40m", sub: "it needs a program it may not run", what: "Its runs stopped before doing their job: the AI tool was refused jq. The run page shows what was refused, and grants it in one click if you agree.", button: "Open the newest run", second: "" },
+  { key: "problem:automations/ci-watch/automation.yaml", kind: "problem", title: "automations/ci-watch/automation.yaml does not load", auto: "ci-watch", since: "1d", sub: "unknown field `schedul`", what: "The file has an unknown field `schedul` (line 4). ci-watch does not run until it loads. Hangar can fix this one itself: it shows the exact change first.", button: "Fix…", second: "Open Health" },
+  { key: "channel:slack", kind: "channel", title: "Alerts to Slack are failing", auto: "", since: "3h", sub: "HTTP 404 since 3h ago", what: "The last alert to Slack got HTTP 404: the webhook may have been removed. Alerts to Slack wait; you were told once on this Mac.", button: "Test again", second: "Open Alerts" },
+];
+const NEED_LABEL = { held: ["held", "bad"], blocked: ["blocked runs", "warn"], problem: ["does not load", "warn"], health: ["health check failing", "warn"], channel: ["alert channel", "warn"], disk: ["disk space", "bad"] };
+
+function needRow(n, on) {
+  const [label, tone] = NEED_LABEL[n.kind];
+  return row(checkRing(n.critical ? "fail" : "warn"), html`<a href="#">${n.title}</a>`, n.since, meta([html`<span class="${tone}">${label}</span>`, n.sub]), { on, id: n.key });
+}
+
+function needDetail(n) {
+  const [label, tone] = NEED_LABEL[n.kind];
+  return html`
+    ${dhead(html`${pill(label, tone === "bad" ? "bad" : "warn")}<span class="muted">waiting on you since ${n.since} ago · leaves when fixed</span>`,
+      html`${n.second ? btn(n.second, {}) : ""}${btn(n.button, { kind: "primary", icon: n.kind === "problem" ? "edit" : n.kind === "channel" ? "send" : "runs" })}`,
+      { href: "#", label: "Inbox" })}
+    ${head(n.title, [n.auto ? lnk(n.auto, "#") : "Hangar", `since ${n.since} ago`])}
+    ${alert(n.what, "", n.critical ? "bad" : "warn")}`;
+}
+
 function proposalRow(on) {
   return row(runRing("queued"), html`<a href="#">Add a rule to ${PROPOSAL.automation}'s guidelines</a>`, PROPOSAL.age, meta([html`<span class="info">proposed change</span>`, `from 3 of your decisions`]), { on, id: "p1" });
 }
@@ -298,12 +323,12 @@ function suggestionPage(opts = {}) {
   D(suggestionDetail(opts));
 }
 
-function list(show, sel, { empty: none = false, kb = "", over = {}, sug = true, remind = false, model = false, contract = false } = {}) {
+function list(show, sel, { empty: none = false, kb = "", over = {}, sug = true, remind = false, model = false, contract = false, needs = false } = {}) {
   const all = DRAFTS.map((d) => (over[d.id] ? { ...d, ...over[d.id] } : d));
   const drafts = none ? [] : all.filter((d) => (show === "pending" ? waiting(d) : !waiting(d)));
   const proposal = show === "pending" && !none;
   return html`<div class="list-top">${tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], show, "", { hrefFor: () => "#" })}</div>
-    <div class="rows">${proposal ? proposalRow(sel === "p1") : ""}${proposal && sug ? suggestionRow(sel === "s1") : ""}${proposal && remind ? remindRow(sel === "s2") : ""}${proposal && model ? modelRow(sel === "s3") : ""}${proposal && contract ? contractRow(sel === "s4") : ""}${drafts.length ? drafts.map((d) => {
+    <div class="rows">${needs && show === "pending" ? NEEDS.filter((n) => n.critical).map((n) => needRow(n, sel === n.key)) : ""}${needs && show === "pending" ? NEEDS.filter((n) => !n.critical).map((n) => needRow(n, sel === n.key)) : ""}${proposal ? proposalRow(sel === "p1") : ""}${proposal && sug ? suggestionRow(sel === "s1") : ""}${proposal && remind ? remindRow(sel === "s2") : ""}${proposal && model ? modelRow(sel === "s3") : ""}${proposal && contract ? contractRow(sel === "s4") : ""}${drafts.length ? drafts.map((d) => {
       const r = row(runRing(RING[d.status]), html`<a href="#">${d.subject}</a>`, d.age, meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.shadow ? html`<span class="info">shadow</span>` : "", d.actionName, RUNS.find((x) => x.id === d.run).title, d.status === "failed" && d.nothingSent ? "failed · nothing sent" : d.status !== "pending" ? d.status : ""]), { on: d.id === sel, id: d.id });
       return d.id === kb ? raw(String(r).replace('class="row', 'class="row kb')) : r;
     }) : empty(show === "pending" ? "Nothing waiting for approval." : "No decisions yet.", "", { icon: "inbox" })}</div>
@@ -397,6 +422,11 @@ function page(show, sel, opts = {}) {
 view("inbox", {
   label: "Inbox", icon: "inbox", summary: "Outward actions automations proposed. Nothing leaves without passing through here.",
   states: {
+    needs: { label: "Everything waiting on you, by urgency (#28)", covers: ["GET /needs", "held first", "blocked runs, definitions, alert channels", "one count"], badges: { inbox: 9 }, render: () => { top(["Work", "Inbox"]); const { list: L, detail: D } = layout("split"); L(list("pending", "", { needs: true })); D(empty("Select something", "Drafts, suggestions, and anything else that needs you: each with the one button that deals with it.", { icon: "inbox" })); } },
+    "need-held": { label: "A held automation: open the run that tripped (#28)", sel: true, covers: ["tripped_by", "Not an attack is on the run"], badges: { inbox: 9 }, render: () => { top(["Work", "Inbox", NEEDS[0].title]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", NEEDS[0].key, { needs: true })); D(needDetail(NEEDS[0])); } },
+    "need-blocked": { label: "Blocked runs: one row per automation (#28)", sel: true, covers: ["status blocked, closure open", "the grant is on the run"], badges: { inbox: 9 }, render: () => { top(["Work", "Inbox", NEEDS[1].title]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", NEEDS[1].key, { needs: true })); D(needDetail(NEEDS[1])); } },
+    "need-problem": { label: "A definition that does not load: Fix… (#28)", sel: true, covers: ["problem_views", "Fix… dialog"], badges: { inbox: 9 }, render: () => { top(["Work", "Inbox", NEEDS[2].title]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", NEEDS[2].key, { needs: true })); D(needDetail(NEEDS[2])); } },
+    "need-channel": { label: "A failing alert channel: Test again (#28)", sel: true, covers: ["failing_since", "a test that gets through clears it"], badges: { inbox: 9 }, render: () => { top(["Work", "Inbox", NEEDS[3].title]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", NEEDS[3].key, { needs: true })); D(needDetail(NEEDS[3])); } },
     "list-retry": { label: "Waiting: a send that failed with nothing sent", covers: ["failed deliveries that sent nothing wait here", "Inbox count includes them"], badges: { inbox: 2 }, render: () => { top(["Work", "Inbox"]); const { list: L, detail: D } = layout("split"); L(list("pending", "", { over: { d1: { status: "failed", nothingSent: true } } })); D(empty("Select a draft", "Its full text, where it goes and why the automation proposed it are shown here.", { icon: "inbox" })); } },
     list: { label: "Waiting, nothing selected", covers: ["GET /drafts?status=pending"], render: () => page("pending", "", { kb: "d1" }) },
     flagged: { label: "A draft from a flagged case, held from auto", sel: true, covers: ["case flag", "auto held", "link to the tripped run"], render: () => page("pending", "d8") },

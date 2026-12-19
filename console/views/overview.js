@@ -36,13 +36,19 @@ function overview({ calm = false, problems = 0, first = false, spend = "ok" } = 
     ${problems ? alert(`${problems} problems in your definitions.`, lnk("See them on the Health page", "#"), "warn") : ""}
     ${first ? alert("Welcome to Hangar.", html`Your home is <span class="mono">~/Hangar</span>. Add a folder under <span class="mono">automations/</span> with an <span class="mono">automation.yaml</span>, or run <span class="mono">hangar init</span> for two examples.`, "", btn("Open Settings", { cls: "sm", icon: "settings" })) : ""}
     <div class="tiles">
-      ${tile("Waiting for approval", drafts.length, "drafts in the inbox", drafts.length ? "warn" : "")}
+      ${tile("Waiting on you", calm || first ? 0 : 9, calm || first ? "nothing in the inbox" : "1 held · 3 drafts · 2 suggestions · 3 more", calm || first ? "" : "bad")}
       ${tile("My action items", mine.length, calm || first ? "0 required · 0 overdue" : "3 required · 1 overdue", calm || first ? "" : "bad")}
       ${tile("Waiting on others", calm || first ? 0 : 1, "owned by someone or blocked")}
       ${tile("Runs needing attention", calm || first ? 0 : 4, calm || first ? "0 running now" : "1 running now", calm || first ? "" : "warn")}
     </div>
     <div class="pair">
-      ${card({ icon: "inbox", title: "Inbox", right: lnk("open", "#"), body: drafts.length ? tbl(["Draft", "From"], drafts.map((d) => [d.subject, d.auto])) : html`<div class="empty-line">Nothing waiting for approval.</div>` })}
+      ${card({ icon: "inbox", title: "Waiting on you", right: lnk("open the inbox", "#"), body: calm || first ? html`<div class="empty-line">Nothing waits on you.</div>` : html`${tbl(["What", "Automation"], [
+        [html`<span class="bad">Held:</span> a run showed signs of prompt injection`, "issue-triage"],
+        [html`<span class="warn">2 runs blocked</span>`, "pr-review"],
+        [html`<span class="warn">Does not load:</span> unknown field <span class="mono">schedul</span>`, "ci-watch"],
+        [html`<span class="warn">Alerts to Slack are failing</span>`, html`<span class="muted">—</span>`],
+        ...drafts.slice(0, 2).map((d) => [d.subject, d.auto]),
+      ])}<div class="pad muted">and ${Math.max(0, drafts.length - 2)} more drafts · 2 suggestions</div>` })}
       ${card({ icon: "todo", title: "My next items", right: lnk("all", "#"), body: mine.length ? tbl([["Priority", "nw"], "Item", ["Due", "nw"]], mine.slice(0, 6).map((i) => [pri(i.priority), i.title, i.due ? html`<span class="${i.due.includes("late") ? "bad" : ""}">${i.due}</span>` : ""])) : html`<div class="empty-line">Nothing on your plate.</div>` })}
     </div>
     ${first ? "" : spendCard(spend)}
@@ -53,7 +59,7 @@ function overview({ calm = false, problems = 0, first = false, spend = "ok" } = 
 view("overview", {
   label: "Overview", icon: "home", shape: "canvas", summary: "What needs me now, what is running, what is unhealthy.",
   states: {
-    default: { label: "Things need you", covers: ["GET /overview", "drafts", "my items", "recent runs"], render: () => overview() },
+    default: { label: "Things need you", covers: ["GET /overview", "waiting on you (#28): one count with the sidebar", "my items", "recent runs"], badges: { inbox: 9 }, render: () => overview() },
     calm: { label: "Nothing urgent", badges: { inbox: 0, items: 0, runs: 0, health: 0 }, render: () => overview({ calm: true }) },
     problems: { label: "Definition problems", covers: ["problems alert"], render: () => overview({ problems: 2 }) },
     "spend-near": { label: "Spend at 80% of the home's cap", covers: ["GET /costs", "notified once"], tall: true, render: () => overview({ spend: "near" }) },
