@@ -494,7 +494,8 @@ async fn config_planted_in_a_workspace_is_set_aside_when_the_run_ends() {
     until("it to end", async || !e.is_active(&run.id)).await;
     let ws = e.layout().run_dir(&run.id).join("workspace");
     assert!(!ws.join(".Agents").exists() && ws.join(".Agents.quarantined/hooks.json").is_file() && ws.join("notes.txt").is_file());
-    assert!(ws.join(".claude/skills/helper.quarantined/SKILL.md").is_file(), "the planted skill is set aside");
+    // `.Claude` as planted: one folder with `.claude` on macOS, its own on Linux (CI).
+    assert!(ws.join(".Claude/skills/helper.quarantined/SKILL.md").is_file(), "the planted skill is set aside");
     let items = e.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("items");
     let item = items.iter().find(|i| i.title.starts_with("Config set aside")).expect("an item says so");
     assert!(item.detail.contains(".Agents") && item.detail.contains("quarantined"), "{}", item.detail);
