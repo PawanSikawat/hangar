@@ -25,7 +25,7 @@ impl Engine {
     /// failed long enough, tell the owner, once per spell of failing.
     pub(crate) async fn source_failed(&self, id: &str, at: chrono::DateTime<Utc>, error: String, interval_secs: u64) -> crate::Result<()> {
         // Polling that stopped (paused, held, a full disk) starts the count again.
-        let gap = SOURCE_FAILING_AFTER.max(chrono::Duration::seconds(2 * interval_secs as i64));
+        let gap = SOURCE_FAILING_AFTER.max(crate::triggers::secs_duration(interval_secs.saturating_mul(2)));
         let (since, raised) = self.inner.store.record_poll(id, at, Some(error.clone()), true, at - gap).await?;
         let Some(since) = since else { return Ok(()) };
         if raised || at - since < SOURCE_FAILING_AFTER || !self.inner.store.claim_failing_raised(id, true).await? {

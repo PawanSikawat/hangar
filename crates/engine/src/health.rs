@@ -347,6 +347,16 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str) -> HealthReport
             Ok(m) if *access == PathAccess::Write && m.permissions().readonly() => {
                 result(id, "path", raw.clone(), CheckStatus::Fail, "not writable", Some(format!("chmod u+w {}", p.display())))
             }
+            // Runs with tools are denied the system temp folders as a whole (#40 Y5-F02); opening the
+            // way to a grant there would open the folder around it (#40 Z3-F06), so it cannot be read.
+            Ok(_) if hangar_core::paths::in_system_temp(&p) => result(
+                id,
+                "path",
+                raw.clone(),
+                CheckStatus::Warn,
+                "inside a system temp folder, which runs are denied as a whole (other runs' and sessions' files live there), so a run cannot use it",
+                Some("Move the folder out of the temp folder and grant it there".into()),
+            ),
             Ok(_) => result(id, "path", raw.clone(), CheckStatus::Pass, format!("{access} access"), None),
         });
     }
@@ -706,7 +716,8 @@ mod tests {
         assert_eq!(status("tool:sh"), Some(CheckStatus::Pass));
         assert_eq!(status("tool:no-such-tool-xyz"), Some(CheckStatus::Fail));
         assert_eq!(status("path:/nope/nope"), Some(CheckStatus::Fail));
-        assert_eq!(status(&format!("path:{}", work.path().display())), Some(CheckStatus::Pass));
+        // A folder under the system temp folder (where tempdirs live) cannot be used by a run (#40 Z3-F06).
+        assert_eq!(status(&format!("path:{}", work.path().display())), Some(CheckStatus::Warn));
         assert_eq!(status("connector:ok"), Some(CheckStatus::Pass));
         assert_eq!(status("connector:bad"), Some(CheckStatus::Fail));
         assert_eq!(status("connector:unchecked"), Some(CheckStatus::Skip));

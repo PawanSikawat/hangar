@@ -27,13 +27,13 @@ jobs:
       # Full debug info for every test binary filled the runner's disk.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # The image's preinstalled SDKs we never use take most of the free disk.
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -51,7 +51,7 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
       # The image's preinstalled SDKs we never use take most of the free disk.
@@ -59,7 +59,7 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal --component llvm-tools-preview && rustup default stable
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -70,7 +70,7 @@ jobs:
           restore-keys: coverage-${{ runner.os }}-
       - run: command -v cargo-llvm-cov || cargo install --locked cargo-llvm-cov
       - run: cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       # Of the Rust lines this change adds or edits outside tests, at least 95% must run in the tests.
@@ -83,8 +83,8 @@ jobs:
     name: Dependency advisories
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/cache@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cargo/bin/cargo-audit
           key: cargo-audit-${{ runner.os }}-v1
@@ -96,22 +96,24 @@ jobs:
     name: Install script
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - run: shellcheck install.sh scripts/install-test.sh
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: shellcheck install.sh scripts/install-test.sh scripts/workflow-check.sh
       # Under the runner's /bin/sh (dash), with stand-ins for gh and curl (#12).
       - run: sh scripts/install-test.sh
+      # Pinned actions, no signing token in a job that builds (#40 Z1-F05, Z1-F06).
+      - run: sh scripts/workflow-check.sh
 
   ui:
     name: UI walkthrough
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # The image's preinstalled SDKs we never use take most of the free disk.
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -119,7 +121,7 @@ jobs:
             target
           key: rust-release-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: rust-release-${{ runner.os }}-
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
       - run: cargo build --release --locked -p hangar
@@ -129,7 +131,7 @@ jobs:
         run: node scripts/scenarios.mjs
       - name: Keep the screenshots
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ui-walk-screens
           path: ${{ runner.temp }}/walk

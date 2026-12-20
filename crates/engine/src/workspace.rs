@@ -107,6 +107,10 @@ impl RunDir {
     /// work through open folders ([`hangar_confine::tree`]); the move is a rename of the folder
     /// itself. The caller stops such processes first (`hangar_confine::survivors::sweep_run`).
     pub fn settle_capped(live: &Path, root: &Path, cap: Option<u64>) -> std::io::Result<Trimmed> {
+        // A run may have taken its own folder's access away: that must not leave it unsettled.
+        if matches!(Dir::open_root(live), Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied) {
+            let _ = hangar_confine::tree::unlock_tree(live);
+        }
         let trimmed = match cap {
             Some(cap) if std::fs::symlink_metadata(live).is_ok() => trim(live, cap)?,
             _ => Trimmed::default(),
@@ -132,23 +136,33 @@ impl RunDir {
         // Judged where the run saw it, before the move: a link to the run's
         // own file by its live path is inside, as the run-end scan found.
         let mut refused = Vec::new();
+        let (mut unlooked, mut complete) = (Vec::new(), true);
         match hangar_confine::links::neutralize(live, hangar_confine::links::SCAN_LIMIT, hangar_confine::links::SCAN_TIME) {
             Some(n) => {
                 if !n.replaced.is_empty() {
                     tracing::warn!("{} link(s) that led out of {} were replaced by notes", n.replaced.len(), live.display());
                 }
                 refused = n.refused;
+                unlooked = n.unlooked;
             }
-            None => tracing::warn!("{} is too large to look through for links that lead out of it; a copy skips them", live.display()),
+            None => {
+                tracing::warn!("{} is too large to look through for links that lead out of it; a copy skips them", live.display());
+                complete = false;
+            }
         }
         // The run page shows this folder's path, and a session started in it
         // would load planted `.agents/`, `.claude/` or `.mcp.json` (#40 Y5-F04).
-        let quarantine = hangar_confine::confinement::quarantine_tool_config(
+        let mut quarantine = hangar_confine::confinement::quarantine_tool_config(
             live,
             skills,
             hangar_confine::links::SCAN_LIMIT,
             hangar_confine::links::SCAN_TIME,
         );
+        // What the link look could not read or finish is said with what the config look could not.
+        quarantine.unlooked.extend(unlooked);
+        quarantine.unlooked.sort();
+        quarantine.unlooked.dedup();
+        quarantine.complete &= complete;
         std::fs::create_dir_all(root)?;
         let dest = root.join(WORKSPACE_DIR);
         // `remove_dir_all` removes a link at `dest` itself and does not follow it.
@@ -441,6 +455,20 @@ mod tests {
 
     /// #40 Y5-F05: a workspace over its cap loses its largest files first, links are never
     /// followed, and a copy past the cap fails loudly.
+    #[test]
+    fn a_workspace_the_run_locked_is_still_settled() {
+        // #40 Z3-F05: a run that took its own folder's access away does not stay in `live/`.
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = tempfile::tempdir().expect("tempdir");
+        let live = t.path().join("live");
+        fs::create_dir_all(&live).expect("mkdir");
+        fs::write(live.join("notes.md"), "mine").expect("write");
+        fs::set_permissions(&live, fs::Permissions::from_mode(0o000)).expect("chmod");
+        let root = t.path().join("runs/r1");
+        RunDir::settle_capped(&live, &root, None).expect("settles");
+        assert_eq!(fs::read_to_string(root.join("workspace/notes.md")).expect("moved and readable"), "mine");
+    }
+
     #[test]
     fn a_file_trim_cannot_remove_is_refused_and_reported() {
         // #40 Z3-F01: a file in a folder the trim cannot change is listed as refused, not dropped.

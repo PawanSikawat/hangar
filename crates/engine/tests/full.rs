@@ -506,6 +506,44 @@ async fn config_planted_in_a_workspace_is_set_aside_when_the_run_ends() {
     assert!(audit.iter().any(|a| a.action == "run.config_quarantined"));
 }
 
+/// A folder a run made unreadable does not keep its workspace unsettled or hide what is in it
+/// (#40 Z3-F05): the workspace is moved into the records, a link elsewhere in it is still replaced,
+/// the required item names the folder, and the pruning later removes the workspace for good.
+#[tokio::test]
+async fn a_folder_a_run_locked_is_reported_and_does_not_block_settling_or_pruning() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = tempfile::tempdir().expect("tempdir");
+    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: sh\nworkspace_keep_days: 7\n");
+    write(home.path(), "automations/vote/automation.yaml", "name: Vote\n");
+    let (e, exec) = engine_on(home.path());
+    exec.push_json(json!({ "summary": "done" }));
+    let run = e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    until("it to be running", async || stored(&e, &run.id).await.status == RunStatus::Running).await;
+    let live = e.layout().live_dir(&run.id);
+    std::fs::create_dir_all(live.join("sub/deeper")).expect("mkdir");
+    std::fs::write(live.join("sub/.agents"), "{}").expect("planted");
+    std::fs::write(live.join("sub/deeper/f"), "x").expect("file");
+    std::os::unix::fs::symlink("/etc/hosts", live.join("out-link")).expect("link");
+    std::fs::set_permissions(live.join("sub"), std::fs::Permissions::from_mode(0o000)).expect("lock");
+    let unlockable = std::fs::read_dir(live.join("sub")).is_err();
+    until("it to end", async || !e.is_active(&run.id)).await;
+    let ws = e.layout().run_dir(&run.id).join("workspace");
+    assert!(ws.is_dir() && !live.exists(), "the workspace moved into the run's records");
+    if !unlockable {
+        return; // running as a user that ignores permissions
+    }
+    assert!(std::fs::read_to_string(ws.join("out-link")).expect("note").contains("Hangar replaced"), "links elsewhere are still replaced");
+    let items = e.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("items");
+    let item = items.iter().find(|i| i.title.starts_with("Config set aside")).expect("an item says so");
+    assert!(item.detail.contains("could not be looked through") && item.detail.contains("sub"), "{}", item.detail);
+    // Old enough, it is removed although a folder in it is locked.
+    let mut r = stored(&e, &run.id).await;
+    r.finished_at = Some(chrono::Utc::now() - chrono::Duration::days(8));
+    e.store().save_run(r).await.expect("aged");
+    assert_eq!(e.prune_workspaces().await, 1);
+    assert!(!ws.exists());
+}
+
 /// `workspace_keep_days` removes old finished workspaces and nothing else (#40 Y5-F05).
 #[tokio::test]
 async fn old_workspaces_go_after_workspace_keep_days_and_only_those() {

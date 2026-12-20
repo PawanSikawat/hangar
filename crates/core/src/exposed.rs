@@ -1,6 +1,6 @@
 //! Programs Hangar itself starts, outside any sandbox, with the owner's
 //! rights (`claude`, `codex`, `agy`, a command action, an event source, a
-//! check, `git`, `gh`), and the write grants that could replace one (#40
+//! check, `git`, `gh`, Hangar's own binary), and the write grants that could replace one (#40
 //! Y5-F06). Rule 5: never run anything an agent can write. A run that may
 //! write the folder a program lives in, or a folder earlier on `PATH` than
 //! the one it was found in, could plant its own copy and Hangar would run it.
@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 
 use crate::registry::Registry;
 use crate::spec::automation::{EventSourceSpec, ExecutorSpec, TriggerSpec};
+
+/// Programs Hangar starts by name through `PATH` for its own work.
+const HELPERS: &[&str] = if cfg!(target_os = "macos") { &["ps", "kill", "lsof", "osascript"] } else { &["ps", "kill", "lsof"] };
 
 /// The folder a program is run from that `grant` (a folder a run may write)
 /// covers, if any: the program's own path when it has a `/`, else the
@@ -45,6 +48,13 @@ pub fn programs(reg: &Registry) -> Vec<(String, PathBuf)> {
     use crate::enums::Agent;
     let root = reg.layout.root().to_path_buf();
     let mut out: Vec<(String, PathBuf)> = Agent::ALL.iter().map(|a| (reg.settings.binary(*a), root.clone())).collect();
+    // Hangar's own binary is the approver and tool server Claude Code starts
+    // outside its sandbox, and the helpers Hangar starts by name for process
+    // and notification work (#40 Z3-F04).
+    if let Some(me) = std::env::current_exe().ok().and_then(|p| p.to_str().map(str::to_string)) {
+        out.push((me, root.clone()));
+    }
+    out.extend(HELPERS.iter().map(|h| ((*h).to_string(), root.clone())));
     fn add(out: &mut Vec<(String, PathBuf)>, c: &[String], base: &Path) {
         if let Some(first) = c.first() {
             out.push((first.clone(), base.to_path_buf()));

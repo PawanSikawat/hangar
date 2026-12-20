@@ -704,7 +704,6 @@ impl Engine {
                     crate::confinement::read_only_connectors(&mut g, &r);
                 }
                 g.deny_read = denials;
-                crate::confinement::spare_granted_temp(&mut g.deny_read, &g.dirs);
                 g.env.pass = reg.settings.pass_env.clone();
                 let hangar_tools: Vec<&hangar_core::hangar_tool::HangarTool> =
                     r.automation.spec.capabilities.tools.iter().filter_map(|t| t.hangar()).collect();
@@ -1323,7 +1322,7 @@ impl Engine {
             names.push(format!("and {} more", refused.len() - 10));
         }
         let detail = format!(
-            "While the run's workspace was settled, a folder in it stopped being a plain folder (it had been replaced by a link), so these were left as they were: {}. Look at the workspace before opening it in a session.",
+            "While the run's workspace was settled, a folder in it could not be opened as a plain folder (it had been replaced by a link, or made unreadable), so these were left as they were: {}. Look at the workspace before opening it in a session.",
             names.join(", ")
         );
         tracing::warn!("run {}: {detail}", run.id);
@@ -1371,8 +1370,14 @@ impl Engine {
                 list(&q.failed)
             ));
         }
+        if !q.unlooked.is_empty() {
+            parts.push(format!(
+                "These folders could not be looked through (made unreadable, swapped for a link, or too deeply nested), so links and AI-tool config inside them were not checked: {}. Do not start a session in that folder.",
+                list(&q.unlooked)
+            ));
+        }
         if !q.complete {
-            parts.push("The workspace was too large to look through completely, so config there may not have been set aside. Do not start a session in that folder.".into());
+            parts.push("The workspace was too large to look through completely, so links and config there may not have been handled. Do not start a session in that folder.".into());
         }
         let detail = parts.join(" ");
         tracing::warn!("run {}: {detail}", run.id);
@@ -1380,7 +1385,7 @@ impl Engine {
             "hangar",
             "run.config_quarantined",
             format!("run:{}", run.id),
-            json!({ "entries": q.moved.len(), "failed": q.failed.len(), "complete": q.complete }),
+            json!({ "entries": q.moved.len(), "failed": q.failed.len(), "unlooked": q.unlooked.len(), "complete": q.complete }),
         )
         .await;
         if run.is_eval() {
@@ -1409,6 +1414,7 @@ impl Engine {
         if let Ok(mut lost) = self.inner.transcript_lost.lock() {
             lost.remove(&run.id);
         }
+        let mut settle_error = None;
         let settled = match self.settle_blocking(&run).await {
             Ok(trimmed) => {
                 if !trimmed.removed.is_empty() {
@@ -1420,6 +1426,7 @@ impl Engine {
             }
             Err(e) => {
                 tracing::warn!("could not move run {}'s workspace into its records: {e}", run.id);
+                settle_error = Some(e.to_string());
                 false
             }
         };
@@ -1463,7 +1470,7 @@ impl Engine {
         };
         if unsaved.is_some() || !settled {
             let unrecorded = unsaved.is_some();
-            self.finish_later(run.clone(), unsaved, settled);
+            self.finish_later(run.clone(), unsaved, settled, settle_error);
             if unrecorded {
                 // What follows reads the stored run, which does not say it ended yet.
                 return;
@@ -1485,14 +1492,18 @@ impl Engine {
     /// `live/`. Keep trying with backoff and tell the owner once. A stored
     /// status that is already final (a restart's recovery, the owner's
     /// cancel) is never overwritten (#18).
-    fn finish_later(&self, run: Run, unsaved: Option<EngineError>, mut settled: bool) {
+    fn finish_later(&self, run: Run, unsaved: Option<EngineError>, mut settled: bool, settle_error: Option<String>) {
         let why = match &unsaved {
             Some(e) => format!("could not record that run {} ended: {e}", run.id),
             None => format!("could not move run {}'s workspace into its records", run.id),
         };
         tracing::warn!("{why}");
+        // The real reason is named: a full disk is only one of them (a locked folder is another).
         let what = unsaved.as_ref().map_or_else(
-            || "A run's workspace could not be moved into its records (a process of the run may still be running: see the run's items; or the disk is full)".to_string(),
+            || {
+                let reason = settle_error.as_deref().map(|e| format!(": {e}")).unwrap_or_default();
+                format!("A run's workspace could not be moved into its records{reason} (a process of the run may still be running: see the run's items)")
+            },
             ToString::to_string,
         );
         self.alarm_records(&format!("{what}. Hangar keeps trying: if the disk is full, free some space."));
@@ -1776,6 +1787,13 @@ mod tests {
         assert_eq!(audit.iter().filter(|a| a.action == "run.survivors").count(), 2, "{audit:?}");
         // Without a run (a folder with no record) only the log says it.
         e.report_survivors("gone", None, &found).await;
+        // A quarantine that could not look everywhere says so too (#40 Z3-F05).
+        let partial = hangar_confine::confinement::Quarantine { complete: false, ..Default::default() };
+        e.report_quarantined(&run, &partial).await;
+        assert!(
+            items().await.expect("items").iter().any(|i| i.detail.contains("too large to look through")),
+            "an incomplete look is reported"
+        );
     }
 
     /// #40 X1-F02: a transcript that could not be fully written holds the run,

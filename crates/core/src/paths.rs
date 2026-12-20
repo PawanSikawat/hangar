@@ -50,6 +50,24 @@ pub fn real(p: &Path) -> PathBuf {
     }
 }
 
+/// Whether `path` is inside a system temp folder (`$TMPDIR`, `/tmp`, `/var/folders`, `/var/tmp`,
+/// `/dev/shm`), compared on real paths. Runs with tools are denied those folders as a whole, so a
+/// grant or knowledge source there could not work, and opening the way to it would open the
+/// folder around it (#40 Z3-F06).
+pub fn in_system_temp(path: &Path) -> bool {
+    let temp = std::env::temp_dir();
+    let roots = [
+        temp.as_path(),
+        Path::new("/tmp"),
+        Path::new("/private/tmp"),
+        Path::new("/var/folders"),
+        Path::new("/private/var/folders"),
+        Path::new("/var/tmp"),
+        Path::new("/dev/shm"),
+    ];
+    roots.iter().any(|r| r.exists() && within(path, r))
+}
+
 /// Whether `inner` is `outer` or inside it, on real paths. macOS folders are
 /// case-insensitive, so there `~/hangar` is inside `~/Hangar`.
 pub fn within(inner: &Path, outer: &Path) -> bool {

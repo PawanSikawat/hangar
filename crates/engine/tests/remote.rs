@@ -31,6 +31,13 @@ struct H {
 
 /// A home with one pack of remote sources and fake `curl` and `gh`.
 fn harness(sources: &str, ip: &'static str) -> H {
+    let h = harness_unchecked(sources, ip);
+    assert!(h.e.registry().problems.is_empty(), "{:#?}", h.e.registry().problems);
+    h
+}
+
+/// [`harness`] for sources the registry may report a problem with.
+fn harness_unchecked(sources: &str, ip: &'static str) -> H {
     let home = tempfile::tempdir().expect("home");
     let fake = tempfile::tempdir().expect("fake");
     let (r, f) = (home.path(), fake.path());
@@ -38,7 +45,7 @@ fn harness(sources: &str, ip: &'static str) -> H {
     script(
         &f.join("curl"),
         &format!(
-            "d={}\necho \"$@\" >> \"$d/curl.log\"\nenv >> \"$d/curl.env\"\ncat \"$d/page\"\nprintf '\\n%s\\n%s\\n' \"$(cat \"$d/status\")\" \"$(cat \"$d/redirect\" 2>/dev/null)\" >&2\n[ -f \"$d/fail\" ] && {{ echo 'curl: (6) Could not resolve host' >&2; exit 6; }}\nexit 0\n",
+            "d={}\necho \"$@\" >> \"$d/curl.log\"\nwhile [ $# -gt 0 ]; do if [ \"$1\" = -K ]; then cat \"$2\" >> \"$d/curl.conf\"; fi; shift; done\nenv >> \"$d/curl.env\"\ncat \"$d/page\"\nprintf '\\n%s\\n%s\\n' \"$(cat \"$d/status\")\" \"$(cat \"$d/redirect\" 2>/dev/null)\" >&2\n[ -f \"$d/fail\" ] && {{ echo 'curl: (6) Could not resolve host' >&2; exit 6; }}\nexit 0\n",
             f.display()
         ),
     );
@@ -72,7 +79,6 @@ fn harness(sources: &str, ip: &'static str) -> H {
         })))
         .build()
         .expect("engine");
-    assert!(e.registry().problems.is_empty(), "{:#?}", e.registry().problems);
     H { home, fake, e }
 }
 
@@ -104,15 +110,13 @@ async fn a_page_is_fetched_only_once_the_owner_started_it_and_read_as_a_reader_s
     let r = h.e.reindex_pack("web").await.expect("indexed");
     assert_eq!((r.generation, r.read), (1, 1), "{r:?}");
     let args = std::fs::read_to_string(h.fake.path().join("curl.log")).expect("log");
-    for a in [
-        "-q --globoff",
-        "--proto =https",
-        "--max-redirs 0",
-        "--resolve docs.example.org:443:93.184.216.34",
-        "--url https://docs.example.org/scheduler.html",
-    ] {
+    for a in ["-q --globoff", "--proto =https", "--max-redirs 0", "--resolve docs.example.org:443:93.184.216.34"] {
         assert!(args.contains(a), "{a} in {args}");
     }
+    // #40 Z4-F03: the address is in curl's private config, never its arguments.
+    assert!(!args.contains("://"), "{args}");
+    let conf = std::fs::read_to_string(h.fake.path().join("curl.conf")).expect("config");
+    assert!(conf.contains("url = \"https://docs.example.org/scheduler.html\""), "{conf}");
     let env = std::fs::read_to_string(h.fake.path().join("curl.env")).expect("env");
     assert!(!env.contains("HOME=/Users") && !env.contains("GH_TOKEN"), "{env}");
     let hits = h.e.search_knowledge("web", "max_tis_per_query").expect("search");
@@ -132,6 +136,11 @@ async fn a_page_is_fetched_only_once_the_owner_started_it_and_read_as_a_reader_s
     std::fs::write(h.fake.path().join("redirect"), "https://elsewhere.example.org/").expect("redirect");
     h.e.index_pack("web").await.expect("kept");
     assert!(fetches(&h)[0].detail.contains("moved to https://elsewhere.example.org/"), "{:?}", fetches(&h));
+    std::fs::write(h.fake.path().join("redirect"), "https://elsewhere.example.org/p?token=zzz#frag").expect("redirect");
+    h.e.index_pack("web").await.expect("kept");
+    let moved = &fetches(&h)[0].detail;
+    assert!(moved.contains("moved to https://elsewhere.example.org/p") && !moved.contains("zzz"), "{moved}");
+    std::fs::write(h.fake.path().join("redirect"), "https://elsewhere.example.org/").expect("redirect");
     assert_eq!(h.e.search_knowledge("web", "max_tis_per_query").expect("search").len(), 1, "the last index stays");
     std::fs::remove_file(h.fake.path().join("redirect")).expect("rm");
     page(&h, "", "500 text/html");
@@ -182,6 +191,43 @@ async fn a_page_on_a_private_address_or_too_large_is_never_kept() {
     let h = harness("  - { type: url, url: 'http://docs.example.org/x' }\n", "93.184.216.34");
     h.e.reindex_pack("web").await.expect("ran");
     assert_eq!(fetches(&h)[0].status, "skipped", "only https pages are fetched");
+}
+
+#[tokio::test]
+async fn a_url_with_a_credential_in_its_query_is_skipped_and_never_given_to_curl() {
+    // #40 Z4-F03: a query key named like a credential is a load problem, so the pack is never
+    // fetched; an ordinary query (an archive's search) loads as before.
+    for (url, key) in
+        [("https://docs.example.org/x.md?token=secretvalue", "token"), ("https://docs.example.org/x.md?page=1&api_key=v", "api_key")]
+    {
+        let h = harness_unchecked(&format!("  - {{ type: url, url: '{url}' }}\n"), "93.184.216.34");
+        let problems = &h.e.registry().problems;
+        assert!(problems.iter().any(|p| p.message.contains(&format!("`{key}`"))), "{problems:#?}");
+        assert!(h.e.reindex_pack("web").await.is_err(), "the pack is not loaded");
+        assert!(!h.fake.path().join("curl.log").exists(), "curl never ran");
+    }
+    let h = harness("  - { type: url, url: 'https://lists.example.org/archive?dev@lists.example.org' }\n", "93.184.216.34");
+    page(&h, "<p>the archive</p>", "200 text/html");
+    h.e.reindex_pack("web").await.expect("ran");
+    assert_eq!(fetches(&h)[0].status, "changed", "{:?}", fetches(&h)[0]);
+    let conf = std::fs::read_to_string(h.fake.path().join("curl.conf")).expect("the address went in a config file");
+    assert!(conf.contains("archive?dev@lists.example.org"), "{conf}");
+    let args = std::fs::read_to_string(h.fake.path().join("curl.log")).expect("curl ran");
+    assert!(!args.contains("://"), "the address is never an argument: {args}");
+}
+
+/// A page whose fetcher cannot even start fails, and leaves no config with its address behind.
+#[tokio::test]
+async fn a_fetcher_that_cannot_start_fails_and_leaves_nothing() {
+    let h = harness("  - { type: url, url: 'https://docs.example.org/x.md' }\n", "93.184.216.34");
+    // Found, but it cannot be started: its interpreter does not exist.
+    std::fs::write(h.fake.path().join("curl"), "#!/nonexistent/interpreter\n").expect("broken curl");
+    h.e.reindex_pack("web").await.expect("ran");
+    let f = &fetches(&h)[0];
+    assert!(f.status == "failed" && f.detail.contains("could not run curl"), "{f:?}");
+    let scratch = h.home.path().join("state/scratch");
+    let left: Vec<_> = std::fs::read_dir(&scratch).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 fn gh(h: &H, endpoint: &str, body: &str) {

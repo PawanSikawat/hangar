@@ -15,6 +15,10 @@ pub const MAX_DAYS: u32 = 3650;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 2 * 60 * 60;
 /// The shortest interval an event source may be polled at.
 pub const MIN_POLL_SECS: u64 = 30;
+/// The longest an event source may wait between polls (30 days): a typo with an
+/// extra digit must not become a value that overflows the scheduler's clock
+/// arithmetic (#40 Z2-F01).
+pub const MAX_POLL_SECS: u64 = 30 * 24 * 3600;
 
 /// One automation: when it runs, what it does, what it may touch and what it
 /// may do on its own.
@@ -146,6 +150,9 @@ impl AutomationSpec {
         }
         if self.timeout_secs == Some(0) {
             p.push("`timeout_secs` must be above 0".into());
+        }
+        if self.timeout_secs.is_some_and(|t| t > crate::limits::MAX_SECS) {
+            p.push(format!("`timeout_secs` must be at most {}", crate::limits::MAX_SECS));
         }
         if let Some(l) = &self.limits {
             l.validate(&mut p);
@@ -416,6 +423,9 @@ impl EventSourceSpec {
                 }
                 if *interval_secs < MIN_POLL_SECS {
                     p.push(format!("trigger.source: `interval_secs` must be at least {MIN_POLL_SECS}"));
+                }
+                if *interval_secs > MAX_POLL_SECS {
+                    p.push(format!("trigger.source: `interval_secs` must be at most {MAX_POLL_SECS} (30 days)"));
                 }
             }
         }
@@ -819,6 +829,22 @@ pub struct FindingRule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absurd_intervals_and_timeouts_are_problems() {
+        // #40 Z2-F01: values that overflow clock arithmetic never load.
+        for secs in [MAX_POLL_SECS + 1, i64::MAX as u64, u64::MAX] {
+            let y = format!("name: A\ntrigger:\n  type: event\n  source: {{ type: command, command: [x], interval_secs: {secs} }}\n");
+            let a: AutomationSpec = crate::yaml::from_str(&y).expect("parses");
+            assert!(a.validate().iter().any(|p| p.contains("`interval_secs` must be at most")), "{secs}");
+        }
+        let ok = format!("name: A\ntrigger:\n  type: event\n  source: {{ type: command, command: [x], interval_secs: {MAX_POLL_SECS} }}\n");
+        assert!(crate::yaml::from_str::<AutomationSpec>(&ok).expect("parses").validate().is_empty());
+        for t in [crate::limits::MAX_SECS + 1, u64::MAX] {
+            let a: AutomationSpec = crate::yaml::from_str(&format!("name: A\ntimeout_secs: {t}\n")).expect("parses");
+            assert!(a.validate().iter().any(|p| p.contains("`timeout_secs` must be at most")), "{t}");
+        }
+    }
 
     #[test]
     fn shadow_and_evals_are_checked() {

@@ -1,0 +1,8 @@
+# Keeps the SHA-pinned actions current: a pull request per new release, with
+# the version in the comment beside each pin.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

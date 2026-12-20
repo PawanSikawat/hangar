@@ -41,7 +41,7 @@ Every push to `main` and every pull request runs `.github/workflows/ci.yml`:
 
 ## Provenance (#12)
 
-Each archive is attested in the job that built it (`actions/attest-build-provenance`), after CI passed on `main` for the tagged commit, and `install.sh` is attested when the release is published. The attestation says which repository, workflow, tag and kind of runner made those exact bytes; it is signed through GitHub's OIDC identity for that workflow run, so a file swapped on the release page later has none that fits.
+Each archive is attested (`actions/attest-build-provenance`) after CI passed on `main` for the tagged commit, in a job of its own that only downloads the bytes the build job uploaded: the build job compiles every dependency's build scripts and holds no token that could sign anything. `install.sh` is attested in another such job, and the publish job holds `contents: write` only. Every action in the workflows is pinned to a full commit SHA with its version in a comment (`scripts/workflow-check.sh` checks it, and that no job that builds holds `id-token`); Dependabot proposes updates. In the repository settings, also require SHA pinning and allow only `actions/*`. The attestation says which repository, workflow, tag and kind of runner made those exact bytes; it is signed through GitHub's OIDC identity for that workflow run, so a file swapped on the release page later has none that fits.
 
 `install.sh` resolves the release's tag first, downloads that tag's archive, checksum and bundle, and runs
 

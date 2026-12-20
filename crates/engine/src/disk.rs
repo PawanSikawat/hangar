@@ -97,7 +97,13 @@ impl Engine {
             if !old || !dir.exists() || self.is_active(&run.id) || self.tripped(&run.id).await {
                 continue;
             }
-            match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await {
+            // A run may have made a folder of its workspace unreadable: give the owner's access back
+            // (never through a link) and try again, so one cannot keep its workspace for good.
+            let remove = move || {
+                std::fs::remove_dir_all(&dir)
+                    .or_else(|_| hangar_confine::tree::unlock_tree(&dir).and_then(|()| std::fs::remove_dir_all(&dir)))
+            };
+            match tokio::task::spawn_blocking(remove).await {
                 Ok(Ok(())) => removed += 1,
                 Ok(Err(e)) => tracing::warn!("could not remove run {}'s old workspace: {e}", run.id),
                 Err(e) => tracing::warn!("could not remove run {}'s old workspace: {e}", run.id),

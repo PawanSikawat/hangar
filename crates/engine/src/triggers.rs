@@ -28,6 +28,14 @@ const STALE_EVERY: Duration = Duration::from_secs(15 * 60);
 /// The most runs one schedule fires to catch up (`catch_up: all`).
 pub const MAX_CATCH_UP: usize = 10;
 
+/// `secs` seconds as a duration, total: a value too large for the clock stops at
+/// a thousand years (still safe to subtract from a date) instead of panicking
+/// or wrapping (#40 Z2-F01).
+pub fn secs_duration(secs: u64) -> chrono::Duration {
+    const CAP: i64 = 1000 * 365 * 24 * 3600;
+    chrono::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX).min(CAP))
+}
+
 /// How many runs a schedule owes between `last` and `now`, in local time, when
 /// the scheduler wakes every `tick_secs`.
 pub fn due_runs(schedule: &cron::Schedule, last: DateTime<Utc>, now: DateTime<Utc>, catch_up: CatchUp, tick_secs: u64) -> usize {
@@ -255,15 +263,21 @@ impl Engine {
                     continue;
                 }
             }
-            match &a.spec.trigger {
-                TriggerSpec::Manual => {}
-                TriggerSpec::Schedule { cron, catch_up } => self.tick_schedule(&a.id, cron, *catch_up, state, now).await,
-                TriggerSpec::Event { source, .. } => {
-                    let due = state.last_polled_at.is_none_or(|t| now - t >= chrono::Duration::seconds(source.interval_secs() as i64));
-                    if due {
-                        self.spawn_poll(&a.id);
+            // One automation's failure must not skip the ones after it, nor
+            // the knowledge refreshes below (#40 Z2-F01).
+            let one = async {
+                match &a.spec.trigger {
+                    TriggerSpec::Manual => {}
+                    TriggerSpec::Schedule { cron, catch_up } => self.tick_schedule(&a.id, cron, *catch_up, state, now).await,
+                    TriggerSpec::Event { source, .. } => {
+                        if state.last_polled_at.is_none_or(|t| now - t >= secs_duration(source.interval_secs())) {
+                            self.spawn_poll(&a.id);
+                        }
                     }
                 }
+            };
+            if std::panic::AssertUnwindSafe(one).catch_unwind().await.is_err() {
+                tracing::error!(automation = %a.id, "an automation's scheduling panicked; the rest still run");
             }
         }
         for k in reg.knowledge.values() {
@@ -650,6 +664,16 @@ mod tests {
 
     fn hourly() -> cron::Schedule {
         parse_cron("0 * * * *").expect("valid")
+    }
+
+    #[test]
+    fn huge_seconds_make_a_duration_without_panicking() {
+        // #40 Z2-F01: these used to panic or wrap negative.
+        for secs in [i64::MAX as u64 / 2, i64::MAX as u64, u64::MAX] {
+            assert_eq!(secs_duration(secs), chrono::Duration::days(365 * 1000), "{secs}");
+            assert!(Utc::now() - secs_duration(secs) < Utc::now());
+        }
+        assert_eq!(secs_duration(90), chrono::Duration::seconds(90));
     }
 
     #[test]

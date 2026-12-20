@@ -798,6 +798,26 @@ mod tests {
         assert!(msgs("read").is_empty(), "read-only is fine");
     }
 
+    /// #40 Z3-F04: Hangar's own binary and the helpers it starts by name are covered too.
+    #[test]
+    fn a_write_grant_over_hangars_own_binary_is_a_load_problem() {
+        let t = home();
+        let r = t.path();
+        let me = std::env::current_exe().expect("exe");
+        let dir = me.parent().expect("folder").display();
+        write(r, "automations/own/automation.yaml", &format!("name: Own\ncapabilities:\n  paths:\n    {dir}: write\n"));
+        write(r, "automations/look/automation.yaml", &format!("name: Look\ncapabilities:\n  paths:\n    {dir}: read\n"));
+        let reg = Registry::load(r);
+        let own = msgs_of(&reg, "own");
+        let name = me.display().to_string();
+        assert!(own.iter().any(|m| m.contains(&format!("starts `{name}` outside any sandbox"))), "{own:#?}");
+        assert!(msgs_of(&reg, "look").is_empty(), "read-only is fine");
+        let programs: Vec<String> = crate::exposed::programs(&reg).into_iter().map(|p| p.0).collect();
+        for want in if cfg!(target_os = "macos") { &["ps", "kill", "lsof", "osascript"][..] } else { &["ps", "kill", "lsof"][..] } {
+            assert!(programs.iter().any(|p| p == want), "{want}: {programs:?}");
+        }
+    }
+
     #[test]
     fn secrets_lift_only_named_secret_paths_and_settings_are_checked() {
         let t = home();

@@ -60,6 +60,45 @@ fn io_err(e: Errno) -> io::Error {
     io::Error::from(e)
 }
 
+/// Give every folder under `path` (and `path`) its owner's full access, never following a link, so
+/// a tree a run locked (`chmod 000`) can be listed and removed. Folders are opened one name at a
+/// time; one that is a link is not changed (#40 Z3-F05).
+pub fn unlock_tree(path: &Path) -> io::Result<()> {
+    let root = match Dir::open_root(path) {
+        Ok(root) => root,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return Err(e) };
+            Dir::open_root(parent)?.unlock_sub(name)?;
+            Dir::open_root(path)?
+        }
+        Err(e) => return Err(e),
+    };
+    unlock_below(&root)
+}
+
+fn unlock_below(dir: &Dir) -> io::Result<()> {
+    // The folder itself too: one without write access cannot have its names removed. The owner's
+    // bits are added; the rest of the mode (group, others, setgid) stays as it was.
+    let mode = rustix::fs::fstat(&dir.fd).map_or(0, |st| st.st_mode & 0o7777);
+    let _ = rustix::fs::fchmod(&dir.fd, Mode::from_raw_mode(mode as rustix::fs::RawMode) | Mode::RWXU);
+    for e in dir.entries()? {
+        if e.kind != Kind::Dir {
+            continue;
+        }
+        let inner = match dir.sub(&e.name) {
+            Ok(inner) => inner,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                dir.unlock_sub(&e.name)?;
+                dir.sub(&e.name)?
+            }
+            // Gone, or swapped for a link since the listing: nothing to open.
+            Err(_) => continue,
+        };
+        unlock_below(&inner)?;
+    }
+    Ok(())
+}
+
 /// A single plain name: no separator, not `.` or `..`, not empty.
 fn plain(name: &OsStr) -> io::Result<()> {
     let b = name.as_bytes();
@@ -67,6 +106,22 @@ fn plain(name: &OsStr) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a plain name"));
     }
     Ok(())
+}
+
+/// `chmod u=rwx` on the name `name` in the folder `parent`, never through a link. Where the
+/// system's `fchmodat` takes no such flag (Linux) the name is opened as a path handle (which a
+/// link cannot be) and changed through it.
+#[cfg(not(target_os = "linux"))]
+fn chmod_sub_no_follow(parent: &OwnedFd, name: &OsStr) -> io::Result<()> {
+    rustix::fs::chmodat(parent, name, Mode::RWXU, AtFlags::SYMLINK_NOFOLLOW).map_err(io_err)
+}
+
+#[cfg(target_os = "linux")]
+fn chmod_sub_no_follow(parent: &OwnedFd, name: &OsStr) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let handle = rustix::fs::openat(parent, name, flags, Mode::empty()).map_err(io_err)?;
+    rustix::fs::chmod(format!("/proc/self/fd/{}", handle.as_raw_fd()), Mode::RWXU).map_err(io_err)
 }
 
 const DIR_FLAGS: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
@@ -137,6 +192,17 @@ impl Dir {
         plain(name)?;
         let target = rustix::fs::readlinkat(&self.fd, name, Vec::new()).map_err(io_err)?;
         Ok(OsString::from_vec(target.into_bytes()))
+    }
+
+    /// Give the folder `name` here its owner's full access (`rwx`), without following a link: a
+    /// run may have taken it away (`chmod 000`) so Hangar cannot list or remove it (#40 Z3-F05).
+    /// A name that is not a plain folder is refused.
+    pub fn unlock_sub(&self, name: &OsStr) -> io::Result<()> {
+        plain(name)?;
+        if self.stat(name)?.0 != Kind::Dir {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a folder"));
+        }
+        chmod_sub_no_follow(&self.fd, name)
     }
 
     /// Remove the name `name` (a link is removed itself; a folder is refused).
@@ -317,6 +383,39 @@ mod tests {
         root.rename_new(OsStr::new("a"), OsStr::new("b")).expect("free");
         assert!(ws.join("b").is_file() && !ws.join("a").exists());
         assert!(root.rename_new(OsStr::new("missing"), OsStr::new("c")).is_err());
+    }
+
+    /// #40 Z3-F05: a folder a run locked (or made read-only) gets its owner's access back, through
+    /// open folders; a link is never chmod-ed and the tree behind it is not touched.
+    #[test]
+    fn unlock_tree_gives_back_access_without_following_a_link() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+        let (_t, ws, out) = setup();
+        std::fs::create_dir_all(ws.join("a/b/c")).expect("mkdir");
+        std::fs::write(ws.join("a/b/c/f"), "x").expect("w");
+        symlink(&out, ws.join("a/link")).expect("link");
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o750)).expect("chmod");
+        for (p, m) in [("a/b/c", 0o000), ("a/b", 0o500), ("a", 0o100)] {
+            std::fs::set_permissions(ws.join(p), std::fs::Permissions::from_mode(m)).expect("chmod");
+        }
+        std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        if std::fs::read_dir(&ws).is_ok() {
+            return; // permissions are not enforced for this user
+        }
+        unlock_tree(&ws).expect("unlocks");
+        for p in ["", "a", "a/b", "a/b/c"] {
+            assert_eq!(mode(&ws.join(p)), 0o700, "{p}");
+        }
+        assert_eq!(mode(&out), 0o750, "the folder behind a link is not changed");
+        std::fs::remove_dir_all(&ws).expect("now removable");
+        // A name that is a link or a file is refused, and a missing root is an error.
+        let (_t2, ws2, out2) = setup();
+        symlink(&out2, ws2.join("l")).expect("link");
+        std::fs::write(ws2.join("f"), "x").expect("w");
+        let root = Dir::open_root(&ws2).expect("opens");
+        assert!(root.unlock_sub(OsStr::new("l")).is_err() && root.unlock_sub(OsStr::new("f")).is_err());
+        assert!(unlock_tree(&ws2.join("missing")).is_err());
     }
 }
 

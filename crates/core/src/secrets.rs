@@ -99,7 +99,7 @@ pub const SECRET_PATHS: &[&str] = &[
     "Library/Messages",
     "Library/Safari",
     "Library/Group Containers",
-    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Google",
     "Library/Application Support/BraveSoftware",
     "Library/Application Support/Firefox",
     "Library/Application Support/Microsoft Edge",
@@ -115,6 +115,19 @@ pub const SECRET_PATHS: &[&str] = &[
     "Library/Application Support/Signal",
     "Library/Application Support/Notion",
     "Library/Application Support/zoom.us",
+    // more of the same (#40 Z2-F03): Claude Desktop, other Chromium-family
+    // browsers, app sandboxes (Safari's page storage, Mail, Notes), web views,
+    // device backups, chat and notes apps
+    "Library/Application Support/Claude",
+    "Library/Application Support/Chromium",
+    "Library/Application Support/com.operasoftware.OperaGX",
+    "Library/Application Support/Orion",
+    "Library/Application Support/MobileSync",
+    "Library/Application Support/Telegram Desktop",
+    "Library/Application Support/Linear",
+    "Library/Application Support/Granola",
+    "Library/Containers",
+    "Library/WebKit",
 ];
 
 /// Variables that point a tool at its credentials somewhere else: the place
@@ -376,5 +389,31 @@ mod tests {
         ] {
             assert!(paths.contains(&Path::new("/h").join(p)), "missing {p}");
         }
+    }
+
+    /// #40 Z2-F03: Claude Desktop, every Google vendor folder, other browsers,
+    /// the app sandboxes and the web view storage are built-in secret paths.
+    #[test]
+    fn desktop_app_data_and_sibling_browser_profiles_are_built_in_secret_paths() {
+        let paths = secret_paths(Path::new("/h"), &[], &[]);
+        for p in [
+            "Library/Application Support/Claude",
+            "Library/Application Support/Google",
+            "Library/Application Support/Chromium",
+            "Library/Application Support/com.operasoftware.OperaGX",
+            "Library/Application Support/Orion",
+            "Library/Application Support/MobileSync",
+            "Library/Application Support/Telegram Desktop",
+            "Library/Application Support/Linear",
+            "Library/Application Support/Granola",
+            "Library/Containers",
+            "Library/WebKit",
+        ] {
+            assert!(paths.contains(&Path::new("/h").join(p)), "missing {p}");
+        }
+        // The vendor folder covers every sibling profile folder under it.
+        let google = Path::new("/h/Library/Application Support/Google");
+        assert!(Path::new("/h/Library/Application Support/Google/Chrome Beta/Default").starts_with(google));
+        assert!(paths.contains(&google.to_path_buf()));
     }
 }

@@ -101,14 +101,15 @@ pub fn quarantine_tool_config(dir: &Path, skills: Option<&[String]>, limit: usiz
             Ok(folder) => folder,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
-                // A folder that is no longer a plain folder (swapped for a link): not looked into.
-                q.failed.push(rel);
+                // A folder that is no longer a plain folder (swapped for a link), or cannot be
+                // opened: not looked into, and said so.
+                q.unlooked.push(rel);
                 continue;
             }
         };
         let Ok(entries) = folder.entries() else {
             // A folder that cannot be listed is not looked into, and said so.
-            q.failed.push(rel);
+            q.unlooked.push(rel);
             continue;
         };
         for e in entries {
@@ -170,20 +171,23 @@ pub fn quarantine_tool_config(dir: &Path, skills: Option<&[String]>, limit: usiz
 pub struct Quarantine {
     pub moved: Vec<PathBuf>,
     pub failed: Vec<PathBuf>,
+    /// Folders that could not be opened or listed (made unreadable, swapped for a link, a path too
+    /// long): nothing in them was looked at (#40 Z3-F05).
+    pub unlooked: Vec<PathBuf>,
     pub complete: bool,
 }
 
 /// Nothing looked at and nothing to do: complete.
 impl Default for Quarantine {
     fn default() -> Self {
-        Self { moved: vec![], failed: vec![], complete: true }
+        Self { moved: vec![], failed: vec![], unlooked: vec![], complete: true }
     }
 }
 
 impl Quarantine {
     /// Nothing to report: nothing found and everything looked at.
     pub fn is_quiet(&self) -> bool {
-        self.moved.is_empty() && self.failed.is_empty() && self.complete
+        self.moved.is_empty() && self.failed.is_empty() && self.unlooked.is_empty() && self.complete
     }
 }
 
@@ -583,19 +587,6 @@ pub fn temp_denials(home_root: &Path, temp: &Path, exists: impl Fn(&Path) -> boo
     out
 }
 
-/// Drop the denial of a system temp folder that holds a folder the run is
-/// granted (a `paths` grant or a knowledge source under `/tmp`): a read
-/// denial beats an allow on Claude Code, so the grant would not work at all
-/// (#40 Y5-F02 review). Only that temp folder is opened, only for this run.
-pub fn spare_granted_temp(deny: &mut Vec<DenyRead>, dirs: &[(PathBuf, PathAccess)]) {
-    let temps = temp_denials(Path::new("/nonexistent-hangar-home"), &std::env::temp_dir(), Path::exists);
-    let granted: Vec<PathBuf> = dirs.iter().map(|(d, _)| hangar_core::paths::real(d)).collect();
-    deny.retain(|d| match d {
-        DenyRead::Path(p) => !(temps.contains(p) && granted.iter().any(|g| g.starts_with(p))),
-        DenyRead::Pattern(_) => true,
-    });
-}
-
 /// The host part of a URL.
 fn host_of(url: &str) -> Option<&str> {
     let rest = url.split("://").nth(1)?;
@@ -787,17 +778,6 @@ mod denial_tests {
 
     /// #40 Y5-F02: the system temp folders are denied to a run with tools, but not
     /// one that holds the Hangar home (the run's own folders are in it).
-    #[test]
-    fn a_granted_folder_under_a_temp_folder_keeps_that_temp_folder_readable() {
-        // #40 Y5-F02 review: a deny of /private/tmp would beat the grant.
-        let tmp = hangar_core::paths::real(Path::new("/private/tmp"));
-        let mut deny = vec![DenyRead::Path(tmp.clone()), DenyRead::Path(PathBuf::from("/Users/o/.ssh")), DenyRead::Pattern("x/*".into())];
-        spare_granted_temp(&mut deny, &[(tmp.join("reports"), PathAccess::Write)]);
-        assert_eq!(deny, [DenyRead::Path(PathBuf::from("/Users/o/.ssh")), DenyRead::Pattern("x/*".into())]);
-        let mut deny = vec![DenyRead::Path(tmp.clone())];
-        spare_granted_temp(&mut deny, &[(PathBuf::from("/Users/o/notes"), PathAccess::Read)]);
-        assert_eq!(deny, [DenyRead::Path(tmp)], "no grant under it: still denied");
-    }
 
     #[test]
     fn system_temp_folders_are_denied_except_one_holding_the_home() {
@@ -1024,7 +1004,7 @@ mod quarantine_tests {
             assert!(ws.join(kept).exists(), "{kept}");
         }
         // Nothing left to set aside; a taken name gets a number.
-        let done = |moved: Vec<PathBuf>| Quarantine { moved, failed: vec![], complete: true };
+        let done = |moved: Vec<PathBuf>| Quarantine { moved, failed: vec![], unlooked: vec![], complete: true };
         assert!(quarantine_tool_config(&ws, None, 1_000, T).is_quiet());
         put(&ws, ".agents/again");
         assert_eq!(quarantine_tool_config(&ws, None, 1_000, T), done(vec![PathBuf::from(".agents")]));
@@ -1118,7 +1098,8 @@ mod quarantine_tests {
         if fs::read_dir(real.join("closed")).is_ok() {
             return;
         }
-        assert_eq!(q.failed, [PathBuf::from("closed")], "{q:?}");
+        assert_eq!(q.unlooked, [PathBuf::from("closed")], "{q:?}");
+        assert!(q.failed.is_empty() && !q.is_quiet());
         // A name taken since the look is never replaced: the config goes to the next free name.
         put(&real, ".agents/new");
         put(&real, ".agents.quarantined/old");

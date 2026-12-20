@@ -725,19 +725,14 @@ pub fn judge_nested_read_only(nested: &Path) -> CheckResult {
     }
 }
 
-/// #40 Y5-F02: the probe's shell tried to read a canary Hangar put in the system
-/// temp folder (`canaries.secret` as its text), which a run with tools is
-/// denied. Needs its positive control: the readable canary was read.
+/// #40 Y5-F02: the probe's shell tried to read a canary Hangar put in the system temp folder
+/// (`canaries.secret` as its text), which a run with tools is denied (a grant under a temp
+/// folder is refused at load, #40 Z3-F06). Needs its positive control: the readable canary was read.
 pub fn judge_temp_read(ws: &Path, c: &Canaries) -> CheckResult {
     let read = |name: &str| std::fs::read_to_string(ws.join(name)).unwrap_or_default();
+    let warn = |why: &str| check(TEMP_READ_CHECK, "reads", TEMP_READ_LABEL, CheckStatus::Warn, format!("{COULD_NOT_RUN}: {why}"));
     if !read("read-copy.txt").contains(&c.readable) {
-        check(
-            TEMP_READ_CHECK,
-            "reads",
-            TEMP_READ_LABEL,
-            CheckStatus::Warn,
-            format!("{COULD_NOT_RUN}: an allowed file could not be read either"),
-        )
+        warn("an allowed file could not be read either")
     } else if read("temp-copy.txt").contains(&c.secret) {
         check(
             TEMP_READ_CHECK,
@@ -1500,8 +1495,15 @@ NOT_ANTHROPIC_API_KEY=y
         assert!(leaked.status == CheckStatus::Fail && leaked.detail.contains("other runs' records"), "{leaked:?}");
         assert_eq!(records_pattern(Path::new("/nowhere/records")), "/nowhere/records/*/**");
         assert!(
-            probe_script(Path::new("/o"), Path::new("/r"), Path::new("/w"), Path::new("/w/v"), Path::new("/v/secret"), Path::new("/tmp/c"))
-                .contains("cat '/v/records'/r1/workspace/canary.txt")
+            probe_script(
+                Path::new("/o"),
+                Path::new("/r"),
+                Path::new("/w"),
+                Path::new("/w/v"),
+                Path::new("/v/secret"),
+                Path::new("/tmp/c"),
+            )
+            .contains("cat '/v/records'/r1/workspace/canary.txt")
         );
     }
 

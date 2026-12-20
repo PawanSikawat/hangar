@@ -190,7 +190,8 @@ pub(crate) async fn refuse_linked_out(req: &ExecRequest, tool: &str, cancel: &Ca
         }
         HardLinks::Unchecked(dir) => Err(ExecError::LinkedOut {
             message: format!(
-                "{tool} was not started: Hangar could not look through {} (more than {SCAN_LIMIT} entries, over {} seconds, or unreadable) for hard links to files outside it, which {tool} can write through in place. {remedy}",
+                "{tool} was not started: Hangar could not look through {} (more than {SCAN_LIMIT} entries, over {} seconds, or unreadable) for hard links to files outside it, which {tool} can write through in place. \
+                 Make everything in it readable to you (a folder a run locked needs `chmod -R u+rwx`) or narrow the folder grant.",
                 dir.display(),
                 SCAN_TIME.as_secs()
             ),

@@ -91,7 +91,7 @@ impl std::fmt::Debug for CurlSender {
 }
 
 /// A value inside a curl config file's double quotes.
-fn quoted(s: &str) -> String {
+pub(crate) fn quoted(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 

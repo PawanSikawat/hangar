@@ -15,6 +15,12 @@
 //!         params: { repo: { type: repo, match: ["example/*"] }, number: int }
 //! ```
 //!
+//! A command must be a known read-only one: each known program lists the
+//! subcommands that only read (`gh pr view`, `git log`, ...), a few programs
+//! cannot read credentials with any arguments (`uname`, `date`), and anything
+//! else needs the owner's `reviewed: true` on the tool (#40 Z4-F02). Reviewing
+//! never lifts the refusals below.
+//!
 //! Everything a value could abuse is refused when the definition loads:
 //! placeholders only as a whole argument or after a literal `--flag=`, never
 //! right after a flag that runs code or reads files (`--jq`, `-F`, …), no
@@ -41,6 +47,10 @@ pub struct HangarTool {
     /// Variables from Hangar's environment the program gets (its token).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,
+    /// The owner checked that no command here prints a credential: allows
+    /// commands outside the known read-only list. It never lifts the refusals.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reviewed: bool,
     pub commands: Vec<ToolCommand>,
 }
 
@@ -88,6 +98,20 @@ const DANGEROUS_FLAGS: &[&str] =
 
 /// Commands that read or hand out credentials, as sequences of non-flag words.
 const REFUSED: &[&[&str]] = &[
+    // Cloud commands that print a secret, refused even when reviewed (#40 Z4-F02 review).
+    &["az", "acr", "credential"],
+    &["az", "storage", "account", "keys"],
+    &["az", "appsettings"],
+    &["az", "connection-string"],
+    &["az", "keys", "list"],
+    &["gcloud", "auth", "print-access-token"],
+    &["gcloud", "auth", "print-identity-token"],
+    &["gcloud", "secrets", "versions", "access"],
+    &["aws", "secretsmanager", "get-secret-value"],
+    &["aws", "ssm", "get-parameter"],
+    &["aws", "ssm", "get-parameters"],
+    &["aws", "sts", "get-session-token"],
+    &["aws", "ecr", "get-login-password"],
     &["gh", "api"],
     &["gh", "auth"],
     &["gh", "alias"],
@@ -115,9 +139,129 @@ const REFUSED: &[&[&str]] = &[
     &["docker", "exec"],
     &["docker", "run"],
     &["git", "credential"],
+    &["git", "credential-osxkeychain"],
+    &["git-credential-osxkeychain"],
+    &["docker-credential-osxkeychain"],
+    &["docker-credential-desktop"],
+    &["git", "remote"],
+    &["git", "config"],
     &["security"],
     &["op"],
+    &["aws", "configure"],
+    &["az", "account", "get-access-token"],
+    &["az", "login"],
+    &["az", "keyvault"],
+    &["gcloud", "config"],
+    &["docker", "inspect"],
+    &["docker", "context"],
+    &["docker", "config"],
+    &["npm", "config"],
+    &["npm", "token"],
+    &["pip", "config"],
+    &["stripe", "config"],
+    &["heroku", "config"],
+    &["heroku", "auth"],
+    &["vault"],
+    &["helm", "get", "values"],
 ];
+
+/// What a known program may run without review: a command is read-only when
+/// its leading words match a prefix, or any of its words is one of `verbs` or
+/// starts with one of `verb_starts`.
+struct ReadOnly {
+    program: &'static str,
+    prefixes: &'static [&'static [&'static str]],
+    verbs: &'static [&'static str],
+    verb_starts: &'static [&'static str],
+}
+
+const READ_ONLY: &[ReadOnly] = &[
+    ReadOnly {
+        program: "gh",
+        prefixes: &[
+            &["pr", "view"],
+            &["pr", "list"],
+            &["pr", "diff"],
+            &["pr", "checks"],
+            &["pr", "status"],
+            &["issue", "view"],
+            &["issue", "list"],
+            &["issue", "status"],
+            &["repo", "view"],
+            &["repo", "list"],
+            &["run", "view"],
+            &["run", "list"],
+            &["release", "view"],
+            &["release", "list"],
+            &["workflow", "view"],
+            &["workflow", "list"],
+            &["label", "list"],
+            &["search", "prs"],
+            &["search", "issues"],
+            &["search", "repos"],
+            &["search", "commits"],
+            &["search", "code"],
+            &["status"],
+        ],
+        verbs: &[],
+        verb_starts: &[],
+    },
+    ReadOnly {
+        program: "git",
+        prefixes: &[
+            &["log"],
+            &["show"],
+            &["diff"],
+            &["status"],
+            &["blame"],
+            &["ls-files"],
+            &["ls-tree"],
+            &["rev-parse"],
+            &["describe"],
+            &["shortlog"],
+        ],
+        verbs: &[],
+        verb_starts: &[],
+    },
+    ReadOnly {
+        program: "kubectl",
+        prefixes: &[&["get"], &["describe"], &["logs"], &["top"], &["version"], &["api-resources"], &["explain"]],
+        verbs: &[],
+        verb_starts: &[],
+    },
+    // Cloud CLIs print credentials from `list`/`show`/`describe` commands too (`az acr credential
+    // show`, `az storage account keys list`), so only a narrow prefix is known read-only; anything
+    // else needs the owner's `reviewed: true` (#40 Z4-F02 review).
+    ReadOnly { program: "aws", prefixes: &[&["s3", "ls"]], verbs: &[], verb_starts: &[] },
+    ReadOnly {
+        program: "docker",
+        prefixes: &[&["ps"], &["images"], &["logs"], &["version"], &["info"], &["stats"]],
+        verbs: &[],
+        verb_starts: &[],
+    },
+    ReadOnly {
+        program: "npm",
+        prefixes: &[&["view"], &["info"], &["ls"], &["list"], &["outdated"], &["search"], &["audit"]],
+        verbs: &[],
+        verb_starts: &[],
+    },
+    ReadOnly { program: "pip", prefixes: &[&["list"], &["show"]], verbs: &[], verb_starts: &[] },
+    ReadOnly { program: "helm", prefixes: &[&["list"], &["status"], &["history"]], verbs: &[], verb_starts: &[] },
+];
+
+/// Programs that read no credential whatever their arguments.
+const HARMLESS: &[&str] = &["uname", "date", "echo", "seq", "uptime", "hostname"];
+
+/// Whether `words` (the program, then its non-flag fixed words) is a known read-only command.
+fn known_read_only(words: &[&str]) -> bool {
+    let Some((program, rest)) = words.split_first() else { return false };
+    if HARMLESS.contains(program) {
+        return true;
+    }
+    let Some(r) = READ_ONLY.iter().find(|r| r.program == *program) else { return false };
+    r.prefixes.iter().any(|p| rest.len() >= p.len() && rest.iter().zip(p.iter()).all(|(a, b)| a == b))
+        || rest.iter().any(|w| r.verbs.contains(w) || r.verb_starts.iter().any(|v| w.starts_with(v)))
+}
 
 /// Words that make a command write: writes go through actions and drafts.
 const WRITE_WORDS: &[&str] = &[
@@ -250,6 +394,12 @@ impl HangarTool {
                     .collect();
                 if let Some(r) = REFUSED.iter().find(|r| contains_in_order(&words, r)) {
                     found.insert(format!("{}: `{}` reads or hands out credentials; Hangar never runs it for a run", at(c), r.join(" ")));
+                } else if !self.reviewed && !known_read_only(&words) {
+                    found.insert(format!(
+                        "{}: `{}` is not a known read-only command; if you checked that it cannot print a credential, add `reviewed: true` to the tool",
+                        at(c),
+                        words.join(" ")
+                    ));
                 }
                 let workflow_run = contains_in_order(&words, &["workflow", "run"]);
                 if let Some(w) = words.iter().skip(1).find(|w| WRITE_WORDS.contains(w)).copied().or(workflow_run.then_some("workflow run"))
@@ -420,11 +570,87 @@ mod tests {
             assert!(render(c, json!({ "q": bad }).as_object().expect("obj")).is_err(), "{bad:?}");
         }
         let e = tool(
-            "name: x\nrun_by: hangar\ncommands:\n  - id: c\n    args: [list, '{k}']\n    params: { k: { one_of: [pods, services] } }\n",
+            "name: x\nrun_by: hangar\nreviewed: true\ncommands:\n  - id: c\n    args: [list, '{k}']\n    params: { k: { one_of: [pods, services] } }\n",
         );
         assert!(e.validate().is_empty());
         assert!(render(&e.commands[0], json!({ "k": "secrets" }).as_object().expect("obj")).is_err());
         assert!(glob("a*c", "abbc") && !glob("a*c", "abd") && glob("*", ""));
+    }
+
+    #[test]
+    fn only_known_read_only_commands_load_unless_reviewed() {
+        // #40 Z4-F02: safe by construction, not a list of what is bad.
+        let problems = |name: &str, extra: &str, args: &str| {
+            tool(&format!("name: {name}\nrun_by: hangar\n{extra}commands:\n  - id: c\n    args: {args}\n")).validate()
+        };
+        for (name, args) in [
+            ("git", "[remote, -v]"),
+            ("git", "[config, --list]"),
+            ("aws", "[configure, get, aws_access_key_id]"),
+            ("az", "[account, get-access-token]"),
+            ("gcloud", "[config, config-helper]"),
+            ("docker", "[inspect, web]"),
+            ("npm", "[config, list]"),
+            ("stripe", "[config, --list]"),
+            ("somecli", "[whoami]"),
+            ("gh", "[pr, ready]"),
+            ("git", "[-C, x, log]"),
+        ] {
+            let p = problems(name, "", args);
+            assert!(!p.is_empty(), "{name} {args} loads");
+            // Reviewing lifts the allowlist only, never a credential refusal or a write.
+            let r = problems(name, "reviewed: true\n", args);
+            assert_eq!(r.is_empty(), p.iter().all(|m| m.contains("not a known read-only")), "{name} {args}: {r:?}");
+        }
+        for (name, args) in [
+            ("git", "[log, --oneline]"),
+            ("git", "[diff, HEAD]"),
+            ("gh", "[pr, view, --json, 'title,body']"),
+            ("kubectl", "[get, pods, -o, wide]"),
+            ("aws", "[s3, ls]"),
+            ("docker", "[ps]"),
+            ("npm", "[view, left-pad]"),
+            ("uname", "[-sm]"),
+            ("date", "[-u]"),
+        ] {
+            let p = problems(name, "", args);
+            assert!(p.is_empty(), "{name} {args}: {p:?}");
+        }
+        let p = problems("somecli", "", "[whoami]").join("\n");
+        assert!(p.contains("reviewed: true"), "{p}");
+        // A cloud CLI's `list`/`show`/`describe` is no proof of reading only (#40 Z4-F02 review):
+        // it needs the owner's review, and a credential command is refused even then.
+        for (name, args) in [("aws", "[ec2, describe-instances]"), ("gcloud", "[compute, instances, list]"), ("az", "[vm, list]")] {
+            assert!(problems(name, "", args).iter().any(|m| m.contains("reviewed: true")), "{name} {args}");
+            assert!(problems(name, "reviewed: true\n", args).is_empty(), "{name} {args} once reviewed");
+        }
+        for (name, args) in [
+            ("az", "[acr, credential, show]"),
+            ("az", "[storage, account, keys, list]"),
+            ("az", "[webapp, config, appsettings, list]"),
+            ("gcloud", "[auth, print-access-token]"),
+            ("aws", "[secretsmanager, get-secret-value]"),
+            ("aws", "[ssm, get-parameter]"),
+        ] {
+            let p = problems(name, "reviewed: true\n", args);
+            assert!(p.iter().any(|m| m.contains("reads or hands out credentials")), "{name} {args}: {p:?}");
+        }
+    }
+
+    #[test]
+    fn every_credential_command_is_refused_as_a_tool_command_too() {
+        // #40 Z4-F02: the two lists must not drift apart, even with `reviewed: true`.
+        for cmd in crate::secrets::CREDENTIAL_COMMANDS {
+            let mut words = cmd.split(' ');
+            let program = words.next().expect("a program");
+            let args: Vec<&str> = words.collect();
+            // A bare program (`security`, `op`) still needs a fixed first argument.
+            let args = if args.is_empty() { vec!["x"] } else { args };
+            let t =
+                tool(&format!("name: {program}\nrun_by: hangar\nreviewed: true\ncommands:\n  - id: c\n    args: [{}]\n", args.join(", ")));
+            let p = t.validate();
+            assert!(p.iter().any(|m| m.contains("reads or hands out credentials")), "{cmd}: {p:?}");
+        }
     }
 
     #[test]

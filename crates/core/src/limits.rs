@@ -20,8 +20,8 @@ pub const MAX_STEP: f64 = 1.5;
 /// would warn too late.
 pub const HARD_SHARE: f64 = 0.9;
 /// The longest a time limit can be written: a sanity bound against overflow,
-/// not a policy. `timeout_secs` has no ceiling, and a soft limit below it must
-/// load (#40 X3-F03).
+/// not a policy. `timeout_secs` is held to it too (#40 Z2-F01), and a soft limit
+/// below it must load (#40 X3-F03).
 pub const MAX_SECS: u64 = 366 * 24 * 3600;
 /// The most a cost limit can be written, in cents ($1,000,000), for the same reason.
 pub const MAX_CENTS: f64 = 100_000_000.0;

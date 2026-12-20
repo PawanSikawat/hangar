@@ -371,6 +371,34 @@ async fn an_empty_first_poll_does_not_seed_the_first_real_event() {
     assert!(e.store().is_seeded("thread").await.expect("flag"));
 }
 
+/// The scheduler's tick polls an event source that is due, and not again before its interval
+/// (#40 Z2-F01: the interval is turned into a duration without overflow).
+#[tokio::test]
+async fn a_tick_polls_a_due_event_source() {
+    let h = harness(|r| {
+        write(r, "automations/thread/poll.sh", "#!/bin/sh\necho\n");
+        write(
+            r,
+            "automations/thread/automation.yaml",
+            "name: Thread\ntrigger:\n  type: event\n  source: { type: command, command: [sh, ./poll.sh], interval_secs: 3600 }\n",
+        );
+    });
+    let e = &h.engine;
+    e.tick().await;
+    let mut polled = None;
+    for _ in 0..200 {
+        polled = e.store().trigger_state("thread").await.expect("state").last_polled_at;
+        if polled.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let first = polled.expect("the due source was polled");
+    e.tick().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(e.store().trigger_state("thread").await.expect("state").last_polled_at, Some(first), "not again within the interval");
+}
+
 /// #40 X3-F01: an event source that prints one line that is not UTF-8 still has
 /// every other event handled.
 #[tokio::test]

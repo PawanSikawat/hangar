@@ -368,7 +368,11 @@ pub fn fts_query(q: &str) -> Option<String> {
 /// Blank glyphs (U+034F, U+115F/1160, U+3164, U+FFA0, U+2800), the Arabic
 /// letter mark (U+061C) and variation selectors can carry text no one sees
 /// (#40 Y6-F08). U+FE0E/FE0F (text/emoji presentation) are the exception here:
-/// emoji need them, so [`hidden_in`] judges those by what precedes them.
+/// emoji need them, so [`hidden_in`] judges those by what precedes them. The rest of the Unicode
+/// default-ignorable characters that render as nothing are hidden too (#40 Z3-F07): the deprecated
+/// format controls U+206A-206F, Mongolian variation selectors and vowel separator U+180B-180F
+/// (the selectors stay right after a Mongolian letter, [`hidden_after`]), Khmer inherent vowels
+/// U+17B4/17B5, shorthand and musical format controls, and the unassigned U+FFF0-FFF8.
 pub fn hidden_char(c: char) -> bool {
     (c.is_control() && c != '\n' && c != '\t')
         || matches!(
@@ -377,8 +381,12 @@ pub fn hidden_char(c: char) -> bool {
                 | '\u{200e}'
                 | '\u{200f}'
                 | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{fff0}'..='\u{fff8}'
                 | '\u{feff}'
                 | '\u{e0000}'..='\u{e007f}'
                 | '\u{00ad}'
@@ -406,7 +414,10 @@ fn hidden_after(prev: Option<char>, c: char) -> bool {
     // selector right after it, as names in Japanese use) is visible text; one
     // after anything else, or a second in a row, is not (#40 Y6-F08 review).
     let han_variant = matches!(c, '\u{fe00}'..='\u{fe02}' | '\u{e0100}'..='\u{e01ef}') && prev.is_some_and(is_han);
-    (hidden_char(c) && !han_variant) || (selector(c) && !carrier)
+    // The same for a Mongolian letter's free variation selector (not after another selector).
+    let mongolian_variant = matches!(c, '\u{180b}'..='\u{180d}' | '\u{180f}')
+        && prev.is_some_and(|p| matches!(p, '\u{1800}'..='\u{18af}') && !matches!(p, '\u{180b}'..='\u{180f}'));
+    (hidden_char(c) && !han_variant && !mongolian_variant) || (selector(c) && !carrier)
 }
 
 /// A CJK unified or compatibility ideograph.
@@ -506,6 +517,32 @@ pub fn public_url(url: &str) -> Result<String, String> {
         return Err("the URL has spaces or hidden characters".into());
     }
     Ok(host)
+}
+
+/// A `url` knowledge source: a public https page whose address carries no
+/// query or fragment. A token in the address would be shown in a process list,
+/// kept in the index and served to runs as a document key (#40 Z4-F03); a page
+/// that needs a credential is a job for a Hangar-run tool.
+pub fn knowledge_url(url: &str) -> Result<String, String> {
+    let host = public_url(url)?;
+    if let Some(key) = credential_query_key(url) {
+        return Err(format!("its query has `{key}`, which can carry a credential, so it is not indexed: use a URL that needs none"));
+    }
+    Ok(host)
+}
+
+/// The first query parameter of `url` named like a credential (`token`, `key`, `secret`,
+/// `password`, a signature…), if any. An ordinary query (an archive's search) is fine; one that
+/// carries a credential would sit in the document's key and reach every run (#40 Z4-F03).
+pub fn credential_query_key(url: &str) -> Option<String> {
+    const WORDS: &[&str] =
+        &["token", "key", "secret", "password", "passwd", "pwd", "auth", "sig", "signature", "credential", "session", "jwt", "bearer"];
+    let query = url.split_once('?')?.1.split('#').next().unwrap_or_default();
+    query.split('&').filter_map(|pair| pair.split('=').next()).map(str::to_ascii_lowercase).find(|k| {
+        let parts: Vec<&str> = k.split(|c: char| !c.is_ascii_alphanumeric()).filter(|p| !p.is_empty()).collect();
+        let joined = parts.concat();
+        parts.iter().any(|p| WORDS.contains(p)) || WORDS.iter().any(|w| joined.ends_with(w) || joined.starts_with(w))
+    })
 }
 
 /// Whether an address is on the public internet: never loopback, private,
@@ -772,6 +809,21 @@ mod tests {
             '\u{fe0d}',
             '\u{e0100}',
             '\u{e01ef}',
+            // #40 Z3-F07
+            '\u{206a}',
+            '\u{206f}',
+            '\u{2065}',
+            '\u{180b}',
+            '\u{180e}',
+            '\u{180f}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{1bca0}',
+            '\u{1bca3}',
+            '\u{1d173}',
+            '\u{1d17a}',
+            '\u{fff0}',
+            '\u{fff8}',
         ] {
             assert!(hidden_char(c), "U+{:04X}", c as u32);
             assert_eq!(hidden_in(&format!("a{c}b")), Some(c));
@@ -784,6 +836,12 @@ mod tests {
             assert_eq!(strip_hidden(ok), ok);
         }
         assert_eq!(hidden_in("\u{845b}\u{fe00}\u{fe01}"), Some('\u{fe01}'));
+        // Mongolian text keeps a selector right after its letter; a second one, or one after Latin, goes.
+        assert_eq!(hidden_in("\u{1820}\u{180b}"), None);
+        assert_eq!(strip_hidden("\u{1820}\u{180c} x"), "\u{1820}\u{180c} x");
+        assert_eq!(strip_hidden("\u{1820}\u{180b}\u{180b}\u{206a}"), "\u{1820}\u{180b}");
+        assert_eq!(hidden_in("a\u{180d}"), Some('\u{180d}'));
+        assert_eq!(hidden_in("\u{1820}\u{180e}"), Some('\u{180e}'), "the vowel separator is never shown");
         assert_eq!(hidden_in("a\u{e0100}"), Some('\u{e0100}'));
         for ok in ["caf\u{e9} \u{2764}\u{fe0f} ok", "1\u{fe0f}\u{20e3}", "\u{2714}\u{fe0e}", "\u{1f468}\u{200d}\u{1f469}", "\u{200c}"] {
             assert_eq!(hidden_in(ok), None, "{ok}");
@@ -1037,6 +1095,27 @@ mod tests {
             "file:///etc/passwd",
         ] {
             assert!(public_url(bad).is_err(), "{bad}");
+        }
+        // #40 Z4-F03: a knowledge page's address carries no query parameter named like a credential;
+        // an ordinary query (an archive's search) and a fragment are fine.
+        for ok in [
+            "https://a.example.org/docs/x.md",
+            "https://lists.example.org/archive?dev@lists.example.org",
+            "https://a.example.org/x#top",
+            "https://a.example.org/x?page=2&q=keyboard",
+        ] {
+            assert_eq!(knowledge_url(ok).as_deref(), Ok(ok.split('/').nth(2).unwrap_or_default()), "{ok}");
+        }
+        for bad in [
+            "https://a.example.org/x?token=t",
+            "https://a.example.org/x?page=1&access_token=t",
+            "https://a.example.org/x?api_key=t",
+            "https://a.example.org/x?X-Amz-Signature=t",
+            "https://a.example.org/x?apiKey=t",
+            "https://a.example.org/x?password=t#top",
+            "http://a.org/x",
+        ] {
+            assert!(knowledge_url(bad).is_err(), "{bad}");
         }
         use std::net::IpAddr;
         let ip = |s: &str| s.parse::<IpAddr>().expect("ip");

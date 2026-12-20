@@ -307,6 +307,12 @@ impl SourceSpec {
             SourceSpec::Url { url } if !(url.starts_with("https://") || url.starts_with("http://")) => {
                 p.push(format!("{field}: `url` must start with http:// or https://"));
             }
+            // Said at load, not only skipped at fetch time: a query parameter named like a credential
+            // would sit in the document's key and reach runs (#40 Z4-F03).
+            SourceSpec::Url { url } if crate::kindex::credential_query_key(url).is_some() => {
+                let key = crate::kindex::credential_query_key(url).unwrap_or_default();
+                p.push(format!("{field}: `url` has `{key}` in its query, which can carry a credential; use a URL that needs none"));
+            }
             SourceSpec::Github { repo, path, git_ref } => {
                 for e in [crate::kindex::gh_repo(repo).err(), crate::kindex::gh_path(path).err(), crate::kindex::gh_ref(git_ref).err()]
                     .into_iter()

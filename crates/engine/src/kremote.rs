@@ -121,7 +121,7 @@ pub fn system_resolver() -> Resolver {
 /// Fetch a `url` source. `prev`: its document's last version (text hash).
 pub async fn fetch_url(i: usize, url: &str, prev: Option<&DocStat>, curl: &str, scratch: PathBuf, resolve: Resolver) -> Fetched {
     let fail = |d: String| Fetched::Keep(fetch(i, "failed", d, None));
-    let host = match core::public_url(url) {
+    let host = match core::knowledge_url(url) {
         Ok(h) => h,
         Err(why) => return Fetched::Keep(fetch(i, "skipped", why, None)),
     };
@@ -143,6 +143,13 @@ pub async fn fetch_url(i: usize, url: &str, prev: Option<&DocStat>, curl: &str, 
     let _ = hangar_confine::private_dir(&scratch);
     // Every checked address, so curl can fall back from one it cannot reach.
     let pin = format!("{host}:443:{}", pin_list(&addrs));
+    // The address goes in a private config file, never curl's arguments (#40 Z4-F03).
+    let config = scratch.join("request.conf");
+    let text = format!("url = \"{}\"\n", crate::alerts::quoted(url));
+    if crate::authority::write_private(&config, &text).is_err() {
+        let _ = std::fs::remove_dir_all(&scratch);
+        return fail("the request could not be written".into());
+    }
     let args: Vec<String> = [
         "-q",
         "--globoff",
@@ -162,11 +169,11 @@ pub async fn fetch_url(i: usize, url: &str, prev: Option<&DocStat>, curl: &str, 
         &pin,
         "--write-out",
         "%{stderr}\n%{http_code} %{content_type}\n%{redirect_url}",
-        "--url",
-        url,
+        "-K",
     ]
     .iter()
     .map(|s| (*s).to_string())
+    .chain([config.display().to_string()])
     .collect();
     let env = vec![
         ("PATH".to_string(), std::env::var("PATH").unwrap_or_default()),
@@ -184,7 +191,11 @@ pub async fn fetch_url(i: usize, url: &str, prev: Option<&DocStat>, curl: &str, 
     };
     let out = match process::run_capped(spec, MAX_PAGE).await {
         Ok(o) => o,
-        Err(e) => return fail(format!("could not run curl: {e}")),
+        Err(e) => {
+            // The config file holds the page address: it goes either way.
+            let _ = std::fs::remove_dir_all(&scratch);
+            return fail(format!("could not run curl: {e}"));
+        }
     };
     let _ = std::fs::remove_dir_all(&scratch);
     if out.exceeded {
@@ -208,7 +219,9 @@ pub async fn fetch_url(i: usize, url: &str, prev: Option<&DocStat>, curl: &str, 
         return fail(format!("curl: {}", error_line(&out.stderr)));
     }
     if code.starts_with('3') {
-        let to: String = redirect.chars().filter(|c| !core::hidden_char(*c)).take(300).collect();
+        // Without a query or fragment: the page that moved may name a credential there.
+        let to: String =
+            redirect.split(['?', '#']).next().unwrap_or_default().chars().filter(|c| !core::hidden_char(*c)).take(300).collect();
         return fail(format!("the page moved to {to}: update the definition"));
     }
     if code != "200" {

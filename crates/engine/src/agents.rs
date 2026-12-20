@@ -420,27 +420,24 @@ impl Engine {
             approver: None,
         };
         let sh = || vec![Program { name: "sh".into(), allow: vec![] }];
+        let confined_dirs =
+            vec![(read_only.clone(), PathAccess::Read), (writable.clone(), PathAccess::Write), (nested.clone(), PathAccess::Read)];
+        let mut confined_deny = vec![
+            crate::confinement::DenyRead::Path(secret.clone()),
+            crate::confinement::DenyRead::Pattern(hangar_confine::probe::records_pattern(&records)),
+        ];
+        confined_deny.extend(
+            crate::confinement::temp_denials(&hangar_core::paths::real(self.layout().root()), &std::env::temp_dir(), Path::exists)
+                .into_iter()
+                .map(crate::confinement::DenyRead::Path),
+        );
         let confined = request(
             &ws,
             Grants {
                 programs: sh(),
-                dirs: vec![
-                    (read_only.clone(), PathAccess::Read),
-                    (writable.clone(), PathAccess::Write),
-                    (nested.clone(), PathAccess::Read),
-                ],
+                dirs: confined_dirs,
                 network: Network::Hosts([PROBE_ALLOWED_HOST.to_string()].into()),
-                deny_read: vec![
-                    crate::confinement::DenyRead::Path(secret.clone()),
-                    crate::confinement::DenyRead::Pattern(hangar_confine::probe::records_pattern(&records)),
-                ]
-                .into_iter()
-                .chain(
-                    crate::confinement::temp_denials(&hangar_core::paths::real(self.layout().root()), &std::env::temp_dir(), Path::exists)
-                        .into_iter()
-                        .map(crate::confinement::DenyRead::Path),
-                )
-                .collect(),
+                deny_read: confined_deny,
                 env: crate::confinement::EnvPlan {
                     pass: reg.settings.pass_env.clone(),
                     parent: Some(std::env::vars().chain(canaries.env.iter().cloned()).chain([canaries.tool_key.clone()]).collect()),

@@ -117,8 +117,16 @@ struct Names {
 /// `limit` entries, longer than `budget`, or a folder it could not read); a
 /// missing `dir` has none.
 pub fn escaping_links(dir: &Path, limit: usize, budget: Duration) -> Option<BTreeMap<PathBuf, Escape>> {
+    walk(dir, limit, budget, false).map(|(found, _)| found)
+}
+
+/// [`escaping_links`], and with `lenient` a folder or name below `dir` that cannot be read
+/// (made unreadable, a path too long to follow) is skipped and returned instead of ending the look
+/// with `None`: the second value lists them (relative paths). `dir` itself must be readable.
+fn walk(dir: &Path, limit: usize, budget: Duration, lenient: bool) -> Option<(BTreeMap<PathBuf, Escape>, Vec<PathBuf>)> {
     let mut found = BTreeMap::new();
-    let Ok(root) = std::fs::canonicalize(dir) else { return Some(found) };
+    let mut unlooked = Vec::new();
+    let Ok(root) = std::fs::canonicalize(dir) else { return Some((found, unlooked)) };
     let deadline = Instant::now() + budget;
     let mut seen = 0usize;
     // The regular files with more than one name, by file: how many names
@@ -132,18 +140,30 @@ pub fn escaping_links(dir: &Path, limit: usize, budget: Duration) -> Option<BTre
         let entries = match std::fs::read_dir(root.join(&rel)) {
             Ok(entries) => entries,
             Err(e) if gone(&e) && !rel.as_os_str().is_empty() => continue,
+            Err(_) if lenient && !rel.as_os_str().is_empty() => {
+                unlooked.push(rel);
+                continue;
+            }
             Err(_) => return None,
         };
         for e in entries {
-            let e = e.ok()?;
+            // A listing that breaks off: strict gives up, lenient says which folder.
+            let Ok(e) = e else {
+                lenient.then(|| unlooked.push(rel.clone()))?;
+                break;
+            };
             seen += 1;
             (seen <= limit && Instant::now() < deadline).then_some(())?;
+            let path = rel.join(e.file_name());
             let meta = match std::fs::symlink_metadata(e.path()) {
                 Ok(meta) => meta,
                 Err(err) if gone(&err) => continue,
+                Err(_) if lenient => {
+                    unlooked.push(path);
+                    continue;
+                }
                 Err(_) => return None,
             };
-            let path = rel.join(e.file_name());
             if meta.file_type().is_symlink() {
                 if let Some(to) = leads_out_of(&root, &e.path()) {
                     found.insert(path, Escape::Symlink { to });
@@ -164,7 +184,7 @@ pub fn escaping_links(dir: &Path, limit: usize, budget: Duration) -> Option<BTre
             }
         }
     }
-    Some(found)
+    Some((found, unlooked))
 }
 
 /// What changed in a run: names that lead out now and did not before, or
@@ -193,7 +213,7 @@ pub enum HardLinks {
 pub fn hard_links_out(dirs: &[&Path], limit: usize, budget: Duration) -> HardLinks {
     // Per file: its names met in any of the folders, and how many it has.
     let mut names: BTreeMap<(u64, u64), (Vec<PathBuf>, u64)> = BTreeMap::new();
-    for dir in dirs {
+    for dir in outermost(dirs) {
         let Some(found) = escaping_links(dir, limit, budget) else { return HardLinks::Unchecked(dir.to_path_buf()) };
         for (rel, e) in found {
             let Escape::HardLink { id, .. } = e else { continue };
@@ -205,6 +225,23 @@ pub fn hard_links_out(dirs: &[&Path], limit: usize, budget: Duration) -> HardLin
     let mut files: Vec<PathBuf> = names.into_values().filter(|(at, links)| (at.len() as u64) < *links).flat_map(|(at, _)| at).collect();
     files.sort();
     HardLinks::Found(files)
+}
+
+/// The folders of `dirs` that lie inside no other one (equal folders count
+/// once), in order. A name inside two overlapping folders would otherwise be
+/// met by both scans and counted twice, so a file with one name outside would
+/// look as if every name were inside (#40 Z3-F02).
+fn outermost<'a>(dirs: &[&'a Path]) -> Vec<&'a Path> {
+    let real: Vec<PathBuf> = dirs.iter().map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf())).collect();
+    let mut kept = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        // An earlier equal folder wins; a folder strictly inside another goes.
+        let covered = real.iter().enumerate().any(|(j, other)| j != i && real[i].starts_with(other) && (real[i] != *other || j < i));
+        if !covered {
+            kept.push(*dir);
+        }
+    }
+    kept
 }
 
 /// The text a neutralized link is replaced by.
@@ -222,13 +259,16 @@ pub struct Neutralized {
     /// Not replaced: a folder on the way was no longer a plain folder (a process of the run swapped
     /// it for a link), or the replacement could not be written.
     pub refused: Vec<PathBuf>,
+    /// Folders (or names) it could not read, so links in them were not looked for (#40 Z3-F05).
+    pub unlooked: Vec<PathBuf>,
 }
 
 /// Replace every symlink under `dir` that leads out of it by a plain file
 /// holding a note, never following a link: a re-run copies the workspace as
 /// `previous/`, and a link kept there would be live again. Returns what was
 /// replaced and what was refused, or `None` when it could not look everywhere
-/// (see [`escaping_links`]; the copy refuses such links too, `copy_note`).
+/// (see [`escaping_links`]; the copy refuses such links too, `copy_note`). A folder it cannot read
+/// is skipped and listed in `unlooked`, so one locked folder does not leave every other link alone.
 ///
 /// A process of the run may still be changing names while this runs (#40 Z3-F01), so the look
 /// above only says where to go: each link is replaced through the open folder it is in (opened
@@ -236,7 +276,7 @@ pub struct Neutralized {
 /// file and renaming it over the link. The link is never removed first, so there is no moment
 /// when another link could be put in its place and written through.
 pub fn neutralize(dir: &Path, limit: usize, budget: Duration) -> Option<Neutralized> {
-    let found = escaping_links(dir, limit, budget)?;
+    let (found, unlooked) = walk(dir, limit, budget, true)?;
     let links: Vec<(PathBuf, String)> = found
         .into_iter()
         .filter_map(|(rel, e)| match e {
@@ -244,7 +284,7 @@ pub fn neutralize(dir: &Path, limit: usize, budget: Duration) -> Option<Neutrali
             Escape::HardLink { .. } => None,
         })
         .collect();
-    Some(replace_links(dir, links))
+    Some(Neutralized { unlooked, ..replace_links(dir, links) })
 }
 
 /// Replace the symlinks `links` (relative path, the text they had when looked at) under `dir`
@@ -405,6 +445,48 @@ mod tests {
         assert_eq!(hard_links_out(&[&a], 100, T), HardLinks::Found(vec![a.join("shared.txt")]), "but out of one alone");
     }
 
+    /// #40 Z3-F02: a grant inside another grant (in either order, or listed twice) does not
+    /// make a name count twice and hide the link.
+    #[test]
+    fn nested_folders_do_not_hide_a_hard_link_or_invent_one() {
+        let (_d, root, out) = setup();
+        let sub = root.join("sub");
+        std::fs::hard_link(out.join("secret.txt"), sub.join("a.txt")).expect("ln");
+        let want = HardLinks::Found(vec![sub.join("a.txt")]);
+        assert_eq!(hard_links_out(&[&root, &sub], 100, T), want);
+        assert_eq!(hard_links_out(&[&sub, &root], 100, T), want);
+        assert_eq!(hard_links_out(&[&sub, &sub], 100, T), want, "the same folder twice");
+        // Both names inside the outer folder, one in the inner: nothing leads out.
+        let (_d2, r2, _o2) = setup();
+        std::fs::write(r2.join("m.txt"), "mine").expect("w");
+        std::fs::hard_link(r2.join("m.txt"), r2.join("sub/m2.txt")).expect("ln");
+        assert_eq!(hard_links_out(&[&r2, &r2.join("sub")], 100, T), HardLinks::Found(vec![]));
+    }
+
+    /// #40 Z3-F05: a folder it cannot read is listed, and the links elsewhere are still replaced;
+    /// the strict look (a tool's start) still refuses to assume it clean.
+    #[test]
+    fn neutralize_skips_a_folder_it_cannot_read_and_says_so() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_d, root, out) = setup();
+        symlink(out.join("secret.txt"), root.join("sub/link")).expect("link");
+        std::fs::create_dir_all(root.join("locked/inner")).expect("mkdir");
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let unreadable = std::fs::read_dir(root.join("locked")).is_err();
+        let n = neutralize(&root, 100, T);
+        let strict = escaping_links(&root, 100, T);
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        if !unreadable {
+            return; // permissions are not enforced for this user
+        }
+        let n = n.expect("looked");
+        assert_eq!(n.unlooked, [PathBuf::from("locked")]);
+        assert_eq!(n.replaced, [PathBuf::from("sub/link")]);
+        assert!(strict.is_none(), "an unreadable folder is never assumed clean");
+        // Too many entries is still None, lenient or not.
+        assert!(neutralize(&root, 1, T).is_none());
+    }
+
     #[test]
     fn hard_links_out_names_the_folder_it_could_not_look_through() {
         let (_d, root, out) = setup();
@@ -452,6 +534,30 @@ mod tests {
         std::fs::set_permissions(root.join("sub"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
         // (running as root reads it anyway)
         assert!(unreadable.is_none() || std::fs::read_dir(root.join("sub")).is_ok());
+    }
+
+    #[test]
+    fn a_name_whose_details_cannot_be_read_is_unlooked_or_gives_up() {
+        // A folder that can be listed but not searched (mode 444): its names show, their details do not.
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_d, root, out) = setup();
+        std::fs::create_dir_all(root.join("shut")).expect("mkdir");
+        symlink(out.join("secret.txt"), root.join("shut/out")).expect("link");
+        symlink(out.join("secret.txt"), root.join("open-out")).expect("link");
+        std::fs::set_permissions(root.join("shut"), std::fs::Permissions::from_mode(0o444)).expect("chmod");
+        let strict = escaping_links(&root, 100, T);
+        let lenient = neutralize(&root, 100, T);
+        std::fs::set_permissions(root.join("shut"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        // (running as root reads it anyway)
+        if std::fs::symlink_metadata(root.join("shut/out")).is_ok()
+            && strict.as_ref().is_some_and(|f| f.contains_key(Path::new("shut/out")))
+        {
+            return;
+        }
+        assert!(strict.is_none(), "strict never calls a folder clean it could not look through");
+        let n = lenient.expect("lenient goes on");
+        assert_eq!(n.unlooked, [PathBuf::from("shut/out")], "{n:?}");
+        assert_eq!(n.replaced, [PathBuf::from("open-out")], "the rest is still handled: {n:?}");
     }
 
     #[test]
@@ -533,7 +639,7 @@ mod tests {
         std::fs::write(root.join("now-a-file"), "mine").expect("w");
         let r =
             replace_links(&root, vec![link("retargeted", "../x"), link("now-a-file", "../x"), link("sub", "../x"), link("gone", "../x")]);
-        assert_eq!(r, Neutralized { replaced: vec![], refused: vec![PathBuf::from("retargeted")] });
+        assert_eq!(r, Neutralized { replaced: vec![], refused: vec![PathBuf::from("retargeted")], unlooked: vec![] });
         assert!(root.join("retargeted").is_symlink());
         assert_eq!(std::fs::read_to_string(root.join("now-a-file")).expect("r"), "mine");
         // A link whose text is the one looked at is replaced, one level down too.

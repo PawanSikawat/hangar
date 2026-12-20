@@ -1,7 +1,8 @@
 # Push a tag `vX.Y.Z` (matching `version` in Cargo.toml) to publish a release:
 # binaries for macOS (Apple silicon, Intel) and Linux x86_64, each with a
 # SHA-256 checksum and a build attestation (#12), plus install.sh (attested
-# too). install.sh checks the attestation against this workflow and the tag.
+# too). Jobs that compile hold no signing token; separate jobs attest the
+# uploaded bytes (#40 Z1-F05). install.sh checks the attestation against this workflow and the tag.
 # Attestations need a public repository. See docs/releasing.md.
 name: Release
 
@@ -22,7 +23,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Releases are attested, which needs a public repository
         if: github.event.repository.private
         run: |
@@ -47,7 +48,7 @@ jobs:
     steps:
       # A tag on a feature-branch commit must not release: its pull-request CI
       # run is green too, but nobody reviewed it into main (#40 SHIP-F03).
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
       - name: The tagged commit is on main
@@ -84,12 +85,12 @@ jobs:
           - { target: x86_64-apple-darwin, os: macos-14, native: false }
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, native: true }
     runs-on: ${{ matrix.os }}
+    # Compiling runs every dependency's build script, so this job holds no
+    # token that could sign anything: attestation is the next job (#40 Z1-F05).
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
       - run: cargo build --release --locked -p hangar --target ${{ matrix.target }}
@@ -107,10 +108,36 @@ jobs:
           cp "target/${{ matrix.target }}/release/hangar" README.md "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
-      # The exact bytes just built, attested before they leave this job.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hangar-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+  # Attests the exact bytes the build job uploaded. It compiles nothing and runs
+  # no repository code, and it is the only job (with `attest-installer`) that
+  # holds `id-token` and `attestations` (#40 Z1-F05).
+  attest:
+    name: Attest ${{ matrix.target }}
+    needs: [build]
+    strategy:
+      fail-fast: true
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin, x86_64-unknown-linux-gnu]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: hangar-${{ matrix.target }}
+          path: dist
       - name: Attest the build
         id: attest
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: dist/hangar-${{ matrix.target }}.tar.gz
       - name: Keep the attestation beside the tarball
@@ -119,33 +146,28 @@ jobs:
           BUNDLE: ${{ steps.attest.outputs.bundle-path }}
         run: |
           [ -s "$BUNDLE" ] || { echo "::error::the attestation step produced no bundle"; exit 1; }
-          cp "$BUNDLE" "dist/hangar-${{ matrix.target }}.tar.gz.sigstore.json"
-      - uses: actions/upload-artifact@v7
+          mkdir -p bundles
+          cp "$BUNDLE" "bundles/hangar-${{ matrix.target }}.tar.gz.sigstore.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: hangar-${{ matrix.target }}
-          path: |
-            dist/*.tar.gz
-            dist/*.sha256
-            dist/*.sigstore.json
+          name: attestation-${{ matrix.target }}
+          path: bundles/*.sigstore.json
 
-  publish:
-    name: Publish the release
-    needs: [version, build]
+  # install.sh is attested too, so it can be checked before it is run.
+  attest-installer:
+    name: Attest install.sh
+    # Only a commit that passed CI on main gets a signed installer (#40 SHIP-F03).
+    needs: [version, tested]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
-      # install.sh is attested too, so it can be checked before it is run.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Attest install.sh
         id: attest
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: install.sh
       - name: Keep its attestation
@@ -153,7 +175,28 @@ jobs:
           BUNDLE: ${{ steps.attest.outputs.bundle-path }}
         run: |
           [ -s "$BUNDLE" ] || { echo "::error::the attestation step produced no bundle"; exit 1; }
-          cp "$BUNDLE" dist/install.sh.sigstore.json
+          mkdir -p bundles
+          cp "$BUNDLE" bundles/install.sh.sigstore.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: attestation-install
+          path: bundles/install.sh.sigstore.json
+
+  publish:
+    name: Publish the release
+    needs: [version, attest, attest-installer]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Every archive has its attestation
+        run: |
+          [ -s dist/install.sh.sigstore.json ] || { echo "::error::install.sh has no attestation bundle"; exit 1; }
           for t in dist/*.tar.gz; do
             [ -s "$t.sigstore.json" ] || { echo "::error::$t has no attestation bundle"; exit 1; }
           done
