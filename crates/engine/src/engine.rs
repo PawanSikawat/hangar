@@ -513,7 +513,7 @@ impl Engine {
         let mut checks = report.checks;
         checks.insert(0, check);
         let env: Vec<(String, String)> = hangar_core::secrets::env_vars();
-        checks.extend(crate::health::proxy_credentials_check(&env));
+        checks.extend(crate::health::proxy_credentials_check(&env, &reg.settings.pass_env));
         checks.push(crate::health::audit_chain(self.inner.store.verify_audit().await.map_err(|e| e.to_string())));
         HealthReport::new(report.subject, checks)
     }

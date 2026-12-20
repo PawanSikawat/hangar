@@ -150,7 +150,7 @@ A run works in `live/slot-<n>/<run>/` (one slot per run that can go at once), wh
 
 AI tools start with only their own variables from Hangar's environment:
 
-- **Every tool:** `PATH`, `HOME`, locale, proxy and CA settings. A proxy URL that holds a user name or password is passed as it is (the tool's own calls may need it), and a run's commands may see it: Health warns when one does.
+- **Every tool:** `PATH`, `HOME`, locale, proxy and CA settings. A proxy URL loses its user name and password, since a run's commands may see what the tool gets; name the variable in `pass_env` if the tool's own calls need them (Health then warns).
 - **Claude Code:** `ANTHROPIC_*` and a few of its own.
 - **Codex:** `OPENAI_*` and `CODEX_HOME`.
 - **Antigravity:** `GEMINI_*`.
@@ -1192,7 +1192,7 @@ max_workspace_gb: 5                    # a finished run's workspace is cut down 
 workspace_keep_days: 0                 # remove finished runs' workspaces after this many days; records stay (0: keep for good)
 baseline_tools: [ls, cat, head, tail, wc, grep, rg, find, diff, sort, uniq, pwd, echo, date, which, file, shasum,
                  cd, mkdir, cp, mv, touch, tee, printf, test, tr, cut, basename, dirname, realpath]
-pass_env: []                           # more of Hangar's environment variables AI tools get (warned if they look secret)
+pass_env: []                           # more of Hangar's environment variables AI tools get (warned if they look secret); a proxy named here keeps its password
 secret_paths_extra: [~/notes/private]  # more paths no run may read (the built-in ones always apply)
 budget: { monthly_usd: 50, per_run_usd: 2 }  # USD caps: every AI-tool call per month; Claude Code runs' default per-run cap
                                        # every Claude Code run; none can start another program

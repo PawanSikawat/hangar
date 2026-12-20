@@ -537,22 +537,26 @@ pub async fn app(reg: &Registry, free_gb: Option<f64>) -> HealthReport {
     HealthReport::new("app", checks)
 }
 
-/// A warning when a proxy variable Hangar passes to every AI tool holds a
-/// user name or password: the tool needs it for its own calls, but a run's
-/// shell may see it too (#40 Z4-F06). Names only, never the value.
-pub fn proxy_credentials_check(env: &[(String, String)]) -> Option<CheckResult> {
+/// What happens to a proxy variable that holds a user name or password: AI tools get it
+/// without them (a pass), unless `pass_env` names it, which a run's commands may then see
+/// (a warning; #40 Z4-F06). Names only, never the value.
+pub fn proxy_credentials_check(env: &[(String, String)], pass_env: &[String]) -> Option<CheckResult> {
     let names = hangar_core::secrets::proxy_vars_with_credentials(env);
     if names.is_empty() {
         return None;
     }
-    Some(result(
-        "proxy-credentials".into(),
-        "settings",
-        "Proxy with a password",
+    let (passed, stripped): (Vec<String>, Vec<String>) = names.into_iter().partition(|n| pass_env.contains(n));
+    let check = |status, detail, fix: Option<&str>| {
+        Some(result("proxy-credentials".into(), "settings", "Proxy with a password", status, detail, fix.map(Into::into)))
+    };
+    if passed.is_empty() {
+        return check(CheckStatus::Pass, format!("AI tools get {} without its proxy user name and password", stripped.join(", ")), None);
+    }
+    check(
         CheckStatus::Warn,
-        format!("{} holds a proxy user name or password, which every AI tool gets and a run's commands may see", names.join(", ")),
-        Some("Use a proxy that needs no password for Hangar, or accept that the password is visible to runs".into()),
-    ))
+        format!("pass_env gives every AI tool {} with its proxy user name or password, which a run's commands may see", passed.join(", ")),
+        Some("Use a proxy that needs no password for Hangar, or take the name out of pass_env if the tools reach their API without it"),
+    )
 }
 
 /// The audit log's hash chain (#10): a broken link means an entry was edited
@@ -641,12 +645,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_proxy_password_is_warned_about_without_showing_it() {
+    fn a_proxy_password_is_stripped_or_warned_about_without_showing_it() {
         let env = vec![("HTTPS_PROXY".to_string(), "http://sam:hunter2@proxy.example:3128".to_string())];
-        let c = proxy_credentials_check(&env).expect("a warning");
+        let c = proxy_credentials_check(&env, &["HTTPS_PROXY".to_string()]).expect("a warning");
         assert_eq!(c.status, CheckStatus::Warn);
         assert!(c.detail.contains("HTTPS_PROXY") && !c.detail.contains("hunter2") && !c.detail.contains("sam"), "{}", c.detail);
-        assert!(proxy_credentials_check(&[("HTTPS_PROXY".to_string(), "http://proxy.example:3128".to_string())]).is_none());
+        let c = proxy_credentials_check(&env, &[]).expect("said");
+        assert_eq!(c.status, CheckStatus::Pass, "stripped from what the tools get");
+        assert!(c.detail.contains("without") && !c.detail.contains("hunter2"), "{}", c.detail);
+        assert!(proxy_credentials_check(&[("HTTPS_PROXY".to_string(), "http://proxy.example:3128".to_string())], &[]).is_none());
     }
 
     #[test]

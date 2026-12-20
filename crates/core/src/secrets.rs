@@ -222,22 +222,41 @@ const BASE_ENV: &[&str] = &[
     "__CF_USER_TEXT_ENCODING",
 ];
 
+/// Whether `name` is a proxy variable (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, any case).
+fn is_proxy_var(name: &str) -> bool {
+    ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"].contains(&name.to_ascii_uppercase().as_str())
+}
+
 /// Names of the proxy variables in `env` whose URL carries a user name or
-/// password (`user:pw@host`). They go to every AI tool as they are, since the
-/// tool's own calls may need an authenticated proxy, so Health tells the owner
-/// (#40 Z4-F06). Only names are returned, never a value.
+/// password (`user:pw@host`). An AI tool gets them without it unless the owner
+/// lists the name in `pass_env` ([`tool_env`], #40 Z4-F06); Health says which.
+/// Only names are returned, never a value.
 pub fn proxy_vars_with_credentials(env: &[(String, String)]) -> Vec<String> {
-    const PROXIES: [&str; 3] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
-    let mut names: Vec<String> =
-        env.iter().filter(|(k, v)| PROXIES.contains(&k.to_ascii_uppercase().as_str()) && has_userinfo(v)).map(|(k, _)| k.clone()).collect();
+    let mut names: Vec<String> = env.iter().filter(|(k, v)| is_proxy_var(k) && has_userinfo(v)).map(|(k, _)| k.clone()).collect();
     names.sort();
     names
 }
 
+/// A URL's scheme (with `://`, or empty) and the rest.
+fn split_scheme(url: &str) -> (&str, &str) {
+    url.find("://").map_or(("", url), |i| url.split_at(i + 3))
+}
+
 /// Whether a URL's authority (before the first `/`, `?` or `#`) has `user@`.
 fn has_userinfo(url: &str) -> bool {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let (_, rest) = split_scheme(url);
     rest.split(['/', '?', '#']).next().is_some_and(|authority| authority.contains('@'))
+}
+
+/// The URL with its user name and password removed (`http://u:p@host:3128/` becomes
+/// `http://host:3128/`); everything up to the last `@` of the authority goes, so a
+/// password holding an `@` leaves nothing behind.
+fn without_userinfo(url: &str) -> String {
+    let (scheme, rest) = split_scheme(url);
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    format!("{scheme}{host}{tail}")
 }
 
 /// Variables one tool gets: its API settings by prefix, and its own
@@ -274,7 +293,9 @@ pub fn tool_key_names(agent: Agent) -> &'static [&'static str] {
 }
 
 /// The environment an AI tool starts with: only the allowed variables from
-/// `parent` (Hangar's own), plus the owner's `pass_env`.
+/// `parent` (Hangar's own), plus the owner's `pass_env`. A proxy variable loses
+/// its user name and password unless `pass_env` names it: a run's commands may
+/// see what the tool gets (#40 Z4-F06).
 pub fn tool_env(agent: Agent, parent: &[(String, String)], pass_env: &[String]) -> Vec<(String, String)> {
     let (prefixes, names) = tool_vars(agent);
     parent
@@ -285,7 +306,10 @@ pub fn tool_env(agent: Agent, parent: &[(String, String)], pass_env: &[String]) 
                 || prefixes.iter().any(|p| k.starts_with(p))
                 || pass_env.contains(k)
         })
-        .cloned()
+        .map(|(k, v)| {
+            let strip = is_proxy_var(k) && has_userinfo(v) && !pass_env.contains(k);
+            (k.clone(), if strip { without_userinfo(v) } else { v.clone() })
+        })
         .collect()
 }
 
@@ -312,6 +336,33 @@ mod tests {
         ]));
         assert_eq!(found, ["HTTPS_PROXY", "http_proxy"]);
         assert!(proxy_vars_with_credentials(&[]).is_empty());
+    }
+
+    /// #40 Z4-F06: a tool gets a proxy without its password unless `pass_env` names the variable.
+    #[test]
+    fn a_proxy_reaches_a_tool_without_its_password_unless_passed_by_name() {
+        let parent: Vec<(String, String)> = [
+            ("HTTPS_PROXY", "http://sam:hun@ter2@proxy.example:3128/x@y?q=a@b"),
+            ("http_proxy", "sam:pw@proxy.example:3128"),
+            ("ALL_PROXY", "socks5://proxy.example:1080"),
+            ("HTTP_PROXY", "http://sam:pw@proxy.example:3128"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let got = |pass: &[String]| tool_env(Agent::Claude, &parent, pass);
+        assert_eq!(
+            got(&["HTTP_PROXY".to_string()]),
+            [
+                ("HTTPS_PROXY".to_string(), "http://proxy.example:3128/x@y?q=a@b".to_string()),
+                ("http_proxy".to_string(), "proxy.example:3128".to_string()),
+                ("ALL_PROXY".to_string(), "socks5://proxy.example:1080".to_string()),
+                ("HTTP_PROXY".to_string(), "http://sam:pw@proxy.example:3128".to_string()),
+            ]
+        );
+        assert!(got(&[]).iter().all(|(_, v)| !v.contains("sam")));
+        assert_eq!(without_userinfo("u@h"), "h");
+        assert_eq!(without_userinfo("http://h"), "http://h");
     }
 
     /// #40 CONF-F06: each tool's key names are among the variables it is given.
