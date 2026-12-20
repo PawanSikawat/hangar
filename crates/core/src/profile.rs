@@ -523,7 +523,7 @@ mod tests {
         assert!(p.values.len() == MAX_KEYS && problems[0].contains("at most 64"), "{problems:?}");
         assert!(check_value("x", "AKIAIOSFODNN7EXAMPLE", ValueType::Text).is_err());
         assert!(check_value("x", "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6", ValueType::Text).is_err(), "a long token-like value");
-        assert!(check_value("x", "Sam Example, Lumen committer since 2021", ValueType::Text).is_ok());
+        assert!(check_value("x", "Sam Example, Lumen maintainer since 2021", ValueType::Text).is_ok());
     }
 
     fn write(root: &std::path::Path, rel: &str, text: &str) {

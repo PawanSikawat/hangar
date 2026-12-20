@@ -652,10 +652,7 @@ mod tests {
     #[test]
     fn a_flow_entry_is_replaced_in_place() {
         let src = "name: Vote\n# who it is for\ntags: [lumen, team]\ntrigger: { type: manual }\n";
-        assert_eq!(
-            set_yaml_tags(src, &t(&["lumen", "rc"])),
-            "name: Vote\n# who it is for\ntags: [lumen, rc]\ntrigger: { type: manual }\n"
-        );
+        assert_eq!(set_yaml_tags(src, &t(&["lumen", "rc"])), "name: Vote\n# who it is for\ntags: [lumen, rc]\ntrigger: { type: manual }\n");
     }
 
     #[test]

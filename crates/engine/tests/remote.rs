@@ -217,11 +217,7 @@ fn tree(h: &H, sub: &str, files: &[(&str, u32)]) {
         &format!("repos/example/lumen/git/trees/{C}"),
         &format!(r#"{{"tree":[{{"path":"docs","type":"tree","sha":"{DOCS}"}},{{"path":"README.md","type":"blob","sha":"{}"}}]}}"#, sha(99)),
     );
-    gh(
-        h,
-        &format!("repos/example/lumen/git/trees/{DOCS}"),
-        &format!(r#"{{"tree":[{{"path":"scheduler","type":"tree","sha":"{sub}"}}]}}"#),
-    );
+    gh(h, &format!("repos/example/lumen/git/trees/{DOCS}"), &format!(r#"{{"tree":[{{"path":"scheduler","type":"tree","sha":"{sub}"}}]}}"#));
     let entries: Vec<String> = files
         .iter()
         .map(|(p, n)| format!(r#"{{"path":"{p}","type":"blob","mode":"100644","sha":"{}","size":40}}"#, sha(*n)))
@@ -232,11 +228,7 @@ fn tree(h: &H, sub: &str, files: &[(&str, u32)]) {
             format!(r#"{{"path":"big.md","type":"blob","mode":"100644","sha":"{}","size":999999}}"#, sha(53)),
         ])
         .collect();
-    gh(
-        h,
-        &format!("repos/example/lumen/git/trees/{sub}_recursive_1"),
-        &format!(r#"{{"truncated":false,"tree":[{}]}}"#, entries.join(",")),
-    );
+    gh(h, &format!("repos/example/lumen/git/trees/{sub}_recursive_1"), &format!(r#"{{"truncated":false,"tree":[{}]}}"#, entries.join(",")));
 }
 
 fn blob(h: &H, n: u32, text: &str) {
