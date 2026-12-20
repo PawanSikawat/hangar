@@ -583,7 +583,10 @@ mod tests {
         let uses = |k: &str| {
             reg.profile_uses.get(k).map(|u| u.iter().map(|u| format!("{} {}", u.owner, u.field)).collect::<Vec<_>>()).unwrap_or_default()
         };
-        assert_eq!(uses("project_id"), ["action:reply contract.must_not_contain", "automation:vote event source", "automation:vote health[1]"]);
+        assert_eq!(
+            uses("project_id"),
+            ["action:reply contract.must_not_contain", "automation:vote event source", "automation:vote health[1]"]
+        );
         assert!(
             uses("name").contains(&"skill:sign description".to_string()) && uses("name").contains(&"guideline:voice body".to_string()),
             "{:?}",
