@@ -12,6 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
+use hangar_confine::tree::{Dir, Kind};
 use hangar_core::registry::Resolved;
 
 /// The skills Hangar copied into a run's workspace, one id per line, in the run's records.
@@ -94,36 +95,50 @@ impl RunDir {
     /// any symlink in it that leads out of it into a plain note, so a re-run's
     /// `previous/` copy cannot bring it back (#40 Y5-F01). Walks files, so
     /// callers on async workers run it with `spawn_blocking`.
-    pub fn settle(live: &Path, root: &Path) -> std::io::Result<hangar_confine::confinement::Quarantine> {
-        Self::settle_capped(live, root, None).map(|t| t.quarantine)
+    pub fn settle(live: &Path, root: &Path) -> std::io::Result<Trimmed> {
+        Self::settle_capped(live, root, None)
     }
 
     /// [`settle`](Self::settle) after trimming the folder to `cap` bytes (see [`trim`]); what was
     /// removed is returned so the run can say so.
+    ///
+    /// Nothing here follows a link in the folder, whatever a process of the run that is still
+    /// alive swaps in meanwhile (#40 Z3-F01): trimming, replacing links and setting config aside
+    /// work through open folders ([`hangar_confine::tree`]); the move is a rename of the folder
+    /// itself. The caller stops such processes first (`hangar_confine::survivors::sweep_run`).
     pub fn settle_capped(live: &Path, root: &Path, cap: Option<u64>) -> std::io::Result<Trimmed> {
         let trimmed = match cap {
-            Some(cap) if live.exists() => trim(live, cap)?,
+            Some(cap) if std::fs::symlink_metadata(live).is_ok() => trim(live, cap)?,
             _ => Trimmed::default(),
         };
         // A run prepared before this list existed keeps every skill (as before).
         let skills: Option<Vec<String>> = std::fs::read_to_string(root.join(LINKED_SKILLS_FILE))
             .ok()
             .map(|t| t.lines().filter(|l| !l.is_empty()).map(String::from).collect());
-        let quarantine = Self::move_into_records(live, root, skills.as_deref())?;
-        Ok(Trimmed { quarantine, ..trimmed })
+        let (quarantine, mut refused) = Self::move_into_records(live, root, skills.as_deref())?;
+        refused.extend(trimmed.refused.iter().cloned());
+        Ok(Trimmed { quarantine, refused, ..trimmed })
     }
 
-    fn move_into_records(live: &Path, root: &Path, skills: Option<&[String]>) -> std::io::Result<hangar_confine::confinement::Quarantine> {
-        if !live.exists() {
-            return Ok(hangar_confine::confinement::Quarantine::default());
+    /// Returns what was set aside and the links it refused to touch.
+    fn move_into_records(
+        live: &Path,
+        root: &Path,
+        skills: Option<&[String]>,
+    ) -> std::io::Result<(hangar_confine::confinement::Quarantine, Vec<PathBuf>)> {
+        if std::fs::symlink_metadata(live).is_err() {
+            return Ok(Default::default());
         }
         // Judged where the run saw it, before the move: a link to the run's
         // own file by its live path is inside, as the run-end scan found.
+        let mut refused = Vec::new();
         match hangar_confine::links::neutralize(live, hangar_confine::links::SCAN_LIMIT, hangar_confine::links::SCAN_TIME) {
-            Some(replaced) if !replaced.is_empty() => {
-                tracing::warn!("{} link(s) that led out of {} were replaced by notes", replaced.len(), live.display());
+            Some(n) => {
+                if !n.replaced.is_empty() {
+                    tracing::warn!("{} link(s) that led out of {} were replaced by notes", n.replaced.len(), live.display());
+                }
+                refused = n.refused;
             }
-            Some(_) => {}
             None => tracing::warn!("{} is too large to look through for links that lead out of it; a copy skips them", live.display()),
         }
         // The run page shows this folder's path, and a session started in it
@@ -136,11 +151,12 @@ impl RunDir {
         );
         std::fs::create_dir_all(root)?;
         let dest = root.join(WORKSPACE_DIR);
-        if dest.exists() {
+        // `remove_dir_all` removes a link at `dest` itself and does not follow it.
+        if std::fs::symlink_metadata(&dest).is_ok() {
             std::fs::remove_dir_all(&dest)?;
         }
         std::fs::rename(live, &dest)?;
-        Ok(quarantine)
+        Ok((quarantine, refused))
     }
 }
 
@@ -154,17 +170,29 @@ pub struct Trimmed {
     /// AI-tool config set aside (renamed `.quarantined`) at settling, what could not be, and
     /// whether the whole workspace was looked at (#40 Y5-F04).
     pub quarantine: hangar_confine::confinement::Quarantine,
+    /// What settling did not touch because a name on the way was no longer what the walk saw (a
+    /// folder swapped for a link by a process of the run): files not removed, links not replaced.
+    pub refused: Vec<PathBuf>,
 }
 
-/// The sizes of the regular files under `dir`, without following links (a link is not its target).
-fn file_sizes(dir: &Path, out: &mut Vec<(PathBuf, u64)>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            file_sizes(&entry.path(), out)?;
-        } else if kind.is_file() {
-            out.push((entry.path(), entry.metadata()?.len()));
+/// The sizes of the regular files under `dir` (relative paths), without following links (a link
+/// is not its target): every folder is opened through its parent, so one swapped for a link by a
+/// process of the run is refused (`refused`), not walked into.
+fn file_sizes(dir: &Dir, rel: &Path, out: &mut Vec<(PathBuf, u64)>, refused: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in dir.entries()? {
+        let path = rel.join(&entry.name);
+        match entry.kind {
+            Kind::Dir => match dir.sub(&entry.name) {
+                Ok(inner) => file_sizes(&inner, &path, out, refused)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => refused.push(path),
+            },
+            Kind::File => match dir.stat(&entry.name) {
+                Ok((_, len)) => out.push((path, len)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => refused.push(path),
+            },
+            Kind::Symlink | Kind::Other => {}
         }
     }
     Ok(())
@@ -172,24 +200,48 @@ fn file_sizes(dir: &Path, out: &mut Vec<(PathBuf, u64)>) -> std::io::Result<()> 
 
 /// Bring a workspace down to `cap` bytes by removing its largest regular files (no link is
 /// followed, so only what the run wrote in it goes). Nothing happens at or under the cap.
+///
+/// A process of the run may still be changing names (#40 Z3-F01): each file is removed
+/// (`unlinkat`) from its folder opened one name at a time without following a link, so a folder
+/// swapped for a link after the walk is refused (listed in `refused`), never followed.
 pub(crate) fn trim(dir: &Path, cap: u64) -> std::io::Result<Trimmed> {
-    let mut files = Vec::new();
-    file_sizes(dir, &mut files)?;
+    let root = Dir::open_root(dir)?;
+    let (mut files, mut refused) = (Vec::new(), Vec::new());
+    file_sizes(&root, Path::new(""), &mut files, &mut refused)?;
     let before: u64 = files.iter().map(|(_, n)| n).sum();
     if before <= cap {
-        return Ok(Trimmed::default());
+        return Ok(Trimmed { refused, ..Trimmed::default() });
     }
+    Ok(cut(&root, files, before, cap, refused))
+}
+
+/// Remove the largest of `files` (relative paths and sizes, `before` bytes in all) from `root`
+/// until `cap` is met, as [`trim`] says.
+fn cut(root: &Dir, mut files: Vec<(PathBuf, u64)>, before: u64, cap: u64, mut refused: Vec<PathBuf>) -> Trimmed {
     files.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
     let (mut left, mut removed) = (before, Vec::new());
     for (path, size) in files {
         if left <= cap {
             break;
         }
-        std::fs::remove_file(&path)?;
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { continue };
+        let Ok(folder) = root.descend(parent) else {
+            refused.push(path);
+            continue;
+        };
+        match folder.unlink(name) {
+            Ok(()) => {}
+            // Already gone: nothing left to free by it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                refused.push(path);
+                continue;
+            }
+        }
         left -= size;
-        removed.push((path.strip_prefix(dir).unwrap_or(&path).to_path_buf(), size));
+        removed.push((path, size));
     }
-    Ok(Trimmed { before, removed, quarantine: Default::default() })
+    Trimmed { before, removed, refused, quarantine: Default::default() }
 }
 
 /// How much a copy may still write, so a tree past the cap fails loudly instead of filling the disk.
@@ -222,19 +274,79 @@ pub(crate) enum Links {
 /// Copy a directory tree: folders, regular files and (as `links` says)
 /// symlinks. Pipes, sockets and devices are skipped: opening one can block
 /// the copy for good (#40 X2-F06).
+///
+/// A tree an agent wrote ([`Links::Keep`]) is read through open folders and never through a
+/// path that could lead elsewhere by the time it is used (#40 Z3-F01): a process of the earlier
+/// run that is still alive may swap a folder for a link while it is copied.
 pub(crate) fn copy_dir(src: &Path, dst: &Path, secrets: &[PathBuf], links: Links, cap: Option<u64>) -> std::io::Result<()> {
-    copy_tree(src, src, dst, &mut Vec::new(), secrets, links, &mut Budget(cap))
+    match links {
+        Links::Keep => {
+            let real = std::fs::canonicalize(src)?;
+            copy_confined(&real, &Dir::open_root(src)?, Path::new(""), dst, &mut Budget(cap))
+        }
+        Links::Follow => copy_tree(src, dst, &mut Vec::new(), secrets, &mut Budget(cap)),
+    }
 }
 
-fn copy_tree(
-    root: &Path,
-    src: &Path,
-    dst: &Path,
-    open: &mut Vec<std::path::PathBuf>,
-    secrets: &[PathBuf],
-    links: Links,
-    budget: &mut Budget,
-) -> std::io::Result<()> {
+/// Say that a re-run's copy left out one entry of the earlier workspace.
+fn skipped(rel: &Path, name: &std::ffi::OsStr) {
+    tracing::warn!("the re-run's copy left out {}: it could not be read as it was listed", rel.join(name).display());
+}
+
+/// A new file for writing: a name that exists, a link included, is refused (`O_EXCL`), never written through.
+fn create_new(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+/// The part of [`copy_dir`] for a tree an agent wrote: `dir` is the open folder at `rel` inside the
+/// real folder `root`. Folders are opened without following a link (one swapped for a link is an
+/// error), files are read from the open folder (only regular ones, opening never waits), a link that
+/// leads out of the tree becomes a note, one that stays inside is recreated. An entry that cannot be
+/// read as it was listed (swapped for a link, made unreadable, gone) is skipped with a warning, so
+/// what a run left cannot stop its own re-run; writing the copy and the size cap still fail it.
+fn copy_confined(root: &Path, dir: &Dir, rel: &Path, dst: &Path, budget: &mut Budget) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in dir.entries()? {
+        let to = dst.join(&entry.name);
+        match entry.kind {
+            Kind::Symlink => {
+                let Ok(text) = dir.read_link(&entry.name) else {
+                    skipped(rel, &entry.name);
+                    continue;
+                };
+                match hangar_confine::links::copy_note(root, &root.join(rel), &text) {
+                    Some(note) => std::io::Write::write_all(&mut create_new(&to)?, note.as_bytes())?,
+                    None => std::os::unix::fs::symlink(&text, &to)?,
+                }
+            }
+            Kind::Dir => match dir.sub(&entry.name) {
+                Ok(inner) => copy_confined(root, &inner, &rel.join(&entry.name), &to, budget)?,
+                // Gone since the listing: nothing to copy.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => skipped(rel, &entry.name),
+            },
+            Kind::File => {
+                let mut from = match dir.open_file(&entry.name) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        skipped(rel, &entry.name);
+                        continue;
+                    }
+                };
+                let meta = from.metadata()?;
+                budget.take(meta.len())?;
+                let mut out = create_new(&to)?;
+                std::io::copy(&mut from, &mut out)?;
+                out.set_permissions(meta.permissions())?;
+            }
+            Kind::Other => {}
+        }
+    }
+    Ok(())
+}
+
+fn copy_tree(src: &Path, dst: &Path, open: &mut Vec<std::path::PathBuf>, secrets: &[PathBuf], budget: &mut Budget) -> std::io::Result<()> {
     let real = std::fs::canonicalize(src)?;
     if open.contains(&real) {
         return Ok(());
@@ -244,17 +356,7 @@ fn copy_tree(
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let to = dst.join(entry.file_name());
-        let kind = entry.file_type()?;
-        if kind.is_symlink() {
-            if links == Links::Keep {
-                // One that leads out of the copied tree becomes a note, never
-                // a link again (#40 Y5-F01).
-                if hangar_confine::links::copy_note(root, &entry.path(), &to)? {
-                    continue;
-                }
-                std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, &to)?;
-                continue;
-            }
+        if entry.file_type()?.is_symlink() {
             let target = std::fs::canonicalize(entry.path()).unwrap_or_else(|_| entry.path());
             if secrets.iter().any(|s| hangar_core::paths::within(&target, s)) {
                 continue;
@@ -263,7 +365,7 @@ fn copy_tree(
         // What the entry is, through a followed link.
         let Ok(meta) = std::fs::metadata(entry.path()) else { continue };
         if meta.is_dir() {
-            copy_tree(root, &entry.path(), &to, open, secrets, links, budget)?;
+            copy_tree(&entry.path(), &to, open, secrets, budget)?;
         } else if meta.is_file() {
             budget.take(meta.len())?;
             std::fs::copy(entry.path(), to)?;
@@ -340,6 +442,25 @@ mod tests {
     /// #40 Y5-F05: a workspace over its cap loses its largest files first, links are never
     /// followed, and a copy past the cap fails loudly.
     #[test]
+    fn a_file_trim_cannot_remove_is_refused_and_reported() {
+        // #40 Z3-F01: a file in a folder the trim cannot change is listed as refused, not dropped.
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = tempfile::tempdir().expect("tempdir");
+        let live = t.path().join("live");
+        fs::create_dir_all(live.join("ro")).expect("mkdir");
+        fs::write(live.join("ro/big.bin"), vec![0u8; 900]).expect("write");
+        fs::set_permissions(live.join("ro"), fs::Permissions::from_mode(0o555)).expect("chmod");
+        let cut = trim(&live, 100);
+        fs::set_permissions(live.join("ro"), fs::Permissions::from_mode(0o755)).expect("chmod");
+        let cut = cut.expect("trims");
+        // (running as root removes it anyway)
+        if live.join("ro/big.bin").exists() {
+            assert_eq!(cut.refused, [PathBuf::from("ro/big.bin")], "{cut:?}");
+            assert!(cut.removed.is_empty());
+        }
+    }
+
+    #[test]
     fn a_workspace_over_its_cap_loses_its_largest_files_and_a_copy_past_it_fails() {
         let t = tempfile::tempdir().expect("tempdir");
         let live = t.path().join("live/r1");
@@ -371,6 +492,201 @@ mod tests {
         assert_eq!(cut.removed.len(), 1);
         assert!(root.join("workspace/deep/mid.bin").is_file() && !root.join("workspace/again.bin").exists());
         assert_eq!(RunDir::settle_capped(&live, &root, Some(1)).expect("gone is fine"), Trimmed::default());
+    }
+
+    /// A process of the run that is still alive (#40 Z3-F01): over and over it moves a folder of the
+    /// workspace aside and puts a symlink to an owner's folder in its place.
+    fn swap_folder_for_link(
+        parent: &Path,
+        name: &str,
+        bait: &Path,
+    ) -> (std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<u64>) {
+        use std::sync::atomic::Ordering;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&stop);
+        let (real, away, bait) = (parent.join(name), parent.join(format!("{name}.away")), bait.to_path_buf());
+        let handle = std::thread::spawn(move || {
+            let mut won = 0;
+            while !flag.load(Ordering::Relaxed) {
+                if fs::rename(&real, &away).is_err() {
+                    continue;
+                }
+                if std::os::unix::fs::symlink(&bait, &real).is_ok() {
+                    won += 1;
+                    for _ in 0..200 {
+                        std::thread::yield_now();
+                    }
+                    let _ = fs::remove_file(&real);
+                }
+                let _ = fs::rename(&away, &real);
+            }
+            won
+        });
+        (stop, handle)
+    }
+
+    /// #40 Z3-F01: while a workspace is trimmed, a folder swapped for a symlink to an owner's folder
+    /// is refused: no file of the owner's is removed.
+    #[test]
+    fn trimming_never_removes_a_file_through_a_folder_swapped_for_a_link() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let (live, bait) = (t.path().join("live/r1"), t.path().join("owners-folder"));
+        fs::create_dir_all(live.join("hot")).expect("mkdir");
+        fs::create_dir_all(&bait).expect("mkdir");
+        for i in 0..1000 {
+            let f = fs::File::create(live.join(format!("hot/f{i:03}"))).expect("create");
+            f.set_len(10_000).expect("sparse");
+            fs::write(bait.join(format!("f{i:03}")), "owner's").expect("w");
+        }
+        let (stop, racer) = swap_folder_for_link(&live, "hot", &bait);
+        let _ = trim(&live, 1_000_000);
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        racer.join().expect("racer");
+        for i in 0..1000 {
+            let p = bait.join(format!("f{i:03}"));
+            assert_eq!(fs::read_to_string(&p).expect("still there"), "owner's", "{p:?} was removed through a link");
+        }
+    }
+
+    /// #40 Z3-F01, deterministic: a list of files that went stale (a folder is now a link, a file is
+    /// gone) is refused or skipped, never followed; a workspace that is itself a link is an error.
+    #[test]
+    fn trimming_refuses_what_changed_since_the_walk_and_a_workspace_that_is_a_link() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = tempfile::tempdir().expect("tempdir");
+        let (live, owners) = (t.path().join("live/r1"), t.path().join("owners-folder"));
+        fs::create_dir_all(live.join("real")).expect("mkdir");
+        fs::create_dir_all(&owners).expect("mkdir");
+        fs::write(owners.join("f"), "owner's").expect("w");
+        fs::write(live.join("real/big"), vec![0u8; 500]).expect("w");
+        std::os::unix::fs::symlink(&owners, live.join("swapped")).expect("link");
+        let root = Dir::open_root(&live).expect("opens");
+        let files = vec![(PathBuf::from("swapped/f"), 900), (PathBuf::from("real/gone"), 800), (PathBuf::from("real/big"), 500)];
+        let cut = cut(&root, files, 2_200, 100, vec![]);
+        assert_eq!(cut.refused, [PathBuf::from("swapped/f")], "{cut:?}");
+        assert_eq!(cut.removed, [(PathBuf::from("real/gone"), 800), (PathBuf::from("real/big"), 500)], "gone counts as freed");
+        assert_eq!(fs::read_to_string(owners.join("f")).expect("r"), "owner's", "nothing behind the link was removed");
+        assert!(!live.join("real/big").exists());
+        // A folder it cannot open, and one whose entries it cannot stat, are refused by name (not as root).
+        fs::create_dir_all(live.join("closed")).expect("mkdir");
+        fs::create_dir_all(live.join("listed")).expect("mkdir");
+        fs::write(live.join("listed/f"), "x").expect("w");
+        fs::set_permissions(live.join("closed"), fs::Permissions::from_mode(0o000)).expect("chmod");
+        fs::set_permissions(live.join("listed"), fs::Permissions::from_mode(0o444)).expect("chmod");
+        let walked = trim(&live, 1_000_000);
+        fs::set_permissions(live.join("closed"), fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::set_permissions(live.join("listed"), fs::Permissions::from_mode(0o755)).expect("chmod");
+        if fs::read_dir(live.join("closed")).is_ok() {
+            return;
+        }
+        let mut refused = walked.expect("walks").refused;
+        refused.sort();
+        assert_eq!(refused, [PathBuf::from("closed"), PathBuf::from("listed/f")]);
+        // The workspace itself a link: refused outright, nothing behind it touched.
+        let alias = t.path().join("alias");
+        std::os::unix::fs::symlink(&owners, &alias).expect("link");
+        assert!(trim(&alias, 0).is_err());
+        let r = RunDir::settle_capped(&alias, &t.path().join("runs/r1"), Some(0));
+        assert!(r.is_err(), "a link where the workspace should be is never settled");
+        assert_eq!(fs::read_to_string(owners.join("f")).expect("r"), "owner's");
+    }
+
+    /// #40 Z3-F01: moving into the records removes a stale copy that is a link without following it.
+    #[test]
+    fn settling_over_a_link_in_place_of_the_old_copy_does_not_follow_it() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let (live, root, owners) = (t.path().join("live/r1"), t.path().join("runs/r1"), t.path().join("owners-folder"));
+        fs::create_dir_all(&live).expect("mkdir");
+        fs::create_dir_all(&owners).expect("mkdir");
+        fs::create_dir_all(&root).expect("mkdir");
+        fs::write(live.join("new.txt"), "new").expect("w");
+        fs::write(owners.join("f"), "owner's").expect("w");
+        std::os::unix::fs::symlink(&owners, root.join(WORKSPACE_DIR)).expect("link");
+        RunDir::settle(&live, &root).expect("settles");
+        assert!(root.join("workspace/new.txt").is_file() && !root.join("workspace").is_symlink());
+        assert_eq!(fs::read_to_string(owners.join("f")).expect("r"), "owner's", "the folder behind the link is untouched");
+    }
+
+    /// #40 Z3-F01: a link that leads out is replaced by a note while settling and what could not be is said.
+    #[test]
+    fn settling_replaces_links_out_and_reports_nothing_refused_when_all_went_well() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let (live, root, owners) = (t.path().join("live/r1"), t.path().join("runs/r1"), t.path().join("owners-file"));
+        fs::create_dir_all(&live).expect("mkdir");
+        fs::write(&owners, "owner's").expect("w");
+        std::os::unix::fs::symlink(&owners, live.join("out")).expect("link");
+        let done = RunDir::settle(&live, &root).expect("settles");
+        assert!(done.refused.is_empty());
+        assert!(fs::read_to_string(root.join("workspace/out")).expect("note").contains("replaced a symbolic link"));
+        assert_eq!(fs::read_to_string(&owners).expect("r"), "owner's");
+    }
+
+    /// #40 Z3-F01: the earlier run's workspace is copied through open folders: a folder swapped for a
+    /// link to an owner's folder while it is copied is an error or skipped, never read.
+    #[test]
+    fn a_copy_never_reads_through_a_folder_swapped_for_a_link() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let (ws, owners) = (t.path().join("ws"), t.path().join("owners-folder"));
+        fs::create_dir_all(ws.join("hot")).expect("mkdir");
+        fs::create_dir_all(&owners).expect("mkdir");
+        for i in 0..300 {
+            fs::create_dir_all(ws.join(format!("hot/d{i:03}"))).expect("mkdir");
+            fs::write(ws.join(format!("hot/d{i:03}/f")), "the run's").expect("w");
+            fs::create_dir_all(owners.join(format!("d{i:03}"))).expect("mkdir");
+            fs::write(owners.join(format!("d{i:03}/f")), "owner's secret").expect("w");
+        }
+        let (stop, racer) = swap_folder_for_link(&ws, "hot", &owners);
+        for round in 0..30 {
+            let dst = t.path().join(format!("copy{round}"));
+            let _ = copy_dir(&ws, &dst, &[], Links::Keep, None);
+            for i in 0..300 {
+                if let Ok(text) = fs::read_to_string(dst.join(format!("hot/d{i:03}/f"))) {
+                    assert_eq!(text, "the run's", "copy{round} read through a link");
+                }
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        racer.join().expect("racer");
+    }
+
+    /// #40 Z3-F01, deterministic: what a copy meets that is not a plain folder or file is refused or
+    /// kept as what it is; a name already in the copy is never written through.
+    #[test]
+    fn a_copy_refuses_a_workspace_that_is_a_link_and_never_writes_through_a_name_in_the_copy() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = tempfile::tempdir().expect("tempdir");
+        let (ws, owners) = (t.path().join("ws"), t.path().join("owners-folder"));
+        fs::create_dir_all(ws.join("sub")).expect("mkdir");
+        fs::create_dir_all(&owners).expect("mkdir");
+        fs::write(ws.join("sub/run.sh"), "#!/bin/sh\n").expect("w");
+        fs::set_permissions(ws.join("sub/run.sh"), fs::Permissions::from_mode(0o755)).expect("chmod");
+        // The workspace itself replaced by a link: refused.
+        let alias = t.path().join("alias");
+        std::os::unix::fs::symlink(&ws, &alias).expect("link");
+        assert!(copy_dir(&alias, &t.path().join("c0"), &[], Links::Keep, None).is_err());
+        // Permissions are kept, and a link in the copy's way is not written through.
+        let dst = t.path().join("c1");
+        copy_dir(&ws, &dst, &[], Links::Keep, None).expect("copies");
+        assert_eq!(fs::metadata(dst.join("sub/run.sh")).expect("m").permissions().mode() & 0o777, 0o755);
+        let dst2 = t.path().join("c2");
+        fs::create_dir_all(dst2.join("sub")).expect("mkdir");
+        fs::write(owners.join("f"), "owner's").expect("w");
+        std::os::unix::fs::symlink(owners.join("f"), dst2.join("sub/run.sh")).expect("link");
+        assert!(copy_dir(&ws, &dst2, &[], Links::Keep, None).is_err(), "a name that exists is refused");
+        assert_eq!(fs::read_to_string(owners.join("f")).expect("r"), "owner's");
+        // A folder or file that cannot be opened is left out of the copy, with a warning, and the
+        // rest is copied: what a run left cannot stop its own re-run (not as root, #40 Z3-F01 review).
+        fs::set_permissions(ws.join("sub/run.sh"), fs::Permissions::from_mode(0o000)).expect("chmod");
+        let unreadable_file = copy_dir(&ws, &t.path().join("c3"), &[], Links::Keep, None);
+        fs::set_permissions(ws.join("sub/run.sh"), fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::set_permissions(ws.join("sub"), fs::Permissions::from_mode(0o000)).expect("chmod");
+        let unreadable_dir = copy_dir(&ws, &t.path().join("c4"), &[], Links::Keep, None);
+        fs::set_permissions(ws.join("sub"), fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(unreadable_file.is_ok() && unreadable_dir.is_ok(), "{unreadable_file:?} {unreadable_dir:?}");
+        if fs::read_dir(ws.join("sub")).is_ok() && fs::File::open(ws.join("sub/run.sh")).is_ok() {
+            assert!(!t.path().join("c3/sub/run.sh").exists(), "the unreadable file is left out");
+            assert!(!t.path().join("c4/sub").exists(), "the unreadable folder is left out");
+        }
     }
 
     #[test]

@@ -582,17 +582,25 @@ impl Engine {
         let mut set_aside = Vec::new();
         for (id, path) in self.inner.layout.live_runs() {
             let root = self.inner.layout.run_dir(&id);
+            // Whatever the stopped run left running goes first, and the folder stays where it is
+            // while any remains (#40 Z3-F01).
+            let run = self.inner.store.get_run(&id).await.ok();
+            if let Err(err) = self.stop_survivors(&id, run.as_ref()).await {
+                tracing::warn!("could not move live/{id} into its run's records: {err}");
+                continue;
+            }
             let moved = tokio::task::spawn_blocking(move || crate::workspace::RunDir::settle(&path, &root)).await;
             match moved.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
-                Ok(q) => set_aside.push((id, q)),
+                Ok(t) => set_aside.push((id, t)),
                 Err(err) => tracing::warn!("could not move live/{id} into its run's records: {err}"),
             }
         }
         let runs = self.inner.store.fail_interrupted_runs().await?;
         // Config a stopped run left is reported like a finished run's (#40 Y5-F04 review).
-        for (id, q) in &set_aside {
+        for (id, t) in &set_aside {
             if let Ok(run) = self.inner.store.get_run(id).await {
-                self.report_quarantined(&run, q).await;
+                self.report_quarantined(&run, &t.quarantine).await;
+                self.report_refused(&run, &t.refused).await;
             }
         }
         // What a kill left on disk for them: the tool spec (named environment

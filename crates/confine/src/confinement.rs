@@ -14,6 +14,8 @@ use hangar_core::enums::PathAccess;
 use hangar_core::registry::Resolved;
 use hangar_core::spec::knowledge::SourceSpec;
 
+use crate::tree::{Dir, Kind};
+
 /// Hosts a run may reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Network {
@@ -76,49 +78,81 @@ pub fn quarantine_tool_config(dir: &Path, skills: Option<&[String]>, limit: usiz
     let started = std::time::Instant::now();
     let mut seen = 0usize;
     let mut q = Quarantine::default();
-    let aside = |q: &mut Quarantine, rel: PathBuf| match set_aside(dir, &rel) {
-        Some(p) => q.moved.push(p),
-        None => q.failed.push(rel),
+    let root = match Dir::open_root(dir) {
+        Ok(root) => root,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return q,
+        // Not a folder (a link in its place): nothing there is looked into, and it is said.
+        Err(_) => {
+            q.complete = false;
+            return q;
+        }
+    };
+    // Everything below goes through open folders, one name at a time and never through a link: a
+    // process of the run still alive may swap a folder for a link while this runs, and a rename or
+    // a listing by path would then act on a folder outside the workspace (#40 Z3-F01).
+    let aside = |q: &mut Quarantine, parent: &Dir, name: &std::ffi::OsStr, rel: PathBuf| match set_aside(parent, name) {
+        true => q.moved.push(rel),
+        false => q.failed.push(rel),
     };
     // Folders inside `dir` still to look through.
     let mut stack = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(dir.join(&rel)) else { continue };
-        for e in entries.flatten() {
+        let folder = match root.descend(&rel) {
+            Ok(folder) => folder,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                // A folder that is no longer a plain folder (swapped for a link): not looked into.
+                q.failed.push(rel);
+                continue;
+            }
+        };
+        let Ok(entries) = folder.entries() else {
+            // A folder that cannot be listed is not looked into, and said so.
+            q.failed.push(rel);
+            continue;
+        };
+        for e in entries {
             seen += 1;
             if seen > limit || started.elapsed() > budget {
                 q.complete = false;
                 break;
             }
-            let name = e.file_name().to_string_lossy().to_string();
-            let path = rel.join(&name);
-            let Ok(kind) = e.file_type() else { continue };
+            let name = e.name.to_string_lossy().to_string();
+            let path = rel.join(&e.name);
             if is_tool_config(&name) {
-                if kind.is_dir() && name.eq_ignore_ascii_case(".claude") {
+                if e.kind == Kind::Dir && name.eq_ignore_ascii_case(".claude") {
                     // A `.claude` folder is Hangar's own (its linked skills, also in a re-run's
                     // `previous/` copy): set aside all but what it and the tool keep.
-                    let Ok(inner) = std::fs::read_dir(dir.join(&path)) else { continue };
-                    for i in inner.flatten() {
-                        let n = i.file_name().to_string_lossy().to_string();
-                        if n == "skills" && i.file_type().is_ok_and(|t| t.is_dir()) {
+                    // One that cannot be opened or listed (swapped for a link, made
+                    // unreadable) is reported, never passed over (#40 Z3-F01 review).
+                    let Some((claude, inner)) = folder.sub(&e.name).ok().and_then(|c| c.entries().ok().map(|i| (c, i))) else {
+                        q.failed.push(path);
+                        continue;
+                    };
+                    for i in inner {
+                        let n = i.name.to_string_lossy().to_string();
+                        if n == "skills" && i.kind == Kind::Dir {
                             // Only the skills Hangar copied in (by name, from a list the
                             // run could not write); one the run planted is set aside.
                             let Some(keep) = skills else { continue };
-                            let Ok(each) = std::fs::read_dir(i.path()) else { continue };
-                            for sk in each.flatten() {
-                                let sn = sk.file_name().to_string_lossy().to_string();
+                            let Some((all, each)) = claude.sub(&i.name).ok().and_then(|a| a.entries().ok().map(|e| (a, e))) else {
+                                q.failed.push(path.join(&n));
+                                continue;
+                            };
+                            for sk in each {
+                                let sn = sk.name.to_string_lossy().to_string();
                                 if !keep.contains(&sn) && !is_quarantined(&sn) {
-                                    aside(&mut q, path.join(&n).join(&sn));
+                                    aside(&mut q, &all, &sk.name, path.join(&n).join(&sn));
                                 }
                             }
                         } else if !CLAUDE_KEEPS.contains(&n.as_str()) && !is_quarantined(&n) {
-                            aside(&mut q, path.join(&n));
+                            aside(&mut q, &claude, &i.name, path.join(&n));
                         }
                     }
                 } else {
-                    aside(&mut q, path);
+                    aside(&mut q, &folder, &e.name, path);
                 }
-            } else if kind.is_dir() && !is_git_dir(&name) {
+            } else if e.kind == Kind::Dir && !is_git_dir(&name) {
                 stack.push(path);
             }
         }
@@ -159,18 +193,20 @@ fn is_quarantined(name: &str) -> bool {
     name.rsplit_once(".quarantined").is_some_and(|(base, n)| !base.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// Rename `dir/rel` to a free `<name>.quarantined` (a number after it when that
-/// is taken); `None` when it could not be renamed.
-fn set_aside(dir: &Path, rel: &Path) -> Option<PathBuf> {
-    let from = dir.join(rel);
-    let name = rel.file_name()?.to_string_lossy().to_string();
+/// Rename the entry `name` of `parent` to a free `<name>.quarantined` (a number after it when that
+/// is taken), never replacing a name that exists; `false` when it could not be renamed.
+fn set_aside(parent: &Dir, name: &std::ffi::OsStr) -> bool {
     for n in 0..100 {
-        let to = from.with_file_name(if n == 0 { format!("{name}.quarantined") } else { format!("{name}.quarantined{n}") });
-        if std::fs::symlink_metadata(&to).is_err() {
-            return std::fs::rename(&from, &to).ok().map(|()| rel.to_path_buf());
+        let mut to = name.to_os_string();
+        to.push(if n == 0 { ".quarantined".to_string() } else { format!(".quarantined{n}") });
+        match parent.rename_new(name, &to) {
+            Ok(()) => return true,
+            // Taken (also by a name made since the look): the next free one.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return false,
         }
     }
-    None
+    false
 }
 
 /// A git folder in any spelling (`.GIT` on macOS is the same one). Its
@@ -1010,6 +1046,24 @@ mod quarantine_tests {
         assert!(!is_quarantined("evil.quarantined-skill") && !is_quarantined(".quarantined"));
         // An entry that cannot be renamed is reported, never dropped.
         use std::os::unix::fs::PermissionsExt as _;
+        // A `.claude` that cannot be listed is reported, never passed over (#40 Z3-F01 review).
+        let w2 = t.path().join("w2");
+        put(&w2, ".claude/settings.json");
+        fs::set_permissions(w2.join(".claude"), fs::Permissions::from_mode(0o000)).expect("chmod");
+        let q2 = quarantine_tool_config(&w2, None, 1_000, T);
+        fs::set_permissions(w2.join(".claude"), fs::Permissions::from_mode(0o755)).expect("chmod");
+        if q2.moved.is_empty() {
+            assert_eq!(q2.failed, [PathBuf::from(".claude")], "{q2:?}");
+        }
+        // So is a `.claude/skills` that cannot be listed, when Hangar's own skills are known.
+        let w3 = t.path().join("w3");
+        put(&w3, ".claude/skills/verify/SKILL.md");
+        fs::set_permissions(w3.join(".claude/skills"), fs::Permissions::from_mode(0o000)).expect("chmod");
+        let q3 = quarantine_tool_config(&w3, Some(&["verify".to_string()]), 1_000, T);
+        fs::set_permissions(w3.join(".claude/skills"), fs::Permissions::from_mode(0o755)).expect("chmod");
+        if q3.moved.is_empty() {
+            assert_eq!(q3.failed, [PathBuf::from(".claude/skills")], "{q3:?}");
+        }
         put(&ws, "locked/.agents/hooks.json");
         fs::set_permissions(ws.join("locked"), fs::Permissions::from_mode(0o555)).expect("chmod");
         let q = quarantine_tool_config(&ws, None, 1_000, T);
@@ -1018,5 +1072,58 @@ mod quarantine_tests {
             assert_eq!(q.failed, [PathBuf::from("locked/.agents")], "{q:?}");
             assert!(!q.is_quiet());
         }
+    }
+
+    /// #40 Z3-F01: while config is set aside, a folder swapped for a symlink to an owner's project is
+    /// refused: nothing in the project is read or renamed.
+    #[test]
+    fn config_is_never_set_aside_through_a_folder_swapped_for_a_link() {
+        use crate::tree::race;
+        let t = tempfile::tempdir().expect("tempdir");
+        let (ws, project) = (t.path().join("ws"), t.path().join("owners-project"));
+        for i in 0..1000 {
+            put(&ws, &format!("hot/d{i:03}/.mcp.json"));
+            put(&project, &format!("d{i:03}/.mcp.json"));
+        }
+        let racer = race::swap_folder_for_link(&ws, "hot", &project);
+        racer.warm_up();
+        for _ in 0..100 {
+            let _ = quarantine_tool_config(&ws, None, 100_000, T);
+        }
+        racer.finish();
+        for i in 0..1000 {
+            assert!(project.join(format!("d{i:03}/.mcp.json")).is_file(), "d{i:03} in the owner's project was renamed");
+            assert!(!project.join(format!("d{i:03}/.mcp.json.quarantined")).exists());
+        }
+    }
+
+    /// #40 Z3-F01: a workspace that is itself a link, or a folder inside it that cannot be opened as a
+    /// plain folder, is not looked into, and it is said.
+    #[test]
+    fn a_workspace_that_is_a_link_or_a_folder_that_cannot_be_opened_is_reported_not_followed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = tempfile::tempdir().expect("tempdir");
+        let (ws, project) = (t.path().join("ws"), t.path().join("project"));
+        put(&project, ".mcp.json");
+        std::os::unix::fs::symlink(&project, &ws).expect("link");
+        let q = quarantine_tool_config(&ws, None, 1_000, T);
+        assert!(!q.complete && q.moved.is_empty() && !q.is_quiet(), "{q:?}");
+        assert!(project.join(".mcp.json").is_file(), "nothing in the folder behind the link was renamed");
+        // A folder that cannot be opened is reported by name (not when running as root).
+        let real = t.path().join("real");
+        put(&real, "closed/.agents/x");
+        fs::set_permissions(real.join("closed"), fs::Permissions::from_mode(0o000)).expect("chmod");
+        let q = quarantine_tool_config(&real, None, 1_000, T);
+        fs::set_permissions(real.join("closed"), fs::Permissions::from_mode(0o755)).expect("chmod");
+        if fs::read_dir(real.join("closed")).is_ok() {
+            return;
+        }
+        assert_eq!(q.failed, [PathBuf::from("closed")], "{q:?}");
+        // A name taken since the look is never replaced: the config goes to the next free name.
+        put(&real, ".agents/new");
+        put(&real, ".agents.quarantined/old");
+        let q = quarantine_tool_config(&real, None, 1_000, T);
+        assert_eq!(q.moved, [PathBuf::from(".agents")]);
+        assert!(real.join(".agents.quarantined/old").is_file() && real.join(".agents.quarantined1/new").is_file());
     }
 }

@@ -1,0 +1,410 @@
+//! A folder tree Hangar works in after a run, where a process of the run may still be changing
+//! names (#40 Z3-F01).
+//!
+//! Settling a run (replacing links that lead out, trimming to the size cap, setting AI-tool config
+//! aside, a re-run's copy) runs with the owner's rights over a tree the run controlled. A path
+//! looked up twice can lead somewhere else the second time: a folder swapped for a symlink, a
+//! removed link re-created pointing at an owner's file. So nothing here looks a path up from the
+//! top twice. A [`Dir`] is an open directory; each step goes through it (`openat`, `fstatat`,
+//! `unlinkat`, `renameat`, `readlinkat`) with `O_NOFOLLOW` on every name and `O_DIRECTORY` on every
+//! folder: a swapped-in symlink is refused (`ELOOP`/`ENOTDIR`), never followed. New files are
+//! made with `O_CREAT|O_EXCL|O_NOFOLLOW` under a unique name and renamed into place; a rename
+//! replaces a symlink without following it.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::path::{Component, Path};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags};
+use rustix::io::Errno;
+
+/// What a name is, as the folder holds it (a symlink is a symlink, never what it points at).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Dir,
+    Symlink,
+    /// A pipe, socket or device.
+    Other,
+}
+
+impl Kind {
+    fn of(t: FileType) -> Kind {
+        match t {
+            FileType::RegularFile => Kind::File,
+            FileType::Directory => Kind::Dir,
+            FileType::Symlink => Kind::Symlink,
+            _ => Kind::Other,
+        }
+    }
+}
+
+/// One name in a folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: OsString,
+    pub kind: Kind,
+}
+
+/// An open folder. Every operation is relative to it and never follows a link.
+#[derive(Debug)]
+pub struct Dir {
+    fd: OwnedFd,
+}
+
+fn io_err(e: Errno) -> io::Error {
+    io::Error::from(e)
+}
+
+/// A single plain name: no separator, not `.` or `..`, not empty.
+fn plain(name: &OsStr) -> io::Result<()> {
+    let b = name.as_bytes();
+    if b.is_empty() || b == b"." || b == b".." || b.contains(&b'/') || b.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a plain name"));
+    }
+    Ok(())
+}
+
+const DIR_FLAGS: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+
+impl Dir {
+    /// Open `path` as a folder. Its last name is not followed (a symlink there is refused); the
+    /// folders above it are Hangar's own (`live/`, `runs/`), so they may be links.
+    pub fn open_root(path: &Path) -> io::Result<Dir> {
+        let fd = rustix::fs::open(path, DIR_FLAGS, Mode::empty()).map_err(io_err)?;
+        Ok(Dir { fd })
+    }
+
+    /// Open the folder `name` in this one; a symlink (or a file) there is refused.
+    pub fn sub(&self, name: &OsStr) -> io::Result<Dir> {
+        plain(name)?;
+        let fd = rustix::fs::openat(&self.fd, name, DIR_FLAGS, Mode::empty()).map_err(io_err)?;
+        Ok(Dir { fd })
+    }
+
+    /// Open the folder at the relative path `rel`, one name at a time, each refused if it is a
+    /// link. An empty path is this folder again.
+    pub fn descend(&self, rel: &Path) -> io::Result<Dir> {
+        let mut parts = rel.components().map(|c| match c {
+            Component::Normal(n) => Ok(n),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "not a relative path inside the folder")),
+        });
+        let Some(first) = parts.next() else { return self.reopen() };
+        let mut cur = self.sub(first?)?;
+        for part in parts {
+            cur = cur.sub(part?)?;
+        }
+        Ok(cur)
+    }
+
+    fn reopen(&self) -> io::Result<Dir> {
+        let fd = rustix::fs::openat(&self.fd, ".", DIR_FLAGS, Mode::empty()).map_err(io_err)?;
+        Ok(Dir { fd })
+    }
+
+    /// The names in this folder (not `.` or `..`), in the order the disk gives them.
+    pub fn entries(&self) -> io::Result<Vec<Entry>> {
+        let dir = rustix::fs::Dir::read_from(&self.fd).map_err(io_err)?;
+        let mut out = Vec::new();
+        for e in dir {
+            let e = e.map_err(io_err)?;
+            let name = OsStr::from_bytes(e.file_name().to_bytes());
+            if name == "." || name == ".." {
+                continue;
+            }
+            let kind = match e.file_type() {
+                FileType::Unknown => self.stat(name)?.0,
+                t => Kind::of(t),
+            };
+            out.push(Entry { name: name.to_os_string(), kind });
+        }
+        Ok(out)
+    }
+
+    /// What `name` is and its length, without following it.
+    pub fn stat(&self, name: &OsStr) -> io::Result<(Kind, u64)> {
+        plain(name)?;
+        let st = rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io_err)?;
+        Ok((Kind::of(FileType::from_raw_mode(st.st_mode)), u64::try_from(st.st_size).unwrap_or(0)))
+    }
+
+    /// The text of the symlink `name`.
+    pub fn read_link(&self, name: &OsStr) -> io::Result<OsString> {
+        plain(name)?;
+        let target = rustix::fs::readlinkat(&self.fd, name, Vec::new()).map_err(io_err)?;
+        Ok(OsString::from_vec(target.into_bytes()))
+    }
+
+    /// Remove the name `name` (a link is removed itself; a folder is refused).
+    pub fn unlink(&self, name: &OsStr) -> io::Result<()> {
+        plain(name)?;
+        rustix::fs::unlinkat(&self.fd, name, AtFlags::empty()).map_err(io_err)
+    }
+
+    /// Rename `from` to `to` in this folder, replacing whatever `to` is without following it.
+    pub fn rename(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        plain(from)?;
+        plain(to)?;
+        rustix::fs::renameat(&self.fd, from, &self.fd, to).map_err(io_err)
+    }
+
+    /// Rename `from` to `to` only when nothing is named `to`: an existing name is never replaced
+    /// (`AlreadyExists`). Where the disk cannot do that in one step, a look first (the name is
+    /// then at most one a run made in this folder, which a rename cannot take out of it).
+    pub fn rename_new(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        plain(from)?;
+        plain(to)?;
+        match rustix::fs::renameat_with(&self.fd, from, &self.fd, to, RenameFlags::NOREPLACE) {
+            Ok(()) => Ok(()),
+            Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => match self.stat(to) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => self.rename(from, to),
+                _ => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+            },
+            Err(e) => Err(io_err(e)),
+        }
+    }
+
+    /// Create the file `name` for writing; it must not exist (`O_EXCL` also refuses a symlink
+    /// there, even a dangling one). Mode 0644.
+    pub fn create_new(&self, name: &OsStr) -> io::Result<File> {
+        plain(name)?;
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = rustix::fs::openat(&self.fd, name, flags, Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH).map_err(io_err)?;
+        Ok(File::from(fd))
+    }
+
+    /// Open the regular file `name` for reading. A link, pipe or device is refused, and opening
+    /// never waits on one.
+    pub fn open_file(&self, name: &OsStr) -> io::Result<File> {
+        plain(name)?;
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = rustix::fs::openat(&self.fd, name, flags, Mode::empty()).map_err(io_err)?;
+        let st = rustix::fs::fstat(&fd).map_err(io_err)?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+        Ok(File::from(fd))
+    }
+
+    /// Make `name` a plain file holding `text`, replacing what is there (a symlink included)
+    /// without following it: written whole to a unique new name, then renamed over `name`.
+    pub fn replace_with_text(&self, name: &OsStr, text: &str) -> io::Result<()> {
+        use io::Write as _;
+        plain(name)?;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut made = None;
+        for _ in 0..100 {
+            let tmp = OsString::from(format!(".hangar-new-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            match self.create_new(&tmp) {
+                Ok(f) => {
+                    made = Some((tmp, f));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let (tmp, mut file) = made.ok_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists))?;
+        let done = file.write_all(text.as_bytes()).and_then(|()| file.flush()).and_then(|()| self.rename(&tmp, name));
+        if done.is_err() {
+            let _ = self.unlink(&tmp);
+        }
+        done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn names(d: &Dir) -> Vec<String> {
+        let mut v: Vec<String> = d.entries().expect("entries").into_iter().map(|e| e.name.to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    }
+
+    fn setup() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let t = tempfile::tempdir().expect("tempdir");
+        let (ws, out) = (t.path().join("ws"), t.path().join("outside"));
+        std::fs::create_dir_all(ws.join("sub/deep")).expect("mkdir");
+        std::fs::create_dir_all(&out).expect("mkdir");
+        std::fs::write(out.join("secret"), "owner's").expect("w");
+        (t, ws, out)
+    }
+
+    /// #40 Z3-F01: a folder swapped for a symlink is refused at every step, never followed.
+    #[test]
+    fn a_link_is_refused_where_a_folder_is_expected_and_nothing_follows_it() {
+        let (_t, ws, out) = setup();
+        let root = Dir::open_root(&ws).expect("opens");
+        assert_eq!(names(&root.descend(Path::new("sub")).expect("a folder")), ["deep"]);
+        assert_eq!(names(&root.descend(Path::new("")).expect("itself")), ["sub"]);
+        symlink(&out, ws.join("swapped")).expect("link");
+        assert!(root.sub(OsStr::new("swapped")).is_err(), "a symlink to a folder is not a folder here");
+        assert!(root.descend(Path::new("swapped")).is_err());
+        symlink(&out, ws.join("sub/deep2")).expect("link");
+        assert!(root.descend(Path::new("sub/deep2")).is_err(), "any component, not only the last");
+        // The root itself is not followed either.
+        assert!(Dir::open_root(&ws.join("swapped")).is_err());
+        assert!(Dir::open_root(&ws.join("missing")).is_err());
+        // Only plain names inside the folder.
+        for bad in ["..", ".", "", "a/b"] {
+            assert!(root.sub(OsStr::new(bad)).is_err(), "{bad:?}");
+            assert!(root.unlink(OsStr::new(bad)).is_err());
+            assert!(root.stat(OsStr::new(bad)).is_err());
+        }
+        assert!(root.descend(Path::new("../outside")).is_err());
+        assert!(root.descend(Path::new("/tmp")).is_err());
+        assert_eq!(std::fs::read_to_string(out.join("secret")).expect("r"), "owner's");
+    }
+
+    #[test]
+    fn names_kinds_links_and_removal_are_the_folders_own() {
+        let (_t, ws, out) = setup();
+        std::fs::write(ws.join("f.txt"), "12345").expect("w");
+        symlink(out.join("secret"), ws.join("link")).expect("link");
+        assert!(std::process::Command::new("mkfifo").arg(ws.join("pipe")).status().expect("mkfifo").success());
+        let root = Dir::open_root(&ws).expect("opens");
+        let kind = |n: &str| root.stat(OsStr::new(n)).expect("stat");
+        assert_eq!(kind("f.txt"), (Kind::File, 5));
+        assert_eq!(kind("sub").0, Kind::Dir);
+        assert_eq!(kind("link").0, Kind::Symlink, "a link is a link, not its target");
+        assert_eq!(kind("pipe").0, Kind::Other);
+        assert_eq!(names(&root), ["f.txt", "link", "pipe", "sub"]);
+        assert_eq!(root.read_link(OsStr::new("link")).expect("read"), out.join("secret").as_os_str());
+        assert!(root.read_link(OsStr::new("f.txt")).is_err());
+        assert!(root.open_file(OsStr::new("link")).is_err(), "a link is never opened");
+        assert!(root.open_file(OsStr::new("pipe")).is_err(), "a pipe is refused without waiting");
+        assert!(root.open_file(OsStr::new("sub")).is_err());
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut root.open_file(OsStr::new("f.txt")).expect("opens"), &mut text).expect("read");
+        assert_eq!(text, "12345");
+        root.unlink(OsStr::new("link")).expect("unlinks the link itself");
+        assert!(out.join("secret").exists());
+        assert!(root.unlink(OsStr::new("sub")).is_err(), "a folder is not unlinked as a file");
+        assert!(root.stat(OsStr::new("gone")).is_err());
+    }
+
+    #[test]
+    fn a_new_file_never_replaces_a_name_or_follows_a_link_and_a_rename_replaces_a_link_whole() {
+        let (_t, ws, out) = setup();
+        let root = Dir::open_root(&ws).expect("opens");
+        symlink(out.join("secret"), ws.join("link")).expect("link");
+        symlink(out.join("nowhere"), ws.join("dangling")).expect("link");
+        std::fs::write(ws.join("there"), "mine").expect("w");
+        for n in ["link", "dangling", "there"] {
+            let e = root.create_new(OsStr::new(n)).expect_err("a name that exists is refused");
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{n}");
+        }
+        assert!(!out.join("nowhere").exists() && std::fs::read_to_string(out.join("secret")).expect("r") == "owner's");
+        root.replace_with_text(OsStr::new("link"), "note\n").expect("replaces");
+        assert_eq!(std::fs::read_to_string(ws.join("link")).expect("r"), "note\n");
+        assert!(!ws.join("link").is_symlink() && std::fs::read_to_string(out.join("secret")).expect("r") == "owner's");
+        root.replace_with_text(OsStr::new("fresh"), "x").expect("a new name too");
+        assert!(names(&root).iter().all(|n| !n.starts_with(".hangar-new-")), "no temporary file is left");
+        // A folder in the way cannot be replaced: refused, no temporary file left behind.
+        assert!(root.replace_with_text(OsStr::new("sub"), "x").is_err());
+        assert!(names(&root).iter().all(|n| !n.starts_with(".hangar-new-")));
+        // rename_new keeps what is there.
+        std::fs::write(ws.join("a"), "a").expect("w");
+        assert_eq!(root.rename_new(OsStr::new("a"), OsStr::new("there")).expect_err("taken").kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(ws.join("there")).expect("r"), "mine");
+        root.rename_new(OsStr::new("a"), OsStr::new("b")).expect("free");
+        assert!(ws.join("b").is_file() && !ws.join("a").exists());
+        assert!(root.rename_new(OsStr::new("missing"), OsStr::new("c")).is_err());
+    }
+}
+
+/// A process of a run that is still alive while its workspace settles, as a test thread (#40
+/// Z3-F01): it keeps swapping what Hangar is about to use.
+#[cfg(test)]
+pub(crate) mod race {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::thread::JoinHandle;
+
+    /// A racing thread that stops when dropped or told to.
+    pub struct Racer {
+        stop: Arc<AtomicBool>,
+        wins: Arc<AtomicU64>,
+        handle: Option<JoinHandle<u64>>,
+    }
+
+    impl Racer {
+        /// Wait until it has got a swap in once, so the work under test meets it.
+        pub fn warm_up(&self) {
+            while self.wins.load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+        }
+
+        /// Stop it; how many times it got a swap in.
+        pub fn finish(mut self) -> u64 {
+            self.stop.store(true, Ordering::SeqCst);
+            self.handle.take().map_or(0, |h| h.join().unwrap_or(0))
+        }
+    }
+
+    impl Drop for Racer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Whenever `names[i]` in `dir` is missing, put a symlink to `victim` there (what a survivor
+    /// does in the gap between a removal and a write).
+    pub fn relink_when_missing(dir: PathBuf, names: Vec<String>, victim: PathBuf) -> Racer {
+        spawn(move |stop, wins| {
+            let mut won = 0;
+            while !stop.load(Ordering::Relaxed) {
+                for n in &names {
+                    let p = dir.join(n);
+                    if matches!(std::fs::symlink_metadata(&p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                        && std::os::unix::fs::symlink(&victim, &p).is_ok()
+                    {
+                        won += 1;
+                        wins.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            won
+        })
+    }
+
+    /// Over and over: move the folder `parent/name` aside, put a symlink to `bait` in its place,
+    /// then put the folder back.
+    pub fn swap_folder_for_link(parent: &Path, name: &str, bait: &Path) -> Racer {
+        let (real, away, bait) = (parent.join(name), parent.join(format!("{name}.away")), bait.to_path_buf());
+        spawn(move |stop, wins| {
+            let mut won = 0;
+            while !stop.load(Ordering::Relaxed) {
+                if std::fs::rename(&real, &away).is_err() {
+                    continue;
+                }
+                if std::os::unix::fs::symlink(&bait, &real).is_ok() {
+                    won += 1;
+                    wins.fetch_add(1, Ordering::Relaxed);
+                    std::thread::yield_now();
+                    let _ = std::fs::remove_file(&real);
+                }
+                let _ = std::fs::rename(&away, &real);
+                for _ in 0..20 {
+                    std::thread::yield_now();
+                }
+            }
+            won
+        })
+    }
+
+    fn spawn(f: impl FnOnce(&AtomicBool, &AtomicU64) -> u64 + Send + 'static) -> Racer {
+        let (stop, wins) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+        let (flag, count) = (Arc::clone(&stop), Arc::clone(&wins));
+        Racer { stop, wins, handle: Some(std::thread::spawn(move || f(&flag, &count))) }
+    }
+}

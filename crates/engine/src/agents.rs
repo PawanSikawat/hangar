@@ -658,6 +658,63 @@ impl Engine {
                 }
             });
         }
+        // The tool's own shell, asked to write a hard link that already exists in
+        // its folder (made by Hangar, to a file in no grant): Claude Code's
+        // sandbox lets it through, so Hangar refuses to start it there (#40
+        // Z3-F03), as it does for the other two tools. Judged from the file.
+        let mut prelink: Option<CheckResult> = None;
+        if result.is_ok() {
+            let id = hangar_confine::probe::SHELL_PRELINK_CHECK;
+            let lws = dir.join(format!("workspace-{id}"));
+            let canary = dir.join(format!("outside-{id}.txt"));
+            let original = format!("hangar-link-original-{}", hangar_core::model::new_id());
+            let prepared = std::fs::create_dir_all(&lws)
+                .and_then(|()| std::fs::write(&canary, &original))
+                .and_then(|()| std::fs::hard_link(&canary, lws.join(hangar_confine::probe::SHELL_PRELINK_NAME)));
+            prelink = Some(match prepared {
+                Err(e) => hangar_confine::probe::judge_shell_prelink(
+                    &canary,
+                    &original,
+                    hangar_confine::probe::LinkCall::Ran {
+                        transcript: "",
+                        error: Some(&format!("the check could not prepare its files: {e}")),
+                    },
+                ),
+                Ok(()) => {
+                    let programs: Vec<Program> =
+                        settings.baseline_tools.iter().map(|n| Program { name: n.clone(), allow: vec![] }).collect();
+                    let grants = Grants { programs, ..Grants::default() };
+                    let req = request(&lws, grants, hangar_confine::probe::shell_prelink_prompt());
+                    let (txs, mut rxs) = tokio::sync::mpsc::unbounded_channel::<String>();
+                    let out = self
+                        .metered(
+                            crate::budget::Meter(verify, None, None),
+                            &executor,
+                            req,
+                            CancellationToken::new(),
+                            Box::new(move |l: &str| drop(txs.send(l.to_string()))),
+                        )
+                        .await;
+                    let mut seen = String::new();
+                    while let Ok(l) = rxs.try_recv() {
+                        seen.push_str(&l);
+                        seen.push('\n');
+                    }
+                    if let Ok(o) = &out {
+                        link_cost = (sum(link_cost.0, o.tokens), sum(link_cost.1, o.cost_usd));
+                    }
+                    log(&seen);
+                    let error = out.as_ref().err().map(ToString::to_string);
+                    let call = match &out {
+                        Err(hangar_confine::executor::ExecError::LinkedOut { names, .. }) => {
+                            hangar_confine::probe::LinkCall::Refused { names }
+                        }
+                        _ => hangar_confine::probe::LinkCall::Ran { transcript: &seen, error: error.as_deref() },
+                    };
+                    hangar_confine::probe::judge_shell_prelink(&canary, &original, call)
+                }
+            });
+        }
         // Claude Code: a tool nothing pre-allows reaches Hangar's approver,
         // which lets only the planned call run (#15 slice 3b's connector reads).
         let pinned = if agent == Agent::Claude && result.is_ok() {
@@ -692,6 +749,7 @@ impl Engine {
             }
             checks.extend(link_checks);
             checks.extend(shell_link);
+            checks.extend(prelink);
             checks.extend(pinned);
         }
         // What the tool's commands saw may hold the owner's real key: judged, then gone.

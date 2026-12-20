@@ -21,7 +21,9 @@ pub mod executor;
 pub mod links;
 pub mod probe;
 pub mod process;
+pub mod survivors;
 pub mod tools;
+pub mod tree;
 
 /// Create `dir` (and its parents) and make it private to this user (0700).
 /// The same rule as `crate::private_dir`, kept here so this crate

@@ -661,6 +661,9 @@ impl Engine {
 
         let mut env = BTreeMap::new();
         env.insert("HANGAR_AUTOMATION".into(), run.automation_id.clone());
+        // Names the run on every process it starts: what is still running for it when it ends is
+        // found by this and stopped before its workspace is settled (#40 Z3-F01).
+        env.insert(hangar_confine::survivors::RUN_ENV.into(), run.id.clone());
         env.insert("HANGAR_AUTOMATION_DIR".into(), r.automation.dir.display().to_string());
         // An AI tool's run already has its inputs and event in its prompt,
         // and a process's environment, like its arguments, can be read by
@@ -1197,13 +1200,76 @@ impl Engine {
     /// `RunDir::settle_capped` for a run, off the async workers (it walks the
     /// workspace): one over `max_workspace_gb` first loses its largest files
     /// (#40 Y5-F05), except a run that tripped, whose files are the evidence
-    /// the owner looks at.
-    async fn settle_blocking(&self, run_id: &str) -> std::io::Result<crate::workspace::Trimmed> {
-        let (live, root) = (self.inner.layout.live_dir(run_id), self.inner.layout.run_dir(run_id));
-        let cap = if self.tripped(run_id).await { None } else { self.registry().settings.workspace_cap_bytes() };
+    /// the owner looks at. Anything of the run still running is stopped first, and the
+    /// workspace is not touched while any remains (#40 Z3-F01).
+    async fn settle_blocking(&self, run: &Run) -> std::io::Result<crate::workspace::Trimmed> {
+        self.stop_survivors(&run.id, Some(run)).await?;
+        let (live, root) = (self.inner.layout.live_dir(&run.id), self.inner.layout.run_dir(&run.id));
+        let cap = if self.tripped(&run.id).await { None } else { self.registry().settings.workspace_cap_bytes() };
         tokio::task::spawn_blocking(move || RunDir::settle_capped(&live, &root, cap))
             .await
             .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+    }
+
+    /// Stop what is still running for a run whose workspace is about to be settled: a helper that
+    /// left the run's process group keeps its write access to the workspace and could change it
+    /// while Hangar, with the owner's rights, works in it. Says so when it found any (an audit row
+    /// and a required item), and fails, leaving the workspace in `live/`, when one cannot be
+    /// stopped (#40 Z3-F01). `run` is `None` for a workspace a stop left behind and whose run is gone.
+    pub(crate) async fn stop_survivors(&self, run_id: &str, run: Option<&Run>) -> std::io::Result<()> {
+        let live = self.inner.layout.live_dir(run_id);
+        if std::fs::symlink_metadata(&live).is_err() {
+            return Ok(());
+        }
+        let (id, since) = (run_id.to_string(), run.and_then(|r| r.started_at));
+        let swept = tokio::task::spawn_blocking(move || hangar_confine::survivors::sweep_run(&id, &live, since))
+            .await
+            .map_err(std::io::Error::other)?;
+        self.report_survivors(run_id, run, &swept).await;
+        swept.refuses_settling().map_or(Ok(()), Err)
+    }
+
+    /// Say what a sweep found (processes stopped or still running) or could not look for: a log line,
+    /// and once per run an audit row and a required item (not for an eval run). A clean sweep says
+    /// nothing (#40 Z3-F01).
+    pub(crate) async fn report_survivors(&self, run_id: &str, run: Option<&Run>, swept: &hangar_confine::survivors::Survivors) {
+        let blind = swept.blind.then(|| {
+            "Hangar could not look everywhere for processes the run left running (`ps` or `lsof` failed), so one may still be running; settling went on through open folders that never follow a link.".to_string()
+        });
+        let Some(detail) = swept.describe().or(blind) else { return };
+        tracing::error!("run {run_id}: {detail}");
+        if let Some(run) = run {
+            let title = if swept.killed.is_empty() && swept.remaining.is_empty() {
+                format!("Could not check for processes the run left running: {}", first_line(&run.title))
+            } else {
+                format!("Processes of the run kept running: {}", first_line(&run.title))
+            };
+            let listed = self
+                .inner
+                .store
+                .list_items(hangar_store::ItemFilter { run_id: Some(run.id.clone()), tag: Some(ENGINE_TAG.into()), ..Default::default() })
+                .await
+                .unwrap_or_default();
+            // A retry of a settle that could not finish says it once: the audit row and the item.
+            if !listed.iter().any(|i| i.title == title) {
+                self.audit(
+                    "hangar",
+                    "run.survivors",
+                    format!("run:{}", run.id),
+                    json!({ "stopped": swept.killed.len(), "remaining": swept.remaining.len(), "blind": swept.blind }),
+                )
+                .await;
+            }
+            if !run.is_eval() && !listed.iter().any(|i| i.title == title) {
+                let item = ActionItem {
+                    detail,
+                    ..engine_item(run, title, Some("Check what the run started in the background; it ran outside the run's limits.".into()))
+                };
+                if let Err(e) = self.inner.store.save_item(item).await {
+                    tracing::warn!("could not save an item: {e}");
+                }
+            }
+        }
     }
 
     /// Say, loudly, that a run's workspace was cut down to the cap: a required item and an audit
@@ -1238,6 +1304,39 @@ impl Engine {
                 run,
                 format!("Workspace cut down: {}", first_line(&run.title)),
                 Some("Check what the run wrote; raise `max_workspace_gb` in hangar.yaml if it needs more room.".into()),
+            )
+        };
+        if let Err(e) = self.inner.store.save_item(item).await {
+            tracing::warn!("could not save an item: {e}");
+        }
+    }
+
+    /// Say which names settling refused to touch because a folder on the way had been swapped for a
+    /// link after Hangar looked (files not trimmed, links not replaced): an audit row and a required
+    /// item (not for an eval run). Nothing to say when none (#40 Z3-F01).
+    pub(crate) async fn report_refused(&self, run: &Run, refused: &[std::path::PathBuf]) {
+        if refused.is_empty() {
+            return;
+        }
+        let mut names: Vec<String> = refused.iter().take(10).map(|p| file_label(p)).collect();
+        if refused.len() > 10 {
+            names.push(format!("and {} more", refused.len() - 10));
+        }
+        let detail = format!(
+            "While the run's workspace was settled, a folder in it stopped being a plain folder (it had been replaced by a link), so these were left as they were: {}. Look at the workspace before opening it in a session.",
+            names.join(", ")
+        );
+        tracing::warn!("run {}: {detail}", run.id);
+        self.audit("hangar", "run.settle_refused", format!("run:{}", run.id), json!({ "names": refused.len() })).await;
+        if run.is_eval() {
+            return;
+        }
+        let item = ActionItem {
+            detail,
+            ..engine_item(
+                run,
+                format!("Workspace changed while it was settled: {}", first_line(&run.title)),
+                Some("Open the run and look at what it left; a link in it may lead outside it.".into()),
             )
         };
         if let Err(e) = self.inner.store.save_item(item).await {
@@ -1310,12 +1409,13 @@ impl Engine {
         if let Ok(mut lost) = self.inner.transcript_lost.lock() {
             lost.remove(&run.id);
         }
-        let settled = match self.settle_blocking(&run.id).await {
+        let settled = match self.settle_blocking(&run).await {
             Ok(trimmed) => {
                 if !trimmed.removed.is_empty() {
                     self.report_trimmed(&run, &trimmed).await;
                 }
                 self.report_quarantined(&run, &trimmed.quarantine).await;
+                self.report_refused(&run, &trimmed.refused).await;
                 true
             }
             Err(e) => {
@@ -1391,10 +1491,11 @@ impl Engine {
             None => format!("could not move run {}'s workspace into its records", run.id),
         };
         tracing::warn!("{why}");
-        let what = unsaved.as_ref().map_or_else(|| "A run's workspace could not be moved".to_string(), ToString::to_string);
-        self.alarm_records(&format!(
-            "{what}. A run that ended is recorded once Hangar can write again: if the disk is full, free some space."
-        ));
+        let what = unsaved.as_ref().map_or_else(
+            || "A run's workspace could not be moved into its records (a process of the run may still be running: see the run's items; or the disk is full)".to_string(),
+            ToString::to_string,
+        );
+        self.alarm_records(&format!("{what}. Hangar keeps trying: if the disk is full, free some space."));
         let mut saved = unsaved.is_none();
         let engine = self.clone();
         tokio::spawn(async move {
@@ -1403,7 +1504,7 @@ impl Engine {
             while std::time::Instant::now() < deadline {
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(SAVE_RETRY_MAX);
-                settled = settled || engine.settle_blocking(&run.id).await.is_ok();
+                settled = settled || engine.settle_blocking(&run).await.is_ok();
                 if !saved {
                     match engine.inner.store.save_run_if_open(run.clone()).await {
                         Ok(true) => {
@@ -1574,6 +1675,107 @@ mod tests {
         assert_eq!(default_title("Vote", &Map::new()), "Vote");
         assert_eq!(default_title("Vote", json!({"rc": "1.0rc1"}).as_object().expect("object")), "Vote: 1.0rc1");
         assert_eq!(first_line("\n  boom\nmore"), "boom");
+    }
+
+    fn sample_run(id: &str) -> Run {
+        Run {
+            id: id.into(),
+            automation_id: "vote".into(),
+            case_id: None,
+            trigger: hangar_core::enums::TriggerKind::Manual,
+            title: "t".into(),
+            status: RunStatus::Succeeded,
+            closure: hangar_core::enums::Closure::Open,
+            summary: None,
+            error: None,
+            inputs: json!({}),
+            event: None,
+            findings: vec![],
+            cost_usd: None,
+            agent: None,
+            model: None,
+            tokens: None,
+            steps: vec![],
+            deadline: None,
+            context: Default::default(),
+            created_at: Utc::now(),
+            started_at: None,
+            finished_at: None,
+            eval: None,
+            stop: None,
+        }
+    }
+
+    /// #40 Z3-F01: names settling left alone are said once, as an item and an
+    /// audit row; nothing is said when there are none.
+    #[tokio::test]
+    async fn names_settling_refused_are_reported() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let r = home.path();
+        std::fs::create_dir_all(r.join("automations/vote")).expect("mkdir");
+        std::fs::write(r.join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+        std::fs::write(r.join("automations/vote/automation.yaml"), "name: Vote\n").expect("automation");
+        let e = Engine::builder(r).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
+        let run = sample_run("r1");
+        e.inner.store.save_run(run.clone()).await.expect("run saved");
+        e.report_refused(&run, &[]).await;
+        let items = || e.inner.store.list_items(hangar_store::ItemFilter { run_id: Some("r1".into()), ..Default::default() });
+        assert!(items().await.expect("items").is_empty(), "nothing refused, nothing said");
+        let refused: Vec<std::path::PathBuf> = (0..12).map(|n| std::path::PathBuf::from(format!("sub/f{n}"))).collect();
+        e.report_refused(&run, &refused).await;
+        let got = items().await.expect("items");
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].title.starts_with("Workspace changed while it was settled") && got[0].detail.contains("and 2 more"), "{got:?}");
+        let audit = e
+            .inner
+            .store
+            .list_audit(hangar_store::AuditFilter { subject: Some("run:r1".into()), ..Default::default() })
+            .await
+            .expect("audit");
+        assert!(audit.iter().any(|a| a.action == "run.settle_refused" && a.detail["names"] == 12), "{audit:?}");
+    }
+
+    /// #40 Z3-F01: a sweep that stopped processes, or could not look, is said once per run.
+    #[tokio::test]
+    async fn a_sweep_that_found_or_could_not_look_is_reported_once() {
+        use hangar_confine::survivors::Survivors;
+        let home = tempfile::tempdir().expect("tempdir");
+        let r = home.path();
+        std::fs::create_dir_all(r.join("automations/vote")).expect("mkdir");
+        std::fs::write(r.join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+        std::fs::write(r.join("automations/vote/automation.yaml"), "name: Vote\n").expect("automation");
+        let e = Engine::builder(r).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
+        let run = sample_run("r1");
+        e.inner.store.save_run(run.clone()).await.expect("run saved");
+        let items = || e.inner.store.list_items(hangar_store::ItemFilter { run_id: Some("r1".into()), ..Default::default() });
+        e.report_survivors("r1", Some(&run), &Survivors::default()).await;
+        assert!(items().await.expect("items").is_empty(), "a clean sweep says nothing");
+        let blind = Survivors { blind: true, ..Survivors::default() };
+        e.report_survivors("r1", Some(&run), &blind).await;
+        e.report_survivors("r1", Some(&run), &blind).await;
+        let got = items().await.expect("items");
+        assert_eq!(got.len(), 1, "once: {got:?}");
+        assert!(
+            got[0].title.starts_with("Could not check for processes") && got[0].detail.contains("could not look everywhere"),
+            "{got:?}"
+        );
+        let found = Survivors { killed: vec![4242], ..Survivors::default() };
+        e.report_survivors("r1", Some(&run), &found).await;
+        let got = items().await.expect("items");
+        assert!(got.iter().any(|i| i.title.starts_with("Processes of the run kept running")), "{got:?}");
+        let audit = e
+            .inner
+            .store
+            .list_audit(hangar_store::AuditFilter {
+                subject: Some("run:r1".into()),
+                action_prefix: Some("run.".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("audit");
+        assert_eq!(audit.iter().filter(|a| a.action == "run.survivors").count(), 2, "{audit:?}");
+        // Without a run (a folder with no record) only the log says it.
+        e.report_survivors("gone", None, &found).await;
     }
 
     /// #40 X1-F02: a transcript that could not be fully written holds the run,

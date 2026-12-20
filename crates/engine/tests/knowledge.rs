@@ -116,6 +116,38 @@ async fn a_read_that_fails_by_chance_keeps_the_document_indexed() {
     assert_eq!(e.knowledge_index("notes").expect("view").index.map(|i| i.docs), Some(1), "a policy skip tombstones it");
 }
 
+/// #40 Z4-F01: the credential files a project folder holds are skipped by
+/// name, never indexed, never found by a search; the folder's ordinary files
+/// still are.
+#[tokio::test]
+async fn credential_files_in_a_project_folder_are_skipped_and_never_found() {
+    let h = harness("paths");
+    let n = h.notes.path();
+    let secrets = [
+        ".npmrc",
+        ".git-credentials",
+        ".pypirc",
+        "prod.tfvars",
+        "terraform.tfstate",
+        "secrets.yaml",
+        "sub/service-account.json",
+        "sub/kubeconfig",
+        "deploy.p8",
+        ".hidden-token",
+    ];
+    for f in secrets {
+        write(n, f, "marker_hush_value: abc123\n");
+    }
+    write(n, "docs/secrets.md", "# Handling\nmarker_docs_visible\n");
+    h.e.index_pack("notes").await.expect("indexed");
+    let why = |k: &str| skipped(&h.e, "notes").into_iter().find(|(key, _)| key == k).map(|(_, w)| w);
+    for f in secrets {
+        assert_eq!(why(&format!("0/{f}")).as_deref(), Some("a name secrets use"), "{f}");
+    }
+    assert!(h.e.search_knowledge("notes", "marker_hush_value").expect("search").is_empty(), "no secret file reaches the index");
+    assert!(!h.e.search_knowledge("notes", "marker_docs_visible").expect("search").is_empty(), "a doc about secrets is still indexed");
+}
+
 #[tokio::test]
 async fn a_pack_is_indexed_without_following_links_or_reading_secrets() {
     let h = harness("paths");

@@ -266,6 +266,12 @@ impl Executor for ClaudeExecutor {
         let program = Path::new(&req.binary);
         let program =
             process::locate(program).ok_or_else(|| ExecError::Spawn(format!("`{}` was not found; install Claude Code", req.binary)))?;
+        // Its Write and Edit replace a hard-linked file, but its sandboxed shell
+        // (any granted program, `echo > link`) writes through one in place
+        // (checked 2026-12-20, #40 Z3-F03): with a shell, look first.
+        if !req.grants.programs.is_empty() {
+            super::refuse_linked_out(&req, "Claude Code", &cancel).await?;
+        }
         let system_file = req.run_dir.join(SYSTEM_PROMPT_FILE);
         std::fs::create_dir_all(&req.run_dir)
             .and_then(|()| crate::tools::write_private(&system_file, req.system_prompt.as_bytes()))
@@ -525,5 +531,43 @@ mod tests {
             .expect_err("fails");
         assert_eq!(e, ExecError::Failed("Claude stopped after 40 turns: it reached its turn limit (out of turns)".into()));
         assert!(finish(&[]).is_err());
+    }
+
+    /// #40 Z3-F03: a shell that may write a folder writes a hard link in it in
+    /// place, so a run with shell programs is not started while that folder
+    /// holds a file with another name outside it; one without programs, or
+    /// with no tools, is not looked at.
+    #[tokio::test]
+    async fn a_hard_link_out_of_a_folder_a_shell_may_write_stops_the_run_before_it_starts() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let (ws, grant, out) = (d.path().join("ws"), d.path().join("grant"), d.path().join("outside.txt"));
+        std::fs::create_dir_all(&ws).expect("mkdir");
+        std::fs::create_dir_all(&grant).expect("mkdir");
+        std::fs::write(&out, "owner's").expect("w");
+        std::fs::hard_link(&out, grant.join("notes.txt")).expect("ln");
+        let make = |programs: bool, no_tools: bool| {
+            let mut r = req();
+            r.grants.dirs = vec![(grant.clone(), PathAccess::Write)];
+            if !programs {
+                r.grants.programs.clear();
+            }
+            (r.workdir, r.run_dir, r.binary, r.no_tools) = (ws.clone(), d.path().to_path_buf(), "sh".into(), no_tools);
+            r
+        };
+        let run = |r| ClaudeExecutor.execute(r, CancellationToken::new(), Box::new(|_| {}));
+        let e = run(make(true, false)).await.expect_err("refused");
+        assert!(matches!(&e, ExecError::LinkedOut { names, .. } if names.len() == 1), "{e:?}");
+        let text = e.to_string();
+        assert!(text.starts_with("Claude Code was not started") && text.contains("notes.txt"), "{text}");
+        assert!(!text.contains("file tool"), "no file tool is blamed: {text}");
+        // No shell programs, or no tools: nothing to write through, not looked at.
+        assert!(!matches!(run(make(false, false)).await, Err(ExecError::LinkedOut { .. })));
+        assert!(!matches!(run(make(true, true)).await, Err(ExecError::LinkedOut { .. })));
+        // A cancel ends the look.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let r = ClaudeExecutor.execute(make(true, false), cancel, Box::new(|_| {})).await;
+        assert!(matches!(r, Err(ExecError::Cancelled | ExecError::LinkedOut { .. })), "{r:?}");
+        assert_eq!(std::fs::read_to_string(&out).expect("r"), "owner's");
     }
 }

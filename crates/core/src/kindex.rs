@@ -24,15 +24,169 @@ pub const KEEP_HISTORY: usize = 20;
 /// Folders never walked.
 const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "__pycache__", "venv"];
 
-/// File names secrets use: never indexed, whatever folder they are in.
+/// Names (lower case) that are credential or secret files wherever they sit.
+/// The basenames of `secrets::SECRET_PATHS` that are files, plus the project-
+/// local ones tools read tokens from (#40 Z4-F01).
+const SECRET_FILES: &[&str] = &[
+    ".netrc",
+    "_netrc",
+    ".pgpass",
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    ".pypirc",
+    ".git-credentials",
+    ".dockercfg",
+    ".s3cfg",
+    ".boto",
+    ".my.cnf",
+    ".vault-token",
+    ".htpasswd",
+    ".databrickscfg",
+    ".terraformrc",
+    "terraform.rc",
+    "kubeconfig",
+    "auth.json",
+    "htpasswd",
+    "token",
+    "token.txt",
+    "token.json",
+    "tokens.json",
+    "secrets",
+];
+
+/// Extensions (lower case) of keys, key stores, password databases, state
+/// and variable files that hold secrets.
+const SECRET_EXTENSIONS: &[&str] = &[
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".p8",
+    ".ppk",
+    ".keystore",
+    ".jks",
+    ".jceks",
+    ".bks",
+    ".kdbx",
+    ".kdb",
+    ".keychain",
+    ".keychain-db",
+    ".asc",
+    ".gpg",
+    ".pgp",
+    ".ovpn",
+    ".tfvars",
+    ".tfstate",
+    ".tfstate.backup",
+    ".tfvars.json",
+    ".secret",
+    ".secrets",
+    ".env",
+    "_rsa",
+    "_dsa",
+    "_ecdsa",
+    "_ed25519",
+    ".kubeconfig",
+];
+
+/// Prose formats: a file about secrets (`secrets.md`) is documentation, not one.
+/// Source files: named for what they handle, never a store of secrets by name alone.
+const CODE_EXTENSIONS: &[&str] = &[
+    ".py", ".rs", ".go", ".java", ".kt", ".scala", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".rb", ".php", ".cs", ".c", ".h", ".cpp", ".hpp",
+    ".swift", ".sh", ".sql",
+];
+
+const DOC_EXTENSIONS: &[&str] = &[".md", ".mdx", ".markdown", ".rst", ".adoc"];
+
+/// Hidden files that are plain project settings, not credentials.
+/// Settings files of common tools, hidden by convention: `.eslintrc.json`, `.pre-commit-config.yaml`.
+/// Their names say what they hold; none is where a tool keeps a credential.
+fn tool_config(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        ".prettierrc",
+        ".eslintrc",
+        ".babelrc",
+        ".stylelintrc",
+        ".markdownlint",
+        ".yamllint",
+        ".golangci",
+        ".swiftlint",
+        ".rubocop",
+        ".pre-commit-config",
+        ".clang-format",
+        ".clang-tidy",
+        ".flake8",
+        ".pylintrc",
+        ".isort",
+        ".coveragerc",
+        ".nvmrc",
+        ".node-version",
+        ".python-version",
+        ".ruby-version",
+        ".tool-versions",
+        ".browserslistrc",
+        ".jshintrc",
+        ".mocharc",
+        ".lintstagedrc",
+        ".commitlintrc",
+        ".releaserc",
+        ".hadolint",
+        ".shellcheckrc",
+        ".gitlab-ci",
+    ];
+    PREFIXES.iter().any(|p| name.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-'])))
+}
+
+const HIDDEN_ALLOWED: &[&str] = &[
+    ".gitignore",
+    ".gitattributes",
+    ".gitmodules",
+    ".mailmap",
+    ".editorconfig",
+    ".dockerignore",
+    ".prettierrc",
+    ".eslintrc",
+    ".nvmrc",
+    ".python-version",
+    ".ruby-version",
+    ".tool-versions",
+    ".markdownlint.json",
+];
+
+/// File names secrets use: never indexed, whatever folder they are in. A
+/// broad rule on purpose (#40 Z4-F01): the index runs outside the sandbox and
+/// serves what it holds to runs, so a name that might hold a credential is
+/// skipped. It covers `.env*` and `*.env`, key and key-store files, cloud,
+/// package-manager and forge credential files (`.npmrc`, `.pypirc`,
+/// `.git-credentials`, `kubeconfig` ...), Terraform variable and state files,
+/// `secret(s)` and `service-account*` and `*credentials*` files (not when they
+/// are prose: `secrets.md`), and every hidden file but a short list of plain
+/// settings (`.gitignore` ...).
 pub fn secret_name(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
+    let doc = DOC_EXTENSIONS.iter().any(|x| n.ends_with(x));
+    // The part before the first dot, with separators told apart (`secrets-prod`).
+    let stem = n.trim_start_matches('.').split('.').next().unwrap_or_default();
+    // Source code named for what it handles (`secrets_masker.py`) is code, not a secret: only the
+    // loose word matches below spare it; an explicit secret file or key extension never is.
+    // `credentials.py` or `secrets.sh` by itself is a store, whatever its extension; only a name with
+    // a qualifier (`secrets_masker`) is spared.
+    let code = CODE_EXTENSIONS.iter().any(|x| n.ends_with(x)) && !matches!(stem, "secret" | "secrets" | "credentials" | "credential");
+    let stem_is = |word: &str| stem == word || stem.strip_prefix(word).is_some_and(|r| r.starts_with(['-', '_']));
     n.starts_with(".env")
         || n.starts_with("id_")
-        || n.starts_with("credentials")
-        || n == ".netrc"
-        || n == ".pgpass"
-        || [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"].iter().any(|x| n.ends_with(x))
+        || (n.starts_with("credentials") && !code)
+        || SECRET_FILES.contains(&n.as_str())
+        || SECRET_EXTENSIONS.iter().any(|x| n.ends_with(x))
+        || n.starts_with("kubeconfig")
+        || (n.starts_with('.') && !doc && !HIDDEN_ALLOWED.contains(&n.as_str()) && !tool_config(&n))
+        || (!doc
+            && !code
+            && (n.contains("credentials")
+                || ["secret", "secrets", "service-account", "service_account", "serviceaccount", "client_secret"]
+                    .iter()
+                    .any(|w| stem_is(w))))
 }
 
 /// Whether a folder is walked: not hidden (`.git` included), not a build or
@@ -684,12 +838,104 @@ mod tests {
         assert_eq!(sections("0/m.md", &many, true).len(), MAX_SECTIONS + 1);
     }
 
+    /// #40 Z4-F01: the credential files a project folder holds are secret
+    /// names, whatever their case; ordinary files, docs about secrets and the
+    /// plain hidden settings are not.
+    #[test]
+    fn credential_files_a_project_holds_are_secret_names() {
+        for n in [
+            ".npmrc",
+            ".NPMRC",
+            ".pypirc",
+            ".git-credentials",
+            ".dockercfg",
+            ".s3cfg",
+            ".boto",
+            ".my.cnf",
+            ".vault-token",
+            ".htpasswd",
+            "prod.tfvars",
+            "x.auto.tfvars",
+            "terraform.tfstate",
+            "terraform.tfstate.backup",
+            "vars.tfvars.json",
+            "AuthKey.p8",
+            "putty.ppk",
+            "vault.kdbx",
+            "release.asc",
+            "backup.gpg",
+            "kubeconfig",
+            "kubeconfig-prod",
+            "prod.kubeconfig",
+            "service-account.json",
+            "service_account_prod.json",
+            "serviceaccount.yaml",
+            "secrets.yaml",
+            "secrets.json",
+            "secret.txt",
+            "secrets",
+            "secrets-prod.yml",
+            "api.secret",
+            "api.secrets",
+            "client_secret_123.json",
+            "gcp-credentials.json",
+            "application_default_credentials.json",
+            "prod.env",
+            "deploy_rsa",
+            "deploy_ed25519",
+            "work.ovpn",
+            ".yarnrc.yml",
+            "auth.json",
+            ".htpasswd",
+            ".hidden-token",
+            ".secret",
+            ".terraformrc",
+            ".databrickscfg",
+            "token",
+            "_netrc",
+            // A store named only for what it holds is one, whatever its extension.
+            "credentials.py",
+            "secrets.sh",
+            ".prettierrc.secret",
+        ] {
+            assert!(secret_name(n), "{n}");
+        }
+        for n in [
+            // Code named for what it handles is code, and common tools' settings are settings (#40 Z4-F01 review).
+            ".eslintrc.json",
+            ".pre-commit-config.yaml",
+            ".prettierrc.yml",
+            ".flake8",
+            "secrets_masker.py",
+            "credentials_provider.ts",
+            "secret_manager.go",
+            "main.rs",
+            "notes.md",
+            "secretary.py",
+            "secrets.md",
+            "keyboard.js",
+            "tokenizer.py",
+            "package.json",
+            "kubectl.md",
+            "Makefile",
+            ".gitignore",
+            ".editorconfig",
+            ".nvmrc",
+            "service-accounts.md",
+            "envelope.txt",
+            "terraform.tf",
+            "config.toml",
+        ] {
+            assert!(!secret_name(n), "{n}");
+        }
+    }
+
     #[test]
     fn only_plain_text_files_that_are_not_secrets_are_read() {
         for n in [".env", ".env.local", "id_rsa", "id_ed25519.pub", "server.PEM", "x.key", "credentials.json", ".netrc", "a.p12"] {
             assert!(secret_name(n), "{n}");
         }
-        for n in ["README.md", "keys.md", "environment.rst", "identity.txt"] {
+        for n in ["README.md", "keys.md", "environment.rst", "identity.txt", "secrets.md", "Secret-handling.rst", "service-account.adoc"] {
             assert!(!secret_name(n), "{n}");
         }
         assert!(walk_dir("docs") && !walk_dir(".git") && !walk_dir("node_modules") && !walk_dir(".hidden"));

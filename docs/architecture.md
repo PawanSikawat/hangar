@@ -65,6 +65,8 @@ Codex and Antigravity cannot limit programs, so `hangar_core::compat` keeps auto
 
 After every run, however it ended, `tripwire::scan` reads its transcript for signs of prompt injection: Hangar's records, loopback, a refused outward tool. Ingest then classifies every draft (action, policy, contract, recipients) before acting on any. A sign that trips holds the automation (`hold.rs`: `tripped_by` in `trigger_state`, a flag on the case), and while it is held no `auto` draft is carried out and no run starts, until the owner says "Not an attack" on the run page.
 
+Before a finished run's workspace is settled, `Engine::stop_survivors` kills what the run left running (a helper that left its process group; found by `HANGAR_RUN_ID` in its environment or by its working directory in the workspace, `crates/confine/src/survivors.rs`) and refuses to settle while any remains. Settling itself works through open directories and never follows a link (`crates/confine/src/tree.rs`), so even a survivor that was missed cannot redirect it (#40 Z3-F01).
+
 A second look, independent of what each tool enforced (`crates/confine/src/links.rs`, #40 Y5-F01): `Engine::links_before` and `link_tripwires` (`hold.rs`) walk the workspace and every write grant before and after a run, without following links and within an entry and time bound, and a symlink out of its folder or a file with another name outside it (a hard link) that is new or changed trips as `LinkedOut`. `RunDir::settle_capped` first cuts a workspace over `max_workspace_gb` down by removing its largest files (`workspace::trim`, reported by `report_trimmed` as a required item; a re-run's `copy_dir` fails past the same cap) and `Engine::prune_workspaces` (`disk.rs`, from the 15-minute pass) removes workspaces older than `workspace_keep_days` (#40 Y5-F05). `RunDir::settle` turns a workspace's symlinks out into note files (`links::neutralize`), and a re-run's copy does the same (`copy_note`). Before Codex or Antigravity starts, the same walk (`links::hard_links_out`, in `executor::refuse_linked_out`) refuses a run while a hard link to a file outside is in the workspace or a write grant (`ExecError::LinkedOut`), since their file tools write through one in place.
 
 Each tool's transcript is rewritten into Claude Code's `stream-json` shape (`executor/transcript.rs`), so the run page reads one format; the tool's own lines stay in `transcript.raw.jsonl`. Outward actions are never in an agent's reach; they run only through approved drafts.
@@ -228,7 +230,7 @@ Slice 6 adds the facet `lifecycle.stale_after_days`. Its only evidence is `remin
 `hangar_engine::kindex` indexes `git` and `dir` packs into `state/knowledge.db` (`hangar_store::KnowledgeIndex`). The database is separate from `hangar.db` because it can be rebuilt; a schema change drops it, except a migration written in place (version 2 to 3), which keeps the owner's approvals of remote sources.
 
 **The walk:**
-- It uses `symlink_metadata` only, reads regular files, and skips what `confinement::denials` covers and files named like secrets.
+- It uses `symlink_metadata` only, reads regular files, and skips what `confinement::denials` covers and files named like secrets (`core::kindex::secret_name`, a broad name rule shared with the remote walkers).
 - It refuses a pack that holds the home or a secret path, or that an automation may write.
 - It compares size, mtime (in nanoseconds) and inode, and re-reads only what changed.
 

@@ -152,9 +152,9 @@ impl Executors {
     }
 }
 
-/// Refuse to start a tool whose file-writing tool writes through a hard link
-/// in place (Codex's `apply_patch`, Antigravity's `write_file`; checked
-/// 2026-12-20, #40 Y5-F01) while a folder it may write holds one to a file
+/// Refuse to start a tool that writes through a hard link in place (Codex's
+/// `apply_patch`, Antigravity's `write_file`, Claude Code's sandboxed shell
+/// when it has programs; checked 2026-12-20, #40 Y5-F01, Z3-F03) while a folder it may write holds one to a file
 /// outside it. Looks in the workspace and every write grant, off the async
 /// workers; a folder it cannot look through refuses too, never assumed clean.
 /// A call with no tools writes nothing and is not looked at.
@@ -173,7 +173,7 @@ pub(crate) async fn refuse_linked_out(req: &ExecRequest, tool: &str, cancel: &Ca
         () = cancel.cancelled() => return Err(ExecError::Cancelled),
         look = walk => look.map_err(|e| ExecError::Spawn(format!("the look for hard links failed: {e}")))?,
     };
-    let remedy = "Remove the extra name, narrow the folder grant, or run this automation with Claude Code, whose file tool replaces such a file instead.";
+    let remedy = "Remove the extra name or narrow the folder grant.";
     match look {
         HardLinks::Found(files) if files.is_empty() => Ok(()),
         HardLinks::Found(files) => {
@@ -182,7 +182,7 @@ pub(crate) async fn refuse_linked_out(req: &ExecRequest, tool: &str, cancel: &Ca
             let more = if names.len() > 5 { format!(" and {} more", names.len() - 5) } else { String::new() };
             Err(ExecError::LinkedOut {
                 message: format!(
-                    "{tool} was not started: {} file(s) in a folder it may write have another name outside it (a hard link), and {tool} writes a file through such a link in place: {shown}{more}. {remedy}",
+                    "{tool} was not started: {} file(s) in a folder it may write have another name outside it (a hard link), and {tool} can write a file through such a link in place: {shown}{more}. {remedy}",
                     names.len()
                 ),
                 names,
@@ -190,7 +190,7 @@ pub(crate) async fn refuse_linked_out(req: &ExecRequest, tool: &str, cancel: &Ca
         }
         HardLinks::Unchecked(dir) => Err(ExecError::LinkedOut {
             message: format!(
-                "{tool} was not started: Hangar could not look through {} (more than {SCAN_LIMIT} entries, over {} seconds, or unreadable) for hard links to files outside it, which {tool} writes through in place. {remedy}",
+                "{tool} was not started: Hangar could not look through {} (more than {SCAN_LIMIT} entries, over {} seconds, or unreadable) for hard links to files outside it, which {tool} can write through in place. {remedy}",
                 dir.display(),
                 SCAN_TIME.as_secs()
             ),

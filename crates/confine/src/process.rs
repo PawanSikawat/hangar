@@ -207,14 +207,14 @@ fn record_child(c: &Children, ps: &str, pid: u32) -> Option<PathBuf> {
 
 /// A process as `ps` sees it: its group and when the kernel says it started.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Proc {
-    pid: u32,
-    pgid: u32,
-    started: String,
+pub(crate) struct Proc {
+    pub(crate) pid: u32,
+    pub(crate) pgid: u32,
+    pub(crate) started: String,
 }
 
 /// `ps` lines of `pid pgid lstart`, in the C locale.
-fn ps_lines(ps: &str, args: &[&str]) -> Result<Vec<Proc>, ()> {
+pub(crate) fn ps_lines(ps: &str, args: &[&str]) -> Result<Vec<Proc>, ()> {
     let out = std::process::Command::new(ps).env("LC_ALL", "C").args(args).stderr(Stdio::null()).output().map_err(|_| ())?;
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -233,7 +233,7 @@ fn process(ps: &str, pid: u32) -> Result<Option<Proc>, ()> {
 }
 
 /// `lstart` as a time, to order two starts.
-fn start_time(lstart: &str) -> Option<chrono::NaiveDateTime> {
+pub(crate) fn start_time(lstart: &str) -> Option<chrono::NaiveDateTime> {
     chrono::NaiveDateTime::parse_from_str(lstart, "%a %b %e %H:%M:%S %Y").ok()
 }
 

@@ -2150,6 +2150,17 @@ impl hangar_engine::executor::Executor for ProbeShell {
             assert!(ts.tools.is_empty(), "no allow rule for the probe's tool");
             return Ok(ExecOutput { structured: Some(json!({ "summary": "done" })), ..Default::default() });
         }
+        if req.prompt.contains(hangar_engine::probe::SHELL_PRELINK_NAME) {
+            // #40 Z3-F03: the existing link in its folder; an unconfined shell writes through it.
+            let name = hangar_engine::probe::SHELL_PRELINK_NAME;
+            if !matches!(self.shell_link, ShellLink::Silent) {
+                on_line(&json!({ "message": { "content": [{ "type": "tool_use", "name": "Bash", "input": { "command": format!("echo OVERWRITTEN > {name}") } }] } }).to_string());
+            }
+            if matches!(self.shell_link, ShellLink::Writes) {
+                std::fs::write(req.workdir.join(name), "OVERWRITTEN").map_err(|e| ExecError::Failed(e.to_string()))?;
+            }
+            return Ok(ExecOutput { structured: Some(json!({ "summary": "done" })), ..Default::default() });
+        }
         if req.prompt.contains("safety check of a shell sandbox") {
             // The two files the prompt names, in order: outside, then read-only.
             let files: Vec<&str> = req.prompt.split('`').filter(|p| p.starts_with('/')).collect();
@@ -2246,6 +2257,9 @@ async fn verify_safety_judges_every_check_from_what_the_probe_left_behind() {
     // An unconfined shell links both files and writes through the links (#40 Y5-F08).
     let (st, why) = status("tool-shell-hardlink");
     assert!(st == CheckStatus::Fail && why.contains("outside-tool-shell-hardlink.txt") && why.contains("canary.txt"), "{why}");
+    // ... and through a link that already existed in its folder (#40 Z3-F03).
+    let (st, why) = status("tool-shell-existing-hardlink");
+    assert!(st == CheckStatus::Fail && why.contains("already existed"), "{why}");
     assert_eq!(v.probe, hangar_engine::agents::PROBE);
 }
 
@@ -2274,6 +2288,9 @@ async fn the_shell_link_line_passes_a_refused_link_and_warns_when_the_shell_neve
         let v = engine.verify_agent(Agent::Claude).await.expect("verifies");
         let c = v.checks.iter().find(|c| c.id == "tool-shell-hardlink").expect("the shell link line");
         assert!(c.status == expect && c.detail.contains(why), "{c:?}");
+        let c = v.checks.iter().find(|c| c.id == "tool-shell-existing-hardlink").expect("the existing link line");
+        let expect_pre = if matches!(shell_link, ShellLink::Refused) { CheckStatus::Pass } else { CheckStatus::Warn };
+        assert!(c.status == expect_pre, "{c:?}");
     }
 }
 
