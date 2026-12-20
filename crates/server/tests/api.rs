@@ -1593,13 +1593,13 @@ async fn alert_channels_and_history_through_the_api() {
 async fn an_open_live_feed_does_not_hold_a_stop() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let a = app();
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("port");
-    let addr = probe.local_addr().expect("addr");
-    drop(probe);
+    // Bound once and handed over: another test cannot take the port in between.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("port");
+    let addr = listener.local_addr().expect("addr");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(hangar_server::serve_until(
+    let server = tokio::spawn(hangar_server::serve_on(
         a.engine.clone(),
-        addr,
+        listener,
         async move {
             let _ = stopped.await;
         },
@@ -1626,13 +1626,13 @@ async fn an_open_live_feed_does_not_hold_a_stop() {
 async fn a_stuck_connection_cannot_hold_a_stop_past_the_grace_period() {
     use tokio::io::AsyncWriteExt as _;
     let a = app();
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("port");
-    let addr = probe.local_addr().expect("addr");
-    drop(probe);
+    // Bound once and handed over: another test cannot take the port in between.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("port");
+    let addr = listener.local_addr().expect("addr");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(hangar_server::serve_until(
+    let server = tokio::spawn(hangar_server::serve_on(
         a.engine.clone(),
-        addr,
+        listener,
         async move {
             let _ = stopped.await;
         },

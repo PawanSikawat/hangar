@@ -56,7 +56,18 @@ pub async fn serve_until(
     stop: impl std::future::Future<Output = ()>,
     grace: std::time::Duration,
 ) -> std::io::Result<()> {
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    serve_on(engine, tokio::net::TcpListener::bind(addr).await?, stop, grace).await
+}
+
+/// [`serve_until`] on a listener already bound: a caller that must know the
+/// port before serving (a test) binds it once, so nothing else can take the
+/// port between choosing it and listening on it.
+pub async fn serve_on(
+    engine: Engine,
+    listener: tokio::net::TcpListener,
+    stop: impl std::future::Future<Output = ()>,
+    grace: std::time::Duration,
+) -> std::io::Result<()> {
     let bound = listener.local_addr()?;
     // `hangar open` reads where it listens; a code a stop left behind is gone (#10).
     hangar_engine::authority::started(engine.layout().root(), &bound.to_string())?;
