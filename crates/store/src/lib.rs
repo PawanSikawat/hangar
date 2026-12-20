@@ -79,6 +79,13 @@ pub(crate) fn private_file(path: &Path) {
     }
 }
 
+/// After deleting the owner's text: fold the write-ahead frames that still hold it into the
+/// file (where `secure_delete` has overwritten it) and empty the log (#40 Z4-F04). Best effort:
+/// a reader holding the log open only delays it, and in memory there is no log.
+pub(crate) fn empty_log(c: &Connection) {
+    let _ = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+}
+
 /// The handle every part of the app shares. Cheap to clone.
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -106,6 +113,8 @@ impl Store {
     fn init(mut conn: Connection) -> Result<Store> {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        // A deleted row's bytes are overwritten, not left in the free page (#40 Z4-F04).
+        conn.pragma_update(None, "secure_delete", true)?;
         // WAL is not available in memory; ignore the answer.
         let _: std::result::Result<String, _> = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0));
         schema::migrate(&mut conn)?;

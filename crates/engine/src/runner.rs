@@ -707,7 +707,7 @@ impl Engine {
                 g.env.pass = reg.settings.pass_env.clone();
                 let hangar_tools: Vec<&hangar_core::hangar_tool::HangarTool> =
                     r.automation.spec.capabilities.tools.iter().filter_map(|t| t.hangar()).collect();
-                let parent: Vec<(String, String)> = std::env::vars().collect();
+                let parent: Vec<(String, String)> = hangar_core::secrets::env_vars();
                 let program = std::env::current_exe().map_err(|e| ExecError::Spawn(format!("cannot find the hangar program: {e}")))?;
                 g.tools_server = crate::tools::prepare(self.inner.layout.root(), &run.id, &hangar_tools, &parent, program.clone())
                     .map_err(|e| ExecError::Spawn(format!("cannot prepare the run's Hangar-run tools: {e}")))?;

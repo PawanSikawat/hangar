@@ -245,6 +245,8 @@ impl KnowledgeIndex {
 
     fn init(conn: Connection, triggers: bool) -> Result<KnowledgeIndex> {
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        // A deleted row's bytes are overwritten, not left in the free page (#40 Z4-F04).
+        conn.pragma_update(None, "secure_delete", true)?;
         let _: std::result::Result<String, _> = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0));
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if v == MIGRATES_FROM {
@@ -477,6 +479,7 @@ impl KnowledgeIndex {
             tx.execute("DELETE FROM kn_docs WHERE pack = ?1", [pack])?;
             tx.execute("DELETE FROM kn_packs WHERE pack = ?1", [pack])?;
             tx.commit()?;
+            crate::empty_log(c);
             Ok(generation)
         })
     }
@@ -820,6 +823,25 @@ mod tests {
         assert_eq!(ix.packs().expect("packs").len(), 2);
         assert_eq!(ix.drop_pack("q").expect("drop"), ix.pack("q").ok().flatten().map_or(0, |p| p.generation));
         assert!(ix.node("q", "0/s.md#Elsewhere").expect("node").is_none());
+    }
+
+    /// #40 Z4-F04: a dropped pack's text is in neither the index file nor its log.
+    #[test]
+    fn a_dropped_pack_leaves_no_text_in_the_database_files() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let path = t.path().join("state/knowledge.db");
+        let ix = KnowledgeIndex::open(&path).expect("index");
+        let marker = "zq-indexed-secret-6631";
+        ix.apply("p", 1, &[text("0/a.md", &format!("# A\nthe note {marker}\n"))]).expect("apply");
+        let holds = || {
+            ["", "-wal"].iter().any(|suffix| {
+                let bytes = std::fs::read(format!("{}{suffix}", path.display())).unwrap_or_default();
+                bytes.windows(marker.len()).any(|w| w == marker.as_bytes())
+            })
+        };
+        assert!(holds(), "sanity: indexed");
+        ix.drop_pack("p").expect("drop");
+        assert!(!holds(), "gone from the file and the log");
     }
 
     #[test]

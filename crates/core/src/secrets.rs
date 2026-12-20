@@ -165,6 +165,12 @@ pub const CREDENTIAL_COMMANDS: &[&str] = &[
     "gcloud auth print-identity-token",
 ];
 
+/// Hangar's environment as text pairs. A variable whose name or value is not valid Unicode is
+/// left out: `std::env::vars` would panic on it, and nothing Hangar reads or passes on needs one.
+pub fn env_vars() -> Vec<(String, String)> {
+    std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect()
+}
+
 /// Every secret path for a home folder: the built-ins, the places Hangar's
 /// environment points tools at, and the owner's extras (`~/…` expanded).
 pub fn secret_paths(home_dir: &Path, env: &[(String, String)], extra: &[String]) -> Vec<PathBuf> {
@@ -215,6 +221,24 @@ const BASE_ENV: &[&str] = &[
     "REQUESTS_CA_BUNDLE",
     "__CF_USER_TEXT_ENCODING",
 ];
+
+/// Names of the proxy variables in `env` whose URL carries a user name or
+/// password (`user:pw@host`). They go to every AI tool as they are, since the
+/// tool's own calls may need an authenticated proxy, so Health tells the owner
+/// (#40 Z4-F06). Only names are returned, never a value.
+pub fn proxy_vars_with_credentials(env: &[(String, String)]) -> Vec<String> {
+    const PROXIES: [&str; 3] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
+    let mut names: Vec<String> =
+        env.iter().filter(|(k, v)| PROXIES.contains(&k.to_ascii_uppercase().as_str()) && has_userinfo(v)).map(|(k, _)| k.clone()).collect();
+    names.sort();
+    names
+}
+
+/// Whether a URL's authority (before the first `/`, `?` or `#`) has `user@`.
+fn has_userinfo(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.split(['/', '?', '#']).next().is_some_and(|authority| authority.contains('@'))
+}
 
 /// Variables one tool gets: its API settings by prefix, and its own
 /// configuration by exact name, never another tool's. Not `CLAUDE_*` or
@@ -274,6 +298,21 @@ pub fn looks_secret(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_urls_with_credentials_are_named_never_shown() {
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let found = proxy_vars_with_credentials(&env(&[
+            ("HTTPS_PROXY", "http://sam:pw@proxy.example:3128"),
+            ("http_proxy", "sam:pw@proxy.example:3128"),
+            ("ALL_PROXY", "socks5://proxy.example:1080/path@odd"),
+            ("NO_PROXY", "a@b"),
+            ("HTTP_PROXY", "http://proxy.example:3128"),
+            ("PATH", "x@y"),
+        ]));
+        assert_eq!(found, ["HTTPS_PROXY", "http_proxy"]);
+        assert!(proxy_vars_with_credentials(&[]).is_empty());
+    }
 
     /// #40 CONF-F06: each tool's key names are among the variables it is given.
     #[test]

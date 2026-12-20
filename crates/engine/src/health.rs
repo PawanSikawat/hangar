@@ -537,6 +537,24 @@ pub async fn app(reg: &Registry, free_gb: Option<f64>) -> HealthReport {
     HealthReport::new("app", checks)
 }
 
+/// A warning when a proxy variable Hangar passes to every AI tool holds a
+/// user name or password: the tool needs it for its own calls, but a run's
+/// shell may see it too (#40 Z4-F06). Names only, never the value.
+pub fn proxy_credentials_check(env: &[(String, String)]) -> Option<CheckResult> {
+    let names = hangar_core::secrets::proxy_vars_with_credentials(env);
+    if names.is_empty() {
+        return None;
+    }
+    Some(result(
+        "proxy-credentials".into(),
+        "settings",
+        "Proxy with a password",
+        CheckStatus::Warn,
+        format!("{} holds a proxy user name or password, which every AI tool gets and a run's commands may see", names.join(", ")),
+        Some("Use a proxy that needs no password for Hangar, or accept that the password is visible to runs".into()),
+    ))
+}
+
 /// The audit log's hash chain (#10): a broken link means an entry was edited
 /// or removed after it was written.
 pub fn audit_chain(check: Result<hangar_store::ChainCheck, String>) -> CheckResult {
@@ -621,6 +639,15 @@ fn parse_df_available_kb(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_proxy_password_is_warned_about_without_showing_it() {
+        let env = vec![("HTTPS_PROXY".to_string(), "http://sam:hunter2@proxy.example:3128".to_string())];
+        let c = proxy_credentials_check(&env).expect("a warning");
+        assert_eq!(c.status, CheckStatus::Warn);
+        assert!(c.detail.contains("HTTPS_PROXY") && !c.detail.contains("hunter2") && !c.detail.contains("sam"), "{}", c.detail);
+        assert!(proxy_credentials_check(&[("HTTPS_PROXY".to_string(), "http://proxy.example:3128".to_string())]).is_none());
+    }
 
     #[test]
     fn free_disk_warns_below_the_setting_and_fails_below_a_fifth_of_it() {

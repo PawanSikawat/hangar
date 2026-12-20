@@ -5,4 +5,6 @@
 disallowed-methods = [
     { path = "hangar_core::outside::Outside::inspect_unchecked", reason = "outside text: validate it, or fence it with prompt::outside" },
     { path = "hangar_core::outside::Outside::into_unchecked", reason = "outside text: validate it, or fence it with prompt::outside" },
+    # Panics on a variable that is not valid Unicode.
+    { path = "std::env::vars", reason = "panics on a non-Unicode variable: use hangar_core::secrets::env_vars" },
 ]

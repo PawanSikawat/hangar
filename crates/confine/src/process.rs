@@ -748,7 +748,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_ai_tool_starts_from_only_the_variables_it_is_given() {
-        assert!(std::env::vars().any(|(k, _)| k.starts_with("CARGO")), "cargo sets these for tests");
+        assert!(hangar_core::secrets::env_vars().iter().any(|(k, _)| k.starts_with("CARGO")), "cargo sets these for tests");
         let mut spec = sh("env", 5_000);
         spec.clear_env = Some(vec![("KEEP_ME".into(), "1".into()), ("PATH".into(), std::env::var("PATH").unwrap_or_default())]);
         spec.env.insert("HANGAR_RUN".into(), "r1".into());

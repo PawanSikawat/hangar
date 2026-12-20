@@ -452,7 +452,7 @@ impl Engine {
         self.inner.bus.publish("knowledge", Some(id));
         let home = self.layout().root().to_path_buf();
         let home_dir = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        let env: Vec<(String, String)> = std::env::vars().collect();
+        let env: Vec<(String, String)> = hangar_core::secrets::env_vars();
         let secrets: Vec<PathBuf> = hangar_core::secrets::secret_paths(&home_dir, &env, &reg.settings.secret_paths_extra)
             .iter()
             .map(|p| hangar_core::paths::real(p))

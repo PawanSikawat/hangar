@@ -17,23 +17,67 @@ const HELPERS: &[&str] = if cfg!(target_os = "macos") { &["ps", "kill", "lsof", 
 /// The folder a program is run from that `grant` (a folder a run may write)
 /// covers, if any: the program's own path when it has a `/`, else the
 /// `PATH` folders searched for it (up to the one holding it; all when it is
-/// not found), so a copy planted in any of them could win.
+/// not found), so a copy planted in any of them could win. The program's file
+/// is judged by where it really is (a link in a `PATH` folder into a grant is
+/// covered), and so is the interpreter a script names on its first line (#40 Z3-F08).
 pub fn covered_by(grant: &Path, program: &str, base: &Path, path_var: &OsStr) -> Option<PathBuf> {
+    let (covered, found) = search(grant, program, base, path_var);
+    if covered.is_some() {
+        return covered;
+    }
+    let interpreter = interpreter_of(&found?)?;
+    search(grant, &interpreter, base, path_var).0
+}
+
+/// Where `program` is looked for: the folder or file `grant` covers, and the file found.
+fn search(grant: &Path, program: &str, base: &Path, path_var: &OsStr) -> (Option<PathBuf>, Option<PathBuf>) {
     if program.contains('/') {
         let p = crate::paths::resolve(program, base);
-        return crate::paths::within(&p, grant).then_some(p);
+        return (crate::paths::within(&p, grant).then(|| p.clone()), is_executable(&p).then_some(p));
     }
     for dir in std::env::split_paths(path_var) {
         // An empty `PATH` entry means the current folder.
         let dir = if dir.as_os_str().is_empty() { base.to_path_buf() } else { dir };
         if crate::paths::within(&dir, grant) {
-            return Some(dir);
+            return (Some(dir), None);
         }
-        if is_executable(&dir.join(program)) {
-            break;
+        let file = dir.join(program);
+        if is_executable(&file) {
+            // `within` resolves the last component, so a link into the grant shows here.
+            return (crate::paths::within(&file, grant).then(|| file.clone()), Some(file));
         }
     }
-    None
+    (None, None)
+}
+
+/// The program a script's `#!` line names (`/usr/bin/env node` names `node`), if it has one.
+/// Only the first line is read, as bytes, so text further on (in any encoding) never hides it.
+fn interpreter_of(file: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut head = [0u8; 512];
+    let n = std::fs::File::open(file).ok()?.read(&mut head).ok()?;
+    let first_line = head[..n].split(|b| *b == b'\n').next()?;
+    let line = String::from_utf8_lossy(first_line.strip_prefix(b"#!")?).into_owned();
+    let mut words = line.split_whitespace();
+    let first = words.next()?;
+    if Path::new(first).file_name() != Some(OsStr::new("env")) {
+        return Some(first.to_string());
+    }
+    // `env`'s own options: those that take the next word, `-S` (whose string's first word is
+    // the program, attached or not), `--` and assignments.
+    loop {
+        let w = words.next()?;
+        match w {
+            "-u" | "-C" | "-P" | "--unset" | "--chdir" => {
+                words.next()?;
+            }
+            "--" => return words.next().map(str::to_string),
+            w if w.len() > 2 && w.starts_with("-S") => return Some(w[2..].to_string()),
+            w if w.starts_with("--split-string=") => return w.split_once('=').map(|(_, p)| p.to_string()).filter(|p| !p.is_empty()),
+            w if w.starts_with('-') || w.contains('=') => {}
+            w => return Some(w.to_string()),
+        }
+    }
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -142,5 +186,58 @@ mod tests {
         // An empty PATH entry is the working folder.
         let cwd_path = std::env::join_paths([PathBuf::new()]).expect("PATH");
         assert_eq!(covered_by(&other, "gh", &other, &cwd_path), Some(other.clone()));
+    }
+
+    #[test]
+    fn a_link_in_a_path_folder_into_a_grant_and_a_script_interpreter_in_one_are_caught() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let (bin, tools, other) = (t.path().join("bin"), t.path().join("work/tools"), t.path().join("other"));
+        exe(&tools, "codex");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        std::fs::create_dir_all(&other).expect("mkdir");
+        std::os::unix::fs::symlink(tools.join("codex"), bin.join("codex")).expect("link");
+        let path = std::env::join_paths([&bin]).expect("PATH");
+        let cov = |grant: &Path, prog: &str| covered_by(grant, prog, t.path(), &path);
+        // The folder is not granted, but the file the link leads to is.
+        assert_eq!(cov(&t.path().join("work"), "codex"), Some(bin.join("codex")));
+        assert_eq!(cov(&other, "codex"), None);
+        // A script's interpreter: `env node` and a direct path, found through PATH or given whole.
+        exe(&tools, "node");
+        std::fs::write(bin.join("tool"), "#!/usr/bin/env -S node --flag\n").expect("script");
+        std::fs::set_permissions(bin.join("tool"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let path = std::env::join_paths([&bin, &tools]).expect("PATH");
+        assert_eq!(covered_by(&other, "tool", t.path(), &path), None);
+        let p = format!("#!{}/node\n", tools.display());
+        std::fs::write(bin.join("direct"), p).expect("script");
+        std::fs::set_permissions(bin.join("direct"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert_eq!(covered_by(&tools, "direct", t.path(), &path), Some(tools.join("node")), "a granted interpreter is reported");
+        assert_eq!(covered_by(&tools, "tool", t.path(), &path), Some(tools.clone()), "env's program is searched in PATH");
+        // Not a script, not executable, unreadable: nothing to follow.
+        std::fs::write(bin.join("binary"), "ELF").expect("binary");
+        assert_eq!(interpreter_of(&bin.join("binary")), None);
+        assert_eq!(interpreter_of(&bin.join("missing")), None);
+        std::fs::write(bin.join("env"), "#!/usr/bin/env\n").expect("env");
+        assert_eq!(interpreter_of(&bin.join("env")), None);
+        // Text after the first line in any encoding, cut mid-character, hides nothing.
+        let mut odd = b"#!/usr/bin/env node\n# caf".to_vec();
+        odd.extend([0xc3, 0xa9, 0xff, 0xfe]);
+        odd.resize(600, b'x');
+        std::fs::write(bin.join("odd"), odd).expect("odd");
+        assert_eq!(interpreter_of(&bin.join("odd")).as_deref(), Some("node"));
+        // env's options that take a word, `-S` attached or not, `--` and assignments.
+        for (line, want) in [
+            ("#!/usr/bin/env -u NAME node", Some("node")),
+            ("#!/usr/bin/env -C /tmp -i A=1 python3 -u", Some("python3")),
+            ("#!/usr/bin/env -P /opt/bin ruby", Some("ruby")),
+            ("#!/usr/bin/env -Snode --flag", Some("node")),
+            ("#!/usr/bin/env --split-string=perl -w", Some("perl")),
+            ("#!/usr/bin/env --split-string=", None),
+            ("#!/usr/bin/env --unset NAME -- deno run", Some("deno")),
+            ("#!/usr/bin/env --unset=NAME bun", Some("bun")),
+            ("#!/usr/bin/env -u", None),
+        ] {
+            std::fs::write(bin.join("s"), format!("{line}\n")).expect("script");
+            assert_eq!(interpreter_of(&bin.join("s")).as_deref(), want, "{line}");
+        }
     }
 }

@@ -59,10 +59,6 @@ pub const TOOL_CONFIG: &[(&str, bool)] = &[
     (".mcp.json", false),
 ];
 
-/// What Hangar and the AI tools themselves keep in a workspace's `.claude`
-/// folder: Hangar's linked skills, and Claude Code's record of its writes.
-const CLAUDE_KEEPS: &[&str] = &["skills", ".cc-writes"];
-
 /// Set aside, in a finished run's own workspace, every AI-tool config entry the
 /// run (or its tool) left: renamed `<name>.quarantined`, never followed, never
 /// deleted (a tripped run's files are the owner's evidence). A session started
@@ -70,8 +66,8 @@ const CLAUDE_KEEPS: &[&str] = &["skills", ".cc-writes"];
 /// `.claude/settings.json`, `.mcp.json` and run their hooks outside any sandbox
 /// (#40 Y5-F04; checked 2026-12-20, Antigravity 1.5.25: a session started in a
 /// folder holding `.Agents/hooks.json` ran its hook, one in a subfolder did
-/// not). A `.claude/skills` folder (Hangar's linked skills, also in a re-run's `previous/`) and
-/// `.claude/.cc-writes` stay; the rest of a `.claude` is set aside entry by entry. Returns what was
+/// not). A `.claude/skills` real folder (Hangar's linked skills, also in a re-run's `previous/`) and
+/// `.claude/.cc-writes` (a plain file) stay; the rest of a `.claude` is set aside entry by entry. Returns what was
 /// renamed (paths inside `dir`), or `None` when `limit` entries or `budget`
 /// ran out before everything was looked at.
 pub fn quarantine_tool_config(dir: &Path, skills: Option<&[String]>, limit: usize, budget: std::time::Duration) -> Quarantine {
@@ -146,7 +142,10 @@ pub fn quarantine_tool_config(dir: &Path, skills: Option<&[String]>, limit: usiz
                                     aside(&mut q, &all, &sk.name, path.join(&n).join(&sn));
                                 }
                             }
-                        } else if !CLAUDE_KEEPS.contains(&n.as_str()) && !is_quarantined(&n) {
+                        } else if !((n == ".cc-writes" && i.kind == Kind::File) || is_quarantined(&n)) {
+                            // Claude Code's record of its writes stays as a plain file, never by name
+                            // alone: a link or a file named `skills`, or a folder named `.cc-writes`,
+                            // is the run's and is set aside here (#40 Z3-F09).
                             aside(&mut q, &claude, &i.name, path.join(&n));
                         }
                     }
@@ -423,7 +422,7 @@ pub struct EnvPlan {
 impl EnvPlan {
     /// The environment the tool starts with.
     pub fn for_tool(&self, agent: hangar_core::enums::Agent) -> Vec<(String, String)> {
-        let parent: Vec<(String, String)> = self.parent.clone().unwrap_or_else(|| std::env::vars().collect());
+        let parent: Vec<(String, String)> = self.parent.clone().unwrap_or_else(hangar_core::secrets::env_vars);
         hangar_core::secrets::tool_env(agent, &parent, &self.pass)
     }
 }
@@ -495,7 +494,7 @@ pub fn denials(
 ) -> Vec<DenyRead> {
     use hangar_core::paths::real;
     let home_dir = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let env: Vec<(String, String)> = std::env::vars().collect();
+    let env: Vec<(String, String)> = hangar_core::secrets::env_vars();
     let allowed: Vec<PathBuf> = allowed.iter().map(|a| real(&hangar_core::paths::resolve(a, &home_dir))).collect();
     let mut out: Vec<DenyRead> = hangar_core::secrets::secret_paths(&home_dir, &env, &settings.secret_paths_extra)
         .into_iter()
@@ -1021,6 +1020,25 @@ mod quarantine_tests {
         let q = quarantine_tool_config(&ws, Some(&["verify".to_string()]), 1_000, T);
         assert_eq!(q.moved, [PathBuf::from(".claude/skills/planted")], "{q:?}");
         assert!(ws.join(".claude/skills/verify/SKILL.md").exists() && ws.join(".claude/skills/planted.quarantined/SKILL.md").exists());
+        // #40 Z3-F09: Hangar's own entries stay only as what they are: a link or a file named `skills`,
+        // and a folder or link named `.cc-writes`, are the run's and are set aside.
+        let w4 = t.path().join("w4");
+        fs::create_dir_all(w4.join("planted/evil")).expect("mkdir");
+        put(&w4, "planted/evil/SKILL.md");
+        fs::create_dir_all(w4.join(".claude")).expect("mkdir");
+        std::os::unix::fs::symlink("../planted", w4.join(".claude/skills")).expect("symlink");
+        for skills in [None, Some(&["verify".to_string()][..])] {
+            let q = quarantine_tool_config(&w4, skills, 1_000, T);
+            assert_eq!(q.moved, [PathBuf::from(".claude/skills")], "{q:?}");
+            assert!(w4.join(".claude/skills.quarantined").is_symlink() && w4.join(".claude/skills").symlink_metadata().is_err());
+            fs::rename(w4.join(".claude/skills.quarantined"), w4.join(".claude/skills")).expect("undo");
+        }
+        fs::remove_file(w4.join(".claude/skills")).expect("rm");
+        put(&w4, ".claude/skills");
+        put(&w4, ".claude/.cc-writes/inner");
+        let mut q = quarantine_tool_config(&w4, None, 1_000, T);
+        q.moved.sort();
+        assert_eq!(q.moved, [PathBuf::from(".claude/.cc-writes"), PathBuf::from(".claude/skills")], "{q:?}");
         // A name that only contains the word is no set-aside entry (#40 Y5-F04 review).
         assert!(is_quarantined("hooks.quarantined") && is_quarantined("x.quarantined12"));
         assert!(!is_quarantined("evil.quarantined-skill") && !is_quarantined(".quarantined"));

@@ -134,6 +134,40 @@ async fn guard_refusals_carry_the_security_headers() {
     }
 }
 
+/// #40 Z4-F08: every `/api` answer, a refusal too, tells the browser not to keep it; the app's own files stay as they were.
+#[tokio::test]
+async fn api_answers_are_never_stored_by_the_browser() {
+    let a = app();
+    let get = |uri: &str, token: bool| {
+        let mut b = Request::builder().uri(uri).header("host", "127.0.0.1:7878");
+        if token {
+            b = b.header("x-hangar-token", &a.token);
+        }
+        b.body(Body::empty()).expect("request")
+    };
+    // An authenticated answer, an unknown route, a locked refusal, and the open route.
+    for (uri, token, status) in [
+        ("/api/drafts", true, StatusCode::OK),
+        ("/api/nope", true, StatusCode::NOT_FOUND),
+        ("/api/drafts", false, StatusCode::FORBIDDEN),
+        ("/api/meta", false, StatusCode::OK),
+    ] {
+        let res = a.router.clone().oneshot(get(uri, token)).await.expect("response");
+        assert_eq!(res.status(), status, "{uri}");
+        let h = res.headers();
+        assert_eq!(h.get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"), "{uri}");
+        assert_eq!(h.get("pragma").and_then(|v| v.to_str().ok()), Some("no-cache"), "{uri}");
+    }
+    // A refused host gets it too.
+    let bad = Request::builder().uri("/api/drafts").header("host", "evil.test").body(Body::empty()).expect("request");
+    let res = a.router.clone().oneshot(bad).await.expect("response");
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(res.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
+    // The page's own files keep their revalidating policy.
+    let res = a.router.clone().oneshot(get("/", false)).await.expect("response");
+    assert_eq!(res.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("no-cache"));
+}
+
 #[tokio::test]
 async fn automations_show_everything_linked_and_broken_ones_still_list() {
     let a = app();

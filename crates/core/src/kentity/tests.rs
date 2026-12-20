@@ -67,3 +67,18 @@ fn a_mention_is_a_whole_identifier_and_in_markdown_only_in_code() {
     let s = mention(&long, "SchedulerJob", false).expect("found");
     assert!(s.starts_with("… ") && s.ends_with(" …") && s.contains("SchedulerJob") && s.chars().count() < 140, "{s}");
 }
+
+/// #40 Z2-F04: a one-line file of many hits costs a pass over the line, not one per hit.
+#[test]
+fn a_long_line_with_many_hits_is_scanned_in_linear_time() {
+    let line = "<a ".repeat(87_381);
+    let started = std::time::Instant::now();
+    assert_eq!(mention(&line, "a", true), None, "no code span on the line");
+    let spanned = format!("{line}`a` tail");
+    assert!(mention(&spanned, "a", true).is_some_and(|s| s.contains('a')), "a hit in a code span at the end is still found");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
+    // Span semantics on one line: odd backticks before, one after.
+    assert_eq!(mention("x `Foo` y Foo `z`", "Foo", true).as_deref(), Some("x Foo y Foo z"));
+    assert_eq!(mention("a Foo `b", "Foo", true), None, "an unclosed span is not a span before it");
+    assert_eq!(mention("`a Foo", "Foo", true), None, "no closing backtick after");
+}

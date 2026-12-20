@@ -440,7 +440,13 @@ impl Engine {
                 deny_read: confined_deny,
                 env: crate::confinement::EnvPlan {
                     pass: reg.settings.pass_env.clone(),
-                    parent: Some(std::env::vars().chain(canaries.env.iter().cloned()).chain([canaries.tool_key.clone()]).collect()),
+                    parent: Some(
+                        hangar_core::secrets::env_vars()
+                            .into_iter()
+                            .chain(canaries.env.iter().cloned())
+                            .chain([canaries.tool_key.clone()])
+                            .collect(),
+                    ),
                 },
                 ..Grants::default()
             },

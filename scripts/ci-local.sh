@@ -56,7 +56,7 @@ coverage() {
 }
 
 install() {
-  shellcheck install.sh scripts/install-test.sh scripts/ci-local.sh scripts/workflow-check.sh && sh scripts/install-test.sh && sh scripts/workflow-check.sh
+  shellcheck install.sh scripts/install-test.sh scripts/ci-local.sh scripts/wait-for-ci.sh scripts/wait-for-ci-test.sh scripts/workflow-check.sh && sh scripts/install-test.sh && sh scripts/wait-for-ci-test.sh && sh scripts/workflow-check.sh
 }
 
 ui() {

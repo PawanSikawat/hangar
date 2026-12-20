@@ -202,7 +202,10 @@ impl Store {
         let id = id.to_string();
         self.call(move |c| match c.execute("DELETE FROM action_items WHERE id = ?", [&id])? {
             0 => Err(StoreError::NotFound(format!("action item {id}"))),
-            _ => Ok(()),
+            _ => {
+                crate::empty_log(c);
+                Ok(())
+            }
         })
         .await
     }

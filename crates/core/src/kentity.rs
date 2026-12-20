@@ -127,9 +127,12 @@ fn whole(line: &str, name: &str) -> Vec<usize> {
         .collect()
 }
 
-/// Whether byte `i` of `line` is inside an inline code span on that line.
-fn in_span(line: &str, i: usize) -> bool {
-    line[..i].matches('`').count() % 2 == 1 && line[i..].contains('`')
+/// Whether byte `i` is inside an inline code span, given the byte offsets of every backtick on
+/// its line (one pass per line, then a binary search per hit: linear, never quadratic in a long
+/// line, #40 Z2-F04): an odd number of backticks before it and at least one after.
+fn in_span(ticks: &[usize], i: usize) -> bool {
+    let before = ticks.partition_point(|&t| t < i);
+    before % 2 == 1 && before < ticks.len()
 }
 
 /// The first line of `text` that mentions `name` as a whole identifier, cut
@@ -144,8 +147,8 @@ pub fn mention(text: &str, name: &str, markdown: bool) -> Option<String> {
             fenced = !fenced;
             continue;
         }
-        let hits = whole(line, name);
-        let hit = hits.into_iter().find(|&i| !markdown || fenced || in_span(line, i));
+        let ticks: Vec<usize> = if markdown && !fenced { line.match_indices('`').map(|(i, _)| i).collect() } else { Vec::new() };
+        let hit = whole(line, name).into_iter().find(|&i| !markdown || fenced || in_span(&ticks, i));
         if let Some(i) = hit {
             return Some(snippet(line, i, name.len()));
         }

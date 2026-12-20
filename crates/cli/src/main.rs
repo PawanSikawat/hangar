@@ -300,10 +300,37 @@ async fn profile(home: &std::path::Path, command: Option<ProfileCommand>) -> Res
     Ok(())
 }
 
-async fn open_url(url: &str) {
-    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    let _ = tokio::process::Command::new(opener).arg(url).status().await;
+/// Open the browser at the sign-in link `url` without putting it in any argument list, which
+/// other local users can read with `ps` (#40 Z2-F02): the browser is given a private page that
+/// forwards to it, removed once the code is spent or replaced. On macOS the page is opened in
+/// the default browser by its bundle id, since the system would hand an `.html` file to whatever
+/// opens those. Says whether a browser was started.
+async fn open_signin(home: &std::path::Path, url: &str) -> Result<bool> {
+    let page = hangar_engine::authority::redirect_page(home, url).context("cannot write the sign-in page")?;
+    let status = if cfg!(target_os = "macos") {
+        let browser = default_browser().await;
+        tokio::process::Command::new("open").arg("-b").arg(&browser).arg(&page).status().await
+    } else {
+        tokio::process::Command::new("xdg-open").arg(&page).status().await
+    };
+    Ok(status.is_ok_and(|s| s.success()))
 }
+
+/// The macOS default browser's bundle id (Safari when none was chosen).
+async fn default_browser() -> String {
+    let plist = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist");
+    let out = tokio::process::Command::new("/usr/bin/plutil").args(["-convert", "json", "-o", "-"]).arg(&plist).output().await;
+    out.ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| hangar_engine::authority::browser_of(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_else(|| "com.apple.Safari".to_string())
+}
+
+/// Said when no browser could be started for the sign-in page.
+const NO_BROWSER: &str = "Could not open a browser: run `hangar open --print` and paste the link into one.";
 
 /// `hangar open`: a one-time sign-in link for the running app (#10).
 async fn open(home: &std::path::Path, print: bool, rotate: bool) -> Result<()> {
@@ -327,7 +354,9 @@ async fn open(home: &std::path::Path, print: bool, rotate: bool) -> Result<()> {
         println!("{url}");
     } else {
         println!("Opening Hangar at http://{listen} (the link works once, for 30 seconds).");
-        open_url(&url).await;
+        if !open_signin(home, &url).await? {
+            println!("{NO_BROWSER}");
+        }
     }
     Ok(())
 }
@@ -398,7 +427,11 @@ async fn start(engine: Engine, addr: SocketAddr, open: bool) -> Result<()> {
             // The address it bound (`--listen 127.0.0.1:0` picks a free port).
             let listen = hangar_engine::authority::serving(&home).unwrap_or_else(|| addr.to_string());
             match hangar_engine::authority::new_code(&home) {
-                Ok(code) => open_url(&format!("http://{listen}/#auth={code}")).await,
+                Ok(code) => match open_signin(&home, &format!("http://{listen}/#auth={code}")).await {
+                    Ok(true) => {}
+                    Ok(false) => tracing::warn!("{NO_BROWSER}"),
+                    Err(e) => tracing::warn!("could not open the browser: {e}"),
+                },
                 Err(e) => tracing::warn!("could not make a sign-in link: {e}"),
             }
         });

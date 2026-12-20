@@ -51,6 +51,24 @@ fn open_prints_a_one_time_link_to_where_hangar_listens() {
     assert!(!hangar_engine::authority::check(&home, &token));
 }
 
+/// The sign-in link a page forwards to.
+fn link_in(page: &str) -> String {
+    let rest = page.split("location.replace(\"").nth(1).unwrap_or_default();
+    rest.split('"').next().unwrap_or_default().to_string()
+}
+
+/// Whether `s` holds 64 hex characters in a row (a code, or a token).
+fn has_hex64(s: &str) -> bool {
+    let mut run = 0;
+    for c in s.chars() {
+        run = if c.is_ascii_hexdigit() { run + 1 } else { 0 };
+        if run >= 64 {
+            return true;
+        }
+    }
+    false
+}
+
 /// A raw HTTP request to the served app (no client library in the tests).
 fn http(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> String {
     use std::io::{Read as _, Write as _};
@@ -74,16 +92,24 @@ fn serve_open_signs_the_browser_in_on_the_port_it_bound() {
     let init = Command::new(BIN).args(["init", "--home"]).arg(&home).output().expect("init");
     assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
     std::fs::write(home.join("hangar.yaml"), "notifications: false\ndescribe: off\n").expect("settings");
-    // A stand-in browser: `open` (or `xdg-open`) records the link it was given.
+    // A stand-in browser: `open` (or `xdg-open`) records its whole command line
+    // (what `ps` shows other users), and reads the page it was given while that exists (#40 Z2-F02).
     let bin = t.path().join("bin");
     std::fs::create_dir_all(&bin).expect("bin");
-    let opened = t.path().join("opened.txt");
+    let (argv, pages, modes) = (t.path().join("argv.txt"), t.path().join("pages.txt"), t.path().join("modes.txt"));
     for name in ["open", "xdg-open"] {
         use std::os::unix::fs::PermissionsExt as _;
         let p = bin.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\necho \"$1\" >> '{}'\n", opened.display())).expect("opener");
+        let script = format!(
+            "#!/bin/sh\nfor page; do :; done\necho \"$0 $*\" >> '{}'\ncat \"$page\" >> '{}'\nls -ld \"$page\" \"$(dirname \"$page\")\" >> '{}'\n",
+            argv.display(),
+            pages.display(),
+            modes.display()
+        );
+        std::fs::write(&p, script).expect("opener");
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     }
+    let opened = pages;
     let path = format!("{}:/usr/bin:/bin", bin.display());
     let mut server = Command::new(BIN)
         .arg("--home")
@@ -94,13 +120,14 @@ fn serve_open_signs_the_browser_in_on_the_port_it_bound() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("serve");
-    let link = (0..200)
+    let page = (0..200)
         .find_map(|_| {
             std::thread::sleep(std::time::Duration::from_millis(50));
-            std::fs::read_to_string(&opened).ok().filter(|s| s.contains("#auth="))
+            std::fs::read_to_string(&opened).ok().filter(|s| s.contains("location.replace"))
         })
         .unwrap_or_default();
-    let link = link.trim();
+    let link = link_in(&page);
+    let link = link.as_str();
     let (addr, code) = link.strip_prefix("http://").and_then(|r| r.split_once("/#auth=")).unwrap_or_else(|| panic!("{link:?}"));
     assert!(!addr.ends_with(":0"), "the link names the port it bound: {addr}");
 
@@ -112,12 +139,74 @@ fn serve_open_signs_the_browser_in_on_the_port_it_bound() {
     assert!(http(addr, "GET", "/api/runs", &[("X-Hangar-Token", &token)], "").starts_with("HTTP/1.1 200"));
     assert!(http(addr, "GET", "/api/runs", &[], "").starts_with("HTTP/1.1 403"));
 
-    // `hangar open` later: another link, to the same address, opened in the browser.
-    let out = Command::new(BIN).arg("--home").arg(&home).arg("open").env("PATH", &path).output().expect("open");
+    // `hangar open` later: another page, to the same address, opened in the default browser
+    // (Safari when none was chosen); the page goes once the code is spent.
+    let nobody = t.path().join("nobody");
+    let child = Command::new(BIN)
+        .arg("--home")
+        .arg(&home)
+        .arg("open")
+        .env("PATH", &path)
+        .env("HOME", &nobody)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("open");
+    let links = (0..200)
+        .find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let all = std::fs::read_to_string(&opened).unwrap_or_default();
+            (all.matches("location.replace").count() == 2).then_some(all)
+        })
+        .expect("a second page was opened");
+    let second = link_in(links.rsplit("<!doctype").next().expect("page"));
+    let code2 = second.strip_prefix(&format!("http://{addr}/#auth=")).unwrap_or_else(|| panic!("{second}"));
+    let res = http(
+        addr,
+        "POST",
+        "/api/session",
+        &[("X-Hangar", "1"), ("Content-Type", "application/json")],
+        &format!("{{\"code\":\"{code2}\"}}"),
+    );
+    assert!(res.starts_with("HTTP/1.1 200"), "{res}");
+    let out = child.wait_with_output().expect("open ended");
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success() && said.contains(&format!("Opening Hangar at http://{addr}")), "{said}");
-    let links = std::fs::read_to_string(&opened).expect("opened");
-    assert_eq!(links.lines().filter(|l| l.starts_with(&format!("http://{addr}/#auth="))).count(), 2, "{links}");
+    assert!(
+        std::fs::read_dir(home.join(hangar_engine::authority::OPEN_DIR)).expect("dir").next().is_none(),
+        "the pages are gone once their codes are spent"
+    );
+
+    // What `ps` could show (the opener's command line) never holds a code, and the
+    // page it was given is private (#40 Z2-F02).
+    let seen = std::fs::read_to_string(&argv).expect("argv");
+    assert!(!seen.contains("auth=") && !has_hex64(&seen), "no sign-in code in argv: {seen}");
+    assert!(seen.lines().any(|l| l.contains("/state/open/") && l.ends_with(".html")), "{seen}");
+    if cfg!(target_os = "macos") {
+        assert!(seen.lines().any(|l| l.contains(" -b com.apple.Safari ")), "opened in the browser, not the .html handler: {seen}");
+    }
+
+    // No browser could be started: `hangar open` says how to sign in instead.
+    let broken = t.path().join("broken");
+    std::fs::create_dir_all(&broken).expect("broken");
+    for name in ["open", "xdg-open"] {
+        use std::os::unix::fs::PermissionsExt as _;
+        let p = broken.join(name);
+        std::fs::write(&p, "#!/bin/sh\nexit 1\n").expect("opener");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let out = Command::new(BIN)
+        .arg("--home")
+        .arg(&home)
+        .arg("open")
+        .env("PATH", format!("{}:/usr/bin:/bin", broken.display()))
+        .env("HOME", &nobody)
+        .output()
+        .expect("open");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("hangar open --print"), "{said}");
+    let modes = std::fs::read_to_string(&modes).expect("modes");
+    assert!(modes.lines().any(|l| l.starts_with("-rw-------") && l.contains(".html")), "{modes}");
+    assert!(modes.lines().any(|l| l.starts_with("drwx------") && l.ends_with("state/open")), "{modes}");
 
     let _ = Command::new("kill").args(["-INT", &server.id().to_string()]).status();
     let _ = server.wait();

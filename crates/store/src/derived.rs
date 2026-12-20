@@ -100,6 +100,8 @@ impl DerivedStore {
 
     fn init(conn: Connection) -> Result<DerivedStore> {
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        // A deleted row's bytes are overwritten, not left in the free page (#40 Z4-F04).
+        conn.pragma_update(None, "secure_delete", true)?;
         let _: std::result::Result<String, _> = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0));
         conn.execute_batch(SCHEMA)?;
         conn.pragma_update(None, "user_version", VERSION)?;
@@ -179,6 +181,7 @@ impl DerivedStore {
             for k in keys {
                 n += c.execute("DELETE FROM kn_derived WHERE pack = ?1 AND name = ?2 AND key = ?3", params![pack, name, k])?;
             }
+            crate::empty_log(c);
             Ok(n)
         })
     }
@@ -187,18 +190,22 @@ impl DerivedStore {
     /// that are gone), or every value of the pack (`None`: the pack was
     /// refused or its sources changed). The owner's approvals stay.
     pub fn forget(&self, pack: &str, keys: Option<&[String]>) -> Result<usize> {
-        self.with(|c| match keys {
-            None => Ok(c.execute("DELETE FROM kn_derived WHERE pack = ?1", params![pack])?),
-            Some(keys) => {
-                // One transaction: a large removal is one commit, and all or nothing.
-                let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                let mut n = 0;
-                for k in keys {
-                    n += tx.execute("DELETE FROM kn_derived WHERE pack = ?1 AND key = ?2", params![pack, k])?;
+        self.with(|c| {
+            let n = match keys {
+                None => c.execute("DELETE FROM kn_derived WHERE pack = ?1", params![pack])?,
+                Some(keys) => {
+                    // One transaction: a large removal is one commit, and all or nothing.
+                    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    let mut n = 0;
+                    for k in keys {
+                        n += tx.execute("DELETE FROM kn_derived WHERE pack = ?1 AND key = ?2", params![pack, k])?;
+                    }
+                    tx.commit()?;
+                    n
                 }
-                tx.commit()?;
-                Ok(n)
-            }
+            };
+            crate::empty_log(c);
+            Ok(n)
         })
     }
 
@@ -207,6 +214,7 @@ impl DerivedStore {
         self.with(|c| {
             c.execute("DELETE FROM kn_derived WHERE pack = ?1 AND (?2 IS NULL OR name = ?2)", params![pack, name])?;
             c.execute("DELETE FROM kn_derive_approved WHERE pack = ?1 AND (?2 IS NULL OR name = ?2)", params![pack, name])?;
+            crate::empty_log(c);
             Ok(())
         })
     }
@@ -300,6 +308,35 @@ mod tests {
             error: None,
             error_at: None,
         }
+    }
+
+    /// #40 Z4-F04: a value forgotten or removed is in neither the file nor its log.
+    #[test]
+    fn forgotten_values_leave_no_text_in_the_database_files() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let path = t.path().join("state/derived.db");
+        let s = DerivedStore::open(&path).expect("open");
+        let holds = |marker: &str| {
+            ["", "-wal"].iter().any(|suffix| {
+                let bytes = std::fs::read(format!("{}{suffix}", path.display())).unwrap_or_default();
+                bytes.windows(marker.len()).any(|w| w == marker.as_bytes())
+            })
+        };
+        for (key, marker, forget) in
+            [("0/a.md", "zq-derived-one-5521", 0), ("0/b.md", "zq-derived-two-5522", 1), ("0/c.md", "zq-derived-three-5523", 2)]
+        {
+            s.put(&value(key, &format!("Says {marker}."))).expect("put");
+            assert!(holds(marker), "sanity: stored");
+            match forget {
+                0 => assert_eq!(s.remove("p", "summary", &[key.into()]).expect("removed"), 1),
+                1 => assert_eq!(s.forget("p", Some(&[key.into()])).expect("forgot"), 1),
+                _ => assert_eq!(s.forget("p", None).expect("forgot all"), 1),
+            }
+            assert!(!holds(marker), "{marker} is gone from the file and the log");
+        }
+        s.put(&value("0/d.md", "Says zq-derived-four-5524.")).expect("put");
+        s.drop("p", None).expect("dropped");
+        assert!(!holds("zq-derived-four-5524"));
     }
 
     #[test]

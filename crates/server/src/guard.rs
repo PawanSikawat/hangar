@@ -19,6 +19,7 @@
 //!   sniffing and referrers, and the content security policy lets only the
 //!   app's own scripts run, so a `javascript:` link an agent slipped into its
 //!   output cannot execute in Hangar's page.
+//! - **No stored answers**: every `/api` response says `Cache-Control: no-store`.
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
@@ -79,6 +80,7 @@ fn host_is_local(host: &str) -> bool {
 }
 
 pub async fn local_only(State(e): State<hangar_engine::Engine>, req: Request, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/");
     // A refusal carries the same headers as an answer (#40 X3-F04).
     let mut res = match refusal(&e, &req) {
         Some(refused) => refused,
@@ -89,6 +91,12 @@ pub async fn local_only(State(e): State<hangar_engine::Engine>, req: Request, ne
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    // Drafts, transcripts and settings are not kept in the browser's disk
+    // cache, refusals included (#40 Z4-F08). The app's own files set theirs.
+    if is_api {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    }
     res
 }
 

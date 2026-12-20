@@ -272,7 +272,7 @@ impl Registry {
             // `secrets` lifts a denial only for a secret path, named exactly.
             if !a.spec.capabilities.secrets.is_empty() {
                 let home_dir = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
-                let env: Vec<(String, String)> = std::env::vars().collect();
+                let env: Vec<(String, String)> = crate::secrets::env_vars();
                 let known: Vec<std::path::PathBuf> = crate::secrets::secret_paths(&home_dir, &env, &self.settings.secret_paths_extra)
                     .iter()
                     .map(|p| crate::paths::real(p))

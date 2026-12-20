@@ -29,8 +29,6 @@ pub const SERVE_FILE: &str = "state/serve.json";
 pub const CODE_SECS: i64 = 30;
 /// A session unused this long expires.
 pub const IDLE_DAYS: i64 = 30;
-/// Failed code attempts after which the current code is thrown away.
-const MAX_FAILURES: u64 = 5;
 /// How often a session's last use is written (not on every request).
 const TOUCH_MINUTES: i64 = 60;
 
@@ -121,46 +119,95 @@ fn save(home: &Path, list: &[Session]) -> std::io::Result<()> {
 /// Write a new one-time code (replacing any earlier one) and return it.
 pub fn new_code(home: &Path) -> std::io::Result<String> {
     let code = random_hex()?;
-    let body = serde_json::json!({ "hash": sha256(&code), "at": Utc::now(), "failures": 0 }).to_string();
+    let body = serde_json::json!({ "hash": sha256(&code), "at": Utc::now() }).to_string();
+    // Under the same lock as a claim, so a claim in flight never spends a newer code (#40 Z2-F05).
+    let _w = write_lock(home)?;
     write_private(&home.join(CODE_FILE), &body)?;
+    // Pages made for an earlier code name one that no longer works.
+    clear_pages(home);
     Ok(code)
 }
 
-/// Trade a one-time code for a session token: the code file is claimed by
-/// an atomic rename first, so a code works once even if two pages race.
+/// Trade a one-time code for a session token. A wrong guess changes nothing: the code has 256
+/// bits, so a count of failures protected nothing, and letting any local caller spend the
+/// owner's code locked `hangar open` out (#40 Z2-F05). A guess is compared without any lock,
+/// so a flood of wrong ones never holds up the session writers; a right one is read, compared
+/// and removed again under the sessions lock, so a code works once even if two pages race.
 /// Any failure looks the same to the caller.
 pub fn claim(home: &Path, code: &str, label: &str) -> Option<String> {
     let file = home.join(CODE_FILE);
-    let claimed = file.with_extension(format!("claimed-{}", hangar_core::model::new_id()));
-    if std::fs::rename(&file, &claimed).is_err() {
-        return None;
-    }
-    let text = std::fs::read_to_string(&claimed).unwrap_or_default();
-    let _ = std::fs::remove_file(&claimed);
-    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-    let fresh =
-        v["at"].as_str().and_then(|a| a.parse::<DateTime<Utc>>().ok()).is_some_and(|at| Utc::now() - at <= Duration::seconds(CODE_SECS));
-    let right = v["hash"].as_str().is_some_and(|h| same(h, &sha256(code)));
-    if !(fresh && right) {
-        // A wrong guess must not spend the owner's code: put it back with
-        // one more failure counted, unless too many guesses came in (then
-        // it is gone for good). The count lives in the file: per home.
-        let failures = v["failures"].as_u64().unwrap_or(0) + 1;
-        if fresh && !right && failures < MAX_FAILURES {
-            let mut back = v.clone();
-            back["failures"] = failures.into();
-            let _ = write_private(&file, &back.to_string());
-        }
-        return None;
-    }
+    let valid = || {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).ok()?).ok()?;
+        let fresh = v["at"]
+            .as_str()
+            .and_then(|a| a.parse::<DateTime<Utc>>().ok())
+            .is_some_and(|at| Utc::now() - at <= Duration::seconds(CODE_SECS));
+        (fresh && v["hash"].as_str().is_some_and(|h| same(h, &sha256(code)))).then_some(())
+    };
+    valid()?;
+    let _w = write_lock(home).ok()?;
+    valid()?;
+    // Spent first: a session that cannot be saved still used the code. Its page goes with it.
+    std::fs::remove_file(&file).ok()?;
+    clear_pages(home);
     let token = random_hex().ok()?;
     let now = Utc::now();
     let hash = sha256(&token);
-    let _w = write_lock(home).ok()?;
     let mut list = sessions(home);
     list.push(Session { id: hash[..8].to_string(), hash, label: label.chars().take(60).collect(), created_at: now, last_used: now });
     save(home, &list).ok()?;
     Some(token)
+}
+
+/// Where the pages that carry a sign-in link to the browser are made.
+pub const OPEN_DIR: &str = "state/open";
+
+/// A private page that forwards the browser to `url` (the sign-in link), so the link never
+/// travels in the argument list of the program that opens a browser, which any local process
+/// can read with `ps` (#40 Z2-F02). The page is a new 0600 file with an unpredictable name in a
+/// 0700 folder under `state/`; the caller opens it, and it goes when its code is spent or replaced.
+pub fn redirect_page(home: &Path, url: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = home.join(OPEN_DIR);
+    hangar_store::private_dir(&dir)?;
+    let path = dir.join(format!("{}.html", &random_hex()?[..32]));
+    let attr = url.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+    let script = serde_json::to_string(url).unwrap_or_default().replace('<', "\\u003c");
+    let page = format!(
+        "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={attr}\"><title>Opening Hangar</title>\
+         <script>location.replace({script})</script><p>Opening Hangar. <a href=\"{attr}\">Continue</a></p>\n"
+    );
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+    f.write_all(page.as_bytes())?;
+    f.sync_all()?;
+    Ok(path)
+}
+
+/// Remove every sign-in page: called when a code is spent or replaced, and at startup. The pages
+/// are the owner's (0600 under `state/`, which runs cannot read) and name a code at most 30
+/// seconds old, so nothing waits on the browser to remove them.
+fn clear_pages(home: &Path) {
+    for page in std::fs::read_dir(home.join(OPEN_DIR)).into_iter().flatten().flatten() {
+        let _ = std::fs::remove_file(page.path());
+    }
+}
+
+/// The bundle id of the app that opens web links on macOS (the default browser), read from
+/// LaunchServices' handler list as JSON (`plutil -convert json`). A sign-in page is a local
+/// `.html` file, which the system would hand to whatever opens `.html` (an editor, say), so it is
+/// opened in this app by name. `None` when no browser was chosen or the id is not plain.
+pub fn browser_of(handlers_json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(handlers_json).ok()?;
+    let handlers = v["LSHandlers"].as_array()?;
+    ["https", "http"].iter().find_map(|scheme| {
+        handlers
+            .iter()
+            .find(|h| h["LSHandlerURLScheme"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(scheme)))
+            .and_then(|h| h["LSHandlerRoleAll"].as_str().or_else(|| h["LSHandlerRoleViewer"].as_str()))
+            .filter(|id| !id.is_empty() && id.len() <= 200 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+            .map(str::to_string)
+    })
 }
 
 /// The id a token's session is shown by (never the token).
@@ -200,6 +247,8 @@ pub fn rotate(home: &Path) -> std::io::Result<usize> {
 /// At startup: a code left by a stop is gone, and `serve` says where it listens.
 pub fn started(home: &Path, listen: &str) -> std::io::Result<()> {
     let _ = std::fs::remove_file(home.join(CODE_FILE));
+    // Pages a stopped Hangar left behind each name a code that is long dead (#40 Z2-F02).
+    clear_pages(home);
     write_private(&home.join(SERVE_FILE), &serde_json::json!({ "listen": listen, "pid": std::process::id() }).to_string())
 }
 
@@ -455,6 +504,55 @@ mod tests {
     }
 
     #[test]
+    fn a_sign_in_page_is_private_forwards_to_the_link_and_goes_when_the_code_is_spent() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let home = t.path();
+        let url = "http://127.0.0.1:7878/#auth=ab\"<&>";
+        let page = redirect_page(home, url).expect("page");
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(&page).expect("page").permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(page.parent().expect("dir")).expect("dir").permissions().mode() & 0o777, 0o700);
+        let text = std::fs::read_to_string(&page).expect("read");
+        assert!(
+            text.contains("url=http://127.0.0.1:7878/#auth=ab&quot;&lt;&amp;&gt;") && text.contains("location.replace(\"http://"),
+            "{text}"
+        );
+        assert!(!text.contains("<&>") && !page.to_string_lossy().contains("auth"), "escaped, and the name holds no code");
+        assert_ne!(page, redirect_page(home, url).expect("another"), "an unpredictable name each time");
+        // A page goes when its code is spent, when a newer code replaces it, and at a start.
+        let code = new_code(home).expect("code");
+        assert!(!page.exists(), "a new code clears pages made for older ones");
+        let waiting = redirect_page(home, "http://127.0.0.1:1/#auth=x").expect("page");
+        assert!(claim(home, "wrong", "b").is_none());
+        assert!(waiting.exists(), "a wrong guess leaves it");
+        assert!(claim(home, &code, "b").is_some());
+        assert!(!waiting.exists(), "removed once the code was claimed");
+        let stale = redirect_page(home, "http://127.0.0.1:1/#auth=y").expect("page");
+        started(home, "127.0.0.1:1").expect("started");
+        assert!(!stale.exists(), "a start clears pages left by a stop");
+        started(&home.join("nowhere"), "127.0.0.1:1").expect("no pages folder is fine");
+    }
+
+    #[test]
+    fn the_default_browser_is_read_from_the_web_link_handler() {
+        let list = |items: &str| format!("{{\"LSHandlers\": [{items}]}}");
+        let html = r#"{"LSHandlerContentType": "public.html", "LSHandlerRoleAll": "com.microsoft.vscode"}"#;
+        let http = r#"{"LSHandlerURLScheme": "http", "LSHandlerRoleAll": "com.brave.browser"}"#;
+        let https = r#"{"LSHandlerURLScheme": "HTTPS", "LSHandlerRoleViewer": "org.mozilla.firefox"}"#;
+        assert_eq!(browser_of(&list(&format!("{html}, {http}"))).as_deref(), Some("com.brave.browser"), "never the .html handler");
+        assert_eq!(browser_of(&list(&format!("{http}, {https}"))).as_deref(), Some("org.mozilla.firefox"), "https first");
+        let odd = r#"{"LSHandlerURLScheme": "https", "LSHandlerRoleAll": "-a /bin/sh"}"#;
+        assert_eq!(
+            browser_of(&list(&format!("{odd}, {http}"))).as_deref(),
+            Some("com.brave.browser"),
+            "an id that is not plain is skipped"
+        );
+        assert_eq!(browser_of(&list(html)), None, "no browser chosen");
+        assert_eq!(browser_of("not json"), None);
+        assert_eq!(browser_of("{}"), None);
+    }
+
+    #[test]
     fn a_code_works_once_and_a_token_is_checked_by_its_hash() {
         let t = tempfile::tempdir().expect("tempdir");
         let home = t.path();
@@ -473,17 +571,25 @@ mod tests {
     }
 
     #[test]
-    fn wrong_or_late_codes_fail_and_guessing_spends_the_code() {
+    fn wrong_or_late_codes_fail_and_guessing_never_spends_the_code() {
         let t = tempfile::tempdir().expect("tempdir");
         let home = t.path();
         let code = new_code(home).expect("code");
-        assert!(claim(home, "wrong", "x").is_none());
-        assert!(claim(home, &code, "ok").is_some(), "one wrong guess does not spend the owner's code");
-        let code = new_code(home).expect("code");
-        for _ in 0..MAX_FAILURES {
+        for _ in 0..50 {
             assert!(claim(home, "guess", "x").is_none());
         }
-        assert!(claim(home, &code, "late").is_none(), "too many guesses: the code is gone");
+        assert!(claim(home, &code, "ok").is_some(), "wrong guesses do not spend the owner's code (#40 Z2-F05)");
+        // Two claims of the right code at once: exactly one session.
+        let code = new_code(home).expect("code");
+        let wins = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..8).map(|_| s.spawn(|| claim(home, &code, "race").is_some())).collect();
+            hs.into_iter().map(|h| h.join().expect("joined")).filter(|w| *w).count()
+        });
+        assert_eq!(wins, 1, "one code, one token");
+        // A claim does not remove a newer code a second `hangar open` wrote.
+        let first = new_code(home).expect("code");
+        let second = new_code(home).expect("code");
+        assert!(claim(home, &first, "old").is_none() && claim(home, &second, "new").is_some());
         // A stale code.
         let code = new_code(home).expect("code");
         let old = serde_json::json!({ "hash": sha256(&code), "at": Utc::now() - Duration::seconds(CODE_SECS + 1) }).to_string();

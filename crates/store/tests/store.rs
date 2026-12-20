@@ -797,3 +797,24 @@ async fn a_closure_is_set_only_while_the_status_is_unchanged() {
     assert!(s.set_run_closure(&r.id, RunStatus::Succeeded, Closure::Closed).await.expect("current"));
     assert_eq!(s.get_run(&r.id).await.expect("run").closure, Closure::Closed);
 }
+
+/// #40 Z4-F04: a deleted action item's text is gone from the database file and its log.
+#[tokio::test]
+async fn a_deleted_item_leaves_no_text_in_the_database_files() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("hangar.db");
+    let s = Store::open(&path).expect("open");
+    let marker = "zq-private-detail-4417";
+    let mut it = item("Reply to the lender", Priority::Recommended, ItemStatus::Open);
+    it.detail = format!("Account note: {marker}");
+    s.save_item(it.clone()).await.expect("save");
+    let holds = |marker: &str| {
+        ["", "-wal"].iter().any(|suffix| {
+            let bytes = std::fs::read(format!("{}{suffix}", path.display())).unwrap_or_default();
+            bytes.windows(marker.len()).any(|w| w == marker.as_bytes())
+        })
+    };
+    assert!(holds(marker), "sanity: the text is stored before the delete");
+    s.delete_item(&it.id).await.expect("delete");
+    assert!(!holds(marker), "the text is in neither the file nor the write-ahead log");
+}

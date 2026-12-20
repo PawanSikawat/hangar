@@ -150,7 +150,7 @@ A run works in `live/slot-<n>/<run>/` (one slot per run that can go at once), wh
 
 AI tools start with only their own variables from Hangar's environment:
 
-- **Every tool:** `PATH`, `HOME`, locale, proxy and CA settings.
+- **Every tool:** `PATH`, `HOME`, locale, proxy and CA settings. A proxy URL that holds a user name or password is passed as it is (the tool's own calls may need it), and a run's commands may see it: Health warns when one does.
 - **Claude Code:** `ANTHROPIC_*` and a few of its own.
 - **Codex:** `OPENAI_*` and `CODEX_HOME`.
 - **Antigravity:** `GEMINI_*`.
@@ -1209,4 +1209,4 @@ budget: { monthly_usd: 50, per_run_usd: 2 }  # USD caps: every AI-tool call per 
 
 **One Hangar per home.** A second `hangar serve` on a home that is already being served stops at once with "already running", before it touches anything, so the first one's runs go on undisturbed.
 
-**Who can use the app.** Hangar listens on loopback only, and even there it answers only a browser you signed in from the terminal: `hangar open` (or `hangar serve --open`) opens it with a one-time link, good for 30 seconds, and that browser keeps its own session until it sits unused for 30 days. `hangar open --print` prints the link instead; both say "Hangar is not running" and exit with an error when no `hangar serve` is running; Settings → Sessions, or `hangar open --rotate`, signs every browser out. Sessions live in `state/authority` (only their hashes), which runs cannot read.
+**Who can use the app.** Hangar listens on loopback only, and even there it answers only a browser you signed in from the terminal: `hangar open` (or `hangar serve --open`) opens it with a one-time link, good for 30 seconds, and that browser keeps its own session until it sits unused for 30 days. The browser is handed a private page under `state/open/` that forwards to the link, never the link itself, so other users of the Mac cannot read the code from the process list; `hangar open` stays until the code is used (at most 30 seconds), then removes the page. `hangar open --print` prints the link instead; both say "Hangar is not running" and exit with an error when no `hangar serve` is running; Settings → Sessions, or `hangar open --rotate`, signs every browser out. Sessions live in `state/authority` (only their hashes), which runs cannot read.
