@@ -16,6 +16,16 @@ import { copyText } from "../utils.js";
 import { changeSetting, keepSetting, isReminder, isModel, isContract, isGrant, isLimit, actionOf } from "../suggest.js";
 
 /** The action's contract, each rule ticked against the draft's text (Hangar checks it, not the agent). */
+/** The entry to open after deciding `after`: the waiting one that follows it
+ *  in the list, or none. The position is counted among the waiting entries,
+ *  not the whole list, so failed or decided rows before it cannot shift it
+ *  (#40 WEB-F14). */
+export function nextPending(all, after) {
+  const at = all.findIndex((d) => d.id === after);
+  const before = all.slice(0, Math.max(0, at)).filter((d) => d.status === "pending").length;
+  return all.filter((d) => d.id !== after && d.status === "pending")[before] || null;
+}
+
 const contractCard = (d) => {
   const broken = d.contract.filter((r) => r.broken);
   return card({
@@ -515,8 +525,7 @@ export async function renderInbox(host, params) {
 
   function next(after) {
     const all = [...proposals, ...suggestions, ...drafts];
-    const i = all.findIndex((d) => d.id === after);
-    const n = all.filter((d) => d.id !== after && d.status === "pending")[Math.max(0, i)] || null;
+    const n = nextPending(all, after);
     location.hash = n ? hashFor(`#/inbox/${n.id}`, p.query) : hashFor("#/inbox", p.query);
   }
 
@@ -685,6 +694,8 @@ export async function renderInbox(host, params) {
   async function showDetail() {
     selectPane(!!p.id);
     if (!p.id) return renderDetail(null);
+    const want = p.id;
+    const stale = () => p.id !== want; // another item was opened meanwhile (#40 WEB-F08)
     const need = needs.find((n) => n.key === p.id);
     if (need) return renderNeed(need);
     if (NEED_KEY.test(p.id)) {
@@ -695,16 +706,19 @@ export async function renderInbox(host, params) {
     const listed = proposals.find((x) => x.id === p.id);
     if (listed) return renderProposal(listed);
     if (suggestions.some((x) => x.id === p.id)) {
-      const x = await load(detail, () => api(`/suggestions/${p.id}`), { skel: skelDetail(2), what: "this suggestion" });
-      return x ? renderSuggestion(x) : undefined;
+      const x = await load(detail, () => api(`/suggestions/${want}`), { skel: skelDetail(2), what: "this suggestion" });
+      return x && !stale() ? renderSuggestion(x) : undefined;
     }
-    const d = drafts.find((x) => x.id === p.id) || (await load(detail, async () => (await api("/drafts?limit=1000")).find((x) => x.id === p.id), { skel: skelDetail(2), what: "this draft" }));
+    const d = drafts.find((x) => x.id === p.id) || (await load(detail, async () => (await api("/drafts?limit=1000")).find((x) => x.id === want), { skel: skelDetail(2), what: "this draft" }));
+    if (stale()) return undefined;
     if (d) return renderDetail(d);
     // Not a draft: a proposal no longer waiting (accepted, rejected, …).
-    const decided = (await api("/proposals")).find((x) => x.id === p.id);
+    const decided = (await api("/proposals")).find((x) => x.id === want);
+    if (stale()) return undefined;
     if (decided) return renderProposal(decided);
     // Or a suggestion no longer waiting (changed, kept as is, stale).
-    const s = await api(`/suggestions/${p.id}`).catch(() => null);
+    const s = await api(`/suggestions/${want}`).catch(() => null);
+    if (stale()) return undefined;
     return s ? renderSuggestion(s) : renderDetail(null);
   }
 

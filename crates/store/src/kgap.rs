@@ -55,7 +55,7 @@ impl Store {
     pub async fn record_gaps(&self, automation_id: &str, rows: Vec<GapRow>, now: DateTime<Utc>) -> Result<()> {
         let automation_id = automation_id.to_string();
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             for g in &rows {
                 tx.execute(
                     "INSERT OR IGNORE INTO knowledge_gaps (run_id, key, automation_id, case_id, terms, packs, at)
@@ -135,7 +135,7 @@ impl Store {
     ) -> Result<std::result::Result<(), usize>> {
         let (automation_id, key) = (automation_id.to_string(), key.to_string());
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let mut q = tx.prepare("SELECT run_id, case_id FROM knowledge_gaps WHERE automation_id = ?1 AND key = ?2 AND at >= ?3")?;
             let now: HashSet<String> = q
                 .query_map(params![automation_id, key, since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?

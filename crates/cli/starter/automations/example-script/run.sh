@@ -1,7 +1,8 @@
 #!/bin/sh
 # A command executor gets the prompt on stdin and HANGAR_RUN_DIR in its
 # environment, and reports by writing result.json there.
-topic=$(printf '%s' "$HANGAR_INPUTS" | sed -n 's/.*"topic":"\([^"]*\)".*/\1/p')
+# The value is cut out still JSON-escaped (quotes and backslashes stay escaped), so it pastes into JSON as is.
+topic=$(printf '%s' "$HANGAR_INPUTS" | sed -nE 's/.*"topic":"(([^"\\]|\\.)*)".*/\1/p')
 cat > "$HANGAR_RUN_DIR/result.json" <<JSON
 {
   "summary": "Looked at ${topic:-nothing}. Everything is in order.",

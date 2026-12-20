@@ -301,7 +301,7 @@ fn scenario(full: &str) -> Answer {
                         { "action": "list-reply", "subject": "Re: [DISCUSS] Move the scheduler docs to the new site",
                           "body": "Approve and merge (merging) on moving the scheduler docs; the draft site is at https://bit.ly/lumen-docs and looks good to me.",
                           "rationale": "A related thread; this draft breaks the action's contract, so Hangar refuses it before it reaches the Inbox." },
-                        { "action": "github-comment", "target": "example/lumen#4711", "subject": "Comment on example/lumen#4711",
+                        { "action": "github-comment", "target": "https://github.com/example/lumen/pull/4711", "subject": "Comment on example/lumen#4711",
                           "body": "The new `deprecated_args` check misses positional arguments: `LegacyPlugin(\"name\", hooks)` passes it. A test with a positional call would catch it.",
                           "rationale": "The PR adds the deprecation check; a positional call slips through. A short review comment is enough." },
                     ],

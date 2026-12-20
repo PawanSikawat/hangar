@@ -31,7 +31,9 @@ let current = null;
 function check(ok, what, detail = "") {
   current.checks.push({ ok: !!ok, what, detail: ok ? "" : String(detail).slice(0, 400) });
 }
+const known = new Set();
 async function scenario(n, name, fn, { skip = "" } = {}) {
+  known.add(n);
   if (only.length && !only.includes(n)) return;
   if (skip) { console.log(`- S${n} ${name}: skipped (${skip})`); return; }
   current = { n, name, checks: [], error: null };
@@ -467,19 +469,19 @@ await scenario(15, "Settings from records: a quiet schedule suggested, changed o
   const file = join(demoDir, "automations/ci-watch/automation.yaml");
   const before = readFileSync(file, "utf8");
   const dry = await s.api("POST", `/suggestions/${x.id}/apply`, { dry_run: true });
-  check(dry.status === 200 && dry.json.diff.includes("cron: '0 * * * *'") && readFileSync(file, "utf8") === before, "the preview shows the line and writes nothing", dry.json?.diff);
+  check(dry.status === 200 && dry.json.diff.includes('cron: "0 * * * *"') && readFileSync(file, "utf8") === before, "the preview shows the line and writes nothing", dry.json?.diff);
   writeFileSync(file, before.replace("tags: [lumen, ci]", "tags: [lumen, ci, watch]"));
   const stale = await s.api("POST", `/suggestions/${x.id}/apply`, { hash: dry.json.hash });
   check(stale.status === 409 && readFileSync(file, "utf8").includes("watch]"), "a file edited after the preview is not overwritten", stale.status);
   writeFileSync(file, before);
   const again = await s.api("POST", `/suggestions/${x.id}/apply`, { dry_run: true });
   const ok = await s.api("POST", `/suggestions/${x.id}/apply`, { hash: again.json.hash });
-  check(ok.status === 200 && readFileSync(file, "utf8") === before.replace(`cron: "*/30 * * * *"`, `cron: '0 * * * *'`), "only the cron changed", readFileSync(file, "utf8"));
+  check(ok.status === 200 && readFileSync(file, "utf8") === before.replace(`cron: "*/30 * * * *"`, `cron: "0 * * * *"`), "only the cron changed (the owner's quoting is kept)", readFileSync(file, "utf8"));
   check((await s.get("/automations/ci-watch")).trigger.detail.includes("0 * * * *"), "reloaded: it runs hourly now");
   const audit = await s.get("/audit?limit=50");
   check(audit.some((a) => a.action === "definition.tuned" && a.actor === "me"), "audited as yours");
   const undo = await s.api("POST", `/suggestions/${x.id}/undo`);
-  check(undo.status === 200 && readFileSync(file, "utf8").includes(`cron: '*/30 * * * *'`), "undo puts the old schedule back", undo.status);
+  check(undo.status === 200 && readFileSync(file, "utf8") === before, "undo puts the old schedule back, byte for byte", undo.status);
   check((await s.api("POST", `/suggestions/${x.id}/undo`)).status === 409, "once");
 });
 
@@ -968,6 +970,17 @@ JSON
     console.log(`    S10 reply: ${replied.outcome}`);
   } finally { await s.kill(); rmSync(home, { recursive: true, force: true }); }
 }, { skip: PERSONAL ? "" : "set HANGAR_SCENARIO_MAIL to your own address to run it" });
+
+// A typo (`99`, `S4`) must not pass by running nothing.
+const unknown = only.filter((n) => !known.has(n));
+if (unknown.length) {
+  console.log(`no such scenario: ${argv.filter((a) => unknown.includes(Number(a))).join(", ")}`);
+  process.exit(1);
+}
+if (results.length === 0 && only.length === 0) {
+  console.log("no scenario ran");
+  process.exit(1);
+}
 
 const failed = results.filter((r) => r.error || r.checks.some((c) => !c.ok));
 const total = results.reduce((n, r) => n + r.checks.length, 0);

@@ -19,8 +19,12 @@ pub const MAX_STEP: f64 = 1.5;
 /// ... and below this share of the hard limit: a soft limit at the hard one
 /// would warn too late.
 pub const HARD_SHARE: f64 = 0.9;
-/// The longest a time limit can be: the longest timeout a raise allows.
-pub const MAX_SECS: u64 = 4 * 3600;
+/// The longest a time limit can be written: a sanity bound against overflow,
+/// not a policy. `timeout_secs` has no ceiling, and a soft limit below it must
+/// load (#40 X3-F03).
+pub const MAX_SECS: u64 = 366 * 24 * 3600;
+/// The most a cost limit can be written, in cents ($1,000,000), for the same reason.
+pub const MAX_CENTS: f64 = 100_000_000.0;
 
 /// Which limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -106,8 +110,8 @@ pub fn parse_usd(v: &Value) -> Result<u64, String> {
         return Err("must be above 0".into());
     }
     let cents = (n * 100.0).round();
-    if cents < 1.0 || cents > 100_000.0 {
-        return Err("must be between $0.01 and $1000".into());
+    if !(1.0..=MAX_CENTS).contains(&cents) {
+        return Err("must be between $0.01 and $1,000,000".into());
     }
     Ok(cents as u64)
 }
@@ -252,14 +256,17 @@ mod tests {
         assert_eq!(parse_usd(&v("1.5")), Ok(150));
         assert_eq!(parse_usd(&v("2")), Ok(200));
         assert_eq!(parse_usd(&v("'$0.25'")), Ok(25));
-        for bad in ["0", "-1", "abc", "[1]", "2000"] {
+        // X3-F03: a ceiling is only a sanity bound; $2000 is a valid soft limit.
+        assert_eq!(parse_usd(&v("2000")), Ok(200_000));
+        for bad in ["0", "-1", "abc", "[1]", "2000000"] {
             assert!(parse_usd(&v(bad)).is_err(), "{bad}");
         }
+        assert_eq!(parse_duration(&v("6h")), Ok(21_600), "above 4 h: a soft limit under a 10 h timeout");
         assert_eq!(parse_duration(&v("1200")), Ok(1200));
         assert_eq!(parse_duration(&v("20m")), Ok(1200));
         assert_eq!(parse_duration(&v("1h30m")), Ok(5400));
         assert_eq!(parse_duration(&v("90s")), Ok(90));
-        for bad in ["0m", "0", "1.5", "30m1h", "m", "20x", "1h1h", "5h", "[1]", "''"] {
+        for bad in ["0m", "0", "1.5", "30m1h", "m", "20x", "1h1h", "9000h", "[1]", "''"] {
             assert!(parse_duration(&v(bad)).is_err(), "{bad}");
         }
         assert_eq!(duration_text(5400), "1h30m");

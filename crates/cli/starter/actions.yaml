@@ -14,10 +14,10 @@ reply-by-hand:
 
 github-comment:
   name: Comment on a GitHub PR
-  description: Posts the approved text as a PR comment. `target` is the PR URL or number.
+  description: Posts the approved text as a PR comment. `target` is the PR's full URL.
   type: command
   command: [gh, pr, comment, "{target}", --body-file, "-"]
   stdin: body
   # contract:
-  #   targets: ["your-org/your-repo#*"]   # only PRs in this repository
+  #   targets: ["https://github.com/your-org/your-repo/pull/*"]   # only PRs in this repository
   #   links: [github.com]                 # links only to GitHub

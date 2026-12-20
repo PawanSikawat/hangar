@@ -283,6 +283,26 @@ async fn audit_lists_newest_first_and_by_subject_prefix() {
     assert_eq!(me[0].subject, "item:1");
 }
 
+/// #40 RUN-F09: a pause and a firing time are written one column at a time,
+/// so neither undoes the other whatever order they land in.
+#[tokio::test]
+async fn a_pause_and_a_firing_time_do_not_overwrite_each_other() {
+    let s = Store::in_memory().expect("store");
+    let (t0, t1) = (Utc::now() - Duration::minutes(5), Utc::now());
+    s.set_last_fired("d", t0).await.expect("fired");
+    // A tick read the state (not paused, t0); the owner pauses; the tick then writes t1.
+    s.set_paused("d", true).await.expect("pause");
+    s.set_last_fired("d", t1).await.expect("fired");
+    let st = s.trigger_state("d").await.expect("state");
+    assert!(st.paused && st.last_fired_at == Some(t1), "{st:?}");
+    // And the other way round: a resume does not bring an older firing time back.
+    s.set_paused("d", false).await.expect("resume");
+    let st = s.trigger_state("d").await.expect("state");
+    assert!(!st.paused && st.last_fired_at == Some(t1), "{st:?}");
+    s.set_paused("fresh", true).await.expect("an unseen automation");
+    assert!(s.trigger_state("fresh").await.expect("state").paused);
+}
+
 #[tokio::test]
 async fn a_poll_records_only_what_it_owns_and_failing_is_raised_once() {
     let s = Store::in_memory().expect("store");

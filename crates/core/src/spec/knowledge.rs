@@ -195,7 +195,7 @@ impl DeriveSpec {
                 p.push(format!("derive: `{}`'s prompt must be 1 to {MAX_DERIVE_PROMPT} characters", d.name));
             }
             if let Some(m) = &d.model {
-                if m.starts_with('-') || m.trim().is_empty() {
+                if crate::outside::model_problem(m).is_some() {
                     p.push(format!("derive: `{}`'s model is not a model name", d.name));
                 }
             }
@@ -433,7 +433,7 @@ trust: high
         assert!(ok.validate().is_empty(), "{:?}", ok.validate());
         assert_eq!(ok.derive.as_ref().map(|d| d.max_values), Some(200));
         let bad = spec(&format!(
-            "  max_usd_per_month: 0\n  max_values: 0\n  each:\n    - {{ name: Summary, prompt: '' }}\n    - {{ name: x, prompt: {}, model: '-m' }}\n    - {{ name: x, prompt: y }}\n",
+            "  max_usd_per_month: 0\n  max_values: 0\n  each:\n    - {{ name: Summary, prompt: '' }}\n    - {{ name: x, prompt: {}, model: '-m' }}\n    - {{ name: x, prompt: y }}\n    - {{ name: z, prompt: y, model: a b }}\n",
             "p".repeat(1001)
         ));
         let p = bad.validate();
@@ -448,6 +448,9 @@ trust: high
         ] {
             assert!(p.iter().any(|m| m.contains(needle)), "{needle}: {p:?}");
         }
+        // #40 DATA-F03: a model with a space is no model name either.
+        let spaced = spec("  max_usd_per_month: 1\n  each: [{ name: summary, prompt: x, model: 'a b' }]\n");
+        assert!(spaced.validate().iter().any(|m| m.contains("not a model name")), "{:?}", spaced.validate());
         let gh = |extra: &str| {
             crate::yaml::from_str::<KnowledgeSpec>(&format!(
                 "name: K\nsources: [{{ type: github, repo: 'example/lumen', path: docs }}]\n{extra}"

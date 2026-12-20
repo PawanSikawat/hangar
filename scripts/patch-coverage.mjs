@@ -37,7 +37,10 @@ for (const line of diff.split("\n")) {
 
 // Test code: `tests/` folders, and lines from a `#[cfg(test)]` module to the
 // end of the file (the convention here: test modules come last).
-const isTestFile = (f) => /(^|\/)tests\//.test(f) || /(^|\/)(build|benches)\//.test(f);
+// A module in its own file (`#[cfg(test)] mod tests;` in the parent) is a
+// `tests.rs` or `*_tests.rs`.
+const isTestFile = (f) =>
+  /(^|\/)tests\//.test(f) || /(^|\/)(build|benches)\//.test(f) || /(^|\/)([a-z_]*_)?tests\.rs$/.test(f);
 const testStart = (f) => {
   const lines = readFileSync(resolve(root, f), "utf8").split("\n");
   const i = lines.findIndex((l) => /^\s*#\[cfg\(test\)\]/.test(l));
@@ -58,8 +61,11 @@ for (const line of readFileSync(lcovFile, "utf8").split("\n")) {
 
 let total = 0, covered = 0;
 const missed = [];
+// Changed code files lcov knows nothing about: nothing measured their lines.
+const unmeasured = [];
 for (const [f, lines] of changed) {
-  if (isTestFile(f) || !hits.has(f)) continue;
+  if (isTestFile(f) || lines.size === 0) continue;
+  if (!hits.has(f)) { unmeasured.push(f); continue; }
   const stop = testStart(f);
   const h = hits.get(f);
   for (const n of [...lines].sort((a, b) => a - b)) {
@@ -69,11 +75,16 @@ for (const [f, lines] of changed) {
   }
 }
 
-const pct = total ? (100 * covered) / total : 100;
+let pct = total ? (100 * covered) / total : 100;
 console.log(`changed-line coverage against ${base}: ${covered}/${total} = ${pct.toFixed(1)}% (minimum ${min}%)`);
 if (missed.length) {
   const byFile = {};
   for (const m of missed) { const [f, n] = m.split(":"); (byFile[f] ||= []).push(n); }
   for (const [f, ns] of Object.entries(byFile)) console.log(`  ${f}: ${ns.join(", ")}`);
 }
-process.exit(pct + 1e-9 >= min ? 0 : 1);
+if (unmeasured.length) {
+  console.log("changed files absent from the lcov report (not compiled in the run, or spelt differently):");
+  for (const f of unmeasured) console.log(`  ${f}`);
+  pct = 0;
+}
+process.exit(pct + 1e-9 >= min && !unmeasured.length ? 0 : 1);

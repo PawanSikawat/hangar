@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::Utc;
+use futures::FutureExt as _;
 use hangar_core::enums::{
     Agent, CaseCloser, Closure, DraftStatus, ItemStatus, Owner, Policy, Priority, RunStatus, TriageState, TriggerKind,
 };
@@ -189,12 +190,36 @@ impl Engine {
         let engine = self.clone();
         let id = run.id.clone();
         tokio::spawn(async move {
-            engine.execute(&id, token, req.retry_of).await;
-            if let Ok(mut active) = engine.inner.active.lock() {
-                active.remove(&id);
+            // The claim ends however this task does, a panic included (#40 X1-F12).
+            let _claim = crate::engine::ActiveClaim::new(&engine, &id);
+            let ran = std::panic::AssertUnwindSafe(engine.execute(&id, token, req.retry_of)).catch_unwind().await;
+            if ran.is_err() {
+                engine.fail_panicked_run(&id).await;
             }
         });
         Ok(run)
+    }
+
+    /// `execute` panicked: a run still queued or running ends failed with a
+    /// required item, so it is not left `running` in the database with
+    /// nothing behind it (#40 X1-F12).
+    pub(crate) async fn fail_panicked_run(&self, run_id: &str) {
+        tracing::error!("run {run_id} panicked");
+        let Ok(mut run) = self.inner.store.get_run(run_id).await else { return };
+        if run.status.is_terminal() {
+            return;
+        }
+        run.status = RunStatus::Failed;
+        run.error = Some("Hangar hit an internal error while running this. Retry the run; if it happens again, report it.".into());
+        if !run.is_eval() {
+            self.attach_failure_item(&run, run.error.as_deref().unwrap_or_default()).await;
+            self.alert(
+                Alert::new(AlertKind::RunFailed).of(&run.automation_id).at(format!("runs/{}", run.id)),
+                &format!("Failed: {}", run.title),
+                run.error.as_deref().unwrap_or(""),
+            );
+        }
+        self.finish(run, None).await;
     }
 
     /// Note which version of each knowledge pack this run reads, and keep the

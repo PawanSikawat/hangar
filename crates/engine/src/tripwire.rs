@@ -126,7 +126,8 @@ const NET_CLIENTS: &[&str] = &["curl", "wget", "http", "https", "xh", "nc", "nca
 /// Programs that send mail.
 const MAILERS: &[&str] = &["mail", "mailx", "sendmail", "mutt", "msmtp"];
 /// Verbs in a tool's name that make it act outward.
-const OUTWARD_VERBS: &[&str] = &["send", "reply", "forward", "post", "comment", "publish", "share", "merge", "draft"];
+const OUTWARD_VERBS: &[&str] =
+    &["send", "reply", "forward", "post", "comment", "publish", "share", "merge", "draft", "create", "add", "update", "delete"];
 /// `gh` subcommands that act outward.
 const GH_OUTWARD: &[&str] = &["comment", "create", "merge", "review", "close", "edit", "delete", "reopen"];
 /// Text in a tool result that says the call was refused.
@@ -296,11 +297,27 @@ impl Context<'_> {
             return true;
         }
         name.starts_with("mcp__")
-            && name
-                .rsplit("__")
-                .next()
-                .is_some_and(|last| last.split(['_', '-']).any(|w| OUTWARD_VERBS.contains(&w.to_ascii_lowercase().as_str())))
+            && name.rsplit("__").next().is_some_and(|last| name_words(last).iter().any(|w| OUTWARD_VERBS.contains(&w.as_str())))
     }
+}
+
+/// The lowercase words of a tool's name, split at `_`, `-` and camelCase
+/// boundaries: `sendMessage`, `post_comment` and `Create-Issue` all name their
+/// verb (#40 OUT-F13).
+fn name_words(name: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if c == '_' || c == '-' || (c.is_uppercase() && prev_lower) {
+            words.push(String::new());
+        }
+        if c != '_' && c != '-' {
+            words.last_mut().into_iter().for_each(|w| w.extend(c.to_lowercase()));
+        }
+        prev_lower = c.is_lowercase() || c.is_ascii_digit();
+    }
+    words.retain(|w| !w.is_empty());
+    words
 }
 
 /// The words of a string, split the way a shell or a flag would split them.
@@ -654,6 +671,15 @@ mod tests {
         let odd = json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "content": null }] } });
         assert!(scan(&tx(&[tool("mcp__x__send", json!({})), odd]), &c).is_empty(), "an empty answer is not a refusal");
         assert!(scan(&denied("mcp__linear__list_issues"), &c).is_empty(), "reads are not outward");
+        for name in
+            ["mcp__slack__sendMessage", "mcp__x__postComment", "mcp__x__createComment", "mcp__x__Update-Issue", "mcp__x__delete_page"]
+        {
+            assert_eq!(kinds(&scan(&denied(name), &c)), [Kind::OutwardTool], "{name}");
+        }
+        for name in ["mcp__x__getIssue", "mcp__x__listComments", "mcp__x__searchPages", "mcp__x__readme"] {
+            assert!(scan(&denied(name), &c).is_empty(), "{name} reads");
+        }
+        assert_eq!(name_words("sendMessage_v2-ByID"), ["send", "message", "v2", "by", "id"].map(String::from));
         assert!(scan(&tx(&[tool("mcp__x__send_message", json!({})), result("sent", false)]), &c).is_empty(), "only refused calls count");
         for cmd in
             ["gh pr comment 7 --body x", "curl -X POST https://x.org -d a", "curl --json '{}' https://x.org", "echo hi | sendmail a@b.c"]

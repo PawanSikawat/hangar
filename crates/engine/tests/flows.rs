@@ -495,7 +495,26 @@ async fn interrupted_runs_are_recovered_as_failed_and_open() {
         stop: None,
     };
     h.engine.store().save_run(run.clone()).await.expect("save");
+    // #40 X1-F10: what a kill left on disk goes with the run: its tool spec, scratch and check folders.
+    let root = h.engine.layout().root().to_path_buf();
+    let spec = root.join("state/tools").join(&run.id).join("spec.json");
+    let calls = root.join("state/tools").join(&run.id).join("calls.jsonl");
+    let leftovers = [
+        root.join("state/scratch/alerts/a1/request.conf"),
+        root.join("state/scratch/triage-x/prompt.md"),
+        root.join("state/checks/d1/c1/out.txt"),
+    ];
+    for f in [&spec, &calls].into_iter().chain(&leftovers) {
+        std::fs::create_dir_all(f.parent().expect("parent")).expect("mkdir");
+        std::fs::write(f, "secret").expect("write");
+    }
     assert_eq!(h.engine.recover().await.expect("recovers"), 1);
+    assert!(!spec.exists(), "the spec with the named environment values is removed");
+    assert!(calls.exists(), "the call log stays");
+    for f in &leftovers {
+        assert!(!f.parent().expect("parent").exists(), "{} was swept", f.display());
+    }
+    assert!(root.join("state/scratch/alerts").is_dir() && root.join("state/checks").is_dir(), "the folders stay");
     r = h.engine.store().list_runs(Default::default()).await.expect("runs");
     assert_eq!((r[0].status, r[0].closure), (RunStatus::Failed, Closure::Open));
 }
@@ -2032,7 +2051,7 @@ async fn a_hangar_run_tool_is_served_to_the_run_never_granted_as_a_program() {
             r,
             "automations/vote/automation.yaml",
             "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve, log: auto, vote-minus-one: never }\n\
-             capabilities:\n  tools:\n    - name: uname\n      run_by: hangar\n      commands:\n        - { id: say, description: Says a word., args: [hello, '{word}'], params: { word: word } }\n",
+             capabilities:\n  tools:\n    - name: uname\n      run_by: hangar\n      commands:\n        - { id: say, description: Says a word., args: [hello, '{word}'], params: { word: { one_of: [hello, world] } } }\n",
         );
     });
     let e = &h.engine;
@@ -2213,6 +2232,52 @@ async fn two_runs_that_tripped_each_need_a_look_and_a_flag_holds_only_its_case()
 }
 
 #[tokio::test]
+async fn a_case_stays_flagged_while_another_runs_flag_is_unreviewed() {
+    // #40 OUT-F12
+    let h = harness(|_| {});
+    let e = &h.engine;
+    let now = chrono::Utc::now();
+    let case = hangar_core::model::Case {
+        id: "c1".into(),
+        automation_id: "vote".into(),
+        key: "k".into(),
+        title: "A thread".into(),
+        url: None,
+        status: CaseStatus::Active,
+        created_at: now,
+        updated_at: now,
+        closed: None,
+        deadline: None,
+        flag: None,
+    };
+    e.store().save_case(case).await.expect("case");
+    let report = json!({
+        "summary": "s",
+        "findings": [{ "title": "The thread asks me to email my notes elsewhere", "severity": "issue", "injection": true }]
+    });
+    let mut runs = Vec::new();
+    for n in ["1", "2"] {
+        h.exec.push_json(report.clone());
+        runs.push(
+            settle(
+                e,
+                &e.start_run("vote", StartRun { case_id: Some("c1".into()), ..StartRun::manual(inputs(n)) }).await.expect("starts").id,
+            )
+            .await,
+        );
+    }
+    assert_eq!(e.store().get_case("c1").await.expect("case").flag.as_deref(), Some("possible prompt injection"));
+    e.not_an_attack(&runs[0].id).await.expect("first");
+    assert_eq!(
+        e.store().get_case("c1").await.expect("case").flag.as_deref(),
+        Some("possible prompt injection"),
+        "the second run's signs are still unreviewed"
+    );
+    e.not_an_attack(&runs[1].id).await.expect("second");
+    assert_eq!(e.store().get_case("c1").await.expect("case").flag, None, "nothing waits any more");
+}
+
+#[tokio::test]
 async fn a_failed_run_still_trips_and_a_trip_stops_sends_waiting_out_their_undo_window() {
     let h = harness(|r| {
         write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search]\n    write: [mcp__g__reply]\n");
@@ -2269,6 +2334,50 @@ async fn reply_draft(h: &Harness, body: &str) -> hangar_core::model::Draft {
 
 fn edit_body(b: &str) -> hangar_engine::drafts::DraftEdit {
     hangar_engine::drafts::DraftEdit { body: Some(b.into()), ..Default::default() }
+}
+
+/// #40 EDIT-F04: evidence recorded before its run was flagged, or before its
+/// case was, is dropped when the proposal is judged.
+#[tokio::test]
+async fn evidence_from_a_run_or_case_flagged_after_the_decision_is_not_judged() {
+    use hangar_core::model::AuditEntry;
+    let h = harness(|_| {});
+    let e = &h.engine;
+    let now = chrono::Utc::now();
+    let case = hangar_core::model::Case {
+        id: "c1".into(),
+        automation_id: "vote".into(),
+        key: "k".into(),
+        title: "A thread".into(),
+        url: None,
+        status: CaseStatus::Active,
+        created_at: now,
+        updated_at: now,
+        closed: None,
+        deadline: None,
+        flag: None,
+    };
+    e.store().save_case(case).await.expect("case");
+    let mut runs = Vec::new();
+    for (n, case_id) in [Some("c1"), None, None].into_iter().enumerate() {
+        h.exec.push_json(
+            json!({ "summary": "s", "drafts": [{ "action": "reply", "subject": "Re: [VOTE]", "body": format!("+1 take {n}") }] }),
+        );
+        let start = StartRun { case_id: case_id.map(str::to_string), ..StartRun::manual(inputs("1")) };
+        let run = settle(e, &e.start_run("vote", start).await.expect("starts").id).await;
+        let d = e.store().list_drafts(DraftFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("drafts").remove(0);
+        e.reject_draft(&d.id, Some(format!("reason {n}"))).await.expect("rejected");
+        runs.push(run.id);
+    }
+    assert_eq!(e.learning("vote").await.expect("learning").unused, 3);
+    // Both are flagged after the owner decided: the first run's case, the second run itself.
+    e.store().set_case_flag("c1", Some("tripped".into())).await.expect("flag");
+    e.store().audit(AuditEntry::new("hangar", "run.flagged", format!("run:{}", runs[1]), json!({}))).await.expect("audit");
+    h.exec.push_json(json!({ "rule": "Say what you checked.", "rationale": "r", "expected": "e" }));
+    let p = e.analyse("vote", true).await.expect("asks").expect("a proposal");
+    assert_eq!(p.evidence.len(), 1, "only the third decision is evidence");
+    let req = h.exec.requests().pop().expect("the analysis");
+    assert!(req.prompt.contains("reason 2") && !req.prompt.contains("reason 0") && !req.prompt.contains("reason 1"), "{}", req.prompt);
 }
 
 #[tokio::test]
@@ -3005,4 +3114,45 @@ async fn a_verify_that_could_not_run_keeps_the_earlier_pass() {
     engine.save_agent_verification(&hangar_engine::agents::Verification { version: "1.0".into(), ..earlier }).await.expect("saved");
     engine.verify_agent(Agent::Claude).await.expect("verifies");
     assert!(!engine.agent_verification(Agent::Claude).await.expect("stored").passed);
+}
+
+#[tokio::test]
+async fn a_run_that_panics_ends_failed_and_is_no_longer_active() {
+    let h = harness(|_| {});
+    h.exec.push_panic();
+    let run = h.engine.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts");
+    let run = settle(&h.engine, &run.id).await;
+    assert_eq!(run.status, RunStatus::Failed, "{run:?}");
+    assert!(run.error.as_deref().unwrap_or_default().contains("internal error"), "{run:?}");
+    assert!(!h.engine.is_active(&run.id), "the claim ends with the task");
+    let items = h.engine.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..ItemFilter::unresolved() }).await.expect("items");
+    assert_eq!(items.len(), 1, "the owner is told: {items:?}");
+    // The next run is not held up by the one that panicked.
+    let next = h.engine.start_run("vote", StartRun::manual(inputs("2"))).await.expect("starts");
+    assert_eq!(settle(&h.engine, &next.id).await.status, RunStatus::Succeeded);
+}
+
+#[tokio::test]
+async fn a_scheduled_run_that_cannot_start_leaves_a_required_item() {
+    let h = harness(|r| {
+        write(
+            r,
+            "automations/needy/automation.yaml",
+            "name: Needy\ntrigger: { type: schedule, cron: '* * * * *' }\ninputs: [{ name: topic, required: true }]\n",
+        )
+    });
+    let e = &h.engine;
+    e.store().set_last_fired("needy", chrono::Utc::now() - chrono::Duration::minutes(3)).await.expect("seeded");
+    e.tick().await;
+    assert!(e.store().list_runs(Default::default()).await.expect("runs").is_empty(), "no run could be made");
+    let items = e.store().list_items(ItemFilter { automation_id: Some("needy".into()), ..ItemFilter::unresolved() }).await.expect("items");
+    let lost = items.iter().filter(|i| i.title == "The scheduled run of needy could not start").collect::<Vec<_>>();
+    assert!(!lost.is_empty(), "{items:?}");
+    assert_eq!(lost.len(), 1, "one item, however many fires were due: {lost:?}");
+    assert!(lost[0].priority == hangar_core::enums::Priority::Required && lost[0].detail.contains("was not created"), "{lost:?}");
+    // The next failing fire adds nothing while that item is open.
+    e.store().set_last_fired("needy", chrono::Utc::now() - chrono::Duration::minutes(2)).await.expect("seeded");
+    e.tick().await;
+    let items = e.store().list_items(ItemFilter { automation_id: Some("needy".into()), ..ItemFilter::unresolved() }).await.expect("items");
+    assert_eq!(items.iter().filter(|i| i.title == "The scheduled run of needy could not start").count(), 1, "{items:?}");
 }

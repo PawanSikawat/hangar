@@ -20,7 +20,7 @@ github-comment:
   description: Posts the body as a PR comment with gh. (In this demo it always fails, to show a failed action.)
   type: command
   contract:
-    targets: ["example/lumen#*"]
+    targets: ["https://github.com/example/lumen/pull/*"]
   command: [sh, -c, "echo 'gh: HTTP 403: Resource not accessible by personal access token' >&2; exit 1", "{target}"]
 reply-by-hand:
   name: Reply by hand

@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -333,16 +334,7 @@ pub async fn run_streaming(
             let _ = stdin.write_all(text.as_bytes()).await;
         });
     }
-    let stderr = child.stderr.take();
-    let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stderr {
-            let _ = (&mut s).take(MAX_CAPTURE as u64).read_to_end(&mut buf).await;
-            // Drain the rest so the child never blocks on a full pipe.
-            let _ = tokio::io::copy(&mut s, &mut tokio::io::sink()).await;
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    let err_task = read_stderr(child.stderr.take());
 
     let mut stdout_text = String::new();
     let never = CancellationToken::new();
@@ -390,9 +382,48 @@ pub async fn run_streaming(
             }
         }
     };
-    let stderr = err_task.await.unwrap_or_default();
+    let stderr = stderr_after_exit(err_task).await;
     Ok(Output { code, stdout: stdout_text, stderr, timed_out, cancelled })
 }
+
+/// The program has ended and its group is killed: its stderr reader is given a
+/// moment to see the end of the pipe, then dropped. A helper that left the
+/// group (`setsid`) and kept the pipe open would otherwise hold the run, and
+/// its slot, forever (#40 CONF-F10).
+async fn stderr_after_exit((mut task, got): (tokio::task::JoinHandle<()>, Arc<Mutex<Vec<u8>>>)) -> String {
+    if tokio::time::timeout(STDERR_GRACE, &mut task).await.is_err() {
+        task.abort();
+    }
+    // What was read so far, also when the pipe was still open: the reason a
+    // run failed is usually in it.
+    got.lock().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+}
+
+/// Read stderr into a shared buffer (at most [`MAX_CAPTURE`], the rest is
+/// drained so the program never blocks on a full pipe).
+fn read_stderr(stderr: Option<tokio::process::ChildStderr>) -> (tokio::task::JoinHandle<()>, Arc<Mutex<Vec<u8>>>) {
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let buf = got.clone();
+    let task = tokio::spawn(async move {
+        let Some(mut s) = stderr else { return };
+        let mut chunk = [0u8; 8192];
+        loop {
+            match s.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut b) = buf.lock() {
+                        let room = MAX_CAPTURE.saturating_sub(b.len());
+                        b.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+            }
+        }
+    });
+    (task, got)
+}
+
+/// How long stderr may stay open after the program and its group are gone.
+const STDERR_GRACE: Duration = Duration::from_secs(2);
 
 /// What [`run_capped`] got: stdout as bytes, at most the cap.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -425,15 +456,7 @@ pub async fn run_capped(spec: Spec, max: usize) -> std::io::Result<Captured> {
     }
     let mut child = cmd.spawn()?;
     let mut group = Group::started(child.id()).await;
-    let stderr = child.stderr.take();
-    let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stderr {
-            let _ = (&mut s).take(MAX_CAPTURE as u64).read_to_end(&mut buf).await;
-            let _ = tokio::io::copy(&mut s, &mut tokio::io::sink()).await;
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    let err_task = read_stderr(child.stderr.take());
     let mut out = Vec::new();
     let mut exceeded = false;
     let read = async {
@@ -473,7 +496,7 @@ pub async fn run_capped(spec: Spec, max: usize) -> std::io::Result<Captured> {
             }
         }
     };
-    let stderr = err_task.await.unwrap_or_default();
+    let stderr = stderr_after_exit(err_task).await;
     Ok(Captured { code, stdout: out, stderr, timed_out, exceeded })
 }
 
@@ -741,5 +764,29 @@ mod tests {
         let err = run_capped(sh("echo oops >&2; exit 3", 5000), 10).await.expect("ran");
         assert_eq!((err.code, err.stderr.trim()), (Some(3), "oops"));
         assert!(run_capped(Spec { program: "/no/such/program".into(), ..sh("", 100) }, 1).await.is_err());
+    }
+
+    /// #40 CONF-F10: a helper that leaves the group and keeps stderr open does
+    /// not hold a timed-out run (or a run that exited) past the grace period.
+    #[tokio::test]
+    async fn a_detached_helper_holding_stderr_does_not_hold_the_run() {
+        let script = "perl -e 'use POSIX; POSIX::setsid(); exec \"sleep\", \"30\"' >/dev/null & sleep 60";
+        let t = std::time::Instant::now();
+        let out = run(sh(script, 1000), None).await.expect("runs");
+        assert!(out.timed_out, "{out:?}");
+        assert!(t.elapsed() < Duration::from_secs(8), "returned after {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let capped = run_capped(sh("perl -e 'use POSIX; POSIX::setsid(); exec \"sleep\", \"30\"' >/dev/null & echo hi", 5000), 100)
+            .await
+            .expect("runs");
+        assert_eq!(capped.stdout, b"hi\n");
+        assert!(t.elapsed() < Duration::from_secs(10), "capped run returned after {:?}", t.elapsed());
+        // What the program said before it went is kept, though the pipe stayed open.
+        let said =
+            run(sh("echo the reason >&2; perl -e 'use POSIX; POSIX::setsid(); exec \"sleep\", \"30\"' >/dev/null & exit 3", 5000), None)
+                .await
+                .expect("runs");
+        assert_eq!(said.code, Some(3), "{said:?}");
+        assert!(said.stderr.contains("the reason"), "{said:?}");
     }
 }

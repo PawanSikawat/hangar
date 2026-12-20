@@ -99,8 +99,10 @@ export async function renderRuns(host, params) {
       detail.innerHTML = v(empty("Select a run", "Its summary, findings, action items, drafts and transcript are shown here.", { icon: "runs" }));
       return;
     }
-    const r = await load(detail, () => api(`/runs/${p.id}`), { skel: skelDetail(3), what: "this run" });
-    if (!r) return;
+    const want = p.id;
+    const r = await load(detail, () => api(`/runs/${want}`), { skel: skelDetail(3), what: "this run" });
+    // Another run was opened meanwhile: this answer is stale (#40 WEB-F08).
+    if (!r || p.id !== want) return;
     renderRun(detail, r, { back: { href: hashFor("#/runs", p.query), label: "Runs" } });
     stopTranscript = streamTranscript(detail.querySelector("#tx"), r.id);
   }
@@ -175,19 +177,22 @@ function refusedCard(o) {
 }
 
 /** "Re-run…": choose steps (failed, partial and skipped ones preselected), a note and a cost cap. */
-async function rerunDialog(r, o) {
+async function rerunDialog(r, o, typed = {}) {
   const a = await api(`/automations/${r.automation_id}`).catch(() => null);
   const titles = (a?.spec?.steps || []).map((s) => s.title);
   const state = Object.fromEntries(o.steps.map((s) => [s.title, s.status]));
   const claude = (a?.agent || r.agent) === "claude";
   const body = html`<div class="form one" style="padding:0">
     ${titles.length ? html`<div class="field"><label>Steps to run</label><div class="stack">${titles.map((t, i) => check(html`${t}${state[t] ? html` <span class="muted">(${state[t]})</span>` : ""}`, !state[t] || state[t] !== "done", { name: `step${i}` }))}</div></div>` : html`<span class="muted">This automation has no steps; the whole job runs again.</span>`}
-    ${field("Note for this run", input("", { name: "note", ph: "What to do differently" }))}
-    ${claude ? field("Cost cap for this run", input("", { name: "cap", ph: "dollars, e.g. 1.00" }), { help: "Claude Code only; empty keeps the automation's own cap." }) : ""}
+    ${field("Note for this run", input(typed.note || "", { name: "note", ph: "What to do differently" }))}
+    ${claude ? field("Cost cap for this run", input(typed.cap || "", { name: "cap", ph: "dollars, e.g. 1.00" }), { help: "Claude Code only; empty keeps the automation's own cap." }) : ""}
     <span class="muted">It continues the same case, can read the previous run's workspace, and records which steps it re-ran.</span></div>`;
   const res = await dialog(`Re-run ${a?.name || r.automation_id}`, body, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Re-run", { kind: "primary", icon: "refresh", data: { act: "yes" } })}`, { icon: "refresh" });
   if (!res || res.act !== "yes") return;
   const steps = titles.filter((_, i) => res.values[`step${i}`]);
+  // An empty list means "every step" to the server: never send it for none ticked (#40 WEB-F07).
+  // The dialog opens again with the note and cap as typed (#40 WEB-F07).
+  if (titles.length && !steps.length) { toast("Tick at least one step to re-run.", "bad"); return rerunDialog(r, o, res.values); }
   const cap = parseFloat(res.values.cap || "");
   try {
     const n = await post(`/runs/${r.id}/rerun`, { steps: steps.length === titles.length ? [] : steps, note: res.values.note || null, max_budget_usd: Number.isFinite(cap) ? cap : null });
@@ -314,9 +319,14 @@ function toolSummary(name, input = {}) {
   return pick ? `${name}: ${pick}` : name;
 }
 
+/** A message's content as a list of parts: a string is one text part, and
+ *  anything that is not an object is dropped (#40 WEB-F06). */
+const contentParts = (content) => (typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : []).filter((c) => c && typeof c === "object");
+
 /** One transcript line as `[kind, class, text, mono]`, or null to skip it. */
-function describe(line) {
+export function describe(line) {
   if (typeof line === "string") return ["output", "", line, true];
+  if (!line || typeof line !== "object") return ["event", "", JSON.stringify(line) ?? String(line), true];
   const t = line.type;
   if (t === "system") {
     if (NOISE.has(line.subtype)) return null;
@@ -324,7 +334,7 @@ function describe(line) {
     return null;
   }
   if (t === "assistant") {
-    const parts = (line.message?.content || []).map((c) => {
+    const parts = contentParts(line.message?.content).map((c) => {
       if (c.type === "text") return [line.agent || "Claude", "", c.text, false];
       if (c.type === "tool_use") return ["tool", "tool", toolSummary(c.name, c.input), true];
       if (c.type === "thinking") return null;
@@ -333,8 +343,8 @@ function describe(line) {
     return parts.length ? parts : null;
   }
   if (t === "user") {
-    const parts = (line.message?.content || []).filter((c) => c.type === "tool_result").map((c) => {
-      const text = typeof c.content === "string" ? c.content : (c.content || []).map((x) => x.text || "").join("\n");
+    const parts = contentParts(line.message?.content).filter((c) => c.type === "tool_result").map((c) => {
+      const text = typeof c.content === "string" ? c.content : contentParts(c.content).map((x) => x.text || "").join("\n");
       return [c.is_error ? "error" : "result", c.is_error ? "err" : "res", text, true];
     });
     return parts.length ? parts : null;
@@ -344,8 +354,11 @@ function describe(line) {
   return ["event", "", JSON.stringify(line).slice(0, 300), true];
 }
 
-function lineHtml(line) {
-  const d = describe(line);
+/** One line's markup. A line that cannot be read is a plain `event` row, so
+ *  one odd line never stops the lines after it (#40 WEB-F06). */
+export function lineHtml(line) {
+  let d;
+  try { d = describe(line); } catch { d = ["event", "", String(JSON.stringify(line) ?? line).slice(0, 300), true]; }
   if (!d) return "";
   const rows = Array.isArray(d[0]) ? d : [d];
   return rows.map(([k, c, text, mono]) => v(html`<div class="ln"><span class="k ${c}">${k}</span><span class="v${mono ? " mono" : ""}">${clip(String(text))}</span></div>`)).join("");

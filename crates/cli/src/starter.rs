@@ -50,6 +50,18 @@ mod tests {
     use hangar_engine::runner::StartRun;
 
     #[test]
+    fn the_github_comment_contract_hint_matches_a_target_gh_accepts() {
+        let text = FILES.iter().find(|(rel, _)| *rel == "actions.yaml").expect("actions.yaml").1;
+        let hint = text.lines().find(|l| l.contains("#   targets:")).expect("a commented targets hint");
+        let pattern = hint.split_once('[').and_then(|(_, r)| r.split_once(']')).expect("a list").0.trim().trim_matches('"');
+        let contract = hangar_core::contract::ContractSpec { targets: vec![pattern.to_string()], ..Default::default() };
+        let draft = |target| hangar_core::contract::DraftText { automation: "a", target: Some(target), body: "x", ..Default::default() };
+        // `gh pr comment` takes a number, a URL or a branch, not `owner/repo#7`.
+        assert!(contract.violations(&draft("https://github.com/your-org/your-repo/pull/7")).is_empty());
+        assert!(!contract.violations(&draft("your-org/your-repo#7")).is_empty());
+    }
+
+    #[test]
     fn writing_twice_keeps_existing_files() {
         let t = tempfile::tempdir().expect("tempdir");
         assert_eq!(write(t.path()).expect("writes").len(), FILES.len());

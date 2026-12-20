@@ -311,6 +311,36 @@ impl Engine {
         }
     }
 
+    /// Items still "triaging" when Hangar stopped: their detached triage died
+    /// with the process, so each is marked failed with how to try again (#40
+    /// X1-F09). Only an item still pending is changed; returns how many.
+    pub(crate) async fn settle_pending_triage(&self) -> usize {
+        let ids = match self.inner.store.pending_triage_items().await {
+            Ok(ids) => ids,
+            Err(e) => {
+                tracing::warn!("could not look for items left triaging: {e}");
+                return 0;
+            }
+        };
+        let mut settled = 0;
+        for id in ids {
+            let now = Utc::now();
+            self.save_triage(&id, move |item| {
+                if item.triage.state == TriageState::Pending {
+                    item.triage = Triage {
+                        state: TriageState::Failed,
+                        error: Some("Hangar stopped while the AI tool was triaging; press Triage to try again.".into()),
+                        ..Triage::default()
+                    };
+                    item.updated_at = now;
+                }
+            })
+            .await;
+            settled += 1;
+        }
+        settled
+    }
+
     /// After an item changed: re-derive its run's closure and nudge views.
     async fn changed(&self, item: &ActionItem) {
         if let Some(r) = &item.run_id {

@@ -74,7 +74,8 @@ pub struct Link {
 /// apps make these clickable). Kept short so file names (`setup.py`) are not.
 const BARE_TLDS: &[&str] = &[
     "com", "org", "net", "io", "dev", "app", "co", "ly", "me", "ai", "gl", "gg", "xyz", "info", "biz", "us", "uk", "de", "in", "link",
-    "site", "online", "page", "edu", "gov",
+    "site", "online", "page", "edu", "gov", "ru", "tk", "cc", "cn", "top", "su", "pw", "ml", "ga", "cf", "gq", "ws", "tv", "club", "icu",
+    "buzz",
 ];
 
 /// Schemes that are a link but not a web page.
@@ -209,7 +210,7 @@ impl Rule<'_> {
             }
             Rule::Links(allowed) => {
                 let mut bad: Vec<String> = Vec::new();
-                for l in [target, subject, d.body].iter().flat_map(|t| links(t)) {
+                for l in [target, subject, d.body].iter().flat_map(|t| links_in(t, allowed.is_empty())) {
                     let what = if l.scheme == "http" || l.scheme == "https" || l.scheme.is_empty() {
                         (!allowed.iter().any(|a| host_matches(&l.host, a))).then(|| format!("links to {}", l.host))
                     } else {
@@ -253,8 +254,16 @@ fn glob(pattern: &str, text: &str) -> bool {
 }
 
 /// Every link in `text`: `scheme://…` anywhere in a word (markdown included),
-/// `www.…`, other schemes (`mailto:`), and bare `name.tld` with a common TLD.
+/// `www.…`, other schemes (`mailto:`), bare `name.tld` with a common TLD, and
+/// any `name.tld/path` (`evil.ru/x`, `evil.sh?q`): clients linkify those.
 pub fn links(text: &str) -> Vec<Link> {
+    links_in(text, false)
+}
+
+/// [`links`], and with `strict` (a contract that allows no link at all) any
+/// `name.tld` with letters only, even a file name (`evil.sh`): a draft that
+/// promises no link is better refused than given a clickable one (#40 OUT-F15).
+pub fn links_in(text: &str, strict: bool) -> Vec<Link> {
     let clean: String = text.chars().filter(|c| !matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}')).collect();
     let mut out = Vec::new();
     for piece in clean.split(|c: char| c.is_whitespace() || "()<>\"'`{}|".contains(c)) {
@@ -270,9 +279,18 @@ pub fn links(text: &str) -> Vec<Link> {
         } else if !lower.contains('@') {
             let host = host_of(&lower);
             let labels: Vec<&str> = host.split('.').collect();
-            let bare = labels.len() >= 2
-                && labels.iter().all(|l| !l.is_empty() && l.chars().all(|c| c.is_alphanumeric() || c == '-'))
-                && labels.last().is_some_and(|t| BARE_TLDS.contains(t));
+            let host_shaped =
+                labels.len() >= 2 && labels.iter().all(|l| !l.is_empty() && l.chars().all(|c| c.is_alphanumeric() || c == '-'));
+            let tld = labels.last().copied().unwrap_or_default();
+            let word_tld = (2..=24).contains(&tld.len()) && tld.chars().all(|c| c.is_ascii_alphabetic());
+            let named = labels.first().is_some_and(|l| l.chars().any(char::is_alphabetic));
+            // What follows the address part, cut at an ASCII separator (never
+            // by the host's length: `host_of` drops a leading `[`). A `?` or
+            // `#` only starts a path with something after it, not a sentence's
+            // own question mark (`Did you run setup.py?`).
+            let after = &lower[lower.find(['/', '?', '#', '\\']).unwrap_or(lower.len())..];
+            let path = after.starts_with('/') || (after.starts_with(['?', '#']) && after[1..].chars().any(char::is_alphanumeric));
+            let bare = host_shaped && (BARE_TLDS.contains(&tld) || (word_tld && named && (path || strict)));
             if bare {
                 out.push(Link { scheme: String::new(), host });
             }
@@ -296,6 +314,19 @@ fn host_of(rest: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn odd_words_never_panic_and_a_question_mark_is_not_a_path() {
+        for text in ["[résumé]", "[é]", "[ü.de]", "«é»?", "x.é/"] {
+            let _ = links_in(text, false);
+            let _ = links_in(text, true);
+        }
+        assert!(links("Did you run setup.py?").is_empty());
+        assert!(links("Did you run setup.py#").is_empty());
+        assert_eq!(links("see setup.py?ref=1").len(), 1);
+        assert_eq!(links("see evil.zz#top").len(), 1);
+        assert_eq!(links("see evil.zz/").len(), 1);
+    }
 
     fn spec(yaml: &str) -> ContractSpec {
         crate::yaml::from_str(yaml).expect("parses")
@@ -350,6 +381,14 @@ mod tests {
         assert_eq!(hosts("see setup.py and 3.11 and dev@x.org"), Vec::<String>::new(), "file names, versions and addresses are not links");
         assert_eq!(hosts("javascript:alert(1)"), ["javascript|"]);
         assert_eq!(hosts("http://[::1]:8080/"), ["http|::1"]);
+        // #40 OUT-F15: a host-shaped word with a path is a link whatever its ending.
+        assert_eq!(hosts("details at evil.ru/x, evil.sh?q=1 and Evil.TK/#a"), ["|evil.ru", "|evil.sh", "|evil.tk"]);
+        assert_eq!(hosts("run install.sh, then src/setup.py and docs/a.b/c"), Vec::<String>::new(), "a file name alone is none");
+        assert_eq!(links_in("run install.sh and 3.11 and v1.2", true).iter().map(|l| l.host.as_str()).collect::<Vec<_>>(), ["install.sh"]);
+        let only = spec("links: [github.com]");
+        assert!(only.violations(&draft("a", "", "", "see evil.ru/x")).iter().any(|v| v.contains("evil.ru")));
+        assert!(only.violations(&draft("a", "", "", "see install.sh")).is_empty(), "with a list, a bare file name is none");
+        assert!(!spec("links: []").violations(&draft("a", "", "", "details at evil.cc")).is_empty());
         let no_links = spec("links: []");
         assert!(no_links.violations(&draft("a", "", "", "plain text, no links")).is_empty());
         assert!(!no_links.violations(&draft("a", "https://x.org", "", "body")).is_empty(), "the target counts too");

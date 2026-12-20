@@ -104,6 +104,36 @@ impl Store {
         .await
     }
 
+    /// Set only the owner's pause switch, so a tick's `last_fired_at` written
+    /// meanwhile stands (#40 RUN-F09).
+    pub async fn set_paused(&self, automation_id: &str, paused: bool) -> Result<()> {
+        let id = automation_id.to_string();
+        self.call(move |c| {
+            c.execute(
+                "INSERT INTO trigger_state (automation_id, paused) VALUES (?1, ?2)
+                 ON CONFLICT(automation_id) DO UPDATE SET paused = excluded.paused",
+                params![id, paused],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Set only when a schedule last fired, so a pause set meanwhile stands
+    /// (#40 RUN-F09).
+    pub async fn set_last_fired(&self, automation_id: &str, at: DateTime<Utc>) -> Result<()> {
+        let id = automation_id.to_string();
+        self.call(move |c| {
+            c.execute(
+                "INSERT INTO trigger_state (automation_id, last_fired_at, paused) VALUES (?1, ?2, 0)
+                 ON CONFLICT(automation_id) DO UPDATE SET last_fired_at = excluded.last_fired_at",
+                params![id, at],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Record a poll's outcome (#22), touching only what a poll owns, so a
     /// pause the owner set meanwhile stands. A failure (`failed`) keeps the
     /// time its failing began, or starts it at `at` when there was none or

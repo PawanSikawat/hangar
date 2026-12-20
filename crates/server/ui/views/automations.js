@@ -499,16 +499,16 @@ export async function renderAutomations(host, params) {
       const agents = canChoose ? await api("/agents").catch(() => []) : [];
       const models = (id) => [["", `the tool's default${(agents.find((x) => x.id === id) || {}).model ? ` (${agents.find((x) => x.id === id).model})` : ""}`], ...((agents.find((x) => x.id === id) || {}).models || []).map((m) => [m, m])];
       const opts = (a.tools || []).map((t) => [t.id, `${t.name}${t.current ? " (its tool)" : ""}${!t.compatible ? ": cannot run it" : !t.ready ? ": not ready" : ""}`]);
-      const toolField = canChoose ? html`${field("Run with", select(opts, a.agent, { name: "agent" }), { help: `Only this run; the automation keeps ${AGENT_NAME[a.agent]}. The run page records which tool ran it.` })}${field("Model", select(models(a.agent), "", { name: "model" }))}<div class="run-with-why"></div>` : "";
+      const toolField = canChoose ? html`${field("Run with", select(opts, a.agent, { name: "__agent" }), { help: `Only this run; the automation keeps ${AGENT_NAME[a.agent]}. The run page records which tool ran it.` })}${field("Model", select(models(a.agent), "", { name: "__model" }))}<div class="run-with-why"></div>` : "";
       const r = await dialog(`Run ${a.name}`, html`<div class="form one" style="padding:0">${toolField}${inputs.map((i) => field(i.name, input(i.default || "", { name: i.name, ph: i.description || "" }), { req: i.required, help: i.description, code: true }))}</div>`,
         html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Run", { kind: "primary", icon: "play", data: { act: "yes" } })}`, {
           icon: "play",
           onOpen: (d) => {
-            const tool = d.querySelector('select[name="agent"]');
+            const tool = d.querySelector('select[name="__agent"]');
             if (!tool) return;
             const sync = () => {
               const t = a.tools.find((x) => x.id === tool.value);
-              d.querySelector('select[name="model"]').closest(".select").outerHTML = v(select(models(tool.value), "", { name: "model" }));
+              d.querySelector('select[name="__model"]').closest(".select").outerHTML = v(select(models(tool.value), "", { name: "__model" }));
               const why = !t ? "" : !t.compatible ? `${t.name} cannot run this automation: it ${t.reasons[0]}` : !t.ready ? `${t.name} is not ready: ${t.blockers[0]}` : "";
               d.querySelector(".run-with-why").innerHTML = why ? v(alert(why, "", "bad")) : "";
               const go = d.querySelector('[data-act="yes"]');
@@ -519,7 +519,8 @@ export async function renderAutomations(host, params) {
           },
         });
       if (!r || r.act !== "yes") return;
-      const { agent, model, ...rest } = r.values;
+      // The chooser fields are prefixed so an input named `agent` or `model` is still an input (#40 WEB-F13).
+      const { __agent: agent, __model: model, ...rest } = r.values;
       values = Object.fromEntries(Object.entries(rest).filter(([, x]) => x !== ""));
       if (canChoose) body = { agent: agent === a.agent ? null : agent, model: model || null };
     }
@@ -797,7 +798,9 @@ export async function renderAutomations(host, params) {
     r: async () => {
       const t = target();
       if (!t) return;
-      startRun(t.spec ? t : await api(`/automations/${t.id}`));
+      try {
+        await startRun(t.spec ? t : await api(`/automations/${t.id}`));
+      } catch (e) { toast(e.message, "bad"); } // a row that cannot load (#40 WEB-F12)
     },
     h: () => { const t = target(); if (t) checkHealth(t.id); },
   });

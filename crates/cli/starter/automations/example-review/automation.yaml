@@ -5,7 +5,7 @@ trigger: { type: manual }
 executor: { type: claude, effort: medium, max_budget_usd: 2 }
 timeout_secs: 1800
 inputs:
-  - { name: pr, required: true, description: PR URL or owner/repo#number }
+  - { name: pr, required: true, description: PR URL }
 steps:
   - title: Read the PR
     instructions: Split the `pr` input into the repository (owner/name) and the number, then call the `gh_pr_view` and `gh_pr_diff` tools with them.

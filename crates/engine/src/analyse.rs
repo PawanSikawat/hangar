@@ -340,13 +340,37 @@ impl Engine {
         out
     }
 
+    /// Keep the signals that are still safe evidence: record_decision checks
+    /// the run and its case when the owner decides, but a run can trip or a case
+    /// be flagged afterwards, and then what was learned from it is suspect too
+    /// (#40 EDIT-F04). The rest stay unused and are never asked about.
+    async fn trusted(&self, signals: Vec<Signal>) -> Result<Vec<Signal>> {
+        let Some(oldest) = signals.iter().map(|s| s.at).min() else { return Ok(signals) };
+        let suspect = self.inner.store.suspect_runs(oldest).await?;
+        let flagged = self.inner.store.flagged_case_ids(None).await?;
+        let mut kept = Vec::with_capacity(signals.len());
+        for s in signals {
+            if let Some(run_id) = &s.run_id {
+                if suspect.contains(run_id) {
+                    continue;
+                }
+                let case = self.inner.store.get_run(run_id).await.ok().and_then(|r| r.case_id);
+                if case.is_some_and(|c| flagged.contains(&c)) {
+                    continue;
+                }
+            }
+            kept.push(s);
+        }
+        Ok(kept)
+    }
+
     async fn analyse_locked(&self, automation_id: &str, el: &str, again: bool) -> Result<Option<Proposal>> {
         if self.skipped(automation_id, GUIDELINE_TEXT.id) {
             return if again { Err(EngineError::Conflict(SKIPPED.into())) } else { Ok(None) };
         }
         let min = self.registry().automations.get(automation_id).map_or(MIN_SIGNALS, |a| a.spec.analyse.min_signals());
         let path = self.learned_path(automation_id)?;
-        let evidence = self.inner.store.unused_signals(el, EVIDENCE).await?;
+        let evidence = self.trusted(self.inner.store.unused_signals(el, EVIDENCE).await?).await?;
         let proposals = self.inner.store.proposals(Some(el), &[]).await?;
         let waiting =
             proposals.iter().any(|p| matches!(p.status, ProposalStatus::Pending | ProposalStatus::Snoozed | ProposalStatus::Applying));

@@ -27,6 +27,15 @@ pub const SECRET_PATHS: &[&str] = &[
     ".databrickscfg",
     ".terraform.d",
     ".config/astro",
+    ".pgpass",
+    ".my.cnf",
+    ".s3cfg",
+    ".boto",
+    ".config/rclone",
+    ".pulumi",
+    ".config/pulumi",
+    ".config/stripe",
+    ".config/heroku",
     // git, package managers, forges
     ".gnupg/private-keys-v1.d",
     ".netrc",
@@ -42,10 +51,12 @@ pub const SECRET_PATHS: &[&str] = &[
     ".config/gh",
     ".config/hub",
     ".config/glab-cli",
+    ".gem/credentials",
     // password stores and tokens
     ".password-store",
     ".vault-token",
     ".config/op",
+    ".age",
     // AI tools' own credentials and histories
     ".claude",
     ".claude.json",
@@ -69,6 +80,12 @@ pub const SECRET_PATHS: &[&str] = &[
     "Library/Application Support/Google/Chrome",
     "Library/Application Support/BraveSoftware",
     "Library/Application Support/Firefox",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/Arc",
+    "Library/Application Support/Vivaldi",
+    "Library/Application Support/com.operasoftware.Opera",
+    "Library/Application Support/discord",
+    "Library/Application Support/Microsoft/Teams",
     "Library/Application Support/Slack",
     "Library/Application Support/1Password",
     "Library/Application Support/Code",
@@ -276,6 +293,33 @@ mod tests {
             ["/h/.ssh", "/h/.claude.json", "/elsewhere/gh", "/a/k1", "/b/k2", "/h/x/cargo/credentials.toml", "/cfg/gh", "/h/notes/private"]
         {
             assert!(paths.contains(&PathBuf::from(p)), "missing {p}");
+        }
+    }
+
+    /// #40 CONF-F11: plain-text credential files and more browsers and chat apps.
+    #[test]
+    fn plain_text_credential_files_are_built_in_secret_paths() {
+        let paths = secret_paths(Path::new("/h"), &[], &[]);
+        for p in [
+            ".pgpass",
+            ".my.cnf",
+            ".s3cfg",
+            ".boto",
+            ".gem/credentials",
+            ".config/rclone",
+            ".pulumi",
+            ".config/pulumi",
+            ".config/stripe",
+            ".config/heroku",
+            ".age",
+            "Library/Application Support/Microsoft Edge",
+            "Library/Application Support/Arc",
+            "Library/Application Support/Vivaldi",
+            "Library/Application Support/com.operasoftware.Opera",
+            "Library/Application Support/discord",
+            "Library/Application Support/Microsoft/Teams",
+        ] {
+            assert!(paths.contains(&Path::new("/h").join(p)), "missing {p}");
         }
     }
 }

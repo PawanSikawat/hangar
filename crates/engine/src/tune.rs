@@ -139,7 +139,33 @@ fn rewrite(text: &str, from: &str, to: &str, rel: &str) -> Result<String> {
         Some(c) => return Err(EngineError::Conflict(format!("{rel} has cron '{c}' now, not '{from}', so nothing was changed"))),
         None => return Err(EngineError::Conflict(format!("{rel} no longer has a schedule trigger, so nothing was changed"))),
     }
-    set_entry_key(text, "trigger", "cron", &format!("'{to}'")).map_err(|e| EngineError::Invalid(format!("{rel}: {e}")))
+    let value = cron_value(text, to);
+    set_entry_key(text, "trigger", "cron", &value).map_err(|e| EngineError::Invalid(format!("{rel}: {e}")))
+}
+
+/// `cron` as the file writes its value, so a change and its undo leave the
+/// owner's quoting alone (#40 EDIT-F08): double quotes stay double, plain
+/// stays plain when the new value can be in any YAML form (it starts with a
+/// letter or digit and holds none of `,[]{}#:`, so `{ cron: 0 9,17 * * * }`
+/// is never written), anything else is single-quoted.
+fn cron_value(text: &str, to: &str) -> String {
+    let plain_ok = to.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) && !to.contains([',', '[', ']', '{', '}', '#', ':']);
+    match cron_key_value(text).and_then(|v| v.chars().next()) {
+        Some('"') => format!("\"{to}\""),
+        Some(c) if c != '\'' && plain_ok => to.to_string(),
+        _ => format!("'{to}'"),
+    }
+}
+
+/// What follows the `cron:` key itself (at the start of a line, or after `{`
+/// or `,` in a flow mapping), never a `cron:` inside a comment or other text.
+fn cron_key_value(text: &str) -> Option<&str> {
+    text.lines().filter(|l| !l.trim_start().starts_with('#')).find_map(|l| {
+        l.match_indices("cron:").find_map(|(i, _)| {
+            let before = l[..i].trim_end();
+            (before.is_empty() || before.ends_with(['{', ','])).then(|| l[i + "cron:".len()..].trim_start())
+        })
+    })
 }
 
 /// `stale_after_days` a file's text holds, if it loads as an automation with a case lifecycle.
@@ -766,5 +792,33 @@ impl Engine {
             }
         }
         applying.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FLOW: &str = "name: N\ntrigger: { type: schedule, cron: \"*/5 * * * *\" }  # often\nsteps: []\n";
+
+    #[test]
+    fn a_schedule_change_and_its_undo_keep_the_owners_quoting() {
+        for original in [FLOW.to_string(), FLOW.replace("\"*/5 * * * *\"", "'*/5 * * * *'"), FLOW.replace("\"*/5 * * * *\"", "0 9 * * 1")] {
+            let from = if original.contains("0 9 * * 1") { "0 9 * * 1" } else { "*/5 * * * *" };
+            let slower = rewrite(&original, from, "0 */2 * * *", "a.yaml").expect("slower");
+            assert!(slower.contains("0 */2 * * *") && !slower.contains(from), "{slower}");
+            assert_eq!(rewrite(&slower, "0 */2 * * *", from, "a.yaml").expect("undone"), original, "byte for byte");
+        }
+        // Plain cannot hold a value that starts with `*`: it is quoted.
+        let plain = "name: N\ntrigger: { type: schedule, cron: 0 9 * * 1 }\nsteps: []\n";
+        assert!(rewrite(plain, "0 9 * * 1", "*/10 * * * *", "a.yaml").expect("quoted").contains("cron: '*/10 * * * *'"));
+        assert!(matches!(rewrite(FLOW, "1 1 * * *", "2 2 * * *", "a.yaml"), Err(EngineError::Conflict(_))));
+        // A comma would end a plain value in `{ … }`: quoted, and the file still loads with it.
+        let twice = rewrite(plain, "0 9 * * 1", "0 9,17 * * *", "a.yaml").expect("quoted");
+        assert_eq!(cron_in(&twice).as_deref(), Some("0 9,17 * * *"), "{twice}");
+        // Only the trigger's own key says how the owner quotes, never a `cron:` in other text.
+        let noted = format!("# cron: \"x\"\ndescription: 'runs on cron: mondays'\n{plain}");
+        assert_eq!(cron_key_value(&noted), Some("0 9 * * 1 }"));
+        assert!(rewrite(&noted, "0 9 * * 1", "0 10 * * 1", "a.yaml").expect("plain").contains("cron: 0 10 * * 1 }"));
     }
 }

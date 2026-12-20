@@ -193,7 +193,7 @@ impl Store {
     /// the item was already resolved (nothing written).
     pub async fn record_too_early(&self, row: TooEarly, reason: String) -> Result<bool> {
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let changed = tx.execute(
                 "UPDATE action_items SET status = 'dropped', drop_reason = ?2, resolved_at = ?3, updated_at = ?3
                  WHERE id = ?1 AND status IN ('open', 'in_progress', 'blocked')",

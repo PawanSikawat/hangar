@@ -85,6 +85,38 @@ fn skipped(e: &Engine, pack: &str) -> Vec<(String, String)> {
 }
 
 #[tokio::test]
+async fn a_read_that_fails_by_chance_keeps_the_document_indexed() {
+    // #40 KNOW-F03
+    use std::os::unix::fs::PermissionsExt as _;
+    let h = harness("paths");
+    let e = &h.e;
+    e.index_pack("notes").await.expect("indexed");
+    let main = h.notes.path().join("src/main.rs");
+    write(h.notes.path(), "src/main.rs", "fn main() { println!(\"scheduler, changed\"); }\n");
+    std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o000)).expect("lock");
+    if std::fs::File::open(&main).is_ok() {
+        return; // running as a user that ignores permissions: nothing to show
+    }
+    let r = e.index_pack("notes").await.expect("refreshed");
+    assert_eq!((r.generation, r.changed), (1, 0), "nothing was removed: {r:?}");
+    let ix = e.knowledge_index("notes").expect("view");
+    assert_eq!(ix.index.as_ref().map(|i| i.docs), Some(2), "the document is still served");
+    assert!(ix.changes.iter().all(|c| c.change != "removed"), "{:?}", ix.changes);
+    assert!(skipped(e, "notes").iter().any(|(k, w)| k == "0/src/main.rs" && w == "unreadable"), "the error is still shown");
+    assert!(!e.search_knowledge("notes", "scheduler").expect("search").is_empty(), "still found");
+    // Once readable it is read as changed, not re-added.
+    std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o644)).expect("unlock");
+    let r = e.index_pack("notes").await.expect("refreshed");
+    assert_eq!(r.changed, 1, "{r:?}");
+    assert!(e.knowledge_index("notes").expect("view").changes.iter().all(|c| c.change != "removed"));
+    // What is unindexable by policy still removes it: a file turned into a symlink.
+    std::fs::remove_file(&main).expect("rm");
+    std::os::unix::fs::symlink(h.home.path().join("state/canary.txt"), &main).expect("link");
+    e.index_pack("notes").await.expect("refreshed");
+    assert_eq!(e.knowledge_index("notes").expect("view").index.map(|i| i.docs), Some(1), "a policy skip tombstones it");
+}
+
+#[tokio::test]
 async fn a_pack_is_indexed_without_following_links_or_reading_secrets() {
     let h = harness("paths");
     let e = &h.e;

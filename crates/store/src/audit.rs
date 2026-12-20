@@ -58,7 +58,7 @@ pub struct ChainCheck {
 /// Chain entries written before the chain existed, in the order they were
 /// written (run once when the store opens; a no-op afterwards).
 pub(crate) fn chain_unhashed(c: &mut rusqlite::Connection) -> rusqlite::Result<usize> {
-    let tx = c.transaction()?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let row = |r: &rusqlite::Row| Ok((r.get(0)?, [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?]));
     let rows: Vec<(i64, [String; 6])> = {
         let mut st = tx.prepare("SELECT rowid, id, at, actor, action, subject, detail FROM audit WHERE hash IS NULL ORDER BY rowid")?;
@@ -83,7 +83,7 @@ impl Store {
     /// Append an entry, chained to the last one in the same step.
     pub async fn audit(&self, e: AuditEntry) -> Result<()> {
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let prev = last_hash(&tx)?;
             let at: String = tx.query_row("SELECT ?1", params![e.at], |r| r.get(0))?;
             let detail = to_json(&e.detail);
@@ -215,6 +215,31 @@ mod tests {
         // … or removes one: the next entry no longer follows.
         s.call(|c| Ok(c.execute("DELETE FROM audit WHERE id = 'e1'", [])?)).await.expect("remove");
         assert_eq!(s.verify_audit().await.expect("broken").first_bad.as_deref(), Some("e2"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_handles_on_one_file_write_one_linear_chain() {
+        // #40 DATA-F05: two processes are two handles; a deferred transaction
+        // could fail at once (SQLITE_BUSY_SNAPSHOT) instead of waiting.
+        let t = tempfile::tempdir().expect("tempdir");
+        let path = t.path().join("hangar.db");
+        let (a, b) = (Store::open(&path).expect("a"), Store::open(&path).expect("b"));
+        let mut tasks = Vec::new();
+        for (who, store) in [("a", a.clone()), ("b", b.clone())] {
+            for n in 0..40u32 {
+                let store = store.clone();
+                tasks.push(tokio::spawn(async move {
+                    let mut e = entry(n);
+                    e.id = format!("{who}{n}");
+                    store.audit(e).await
+                }));
+            }
+        }
+        for t in tasks {
+            t.await.expect("joined").expect("every entry is written");
+        }
+        assert_eq!(a.verify_audit().await.expect("chain"), ChainCheck { ok: true, rows: 80, first_bad: None });
+        assert_eq!(b.verify_audit().await.expect("chain"), ChainCheck { ok: true, rows: 80, first_bad: None });
     }
 
     #[tokio::test]

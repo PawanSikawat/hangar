@@ -23,6 +23,8 @@ pub struct ScriptedExecutor {
     /// answering, so a test can act while a run is in flight without racing
     /// a clock.
     hold: Option<Arc<tokio::sync::Semaphore>>,
+    /// Calls that panic instead of answering (to test what a panic leaves behind).
+    panics: Arc<Mutex<usize>>,
 }
 
 impl ScriptedExecutor {
@@ -49,6 +51,14 @@ impl ScriptedExecutor {
     pub fn push(&self, answer: Result<ExecOutput, ExecError>) -> &Self {
         if let Ok(mut q) = self.answers.lock() {
             q.push_back(answer);
+        }
+        self
+    }
+
+    /// Make the next call panic.
+    pub fn push_panic(&self) -> &Self {
+        if let Ok(mut n) = self.panics.lock() {
+            *n += 1;
         }
         self
     }
@@ -81,6 +91,14 @@ impl Executor for ScriptedExecutor {
     async fn execute(&self, req: ExecRequest, cancel: CancellationToken, mut on_line: LineSink) -> Result<ExecOutput, ExecError> {
         if let Ok(mut r) = self.requests.lock() {
             r.push(req);
+        }
+        let panic_now = self.panics.lock().is_ok_and(|mut n| {
+            let now = *n > 0;
+            *n = n.saturating_sub(1);
+            now
+        });
+        if panic_now {
+            panic!("scripted executor panic");
         }
         match self.transcripts.lock().ok().and_then(|mut q| q.pop_front()) {
             Some(lines) => lines.iter().for_each(|l| on_line(l)),

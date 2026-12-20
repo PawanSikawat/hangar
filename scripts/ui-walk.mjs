@@ -65,6 +65,17 @@ const go = (hash) => b.open(`${base}/${hash}`);
 const runId = (re) => id("/runs?limit=100", (r) => re.test(r.title));
 const itemId = (re) => id("/items?limit=500", (i) => re.test(i.title));
 const draftId = (re) => id("/drafts?limit=100", (d) => re.test(d.subject || ""));
+/** Wait until Hangar has finished checking the message a draft answers: until
+ *  then the Inbox ignores `a`, as it would for the owner. */
+async function checked(draftId) {
+  for (let i = 0; i < 120; i++) {
+    const d = (await api("GET", "/drafts?limit=1000")).find((x) => x.id === draftId);
+    const x = d?.delivery;
+    if (!d || d.action_kind !== "agent" || !x?.message_id || x.resolved || x.unchecked) return;
+    await sleep(250);
+  }
+  throw new Error(`the message draft ${draftId} answers was never checked`);
+}
 
 /** Fail the step unless `check()` turns true within a few seconds. */
 async function expect(check, what) {
@@ -101,8 +112,12 @@ async function step(name, fn, { expected = null } = {}) {
     if (b.problems.length) failures.push(`${name}: ${b.problems.join(" | ")}`);
     console.log(`${b.problems.length ? "✗" : "✓"} ${name}${b.problems.length ? `  ${b.problems.join(" | ")}` : ""}`);
   } catch (e) {
-    failures.push(`${name}: ${e.message}`);
-    console.log(`✗ ${name}  ${e.message}`);
+    // What the page said at the time (a toast), so a failure explains itself.
+    const said = await b.eval("[...document.querySelectorAll('.toast')].map((t) => t.textContent.trim()).filter(Boolean).join(' / ')").catch(() => "");
+    const over = await b.eval("(() => { const s = document.querySelector('.scrim'); return s ? (s.querySelector('h2, h3, .title')?.textContent || s.textContent).trim().slice(0, 80) : ''; })()").catch(() => "");
+    const why = `${e.message}${said ? ` (toasts: ${said})` : ""}${over ? ` (open over the page: ${over})` : ""} at ${await b.eval("location.hash").catch(() => "?")}`;
+    failures.push(`${name}: ${why}`);
+    console.log(`✗ ${name}  ${why}`);
     await b.key("Escape").catch(() => {});
   }
 }
@@ -516,6 +531,8 @@ await step("inbox-sent-by-hand", async () => {
   await go(`#/inbox/${d.id}`);
   await b.until("document.querySelector('input[name=\"subject\"]')", 8000);
   await b.eval(`(() => { const i = document.querySelector('input[name="subject"]'); i.value += " (refused)"; return true; })()`);
+  await checked(d.id);
+  await sleep(500); // the list the keys read refreshes on the draft's live event
   await b.key("a");
   await b.until("document.querySelector('[data-sendnow]')", 8000);
   await b.key("n");
@@ -537,6 +554,8 @@ await step("inbox-sent-changed", async () => {
   await b.eval(`(() => { const t = document.querySelector('textarea[name="body"]'); t.value += "\\n\\nThe PR: https://github.com/example/lumen/pull/4711"; return true; })()`);
   // Sent as HTML the link would arrive as written; "(rewritten)" makes the demo outbox change it anyway.
   await b.eval(`(() => { const i = document.querySelector('input[name="subject"]'); i.value += " (rewritten)"; return true; })()`);
+  await checked(d.id);
+  await sleep(500); // the list the keys read refreshes on the draft's live event
   await b.key("a");
   await b.until("document.querySelector('[data-sendnow]')", 8000);
   await b.key("n");
@@ -672,8 +691,8 @@ await step("automations-codex", async () => {
 await step("automations-codex-confinement", async () => { await b.click("details.fold summary", "What the AI tool may do"); await expect(() => b.eval("document.body.textContent.includes('default_permissions') && document.body.textContent.includes('Never readable')"), "Codex's permission profile and the secret folders are shown"); await shoot("automations-codex-confinement"); });
 await step("automations-run-with", async () => {
   await b.click("[data-runwith]");
-  await b.until("document.querySelector('.dialog select[name=agent]')");
-  await b.eval("(() => { const s = document.querySelector('.dialog select[name=agent]'); s.value = 'claude'; s.dispatchEvent(new Event('change')); })()");
+  await b.until("document.querySelector('.dialog select[name=__agent]')");
+  await b.eval("(() => { const s = document.querySelector('.dialog select[name=__agent]'); s.value = 'claude'; s.dispatchEvent(new Event('change')); })()");
   await sleep(200);
   await shoot("automations-run-with");
   await b.key("Escape");
@@ -1168,7 +1187,7 @@ await step("agents-not-installed", async () => {
   const conf = join(home, "hangar.yaml");
   const before = readFileSync(conf, "utf8");
   try {
-    writeFileSync(conf, before.replace(/(antigravity: \{ binary: )([^ }]+)/, "$1$2-not-installed"));
+    writeFileSync(conf, before.replace(/(antigravity: \{ binary: "?)([^ }"]+)/, "$1$2-not-installed"));
     await api("POST", "/reload");
     await go("#/agents");
     await expect(async () => (await api("GET", "/agents?fresh=true")).find((a) => a.id === "antigravity")?.status === "missing", "Antigravity reads as not installed");
@@ -1259,7 +1278,7 @@ await step("inbox-suggestion", async () => {
 });
 await step("inbox-suggestion-confirm", async () => {
   await b.click("[data-change]");
-  await b.until("document.querySelector('.dialog')?.textContent.includes(\"cron: '0 * * * *'\")");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('cron: ' + String.fromCharCode(34) + '0 * * * *' + String.fromCharCode(34))");
   await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('About 24 runs a day instead of 48')"), "what it means");
   await shoot("inbox-suggestion-confirm");
 });
@@ -1268,7 +1287,7 @@ await step("inbox-suggestion-applied", async () => {
   await b.click('.dialog [data-act="yes"]');
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Schedule changed to hourly'))"), "changed");
   await expect(async () => (await api("GET", `/suggestions/${sid}`)).status === "applied", "applied");
-  if (!readFileSync(join(home, "automations/ci-watch/automation.yaml"), "utf8").includes(`trigger: { type: schedule, cron: '0 * * * *' }`)) throw new Error("only the cron changes");
+  if (!readFileSync(join(home, "automations/ci-watch/automation.yaml"), "utf8").includes(`trigger: { type: schedule, cron: "0 * * * *" }`)) throw new Error("only the cron changes");
   await go(`#/inbox/${sid}`);
   await expect(() => b.eval("document.body.textContent.includes('Changed: it now runs hourly.')"), "the decided suggestion");
   await shoot("inbox-suggestion-applied");
@@ -1282,7 +1301,7 @@ await step("automations-tune-applied", async () => {
 await step("automations-tune-undone", async () => {
   await b.click("#settings-card [data-undo]");
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('runs every 30 minutes again'))"), "undone");
-  if (!readFileSync(join(home, "automations/ci-watch/automation.yaml"), "utf8").includes(`cron: '*/30 * * * *'`)) throw new Error("the old schedule is back");
+  if (!readFileSync(join(home, "automations/ci-watch/automation.yaml"), "utf8").includes(`cron: "*/30 * * * *"`)) throw new Error("the old schedule is back");
   await expect(() => b.eval("document.getElementById('settings-card')?.textContent.includes('undone')"), "listed as undone");
   await shoot("automations-tune-undone");
 });
@@ -1707,9 +1726,110 @@ await step("automations-tightened", async () => {
   await go("#/agents");
 });
 
+// #40 web lows: small behaviours with no screen of their own, checked in the page.
+await step("web-pure-helpers", async () => {
+  await go("#/overview");
+  const r = await b.eval(`(async () => {
+    const out = [];
+    const runs = await import("/views/runs.js");
+    // WEB-F06: odd transcript lines render as rows and never throw.
+    for (const line of [null, 7, "text", { type: "user", message: { content: "typed" } }, { type: "user", message: { content: [null, { type: "tool_result", content: [null, { text: "x" }] }] } }, { type: "assistant", message: { content: [null, { type: "text", text: "hi" }] } }, { type: "assistant", message: { content: "plain" } }]) {
+      try { const h = runs.lineHtml(line); if (typeof h !== "string") out.push("not a string"); } catch (e) { out.push("threw on " + JSON.stringify(line) + ": " + e.message); }
+    }
+    if (!runs.lineHtml(null).includes("event")) out.push("null is not an event row");
+    if (!runs.lineHtml({ type: "assistant", message: { content: [null, { type: "text", text: "hi" }] } }).includes("hi")) out.push("a text part after a null was lost");
+    // Real lines still read as text and results, never the raw-event fallback.
+    const said = runs.describe({ type: "assistant", message: { content: [null, { type: "text", text: "hi" }, { type: "tool_use", name: "Read", input: {} }] } });
+    if (JSON.stringify(said?.map((p) => p[0])) !== JSON.stringify(["Claude", "tool"])) out.push("assistant line: " + JSON.stringify(said));
+    const res = runs.describe({ type: "user", message: { content: [{ type: "tool_result", content: [null, { text: "x" }] }] } });
+    if (JSON.stringify(res) !== JSON.stringify([["result", "res", "x", true]])) out.push("tool result: " + JSON.stringify(res));
+    // WEB-F11: highlighting never splits markup or entities.
+    const { mark } = await import("/palette.js");
+    const cases = [["Mail archive", ["m", "a"], "<mark>Ma</mark>il <mark>a</mark>rchive"], ["A & B", ["amp", "lt"], "A &amp; B"], ["a <b> mark", ["a", "mark", "lt"], "<mark>a</mark> &lt;b&gt; <mark>mark</mark>"], ["Tom & Jerry", ["&"], "Tom <mark>&amp;</mark> Jerry"], ["İstanbul a", ["a"], "İst<mark>a</mark>nbul <mark>a</mark>"]];
+    for (const [t, terms, want] of cases) { const got = mark(t, terms); if (got !== want) out.push("mark(" + t + ") = " + got + ", wanted " + want); }
+    // WEB-F14: the next waiting entry is counted among the waiting ones.
+    const { nextPending } = await import("/views/inbox.js");
+    const L = (id, status) => ({ id, status });
+    const all = [L("f", "failed"), L("x", "pending"), L("y", "pending")];
+    if (nextPending(all, "x")?.id !== "y") out.push("after x: " + JSON.stringify(nextPending(all, "x")));
+    if (nextPending(all, "y") !== null) out.push("after the last one there is no next");
+    if (nextPending([L("a", "pending"), L("b", "pending"), L("c", "pending")], "a")?.id !== "b") out.push("plain list");
+    if (nextPending(all, "gone")?.id !== "x") out.push("unknown id: " + JSON.stringify(nextPending(all, "gone")));
+    return out;
+  })()`);
+  if (r.length) throw new Error(r.join("; "));
+});
+// WEB-F10: a malformed escape in the address is a page that does not exist.
+await step("web-router-bad-escape", async () => {
+  await go("#/overview");
+  await b.eval("location.hash = '#/items/%zz'; true");
+  await expect(() => b.eval("document.body.textContent.includes('Page not found')"), "Page not found for a bad %-escape");
+  await go("#/overview");
+});
+// WEB-F08: a slow answer for the item opened first never paints over the second.
+await step("web-stale-detail", async () => {
+  const list = await api("GET", "/items?limit=50");
+  if (list.length < 2) throw new Error("the demo needs two items");
+  const [first, second] = list;
+  await go("#/items");
+  await b.eval(`(() => { const f = window.fetch; window.fetch = (u, ...a) => String(u).includes("/api/items/${first.id}") && !String(u).includes("?") ? new Promise((ok) => setTimeout(() => ok(f(u, ...a)), 1500)) : f(u, ...a); return true; })()`);
+  await b.eval(`location.hash = "#/items/${first.id}"; true`);
+  await sleep(200);
+  await b.eval(`location.hash = "#/items/${second.id}"; true`);
+  await sleep(2500);
+  const shown = await b.eval("document.querySelector('#view .detail')?.textContent || ''");
+  if (!shown.includes(second.title) || shown.includes(first.title) && first.title !== second.title && !second.title.includes(first.title)) throw new Error(`the pane shows the wrong item: ${shown.slice(0, 120)}`);
+  await go("#/overview");
+});
+// WEB-F07: Re-run with no step ticked sends nothing.
+await step("web-rerun-none-ticked", async () => {
+  await go(`#/runs/${await runId(/^\[PR #405\]/)}`);
+  await b.eval("window.__posts = []; (() => { const f = window.fetch; window.fetch = (u, o, ...a) => { if (o && o.method === 'POST') window.__posts.push(String(u)); return f(u, o, ...a); }; })(); true");
+  await b.until("document.querySelector('[data-rerun]') && !document.querySelector('[data-rerun]').disabled");
+  await b.click("[data-rerun]");
+  await b.until("document.querySelector('.dialog input[name=note]')");
+  await b.eval("document.querySelectorAll('.dialog input[type=checkbox]').forEach((c) => { c.checked = false; }); document.querySelector('.dialog input[name=note]').value = 'typed note'; true");
+  await b.eval("document.querySelector('.dialog [data-act=\"yes\"]').click(); true");
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Tick at least one step'))"), "a toast asks for a step");
+  // The dialog is back with the note as typed.
+  await expect(() => b.eval("document.querySelector('.dialog input[name=note]')?.value === 'typed note'"), "the note is kept");
+  if (await b.eval("window.__posts.some((u) => u.includes('/rerun'))")) throw new Error("a re-run was sent with no step ticked");
+  await b.eval("document.querySelector('.dialog [data-act=\"no\"]').click(); true");
+});
+// WEB-F13: an automation input called `model` reaches the run.
+await step("web-run-input-named-model", async () => {
+  await go("#/automations/team-note");
+  await b.until("document.querySelector('[data-run]')");
+  await b.eval("window.__bodies = []; (() => { const f = window.fetch; window.fetch = (u, o, ...a) => { if (o && o.method === 'POST' && String(u).endsWith('/runs')) window.__bodies.push(o.body); return f(u, o, ...a); }; })(); true");
+  await b.click("[data-run]");
+  await b.until("document.querySelector('.dialog')");
+  await b.eval("(() => { const i = document.createElement('input'); i.name = 'model'; i.value = 'from-input'; document.querySelector('.dialog .form').appendChild(i); document.querySelector('.dialog input[name=week]').value = '9'; return true; })()");
+  await b.eval("document.querySelector('.dialog [data-act=\"yes\"]').click(); true");
+  await expect(() => b.eval("window.__bodies.length === 1"), "the run is posted");
+  const body = JSON.parse(await b.eval("window.__bodies[0]"));
+  if (body.inputs?.model !== "from-input" || body.inputs?.week !== "9") throw new Error(`inputs: ${JSON.stringify(body)}`);
+});
+// WEB-F12: `r` on a row that cannot load never fails silently.
+await step("web-run-key-broken-row", async () => {
+  mkdirSync(join(home, "automations/typo"), { recursive: true });
+  writeFileSync(join(home, "automations/typo/automation.yaml"), "name: Typo\ndescriptio: A half-written automation.\nlifecycle: single\n");
+  await api("POST", "/reload");
+  await go("#/automations");
+  await b.until("[...document.querySelectorAll('#view .list .row')].some((r) => r.dataset.id === 'typo')");
+  await b.eval("window.__rej = 0; window.addEventListener('unhandledrejection', () => { window.__rej++; }); true");
+  for (let i = 0; i < 40 && !(await b.eval("document.querySelector('#view .list .row.kb')?.dataset.id === 'typo'")); i++) await b.key("j");
+  await b.key("r");
+  await sleep(800);
+  if (await b.eval("window.__rej") > 0) throw new Error("an unhandled rejection");
+  rmSync(join(home, "automations/typo"), { recursive: true });
+  await api("POST", "/reload");
+}, { expected: /status of (404|422)/ });
+
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,
 // and blocks it from then on.
 await step("agents-verify-failed", async () => {
+  await go("#/agents");
+  await b.until("document.querySelector('[data-verify=\"codex\"]')");
   await b.click('[data-verify="codex"]');
   await b.until("document.querySelector('.toast.bad')", 30000);
   await expect(() => b.eval("document.body.textContent.includes('A write outside the run folder succeeded')"), "the failed check is named");

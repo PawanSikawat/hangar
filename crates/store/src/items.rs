@@ -112,7 +112,7 @@ impl Store {
     /// Save several items in one transaction.
     pub async fn save_items(&self, items: Vec<ActionItem>) -> Result<()> {
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             for i in &items {
                 write_item(&tx, i)?;
             }
@@ -132,7 +132,7 @@ impl Store {
     {
         let id = id.to_string();
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let before = tx
                 .query_row(&format!("SELECT {COLUMNS} FROM action_items WHERE id = ?"), [&id], from_row)
                 .optional()?
@@ -203,6 +203,17 @@ impl Store {
         self.call(move |c| match c.execute("DELETE FROM action_items WHERE id = ?", [&id])? {
             0 => Err(StoreError::NotFound(format!("action item {id}"))),
             _ => Ok(()),
+        })
+        .await
+    }
+
+    /// Every item whose triage is still pending, however many there are
+    /// (startup settles them all, #40 X1-F09).
+    pub async fn pending_triage_items(&self) -> Result<Vec<String>> {
+        self.call(|c| {
+            let mut st = c.prepare("SELECT id FROM action_items WHERE json_extract(triage, '$.state') = 'pending'")?;
+            let ids = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(ids)
         })
         .await
     }

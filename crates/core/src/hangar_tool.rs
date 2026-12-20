@@ -76,6 +76,9 @@ pub struct ParamTable {
     pub matches: Vec<String>,
 }
 
+/// The most argument lists checked for one command (the product of its listed values).
+const MAX_VARIANTS: usize = 256;
+
 /// The parameter kinds.
 pub const KINDS: &[&str] = &["int", "word", "repo", "text"];
 
@@ -102,6 +105,8 @@ const REFUSED: &[&[&str]] = &[
     &["gcloud", "auth"],
     &["gcloud", "secrets"],
     &["kubectl", "config"],
+    &["kubectl", "secret"],
+    &["kubectl", "secrets"],
     &["kubectl", "exec"],
     &["kubectl", "cp"],
     &["kubectl", "proxy"],
@@ -193,19 +198,69 @@ impl HangarTool {
                     p.push(format!("{}: param `{name}`: {problem}", at(c)));
                 }
             }
-            let words: Vec<&str> = std::iter::once(self.name.as_str())
-                .chain(c.args.iter().map(String::as_str).filter(|a| !a.starts_with('-') && !a.contains('{')))
-                .collect();
-            if let Some(r) = REFUSED.iter().find(|r| contains_in_order(&words, r)) {
-                p.push(format!("{}: `{}` reads or hands out credentials; Hangar never runs it for a run", at(c), r.join(" ")));
+            // A placeholder that is a whole argument could name a subcommand or
+            // resource (`merge`, `secrets`): only a number, an `owner/name`, or
+            // one of listed values that pass the same checks below may stand
+            // there (#40 OUT-F14). That holds after a bare flag too, since
+            // Hangar cannot tell `--label {x}` from `--paginate {x}`: a free
+            // word that is a flag's value is written `--flag={x}`.
+            let mut variants: Vec<Vec<String>> = vec![c.args.clone()];
+            for (i, a) in c.args.iter().enumerate() {
+                let ph = crate::spec::action::placeholders(a);
+                let positional = ph.len() == 1 && a == &format!("{{{}}}", ph[0]);
+                let (true, Some(spec)) = (positional, c.params.get(ph.first().copied().unwrap_or_default())) else { continue };
+                let listed = match spec {
+                    ParamSpec::Table(t) if !t.one_of.is_empty() => Some(&t.one_of),
+                    _ => None,
+                };
+                match listed {
+                    Some(values) if values.iter().any(|v| v.starts_with('-')) => {
+                        p.push(format!("{}: `{a}` stands where a subcommand goes, so its listed values may not start with `-`", at(c)));
+                    }
+                    Some(values) if variants.len() * values.len() > MAX_VARIANTS => {
+                        p.push(format!("{}: `{a}` stands where a subcommand goes and lists too many values to check", at(c)));
+                    }
+                    Some(values) => {
+                        variants = variants
+                            .iter()
+                            .flat_map(|v| {
+                                values.iter().map(move |val| {
+                                    let mut n = v.clone();
+                                    n[i] = val.clone();
+                                    n
+                                })
+                            })
+                            .collect();
+                    }
+                    None if matches!(spec.kind(), Some("int" | "repo")) => {}
+                    None => {
+                        let flag = i.checked_sub(1).and_then(|j| c.args.get(j)).filter(|f| f.starts_with('-') && !f.contains('='));
+                        let hint = flag.map(|f| format!("; if it is the value of `{f}`, write `{f}={a}`")).unwrap_or_default();
+                        p.push(format!(
+                            "{}: `{a}` stands where a subcommand or resource goes, so its param must be an `int`, a `repo` or list its values with `one_of` (a free word could be `merge` or `secrets`){hint}",
+                            at(c)
+                        ));
+                    }
+                }
             }
-            let workflow_run = contains_in_order(&words, &["workflow", "run"]);
-            if let Some(w) = words.iter().skip(1).find(|w| WRITE_WORDS.contains(w)).copied().or(workflow_run.then_some("workflow run")) {
-                p.push(format!(
-                    "{}: `{w}` writes; anything that leaves goes through an action and a draft, never a Hangar-run tool",
-                    at(c)
-                ));
+            let mut found = std::collections::BTreeSet::new();
+            for args in &variants {
+                let words: Vec<&str> = std::iter::once(self.name.as_str())
+                    .chain(args.iter().map(String::as_str).filter(|a| !a.starts_with('-') && !a.contains('{')))
+                    .collect();
+                if let Some(r) = REFUSED.iter().find(|r| contains_in_order(&words, r)) {
+                    found.insert(format!("{}: `{}` reads or hands out credentials; Hangar never runs it for a run", at(c), r.join(" ")));
+                }
+                let workflow_run = contains_in_order(&words, &["workflow", "run"]);
+                if let Some(w) = words.iter().skip(1).find(|w| WRITE_WORDS.contains(w)).copied().or(workflow_run.then_some("workflow run"))
+                {
+                    found.insert(format!(
+                        "{}: `{w}` writes; anything that leaves goes through an action and a draft, never a Hangar-run tool",
+                        at(c)
+                    ));
+                }
             }
+            p.extend(found);
         }
         p
     }
@@ -370,6 +425,42 @@ mod tests {
         assert!(e.validate().is_empty());
         assert!(render(&e.commands[0], json!({ "k": "secrets" }).as_object().expect("obj")).is_err());
         assert!(glob("a*c", "abbc") && !glob("a*c", "abd") && glob("*", ""));
+    }
+
+    #[test]
+    fn a_value_never_stands_where_a_subcommand_or_resource_goes() {
+        // #40 OUT-F14
+        let problems = |program: &str, args: &str, params: &str| {
+            tool(&format!("name: {program}\nrun_by: hangar\ncommands:\n  - id: c\n    args: {args}\n    params: {params}\n")).validate()
+        };
+        let has = |p: Vec<String>, what: &str| assert!(p.iter().any(|m| m.contains(what)), "{what}: {p:?}");
+        let free = "stands where a subcommand or resource goes";
+        has(problems("gh", "[pr, '{verb}', '{n}']", "{ verb: word, n: int }"), free);
+        has(problems("kubectl", "[get, '{resource}']", "{ resource: word }"), free);
+        has(problems("gh", "[search, '{q}']", "{ q: text }"), free);
+        has(problems("gh", "[pr, '{verb}']", "{ verb: { type: word, match: ['v*'] } }"), free);
+        // The first argument, and one after a bare flag (which may take no value: `--paginate`).
+        has(problems("gh", "['{verb}', status]", "{ verb: word }"), free);
+        has(problems("gh", "[pr, --paginate, '{verb}']", "{ verb: word }"), "write `--paginate={verb}`");
+        // Listed values are each checked like literal words.
+        has(problems("gh", "[pr, '{verb}', '{n}']", "{ verb: { one_of: [view, merge] }, n: int }"), "`merge` writes");
+        has(problems("kubectl", "[get, secrets]", "{}"), "reads or hands out credentials");
+        has(problems("kubectl", "[get, '{resource}']", "{ resource: { one_of: [pods, secrets] } }"), "reads or hands out credentials");
+        has(problems("kubectl", "[get, '{resource}']", "{ resource: { one_of: ['-o', pods] } }"), "may not start with `-`");
+        let many = (0..300).map(|n| format!("v{n}")).collect::<Vec<_>>().join(", ");
+        has(problems("kubectl", "[get, '{resource}']", &format!("{{ resource: {{ one_of: [{many}] }} }}")), "too many values");
+        // What is safe stays allowed: a flag's value, numbers, repositories, safe listed values.
+        for (program, args, params) in [
+            ("gh", "[pr, list, '--state={s}']", "{ s: word }"),
+            ("gh", "[pr, list, --limit, '{n}']", "{ n: int }"),
+            ("gh", "[pr, list, '--author={a}']", "{ a: text }"),
+            ("gh", "[pr, view, '{n}', --repo, '{r}']", "{ n: int, r: repo }"),
+            ("gh", "[repo, view, '{r}']", "{ r: repo }"),
+            ("kubectl", "[get, '{resource}']", "{ resource: { one_of: [pods, services] } }"),
+        ] {
+            let p = problems(program, args, params);
+            assert!(p.is_empty(), "{args}: {p:?}");
+        }
     }
 
     #[test]

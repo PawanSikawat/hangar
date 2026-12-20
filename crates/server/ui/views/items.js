@@ -245,8 +245,10 @@ export async function renderItems(host, params) {
   async function showDetail() {
     selectPane(!!p.id);
     if (!p.id) return renderDetail(null);
-    const it = await load(detail, () => api(`/items/${p.id}`), { skel: skelDetail(3), what: "this item" });
-    if (it) renderDetail(it);
+    const want = p.id;
+    const it = await load(detail, () => api(`/items/${want}`), { skel: skelDetail(3), what: "this item" });
+    // Another item was opened meanwhile: this answer is stale (#40 WEB-F08).
+    if (it && p.id === want) renderDetail(it);
   }
 
   // Shortcuts act on the highlighted row, else the open item.

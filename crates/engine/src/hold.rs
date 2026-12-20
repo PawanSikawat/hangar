@@ -358,8 +358,13 @@ impl Engine {
             })
             .collect();
         self.inner.store.save_items(done).await?;
+        // The case stays flagged while another run's signs on it are unreviewed,
+        // flag-only ones included (#40 OUT-F12).
         if let Some(case_id) = &run.case_id {
-            self.inner.store.set_case_flag(case_id, None).await?;
+            let waiting = open(ItemFilter { case_id: Some(case_id.clone()), tag: Some(TRIPWIRE_TAG.into()), ..Default::default() }).await?;
+            if waiting.is_empty() {
+                self.inner.store.set_case_flag(case_id, None).await?;
+            }
         }
         // Another run of this automation that tripped and still waits keeps it held.
         let others = open(ItemFilter {

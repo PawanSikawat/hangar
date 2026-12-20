@@ -559,6 +559,10 @@ impl Engine {
         if tuned > 0 {
             tracing::warn!("{tuned} suggested setting(s) were being written when Hangar stopped; settled from the files");
         }
+        let triaging = self.settle_pending_triage().await;
+        if triaging > 0 {
+            tracing::warn!("{triaging} item(s) were being triaged when Hangar stopped; marked failed, Triage tries again");
+        }
         let tidied = self.tidy_pending_drafts().await;
         if tidied > 0 {
             tracing::info!("{tidied} older duplicate draft(s) marked superseded");
@@ -570,6 +574,14 @@ impl Engine {
             }
         }
         let runs = self.inner.store.fail_interrupted_runs().await?;
+        // What a kill left on disk for them: the tool spec (named environment
+        // values) and knowledge copies, and the scratch and check folders of
+        // calls that were going (a webhook URL among them). Nothing uses any of
+        // it at startup (#40 X1-F10).
+        for run in &runs {
+            crate::tools::finish(self.inner.layout.root(), &run.id);
+        }
+        sweep_leftovers(self.inner.layout.root());
         for run in runs.iter().filter(|r| !r.is_eval()) {
             self.attach_failure_item(run, run.error.as_deref().unwrap_or("interrupted")).await;
             self.refresh_closure(&run.id).await;
@@ -587,6 +599,59 @@ impl Engine {
             tracing::warn!("{sets} eval set(s) were interrupted by the last shutdown");
         }
         Ok(runs.iter().filter(|r| !r.is_eval()).count())
+    }
+}
+
+/// Remove what one-off calls left under `state/scratch/` and `state/checks/`
+/// (the folders themselves stay, `scratch/alerts` included).
+fn sweep_leftovers(root: &std::path::Path) {
+    let state = root.join(hangar_core::layout::STATE_DIR);
+    for dir in [state.join("scratch/alerts"), state.join("checks")] {
+        remove_children(&dir, |_| true);
+    }
+    remove_children(&state.join("scratch"), |name| name != "alerts");
+}
+
+/// Remove each entry of `dir` whose name `which` accepts (a symlink goes as
+/// the link, never what it points to).
+fn remove_children(dir: &std::path::Path, which: impl Fn(&std::ffi::OsStr) -> bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten().filter(|e| which(&e.file_name())) {
+        let path = e.path();
+        let gone = if e.file_type().is_ok_and(|t| t.is_dir()) { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+        if let Err(err) = gone {
+            tracing::warn!("could not remove {}: {err}", path.display());
+        }
+    }
+}
+
+/// A run's entry in `active`, removed when this is dropped: also when the
+/// run's task panics (#40 X1-F12).
+pub(crate) struct ActiveClaim(Engine, String);
+
+impl ActiveClaim {
+    pub(crate) fn new(engine: &Engine, run_id: &str) -> Self {
+        Self(engine.clone(), run_id.to_string())
+    }
+}
+
+impl Drop for ActiveClaim {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.0.inner.active.lock() {
+            active.remove(&self.1);
+        }
+    }
+}
+
+/// An event source's entry in `polling`, removed when this is dropped: also
+/// when the poll panics (#40 X1-F12).
+pub(crate) struct PollClaim(pub(crate) Engine, pub(crate) String);
+
+impl Drop for PollClaim {
+    fn drop(&mut self) {
+        if let Ok(mut polling) = self.0.inner.polling.lock() {
+            polling.remove(&self.1);
+        }
     }
 }
 

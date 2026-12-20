@@ -156,6 +156,9 @@ fn walk(k: &Knowledge, denied: &[PathBuf], skipped: &mut Vec<(String, String)>) 
     Ok(found)
 }
 
+/// Why a read may fail by chance: the file stays indexed as it was.
+const TRANSIENT: &[&str] = &["unreadable", "changed while read"];
+
 /// Read one file the walk found, refusing anything that changed into something else meanwhile.
 fn read(f: &Found) -> std::result::Result<String, &'static str> {
     use std::io::Read as _;
@@ -331,7 +334,11 @@ fn index_blocking(
     seen.extend(remote_keys.iter().map(String::as_str));
     // The whole walk finished: files that are gone (or now skipped) are tombstoned;
     // a remote source that was not fully fetched keeps its documents.
-    let skipped_keys: HashSet<&str> = skipped.iter().map(|(k, _)| k.as_str()).collect();
+    // A read that failed by chance (a save replacing the file between walk and
+    // read) keeps the document it had; only what is unindexable by policy
+    // removes it (#40 KNOW-F03).
+    let skipped_keys: HashSet<&str> =
+        skipped.iter().filter(|(_, why)| !TRANSIENT.contains(&why.as_str())).map(|(k, _)| k.as_str()).collect();
     let mut gone = Vec::new();
     for (key, d) in &old {
         if keep.iter().any(|p| key.starts_with(p.as_str())) {

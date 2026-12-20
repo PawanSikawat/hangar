@@ -79,31 +79,40 @@ fn host_is_local(host: &str) -> bool {
 }
 
 pub async fn local_only(State(e): State<hangar_engine::Engine>, req: Request, next: Next) -> Response {
-    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default().to_string();
-    if !host_is_local(&host) {
-        return (StatusCode::FORBIDDEN, "Hangar only answers requests addressed to localhost.").into_response();
-    }
-    let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    if !safe && req.headers().get(CSRF_HEADER).and_then(|v| v.to_str().ok()) != Some("1") {
-        return (StatusCode::FORBIDDEN, "Missing the X-Hangar header.").into_response();
-    }
-    if !safe && !same_origin(&req, &host) {
-        return (StatusCode::FORBIDDEN, "Changes are accepted only from Hangar's own page.").into_response();
-    }
-    let path = req.uri().path().to_string();
-    if path.starts_with("/api/") && !open_route(req.method(), &path) {
-        let ok = token_of(&req).is_some_and(|t| hangar_engine::authority::check(e.layout().root(), &t));
-        if !ok {
-            return locked();
-        }
-    }
-    let mut res = next.run(req).await;
+    // A refusal carries the same headers as an answer (#40 X3-F04).
+    let mut res = match refusal(&e, &req) {
+        Some(refused) => refused,
+        None => next.run(req).await,
+    };
     let h = res.headers_mut();
     h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     res
+}
+
+/// The refusal for a request that may not pass, or `None` to let it through.
+fn refusal(e: &hangar_engine::Engine, req: &Request) -> Option<Response> {
+    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default().to_string();
+    if !host_is_local(&host) {
+        return Some((StatusCode::FORBIDDEN, "Hangar only answers requests addressed to localhost.").into_response());
+    }
+    let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    if !safe && req.headers().get(CSRF_HEADER).and_then(|v| v.to_str().ok()) != Some("1") {
+        return Some((StatusCode::FORBIDDEN, "Missing the X-Hangar header.").into_response());
+    }
+    if !safe && !same_origin(req, &host) {
+        return Some((StatusCode::FORBIDDEN, "Changes are accepted only from Hangar's own page.").into_response());
+    }
+    let path = req.uri().path().to_string();
+    if path.starts_with("/api/") && !open_route(req.method(), &path) {
+        let ok = token_of(req).is_some_and(|t| hangar_engine::authority::check(e.layout().root(), &t));
+        if !ok {
+            return Some(locked());
+        }
+    }
+    None
 }
 
 #[cfg(test)]

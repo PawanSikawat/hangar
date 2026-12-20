@@ -99,6 +99,41 @@ async fn requests_from_other_hosts_or_without_the_header_are_refused() {
     assert_eq!(status(req("localhost:7878", "POST", true)).await, StatusCode::OK);
 }
 
+/// #40 X3-F04: a refusal carries the same four security headers as an answer.
+#[tokio::test]
+async fn guard_refusals_carry_the_security_headers() {
+    let a = app();
+    let build = |host: &str, method: &str, extra: &[(&str, &str)], token: bool| {
+        let mut b = Request::builder().method(method).uri("/api/reload").header("host", host);
+        if token {
+            b = b.header("x-hangar-token", &a.token);
+        }
+        for (k, v) in extra {
+            b = b.header(*k, *v);
+        }
+        b.body(Body::empty()).expect("request")
+    };
+    let refused = [
+        build("evil.test", "GET", &[], true),
+        build("localhost:7878", "POST", &[], true),
+        build("localhost:7878", "POST", &[("x-hangar", "1"), ("origin", "http://evil.test")], true),
+        build("localhost:7878", "GET", &[], false),
+    ];
+    for req in refused {
+        let res = a.router.clone().oneshot(req).await.expect("response");
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let h = res.headers();
+        assert!(
+            h.get("content-security-policy")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|c| c.contains("script-src 'self'") && c.contains("frame-ancestors 'none'"))
+        );
+        assert_eq!(h.get("x-frame-options").and_then(|v| v.to_str().ok()), Some("DENY"));
+        assert_eq!(h.get("x-content-type-options").and_then(|v| v.to_str().ok()), Some("nosniff"));
+        assert_eq!(h.get("referrer-policy").and_then(|v| v.to_str().ok()), Some("no-referrer"));
+    }
+}
+
 #[tokio::test]
 async fn automations_show_everything_linked_and_broken_ones_still_list() {
     let a = app();

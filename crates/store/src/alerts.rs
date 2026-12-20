@@ -106,7 +106,7 @@ impl Store {
     /// Keep an alert, and prune old ones (by age, then by count).
     pub async fn save_alert(&self, a: AlertRow) -> Result<()> {
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute(
                 "INSERT INTO alerts (id, at, kind, automation, link, text, sent_to) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![a.id, a.at, a.kind.as_str(), a.automation, a.link, a.text, a.sent_to.join(",")],
@@ -364,7 +364,7 @@ impl Store {
     pub async fn finish_digest(&self, channel: ChannelKind, batch: &str, outcome: DigestOutcome, at: DateTime<Utc>) -> Result<()> {
         let batch = batch.to_string();
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             match outcome {
                 DigestOutcome::Sent => {
                     tx.execute("UPDATE alert_deliveries SET state = 'digested' WHERE batch = ?1 AND state = 'digesting'", params![batch])?;
@@ -399,7 +399,7 @@ impl Store {
     /// waits again and is sent again (at least once, never lost).
     pub async fn reset_digesting(&self) -> Result<usize> {
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute(
                 "UPDATE alert_channels SET digest_on = NULL
                  WHERE channel IN (SELECT DISTINCT channel FROM alert_deliveries WHERE state = 'digesting')",
@@ -430,7 +430,7 @@ impl Store {
     /// only after it was, so a stop in between shows it again.
     pub async fn mac_digest_sent(&self, until: DateTime<Utc>, today: chrono::NaiveDate) -> Result<()> {
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             mark_day(&tx, MAC, today)?;
             tx.execute("UPDATE alert_channels SET digest_at = ?2 WHERE channel = ?1", params![MAC, until])?;
             tx.commit()?;

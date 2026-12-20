@@ -544,8 +544,8 @@ impl ExecutorSpec {
             }
         }
         if let Some(m) = self.model() {
-            if m.trim().is_empty() || m.contains(char::is_whitespace) {
-                p.push(format!("executor: `{m}` is not a model name"));
+            if let Some(why) = crate::outside::model_problem(m) {
+                p.push(format!("executor: {why}"));
             }
         }
         if let ExecutorSpec::Command { command } = self {
@@ -922,6 +922,22 @@ inputs: [{ name: a }, { name: a }]
         assert!(err.to_string().contains("max_budget_usd"), "{err}");
         let spec: AutomationSpec = yaml::from_str("name: x\nexecutor: { type: antigravity, effort: huge }").expect("parses");
         assert!(spec.validate().iter().any(|p| p.contains("huge")));
+    }
+
+    #[test]
+    fn an_executor_model_cannot_be_taken_for_an_option() {
+        // #40 DATA-F03
+        let long = "a".repeat(81);
+        for agent in ["claude", "codex", "antigravity"] {
+            for bad in ["--settings=/tmp/x", "a b", long.as_str()] {
+                let spec: AutomationSpec =
+                    yaml::from_str(&format!("name: x\nexecutor: {{ type: {agent}, model: '{bad}' }}")).expect("parses");
+                assert!(spec.validate().iter().any(|p| p.contains("is not a model name")), "{agent} {bad}");
+            }
+            let ok: AutomationSpec =
+                yaml::from_str(&format!("name: x\nexecutor: {{ type: {agent}, model: claude-sonnet-4-5 }}")).expect("parses");
+            assert!(ok.validate().is_empty(), "{:?}", ok.validate());
+        }
     }
 
     #[test]

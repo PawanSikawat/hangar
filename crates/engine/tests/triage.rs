@@ -222,3 +222,27 @@ async fn windows_saved_rules_with_a_bom_triage_and_save_as_they_were() {
     assert!(err.to_string().contains("mixes Windows and Unix"), "{err}");
     assert_eq!(std::fs::read_to_string(h.home.path().join("triage.md")).expect("read"), "One.\r\nTwo.\n");
 }
+
+/// #40 X1-F09: an item whose triage died with the process does not say
+/// "triaging" for ever after a restart.
+#[tokio::test]
+async fn an_item_left_triaging_by_a_stop_is_failed_at_startup() {
+    let h = harness();
+    let e = &h.e;
+    h.exec.push_json(answer("required", "me"));
+    let item = e.capture_item("read the hangar readme").await.expect("captures");
+    let done = triaged(e, &item.id).await;
+    assert_eq!(done.triage.state, TriageState::Done);
+    h.exec.push_json(answer("optional", "me"));
+    let kept = e.capture_item("triaged fine").await.expect("captures");
+    assert_eq!(triaged(e, &kept.id).await.triage.state, TriageState::Done);
+    // A triage that never finished: Pending in the store, no task behind it.
+    let mut stuck = e.store().get_item(&done.id).await.expect("item");
+    stuck.triage = hangar_core::model::Triage { state: TriageState::Pending, ..Default::default() };
+    e.store().save_item(stuck).await.expect("save");
+    e.recover().await.expect("recovers");
+    let after = e.store().get_item(&done.id).await.expect("item");
+    assert_eq!(after.triage.state, TriageState::Failed);
+    assert!(after.triage.error.is_some_and(|m| m.contains("press Triage")));
+    assert_eq!(e.store().get_item(&kept.id).await.expect("item").triage.state, TriageState::Done);
+}

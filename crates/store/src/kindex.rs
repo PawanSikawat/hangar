@@ -360,7 +360,7 @@ impl KnowledgeIndex {
     /// transaction. Returns how many nodes were added, changed or removed.
     pub fn apply(&self, pack: &str, generation: i64, batch: &[DocChange]) -> Result<usize> {
         self.with(|c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let now = Utc::now();
             let mut changed = 0;
             for ch in batch {
@@ -469,7 +469,7 @@ impl KnowledgeIndex {
     /// generation 5 must never be told nothing changed since).
     pub fn drop_pack(&self, pack: &str) -> Result<i64> {
         self.with(|c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let generation: i64 =
                 tx.query_row("SELECT generation FROM kn_packs WHERE pack = ?1", [pack], |r| r.get(0)).optional()?.unwrap_or(0);
             tx.execute("DELETE FROM kn_history WHERE node IN (SELECT id FROM kn_nodes WHERE pack = ?1)", [pack])?;

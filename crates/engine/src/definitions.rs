@@ -314,13 +314,30 @@ impl Engine {
             let problems = |reg: &Registry| reg.problems.iter().filter(|p| p.file == rel).map(|p| p.message.clone()).collect::<Vec<_>>();
             let old = problems(&before);
             if problems(&after).iter().any(|p| !old.contains(p)) {
-                write_atomic(path, &original, &edited).map_err(io)?;
-                self.reload();
                 let why = after.problems.iter().find(|p| p.file == rel).map(|p| format!(": {}", p.message)).unwrap_or_default();
-                return Err(EngineError::Invalid(format!("{rel} would not load with {what}{why}, so nothing was changed")));
+                return Err(self.put_back(path, &original, &edited, &rel, what, &why));
             }
         }
         Ok(rel)
+    }
+
+    /// Undo an edit that would not load. When the original cannot be written
+    /// back (a full disk, a file changed meanwhile), reload anyway and say the
+    /// file is left as edited, so the owner is not told it was left alone
+    /// (#40 X1-F07).
+    fn put_back(&self, path: &Path, original: &str, edited: &str, rel: &str, what: &str, why: &str) -> EngineError {
+        match write_atomic(path, original, edited) {
+            Ok(()) => {
+                self.reload();
+                EngineError::Invalid(format!("{rel} would not load with {what}{why}, so nothing was changed"))
+            }
+            Err(e) => {
+                self.reload();
+                EngineError::Invalid(format!(
+                    "{rel} would not load with {what}{why}, and the old text could not be put back ({e}); the file is left as edited, so fix or restore it by hand"
+                ))
+            }
+        }
     }
 
     /// Run an automation on another AI tool from now on: rewrites its
@@ -617,6 +634,32 @@ mod tests {
     }
 
     use super::*;
+
+    /// #40 X1-F07: when the undo write fails, the owner is told the file is
+    /// left as edited, and the registry is reloaded to match it.
+    #[test]
+    fn a_failed_undo_says_the_file_is_left_as_edited_and_reloads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::write(root.join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+        std::fs::create_dir_all(root.join("automations/vote")).expect("mkdir");
+        let path = root.join("automations/vote/automation.yaml");
+        let good = "name: Vote\ndescription: Votes\nsteps:\n  - { title: Read, instructions: Read it. }\nlifecycle: single\n";
+        std::fs::write(&path, good).expect("write");
+        let engine = Engine::builder(root).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
+        assert!(engine.registry().automations.contains_key("vote"));
+        // The file now holds text that is neither what was read nor what was edited: the undo is refused.
+        std::fs::write(&path, "name: [broken\n").expect("someone else wrote");
+        let err = engine.put_back(&path, good, "name: Edited\n", "automations/vote/automation.yaml", "this edit", ": bad");
+        let EngineError::Invalid(m) = err else { panic!("{err:?}") };
+        assert!(m.contains("left as edited") && m.contains("changed on disk meanwhile"), "{m}");
+        assert!(!engine.registry().automations.contains_key("vote"), "the registry was reloaded");
+        // The plain path still puts the original back.
+        std::fs::write(&path, "name: Edited\n").expect("edited");
+        let err = engine.put_back(&path, good, "name: Edited\n", "automations/vote/automation.yaml", "this edit", ": bad");
+        assert!(matches!(&err, EngineError::Invalid(m) if m.ends_with("so nothing was changed")), "{err:?}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), good);
+    }
 
     #[test]
     fn a_file_changed_outside_hangar_is_a_conflict_and_is_left_alone() {

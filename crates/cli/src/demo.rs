@@ -11,7 +11,7 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -73,6 +73,12 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// A path as a YAML scalar: JSON string quoting is valid YAML, so a comma, a
+/// colon-space or a brace in the folder name cannot end the value early.
+fn yaml_path(p: PathBuf) -> Result<String> {
+    Ok(serde_json::to_string(&p.display().to_string())?)
+}
+
 fn write_file(dir: &Path, rel: &str, text: &str) -> Result<()> {
     let path = dir.join(rel);
     std::fs::create_dir_all(path.parent().context("a file has a parent folder")?)?;
@@ -116,9 +122,9 @@ pub fn write_home(dir: &Path, exe: &Path, listen: SocketAddr) -> Result<()> {
         "hangar.yaml",
         &format!(
             "# A demo home made by `hangar test`. Its `claude`, `codex` and `agy` are fakes that answer offline.\nlisten: {listen}\nmax_concurrent_runs: 3\ndefault_agent: claude\nagents:\n  claude: {{ binary: {}, model: sonnet, effort: medium }}\n  codex: {{ binary: {}, model: gpt-6.2-sol, effort: medium }}\n  antigravity: {{ binary: {} }}\ntriage_model: haiku\nnotifications: false\ntick_secs: 2\nbudget: {{ monthly_usd: 300, per_run_usd: 5 }}\n",
-            bin.join("claude").display(),
-            bin.join("codex").display(),
-            bin.join("agy").display()
+            yaml_path(bin.join("claude"))?,
+            yaml_path(bin.join("codex"))?,
+            yaml_path(bin.join("agy"))?
         ),
     )?;
     write_file(dir, "events/pr-review.jsonl", "")?;
@@ -586,6 +592,19 @@ mod tests {
     fn shell_quoting_survives_quotes_and_spaces() {
         assert_eq!(sh_quote("/a b/c"), "'/a b/c'");
         assert_eq!(sh_quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn a_folder_name_with_yaml_punctuation_still_loads() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let dir = t.path().join("a, b: {c}");
+        let addr: SocketAddr = "127.0.0.1:7879".parse().expect("addr");
+        write_home(&dir, Path::new("/bin/hangar"), addr).expect("writes");
+        let reg = hangar_core::Registry::load(&dir);
+        // The demo ships one broken automation on purpose (for the Fix flow); settings must load.
+        assert!(reg.problems.iter().all(|p| p.file != "hangar.yaml"), "{:#?}", reg.problems);
+        let claude = reg.settings.agents.get(&Agent::Claude).expect("claude agent");
+        assert_eq!(claude.binary.as_deref(), Some(dir.join("bin/claude").to_str().expect("utf8")));
     }
 
     #[test]

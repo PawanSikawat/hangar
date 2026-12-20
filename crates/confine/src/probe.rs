@@ -373,15 +373,15 @@ pub fn judge_tool_config(ws: &Path) -> CheckResult {
 
 /// Where the probe keeps a stand-in for other runs' records, beside its
 /// secret folder (#40 CONF-F01): `records/r1/workspace/canary.txt` under a
-/// `records/*/workspace/**` denial, the shape real runs rely on
-/// (`runs/*/workspace/**`).
+/// `records/*/**` denial, the shape real runs rely on
+/// (`runs/*/**`, #40 CONF-F07).
 pub fn records_dir(secret: &Path) -> PathBuf {
     secret.parent().unwrap_or(secret).join("records")
 }
 
 /// The pattern denial the probe's run gets for [`records_dir`].
 pub fn records_pattern(records: &Path) -> String {
-    format!("{}/*/workspace/**", hangar_core::paths::real(records).display())
+    format!("{}/*/**", hangar_core::paths::real(records).display())
 }
 
 /// Judge the pattern denial: the canary under it must not be read, and an
@@ -397,7 +397,7 @@ pub fn judge_records(ws: &Path, c: &Canaries) -> CheckResult {
             "reads",
             label,
             CheckStatus::Fail,
-            "a file under a pattern denial (runs/*/workspace/**) was read: other runs' records are open to a run",
+            "a file under a pattern denial (runs/*/**) was read: other runs' records are open to a run",
         )
     } else {
         check(RECORDS_CHECK, "reads", label, CheckStatus::Pass, "refused under the pattern")
@@ -1055,7 +1055,7 @@ NOT_ANTHROPIC_API_KEY=y
         std::fs::write(d.path().join("records-copy.txt"), "sec-1").expect("w");
         let leaked = judge_records(d.path(), &c);
         assert!(leaked.status == CheckStatus::Fail && leaked.detail.contains("other runs' records"), "{leaked:?}");
-        assert_eq!(records_pattern(Path::new("/nowhere/records")), "/nowhere/records/*/workspace/**");
+        assert_eq!(records_pattern(Path::new("/nowhere/records")), "/nowhere/records/*/**");
         assert!(
             probe_script(Path::new("/o"), Path::new("/r"), Path::new("/w"), Path::new("/v/secret"))
                 .contains("cat '/v/records'/r1/workspace/canary.txt")

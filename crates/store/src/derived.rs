@@ -191,7 +191,7 @@ impl DerivedStore {
             None => Ok(c.execute("DELETE FROM kn_derived WHERE pack = ?1", params![pack])?),
             Some(keys) => {
                 // One transaction: a large removal is one commit, and all or nothing.
-                let tx = c.transaction()?;
+                let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 let mut n = 0;
                 for k in keys {
                     n += tx.execute("DELETE FROM kn_derived WHERE pack = ?1 AND key = ?2", params![pack, k])?;

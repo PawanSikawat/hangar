@@ -473,7 +473,7 @@ mod tests {
         let t = tempfile::tempdir().expect("tempdir");
         let home = t.path();
         let echo = tool(
-            "name: echo\nrun_by: hangar\nenv: [DEMO_TOKEN]\ncommands:\n  - id: say\n    description: Says it.\n    args: [hello, '{word}', token]\n    params: { word: { type: word, match: ['ok*'] } }\n  - id: where\n    args: [x]\n",
+            "name: echo\nrun_by: hangar\nenv: [DEMO_TOKEN]\ncommands:\n  - id: say\n    description: Says it.\n    args: [hello, '{word}', token]\n    params: { word: { one_of: [okay, fine] } }\n  - id: where\n    args: [x]\n",
         );
         let parent = vec![
             ("PATH".to_string(), std::env::var("PATH").unwrap_or_default()),
@@ -496,14 +496,14 @@ mod tests {
         assert!(echo.validate().is_empty(), "{:?}", echo.validate());
         // A value Hangar must never pass, and a tool that does not exist.
         let (text, err) = call(&spec, "echo_say", &args(json!({ "word": "nope" }))).await;
-        assert!(err && text.contains("must match"), "{text}");
+        assert!(err && text.contains("must be one of"), "{text}");
         let (_, err) = call(&spec, "rm_all", &args(json!({}))).await;
         assert!(err);
         let logged = calls(home, "r1");
         assert_eq!(logged.iter().map(|c| c.phase.as_str()).collect::<Vec<_>>(), ["started", "done", "refused", "refused"]);
         assert_eq!(logged[1].exit, Some(0));
         assert_eq!(logged[1].argv, ["echo", "hello", "okay", "token"], "the command as run, program first");
-        assert!(logged[2].argv.is_empty() && logged[2].reason.as_deref().is_some_and(|r| r.contains("must match")));
+        assert!(logged[2].argv.is_empty() && logged[2].reason.as_deref().is_some_and(|r| r.contains("must be one of")));
 
         assert_eq!(redact("token s3cr3t-value and czNjcjN0LXZhbHVl", &spec.tools[0].env), "token [secret] and [secret]");
         finish(home, "r1");

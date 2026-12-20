@@ -121,12 +121,18 @@ impl Settings {
         if let Some(bad) = self.baseline_tools.iter().find(|t| t.is_empty() || t.contains(char::is_whitespace)) {
             p.push(format!("`baseline_tools`: `{bad}` is not a program name"));
         }
+        if let Some(why) = self.triage_model.as_deref().and_then(crate::outside::model_problem) {
+            p.push(format!("`triage_model`: {why}"));
+        }
         if self.claude_binary.trim().is_empty() {
             p.push("`claude_binary` is empty".into());
         }
         for (agent, a) in &self.agents {
             if a.binary.as_deref().is_some_and(|b| b.trim().is_empty()) {
                 p.push(format!("`agents.{agent}.binary` is empty"));
+            }
+            if let Some(why) = a.model.as_deref().and_then(crate::outside::model_problem) {
+                p.push(format!("`agents.{agent}.model`: {why}"));
             }
             if let Some(e) = &a.effort {
                 if !agent.efforts().contains(&e.as_str()) {
@@ -210,6 +216,22 @@ mod tests {
         let bad: Settings = yaml::from_str("agents:\n  codex: { effort: huge }\n").expect("parses");
         assert_eq!(bad.validate().len(), 1);
         assert!(yaml::from_str::<Settings>("agents:\n  cursor: {}\n").is_err(), "unknown tools are refused");
+    }
+
+    #[test]
+    fn a_model_in_settings_cannot_be_taken_for_an_option() {
+        // #40 DATA-F03
+        let long = "a".repeat(81);
+        for bad in ["--permission-mode=bypassPermissions", "a b", long.as_str()] {
+            let s: Settings =
+                yaml::from_str(&format!("triage_model: '{bad}'\nagents:\n  claude: {{ model: '{bad}' }}\n  codex: {{ model: '{bad}' }}\n"))
+                    .expect("parses");
+            let p = s.validate();
+            assert_eq!(p.len(), 3, "{bad}: {p:?}");
+            assert!(p.iter().any(|m| m.starts_with("`triage_model`")) && p.iter().any(|m| m.starts_with("`agents.codex.model`")), "{p:?}");
+        }
+        let ok: Settings = yaml::from_str("triage_model: sonnet\nagents:\n  claude: { model: claude-sonnet-4-5 }\n").expect("parses");
+        assert!(ok.validate().is_empty(), "{:?}", ok.validate());
     }
 
     #[test]

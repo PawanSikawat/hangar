@@ -114,7 +114,7 @@ impl Store {
     /// restart's recovery or the owner set meanwhile. Whether it saved.
     pub async fn save_run_if_open(&self, run: Run) -> Result<bool> {
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if get(&tx, &run.id)?.is_some_and(|r| r.status.is_terminal()) {
                 return Ok(false);
             }
@@ -186,7 +186,7 @@ impl Store {
     /// Returns them so the engine can attach "investigate" items.
     pub async fn fail_interrupted_runs(&self) -> Result<Vec<Run>> {
         self.call(|c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let mut out = Vec::new();
             {
                 let mut stmt = tx.prepare(&format!("SELECT {COLUMNS} FROM runs WHERE status IN ('queued', 'running')"))?;

@@ -291,6 +291,9 @@ impl StreamState {
             },
             "turn.completed" => {
                 self.completed = true;
+                // A reconnect notice (`error`) before a finished turn was not fatal
+                // (#40 CONF-F09); `turn.failed` after one still is.
+                self.failure = None;
                 let n = |k: &str| v.pointer(&format!("/usage/{k}")).and_then(Value::as_u64).unwrap_or(0);
                 let total = n("input_tokens") + n("output_tokens") + n("reasoning_output_tokens");
                 self.tokens = Some(self.tokens.unwrap_or(0) + total);
@@ -593,5 +596,20 @@ mod tests {
         s.observe(r#"{"type":"turn.failed","error":{"message":"quota reached"}}"#);
         assert_eq!(s.finish(&ok, None).expect_err("fails"), ExecError::Failed("Codex stopped: quota reached".into()));
         assert!(StreamState::default().finish(&ok, None).is_err());
+    }
+
+    /// #40 CONF-F09: a reconnect notice before a finished turn does not fail the run.
+    #[test]
+    fn an_error_notice_before_a_finished_turn_is_not_fatal() {
+        let ok = process::Output { code: Some(0), stdout: String::new(), stderr: String::new(), timed_out: false, cancelled: false };
+        let mut s = StreamState::default();
+        s.observe(r#"{"type":"error","message":"Reconnecting... 2/5"}"#);
+        s.observe(r#"{"type":"item.completed","item":{"id":"1","type":"agent_message","text":"done"}}"#);
+        s.observe(r#"{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}"#);
+        assert_eq!(s.finish(&ok, None).expect("finishes").text, "done");
+        let mut s = StreamState::default();
+        s.observe(r#"{"type":"turn.completed","usage":{}}"#);
+        s.observe(r#"{"type":"error","message":"stream died"}"#);
+        assert!(s.finish(&ok, None).is_err(), "an error after the turn still fails");
     }
 }

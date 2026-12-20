@@ -109,6 +109,25 @@ async fn links_resolve_inside_one_source_and_answer_both_ways() {
 }
 
 #[tokio::test]
+async fn a_document_whose_name_has_a_hash_has_links_too() {
+    // #40 KNOW-F04
+    let h = harness();
+    let e = &h.e;
+    write(h._a.path(), "one/docs/c#-guide.md", "# Guide\nSee [readme](../README.md).\n\n## Use\nx\n");
+    write(h._a.path(), "one/more.md", "# More\nRead [the guide](docs/c%23-guide.md#use).\n");
+    e.index_pack("notes").await.expect("indexed");
+    let d = e.knowledge_links("notes", "0/docs/c#-guide.md").expect("a document with a # in its name");
+    assert!(d.linkable);
+    assert_eq!(d.to.iter().map(|t| t.key.as_str()).collect::<Vec<_>>(), ["0/README.md"]);
+    assert_eq!(d.from.iter().map(|f| f.doc.as_str()).collect::<Vec<_>>(), ["0/more.md"], "linked from by its encoded name");
+    let s = e.knowledge_links("notes", "0/docs/c#-guide.md#Guide/Use").expect("its section");
+    assert_eq!(s.from.iter().map(|f| f.doc.as_str()).collect::<Vec<_>>(), ["0/more.md"]);
+    let from_readme = e.knowledge_links("notes", "0/more.md").expect("links");
+    assert_eq!(from_readme.to.iter().map(|t| t.key.as_str()).collect::<Vec<_>>(), ["0/docs/c#-guide.md#Guide/Use"]);
+    assert!(matches!(e.knowledge_links("notes", "0/docs/c#-nope.md"), Err(EngineError::NotFound(_))));
+}
+
+#[tokio::test]
 async fn a_run_asks_its_own_snapshot_and_gets_it_fenced() {
     let h = harness();
     let e = &h.e;

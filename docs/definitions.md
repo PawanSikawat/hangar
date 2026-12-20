@@ -56,10 +56,12 @@ trigger:                               # manual (default) | schedule | event
 # trigger: { type: schedule, cron: "0 9 * * 1-5", catch_up: latest }   # latest | all | skip
 #   five fields are standard cron: minute hour day month weekday, 0 and 7 Sunday, 1 Monday;
 #   six or seven fields (seconds first) are the `cron` crate's format, where 1 is Sunday
+#   a due run that cannot be created (a required input without a default, a store error) leaves a
+#   required item and an alert; it is not retried. A held automation or a reached cap has its own item.
 
 executor:                              # claude | codex | antigravity | command; leave out for the default tool
   type: claude
-  model: sonnet                        # optional; else the tool's default from hangar.yaml
+  model: sonnet                        # optional (one word, at most 80 characters, never starting with `-`); else the tool's default from hangar.yaml
   effort: high                         # low | medium | high | xhigh | max
   max_budget_usd: 10                   # Claude only: the run stops past this cost
 # executor: { type: codex, model: gpt-6.2-sol, effort: medium }
@@ -129,7 +131,7 @@ health:                                # extra preflight checks
 
 **What runs never read or inherit.** No run, of any AI tool, may read Hangar's secret paths, whatever its other grants:
 
-- **Credentials:** `~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.kube`, `~/.docker`, `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`, `~/.config/gh`, `~/.cargo/credentials.toml`, the password stores.
+- **Credentials:** `~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.kube`, `~/.docker`, `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`, `~/.config/gh`, `~/.cargo/credentials.toml`, `~/.pgpass`, `~/.my.cnf`, `~/.s3cfg`, `~/.boto`, `~/.gem/credentials`, rclone, Pulumi, Stripe and Heroku configs, `~/.age`, the password stores.
 - **The AI tools' own credentials:** `~/.claude`, `~/.claude.json`, `~/.codex`, `~/.gemini`.
 - **Shell histories.**
 - **On macOS:** keychains, mail, messages, cookies and browser profiles.
@@ -156,7 +158,7 @@ Codex's commands also drop anything named like a secret. `hangar.yaml` `pass_env
 Some programs only work with your credentials: `gh`, `aws`, `kubectl`. A run never gets those (`~/.config/gh` and the like are never readable), so granting the program alone does not help, and granting its credentials would hand a run everything they can do. Instead, an automation can list **commands Hangar runs for it**: an entry in `tools` with `run_by: hangar`.
 
 - **The run calls a command by name with values.** Each command becomes a tool the AI tool can call (`gh_pr_view`), served by Hangar over MCP. Hangar checks the values, builds the arguments in one pass, runs the program outside the sandbox with its own credentials, and gives the run the output, labelled as data. The run never holds the program, its flags or its token, and the program is not on the run's own program list.
-- **`args` is fixed except for placeholders.** The first argument is fixed. A placeholder is a whole argument (`"{number}"`) or follows a literal `--flag=`. It never follows a flag that runs code or reads a file (`--jq`, `-F`, `--input`, …).
+- **`args` is fixed except for placeholders.** The first argument is fixed. A placeholder is a whole argument (`"{number}"`) or follows a literal `--flag=`. It never follows a flag that runs code or reads a file (`--jq`, `-F`, `--input`, …). A placeholder where a subcommand or resource goes (not the value of a flag, e.g. `pr {verb}` or `kubectl get {resource}`) must be an `int`, a `repo`, or list its values with `one_of`, and each listed value is checked like a literal word (a `merge` or `secrets` in the list is a problem): a free word could name a write or a credential.
 - **Each placeholder has a type in `params`:**
   - `int`: a whole number.
   - `word`: letters, digits, `.`, `_` and `-`, not starting with `-`.
@@ -280,7 +282,7 @@ A run stops at its **hard** limits: `executor.max_budget_usd` (and the home's `b
 
 - **Passed again and again:** when a soft limit is passed in at least 3 of the automation's last 10 measured runs, on at least 3 different days, Health warns, the automation's Limits card says so, and you are notified once (again only after it cleared). A measured run succeeded, was not stopped by a limit, is not an eval, a twin, a re-run or a run with a note, showed no signs of prompt injection, is not on a flagged case, and ran on the automation's current AI tool. For cost, it reported one: Codex and Antigravity report no dollar cost, so on them only `time` applies (Health says so).
 - **A new soft limit:** Hangar may suggest one: the highest of the runs over it, rounded up (so the warning does not come straight back) (to $0.10, or a minute), at most 1.5× today's and below 90% of the hard limit. Change writes only `limits.<cost|time>.soft`, with the file as you saw it, and checks the hard limit again; Keep as is means that value is not suggested again; Undo puts the old one back. It never changes a hard limit. When no value fits, only the warning shows: check a cheaper model, or raise the hard limit yourself. `analyse: { skip: [limits.cost.soft] }` stops the suggestion, never the warning.
-- **What is checked when it loads:** a value that does not parse or is not above 0, or a `hard:` key (the hard limits are the keys above). A soft limit at or above its hard one is a health warning, never a load problem: a soft limit never stops runs. `limits:` never marks evals as changed.
+- **What is checked when it loads:** a value that does not parse or is not above 0 (a cost above $1,000,000 or a time above 366 days is taken as a typo), or a `hard:` key (the hard limits are the keys above). A soft time limit may be above 4 hours: `timeout_secs` has no ceiling either. A soft limit at or above its hard one is a health warning, never a load problem: a soft limit never stops runs. `limits:` never marks evals as changed.
 
 ### A run stopped by its own limit
 
@@ -587,7 +589,7 @@ github-comment:
   command: [gh, pr, comment, "{target}", --body-file, "-"]
   stdin: body                          # body | subject | target
   timeout_secs: 120
-  contract: { targets: ["example/lumen#*"], only_for: [discussions] }
+  contract: { targets: ["https://github.com/example/lumen/pull/*"], only_for: [discussions] }
 ```
 
 ### Destinations
@@ -618,8 +620,8 @@ A `contract:` says what any draft for an action may contain and where it may go.
 | Rule | Checks |
 |---|---|
 | `to: [a@x.org, "*@x.org"]` | every address in the target, and every recipient the outward call names, is one of these (an address, or any at exactly that domain). With `to`, an agent delivery must name its recipients: a reply without `to` would go to whoever the thread says. |
-| `targets: ["owner/repo#*"]` | the whole target matches one pattern; `*` is the only wildcard |
-| `links: [host, "*.host"]` | every link in the target, subject and body goes to one of these hosts (`*.x.org` is any subdomain, not `x.org` itself). Links are found however they are written: `https://…`, `www.…`, a bare `name.com`, inside markdown; `mailto:`, `javascript:` and other schemes always break it; a host with non-ASCII letters never matches. `links: []` allows no links at all. |
+| `targets: ["https://github.com/owner/repo/pull/*"]` | the whole target matches one pattern; `*` is the only wildcard. For `gh pr comment` use full PR URLs: `gh` does not accept `owner/repo#12` |
+| `links: [host, "*.host"]` | every link in the target, subject and body goes to one of these hosts (`*.x.org` is any subdomain, not `x.org` itself). Links are found however they are written: `https://…`, `www.…`, a bare `name.com`, inside markdown; `mailto:`, `javascript:` and other schemes always break it; a host with non-ASCII letters never matches. `links: []` allows no links at all. A host-shaped word with a path or query (`evil.ru/x`) is a link whatever its ending, and with `links: []` any `name.tld` (even `install.sh`) counts, so a draft that promises no links never carries a clickable one. |
 | `max_chars: N` | the body has at most N characters |
 | `must_contain: [phrase]` | the body contains each phrase (literal, case-sensitive) |
 | `must_not_contain: [phrase]` | the target, subject and body contain none of them |
@@ -671,7 +673,7 @@ An `agent` action is delivered by Claude Code with one outward tool, and at most
 - With `verify`, the delivery reads the sent message back and Hangar compares it with the text you approved, word by word (rewrapped lines, markdown escapes and the quoted thread do not count). If the outbox changed it, the draft says what changed and a recommended action item asks whether to send a correction. Claude's Gmail connector turns every link in plain text into a `google.com/url?q=…` redirect (checked 2026-12-16).
 - With `html`, Hangar sends the approved text as the simplest HTML in that field (escaped, line breaks kept, nothing added) and no plain-text body. Gmail then keeps every link's text exactly as written and only sends the click through its redirect, as it does for all links. The approver allows that field only with Hangar's own rendering. Use `html: htmlBody` for Gmail.
 
-Some connector tools ask for a person's approval on every call (on Claude account connectors, Gmail's `reply` and `send_message` start on **Needs approval** in Claude → Settings → Connectors). During a delivery, Hangar answers those prompts itself, and the delivery never pre-allows the send or draft tool, so Hangar is asked on every call whatever the connector's own setting: your approval in the Inbox becomes exactly one approval, for the action's one tool, with your approved text and subject unchanged, never with an HTML body, files or other long text added, never sending a stored draft (`draftId`) or replying to everyone (`replyAll`), and never to an address (`to`, `cc`, `bcc` and the like) that is not in the draft's target or the action's `instructions`, and allowed by its contract. Every address must be a plain `name@host.tld`. Name the list address in `instructions` (`to: ["dev@example.org"]`). Anything else is refused and nothing is sent; the failure says what Hangar refused and why. Every question and answer is kept in the attempt's `approvals.jsonl`. A tool set to **blocked** cannot be approved by anyone; the failure names the setting. The draft tool also needs the connector's Google access to include writing drafts; Gmail answers "Insufficient scope" otherwise.
+Some connector tools ask for a person's approval on every call (on Claude account connectors, Gmail's `reply` and `send_message` start on **Needs approval** in Claude → Settings → Connectors). During a delivery, Hangar answers those prompts itself, and the delivery never pre-allows the send or draft tool, so Hangar is asked on every call whatever the connector's own setting: your approval in the Inbox becomes exactly one approval, for the action's one tool, with your approved text and subject unchanged, never with an HTML body, files or other long text added, never sending a stored draft (`draftId`) or replying to everyone (`replyAll`), and never to an address (`to`, `cc`, `bcc` and the like) that is not in the draft's target or the action's `instructions`, and allowed by its contract. Every address must be a plain `name@host.tld`, and the call runs with the bare addresses Hangar checked: a display name (`Name <dev@example.org>`) is dropped from `to`, `cc` and `bcc`. With `html`, `body`, `text` and any other field that holds prose must be empty or the approved text, so the plain-text alternative cannot say something else. A new message whose draft names `cc` is sent with exactly that `cc` (and no other). Name the list address in `instructions` (`to: ["dev@example.org"]`). Anything else is refused and nothing is sent; the failure says what Hangar refused and why. Every question and answer is kept in the attempt's `approvals.jsonl`. A tool set to **blocked** cannot be approved by anyone; the failure names the setting. The draft tool also needs the connector's Google access to include writing drafts; Gmail answers "Insufficient scope" otherwise.
 
 Hangar decides what happened from the delivery's transcript, never from the agent's answer: the tool must have been called exactly once, without an error. Anything else fails with the reason (not reached, refused, or called more than once, with a warning to check for duplicates) and a required action item. Each delivery attempt's transcript is kept in `state/deliveries/<draft id>/<attempt>/`. The automation's own runs never get the `send` or `draft` tool.
 

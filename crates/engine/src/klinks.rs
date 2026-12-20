@@ -61,8 +61,10 @@ pub fn linkable_prefixes(sources: &[hangar_core::spec::knowledge::SourceSpec]) -
     sources.iter().enumerate().filter(|(_, s)| matches!(s.kind(), "dir" | "git" | "github")).map(|(i, _)| format!("{i}/")).collect()
 }
 
-fn doc_of(key: &str) -> &str {
-    key.split('#').next().unwrap_or(key)
+/// The document a live node belongs to, as the index holds it. A key cannot
+/// be split at `#`: a file or URL may have one (`0/c#-guide.md`), #40 KNOW-F04.
+fn doc_of(ix: &KnowledgeIndex, pack: &str, key: &str) -> hangar_store::Result<Option<String>> {
+    Ok(ix.node(pack, key)?.filter(|n| n.deleted_gen.is_none()).map(|n| n.doc))
 }
 
 fn reads_links(prefixes: &[String], doc: &str) -> bool {
@@ -71,7 +73,8 @@ fn reads_links(prefixes: &[String], doc: &str) -> bool {
 
 /// A key's links, or `None` when it is not a live node of the pack.
 pub fn links_of(ix: &KnowledgeIndex, pack: &str, key: &str, prefixes: &[String]) -> hangar_store::Result<Option<Links>> {
-    let doc = doc_of(key);
+    let Some(doc) = doc_of(ix, pack, key)? else { return Ok(None) };
+    let doc = doc.as_str();
     let sections = ix.document_sections(pack, doc)?;
     let Some(here) = sections.iter().find(|s| s.0 == key) else { return Ok(None) };
     if !reads_links(prefixes, doc) {
@@ -144,7 +147,7 @@ pub fn links_of(ix: &KnowledgeIndex, pack: &str, key: &str, prefixes: &[String])
         at_least = hits.len() >= CANDIDATES;
         let target = titles(&sections);
         for h in hits {
-            let d = doc_of(&h.key).to_string();
+            let Some(d) = doc_of(ix, pack, &h.key)? else { continue };
             if d == doc || d.split('/').next() != Some(source) || !reads_links(prefixes, &d) {
                 continue;
             }

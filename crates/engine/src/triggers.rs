@@ -8,6 +8,8 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Local, TimeZone, Utc};
+use futures::FutureExt as _;
+use hangar_core::alerts::{Alert, Kind as AlertKind};
 use hangar_core::enums::{CaseCloser, CaseStatus, CatchUp, EventOutcome, TriggerKind};
 use hangar_core::model::{Case, EventRecord, Run, new_id};
 use hangar_core::spec::automation::{EventSourceSpec, FirstPoll, OnUpdate, TriggerSpec};
@@ -88,7 +90,7 @@ pub fn parse_events(stdout: &str) -> (Vec<Value>, Vec<String>) {
     for (n, line) in stdout.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
         match serde_json::from_str::<Value>(line) {
             Ok(Value::Object(mut o)) => match o.get("id").cloned() {
-                Some(Value::String(s)) if !s.is_empty() => events.push(Value::Object(o)),
+                Some(Value::String(s)) if !s.trim().is_empty() => events.push(Value::Object(o)),
                 Some(Value::Number(n)) => {
                     o.insert("id".into(), Value::String(n.to_string()));
                     events.push(Value::Object(o));
@@ -118,7 +120,12 @@ impl Engine {
             // Health is shown everywhere; have it ready instead of "unchecked".
             engine.refresh_health_in_background();
             loop {
-                engine.tick().await;
+                // A panic in one tick is logged and the next tick runs: a dead
+                // loop would stop every schedule while the UI looks healthy
+                // (#40 X1-F12).
+                if std::panic::AssertUnwindSafe(engine.tick()).catch_unwind().await.is_err() {
+                    tracing::error!("the scheduler's tick panicked; it keeps going");
+                }
                 let secs = engine.registry().settings.tick_secs;
                 tokio::time::sleep(Duration::from_secs(secs)).await;
             }
@@ -200,22 +207,68 @@ impl Engine {
         }
     }
 
-    async fn tick_schedule(&self, id: &str, cron: &str, catch_up: CatchUp, mut state: TriggerState, now: DateTime<Utc>) {
+    async fn tick_schedule(&self, id: &str, cron: &str, catch_up: CatchUp, state: TriggerState, now: DateTime<Utc>) {
         let Ok(schedule) = parse_cron(cron) else { return };
+        // Only `last_fired_at` is written, never the snapshot: a pause set
+        // since it was read stands (#40 RUN-F09).
         let Some(last) = state.last_fired_at else {
-            state.last_fired_at = Some(now);
-            let _ = self.inner.store.set_trigger_state(id, state).await;
+            let _ = self.inner.store.set_last_fired(id, now).await;
             return;
         };
         let n = due_runs(&schedule, last, now, catch_up, self.registry().settings.tick_secs);
-        state.last_fired_at = Some(now);
-        let _ = self.inner.store.set_trigger_state(id, state).await;
+        let _ = self.inner.store.set_last_fired(id, now).await;
         for _ in 0..n {
             let req = StartRun { trigger: TriggerKind::Schedule, actor: "hangar".into(), ..StartRun::manual(Map::new()) };
             if let Err(e) = self.start_run(id, req).await {
-                tracing::warn!("scheduled run of {id} failed to start: {e}");
+                self.scheduled_start_failed(id, &e).await;
             }
         }
+    }
+
+    /// A due scheduled run that could not be created: the fire is spent, so
+    /// the owner is told (a required item and an alert) instead of finding a
+    /// run missing (#40 RUN-F08). A `Conflict` is a deliberate refusal that
+    /// already has its own record (a held automation, a reached budget, a
+    /// stopping Hangar) and only gets a log line.
+    async fn scheduled_start_failed(&self, id: &str, e: &EngineError) {
+        tracing::warn!("scheduled run of {id} failed to start: {e}");
+        if matches!(e, EngineError::Conflict(_)) {
+            return;
+        }
+        let title = format!("The scheduled run of {id} could not start");
+        // One open item says it: a schedule that keeps failing (every minute,
+        // or many fires caught up in one tick) adds no more until it is closed.
+        let open = hangar_store::ItemFilter { automation_id: Some(id.to_string()), ..hangar_store::ItemFilter::unresolved() };
+        if self.inner.store.list_items(open).await.is_ok_and(|items| items.iter().any(|i| i.title == title)) {
+            return;
+        }
+        let detail = format!("The run due on {id}'s schedule was not created: {e}");
+        let now = Utc::now();
+        let item = hangar_core::model::ActionItem {
+            id: new_id(),
+            run_id: None,
+            case_id: None,
+            automation_id: Some(id.to_string()),
+            title: hangar_core::analyse::cut(&title, 200),
+            detail: detail.clone(),
+            priority: hangar_core::enums::Priority::Required,
+            owner: hangar_core::enums::Owner::Me,
+            status: hangar_core::enums::ItemStatus::Open,
+            tags: vec![crate::runner::ENGINE_TAG.into()],
+            due: None,
+            source_url: None,
+            how: Some("Fix what the message says, then start the run by hand: this fire will not be retried.".into()),
+            prompt: None,
+            blocked_on: None,
+            drop_reason: None,
+            triage: hangar_core::model::Triage::default(),
+            created_at: now,
+            updated_at: now,
+            resolved_at: None,
+        };
+        let _ = self.inner.store.save_items(vec![item]).await;
+        self.alert(Alert::new(AlertKind::System).of(id).at(format!("automations/{id}")), &title, &detail);
+        self.inner.bus.publish("item", None);
     }
 
     fn spawn_poll(&self, id: &str) {
@@ -226,11 +279,10 @@ impl Engine {
         let engine = self.clone();
         let id = id.to_string();
         tokio::spawn(async move {
+            // The claim ends however this task does, a panic included (#40 X1-F12).
+            let _claim = crate::engine::PollClaim(engine.clone(), id.clone());
             if let Err(e) = engine.poll(&id).await {
                 tracing::warn!("polling {id} failed: {e}");
-            }
-            if let Ok(mut p) = engine.inner.polling.lock() {
-                p.remove(&id);
             }
         });
     }
@@ -498,9 +550,7 @@ impl Engine {
         if !self.registry().automations.contains_key(id) {
             return Err(EngineError::NotFound(format!("automation {id}")));
         }
-        let mut s = self.inner.store.trigger_state(id).await?;
-        s.paused = paused;
-        self.inner.store.set_trigger_state(id, s).await?;
+        self.inner.store.set_paused(id, paused).await?;
         self.audit("me", if paused { "trigger.paused" } else { "trigger.resumed" }, format!("automation:{id}"), json!({})).await;
         self.inner.bus.publish("trigger", Some(id));
         Ok(())
@@ -567,6 +617,14 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[1]["id"], "7");
         assert_eq!(problems.len(), 3);
+    }
+
+    /// #40 X3-F05: a whitespace-only id is "no id", not one shared empty id.
+    #[test]
+    fn a_whitespace_id_is_no_id() {
+        let (events, problems) = parse_events("{\"id\":\" \",\"title\":\"a\"}\n{\"id\":\"  \",\"title\":\"b\"}\n");
+        assert!(events.is_empty());
+        assert_eq!(problems, ["line 1: no `id`", "line 2: no `id`"]);
     }
 
     /// #40 X1-F04: while a pack's refresh runs, another is refused (so a slow

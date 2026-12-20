@@ -148,7 +148,7 @@ fn git_stamps(git: &Path, rel: &Path, found: &mut BTreeMap<PathBuf, Stamp>, seen
     Some(())
 }
 
-/// The `path =` values a git config names (any section: more is watched,
+/// The `path =` values a git config names (key case-insensitive, as git's are; any section: more is watched,
 /// never less), with `~/` expanded and comments cut, followed into the files
 /// they name up to three deep.
 fn includes(config: &Path, depth: u8) -> Vec<(String, PathBuf)> {
@@ -157,7 +157,11 @@ fn includes(config: &Path, depth: u8) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for line in text.lines() {
         let l = line.trim();
-        let Some(v) = l.strip_prefix("path").map(str::trim_start).and_then(|r| r.strip_prefix('=')) else { continue };
+        let Some(v) =
+            l.get(..4).filter(|k| k.eq_ignore_ascii_case("path")).and_then(|_| l.get(4..)).and_then(|r| r.trim_start().strip_prefix('='))
+        else {
+            continue;
+        };
         let v = v.split([';', '#']).next().unwrap_or_default().trim().trim_matches('"');
         let target = match v.strip_prefix("~/") {
             Some(rest) => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest)).unwrap_or_else(|| PathBuf::from(v)),
@@ -360,7 +364,11 @@ pub fn denials(
             out.push(DenyRead::Path(rules));
         }
     }
+    // A run never needs another run's folder, so the whole of it is denied
+    // (eval.json, a command run's result.json too, #40 CONF-F07); the named
+    // files stay for a tool that matches the narrower shapes first.
     for pattern in [
+        "runs/*/**",
         "runs/*/workspace/**",
         "runs/*/transcript*.jsonl",
         "runs/*/prompt.md",
@@ -615,6 +623,10 @@ mod denial_tests {
             "the owner's rules for proposals (#14)"
         );
         assert!(d.contains(&DenyRead::Pattern(real(home).join("runs/*/workspace/**").display().to_string())), "finished workspaces");
+        assert!(
+            d.contains(&DenyRead::Pattern(real(home).join("runs/*/**").display().to_string())),
+            "the whole of another run's folder (eval.json, result.json), #40 CONF-F07"
+        );
 
         // Only an exact `secrets` entry lifts a denial; a grant that contains it does nothing here.
         let lifted = paths(&denials(home, &settings, &["~/.ssh".into(), "~".into()], None));
@@ -713,5 +725,13 @@ mod denial_tests {
         let got: Vec<(String, PathBuf)> = includes(&d.path().join("config"), 0);
         let home = std::env::var_os("HOME").map(PathBuf::from).expect("HOME");
         assert_eq!(got, [("~/shared.cfg".to_string(), home.join("shared.cfg")), ("/etc/x.cfg".to_string(), PathBuf::from("/etc/x.cfg"))]);
+    }
+
+    #[test]
+    fn includes_match_the_key_in_any_case() {
+        let d = tempfile::tempdir().expect("tempdir");
+        std::fs::write(d.path().join("config"), "[include]\n Path = /a.cfg\n\tPATH=/b.cfg\n pathx = /no\n").expect("w");
+        let got: Vec<String> = includes(&d.path().join("config"), 0).into_iter().map(|(v, _)| v).collect();
+        assert_eq!(got, ["/a.cfg", "/b.cfg"], "CONF-F08: git keys are case-insensitive");
     }
 }

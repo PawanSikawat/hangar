@@ -58,6 +58,11 @@ const RECIPIENT_FIELDS: &[&str] = &[
     "toaddresses",
 ];
 
+/// Fields that hold a message's plain text, by [`field_key`]: with an HTML
+/// body they must be empty or the approved text.
+const TEXT_FIELDS: &[&str] =
+    &["body", "plaintextbody", "textbody", "text", "plaintext", "plain", "altbody", "content", "message", "snippet", "description"];
+
 /// Copy and blind-copy fields, by [`field_key`].
 const CC_FIELDS: &[&str] = &["cc", "ccrecipient", "ccrecipients", "ccemail", "ccemails", "ccaddress", "ccaddresses"];
 
@@ -87,6 +92,45 @@ fn role(k: &str) -> Option<Role> {
     } else {
         RECIPIENT_FIELDS.contains(&k.as_str()).then_some(Role::To)
     }
+}
+
+/// The call with each top-level recipient field rewritten to the bare
+/// addresses [`decide`] checked: a display name (`x@evil.example <dev@x.org>`)
+/// is dropped, so the outbox receives only what was approved (#40 OUT-F06).
+/// A field that is not a string or a list of them is left as it is.
+pub fn bare_recipients(input: &Value) -> Value {
+    let bare = |s: &str| -> String {
+        s.split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| hangar_core::names::parse_address(v).unwrap_or_else(|| v.to_string()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut out = input.clone();
+    let Some(fields) = out.as_object_mut() else { return out };
+    for v in fields.iter_mut().filter(|(k, _)| role(k).is_some()).map(|(_, v)| v) {
+        match v {
+            Value::String(s) => *s = bare(s),
+            Value::Array(items) => {
+                for item in items {
+                    match item {
+                        Value::String(s) => *s = bare(s),
+                        Value::Object(m) => {
+                            for f in ["email", "address"] {
+                                if let Some(Value::String(s)) = m.get_mut(f) {
+                                    *s = bare(s);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Every address in a value, at any depth, with the nearest field naming
@@ -159,8 +203,8 @@ pub struct Expect {
     /// field of the call must be exactly these, and one must be there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ids: Option<PinnedIds>,
-    /// With `ids`: the only addresses allowed in `cc` (`to` fields use
-    /// `recipients`; `bcc` none).
+    /// With `ids`, or when the run named copies of a new message: the only
+    /// addresses allowed in `cc` (`to` fields use `recipients`; `bcc` none).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cc: Vec<String>,
     /// Where a message that has no address goes (a Slack channel, an issue, a
@@ -344,6 +388,9 @@ pub fn decide(e: &Expect, already: usize, tool_name: &str, input: &Value) -> Dec
             return Decision::Deny(format!("it goes to {other}, not to {} as you approved", dest.value));
         }
     }
+    // A reply, or a new message whose copies the run named: `cc` is its own
+    // list (#40 OUT-F10); otherwise a copy must be one of the recipients.
+    let own_cc = e.ids.is_some() || !e.cc.is_empty();
     let mut named = 0;
     for (k, value) in fields {
         let Some(role) = role(k) else { continue };
@@ -366,7 +413,7 @@ pub fn decide(e: &Expect, already: usize, tool_name: &str, input: &Value) -> Dec
             let Some(address) = hangar_core::names::parse_address(v) else {
                 return Decision::Deny(format!("its {k} has `{v}`, which is not a plain address"));
             };
-            let allowed = match (e.ids.is_some(), role) {
+            let allowed = match (own_cc, role) {
                 (true, Role::Cc) => &e.cc,
                 (true, Role::Bcc) => return Decision::Deny(format!("it adds {address} as bcc, which nobody approved")),
                 _ => &e.recipients,
@@ -396,7 +443,7 @@ pub fn decide(e: &Expect, already: usize, tool_name: &str, input: &Value) -> Dec
             Ok(a) => a,
             Err(w) => return Decision::Deny(format!("its {k} has `{w}`, which is not a plain address")),
         };
-        let ok = match (role(k), e.ids.is_some()) {
+        let ok = match (role(k), own_cc) {
             (Some(Role::Bcc), _) => return Decision::Deny(format!("it adds {address} as bcc ({k}), which nobody approved")),
             (Some(Role::Cc), true) => e.cc.contains(&address),
             (Some(Role::To), true) => e.recipients.contains(&address),
@@ -424,6 +471,27 @@ pub fn decide(e: &Expect, already: usize, tool_name: &str, input: &Value) -> Dec
         }
     } else if !fields.values().any(|v| v.as_str().is_some_and(|s| norm(s) == want)) {
         return Decision::Deny("its text is not the text you approved".into());
+    }
+    // In HTML mode the plain-text alternative some clients show must not say
+    // something else (#40 OUT-F09): a text field, or any prose, is empty or
+    // the approved text.
+    if let Some(h) = &e.html {
+        let pinned = |k: &str| e.destination.as_ref().is_some_and(|d| d.fields.iter().any(|f| field_key(f) == field_key(k)));
+        let other = fields.iter().find(|(k, v)| {
+            let key = field_key(k);
+            *k != &h.field
+                && key != "subject"
+                && role(k).is_none()
+                && id_kind(k).is_none()
+                && !SENDER_FIELDS.contains(&key.as_str())
+                && !pinned(k)
+                && v.as_str().is_some_and(|s| {
+                    !s.trim().is_empty() && norm(s) != want && (TEXT_FIELDS.contains(&key.as_str()) || s.contains(char::is_whitespace))
+                })
+        });
+        if let Some((k, _)) = other {
+            return Decision::Deny(format!("its {k} carries other text than the HTML you approved"));
+        }
     }
     // Nothing else may carry other text: only short fields (ids, addresses)
     // or the approved text itself.
@@ -469,7 +537,13 @@ pub fn answer(expect: &Path, log: &Path, tool_name: &str, input: &Value) -> Valu
             }
             Err(r) => Decision::Deny(r),
         },
-        Some(e) => decide(&e, read_log(log).iter().filter(|l| l.allowed && l.tool_name == e.tool).count(), tool_name, input),
+        Some(e) => {
+            let d = decide(&e, read_log(log).iter().filter(|l| l.allowed && l.tool_name == e.tool).count(), tool_name, input);
+            if d == Decision::Allow && tool_name == e.tool {
+                run_with = bare_recipients(input);
+            }
+            d
+        }
     };
     let (allowed, reason) = match &decision {
         Decision::Allow => (true, None),
@@ -727,6 +801,119 @@ mod tests {
             decide(&e, 0, "mcp__g__reply", &json!({ "attachments": [{ "content": "x" }], "htmlBody": render_html(body) })),
             Decision::Deny(_)
         ));
+    }
+
+    #[test]
+    fn html_mode_leaves_no_other_plain_text_alternative() {
+        // #40 OUT-F09
+        let html = render_html("hi");
+        let e = Expect {
+            tool: "mcp__g__send".into(),
+            body: "hi".into(),
+            find: vec![],
+            html: Some(HtmlBody { field: "htmlBody".into(), value: html.clone() }),
+            recipients: vec!["dev@example.org".into()],
+            subject: None,
+            require_recipients: false,
+            ids: None,
+            cc: vec![],
+            destination: Some(Destination { fields: vec!["channel".into()], value: "general chat".into() }),
+            plan: vec![],
+        };
+        let call = |extra: Value| {
+            let mut c = json!({ "htmlBody": html, "to": ["dev@example.org"], "messageId": "m1", "channel": "general chat", "from": "Me <me@example.org>" });
+            c.as_object_mut().expect("object").extend(extra.as_object().cloned().unwrap_or_default());
+            decide(&e, 0, "mcp__g__send", &c)
+        };
+        assert_eq!(call(json!({})), Decision::Allow);
+        assert_eq!(call(json!({ "body": "", "plaintextBody": "hi\n", "subject": null })), Decision::Allow, "empty or the approved text");
+        assert_eq!(call(json!({ "format": "html", "isHtml": true })), Decision::Allow, "short flags and enums are no text");
+        for bad in [
+            json!({ "body": "Click https://evil.example" }),
+            json!({ "plaintextBody": "Click" }),
+            json!({ "text": "https://evil.example" }),
+            json!({ "note": "pay me now" }),
+        ] {
+            assert!(matches!(call(bad.clone()), Decision::Deny(r) if r.contains("other text than the HTML")), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_display_name_is_dropped_from_what_runs() {
+        // #40 OUT-F06
+        let t = tempfile::tempdir().expect("tempdir");
+        let (expect, log) = (t.path().join("expect.json"), t.path().join("approvals.jsonl"));
+        let e = Expect {
+            tool: "mcp__g__send".into(),
+            body: "hi".into(),
+            find: vec!["mcp__g__find".into()],
+            html: None,
+            recipients: vec!["dev@example.org".into(), "b@example.org".into()],
+            subject: None,
+            require_recipients: false,
+            ids: None,
+            cc: vec![],
+            destination: None,
+            plan: vec![],
+        };
+        std::fs::write(&expect, serde_json::to_string(&e).expect("json")).expect("write");
+        let call = json!({
+            "body": "hi",
+            "to": "x@evil.example <dev@example.org>, \"y@evil.example\" <b@example.org>",
+            "cc": ["Dev <dev@example.org>", { "email": "z@evil.example <b@example.org>", "name": "Z" }],
+            "bcc": null,
+        });
+        let answered = answer(&expect, &log, "mcp__g__send", &call);
+        assert_eq!(answered["behavior"], "allow");
+        assert_eq!(
+            answered["updatedInput"],
+            json!({ "body": "hi", "to": "dev@example.org, b@example.org", "cc": ["dev@example.org", { "email": "b@example.org", "name": "Z" }], "bcc": null }),
+            "only the bare addresses that were checked"
+        );
+        assert_eq!(read_log(&log)[0].input, call, "the log keeps what was asked");
+        // Other tools and other shapes pass through unchanged.
+        let find = json!({ "q": "x@evil.example <a@b.org>" });
+        assert_eq!(bare_recipients(&find), find);
+        assert_eq!(bare_recipients(&json!("to")), json!("to"));
+        let odd = json!({ "to": [7, { "name": "x" }], "cc": 3 });
+        assert_eq!(bare_recipients(&odd), odd, "what is no address is left for decide() to refuse");
+        assert_eq!(answer(&expect, &log, "mcp__g__find", &find)["updatedInput"], find);
+    }
+
+    #[test]
+    fn copies_the_run_named_for_a_new_message_are_allowed_and_no_others() {
+        // #40 OUT-F10: no ids, but cc named.
+        let e = Expect {
+            tool: "mcp__g__send".into(),
+            body: "hi".into(),
+            find: vec![],
+            html: None,
+            recipients: vec!["a@example.org".into()],
+            subject: None,
+            require_recipients: true,
+            ids: None,
+            cc: vec!["b@example.org".into()],
+            destination: None,
+            plan: vec![],
+        };
+        let call = |extra: Value| {
+            let mut c = json!({ "body": "hi", "to": ["a@example.org"] });
+            c.as_object_mut().expect("object").extend(extra.as_object().cloned().unwrap_or_default());
+            decide(&e, 0, "mcp__g__send", &c)
+        };
+        assert_eq!(call(json!({ "cc": ["b@example.org"] })), Decision::Allow);
+        assert_eq!(call(json!({})), Decision::Allow, "a call may leave the copy out");
+        assert!(matches!(call(json!({ "cc": ["a@example.org"] })), Decision::Deny(r) if r.contains("a@example.org")), "cc is its own list");
+        assert!(matches!(call(json!({ "cc": ["c@example.org"] })), Decision::Deny(_)));
+        assert!(matches!(call(json!({ "bcc": ["b@example.org"] })), Decision::Deny(r) if r.contains("bcc")));
+        assert!(matches!(call(json!({ "message": { "cc": "c@example.org" } })), Decision::Deny(_)), "nested");
+        assert_eq!(call(json!({ "message": { "cc": "b@example.org" } })), Decision::Allow);
+        // Without named copies a copy must still be one of the recipients.
+        let plain = Expect { cc: vec![], ..e };
+        assert_eq!(
+            decide(&plain, 0, "mcp__g__send", &json!({ "body": "hi", "to": "a@example.org", "cc": "a@example.org" })),
+            Decision::Allow
+        );
     }
 
     #[test]

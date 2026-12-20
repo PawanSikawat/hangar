@@ -31,7 +31,11 @@ function match(path, query) {
     const m = path.match(r.re);
     if (m) {
       const params = { query };
-      r.names.forEach((n, i) => (params[n] = decodeURIComponent(m[i + 1])));
+      try {
+        r.names.forEach((n, i) => (params[n] = decodeURIComponent(m[i + 1])));
+      } catch {
+        return null; // a malformed %-escape names no page (#40 WEB-F10)
+      }
       return { r, params };
     }
   }
