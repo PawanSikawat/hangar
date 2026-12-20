@@ -8,6 +8,9 @@ use super::{CheckSpec, check_regex, parse_cron};
 use crate::enums::{AccessLevel, Agent, CatchUp, PathAccess, Policy};
 use crate::slug;
 
+/// The most days a day count in a definition may hold (ten years).
+pub const MAX_DAYS: u32 = 3650;
+
 /// The default time a run may take before it is stopped.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 2 * 60 * 60;
 /// The shortest interval an event source may be polled at.
@@ -288,6 +291,9 @@ impl LifecycleSpec {
         }
         if c.stale_after_days == Some(0) {
             p.push("lifecycle: `stale_after_days` must be above 0".into());
+        }
+        if c.stale_after_days.is_some_and(|d| d > MAX_DAYS) {
+            p.push(format!("lifecycle: `stale_after_days` must be at most {MAX_DAYS} (ten years)"));
         }
         match trigger {
             TriggerSpec::Event { closes_case, .. } => {
@@ -991,6 +997,9 @@ inputs: [{ name: a }, { name: a }]
         let p = spec.validate();
         assert!(p.iter().any(|m| m.contains("need an event trigger")), "{p:?}");
         assert!(p.iter().any(|m| m.contains("stale_after_days")), "{p:?}");
+        let far: AutomationSpec =
+            yaml::from_str("name: x\nlifecycle: { case: a PR, done_when: merged, stale_after_days: 4000000000 }").expect("parses");
+        assert!(far.validate().iter().any(|m| m.contains("at most 3650")), "a count past the calendar is refused");
         let spec: AutomationSpec = yaml::from_str(
             "name: x\ntrigger: { type: event, source: { type: command, command: [a] }, closes_case: { title: a } }\nlifecycle: { case: c, done_when: d, close: { title: b } }",
         )

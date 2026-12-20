@@ -276,3 +276,75 @@ async fn a_hold_or_a_removed_reminder_makes_it_stale_and_undo_never_overwrites_a
     e.reload();
     assert!(matches!(e.undo_suggestion(&s.id).await, Err(EngineError::Conflict(m)) if m.contains("no longer has a case reminder")));
 }
+
+fn open_case(k: usize, updated: chrono::DateTime<Utc>, deadline: Option<hangar_core::model::Deadline>) -> Case {
+    Case {
+        id: new_id(),
+        automation_id: "discuss".into(),
+        key: format!("busy-{k}"),
+        title: format!("[DISCUSS] Busy {k}"),
+        url: None,
+        status: CaseStatus::Active,
+        created_at: updated,
+        updated_at: updated,
+        closed: None,
+        deadline,
+        flag: None,
+    }
+}
+
+/// The stalest cases are the ones the reminder exists for: a busy home with more than 200 active
+/// cases still reminds about the oldest (#40 Y3-F03).
+#[tokio::test]
+async fn the_stalest_cases_are_reminded_on_a_home_with_hundreds_of_active_cases() {
+    let h = harness(DISCUSS);
+    for k in 0..250 {
+        // 200 touched a minute ago, then 50 quiet for 20 days or more.
+        let updated = if k < 200 { Utc::now() - Duration::minutes(1) } else { Utc::now() - Duration::days(20 + k as i64) };
+        h.e.store().save_case(open_case(k, updated, None)).await.expect("case");
+    }
+    assert_eq!(h.e.check_stale_cases().await, 50);
+    assert_eq!(h.e.check_stale_cases().await, 0, "once each");
+}
+
+/// A deadline case whose pending draft's run is older than the newest 300 runs of the home still
+/// gets its reminder (#40 Y3-F03).
+#[tokio::test]
+async fn a_deadline_case_is_reminded_although_its_runs_are_far_back() {
+    let h = harness(DISCUSS);
+    let at = Utc::now() + Duration::hours(2);
+    let case = open_case(0, Utc::now(), Some(hangar_core::model::Deadline { at, what: "the vote closes".into() }));
+    h.e.store().save_case(case.clone()).await.expect("case");
+    let run = |case_id: Option<String>, status, at: chrono::DateTime<Utc>| hangar_core::model::Run {
+        id: new_id(),
+        automation_id: "discuss".into(),
+        case_id,
+        trigger: hangar_core::enums::TriggerKind::Manual,
+        title: "Discuss".into(),
+        status,
+        closure: hangar_core::enums::Closure::Open,
+        summary: None,
+        error: None,
+        inputs: serde_json::json!({}),
+        event: None,
+        findings: vec![],
+        cost_usd: None,
+        agent: None,
+        model: None,
+        tokens: None,
+        steps: vec![],
+        deadline: None,
+        context: Default::default(),
+        created_at: at,
+        started_at: Some(at),
+        finished_at: Some(at),
+        eval: None,
+        stop: None,
+    };
+    let old = run(Some(case.id.clone()), hangar_core::enums::RunStatus::Failed, Utc::now() - Duration::days(30));
+    h.e.store().save_run(old).await.expect("old run");
+    for _ in 0..310 {
+        h.e.store().save_run(run(None, hangar_core::enums::RunStatus::Succeeded, Utc::now() - Duration::minutes(5))).await.expect("run");
+    }
+    assert_eq!(h.e.check_deadlines().await, 1, "its failed run is 311 runs back");
+}

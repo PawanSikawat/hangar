@@ -331,6 +331,8 @@ async fn open(home: &std::path::Path, print: bool, rotate: bool) -> Result<()> {
 async fn serve(home: PathBuf, listen: Option<SocketAddr>, open: bool) -> Result<()> {
     // One Hangar per home, before anything is recovered (#40 X1-F03).
     let _lock = hangar_engine::authority::lock_home(&home)?;
+    // Recovery fails every run left `running`: not while a foreground run or eval works (#40 Y4-F02).
+    let recovering = hangar_engine::authority::recovery_gate(&home)?;
     let engine = Engine::builder(&home)
         .auto_describe(true)
         .analyse(true)
@@ -344,6 +346,7 @@ async fn serve(home: PathBuf, listen: Option<SocketAddr>, open: bool) -> Result<
     };
     // Before anything runs: runs left "running" by the last shutdown are over.
     let recovered = engine.recover().await?;
+    drop(recovering);
     // Alerts a stopped Hangar left waiting for a channel (#26).
     let resumer = engine.clone();
     tokio::spawn(async move {
@@ -665,17 +668,30 @@ async fn verify(home: PathBuf, tool: Option<Agent>) -> Result<()> {
 }
 
 async fn run(home: PathBuf, automation: &str, inputs: Vec<(String, String)>) -> Result<()> {
+    // Registered for as long as it works, so `serve` does not recover it away (#40 Y4-F02).
+    let _working = hangar_engine::authority::hold_foreground(&home).await?;
     let engine = Engine::builder(&home).watch_disk(true).build()?;
     engine.record_children();
     let inputs: Map<String, Value> = inputs.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
     let run = engine.start_run(automation, StartRun::manual(inputs)).await?;
     println!("Run {} started: {}", run.id, run.title);
+    // Ctrl+C or SIGTERM stops the run and its tool, as it does under `serve` (#40 Y4-F03): the
+    // tool is in its own process group, so the terminal's signal reaches only this process.
+    let mut stop = std::pin::pin!(hangar_server::signal());
+    let mut stopped = false;
     let run = loop {
         let r = engine.store().get_run(&run.id).await?;
-        if r.status.is_terminal() && !engine.is_active(&r.id) {
+        if r.status.is_terminal() && !engine.is_active(&r.id) || stopped {
             break r;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::select! {
+            () = &mut stop => {
+                println!("Stopping the run …");
+                engine.stop_all_runs(Duration::from_secs(10)).await;
+                stopped = true;
+            }
+            () = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
     };
     println!("Status: {} ({})", run.status, run.closure);
     if let Some(s) = &run.summary {
@@ -700,6 +716,8 @@ async fn run(home: PathBuf, automation: &str, inputs: Vec<(String, String)>) -> 
 /// `hangar eval`: run the evals and print each with its checks and what
 /// changed from the baseline. Returns whether any failed.
 async fn eval(home: PathBuf, automation: &str, names: &[String], accept: bool, list: bool) -> Result<bool> {
+    // Registered for as long as it works, so `serve` does not recover it away (#40 Y4-F02).
+    let _working = hangar_engine::authority::hold_foreground(&home).await?;
     let engine = Engine::builder(&home).build()?;
     let view = engine.evals_view(automation).await?;
     if list {
@@ -728,7 +746,17 @@ async fn eval(home: PathBuf, automation: &str, names: &[String], accept: bool, l
         println!("It can still run {}: an eval event that names a real thread or PR lets them act on it.", view.programs.join(", "));
     }
     let set = engine.start_evals(automation, names, "me").await?;
-    let set = engine.wait_for_evals(&set.id).await?;
+    // Ctrl+C or SIGTERM stops the evals' runs and their tools (#40 Y4-F03).
+    let set = tokio::select! {
+        set = engine.wait_for_evals(&set.id) => set?,
+        () = hangar_server::signal() => {
+            println!("Stopping the evals …");
+            engine.stop_all_runs(Duration::from_secs(10)).await;
+            tokio::time::timeout(Duration::from_secs(10), engine.wait_for_evals(&set.id))
+                .await
+                .map_err(|_| anyhow::anyhow!("stopped before the evals finished"))??
+        }
+    };
     let view = engine.evals_view(automation).await?;
     for r in &set.results {
         let ok = r.checks.iter().filter(|c| c.ok).count();

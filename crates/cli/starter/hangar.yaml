@@ -10,3 +10,5 @@ describe: auto                 # write missing descriptions with the default AI 
 notifications: true
 tick_secs: 15
 min_free_disk_gb: 5
+# max_workspace_gb: 5        # a finished run's workspace is cut down to this size (0: no cap)
+# workspace_keep_days: 30    # remove finished runs' workspaces after this long (default: keep)

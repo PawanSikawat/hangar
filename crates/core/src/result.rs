@@ -42,6 +42,61 @@ pub struct RunResult {
     pub deadline: Option<DeadlineReport>,
 }
 
+impl RunResult {
+    /// The result with every invisible or reordering character removed from
+    /// what the owner reads or copies: the summary, finding, item and step
+    /// text, `how` and `prompt`. A title can no longer display other text than
+    /// it holds, and a prompt copied into a tool carries nothing unseen. Drafts
+    /// are not touched: they are refused instead, so the owner sees what was
+    /// meant (#40 Y5-F07).
+    pub fn strip_hidden(mut self) -> Self {
+        use crate::kindex::strip_hidden as clean;
+        self.summary = self.summary.without_hidden();
+        for f in &mut self.findings {
+            f.title = clean(&f.title);
+            f.detail = clean(&f.detail);
+        }
+        for i in &mut self.action_items {
+            i.title = clean(&i.title);
+            i.detail = clean(&i.detail);
+            i.how = i.how.take().map(|h| clean(&h));
+            i.prompt = i.prompt.take().map(|h| clean(&h));
+            i.tags = std::mem::take(&mut i.tags).into_iter().map(|t| clean(&t)).collect();
+        }
+        for s in &mut self.steps {
+            s.title = clean(&s.title);
+            s.note = clean(&s.note);
+        }
+        if let Some(d) = &mut self.deadline {
+            d.what = clean(&d.what);
+        }
+        if let Some(c) = &mut self.case {
+            c.reason = clean(&c.reason);
+        }
+        // A draft's rationale is shown when the owner decides, never sent: it
+        // is cleaned, blank padding included, rather than the draft refused
+        // (#40 Y6-F06 review). What is sent is refused instead (`drafts`).
+        for d in &mut self.drafts {
+            d.rationale = d.rationale.take().map(|r| unpad(&clean(&r)));
+        }
+        self
+    }
+}
+
+/// `text` without blank padding: at most one blank line in a row, and a run
+/// of spaces or tabs cut to one space.
+fn unpad(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.split([' ', '\t']).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+        if line.is_empty() && out.last().is_some_and(String::is_empty) {
+            continue;
+        }
+        out.push(line);
+    }
+    out.join("\n").trim().to_string()
+}
+
 crate::str_enum! {
     /// How one step of a run went.
     pub enum StepStatus {
@@ -347,6 +402,37 @@ mod tests {
         }
         let t = TriageSuggestion::parse(r#"{"priority":"optional","owner":"claude","rationale":"r","confidence":0.8}"#).expect("parses");
         assert_eq!(t.owner, Owner::Claude);
+    }
+
+    /// #40 Y5-F07: nothing the owner reads or copies keeps a hidden or reordering character.
+    #[test]
+    fn hidden_characters_are_stripped_from_what_the_owner_reads() {
+        let tag = '\u{e0041}';
+        let rlo = '\u{202e}';
+        let dirty = |t: &str| format!("{t}{rlo}{tag}\u{2028}\u{200b}!");
+        let json = serde_json::json!({
+            "summary": dirty("sum"),
+            "findings": [{ "title": dirty("ft"), "detail": dirty("fd") }],
+            "action_items": [{ "title": dirty("t"), "detail": dirty("d"), "how": dirty("h"), "prompt": dirty("p\nline"), "tags": [dirty("tag")] }],
+            "steps": [{ "title": dirty("st"), "status": "done", "note": dirty("n") }],
+            "deadline": { "at": "2026-01-01T00:00:00Z", "what": dirty("w") },
+            "case": { "done": true, "reason": dirty("r") },
+            "drafts": [{ "action": "reply", "body": dirty("body"), "rationale": format!("{}\n\n\n\n\n\nwhy   now", dirty("because")) }],
+        });
+        let r = serde_json::from_value::<RunResult>(json).expect("parses").strip_hidden();
+        let i = &r.action_items[0];
+        assert_eq!(r.summary, Outside::new("sum!".to_string()));
+        assert_eq!((r.findings[0].title.as_str(), r.findings[0].detail.as_str()), ("ft!", "fd!"));
+        assert_eq!(
+            (i.title.as_str(), i.detail.as_str(), i.how.as_deref(), i.prompt.as_deref()),
+            ("t!", "d!", Some("h!"), Some("p\nline!"))
+        );
+        assert_eq!(i.tags, ["tag!"]);
+        assert_eq!((r.steps[0].title.as_str(), r.steps[0].note.as_str()), ("st!", "n!"));
+        assert_eq!(r.deadline.as_ref().map(|d| d.what.as_str()), Some("w!"));
+        assert_eq!(r.case.as_ref().map(|c| c.reason.as_str()), Some("r!"));
+        assert!(r.drafts[0].body.contains(rlo), "drafts are refused, not rewritten");
+        assert_eq!(r.drafts[0].rationale.as_deref(), Some("because!\n\nwhy now"), "the rationale is only read: cleaned, padding too");
     }
 
     #[test]

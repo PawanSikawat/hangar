@@ -74,6 +74,42 @@ impl Engine {
         why.is_some()
     }
 
+    /// Remove the workspaces of finished runs older than `workspace_keep_days` (0: keep them), so
+    /// they do not pile up for good (#40 Y5-F05). The run's record, transcript and drafts stay, and
+    /// so does the workspace of a run that tripped an injection tripwire, which is evidence the
+    /// owner may still look at. Returns how many were removed.
+    pub async fn prune_workspaces(&self) -> usize {
+        let days = self.registry().settings.workspace_keep_days;
+        if days == 0 {
+            return 0;
+        }
+        // A value past the calendar keeps everything (validation bounds it too).
+        let Some(cutoff) =
+            i64::try_from(days).ok().and_then(chrono::Duration::try_days).and_then(|d| chrono::Utc::now().checked_sub_signed(d))
+        else {
+            return 0;
+        };
+        let filter = hangar_store::RunFilter { include_evals: true, uncapped: true, ..Default::default() };
+        let mut removed = 0;
+        for run in self.store().list_runs(filter).await.unwrap_or_default() {
+            let old = run.status.is_terminal() && run.finished_at.is_some_and(|t| t < cutoff);
+            let dir = self.layout().run_dir(&run.id).join(crate::workspace::WORKSPACE_DIR);
+            if !old || !dir.exists() || self.is_active(&run.id) || self.tripped(&run.id).await {
+                continue;
+            }
+            match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await {
+                Ok(Ok(())) => removed += 1,
+                Ok(Err(e)) => tracing::warn!("could not remove run {}'s old workspace: {e}", run.id),
+                Err(e) => tracing::warn!("could not remove run {}'s old workspace: {e}", run.id),
+            }
+        }
+        if removed > 0 {
+            tracing::info!("removed {removed} workspace(s) of runs older than {days} day(s) (`workspace_keep_days`)");
+            self.audit("hangar", "workspace.pruned", "home".into(), serde_json::json!({ "runs": removed, "older_than_days": days })).await;
+        }
+        removed
+    }
+
     /// The scheduler's periodic pass: Health's Free disk row as it is now
     /// (the rest of the app's report is kept), and the owner told when it
     /// turns low or worse.

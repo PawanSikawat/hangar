@@ -399,9 +399,49 @@ pub fn denials(
             out.push(DenyRead::Path(p));
         }
     }
+    out.extend(temp_denials(&root, &std::env::temp_dir(), Path::exists).into_iter().map(DenyRead::Path));
     out.sort();
     out.dedup();
     out
+}
+
+/// The system temp folders (real paths, those that exist): where other runs'
+/// and the owner's own Claude Code sessions' task outputs and scratchpads
+/// (`/tmp/claude-<uid>`) and other apps' temp files live (#40 Y5-F02). A run
+/// has its own `.tmp` inside its workspace (`TMPDIR`), so none is needed.
+/// A folder that holds the Hangar home itself is left out: the run's own
+/// folders are in it, and Verify safety's temp canary says so when that
+/// leaves a temp folder readable.
+pub fn temp_denials(home_root: &Path, temp: &Path, exists: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    use hangar_core::paths::real;
+    let mut out: Vec<PathBuf> = Vec::new();
+    for t in [
+        temp,
+        Path::new("/private/tmp"),
+        Path::new("/tmp"),
+        Path::new("/private/var/folders"),
+        Path::new("/var/tmp"),
+        Path::new("/dev/shm"),
+    ] {
+        let r = real(t);
+        if exists(t) && !home_root.starts_with(&r) && !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// Drop the denial of a system temp folder that holds a folder the run is
+/// granted (a `paths` grant or a knowledge source under `/tmp`): a read
+/// denial beats an allow on Claude Code, so the grant would not work at all
+/// (#40 Y5-F02 review). Only that temp folder is opened, only for this run.
+pub fn spare_granted_temp(deny: &mut Vec<DenyRead>, dirs: &[(PathBuf, PathAccess)]) {
+    let temps = temp_denials(Path::new("/nonexistent-hangar-home"), &std::env::temp_dir(), Path::exists);
+    let granted: Vec<PathBuf> = dirs.iter().map(|(d, _)| hangar_core::paths::real(d)).collect();
+    deny.retain(|d| match d {
+        DenyRead::Path(p) => !(temps.contains(p) && granted.iter().any(|g| g.starts_with(p))),
+        DenyRead::Pattern(_) => true,
+    });
 }
 
 /// The host part of a URL.
@@ -591,6 +631,37 @@ mod denial_tests {
         let d = denied(&layout.live_dir_in(0, "r-c"));
         assert!(d.contains(&real(&layout.live_dir_in(0, "r-b"))) && !d.contains(&real(&layout.live_dir_in(0, "r-c"))), "{d:?}");
         assert!(!d.contains(&real(&layout.live_slot(0))), "its own slot is not denied as a whole");
+    }
+
+    /// #40 Y5-F02: the system temp folders are denied to a run with tools, but not
+    /// one that holds the Hangar home (the run's own folders are in it).
+    #[test]
+    fn a_granted_folder_under_a_temp_folder_keeps_that_temp_folder_readable() {
+        // #40 Y5-F02 review: a deny of /private/tmp would beat the grant.
+        let tmp = hangar_core::paths::real(Path::new("/private/tmp"));
+        let mut deny = vec![DenyRead::Path(tmp.clone()), DenyRead::Path(PathBuf::from("/Users/o/.ssh")), DenyRead::Pattern("x/*".into())];
+        spare_granted_temp(&mut deny, &[(tmp.join("reports"), PathAccess::Write)]);
+        assert_eq!(deny, [DenyRead::Path(PathBuf::from("/Users/o/.ssh")), DenyRead::Pattern("x/*".into())]);
+        let mut deny = vec![DenyRead::Path(tmp.clone())];
+        spare_granted_temp(&mut deny, &[(PathBuf::from("/Users/o/notes"), PathAccess::Read)]);
+        assert_eq!(deny, [DenyRead::Path(tmp)], "no grant under it: still denied");
+    }
+
+    #[test]
+    fn system_temp_folders_are_denied_except_one_holding_the_home() {
+        let all = |home: &str| temp_denials(Path::new(home), Path::new("/var/scratch-temp"), |_| true);
+        let d = all("/Users/o/Hangar");
+        for t in ["/private/tmp", "/private/var/folders", "/var/tmp", "/dev/shm", "/var/scratch-temp"] {
+            assert!(d.contains(&real(Path::new(t))), "{t} in {d:?}");
+        }
+        assert!(!all("/private/tmp/claude-501/h/Hangar").contains(&real(Path::new("/private/tmp"))), "a home inside /tmp");
+        assert!(temp_denials(Path::new("/Users/o/Hangar"), Path::new("/x"), |p| p == Path::new("/dev/shm")) == [PathBuf::from("/dev/shm")]);
+        let listed = denials(Path::new("/Users/o/Hangar"), &hangar_core::spec::Settings::default(), &[], None);
+        assert!(
+            temp_denials(Path::new("/Users/o/Hangar"), &std::env::temp_dir(), Path::exists)
+                .iter()
+                .all(|t| listed.contains(&DenyRead::Path(t.clone())))
+        );
     }
 
     #[test]

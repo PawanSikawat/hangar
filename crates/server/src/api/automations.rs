@@ -38,8 +38,10 @@ pub async fn list(State(e): State<Engine>) -> ApiResult<Vec<AutomationSummary>> 
 pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<super::library::WithDesc<AutomationDetail>> {
     let s = summary(&e, &id).await?;
     let runs = e.store().list_runs(RunFilter { automation_id: Some(id.clone()), limit: Some(25), ..Default::default() }).await?;
-    let cases =
-        e.store().list_cases(CaseFilter { automation_id: Some(id.clone()), status: Some(CaseStatus::Active), limit: Some(50) }).await?;
+    let cases = e
+        .store()
+        .list_cases(CaseFilter { automation_id: Some(id.clone()), status: Some(CaseStatus::Active), limit: Some(50), ..Default::default() })
+        .await?;
     let health = e.cached_health(&format!("automation:{id}"));
     let reg = e.registry();
     let mut tools = Vec::new();

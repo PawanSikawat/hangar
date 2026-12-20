@@ -224,6 +224,21 @@ async fn packs_a_run_could_plant_files_in_or_that_hold_the_home_are_not_indexed(
     std::fs::remove_dir_all(h.home.path().join("knowledge/home")).expect("rm");
     e.reload();
     assert_eq!(e.sweep_index(), 1);
+    // A pack whose knowledge.yaml merely fails to load keeps its index (#40 Y3-F02) ...
+    let kept = h.home.path().join("knowledge/other/knowledge.yaml");
+    let good = std::fs::read_to_string(&kept).expect("read");
+    write(h.home.path(), "knowledge/other/knowledge.yaml", "name: Other\nsources: [{ type: dir, path: x ]\n");
+    e.reload();
+    assert!(!e.registry().knowledge.contains_key("other"));
+    assert_eq!(e.sweep_index(), 0, "a typo is not a deleted pack");
+    // ... and the owner's fix carries on from the same generation; only a gone folder sweeps.
+    write(h.home.path(), "knowledge/other/knowledge.yaml", &good);
+    e.reload();
+    std::fs::write(h.notes.path().join("src/fresh.md"), "# Fresh\n\nsomething new\n").expect("file");
+    assert_eq!(e.index_pack("other").await.expect("indexed").generation, 2, "carried on, not restarted");
+    std::fs::remove_dir_all(h.home.path().join("knowledge/other")).expect("rm");
+    e.reload();
+    assert_eq!(e.sweep_index(), 1);
 }
 
 #[tokio::test]

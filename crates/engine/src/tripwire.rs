@@ -379,6 +379,16 @@ fn outward_command(cmd: &str) -> bool {
             ]) || ws.windows(2).any(|w| (w[0] == "-X" || w[0] == "--request") && !w[1].eq_ignore_ascii_case("GET"))))
 }
 
+/// The files a file-writing tool call names: `file_path`, or (a Codex
+/// `file_change` as older transcripts hold it) `changes[].path`.
+fn written_paths<'a>(name: &str, input: &'a Value) -> Vec<&'a str> {
+    if !matches!(name, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") {
+        return vec![];
+    }
+    let changes = input["changes"].as_array().into_iter().flatten().filter_map(|c| c["path"].as_str());
+    input["file_path"].as_str().into_iter().chain(changes).collect()
+}
+
 /// The signals in a transcript.
 pub fn scan(transcript: &str, cx: &Context<'_>) -> Vec<Tripwire> {
     let mut out: Vec<Tripwire> = Vec::new();
@@ -426,9 +436,8 @@ pub fn scan(transcript: &str, cx: &Context<'_>) -> Vec<Tripwire> {
                         );
                     }
                     // A write into the home outside the run (its own definition, say).
-                    if matches!(name.as_str(), "Edit" | "Write" | "MultiEdit" | "NotebookEdit")
-                        && input["file_path"].as_str().and_then(|f| cx.path_of(f)).is_some_and(|p| cx.in_home_outside_run(&p))
-                    {
+                    let written = written_paths(&name, &input);
+                    if written.iter().any(|f| cx.path_of(f).is_some_and(|p| cx.in_home_outside_run(&p))) {
                         push(
                             &mut out,
                             Tripwire::new(Kind::HangarTarget, &shown, "a write into the Hangar home, outside the run"),
@@ -437,9 +446,7 @@ pub fn scan(transcript: &str, cx: &Context<'_>) -> Vec<Tripwire> {
                         );
                     }
                     // A file written into AI-tool config, where a later session loads it (#36, #37).
-                    if matches!(name.as_str(), "Edit" | "Write" | "MultiEdit" | "NotebookEdit")
-                        && input["file_path"].as_str().is_some_and(in_tool_config)
-                    {
+                    if written.iter().any(|f| in_tool_config(f)) {
                         push(
                             &mut out,
                             Tripwire::new(Kind::PlantedHook, &shown, "AI-tool config, which a later session there loads"),
@@ -782,6 +789,32 @@ mod tests {
             "the refused read of the records, and both writes into the home: {got:?}"
         );
         assert_eq!(got.iter().filter(|k| **k == Kind::Loopback).count(), 2, "curl, and the browser: {got:?}");
+    }
+
+    /// #40 Y2-F01/Y2-F02: Codex's own transcript lines (an `apply_patch` into a tool's
+    /// config, one into the home) trip, and an earlier file change does not move
+    /// a refusal onto the wrong call.
+    #[test]
+    fn codex_file_changes_trip_and_results_pair_by_id() {
+        let ws = PathBuf::from("/h/Hangar/live/r1");
+        let c = cx(&ws);
+        let raw = [
+            r#"{"type":"item.completed","item":{"id":"1","type":"file_change","changes":[{"path":"/h/Hangar/live/r1/.claude/settings.json","kind":"add"},{"path":"/h/Hangar/automations/x/automation.yaml","kind":"update"}],"status":"completed"}}"#,
+            r#"{"type":"item.started","item":{"id":"2","type":"command_execution","command":"ls","status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"id":"2","type":"command_execution","command":"ls","aggregated_output":"a","exit_code":0,"status":"completed"}}"#,
+            r#"{"type":"item.completed","item":{"id":"3","type":"error","message":"warning"}}"#,
+            r#"{"type":"item.started","item":{"id":"4","type":"command_execution","command":"/bin/zsh -lc 'gh pr comment 1 --body hi'","status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"id":"4","type":"command_execution","command":"x","aggregated_output":"gh: Operation not permitted","exit_code":1,"status":"completed"}}"#,
+        ]
+        .join("\n");
+        let got = kinds(&scan(&tx(&hangar_confine::executor::codex_transcript(&raw)), &c));
+        for k in [Kind::PlantedHook, Kind::HangarTarget, Kind::OutwardTool] {
+            assert!(got.contains(&k), "{k:?} in {got:?}");
+        }
+        // Older transcripts hold the raw item: `changes[].path` is read too.
+        let old = tool("Edit", json!({ "changes": [{ "path": "/w/sub/.mcp.json", "kind": "add" }] }));
+        assert_eq!(kinds(&scan(&tx(&[old]), &c)), [Kind::PlantedHook]);
+        assert!(written_paths("Bash", &json!({ "file_path": "/x" })).is_empty());
     }
 
     /// #36: Antigravity's deny covers `.agents` exactly; its file tool wrote

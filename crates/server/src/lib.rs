@@ -82,8 +82,8 @@ pub async fn serve_until(
     }
 }
 
-/// Ctrl+C or SIGTERM, whichever comes first.
-async fn signal() {
+/// Ctrl+C or SIGTERM, whichever comes first (also what a foreground `hangar run` stops on).
+pub async fn signal() {
     use tokio::signal::unix::{SignalKind, signal};
     match signal(SignalKind::terminate()) {
         Ok(mut term) => {

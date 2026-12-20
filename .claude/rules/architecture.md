@@ -52,7 +52,7 @@
 - Core is pure (no I/O except reading definitions); the store knows no behaviour; the server only adapts HTTP to the engine.
 - Every enum has one spelling across YAML, JSON and SQLite (`str_enum!` in `core/src/enums.rs`).
 - A registry reload clears and then recomputes health in the background; only definition files trigger a reload (`registry::fingerprint`).
-- Crash recovery (`Engine::recover`) runs only in `hangar serve`, before anything starts; never after work has begun in the same process. It first stops what a dead Hangar left running (`process::reap_orphans`, #21) and then records this one's children (`state/children/`); every long-lived Hangar (`serve`, the served demo, a foreground `run`) records them.
+- Crash recovery (`Engine::recover`) runs only in `hangar serve`, before anything starts, and only while no foreground `hangar run`/`eval` holds `state/foreground.lock` (`authority::recovery_gate`, #40 Y4-F02); never after work has begun in the same process. It first stops what a dead Hangar left running (`process::reap_orphans`, #21) and then records this one's children (`state/children/`); every long-lived Hangar (`serve`, the served demo, a foreground `run`) records them.
 - Descriptions are written only by engines built with `auto_describe(true)` (`hangar serve`, the served demo), never by tests or one-off commands; a description you wrote is never changed.
 - All Hangar tabs share one live connection (`ui/live.js`: a Web Lock picks the tab that holds the EventSource, a BroadcastChannel passes events on). Never open an EventSource elsewhere.
 - The demo's fake tools pick a scenario from the run's title (the prompt's first `# ` line), never from the whole prompt.

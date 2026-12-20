@@ -341,3 +341,165 @@ async fn a_run_queued_before_the_disk_filled_is_blocked_when_its_turn_comes() {
     assert_eq!(second.closure, Closure::Open);
     assert!(h.notes.sent.lock().expect("sent").iter().any(|(t, _)| t == "Blocked: Vote"), "{:?}", h.notes.sent.lock().expect("sent"));
 }
+
+/// One Hangar process on a home: its own database and executor, as a process has; only the home
+/// is shared. A run takes 600 ms.
+fn engine_on(home: &Path) -> (Engine, ScriptedExecutor) {
+    let mut exec = ScriptedExecutor::new();
+    exec.delay = Some(Duration::from_millis(600));
+    let e = Engine::builder(home)
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .build()
+        .expect("engine");
+    (e, exec)
+}
+
+fn shared_home(slots: usize) -> tempfile::TempDir {
+    let home = tempfile::tempdir().expect("tempdir");
+    write(home.path(), "hangar.yaml", &format!("notifications: false\nclaude_binary: sh\nmax_concurrent_runs: {slots}\n"));
+    write(home.path(), "automations/vote/automation.yaml", "name: Vote\n");
+    home
+}
+
+fn slot_of(exec: &ScriptedExecutor) -> String {
+    let dir = exec.requests()[0].workdir.display().to_string();
+    dir.split("live/").nth(1).and_then(|s| s.split('/').next()).unwrap_or_default().to_string()
+}
+
+/// Run slots are held across processes (#40 Y4-F01): two engines on one home never work in one
+/// slot, which every run's denials rely on.
+#[tokio::test]
+async fn two_processes_on_one_home_never_share_a_run_slot() {
+    let home = shared_home(2);
+    let (one, one_exec) = engine_on(home.path());
+    let (two, two_exec) = engine_on(home.path());
+    one_exec.push_json(json!({ "summary": "a" }));
+    two_exec.push_json(json!({ "summary": "b" }));
+    let a = one.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    until("the first run to be running", async || stored(&one, &a.id).await.status == RunStatus::Running).await;
+    let b = two.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    until("both to end", async || !one.is_active(&a.id) && !two.is_active(&b.id)).await;
+    assert_eq!(stored(&two, &b.id).await.status, RunStatus::Succeeded);
+    assert_eq!((slot_of(&one_exec).as_str(), slot_of(&two_exec).as_str()), ("slot-0", "slot-1"));
+}
+
+/// `max_concurrent_runs` counts every process: with the only slot held elsewhere a run is
+/// refused as blocked, with a required item, and the slot is usable again afterwards.
+#[tokio::test]
+async fn a_run_is_blocked_loudly_when_another_process_holds_every_slot() {
+    let home = shared_home(1);
+    let (one, one_exec) = engine_on(home.path());
+    let (two, two_exec) = engine_on(home.path());
+    one_exec.push_json(json!({ "summary": "a" }));
+    let a = one.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    until("the first run to be running", async || stored(&one, &a.id).await.status == RunStatus::Running).await;
+    let b = two.start_run("vote", StartRun::manual(Map::new())).await.expect("queued");
+    until("the second to end", async || !two.is_active(&b.id)).await;
+    let run = stored(&two, &b.id).await;
+    assert_eq!(run.status, RunStatus::Blocked);
+    assert!(run.error.as_deref().is_some_and(|e| e.contains("run slot") && e.contains("another Hangar process")), "{:?}", run.error);
+    assert!(two_exec.requests().is_empty(), "nothing started");
+    let items = two.store().list_items(ItemFilter { run_id: Some(b.id.clone()), ..Default::default() }).await.expect("items");
+    assert!(items.iter().any(|i| i.title.starts_with("Run blocked")), "{items:?}");
+    until("the first to end", async || !one.is_active(&a.id)).await;
+    two_exec.push_json(json!({ "summary": "c" }));
+    let c = two.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    until("it to end", async || !two.is_active(&c.id)).await;
+    assert_eq!(stored(&two, &c.id).await.status, RunStatus::Succeeded, "the slot is free again");
+}
+
+/// A slot whose lock cannot be made blocks the run with the real reason, not "another process"
+/// (#40 Y4-F01 review).
+#[tokio::test]
+async fn a_slot_that_cannot_be_locked_says_why() {
+    let home = shared_home(1);
+    let (e, exec) = engine_on(home.path());
+    std::fs::create_dir_all(home.path().join("state/slot-0.lock")).expect("a folder where the lock file goes");
+    let r = e.start_run("vote", StartRun::manual(Map::new())).await.expect("queued");
+    until("it to end", async || !e.is_active(&r.id)).await;
+    let run = stored(&e, &r.id).await;
+    assert_eq!(run.status, RunStatus::Blocked);
+    assert!(
+        run.error.as_deref().is_some_and(|m| m.contains("could not lock a run slot") && !m.contains("another Hangar")),
+        "{:?}",
+        run.error
+    );
+    assert!(exec.requests().is_empty(), "nothing started");
+}
+
+/// Cancel on a run that is not active in this process (a foreground `hangar run`'s) says whose it
+/// is instead of "already running" (#40 Y4-F03); a finished run is still "already <status>".
+#[tokio::test]
+async fn cancelling_a_run_another_process_owns_says_so() {
+    let home = shared_home(1);
+    let (e, _exec) = engine_on(home.path());
+    let first = e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    until("it to end", async || !e.is_active(&first.id)).await;
+    let done = e.cancel_run(&first.id).await.expect_err("finished");
+    assert!(done.to_string().contains("already succeeded"), "{done}");
+    let mut foreign = stored(&e, &first.id).await;
+    foreign.id = hangar_core::model::new_id();
+    foreign.status = RunStatus::Running;
+    e.store().save_run(foreign.clone()).await.expect("saved");
+    let said = e.cancel_run(&foreign.id).await.expect_err("not here").to_string();
+    assert!(said.contains("running in another Hangar process") && said.contains("Ctrl+C"), "{said}");
+}
+
+/// A run that fills its workspace is cut down to `max_workspace_gb` when it ends, loudly (#40 Y5-F05):
+/// a required item and an audit row, the small files kept. A sparse file stands for a huge one.
+#[tokio::test]
+async fn a_workspace_over_the_cap_is_cut_down_when_the_run_ends() {
+    let home = tempfile::tempdir().expect("tempdir");
+    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: sh\nmax_concurrent_runs: 1\nmax_workspace_gb: 1\n");
+    write(home.path(), "automations/vote/automation.yaml", "name: Vote\n");
+    let (e, exec) = engine_on(home.path());
+    exec.push_json(json!({ "summary": "done" }));
+    let run = e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    until("it to be running", async || stored(&e, &run.id).await.status == RunStatus::Running).await;
+    let live = e.layout().live_dir(&run.id);
+    std::fs::write(live.join("notes.txt"), "keep me").expect("small");
+    std::fs::File::create(live.join("huge.bin")).expect("file").set_len(3 << 29).expect("sparse, 1.5 GB");
+    until("it to end", async || !e.is_active(&run.id)).await;
+    let ws = e.layout().run_dir(&run.id).join("workspace");
+    assert!(!ws.join("huge.bin").exists() && ws.join("notes.txt").is_file(), "the largest file went, the small one stayed");
+    let items = e.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("items");
+    let item = items.iter().find(|i| i.title.starts_with("Workspace cut down")).expect("a required item says so");
+    assert!(item.detail.contains("huge.bin") && item.detail.contains("1.5 GB"), "{}", item.detail);
+    let audit = e
+        .store()
+        .list_audit(hangar_store::AuditFilter { subject: Some(format!("run:{}", run.id)), ..Default::default() })
+        .await
+        .expect("audit");
+    assert!(audit.iter().any(|a| a.action == "run.workspace_trimmed"));
+}
+
+/// `workspace_keep_days` removes old finished workspaces and nothing else (#40 Y5-F05).
+#[tokio::test]
+async fn old_workspaces_go_after_workspace_keep_days_and_only_those() {
+    let home = tempfile::tempdir().expect("tempdir");
+    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: sh\nworkspace_keep_days: 7\n");
+    write(home.path(), "automations/vote/automation.yaml", "name: Vote\n");
+    let (e, exec) = engine_on(home.path());
+    for _ in 0..2 {
+        exec.push_json(json!({ "summary": "done" }));
+    }
+    let old = e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    let recent = e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    until("both to end", async || !e.is_active(&old.id) && !e.is_active(&recent.id)).await;
+    let ws = |id: &str| e.layout().run_dir(id).join("workspace");
+    assert!(ws(&old.id).is_dir() && ws(&recent.id).is_dir());
+    assert_eq!(e.prune_workspaces().await, 0, "nothing is a week old yet");
+    let mut r = stored(&e, &old.id).await;
+    r.finished_at = Some(chrono::Utc::now() - chrono::Duration::days(8));
+    e.store().save_run(r).await.expect("aged");
+    assert_eq!(e.prune_workspaces().await, 1);
+    assert!(!ws(&old.id).exists() && ws(&recent.id).is_dir(), "only the old one");
+    assert!(e.layout().run_dir(&old.id).join("prompt.md").is_file(), "its record stays");
+    assert_eq!(e.prune_workspaces().await, 0, "once");
+    // Off by default: kept for good.
+    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    e.reload();
+    assert_eq!(e.prune_workspaces().await, 0);
+}

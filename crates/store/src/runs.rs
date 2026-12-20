@@ -22,6 +22,10 @@ pub struct RunFilter {
     pub include_evals: bool,
     /// Only the runs of this eval set.
     pub eval_set: Option<String>,
+    /// Only runs with a reported deadline.
+    pub with_deadline: bool,
+    /// No limit at all: a check that must see every matching run (#40 Y3-F03).
+    pub uncapped: bool,
 }
 
 /// Ids bound in one `IN (…)` lookup.
@@ -173,8 +177,11 @@ impl Store {
                 sql.push_str(&format!(" AND closure IN ({})", placeholders(f.closures.len())));
                 args.extend(f.closures.iter().map(|s| Sql::Text(s.as_str().into())));
             }
+            if f.with_deadline {
+                sql.push_str(" AND deadline IS NOT NULL");
+            }
             sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
-            args.push(Sql::Integer(f.limit.unwrap_or(200).min(5000) as i64));
+            args.push(Sql::Integer(if f.uncapped { -1 } else { f.limit.unwrap_or(200).min(5000) as i64 }));
             let mut stmt = c.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(args), from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)

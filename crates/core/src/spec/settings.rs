@@ -36,6 +36,12 @@ pub struct Settings {
     pub tick_secs: u64,
     /// Below this much free disk space in the home, health warns.
     pub min_free_disk_gb: u64,
+    /// The most a finished run's workspace may hold, in GB (0: no cap). A run that leaves more has
+    /// its largest files removed when it ends, and a re-run refuses to copy a larger one (#40 Y5-F05).
+    pub max_workspace_gb: u64,
+    /// Finished runs' workspaces older than this many days are removed (0: kept for good). The
+    /// run's record, transcript and drafts stay.
+    pub workspace_keep_days: u64,
     /// Shell programs every Claude Code run may use, on top of an
     /// automation's own `tools`: reading, plus basic file handling whose writes
     /// the sandbox keeps inside the run's folders. None of them can start
@@ -71,6 +77,9 @@ pub fn check_usd(field: &str, v: Option<f64>) -> Option<String> {
 /// The default baseline programs. Never add one that can start another
 /// program (`awk`, `sed`, `xargs`, `env`, a shell or an interpreter): that would
 /// undo the automation's list of allowed programs.
+/// The largest `max_workspace_gb` (100 TB): above that it is no cap at all.
+pub const MAX_WORKSPACE_GB: u64 = 100_000;
+
 pub const BASELINE_TOOLS: &[&str] = &[
     "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "diff", "sort", "uniq", "pwd", "echo", "date", "which", "file", "shasum",
     "cd", "mkdir", "cp", "mv", "touch", "tee", "printf", "test", "tr", "cut", "basename", "dirname", "realpath",
@@ -91,6 +100,8 @@ impl Default for Settings {
             notifications: true,
             tick_secs: 15,
             min_free_disk_gb: 5,
+            max_workspace_gb: 5,
+            workspace_keep_days: 0,
             baseline_tools: BASELINE_TOOLS.iter().map(|t| (*t).to_string()).collect(),
             pass_env: vec![],
             secret_paths_extra: vec![],
@@ -100,12 +111,23 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// `max_workspace_gb` in bytes, or `None` when it is 0 (no cap).
+    pub fn workspace_cap_bytes(&self) -> Option<u64> {
+        (self.max_workspace_gb > 0).then(|| self.max_workspace_gb.saturating_mul(1 << 30))
+    }
+
     pub fn validate(&self) -> Vec<String> {
         let mut p = Vec::new();
         p.extend(check_usd("budget.monthly_usd", self.budget.monthly_usd));
         p.extend(check_usd("budget.per_run_usd", self.budget.per_run_usd));
         if self.max_concurrent_runs == 0 {
             p.push("`max_concurrent_runs` must be at least 1".into());
+        }
+        if self.workspace_keep_days > u64::from(super::automation::MAX_DAYS) {
+            p.push(format!("`workspace_keep_days` must be at most {} (ten years), or 0 to keep workspaces", super::automation::MAX_DAYS));
+        }
+        if self.max_workspace_gb > MAX_WORKSPACE_GB {
+            p.push(format!("`max_workspace_gb` must be at most {MAX_WORKSPACE_GB}, or 0 for no cap"));
         }
         for v in &self.pass_env {
             if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -191,6 +213,15 @@ pub struct AgentSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn day_counts_and_the_workspace_cap_are_bounded() {
+        // #40 Y5-F05 review: an unbounded count panicked the scheduler's date arithmetic.
+        let s = Settings { workspace_keep_days: 3651, max_workspace_gb: 100_001, ..Settings::default() };
+        let p = s.validate().join("\n");
+        assert!(p.contains("`workspace_keep_days` must be at most 3650") && p.contains("`max_workspace_gb` must be at most 100000"), "{p}");
+        assert!(Settings { workspace_keep_days: 3650, max_workspace_gb: 0, ..Settings::default() }.validate().is_empty());
+    }
     use crate::yaml;
 
     #[test]

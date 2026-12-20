@@ -206,6 +206,12 @@ pub struct HomeLock {
 pub enum LockError {
     #[error("another Hangar is already running on {0}; stop it first (its address is in state/serve.json)")]
     Held(PathBuf),
+    #[error(
+        "a foreground `hangar run` or `hangar eval` is working on {0}; let it finish (or stop it with Ctrl+C), then start serve: starting now would record that run as failed and move its folder away"
+    )]
+    Foreground(PathBuf),
+    #[error("a `hangar serve` on {0} is still starting up; try again in a moment")]
+    Recovering(PathBuf),
     #[error("cannot lock {0}: {1}")]
     Io(PathBuf, std::io::Error),
 }
@@ -224,6 +230,56 @@ pub fn lock_home(home: &Path) -> Result<HomeLock, LockError> {
         Ok(()) => Ok(HomeLock { _file: file }),
         Err(e) if e == rustix::io::Errno::WOULDBLOCK => Err(LockError::Held(home.to_path_buf())),
         Err(e) => Err(io(e.into())),
+    }
+}
+
+/// Held, shared, by a foreground `hangar run` or `hangar eval` for as long as it works; `serve`
+/// holds it exclusively while it recovers, so recovery never fails a run a terminal is watching
+/// nor moves its folder away (#40 Y4-F02).
+#[derive(Debug)]
+pub struct ForegroundLock {
+    _file: std::fs::File,
+}
+
+/// The file behind [`ForegroundLock`] and [`recovery_gate`].
+pub const FOREGROUND_FILE: &str = "state/foreground.lock";
+
+fn foreground_file(home: &Path) -> Result<(std::fs::File, PathBuf), LockError> {
+    let path = home.join(FOREGROUND_FILE);
+    let io = |e| LockError::Io(path.clone(), e);
+    if let Some(dir) = path.parent() {
+        hangar_store::private_dir(dir).map_err(io)?;
+    }
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(io)?;
+    Ok((file, path))
+}
+
+/// Register a foreground run or eval of this home. A `serve` that is recovering right now
+/// finishes first (a few seconds at most); `serve` itself never blocks a foreground run.
+pub async fn hold_foreground(home: &Path) -> Result<ForegroundLock, LockError> {
+    hold_foreground_for(home, 40).await
+}
+
+async fn hold_foreground_for(home: &Path, tries: u32) -> Result<ForegroundLock, LockError> {
+    let (file, path) = foreground_file(home)?;
+    for _ in 0..tries {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockShared) {
+            Ok(()) => return Ok(ForegroundLock { _file: file }),
+            Err(e) if e == rustix::io::Errno::WOULDBLOCK => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+            Err(e) => return Err(LockError::Io(path, e.into())),
+        }
+    }
+    Err(LockError::Recovering(home.to_path_buf()))
+}
+
+/// What `serve` holds while it recovers: refused while a foreground run or eval is working,
+/// since recovery would record that run as failed and move its working folder away.
+pub fn recovery_gate(home: &Path) -> Result<ForegroundLock, LockError> {
+    let (file, path) = foreground_file(home)?;
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(ForegroundLock { _file: file }),
+        Err(e) if e == rustix::io::Errno::WOULDBLOCK => Err(LockError::Foreground(home.to_path_buf())),
+        Err(e) => Err(LockError::Io(path, e.into())),
     }
 }
 
@@ -267,6 +323,33 @@ mod tests {
         let file = t.path().join("not-a-folder");
         std::fs::write(&file, "x").expect("file");
         assert!(matches!(lock_home(&file), Err(LockError::Io(..))));
+    }
+
+    #[tokio::test]
+    async fn serve_recovers_only_while_no_foreground_run_works_and_a_run_waits_out_a_recovery() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let run = hold_foreground(t.path()).await.expect("a run registers");
+        let two = hold_foreground(t.path()).await.expect("runs do not exclude each other");
+        let refused = recovery_gate(t.path()).expect_err("serve may not recover under a live run");
+        assert!(matches!(refused, LockError::Foreground(_)) && refused.to_string().contains("move its folder away"), "{refused}");
+        drop((run, two));
+        let gate = recovery_gate(t.path()).expect("free once they end");
+        let started = std::time::Instant::now();
+        let waiting = tokio::spawn({
+            let home = t.path().to_path_buf();
+            async move { hold_foreground(&home).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        drop(gate);
+        assert!(waiting.await.expect("joined").is_ok(), "a run started during recovery goes on once it is over");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(400));
+        let gate = recovery_gate(t.path()).expect("again");
+        assert!(matches!(hold_foreground_for(t.path(), 2).await, Err(LockError::Recovering(_))), "a recovery that never ends is said");
+        drop(gate);
+        let file = t.path().join("not-a-folder");
+        std::fs::write(&file, "x").expect("file");
+        assert!(matches!(recovery_gate(&file), Err(LockError::Io(..))));
+        assert!(matches!(hold_foreground(&file).await, Err(LockError::Io(..))));
     }
 
     #[test]

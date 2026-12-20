@@ -153,6 +153,7 @@ impl Engine {
             self.check_deadlines().await;
             self.check_suggestions().await;
             self.check_disk().await;
+            self.prune_workspaces().await;
         }
         // A nearly full disk (#19): nothing fires and no knowledge pack is
         // refreshed, so events wait at their source and schedules catch up

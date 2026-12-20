@@ -25,6 +25,21 @@ pub use settings::Settings;
 pub fn parse_cron(expr: &str) -> Result<cron::Schedule, String> {
     use std::str::FromStr;
     let fields: Vec<&str> = expr.split_whitespace().collect();
+    // Standard cron fires when EITHER the day of month or the weekday matches
+    // once both are restricted; the `cron` crate needs both, in every form.
+    // Rather than a schedule that almost never fires, refuse it and say how
+    // to write it (#40 Y3-F04). Six and seven fields lead with seconds.
+    let restricted = |f: &str| !f.starts_with('*') && !f.starts_with('?');
+    let (dom, dow) = match fields.len() {
+        5 => (fields[2], fields[4]),
+        6 | 7 => (fields[3], fields[5]),
+        _ => ("*", "*"),
+    };
+    if restricted(dom) && restricted(dow) {
+        return Err(format!(
+            "invalid cron `{expr}`: a day of month and a weekday together fire when either matches in standard cron, which Hangar does not support; use two schedules (one for the days of the month, one for the weekdays)"
+        ));
+    }
     let normalized = if fields.len() == 5 {
         // Standard cron's weekdays (0 and 7 Sunday, 1 Monday), in the
         // `cron` crate's numbering (1 Sunday … 7 Saturday). Six and seven
@@ -109,5 +124,19 @@ mod tests {
         assert!(parse_cron("0 9 * * 1-5").is_ok());
         assert!(parse_cron("0 0 9 * * Mon-Fri").is_ok());
         assert!(parse_cron("every day").is_err());
+    }
+
+    /// #40 Y3-F04: standard cron ORs a restricted day of month with a restricted weekday; the
+    /// `cron` crate ANDs them (`0 9 1 * 1` would fire once a year), so the pair is refused.
+    #[test]
+    fn a_day_of_month_and_a_weekday_together_are_refused_not_fired_almost_never() {
+        for bad in ["0 9 1 * 1", "0 9 1,15 * 1", "0 9 13 * 5", "0 9 1-7 * MON", "0 0 9 1 * 2", "0 0 9 1 * MON 2027"] {
+            let e = parse_cron(bad).expect_err(bad);
+            assert!(e.contains("either matches") && e.contains("two schedules"), "{e}");
+        }
+        // One of them restricted, or a star-led field, stays valid (a star ANDs in standard cron too).
+        for ok in ["0 9 * * 1", "0 9 1 * *", "0 9 1 * ?", "0 9 */2 * 1", "0 9 1 * */2", "0 0 9 1 * ?", "0 0 9 * * 2"] {
+            assert!(parse_cron(ok).is_ok(), "{ok}");
+        }
     }
 }

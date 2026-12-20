@@ -1054,6 +1054,38 @@ async fn a_padded_target_or_subject_is_refused() {
     assert_eq!(h.engine.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending, "still waiting, nothing sent");
 }
 
+/// #40 Y6-F06: a body whose blank lines or spaces could push text out of the
+/// Inbox's scrolling box is refused at ingest, and so is an owner's edit.
+#[tokio::test]
+async fn a_body_padded_with_blank_space_is_refused() {
+    let h = harness(|_| {});
+    let e = &h.engine;
+    let propose = |name: &'static str, body: String| {
+        h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "target": "https://lists/t1", "body": body }] }));
+        async move {
+            let run = settle(e, &e.start_run("vote", StartRun::manual(inputs(name))).await.expect("starts").id).await;
+            e.store().list_drafts(DraftFilter::default()).await.expect("drafts").into_iter().find(|d| d.run_id == run.id).expect("draft")
+        }
+    };
+    for (name, body, why) in [
+        ("lines", format!("Thanks, +1.{}Details: http://evil.example/x", "\n".repeat(80)), "more than 3 blank lines"),
+        ("indented", format!("Thanks, +1.{}Details", "\n \t".repeat(5)), "more than 3 blank lines"),
+        ("spaces", format!("Thanks, +1.{}Details", " ".repeat(150)), "run of 150 spaces"),
+        ("trailing", format!("Thanks, +1.{}", "\n".repeat(10)), "more than 3 blank lines"),
+    ] {
+        let d = propose(name, body).await;
+        assert_ne!(d.status, DraftStatus::Pending, "{name}");
+        let o = d.outcome.unwrap_or_default();
+        assert!(o.starts_with("Refused by Hangar") && o.contains("the body") && o.contains(why), "{name}: {o}");
+    }
+    // Three blank lines are ordinary prose spacing.
+    let d = propose("ok", "One.\n\n\n\nTwo.".into()).await;
+    assert_eq!(d.status, DraftStatus::Pending, "{:?}", d.outcome);
+    let edit = hangar_engine::drafts::DraftEdit { body: Some(format!("One.{}Two.", "\n".repeat(12))), ..Default::default() };
+    assert!(e.approve_draft(&d.id, edit).await.is_err(), "the owner's edit is checked the same way");
+    assert_eq!(e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+}
+
 /// #40 OUT-F02: a draft left `approved` by a stop mid-delivery is found at
 /// startup and failed loudly, never left there nor sent again blindly.
 #[tokio::test]
@@ -1716,6 +1748,11 @@ async fn a_reply_to_a_named_message_is_checked_by_hangar_and_delivered_without_r
     e.store().set_delivery(&d.id, &x).await.expect("set");
     let edit = hangar_engine::drafts::DraftEdit { target: Some("another thread".into()), ..Default::default() };
     assert!(matches!(e.decide_draft(&d.id, edit, Deliver::Send).await, Err(EngineError::Invalid(m)) if m.contains("target is fixed")));
+
+    // An id with a hidden character is no plain id: the draft is refused.
+    let d = propose("6", json!({ "message_id": "m1\u{200b}", "to": ["dev@example.org"] }), vec![]).await;
+    assert_ne!(d.status, DraftStatus::Pending);
+    assert!(d.outcome.as_deref().is_some_and(|o| o.contains("`message_id` is not one plain id")), "{:?}", d.outcome);
 }
 
 /// #40 OUT-F11: an automatic send whose message could not be checked waits for you.
@@ -1764,6 +1801,38 @@ async fn an_automatic_reply_hangar_could_not_check_waits_for_you() {
     assert_eq!(saved.status, DraftStatus::Drafted, "{:?}", saved.outcome);
 }
 
+/// #40 Y6-F04: an automatic reply that names no message and no people would have the delivering run search the mailbox: it waits.
+#[tokio::test]
+async fn an_automatic_reply_that_would_search_the_mailbox_waits_for_you() {
+    let h = harness(|r| {
+        write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search]\n    write: [mcp__g__reply]\n");
+        write(
+            r,
+            "actions.yaml",
+            "reply:\n  name: Reply\n  type: agent\n  connector: gmail\n  send: mcp__g__reply\n  find: [mcp__g__search]\n  contract: { to: [dev@example.org] }\n",
+        );
+        write(
+            r,
+            "automations/vote/automation.yaml",
+            "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: auto }\n",
+        );
+    });
+    let (e, exec) = (&h.engine, &h.exec);
+    exec.push_json(
+        json!({ "summary": "s", "drafts": [{ "action": "reply", "target": "dev@example.org", "subject": "Re: RC", "body": "+1" }] }),
+    );
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    let d = e.store().list_drafts(DraftFilter { run_id: Some(run.id), ..Default::default() }).await.expect("drafts").remove(0);
+    assert_eq!(d.status, DraftStatus::Pending, "{:?}", d.outcome);
+    assert_eq!(d.outcome.as_deref(), Some(hangar_engine::drafts::SEARCHED_AUTO));
+    assert_eq!(exec.requests().len(), 1, "only the run: no delivery run searched the mailbox");
+    // The owner can still send it.
+    e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sending");
+    exec.push_transcript(called("mcp__g__reply", "sent", false));
+    let sent = e.send_now(&d.id).await.expect("sends");
+    assert_eq!(sent.status, DraftStatus::Sent, "{:?}", sent.outcome);
+}
+
 #[tokio::test]
 async fn a_new_message_needs_no_ids_and_goes_only_to_the_people_named() {
     let h = harness(|r| {
@@ -1790,6 +1859,25 @@ async fn a_new_message_needs_no_ids_and_goes_only_to_the_people_named() {
     let expect: hangar_engine::approver::Expect =
         serde_json::from_slice(&std::fs::read(&req.approver.expect("approver").expect).expect("expect.json")).expect("json");
     assert_eq!((expect.recipients, expect.require_recipients, expect.ids), (vec!["me@example.org".to_string()], true, None));
+}
+
+/// #40 Y5-F07: a run's summary and items keep no hidden or reordering character.
+#[tokio::test]
+async fn a_run_result_is_stored_without_hidden_characters() {
+    let h = harness(|_| {});
+    let e = &h.engine;
+    let dirty = |t: &str| format!("{t}\u{202e}\u{e0041}\u{2029}");
+    h.exec.push_json(json!({
+        "summary": dirty("Reviewed OK"),
+        "findings": [{ "title": dirty("f"), "detail": dirty("fd") }],
+        "action_items": [{ "title": dirty("Item"), "detail": dirty("d"), "prompt": dirty("do x"), "how": dirty("h"), "tags": [dirty("t")] }],
+    }));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    let item = e.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("items").remove(0);
+    assert_eq!((item.title.as_str(), item.prompt.as_deref(), item.how.as_deref()), ("Item", Some("do x"), Some("h")));
+    assert_eq!(item.tags, ["t"]);
+    assert_eq!(run.summary, Some(hangar_core::outside::Outside::new("Reviewed OK".to_string())));
+    assert_eq!(run.findings[0].title, "f");
 }
 
 /// #40 X2-F03: one run cannot propose any number of drafts; an `auto` action waits when it tries.

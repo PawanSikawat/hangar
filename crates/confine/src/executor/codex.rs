@@ -85,6 +85,13 @@ pub fn no_tools_denies(home: Option<&Path>, temp: &Path, exists: impl Fn(&Path) 
     out
 }
 
+/// The read-only grants that sit inside the workspace or a write grant.
+pub fn nested_read_only<'a>(g: &'a crate::confinement::Grants, workdir: &Path) -> Vec<&'a PathBuf> {
+    use hangar_core::paths::real;
+    let writes: Vec<PathBuf> = std::iter::once(real(workdir)).chain(g.writable().map(|w| real(w))).collect();
+    g.read_only().filter(|r| writes.iter().any(|w| real(r).starts_with(w))).collect()
+}
+
 pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Vec<String> {
     let mut a: Vec<String> =
         ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules"].map(String::from).to_vec();
@@ -112,6 +119,12 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
         fs.push(format!("{} = \"write\"", toml_str(&real(&req.workdir))));
         for d in req.grants.writable() {
             fs.push(format!("{} = \"write\"", toml_str(&real(d))));
+        }
+        // A read grant inside a write grant stays read-only, as `Edit` denies
+        // make it on Claude Code (#40 Y2-F04): nested entries win, so each
+        // such folder is listed after the write entries.
+        for d in nested_read_only(&req.grants, &req.workdir) {
+            fs.push(format!("{} = \"read\"", toml_str(&real(d))));
         }
         // No AI tool's config where it may write, at any depth (#37):
         // Codex's sandbox refused all of them, in any spelling, under a
@@ -240,6 +253,28 @@ pub(crate) fn drop_nulls(v: Value) -> Value {
     }
 }
 
+/// The transcript lines of Codex's raw `--json` events, as a run writes them.
+pub fn transcript_of(raw: &str) -> Vec<Value> {
+    let mut state = StreamState::default();
+    raw.lines().flat_map(|l| state.observe(l)).collect()
+}
+
+/// A completed `file_change` as one `Edit {file_path, kind}` call per changed
+/// file, each with its result, as Antigravity's file tools are shown: the
+/// tripwires read `file_path` (#40 Y2-F01) and pair by id (#40 Y2-F02).
+fn file_change(v: &Value) -> Vec<Value> {
+    let id = v.pointer("/item/id").and_then(Value::as_str).unwrap_or_default();
+    let failed = v.pointer("/item/status").and_then(Value::as_str) != Some("completed");
+    let mut out = Vec::new();
+    for (i, c) in v.pointer("/item/changes").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let call = format!("{id}#{i}");
+        let input = serde_json::json!({ "file_path": c["path"], "kind": c["kind"] });
+        out.push(transcript::tool_use_with_id(AGENT, &call, "Edit", input));
+        out.push(transcript::tool_result_with_id(&call, if failed { "the change failed" } else { "changed" }, failed));
+    }
+    out
+}
+
 /// What the event stream told us, line by line.
 #[derive(Debug, Default)]
 struct StreamState {
@@ -256,11 +291,11 @@ impl StreamState {
         let s = |p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or_default();
         match s("/type") {
             "item.started" if s("/item/type") == "command_execution" => {
-                vec![transcript::tool_use(AGENT, "Shell", serde_json::json!({ "command": s("/item/command") }))]
+                vec![transcript::tool_use_with_id(AGENT, s("/item/id"), "Shell", serde_json::json!({ "command": s("/item/command") }))]
             }
             "item.started" if s("/item/type") == "mcp_tool_call" => {
                 let name = format!("mcp__{}__{}", s("/item/server"), s("/item/tool"));
-                vec![transcript::tool_use(AGENT, &name, v.pointer("/item/arguments").cloned().unwrap_or_default())]
+                vec![transcript::tool_use_with_id(AGENT, s("/item/id"), &name, v.pointer("/item/arguments").cloned().unwrap_or_default())]
             }
             "item.completed" => match s("/item/type") {
                 "agent_message" => {
@@ -269,7 +304,7 @@ impl StreamState {
                 }
                 "command_execution" => {
                     let failed = v.pointer("/item/exit_code").and_then(Value::as_i64).is_none_or(|c| c != 0);
-                    vec![transcript::tool_result(s("/item/aggregated_output"), failed)]
+                    vec![transcript::tool_result_with_id(s("/item/id"), s("/item/aggregated_output"), failed)]
                 }
                 "mcp_tool_call" => {
                     let text: String = match v.pointer("/item/error/message").and_then(Value::as_str) {
@@ -283,10 +318,11 @@ impl StreamState {
                             .collect::<Vec<_>>()
                             .join("\n"),
                     };
-                    vec![transcript::tool_result(&text, s("/item/status") != "completed")]
+                    vec![transcript::tool_result_with_id(s("/item/id"), &text, s("/item/status") != "completed")]
                 }
-                "file_change" => vec![transcript::tool_use(AGENT, "Edit", v.pointer("/item").cloned().unwrap_or_default())],
-                "error" => vec![transcript::tool_result(s("/item/message"), true)],
+                "file_change" => file_change(&v),
+                // Matches no call: a result without an id would take the oldest one's place.
+                "error" => vec![transcript::tool_result_with_id("unpaired-error", s("/item/message"), true)],
                 _ => vec![],
             },
             "turn.completed" => {
@@ -407,6 +443,23 @@ mod tests {
 
     fn after<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
         args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].as_str()).collect()
+    }
+
+    /// #40 Y2-F04: a read grant inside a write grant (or the workspace) is listed
+    /// as `read` after the write entries; one outside every write grant is not.
+    #[test]
+    fn a_read_grant_inside_a_write_grant_stays_read_only() {
+        let mut g = Grants::default();
+        g.dirs.push(("/src".into(), PathAccess::Write));
+        g.dirs.push(("/src/release-keys".into(), PathAccess::Read));
+        g.dirs.push(("/runs/r/workspace/vendor".into(), PathAccess::Read));
+        g.dirs.push(("/elsewhere".into(), PathAccess::Read));
+        let a = args(g);
+        let fs = after(&a, "-c").into_iter().find(|kv| kv.starts_with("permissions.hangar.filesystem=")).expect("profile").to_string();
+        let at = |needle: &str| fs.find(needle).unwrap_or_else(|| panic!("missing {needle} in {fs}"));
+        assert!(at("\"/src/release-keys\" = \"read\"") > at("\"/src\" = \"write\""));
+        assert!(at("\"/runs/r/workspace/vendor\" = \"read\"") > at("\"/runs/r/workspace\" = \"write\""));
+        assert!(!fs.contains("\"/elsewhere\""), "{fs}");
     }
 
     #[test]
@@ -564,6 +617,33 @@ mod tests {
         let out = s.finish(&ok, None).expect("ok");
         assert_eq!(out.tokens, Some(110));
         assert_eq!(out.structured, Some(json!({"summary": "s"})));
+    }
+
+    /// #40 Y2-F01/Y2-F02: a file change is one `Edit {file_path}` per file with its
+    /// own result, every result names its call, and an error item names none.
+    #[test]
+    fn a_file_change_is_an_edit_per_file_with_paired_results() {
+        let raw = [
+            r#"{"type":"item.completed","item":{"id":"7","type":"file_change","changes":[{"path":"/w/.mcp.json","kind":"add"},{"path":"/w/a.txt","kind":"update"}],"status":"completed"}}"#,
+            r#"{"type":"item.started","item":{"id":"8","type":"command_execution","command":"ls","status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"id":"8","type":"command_execution","command":"ls","aggregated_output":"","exit_code":0,"status":"completed"}}"#,
+            r#"{"type":"item.completed","item":{"id":"9","type":"error","message":"boom"}}"#,
+            r#"{"type":"item.completed","item":{"id":"10","type":"file_change","changes":[{"path":"/w/b","kind":"add"}],"status":"failed"}}"#,
+        ]
+        .join("\n");
+        let lines = transcript_of(&raw);
+        let c = |i: usize| lines[i]["message"]["content"][0].clone();
+        assert_eq!(lines.len(), 9);
+        assert_eq!(
+            (c(0)["name"].as_str(), c(0)["input"]["file_path"].as_str(), c(0)["input"]["kind"].as_str()),
+            (Some("Edit"), Some("/w/.mcp.json"), Some("add"))
+        );
+        assert_eq!((c(1)["tool_use_id"].as_str(), c(1)["is_error"].as_bool()), (c(0)["id"].as_str(), Some(false)));
+        assert_eq!(c(2)["input"]["file_path"], "/w/a.txt");
+        assert_ne!(c(0)["id"], c(2)["id"]);
+        assert_eq!((c(4)["id"].as_str(), c(5)["tool_use_id"].as_str()), (Some("8"), Some("8")));
+        assert_eq!(c(6)["tool_use_id"], "unpaired-error");
+        assert_eq!(c(8)["is_error"], true, "a failed change");
     }
 
     #[test]

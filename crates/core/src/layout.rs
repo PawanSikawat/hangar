@@ -111,6 +111,11 @@ impl Layout {
     pub fn live(&self) -> PathBuf {
         self.root.join("live")
     }
+    /// The lock file of slot `n` (`state/slot-<n>.lock`): held, by `flock`, by the one process
+    /// whose run works in the slot, so two Hangar processes on a home never share one (#40 Y4-F01).
+    pub fn slot_lock(&self, n: usize) -> PathBuf {
+        self.root.join(STATE_DIR).join(format!("{LIVE_SLOT_PREFIX}{n}.lock"))
+    }
     /// The folder of slot `n`, one per concurrent run.
     pub fn live_slot(&self, n: usize) -> PathBuf {
         self.live().join(format!("{LIVE_SLOT_PREFIX}{n}"))

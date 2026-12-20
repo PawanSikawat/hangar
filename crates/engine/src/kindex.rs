@@ -632,11 +632,20 @@ impl Engine {
         });
     }
 
-    /// Drop indexed packs that are no longer defined.
+    /// Drop indexed packs whose folder is gone. A pack whose `knowledge.yaml` merely fails to
+    /// load keeps its index, derived values and approvals (#40 Y3-F02): the owner fixes the
+    /// typo and carries on from the same generation.
     pub fn sweep_index(&self) -> usize {
         let reg = self.registry();
-        let gone: Vec<String> =
-            self.inner.kindex.packs().unwrap_or_default().into_iter().filter(|p| !reg.knowledge.contains_key(p)).collect();
+        let folders = self.layout().knowledge();
+        let gone: Vec<String> = self
+            .inner
+            .kindex
+            .packs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !reg.knowledge.contains_key(p) && !folders.join(p).exists())
+            .collect();
         for p in &gone {
             let _ = self.inner.kindex.drop_pack(p);
             // Its derived values go too: a pack defined again later starts over.

@@ -110,6 +110,11 @@ pub fn settings_json(g: &Grants, workdir: &Path, no_tools: bool) -> Value {
         // (checked 2026-12-19, #38). A run never needs to write in `.git`.
         deny.push(format!("write_file({})", hangar_core::paths::real(dir).join(".git").display()));
     }
+    // A read grant inside a write grant stays read-only, as on Claude Code
+    // (#40 Y2-F04): the folder is denied by its exact path, which covers the tree.
+    for r in super::codex::nested_read_only(g, workdir).into_iter().filter(|_| !no_tools) {
+        deny.push(format!("write_file({})", hangar_core::paths::real(r).display()));
+    }
     // A prefix may repeat another rule; one rule is enough.
     let mut seen = std::collections::BTreeSet::new();
     deny.retain(|r| seen.insert(r.clone()));
@@ -541,6 +546,23 @@ mod tests {
                 "the owner's MCP servers are denied (no_tools: {no_tools})"
             );
         }
+    }
+
+    /// #40 Y2-F04: a read grant inside a write grant or the workspace is denied for writing.
+    #[test]
+    fn a_read_grant_inside_a_write_grant_is_denied_for_writing() {
+        let mut g = Grants::default();
+        g.dirs.push(("/src".into(), PathAccess::Write));
+        g.dirs.push(("/src/release-keys".into(), PathAccess::Read));
+        g.dirs.push(("/runs/r/workspace/vendor".into(), PathAccess::Read));
+        g.dirs.push(("/elsewhere".into(), PathAccess::Read));
+        let deny = |no_tools| settings_json(&g, w(), no_tools)["permissions"]["deny"].clone();
+        let d = deny(false);
+        for r in ["write_file(/src/release-keys)", "write_file(/runs/r/workspace/vendor)"] {
+            assert!(d.as_array().is_some_and(|d| d.contains(&json!(r))), "{r} in {d}");
+        }
+        assert!(!d.to_string().contains("write_file(/elsewhere)"), "{d}");
+        assert!(!deny(true).to_string().contains("release-keys"), "a call with no tools has no write grants");
     }
 
     #[test]

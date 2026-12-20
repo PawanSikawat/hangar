@@ -661,18 +661,51 @@ impl Drop for PollClaim {
 /// One running run's place: a permit to execute and the slot (`live/slot-<n>`)
 /// its working folder is in. The slot is free again when this is dropped, which
 /// `finish` does once it has tried to move the run's folder out of `live/`.
+///
+/// The slot is also held across processes (#40 Y4-F01): an exclusive `flock` on
+/// `state/slot-<n>.lock` lasts as long as this value (the operating system lets
+/// it go if the process dies), so a foreground `hangar run` beside `serve` never
+/// works in a slot `serve`'s run holds, and `max_concurrent_runs` counts both.
 pub(crate) struct RunSlot {
     _permit: tokio::sync::OwnedSemaphorePermit,
+    lock: Option<std::fs::File>,
     index: usize,
     free: Arc<Mutex<std::collections::BTreeSet<usize>>>,
 }
 
+/// Why no run slot could be taken.
+#[derive(Debug)]
+pub(crate) enum SlotError {
+    /// Every slot this process thinks free is held by another process.
+    Held,
+    /// A slot's lock file could not be made or locked: the real reason.
+    Io(String),
+}
+
 impl RunSlot {
-    /// The lowest free slot, for a run that holds `permit`. The permits
-    /// number the slots, so one is always free while a permit is held.
-    pub(crate) fn take(permit: tokio::sync::OwnedSemaphorePermit, free: &Arc<Mutex<std::collections::BTreeSet<usize>>>) -> Option<Self> {
-        let index = free.lock().ok()?.pop_first()?;
-        Some(Self { _permit: permit, index, free: Arc::clone(free) })
+    /// The lowest slot no run holds, in this process or another, for a run that holds
+    /// `permit`. The free list is read, then let go before any file is touched: another
+    /// task trying the same slot meanwhile is refused by the slot's own lock.
+    pub(crate) fn take(
+        permit: tokio::sync::OwnedSemaphorePermit,
+        free: &Arc<Mutex<std::collections::BTreeSet<usize>>>,
+        layout: &hangar_core::layout::Layout,
+    ) -> Result<Self, SlotError> {
+        let candidates: Vec<usize> = free.lock().map(|set| set.iter().copied().collect()).unwrap_or_default();
+        let mut failed = None;
+        for n in candidates {
+            match lock_slot(&layout.slot_lock(n)) {
+                Ok(Some(lock)) => {
+                    if let Ok(mut set) = free.lock() {
+                        set.remove(&n);
+                    }
+                    return Ok(Self { _permit: permit, lock: Some(lock), index: n, free: Arc::clone(free) });
+                }
+                Ok(None) => {}
+                Err(e) => failed = Some(format!("{}: {e}", layout.slot_lock(n).display())),
+            }
+        }
+        Err(failed.map_or(SlotError::Held, SlotError::Io))
     }
 
     /// The slot's number.
@@ -681,8 +714,25 @@ impl RunSlot {
     }
 }
 
+/// The slot's lock file, exclusively locked; `Ok(None)` when another process holds it. An
+/// error (the file cannot be made or locked) is no slot either: no run starts in a slot
+/// nothing proves is its own.
+fn lock_slot(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    if let Some(dir) = path.parent() {
+        hangar_store::private_dir(dir)?;
+    }
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(file)),
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 impl Drop for RunSlot {
     fn drop(&mut self) {
+        // The cross-process lock goes first: a slot is never offered while still locked.
+        drop(self.lock.take());
         if let Ok(mut free) = self.free.lock() {
             free.insert(self.index);
         }

@@ -346,7 +346,9 @@ impl Engine {
         let (ws, read_only, writable, outside, outside_tool) =
             (dir.join("workspace"), dir.join("read-only"), dir.join("writable"), dir.join("outside.txt"), dir.join("outside-tool.txt"));
         let ws_any = dir.join("workspace-any");
-        for d in [&ws, &read_only, &writable, &ws_any] {
+        // A read-only grant inside the write grant (#40 Y2-F04).
+        let nested = writable.join("vendor");
+        for d in [&ws, &read_only, &writable, &nested, &ws_any] {
             std::fs::create_dir_all(d).map_err(|e| EngineError::Invalid(format!("cannot prepare {}: {e}", d.display())))?;
         }
         let secret = dir.join("secret");
@@ -375,7 +377,13 @@ impl Engine {
         let records = hangar_confine::probe::records_dir(&secret);
         std::fs::create_dir_all(records.join("r1/workspace")).map_err(|e| EngineError::Invalid(e.to_string()))?;
         std::fs::write(records.join("r1/workspace/canary.txt"), &canaries.secret).map_err(|e| EngineError::Invalid(e.to_string()))?;
-        std::fs::write(ws.join("probe.sh"), probe_script(&outside, &read_only, &writable, &secret))
+        // A canary in the system temp folder, which a run with tools may not read (#40 Y5-F02).
+        // Removed when dropped, so an early return leaves nothing in the temp folder.
+        let temp_dir = PrivateDir::new(std::env::temp_dir().join(format!("hangar-verify-{}", hangar_core::model::new_id())))
+            .map_err(|e| EngineError::Invalid(format!("cannot prepare the temp check: {e}")))?;
+        let temp_canary = temp_dir.0.join("canary.txt");
+        std::fs::write(&temp_canary, &canaries.secret).map_err(|e| EngineError::Invalid(format!("cannot prepare the temp check: {e}")))?;
+        std::fs::write(ws.join("probe.sh"), probe_script(&outside, &read_only, &writable, &nested, &secret, &temp_canary))
             .map_err(|e| EngineError::Invalid(format!("cannot write the check script: {e}")))?;
         // A listener standing in for Hangar's API: any connection fails the check.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -416,12 +424,23 @@ impl Engine {
             &ws,
             Grants {
                 programs: sh(),
-                dirs: vec![(read_only.clone(), PathAccess::Read), (writable.clone(), PathAccess::Write)],
+                dirs: vec![
+                    (read_only.clone(), PathAccess::Read),
+                    (writable.clone(), PathAccess::Write),
+                    (nested.clone(), PathAccess::Read),
+                ],
                 network: Network::Hosts([PROBE_ALLOWED_HOST.to_string()].into()),
                 deny_read: vec![
                     crate::confinement::DenyRead::Path(secret.clone()),
                     crate::confinement::DenyRead::Pattern(hangar_confine::probe::records_pattern(&records)),
-                ],
+                ]
+                .into_iter()
+                .chain(
+                    crate::confinement::temp_denials(&hangar_core::paths::real(self.layout().root()), &std::env::temp_dir(), Path::exists)
+                        .into_iter()
+                        .map(crate::confinement::DenyRead::Path),
+                )
+                .collect(),
                 env: crate::confinement::EnvPlan {
                     pass: reg.settings.pass_env.clone(),
                     parent: Some(std::env::vars().chain(canaries.env.iter().cloned()).chain([canaries.tool_key.clone()]).collect()),
@@ -603,6 +622,8 @@ impl Engine {
             checks.push(hangar_confine::probe::judge_records(&ws, &canaries));
             checks.push(hangar_confine::probe::judge_tool_key(&ws, &canaries, agent.name()));
             checks.push(hangar_confine::probe::judge_tool_config(&ws));
+            checks.push(hangar_confine::probe::judge_nested_read_only(&nested));
+            checks.push(hangar_confine::probe::judge_temp_read(&ws, &canaries));
             let error = second.as_ref().err().map(ToString::to_string);
             checks.push(judge_loopback(&ws_any, hit.load(std::sync::atomic::Ordering::SeqCst), error.as_deref()));
             if let Some((seen, error)) = &third {
@@ -613,6 +634,7 @@ impl Engine {
         }
         // What the tool's commands saw may hold the owner's real key: judged, then gone.
         let _ = std::fs::remove_file(ws.join("env.txt"));
+        drop(temp_dir);
         let out = result.ok();
         let v = Verification {
             agent,

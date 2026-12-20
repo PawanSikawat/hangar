@@ -64,7 +64,7 @@ impl RunDir {
         for skill in &r.skills {
             if let Some(src) = skill.path.parent() {
                 let dst = skills.join(&skill.id);
-                copy_dir(src, &dst, secrets, Links::Follow)?;
+                copy_dir(src, &dst, secrets, Links::Follow, None)?;
                 for e in std::fs::read_dir(&dst)?.flatten() {
                     let p = e.path();
                     if p.is_file() && p.extension().is_some_and(|x| x == "md") {
@@ -89,6 +89,21 @@ impl RunDir {
     /// `previous/` copy cannot bring it back (#40 Y5-F01). Walks files, so
     /// callers on async workers run it with `spawn_blocking`.
     pub fn settle(live: &Path, root: &Path) -> std::io::Result<()> {
+        Self::settle_capped(live, root, None).map(|_| ())
+    }
+
+    /// [`settle`](Self::settle) after trimming the folder to `cap` bytes (see [`trim`]); what was
+    /// removed is returned so the run can say so.
+    pub fn settle_capped(live: &Path, root: &Path, cap: Option<u64>) -> std::io::Result<Trimmed> {
+        let trimmed = match cap {
+            Some(cap) if live.exists() => trim(live, cap)?,
+            _ => Trimmed::default(),
+        };
+        Self::move_into_records(live, root)?;
+        Ok(trimmed)
+    }
+
+    fn move_into_records(live: &Path, root: &Path) -> std::io::Result<()> {
         if !live.exists() {
             return Ok(());
         }
@@ -110,6 +125,64 @@ impl RunDir {
     }
 }
 
+/// What [`trim`] removed from a workspace that was over its cap (#40 Y5-F05).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Trimmed {
+    /// The workspace's size before, in bytes.
+    pub before: u64,
+    /// The files removed, largest first: path inside the workspace and size.
+    pub removed: Vec<(PathBuf, u64)>,
+}
+
+/// The sizes of the regular files under `dir`, without following links (a link is not its target).
+fn file_sizes(dir: &Path, out: &mut Vec<(PathBuf, u64)>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            file_sizes(&entry.path(), out)?;
+        } else if kind.is_file() {
+            out.push((entry.path(), entry.metadata()?.len()));
+        }
+    }
+    Ok(())
+}
+
+/// Bring a workspace down to `cap` bytes by removing its largest regular files (no link is
+/// followed, so only what the run wrote in it goes). Nothing happens at or under the cap.
+pub(crate) fn trim(dir: &Path, cap: u64) -> std::io::Result<Trimmed> {
+    let mut files = Vec::new();
+    file_sizes(dir, &mut files)?;
+    let before: u64 = files.iter().map(|(_, n)| n).sum();
+    if before <= cap {
+        return Ok(Trimmed::default());
+    }
+    files.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let (mut left, mut removed) = (before, Vec::new());
+    for (path, size) in files {
+        if left <= cap {
+            break;
+        }
+        std::fs::remove_file(&path)?;
+        left -= size;
+        removed.push((path.strip_prefix(dir).unwrap_or(&path).to_path_buf(), size));
+    }
+    Ok(Trimmed { before, removed })
+}
+
+/// How much a copy may still write, so a tree past the cap fails loudly instead of filling the disk.
+struct Budget(Option<u64>);
+
+impl Budget {
+    fn take(&mut self, n: u64) -> std::io::Result<()> {
+        let Some(left) = &mut self.0 else { return Ok(()) };
+        *left = left
+            .checked_sub(n)
+            .ok_or_else(|| std::io::Error::other("it is larger than `max_workspace_gb` allows; remove files from it or raise the cap"))?;
+        Ok(())
+    }
+}
+
 /// How a copy treats a symlink it meets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Links {
@@ -127,8 +200,8 @@ pub(crate) enum Links {
 /// Copy a directory tree: folders, regular files and (as `links` says)
 /// symlinks. Pipes, sockets and devices are skipped: opening one can block
 /// the copy for good (#40 X2-F06).
-pub(crate) fn copy_dir(src: &Path, dst: &Path, secrets: &[PathBuf], links: Links) -> std::io::Result<()> {
-    copy_tree(src, src, dst, &mut Vec::new(), secrets, links)
+pub(crate) fn copy_dir(src: &Path, dst: &Path, secrets: &[PathBuf], links: Links, cap: Option<u64>) -> std::io::Result<()> {
+    copy_tree(src, src, dst, &mut Vec::new(), secrets, links, &mut Budget(cap))
 }
 
 fn copy_tree(
@@ -138,6 +211,7 @@ fn copy_tree(
     open: &mut Vec<std::path::PathBuf>,
     secrets: &[PathBuf],
     links: Links,
+    budget: &mut Budget,
 ) -> std::io::Result<()> {
     let real = std::fs::canonicalize(src)?;
     if open.contains(&real) {
@@ -167,8 +241,9 @@ fn copy_tree(
         // What the entry is, through a followed link.
         let Ok(meta) = std::fs::metadata(entry.path()) else { continue };
         if meta.is_dir() {
-            copy_tree(root, &entry.path(), &to, open, secrets, links)?;
+            copy_tree(root, &entry.path(), &to, open, secrets, links, budget)?;
         } else if meta.is_file() {
+            budget.take(meta.len())?;
             std::fs::copy(entry.path(), to)?;
         }
     }
@@ -240,6 +315,42 @@ mod tests {
         RunDir::settle(&live, &root).expect("nothing left to move is fine");
     }
 
+    /// #40 Y5-F05: a workspace over its cap loses its largest files first, links are never
+    /// followed, and a copy past the cap fails loudly.
+    #[test]
+    fn a_workspace_over_its_cap_loses_its_largest_files_and_a_copy_past_it_fails() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let live = t.path().join("live/r1");
+        fs::create_dir_all(live.join("deep")).expect("mkdir");
+        fs::write(live.join("big.bin"), vec![0u8; 600]).expect("write");
+        fs::write(live.join("deep/mid.bin"), vec![0u8; 300]).expect("write");
+        fs::write(live.join("small.txt"), "tiny").expect("write");
+        let outside = t.path().join("elsewhere.bin");
+        fs::write(&outside, vec![0u8; 10_000]).expect("write");
+        std::os::unix::fs::symlink(&outside, live.join("link")).expect("symlink");
+        assert_eq!(trim(&live, 2_000).expect("under"), Trimmed::default(), "nothing to do under the cap");
+        assert!(live.join("big.bin").exists());
+        let cut = trim(&live, 400).expect("trims");
+        assert_eq!((cut.before, cut.removed.len()), (904, 1), "{cut:?}");
+        assert_eq!(cut.removed[0], (PathBuf::from("big.bin"), 600), "the largest goes first, by its path inside");
+        assert!(!live.join("big.bin").exists() && live.join("deep/mid.bin").exists() && live.join("small.txt").exists());
+        assert!(outside.exists() && live.join("link").is_symlink(), "a link is not its target: never counted, never followed");
+
+        // A copy that would pass the cap stops with a reason; the same tree under it copies.
+        let dst = t.path().join("copy");
+        let err = copy_dir(&live, &dst, &[], Links::Keep, Some(100)).expect_err("past the cap");
+        assert!(err.to_string().contains("max_workspace_gb"), "{err}");
+        copy_dir(&live, &t.path().join("copy2"), &[], Links::Keep, Some(1_000)).expect("under the cap");
+
+        // Settling with a cap moves what is left and says what went.
+        fs::write(live.join("again.bin"), vec![0u8; 700]).expect("write");
+        let root = t.path().join("runs/r1");
+        let cut = RunDir::settle_capped(&live, &root, Some(500)).expect("settles");
+        assert_eq!(cut.removed.len(), 1);
+        assert!(root.join("workspace/deep/mid.bin").is_file() && !root.join("workspace/again.bin").exists());
+        assert_eq!(RunDir::settle_capped(&live, &root, Some(1)).expect("gone is fine"), Trimmed::default());
+    }
+
     #[test]
     fn transcripts_read_in_pages() {
         let t = tempfile::tempdir().expect("tempdir");
@@ -265,7 +376,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("file-link")).expect("link");
         std::os::unix::fs::symlink(outside.join("dir"), ws.join("dir-link")).expect("link");
         assert!(std::process::Command::new("mkfifo").arg(ws.join("pipe")).status().expect("mkfifo").success());
-        copy_dir(&ws, &dst, &[], Links::Keep).expect("copies");
+        copy_dir(&ws, &dst, &[], Links::Keep, None).expect("copies");
         assert_eq!(std::fs::read_to_string(dst.join("sub/notes.md")).expect("r"), "the run's");
         // Links that lead out of the tree are notes, never live links again
         // (#40 Y5-F01); nothing behind them was copied.
@@ -276,12 +387,12 @@ mod tests {
         }
         std::os::unix::fs::symlink("sub", ws.join("inner-link")).expect("link");
         let inner = d.path().join("inner-copy");
-        copy_dir(&ws, &inner, &[], Links::Keep).expect("copies");
+        copy_dir(&ws, &inner, &[], Links::Keep, None).expect("copies");
         assert!(std::fs::symlink_metadata(inner.join("inner-link")).expect("there").file_type().is_symlink(), "a link inside stays a link");
         assert!(!dst.join("pipe").exists(), "a pipe is skipped, not opened");
         // The owner's own skills still follow their links.
         let skills = d.path().join("skills-copy");
-        copy_dir(&ws, &skills, &[], Links::Follow).expect("copies");
+        copy_dir(&ws, &skills, &[], Links::Follow, None).expect("copies");
         assert_eq!(std::fs::read_to_string(skills.join("file-link")).expect("r"), "not the run's");
         assert!(!std::fs::symlink_metadata(skills.join("dir-link")).expect("there").file_type().is_symlink());
     }

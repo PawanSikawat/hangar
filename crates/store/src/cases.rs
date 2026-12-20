@@ -14,6 +14,12 @@ pub struct CaseFilter {
     pub automation_id: Option<String>,
     pub status: Option<CaseStatus>,
     pub limit: Option<usize>,
+    /// Only cases last updated before this moment (the stale check asks in SQL).
+    pub updated_before: Option<DateTime<Utc>>,
+    /// Only cases with a deadline.
+    pub with_deadline: bool,
+    /// No limit at all: a check that must see every matching case (#40 Y3-F03).
+    pub uncapped: bool,
 }
 
 const COLUMNS: &str = "id, automation_id, key, title, url, status, created_at, updated_at, closed, deadline";
@@ -166,8 +172,15 @@ impl Store {
                 sql.push_str(" AND status = ?");
                 args.push(Sql::Text(s.as_str().into()));
             }
+            if let Some(t) = f.updated_before {
+                sql.push_str(" AND updated_at < ?");
+                args.push(Sql::Text(t.format("%F %T%.f%:z").to_string()));
+            }
+            if f.with_deadline {
+                sql.push_str(" AND deadline IS NOT NULL");
+            }
             sql.push_str(" ORDER BY updated_at DESC LIMIT ?");
-            args.push(Sql::Integer(f.limit.unwrap_or(200).min(5000) as i64));
+            args.push(Sql::Integer(if f.uncapped { -1 } else { f.limit.unwrap_or(200).min(5000) as i64 }));
             let mut stmt = c.prepare(&sql)?;
             Ok(stmt.query_map(params_from_iter(args), from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
         })

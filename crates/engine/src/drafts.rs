@@ -77,6 +77,12 @@ pub(crate) fn hidden_text(d: &Draft) -> Vec<String> {
             text.chars().find(|c| hidden(*c)).map(|c| format!("{what} has a hidden or reordering character (U+{:04X})", c as u32))
         })
         .collect();
+    // The body is read in a box that scrolls: blank lines or a long run of
+    // spaces could push text or a link out of view, yet the whole body is sent
+    // (#40 Y6-F06).
+    if let Some(why) = blank_padding(&d.body) {
+        out.push(format!("the body {why}"));
+    }
     // The target and subject are shown on one line: what padding pushes out
     // of view would be approved unseen (#40 Y6-F01).
     for (what, text) in [("the target", d.target.as_deref()), ("the subject", d.subject.as_deref())] {
@@ -85,6 +91,34 @@ pub(crate) fn hidden_text(d: &Draft) -> Vec<String> {
         }
     }
     out
+}
+
+/// The most blank lines in a row a body may have, and the longest run of
+/// spaces and line breaks together: past these, text could sit out of view.
+pub(crate) const MAX_BLANK_LINES: usize = 3;
+const MAX_WHITESPACE_RUN: usize = 100;
+
+/// Why a body could hide text in blank space, if it could.
+fn blank_padding(body: &str) -> Option<String> {
+    let mut run = 0usize;
+    let mut breaks = 0usize;
+    for c in body.chars().chain(std::iter::once('x')) {
+        if c.is_whitespace() {
+            run += 1;
+            breaks += usize::from(c == '\n');
+        } else {
+            if breaks > MAX_BLANK_LINES + 1 {
+                return Some(format!(
+                    "has more than {MAX_BLANK_LINES} blank lines in a row, so text after them would be out of view ({PADDED})"
+                ));
+            }
+            if run > MAX_WHITESPACE_RUN {
+                return Some(format!("has a run of {run} spaces or line breaks that could push text out of view ({PADDED})"));
+            }
+            (run, breaks) = (0, 0);
+        }
+    }
+    None
 }
 
 /// The longest target or subject a draft may have: both are one line.
@@ -511,19 +545,19 @@ impl Engine {
     /// Carry out an approved draft's action and record what happened.
     /// An automatic send whose message Hangar could not check goes back to
     /// the Inbox, where "not checked" is shown, with an approval alert.
-    async fn wait_for_owner(&self, mut d: Draft, actor: &str) -> Draft {
+    async fn wait_for_owner(&self, mut d: Draft, actor: &str, why: &'static str) -> Draft {
         if !self.inner.store.transition_draft(&d.id, DraftStatus::Approved, DraftStatus::Pending).await.unwrap_or(false) {
             return d;
         }
         d.status = DraftStatus::Pending;
         d.decided_at = None;
-        d.outcome = Some(UNCHECKED_AUTO.into());
+        d.outcome = Some(why.into());
         let _ = self.inner.store.update_draft(d.clone(), DraftStatus::Pending).await;
-        self.audit(actor, "draft.waiting", format!("draft:{}", d.id), json!({ "why": UNCHECKED_AUTO })).await;
+        self.audit(actor, "draft.waiting", format!("draft:{}", d.id), json!({ "why": why })).await;
         self.inner.bus.publish("draft", Some(&d.id));
         self.alert(
             Alert::new(AlertKind::Approval).of(actor).at(format!("inbox/{}", d.id)),
-            "Approval needed: Hangar could not check where a reply goes",
+            "Approval needed: nobody has seen where an automatic reply goes",
             &format!("{} draft for `{}`", d.subject.as_deref().unwrap_or("A"), d.action),
         );
         d
@@ -554,13 +588,15 @@ impl Engine {
         // The Inbox shows "not checked" to the owner; an automatic send has
         // nobody to see it, so it waits for the owner as if its policy were
         // approve. A draft-only outbox sends nothing, so it goes on.
-        if !by_owner
-            && mode == Deliver::Send
-            && misdirected.is_none()
-            && broken.is_empty()
-            && d.delivery.as_ref().is_some_and(|t| t.unchecked.is_some())
-        {
-            return self.wait_for_owner(d, actor).await;
+        if !by_owner && mode == Deliver::Send && misdirected.is_none() && broken.is_empty() {
+            if d.delivery.as_ref().is_some_and(|t| t.unchecked.is_some()) {
+                return self.wait_for_owner(d, actor, UNCHECKED_AUTO).await;
+            }
+            // The delivering run would search the mailbox for the message
+            // itself: nobody has seen which one (#40 Y6-F04).
+            if searches_for_message(&reg, &d) {
+                return self.wait_for_owner(d, actor, SEARCHED_AUTO).await;
+            }
         }
         let outcome: std::result::Result<Delivered, Failure> = match reg.actions.get(&d.action).map(|a| (a.name.as_str(), &a.kind)) {
             _ if !broken.is_empty() => Err(Failure { message: contract_outcome(&broken), nothing_sent: true }),
@@ -724,6 +760,17 @@ impl Engine {
 /// Why an automatic reply waits for the owner (#40 OUT-F11).
 pub const UNCHECKED_AUTO: &str =
     "Waiting for you: its policy is auto, but Hangar could not check the message it replies to, and nobody would see that.";
+
+/// Why an automatic reply that would search for its message waits for the owner (#40 Y6-F04).
+pub const SEARCHED_AUTO: &str = "Waiting for you: its policy is auto, but it names no message and no people, so the delivering run would search your mail for the message to reply to, and nobody would see which.";
+
+/// Whether delivering `d` would give the run the action's `find` tools to
+/// pick the message itself: an agent action with such tools, and a draft
+/// that names neither a message or thread nor the people it goes to.
+fn searches_for_message(reg: &hangar_core::Registry, d: &Draft) -> bool {
+    let names = d.delivery.as_ref().is_some_and(|x| x.pinned() || !x.to.is_empty());
+    !names && matches!(reg.actions.get(&d.action).map(|a| &a.kind), Some(ActionKind::Agent { find, .. }) if !find.is_empty())
+}
 
 /// Whether an undo window's timer claimed its draft. A store error is logged
 /// and leaves the draft in `sending`: the next start puts it back in the Inbox.

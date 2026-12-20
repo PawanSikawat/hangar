@@ -63,6 +63,28 @@ pub const SECRET_PATHS: &[&str] = &[
     ".codex",
     ".gemini",
     ".config/antigravity",
+    // shell startup files, where exported tokens most often sit (#40 Y5-F03);
+    // a run that needs one names it in `capabilities.secrets`
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".zlogin",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".profile",
+    ".config/fish",
+    // other plain-text token stores
+    ".config/configstore",
+    ".huggingface",
+    ".cache/huggingface/token",
+    ".netlify",
+    ".config/netlify",
+    ".vercel",
+    ".config/vercel",
+    ".supabase",
+    ".config/ngrok",
+    ".kaggle",
     // shell histories
     ".zsh_history",
     ".bash_history",
@@ -90,6 +112,9 @@ pub const SECRET_PATHS: &[&str] = &[
     "Library/Application Support/1Password",
     "Library/Application Support/Code",
     "Library/Application Support/Cursor",
+    "Library/Application Support/Signal",
+    "Library/Application Support/Notion",
+    "Library/Application Support/zoom.us",
 ];
 
 /// Variables that point a tool at its credentials somewhere else: the place
@@ -318,6 +343,36 @@ mod tests {
             "Library/Application Support/com.operasoftware.Opera",
             "Library/Application Support/discord",
             "Library/Application Support/Microsoft/Teams",
+        ] {
+            assert!(paths.contains(&Path::new("/h").join(p)), "missing {p}");
+        }
+    }
+
+    /// #40 Y5-F03: the files where exported tokens usually sit, and more token stores.
+    #[test]
+    fn shell_startup_files_and_more_token_stores_are_built_in_secret_paths() {
+        let paths = secret_paths(Path::new("/h"), &[], &[]);
+        for p in [
+            ".zshrc",
+            ".zshenv",
+            ".zprofile",
+            ".zlogin",
+            ".bashrc",
+            ".bash_profile",
+            ".bash_login",
+            ".profile",
+            ".config/fish",
+            ".config/configstore",
+            ".huggingface",
+            ".cache/huggingface/token",
+            ".netlify",
+            ".vercel",
+            ".supabase",
+            ".config/ngrok",
+            ".kaggle",
+            "Library/Application Support/Signal",
+            "Library/Application Support/Notion",
+            "Library/Application Support/zoom.us",
         ] {
             assert!(paths.contains(&Path::new("/h").join(p)), "missing {p}");
         }

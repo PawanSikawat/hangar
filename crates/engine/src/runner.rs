@@ -330,7 +330,15 @@ impl Engine {
             }
             None => {
                 let run = self.inner.store.get_run(run_id).await?;
-                Err(EngineError::Conflict(format!("the run is already {}", run.status)))
+                if run.status.is_terminal() {
+                    return Err(EngineError::Conflict(format!("the run is already {}", run.status)));
+                }
+                // Queued or running, but not here: a foreground `hangar run` or `hangar eval` of
+                // another process owns it, and only that process can stop it (#40 Y4-F03).
+                Err(EngineError::Conflict(format!(
+                    "the run is {} in another Hangar process (a foreground `hangar run` in a terminal); stop it there with Ctrl+C",
+                    run.status
+                )))
             }
         }
     }
@@ -376,34 +384,38 @@ impl Engine {
         };
         // The slot it works in (`live/slot-<n>`), held until its folder has
         // left `live/`: a later run is denied every slot but its own.
-        let slot = permit.and_then(|permit| crate::engine::RunSlot::take(permit, &self.inner.free_slots));
         let Ok(mut run) = self.inner.store.get_run(run_id).await else { return };
-        let Some(slot) = slot else {
+        let Some(permit) = permit else {
             run.status = RunStatus::Cancelled;
             run.error = Some("Cancelled before it started.".into());
             return self.finish(run, None).await;
         };
+        // Held across processes too (#40 Y4-F01): a foreground `hangar run` beside `serve` never
+        // shares a slot, so every run is denied the other runs' folders. None free is a refusal.
+        let slot = match crate::engine::RunSlot::take(permit, &self.inner.free_slots, &self.inner.layout) {
+            Ok(slot) => slot,
+            Err(crate::engine::SlotError::Held) => {
+                let why = format!(
+                    "All {} run slot(s) of this home are in use, some by another Hangar process on it (`hangar serve` or a foreground `hangar run`).",
+                    self.inner.slot_count
+                );
+                return self.block_before_start(run, why, "Retry the run when another one has finished.", None).await;
+            }
+            Err(crate::engine::SlotError::Io(e)) => {
+                let why = format!("Hangar could not lock a run slot ({e}), so the run did not start.");
+                return self
+                    .block_before_start(
+                        run,
+                        why,
+                        "Check that Hangar's `state/` folder is writable and the disk has room, then Retry.",
+                        None,
+                    )
+                    .await;
+            }
+        };
         // Queued before the disk filled (#19): it does not start now.
         if let Some(why) = self.disk_refusal().await {
-            run.status = RunStatus::Blocked;
-            run.error = Some(why);
-            // Loud, as the preflight block is: which run was lost, and what to do (#40 RUN-F04).
-            if !run.is_eval() {
-                let how = "Free disk space, then Retry the run.";
-                let item = ActionItem {
-                    detail: run.error.clone().unwrap_or_default(),
-                    ..engine_item(&run, format!("Run blocked: {}", first_line(&run.title)), Some(how.into()))
-                };
-                if let Err(e) = self.inner.store.save_item(item).await {
-                    tracing::warn!("could not save an item: {e}");
-                }
-                self.alert(
-                    Alert::new(AlertKind::RunBlocked).of(&run.automation_id).at(format!("runs/{}", run.id)),
-                    &format!("Blocked: {}", run.title),
-                    run.error.as_deref().unwrap_or(""),
-                );
-            }
-            return self.finish(run, Some(slot)).await;
+            return self.block_before_start(run, why, "Free disk space, then Retry the run.", Some(slot)).await;
         }
         run.status = RunStatus::Running;
         run.started_at = Some(Utc::now());
@@ -516,6 +528,28 @@ impl Engine {
         self.finish(run, Some(slot)).await;
     }
 
+    /// End a run that could not start (no free slot, a nearly full disk) as `blocked`, loudly:
+    /// which run was lost, and what to do (#40 RUN-F04).
+    async fn block_before_start(&self, mut run: Run, why: String, how: &str, slot: Option<crate::engine::RunSlot>) {
+        run.status = RunStatus::Blocked;
+        run.error = Some(why);
+        if !run.is_eval() {
+            let item = ActionItem {
+                detail: run.error.clone().unwrap_or_default(),
+                ..engine_item(&run, format!("Run blocked: {}", first_line(&run.title)), Some(how.into()))
+            };
+            if let Err(e) = self.inner.store.save_item(item).await {
+                tracing::warn!("could not save an item: {e}");
+            }
+            self.alert(
+                Alert::new(AlertKind::RunBlocked).of(&run.automation_id).at(format!("runs/{}", run.id)),
+                &format!("Blocked: {}", run.title),
+                run.error.as_deref().unwrap_or(""),
+            );
+        }
+        self.finish(run, slot).await;
+    }
+
     /// Build the request and call the executor.
     async fn invoke(&self, run: &Run, cancel: CancellationToken, slot: usize) -> std::result::Result<(ExecOutput, RunDir), ExecError> {
         let reg = self.registry();
@@ -614,8 +648,14 @@ impl Engine {
             let earlier = self.inner.layout.run_dir(&prev.id).join(crate::workspace::WORKSPACE_DIR);
             // Never from a run that tripped: a planted file would carry over.
             if earlier.exists() && !self.tripped(&prev.id).await {
-                crate::workspace::copy_dir(&earlier, &workdir.join("previous"), &secrets, crate::workspace::Links::Keep)
-                    .map_err(|e| ExecError::Spawn(format!("cannot copy the earlier run's workspace: {e}")))?;
+                crate::workspace::copy_dir(
+                    &earlier,
+                    &workdir.join("previous"),
+                    &secrets,
+                    crate::workspace::Links::Keep,
+                    reg.settings.workspace_cap_bytes(),
+                )
+                .map_err(|e| ExecError::Spawn(format!("cannot copy the earlier run's workspace: {e}")))?;
             }
         }
 
@@ -661,6 +701,7 @@ impl Engine {
                     crate::confinement::read_only_connectors(&mut g, &r);
                 }
                 g.deny_read = denials;
+                crate::confinement::spare_granted_temp(&mut g.deny_read, &g.dirs);
                 g.env.pass = reg.settings.pass_env.clone();
                 let hangar_tools: Vec<&hangar_core::hangar_tool::HangarTool> =
                     r.automation.spec.capabilities.tools.iter().filter_map(|t| t.hangar()).collect();
@@ -747,13 +788,13 @@ impl Engine {
         if let Some(why) = unusable {
             run.status = RunStatus::Failed;
             run.error = Some(why);
-            run.summary = Some(hangar_core::outside::Outside::new(out.text.clone())).filter(|s| !s.is_blank());
+            run.summary = Some(hangar_core::outside::Outside::new(hangar_core::kindex::strip_hidden(&out.text))).filter(|s| !s.is_blank());
             self.trip(run, &signals).await;
             return;
         }
         let result = match out.structured {
             Some(v) => match serde_json::from_value::<RunResult>(v) {
-                Ok(r) => r,
+                Ok(r) => r.strip_hidden(),
                 Err(e) => {
                     run.status = RunStatus::Failed;
                     run.error = Some(format!("The result did not match Hangar's contract: {e}"));
@@ -761,7 +802,7 @@ impl Engine {
                     return;
                 }
             },
-            None => RunResult { summary: hangar_core::outside::Outside::new(out.text.clone()), ..RunResult::default() },
+            None => RunResult { summary: hangar_core::outside::Outside::new(out.text.clone()), ..RunResult::default() }.strip_hidden(),
         };
         run.summary = Some(result.summary.clone()).filter(|s| !s.is_blank());
         run.findings = result.findings.clone();
@@ -1143,11 +1184,55 @@ impl Engine {
         }
     }
 
-    /// `RunDir::settle` for a run, off the async workers: it walks the
-    /// workspace for links that lead out of it.
-    async fn settle_blocking(&self, run_id: &str) -> std::io::Result<()> {
+    /// `RunDir::settle_capped` for a run, off the async workers (it walks the
+    /// workspace): one over `max_workspace_gb` first loses its largest files
+    /// (#40 Y5-F05), except a run that tripped, whose files are the evidence
+    /// the owner looks at.
+    async fn settle_blocking(&self, run_id: &str) -> std::io::Result<crate::workspace::Trimmed> {
         let (live, root) = (self.inner.layout.live_dir(run_id), self.inner.layout.run_dir(run_id));
-        tokio::task::spawn_blocking(move || RunDir::settle(&live, &root)).await.unwrap_or_else(|e| Err(std::io::Error::other(e)))
+        let cap = if self.tripped(run_id).await { None } else { self.registry().settings.workspace_cap_bytes() };
+        tokio::task::spawn_blocking(move || RunDir::settle_capped(&live, &root, cap))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+    }
+
+    /// Say, loudly, that a run's workspace was cut down to the cap: a required item and an audit
+    /// row. An eval run leaves nothing in the Inbox (#3).
+    async fn report_trimmed(&self, run: &Run, trimmed: &crate::workspace::Trimmed) {
+        let gb = |n: u64| format!("{:.1} GB", n as f64 / f64::from(1u32 << 30));
+        let freed: u64 = trimmed.removed.iter().map(|(_, n)| n).sum();
+        let mut names: Vec<String> = trimmed.removed.iter().take(10).map(|(p, n)| format!("{} ({})", file_label(p), gb(*n))).collect();
+        if trimmed.removed.len() > 10 {
+            names.push(format!("and {} more", trimmed.removed.len() - 10));
+        }
+        let detail = format!(
+            "The workspace held {}, over `max_workspace_gb`; its largest files were removed ({} freed): {}.",
+            gb(trimmed.before),
+            gb(freed),
+            names.join(", ")
+        );
+        tracing::warn!("run {}: {detail}", run.id);
+        self.audit(
+            "hangar",
+            "run.workspace_trimmed",
+            format!("run:{}", run.id),
+            json!({ "before": trimmed.before, "removed": trimmed.removed.len(), "freed": freed }),
+        )
+        .await;
+        if run.is_eval() {
+            return;
+        }
+        let item = ActionItem {
+            detail,
+            ..engine_item(
+                run,
+                format!("Workspace cut down: {}", first_line(&run.title)),
+                Some("Check what the run wrote; raise `max_workspace_gb` in hangar.yaml if it needs more room.".into()),
+            )
+        };
+        if let Err(e) = self.inner.store.save_item(item).await {
+            tracing::warn!("could not save an item: {e}");
+        }
     }
 
     /// End a run. `slot` is freed as soon as the run's folder has left
@@ -1161,7 +1246,12 @@ impl Engine {
             lost.remove(&run.id);
         }
         let settled = match self.settle_blocking(&run.id).await {
-            Ok(()) => true,
+            Ok(trimmed) => {
+                if !trimmed.removed.is_empty() {
+                    self.report_trimmed(&run, &trimmed).await;
+                }
+                true
+            }
             Err(e) => {
                 tracing::warn!("could not move run {}'s workspace into its records: {e}", run.id);
                 false
@@ -1334,6 +1424,12 @@ pub(crate) fn engine_item(run: &Run, title: String, how: Option<String>) -> Acti
         updated_at: now,
         resolved_at: None,
     }
+}
+
+/// A file name a run chose, for an item: control characters dropped, cut to 80 characters.
+fn file_label(path: &std::path::Path) -> String {
+    // A file name the run chose: no control, hidden or reordering character (#40 Y5-F07).
+    hangar_core::kindex::strip_hidden(&path.display().to_string()).chars().filter(|c| !c.is_control()).take(80).collect()
 }
 
 /// The executor for a run: the automation's own, or "Run with" another tool

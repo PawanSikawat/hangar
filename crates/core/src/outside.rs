@@ -43,6 +43,12 @@ impl Outside<String> {
     pub fn is_blank(&self) -> bool {
         self.0.trim().is_empty()
     }
+
+    /// The same text without invisible or reordering characters
+    /// ([`crate::kindex::strip_hidden`]); still outside text.
+    pub fn without_hidden(self) -> Self {
+        Self(crate::kindex::strip_hidden(&self.0))
+    }
 }
 
 /// A link the app may open: `http` or `https` only, with a host, and without

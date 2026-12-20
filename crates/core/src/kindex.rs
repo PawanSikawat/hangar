@@ -209,6 +209,13 @@ pub fn hidden_char(c: char) -> bool {
         || matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}' | '\u{00ad}')
 }
 
+/// `text` without what the owner cannot see: every [`hidden_char`] plus the
+/// line and paragraph separators (U+0085 is a control already). Line breaks
+/// and tabs stay.
+pub fn strip_hidden(text: &str) -> String {
+    text.chars().filter(|c| !hidden_char(*c) && !matches!(c, '\u{2028}' | '\u{2029}')).collect()
+}
+
 /// A GitHub `owner/name`, checked so it can only name a repository.
 pub fn gh_repo(repo: &str) -> Result<(String, String), String> {
     let bad = || format!("github: `repo` must be owner/name (got `{repo}`)");

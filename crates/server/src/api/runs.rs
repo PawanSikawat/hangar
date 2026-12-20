@@ -155,7 +155,9 @@ pub struct CaseQuery {
 }
 
 pub async fn cases(State(e): State<Engine>, Query(q): Query<CaseQuery>) -> ApiResult<Vec<Case>> {
-    Ok(Json(e.store().list_cases(CaseFilter { automation_id: q.automation, status: q.status, limit: q.limit }).await?))
+    Ok(Json(
+        e.store().list_cases(CaseFilter { automation_id: q.automation, status: q.status, limit: q.limit, ..Default::default() }).await?,
+    ))
 }
 
 #[derive(Serialize)]

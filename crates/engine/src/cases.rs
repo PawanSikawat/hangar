@@ -134,7 +134,17 @@ impl Engine {
         for a in reg.automations.values() {
             let Some(LifecycleSpec::Case(l)) = &a.spec.lifecycle else { continue };
             let Some(days) = l.stale_after_days else { continue };
-            let f = CaseFilter { automation_id: Some(a.id.clone()), status: Some(CaseStatus::Active), limit: None };
+            // The SQL leaves out the recent ones, so the 200-row default never cuts the stalest
+            // (#40 Y3-F03); the exact day count is judged below.
+            // A count past the calendar never makes a case stale (validation bounds it too).
+            let Some(before) = chrono::Duration::try_days(i64::from(days)).and_then(|d| now.checked_sub_signed(d)) else { continue };
+            let f = CaseFilter {
+                automation_id: Some(a.id.clone()),
+                status: Some(CaseStatus::Active),
+                updated_before: Some(before + chrono::Duration::seconds(1)),
+                uncapped: true,
+                ..Default::default()
+            };
             for c in self.inner.store.list_cases(f).await.unwrap_or_default() {
                 let open_days = (now - c.updated_at).num_days();
                 if open_days < i64::from(days) {
@@ -197,17 +207,23 @@ impl Engine {
         let cases = self
             .inner
             .store
-            .list_cases(CaseFilter { automation_id: None, status: Some(CaseStatus::Active), limit: None })
+            .list_cases(CaseFilter { status: Some(CaseStatus::Active), with_deadline: true, uncapped: true, ..Default::default() })
             .await
             .unwrap_or_default();
-        let runs = self.inner.store.list_runs(hangar_store::RunFilter { limit: Some(300), ..Default::default() }).await.unwrap_or_default();
+        // Only runs that report a deadline, not the newest N of the home (#40 Y3-F03).
+        let deadline_runs = self
+            .inner
+            .store
+            .list_runs(hangar_store::RunFilter { with_deadline: true, uncapped: true, ..Default::default() })
+            .await
+            .unwrap_or_default();
         let mut targets: Vec<DeadlineTarget> = Vec::new();
         for c in cases {
             if let Some(d) = c.deadline.clone() {
                 targets.push((Some(c.id.clone()), None, c.automation_id.clone(), c.title.clone(), d));
             }
         }
-        for r in &runs {
+        for r in &deadline_runs {
             if let (None, Some(d)) = (&r.case_id, r.deadline.clone()) {
                 targets.push((None, Some(r.id.clone()), r.automation_id.clone(), r.title.clone(), d));
             }
@@ -230,24 +246,26 @@ impl Engine {
             if already {
                 continue;
             }
-            let mine: Vec<&hangar_core::model::Run> = runs
-                .iter()
-                .filter(|r| match (&case_id, &run_id) {
-                    (Some(c), _) => r.case_id.as_deref() == Some(c),
-                    (None, Some(id)) => &r.id == id,
-                    _ => false,
-                })
-                .collect();
-            let run_ids: Vec<&str> = mine.iter().map(|r| r.id.as_str()).collect();
-            let drafts = self
-                .inner
-                .store
-                .list_drafts(hangar_store::DraftFilter { statuses: vec![hangar_core::enums::DraftStatus::Pending], ..Default::default() })
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|d| run_ids.contains(&d.run_id.as_str()))
-                .count();
+            // This target's own runs, whatever their age.
+            let mine: Vec<hangar_core::model::Run> = match (&case_id, &run_id) {
+                (Some(c), _) => self
+                    .inner
+                    .store
+                    .list_runs(hangar_store::RunFilter { case_id: Some(c.clone()), uncapped: true, ..Default::default() })
+                    .await
+                    .unwrap_or_default(),
+                (None, Some(id)) => deadline_runs.iter().filter(|r| &r.id == id).cloned().collect(),
+                _ => Vec::new(),
+            };
+            let mut drafts = 0;
+            for r in &mine {
+                let f = hangar_store::DraftFilter {
+                    statuses: vec![hangar_core::enums::DraftStatus::Pending],
+                    run_id: Some(r.id.clone()),
+                    ..Default::default()
+                };
+                drafts += self.inner.store.list_drafts(f).await.unwrap_or_default().len();
+            }
             let required = items.iter().filter(|i| i.priority == Priority::Required && !i.status.is_resolved()).count();
             // Only the latest run counts: an earlier failure a re-run fixed is done.
             let failed = mine

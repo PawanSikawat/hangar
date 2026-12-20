@@ -914,12 +914,13 @@ pub fn run_codex(args: &[String]) -> std::io::Result<()> {
     emit(&mut out, json!({ "type": "thread.started", "thread_id": "demo" }))?;
     emit(&mut out, json!({ "type": "turn.started" }))?;
     let mut n = 0;
-    let mut pending: Option<String> = None;
-    let close = |out: &mut BufWriter<_>, pending: &mut Option<String>, n: usize, output: &str, err: bool| -> std::io::Result<()> {
-        if let Some(cmd) = pending.take() {
+    let mut pending: Option<(String, String)> = None;
+    // A result carries the id of its call, as Codex's events do.
+    let close = |out: &mut BufWriter<_>, pending: &mut Option<(String, String)>, output: &str, err: bool| -> std::io::Result<()> {
+        if let Some((id, cmd)) = pending.take() {
             emit(
                 out,
-                json!({ "type": "item.completed", "item": { "id": format!("item_{n}"), "type": "command_execution", "command": cmd,
+                json!({ "type": "item.completed", "item": { "id": id, "type": "command_execution", "command": cmd,
                     "aggregated_output": output, "exit_code": if err { 1 } else { 0 }, "status": if err { "failed" } else { "completed" } } }),
             )?;
         }
@@ -929,24 +930,24 @@ pub fn run_codex(args: &[String]) -> std::io::Result<()> {
         n += 1;
         match step {
             Step::Say(text) => {
-                close(&mut out, &mut pending, n, "", false)?;
+                close(&mut out, &mut pending, "", false)?;
                 emit(
                     &mut out,
                     json!({ "type": "item.completed", "item": { "id": format!("item_{n}"), "type": "agent_message", "text": text } }),
                 )?;
             }
             Step::Tool(name, input) => {
-                close(&mut out, &mut pending, n, "", false)?;
+                close(&mut out, &mut pending, "", false)?;
                 let cmd = as_command(name, input);
                 emit(
                     &mut out,
                     json!({ "type": "item.started", "item": { "id": format!("item_{n}"), "type": "command_execution", "command": cmd, "aggregated_output": "", "exit_code": null, "status": "in_progress" } }),
                 )?;
-                pending = Some(cmd);
+                pending = Some((format!("item_{n}"), cmd));
             }
-            Step::Output(text, err) => close(&mut out, &mut pending, n, text, *err)?,
+            Step::Output(text, err) => close(&mut out, &mut pending, text, *err)?,
             Step::Served(name, input, text, err) => {
-                close(&mut out, &mut pending, n, "", false)?;
+                close(&mut out, &mut pending, "", false)?;
                 let item = |status: &str| {
                     json!({ "id": format!("item_{n}"), "type": "mcp_tool_call", "server": "hangar_tools", "tool": name, "arguments": input, "status": status,
                     "result": { "content": [{ "type": "text", "text": text }] } })
@@ -956,7 +957,7 @@ pub fn run_codex(args: &[String]) -> std::io::Result<()> {
             }
         }
     }
-    close(&mut out, &mut pending, n + 1, "", false)?;
+    close(&mut out, &mut pending, "", false)?;
     if a.hang {
         hang();
     }

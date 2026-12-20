@@ -342,8 +342,9 @@ pub async fn run_streaming(
     let mut timed_out = false;
     let mut cancelled = false;
 
-    let read_all = async {
-        if let Some(out) = child.stdout.take() {
+    let stdout = child.stdout.take();
+    let mut read_all = Box::pin(async {
+        if let Some(out) = stdout {
             // Bytes, not `lines()`: a line that is not UTF-8 (a latin-1 mail subject)
             // must not end the reading and drop every line after it (#40 X3-F01).
             let mut reader = BufReader::new(out);
@@ -356,13 +357,22 @@ pub async fn run_streaming(
                 }
             }
         }
-    };
+    });
+    let mut exited = None;
     tokio::select! {
-        () = read_all => {}
+        () = &mut read_all => {}
         () = tokio::time::sleep(spec.timeout) => timed_out = true,
         () = cancel.cancelled() => cancelled = true,
+        status = child.wait() => exited = Some(status),
     }
-    let code = if timed_out || cancelled {
+    let code = if let Some(status) = exited {
+        // It ended while stdout was still open: a helper that left the group
+        // (`setsid`) may hold the pipe. Kill what is left, give the reader a
+        // moment for what is already written, keep what it got (#40 Y1-F01).
+        group.kill();
+        let _ = tokio::time::timeout(STDERR_GRACE, &mut read_all).await;
+        status?.code()
+    } else if timed_out || cancelled {
         group.kill();
         let _ = child.kill().await;
         None
@@ -382,6 +392,7 @@ pub async fn run_streaming(
             }
         }
     };
+    drop(read_all);
     let stderr = stderr_after_exit(err_task).await;
     Ok(Output { code, stdout: stdout_text, stderr, timed_out, cancelled })
 }
@@ -422,7 +433,7 @@ fn read_stderr(stderr: Option<tokio::process::ChildStderr>) -> (tokio::task::Joi
     (task, got)
 }
 
-/// How long stderr may stay open after the program and its group are gone.
+/// How long stdout and stderr may stay open after the program and its group are gone.
 const STDERR_GRACE: Duration = Duration::from_secs(2);
 
 /// What [`run_capped`] got: stdout as bytes, at most the cap.
@@ -459,8 +470,9 @@ pub async fn run_capped(spec: Spec, max: usize) -> std::io::Result<Captured> {
     let err_task = read_stderr(child.stderr.take());
     let mut out = Vec::new();
     let mut exceeded = false;
-    let read = async {
-        if let Some(mut so) = child.stdout.take() {
+    let stdout = child.stdout.take();
+    let mut read = Box::pin(async {
+        if let Some(mut so) = stdout {
             let mut chunk = vec![0u8; 64 * 1024];
             loop {
                 match so.read(&mut chunk).await {
@@ -476,8 +488,23 @@ pub async fn run_capped(spec: Spec, max: usize) -> std::io::Result<Captured> {
                 }
             }
         }
-    };
-    let timed_out = tokio::time::timeout(spec.timeout, read).await.is_err();
+    });
+    let mut exited = None;
+    let mut timed_out = false;
+    tokio::select! {
+        () = &mut read => {}
+        () = tokio::time::sleep(spec.timeout) => timed_out = true,
+        status = child.wait() => exited = Some(status),
+    }
+    if let Some(status) = exited {
+        // As in `run_streaming`: a helper holding stdout open does not hold the run.
+        group.kill();
+        let _ = tokio::time::timeout(STDERR_GRACE, &mut read).await;
+        drop(read);
+        let stderr = stderr_after_exit(err_task).await;
+        return Ok(Captured { code: status?.code(), stdout: out, stderr, timed_out: false, exceeded });
+    }
+    drop(read);
     let code = if timed_out || exceeded {
         group.kill();
         let _ = child.kill().await;
@@ -788,5 +815,24 @@ mod tests {
                 .expect("runs");
         assert_eq!(said.code, Some(3), "{said:?}");
         assert!(said.stderr.contains("the reason"), "{said:?}");
+    }
+
+    /// #40 Y1-F01: a helper that leaves the group and keeps stdout open does not
+    /// turn a run that exited 0 into a timed-out one.
+    #[tokio::test]
+    async fn a_detached_helper_holding_stdout_does_not_hold_the_run() {
+        let script = "perl -e 'use POSIX; POSIX::setsid(); exec \"sleep\", \"20\"' & echo hi; exit 0";
+        let t = std::time::Instant::now();
+        let out = run(sh(script, 8000), None).await.expect("runs");
+        assert_eq!(out.code, Some(0), "{out:?}");
+        assert!(!out.timed_out, "{out:?}");
+        assert_eq!(out.stdout, "hi\n");
+        assert!(t.elapsed() < Duration::from_secs(6), "returned after {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let capped = run_capped(sh(script, 8000), 100).await.expect("runs");
+        assert_eq!(capped.code, Some(0), "{capped:?}");
+        assert!(!capped.timed_out && !capped.exceeded, "{capped:?}");
+        assert_eq!(capped.stdout, b"hi\n");
+        assert!(t.elapsed() < Duration::from_secs(6), "capped run returned after {:?}", t.elapsed());
     }
 }
