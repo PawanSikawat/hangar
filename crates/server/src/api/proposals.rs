@@ -56,8 +56,12 @@ pub struct AcceptBody {
     rule: Option<String>,
 }
 
-pub async fn accept(State(e): State<Engine>, Path(id): Path<String>, body: Option<Json<AcceptBody>>) -> ApiResult<ProposalView> {
-    let rule = body.and_then(|b| b.0.rule);
+pub async fn accept(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    crate::extract::OptJson(b): crate::extract::OptJson<AcceptBody>,
+) -> ApiResult<ProposalView> {
+    let rule = b.rule;
     let p = e.accept_proposal(&id, rule).await?;
     view(&e, p).await
 }
@@ -68,8 +72,12 @@ pub struct RejectBody {
     reason: Option<String>,
 }
 
-pub async fn reject(State(e): State<Engine>, Path(id): Path<String>, body: Option<Json<RejectBody>>) -> ApiResult<ProposalView> {
-    let p = e.reject_proposal(&id, body.and_then(|b| b.0.reason)).await?;
+pub async fn reject(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    crate::extract::OptJson(b): crate::extract::OptJson<RejectBody>,
+) -> ApiResult<ProposalView> {
+    let p = e.reject_proposal(&id, b.reason).await?;
     view(&e, p).await
 }
 

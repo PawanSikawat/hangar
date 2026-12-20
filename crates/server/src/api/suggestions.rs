@@ -91,8 +91,11 @@ pub struct ApplyBody {
     hash: Option<String>,
 }
 
-pub async fn apply(State(e): State<Engine>, Path(id): Path<String>, body: Option<Json<ApplyBody>>) -> ApiResult<TunePreview> {
-    let b = body.map(|b| b.0).unwrap_or_default();
+pub async fn apply(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    crate::extract::OptJson(b): crate::extract::OptJson<ApplyBody>,
+) -> ApiResult<TunePreview> {
     Ok(Json(e.apply_suggestion(&id, b.hash.as_deref(), b.dry_run).await?))
 }
 

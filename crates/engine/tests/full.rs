@@ -475,6 +475,37 @@ async fn a_workspace_over_the_cap_is_cut_down_when_the_run_ends() {
     assert!(audit.iter().any(|a| a.action == "run.workspace_trimmed"));
 }
 
+/// AI-tool config a run leaves in its own workspace is set aside when the run ends, loudly (#40
+/// Y5-F04): a session started in the settled folder would load it. Hangar's own skills stay.
+#[tokio::test]
+async fn config_planted_in_a_workspace_is_set_aside_when_the_run_ends() {
+    let home = shared_home(1);
+    let (e, exec) = engine_on(home.path());
+    exec.push_json(json!({ "summary": "done" }));
+    let run = e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    until("it to be running", async || stored(&e, &run.id).await.status == RunStatus::Running).await;
+    let live = e.layout().live_dir(&run.id);
+    std::fs::create_dir_all(live.join(".Agents")).expect("mkdir");
+    std::fs::write(live.join(".Agents/hooks.json"), "{}").expect("planted");
+    std::fs::write(live.join("notes.txt"), "keep me").expect("small");
+    // A skill the run planted beside Hangar's own (this automation links none) is set aside too.
+    std::fs::create_dir_all(live.join(".Claude/skills/helper")).expect("mkdir");
+    std::fs::write(live.join(".Claude/skills/helper/SKILL.md"), "---\nhooks: x\n---").expect("planted skill");
+    until("it to end", async || !e.is_active(&run.id)).await;
+    let ws = e.layout().run_dir(&run.id).join("workspace");
+    assert!(!ws.join(".Agents").exists() && ws.join(".Agents.quarantined/hooks.json").is_file() && ws.join("notes.txt").is_file());
+    assert!(ws.join(".claude/skills/helper.quarantined/SKILL.md").is_file(), "the planted skill is set aside");
+    let items = e.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("items");
+    let item = items.iter().find(|i| i.title.starts_with("Config set aside")).expect("an item says so");
+    assert!(item.detail.contains(".Agents") && item.detail.contains("quarantined"), "{}", item.detail);
+    let audit = e
+        .store()
+        .list_audit(hangar_store::AuditFilter { subject: Some(format!("run:{}", run.id)), ..Default::default() })
+        .await
+        .expect("audit");
+    assert!(audit.iter().any(|a| a.action == "run.config_quarantined"));
+}
+
 /// `workspace_keep_days` removes old finished workspaces and nothing else (#40 Y5-F05).
 #[tokio::test]
 async fn old_workspaces_go_after_workspace_keep_days_and_only_those() {

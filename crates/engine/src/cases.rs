@@ -5,7 +5,7 @@
 //! (`hangar_core::spec::automation::LifecycleSpec`). Opening a case and
 //! routing follow-ups is in [`crate::triggers`]; this module owns the rest.
 
-use chrono::Utc;
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use hangar_core::alerts::{Alert, Kind as AlertKind};
 use hangar_core::enums::{CaseCloser, CaseStatus, ItemStatus, Owner, Priority, TriageState};
 use hangar_core::model::{ActionItem, Case, CaseClosed, Triage, new_id};
@@ -23,6 +23,13 @@ pub const DEADLINE_PREFIX: &str = "Deadline";
 
 /// A case (or a run without one) with a deadline: case, run, automation, title, deadline.
 type DeadlineTarget = (Option<String>, Option<String>, String, String, hangar_core::model::Deadline);
+
+/// The day a deadline is due on the owner's calendar: the page and the
+/// overdue count compare it with the local date, so a deadline in the early
+/// local morning is not due the day before (#40 Y3-F08).
+fn due_day_in<Z: TimeZone>(tz: &Z, at: DateTime<Utc>) -> NaiveDate {
+    at.with_timezone(tz).date_naive()
+}
 
 /// What is still unfinished about some work, in words; empty when nothing is.
 fn unfinished(drafts: usize, required: usize, failed: usize, paused: bool) -> Vec<String> {
@@ -112,13 +119,11 @@ impl Engine {
     /// Done the "check on" items of a case that is no longer stalled.
     async fn resolve_stale_items(&self, case_id: &str) {
         let f = ItemFilter { case_id: Some(case_id.to_string()), ..ItemFilter::unresolved() };
-        for mut item in self.inner.store.list_items(f).await.unwrap_or_default() {
+        for item in self.inner.store.list_items(f).await.unwrap_or_default() {
             if item.tags.iter().any(|t| t == ENGINE_TAG) && item.title.starts_with(STALE_PREFIX) {
-                item.status = ItemStatus::Done;
-                item.resolved_at = Some(Utc::now());
-                item.updated_at = Utc::now();
-                let _ = self.inner.store.save_item(item.clone()).await;
-                self.inner.bus.publish("item", Some(&item.id));
+                if let Some(done) = self.close_item_if_open(&item.id, ItemStatus::Done, None).await {
+                    self.inner.bus.publish("item", Some(&done.id));
+                }
             }
         }
     }
@@ -240,8 +245,12 @@ impl Engine {
                 ..Default::default()
             };
             let items = self.inner.store.list_items(f).await.unwrap_or_default();
+            let due = due_day_in(&chrono::Local, deadline.at);
+            // A reminder made before the local date was used carries the UTC one.
             let already = items.iter().any(|i| {
-                i.tags.iter().any(|t| t == ENGINE_TAG) && i.title.starts_with(DEADLINE_PREFIX) && i.due == Some(deadline.at.date_naive())
+                i.tags.iter().any(|t| t == ENGINE_TAG)
+                    && i.title.starts_with(DEADLINE_PREFIX)
+                    && (i.due == Some(due) || i.due == Some(deadline.at.date_naive()))
             });
             if already {
                 continue;
@@ -299,7 +308,7 @@ impl Engine {
                 owner: Owner::Me,
                 status: ItemStatus::Open,
                 tags: vec![ENGINE_TAG.into()],
-                due: Some(deadline.at.date_naive()),
+                due: Some(due),
                 source_url: None,
                 how: Some("Finish what is listed (approve the draft, resolve the items, re-run a failed run), or drop this if the deadline no longer matters.".into()),
                 prompt: None,
@@ -334,6 +343,17 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #40 Y3-F08: a deadline at 22:00Z is the next day at UTC+7, and the
+    /// day before at UTC-5; not the UTC day in either.
+    #[test]
+    fn a_deadline_is_due_on_the_local_day() {
+        let at = chrono::Utc.with_ymd_and_hms(2026, 12, 20, 22, 0, 0).single().expect("date");
+        let day = |h: i32| super::due_day_in(&chrono::FixedOffset::east_opt(h * 3600).expect("offset"), at).to_string();
+        assert_eq!((day(7).as_str(), day(0).as_str(), day(-5).as_str()), ("2026-12-21", "2026-12-20", "2026-12-20"));
+        let early = chrono::Utc.with_ymd_and_hms(2026, 12, 20, 2, 0, 0).single().expect("date");
+        assert_eq!(super::due_day_in(&chrono::FixedOffset::west_opt(5 * 3600).expect("offset"), early).to_string(), "2026-12-19");
+    }
 
     #[test]
     fn a_reminder_limit_reads_back_from_its_own_detail_only() {

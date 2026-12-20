@@ -48,7 +48,12 @@ pub struct DraftView {
 pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiResult<Vec<DraftView>> {
     let drafts = e
         .store()
-        .list_drafts(DraftFilter { statuses: parse_list::<DraftStatus>(q.status.as_deref())?, run_id: None, limit: q.limit })
+        .list_drafts(DraftFilter {
+            statuses: parse_list::<DraftStatus>(q.status.as_deref())?,
+            run_id: None,
+            limit: q.limit,
+            ..Default::default()
+        })
         .await?;
     let reg = e.registry();
     let mut out = Vec::with_capacity(drafts.len());
@@ -112,8 +117,11 @@ pub struct ApproveBody {
 }
 
 /// Approve: Send it (after the undo window for agent actions), or create a draft.
-pub async fn approve(State(e): State<Engine>, Path(id): Path<String>, body: Option<Json<ApproveBody>>) -> ApiResult<Draft> {
-    let b = body.map(|b| b.0).unwrap_or_default();
+pub async fn approve(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    crate::extract::OptJson(b): crate::extract::OptJson<ApproveBody>,
+) -> ApiResult<Draft> {
     let edit = DraftEdit { body: b.body, subject: b.subject, target: b.target };
     Ok(Json(e.decide_draft(&id, edit, b.mode).await?))
 }
@@ -144,6 +152,10 @@ pub struct RejectBody {
     reason: Option<String>,
 }
 
-pub async fn reject(State(e): State<Engine>, Path(id): Path<String>, body: Option<Json<RejectBody>>) -> ApiResult<Draft> {
-    Ok(Json(e.reject_draft(&id, body.and_then(|b| b.0.reason)).await?))
+pub async fn reject(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    crate::extract::OptJson(b): crate::extract::OptJson<RejectBody>,
+) -> ApiResult<Draft> {
+    Ok(Json(e.reject_draft(&id, b.reason).await?))
 }

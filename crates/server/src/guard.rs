@@ -9,8 +9,8 @@
 //!   something must carry `X-Hangar: 1`. Browsers cannot add a custom header to a
 //!   cross-origin request without a CORS preflight, which this server never
 //!   answers, so only the app's own page can send it.
-//! - **A session token** (#10): every `/api` request but `GET /api/meta` and
-//!   `POST /api/session` carries `X-Hangar-Token`, a token only a page
+//! - **A session token** (#10): every `/api` request but `GET /api/meta` (which then
+//!   answers only the version) and `GET`/`POST /api/session` carries `X-Hangar-Token`, a token only a page
 //!   opened with `hangar open` holds (`hangar_engine::authority`). Reaching
 //!   loopback is not enough: a run that somehow did could not read drafts or
 //!   transcripts, nor act. Changing requests from a browser must also come

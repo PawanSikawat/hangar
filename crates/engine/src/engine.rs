@@ -532,6 +532,16 @@ impl Engine {
             tracing::warn!("could not check {} program(s) the last Hangar started (`ps` failed); they were left alone", reaped.unknown);
         }
         self.record_children();
+        // What one-off calls left in `state/scratch` and `state/checks`: swept
+        // before anything below starts a check of its own, which would work in
+        // a folder this removes (#40 Y1-F04).
+        sweep_leftovers(self.inner.layout.root());
+        // An event claimed but never recorded (a stop between the two) runs on
+        // the next poll instead of reading back as remembered (#40 Y3-F07).
+        let unrun = self.inner.store.forget_unrecorded_events().await.unwrap_or(0);
+        if unrun > 0 {
+            tracing::warn!("{unrun} event(s) were claimed but not handled when Hangar stopped; the next poll sees them as new");
+        }
         let restored = self.restore_sending_drafts().await;
         if restored > 0 {
             tracing::warn!("{restored} draft(s) were in their undo window when Hangar stopped; they are back in the Inbox, unsent");
@@ -569,22 +579,29 @@ impl Engine {
         }
         // Workspaces a stop left in `live/` move into their runs' records.
         // Each walks its files (`settle` looks for links), so off the workers.
+        let mut set_aside = Vec::new();
         for (id, path) in self.inner.layout.live_runs() {
             let root = self.inner.layout.run_dir(&id);
             let moved = tokio::task::spawn_blocking(move || crate::workspace::RunDir::settle(&path, &root)).await;
-            if let Err(err) = moved.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
-                tracing::warn!("could not move live/{id} into its run's records: {err}");
+            match moved.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
+                Ok(q) => set_aside.push((id, q)),
+                Err(err) => tracing::warn!("could not move live/{id} into its run's records: {err}"),
             }
         }
         let runs = self.inner.store.fail_interrupted_runs().await?;
+        // Config a stopped run left is reported like a finished run's (#40 Y5-F04 review).
+        for (id, q) in &set_aside {
+            if let Ok(run) = self.inner.store.get_run(id).await {
+                self.report_quarantined(&run, q).await;
+            }
+        }
         // What a kill left on disk for them: the tool spec (named environment
         // values) and knowledge copies, and the scratch and check folders of
-        // calls that were going (a webhook URL among them). Nothing uses any of
-        // it at startup (#40 X1-F10).
+        // calls that were going (a webhook URL among them); the sweep of those
+        // folders is above. Nothing uses any of it at startup (#40 X1-F10).
         for run in &runs {
             crate::tools::finish(self.inner.layout.root(), &run.id);
         }
-        sweep_leftovers(self.inner.layout.root());
         for run in runs.iter().filter(|r| !r.is_eval()) {
             self.attach_failure_item(run, run.error.as_deref().unwrap_or("interrupted")).await;
             self.refresh_closure(&run.id).await;

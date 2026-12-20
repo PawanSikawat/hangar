@@ -247,6 +247,23 @@ impl Store {
         .await
     }
 
+    /// At startup, forget the claims whose outcome was never recorded (Hangar
+    /// stopped between claiming an event and saving its run), so the next poll
+    /// sees those events as new (#40 Y3-F07). A claim whose event already has
+    /// a run is kept: only its outcome went unrecorded, and forgetting it would
+    /// run the event twice (#40 Y3-F07 review). Returns how many.
+    pub async fn forget_unrecorded_events(&self) -> Result<usize> {
+        self.call(|c| {
+            Ok(c.execute(
+                "DELETE FROM seen_events WHERE outcome IS NULL AND NOT EXISTS (
+                     SELECT 1 FROM runs r WHERE r.automation_id = seen_events.automation_id
+                       AND json_extract(r.event, '$.id') = seen_events.event_id)",
+                [],
+            )?)
+        })
+        .await
+    }
+
     /// Undo a claim of an event that was not handled (its run could not
     /// start): only while nothing is recorded for it, so the next poll sees
     /// it as new (#40 RUN-F02).

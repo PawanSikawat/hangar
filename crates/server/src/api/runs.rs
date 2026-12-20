@@ -137,8 +137,11 @@ pub struct RerunBody {
 }
 
 /// "Re-run…": continue a run on the same case, doing only the chosen steps.
-pub async fn rerun(State(e): State<Engine>, Path(id): Path<String>, body: Option<Json<RerunBody>>) -> ApiResult<Run> {
-    let b = body.map(|b| b.0).unwrap_or_default();
+pub async fn rerun(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    crate::extract::OptJson(b): crate::extract::OptJson<RerunBody>,
+) -> ApiResult<Run> {
     Ok(Json(e.rerun(&id, b.steps, b.note, b.max_budget_usd).await?))
 }
 

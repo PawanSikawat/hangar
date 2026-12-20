@@ -7,6 +7,7 @@
 mod api;
 mod assets;
 mod error;
+mod extract;
 mod guard;
 mod views;
 
@@ -61,12 +62,14 @@ pub async fn serve_until(
     hangar_engine::authority::started(engine.layout().root(), &bound.to_string())?;
     tracing::info!("Hangar is listening on http://{bound}");
     let bus = engine.bus().clone();
+    // A sign-out made by another process (`hangar open --rotate`) ends the open feeds too.
+    let watcher = tokio::spawn(watch_sessions(engine.layout().root().to_path_buf(), bus.clone(), SESSION_WATCH));
     let (drain, drained) = tokio::sync::oneshot::channel::<()>();
     let server = std::future::IntoFuture::into_future(axum::serve(listener, router(engine)).with_graceful_shutdown(async move {
         let _ = drained.await;
     }));
     tokio::pin!(server);
-    tokio::select! {
+    let result = tokio::select! {
         r = &mut server => r,
         () = stop => {
             bus.publish(hangar_engine::bus::SHUTDOWN, None);
@@ -79,6 +82,30 @@ pub async fn serve_until(
                 }
             }
         }
+    };
+    watcher.abort();
+    result
+}
+
+/// How often the sessions file is looked at for a sign-out another process made.
+const SESSION_WATCH: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Tell the live feeds when a session disappears from `state/authority` without this process
+/// having removed it: `hangar open --rotate` runs in the CLI, whose own bus no feed listens
+/// to (#40 Y4-F04). The feeds then check their session and end.
+async fn watch_sessions(home: std::path::PathBuf, bus: hangar_engine::bus::Bus, every: std::time::Duration) {
+    let ids = |home: &std::path::Path| -> std::collections::HashSet<String> {
+        hangar_engine::authority::sessions(home).into_iter().map(|s| s.id).collect()
+    };
+    let mut known = ids(&home);
+    let mut tick = tokio::time::interval(every);
+    loop {
+        tick.tick().await;
+        let now = ids(&home);
+        if known.iter().any(|id| !now.contains(id)) {
+            bus.publish("session", None);
+        }
+        known = now;
     }
 }
 
@@ -95,5 +122,27 @@ pub async fn signal() {
         Err(_) => {
             let _ = tokio::signal::ctrl_c().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_sign_out_from_another_process_reaches_the_live_feeds() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let code = hangar_engine::authority::new_code(t.path()).expect("code");
+        hangar_engine::authority::claim(t.path(), &code, "Safari").expect("session");
+        let bus = hangar_engine::bus::Bus::default();
+        let mut feed = bus.subscribe();
+        let watcher = tokio::spawn(super::watch_sessions(t.path().to_path_buf(), bus, Duration::from_millis(20)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(feed.try_recv().is_err(), "nothing changed, nothing said");
+        // What `hangar open --rotate` does, in its own process.
+        hangar_engine::authority::rotate(t.path()).expect("rotated");
+        let change = tokio::time::timeout(Duration::from_secs(5), feed.recv()).await.expect("told in time").expect("change");
+        assert_eq!(change.kind, "session");
+        watcher.abort();
     }
 }

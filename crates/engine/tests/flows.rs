@@ -328,6 +328,28 @@ async fn an_event_whose_run_cannot_start_is_tried_again() {
     assert!(e.poll("thread").await.expect("polls").is_empty(), "and only once");
 }
 
+/// #40 Y3-F07: an event claimed but never recorded (Hangar stopped between
+/// the two) runs on the next poll after a restart.
+#[tokio::test]
+async fn an_event_claimed_but_never_recorded_runs_after_a_restart() {
+    let h = harness(|r| {
+        write(r, "automations/thread/poll.sh", "#!/bin/sh\ncat \"$(dirname \"$0\")/events.jsonl\"\n");
+        write(r, "automations/thread/events.jsonl", "{\"id\":\"m1\",\"title\":\"[VOTE] 1.0\"}\n");
+        write(
+            r,
+            "automations/thread/automation.yaml",
+            "name: Thread\ntrigger:\n  type: event\n  source: { type: command, command: [sh, ./poll.sh] }\n  first_poll: run\n",
+        );
+    });
+    let e = &h.engine;
+    // The claim is there, its run and record are not.
+    assert!(e.store().mark_event_seen("thread", "m1").await.expect("claimed"));
+    e.recover().await.expect("recovers");
+    let runs = e.poll("thread").await.expect("polls");
+    assert_eq!(runs.len(), 1, "the unhandled event runs");
+    settle(e, &runs[0].id).await;
+}
+
 /// #40 RUN-F03: a first poll that finds nothing still counts as the first
 /// poll, so the first event that ever appears runs instead of being seeded.
 #[tokio::test]
@@ -1755,6 +1777,62 @@ async fn a_reply_to_a_named_message_is_checked_by_hangar_and_delivered_without_r
     assert!(d.outcome.as_deref().is_some_and(|o| o.contains("`message_id` is not one plain id")), "{:?}", d.outcome);
 }
 
+/// #40 Y1-F04: the startup sweep of `state/checks` runs before the delivery
+/// checks it resumes, so the folder a resumed check works in is not swept.
+#[tokio::test]
+async fn a_resumed_delivery_check_keeps_its_folder_through_recover() {
+    let h = harness(|r| {
+        write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__get]\n    write: [mcp__g__reply]\n");
+        write(
+            r,
+            "actions.yaml",
+            "reply:\n  name: Reply\n  type: agent\n  connector: gmail\n  send: mcp__g__reply\n  verify: mcp__g__get\n",
+        );
+        write(
+            r,
+            "automations/vote/automation.yaml",
+            "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\n",
+        );
+    });
+    let e = &h.engine;
+    let message = json!({ "id": "m1", "threadId": "t1", "subject": "[VOTE] 1.0", "sender": "RM <rm@example.org>", "toRecipients": ["dev@example.org"], "viewUrl": "https://mail.example.org/m1" })
+        .to_string();
+    // A run whose own check is read as nothing, then a draft a stop left "checking".
+    h.exec.push_transcript(vec![]);
+    h.exec.push_transcript(called("mcp__g__get", &message, false));
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "body": "+1", "delivery": { "message_id": "m1", "to": ["dev@example.org"] } }] }));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    let d = e.store().list_drafts(DraftFilter { run_id: Some(run.id), ..Default::default() }).await.expect("drafts").remove(0);
+    for _ in 0..100 {
+        let now = e.store().get_draft(&d.id).await.expect("draft");
+        if !now.delivery.as_ref().is_some_and(|x| x.checking()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut stopped = e.store().get_draft(&d.id).await.expect("draft").delivery.expect("delivery");
+    stopped.resolved = None;
+    stopped.unchecked = None;
+    e.store().set_delivery(&d.id, &stopped).await.expect("set");
+    let old = e.layout().root().join("state/checks/old/c1/out.txt");
+    std::fs::create_dir_all(old.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&old, "left").expect("write");
+    let before = h.exec.requests().len();
+
+    h.exec.push_transcript(called("mcp__g__get", &message, false));
+    e.recover().await.expect("recovers");
+    for _ in 0..100 {
+        let now = e.store().get_draft(&d.id).await.expect("draft");
+        if !now.delivery.as_ref().is_some_and(|x| x.checking()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!old.exists(), "what an earlier call left is swept");
+    let check = h.exec.requests().into_iter().nth(before).expect("the resumed check ran");
+    assert!(check.run_dir.exists() && check.workdir.exists(), "the resumed check's folder survives the sweep");
+}
+
 /// #40 OUT-F11: an automatic send whose message could not be checked waits for you.
 #[tokio::test]
 async fn an_automatic_reply_hangar_could_not_check_waits_for_you() {
@@ -2319,6 +2397,66 @@ fn tool_call(name: &str, input: serde_json::Value, answer: &str, error: bool) ->
 
 async fn tripwire_items(e: &Engine, run: &str) -> Vec<hangar_core::model::ActionItem> {
     e.store().list_items(ItemFilter { run_id: Some(run.into()), tag: Some("tripwire".into()), ..Default::default() }).await.expect("items")
+}
+
+/// #40 Y6-F07: a trip by another run, while one auto draft is being carried out, holds the rest.
+#[tokio::test]
+async fn a_hold_set_while_one_auto_draft_goes_out_stops_the_next_ones() {
+    let h = harness(|_| {});
+    let e = &h.engine;
+    let dir = h._home.path();
+    let slow = dir.join("slow.fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&slow).status().expect("mkfifo").success());
+    let second = dir.join("second.log");
+    h.exec.push_json(json!({ "summary": "s", "drafts": [
+        { "action": "log", "target": slow.display().to_string(), "body": "first" },
+        { "action": "log", "target": second.display().to_string(), "body": "second" },
+    ] }));
+    let run = e.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts");
+    let drafts = || e.store().list_drafts(DraftFilter { run_id: Some(run.id.clone()), ..Default::default() });
+    // The first draft is approved and its action waits on the pipe.
+    let mut waiting = false;
+    for _ in 0..200 {
+        waiting = drafts().await.expect("drafts").iter().any(|d| d.status == DraftStatus::Approved);
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(waiting, "the first draft was never carried out");
+    e.store().trip("vote", "another-run").await.expect("another run holds it");
+    let reader = slow.clone();
+    tokio::task::spawn_blocking(move || std::fs::read_to_string(reader)).await.expect("join").expect("read the pipe");
+    let run = settle(e, &run.id).await;
+    assert_eq!(run.status, RunStatus::Succeeded);
+    let mut all = drafts().await.expect("drafts");
+    all.sort_by_key(|d| d.body.clone());
+    assert_eq!((all[0].body.as_str(), all[0].status), ("first", DraftStatus::Sent));
+    assert_eq!((all[1].body.as_str(), all[1].status), ("second", DraftStatus::Pending), "held, not sent");
+    assert!(all[1].outcome.as_deref().is_some_and(|o| o.starts_with("Held for you")), "{:?}", all[1].outcome);
+    assert!(!second.exists(), "the second action never ran");
+}
+
+/// #40 Y6-F05: an auto draft to a target outside the event holds the run; one inside it goes out.
+#[tokio::test]
+async fn an_auto_draft_to_a_target_outside_its_event_holds_the_automation() {
+    let h = harness(|_| {});
+    let e = &h.engine;
+    let dir = h._home.path();
+    let (inside, outside) = (dir.join("inside.log"), dir.join("outside.log"));
+    let started = |event: serde_json::Value| StartRun { trigger: TriggerKind::Event, event: Some(event), ..StartRun::manual(inputs("1")) };
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "log", "target": inside.display().to_string(), "body": "in" }] }));
+    let ok = settle(e, &e.start_run("vote", started(json!({ "target": inside.display().to_string() }))).await.expect("starts").id).await;
+    assert_eq!(ok.status, RunStatus::Succeeded);
+    assert!(inside.exists(), "a target the event names goes out");
+    assert_eq!(e.store().trigger_state("vote").await.expect("state").tripped_by, None);
+
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "log", "target": outside.display().to_string(), "body": "out" }] }));
+    let run = settle(e, &e.start_run("vote", started(json!({ "target": inside.display().to_string() }))).await.expect("starts").id).await;
+    assert_eq!(e.store().trigger_state("vote").await.expect("state").tripped_by.as_deref(), Some(run.id.as_str()));
+    assert!(!outside.exists(), "nothing went to a target the event did not name");
+    let items = tripwire_items(e, &run.id).await;
+    assert!(items.iter().any(|i| i.detail.contains("outside the event")), "{items:?}");
 }
 
 #[tokio::test]

@@ -125,6 +125,37 @@ pub fn scope_check(p: &hangar_core::spec::automation::PermissionsSpec, reg: &Reg
     result("permissions:scope".into(), "permissions", label, CheckStatus::Warn, detail, Some(remedy.into()))
 }
 
+/// An `auto` action that sends to whatever target a run drafts, with no
+/// `contract.targets` to pin it (#40 Y6-F05): a hostile event could steer the
+/// comment or post to another issue, repository or channel. A warning only
+/// (the tripwire for a target outside the event is the safety net), and `None`
+/// when there is nothing to say.
+pub fn target_scope_check(p: &hangar_core::spec::automation::PermissionsSpec, reg: &Registry) -> Option<CheckResult> {
+    use hangar_core::enums::Policy;
+    let open: Vec<String> = reg
+        .actions
+        .iter()
+        .filter(|(id, a)| p.policy_for(id) == Policy::Auto && crate::hold::goes_to_drafted_target(a))
+        .map(|(id, _)| id.clone())
+        .collect();
+    if open.is_empty() {
+        return None;
+    }
+    let detail = format!(
+        "{} may carry out on its own to whatever target a run drafts: nothing pins the issue, repository or channel it goes to",
+        hangar_core::scope::names_text(&open)
+    );
+    let remedy = "Add `contract: { targets: [...] }` to the action (the places it may go), or make its permission `approve`";
+    Some(result(
+        "permissions:targets".into(),
+        "permissions",
+        "Auto actions pin their target",
+        CheckStatus::Warn,
+        detail,
+        Some(remedy.into()),
+    ))
+}
+
 /// Run a command check.
 async fn command_check(id: String, category: &str, spec: &CheckSpec, base: &Path) -> CheckResult {
     let status_on_fail = if spec.warn_only { CheckStatus::Warn } else { CheckStatus::Fail };
@@ -232,6 +263,7 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str) -> HealthReport
         ));
     }
     checks.push(scope_check(&spec.permissions, reg));
+    checks.extend(target_scope_check(&spec.permissions, reg));
     // Soft limits passed again and again (#25): warnings only.
     checks.extend(crate::limits::checks(store, reg, id).await);
     checks.push(match &spec.lifecycle {
@@ -602,6 +634,28 @@ mod tests {
         let bad = audit_chain(Ok(hangar_store::ChainCheck { ok: false, rows: 3, first_bad: Some("a2".into()) }));
         assert!(bad.status == CheckStatus::Fail && bad.detail.contains("a2") && bad.remedy.is_some(), "{bad:?}");
         assert_eq!(audit_chain(Err("locked".into())).status, CheckStatus::Warn);
+    }
+
+    /// #40 Y6-F05: an auto action to a drafted target with no `contract.targets` is warned about.
+    #[test]
+    fn an_auto_action_to_a_drafted_target_without_a_pinned_target_warns() {
+        let t = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            t.path().join("actions.yaml"),
+            "comment:\n  name: Comment\n  type: command\n  command: [gh, issue, comment, '{target}']\n  stdin: body\npinned:\n  name: Pinned\n  type: command\n  command: [gh, issue, comment, '{target}']\n  contract: { targets: ['https://github.com/a/b/issues/*'] }\nlog:\n  name: Log\n  type: command\n  command: [sh, -c, 'cat > /dev/null']\n  stdin: body\nstdin-target:\n  name: Out\n  type: command\n  command: [cat]\n  stdin: target\nhand:\n  name: Hand\n  type: manual\n",
+        )
+        .expect("actions");
+        let reg = Registry::load(t.path());
+        assert!(reg.problems.is_empty(), "{:?}", reg.problems);
+        let perms = |y: &str| -> hangar_core::spec::automation::PermissionsSpec { hangar_core::yaml::from_str(y).expect("permissions") };
+        let c =
+            target_scope_check(&perms("default: never\ncomment: auto\npinned: auto\nlog: auto\nhand: auto\n"), &reg).expect("a warning");
+        assert_eq!(c.status, CheckStatus::Warn);
+        assert!(c.detail.starts_with("comment may carry out"), "{}", c.detail);
+        assert!(c.remedy.as_deref().is_some_and(|r| r.contains("targets")));
+        let all = target_scope_check(&perms("default: auto\n"), &reg).expect("default auto covers every action");
+        assert!(all.detail.contains("comment") && all.detail.contains("stdin-target") && !all.detail.contains("pinned"), "{}", all.detail);
+        assert!(target_scope_check(&perms("default: approve\ncomment: approve\npinned: auto\nlog: auto\n"), &reg).is_none());
     }
 
     #[test]

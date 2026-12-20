@@ -74,8 +74,11 @@ pub struct StartBody {
     model: Option<String>,
 }
 
-pub async fn start(State(e): State<Engine>, Path(id): Path<String>, body: Option<Json<StartBody>>) -> ApiResult<Run> {
-    let b = body.map(|b| b.0).unwrap_or_default();
+pub async fn start(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    crate::extract::OptJson(b): crate::extract::OptJson<StartBody>,
+) -> ApiResult<Run> {
     let model = b.model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
     let req = StartRun { agent: b.agent, model, ..StartRun::manual(b.inputs) };
     Ok(Json(e.start_run(&id, req).await?))

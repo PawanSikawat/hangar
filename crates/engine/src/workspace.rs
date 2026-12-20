@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 use hangar_core::registry::Resolved;
 
+/// The skills Hangar copied into a run's workspace, one id per line, in the run's records.
+pub const LINKED_SKILLS_FILE: &str = "linked-skills.txt";
 pub const PROMPT_FILE: &str = "prompt.md";
 pub const SYSTEM_PROMPT_FILE: &str = "system-prompt.md";
 pub const TRANSCRIPT_FILE: &str = "transcript.jsonl";
@@ -79,6 +81,10 @@ impl RunDir {
                 }
             }
         }
+        // Which skills Hangar put there, in the run's records (which the run cannot write): at
+        // settle, any other skill under `.claude/skills` is one the run planted (#40 Y5-F04).
+        let names: Vec<&str> = r.skills.iter().map(|s| s.id.as_str()).collect();
+        std::fs::write(self.root.join(LINKED_SKILLS_FILE), names.join("\n"))?;
         std::fs::write(self.root.join(PROMPT_FILE), prompt)?;
         std::fs::write(self.root.join(SYSTEM_PROMPT_FILE), system_prompt)?;
         Ok(())
@@ -88,8 +94,8 @@ impl RunDir {
     /// any symlink in it that leads out of it into a plain note, so a re-run's
     /// `previous/` copy cannot bring it back (#40 Y5-F01). Walks files, so
     /// callers on async workers run it with `spawn_blocking`.
-    pub fn settle(live: &Path, root: &Path) -> std::io::Result<()> {
-        Self::settle_capped(live, root, None).map(|_| ())
+    pub fn settle(live: &Path, root: &Path) -> std::io::Result<hangar_confine::confinement::Quarantine> {
+        Self::settle_capped(live, root, None).map(|t| t.quarantine)
     }
 
     /// [`settle`](Self::settle) after trimming the folder to `cap` bytes (see [`trim`]); what was
@@ -99,13 +105,17 @@ impl RunDir {
             Some(cap) if live.exists() => trim(live, cap)?,
             _ => Trimmed::default(),
         };
-        Self::move_into_records(live, root)?;
-        Ok(trimmed)
+        // A run prepared before this list existed keeps every skill (as before).
+        let skills: Option<Vec<String>> = std::fs::read_to_string(root.join(LINKED_SKILLS_FILE))
+            .ok()
+            .map(|t| t.lines().filter(|l| !l.is_empty()).map(String::from).collect());
+        let quarantine = Self::move_into_records(live, root, skills.as_deref())?;
+        Ok(Trimmed { quarantine, ..trimmed })
     }
 
-    fn move_into_records(live: &Path, root: &Path) -> std::io::Result<()> {
+    fn move_into_records(live: &Path, root: &Path, skills: Option<&[String]>) -> std::io::Result<hangar_confine::confinement::Quarantine> {
         if !live.exists() {
-            return Ok(());
+            return Ok(hangar_confine::confinement::Quarantine::default());
         }
         // Judged where the run saw it, before the move: a link to the run's
         // own file by its live path is inside, as the run-end scan found.
@@ -116,12 +126,21 @@ impl RunDir {
             Some(_) => {}
             None => tracing::warn!("{} is too large to look through for links that lead out of it; a copy skips them", live.display()),
         }
+        // The run page shows this folder's path, and a session started in it
+        // would load planted `.agents/`, `.claude/` or `.mcp.json` (#40 Y5-F04).
+        let quarantine = hangar_confine::confinement::quarantine_tool_config(
+            live,
+            skills,
+            hangar_confine::links::SCAN_LIMIT,
+            hangar_confine::links::SCAN_TIME,
+        );
         std::fs::create_dir_all(root)?;
         let dest = root.join(WORKSPACE_DIR);
         if dest.exists() {
             std::fs::remove_dir_all(&dest)?;
         }
-        std::fs::rename(live, &dest)
+        std::fs::rename(live, &dest)?;
+        Ok(quarantine)
     }
 }
 
@@ -132,6 +151,9 @@ pub struct Trimmed {
     pub before: u64,
     /// The files removed, largest first: path inside the workspace and size.
     pub removed: Vec<(PathBuf, u64)>,
+    /// AI-tool config set aside (renamed `.quarantined`) at settling, what could not be, and
+    /// whether the whole workspace was looked at (#40 Y5-F04).
+    pub quarantine: hangar_confine::confinement::Quarantine,
 }
 
 /// The sizes of the regular files under `dir`, without following links (a link is not its target).
@@ -167,7 +189,7 @@ pub(crate) fn trim(dir: &Path, cap: u64) -> std::io::Result<Trimmed> {
         left -= size;
         removed.push((path.strip_prefix(dir).unwrap_or(&path).to_path_buf(), size));
     }
-    Ok(Trimmed { before, removed })
+    Ok(Trimmed { before, removed, quarantine: Default::default() })
 }
 
 /// How much a copy may still write, so a tree past the cap fails loudly instead of filling the disk.

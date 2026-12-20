@@ -49,6 +49,8 @@ fn stops_with(signal: &str) {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(status.success(), "a clean exit, not a signal death: {status:?}");
+    // #40 Y4-F05: a stopped Hangar leaves no address behind for `hangar open` to trust.
+    assert!(hangar_engine::authority::serving(&home).is_none(), "serve.json is removed on a clean stop");
 }
 
 #[test]

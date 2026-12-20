@@ -458,6 +458,12 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE trigger_state ADD COLUMN seeded INTEGER NOT NULL DEFAULT 0;
     UPDATE trigger_state SET seeded = 1 WHERE EXISTS (SELECT 1 FROM seen_events WHERE seen_events.automation_id = trigger_state.automation_id);
     "#,
+    // 32: an event seen without an outcome now means a claim whose run never
+    // got recorded (#40 Y3-F07); the ones that exist predate outcomes and
+    // were the first poll's.
+    r#"
+    UPDATE seen_events SET outcome = 'seeded' WHERE outcome IS NULL;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -504,6 +510,20 @@ mod tests {
         migrate(&mut c).expect("second");
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
         assert_eq!(v as usize, MIGRATIONS.len());
+    }
+
+    #[test]
+    fn events_seen_before_outcomes_are_marked_seeded() {
+        let mut c = Connection::open_in_memory().expect("open");
+        for sql in &MIGRATIONS[..31] {
+            c.execute_batch(sql).expect("older schema");
+        }
+        c.pragma_update(None, "user_version", 31).expect("version");
+        c.execute("INSERT INTO seen_events (automation_id, event_id, seen_at) VALUES ('vote', 'old', '2026-11-30T10:00:00Z')", [])
+            .expect("row");
+        migrate(&mut c).expect("migrates");
+        let o: String = c.query_row("SELECT outcome FROM seen_events WHERE event_id = 'old'", [], |r| r.get(0)).expect("outcome");
+        assert_eq!(o, "seeded");
     }
 
     #[test]

@@ -64,7 +64,6 @@ pub(crate) fn contract_violations(reg: &hangar_core::Registry, d: &Draft) -> Vec
 /// Inbox would show one text and the action send another, and an address
 /// split by one slips past a contract's `to` (#40 X2-F02).
 pub(crate) fn hidden_text(d: &Draft) -> Vec<String> {
-    let hidden = |c: char| hangar_core::kindex::hidden_char(c) || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}');
     let mut fields: Vec<(&str, &str)> = vec![("the body", d.body.as_str())];
     fields.extend(d.target.as_deref().map(|t| ("the target", t)));
     fields.extend(d.subject.as_deref().map(|t| ("the subject", t)));
@@ -74,7 +73,9 @@ pub(crate) fn hidden_text(d: &Draft) -> Vec<String> {
     let mut out: Vec<String> = fields
         .into_iter()
         .filter_map(|(what, text)| {
-            text.chars().find(|c| hidden(*c)).map(|c| format!("{what} has a hidden or reordering character (U+{:04X})", c as u32))
+            hangar_core::kindex::hidden_in(text)
+                .or_else(|| text.chars().find(|c| matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}')))
+                .map(|c| format!("{what} has a hidden or reordering character (U+{:04X})", c as u32))
         })
         .collect();
     // The body is read in a box that scrolls: blank lines or a long run of
@@ -164,8 +165,11 @@ impl Engine {
     /// `pending` atomically: one being approved at this moment is left alone.
     pub(crate) async fn supersede_older(&self, newer: &Draft) -> usize {
         let Some(key) = same_message(newer) else { return 0 };
-        let pending =
-            self.inner.store.list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Pending], ..Default::default() }).await;
+        let pending = self
+            .inner
+            .store
+            .list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Pending], uncapped: true, ..Default::default() })
+            .await;
         let mut n = 0;
         for old in pending.unwrap_or_default() {
             // A run's own drafts are never versions of each other: they share
@@ -199,7 +203,7 @@ impl Engine {
         let mut pending = self
             .inner
             .store
-            .list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Pending], ..Default::default() })
+            .list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Pending], uncapped: true, ..Default::default() })
             .await
             .unwrap_or_default();
         pending.sort_by_key(|d| std::cmp::Reverse(d.created_at));
@@ -433,14 +437,9 @@ impl Engine {
             })
             .await
             .unwrap_or_default();
-        for mut item in items {
-            item.status = status;
-            if status == ItemStatus::Dropped {
-                item.drop_reason = Some(why.into());
-            }
-            item.resolved_at = Some(Utc::now());
-            item.updated_at = Utc::now();
-            let _ = self.inner.store.save_item(item).await;
+        for item in items {
+            let reason = (status == ItemStatus::Dropped).then(|| why.to_string());
+            self.close_item_if_open(&item.id, status, reason).await;
         }
         self.refresh_closure(&d.run_id).await;
         self.inner.bus.publish("item", None);
@@ -467,7 +466,7 @@ impl Engine {
         let sending = self
             .inner
             .store
-            .list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Sending], ..Default::default() })
+            .list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Sending], uncapped: true, ..Default::default() })
             .await
             .unwrap_or_default();
         let mut n = 0;
@@ -493,7 +492,7 @@ impl Engine {
         let approved = self
             .inner
             .store
-            .list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Approved], ..Default::default() })
+            .list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Approved], uncapped: true, ..Default::default() })
             .await
             .unwrap_or_default();
         let msg = "Hangar stopped while carrying this out, so it may or may not have gone out. Check the outbox before doing it again.";
@@ -784,6 +783,39 @@ fn window_claimed(r: hangar_store::Result<bool>, id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #40 Y6-F08: a draft body carrying selector-encoded bytes is flagged; an emoji is not.
+    #[test]
+    fn hidden_text_flags_variation_selector_payloads_and_blank_glyphs() {
+        let mut d = Draft {
+            id: "d".into(),
+            run_id: "r".into(),
+            automation_id: "a".into(),
+            action: "reply".into(),
+            target: None,
+            subject: None,
+            body: String::new(),
+            rationale: None,
+            policy: hangar_core::enums::Policy::Approve,
+            status: hangar_core::enums::DraftStatus::Pending,
+            outcome: None,
+            created_at: chrono::Utc::now(),
+            decided_at: None,
+            send_at: None,
+            nothing_sent: false,
+            changed: vec![],
+            delivery: None,
+            shadow: false,
+        };
+        d.body = "see you soon \u{2764}\u{fe0f}".into();
+        assert!(hidden_text(&d).is_empty());
+        for c in ['\u{fe01}', '\u{e0100}', '\u{061c}', '\u{034f}', '\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}', '\u{2800}'] {
+            d.body = format!("hello{c}");
+            assert!(hidden_text(&d).iter().any(|r| r.contains(&format!("U+{:04X}", c as u32))), "U+{:04X}", c as u32);
+        }
+        d.body = "hello \u{fe0f}\u{fe0f}".into();
+        assert!(!hidden_text(&d).is_empty());
+    }
 
     /// #40 OUT-F03: a timer that cannot claim its window sends nothing.
     #[test]

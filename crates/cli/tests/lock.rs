@@ -17,24 +17,8 @@ fn serve(home: &std::path::Path, listen: &str) -> Command {
     c
 }
 
-#[tokio::test]
-async fn a_second_serve_on_the_same_home_does_not_touch_the_first_ones_runs() {
-    let t = tempfile::tempdir().expect("tempdir");
-    let home = t.path().join("home");
-    let init = Command::new(BIN).args(["init", "--home"]).arg(&home).output().expect("init");
-    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
-    std::fs::write(home.join("hangar.yaml"), "notifications: false\ndescribe: off\n").expect("settings");
-
-    let mut first = serve(&home, "127.0.0.1:0").spawn().expect("first serve");
-    let up = (0..200).any(|_| {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        hangar_engine::authority::serving(&home).is_some()
-    });
-    assert!(up, "the first serve is up");
-
-    // A run the first one is executing, as its database records it.
-    let store = hangar_store::Store::open(&hangar_core::layout::Layout::new(&home).db()).expect("store");
-    let run = Run {
+fn live_run() -> Run {
+    Run {
         id: new_id(),
         automation_id: "starter".into(),
         case_id: None,
@@ -59,7 +43,27 @@ async fn a_second_serve_on_the_same_home_does_not_touch_the_first_ones_runs() {
         finished_at: None,
         eval: None,
         stop: None,
-    };
+    }
+}
+
+#[tokio::test]
+async fn a_second_serve_on_the_same_home_does_not_touch_the_first_ones_runs() {
+    let t = tempfile::tempdir().expect("tempdir");
+    let home = t.path().join("home");
+    let init = Command::new(BIN).args(["init", "--home"]).arg(&home).output().expect("init");
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    std::fs::write(home.join("hangar.yaml"), "notifications: false\ndescribe: off\n").expect("settings");
+
+    let mut first = serve(&home, "127.0.0.1:0").spawn().expect("first serve");
+    let up = (0..200).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        hangar_engine::authority::serving(&home).is_some()
+    });
+    assert!(up, "the first serve is up");
+
+    // A run the first one is executing, as its database records it.
+    let store = hangar_store::Store::open(&hangar_core::layout::Layout::new(&home).db()).expect("store");
+    let run = live_run();
     store.save_run(run.clone()).await.expect("saved");
     std::fs::create_dir_all(home.join("live").join(&run.id)).expect("live folder");
 
@@ -88,4 +92,23 @@ async fn a_second_serve_on_the_same_home_does_not_touch_the_first_ones_runs() {
     assert!(again.try_wait().expect("wait").is_none(), "a Hangar that was killed leaves no lock behind");
     again.kill().expect("kill");
     again.wait().expect("wait");
+}
+
+/// #40 Y4-F09: a start that is refused (a non-loopback address) is a no-op: it recovers nothing.
+#[tokio::test]
+async fn a_refused_address_changes_nothing_before_it_is_refused() {
+    let t = tempfile::tempdir().expect("tempdir");
+    let home = t.path().join("home");
+    let init = Command::new(BIN).args(["init", "--home"]).arg(&home).output().expect("init");
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    let store = hangar_store::Store::open(&hangar_core::layout::Layout::new(&home).db()).expect("store");
+    let run = live_run();
+    store.save_run(run.clone()).await.expect("saved");
+    std::fs::create_dir_all(home.join("live").join(&run.id)).expect("live folder");
+
+    let out = serve(&home, "0.0.0.0:0").output().expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("loopback"), "{said}");
+    assert_eq!(store.get_run(&run.id).await.expect("run").status, RunStatus::Running, "no run was recovered");
+    assert!(home.join("live").join(&run.id).exists(), "no folder was moved");
 }

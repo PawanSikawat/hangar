@@ -17,7 +17,18 @@ fn open_prints_a_one_time_link_to_where_hangar_listens() {
     let init = Command::new(BIN).args(["init", "--home"]).arg(&home).output().expect("init");
     assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
 
-    // Not serving yet: the address from hangar.yaml.
+    // Not running: no link, no code, a non-zero exit (#40 Y4-F05), even with a stale serve.json.
+    let (ok, out) = hangar(&home, &["open", "--print"]);
+    assert!(!ok && out.contains("Hangar is not running: start it with `hangar serve`"), "{out}");
+    hangar_engine::authority::started(&home, "127.0.0.1:7990").expect("started");
+    let (ok, out) = hangar(&home, &["open", "--print"]);
+    assert!(!ok && out.contains("not running"), "{out}");
+    assert!(!home.join(hangar_engine::authority::CODE_FILE).exists(), "no code was written for nothing");
+    hangar_engine::authority::stopped(&home);
+    assert!(hangar_engine::authority::serving(&home).is_none(), "a stop forgets the address");
+
+    // Running (this test holds the home's lock, as `serve` does): the address from hangar.yaml.
+    let _serving = hangar_engine::authority::lock_home(&home).expect("lock");
     let (ok, out) = hangar(&home, &["open", "--print"]);
     assert!(ok, "{out}");
     let code = out.trim().strip_prefix("http://127.0.0.1:7878/#auth=").unwrap_or_else(|| panic!("{out}"));

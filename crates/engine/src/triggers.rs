@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Local, TimeZone, Utc};
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Timelike as _, Utc};
 use futures::FutureExt as _;
 use hangar_core::alerts::{Alert, Kind as AlertKind};
 use hangar_core::enums::{CaseCloser, CaseStatus, CatchUp, EventOutcome, TriggerKind};
@@ -42,7 +42,85 @@ pub fn next_fire(cron: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
 
 /// [`next_fire`] in a given time zone.
 pub fn next_fire_in<Z: TimeZone>(tz: &Z, cron: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    parse_cron(cron).ok()?.after(&now.with_timezone(tz)).next().map(|t| t.with_timezone(&Utc))
+    ticks_after(tz, &parse_cron(cron).ok()?, now).next()
+}
+
+/// The instant of a wall-clock time in `tz`: the first one when the hour
+/// happens twice (clocks went back), the moment the clocks jump when it never
+/// happens (clocks went forward). `None` only for a zone with no valid time
+/// within a day of it.
+fn instant_of<Z: TimeZone>(tz: &Z, naive: NaiveDateTime, both: bool) -> Vec<DateTime<Utc>> {
+    use chrono::LocalResult;
+    match tz.from_local_datetime(&naive) {
+        LocalResult::Single(t) => vec![t.with_timezone(&Utc)],
+        // The repeated hour: a schedule that runs every hour or more often runs
+        // in both passes of it (time goes on), one at a fixed hour only once.
+        LocalResult::Ambiguous(first, second) if both => vec![first.with_timezone(&Utc), second.with_timezone(&Utc)],
+        LocalResult::Ambiguous(first, _) => vec![first.with_timezone(&Utc)],
+        LocalResult::None => {
+            let Some(minute) = naive.with_second(0).and_then(|t| t.with_nanosecond(0)) else { return vec![] };
+            (1..=24 * 60)
+                .find_map(|k| match tz.from_local_datetime(&(minute + chrono::Duration::minutes(k))) {
+                    LocalResult::Single(t) | LocalResult::Ambiguous(t, _) => Some(t.with_timezone(&Utc)),
+                    LocalResult::None => None,
+                })
+                .into_iter()
+                .collect()
+        }
+    }
+}
+
+/// The schedule's fires after `after`, oldest first, strictly increasing.
+/// The expression is read on the wall clock of `tz` (`0 9 * * *` is nine
+/// o'clock there every day), so a daylight-saving change neither loses a fire
+/// nor orders two out of turn (#40 Y3-F06): a fire inside the skipped hour runs
+/// when the clocks jump; inside the repeated hour, one at a fixed hour runs
+/// once and one that runs every hour or more often runs in both passes.
+fn ticks_after<Z: TimeZone>(tz: &Z, schedule: &cron::Schedule, after: DateTime<Utc>) -> impl Iterator<Item = DateTime<Utc>> {
+    use cron::TimeUnitSpec as _;
+    // The cron crate walks naive times best when they are labelled UTC. The
+    // walk starts two hours early: inside a repeated hour, the wall clock of
+    // its second pass is behind `after`'s (only fresh instants come out).
+    let start = (after - chrono::Duration::hours(2)).with_timezone(tz).naive_local().and_utc();
+    let both = schedule.hours().is_all();
+    let mut previous = after;
+    let tz = tz.clone();
+    InOrder { inner: schedule.after_owned(start).flat_map(move |t| instant_of(&tz, t.naive_utc(), both)), held: Default::default() }.filter(
+        move |t| {
+            let fresh = *t > previous;
+            if fresh {
+                previous = *t;
+            }
+            fresh
+        },
+    )
+}
+
+/// Instants put back in order: walking the wall clock, the two passes of a
+/// repeated hour interleave, never by more than an hour, so each instant is
+/// held until the walk is two hours past it.
+struct InOrder<I> {
+    inner: I,
+    held: std::collections::BinaryHeap<std::cmp::Reverse<DateTime<Utc>>>,
+}
+
+impl<I: Iterator<Item = DateTime<Utc>>> Iterator for InOrder<I> {
+    type Item = DateTime<Utc>;
+    fn next(&mut self) -> Option<DateTime<Utc>> {
+        loop {
+            if let Some(std::cmp::Reverse(first)) = self.held.peek().copied() {
+                let settled = self.held.iter().any(|std::cmp::Reverse(t)| *t >= first + chrono::Duration::hours(2));
+                if settled {
+                    self.held.pop();
+                    return Some(first);
+                }
+            }
+            match self.inner.next() {
+                Some(t) => self.held.push(std::cmp::Reverse(t)),
+                None => return self.held.pop().map(|std::cmp::Reverse(t)| t),
+            }
+        }
+    }
 }
 
 /// [`due_runs`] in a given time zone.
@@ -54,19 +132,19 @@ pub fn due_runs_in<Z: TimeZone>(
     catch_up: CatchUp,
     tick_secs: u64,
 ) -> usize {
-    let ticks: Vec<DateTime<Utc>> =
-        schedule.after(&last.with_timezone(tz)).map(|t| t.with_timezone(&Utc)).take_while(|t| *t <= now).take(MAX_CATCH_UP + 1).collect();
-    match (ticks.last(), catch_up) {
-        (None, _) => 0,
-        (Some(_), CatchUp::All) => ticks.len().min(MAX_CATCH_UP),
-        (Some(_), CatchUp::Latest) => 1,
-        // Only a tick that just happened counts; older ones are skipped. "Just"
+    match catch_up {
+        CatchUp::All => ticks_after(tz, schedule, last).take_while(|t| *t <= now).take(MAX_CATCH_UP + 1).count().min(MAX_CATCH_UP),
+        CatchUp::Latest => usize::from(ticks_after(tz, schedule, last).next().is_some_and(|t| t <= now)),
+        // Only a fire that just happened counts; older ones are skipped. "Just"
         // is two scheduler ticks (at least two minutes), so a long tick does not
-        // make every fire look old (#40 RUN-F05).
-        (Some(latest), CatchUp::Skip) => {
+        // make every fire look old (#40 RUN-F05). The window is searched on its
+        // own, not through the owed fires, so many missed fires (a long sleep)
+        // cannot hide the latest one (#40 Y3-F05).
+        CatchUp::Skip => {
             let window =
                 chrono::Duration::seconds(i64::try_from(tick_secs.saturating_mul(2)).unwrap_or(i64::MAX)).max(chrono::Duration::minutes(2));
-            usize::from(now - *latest < window)
+            let from = last.max(now - window);
+            usize::from(ticks_after(tz, schedule, from).next().is_some_and(|t| t <= now))
         }
     }
 }
@@ -591,6 +669,118 @@ mod tests {
         assert_eq!(due_runs_in(&Utc, &s, last, last + chrono::Duration::days(3), CatchUp::All, 15), MAX_CATCH_UP);
         // In local time, as the scheduler counts: three hours owe three hourly runs anywhere.
         assert_eq!(due_runs(&s, last, now, CatchUp::All, 15), 3);
+    }
+
+    /// New York in 2026: UTC-5, UTC-4 from 2026-03-08 07:00Z to 2026-11-01 06:00Z.
+    #[derive(Clone, Copy, Debug)]
+    struct NewYork;
+
+    impl NewYork {
+        fn offset_at(utc: NaiveDateTime) -> chrono::FixedOffset {
+            let start = Utc.with_ymd_and_hms(2026, 3, 8, 7, 0, 0).single().expect("date").naive_utc();
+            let end = Utc.with_ymd_and_hms(2026, 11, 1, 6, 0, 0).single().expect("date").naive_utc();
+            let hours = if utc >= start && utc < end { -4 } else { -5 };
+            chrono::FixedOffset::east_opt(hours * 3600).expect("offset")
+        }
+    }
+
+    impl TimeZone for NewYork {
+        type Offset = chrono::FixedOffset;
+        fn from_offset(_: &Self::Offset) -> Self {
+            NewYork
+        }
+        fn offset_from_local_date(&self, d: &chrono::NaiveDate) -> chrono::LocalResult<Self::Offset> {
+            self.offset_from_local_datetime(&d.and_hms_opt(12, 0, 0).expect("noon"))
+        }
+        fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> chrono::LocalResult<Self::Offset> {
+            let candidates: Vec<chrono::FixedOffset> = [-4, -5]
+                .into_iter()
+                .filter_map(|h| chrono::FixedOffset::east_opt(h * 3600))
+                .filter(|o| Self::offset_at(*local - chrono::Duration::seconds(i64::from(o.local_minus_utc()))) == *o)
+                .collect();
+            match candidates.as_slice() {
+                [] => chrono::LocalResult::None,
+                [one] => chrono::LocalResult::Single(*one),
+                [a, b] => chrono::LocalResult::Ambiguous(*a, *b),
+                _ => chrono::LocalResult::None,
+            }
+        }
+        fn offset_from_utc_date(&self, d: &chrono::NaiveDate) -> Self::Offset {
+            self.offset_from_utc_datetime(&d.and_hms_opt(12, 0, 0).expect("noon"))
+        }
+        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> Self::Offset {
+            Self::offset_at(*utc)
+        }
+    }
+
+    fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, mo, d, h, mi, s).single().expect("valid date")
+    }
+
+    /// #40 Y3-F06: a 02:30 daily job still runs on the spring-forward day (when
+    /// the clocks jump past 02:30) and a 01:30 one runs once on the fall-back day.
+    #[test]
+    fn a_daylight_saving_change_neither_loses_nor_repeats_a_fire() {
+        let ny = NewYork;
+        let s = parse_cron("30 2 * * *").expect("valid");
+        // The 2026-03-08 fire runs when the clocks jump (03:00 EDT = 07:00Z).
+        let last = utc(2026, 3, 7, 7, 30, 0); // 02:30 EST on the 7th
+        assert_eq!(due_runs_in(&ny, &s, last, utc(2026, 3, 8, 6, 59, 0), CatchUp::All, 60), 0, "not before the jump");
+        assert_eq!(due_runs_in(&ny, &s, last, utc(2026, 3, 8, 7, 0, 30), CatchUp::All, 60), 1);
+        assert_eq!(next_fire_in(&ny, "30 2 * * *", last), Some(utc(2026, 3, 8, 7, 0, 0)));
+        assert_eq!(next_fire_in(&ny, "30 2 * * *", utc(2026, 3, 8, 7, 0, 0)), Some(utc(2026, 3, 9, 6, 30, 0)), "02:30 EDT the day after");
+        // The repeated hour: 01:30 runs once, the first time, and not again an hour later.
+        let s = parse_cron("30 1 * * *").expect("valid");
+        let last = utc(2026, 10, 31, 5, 30, 0); // 01:30 EDT on the 31st
+        assert_eq!(next_fire_in(&ny, "30 1 * * *", last), Some(utc(2026, 11, 1, 5, 30, 0)));
+        assert_eq!(due_runs_in(&ny, &s, last, utc(2026, 11, 1, 5, 30, 30), CatchUp::All, 60), 1);
+        assert_eq!(due_runs_in(&ny, &s, utc(2026, 11, 1, 5, 30, 0), utc(2026, 11, 1, 6, 45, 0), CatchUp::All, 60), 0);
+        assert_eq!(next_fire_in(&ny, "30 1 * * *", utc(2026, 11, 1, 5, 30, 0)), Some(utc(2026, 11, 2, 6, 30, 0)));
+        // Hourly across the jump: the skipped 02:00 does not repeat the 03:00 fire.
+        let hourly = parse_cron("0 * * * *").expect("valid");
+        let from = utc(2026, 3, 8, 6, 0, 0); // 01:00 EST
+        assert_eq!(due_runs_in(&ny, &hourly, from, utc(2026, 3, 8, 9, 0, 0), CatchUp::All, 60), 3, "07:00Z, 08:00Z, 09:00Z, none twice");
+        // Hourly across the repeat: the order never goes backwards and the first 01:00 is not missed.
+        let from = utc(2026, 11, 1, 4, 0, 0); // 00:00 EDT
+        assert_eq!(due_runs_in(&ny, &hourly, from, utc(2026, 11, 1, 5, 0, 30), CatchUp::Skip, 60), 1, "the 01:00 EDT fire");
+        assert_eq!(
+            due_runs_in(&ny, &hourly, from, utc(2026, 11, 1, 8, 0, 0), CatchUp::All, 60),
+            4,
+            "01:00 EDT, 01:00 EST (time went on), then 02:00 and 03:00 EST"
+        );
+        // Every 15 minutes runs through the whole repeated hour, in order (#40 Y3-F06 review).
+        let quarter = parse_cron("*/15 * * * *").expect("valid");
+        let from = utc(2026, 11, 1, 5, 45, 0); // 01:45 EDT
+        let got: Vec<_> = ticks_after(&ny, &quarter, from).take(5).collect();
+        assert_eq!(
+            got,
+            [
+                utc(2026, 11, 1, 6, 0, 0),
+                utc(2026, 11, 1, 6, 15, 0),
+                utc(2026, 11, 1, 6, 30, 0),
+                utc(2026, 11, 1, 6, 45, 0),
+                utc(2026, 11, 1, 7, 0, 0)
+            ]
+        );
+        let from = utc(2026, 11, 1, 4, 45, 0); // 00:45 EDT: both passes of 01:xx, in order
+        let got: Vec<_> = ticks_after(&ny, &quarter, from).take(9).collect();
+        let want: Vec<_> = (0..9).map(|k| utc(2026, 11, 1, 5, 0, 0) + chrono::Duration::minutes(15 * k)).collect();
+        assert_eq!(got, want);
+    }
+
+    /// #40 Y3-F05: after a long sleep, `skip` still runs the fire that just
+    /// happened (more than the capped count was owed).
+    #[test]
+    fn skip_runs_the_fire_that_just_happened_after_a_long_sleep() {
+        let every_minute = parse_cron("* * * * *").expect("valid");
+        let now = utc(2026, 1, 1, 9, 0, 30);
+        assert_eq!(due_runs_in(&Utc, &every_minute, now - chrono::Duration::hours(12), now, CatchUp::Skip, 60), 1);
+        let hourly = hourly();
+        assert_eq!(due_runs_in(&Utc, &hourly, now - chrono::Duration::hours(12), now, CatchUp::Skip, 60), 1);
+        assert_eq!(
+            due_runs_in(&Utc, &hourly, now - chrono::Duration::hours(12), now + chrono::Duration::minutes(10), CatchUp::Skip, 60),
+            0
+        );
     }
 
     #[test]

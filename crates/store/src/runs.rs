@@ -113,6 +113,26 @@ impl Store {
         self.call(move |c| Ok(save(c, &run)?)).await
     }
 
+    /// Set a run's closure while its status is still `status` (the one the
+    /// closure was worked out from): a run that finished meanwhile is left
+    /// alone, never written back from a stale copy. Whether it was set.
+    pub async fn set_run_closure(
+        &self,
+        id: &str,
+        status: hangar_core::enums::RunStatus,
+        closure: hangar_core::enums::Closure,
+    ) -> Result<bool> {
+        let id = id.to_string();
+        self.call(move |c| {
+            let n = c.execute(
+                "UPDATE runs SET closure = ?3 WHERE id = ?1 AND status = ?2",
+                rusqlite::params![id, status.as_str(), closure.as_str()],
+            )?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
     /// Save a run only while its stored status is not final yet (or it is
     /// not stored), in one call: a late save never overwrites a status a
     /// restart's recovery or the owner set meanwhile. Whether it saved.

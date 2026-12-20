@@ -52,7 +52,14 @@ pub fn unreadable(bytes: &[u8]) -> Option<&'static str> {
 
 /// Text as indexed: no BOM, `\n` line ends, no hidden characters (see [`hidden_char`]).
 pub fn normalize(text: &str) -> String {
-    text.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n").chars().filter(|c| !hidden_char(*c)).collect()
+    let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if !hidden_after(out.chars().last(), c) {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The SHA-256 of a text, as hex.
@@ -204,16 +211,76 @@ pub fn fts_query(q: &str) -> Option<String> {
 /// controls, Unicode tags) or is a control character other than a line break
 /// or tab: never indexed, so the owner sees what an agent reads. The joiners
 /// (U+200C, U+200D) stay: Persian, Indic scripts and emoji spell with them.
+/// Blank glyphs (U+034F, U+115F/1160, U+3164, U+FFA0, U+2800), the Arabic
+/// letter mark (U+061C) and variation selectors can carry text no one sees
+/// (#40 Y6-F08). U+FE0E/FE0F (text/emoji presentation) are the exception here:
+/// emoji need them, so [`hidden_in`] judges those by what precedes them.
 pub fn hidden_char(c: char) -> bool {
     (c.is_control() && c != '\n' && c != '\t')
-        || matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}' | '\u{00ad}')
+        || matches!(
+            c,
+            '\u{200b}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+                | '\u{e0000}'..='\u{e007f}'
+                | '\u{00ad}'
+                | '\u{061c}'
+                | '\u{034f}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{3164}'
+                | '\u{ffa0}'
+                | '\u{2800}'
+                | '\u{fe00}'..='\u{fe0d}'
+                | '\u{e0100}'..='\u{e01ef}'
+        )
 }
 
-/// `text` without what the owner cannot see: every [`hidden_char`] plus the
+/// Whether `c`, coming after `prev`, is invisible: a [`hidden_char`], or a
+/// presentation selector (U+FE0E/FE0F) that does not follow an emoji or symbol
+/// (a non-ASCII character that is neither blank nor a selector; a digit, `#` or
+/// `*` for a keycap). A run of selectors is how invisible bytes ride on one
+/// visible character.
+fn hidden_after(prev: Option<char>, c: char) -> bool {
+    let selector = |c: char| matches!(c, '\u{fe0e}' | '\u{fe0f}');
+    let carrier = prev.is_some_and(|p| (!p.is_ascii() && !p.is_whitespace() && !selector(p)) || matches!(p, '0'..='9' | '#' | '*'));
+    // A Han character's own variant (a standardized or ideographic variation
+    // selector right after it, as names in Japanese use) is visible text; one
+    // after anything else, or a second in a row, is not (#40 Y6-F08 review).
+    let han_variant = matches!(c, '\u{fe00}'..='\u{fe02}' | '\u{e0100}'..='\u{e01ef}') && prev.is_some_and(is_han);
+    (hidden_char(c) && !han_variant) || (selector(c) && !carrier)
+}
+
+/// A CJK unified or compatibility ideograph.
+fn is_han(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3134f}')
+}
+
+/// The first character of `text` the owner cannot see (see [`hidden_after`]).
+pub fn hidden_in(text: &str) -> Option<char> {
+    let mut prev = None;
+    text.chars().find(|c| {
+        let hidden = hidden_after(prev, *c);
+        prev = Some(*c);
+        hidden
+    })
+}
+
+/// `text` without what the owner cannot see: every hidden character plus the
 /// line and paragraph separators (U+0085 is a control already). Line breaks
 /// and tabs stay.
 pub fn strip_hidden(text: &str) -> String {
-    text.chars().filter(|c| !hidden_char(*c) && !matches!(c, '\u{2028}' | '\u{2029}')).collect()
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if !hidden_after(out.chars().last(), c) && !matches!(c, '\u{2028}' | '\u{2029}') {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// A GitHub `owner/name`, checked so it can only name a repository.
@@ -534,6 +601,47 @@ fn decode(t: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #40 Y6-F08: blank glyphs, the Arabic letter mark and variation selectors
+    /// are hidden; emoji presentation selectors, joiners and plain text are not.
+    #[test]
+    fn invisible_payload_characters_are_hidden_but_emoji_and_joiners_stay() {
+        for c in [
+            '\u{061c}',
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{2800}',
+            '\u{fe00}',
+            '\u{fe0d}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            assert!(hidden_char(c), "U+{:04X}", c as u32);
+            assert_eq!(hidden_in(&format!("a{c}b")), Some(c));
+            assert_eq!(strip_hidden(&format!("a{c}b")), "ab");
+            assert_eq!(normalize(&format!("a{c}b")), "ab");
+        }
+        // A Han character's own variant stays; a second selector, or one after Latin, does not.
+        for ok in ["\u{845b}\u{fe00} san", "\u{8fbb}\u{e0100}"] {
+            assert_eq!(hidden_in(ok), None, "{ok}");
+            assert_eq!(strip_hidden(ok), ok);
+        }
+        assert_eq!(hidden_in("\u{845b}\u{fe00}\u{fe01}"), Some('\u{fe01}'));
+        assert_eq!(hidden_in("a\u{e0100}"), Some('\u{e0100}'));
+        for ok in ["caf\u{e9} \u{2764}\u{fe0f} ok", "1\u{fe0f}\u{20e3}", "\u{2714}\u{fe0e}", "\u{1f468}\u{200d}\u{1f469}", "\u{200c}"] {
+            assert_eq!(hidden_in(ok), None, "{ok}");
+            assert_eq!(strip_hidden(ok), ok);
+            assert_eq!(normalize(ok), ok);
+        }
+        // A selector with no emoji to sit on, or a run of them, carries bytes.
+        for bad in ["a\u{fe0f}", "\u{fe0f}", " \u{fe0e}", "\u{2764}\u{fe0f}\u{fe0f}\u{fe0e}", "\u{2764}\u{fe0f}\u{fe00}"] {
+            assert!(hidden_in(bad).is_some(), "{bad:?}");
+        }
+        assert_eq!(strip_hidden("\u{2764}\u{fe0f}\u{fe0f}\u{fe0e}x a\u{fe0f}"), "\u{2764}\u{fe0f}x a");
+    }
 
     fn keys(v: &[Section]) -> Vec<&str> {
         v.iter().map(|s| s.key.as_str()).collect()

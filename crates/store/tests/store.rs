@@ -244,6 +244,16 @@ async fn drafts_are_decided_exactly_once() {
     assert_eq!(s.get_draft("w1").await.expect("get").status, DraftStatus::Approved);
     assert!(!s.claim_send("w1", w.send_at.expect("at")).await.expect("again"), "claimed once");
     s.save_draft(d.clone()).await.expect("save");
+    // #40 Y3-F11: a list is capped at 200 by default, and an uncapped one sees them all.
+    for i in 0..250 {
+        let mut p = d.clone();
+        p.id = format!("p{i}");
+        p.status = DraftStatus::Rejected;
+        s.save_draft(p).await.expect("save");
+    }
+    let rejected = |uncapped| DraftFilter { statuses: vec![DraftStatus::Rejected], uncapped, ..Default::default() };
+    assert_eq!(s.list_drafts(rejected(false)).await.expect("capped").len(), 200);
+    assert_eq!(s.list_drafts(rejected(true)).await.expect("all").len(), 250);
     assert!(s.transition_draft(&d.id, DraftStatus::Pending, DraftStatus::Approved).await.expect("first"));
     assert!(!s.transition_draft(&d.id, DraftStatus::Pending, DraftStatus::Rejected).await.expect("second"));
     let got = s.get_draft(&d.id).await.expect("get");
@@ -472,6 +482,17 @@ async fn event_records_and_knowledge_versions_round_trip() {
     assert!(s.mark_event_seen("vote", "m0").await.expect("seen"));
     assert_eq!(s.get_event("vote", "m0").await.expect("get").outcome, hangar_core::enums::EventOutcome::Seeded);
     assert_eq!(s.list_events("vote", 10).await.expect("list").len(), 2);
+    // #40 Y3-F07: at startup a claim with no recorded outcome is forgotten (it never ran); recorded ones stay.
+    assert_eq!(s.forget_unrecorded_events().await.expect("forgets"), 1);
+    assert!(s.mark_event_seen("vote", "m0").await.expect("claimable again"));
+    assert!(!s.mark_event_seen("vote", "m1").await.expect("recorded stays seen"));
+    // A claim whose event already has a run only lost its outcome: it stays (#40 Y3-F07 review).
+    assert!(s.mark_event_seen("vote", "m2").await.expect("claimed"));
+    let mut started = run("vote", RunStatus::Running);
+    started.event = Some(serde_json::json!({ "id": "m2" }));
+    s.save_run(started).await.expect("run");
+    assert_eq!(s.forget_unrecorded_events().await.expect("forgets"), 1, "only m0, claimed again above");
+    assert!(!s.mark_event_seen("vote", "m2").await.expect("still seen"), "its run exists: never run twice");
 
     let mut k = hangar_store::KnowledgeState::default();
     let now = Utc::now();
@@ -759,4 +780,20 @@ async fn an_automations_drafts_are_counted_per_action_from_its_kept_runs_only() 
     assert_eq!((by["post"].used, by["post"].refused), (0, 2), "refused by policy, the tripped run included, never the eval");
     assert_eq!(by["post"].last_refused_run.as_deref(), Some(tripped.id.as_str()));
     assert_eq!(by["post"].last_refused.map(|t| t.timestamp()), Some(now.timestamp()));
+}
+
+/// #40 Y3-F09: a closure is set only while the run still has the status it was worked out from.
+#[tokio::test]
+async fn a_closure_is_set_only_while_the_status_is_unchanged() {
+    let s = Store::in_memory().expect("store");
+    let r = run("vote", RunStatus::Running);
+    s.save_run(r.clone()).await.expect("run");
+    let mut done = r.clone();
+    done.status = RunStatus::Succeeded;
+    s.save_run(done).await.expect("finished meanwhile");
+    assert!(!s.set_run_closure(&r.id, RunStatus::Running, Closure::Closed).await.expect("stale"), "the run finished: nothing is written");
+    let got = s.get_run(&r.id).await.expect("run");
+    assert_eq!((got.status, got.closure), (RunStatus::Succeeded, Closure::Open));
+    assert!(s.set_run_closure(&r.id, RunStatus::Succeeded, Closure::Closed).await.expect("current"));
+    assert_eq!(s.get_run(&r.id).await.expect("run").closure, Closure::Closed);
 }

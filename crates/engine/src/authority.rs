@@ -92,14 +92,26 @@ pub fn sessions(home: &Path) -> Vec<Session> {
         .collect()
 }
 
+/// The file whose advisory lock every writer of the sessions file holds.
+pub const AUTHORITY_LOCK_FILE: &str = "state/authority.lock";
+
 /// Every writer of the sessions file holds this while it reads, changes and
 /// saves, so a stale list is never written back over a newer one (#40 WEB-F09:
 /// a "last used" touch that read before "sign out everywhere" must not
-/// restore the revoked sessions). One `serve` process owns a home.
-static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// restore the revoked sessions). The lock is on a file, not in memory (#40
+/// Y4-F04): `hangar open --rotate` runs in another process than `serve`.
+struct WriteLock {
+    _file: std::fs::File,
+}
 
-fn write_lock() -> std::sync::MutexGuard<'static, ()> {
-    WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+/// Wait for the sessions file's lock (held for a few milliseconds at a time). Released when the
+/// guard is dropped, or by the operating system if the process dies.
+fn write_lock(home: &Path) -> std::io::Result<WriteLock> {
+    let path = home.join(AUTHORITY_LOCK_FILE);
+    hangar_store::private_dir(path.parent().unwrap_or(&path))?;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).map_err(std::io::Error::from)?;
+    Ok(WriteLock { _file: file })
 }
 
 fn save(home: &Path, list: &[Session]) -> std::io::Result<()> {
@@ -144,7 +156,7 @@ pub fn claim(home: &Path, code: &str, label: &str) -> Option<String> {
     let token = random_hex().ok()?;
     let now = Utc::now();
     let hash = sha256(&token);
-    let _w = write_lock();
+    let _w = write_lock(home).ok()?;
     let mut list = sessions(home);
     list.push(Session { id: hash[..8].to_string(), hash, label: label.chars().take(60).collect(), created_at: now, last_used: now });
     save(home, &list).ok()?;
@@ -166,7 +178,8 @@ pub fn check(home: &Path, token: &str) -> bool {
     if Utc::now() - s.last_used > Duration::minutes(TOUCH_MINUTES) {
         // Compare-and-set: re-read under the lock and write only if the
         // session is still there, so a sign-out in between stays a sign-out.
-        let _w = write_lock();
+        // A lock that cannot be taken skips the touch; the session is still good.
+        let Ok(_w) = write_lock(home) else { return true };
         let mut list = sessions(home);
         let Some(live) = list.iter_mut().find(|s| same(&s.hash, &hash)) else { return false };
         live.last_used = Utc::now();
@@ -177,7 +190,7 @@ pub fn check(home: &Path, token: &str) -> bool {
 
 /// Sign every browser out.
 pub fn rotate(home: &Path) -> std::io::Result<usize> {
-    let _w = write_lock();
+    let _w = write_lock(home)?;
     let n = sessions(home).len();
     save(home, &[])?;
     let _ = std::fs::remove_file(home.join(CODE_FILE));
@@ -231,6 +244,35 @@ pub fn lock_home(home: &Path) -> Result<HomeLock, LockError> {
         Err(e) if e == rustix::io::Errno::WOULDBLOCK => Err(LockError::Held(home.to_path_buf())),
         Err(e) => Err(io(e.into())),
     }
+}
+
+/// Whether a `serve` holds this home's lock right now, i.e. whether anything is running to
+/// open (#40 Y4-F05). A home with no lock file has never been served (nothing is made for it).
+/// The lock is tried and let go at once; a `serve` starting in that instant waits it out
+/// ([`lock_home_patiently`]).
+pub fn is_serving(home: &Path) -> bool {
+    home.join(LOCK_FILE).exists() && matches!(lock_home(home), Err(LockError::Held(_)))
+}
+
+/// [`lock_home`], waiting up to a second while it is held: `hangar open` asking whether a
+/// Hangar runs holds it for an instant, which must not stop a `serve` starting then.
+pub fn lock_home_patiently(home: &Path) -> Result<HomeLock, LockError> {
+    let mut tries = 0;
+    loop {
+        match lock_home(home) {
+            Err(LockError::Held(_)) if tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Forget where `serve` listened: it stopped, so `serve.json` must not point `hangar open`
+/// at an address nothing answers on (#40 Y4-F05).
+pub fn stopped(home: &Path) {
+    let _ = std::fs::remove_file(home.join(SERVE_FILE));
 }
 
 /// Held, shared, by a foreground `hangar run` or `hangar eval` for as long as it works; `serve`
@@ -310,6 +352,66 @@ impl crate::Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writers_wait_on_a_file_lock_so_a_stale_touch_never_restores_a_signed_out_session() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let home = t.path();
+        let code = new_code(home).expect("code");
+        let token = claim(home, &code, "Safari").expect("session");
+        // Idle for two hours: the next check is a touch, which reads, then writes under the lock.
+        let mut list = sessions(home);
+        list[0].last_used = Utc::now() - Duration::hours(2);
+        save(home, &list).expect("saved");
+
+        // Another process signs everyone out: it holds the same file lock (a second handle here).
+        let held = write_lock(home).expect("lock");
+        let (h, tk) = (home.to_path_buf(), token.clone());
+        let touch = std::thread::spawn(move || check(&h, &tk));
+        let rotate_elsewhere = std::thread::spawn({
+            let h = home.to_path_buf();
+            move || rotate(&h)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!touch.is_finished() && !rotate_elsewhere.is_finished(), "both wait for the lock");
+        save(home, &[]).expect("sign out");
+        drop(held);
+        assert!(!touch.join().expect("join"), "the touch re-read under the lock and found the session gone");
+        rotate_elsewhere.join().expect("join").expect("rotated");
+        assert!(sessions(home).is_empty(), "the sign-out stands");
+        assert!(!check(home, &token));
+    }
+
+    #[test]
+    fn a_home_that_cannot_hold_the_lock_file_says_so() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let file = t.path().join("not-a-folder");
+        std::fs::write(&file, "x").expect("file");
+        assert!(write_lock(&file).is_err());
+        assert!(rotate(&file).is_err(), "a sign-out that cannot be made says so");
+        assert!(claim(&file, "x", "y").is_none());
+    }
+
+    #[test]
+    fn a_stopped_serve_is_forgotten_and_a_running_one_is_seen() {
+        let t = tempfile::tempdir().expect("tempdir");
+        assert!(!is_serving(t.path()));
+        assert!(!t.path().join(LOCK_FILE).exists(), "asking makes nothing in a folder never served");
+        started(t.path(), "127.0.0.1:7990").expect("started");
+        assert_eq!(serving(t.path()).as_deref(), Some("127.0.0.1:7990"));
+        let _held = lock_home(t.path()).expect("lock");
+        assert!(is_serving(t.path()));
+        stopped(t.path());
+        assert!(serving(t.path()).is_none());
+        // A `serve` starting while the home is held for an instant (an `open` asking) waits it out.
+        let home = t.path().to_path_buf();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(_held);
+        });
+        lock_home_patiently(&home).expect("got it once let go");
+        releaser.join().expect("joined");
+    }
 
     #[test]
     fn a_home_is_locked_once_until_its_holder_lets_go() {

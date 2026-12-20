@@ -41,6 +41,26 @@ pub struct NewItem {
     pub triage: bool,
 }
 
+/// The longest item tag (the same as a definition's tag).
+const MAX_TAG_CHARS: usize = 40;
+
+/// Tags the owner typed for an item: trimmed and lowercased, none with a control
+/// character or over 40 characters, and none of Hangar's reserved tags unless the
+/// item already carries it (`already`: editing an item Hangar made keeps its own tag).
+/// Spaces stay allowed; item tags are free text, unlike a definition's (#40 Y4-F08).
+fn owner_tags(tags: Vec<String>, already: &[String]) -> std::result::Result<Vec<String>, String> {
+    let tags = normalize_tags(tags);
+    for t in &tags {
+        if t.chars().count() > MAX_TAG_CHARS || t.chars().any(char::is_control) {
+            return Err(format!("a tag must be at most {MAX_TAG_CHARS} characters with no control characters"));
+        }
+        if crate::runner::reserved_tag(t) && !already.contains(t) {
+            return Err(format!("`{t}` is a tag only Hangar puts on items"));
+        }
+    }
+    Ok(tags)
+}
+
 impl Engine {
     /// Create an item. With `triage`, Claude fills in what was left unset.
     pub async fn create_item(&self, n: NewItem) -> Result<ActionItem> {
@@ -72,7 +92,7 @@ impl Engine {
             priority: n.priority.unwrap_or_default(),
             owner: n.owner.unwrap_or_default(),
             status: ItemStatus::Open,
-            tags: normalize_tags(n.tags),
+            tags: owner_tags(n.tags, &[]).map_err(EngineError::Invalid)?,
             due: n.due,
             source_url,
             how: n.how.filter(|s| !s.trim().is_empty()),
@@ -131,6 +151,8 @@ impl Engine {
     /// Read, patch and save in one transaction: the item after and before.
     async fn patch_item_cas(&self, id: &str, patch: &ItemPatch) -> Result<(ActionItem, ActionItem)> {
         let (patch, now) = (patch.clone(), Utc::now());
+        // Tags the owner types are checked here, at the boundary (#40 Y4-F08).
+        let wanted = patch.tags.clone();
         let decides = patch.priority.is_some() || patch.owner.is_some() || patch.title.is_some();
         self.inner
             .store
@@ -138,6 +160,9 @@ impl Engine {
                 // The owner deciding while Claude is still triaging wins over Claude.
                 if item.triage.state == TriageState::Pending && decides {
                     item.triage.state = TriageState::None;
+                }
+                if let Some(t) = &wanted {
+                    owner_tags(t.clone(), &item.tags)?;
                 }
                 patch.apply(item, now)
             })
@@ -179,12 +204,47 @@ impl Engine {
         Ok(())
     }
 
+    /// Close an item the engine looks after, only while it is still
+    /// unresolved, in one transaction: an owner's decision made in the same
+    /// moment (a drop with its reason, a reopen) is never overwritten from a
+    /// stale copy (rule 6). The item after, or `None` when it was already
+    /// decided or is gone.
+    pub(crate) async fn close_item_if_open(&self, id: &str, status: ItemStatus, drop_reason: Option<String>) -> Option<ActionItem> {
+        let now = Utc::now();
+        let closed = self
+            .inner
+            .store
+            .modify_item(id, move |item| {
+                if item.status.is_resolved() {
+                    return Err("already decided".into());
+                }
+                item.status = status;
+                item.resolved_at = Some(now);
+                item.updated_at = now;
+                if drop_reason.is_some() {
+                    item.drop_reason = drop_reason;
+                }
+                Ok(())
+            })
+            .await;
+        closed.ok().and_then(std::result::Result::ok).map(|(after, _)| after)
+    }
+
     /// Ask Claude to triage an item again.
     pub async fn retriage_item(&self, id: &str) -> Result<ActionItem> {
-        let mut item = self.inner.store.get_item(id).await?;
-        item.triage = Triage { state: TriageState::Pending, ..Triage::default() };
-        item.updated_at = Utc::now();
-        self.inner.store.save_item(item.clone()).await?;
+        let now = Utc::now();
+        // Only the triage changes, in one transaction, so a decision made
+        // meanwhile stands.
+        let (item, _) = self
+            .inner
+            .store
+            .modify_item(id, move |item| {
+                item.triage = Triage { state: TriageState::Pending, ..Triage::default() };
+                item.updated_at = now;
+                Ok(())
+            })
+            .await?
+            .map_err(EngineError::Invalid)?;
         // A new triage: disagreements with the old one no longer stand.
         self.inner.store.clear_triage_corrections(id).await?;
         self.changed(&item).await;
@@ -392,6 +452,55 @@ fn apply_suggestion(item: &mut ActionItem, s: TriageSuggestion) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #40 Y3-F09: the engine closes an item only while it is open, and
+    /// retriage changes only the triage; an owner's decision in the same
+    /// moment stands.
+    #[tokio::test]
+    async fn engine_writers_do_not_overwrite_an_owners_decision() {
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(home.path().join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+        let e = Engine::builder(home.path()).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
+        let mut dropped = item();
+        dropped.id = "dropped".into();
+        dropped.status = ItemStatus::Dropped;
+        dropped.drop_reason = Some("not mine".into());
+        let mut open = item();
+        open.id = "open".into();
+        e.store().save_items(vec![dropped, open]).await.expect("save");
+
+        assert!(e.close_item_if_open("dropped", ItemStatus::Done, None).await.is_none(), "already decided");
+        let kept = e.store().get_item("dropped").await.expect("item");
+        assert_eq!((kept.status, kept.drop_reason.as_deref()), (ItemStatus::Dropped, Some("not mine")));
+        assert!(e.close_item_if_open("gone", ItemStatus::Done, None).await.is_none(), "no such item");
+        let closed = e.close_item_if_open("open", ItemStatus::Dropped, Some("why".into())).await.expect("closed");
+        assert_eq!((closed.status, closed.drop_reason.as_deref()), (ItemStatus::Dropped, Some("why")));
+
+        // Retriage leaves what the owner decided alone.
+        e.store()
+            .modify_item("dropped", |i| {
+                i.status = ItemStatus::Open;
+                i.title = "owner's title".into();
+                Ok(())
+            })
+            .await
+            .expect("edit")
+            .expect("ok");
+        let again = e.retriage_item("dropped").await.expect("retriage");
+        assert_eq!((again.title.as_str(), again.status), ("owner's title", ItemStatus::Open));
+        assert!(matches!(e.retriage_item("gone").await, Err(EngineError::NotFound(_))));
+    }
+
+    #[test]
+    fn owner_tags_refuse_control_characters_length_and_reserved_tags_unless_already_there() {
+        assert_eq!(owner_tags(vec![" #Trip ".into(), "two words".into()], &[]).expect("fine"), ["trip", "two words"]);
+        assert!(owner_tags(vec!["a\u{0}".into()], &[]).is_err());
+        assert!(owner_tags(vec!["x".repeat(41)], &[]).is_err());
+        assert!(owner_tags(vec!["x".repeat(40)], &[]).is_ok());
+        assert!(owner_tags(vec!["tripwire".into()], &[]).is_err());
+        // An item Hangar made keeps its own tag when the owner edits the others.
+        assert_eq!(owner_tags(vec!["hangar".into(), "mine".into()], &["hangar".into()]).expect("kept"), ["hangar", "mine"]);
+    }
 
     fn item() -> ActionItem {
         let now = Utc::now();

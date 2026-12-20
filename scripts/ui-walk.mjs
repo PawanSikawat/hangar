@@ -1808,7 +1808,8 @@ await step("web-run-input-named-model", async () => {
   await expect(() => b.eval("window.__bodies.length === 1"), "the run is posted");
   const body = JSON.parse(await b.eval("window.__bodies[0]"));
   if (body.inputs?.model !== "from-input" || body.inputs?.week !== "9") throw new Error(`inputs: ${JSON.stringify(body)}`);
-});
+  // team-note declares no `model` input, so the server refuses the run: only what the page sent is checked here.
+}, { expected: /unknown input .model.|422/ });
 // WEB-F12: `r` on a row that cannot load never fails silently.
 await step("web-run-key-broken-row", async () => {
   mkdirSync(join(home, "automations/typo"), { recursive: true });

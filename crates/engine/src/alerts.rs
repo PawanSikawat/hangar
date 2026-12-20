@@ -560,8 +560,17 @@ impl Engine {
     pub async fn resume_alerts(&self) -> usize {
         // A summary claimed but not settled when it stopped is sent again.
         let _ = self.inner.store.reset_digesting().await;
+        // A settings file that cannot be read says nothing about the channels:
+        // what waits stays waiting for the next start, instead of being
+        // dropped as if its channel were gone (#40 Y3-F10).
+        let settings = match self.alert_settings() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("alerts waiting for a channel stay waiting: {e}");
+                return 0;
+            }
+        };
         let pending = self.inner.store.pending_deliveries().await.unwrap_or_default();
-        let settings = self.alert_settings().unwrap_or_default();
         let mut n = 0;
         for d in pending {
             let row = self.inner.store.get_alert(&d.alert_id).await.ok().flatten();

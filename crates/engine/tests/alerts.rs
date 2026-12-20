@@ -253,6 +253,41 @@ async fn alerts_a_stopped_hangar_left_waiting_are_sent_at_startup() {
     assert!(h.e.store().pending_deliveries().await.expect("pending").is_empty(), "sent, and the one with no channel dropped");
 }
 
+/// #40 Y3-F10: a settings file that cannot be read does not drop what waits.
+#[tokio::test]
+async fn deliveries_wait_while_the_alert_settings_cannot_be_read() {
+    let h = harness();
+    let now = chrono::Utc::now();
+    h.e.store()
+        .save_alert(hangar_store::AlertRow {
+            id: "a1".into(),
+            at: now,
+            kind: Kind::RunFailed,
+            automation: None,
+            link: None,
+            text: "A run failed.".into(),
+            sent_to: vec!["slack".into()],
+        })
+        .await
+        .expect("alert");
+    let waiting = hangar_store::Delivery {
+        id: "d1".into(),
+        alert_id: "a1".into(),
+        channel: ChannelKind::Slack,
+        kind: Kind::RunFailed,
+        state: "pending".into(),
+        attempts: 0,
+        code: 0,
+        at: now,
+        next_try: None,
+        automation: None,
+    };
+    h.e.store().add_delivery(waiting).await.expect("waiting");
+    write(h.home.path(), "state/alerts.json", "{ not json");
+    assert_eq!(h.e.resume_alerts().await, 0);
+    assert_eq!(h.e.store().pending_deliveries().await.expect("pending").len(), 1, "still waiting, not dropped");
+}
+
 #[tokio::test]
 async fn the_next_alert_says_how_many_the_cap_held_back() {
     let h = harness();

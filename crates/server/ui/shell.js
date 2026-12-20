@@ -245,7 +245,8 @@ export async function installShell() {
   });
   try {
     const meta = await api("/meta");
-    document.getElementById("home-path").textContent = meta.home.replace(/^\/Users\/[^/]+/, "~");
-    document.getElementById("status").innerHTML = v(html`<span>${meta.home}</span><span>v${meta.version}</span>`);
+    // Without a session the answer is only the version (#40 Y4-F06).
+    if (meta.home) document.getElementById("home-path").textContent = meta.home.replace(/^\/Users\/[^/]+/, "~");
+    document.getElementById("status").innerHTML = v(html`${meta.home ? html`<span>${meta.home}</span>` : ""}<span>v${meta.version}</span>`);
   } catch { /* offline: the page still renders */ }
 }

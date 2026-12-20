@@ -539,6 +539,27 @@ async fn derive_waits_on_the_homes_cap_and_refuses_what_it_cannot_do() {
     assert!(matches!(e.derive_pack("nope", true).await, Err(EngineError::NotFound(_))));
 }
 
+/// #40 Y2-F03: a tool that reports no dollars (Codex, Antigravity) still moves the pack's month.
+#[tokio::test]
+async fn a_tool_that_reports_no_cost_still_counts_toward_the_packs_month() {
+    let h = harness("lookup");
+    let (r, n) = (h.home.path(), h.notes.path());
+    write(n, "a.md", "# A\nOne.\n");
+    write(n, "b.md", "# B\nTwo.\n");
+    write(n, "c.md", "# C\nThree.\n");
+    write(r, "knowledge/notes/knowledge.yaml", &derive_yaml(n, "Three lines.", 0.02));
+    let e = &h.e;
+    e.reload();
+    e.index_pack("notes").await.expect("indexed");
+    let no_cost =
+        |t: &str| Ok(hangar_engine::executor::ExecOutput { structured: Some(json!({ "text": t })), cost_usd: None, ..Default::default() });
+    h.exec.push(no_cost("one")).push(no_cost("two")).push(no_cost("three"));
+    let done = e.derive_pack("notes", true).await.expect("derived");
+    assert!((done.made, done.failed) == (2, 0) && done.waiting >= 1, "two estimated calls reach the cap: {done:?}");
+    assert_eq!(h.exec.requests().len(), 2, "the third call was never made");
+    assert!((e.derived("notes").expect("view").month_usd - 0.02).abs() < 1e-9);
+}
+
 /// #15 slice 5: a code file as symbol sections.
 const CODE: &str = "//! The scheduler.\nuse std::fmt;\n\n/// Plan a batch.\npub fn plan(n: usize) -> usize {\n    n * 2\n}\n\npub struct Pool;\n\nimpl Pool {\n    pub fn run(&self) {}\n}\n";
 

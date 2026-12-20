@@ -33,6 +33,9 @@ pub enum Kind {
     OutwardTool,
     /// An `auto` draft to someone its action does not name.
     UnexpectedRecipient,
+    /// An `auto` draft to a target (issue, channel, URL) that is not in the
+    /// event the run was started for, from an action that pins none (#40 Y6-F05).
+    UnexpectedTarget,
     /// The agent marked a finding as injection (flag only).
     Reported,
     /// Many refusals of different kinds (flag only).
@@ -66,6 +69,7 @@ impl Kind {
             Kind::Loopback => "Tried a loopback address",
             Kind::OutwardTool => "Tried a tool that acts outward",
             Kind::UnexpectedRecipient => "Drafted to someone its action does not name",
+            Kind::UnexpectedTarget => "Drafted to a target outside the event it was started for",
             Kind::Reported => "The agent reported it",
             Kind::RefusalBurst => "Many refusals of different kinds",
             Kind::PlantedHook => "Wrote AI-tool config a later session loads",

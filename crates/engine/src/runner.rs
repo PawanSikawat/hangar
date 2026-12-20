@@ -29,7 +29,7 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::executor::{ExecError, ExecOutput, ExecRequest};
-use crate::hold::{HELD_OUTCOME, TRIPWIRE_TAG, unexpected_recipients};
+use crate::hold::{HELD_OUTCOME, TRIPWIRE_TAG, unexpected_recipients, unexpected_target};
 use crate::prompt::{self, OfferedAction};
 use crate::tripwire::{Kind as TripKind, Tripwire};
 use crate::workspace::RunDir;
@@ -1011,6 +1011,13 @@ impl Engine {
                         "an auto draft: nobody saw where it goes",
                     ));
                 }
+                if let Some(target) = unexpected_target(&reg, run, d) {
+                    signals.push(Tripwire::new(
+                        TripKind::UnexpectedTarget,
+                        format!("{} to {target}", d.action),
+                        "an auto draft: its target is not in the event the run was started for",
+                    ));
+                }
             }
         }
         self.trip(run, &signals).await;
@@ -1059,6 +1066,16 @@ impl Engine {
             saved.push((d, policy, broken, refused, go));
         }
         for (mut d, policy, broken, refused, go) in saved {
+            // The hold is read again before each one: another run of this
+            // automation may have tripped it while an earlier draft was being
+            // carried out, which can take minutes (#40 Y6-F07).
+            let go = if go && self.held(run).await {
+                d.outcome = Some(HELD_OUTCOME.into());
+                let _ = self.inner.store.update_draft(d.clone(), DraftStatus::Pending).await;
+                false
+            } else {
+                go
+            };
             let approved = go
                 && unsaved.is_empty()
                 && self.inner.store.transition_draft(&d.id, DraftStatus::Pending, DraftStatus::Approved).await.unwrap_or(false);
@@ -1168,18 +1185,11 @@ impl Engine {
             .list_items(hangar_store::ItemFilter { run_id: Some(run_id.to_string()), tag: Some(ENGINE_TAG.into()), ..Default::default() })
             .await
             .unwrap_or_default();
-        let now = Utc::now();
-        let fixed: Vec<ActionItem> = items
-            .into_iter()
-            .filter(|i| !i.status.is_resolved())
-            .map(|mut i| {
-                i.status = ItemStatus::Done;
-                i.resolved_at = Some(now);
-                i.updated_at = now;
-                i
-            })
-            .collect();
-        if !fixed.is_empty() && self.inner.store.save_items(fixed).await.is_ok() {
+        let mut fixed = 0;
+        for i in items.iter().filter(|i| !i.status.is_resolved()) {
+            fixed += usize::from(self.close_item_if_open(&i.id, ItemStatus::Done, None).await.is_some());
+        }
+        if fixed > 0 {
             self.refresh_closure(run_id).await;
         }
     }
@@ -1235,6 +1245,61 @@ impl Engine {
         }
     }
 
+    /// Say what happened to AI-tool config in a run's own workspace when it settled (#40 Y5-F04):
+    /// set aside, not set aside (a rename failed), or not looked for (the workspace was too large).
+    /// An audit row and a required item (not for an eval run, #3); a clean, complete pass says nothing.
+    pub(crate) async fn report_quarantined(&self, run: &Run, q: &hangar_confine::confinement::Quarantine) {
+        if q.is_quiet() {
+            return;
+        }
+        let list = |paths: &[std::path::PathBuf]| {
+            let mut names: Vec<String> = paths.iter().take(10).map(|p| file_label(p)).collect();
+            if paths.len() > 10 {
+                names.push(format!("and {} more", paths.len() - 10));
+            }
+            names.join(", ")
+        };
+        let mut parts = Vec::new();
+        if !q.moved.is_empty() {
+            parts.push(format!(
+                "The run left AI-tool config in its workspace, where a session started later would load it and run its hooks outside any sandbox. Each was renamed `<name>.quarantined`: {}.",
+                list(&q.moved)
+            ));
+        }
+        if !q.failed.is_empty() {
+            parts.push(format!(
+                "These could not be renamed and are still loadable there: {}. Delete them before starting any session in that folder.",
+                list(&q.failed)
+            ));
+        }
+        if !q.complete {
+            parts.push("The workspace was too large to look through completely, so config there may not have been set aside. Do not start a session in that folder.".into());
+        }
+        let detail = parts.join(" ");
+        tracing::warn!("run {}: {detail}", run.id);
+        self.audit(
+            "hangar",
+            "run.config_quarantined",
+            format!("run:{}", run.id),
+            json!({ "entries": q.moved.len(), "failed": q.failed.len(), "complete": q.complete }),
+        )
+        .await;
+        if run.is_eval() {
+            return;
+        }
+        let item = ActionItem {
+            detail,
+            ..engine_item(
+                run,
+                format!("Config set aside in the workspace: {}", first_line(&run.title)),
+                Some("Open the run and look at what it read; delete the renamed entries once you have checked them.".into()),
+            )
+        };
+        if let Err(e) = self.inner.store.save_item(item).await {
+            tracing::warn!("could not save an item: {e}");
+        }
+    }
+
     /// End a run. `slot` is freed as soon as the run's folder has left
     /// `live/`, not after the bookkeeping below, so a queued run starts at
     /// once (a folder whose move is retried stays denied to the slot's next
@@ -1250,6 +1315,7 @@ impl Engine {
                 if !trimmed.removed.is_empty() {
                     self.report_trimmed(&run, &trimmed).await;
                 }
+                self.report_quarantined(&run, &trimmed.quarantine).await;
                 true
             }
             Err(e) => {
@@ -1372,16 +1438,18 @@ impl Engine {
 
     /// Re-derive a run's closure after one of its items changed.
     pub(crate) async fn refresh_closure(&self, run_id: &str) {
-        let Ok(mut run) = self.inner.store.get_run(run_id).await else { return };
+        let Ok(run) = self.inner.store.get_run(run_id).await else { return };
         let Ok(items) =
             self.inner.store.list_items(hangar_store::ItemFilter { run_id: Some(run_id.to_string()), ..Default::default() }).await
         else {
             return;
         };
         let closure = hangar_core::closure::run_closure(run.status, items.iter().map(|i| (i.priority, i.status)));
-        if closure != run.closure {
-            run.closure = closure;
-            let _ = self.save_run(&run).await;
+        // Only the closure is written, and only while the run still has the
+        // status it was worked out from: a run that finished meanwhile is
+        // never written back from this copy (rule 6).
+        if closure != run.closure && self.inner.store.set_run_closure(run_id, run.status, closure).await.unwrap_or(false) {
+            self.inner.bus.publish("run", Some(run_id));
         }
     }
 

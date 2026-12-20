@@ -17,10 +17,18 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use crate::error::ApiResult;
 
-pub async fn meta(State(e): State<Engine>) -> Json<Value> {
+/// The version for anyone; the home path and the settings only with a live session
+/// (#40 Y4-F06: the locked page needs only the version, and a loopback caller
+/// without a session must not learn the owner's paths, budgets or `pass_env`).
+pub async fn meta(State(e): State<Engine>, req: axum::extract::Request) -> Json<Value> {
+    let version = env!("CARGO_PKG_VERSION");
+    let signed_in = crate::guard::token_of(&req).is_some_and(|t| hangar_engine::authority::check(e.layout().root(), &t));
+    if !signed_in {
+        return Json(json!({ "version": version }));
+    }
     let reg = e.registry();
     Json(json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": version,
         "home": e.layout().root().display().to_string(),
         "settings": reg.settings,
     }))

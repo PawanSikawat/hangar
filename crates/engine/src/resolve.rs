@@ -234,7 +234,7 @@ impl Engine {
         let pending = self
             .inner
             .store
-            .list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Pending], ..Default::default() })
+            .list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Pending], uncapped: true, ..Default::default() })
             .await
             .unwrap_or_default();
         let checking: Vec<Draft> = pending.into_iter().filter(|d| d.delivery.as_ref().is_some_and(DeliveryTarget::checking)).collect();

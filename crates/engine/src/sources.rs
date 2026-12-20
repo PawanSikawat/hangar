@@ -78,12 +78,9 @@ impl Engine {
     /// closes first, and only then is the failing cleared, so an item that
     /// could not be closed is closed by the next poll that works.
     pub(crate) async fn source_works(&self, id: &str) -> crate::Result<()> {
-        if let Some(mut item) = self.source_item(id).await {
-            let now = Utc::now();
-            item.status = ItemStatus::Done;
-            item.resolved_at = Some(now);
-            item.updated_at = now;
-            self.inner.store.save_items(vec![item]).await?;
+        if let Some(item) = self.source_item(id).await {
+            // Closed only while still open: the owner may have dropped it meanwhile.
+            self.close_item_if_open(&item.id, ItemStatus::Done, None).await;
             self.audit("hangar", "trigger.recovered", format!("automation:{id}"), json!({})).await;
             self.inner.bus.publish("item", None);
         }

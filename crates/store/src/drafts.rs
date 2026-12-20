@@ -13,6 +13,9 @@ pub struct DraftFilter {
     pub statuses: Vec<DraftStatus>,
     pub run_id: Option<String>,
     pub limit: Option<usize>,
+    /// No limit at all: for the recoveries and de-duplication that must see
+    /// every draft of a status (#40 Y3-F11).
+    pub uncapped: bool,
 }
 
 /// One action's drafts for one automation (#23): see
@@ -236,7 +239,7 @@ impl Store {
                 args.push(Sql::Text(r));
             }
             sql.push_str(" ORDER BY created_at DESC LIMIT ?");
-            args.push(Sql::Integer(f.limit.unwrap_or(200).min(5000) as i64));
+            args.push(Sql::Integer(if f.uncapped { -1 } else { f.limit.unwrap_or(200).min(5000) as i64 }));
             let mut stmt = c.prepare(&sql)?;
             Ok(stmt.query_map(params_from_iter(args), from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
         })

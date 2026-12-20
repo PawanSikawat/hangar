@@ -37,7 +37,8 @@ const MAX_INPUT: usize = 16_000;
 const MAX_VALUE: usize = 4 * 1024;
 /// How long a failed value waits before it is tried again.
 const RETRY_AFTER: chrono::Duration = chrono::Duration::hours(24);
-/// What one call is assumed to cost before any has been made.
+/// What one call is assumed to cost before any has been made, and what one counts toward
+/// the pack's month when its tool reports no dollars.
 const FIRST_GUESS_USD: f64 = 0.01;
 
 const SYSTEM: &str = "You write one short derived note about a document from a knowledge pack, as the owner asked. \
@@ -297,7 +298,9 @@ impl Engine {
                 }
                 match self.derive_one(k, d, agent, &exec, key, nodes, left).await {
                     Ok((text, cost)) => {
-                        self.inner.derived.spent(id, &period, cost.unwrap_or(0.0))?;
+                        // A tool that reports no dollars (Codex, Antigravity) still counts a fixed
+                        // estimate against the pack's month, so its cap waits too (#40 Y2-F03).
+                        self.inner.derived.spent(id, &period, cost.unwrap_or(FIRST_GUESS_USD))?;
                         report.cost_usd += cost.unwrap_or(0.0);
                         // Compare-and-set: only if the document is still what was read.
                         let now = self.inner.kindex.document_nodes(id, key)?;

@@ -313,6 +313,10 @@ async fn open(home: &std::path::Path, print: bool, rotate: bool) -> Result<()> {
         println!("Signed {n} browser session(s) out. Run `hangar open` to sign this one back in.");
         return Ok(());
     }
+    // A link to nothing is no link: say so before a code is written or a browser opened (#40 Y4-F05).
+    if !hangar_engine::authority::is_serving(home) {
+        bail!("Hangar is not running: start it with `hangar serve`");
+    }
     let listen = match hangar_engine::authority::serving(home) {
         Some(l) => l,
         None => hangar_core::Registry::load(home).settings.listen,
@@ -330,7 +334,9 @@ async fn open(home: &std::path::Path, print: bool, rotate: bool) -> Result<()> {
 
 async fn serve(home: PathBuf, listen: Option<SocketAddr>, open: bool) -> Result<()> {
     // One Hangar per home, before anything is recovered (#40 X1-F03).
-    let _lock = hangar_engine::authority::lock_home(&home)?;
+    let _lock = hangar_engine::authority::lock_home_patiently(&home)?;
+    // What the last run left behind (a crash keeps no cleanup): nothing answers there now.
+    hangar_engine::authority::stopped(&home);
     // Recovery fails every run left `running`: not while a foreground run or eval works (#40 Y4-F02).
     let recovering = hangar_engine::authority::recovery_gate(&home)?;
     let engine = Engine::builder(&home)
@@ -344,6 +350,10 @@ async fn serve(home: PathBuf, listen: Option<SocketAddr>, open: bool) -> Result<
         Some(a) => a,
         None => engine.registry().settings.listen.parse().context("`listen` in hangar.yaml is not a valid address")?,
     };
+    // A refused address changes nothing: not a run recovered, not an alert sent (#40 Y4-F09).
+    if !addr.ip().is_loopback() {
+        bail!("Hangar only listens on a loopback address (got {addr})");
+    }
     // Before anything runs: runs left "running" by the last shutdown are over.
     let recovered = engine.recover().await?;
     drop(recovering);
@@ -393,7 +403,9 @@ async fn start(engine: Engine, addr: SocketAddr, open: bool) -> Result<()> {
             }
         });
     }
-    hangar_server::serve(engine.clone(), addr).await?;
+    let served = hangar_server::serve(engine.clone(), addr).await;
+    hangar_engine::authority::stopped(engine.layout().root());
+    served?;
     // Stopped by Ctrl+C or SIGTERM: runs end `cancelled` here, not as crashes.
     let stopped = engine.stop_all_runs(Duration::from_secs(10)).await;
     if stopped > 0 {
@@ -434,6 +446,8 @@ async fn test(dir: Option<PathBuf>, listen: SocketAddr, open: bool, serve: bool)
         return Ok(());
     }
     println!("Serving it on http://{listen} (Ctrl+C to stop; your real Hangar is untouched).");
+    // Held like `serve` does: it is what tells `hangar open` that a Hangar is running here (#40 Y4-F05).
+    let _lock = hangar_engine::authority::lock_home(&dir)?;
     start(engine, listen, open).await
 }
 

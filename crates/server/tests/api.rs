@@ -326,6 +326,18 @@ async fn items_are_created_filtered_edited_in_bulk_and_deleted() {
         let (s, v) = a.send("POST", "/api/items", Some(json!({ "title": "x", "source_url": bad }))).await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {v}");
     }
+    // #40 Y4-F08: item tags are checked like every other tag route (no control characters, 40 characters, nothing reserved).
+    for bad in ["\u{0}", &"a".repeat(300), "tripwire", "Hangar", "a\nb"] {
+        let (s, v) = a.send("POST", "/api/items", Some(json!({ "title": "x", "tags": ["fine", bad] }))).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{bad:?}: {v}");
+    }
+    let (s, v) = a.send("POST", "/api/items", Some(json!({ "title": "x", "tags": ["two words"] }))).await;
+    assert_eq!((s, v["tags"].clone()), (StatusCode::OK, json!(["two words"])), "spaces stay allowed in item tags");
+    let spaced = v["id"].as_str().expect("id").to_string();
+    let (s, _) = a.send("PATCH", &format!("/api/items/{spaced}"), Some(json!({ "tags": ["tripwire"] }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "an edit cannot add a reserved tag");
+    let (s, _) = a.send("DELETE", &format!("/api/items/{spaced}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
 
     let required = a.get("/api/items?priority=required").await;
     assert_eq!(required.as_array().map(Vec::len), Some(1));
@@ -838,6 +850,11 @@ async fn only_a_page_opened_with_hangar_open_reads_or_acts() {
     }
     assert_eq!(call("GET", "/api/drafts", Some(&"0".repeat(64)), None, None).await.0, StatusCode::FORBIDDEN, "an unknown token");
     assert_eq!(call("GET", "/api/meta", None, None, None).await.0, StatusCode::OK, "the locked page still loads");
+    // #40 Y4-F06: without a session only the version; the home path and settings need one.
+    let anon_meta = call("GET", "/api/meta", None, None, None).await.1;
+    assert!(anon_meta["version"].is_string() && anon_meta.get("home").is_none() && anon_meta.get("settings").is_none(), "{anon_meta}");
+    let meta = call("GET", "/api/meta", Some(&a.token), None, None).await.1;
+    assert!(meta["home"].is_string() && meta["settings"]["listen"].is_string(), "{meta}");
     assert_eq!(call("GET", "/api/session", None, None, None).await.1["authed"], false);
     assert_eq!(call("GET", "/api/session", Some(&a.token), None, None).await.1["authed"], true);
     // A changing request from another origin (another local port) is refused even with a token.
@@ -1633,4 +1650,41 @@ async fn a_stuck_connection_cannot_hold_a_stop_past_the_grace_period() {
     stop.send(()).expect("stop");
     let done = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
     assert!(done.is_ok(), "serve returns after the grace period");
+}
+
+#[tokio::test]
+async fn an_optional_json_body_is_never_silently_dropped() {
+    // #40 Y4-F07: a body sent without a JSON Content-Type used to read as no body at all.
+    let a = app();
+    let raw = |uri: &'static str, content_type: Option<&'static str>, body: &'static str| {
+        let mut b = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("host", "127.0.0.1:7878")
+            .header("x-hangar", "1")
+            .header("x-hangar-token", &a.token);
+        if let Some(c) = content_type {
+            b = b.header("content-type", c);
+        }
+        let req = b.body(Body::from(body)).expect("request");
+        let router = a.router.clone();
+        async move { router.oneshot(req).await.expect("response").status() }
+    };
+    for uri in [
+        "/api/drafts/nope/approve",
+        "/api/drafts/nope/reject",
+        "/api/runs/nope/rerun",
+        "/api/automations/nope/runs",
+        "/api/proposals/nope/accept",
+        "/api/proposals/nope/reject",
+        "/api/suggestions/nope/apply",
+    ] {
+        let body = r#"{"reason":"because"}"#;
+        assert_eq!(raw(uri, None, body).await, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{uri}: a body with no Content-Type");
+        assert_eq!(raw(uri, Some("text/plain"), body).await, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{uri}: the wrong type");
+        assert_eq!(raw(uri, Some("application/json"), "{not json").await, StatusCode::UNPROCESSABLE_ENTITY, "{uri}: bad JSON");
+        // No body, or a proper one, reaches the handler (which has no such id).
+        assert_eq!(raw(uri, None, "").await, StatusCode::NOT_FOUND, "{uri}: no body");
+        assert_eq!(raw(uri, Some("application/json; charset=utf-8"), "{}").await, StatusCode::NOT_FOUND, "{uri}: a proper body");
+    }
 }

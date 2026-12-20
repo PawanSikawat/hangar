@@ -233,6 +233,7 @@ impl Registry {
 
     fn check_links(&mut self) {
         let mut found = Vec::new();
+        let programs = crate::exposed::programs(self);
         for a in self.automations.values() {
             let file = self.layout.relative(&a.dir.join(layout::AUTOMATION_FILE));
             let mut push = |message: String| {
@@ -289,6 +290,7 @@ impl Registry {
             // deny runs their own workspace (read) or let an agent rewrite its
             // own definition and permissions (write).
             let home = self.layout.root();
+            let path_var = std::env::var_os("PATH").unwrap_or_default();
             for (raw, access) in &a.spec.capabilities.paths {
                 // Compared on real paths: `..`, symlinks and letter case must
                 // not walk a grant into the home.
@@ -301,6 +303,19 @@ impl Registry {
                     push(format!(
                         "capabilities.paths: `{raw}` is inside this Hangar home, where an agent may only read; with `write` it could change definitions, including its own permissions"
                     ));
+                }
+                // Hangar starts its own programs outside any sandbox: a write
+                // grant over one (or over a PATH folder searched before it)
+                // would let a run replace it (#40 Y5-F06).
+                if *access == PathAccess::Write {
+                    for (program, base) in &programs {
+                        if let Some(at) = crate::exposed::covered_by(&path, program, base, &path_var) {
+                            push(format!(
+                                "capabilities.paths: `{raw}` with `write` covers {}, where Hangar starts `{program}` outside any sandbox; a run could replace it. Grant a folder that does not hold programs, or read-only",
+                                at.display()
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -728,6 +743,59 @@ mod tests {
         assert!(messages.iter().any(|m| m.contains("/automations` is inside this Hangar home")));
         // Reading a definition folder is fine.
         assert!(!messages.iter().any(|m| m.contains("/skills`")));
+    }
+
+    fn msgs_of(reg: &Registry, id: &str) -> Vec<String> {
+        reg.problems_for("automation", id).iter().map(|p| p.message.clone()).collect()
+    }
+
+    /// #40 Y5-F06: a write grant over a program Hangar starts outside a sandbox is a load problem.
+    #[test]
+    fn a_write_grant_over_a_program_hangar_runs_is_a_load_problem() {
+        let t = home();
+        let r = t.path();
+        let work = tempfile::tempdir().expect("work");
+        let w = work.path().display();
+        write(r, "hangar.yaml", &format!("claude_binary: {w}/ai/claude\n"));
+        write(r, "actions.yaml", &format!("tell:\n  name: Tell\n  type: command\n  command: ['{w}/tools/bin/notify']\n"));
+        write(
+            r,
+            "automations/grant/automation.yaml",
+            &format!(
+                "name: Grant\ncapabilities:\n  paths:\n    {w}/tools: write\n    {w}/ai: write\n    {w}/notes: write\n    {w}: read\n"
+            ),
+        );
+        write(r, "automations/read/automation.yaml", &format!("name: Read\ncapabilities:\n  paths:\n    {w}/tools: read\n"));
+        // A Hangar-run tool by path, an event source, a check, and a git knowledge source (`git` on PATH).
+        write(
+            r,
+            "automations/more/automation.yaml",
+            &format!(
+                "name: More\ntrigger:\n  type: event\n  source: {{ type: command, command: ['{w}/src/poll'] }}\nhealth: [{{ name: c, command: ['{w}/chk/check'] }}]\nexecutor: {{ type: command, command: ['{w}/exe/run'] }}\ncapabilities:\n  tools:\n    - name: gh\n      run_by: hangar\n      commands: [{{ id: v, args: [pr, view] }}]\n  paths:\n    {w}/src: write\n    {w}/chk: write\n    {w}/exe: write\n"
+            ),
+        );
+        let reg = Registry::load(r);
+        let more = msgs_of(&reg, "more");
+        write(
+            r,
+            "knowledge/repo/knowledge.yaml",
+            "name: Repo\naccess: lookup\nsources: [{ type: git, path: /nowhere/clone }, { type: github, repo: a/b }]\n",
+        );
+        let again = Registry::load(r);
+        assert!(again.knowledge.contains_key("repo"), "{:?}", again.problems);
+        let programs: Vec<String> = crate::exposed::programs(&again).into_iter().map(|p| p.0).collect();
+        for want in ["gh", "git", "codex", "agy"] {
+            assert!(programs.iter().any(|p| p == want), "{want}: {programs:?}");
+        }
+        for dir in ["src", "chk", "exe"] {
+            assert!(more.iter().any(|m| m.contains(&format!("/{dir}`"))), "{dir}: {more:#?}");
+        }
+        let msgs = |id: &str| msgs_of(&reg, id);
+        let grant = msgs("grant");
+        assert_eq!(grant.len(), 2, "{grant:#?}");
+        assert!(grant.iter().any(|m| m.contains("tools") && m.contains("`") && m.contains("notify")), "{grant:#?}");
+        assert!(grant.iter().any(|m| m.contains("/ai") && m.contains("outside any sandbox")), "{grant:#?}");
+        assert!(msgs("read").is_empty(), "read-only is fine");
     }
 
     #[test]

@@ -57,6 +57,122 @@ pub const TOOL_CONFIG: &[(&str, bool)] = &[
     (".mcp.json", false),
 ];
 
+/// What Hangar and the AI tools themselves keep in a workspace's `.claude`
+/// folder: Hangar's linked skills, and Claude Code's record of its writes.
+const CLAUDE_KEEPS: &[&str] = &["skills", ".cc-writes"];
+
+/// Set aside, in a finished run's own workspace, every AI-tool config entry the
+/// run (or its tool) left: renamed `<name>.quarantined`, never followed, never
+/// deleted (a tripped run's files are the owner's evidence). A session started
+/// in that folder later (the run page shows its path) would load `.agents/`,
+/// `.claude/settings.json`, `.mcp.json` and run their hooks outside any sandbox
+/// (#40 Y5-F04; checked 2026-12-20, Antigravity 1.5.25: a session started in a
+/// folder holding `.Agents/hooks.json` ran its hook, one in a subfolder did
+/// not). A `.claude/skills` folder (Hangar's linked skills, also in a re-run's `previous/`) and
+/// `.claude/.cc-writes` stay; the rest of a `.claude` is set aside entry by entry. Returns what was
+/// renamed (paths inside `dir`), or `None` when `limit` entries or `budget`
+/// ran out before everything was looked at.
+pub fn quarantine_tool_config(dir: &Path, skills: Option<&[String]>, limit: usize, budget: std::time::Duration) -> Quarantine {
+    let started = std::time::Instant::now();
+    let mut seen = 0usize;
+    let mut q = Quarantine::default();
+    let aside = |q: &mut Quarantine, rel: PathBuf| match set_aside(dir, &rel) {
+        Some(p) => q.moved.push(p),
+        None => q.failed.push(rel),
+    };
+    // Folders inside `dir` still to look through.
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(dir.join(&rel)) else { continue };
+        for e in entries.flatten() {
+            seen += 1;
+            if seen > limit || started.elapsed() > budget {
+                q.complete = false;
+                break;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            let path = rel.join(&name);
+            let Ok(kind) = e.file_type() else { continue };
+            if is_tool_config(&name) {
+                if kind.is_dir() && name.eq_ignore_ascii_case(".claude") {
+                    // A `.claude` folder is Hangar's own (its linked skills, also in a re-run's
+                    // `previous/` copy): set aside all but what it and the tool keep.
+                    let Ok(inner) = std::fs::read_dir(dir.join(&path)) else { continue };
+                    for i in inner.flatten() {
+                        let n = i.file_name().to_string_lossy().to_string();
+                        if n == "skills" && i.file_type().is_ok_and(|t| t.is_dir()) {
+                            // Only the skills Hangar copied in (by name, from a list the
+                            // run could not write); one the run planted is set aside.
+                            let Some(keep) = skills else { continue };
+                            let Ok(each) = std::fs::read_dir(i.path()) else { continue };
+                            for sk in each.flatten() {
+                                let sn = sk.file_name().to_string_lossy().to_string();
+                                if !keep.contains(&sn) && !is_quarantined(&sn) {
+                                    aside(&mut q, path.join(&n).join(&sn));
+                                }
+                            }
+                        } else if !CLAUDE_KEEPS.contains(&n.as_str()) && !is_quarantined(&n) {
+                            aside(&mut q, path.join(&n));
+                        }
+                    }
+                } else {
+                    aside(&mut q, path);
+                }
+            } else if kind.is_dir() && !is_git_dir(&name) {
+                stack.push(path);
+            }
+        }
+        if !q.complete {
+            break;
+        }
+    }
+    q
+}
+
+/// What [`quarantine_tool_config`] did: entries renamed, entries it could not
+/// rename, and whether it looked through everything. Anything but a clean,
+/// complete pass is said out loud (#40 Y5-F04 review).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quarantine {
+    pub moved: Vec<PathBuf>,
+    pub failed: Vec<PathBuf>,
+    pub complete: bool,
+}
+
+/// Nothing looked at and nothing to do: complete.
+impl Default for Quarantine {
+    fn default() -> Self {
+        Self { moved: vec![], failed: vec![], complete: true }
+    }
+}
+
+impl Quarantine {
+    /// Nothing to report: nothing found and everything looked at.
+    pub fn is_quiet(&self) -> bool {
+        self.moved.is_empty() && self.failed.is_empty() && self.complete
+    }
+}
+
+/// A name Hangar gave when setting config aside: `<name>.quarantined`, or
+/// with a number after it.
+fn is_quarantined(name: &str) -> bool {
+    name.rsplit_once(".quarantined").is_some_and(|(base, n)| !base.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Rename `dir/rel` to a free `<name>.quarantined` (a number after it when that
+/// is taken); `None` when it could not be renamed.
+fn set_aside(dir: &Path, rel: &Path) -> Option<PathBuf> {
+    let from = dir.join(rel);
+    let name = rel.file_name()?.to_string_lossy().to_string();
+    for n in 0..100 {
+        let to = from.with_file_name(if n == 0 { format!("{name}.quarantined") } else { format!("{name}.quarantined{n}") });
+        if std::fs::symlink_metadata(&to).is_err() {
+            return std::fs::rename(&from, &to).ok().map(|()| rel.to_path_buf());
+        }
+    }
+    None
+}
+
 /// A git folder in any spelling (`.GIT` on macOS is the same one). Its
 /// `config` and `hooks/` run code in the owner's next git command (#38).
 pub fn is_git_dir(component: &str) -> bool {
@@ -804,5 +920,103 @@ mod denial_tests {
         std::fs::write(d.path().join("config"), "[include]\n Path = /a.cfg\n\tPATH=/b.cfg\n pathx = /no\n").expect("w");
         let got: Vec<String> = includes(&d.path().join("config"), 0).into_iter().map(|(v, _)| v).collect();
         assert_eq!(got, ["/a.cfg", "/b.cfg"], "CONF-F08: git keys are case-insensitive");
+    }
+}
+
+#[cfg(test)]
+mod quarantine_tests {
+    use super::*;
+    use std::fs;
+
+    const T: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn put(root: &Path, rel: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        fs::write(p, "x").expect("write");
+    }
+
+    /// #40 Y5-F04: planted AI-tool config in a finished workspace is set aside, at any depth and spelling.
+    #[test]
+    fn planted_tool_config_in_a_settled_workspace_is_set_aside_and_hangars_own_stays() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let ws = t.path().join("ws");
+        for f in [
+            ".Agents/hooks.json",
+            "sub/.codex/x",
+            "a/b/.agentſ/y",
+            ".MCP.JSON",
+            ".claude/settings.json",
+            ".claude/skills/verify/SKILL.md",
+            ".claude/.cc-writes",
+            "previous/.claude/skills/verify/SKILL.md",
+            "previous/.claude/hooks/x.sh",
+            "notes.md",
+            "src/main.rs",
+            ".git/.agents/z",
+        ] {
+            put(&ws, f);
+        }
+        let outside = t.path().join("outside");
+        fs::create_dir_all(&outside).expect("mkdir");
+        std::os::unix::fs::symlink(&outside, ws.join("_agents")).expect("symlink");
+        let q = quarantine_tool_config(&ws, None, 1_000, T);
+        assert!(q.complete && q.failed.is_empty(), "{q:?}");
+        let mut moved = q.moved;
+        moved.sort();
+        let want: Vec<PathBuf> =
+            [".Agents", ".MCP.JSON", ".claude/settings.json", "_agents", "a/b/.agentſ", "previous/.claude/hooks", "sub/.codex"]
+                .iter()
+                .map(PathBuf::from)
+                .collect();
+        assert_eq!(moved, want);
+        for gone in [".Agents", ".MCP.JSON", ".claude/settings.json", "_agents", "a/b/.agentſ", "sub/.codex", "previous/.claude/hooks"] {
+            assert!(!ws.join(gone).exists() && ws.join(gone).symlink_metadata().is_err(), "{gone} is still there");
+        }
+        // Renamed, never deleted: the evidence stays, and the link was not followed.
+        assert!(ws.join(".Agents.quarantined/hooks.json").is_file() && ws.join("sub/.codex.quarantined/x").is_file());
+        assert!(ws.join("_agents.quarantined").is_symlink() && outside.exists());
+        // Hangar's own `.claude/skills`, the tool's record, ordinary files and `.git` are left alone.
+        for kept in [
+            ".claude/skills/verify/SKILL.md",
+            ".claude/.cc-writes",
+            "previous/.claude/skills/verify/SKILL.md",
+            "notes.md",
+            "src/main.rs",
+            ".git/.agents/z",
+        ] {
+            assert!(ws.join(kept).exists(), "{kept}");
+        }
+        // Nothing left to set aside; a taken name gets a number.
+        let done = |moved: Vec<PathBuf>| Quarantine { moved, failed: vec![], complete: true };
+        assert!(quarantine_tool_config(&ws, None, 1_000, T).is_quiet());
+        put(&ws, ".agents/again");
+        assert_eq!(quarantine_tool_config(&ws, None, 1_000, T), done(vec![PathBuf::from(".agents")]));
+        put(&ws, ".agents/again");
+        put(&ws, ".agents.quarantined1/x");
+        assert_eq!(quarantine_tool_config(&ws, None, 1_000, T), done(vec![PathBuf::from(".agents")]));
+        assert!(ws.join(".agents.quarantined2/again").is_file());
+        // A missing folder is nothing to do; too many entries or no time left says it could not finish.
+        assert!(quarantine_tool_config(&t.path().join("nope"), None, 10, T).is_quiet());
+        assert!(!quarantine_tool_config(&ws, None, 2, T).complete);
+        assert!(!quarantine_tool_config(&ws, None, 1_000, std::time::Duration::ZERO).complete);
+        // With the list of skills Hangar copied, only those stay; another is the run's (#40 Y5-F04 review).
+        put(&ws, ".claude/skills/planted/SKILL.md");
+        let q = quarantine_tool_config(&ws, Some(&["verify".to_string()]), 1_000, T);
+        assert_eq!(q.moved, [PathBuf::from(".claude/skills/planted")], "{q:?}");
+        assert!(ws.join(".claude/skills/verify/SKILL.md").exists() && ws.join(".claude/skills/planted.quarantined/SKILL.md").exists());
+        // A name that only contains the word is no set-aside entry (#40 Y5-F04 review).
+        assert!(is_quarantined("hooks.quarantined") && is_quarantined("x.quarantined12"));
+        assert!(!is_quarantined("evil.quarantined-skill") && !is_quarantined(".quarantined"));
+        // An entry that cannot be renamed is reported, never dropped.
+        use std::os::unix::fs::PermissionsExt as _;
+        put(&ws, "locked/.agents/hooks.json");
+        fs::set_permissions(ws.join("locked"), fs::Permissions::from_mode(0o555)).expect("chmod");
+        let q = quarantine_tool_config(&ws, None, 1_000, T);
+        fs::set_permissions(ws.join("locked"), fs::Permissions::from_mode(0o755)).expect("chmod");
+        if fs::metadata(ws.join("locked/.agents")).is_ok() && q.moved.is_empty() {
+            assert_eq!(q.failed, [PathBuf::from("locked/.agents")], "{q:?}");
+            assert!(!q.is_quiet());
+        }
     }
 }

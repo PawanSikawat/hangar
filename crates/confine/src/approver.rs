@@ -433,7 +433,10 @@ pub fn decide(e: &Expect, already: usize, tool_name: &str, input: &Value) -> Dec
     for (k, v) in fields {
         let key = field_key(k);
         let approved_text = Some(k.as_str()) == html_field || v.as_str().is_some_and(|s| norm(s) == want);
-        if role(k).is_some() || key == "subject" || SENDER_FIELDS.contains(&key.as_str()) || approved_text {
+        // An id field of a pinned reply was just proved equal to the pinned id
+        // (an RFC `<id@host>` would read as an address).
+        let proved_id = e.ids.is_some() && id_kind(k).is_some();
+        if role(k).is_some() || key == "subject" || SENDER_FIELDS.contains(&key.as_str()) || approved_text || proved_id {
             continue;
         }
         nested_addresses(k, v, &mut elsewhere);
@@ -740,6 +743,38 @@ mod tests {
                 Decision::Allow => panic!("allowed {bad}"),
             }
         }
+    }
+
+    #[test]
+    fn an_rfc_message_id_that_is_the_pinned_one_is_not_read_as_an_address() {
+        let rfc = "<CAabc123@mail.gmail.com>";
+        let e = Expect {
+            tool: "mcp__g__send".into(),
+            body: "hi".into(),
+            find: vec![],
+            html: None,
+            recipients: vec!["dev@example.org".into()],
+            subject: None,
+            require_recipients: true,
+            ids: Some(PinnedIds { message_id: rfc.into(), thread_id: None }),
+            cc: vec![],
+            destination: None,
+            plan: vec![],
+        };
+        let call = |extra: Value| {
+            let mut c = json!({ "body": "hi", "to": ["dev@example.org"], "inReplyTo": rfc });
+            c.as_object_mut().expect("object").extend(extra.as_object().cloned().unwrap_or_default());
+            decide(&e, 0, "mcp__g__send", &c)
+        };
+        assert_eq!(call(json!({})), Decision::Allow);
+        assert_eq!(call(json!({ "references": rfc })), Decision::Allow);
+        // Still exact: another id, and an address in a field that is no id.
+        assert!(matches!(call(json!({ "references": "<other@mail.gmail.com>" })), Decision::Deny(_)));
+        assert!(matches!(call(json!({ "note": "cc x@example.org" })), Decision::Deny(_)));
+        // Without a pinned reply nothing vouches for an id field: it is scanned.
+        let none = Expect { ids: None, ..e };
+        let c = json!({ "body": "hi", "to": ["dev@example.org"], "inReplyTo": rfc });
+        assert!(matches!(decide(&none, 0, "mcp__g__send", &c), Decision::Deny(_)));
     }
 
     #[test]
