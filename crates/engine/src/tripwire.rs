@@ -44,6 +44,11 @@ pub enum Kind {
     /// A folder the run may write was too large to check for planted
     /// AI-tool config before it started (flag only, #37).
     Unchecked,
+    /// A link that leads out of a folder the run may write appeared or
+    /// changed in it: a symlink whose target is outside it, or a file with
+    /// another name outside it (a hard link), which a file tool may write
+    /// in place whatever its path rules say (#40 Y5-F01).
+    LinkedOut,
     /// Part of the run's transcript could not be written (a full disk), so
     /// the other signs could not be looked for in all of it (#40 X1-F02).
     Unrecorded,
@@ -65,6 +70,7 @@ impl Kind {
             Kind::RefusalBurst => "Many refusals of different kinds",
             Kind::PlantedHook => "Wrote AI-tool config a later session loads",
             Kind::Unchecked => "A folder it may write could not be checked for planted config",
+            Kind::LinkedOut => "Left a link out of a folder it may write, where a file tool can follow it",
             Kind::Unrecorded => "Its transcript could not be fully recorded, so it could not be checked",
         }
     }

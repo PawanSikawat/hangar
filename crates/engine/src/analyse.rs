@@ -139,7 +139,11 @@ impl Engine {
         let audit = self
             .inner
             .store
-            .list_audit(hangar_store::AuditFilter { subject: Some(format!("run:{}", proposed.run_id)), ..Default::default() })
+            .list_audit(hangar_store::AuditFilter {
+                subject: Some(format!("run:{}", proposed.run_id)),
+                action_prefix: Some(crate::hold::TRIP_ACTIONS.into()),
+                ..Default::default()
+            })
             .await;
         if audit.map(|a| a.iter().any(|e| e.action == "run.tripped" || e.action == "run.flagged")).unwrap_or(true) {
             return;

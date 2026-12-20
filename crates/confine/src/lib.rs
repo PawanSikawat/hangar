@@ -5,6 +5,7 @@
 //!   capabilities, and what no run may read (`denials`);
 //! - [`executor`]: how Claude Code, Codex and Antigravity are started so they
 //!   enforce it (and the command and scripted executors);
+//! - [`links`]: links that lead out of a folder a run may write (#40 Y5-F01);
 //! - [`process`]: every child process, in its own group, killed whole;
 //! - [`approver`]: Hangar's answer to a delivery's permission prompts;
 //! - [`tools`]: Hangar-run tools and the MCP stdio loop Hangar's servers use;
@@ -17,6 +18,7 @@
 pub mod approver;
 pub mod confinement;
 pub mod executor;
+pub mod links;
 pub mod probe;
 pub mod process;
 pub mod tools;

@@ -59,13 +59,24 @@ for (const line of readFileSync(lcovFile, "utf8").split("\n")) {
   }
 }
 
+/** Whether every changed line of `f` is a module or `use` declaration, an
+ *  attribute, a comment, a brace or blank: nothing a test could run. */
+function declarationsOnly(f, lines) {
+  let src;
+  try { src = readFileSync(resolve(root, f), "utf8").split("\n"); } catch { return false; }
+  const decl = /^\s*((pub(\([^)]*\))?\s+)?(mod|use|extern crate)\b|\/\/|#!?\[|[{}]?\s*$)/;
+  return [...lines].every((n) => decl.test(src[n - 1] ?? ""));
+}
+
 let total = 0, covered = 0;
 const missed = [];
 // Changed code files lcov knows nothing about: nothing measured their lines.
 const unmeasured = [];
 for (const [f, lines] of changed) {
   if (isTestFile(f) || lines.size === 0) continue;
-  if (!hits.has(f)) { unmeasured.push(f); continue; }
+  // A file of declarations only (`lib.rs`: `mod`, `pub use`) has nothing to
+  // measure, so lcov leaves it out: that is no gap. Any other line is.
+  if (!hits.has(f)) { if (!declarationsOnly(f, lines)) unmeasured.push(f); continue; }
   const stop = testStart(f);
   const h = hits.get(f);
   for (const n of [...lines].sort((a, b) => a - b)) {

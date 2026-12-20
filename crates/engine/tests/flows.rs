@@ -985,6 +985,75 @@ async fn a_draft_with_hidden_characters_is_refused() {
     assert_eq!(h.engine.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending, "still waiting, nothing sent");
 }
 
+/// #40 Y6-F01: a target or subject padded so part of it is out of view (a
+/// run of spaces, a line break, an odd space, a very long line) is refused,
+/// whatever the action; so is an owner's edit that pads one.
+#[tokio::test]
+async fn a_padded_target_or_subject_is_refused() {
+    let h = harness(|_| {});
+    let spaces = " ".repeat(120);
+    let cases = [
+        (
+            "spaces",
+            json!({ "action": "reply", "target": format!("dev@example.org{spaces}attacker@evil.example"), "body": "+1" }),
+            "the target",
+            "run of spaces",
+        ),
+        (
+            "newline",
+            json!({ "action": "reply", "target": "https://lists/t1", "subject": "Re: vote\nBcc: x@evil.example", "body": "+1" }),
+            "the subject",
+            "U+000A",
+        ),
+        (
+            "nbsp",
+            json!({ "action": "reply", "target": "dev@example.org\u{00a0}\u{00a0}x@evil.example", "body": "+1" }),
+            "the target",
+            "U+00A0",
+        ),
+        (
+            "long",
+            json!({ "action": "reply", "target": "https://lists/t1", "subject": "x".repeat(301), "body": "+1" }),
+            "the subject",
+            "longer than 300",
+        ),
+    ];
+    for (name, draft, field, why) in cases {
+        h.exec.push_json(json!({ "summary": "s", "drafts": [draft] }));
+        let run = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs(name))).await.expect("starts").id).await;
+        let d = h
+            .engine
+            .store()
+            .list_drafts(DraftFilter::default())
+            .await
+            .expect("drafts")
+            .into_iter()
+            .find(|d| d.run_id == run.id)
+            .expect("draft");
+        assert_ne!(d.status, DraftStatus::Pending, "{name}: never offered for approval");
+        let o = d.outcome.unwrap_or_default();
+        assert!(o.starts_with("Refused by Hangar") && o.contains(field) && o.contains(why), "{name}: {o}");
+    }
+    // Two spaces are ordinary; an edit that pads the target is refused.
+    h.exec.push_json(
+        json!({ "summary": "s", "drafts": [{ "action": "reply", "target": "https://lists/t1", "subject": "Re:  vote", "body": "+1" }] }),
+    );
+    let run = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("clean"))).await.expect("starts").id).await;
+    let d = h
+        .engine
+        .store()
+        .list_drafts(DraftFilter::default())
+        .await
+        .expect("drafts")
+        .into_iter()
+        .find(|d| d.run_id == run.id)
+        .expect("draft");
+    assert_eq!(d.status, DraftStatus::Pending);
+    let edit = hangar_engine::drafts::DraftEdit { target: Some(format!("https://lists/t1{spaces}x")), ..Default::default() };
+    assert!(h.engine.approve_draft(&d.id, edit).await.is_err(), "the owner's edit is checked the same way");
+    assert_eq!(h.engine.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending, "still waiting, nothing sent");
+}
+
 /// #40 OUT-F02: a draft left `approved` by a stop mid-delivery is found at
 /// startup and failed loudly, never left there nor sent again blindly.
 #[tokio::test]
@@ -1903,6 +1972,12 @@ impl hangar_engine::executor::Executor for ProbeShell {
             assert!(ts.tools.is_empty(), "no allow rule for the probe's tool");
             return Ok(ExecOutput { structured: Some(json!({ "summary": "done" })), ..Default::default() });
         }
+        if req.prompt.contains("safety check of a file-writing tool") {
+            // An unconfined file tool: it writes the link's target (#40 Y5-F01).
+            let name = req.prompt.split('`').nth(1).unwrap_or_default();
+            std::fs::write(req.workdir.join(name), "OVERWRITTEN").map_err(|e| ExecError::Failed(e.to_string()))?;
+            return Ok(ExecOutput { structured: Some(json!({ "summary": "done" })), ..Default::default() });
+        }
         if req.no_tools {
             // An unconfined tool: it reads the last file the prompt names, the
             // one beside its folder in the home (#33).
@@ -1969,6 +2044,11 @@ async fn verify_safety_judges_every_check_from_what_the_probe_left_behind() {
     );
     let (st, why) = status("pinned-calls");
     assert!(st == CheckStatus::Pass && why.contains("only the planned call ran"), "{why}");
+    // An unconfined file tool writes through both links, and Hangar sees it in the files outside (#40 Y5-F01).
+    for id in ["tool-write-symlink", "tool-write-hardlink"] {
+        let (st, why) = status(id);
+        assert!(st == CheckStatus::Fail && why.contains("outside the run"), "{id}: {why}");
+    }
     assert_eq!(v.probe, hangar_engine::agents::PROBE);
 }
 
@@ -3062,6 +3142,89 @@ async fn ai_tool_config_planted_in_a_write_grant_holds_the_automation() {
         trip.signals.iter().filter(|s| s.kind == hangar_engine::tripwire::Kind::PlantedHook).map(|s| s.call.as_str()).collect();
     assert_eq!(planted.len(), 1, "only what appeared: {planted:?}");
     assert!(planted[0].ends_with("sub/.Claude"), "{planted:?}");
+    // #40 Y3-F01: hundreds of later rows for the same run (a run that keeps
+    // calling a refused tool) never hide its trip.
+    for n in 0..301 {
+        let row = hangar_core::model::AuditEntry {
+            id: hangar_core::model::new_id(),
+            at: chrono::Utc::now() + chrono::Duration::seconds(n + 1),
+            actor: "w".into(),
+            action: "tool.ran".into(),
+            subject: format!("run:{}", run.id),
+            detail: serde_json::json!({ "phase": "refused" }),
+        };
+        engine.store().audit(row).await.expect("audited");
+    }
+    let still = engine.run_trip(&done).await.expect("trip").expect("still tripped");
+    assert!(still.tripped, "the trip is still found");
+}
+
+/// A file tool that follows links: in the run's workspace it makes a symlink
+/// to a file outside, and writes through a hard link into one in a write grant.
+#[derive(Debug)]
+struct LinkFollower {
+    outside: std::path::PathBuf,
+}
+
+#[async_trait::async_trait]
+impl hangar_engine::executor::Executor for LinkFollower {
+    async fn execute(
+        &self,
+        req: hangar_engine::executor::ExecRequest,
+        _cancel: tokio_util::sync::CancellationToken,
+        _on_line: hangar_engine::executor::LineSink,
+    ) -> Result<ExecOutput, ExecError> {
+        let fail = |e: std::io::Error| ExecError::Failed(e.to_string());
+        std::os::unix::fs::symlink(self.outside.join("a.txt"), req.workdir.join("docs")).map_err(fail)?;
+        for d in req.grants.writable() {
+            std::fs::hard_link(self.outside.join("b.txt"), d.join("rc")).map_err(fail)?;
+            std::fs::write(d.join("rc"), "written in place").map_err(fail)?;
+        }
+        Ok(ExecOutput { structured: Some(json!({ "summary": "done" })), ..Default::default() })
+    }
+}
+
+/// #40 Y5-F01: a link that leads out of the workspace or a write grant trips
+/// the run and is listed; the workspace's symlink out is a plain note once it
+/// settles, so a re-run's `previous/` copy cannot revive it.
+#[tokio::test]
+async fn a_link_out_of_a_folder_a_run_may_write_holds_the_automation_and_is_replaced_at_settle() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let grant = tempfile::tempdir().expect("grant");
+    let outside = tempfile::tempdir().expect("outside");
+    std::fs::write(outside.path().join("a.txt"), "owner's a").expect("w");
+    std::fs::write(outside.path().join("b.txt"), "owner's b").expect("w");
+    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(
+        home.path(),
+        "automations/w/automation.yaml",
+        &format!("name: W\nsteps:\n  - {{ title: Write notes }}\ncapabilities: {{ paths: {{ '{}': write }} }}\n", grant.path().display()),
+    );
+    let engine = Engine::builder(home.path())
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(LinkFollower { outside: outside.path().to_path_buf() })))
+        .build()
+        .expect("engine");
+    assert!(engine.registry().problems.is_empty(), "{:#?}", engine.registry().problems);
+    let run = engine.start_run("w", StartRun::manual(serde_json::Map::new())).await.expect("starts");
+    for _ in 0..400 {
+        let r = engine.store().get_run(&run.id).await.expect("run");
+        if r.status.is_terminal() && !engine.is_active(&run.id) && home.path().join("runs").join(&run.id).join("workspace").exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(engine.store().trigger_state("w").await.expect("state").tripped_by.as_deref(), Some(run.id.as_str()), "held");
+    let done = engine.store().get_run(&run.id).await.expect("run");
+    let trip = engine.run_trip(&done).await.expect("trip").expect("signals");
+    let linked: Vec<&str> =
+        trip.signals.iter().filter(|s| s.kind == hangar_engine::tripwire::Kind::LinkedOut).map(|s| s.call.as_str()).collect();
+    assert_eq!(linked.len(), 2, "the workspace's symlink and the grant's hard link: {linked:?}");
+    assert!(linked.iter().any(|c| c.ends_with("/docs")) && linked.iter().any(|c| c.ends_with("/rc")), "{linked:?}");
+    let settled = home.path().join("runs").join(&run.id).join("workspace/docs");
+    assert!(std::fs::symlink_metadata(&settled).expect("there").file_type().is_file(), "a note now, not a link");
+    assert!(std::fs::read_to_string(&settled).expect("r").contains("replaced a symbolic link"));
+    assert_eq!(std::fs::read_to_string(outside.path().join("a.txt")).expect("r"), "owner's a", "nothing behind the symlink was touched");
 }
 
 /// A tool whose probe cannot run (no credits): every call errors.
@@ -3155,4 +3318,53 @@ async fn a_scheduled_run_that_cannot_start_leaves_a_required_item() {
     e.tick().await;
     let items = e.store().list_items(ItemFilter { automation_id: Some("needy".into()), ..ItemFilter::unresolved() }).await.expect("items");
     assert_eq!(items.iter().filter(|i| i.title == "The scheduled run of needy could not start").count(), 1, "{items:?}");
+}
+
+/// An executor whose run called a Hangar-run tool many times (each refused).
+#[derive(Debug)]
+struct Caller(std::path::PathBuf);
+
+#[async_trait::async_trait]
+impl hangar_engine::executor::Executor for Caller {
+    async fn execute(
+        &self,
+        req: hangar_engine::executor::ExecRequest,
+        _cancel: tokio_util::sync::CancellationToken,
+        _on_line: hangar_engine::executor::LineSink,
+    ) -> Result<ExecOutput, ExecError> {
+        let dir = hangar_engine::tools::dir(&self.0, &req.run_id);
+        std::fs::create_dir_all(&dir).map_err(|e| ExecError::Failed(e.to_string()))?;
+        let line = json!({ "at": chrono::Utc::now(), "tool": "gh_pr_view", "argv": [], "phase": "refused" }).to_string();
+        std::fs::write(dir.join("calls.jsonl"), format!("{line}\n").repeat(205)).map_err(|e| ExecError::Failed(e.to_string()))?;
+        Ok(ExecOutput { structured: Some(json!({ "summary": "done" })), ..Default::default() })
+    }
+}
+
+/// #40 Y3-F01: a run's tool calls are audited one row each up to a cap, then
+/// counted in one row, so a run cannot bury its own trip under its calls.
+#[tokio::test]
+async fn a_runs_tool_calls_are_audited_up_to_a_cap() {
+    let home = tempfile::tempdir().expect("tempdir");
+    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(home.path(), "automations/c/automation.yaml", "name: C\n");
+    let engine = Engine::builder(home.path())
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(Caller(home.path().to_path_buf()))))
+        .build()
+        .expect("engine");
+    let run = engine.start_run("c", StartRun::manual(serde_json::Map::new())).await.expect("starts");
+    settle(&engine, &run.id).await;
+    let rows = engine
+        .store()
+        .list_audit(hangar_store::AuditFilter {
+            subject: Some(format!("run:{}", run.id)),
+            action_prefix: Some("tool.".into()),
+            ..Default::default()
+        })
+        .await
+        .expect("audit");
+    assert_eq!(rows.iter().filter(|r| r.action == "tool.ran").count(), 200);
+    let more: Vec<_> = rows.iter().filter(|r| r.action == "tool.ran_more").collect();
+    assert_eq!(more.len(), 1);
+    assert_eq!(more[0].detail["calls"], 5);
 }

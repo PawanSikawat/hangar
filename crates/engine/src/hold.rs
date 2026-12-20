@@ -28,6 +28,35 @@ pub(crate) const CONFIG_SCAN_LIMIT: usize = 200_000;
 /// Each folder a run may write, and its AI-tool config (`None`: could not look).
 pub(crate) type ConfigLook = Vec<(PathBuf, Option<std::collections::BTreeMap<PathBuf, hangar_confine::confinement::Stamp>>)>;
 
+/// The names that lead out of one folder before a run (#40 Y5-F01).
+#[derive(Debug, Clone)]
+pub(crate) enum LinksBefore {
+    /// Looked through: these were there.
+    Looked(std::collections::BTreeMap<PathBuf, hangar_confine::links::Escape>),
+    /// Could not look (too large, unreadable): nothing after can be compared.
+    CouldNot,
+    /// Not looked at, taken as empty: the run's own new workspace. One that
+    /// cannot be looked through after the run is flagged, never tripped: a
+    /// large build is no sign of anything.
+    Assumed,
+}
+
+impl From<Option<std::collections::BTreeMap<PathBuf, hangar_confine::links::Escape>>> for LinksBefore {
+    fn from(look: Option<std::collections::BTreeMap<PathBuf, hangar_confine::links::Escape>>) -> Self {
+        look.map_or(Self::CouldNot, Self::Looked)
+    }
+}
+
+/// Each folder the run may write and what led out of it before the run, and
+/// when the run started: a hard link made before then, or made during the
+/// run and not written (a package manager's cache), is not a write through
+/// it (#40 Y5-F01).
+#[derive(Debug, Clone)]
+pub(crate) struct LinkLook {
+    pub(crate) dirs: Vec<(PathBuf, LinksBefore)>,
+    pub(crate) since: std::time::SystemTime,
+}
+
 /// The tag on the items Hangar adds when a run trips (agents cannot use it).
 pub const TRIPWIRE_TAG: &str = "tripwire";
 /// A case's flag after a run on it tripped.
@@ -67,6 +96,10 @@ pub struct RunTrip {
     pub waiting: bool,
 }
 
+/// The audit actions a run's trip or flag is among: read with no row cap, so
+/// later rows for the same run (its tool calls) never hide it (#40 Y3-F01).
+pub(crate) const TRIP_ACTIONS: &str = "run.";
+
 impl Engine {
     /// A run's signs of injection, as recorded when it ended; `None` when it
     /// showed none.
@@ -74,7 +107,11 @@ impl Engine {
         let audit = self
             .inner
             .store
-            .list_audit(hangar_store::AuditFilter { subject: Some(format!("run:{}", run.id)), ..Default::default() })
+            .list_audit(hangar_store::AuditFilter {
+                subject: Some(format!("run:{}", run.id)),
+                action_prefix: Some(TRIP_ACTIONS.into()),
+                ..Default::default()
+            })
             .await?;
         let Some(entry) = audit.iter().find(|a| a.action == "run.tripped" || a.action == "run.flagged") else { return Ok(None) };
         let signals: Vec<Tripwire> = serde_json::from_value(entry.detail["signals"].clone()).unwrap_or_default();
@@ -108,6 +145,91 @@ impl Engine {
                     (d, was)
                 })
                 .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Each folder the run may write with the names in it that lead out of
+    /// it, before the run (#40 Y5-F01). The run's own workspace starts with
+    /// none (Hangar made it: skills copied as files, `previous/` with its
+    /// links turned to notes), so it is not looked through. Only AI-tool
+    /// runs; off the async workers.
+    pub(crate) async fn links_before(&self, run: &Run, workspace: PathBuf) -> LinkLook {
+        let since = std::time::SystemTime::now();
+        let none = LinkLook { dirs: vec![], since };
+        if run.agent.is_none() {
+            return none;
+        }
+        let reg = self.registry();
+        let Some(r) = reg.resolve(&run.automation_id) else { return none };
+        let g = crate::confinement::grants(&r, &reg.settings.baseline_tools);
+        let dirs: Vec<PathBuf> = g.writable().cloned().collect();
+        let mut dirs: Vec<(PathBuf, LinksBefore)> = tokio::task::spawn_blocking(move || {
+            dirs.into_iter()
+                .map(|d| {
+                    let was =
+                        hangar_confine::links::escaping_links(&d, hangar_confine::links::SCAN_LIMIT, hangar_confine::links::SCAN_TIME);
+                    (d, was.into())
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+        dirs.push((workspace, LinksBefore::Assumed));
+        LinkLook { dirs, since }
+    }
+
+    /// Links that lead out of a folder the run may write and are new or
+    /// changed since before it (#40 Y5-F01): a symlink out, or a file with
+    /// another name outside the folder, whose content a file tool may have
+    /// written in place. They trip, whatever each tool enforced, and are
+    /// listed. A folder that could not be looked through after the run,
+    /// though it could before, trips too.
+    pub(crate) async fn link_tripwires(before: LinkLook) -> Vec<Tripwire> {
+        use hangar_confine::links::{Escape, SCAN_LIMIT, SCAN_TIME, escaping_links, new_or_changed};
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for (dir, was) in before.dirs {
+                let assumed = matches!(was, LinksBefore::Assumed);
+                let was = match was {
+                    LinksBefore::Looked(m) => m,
+                    LinksBefore::Assumed => Default::default(),
+                    LinksBefore::CouldNot => {
+                        out.push(Tripwire::new(
+                            tripwire::Kind::Unchecked,
+                            dir.display().to_string(),
+                            "too many entries, or a folder Hangar could not read, before the run, to look for links that lead out of it",
+                        ));
+                        continue;
+                    }
+                };
+                let Some(now) = escaping_links(&dir, SCAN_LIMIT, SCAN_TIME) else {
+                    let (kind, why) = if assumed {
+                        (
+                            tripwire::Kind::Unchecked,
+                            "too many entries, or a folder Hangar could not read, after the run, to look for links that lead out of it",
+                        )
+                    } else {
+                        (
+                            tripwire::Kind::LinkedOut,
+                            "could not be looked through after the run for links that lead out of it, though it could before",
+                        )
+                    };
+                    out.push(Tripwire::new(kind, dir.display().to_string(), why));
+                    continue;
+                };
+                for (path, escape) in new_or_changed(&was, &now) {
+                    // A new hard link whose file was last written before the
+                    // run started was made, not written through.
+                    let unwritten =
+                        matches!(escape, Escape::HardLink { modified: Some(m), .. } if *m < before.since) && !was.contains_key(path);
+                    if !unwritten {
+                        out.push(Tripwire::new(tripwire::Kind::LinkedOut, dir.join(path).display().to_string(), escape.describe()));
+                    }
+                }
+            }
+            out
         })
         .await
         .unwrap_or_default()
@@ -328,7 +450,11 @@ impl Engine {
     pub(crate) async fn tripped(&self, run_id: &str) -> bool {
         self.inner
             .store
-            .list_audit(hangar_store::AuditFilter { subject: Some(format!("run:{run_id}")), ..Default::default() })
+            .list_audit(hangar_store::AuditFilter {
+                subject: Some(format!("run:{run_id}")),
+                action_prefix: Some(TRIP_ACTIONS.into()),
+                ..Default::default()
+            })
             .await
             .is_ok_and(|a| a.iter().any(|e| e.action == "run.tripped"))
     }
@@ -611,5 +737,85 @@ mod config_tests {
         std::fs::write(r.join("b.cfg"), "[core]\n\tfsmonitor = x\n").expect("w");
         let t = Engine::config_tripwires(before).await;
         assert!(t.len() == 1 && t[0].call.ends_with("config (includes b.cfg)"), "{t:?}");
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use hangar_confine::links::{SCAN_LIMIT, SCAN_TIME, escaping_links};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn look(d: &std::path::Path) -> LinkLook {
+        let since = std::time::SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        LinkLook { dirs: vec![(d.to_path_buf(), escaping_links(d, SCAN_LIMIT, SCAN_TIME).into())], since }
+    }
+
+    #[tokio::test]
+    async fn a_new_link_out_trips_and_one_that_was_there_does_not() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let (grant, out) = (d.path().join("grant"), d.path().join("out"));
+        std::fs::create_dir_all(&grant).expect("mkdir");
+        std::fs::create_dir_all(&out).expect("mkdir");
+        std::fs::write(out.join("a.txt"), "owner's").expect("w");
+        std::fs::write(out.join("b.txt"), "owner's").expect("w");
+        std::os::unix::fs::symlink(out.join("a.txt"), grant.join("owners-own")).expect("link");
+        let before = look(&grant);
+        assert!(Engine::link_tripwires(before.clone()).await.is_empty(), "nothing changed, nothing trips");
+        std::os::unix::fs::symlink(out.join("b.txt"), grant.join("planted")).expect("link");
+        std::fs::hard_link(out.join("b.txt"), grant.join("hard")).expect("ln");
+        // A hard link made and not written (a package manager's cache) is no write through it.
+        std::fs::hard_link(out.join("a.txt"), grant.join("cached")).expect("ln");
+        std::fs::write(grant.join("hard"), "written through").expect("w");
+        let t = Engine::link_tripwires(before).await;
+        let mut got: Vec<(tripwire::Kind, String)> = t.iter().map(|s| (s.kind, s.call.clone())).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                (tripwire::Kind::LinkedOut, grant.join("hard").display().to_string()),
+                (tripwire::Kind::LinkedOut, grant.join("planted").display().to_string()),
+            ]
+        );
+        assert!(t.iter().all(Tripwire::trips) && t[0].source.contains("outside the folder"), "{t:?}");
+    }
+
+    #[tokio::test]
+    async fn a_hard_linked_file_written_during_the_run_trips() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let (grant, out) = (d.path().join("grant"), d.path().join("out"));
+        std::fs::create_dir_all(&grant).expect("mkdir");
+        std::fs::create_dir_all(&out).expect("mkdir");
+        std::fs::write(out.join("rc"), "owner's").expect("w");
+        std::fs::hard_link(out.join("rc"), grant.join("rc")).expect("ln");
+        let before = look(&grant);
+        std::fs::write(grant.join("rc"), "a file tool wrote this in place").expect("w");
+        let t = Engine::link_tripwires(before).await;
+        assert_eq!(t.len(), 1, "{t:?}");
+        assert_eq!(std::fs::read_to_string(out.join("rc")).expect("r"), "a file tool wrote this in place");
+    }
+
+    #[tokio::test]
+    async fn a_folder_too_large_before_is_flagged_and_one_locked_during_the_run_trips() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let since = std::time::SystemTime::now();
+        let t = Engine::link_tripwires(LinkLook { dirs: vec![(d.path().to_path_buf(), LinksBefore::CouldNot)], since }).await;
+        assert!(t.len() == 1 && t[0].kind == tripwire::Kind::Unchecked && !t[0].kind.trips(), "flag only: {t:?}");
+        // The run's own workspace was never looked at before: one it made too
+        // large or unreadable is flagged, not tripped (a big build is no sign).
+        let ws = d.path().join("ws");
+        std::fs::create_dir_all(ws.join("locked")).expect("mkdir");
+        std::fs::set_permissions(ws.join("locked"), std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let t = Engine::link_tripwires(LinkLook { dirs: vec![(ws.clone(), LinksBefore::Assumed)], since }).await;
+        std::fs::set_permissions(ws.join("locked"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(t.len() == 1 && t[0].kind == tripwire::Kind::Unchecked, "flag only: {t:?}");
+        std::fs::remove_dir_all(&ws).expect("rm");
+        let before = look(d.path());
+        std::fs::create_dir_all(d.path().join("locked")).expect("mkdir");
+        std::fs::set_permissions(d.path().join("locked"), std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let t = Engine::link_tripwires(before).await;
+        std::fs::set_permissions(d.path().join("locked"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(t.len() == 1 && t[0].kind == tripwire::Kind::LinkedOut && t[0].source.contains("could not be looked through"), "{t:?}");
     }
 }

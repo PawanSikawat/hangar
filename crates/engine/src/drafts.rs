@@ -71,20 +71,50 @@ pub(crate) fn hidden_text(d: &Draft) -> Vec<String> {
     if let Some(x) = &d.delivery {
         fields.extend(x.to.iter().chain(&x.cc).map(|a| ("a recipient", a.as_str())));
     }
-    fields
+    let mut out: Vec<String> = fields
         .into_iter()
         .filter_map(|(what, text)| {
             text.chars().find(|c| hidden(*c)).map(|c| format!("{what} has a hidden or reordering character (U+{:04X})", c as u32))
         })
-        .collect()
+        .collect();
+    // The target and subject are shown on one line: what padding pushes out
+    // of view would be approved unseen (#40 Y6-F01).
+    for (what, text) in [("the target", d.target.as_deref()), ("the subject", d.subject.as_deref())] {
+        if let Some(why) = text.and_then(padded) {
+            out.push(format!("{what} {why}"));
+        }
+    }
+    out
 }
+
+/// The longest target or subject a draft may have: both are one line.
+pub(crate) const MAX_LINE_FIELD: usize = 300;
+
+/// Why a one-line field could hide part of itself, if it could: too long, a
+/// line break or tab, a run of spaces, or a space that is not a plain one.
+fn padded(text: &str) -> Option<String> {
+    if text.chars().count() > MAX_LINE_FIELD {
+        return Some(format!("is longer than {MAX_LINE_FIELD} characters, so part of it would not be seen ({PADDED})"));
+    }
+    if let Some(c) = text.chars().find(|c| c.is_whitespace() && *c != ' ') {
+        return Some(format!("has a line break, tab or unusual space (U+{:04X}) ({PADDED})", c as u32));
+    }
+    text.contains("   ").then(|| format!("has a run of spaces that could push text out of view ({PADDED})"))
+}
+
+/// Marks a refusal of a padded one-line field as Hangar's own.
+const PADDED: &str = "padded";
 
 /// What to do about an outward action that failed.
 const FAILED_HOW: &str = "Carry it out by hand (the approved text is in the detail), or fix the action and retry.";
 
 /// The outcome recorded for a draft its contract refused.
 pub(crate) fn contract_outcome(broken: &[String]) -> String {
-    let by = if broken.iter().all(|b| b.contains("hidden or reordering character")) { "Hangar" } else { "the action's contract" };
+    let by = if broken.iter().all(|b| b.contains("hidden or reordering character") || b.ends_with(&format!("({PADDED})"))) {
+        "Hangar"
+    } else {
+        "the action's contract"
+    };
     format!("Refused by {by}: {}. Nothing was sent.", broken.join("; "))
 }
 

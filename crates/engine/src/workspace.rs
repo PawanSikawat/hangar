@@ -84,17 +84,29 @@ impl RunDir {
         Ok(())
     }
 
-    /// Move a finished run's folder from `live/` into its records.
+    /// Move a finished run's folder from `live/` into its records, and turn
+    /// any symlink in it that leads out of it into a plain note, so a re-run's
+    /// `previous/` copy cannot bring it back (#40 Y5-F01). Walks files, so
+    /// callers on async workers run it with `spawn_blocking`.
     pub fn settle(live: &Path, root: &Path) -> std::io::Result<()> {
         if !live.exists() {
             return Ok(());
+        }
+        // Judged where the run saw it, before the move: a link to the run's
+        // own file by its live path is inside, as the run-end scan found.
+        match hangar_confine::links::neutralize(live, hangar_confine::links::SCAN_LIMIT, hangar_confine::links::SCAN_TIME) {
+            Some(replaced) if !replaced.is_empty() => {
+                tracing::warn!("{} link(s) that led out of {} were replaced by notes", replaced.len(), live.display());
+            }
+            Some(_) => {}
+            None => tracing::warn!("{} is too large to look through for links that lead out of it; a copy skips them", live.display()),
         }
         std::fs::create_dir_all(root)?;
         let dest = root.join(WORKSPACE_DIR);
         if dest.exists() {
             std::fs::remove_dir_all(&dest)?;
         }
-        std::fs::rename(live, dest)
+        std::fs::rename(live, &dest)
     }
 }
 
@@ -116,10 +128,17 @@ pub(crate) enum Links {
 /// symlinks. Pipes, sockets and devices are skipped: opening one can block
 /// the copy for good (#40 X2-F06).
 pub(crate) fn copy_dir(src: &Path, dst: &Path, secrets: &[PathBuf], links: Links) -> std::io::Result<()> {
-    copy_tree(src, dst, &mut Vec::new(), secrets, links)
+    copy_tree(src, src, dst, &mut Vec::new(), secrets, links)
 }
 
-fn copy_tree(src: &Path, dst: &Path, open: &mut Vec<std::path::PathBuf>, secrets: &[PathBuf], links: Links) -> std::io::Result<()> {
+fn copy_tree(
+    root: &Path,
+    src: &Path,
+    dst: &Path,
+    open: &mut Vec<std::path::PathBuf>,
+    secrets: &[PathBuf],
+    links: Links,
+) -> std::io::Result<()> {
     let real = std::fs::canonicalize(src)?;
     if open.contains(&real) {
         return Ok(());
@@ -132,6 +151,11 @@ fn copy_tree(src: &Path, dst: &Path, open: &mut Vec<std::path::PathBuf>, secrets
         let kind = entry.file_type()?;
         if kind.is_symlink() {
             if links == Links::Keep {
+                // One that leads out of the copied tree becomes a note, never
+                // a link again (#40 Y5-F01).
+                if hangar_confine::links::copy_note(root, &entry.path(), &to)? {
+                    continue;
+                }
                 std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, &to)?;
                 continue;
             }
@@ -143,7 +167,7 @@ fn copy_tree(src: &Path, dst: &Path, open: &mut Vec<std::path::PathBuf>, secrets
         // What the entry is, through a followed link.
         let Ok(meta) = std::fs::metadata(entry.path()) else { continue };
         if meta.is_dir() {
-            copy_tree(&entry.path(), &to, open, secrets, links)?;
+            copy_tree(root, &entry.path(), &to, open, secrets, links)?;
         } else if meta.is_file() {
             std::fs::copy(entry.path(), to)?;
         }
@@ -243,10 +267,17 @@ mod tests {
         assert!(std::process::Command::new("mkfifo").arg(ws.join("pipe")).status().expect("mkfifo").success());
         copy_dir(&ws, &dst, &[], Links::Keep).expect("copies");
         assert_eq!(std::fs::read_to_string(dst.join("sub/notes.md")).expect("r"), "the run's");
+        // Links that lead out of the tree are notes, never live links again
+        // (#40 Y5-F01); nothing behind them was copied.
         for link in ["file-link", "dir-link"] {
             let m = std::fs::symlink_metadata(dst.join(link)).expect("there");
-            assert!(m.file_type().is_symlink(), "{link} stays a link: nothing behind it was copied");
+            assert!(m.file_type().is_file(), "{link} is a plain note, not a link");
+            assert!(std::fs::read_to_string(dst.join(link)).expect("r").contains("replaced a symbolic link"));
         }
+        std::os::unix::fs::symlink("sub", ws.join("inner-link")).expect("link");
+        let inner = d.path().join("inner-copy");
+        copy_dir(&ws, &inner, &[], Links::Keep).expect("copies");
+        assert!(std::fs::symlink_metadata(inner.join("inner-link")).expect("there").file_type().is_symlink(), "a link inside stays a link");
         assert!(!dst.join("pipe").exists(), "a pipe is skipped, not opened");
         // The owner's own skills still follow their links.
         let skills = d.path().join("skills-copy");

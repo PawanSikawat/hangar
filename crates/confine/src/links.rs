@@ -1,0 +1,336 @@
+//! Links that lead out of a folder a run may write (#40 Y5-F01).
+//!
+//! The AI tools' file-writing tools are confined by path patterns. A symlink
+//! is refused or resolved by the tools checked so far, but a hard link cannot
+//! be seen by any path check: Codex's `apply_patch` and Antigravity's
+//! `write_file` wrote through one in place, into a file outside the run and
+//! into a read-only grant (`.claude/rules/security.md`). So Hangar looks for
+//! such links itself, whatever each tool enforced: before and after a run in
+//! the workspace and every write grant ([`escaping_links`]), and when a
+//! workspace settles ([`neutralize`]), so a re-run's `previous/` copy cannot
+//! bring a link back.
+//!
+//! Nothing here follows a link while walking, opens a file, or runs without
+//! a bound: more than `limit` entries or longer than `budget` is "could not
+//! look" (`None`), never "clean".
+
+use std::collections::{BTreeMap, HashMap};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Entries looked through per folder.
+pub const SCAN_LIMIT: usize = 200_000;
+/// Time one folder's look may take.
+pub const SCAN_TIME: Duration = Duration::from_secs(30);
+
+/// What makes a name lead out of the folder it is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Escape {
+    /// A symlink whose target resolves outside the folder (what it points at).
+    Symlink { to: String },
+    /// A regular file with more names than the folder holds: another name is
+    /// outside it, and a write through this one changes that file. Which
+    /// file it is (device, inode), its size and modified time, so a write
+    /// shows as a change.
+    HardLink { id: (u64, u64), len: u64, modified: Option<SystemTime> },
+}
+
+impl Escape {
+    /// One line for the tripwire list.
+    pub fn describe(&self) -> String {
+        match self {
+            Escape::Symlink { to } => format!("a symlink to {to}, outside the folder it is in"),
+            Escape::HardLink { .. } => {
+                "a file with another name outside the folder it is in (a hard link): writing it writes that file".into()
+            }
+        }
+    }
+}
+
+/// `path` as the file system resolves it, for a path that may not exist yet:
+/// the longest existing part is resolved (every link in it followed, by the
+/// system), the rest kept as written. A `..` in the part that does not exist
+/// cannot be placed, so it resolves to `/`: never inside a folder.
+fn resolve(path: &Path) -> PathBuf {
+    let mut base = path;
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(base) {
+            // A `..` after a missing part cannot be placed (that part could
+            // become a link): never inside a folder.
+            if rest.iter().any(|c| *c == "..") {
+                return PathBuf::from("/");
+            }
+            return rest.iter().rev().fold(real, |p, c| p.join(c));
+        }
+        match (base.parent(), base.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                base = parent;
+            }
+            _ if base.components().any(|c| c == Component::ParentDir) => return PathBuf::from("/"),
+            _ => return base.to_path_buf(),
+        }
+    }
+}
+
+/// Whether the symlink at `link` (inside `root`, which is a real path) leads
+/// outside `root`.
+fn leads_out_of(root: &Path, link: &Path) -> Option<String> {
+    let to = std::fs::read_link(link).ok()?;
+    let from = link.parent().unwrap_or(root);
+    // A name inside the walked folder (no link in its parents: the walk never
+    // went through one), so a relative target starts there.
+    let target = if to.is_absolute() { to.clone() } else { from.join(&to) };
+    // `..` before the first missing part is resolved by the system with the
+    // rest; one after it cannot be (`resolve`).
+    let real = resolve(&target);
+    (!real.starts_with(root)).then(|| to.display().to_string())
+}
+
+/// Whether `link`, a symlink somewhere under the real folder `root`, leads
+/// out of it. A link that cannot be read does not.
+pub fn symlink_leads_out(root: &Path, link: &Path) -> bool {
+    let Ok(root) = std::fs::canonicalize(root) else { return false };
+    let real_link = link.parent().and_then(|p| std::fs::canonicalize(p).ok()).zip(link.file_name()).map(|(p, n)| p.join(n));
+    real_link.is_some_and(|l| leads_out_of(&root, &l).is_some())
+}
+
+/// The names of one regular file met inside the folder: how many, how many
+/// the file has in all, and where (path, size, modified time).
+struct Names {
+    inside: u64,
+    links: u64,
+    at: Vec<(PathBuf, u64, Option<SystemTime>)>,
+}
+
+/// Every name under `dir` that leads out of it, by relative path, never
+/// following a link. `None` when it could not look everywhere (more than
+/// `limit` entries, longer than `budget`, or a folder it could not read); a
+/// missing `dir` has none.
+pub fn escaping_links(dir: &Path, limit: usize, budget: Duration) -> Option<BTreeMap<PathBuf, Escape>> {
+    let mut found = BTreeMap::new();
+    let Ok(root) = std::fs::canonicalize(dir) else { return Some(found) };
+    let deadline = Instant::now() + budget;
+    let mut seen = 0usize;
+    // The regular files with more than one name, by file: how many names
+    // were met inside, how many the file has, and where.
+    let mut multi: HashMap<(u64, u64), Names> = HashMap::new();
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        for e in std::fs::read_dir(root.join(&rel)).ok()? {
+            let e = e.ok()?;
+            seen += 1;
+            (seen <= limit && Instant::now() < deadline).then_some(())?;
+            let meta = std::fs::symlink_metadata(e.path()).ok()?;
+            let path = rel.join(e.file_name());
+            if meta.file_type().is_symlink() {
+                if let Some(to) = leads_out_of(&root, &e.path()) {
+                    found.insert(path, Escape::Symlink { to });
+                }
+            } else if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() && meta.nlink() > 1 {
+                let entry = multi.entry((meta.dev(), meta.ino())).or_insert(Names { inside: 0, links: meta.nlink(), at: Vec::new() });
+                entry.inside += 1;
+                entry.at.push((path, meta.len(), meta.modified().ok()));
+            }
+        }
+    }
+    for (id, names) in multi {
+        if names.inside < names.links {
+            for (path, len, modified) in names.at {
+                found.insert(path, Escape::HardLink { id, len, modified });
+            }
+        }
+    }
+    Some(found)
+}
+
+/// What changed in a run: names that lead out now and did not before, or
+/// lead out differently (a retargeted symlink, a hard-linked file that was
+/// written). Sorted by path.
+pub fn new_or_changed<'a>(before: &BTreeMap<PathBuf, Escape>, after: &'a BTreeMap<PathBuf, Escape>) -> Vec<(&'a PathBuf, &'a Escape)> {
+    after.iter().filter(|(p, e)| before.get(*p) != Some(e)).collect()
+}
+
+/// The text a neutralized link is replaced by.
+fn note(to: &str) -> String {
+    format!(
+        "Hangar replaced a symbolic link here that pointed to {to}, outside this folder, when the run ended. \
+         A re-run must not find it again.\n"
+    )
+}
+
+/// Replace every symlink under `dir` that leads out of it by a plain file
+/// holding a note, never following a link: a re-run copies the workspace as
+/// `previous/`, and a link kept there would be live again. Returns what was
+/// replaced (relative paths), or `None` when it could not look everywhere
+/// (see [`escaping_links`]; the copy refuses such links too, `copy_note`).
+pub fn neutralize(dir: &Path, limit: usize, budget: Duration) -> Option<Vec<PathBuf>> {
+    let found = escaping_links(dir, limit, budget)?;
+    let mut replaced = Vec::new();
+    for (rel, escape) in found {
+        let Escape::Symlink { to } = escape else { continue };
+        let path = dir.join(&rel);
+        // A name changed since the look is left as it is.
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+            && std::fs::remove_file(&path).is_ok()
+            && std::fs::write(&path, note(&to)).is_ok()
+        {
+            replaced.push(rel);
+        }
+    }
+    Some(replaced)
+}
+
+/// Write `link`'s replacement into `dst` when a copy meets a symlink that
+/// leads out of `root`: the note instead of the link. `Ok(false)` when the
+/// link stays inside `root` and is to be copied as it is.
+pub fn copy_note(root: &Path, link: &Path, dst: &Path) -> std::io::Result<bool> {
+    let to = std::fs::read_link(link)?;
+    if !symlink_leads_out(root, link) {
+        return Ok(false);
+    }
+    std::fs::write(dst, note(&to.display().to_string()))?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    const T: Duration = Duration::from_secs(10);
+
+    fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let d = tempfile::tempdir().expect("tempdir");
+        let root = d.path().join("ws");
+        let out = d.path().join("outside");
+        std::fs::create_dir_all(root.join("sub")).expect("mkdir");
+        std::fs::create_dir_all(&out).expect("mkdir");
+        std::fs::write(out.join("secret.txt"), "owner's").expect("w");
+        (d, root, out)
+    }
+
+    fn keys(m: &BTreeMap<PathBuf, Escape>) -> Vec<String> {
+        m.keys().map(|k| k.display().to_string()).collect()
+    }
+
+    #[test]
+    fn a_symlink_out_is_found_and_one_inside_is_not() {
+        let (_d, root, out) = setup();
+        std::fs::write(root.join("sub/in.txt"), "mine").expect("w");
+        symlink(out.join("secret.txt"), root.join("sub/out")).expect("link");
+        symlink("in.txt", root.join("sub/rel-in")).expect("link");
+        symlink("../sub/in.txt", root.join("sub/dotdot-in")).expect("link");
+        symlink("../../outside/secret.txt", root.join("sub/rel-out")).expect("link");
+        symlink("sub", root.join("dir-in")).expect("link");
+        symlink(&out, root.join("dir-out")).expect("link");
+        symlink("not-there-yet.txt", root.join("dangling-in")).expect("link");
+        symlink("../elsewhere/new.txt", root.join("dangling-out")).expect("link");
+        symlink("gone/../../x", root.join("dotdot-after-missing")).expect("link");
+        // `..` before the missing part resolves normally: inside (#40 Y5-F01 review).
+        std::fs::create_dir_all(root.join("build")).expect("mkdir");
+        symlink("../build/out.txt", root.join("build/latest")).expect("link");
+        symlink("loop", root.join("loop")).expect("link");
+        let found = escaping_links(&root, 100, T).expect("looked");
+        assert_eq!(keys(&found), ["dangling-out", "dir-out", "dotdot-after-missing", "sub/out", "sub/rel-out"]);
+        assert!(matches!(&found[Path::new("sub/rel-out")], Escape::Symlink { to } if to == "../../outside/secret.txt"));
+        assert!(found[Path::new("dir-out")].describe().contains("symlink to"), "it says what it is");
+    }
+
+    #[test]
+    fn a_link_to_a_link_is_judged_by_where_it_ends() {
+        let (_d, root, out) = setup();
+        symlink(out.join("secret.txt"), root.join("hop")).expect("link");
+        symlink("hop", root.join("via-hop")).expect("link");
+        assert_eq!(keys(&escaping_links(&root, 100, T).expect("looked")), ["hop", "via-hop"], "the second one leads out through the first");
+    }
+
+    #[test]
+    fn a_hard_link_is_found_only_when_another_name_is_outside() {
+        let (_d, root, out) = setup();
+        std::fs::write(root.join("a.txt"), "mine").expect("w");
+        std::fs::hard_link(root.join("a.txt"), root.join("sub/a-again.txt")).expect("ln");
+        assert!(escaping_links(&root, 100, T).expect("looked").is_empty(), "both names are inside");
+        std::fs::hard_link(out.join("secret.txt"), root.join("sub/linked.txt")).expect("ln");
+        let found = escaping_links(&root, 100, T).expect("looked");
+        assert_eq!(keys(&found), ["sub/linked.txt"]);
+        assert!(found[Path::new("sub/linked.txt")].describe().contains("hard link"));
+        // The outside name's own folder is clean: both its names are... one is outside it.
+        assert_eq!(keys(&escaping_links(&out, 100, T).expect("looked")), ["secret.txt"]);
+    }
+
+    #[test]
+    fn a_write_through_a_hard_link_shows_as_a_change() {
+        let (_d, root, out) = setup();
+        std::fs::hard_link(out.join("secret.txt"), root.join("linked.txt")).expect("ln");
+        let before = escaping_links(&root, 100, T).expect("looked");
+        assert!(new_or_changed(&before, &before).is_empty(), "unchanged is not new");
+        std::fs::write(root.join("linked.txt"), "rewritten by a tool").expect("w");
+        let after = escaping_links(&root, 100, T).expect("looked");
+        assert_eq!(new_or_changed(&before, &after).len(), 1, "the owner's file was changed through it");
+        assert_eq!(std::fs::read_to_string(out.join("secret.txt")).expect("r"), "rewritten by a tool");
+        // A new link, and a retargeted symlink, are new or changed too.
+        symlink(out.join("secret.txt"), root.join("new-link")).expect("link");
+        let later = escaping_links(&root, 100, T).expect("looked");
+        assert_eq!(new_or_changed(&after, &later).len(), 1);
+        std::fs::remove_file(root.join("new-link")).expect("rm");
+        symlink(&out, root.join("new-link")).expect("link");
+        let retargeted = escaping_links(&root, 100, T).expect("looked");
+        assert_eq!(new_or_changed(&later, &retargeted).len(), 1);
+    }
+
+    #[test]
+    fn it_never_follows_a_link_and_is_bounded() {
+        let (_d, root, out) = setup();
+        std::fs::create_dir_all(out.join("deep")).expect("mkdir");
+        std::fs::write(out.join("deep/x"), "x").expect("w");
+        symlink(&out, root.join("dir-out")).expect("link");
+        // Only the link itself is listed, not what is behind it.
+        assert_eq!(keys(&escaping_links(&root, 100, T).expect("looked")), ["dir-out"]);
+        assert_eq!(escaping_links(&root, 1, T), None, "too many entries: not assumed clean");
+        assert_eq!(escaping_links(&root, 100, Duration::ZERO), None, "out of time: not assumed clean");
+        assert_eq!(escaping_links(&root.join("missing"), 100, T), Some(BTreeMap::new()), "nothing there yet is clean");
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(root.join("sub"), std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let unreadable = escaping_links(&root, 100, T);
+        std::fs::set_permissions(root.join("sub"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        // (running as root reads it anyway)
+        assert!(unreadable.is_none() || std::fs::read_dir(root.join("sub")).is_ok());
+    }
+
+    #[test]
+    fn neutralizing_replaces_symlinks_out_with_a_note_and_leaves_the_rest() {
+        let (_d, root, out) = setup();
+        std::fs::write(root.join("sub/in.txt"), "mine").expect("w");
+        symlink("in.txt", root.join("sub/keep")).expect("link");
+        symlink(out.join("secret.txt"), root.join("sub/out")).expect("link");
+        std::fs::hard_link(out.join("secret.txt"), root.join("hard")).expect("ln");
+        let replaced = neutralize(&root, 100, T).expect("looked");
+        assert_eq!(replaced, [PathBuf::from("sub/out")]);
+        let note = std::fs::read_to_string(root.join("sub/out")).expect("a plain file now");
+        assert!(!std::fs::symlink_metadata(root.join("sub/out")).expect("there").file_type().is_symlink());
+        assert!(note.contains("secret.txt") && note.contains("replaced a symbolic link"), "{note}");
+        assert!(std::fs::symlink_metadata(root.join("sub/keep")).expect("there").file_type().is_symlink(), "a link inside stays");
+        assert_eq!(std::fs::read_to_string(out.join("secret.txt")).expect("r"), "owner's", "nothing behind the link was touched");
+        assert!(root.join("hard").exists(), "a hard link is reported, not replaced");
+        assert_eq!(neutralize(&root, 1, T), None, "a folder it could not look through is reported");
+    }
+
+    #[test]
+    fn a_copy_writes_the_note_for_a_link_out_and_copies_one_inside() {
+        let (d, root, out) = setup();
+        symlink(out.join("secret.txt"), root.join("out")).expect("link");
+        symlink("sub", root.join("in")).expect("link");
+        let to = d.path().join("copy-out");
+        assert!(copy_note(&root, &root.join("out"), &to).expect("ok"));
+        assert!(std::fs::read_to_string(&to).expect("r").contains("secret.txt"));
+        assert!(!copy_note(&root, &root.join("in"), &d.path().join("copy-in")).expect("ok"), "inside: copied as a link");
+        assert!(copy_note(&root, &root.join("missing"), &to).is_err(), "a name that is not a link is an error, not a copy");
+        assert!(!symlink_leads_out(&root.join("missing"), &root.join("out")), "a folder that is not there leads nowhere");
+        assert!(!symlink_leads_out(&root, Path::new("/")), "a name with no parent folder leads nowhere");
+    }
+}

@@ -47,3 +47,19 @@ test("fully covered change passes", () => {
   const r = run(dir, sf(dir, "src/x.rs", [[1, 1], [2, 1]]));
   assert.equal(r.status, 0, r.stdout);
 });
+
+test("a file of declarations only is not a gap, but other code missing from lcov is", () => {
+  const dir = fixture();
+  writeFileSync(join(dir, "src/lib.rs"), "pub mod x;\n");
+  git(dir, "add", "."); git(dir, "commit", "-qm", "three");
+  writeFileSync(join(dir, "src/lib.rs"), "pub mod x;\n// The y module.\npub use x::{a, b};\n#[cfg(test)]\nmod y;\n");
+  git(dir, "add", "."); git(dir, "commit", "-qm", "four");
+  writeFileSync(join(dir, "lcov.info"), "");
+  const r = spawnSync("node", [script, "--base", "HEAD~1", "--lcov", "lcov.info", "--min", "95"], { cwd: dir, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stdout);
+  writeFileSync(join(dir, "src/lib.rs"), "pub mod x;\npub fn c() -> u8 { 1 }\n");
+  git(dir, "add", "."); git(dir, "commit", "-qm", "five");
+  const r2 = spawnSync("node", [script, "--base", "HEAD~1", "--lcov", "lcov.info", "--min", "95"], { cwd: dir, encoding: "utf8" });
+  assert.equal(r2.status, 1, r2.stdout);
+  assert.match(r2.stdout, /absent from the lcov report[\s\S]*src\/lib\.rs/);
+});

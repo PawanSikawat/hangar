@@ -65,6 +65,8 @@ Codex and Antigravity cannot limit programs, so `hangar_core::compat` keeps auto
 
 After every run, however it ended, `tripwire::scan` reads its transcript for signs of prompt injection: Hangar's records, loopback, a refused outward tool. Ingest then classifies every draft (action, policy, contract, recipients) before acting on any. A sign that trips holds the automation (`hold.rs`: `tripped_by` in `trigger_state`, a flag on the case), and while it is held no `auto` draft is carried out and no run starts, until the owner says "Not an attack" on the run page.
 
+A second look, independent of what each tool enforced (`crates/confine/src/links.rs`, #40 Y5-F01): `Engine::links_before` and `link_tripwires` (`hold.rs`) walk the workspace and every write grant before and after a run, without following links and within an entry and time bound, and a symlink out of its folder or a file with another name outside it (a hard link) that is new or changed trips as `LinkedOut`. `RunDir::settle` turns a workspace's symlinks out into note files (`links::neutralize`), and a re-run's copy does the same (`copy_note`).
+
 Each tool's transcript is rewritten into Claude Code's `stream-json` shape (`executor/transcript.rs`), so the run page reads one format; the tool's own lines stay in `transcript.raw.jsonl`. Outward actions are never in an agent's reach; they run only through approved drafts.
 
 ## Cases and lifecycles

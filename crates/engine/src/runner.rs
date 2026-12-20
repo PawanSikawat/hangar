@@ -38,6 +38,9 @@ use crate::{Engine, EngineError, Result};
 /// Tag on items the engine creates itself (failures, blocked checks).
 pub const ENGINE_TAG: &str = "hangar";
 
+/// Tool calls audited one row each per run; the rest are counted in one row.
+const MAX_AUDITED_CALLS: usize = 200;
+
 /// A tag only Hangar may put on an item: an agent or a triage answer cannot
 /// claim it (it decides how the engine resolves the item, #40 X2-F05).
 pub(crate) fn reserved_tag(t: &str) -> bool {
@@ -463,11 +466,14 @@ impl Engine {
 
         self.record_knowledge(&mut run).await;
         let config_before = self.config_before(&run).await;
+        let links_before = self.links_before(&run, self.inner.layout.live_dir_in(slot.index(), &run.id)).await;
         let invoked = self.invoke(&run, cancel, slot.index()).await;
         // Signs of injection are read from what the run did, however it ended (#2),
         // and AI-tool config that appeared where it may write (#37).
         let mut signals = self.transcript_tripwires(&run);
         signals.extend(Engine::config_tripwires(config_before).await);
+        // And links that lead out of them, which a file tool may follow (#40 Y5-F01).
+        signals.extend(Engine::link_tripwires(links_before).await);
         match invoked {
             Ok((out, dir)) => self.ingest(&mut run, out, &dir, signals).await,
             Err(ExecError::Cancelled) => {
@@ -1137,6 +1143,13 @@ impl Engine {
         }
     }
 
+    /// `RunDir::settle` for a run, off the async workers: it walks the
+    /// workspace for links that lead out of it.
+    async fn settle_blocking(&self, run_id: &str) -> std::io::Result<()> {
+        let (live, root) = (self.inner.layout.live_dir(run_id), self.inner.layout.run_dir(run_id));
+        tokio::task::spawn_blocking(move || RunDir::settle(&live, &root)).await.unwrap_or_else(|e| Err(std::io::Error::other(e)))
+    }
+
     /// End a run. `slot` is freed as soon as the run's folder has left
     /// `live/`, not after the bookkeeping below, so a queued run starts at
     /// once (a folder whose move is retried stays denied to the slot's next
@@ -1147,7 +1160,7 @@ impl Engine {
         if let Ok(mut lost) = self.inner.transcript_lost.lock() {
             lost.remove(&run.id);
         }
-        let settled = match RunDir::settle(&self.inner.layout.live_dir(&run.id), &self.inner.layout.run_dir(&run.id)) {
+        let settled = match self.settle_blocking(&run.id).await {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!("could not move run {}'s workspace into its records: {e}", run.id);
@@ -1159,8 +1172,15 @@ impl Engine {
         crate::tools::finish(self.inner.layout.root(), &run.id);
         // Searches that found nothing (#14 slice 9): kept or not, the file goes.
         self.record_gaps(&run).await;
-        for c in crate::tools::calls(self.inner.layout.root(), &run.id).into_iter().filter(|c| c.phase != "started") {
+        // A run that keeps calling (refused calls have no cap of their own)
+        // writes a bounded number of rows, then one that says how many more.
+        let calls: Vec<_> = crate::tools::calls(self.inner.layout.root(), &run.id).into_iter().filter(|c| c.phase != "started").collect();
+        for c in calls.iter().take(MAX_AUDITED_CALLS) {
             self.audit(&run.automation_id, "tool.ran", format!("run:{}", run.id), json!(c)).await;
+        }
+        if calls.len() > MAX_AUDITED_CALLS {
+            let more = calls.len() - MAX_AUDITED_CALLS;
+            self.audit(&run.automation_id, "tool.ran_more", format!("run:{}", run.id), json!({ "calls": more })).await;
         }
         // `lifecycle: single`: each run is its own case, done when the run ends.
         let single = self.registry().automations.get(&run.automation_id).is_some_and(|a| a.spec.lifecycle == Some(LifecycleSpec::Single));
@@ -1227,8 +1247,7 @@ impl Engine {
             while std::time::Instant::now() < deadline {
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(SAVE_RETRY_MAX);
-                let layout = &engine.inner.layout;
-                settled = settled || RunDir::settle(&layout.live_dir(&run.id), &layout.run_dir(&run.id)).is_ok();
+                settled = settled || engine.settle_blocking(&run.id).await.is_ok();
                 if !saved {
                     match engine.inner.store.save_run_if_open(run.clone()).await {
                         Ok(true) => {

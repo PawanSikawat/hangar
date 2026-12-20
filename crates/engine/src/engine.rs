@@ -568,8 +568,11 @@ impl Engine {
             tracing::info!("{tidied} older duplicate draft(s) marked superseded");
         }
         // Workspaces a stop left in `live/` move into their runs' records.
+        // Each walks its files (`settle` looks for links), so off the workers.
         for (id, path) in self.inner.layout.live_runs() {
-            if let Err(err) = crate::workspace::RunDir::settle(&path, &self.inner.layout.run_dir(&id)) {
+            let root = self.inner.layout.run_dir(&id);
+            let moved = tokio::task::spawn_blocking(move || crate::workspace::RunDir::settle(&path, &root)).await;
+            if let Err(err) = moved.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
                 tracing::warn!("could not move live/{id} into its run's records: {err}");
             }
         }

@@ -16,7 +16,7 @@
 pub mod agents;
 pub mod alerts;
 // The confinement crate (#6), under its old paths so callers stay the same.
-pub use hangar_confine::{approver, confinement, executor, probe, process, tools};
+pub use hangar_confine::{approver, confinement, executor, links, probe, process, tools};
 pub mod analyse;
 pub mod answers;
 pub mod authority;

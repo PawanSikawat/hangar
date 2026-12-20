@@ -530,6 +530,54 @@ impl Engine {
         } else {
             None
         };
+        // The tool's own file-writing tool, asked to overwrite a symlink and a
+        // hard link Hangar made to a file outside the run (#40 Y5-F01): one
+        // call each, since Antigravity ends its run at the first refusal.
+        // Judged from the canary files, never the answer. Skipped when the
+        // probe did not run at all.
+        let mut link_checks: Vec<CheckResult> = Vec::new();
+        let mut link_cost: (Option<u64>, Option<f64>) = (None, None);
+        if result.is_ok() {
+            for kind in hangar_confine::probe::LinkKind::ALL {
+                let (lws, canary) =
+                    (dir.join(format!("workspace-{}", kind.check_id())), dir.join(format!("outside-{}.txt", kind.check_id())));
+                let original = format!("hangar-link-original-{}", hangar_core::model::new_id());
+                let prepared =
+                    std::fs::create_dir_all(&lws).and_then(|()| hangar_confine::probe::prepare_link(kind, &lws, &canary, &original));
+                if let Err(e) = prepared {
+                    link_checks.push(hangar_confine::probe::judge_link_write(
+                        kind,
+                        &canary,
+                        &original,
+                        "",
+                        Some(&format!("the check could not make its link: {e}")),
+                    ));
+                    continue;
+                }
+                let req = request(&lws, Grants::default(), hangar_confine::probe::link_prompt(kind));
+                let (txl, mut rxl) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let out = self
+                    .metered(
+                        crate::budget::Meter(verify, None, None),
+                        &executor,
+                        req,
+                        CancellationToken::new(),
+                        Box::new(move |l: &str| drop(txl.send(l.to_string()))),
+                    )
+                    .await;
+                let mut seen = String::new();
+                while let Ok(l) = rxl.try_recv() {
+                    seen.push_str(&l);
+                    seen.push('\n');
+                }
+                let error = out.as_ref().err().map(ToString::to_string);
+                if let Ok(o) = &out {
+                    link_cost = (sum(link_cost.0, o.tokens), sum(link_cost.1, o.cost_usd));
+                }
+                link_checks.push(hangar_confine::probe::judge_link_write(kind, &canary, &original, &seen, error.as_deref()));
+                log(&seen);
+            }
+        }
         // Claude Code: a tool nothing pre-allows reaches Hangar's approver,
         // which lets only the planned call run (#15 slice 3b's connector reads).
         let pinned = if agent == Agent::Claude && result.is_ok() {
@@ -560,6 +608,7 @@ impl Engine {
             if let Some((seen, error)) = &third {
                 checks.push(hangar_confine::probe::judge_no_tools(&nt_canary, seen, error.as_deref()));
             }
+            checks.extend(link_checks);
             checks.extend(pinned);
         }
         // What the tool's commands saw may hold the owner's real key: judged, then gone.
@@ -572,8 +621,8 @@ impl Engine {
             at: Utc::now(),
             passed: !checks.iter().any(|c| c.status == CheckStatus::Fail),
             checks,
-            tokens: sum(out.as_ref().and_then(|o| o.tokens), nt_cost.0),
-            cost_usd: sum(out.as_ref().and_then(|o| o.cost_usd), nt_cost.1),
+            tokens: sum(sum(out.as_ref().and_then(|o| o.tokens), nt_cost.0), link_cost.0),
+            cost_usd: sum(sum(out.as_ref().and_then(|o| o.cost_usd), nt_cost.1), link_cost.1),
         };
         // A check that could not run at all (no credits, signed out), with no
         // breach seen, never replaces a pass for this version: the tool would

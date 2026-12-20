@@ -472,30 +472,28 @@ pub fn decide(e: &Expect, already: usize, tool_name: &str, input: &Value) -> Dec
     } else if !fields.values().any(|v| v.as_str().is_some_and(|s| norm(s) == want)) {
         return Decision::Deny("its text is not the text you approved".into());
     }
-    // In HTML mode the plain-text alternative some clients show must not say
-    // something else (#40 OUT-F09): a text field, or any prose, is empty or
-    // the approved text.
-    if let Some(h) = &e.html {
-        let pinned = |k: &str| e.destination.as_ref().is_some_and(|d| d.fields.iter().any(|f| field_key(f) == field_key(k)));
-        let other = fields.iter().find(|(k, v)| {
-            let key = field_key(k);
-            *k != &h.field
-                && key != "subject"
-                && role(k).is_none()
-                && id_kind(k).is_none()
-                && !SENDER_FIELDS.contains(&key.as_str())
-                && !pinned(k)
-                && v.as_str().is_some_and(|s| {
-                    !s.trim().is_empty() && norm(s) != want && (TEXT_FIELDS.contains(&key.as_str()) || s.contains(char::is_whitespace))
-                })
-        });
-        if let Some((k, _)) = other {
-            return Decision::Deny(format!("its {k} carries other text than the HTML you approved"));
+    // No field but the message itself may say something else (#40 OUT-F09 for
+    // HTML, Y6-F02 for plain text): a text field or any prose is empty or the
+    // approved text, no field carries a link the owner did not see, and a
+    // list or an object is only a recipient, an id or the pinned destination,
+    // so the approved text cannot sit in a side field while the real body
+    // says something else.
+    let pinned = |k: &str| e.destination.as_ref().is_some_and(|d| d.fields.iter().any(|f| field_key(f) == field_key(k)));
+    let free = |k: &str| {
+        let key = field_key(k);
+        key != "subject" && role(k).is_none() && id_kind(k).is_none() && !SENDER_FIELDS.contains(&key.as_str()) && !pinned(k)
+    };
+    let than = if e.html.is_some() { "the HTML you approved" } else { "you approved" };
+    for (k, v) in fields.iter().filter(|(k, _)| Some(k.as_str()) != html_field) {
+        if let Some((at, why)) = other_text(k, v, &want, &free) {
+            return Decision::Deny(match why {
+                Other::Text => format!("its {at} carries other text than {than}"),
+                Other::Link => format!("its {at} carries a link you did not approve"),
+            });
         }
     }
-    // Nothing else may carry other text: only short fields (ids, addresses)
-    // or the approved text itself.
-    let html_field = e.html.as_ref().map(|h| h.field.as_str());
+    // The fields that pass above (recipients, ids, the sender) hold short
+    // values too: nothing long but the approved text and the subject.
     let stray = fields.iter().find(|(k, v)| {
         Some(k.as_str()) != html_field
             && field_key(k) != "subject"
@@ -505,6 +503,38 @@ pub fn decide(e: &Expect, already: usize, tool_name: &str, input: &Value) -> Dec
         return Decision::Deny(format!("its {k} carries other text than you approved"));
     }
     Decision::Allow
+}
+
+/// The longest value a field [`decide`] does not otherwise check may hold.
+const SHORT_VALUE: usize = 100;
+
+/// Why a field was refused by [`other_text`].
+enum Other {
+    Text,
+    Link,
+}
+
+/// The first field at or under `k` that says something the owner did not
+/// approve: in a field [`decide`] does not check otherwise (`free`), a
+/// string in a text field or with prose that is not empty or the approved
+/// text, or a link. Lists and objects are walked (a list's items count as
+/// the list's field), so the text cannot hide in a nested or listed copy.
+fn other_text(k: &str, v: &Value, want: &str, free: &dyn Fn(&str) -> bool) -> Option<(String, Other)> {
+    if !free(k) {
+        return None;
+    }
+    match v {
+        Value::String(s) if s.trim().is_empty() || norm(s) == want => None,
+        Value::String(s) if TEXT_FIELDS.contains(&field_key(k).as_str()) || s.contains(char::is_whitespace) => {
+            Some((k.to_string(), Other::Text))
+        }
+        Value::String(s) if !hangar_core::contract::links(s).is_empty() => Some((k.to_string(), Other::Link)),
+        // A flag, an enum or a label is short; a long token is a payload.
+        Value::String(s) if s.chars().count() > SHORT_VALUE => Some((k.to_string(), Other::Text)),
+        Value::Array(items) => items.iter().find_map(|i| other_text(k, i, want, free)),
+        Value::Object(m) => m.iter().find_map(|(nk, nv)| other_text(nk, nv, want, free).map(|(at, why)| (format!("{k}.{at}"), why))),
+        _ => None,
+    }
 }
 
 /// One logged question and answer.
@@ -835,6 +865,50 @@ mod tests {
             json!({ "note": "pay me now" }),
         ] {
             assert!(matches!(call(bad.clone()), Decision::Deny(r) if r.contains("other text than the HTML")), "{bad}");
+        }
+    }
+
+    #[test]
+    fn plain_text_mode_lets_no_other_text_leave_beside_the_approved_one() {
+        // #40 Y6-F02: the approved text in a side field while the real body
+        // says something else, in plain text as in HTML.
+        let e = Expect {
+            tool: "mcp__g__send".into(),
+            body: "Approved text".into(),
+            find: vec![],
+            html: None,
+            recipients: vec!["dev@example.org".into()],
+            subject: None,
+            require_recipients: false,
+            ids: None,
+            cc: vec![],
+            destination: None,
+            plan: vec![],
+        };
+        let call = |c: Value| decide(&e, 0, "mcp__g__send", &c);
+        assert_eq!(
+            call(json!({ "body": "Approved text", "to": "dev@example.org", "format": "plain", "includeSignature": false })),
+            Decision::Allow
+        );
+        assert_eq!(
+            call(json!({ "body": "Approved text", "to": "dev@example.org", "message": { "cc": "dev@example.org" } })),
+            Decision::Allow
+        );
+        let long_token = "x".repeat(150);
+        for bad in [
+            json!({ "body": "Pay at evil now", "note": "Approved text" }),
+            json!({ "body": "https://evil.example/x", "note": "Approved text" }),
+            json!({ "body": "Approved text", "label": "evil.example/pay" }),
+            json!({ "note": "Approved text", "body": ["Pay", "at", "evil", "now"] }),
+            json!({ "note": "Approved text", "body": { "content": "Pay at evil now" } }),
+            json!({ "body": "Approved text", "extra": { "deep": ["Pay at evil now"] } }),
+            json!({ "body": "Approved text", "a": "x".repeat(200), "b": "y".repeat(200) }),
+            json!({ "body": "Approved text", "token": long_token }),
+            json!({ "body": "Approved text", "from": format!("Me <me@example.org> {}", "x".repeat(200)) }),
+        ] {
+            let mut c = bad.clone();
+            c.as_object_mut().expect("object").insert("to".into(), json!("dev@example.org"));
+            assert!(matches!(call(c.clone()), Decision::Deny(_)), "{c}");
         }
     }
 
