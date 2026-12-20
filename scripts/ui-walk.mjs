@@ -1205,14 +1205,14 @@ const agyState = (await api("GET", "/agents?fresh=true")).find((a) => a.id === "
 if (agyState?.status === "ready") {
   await step("agents-unchecked", async () => {
     await go("#/agents");
-    await expect(() => b.eval("document.body.textContent.includes('Verify safety has 6 checks this version has not run.')"), "the card names what it has not run");
+    await expect(() => b.eval("document.body.textContent.includes('Verify safety has 7 checks this version has not run.')"), "the card names what it has not run");
     await b.eval("[...document.querySelectorAll('#view .card')].find((c) => c.textContent.includes('this version has not run')).scrollIntoView({ block: 'center' })");
     await shoot("agents-unchecked");
   });
   await step("inbox-need-verify", async () => {
     await expect(async () => (await api("GET", "/needs")).some((n) => n.key === "verify:antigravity"), "the Inbox lists it");
     await go("#/inbox/verify:antigravity");
-    await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('safety check') && document.body.textContent.includes('Antigravity: 6 safety checks not run yet')"), "what it has not run, and where to verify");
+    await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('safety check') && document.body.textContent.includes('Antigravity: 7 safety checks not run yet')"), "what it has not run, and where to verify");
     await shoot("inbox-need-verify");
   });
 }

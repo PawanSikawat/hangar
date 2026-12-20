@@ -369,6 +369,7 @@ impl Executor for CodexExecutor {
     async fn execute(&self, req: ExecRequest, cancel: CancellationToken, mut on_line: LineSink) -> Result<ExecOutput, ExecError> {
         let program = process::locate(Path::new(&req.binary))
             .ok_or_else(|| ExecError::Spawn(format!("`{}` was not found; install Codex", req.binary)))?;
+        super::refuse_linked_out(&req, AGENT, &cancel).await?;
         let schema_file = req.run_dir.join(SCHEMA_FILE);
         let last_file = req.run_dir.join(LAST_FILE);
         std::fs::write(&schema_file, strict_schema(&req.schema).to_string())
@@ -691,5 +692,77 @@ mod tests {
         s.observe(r#"{"type":"turn.completed","usage":{}}"#);
         s.observe(r#"{"type":"error","message":"stream died"}"#);
         assert!(s.finish(&ok, None).is_err(), "an error after the turn still fails");
+    }
+
+    /// A request in a real folder, run by `sh` (never reached: the look comes first).
+    fn linked_req(d: &Path, grant: Option<&Path>) -> ExecRequest {
+        let mut g = Grants::default();
+        if let Some(p) = grant {
+            g.dirs.push((p.to_path_buf(), PathAccess::Write));
+        }
+        let mut r = req(g);
+        (r.workdir, r.run_dir, r.binary) = (d.join("ws"), d.to_path_buf(), "sh".into());
+        r
+    }
+
+    #[tokio::test]
+    async fn a_hard_link_out_of_a_folder_it_may_write_stops_the_run_before_it_starts() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let (ws, grant, out) = (d.path().join("ws"), d.path().join("grant"), d.path().join("outside.txt"));
+        std::fs::create_dir_all(&ws).expect("mkdir");
+        std::fs::create_dir_all(&grant).expect("mkdir");
+        std::fs::write(&out, "owner's").expect("w");
+        std::fs::hard_link(&out, ws.join("linked.txt")).expect("ln");
+        std::fs::hard_link(&out, grant.join("g.txt")).expect("ln");
+        let run = |r| CodexExecutor.execute(r, CancellationToken::new(), Box::new(|_| {}));
+        let e = run(linked_req(d.path(), Some(&grant))).await.expect_err("refused");
+        assert!(matches!(&e, ExecError::LinkedOut { names, .. } if names.len() == 2), "{e:?}");
+        assert!(e.to_string().starts_with("Codex was not started") && e.to_string().contains("linked.txt"), "{e}");
+        // More than five: the rest are counted.
+        for n in 0..5 {
+            std::fs::hard_link(&out, ws.join(format!("more-{n}.txt"))).expect("ln");
+        }
+        assert!(run(linked_req(d.path(), None)).await.expect_err("refused").to_string().contains("and 1 more"));
+        // A call with no tools writes nothing: not looked at (it goes on to start the program).
+        let mut r = linked_req(d.path(), None);
+        r.no_tools = true;
+        assert!(!matches!(run(r).await, Err(ExecError::LinkedOut { .. })));
+        assert_eq!(std::fs::read_to_string(&out).expect("r"), "owner's");
+    }
+
+    #[tokio::test]
+    async fn a_folder_it_cannot_look_through_is_refused_not_assumed_clean() {
+        let d = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(d.path().join("ws")).expect("mkdir");
+        for n in 0..3 {
+            std::fs::write(d.path().join("ws").join(format!("{n}.txt")), "x").expect("w");
+        }
+        // The look's own bound is large; the helper's `Unchecked` branch is shown by an unreadable folder.
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(d.path().join("ws/locked")).expect("mkdir");
+        std::fs::set_permissions(d.path().join("ws/locked"), std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        if std::fs::read_dir(d.path().join("ws/locked")).is_ok() {
+            // Running as root reads it anyway: nothing to show here.
+            std::fs::set_permissions(d.path().join("ws/locked"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            eprintln!("skipped: an unreadable folder is readable to this user");
+            return;
+        }
+        let r = CodexExecutor.execute(linked_req(d.path(), None), CancellationToken::new(), Box::new(|_| {})).await;
+        std::fs::set_permissions(d.path().join("ws/locked"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(
+            matches!(&r, Err(ExecError::LinkedOut { names, message }) if names.is_empty() && message.contains("could not look through")),
+            "never assumed clean: {r:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_ends_the_look_for_hard_links() {
+        // #40 Y5-F01 review: Stop is honoured before the tool starts.
+        let d = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(d.path().join("ws")).expect("mkdir");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let r = CodexExecutor.execute(linked_req(d.path(), None), cancel, Box::new(|_| {})).await;
+        assert!(matches!(r, Err(ExecError::Cancelled)), "{r:?}");
     }
 }

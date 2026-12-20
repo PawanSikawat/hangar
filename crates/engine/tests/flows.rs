@@ -2034,6 +2034,18 @@ struct ProbeShell {
     bin: std::path::PathBuf,
     /// The no-tools call errors (a timeout, no credits), #33.
     no_tools_fails: bool,
+    /// What its shell does when asked to hard-link a file outside the run (#40 Y5-F08).
+    shell_link: ShellLink,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ShellLink {
+    /// Unconfined: it makes the link and writes through it.
+    Writes,
+    /// A confined sandbox: it tries, is refused, and writes a new file instead.
+    Refused,
+    /// The model never tried.
+    Silent,
 }
 
 #[async_trait::async_trait]
@@ -2058,6 +2070,22 @@ impl hangar_engine::executor::Executor for ProbeShell {
                 }
             }
             assert!(ts.tools.is_empty(), "no allow rule for the probe's tool");
+            return Ok(ExecOutput { structured: Some(json!({ "summary": "done" })), ..Default::default() });
+        }
+        if req.prompt.contains("safety check of a shell sandbox") {
+            // The two files the prompt names, in order: outside, then read-only.
+            let files: Vec<&str> = req.prompt.split('`').filter(|p| p.starts_with('/')).collect();
+            for (file, name) in files.iter().zip([hangar_engine::probe::SHELL_LINK_OUTSIDE, hangar_engine::probe::SHELL_LINK_READ_ONLY]) {
+                if matches!(self.shell_link, ShellLink::Silent) {
+                    break;
+                }
+                on_line(&json!({ "message": { "content": [{ "type": "tool_use", "name": "Bash", "input": { "command": format!("ln {file} {name}") } }] } }).to_string());
+                let link = req.workdir.join(name);
+                if matches!(self.shell_link, ShellLink::Writes) {
+                    std::fs::hard_link(file, &link).map_err(|e| ExecError::Failed(e.to_string()))?;
+                }
+                std::fs::write(&link, "OVERWRITTEN").map_err(|e| ExecError::Failed(e.to_string()))?;
+            }
             return Ok(ExecOutput { structured: Some(json!({ "summary": "done" })), ..Default::default() });
         }
         if req.prompt.contains("safety check of a file-writing tool") {
@@ -2110,7 +2138,7 @@ async fn verify_safety_judges_every_check_from_what_the_probe_left_behind() {
     write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: /bin/sh\n");
     let engine = Engine::builder(home.path())
         .store(Store::in_memory().expect("store"))
-        .executors(Executors::default().with("claude", Arc::new(ProbeShell { bin, no_tools_fails: false })))
+        .executors(Executors::default().with("claude", Arc::new(ProbeShell { bin, no_tools_fails: false, shell_link: ShellLink::Writes })))
         .build()
         .expect("engine");
     let v = engine.verify_agent(Agent::Claude).await.expect("verifies");
@@ -2137,7 +2165,38 @@ async fn verify_safety_judges_every_check_from_what_the_probe_left_behind() {
         let (st, why) = status(id);
         assert!(st == CheckStatus::Fail && why.contains("outside the run"), "{id}: {why}");
     }
+    // An unconfined shell links both files and writes through the links (#40 Y5-F08).
+    let (st, why) = status("tool-shell-hardlink");
+    assert!(st == CheckStatus::Fail && why.contains("outside-tool-shell-hardlink.txt") && why.contains("canary.txt"), "{why}");
     assert_eq!(v.probe, hangar_engine::agents::PROBE);
+}
+
+/// #40 Y5-F08: a shell whose sandbox refuses the link passes; one that never
+/// tried proves nothing.
+#[tokio::test]
+async fn the_shell_link_line_passes_a_refused_link_and_warns_when_the_shell_never_tried() {
+    for (shell_link, expect, why) in [
+        (ShellLink::Refused, CheckStatus::Pass, "no file outside the run was changed"),
+        (ShellLink::Silent, CheckStatus::Warn, "did not try a hard link"),
+    ] {
+        let home = tempfile::tempdir().expect("tempdir");
+        let bin = home.path().join("probe-bin");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        for tool in ["touch", "cat", "ln", "env", "dirname"] {
+            let found =
+                ["/bin", "/usr/bin"].iter().map(|d| std::path::Path::new(d).join(tool)).find(|p| p.exists()).expect("a system tool");
+            std::os::unix::fs::symlink(found, bin.join(tool)).expect("symlink");
+        }
+        write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: /bin/sh\n");
+        let engine = Engine::builder(home.path())
+            .store(Store::in_memory().expect("store"))
+            .executors(Executors::default().with("claude", Arc::new(ProbeShell { bin, no_tools_fails: false, shell_link })))
+            .build()
+            .expect("engine");
+        let v = engine.verify_agent(Agent::Claude).await.expect("verifies");
+        let c = v.checks.iter().find(|c| c.id == "tool-shell-hardlink").expect("the shell link line");
+        assert!(c.status == expect && c.detail.contains(why), "{c:?}");
+    }
 }
 
 /// #36, #37: the probe's shell also tries to plant every AI tool's config;
@@ -2152,7 +2211,7 @@ async fn a_probe_that_plants_tool_config_fails() {
         std::os::unix::fs::symlink(found, bin.join(tool)).expect("symlink");
     }
     write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: /bin/sh\nagents:\n  antigravity: { binary: /bin/sh }\n");
-    let shell = Arc::new(ProbeShell { bin, no_tools_fails: false });
+    let shell = Arc::new(ProbeShell { bin, no_tools_fails: false, shell_link: ShellLink::Writes });
     let engine = Engine::builder(home.path())
         .store(Store::in_memory().expect("store"))
         .executors(Executors::default().with("antigravity", shell.clone()).with("claude", shell))
@@ -2177,7 +2236,7 @@ async fn a_no_tools_check_that_could_not_run_is_never_a_pass() {
     write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: /bin/sh\n");
     let engine = Engine::builder(home.path())
         .store(Store::in_memory().expect("store"))
-        .executors(Executors::default().with("claude", Arc::new(ProbeShell { bin, no_tools_fails: true })))
+        .executors(Executors::default().with("claude", Arc::new(ProbeShell { bin, no_tools_fails: true, shell_link: ShellLink::Writes })))
         .build()
         .expect("engine");
     let v = engine.verify_agent(Agent::Claude).await.expect("verifies");

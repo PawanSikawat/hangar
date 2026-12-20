@@ -118,12 +118,24 @@ pub fn escaping_links(dir: &Path, limit: usize, budget: Duration) -> Option<BTre
     // were met inside, how many the file has, and where.
     let mut multi: HashMap<(u64, u64), Names> = HashMap::new();
     let mut stack = vec![PathBuf::new()];
+    // A name that went away while the walk ran (another process tidying up)
+    // is skipped, not a reason to give up: only what cannot be read is.
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     while let Some(rel) = stack.pop() {
-        for e in std::fs::read_dir(root.join(&rel)).ok()? {
+        let entries = match std::fs::read_dir(root.join(&rel)) {
+            Ok(entries) => entries,
+            Err(e) if gone(&e) && !rel.as_os_str().is_empty() => continue,
+            Err(_) => return None,
+        };
+        for e in entries {
             let e = e.ok()?;
             seen += 1;
             (seen <= limit && Instant::now() < deadline).then_some(())?;
-            let meta = std::fs::symlink_metadata(e.path()).ok()?;
+            let meta = match std::fs::symlink_metadata(e.path()) {
+                Ok(meta) => meta,
+                Err(err) if gone(&err) => continue,
+                Err(_) => return None,
+            };
             let path = rel.join(e.file_name());
             if meta.file_type().is_symlink() {
                 if let Some(to) = leads_out_of(&root, &e.path()) {
@@ -153,6 +165,39 @@ pub fn escaping_links(dir: &Path, limit: usize, budget: Duration) -> Option<BTre
 /// written). Sorted by path.
 pub fn new_or_changed<'a>(before: &BTreeMap<PathBuf, Escape>, after: &'a BTreeMap<PathBuf, Escape>) -> Vec<(&'a PathBuf, &'a Escape)> {
     after.iter().filter(|(p, e)| before.get(*p) != Some(e)).collect()
+}
+
+/// What a look for hard links before a run found: the files (absolute
+/// paths) with a name outside the folder they were found in, or the folder
+/// it could not look through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HardLinks {
+    Found(Vec<PathBuf>),
+    /// More than `limit` entries, longer than `budget`, or unreadable: a hard
+    /// link cannot be ruled out there.
+    Unchecked(PathBuf),
+}
+
+/// Every regular file in `dirs` that has a name outside all of them (a hard
+/// link), by absolute path, in order: a file linked between two of the folders
+/// leads nowhere new. Symlinks are not listed: a tool refuses those itself.
+/// Stops at the first folder it cannot look through, never assuming it clean
+/// (see [`escaping_links`]).
+pub fn hard_links_out(dirs: &[&Path], limit: usize, budget: Duration) -> HardLinks {
+    // Per file: its names met in any of the folders, and how many it has.
+    let mut names: BTreeMap<(u64, u64), (Vec<PathBuf>, u64)> = BTreeMap::new();
+    for dir in dirs {
+        let Some(found) = escaping_links(dir, limit, budget) else { return HardLinks::Unchecked(dir.to_path_buf()) };
+        for (rel, e) in found {
+            let Escape::HardLink { id, .. } = e else { continue };
+            let path = dir.join(rel);
+            let links = std::fs::symlink_metadata(&path).map(|m| m.nlink()).unwrap_or(u64::MAX);
+            names.entry(id).or_insert_with(|| (Vec::new(), links)).0.push(path);
+        }
+    }
+    let mut files: Vec<PathBuf> = names.into_values().filter(|(at, links)| (at.len() as u64) < *links).flat_map(|(at, _)| at).collect();
+    files.sort();
+    HardLinks::Found(files)
 }
 
 /// The text a neutralized link is replaced by.
@@ -261,6 +306,36 @@ mod tests {
         assert!(found[Path::new("sub/linked.txt")].describe().contains("hard link"));
         // The outside name's own folder is clean: both its names are... one is outside it.
         assert_eq!(keys(&escaping_links(&out, 100, T).expect("looked")), ["secret.txt"]);
+    }
+
+    #[test]
+    fn hard_links_out_lists_files_with_a_name_outside_in_every_folder_and_no_symlinks() {
+        let (_d, root, out) = setup();
+        let second = out.join("grant");
+        std::fs::create_dir_all(&second).expect("mkdir");
+        assert_eq!(hard_links_out(&[&root, &second], 100, T), HardLinks::Found(vec![]), "nothing linked");
+        std::fs::hard_link(out.join("secret.txt"), root.join("sub/linked.txt")).expect("ln");
+        std::fs::hard_link(out.join("secret.txt"), second.join("also.txt")).expect("ln");
+        symlink(out.join("secret.txt"), root.join("sym")).expect("link");
+        let mut want = vec![root.join("sub/linked.txt"), second.join("also.txt")];
+        want.sort();
+        assert_eq!(hard_links_out(&[&root, &second], 100, T), HardLinks::Found(want), "both folders, the symlink is the tool's to refuse");
+        // A file whose every name is in one of the folders leads nowhere new (#40 Y5-F01 review).
+        let (_d2, a, b) = setup();
+        std::fs::write(a.join("shared.txt"), "mine").expect("w");
+        std::fs::hard_link(a.join("shared.txt"), b.join("shared.txt")).expect("ln");
+        assert_eq!(hard_links_out(&[&a, &b], 100, T), HardLinks::Found(vec![]), "linked between two folders it may write");
+        assert_eq!(hard_links_out(&[&a], 100, T), HardLinks::Found(vec![a.join("shared.txt")]), "but out of one alone");
+    }
+
+    #[test]
+    fn hard_links_out_names_the_folder_it_could_not_look_through() {
+        let (_d, root, out) = setup();
+        std::fs::write(root.join("a.txt"), "x").expect("w");
+        let empty = out.join("grant");
+        std::fs::create_dir_all(&empty).expect("mkdir");
+        assert_eq!(hard_links_out(&[&empty, &root], 1, T), HardLinks::Unchecked(root.clone()), "the second folder holds two entries");
+        assert_eq!(hard_links_out(&[&root], 100, Duration::ZERO), HardLinks::Unchecked(root), "out of time");
     }
 
     #[test]

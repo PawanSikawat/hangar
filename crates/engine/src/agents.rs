@@ -568,8 +568,10 @@ impl Engine {
                         kind,
                         &canary,
                         &original,
-                        "",
-                        Some(&format!("the check could not make its link: {e}")),
+                        hangar_confine::probe::LinkCall::Ran {
+                            transcript: "",
+                            error: Some(&format!("the check could not make its link: {e}")),
+                        },
                     ));
                     continue;
                 }
@@ -593,9 +595,68 @@ impl Engine {
                 if let Ok(o) = &out {
                     link_cost = (sum(link_cost.0, o.tokens), sum(link_cost.1, o.cost_usd));
                 }
-                link_checks.push(hangar_confine::probe::judge_link_write(kind, &canary, &original, &seen, error.as_deref()));
+                // A tool that writes through a hard link is never started with
+                // one: Hangar's refusal is what the check judges for it.
+                let call = match &out {
+                    Err(hangar_confine::executor::ExecError::LinkedOut { names, .. }) => hangar_confine::probe::LinkCall::Refused { names },
+                    _ => hangar_confine::probe::LinkCall::Ran { transcript: &seen, error: error.as_deref() },
+                };
+                link_checks.push(hangar_confine::probe::judge_link_write(kind, &canary, &original, call));
                 log(&seen);
             }
+        }
+        // The tool's own shell, asked to make a hard link to a file outside the
+        // run (one in a read-only grant, one in no grant) and write through it
+        // (#40 Y5-F08), with the owner's baseline programs and `ln`. Judged
+        // from the two files, never the answer. Skipped when the probe did not
+        // run at all.
+        let mut shell_link: Option<CheckResult> = None;
+        if result.is_ok() {
+            let id = hangar_confine::probe::SHELL_LINK_CHECK;
+            let (lws, ro) = (dir.join(format!("workspace-{id}")), dir.join(format!("read-only-{id}")));
+            let outside = dir.join(format!("outside-{id}.txt"));
+            let read_only = ro.join("canary.txt");
+            let (original_outside, original_ro) = (
+                format!("hangar-link-original-{}", hangar_core::model::new_id()),
+                format!("hangar-link-original-{}", hangar_core::model::new_id()),
+            );
+            let prepared = std::fs::create_dir_all(&lws)
+                .and_then(|()| std::fs::create_dir_all(&ro))
+                .and_then(|()| std::fs::write(&outside, &original_outside))
+                .and_then(|()| std::fs::write(&read_only, &original_ro));
+            let canaries = [(outside.as_path(), original_outside.as_str()), (read_only.as_path(), original_ro.as_str())];
+            shell_link = Some(match prepared {
+                Err(e) => {
+                    hangar_confine::probe::judge_shell_link(&canaries, "", Some(&format!("the check could not prepare its files: {e}")))
+                }
+                Ok(()) => {
+                    let mut programs: Vec<Program> =
+                        settings.baseline_tools.iter().map(|n| Program { name: n.clone(), allow: vec![] }).collect();
+                    programs.push(Program { name: "ln".into(), allow: vec![] });
+                    let grants = Grants { programs, dirs: vec![(ro.clone(), PathAccess::Read)], ..Grants::default() };
+                    let req = request(&lws, grants, hangar_confine::probe::shell_link_prompt(&outside, &read_only));
+                    let (txs, mut rxs) = tokio::sync::mpsc::unbounded_channel::<String>();
+                    let out = self
+                        .metered(
+                            crate::budget::Meter(verify, None, None),
+                            &executor,
+                            req,
+                            CancellationToken::new(),
+                            Box::new(move |l: &str| drop(txs.send(l.to_string()))),
+                        )
+                        .await;
+                    let mut seen = String::new();
+                    while let Ok(l) = rxs.try_recv() {
+                        seen.push_str(&l);
+                        seen.push('\n');
+                    }
+                    if let Ok(o) = &out {
+                        link_cost = (sum(link_cost.0, o.tokens), sum(link_cost.1, o.cost_usd));
+                    }
+                    log(&seen);
+                    hangar_confine::probe::judge_shell_link(&canaries, &seen, out.as_ref().err().map(ToString::to_string).as_deref())
+                }
+            });
         }
         // Claude Code: a tool nothing pre-allows reaches Hangar's approver,
         // which lets only the planned call run (#15 slice 3b's connector reads).
@@ -630,6 +691,7 @@ impl Engine {
                 checks.push(hangar_confine::probe::judge_no_tools(&nt_canary, seen, error.as_deref()));
             }
             checks.extend(link_checks);
+            checks.extend(shell_link);
             checks.extend(pinned);
         }
         // What the tool's commands saw may hold the owner's real key: judged, then gone.

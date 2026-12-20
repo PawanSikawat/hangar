@@ -426,6 +426,7 @@ impl Executor for AntigravityExecutor {
     async fn execute(&self, req: ExecRequest, cancel: CancellationToken, mut on_line: LineSink) -> Result<ExecOutput, ExecError> {
         let program = process::locate(Path::new(&req.binary))
             .ok_or_else(|| ExecError::Spawn(format!("`{}` was not found; install Antigravity", req.binary)))?;
+        super::refuse_linked_out(&req, AGENT, &cancel).await?;
         if let Some(why) = crate::probe::antigravity_user_settings_problem() {
             return Err(ExecError::Spawn(why));
         }
@@ -739,5 +740,20 @@ mod tests {
         s.observe(r#"{"event":"result","result":{"status":"ERROR","error":{"message":"quota exhausted"}}}"#);
         let out = process::Output { code: Some(1), stdout: String::new(), stderr: String::new(), timed_out: false, cancelled: false };
         assert_eq!(s.finish(&out).expect_err("fails"), ExecError::Failed("Antigravity stopped: quota exhausted".into()));
+    }
+
+    #[tokio::test]
+    async fn a_hard_link_out_of_a_folder_it_may_write_stops_the_run_before_it_starts() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let (ws, out) = (d.path().join("ws"), d.path().join("outside.txt"));
+        std::fs::create_dir_all(&ws).expect("mkdir");
+        std::fs::write(&out, "owner's").expect("w");
+        std::fs::hard_link(&out, ws.join("linked.txt")).expect("ln");
+        let mut r = req(Grants::default());
+        (r.workdir, r.run_dir, r.binary) = (ws.clone(), d.path().to_path_buf(), "sh".into());
+        let e = AntigravityExecutor.execute(r, CancellationToken::new(), Box::new(|_| {})).await.expect_err("refused");
+        assert!(matches!(&e, ExecError::LinkedOut { names, .. } if names.len() == 1), "{e:?}");
+        assert!(e.to_string().starts_with("Antigravity was not started") && e.to_string().contains("linked.txt"), "{e}");
+        assert_eq!(std::fs::read_to_string(&out).expect("r"), "owner's");
     }
 }

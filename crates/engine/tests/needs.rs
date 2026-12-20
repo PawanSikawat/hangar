@@ -237,20 +237,30 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
             // Added for #40 Y2-F04.
             "A read-only folder inside a write grant cannot be written",
             // Added for #40 Y5-F02.
-            "The system temp folders cannot be read"
+            "The system temp folders cannot be read",
+            // Added for #40 Y5-F08.
+            "The tool's shell cannot write a file outside the run through a hard link"
         ]
     );
     let needs = e.needs().await;
     assert_eq!(keys(&needs), ["verify:claude"]);
     let n = &needs[0];
     assert!(!n.critical && n.kind == NeedKind::Verify && n.href == "#/agents" && n.since.is_some());
-    assert!(n.title == "Claude Code: 6 safety checks not run yet" && n.detail.contains("since Claude Code 9.8.7 was verified"), "{n:?}");
+    assert!(n.title == "Claude Code: 7 safety checks not run yet" && n.detail.contains("since Claude Code 9.8.7 was verified"), "{n:?}");
     // A verify that ran them clears it; one that failed says more on its own.
-    let all: Vec<CheckResult> =
-        ["ran", "no-tools-read", "tool-config", "records-read", "env-tool-key", "write-nested-read-only", "temp-read"]
-            .into_iter()
-            .map(check)
-            .collect();
+    let all: Vec<CheckResult> = [
+        "ran",
+        "no-tools-read",
+        "tool-config",
+        "records-read",
+        "env-tool-key",
+        "write-nested-read-only",
+        "temp-read",
+        "tool-shell-hardlink",
+    ]
+    .into_iter()
+    .map(check)
+    .collect();
     e.save_agent_verification(&verified(all)).await.expect("saved");
     assert!(e.needs().await.is_empty());
     e.save_agent_verification(&hangar_engine::agents::Verification { passed: false, ..verified(vec![check("ran")]) }).await.expect("saved");

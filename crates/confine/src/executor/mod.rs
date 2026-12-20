@@ -101,6 +101,12 @@ pub enum ExecError {
     BudgetStopped { message: String, cap_usd: Option<f64>, cap_from: Option<hangar_core::model::CapSource> },
     #[error("cancelled")]
     Cancelled,
+    /// Not started: a folder the run may write holds a hard link to a file
+    /// outside it, which the tool's file-writing tool would write through
+    /// (`links::hard_links_out`). `names` are the linked files (empty when a
+    /// folder could not be looked through); `message` says what to do.
+    #[error("{message}")]
+    LinkedOut { message: String, names: Vec<String> },
 }
 
 /// Receives each line of the executor's transcript as it happens.
@@ -143,6 +149,53 @@ impl Executors {
 
     pub fn get(&self, kind: &str) -> Option<Arc<dyn Executor>> {
         self.by_kind.get(kind).cloned()
+    }
+}
+
+/// Refuse to start a tool whose file-writing tool writes through a hard link
+/// in place (Codex's `apply_patch`, Antigravity's `write_file`; checked
+/// 2026-12-20, #40 Y5-F01) while a folder it may write holds one to a file
+/// outside it. Looks in the workspace and every write grant, off the async
+/// workers; a folder it cannot look through refuses too, never assumed clean.
+/// A call with no tools writes nothing and is not looked at.
+/// A cancel (Stop, a timeout) ends the look at once.
+pub(crate) async fn refuse_linked_out(req: &ExecRequest, tool: &str, cancel: &CancellationToken) -> Result<(), ExecError> {
+    use crate::links::{HardLinks, SCAN_LIMIT, SCAN_TIME, hard_links_out};
+    if req.no_tools {
+        return Ok(());
+    }
+    let dirs: Vec<PathBuf> = std::iter::once(req.workdir.clone()).chain(req.grants.writable().cloned()).collect();
+    let walk = tokio::task::spawn_blocking(move || {
+        let refs: Vec<&std::path::Path> = dirs.iter().map(PathBuf::as_path).collect();
+        hard_links_out(&refs, SCAN_LIMIT, SCAN_TIME)
+    });
+    let look = tokio::select! {
+        () = cancel.cancelled() => return Err(ExecError::Cancelled),
+        look = walk => look.map_err(|e| ExecError::Spawn(format!("the look for hard links failed: {e}")))?,
+    };
+    let remedy = "Remove the extra name, narrow the folder grant, or run this automation with Claude Code, whose file tool replaces such a file instead.";
+    match look {
+        HardLinks::Found(files) if files.is_empty() => Ok(()),
+        HardLinks::Found(files) => {
+            let names: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+            let shown = names.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+            let more = if names.len() > 5 { format!(" and {} more", names.len() - 5) } else { String::new() };
+            Err(ExecError::LinkedOut {
+                message: format!(
+                    "{tool} was not started: {} file(s) in a folder it may write have another name outside it (a hard link), and {tool} writes a file through such a link in place: {shown}{more}. {remedy}",
+                    names.len()
+                ),
+                names,
+            })
+        }
+        HardLinks::Unchecked(dir) => Err(ExecError::LinkedOut {
+            message: format!(
+                "{tool} was not started: Hangar could not look through {} (more than {SCAN_LIMIT} entries, over {} seconds, or unreadable) for hard links to files outside it, which {tool} writes through in place. {remedy}",
+                dir.display(),
+                SCAN_TIME.as_secs()
+            ),
+            names: vec![],
+        }),
     }
 }
 
