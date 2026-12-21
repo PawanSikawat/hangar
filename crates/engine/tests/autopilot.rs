@@ -1140,3 +1140,12 @@ async fn hangars_own_switch_back_note_is_not_one_of_your_reasons() {
     let view = h.e.answers_view().await.expect("answers");
     assert!(view.reasons.iter().all(|r| !r.contains("Switched back")), "{:?}", view.reasons);
 }
+
+#[tokio::test]
+async fn the_note_an_undo_leaves_is_not_one_of_your_reasons_either() {
+    let h = harness();
+    let v = on(&h).await;
+    h.e.undo_suggestion(&v.suggestion.id).await.expect("undone by you");
+    let view = h.e.answers_view().await.expect("answers");
+    assert!(view.reasons.iter().all(|r| r != "Undone by you."), "{:?}", view.reasons);
+}

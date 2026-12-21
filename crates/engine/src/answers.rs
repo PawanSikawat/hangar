@@ -133,8 +133,12 @@ impl Engine {
         let reasons = ds
             .iter()
             .filter(|d| matches!(d.answer, Answer::TurnedDown | Answer::PutBack))
-            // Hangar's own words (an autopilot it switched back) are not what the owner wrote.
-            .filter_map(|d| d.reason.clone().filter(|r| !r.trim().is_empty() && !r.starts_with(hangar_core::autopilot::REVERTED)))
+            // Hangar's own words (an autopilot it switched back, the note an Undo leaves) are not what the owner wrote.
+            .filter_map(|d| {
+                d.reason
+                    .clone()
+                    .filter(|r| !r.trim().is_empty() && !r.starts_with(hangar_core::autopilot::REVERTED) && r != "Undone by you.")
+            })
             .take(3)
             .collect();
         let (rules, problem) = match self.analyse_rules() {
