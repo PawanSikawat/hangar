@@ -70,8 +70,8 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: macos-14, native: true }
-          - { target: x86_64-apple-darwin, os: macos-14, native: false }
+          - { target: aarch64-apple-darwin, os: macos-15, native: true }
+          - { target: x86_64-apple-darwin, os: macos-15, native: false }
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, native: true }
     runs-on: ${{ matrix.os }}
     # Compiling runs every dependency's build script, so this job holds no
@@ -85,6 +85,8 @@ jobs:
       - run: cargo build --release --locked -p hangar --target ${{ matrix.target }}
       - name: Smoke test (the demo, offline)
         if: matrix.native
+        # A hang must fail here, not starve the runner (2026-12-21: it lost the runner for 49 minutes).
+        timeout-minutes: 10
         run: |
           bin="target/${{ matrix.target }}/release/hangar"
           "$bin" --version
@@ -94,7 +96,7 @@ jobs:
         run: |
           name="hangar-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/hangar" README.md "dist/$name/"
+          cp "target/${{ matrix.target }}/release/hangar" README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

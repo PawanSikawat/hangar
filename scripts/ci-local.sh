@@ -61,7 +61,9 @@ install() {
 
 ui() {
   rm -rf "$out/walk"
+  rm -rf "$out/smoke"
   cargo build --release --locked -p hangar &&
+    target/release/hangar test --no-serve --dir "$out/smoke" &&
     node scripts/ui-walk.mjs --out "$out/walk" &&
     node scripts/scenarios.mjs
 }

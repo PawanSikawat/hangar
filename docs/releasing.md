@@ -10,8 +10,9 @@ Every push to `main` and every pull request runs `.github/workflows/ci.yml`:
 - **Install script**: `shellcheck`, then `scripts/install-test.sh` under the runner's `/bin/sh` (dash): `install.sh` against stand-in `gh` and `curl`, covering the verified, refused, signed-out, no-`gh`, pinned, changed, bundle-less and symlinked cases.
 - **UI walkthrough**: a release build, then `scripts/ui-walk.mjs` against `hangar test` in headless Chrome. The screenshots are kept as the `ui-walk-screens` artifact for two weeks.
 - **End-to-end scenarios**: `scripts/scenarios.mjs` on the same build (the real-mail scenario is skipped; it needs `HANGAR_SCENARIO_MAIL`).
+- **Release smoke test**: a release build on `ubuntu-22.04`, the runner the release builds Linux binaries on, then `hangar --version` and `hangar test --no-serve` (10 minutes at most), exactly as the release does.
 
-**Locally:** `sh scripts/ci-local.sh [BASE]` runs every job above on the committed HEAD (uncommitted changes are refused), with coverage against `BASE` (default `origin/main`, so every unpushed commit counts). It runs every job even after one fails, prints each job's result by its CI name, and exits non-zero if any failed; logs are in `$TMPDIR/hangar-ci-local/`. Use it when GitHub Actions cannot run, and push only after it passes. On macOS without rustup's `llvm-tools`, set `LLVM_COV` and `LLVM_PROFDATA`.
+**Locally:** `sh scripts/ci-local.sh [BASE]` runs every job above on the committed HEAD (the release smoke test as `hangar test --no-serve` on this machine, not on Ubuntu 22.04) (uncommitted changes are refused), with coverage against `BASE` (default `origin/main`, so every unpushed commit counts). It runs every job even after one fails, prints each job's result by its CI name, and exits non-zero if any failed; logs are in `$TMPDIR/hangar-ci-local/`. Use it when GitHub Actions cannot run, and push only after it passes. On macOS without rustup's `llvm-tools`, set `LLVM_COV` and `LLVM_PROFDATA`.
 
 ## Cutting a release
 
@@ -23,7 +24,7 @@ Every push to `main` and every pull request runs `.github/workflows/ci.yml`:
    git push origin v0.2.0
    ```
 
-3. `.github/workflows/release.yml` requires the tagged commit to be on `main` (an ancestor of `origin/main`, so a tag on a pull-request branch fails) and waits until the CI run of the push to `main` for that commit has passed (a green pull-request run does not count; push or merge the commit to `main` first), checks the tag against the version, builds the binaries, runs `hangar --version` and `hangar test --no-serve` on the native ones, and publishes a GitHub release with notes generated from the merged changes:
+3. `.github/workflows/release.yml` requires the tagged commit to be on `main` (an ancestor of `origin/main`, so a tag on a pull-request branch fails) and waits until the CI run of the push to `main` for that commit has passed (a green pull-request run does not count; push or merge the commit to `main` first), checks the tag against the version, builds the binaries, runs `hangar --version` and `hangar test --no-serve` on the native ones (CI's `release-smoke` job runs the same on the release's Linux runner for every commit), and publishes a GitHub release with notes generated from the merged changes:
 
    | Asset | For |
    |---|---|

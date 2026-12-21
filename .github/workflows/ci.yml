@@ -1,6 +1,7 @@
 # Every push to main and every pull request: format, lints, tests, a RustSec
-# advisory audit, install.sh's checks, and a walk through every screen of the
-# real app against the offline demo (`hangar test`). A release waits for this
+# advisory audit, install.sh's checks, a walk through every screen of the
+# real app against the offline demo (`hangar test`), and the release's smoke
+# test on the release's own Linux runner. A release waits for this
 # to pass on its commit.
 name: CI
 
@@ -167,3 +168,18 @@ jobs:
           name: ui-walk-screens
           path: ${{ runner.temp }}/walk
           retention-days: 14
+
+  release-smoke:
+    name: Release smoke test (Ubuntu 22.04)
+    # The release builds Linux binaries on ubuntu-22.04 (glibc 2.35) and runs this there; its
+    # procps `kill` differs from ubuntu-latest's, and once took the release's runner down.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked -p hangar
+      - name: The demo, offline
+        timeout-minutes: 10
+        run: target/release/hangar --version && target/release/hangar test --no-serve --dir "$RUNNER_TEMP/demo"

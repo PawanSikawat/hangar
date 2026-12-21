@@ -158,7 +158,17 @@ impl Group {
 }
 
 fn kill_group(pid: u32) {
-    let _ = std::process::Command::new("kill").args(["-KILL", &format!("-{pid}")]).stderr(Stdio::null()).stdout(Stdio::null()).status();
+    if let Some(args) = group_kill_args(pid) {
+        let _ = std::process::Command::new("kill").args(args).stderr(Stdio::null()).stdout(Stdio::null()).status();
+    }
+}
+
+/// `kill`'s arguments for the process group `pid` leads. The `--` is needed: Ubuntu 22.04's
+/// procps `kill` reads `kill -KILL -<pgid>` as `kill(0, SIGKILL)`, which kills the caller's own
+/// group (Hangar, its shell, a CI runner), found 2026-12-21 when the release's smoke test took
+/// its runner down. No group for 0 or 1, which would mean this group or every process.
+fn group_kill_args(pid: u32) -> Option<[String; 3]> {
+    (pid > 1).then(|| ["-KILL".to_string(), "--".to_string(), format!("-{pid}")])
 }
 
 /// Where this process records the programs it starts (#21), and who it is.
@@ -530,6 +540,14 @@ pub async fn run_capped(spec: Spec, max: usize) -> std::io::Result<Captured> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The group is passed after `--`, never as an option `kill` could misread (2026-12-21).
+    #[test]
+    fn a_group_is_killed_after_a_double_dash_and_never_group_0_or_1() {
+        assert_eq!(group_kill_args(4242), Some(["-KILL".to_string(), "--".to_string(), "-4242".to_string()]));
+        assert_eq!(group_kill_args(0), None);
+        assert_eq!(group_kill_args(1), None);
+    }
 
     #[test]
     fn start_times_from_ps_order_two_starts() {
