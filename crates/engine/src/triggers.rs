@@ -650,9 +650,7 @@ impl Engine {
         self.audit("me", if paused { "trigger.paused" } else { "trigger.resumed" }, format!("automation:{id}"), json!({})).await;
         if !paused && self.inner.store.has_friction(hangar_core::friction::Kind::NewSaved, id).await.unwrap_or(false) {
             // The first time a New… automation is switched on.
-            if !self.inner.store.has_friction(hangar_core::friction::Kind::NewEnabled, id).await.unwrap_or(true) {
-                self.friction_step(hangar_core::friction::Kind::NewEnabled, Some(id));
-            }
+            self.friction_step_once(hangar_core::friction::Kind::NewEnabled, id).await;
         }
         self.inner.bus.publish("trigger", Some(id));
         Ok(())

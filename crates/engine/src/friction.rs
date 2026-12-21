@@ -209,6 +209,15 @@ impl Engine {
         self.friction(kind, |e| e.entity = entity.and_then(tag));
     }
 
+    /// Record `kind` for `id` once ever: the first claim in this process wins, and one already in
+    /// the log (an earlier process) stops it too.
+    pub(crate) async fn friction_step_once(&self, kind: Kind, id: &str) {
+        let claimed = self.inner.friction_once.lock().is_ok_and(|mut s| s.insert((kind, id.to_string())));
+        if claimed && !self.inner.store.has_friction(kind, id).await.unwrap_or(true) {
+            self.friction_step(kind, Some(id));
+        }
+    }
+
     /// After a run ends: the first run of an automation made with New…, and the first good run of this home.
     pub(crate) async fn friction_after_run(&self, run: &hangar_core::model::Run) {
         if !self.friction_on() || run.is_eval() {
@@ -216,9 +225,8 @@ impl Engine {
         }
         let store = &self.inner.store;
         let id = run.automation_id.as_str();
-        if store.has_friction(Kind::NewSaved, id).await.unwrap_or(false) && !store.has_friction(Kind::NewFirstRun, id).await.unwrap_or(true)
-        {
-            self.friction_step(Kind::NewFirstRun, Some(id));
+        if store.has_friction(Kind::NewSaved, id).await.unwrap_or(false) {
+            self.friction_step_once(Kind::NewFirstRun, id).await;
         }
         if run.status == hangar_core::enums::RunStatus::Succeeded
             && store.first_friction(Kind::SetupFirstGoodRun).await.is_ok_and(|f| f.is_none())
