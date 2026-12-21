@@ -194,7 +194,7 @@ impl Engine {
             d.outcome = Some(format!("Replaced by a newer draft ({}) from run {}.", newer.id, newer.run_id));
             let _ = self.inner.store.update_draft(d, DraftStatus::Superseded).await;
             self.audit("hangar", "draft.superseded", format!("draft:{}", old.id), json!({ "by": newer.id })).await;
-            self.close_replaced(&old.id);
+            self.close_replaced(&old.id).await;
             self.inner.bus.publish("draft", Some(&old.id));
             n += 1;
         }
@@ -353,7 +353,7 @@ impl Engine {
             )
             .await;
             self.inner.bus.publish("draft", Some(id));
-            self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Approve, origin.via, &d));
+            self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Approve, origin.via, &d)).await;
             self.send_after_undo_window(id.to_string(), at, Duration::from_secs(undo), origin.via);
             // Your decision, as saved, is evidence about the contract too (#14 slice 10).
             let _ = self.suggest_contract(&d.action).await;
@@ -370,7 +370,7 @@ impl Engine {
             json!({ "action": d.action, "mode": mode, "target": d.target, "subject": d.subject, "body": d.body, "channel": origin.via }),
         )
         .await;
-        self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Approve, origin.via, &d));
+        self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Approve, origin.via, &d)).await;
         let done = self.carry_out(d, "me", true, mode).await;
         // Your decision, as saved, is evidence about the contract too (#14 slice 10).
         let _ = self.suggest_contract(&done.action).await;
@@ -613,14 +613,14 @@ impl Engine {
         let _ = self.suggest_contract(&d.action).await;
         self.audit("me", "draft.rejected", format!("draft:{id}"), json!({ "reason": d.outcome, "channel": origin.via })).await;
         self.inner.bus.publish("draft", Some(id));
-        self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Reject, origin.via, &d));
+        self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Reject, origin.via, &d)).await;
         Ok(d)
     }
 
     /// Carry out an approved draft's action and record what happened.
     /// An automatic send whose message Hangar could not check goes back to
     /// the Inbox, where "not checked" is shown, with an approval alert.
-    async fn wait_for_owner(&self, mut d: Draft, actor: &str, why: &'static str) -> Draft {
+    pub(crate) async fn wait_for_owner(&self, mut d: Draft, actor: &str, why: &'static str) -> Draft {
         if !self.inner.store.transition_draft(&d.id, DraftStatus::Approved, DraftStatus::Pending).await.unwrap_or(false) {
             return d;
         }

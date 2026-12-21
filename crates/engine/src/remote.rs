@@ -139,6 +139,10 @@ const REFUSAL_TABLE: usize = 256;
 pub(crate) struct ChatState {
     /// Presses being handled, so a slow one never stops the connection reading.
     pub press_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Chat edits of one draft, in order: a counter taken when each is queued, and per draft the last one
+    /// applied, so the last edit sent is always the latest state of the draft.
+    pub edit_seq: std::sync::atomic::AtomicU64,
+    pub edit_locks: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<Option<u64>>>>>,
     /// A service's own "try again in N seconds" (Telegram's `retry_after`), honoured by the next wait.
     pub retry_after: Mutex<Option<Duration>>,
     /// Per refused presser: when its last refusal was audited and how many were left out since.
@@ -154,6 +158,8 @@ impl Default for ChatState {
     fn default() -> Self {
         ChatState {
             press_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(PRESS_SLOTS)),
+            edit_seq: std::sync::atomic::AtomicU64::new(0),
+            edit_locks: Mutex::new(HashMap::new()),
             retry_after: Mutex::new(None),
             refusals: Mutex::new(HashMap::new()),
             status: Mutex::new(HashMap::new()),
@@ -413,20 +419,9 @@ impl Engine {
             return;
         }
         self.inner.bus.publish("draft", Some(draft_id));
-        let Ok(settings) = self.alert_settings() else { return };
-        // The edits go out in a task of their own: an undo (or a start-up) never waits on the network.
-        let e = self.clone();
-        if let Ok(h) = tokio::runtime::Handle::try_current() {
-            h.spawn(async move {
-                for o in was {
-                    if let Some(ch) = settings.channels.get(&o.channel) {
-                        let _ = e
-                            .chat_edit(ch, &o, "Hangar: undone in Hangar; the draft waits for you in the Inbox. These buttons stay used.")
-                            .await;
-                    }
-                }
-            });
-        }
+        // The edit goes out in a task of its own (an undo or a start-up never waits on the network), after
+        // the "approved" edit of the same draft and never before it.
+        self.spawn_edits(draft_id, was, "Hangar: undone in Hangar; the draft waits for you in the Inbox. These buttons stay used.".into());
     }
 
     /// A draft's delivery has been checked (a reply Hangar reads before it can be
@@ -648,45 +643,52 @@ impl Engine {
     // ---- a decision elsewhere closes the chat messages ---------------------------------
 
     /// A draft was decided (in `via`): every open message of it says so.
-    pub(crate) fn close_remote(&self, draft_id: &str, via: Via, text: String) {
-        let e = self.clone();
-        let id = draft_id.to_string();
-        if let Ok(h) = tokio::runtime::Handle::try_current() {
-            h.spawn(async move { e.close_remote_now(&id, via, &text).await });
-        }
+    /// Where it was decided is recorded now (so an undo straight after always sees it); only the
+    /// network edits are sent in the background, in order ([`Self::spawn_edits`]).
+    pub(crate) async fn close_remote(&self, draft_id: &str, via: Via, text: String) {
+        let Ok(open) = self.inner.store.close_offers(draft_id, via).await else { return };
+        self.spawn_edits(draft_id, open, format!("Hangar: {text}"));
     }
 
-    /// [`Self::close_remote`], waiting for the edits. `text` is the whole sentence.
-    pub async fn close_remote_now(&self, draft_id: &str, via: Via, text: &str) {
-        let Ok(open) = self.inner.store.close_offers(draft_id, via).await else { return };
-        if open.is_empty() {
+    /// Edit these offers' messages to say `text`, in a task of its own, after any earlier edit of
+    /// the same draft has finished and never after a later one: edits of a draft are numbered as
+    /// they are queued, run one at a time, and one that a later edit already overtook is dropped.
+    pub(crate) fn spawn_edits(&self, draft_id: &str, offers: Vec<Offer>, text: String) {
+        if offers.is_empty() {
             return;
         }
-        let Ok(settings) = self.alert_settings() else { return };
-        for o in open {
-            if let Some(ch) = settings.channels.get(&o.channel) {
-                if let Err(err) = self.chat_edit(ch, &o, &format!("Hangar: {text}")).await {
-                    tracing::warn!("could not update a message in {}: {err}", o.channel);
-                }
+        let seq = self.inner.chat_state.edit_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let lock = {
+            let Ok(mut m) = self.inner.chat_state.edit_locks.lock() else { return };
+            if m.len() > 1024 {
+                m.retain(|_, l| std::sync::Arc::strong_count(l) > 1);
             }
-        }
-    }
-
-    /// A draft was replaced by a newer one: its messages say so and stop.
-    pub(crate) fn close_replaced(&self, draft_id: &str) {
+            m.entry(draft_id.to_string()).or_default().clone()
+        };
         let e = self.clone();
-        let id = draft_id.to_string();
         if let Ok(h) = tokio::runtime::Handle::try_current() {
             h.spawn(async move {
-                let Ok(open) = e.inner.store.close_offers(&id, Via::Inbox).await else { return };
+                let mut last = lock.lock().await;
+                if last.is_some_and(|l| l > seq) {
+                    return;
+                }
+                *last = Some(seq);
                 let Ok(settings) = e.alert_settings() else { return };
-                for o in open {
-                    if let Some(ch) = settings.channels.get(&o.channel) {
-                        let _ = e.chat_edit(ch, &o, "Hangar: replaced by a newer draft. Open Hangar for it.").await;
+                for o in offers {
+                    if let Some(ch) = settings.channels.get(&o.channel)
+                        && let Err(err) = e.chat_edit(ch, &o, &text).await
+                    {
+                        tracing::warn!("could not update a message in {}: {err}", o.channel);
                     }
                 }
             });
         }
+    }
+
+    /// A draft was replaced by a newer one: its messages say so and stop.
+    pub(crate) async fn close_replaced(&self, draft_id: &str) {
+        let Ok(open) = self.inner.store.close_offers(draft_id, Via::Inbox).await else { return };
+        self.spawn_edits(draft_id, open, "Hangar: replaced by a newer draft. Open Hangar for it.".into());
     }
 
     /// Expired buttons say so (nothing is decided by the expiry), and old
@@ -1112,5 +1114,99 @@ mod tests {
         assert_eq!(limited, ("HTTP 429: Too Many Requests".to_string(), Some(7)));
         assert_eq!(api_ok(&reply(500, "<html>")).expect_err("not json").1, None);
         assert!(api_ok(&reply(200, r#"{"ok":true}"#)).is_ok());
+    }
+
+    // ---- every path that sends a chat-decided draft back to Pending forgets where it was decided ----
+
+    async fn engine_with_decided(status: DraftStatus, automation: &str) -> (tempfile::TempDir, Engine, Draft) {
+        let t = tempfile::tempdir().expect("tempdir");
+        std::fs::write(t.path().join("hangar.yaml"), "notifications: false\n").expect("settings");
+        let e = Engine::builder(t.path()).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
+        let now = Utc::now();
+        let d = Draft {
+            id: "d1".into(),
+            run_id: "r1".into(),
+            automation_id: automation.into(),
+            action: "reply".into(),
+            target: None,
+            subject: None,
+            body: "text".into(),
+            rationale: None,
+            policy: hangar_core::enums::Policy::Approve,
+            status,
+            outcome: None,
+            created_at: now,
+            decided_at: Some(now),
+            send_at: Some(now),
+            nothing_sent: false,
+            changed: vec![],
+            delivery: None,
+            shadow: false,
+        };
+        let run = hangar_core::model::Run {
+            id: "r1".into(),
+            automation_id: automation.into(),
+            case_id: None,
+            trigger: hangar_core::enums::TriggerKind::Manual,
+            title: "A run".into(),
+            status: hangar_core::enums::RunStatus::Succeeded,
+            closure: hangar_core::enums::Closure::Open,
+            summary: None,
+            error: None,
+            inputs: json!(null),
+            event: None,
+            findings: vec![],
+            cost_usd: None,
+            agent: None,
+            model: None,
+            tokens: None,
+            steps: vec![],
+            deadline: None,
+            context: Default::default(),
+            eval: None,
+            stop: None,
+            created_at: now,
+            started_at: None,
+            finished_at: None,
+        };
+        e.store().save_run(run).await.expect("run");
+        e.store().save_draft(d.clone()).await.expect("draft");
+        let offer = Offer {
+            id: "o1".into(),
+            draft_id: d.id.clone(),
+            channel: ChannelKind::Telegram,
+            text_hash: "h".into(),
+            chat: "1".into(),
+            message_ref: "1".into(),
+            created_at: now,
+            expires_at: now + chrono::Duration::hours(24),
+            state: "open".into(),
+            decided_via: None,
+        };
+        e.store().add_offer(offer, vec![]).await.expect("offer");
+        e.store().close_offers(&d.id, Via::Telegram).await.expect("decided in Telegram");
+        assert_eq!(e.store().decided_via(&d.id).await.expect("via"), Some(Via::Telegram));
+        (t, e, d)
+    }
+
+    #[tokio::test]
+    async fn a_restart_a_hold_and_waiting_for_the_owner_each_forget_where_a_draft_was_decided() {
+        // A start-up finds the draft in its undo window.
+        let (_t, e, d) = engine_with_decided(DraftStatus::Sending, "vote").await;
+        assert_eq!(e.restore_sending_drafts().await, 1);
+        assert_eq!(e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+        assert_eq!(e.store().decided_via(&d.id).await.expect("via"), None, "after a restart");
+
+        // The automation is held while the draft waits out its undo window.
+        let (_t, e, d) = engine_with_decided(DraftStatus::Sending, "vote").await;
+        e.hold_sending("vote").await;
+        assert_eq!(e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+        assert_eq!(e.store().decided_via(&d.id).await.expect("via"), None, "after a hold");
+
+        // An automatic send could not be checked and waits for the owner.
+        let (_t, e, d) = engine_with_decided(DraftStatus::Approved, "vote").await;
+        let back = e.wait_for_owner(d.clone(), "vote", "not checked").await;
+        assert_eq!(back.status, DraftStatus::Pending);
+        assert_eq!(e.store().decided_via(&d.id).await.expect("via"), None, "after waiting for the owner");
     }
 }

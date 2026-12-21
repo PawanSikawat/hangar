@@ -857,6 +857,7 @@ await scenario(28, "Antigravity: a run on the demo's agy reads like the other to
 await scenario(29, "Approve where you are: a draft decided from Telegram once, only by its owner, on the text shown; the Inbox closes it", async () => {
   const s = demo;
   await releaseDiscuss(s);
+  const quotedBody = (body) => body.replace(/\r\n/g, "\n").replace(/[\r\u0085\u2028\u2029\u000b\u000c]/g, "\n").split("\n").map((l) => `┃ ${l}`.trimEnd()).join("\n");
   const OWNER = "5123456789";
   const calls = () => { try { return readFileSync(join(demoDir, "state/chat-calls.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
   const press = (data, from = OWNER) => writeFileSync(join(demoDir, "state/chat-updates.json"), JSON.stringify([{ update_id: Date.now(), callback_query: { id: `cq${Date.now()}`, from: { id: Number(from) }, message: { message_id: 1, chat: { id: Number(OWNER) } }, data } }]));
@@ -882,7 +883,7 @@ await scenario(29, "Approve where you are: a draft decided from Telegram once, o
   const run1 = await fresh();
   const offer = await offered(0);
   const d = await draftOf(run1);
-  check(offer.body.text.includes(d.subject) && offer.body.text.includes(d.body.split("\n")[0]), "the chat shows the draft's subject and text", offer.body.text.slice(0, 200));
+  check(offer.body.text.includes(d.subject) && offer.body.text.includes(quotedBody(d.body)), "the chat shows the draft's subject and text", offer.body.text.slice(0, 200));
   check(JSON.stringify(buttons(offer).map((b) => b[0])) === '["Approve","Reject"]', "Approve and Reject");
   press(buttons(offer)[0][1], "999");
   await s.until(async () => (await audit()).some((a) => a.action === "remote.refused" && a.detail.why === "not_owner"), 15000, "a stranger's press refused");

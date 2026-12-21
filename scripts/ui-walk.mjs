@@ -1703,6 +1703,7 @@ await step("alerts-kinds-timing", async () => {
 
 // Approve where you are (#43): Telegram (the demo's stand-in records every call in state/chat-calls.jsonl
 // and reads presses from state/chat-updates.json; nothing reaches Telegram or Slack).
+const quotedBody = (body) => body.replace(/\r\n/g, "\n").replace(/[\r\u0085\u2028\u2029\u000b\u000c]/g, "\n").split("\n").map((l) => `┃ ${l}`.trimEnd()).join("\n");
 const CHAT_OWNER = "5123456789";
 const CHAT_TOKEN = "123456789:AAEabcdefghijklmnopqrstuvwxyz0123";
 const chatCalls = () => {
@@ -1758,7 +1759,7 @@ await step("inbox-via-telegram", async () => {
   const runIdNew = await freshReply();
   const offer = await waitFor(() => chatCalls().find((c) => c.method === "sendMessage" && /proposes: Reply on the dev list/.test(c.body.text)), "the draft is offered in Telegram, once Hangar has checked where it goes", 40);
   const d = (await api("GET", "/drafts?limit=1000")).find((x) => x.run_id === runIdNew);
-  await expect(async () => offer.body.text.includes(d.body.split("\n")[0]) && offer.body.text.includes(d.subject), "the message shows the draft's own text and subject");
+  await expect(async () => offer.body.text.includes(quotedBody(d.body)) && offer.body.text.includes(d.subject), "the message shows the draft's own text and subject");
   await expect(async () => JSON.stringify(offerButtons(offer).map((x) => x[0])) === '["Approve","Reject"]', "Approve and Reject");
   await go(`#/inbox/${d.id}`);
   await b.until("document.querySelector('.dhead')");

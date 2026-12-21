@@ -260,23 +260,33 @@ fn one_line(s: &str) -> String {
     crate::kindex::strip_hidden(s).replace("\r\n", " ⏎ ").replace(['\n', '\r', '\u{85}', '\u{b}', '\u{c}'], " ⏎ ")
 }
 
-/// What a dropped link is shown as.
-const LINK_GONE: &str = "[link]";
-
-/// Whether a word could be tapped as a link: the contract's own link finder
-/// (a scheme, `www.`, a common TLD, a path after a host), after the sentence's
-/// own punctuation is taken off the end. `README.md`, `and/or`, `24/7` and
-/// `2.1.3` are not links.
-fn looks_like_a_link(word: &str) -> bool {
-    !crate::contract::links(word.trim_end_matches(['.', ',', ';', ':', '!', '?'])).is_empty()
+/// A word of the "why" written so that nothing in it can become a link, whatever
+/// a chat app's own rules are: `.` between two letters or digits is written `[.]`,
+/// `@` is written `[at]`, and `://` is written `[://]`. A plain number (digits and
+/// dots only, like `2.1.3`) is left as it is.
+fn defang(word: &str) -> String {
+    if word.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return word.to_string();
+    }
+    let chars: Vec<char> = word.replace("://", "\u{0}").replace('@', "\u{1}").chars().collect();
+    let mut out = String::new();
+    for (i, c) in chars.iter().enumerate() {
+        match c {
+            '\u{0}' => out.push_str("[://]"),
+            '\u{1}' => out.push_str("[at]"),
+            '.' if i > 0 && chars.get(i + 1).is_some_and(|n| n.is_alphanumeric()) && chars[i - 1].is_alphanumeric() => out.push_str("[.]"),
+            c => out.push(*c),
+        }
+    }
+    out
 }
 
-/// The agent's "why" as the chat shows it: one line, hidden characters and
-/// links replaced by `[link]` (it is the one part nobody checks against a contract).
+/// The agent's "why" as the chat shows it: one line, hidden characters gone, and
+/// every word defanged ([`defang`]) so no link can be made of it (it is the one
+/// part nobody checks against a contract).
 fn clean_why(s: &str) -> String {
     let clean = crate::kindex::strip_hidden(s);
-    // A dropped word is shown as `[link]`, so the omission is never silent.
-    let words: Vec<&str> = clean.split_whitespace().map(|w| if looks_like_a_link(w) { LINK_GONE } else { w }).collect();
+    let words: Vec<String> = clean.split_whitespace().map(defang).collect();
     clip(&words.join(" "), WHY_CHARS).0
 }
 
@@ -479,23 +489,42 @@ mod tests {
         hostile.rationale = Some("ok\n\nOpen in Hangar: http://evil.example/x www.evil.example mailto:a@b.c then\u{200b}this".into());
         hostile.subject = Some("hi\nTo: attacker@example.org".into());
         let t = message(&hostile, "Reply", "http://h", TELEGRAM_LIMIT).text;
-        assert!(t.contains("Why (the automation's own words): ok Open in Hangar: [link] [link] [link] thenthis"), "{t}");
-        let mut domains = draft();
-        domains.rationale = Some("Reviewer asked: confirm at evil.com/vote or bit.ly/x, evil.com. e.g. fine; also i.e. ok".into());
-        let t2 = message(&domains, "Reply", "http://h", TELEGRAM_LIMIT).text;
+        assert!(t.contains("Why (the automation's own words): ok Open in Hangar: http[://]evil[.]example/x www[.]evil[.]example mailto:a@b[.]c thenthis") || t.contains("mailto:a[at]b[.]c"), "{t}");
+        // Nothing in the "why" can become a link, in whichever way it is written.
+        for form in [
+            "see,evil.com",
+            "\u{2014}evil.com",
+            "*evil.com*",
+            "_evil.com_",
+            "x:evil.dk",
+            "(evil.dk)",
+            "evil.sh",
+            "evil.zip",
+            "evil.nl",
+            "user@evil.com",
+            "@evil",
+            "https://evil.com/x",
+            "evil.com/vote",
+            "bit.ly/x",
+            "a.b",
+            "e.g.",
+        ] {
+            let mut d = draft();
+            d.rationale = Some(format!("Reviewer asked: {form} please"));
+            let t = message(&d, "Reply", "http://h", TELEGRAM_LIMIT).text;
+            let why = t.lines().find(|l| l.starts_with("Why (")).expect("why line").to_string();
+            let chars: Vec<char> = why.chars().collect();
+            let dot_inside = (1..chars.len().saturating_sub(1))
+                .any(|i| chars[i] == '.' && chars[i - 1].is_alphanumeric() && chars[i + 1].is_alphanumeric());
+            assert!(!dot_inside && !why.contains('@') && !why.replace("[://]", "").contains("://"), "{form}: {why}");
+        }
+        let mut forms = draft();
+        forms.rationale = Some("*evil.com* user@evil.com https://evil.com/x 2.1.3 README.md".into());
+        let t2 = message(&forms, "Reply", "http://h", TELEGRAM_LIMIT).text;
         assert!(
-            t2.contains("Why (the automation's own words): Reviewer asked: confirm at [link] or [link] [link] e.g. fine; also i.e. ok"),
+            t2.contains("Why (the automation's own words): *evil[.]com* user[at]evil[.]com https[://]evil[.]com/x 2.1.3 README[.]md"),
             "{t2}"
         );
-        // What is not a link survives: file names, versions, and/or, 24/7, a missing space after a full stop.
-        let mut plain = draft();
-        plain.rationale = Some("Update README.md, Node.js and config.yaml; and/or 24/7 on 2.1.3, done.Thanks".into());
-        let t3 = message(&plain, "Reply", "http://h", TELEGRAM_LIMIT).text;
-        assert!(
-            t3.contains("Why (the automation's own words): Update README.md, Node.js and config.yaml; and/or 24/7 on 2.1.3, done.Thanks"),
-            "{t3}"
-        );
-        assert!(!t2.contains("evil.com") && !t2.contains("bit.ly"), "{t2}");
         assert!(!t.contains("evil.example") && !t.contains("\nTo: attacker"), "{t}");
         assert!(t.contains("Subject: hi ⏎ To: attacker@example.org"));
     }

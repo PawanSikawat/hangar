@@ -1449,3 +1449,33 @@ async fn undoing_a_chat_approval_returns_at_once_whatever_the_chat_takes() {
     assert!(started.elapsed() < Duration::from_millis(700), "undo waited on the chat: {:?}", started.elapsed());
     until(|| h.fake.calls("editMessageText").len() == 2).await;
 }
+
+/// An undo that comes while the "approved" edit is still going out does not overtake it: the last edit is the "undone" one.
+#[tokio::test]
+async fn an_undo_while_the_approved_edit_is_still_going_out_ends_with_the_undone_message() {
+    let h = harness_with(|r| {
+        write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search]\n    write: [mcp__g__reply]\n");
+        write(
+            r,
+            "actions.yaml",
+            "reply:\n  name: Reply\n  type: agent\n  connector: gmail\n  find: [mcp__g__search]\n  send: mcp__g__reply\n  undo_secs: 30\n  instructions: Reply.\n",
+        );
+    })
+    .await;
+    telegram_on(&h).await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    h.fake.set(|s| s.slow_ms = 1200);
+    tg_press(&h, 1, OWNER, OWNER, &tg_buttons(&h.fake.calls("sendMessage")[0])[0].1);
+    status_is(&h.e, &d.id, DraftStatus::Sending).await;
+    until(|| h.fake.calls("editMessageText").len() == 1).await; // the "approved" edit is in flight, slowly
+    assert_eq!(h.e.store().decided_via(&d.id).await.expect("via"), Some(Via::Telegram), "recorded before the edit goes out");
+    h.e.undo_send(&d.id).await.expect("undone");
+    assert_eq!(h.e.store().decided_via(&d.id).await.expect("via"), None, "cleared at once");
+    until(|| h.fake.calls("editMessageText").len() == 2).await;
+    let texts: Vec<String> =
+        h.fake.calls("editMessageText").iter().map(|c| c.body["text"].as_str().unwrap_or_default().to_string()).collect();
+    assert!(texts[0].contains("approved in Telegram") && texts[1].contains("undone in Hangar"), "{texts:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.fake.calls("editMessageText").len(), 2, "and nothing after it");
+}

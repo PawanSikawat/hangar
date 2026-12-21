@@ -517,7 +517,7 @@ impl Engine {
 
     /// Drafts of this automation waiting out their undo window go back to
     /// the Inbox (compare-and-set: a send that already claimed one wins).
-    async fn hold_sending(&self, automation_id: &str) {
+    pub(crate) async fn hold_sending(&self, automation_id: &str) {
         let sending = self
             .inner
             .store
