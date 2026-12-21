@@ -424,7 +424,7 @@ Asked for by the owner (2026-12-19): five features that make Hangar simpler, not
 
 Asked for by the owner (2026-12-21): Hangar must be as intuitive as possible, and every human-in-the-loop step as frictionless as possible, without weakening the primary goal. Measured first, locally only:
 
-- **Friction log (#41):** time, clicks, keys and waits behind every decision, interruption and setup step, recorded on this machine only, with no text, exportable, with an off switch. The baseline for the rest.
+- **Friction log (#41, done):** time, clicks, keys and waits behind every decision, interruption and setup step, recorded on this machine only (counts, ids, durations and size buckets, enforced by the event type; no network path, enforced by a test), exportable, on by default with an off switch (`friction_log`), 180 days, Settings → Friction. The baseline for the rest. Not recorded yet, because the moment does not exist: notifications held by quiet hours (#50), and how long a blocked run waited.
 - **Verify safety runs itself (#42):** a new tool version is checked in the background, and runs wait instead of failing; the owner is asked only when it fails.
 - **Approve where you are (#43):** decide drafts from a notification, Slack or Telegram, bound to the exact text shown.
 - **Earned autopilot (#44):** after an unbroken record of unchanged approvals, offer `auto` with a narrow contract; it reverts at the first rejection.

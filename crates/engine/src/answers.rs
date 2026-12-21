@@ -243,6 +243,7 @@ impl Engine {
                 let name = self.element_name(element);
                 self.alert(Alert::new(AlertKind::Learning).at("inbox"), "Stop suggesting this?", &format!("You turned down Hangar's suggestions for {name} several times in a row. Its Learning card offers to stop {what} there."));
                 self.audit("hangar", "skip.offered", element.to_string(), json!({ "family": family, "words": o.words })).await;
+                self.friction_suggestion(hangar_core::friction::Kind::SuggestionOffered, &format!("skip.{family}"));
                 self.inner.bus.publish("proposal", None);
             }
         }
@@ -343,6 +344,7 @@ impl Engine {
                     json!({ "facet": "analyse.skip", "words": o.words, "file": change.file }),
                 )
                 .await;
+                self.friction_suggestion(hangar_core::friction::Kind::SuggestionAccepted, &format!("skip.{}", o.family));
                 self.inner.bus.publish("registry", None);
                 Ok(change)
             }
@@ -360,6 +362,7 @@ impl Engine {
             return Err(EngineError::Conflict(format!("this offer is already {}", o.status)));
         }
         self.audit("me", "skip.kept", id.to_string(), json!({})).await;
+        self.friction(hangar_core::friction::Kind::SuggestionRejected, |e| e.element = hangar_core::friction::Tag::new("skip").ok());
         Ok(())
     }
 
@@ -379,6 +382,7 @@ impl Engine {
         self.edit_definition(&path, |t| skip_edit::remove_skip(t, owner, &words).map_err(EngineError::Conflict), "this undo").await?;
         self.inner.store.transition_skip_offer(id, SkipStatus::Applied, SkipStatus::Undone, None).await?;
         self.audit("me", "definition.untuned", o.element.clone(), json!({ "facet": "analyse.skip", "words": o.words, "file": rel })).await;
+        self.friction_suggestion(hangar_core::friction::Kind::SuggestionReverted, &format!("skip.{}", o.family));
         self.inner.bus.publish("registry", None);
         Ok(SkipChange { file: rel, diff: line_diff(&text, &new), hash: sha(&new), words: o.words })
     }

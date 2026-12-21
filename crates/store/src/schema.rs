@@ -473,6 +473,27 @@ const MIGRATIONS: &[&str] = &[
     UPDATE triage_corrections SET claude = 'agent' WHERE field = 'owner' AND claude = 'claude';
     UPDATE triage_corrections SET yours = 'agent' WHERE field = 'owner' AND yours = 'claude';
     "#,
+    // 34: the friction log (#41), append-only: kinds, ids, counts, durations and
+    // times only. There is no text column, and nothing here is ever sent anywhere.
+    r#"
+    CREATE TABLE friction (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        session     TEXT NOT NULL,
+        kind        TEXT NOT NULL,
+        element     TEXT,
+        entity      TEXT,
+        automation  TEXT,
+        action      TEXT,
+        how         TEXT,
+        bucket      TEXT,
+        count       INTEGER,
+        duration_ms INTEGER,
+        flag        INTEGER,
+        mono_ms     INTEGER NOT NULL,
+        at          TEXT NOT NULL
+    );
+    CREATE INDEX friction_by_time ON friction (at);
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

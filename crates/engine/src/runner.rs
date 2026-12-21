@@ -450,6 +450,7 @@ impl Engine {
             }
         }
         if !blocking.is_empty() {
+            self.friction_run_waiting(&run.id, &run.automation_id, "preflight");
             run.status = RunStatus::Blocked;
             run.error = Some(format!(
                 "Preflight checks failed: {}",
@@ -531,6 +532,7 @@ impl Engine {
     /// End a run that could not start (no free slot, a nearly full disk) as `blocked`, loudly:
     /// which run was lost, and what to do (#40 RUN-F04).
     async fn block_before_start(&self, mut run: Run, why: String, how: &str, slot: Option<crate::engine::RunSlot>) {
+        self.friction_run_waiting(&run.id, &run.automation_id, "start");
         run.status = RunStatus::Blocked;
         run.error = Some(why);
         if !run.is_eval() {
@@ -1065,6 +1067,7 @@ impl Engine {
                 unsaved.push(format!("a draft for {name} ({e})"));
                 continue;
             }
+            self.friction_draft_ready(&d);
             saved.push((d, policy, broken, refused, go));
         }
         for (mut d, policy, broken, refused, go) in saved {
@@ -1485,6 +1488,7 @@ impl Engine {
         }
         // A trial of a cheaper model (#14 slice 15): this run's twin.
         self.after_real_run(&run).await;
+        self.friction_after_run(&run).await;
     }
 
     /// The end of a run Hangar could not record (a full disk): its status,

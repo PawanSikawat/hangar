@@ -274,6 +274,7 @@ impl Engine {
         }
         let broken = contract_violations(&reg, &edited);
         if !broken.is_empty() {
+            self.friction(hangar_core::friction::Kind::ActionRefused, |e| e.element = hangar_core::friction::Tag::new("contract").ok());
             return Err(EngineError::Invalid(format!(
                 "The action's contract refuses this: {}. Change the text, or the contract in actions.yaml.",
                 broken.join("; ")
@@ -287,6 +288,7 @@ impl Engine {
         }
         // The owner's decision is evidence for what the automation should learn (#4).
         self.record_decision(&current, Some(&edited), None).await;
+        self.friction_decided(&current, &edited);
         let mut d = self.inner.store.get_draft(id).await?;
         if let Some(b) = edit.body {
             d.body = b;
@@ -456,6 +458,7 @@ impl Engine {
         d.decided_at = None;
         self.inner.store.update_draft(d.clone(), DraftStatus::Pending).await?;
         self.audit("me", "draft.undone", format!("draft:{id}"), json!({})).await;
+        self.friction_step(hangar_core::friction::Kind::DraftUndone, Some(id));
         self.inner.bus.publish("draft", Some(id));
         Ok(d)
     }
@@ -535,6 +538,7 @@ impl Engine {
         d.outcome = reason.filter(|r| !r.trim().is_empty()).map(|r| format!("Rejected: {r}"));
         self.inner.store.update_draft(d.clone(), DraftStatus::Rejected).await?;
         self.record_decision(&d, None, d.outcome.as_deref()).await;
+        self.friction_rejected(&d);
         let _ = self.suggest_contract(&d.action).await;
         self.audit("me", "draft.rejected", format!("draft:{id}"), json!({ "reason": d.outcome })).await;
         self.inner.bus.publish("draft", Some(id));
@@ -661,6 +665,9 @@ impl Engine {
                     json!({ "action": d.action, "outcome": d.outcome, "changed": d.changed }),
                 )
                 .await;
+                if !by_owner && mode == Deliver::Send {
+                    self.friction_auto_sent(&d);
+                }
                 if !d.changed.is_empty() {
                     self.follow_up_changed_text(&d).await;
                 }

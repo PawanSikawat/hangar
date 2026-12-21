@@ -10,6 +10,7 @@ import { installPalette } from "./palette.js";
 import { installShell, syncShell, refreshBadges, libraryHash } from "./shell.js";
 import { startLive, onChange } from "./live.js";
 import { signIn, whenLocked } from "./api.js";
+import { startFriction } from "./friction.js";
 import { renderLocked } from "./views/locked.js";
 import { renderOverview } from "./views/overview.js";
 import { renderInbox } from "./views/inbox.js";
@@ -21,6 +22,7 @@ import { renderHealth } from "./views/health.js";
 import { renderAudit } from "./views/audit.js";
 import { renderAlerts } from "./views/alerts.js";
 import { renderSettings } from "./views/settings.js";
+import { renderFriction } from "./views/friction.js";
 import { renderAgents } from "./views/agents.js";
 
 route("#/overview", renderOverview);
@@ -48,6 +50,7 @@ route("#/audit", renderAudit);
 route("#/alerts", renderAlerts);
 route("#/agents", renderAgents);
 route("#/settings", renderSettings);
+route("#/settings/friction", renderFriction);
 
 // A session first (#10): without one every /api call but /meta is refused.
 const session = await signIn();
@@ -66,6 +69,7 @@ whenLocked(() => lock());
 window.addEventListener("storage", (e) => { if (locked && e.key === "hangar.token" && e.newValue) location.reload(); });
 if (session.authed) {
   startLive();
+  startFriction();
   refreshBadges();
   onChange(null, refreshBadges, 800);
   startRouter(view);

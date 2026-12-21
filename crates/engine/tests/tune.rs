@@ -180,6 +180,19 @@ async fn a_quiet_schedule_is_suggested_once_and_changed_only_by_the_owner() {
     assert_eq!(file(&h, "ci"), CI);
     assert!(matches!(e.undo_suggestion(&id).await, Err(EngineError::Conflict(_))));
     assert_eq!(e.check_suggestions().await, 0, "undone: not again");
+
+    // The trust loop is in the friction log (#41): offered, accepted, put back, by family.
+    e.friction_flush().await;
+    let kinds: Vec<_> = e
+        .store()
+        .friction_since(Utc::now() - chrono::Duration::days(1))
+        .await
+        .expect("friction")
+        .into_iter()
+        .filter(|f| f.element.as_ref().is_some_and(|t| t.as_str() == "trigger.schedule"))
+        .map(|f| f.kind.as_str())
+        .collect();
+    assert_eq!(kinds, ["suggestion.offered", "suggestion.accepted", "suggestion.reverted"]);
 }
 
 #[tokio::test]

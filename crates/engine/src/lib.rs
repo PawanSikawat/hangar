@@ -38,6 +38,7 @@ mod engine;
 pub mod error;
 pub mod evals;
 pub mod fix;
+pub mod friction;
 pub mod gaps;
 pub mod health;
 pub mod history;

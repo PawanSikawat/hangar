@@ -3,6 +3,8 @@
 // and every request that changes something also carries `X-Hangar: 1` (the
 // server refuses it otherwise; see crates/server/src/guard.rs).
 
+import { noteRequest } from "./friction.js";
+
 export class ApiError extends Error {
   constructor(status, message, auth = false) {
     super(message || `HTTP ${status}`);
@@ -34,7 +36,14 @@ export async function api(path, { method = "GET", body } = {}) {
   if (t) headers["X-Hangar-Token"] = t;
   if (method !== "GET") headers["X-Hangar"] = "1";
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const resp = await fetch(`/api${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  let resp;
+  try {
+    resp = await fetch(`/api${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  } catch (e) {
+    noteRequest(path, method, 0);
+    throw e;
+  }
+  noteRequest(path, method, resp.status);
   if (resp.status === 204) return null;
   const text = await resp.text();
   let data = null;

@@ -191,6 +191,7 @@ impl Engine {
             }
             kept.push(KeptDraft { id: id.clone(), at: Instant::now(), answer, shown: shown(&draft) });
         }
+        self.friction_step(hangar_core::friction::Kind::NewDrafted, None);
         Ok(DescribeView { draft_id: id, draft, problem, tool: agent.name(), cost_usd: out.cost_usd })
     }
 
@@ -250,6 +251,7 @@ impl Engine {
         )
         .await;
         self.inner.bus.publish("registry", None);
+        self.friction_step(hangar_core::friction::Kind::NewSaved, Some(&draft.id));
         Ok(draft.id)
     }
 }

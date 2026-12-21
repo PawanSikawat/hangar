@@ -304,6 +304,11 @@ impl Engine {
             diff.push(["+".to_string(), f.after.clone()]);
             access |= !deffix::plain_line(kind, &old_lines, f.line - 1) || !deffix::plain_line(kind, &new_lines, f.line - 1);
         }
+        let ask = self.ask_view(kind, &p, &text);
+        if fixes.is_empty() && !ask.possible {
+            // Nothing Hangar can do: this one needs a hand edit.
+            self.friction_step(hangar_core::friction::Kind::FixHandEdit, None);
+        }
         Ok(FixView {
             file: file.to_string(),
             key: key.to_string(),
@@ -318,7 +323,7 @@ impl Engine {
             goes_live: true,
             fix_id: None,
             summary: None,
-            ask: self.ask_view(kind, &p, &text),
+            ask,
         })
     }
 
@@ -333,6 +338,7 @@ impl Engine {
         };
         let _asking = Asking::claim(self, key)?;
         let (with, summary) = self.ask_window(kind, &p, &ask).await?;
+        self.friction_step(hangar_core::friction::Kind::FixAsked, None);
         let old: Vec<&str> = deffix::lines(&text)[lo - 1..hi].to_vec();
         if with.len() > old.len() + 5 {
             return Err(EngineError::Invalid(format!(
@@ -504,6 +510,7 @@ impl Engine {
         let (old_l, new_l) = (deffix::lines(&text), deffix::lines(&new_text));
         let changed: Vec<usize> = (0..old_l.len().max(new_l.len())).filter(|&i| old_l.get(i) != new_l.get(i)).map(|i| i + 1).collect();
         let access = !deffix::plain_change(kind, &text, &new_text, &changed, &changed);
+        self.friction_step(hangar_core::friction::Kind::FixApplied, None);
         self.audit(
             "me",
             "definition.fixed",

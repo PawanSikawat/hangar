@@ -30,6 +30,7 @@ All colours, sizes, spaces and radii are custom properties in `styles.css`. Dark
 
 **Navigation** (#30): the sidebar has Work (Overview, Inbox, Action items, Runs), Build (Automations, Library), Govern (Health, Audit log, Alerts) and App (AI tools, Settings).
 - **Library** is Skills, Knowledge, Guidelines, Actions and Connectors, each its own page at its own route (`#/skills`, …).
+- **Settings → Friction** (#41) is a canvas page at `#/settings/friction`, reached from a card on Settings: the switch, Export… and Delete all, headline numbers, measures with p50, p90 and a weekly line, rates, the five slowest decision kinds, per automation, and what is recorded. Its states are mocked as `friction-*` and walked as `friction-*`.
 - **A tab strip under the top bar** (`#subnav`, from `shell.js` `LIBRARY`) switches between them, with counts from `Overview.library`.
 - **The sidebar's Library** reopens the last tab used (`#/library` redirects to it), and the crumbs read "Build / Library / <tab>".
 

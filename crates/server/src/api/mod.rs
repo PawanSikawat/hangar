@@ -4,6 +4,7 @@ mod agents;
 mod alerts;
 mod automations;
 mod drafts;
+mod friction;
 mod items;
 mod library;
 mod profile;
@@ -38,6 +39,10 @@ pub fn routes() -> Router<Engine> {
         .route("/costs", get(system::costs))
         .route("/reload", post(system::reload))
         .route("/pause", post(system::pause_all))
+        .route("/friction", get(friction::view).delete(friction::delete_all))
+        .route("/friction/events", post(friction::events))
+        .route("/friction/export", post(friction::export))
+        .route("/friction/setting", put(friction::set_setting))
         // automations
         .route("/agents", get(agents::list))
         .route("/agents/default", put(agents::set_default))

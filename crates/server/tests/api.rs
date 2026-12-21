@@ -1743,3 +1743,64 @@ async fn an_optional_json_body_is_never_silently_dropped() {
         assert_eq!(raw(uri, Some("application/json; charset=utf-8"), "{}").await, StatusCode::NOT_FOUND, "{uri}: a proper body");
     }
 }
+
+#[tokio::test]
+async fn the_friction_log_is_written_in_batches_summarised_exported_and_deleted() {
+    let a = app();
+    // One session-guarded write route: without the token nothing is recorded.
+    let anonymous = Request::builder()
+        .method("POST")
+        .uri("/api/friction/events")
+        .header("host", "127.0.0.1:7878")
+        .header("x-hangar", "1")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "session": "tab-1", "events": [{ "kind": "click" }] }).to_string()))
+        .expect("request");
+    assert_eq!(a.router.clone().oneshot(anonymous).await.expect("response").status(), StatusCode::FORBIDDEN);
+
+    // A batch: the page's own kinds are kept, a kind only Hangar records is dropped.
+    let batch = json!({ "session": "tab-1", "events": [
+        { "kind": "click", "element": "inbox.approve", "mono_ms": 5 },
+        { "kind": "draft.decided" },
+        { "kind": "view.leave", "element": "inbox", "duration_ms": 1200, "count": 0, "flag": false, "mono_ms": 9 } ] });
+    let (s, v) = a.send("POST", "/api/friction/events", Some(batch)).await;
+    assert_eq!((s, v["recorded"].as_u64()), (StatusCode::OK, Some(2)), "{v}");
+
+    // Text cannot be sent: a sentence is not an id, and no other field exists.
+    for bad in [
+        json!({ "session": "tab-1", "events": [{ "kind": "click", "element": "approve the reply to Sam" }] }),
+        json!({ "session": "tab-1", "events": [{ "kind": "click", "text": "hello" }] }),
+        json!({ "session": "two words", "events": [] }),
+        json!({ "session": "tab-1", "events": [{ "kind": "click", "how": "approve" }] }),
+    ] {
+        let (s, _) = a.send("POST", "/api/friction/events", Some(bad.clone())).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+
+    let view = a.get("/api/friction").await;
+    assert_eq!((view["enabled"].clone(), view["events"].as_u64(), view["retention_days"].as_i64()), (json!(true), Some(2), Some(180)));
+    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(16));
+    let dead = view["summary"]["tallies"].as_array().and_then(|t| t.iter().find(|x| x["key"] == "nav.dead_ends")).cloned();
+    assert_eq!(dead.map(|d| (d["n"].as_u64(), d["of"].as_u64())), Some((Some(1), Some(0))), "a page left, none entered: a count, no rate");
+
+    // Export: a new file in the home, the documented columns, owner-only.
+    let (s, done) = a.send("POST", "/api/friction/export", Some(json!({ "format": "csv" }))).await;
+    assert_eq!(s, StatusCode::OK, "{done}");
+    let path = std::path::PathBuf::from(done["path"].as_str().expect("path"));
+    assert!(path.starts_with(a._home.path().join("exports")) && done["events"] == 2, "{done}");
+    assert_eq!(std::fs::read_to_string(&path).expect("file").lines().next(), Some(hangar_core::friction::Event::FIELDS.join(",").as_str()));
+    let (s, _) = a.send("POST", "/api/friction/export", Some(json!({ "format": "xml" }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Off: nothing is kept; on again.
+    let (s, v) = a.send("PUT", "/api/friction/setting", Some(json!({ "on": false }))).await;
+    assert_eq!((s, v["enabled"].clone()), (StatusCode::OK, json!(false)));
+    let (_, v) = a.send("POST", "/api/friction/events", Some(json!({ "session": "tab-1", "events": [{ "kind": "click" }] }))).await;
+    assert_eq!(v["recorded"], 0);
+    assert_eq!(a.get("/api/friction").await["enabled"], false);
+
+    // Delete all empties it.
+    let (s, v) = a.send("DELETE", "/api/friction", None).await;
+    assert_eq!((s, v["deleted"].as_u64()), (StatusCode::OK, Some(2)));
+    assert_eq!(a.get("/api/friction").await["events"], 0);
+}

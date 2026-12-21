@@ -12,6 +12,7 @@ The pages of Hangar's web app and their keys. Starting it: [Getting started](get
 | Library | Tabs for Skills, Knowledge, Guidelines (who uses what; refresh knowledge), Actions (each automation's policy per action) and Connectors (what each access level grants) |
 | Health | Every check, with its fix |
 | Audit log | Every run, decision and change |
+| Settings → Friction | How much effort Hangar asks of you, as counts and times kept on this machine only (never text): p50 and p90 per measure with a weekly trend, rates, the five slowest decision kinds and each automation's decisions. A switch (`friction_log`), Export… (a CSV or JSON file in the home's `exports/`) and Delete all. Reached from the Friction log card on Settings |
 
 Everywhere: `⌘K` go to anything, `c` capture an action item, `j` / `k` move, `↵` open, `/` search, `?` shortcuts.
 

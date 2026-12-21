@@ -27,6 +27,7 @@ pub mod endings;
 pub mod enums;
 pub mod eval;
 pub mod exposed;
+pub mod friction;
 pub mod hangar_tool;
 pub mod history;
 pub mod kconfluence;

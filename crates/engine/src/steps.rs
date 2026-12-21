@@ -224,6 +224,7 @@ impl Engine {
             applied_by: None,
         };
         self.inner.store.save_proposal(p.clone()).await?;
+        self.friction_suggestion(hangar_core::friction::Kind::SuggestionOffered, &p.facet);
         self.audit("me", "proposal.made", format!("proposal:{}", p.id), json!({ "element": p.element, "step": title, "rule": p.rule }))
             .await;
         self.inner.bus.publish("proposal", Some(&p.id));

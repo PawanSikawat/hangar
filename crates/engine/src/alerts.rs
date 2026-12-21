@@ -280,6 +280,12 @@ impl Engine {
                 sent_to: to,
             };
             let id = row.id.clone();
+            if mac {
+                e.friction_notification("macos", a.kind.as_str(), a.link.as_deref(), mac_summary);
+            }
+            for (channel, ch) in &routed {
+                e.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), ch.when.holds(a.kind));
+            }
             // Recorded first, so a delivery left waiting can be resumed; a
             // record that cannot be written (a full disk) still goes out.
             let saved = e.inner.store.save_alert(row).await.is_ok();

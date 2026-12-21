@@ -12,7 +12,7 @@
 // the number of failed steps or pages with JavaScript errors.
 
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1832,6 +1832,70 @@ await step("web-run-key-broken-row", async () => {
   rmSync(join(home, "automations/typo"), { recursive: true });
   await api("POST", "/reload");
 }, { expected: /status of (404|422)/ });
+
+// The friction log (#41): what this walk itself did is the data. Settings → Friction.
+const sendFriction = () => b.eval("import('/friction.js').then((m) => m.flushFriction()).then(() => true)");
+await step("friction-default", async () => {
+  await go("#/settings");
+  await expect(() => b.eval("document.getElementById('friction-link')?.textContent.includes('never what a draft')"), "the Friction log card on Settings");
+  await sendFriction();
+  await go("#/settings/friction");
+  await b.eval("document.querySelectorAll('.toast').forEach((t) => t.remove()); true");
+  await expect(() => b.eval("document.getElementById('friction-controls')?.textContent.includes('events') && document.body.textContent.includes('The five slowest decision kinds')"), "the numbers");
+  // What was kept is only ids, counts and times: no word of any draft, item or search.
+  const view = await api("GET", "/friction");
+  if (!view.enabled || view.events < 20) throw new Error(`too few events recorded: ${view.events}`);
+  const idLike = /^[A-Za-z0-9._:#-]{1,64}$/;
+  const exported = await api("POST", "/friction/export", { format: "json" });
+  const events = JSON.parse(readFileSync(exported.path, "utf8"));
+  const kinds = new Set(events.map((e) => e.kind));
+  for (const k of ["click", "view.enter", "view.leave", "draft.ready", "draft.decided"]) if (!kinds.has(k)) throw new Error(`no ${k} event`);
+  for (const e of events) {
+    for (const f of ["session", "element", "entity", "automation", "action"]) if (e[f] != null && !idLike.test(e[f])) throw new Error(`${f} is not an id: ${e[f]}`);
+    if (Object.keys(e).some((f) => !["session", "kind", "element", "entity", "automation", "action", "how", "bucket", "count", "duration_ms", "flag", "mono_ms", "at"].includes(f))) throw new Error("an unlisted field");
+  }
+  rmSync(exported.path);
+  await shoot("friction-default");
+});
+await step("friction-export", async () => {
+  await b.click("[data-fexport]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('Export the friction log')");
+  await shoot("friction-export");
+  await b.eval("(() => { document.querySelector('.dialog select[name=\"format\"]').value = 'csv'; return true; })()");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Exported'))"), "exported");
+  const files = readdirSync(join(home, "exports")).filter((f) => f.startsWith("friction-") && f.endsWith(".csv"));
+  if (files.length !== 1) throw new Error(`expected one export file, found ${files}`);
+  if (!readFileSync(join(home, "exports", files[0]), "utf8").startsWith("session,kind,element,entity,automation,action,how,bucket,count,duration_ms,flag,mono_ms,at")) throw new Error("the documented columns");
+  await shoot("friction-exported");
+});
+await step("friction-delete-confirm", async () => {
+  await b.eval("document.querySelectorAll('.toast').forEach((t) => t.remove()); true");
+  await b.click("[data-fdelete]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('Delete the whole friction log?')");
+  await shoot("friction-delete-confirm");
+});
+await step("friction-deleted", async () => {
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Deleted'))"), "deleted");
+  await expect(() => b.eval("document.body.textContent.includes('Nothing recorded yet.')"), "the empty state");
+  await shoot("friction-deleted");
+  await b.eval("document.querySelectorAll('.toast').forEach((t) => t.remove()); true");
+  await shoot("friction-empty");
+});
+await step("friction-off", async () => {
+  await b.eval("document.querySelector('input[name=\"friction\"]').click(); true");
+  await expect(() => b.eval("document.body.textContent.includes('Recording is off.')"), "the off notice");
+  if (!readFileSync(join(home, "hangar.yaml"), "utf8").includes("friction_log: false")) throw new Error("hangar.yaml says it is off");
+  await b.eval("document.querySelectorAll('.toast').forEach((t) => t.remove()); true");
+  await shoot("friction-off");
+  // Off records nothing: a batch is refused quietly.
+  const sent = await api("POST", "/friction/events", { session: "walk-1", events: [{ kind: "click", element: "walk.check" }] });
+  if (sent.recorded !== 0) throw new Error("off must record nothing");
+  await b.eval("document.querySelector('input[name=\"friction\"]').click(); true");
+  await expect(() => b.eval("!document.body.textContent.includes('Recording is off.')"), "on again");
+  await b.eval("document.querySelectorAll('.toast').forEach((t) => t.remove()); true");
+});
 
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,
 // and blocks it from then on.

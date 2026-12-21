@@ -149,6 +149,17 @@ async fn the_model_sees_only_the_window_and_its_fix_is_checked_kept_and_applied(
     assert!(h.e.registry().automations.contains_key("note"));
     let err = h.e.apply_fix(FILE, &key, &asked.hash, Some(&id)).await.expect_err("used once");
     assert!(matches!(err, EngineError::Conflict(_)), "{err}");
+    // Asked once, applied once, counted: the Fix… steps (#41).
+    h.e.friction_flush().await;
+    let kinds: Vec<_> =
+        h.e.store()
+            .friction_since(chrono::Utc::now() - chrono::Duration::days(1))
+            .await
+            .expect("friction")
+            .into_iter()
+            .map(|f| f.kind.as_str())
+            .collect();
+    assert_eq!(kinds, ["fix.asked", "fix.applied"]);
 }
 
 #[tokio::test]
@@ -192,6 +203,16 @@ async fn settings_and_profile_are_never_sent_and_profile_references_point_to_set
     let v = h.e.fix_preview("hangar.yaml", &key).await.expect("preview");
     assert!(!v.ask.possible && v.ask.why_not.as_deref().is_some_and(|w| w.contains("never sent")), "{v:#?}");
     assert!(v.ask.sent.is_empty());
+    h.e.friction_flush().await;
+    let hand: Vec<_> =
+        h.e.store()
+            .friction_since(chrono::Utc::now() - chrono::Duration::days(1))
+            .await
+            .expect("friction")
+            .into_iter()
+            .map(|f| f.kind.as_str())
+            .collect();
+    assert_eq!(hand, ["fix.hand_edit"], "nothing Hangar or a model may fix: a hand edit");
     assert!(h.e.ask_fix("hangar.yaml", &key).await.is_err());
     assert!(h.exec.requests().is_empty(), "no model was asked");
 

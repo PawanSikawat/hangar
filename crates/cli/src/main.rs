@@ -105,6 +105,12 @@ enum Command {
         #[command(subcommand)]
         command: Option<ProfileCommand>,
     },
+    /// The friction log (#41): how much effort Hangar asks of you, kept on this
+    /// machine only (`friction_log` in hangar.yaml turns it off).
+    Friction {
+        #[command(subcommand)]
+        command: FrictionCommand,
+    },
     /// Try the whole flow on a demo home with sample data: runs, cases, drafts,
     /// action items, health. Offline and free: its `claude` is a fake.
     Test {
@@ -185,6 +191,22 @@ enum ProfileCommand {
 }
 
 #[derive(Subcommand)]
+enum FrictionCommand {
+    /// Write the log to a new local file (never to a network): CSV or JSON, only the fields
+    /// `docs/definitions.md` lists. Without --out, a new file under `exports/` in the home.
+    #[command(group(clap::ArgGroup::new("format").required(true).args(["csv", "json"])))]
+    Export {
+        #[arg(long)]
+        csv: bool,
+        #[arg(long)]
+        json: bool,
+        /// The file to write; it must not exist yet.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum SkillsCommand {
     /// List the skills this binary ships.
     List,
@@ -234,6 +256,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Profile { command } => profile(&home, command).await,
+        Command::Friction { command } => friction(&home, command).await,
         Command::Test { dir, listen, no_open, no_serve } => test(dir, listen, !no_open, !no_serve).await,
         Command::Docs { topic } => print_docs(topic.as_deref()),
         Command::Skills { command } => skills(command),
@@ -244,6 +267,19 @@ async fn main() -> Result<()> {
         Command::ProbeMcp { dir } => Ok(hangar_engine::probe::serve_marks(&dir)?),
         Command::ToolsMcp { spec } => Ok(hangar_engine::tools::serve(&spec).await?),
         Command::KnowledgeMcp { spec } => Ok(hangar_engine::kindex::serve(&spec).await?),
+    }
+}
+
+/// `hangar friction` (#41).
+async fn friction(home: &std::path::Path, command: FrictionCommand) -> Result<()> {
+    let engine = Engine::builder(home).build().with_context(|| format!("cannot open {}", home.display()))?;
+    match command {
+        FrictionCommand::Export { csv, json: _, out } => {
+            let format = if csv { hangar_engine::friction::Format::Csv } else { hangar_engine::friction::Format::Json };
+            let done = engine.friction_export(format, out.as_deref()).await?;
+            println!("Exported {} events to {}", done.events, done.path.display());
+            Ok(())
+        }
     }
 }
 

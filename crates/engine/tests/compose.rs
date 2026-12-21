@@ -87,6 +87,20 @@ async fn a_sentence_becomes_a_paused_automation_with_only_what_the_owner_ticked(
         (Policy::Never, Policy::Approve, Policy::Never)
     );
     assert!(h.e.store().trigger_state("pr-digest").await.expect("state").paused, "saved paused");
+    // The New… funnel (#41): drafted, saved; enabled the first time it is switched on, once.
+    h.e.set_paused("pr-digest", false).await.expect("enabled");
+    h.e.set_paused("pr-digest", true).await.expect("paused");
+    h.e.set_paused("pr-digest", false).await.expect("enabled again");
+    h.e.friction_flush().await;
+    let funnel: Vec<_> =
+        h.e.store()
+            .friction_since(chrono::Utc::now() - chrono::Duration::days(1))
+            .await
+            .expect("friction")
+            .into_iter()
+            .map(|f| f.kind.as_str())
+            .collect();
+    assert_eq!(funnel, ["new.drafted", "new.saved", "new.enabled"]);
     assert!(h.home.path().join("automations/pr-digest/automation.yaml").is_file());
     // Saving twice: the folder exists now, so the home changed.
     assert!(matches!(h.e.save_described(&v.draft_id, vec![]).await, Err(EngineError::Conflict(_))));

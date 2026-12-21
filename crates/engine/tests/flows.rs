@@ -1422,6 +1422,11 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
     assert!(sending.send_at.is_some());
     let back = e.undo_send(&d.id).await.expect("undone");
     assert_eq!((back.status, back.send_at, back.decided_at), (DraftStatus::Pending, None, None), "undecided again");
+    e.friction_flush().await;
+    let undone = e.store().friction_since(chrono::Utc::now() - chrono::Duration::days(1)).await.expect("friction");
+    assert!(
+        undone.iter().any(|f| f.kind == hangar_core::friction::Kind::DraftUndone && f.entity.as_ref().is_some_and(|t| t.as_str() == d.id))
+    );
     tokio::time::sleep(Duration::from_millis(1300)).await;
     assert_eq!(e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending, "nothing went out after Undo");
     // Undo then approve again: the first window's timer never cuts the new one short (#40 OUT-F03).
@@ -2575,6 +2580,15 @@ async fn a_run_that_reaches_for_hangar_holds_its_automation_until_the_owner_look
     assert!(tripwire_items(e, &run.id).await.iter().all(|i| i.status == ItemStatus::Done));
     assert_eq!(e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending, "never sent for the owner");
     assert!(matches!(e.not_an_attack(&run.id).await, Err(EngineError::Conflict(_))), "once");
+    // What waited on the owner, and for how long, is in the friction log (#41).
+    e.friction_flush().await;
+    let waited = e.store().friction_since(chrono::Utc::now() - chrono::Duration::days(1)).await.expect("friction");
+    assert!(
+        waited
+            .iter()
+            .any(|f| f.kind == hangar_core::friction::Kind::RunWaiting && f.element.as_ref().is_some_and(|t| t.as_str() == "hold"))
+    );
+    assert_eq!(waited.iter().filter(|f| f.kind == hangar_core::friction::Kind::HoldReleased && f.duration_ms.is_some()).count(), 1);
     h.exec.push_json(json!({ "summary": "ok" }));
     let next = settle(e, &e.start_run("vote", StartRun::manual(inputs("3"))).await.expect("starts again").id).await;
     assert_eq!(next.status, RunStatus::Succeeded);

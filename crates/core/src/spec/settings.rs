@@ -55,6 +55,9 @@ pub struct Settings {
     pub secret_paths_extra: Vec<String>,
     /// Spending caps for the whole home (#5).
     pub budget: HomeBudget,
+    /// Record, on this machine only, how much effort Hangar asks of you (#41): kinds, ids,
+    /// counts and durations, never text. Off records nothing new.
+    pub friction_log: bool,
 }
 
 /// What the whole home may spend. Caps are in USD: tokens are not
@@ -106,6 +109,7 @@ impl Default for Settings {
             pass_env: vec![],
             secret_paths_extra: vec![],
             budget: HomeBudget::default(),
+            friction_log: true,
         }
     }
 }

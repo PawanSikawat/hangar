@@ -200,6 +200,7 @@ export async function renderSettings(host) {
         kv("Listens on", html`<span class="mono">${s.listen}</span>`), kv("Runs at once", s.max_concurrent_runs), kv("AI tools", html`${TOOLS[s.default_agent] || s.default_agent} (default) · ${lnk("manage", "#/agents")}`), kv("Triage", `${TOOLS[s.default_agent] || s.default_agent} · ${s.triage_model || (s.agents?.[s.default_agent] || {}).model || "its default model"}`),
         kv("Notifications", html`${s.notifications ? "on" : "off"} · ${lnk("Alerts", "#/alerts")}`), kv("Scheduler tick", `${s.tick_secs} s`), kv("Disk warning below", `${s.min_free_disk_gb} GB`), kv("Shell tools every run gets", s.baseline_tools.join(", ")),
       ]) })}
+      ${card({ icon: "pulse", title: "Friction log", id: "friction-link", aside: s.friction_log ? "recording on this machine only" : "off", right: lnk("See the numbers", "#/settings/friction"), body: html`<div class="pad">How much effort Hangar asks of you, measured as counts and times: never what a draft, item or search says. It never leaves this machine; turn it off with <span class="mono">friction_log: false</span> in hangar.yaml or on its page.</div>` })}
       <div id="profile-slot">${profileCard(profile)}</div>
       <div id="triage-slot">${triageCard(triage)}</div>
       <div id="analyse-slot">${analyseCard(answers)}</div>

@@ -107,6 +107,10 @@ pub(crate) struct Inner {
     pub rules_told: Mutex<Option<String>>,
     /// Packs' declared names, per pack generation (#15 slice 6).
     pub entity_maps: Mutex<HashMap<String, Arc<crate::kentity::NameMap>>>,
+    /// This process's friction session id, its monotonic clock and the writes waiting (#41).
+    pub friction_session: hangar_core::friction::Tag,
+    pub friction_clock: std::time::Instant,
+    pub friction_pending: std::sync::atomic::AtomicUsize,
 }
 
 /// Configures an [`Engine`].
@@ -277,6 +281,9 @@ impl EngineBuilder {
                 fix_asking: Mutex::new(HashSet::new()),
                 rules_told: Mutex::new(None),
                 entity_maps: Mutex::new(HashMap::new()),
+                friction_session: hangar_core::friction::Tag::fresh("engine"),
+                friction_clock: std::time::Instant::now(),
+                friction_pending: std::sync::atomic::AtomicUsize::new(0),
             }),
         })
     }

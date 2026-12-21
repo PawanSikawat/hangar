@@ -167,6 +167,10 @@ Two questions stay apart: what stops it firing on its own (`enabled`, pauses) an
 
 Kinds, keys and the order are `hangar_core::needs`. `Engine::overview` counts the Inbox with the same functions the page lists it with (`wake_snoozed`, `stale_skipped_proposals`, `Engine::suggestions`, `needs`), so the sidebar, the Overview and the list agree.
 
+## The friction log (#41)
+
+How much effort Hangar asks of the owner, measured on this machine and never sent anywhere. `hangar_core::friction` is the vocabulary and the maths: `Event` has a closed set of fields (kinds, `Tag` ids that cannot hold a sentence, counts, durations, size buckets, a session id, a monotonic and a wall time), `Incoming` is the subset a page may send, `summarise` computes p50/p90 per measure, a weekly trend, rates, the five slowest decision kinds and each automation's decisions. The `friction` table (migration 34, no text column) and its prune (180 days) and cap (200,000 events) are `hangar_store::friction`. `Engine::friction` (`crates/engine/src/friction.rs`) records an engine moment in its own task, so a failed write drops the event and never delays a decision; the sites are `runner.rs` (draft ready, run waiting, first runs), `drafts.rs` (decided, rejected, undone, auto-sent, refused), `alerts.rs` (notification sent or held), `hold.rs`, `compose.rs`/`triggers.rs` (the New… funnel), `fix.rs`, and `tune.rs`/`analyse.rs`/`answers.rs`/`steps.rs` (suggestions). The 15-minute pass samples the Inbox and prunes. `POST /api/friction/events` takes a tab's batch (at most 100 events, the page's own kinds only), `GET /api/friction` the summaries, `POST /api/friction/export` and `hangar friction export` write a new local file, `DELETE /api/friction` empties it and `PUT /api/friction/setting` writes `friction_log`. The page side is `ui/friction.js` (one listener for clicks and keys, view timers; it imports only `api.js`) and `ui/views/friction.js`. `crates/server/tests/friction_offline.rs` fails if any of these sources gains a network or program path.
+
 ## Alerts (#26)
 
 `Engine::alert(Alert, title, body)` is the one way Hangar tells the owner anything. The title and body go to this Mac's notifier only; the alert is kept (`alerts` table) in Hangar's own words (`hangar_core::alerts::outward`, from typed fields), and each channel routed its kind gets a delivery (`alert_deliveries`, resumed at `serve` start). A sender (`alerts::AlertSender`) does the HTTP: `CurlSender` in Hangar, `RecordingSender` in tests and the demo. Settings and secrets are in `state/alerts.json`.
@@ -309,6 +313,7 @@ The audit log is hash-chained (`crates/store/src/audit.rs`): each row stores SHA
 | Runs | `GET runs`, `GET runs/{id}`, `GET runs/{id}/transcript?from=`, `GET runs/{id}/prompt`, `POST runs/{id}/cancel`, `POST runs/{id}/retry`, `GET cases[/{id}]` |
 | Items | `GET/POST items`, `GET items/tags`, `POST items/capture`, `POST items/bulk`, `GET/PATCH/DELETE items/{id}`, `POST items/{id}/triage` |
 | Profile | `GET/POST profile`, `PUT/DELETE profile/{key}` |
+| Friction | `GET friction`, `DELETE friction`, `POST friction/events` (a tab's batch), `POST friction/export` (`format`), `PUT friction/setting` (`on`) |
 | Suggestions | `GET suggestions` (`?status=`), `GET suggestions/{id}`, `POST suggestions/{id}/apply` (`dry_run`, `hash`), `POST suggestions/{id}/dismiss`, `POST suggestions/{id}/undo` |
 | Drafts | `GET drafts`, `POST drafts/{id}/approve` (`mode: send | draft`), `POST drafts/{id}/undo`, `POST drafts/{id}/send-now`, `POST drafts/{id}/reopen`, `POST drafts/{id}/sent-by-hand`, `POST drafts/{id}/reject` |
 

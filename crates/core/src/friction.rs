@@ -1,0 +1,994 @@
+//! The friction log's vocabulary (#41): what one recorded event may hold, and
+//! the pure summaries computed from events.
+//!
+//! **No content, enforced by the type.** An [`Event`] has a closed set of
+//! fields: kinds and buckets from closed lists, [`Tag`]s (ids: at most 64
+//! characters from `[A-Za-z0-9._:#-]`, so no sentence fits), counts, durations,
+//! a session id and two clocks. There is no free-text field, and
+//! [`Event::FIELDS`] lists them all (a test keeps the list true). Nothing here
+//! does I/O, and nothing here can reach a network.
+
+use std::collections::{BTreeMap, HashMap};
+
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::str_enum;
+
+/// Events older than this many days are pruned.
+pub const RETENTION_DAYS: i64 = 180;
+/// The log's own size cap: past this many events the oldest go first.
+pub const MAX_EVENTS: usize = 200_000;
+/// The most events one batch from the page may hold.
+pub const MAX_BATCH: usize = 100;
+/// Gaps in a session longer than this end a sitting.
+pub const SITTING_GAP_SECS: i64 = 30 * 60;
+/// How many weeks the trend covers.
+pub const TREND_WEEKS: usize = 8;
+
+/// An id: a button, page, dialog, channel, error kind or suggestion family
+/// (`inbox.approve`), an entity id, a session id. Never text.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
+#[serde(try_from = "String", into = "String")]
+pub struct Tag(String);
+
+/// A string that is not an id.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` is not an id: use 1 to 64 letters, digits and . _ : # -")]
+pub struct NotATag(String);
+
+impl Tag {
+    /// The longest id.
+    pub const MAX: usize = 64;
+
+    pub fn new(s: &str) -> Result<Tag, NotATag> {
+        let ok = !s.is_empty()
+            && s.len() <= Self::MAX
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '#' | '-'));
+        if ok { Ok(Tag(s.to_string())) } else { Err(NotATag(s.chars().take(20).collect())) }
+    }
+
+    /// A new random id: `prefix` (a short fixed word) and twelve random hex digits.
+    pub fn fresh(prefix: &str) -> Tag {
+        Tag(format!("{prefix}-{}", &crate::model::new_id()[20..]))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for Tag {
+    type Error = NotATag;
+    fn try_from(s: String) -> Result<Self, NotATag> {
+        Tag::new(&s)
+    }
+}
+
+impl From<Tag> for String {
+    fn from(t: Tag) -> String {
+        t.0
+    }
+}
+
+str_enum! {
+    /// What happened. The page may post only the kinds [`Kind::from_page`] allows.
+    pub enum Kind {
+        DraftReady => "draft.ready",
+        DraftSeen => "draft.seen",
+        DraftDecided => "draft.decided",
+        DraftUndone => "draft.undone",
+        DraftAutoSent => "draft.auto_sent",
+        DecisionInput => "decision.input",
+        DecisionPage => "decision.page",
+        RunWaiting => "run.waiting",
+        HoldReleased => "hold.released",
+        NotificationSent => "notification.sent",
+        NotificationHeld => "notification.held",
+        InboxSample => "inbox.sample",
+        NewOpened => "new.opened",
+        NewDrafted => "new.drafted",
+        NewSaved => "new.saved",
+        NewFirstRun => "new.first_run",
+        NewEnabled => "new.enabled",
+        NewAbandoned => "new.abandoned",
+        FixOpened => "fix.opened",
+        FixAsked => "fix.asked",
+        FixApplied => "fix.applied",
+        FixCancelled => "fix.cancelled",
+        FixHandEdit => "fix.hand_edit",
+        SetupFirstGoodRun => "setup.first_good_run",
+        SuggestionOffered => "suggestion.offered",
+        SuggestionAccepted => "suggestion.accepted",
+        SuggestionRejected => "suggestion.rejected",
+        SuggestionReverted => "suggestion.reverted",
+        ActionRefused => "action.refused",
+        Click => "click",
+        Key => "key",
+        ViewEnter => "view.enter",
+        ViewLeave => "view.leave",
+        DialogOpen => "dialog.open",
+        DialogClose => "dialog.close",
+        ToastError => "toast.error",
+        Retry => "retry",
+        HelpOpen => "help.open",
+        PaletteOpen => "palette.open",
+        SearchUsed => "search.used",
+        NavBack => "nav.back",
+        NavForward => "nav.forward",
+        RageClick => "rage.click",
+    }
+}
+
+impl Kind {
+    /// The kinds the page's batches may carry; the rest only Hangar itself records.
+    pub fn from_page(self) -> bool {
+        matches!(
+            self,
+            Kind::DraftSeen
+                | Kind::DecisionInput
+                | Kind::DecisionPage
+                | Kind::NewOpened
+                | Kind::NewAbandoned
+                | Kind::FixOpened
+                | Kind::FixCancelled
+                | Kind::Click
+                | Kind::Key
+                | Kind::ViewEnter
+                | Kind::ViewLeave
+                | Kind::DialogOpen
+                | Kind::DialogClose
+                | Kind::ToastError
+                | Kind::Retry
+                | Kind::HelpOpen
+                | Kind::PaletteOpen
+                | Kind::SearchUsed
+                | Kind::NavBack
+                | Kind::NavForward
+                | Kind::RageClick
+        )
+    }
+}
+
+str_enum! {
+    /// How a draft was decided.
+    pub enum How {
+        Approve => "approve",
+        Edit => "edit",
+        Reject => "reject",
+    }
+}
+
+str_enum! {
+    /// How much of a text an edit changed: never the text.
+    pub enum Bucket {
+        Same => "0",
+        Under10 => "<10%",
+        Under50 => "<50%",
+        Over50 => ">=50%",
+    }
+}
+
+impl Bucket {
+    /// The bucket for `changed` of `total` characters changed (counts only).
+    pub fn of(changed: usize, total: usize) -> Bucket {
+        if changed == 0 {
+            Bucket::Same
+        } else if changed * 10 < total.max(1) {
+            Bucket::Under10
+        } else if changed * 2 < total.max(1) {
+            Bucket::Under50
+        } else {
+            Bucket::Over50
+        }
+    }
+}
+
+/// The share of `before` that `after` changed, as a bucket: the common prefix
+/// and suffix are kept, the rest counts as changed. Only lengths leave this function.
+pub fn edit_bucket(before: &str, after: &str) -> Bucket {
+    if before == after {
+        return Bucket::Same;
+    }
+    let (a, b): (Vec<char>, Vec<char>) = (before.chars().collect(), after.chars().collect());
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let changed = (a.len() - prefix - suffix).max(b.len() - prefix - suffix);
+    Bucket::of(changed, a.len().max(b.len()))
+}
+
+/// What the page may say about one event: a kind and the closed fields a browser can measure.
+/// The server stamps the wall clock; a field outside this list is refused.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Incoming {
+    pub kind: Kind,
+    #[serde(default)]
+    pub element: Option<Tag>,
+    #[serde(default)]
+    pub entity: Option<Tag>,
+    #[serde(default)]
+    pub count: Option<u32>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub flag: Option<bool>,
+    #[serde(default)]
+    pub mono_ms: u64,
+}
+
+impl Incoming {
+    /// The event this says, for `session`, at `at`; `None` for a kind only Hangar itself records.
+    pub fn into_event(self, session: &Tag, at: DateTime<Utc>) -> Option<Event> {
+        self.kind.from_page().then(|| Event {
+            element: self.element,
+            entity: self.entity,
+            count: self.count,
+            duration_ms: self.duration_ms,
+            flag: self.flag,
+            mono_ms: self.mono_ms,
+            ..Event::new(session, self.kind, at)
+        })
+    }
+}
+
+/// One recorded event. Every field is listed in [`Event::FIELDS`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Event {
+    /// A random id per browser tab (page events) or per Hangar process (its own).
+    pub session: Tag,
+    pub kind: Kind,
+    /// A button, page, dialog, channel, error kind or suggestion family.
+    pub element: Option<Tag>,
+    /// A draft, run or automation id the event is about.
+    pub entity: Option<Tag>,
+    pub automation: Option<Tag>,
+    pub action: Option<Tag>,
+    pub how: Option<How>,
+    pub bucket: Option<Bucket>,
+    pub count: Option<u32>,
+    /// Measured with a monotonic clock where one process saw both ends; otherwise saved times.
+    pub duration_ms: Option<u64>,
+    pub flag: Option<bool>,
+    /// Milliseconds on the recording side's monotonic clock: orders events of one session.
+    pub mono_ms: u64,
+    /// The wall clock: groups events by day and week, never measures.
+    pub at: DateTime<Utc>,
+}
+
+impl Event {
+    /// Every field an event holds, in column order. The export's columns are these.
+    pub const FIELDS: [&'static str; 13] =
+        ["session", "kind", "element", "entity", "automation", "action", "how", "bucket", "count", "duration_ms", "flag", "mono_ms", "at"];
+
+    pub fn new(session: &Tag, kind: Kind, at: DateTime<Utc>) -> Event {
+        Event {
+            session: session.clone(),
+            kind,
+            element: None,
+            entity: None,
+            automation: None,
+            action: None,
+            how: None,
+            bucket: None,
+            count: None,
+            duration_ms: None,
+            flag: None,
+            mono_ms: 0,
+            at,
+        }
+    }
+
+    /// The fields as CSV cells, in [`Event::FIELDS`] order.
+    pub fn cells(&self) -> [String; 13] {
+        let t = |x: &Option<Tag>| x.as_ref().map(|t| t.as_str().to_string()).unwrap_or_default();
+        [
+            self.session.as_str().into(),
+            self.kind.to_string(),
+            t(&self.element),
+            t(&self.entity),
+            t(&self.automation),
+            t(&self.action),
+            self.how.map(|h| h.to_string()).unwrap_or_default(),
+            self.bucket.map(|b| b.to_string()).unwrap_or_default(),
+            self.count.map(|n| n.to_string()).unwrap_or_default(),
+            self.duration_ms.map(|n| n.to_string()).unwrap_or_default(),
+            self.flag.map(|f| f.to_string()).unwrap_or_default(),
+            self.mono_ms.to_string(),
+            self.at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        ]
+    }
+}
+
+/// Events as CSV: a header, then one row each. Cells hold only ids, numbers and
+/// enum spellings, so none needs quoting; a `<` or `,` cannot occur, and `<10%` is plain.
+pub fn to_csv(events: &[Event]) -> String {
+    let mut out = Event::FIELDS.join(",");
+    out.push('\n');
+    for e in events {
+        out.push_str(&e.cells().join(","));
+        out.push('\n');
+    }
+    out
+}
+
+// ---- summaries ---------------------------------------------------------------------
+
+/// Nearest-rank percentile of `sorted` (ascending), `p` in 0..=100.
+pub fn percentile(sorted: &[u64], p: usize) -> Option<u64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let rank = (p * sorted.len()).div_ceil(100).clamp(1, sorted.len());
+    sorted.get(rank - 1).copied()
+}
+
+/// A measure's unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unit {
+    Ms,
+    Count,
+}
+
+/// One measure: p50 and p90 over the window, and the weekly p50 (oldest first, `null` for a week without samples).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Measure {
+    pub key: &'static str,
+    pub area: &'static str,
+    pub label: &'static str,
+    pub unit: Unit,
+    pub p50: Option<u64>,
+    pub p90: Option<u64>,
+    pub n: usize,
+    pub weekly: Vec<Option<u64>>,
+}
+
+/// A count, with what it is out of when that means something.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Tally {
+    pub key: &'static str,
+    pub area: &'static str,
+    pub label: &'static str,
+    pub n: usize,
+    pub of: Option<usize>,
+    /// A breakdown (`conflict 9 · invalid 5`): ids and counts, never text.
+    pub parts: Vec<(String, usize)>,
+}
+
+/// One decision kind (an action) and how long its decisions take.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Slowest {
+    pub action: String,
+    pub p50: Option<u64>,
+    pub p90: Option<u64>,
+    pub n: usize,
+}
+
+/// One automation's decisions.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PerAutomation {
+    pub automation: String,
+    pub action: String,
+    pub p50: Option<u64>,
+    pub p90: Option<u64>,
+    pub n: usize,
+    pub approved: usize,
+    pub edited: usize,
+    pub rejected: usize,
+}
+
+/// Everything the Friction page shows.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Summary {
+    pub measures: Vec<Measure>,
+    pub tallies: Vec<Tally>,
+    pub slowest: Vec<Slowest>,
+    pub automations: Vec<PerAutomation>,
+}
+
+/// One automation's and action's decisions: timings, then approved, edited and rejected counts.
+type Group = (Vec<u64>, usize, usize, usize);
+
+/// Collects samples with the wall time each was taken, to give a window and a weekly view.
+#[derive(Default)]
+struct Samples(Vec<(DateTime<Utc>, u64)>);
+
+impl Samples {
+    fn add(&mut self, at: DateTime<Utc>, v: u64) {
+        self.0.push((at, v));
+    }
+
+    fn measure(&self, key: &'static str, area: &'static str, label: &'static str, unit: Unit, now: DateTime<Utc>) -> Measure {
+        let mut all: Vec<u64> = self.0.iter().map(|(_, v)| *v).collect();
+        all.sort_unstable();
+        let mut weeks: Vec<Vec<u64>> = vec![vec![]; TREND_WEEKS];
+        for (at, v) in &self.0 {
+            let ago = (now - *at).num_days().max(0) as usize / 7;
+            if ago < TREND_WEEKS {
+                weeks[TREND_WEEKS - 1 - ago].push(*v);
+            }
+        }
+        let weekly = weeks
+            .into_iter()
+            .map(|mut w| {
+                w.sort_unstable();
+                percentile(&w, 50)
+            })
+            .collect();
+        Measure { key, area, label, unit, p50: percentile(&all, 50), p90: percentile(&all, 90), n: all.len(), weekly }
+    }
+}
+
+fn ms_between(from: DateTime<Utc>, to: DateTime<Utc>) -> u64 {
+    (to - from).num_milliseconds().max(0) as u64
+}
+
+/// Sittings: a session's events in time order, split where the gap exceeds [`SITTING_GAP_SECS`].
+/// Returns, per sitting, its events' indexes.
+fn sittings(events: &[Event]) -> Vec<Vec<usize>> {
+    let mut by_session: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, e) in events.iter().enumerate() {
+        by_session.entry(e.session.as_str()).or_default().push(i);
+    }
+    let mut out = vec![];
+    for (_, mut idx) in by_session {
+        idx.sort_by_key(|&i| events[i].at);
+        let mut cur: Vec<usize> = vec![];
+        for i in idx {
+            if cur.last().is_some_and(|&p| (events[i].at - events[p].at).num_seconds() > SITTING_GAP_SECS) {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur.push(i);
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    out
+}
+
+fn tally(key: &'static str, area: &'static str, label: &'static str, n: usize, of: Option<usize>) -> Tally {
+    Tally { key, area, label, n, of, parts: vec![] }
+}
+
+/// The summary of `events` (any order) as of `now`.
+pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
+    let of_kind = |k: Kind| events.iter().filter(move |e| e.kind == k);
+    let count_of = |k: Kind| of_kind(k).count();
+
+    // What each draft is: the automation and action, from its ready or decided event.
+    let mut drafts: HashMap<&str, (Option<&str>, Option<&str>)> = HashMap::new();
+    for e in events.iter().filter(|e| matches!(e.kind, Kind::DraftReady | Kind::DraftDecided)) {
+        if let Some(id) = &e.entity {
+            drafts.insert(id.as_str(), (e.automation.as_ref().map(Tag::as_str), e.action.as_ref().map(Tag::as_str)));
+        }
+    }
+    let first = |k: Kind| {
+        let mut m: HashMap<&str, DateTime<Utc>> = HashMap::new();
+        for e in of_kind(k) {
+            if let Some(id) = &e.entity {
+                let slot = m.entry(id.as_str()).or_insert(e.at);
+                *slot = (*slot).min(e.at);
+            }
+        }
+        m
+    };
+    let (ready, seen, decided) = (first(Kind::DraftReady), first(Kind::DraftSeen), first(Kind::DraftDecided));
+
+    let mut ready_to_seen = Samples::default();
+    for (id, s) in &seen {
+        if let Some(r) = ready.get(id) {
+            ready_to_seen.add(*s, ms_between(*r, *s));
+        }
+    }
+    let (mut ready_to_decided, mut seen_to_decided, mut page, mut inputs) =
+        (Samples::default(), Samples::default(), Samples::default(), Samples::default());
+    for e in of_kind(Kind::DraftDecided) {
+        if let Some(d) = e.duration_ms {
+            ready_to_decided.add(e.at, d);
+        }
+    }
+    let mut kind_durations: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+    for e in of_kind(Kind::DecisionInput) {
+        if let Some(d) = e.duration_ms {
+            seen_to_decided.add(e.at, d);
+            let action = e.entity.as_ref().and_then(|id| drafts.get(id.as_str())).and_then(|(_, a)| *a);
+            if let Some(a) = action {
+                kind_durations.entry(a).or_default().push(d);
+            }
+        }
+        if let Some(c) = e.count {
+            inputs.add(e.at, u64::from(c));
+        }
+    }
+    for e in of_kind(Kind::DecisionPage) {
+        if let Some(d) = e.duration_ms {
+            page.add(e.at, d);
+        }
+    }
+
+    let sits = sittings(events);
+    let (mut per_sitting, mut pages_per_sitting) = (Samples::default(), Samples::default());
+    for s in &sits {
+        let at = events[*s.last().unwrap_or(&0)].at;
+        let decisions = s.iter().filter(|&&i| events[i].kind == Kind::DecisionInput).count();
+        let views = s.iter().filter(|&&i| events[i].kind == Kind::ViewEnter).count();
+        if decisions > 0 {
+            per_sitting.add(at, decisions as u64);
+        }
+        if views > 0 {
+            pages_per_sitting.add(at, views as u64);
+        }
+    }
+
+    let (mut inbox_len, mut inbox_oldest, mut held) = (Samples::default(), Samples::default(), Samples::default());
+    for e in of_kind(Kind::InboxSample) {
+        inbox_len.add(e.at, u64::from(e.count.unwrap_or(0)));
+        inbox_oldest.add(e.at, e.duration_ms.unwrap_or(0));
+    }
+    for e in of_kind(Kind::HoldReleased) {
+        if let Some(d) = e.duration_ms {
+            held.add(e.at, d);
+        }
+    }
+
+    // Notifications per day, and what the owner did about each.
+    let mut per_day: BTreeMap<chrono::NaiveDate, u64> = BTreeMap::new();
+    let (mut notif_to_action, mut seen_n, mut acted_n, mut with_entity) = (Samples::default(), 0usize, 0usize, 0usize);
+    for e in of_kind(Kind::NotificationSent) {
+        *per_day.entry(e.at.date_naive()).or_default() += 1;
+        if let Some(id) = &e.entity {
+            with_entity += 1;
+            let after = |m: &HashMap<&str, DateTime<Utc>>| m.get(id.as_str()).copied().filter(|t| *t >= e.at);
+            if after(&seen).or_else(|| after(&decided)).is_some() {
+                seen_n += 1;
+            }
+            if let Some(t) = after(&decided) {
+                acted_n += 1;
+                notif_to_action.add(t, ms_between(e.at, t));
+            }
+        }
+    }
+    let mut notes_per_day = Samples::default();
+    for (day, n) in &per_day {
+        notes_per_day.add(day.and_hms_opt(12, 0, 0).map(|t| t.and_utc()).unwrap_or(now), *n);
+    }
+
+    let mut search_time = Samples::default();
+    let mut search_empty = 0;
+    let searches: Vec<&Event> = of_kind(Kind::SearchUsed).collect();
+    for e in &searches {
+        if e.flag == Some(true) {
+            search_empty += 1;
+        } else if let Some(d) = e.duration_ms {
+            search_time.add(e.at, d);
+        }
+    }
+
+    // New… and Fix…: time between steps, joined on the automation (New…) or the nearest earlier opening (Fix…).
+    let mut new_first_run = Samples::default();
+    let saved = first(Kind::NewSaved);
+    for e in of_kind(Kind::NewFirstRun) {
+        if let Some(s) = e.entity.as_ref().and_then(|id| saved.get(id.as_str())) {
+            new_first_run.add(e.at, ms_between(*s, e.at));
+        }
+    }
+    let mut fix_time = Samples::default();
+    let mut opened: Vec<DateTime<Utc>> = of_kind(Kind::FixOpened).map(|e| e.at).collect();
+    opened.sort();
+    for e in of_kind(Kind::FixApplied) {
+        if let Some(o) = opened.iter().rev().find(|o| **o <= e.at && (e.at - **o) < Duration::hours(1)) {
+            fix_time.add(e.at, ms_between(*o, e.at));
+        }
+    }
+    let mut first_good = Samples::default();
+    for e in of_kind(Kind::SetupFirstGoodRun) {
+        if let Some(d) = e.duration_ms {
+            first_good.add(e.at, d);
+        }
+    }
+
+    let m = |s: &Samples, key, area, label, unit| s.measure(key, area, label, unit, now);
+    let measures = vec![
+        m(&ready_to_seen, "decide.ready_to_seen", "Decisions", "Draft ready to seen", Unit::Ms),
+        m(&ready_to_decided, "decide.ready_to_decided", "Decisions", "Draft ready to decided", Unit::Ms),
+        m(&seen_to_decided, "decide.seen_to_decided", "Decisions", "Seen to decided", Unit::Ms),
+        m(&page, "decide.page_time", "Decisions", "Time on the page before deciding", Unit::Ms),
+        m(&inputs, "decide.inputs", "Decisions", "Clicks and keys per decision", Unit::Count),
+        m(&per_sitting, "decide.per_sitting", "Decisions", "Decisions per sitting", Unit::Count),
+        m(&inbox_len, "wait.inbox_length", "Waiting on you", "Inbox length", Unit::Count),
+        m(&inbox_oldest, "wait.inbox_oldest", "Waiting on you", "Oldest row in the Inbox", Unit::Ms),
+        m(&held, "wait.held", "Waiting on you", "Held by something only you can do", Unit::Ms),
+        m(&notes_per_day, "notify.per_day", "Interruptions", "Notifications per day", Unit::Count),
+        m(&notif_to_action, "notify.to_action", "Interruptions", "Notification to action", Unit::Ms),
+        m(&pages_per_sitting, "nav.pages_per_sitting", "Navigation", "Pages per sitting", Unit::Count),
+        m(&search_time, "nav.time_to_find", "Navigation", "Time to find with Go to… (⌘K)", Unit::Ms),
+        m(&new_first_run, "setup.new_to_first_run", "Setup and creation", "New… saved to first run", Unit::Ms),
+        m(&fix_time, "setup.fix_to_applied", "Setup and creation", "Fix… to applied", Unit::Ms),
+        m(&first_good, "setup.init_to_first_good_run", "Setup and creation", "Setup to the first good run", Unit::Ms),
+    ];
+
+    // Rates and counts.
+    let decisions: Vec<&Event> = of_kind(Kind::DraftDecided).collect();
+    let by_how = |h: How| decisions.iter().filter(|e| e.how == Some(h)).count();
+    let mut sizes = tally("decide.edit_size", "Decisions", "Edits by how much changed", by_how(How::Edit), Some(decisions.len()));
+    for b in Bucket::ALL {
+        let n = decisions.iter().filter(|e| e.bucket == Some(*b)).count();
+        if n > 0 {
+            sizes.parts.push((b.to_string(), n));
+        }
+    }
+    let sent = count_of(Kind::DraftAutoSent) + decisions.iter().filter(|e| e.how != Some(How::Reject)).count();
+    let enters = count_of(Kind::ViewEnter);
+    let dead_ends = of_kind(Kind::ViewLeave).filter(|e| e.count == Some(0)).count();
+    let mut errors = tally("errors.toasts", "Errors and confusion", "Error toasts", count_of(Kind::ToastError), None);
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    for e in of_kind(Kind::ToastError) {
+        *kinds.entry(e.element.as_ref().map(|t| t.as_str().to_string()).unwrap_or_else(|| "other".into())).or_default() += 1;
+    }
+    errors.parts = kinds.into_iter().collect();
+    let sug = |k| count_of(k);
+    let mut tallies = vec![
+        tally("decide.approved", "Decisions", "Approved as drafted", by_how(How::Approve), Some(decisions.len())),
+        tally("decide.edited", "Decisions", "Edited then decided", by_how(How::Edit), Some(decisions.len())),
+        tally("decide.rejected", "Decisions", "Rejected", by_how(How::Reject), Some(decisions.len())),
+        sizes,
+        tally("decide.undone", "Decisions", "Sends undone in the window", count_of(Kind::DraftUndone), Some(sent)),
+        tally("notify.sent", "Interruptions", "Notifications sent", count_of(Kind::NotificationSent), None),
+        tally("notify.seen", "Interruptions", "Seen after they were sent", seen_n, Some(with_entity)),
+        tally("notify.acted", "Interruptions", "Acted on", acted_n, Some(with_entity)),
+        tally("notify.ignored", "Interruptions", "Ignored", with_entity - seen_n, Some(with_entity)),
+        tally("notify.held", "Interruptions", "Held for a daily summary", count_of(Kind::NotificationHeld), None),
+        tally("nav.dead_ends", "Navigation", "Pages left without acting (dead ends)", dead_ends, Some(enters)),
+        tally("nav.back_forward", "Navigation", "Back and forward", count_of(Kind::NavBack) + count_of(Kind::NavForward), None),
+        tally("nav.search_empty", "Navigation", "Go to… with no result", search_empty, Some(searches.len())),
+        errors,
+        tally("errors.refused", "Errors and confusion", "Actions refused", count_of(Kind::ActionRefused), None),
+        tally("errors.retried", "Errors and confusion", "The same action tried again", count_of(Kind::Retry), None),
+        tally("errors.help", "Errors and confusion", "Help (?) opened", count_of(Kind::HelpOpen), None),
+        tally("errors.rage", "Errors and confusion", "Rage clicks", count_of(Kind::RageClick), None),
+        tally("setup.new_opened", "Setup and creation", "New… opened", count_of(Kind::NewOpened), None),
+        tally("setup.new_drafted", "Setup and creation", "New… drafted", count_of(Kind::NewDrafted), Some(count_of(Kind::NewOpened))),
+        tally("setup.new_saved", "Setup and creation", "New… saved", count_of(Kind::NewSaved), Some(count_of(Kind::NewOpened))),
+        tally("setup.new_first_run", "Setup and creation", "New… first run", count_of(Kind::NewFirstRun), Some(count_of(Kind::NewOpened))),
+        tally("setup.new_enabled", "Setup and creation", "New… enabled", count_of(Kind::NewEnabled), Some(count_of(Kind::NewOpened))),
+        tally("setup.new_abandoned", "Setup and creation", "New… given up", count_of(Kind::NewAbandoned), Some(count_of(Kind::NewOpened))),
+        tally("setup.fix_opened", "Setup and creation", "Fix… opened", count_of(Kind::FixOpened), None),
+        tally("setup.fix_applied", "Setup and creation", "Fix… applied", count_of(Kind::FixApplied), Some(count_of(Kind::FixOpened))),
+        tally("setup.hand_edits", "Setup and creation", "Problems that needed a hand edit", count_of(Kind::FixHandEdit), None),
+        tally("trust.offered", "Trust", "Suggestions offered", sug(Kind::SuggestionOffered), None),
+        tally("trust.accepted", "Trust", "Suggestions accepted", sug(Kind::SuggestionAccepted), Some(sug(Kind::SuggestionOffered))),
+        tally("trust.rejected", "Trust", "Suggestions rejected", sug(Kind::SuggestionRejected), Some(sug(Kind::SuggestionOffered))),
+        tally("trust.auto_sent", "Trust", "Sent automatically", count_of(Kind::DraftAutoSent), None),
+        tally("trust.reverted", "Trust", "Put back by you", sug(Kind::SuggestionReverted), None),
+    ];
+    tallies.retain(|t| t.n > 0 || t.of.is_some_and(|o| o > 0) || t.key.starts_with("decide."));
+
+    // Decision kinds: the five slowest by p50 of seen-to-decided.
+    let mut slowest: Vec<Slowest> = kind_durations
+        .into_iter()
+        .map(|(a, mut d)| {
+            d.sort_unstable();
+            Slowest { action: a.to_string(), p50: percentile(&d, 50), p90: percentile(&d, 90), n: d.len() }
+        })
+        .collect();
+    slowest.sort_by(|a, b| b.p50.cmp(&a.p50).then_with(|| a.action.cmp(&b.action)));
+    slowest.truncate(5);
+
+    let mut groups: BTreeMap<(String, String), Group> = BTreeMap::new();
+    for e in &decisions {
+        let key = (
+            e.automation.as_ref().map(|t| t.as_str().to_string()).unwrap_or_default(),
+            e.action.as_ref().map(|t| t.as_str().to_string()).unwrap_or_default(),
+        );
+        let g = groups.entry(key).or_default();
+        if let Some(d) = e.duration_ms {
+            g.0.push(d);
+        }
+        match e.how {
+            Some(How::Approve) => g.1 += 1,
+            Some(How::Edit) => g.2 += 1,
+            Some(How::Reject) => g.3 += 1,
+            None => {}
+        }
+    }
+    let mut automations: Vec<PerAutomation> = groups
+        .into_iter()
+        .map(|((automation, action), (mut d, approved, edited, rejected))| {
+            d.sort_unstable();
+            PerAutomation {
+                automation,
+                action,
+                p50: percentile(&d, 50),
+                p90: percentile(&d, 90),
+                n: approved + edited + rejected,
+                approved,
+                edited,
+                rejected,
+            }
+        })
+        .collect();
+    automations.sort_by(|a, b| b.n.cmp(&a.n).then_with(|| a.automation.cmp(&b.automation)));
+    Summary { measures, tallies, slowest, automations }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tag(s: &str) -> Tag {
+        Tag::new(s).expect("tag")
+    }
+
+    fn at(h: i64) -> DateTime<Utc> {
+        "2026-12-01T00:00:00Z".parse::<DateTime<Utc>>().expect("time") + Duration::hours(h)
+    }
+
+    fn ev(kind: Kind, h: i64) -> Event {
+        Event::new(&tag("s1"), kind, at(h))
+    }
+
+    #[test]
+    fn every_field_an_event_holds_is_listed_and_none_is_text() {
+        let mut e = ev(Kind::DraftDecided, 0);
+        e.element = Some(tag("inbox.approve"));
+        e.entity = Some(tag("a1"));
+        e.automation = Some(tag("pr-review"));
+        e.action = Some(tag("pr-comment"));
+        e.how = Some(How::Edit);
+        e.bucket = Some(Bucket::Under10);
+        e.count = Some(2);
+        e.duration_ms = Some(5);
+        e.flag = Some(true);
+        let json = serde_json::to_value(&e).expect("json");
+        let mut keys: Vec<&str> = json.as_object().expect("object").keys().map(String::as_str).collect();
+        let mut listed = Event::FIELDS.to_vec();
+        keys.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(keys, listed, "FIELDS lists exactly what an event holds");
+        // The only strings are ids (Tag), closed spellings, and the wall clock: nothing else can carry a sentence.
+        for (k, v) in json.as_object().expect("object") {
+            if let Some(s) = v.as_str() {
+                assert!(
+                    ["session", "kind", "element", "entity", "automation", "action", "how", "bucket", "at"].contains(&k.as_str()),
+                    "{k} holds a string"
+                );
+                assert!(s.len() <= Tag::MAX + 8, "{k} is short");
+            }
+        }
+        assert_eq!(e.cells().len(), Event::FIELDS.len());
+    }
+
+    #[test]
+    fn a_free_text_field_is_refused_when_reading() {
+        let sentence = r#"{"session":"s","kind":"click","element":"a b","mono_ms":1,"at":"2026-12-01T00:00:00Z"}"#;
+        assert!(serde_json::from_str::<Event>(sentence).is_err(), "a space is not an id");
+        let extra = r#"{"session":"s","kind":"click","text":"hello","mono_ms":1,"at":"2026-12-01T00:00:00Z"}"#;
+        assert!(serde_json::from_str::<Event>(extra).is_err(), "an unknown field is refused");
+        assert!(Tag::new(&"a".repeat(65)).is_err());
+        assert!(Tag::new("").is_err());
+        assert!(Tag::new("inbox.approve").is_ok());
+        assert!(Tag::new("x\u{202e}y").is_err());
+        assert!(Tag::new("<script>").expect_err("not an id").to_string().contains("not an id"));
+    }
+
+    #[test]
+    fn edits_are_sized_never_quoted() {
+        assert_eq!(edit_bucket("same", "same"), Bucket::Same);
+        assert_eq!(edit_bucket(&"a".repeat(100), &format!("{}b{}", "a".repeat(50), "a".repeat(49))), Bucket::Under10);
+        assert_eq!(edit_bucket(&"a".repeat(100), &format!("{}{}", "a".repeat(70), "b".repeat(10))), Bucket::Under50);
+        assert_eq!(edit_bucket("hello there", "totally different"), Bucket::Over50);
+        assert_eq!(Bucket::of(0, 0), Bucket::Same);
+        assert_eq!(Bucket::of(1, 0), Bucket::Over50);
+    }
+
+    #[test]
+    fn percentiles_are_nearest_rank() {
+        assert_eq!(percentile(&[], 50), None);
+        assert_eq!(percentile(&[7], 90), Some(7));
+        let v: Vec<u64> = (1..=10).collect();
+        assert_eq!((percentile(&v, 50), percentile(&v, 90)), (Some(5), Some(9)));
+    }
+
+    #[test]
+    fn only_the_pages_own_kinds_may_come_from_the_page() {
+        assert!(Kind::Click.from_page() && Kind::DraftSeen.from_page());
+        assert!(!Kind::DraftDecided.from_page() && !Kind::NotificationSent.from_page() && !Kind::InboxSample.from_page());
+        for k in Kind::ALL {
+            assert_eq!(k.as_str().parse::<Kind>().expect("round trip"), *k);
+        }
+    }
+
+    #[test]
+    fn the_page_cannot_say_what_only_hangar_records() {
+        let ok: Incoming = serde_json::from_str(r#"{"kind":"click","element":"inbox.approve","mono_ms":5}"#).expect("incoming");
+        let e = ok.into_event(&tag("tab1"), at(0)).expect("a page kind");
+        assert_eq!((e.kind, e.mono_ms, e.how), (Kind::Click, 5, None));
+        let engine_only: Incoming = serde_json::from_str(r#"{"kind":"draft.decided"}"#).expect("incoming");
+        assert!(engine_only.into_event(&tag("tab1"), at(0)).is_none());
+        assert!(serde_json::from_str::<Incoming>(r#"{"kind":"click","how":"approve"}"#).is_err(), "a field the page may not send");
+        assert!(serde_json::from_str::<Incoming>(r#"{"kind":"click","text":"hi"}"#).is_err());
+    }
+
+    #[test]
+    fn csv_has_a_header_and_a_row_each() {
+        let mut e = ev(Kind::Click, 0);
+        e.element = Some(tag("inbox.approve"));
+        e.bucket = Some(Bucket::Under10);
+        let csv = to_csv(&[e]);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], Event::FIELDS.join(","));
+        assert!(lines[1].starts_with("s1,click,inbox.approve,,,,,<10%,"));
+        assert_eq!(lines[1].split(',').count(), Event::FIELDS.len());
+    }
+
+    fn decided(id: &str, h: i64, how: How, ms: u64, action: &str) -> Event {
+        let mut e = ev(Kind::DraftDecided, h);
+        e.entity = Some(tag(id));
+        e.automation = Some(tag("pr-review"));
+        e.action = Some(tag(action));
+        e.how = Some(how);
+        e.duration_ms = Some(ms);
+        e
+    }
+
+    fn input(id: &str, h: i64, ms: u64, n: u32) -> Event {
+        let mut e = ev(Kind::DecisionInput, h);
+        e.entity = Some(tag(id));
+        e.duration_ms = Some(ms);
+        e.count = Some(n);
+        e
+    }
+
+    fn measure<'a>(s: &'a Summary, key: &str) -> &'a Measure {
+        s.measures.iter().find(|m| m.key == key).expect("measure")
+    }
+
+    fn tally_of<'a>(s: &'a Summary, key: &str) -> &'a Tally {
+        s.tallies.iter().find(|t| t.key == key).expect("tally")
+    }
+
+    #[test]
+    fn decisions_are_measured_and_the_slowest_kinds_ranked() {
+        let mut evs = vec![];
+        for (i, (action, ms)) in
+            [("a1", 9_000u64), ("a2", 1_000), ("a3", 50_000), ("a4", 2_000), ("a5", 3_000), ("a6", 4_000)].iter().enumerate()
+        {
+            let id = format!("d{i}");
+            let mut ready = ev(Kind::DraftReady, 0);
+            ready.entity = Some(tag(&id));
+            ready.automation = Some(tag("pr-review"));
+            ready.action = Some(tag(action));
+            let mut seen = ev(Kind::DraftSeen, 2);
+            seen.entity = Some(tag(&id));
+            evs.extend([
+                ready,
+                seen,
+                input(&id, 3, *ms, 2),
+                decided(&id, 3, if i == 0 { How::Edit } else { How::Approve }, 3_600_000, action),
+            ]);
+        }
+        evs[3].bucket = Some(Bucket::Under10);
+        evs.push(decided("d6", 3, How::Reject, 10, "a1"));
+        let s = summarise(&evs, at(5));
+        let m = measure(&s, "decide.ready_to_seen");
+        assert_eq!((m.n, m.p50), (6, Some(7_200_000)));
+        assert_eq!(measure(&s, "decide.seen_to_decided").p90, Some(50_000));
+        assert_eq!(measure(&s, "decide.inputs").p50, Some(2));
+        assert_eq!(measure(&s, "decide.per_sitting").p50, Some(6), "all in one sitting");
+        let top: Vec<&str> = s.slowest.iter().map(|x| x.action.as_str()).collect();
+        assert_eq!(top, ["a3", "a1", "a6", "a5", "a4"], "five, slowest first");
+        assert_eq!(tally_of(&s, "decide.approved").n, 5);
+        assert_eq!(tally_of(&s, "decide.rejected").n, 1);
+        assert_eq!(tally_of(&s, "decide.edit_size").parts, [("<10%".to_string(), 1)]);
+        let row = s.automations.iter().find(|r| r.action == "a1").expect("row");
+        assert_eq!((row.n, row.approved, row.edited, row.rejected), (2, 0, 1, 1));
+        assert_eq!(s.automations.len(), 6, "one row per automation and action");
+        assert_eq!(measure(&s, "decide.ready_to_decided").n, 7);
+    }
+
+    #[test]
+    fn the_weekly_trend_buckets_by_week_oldest_first() {
+        let now = at(24 * 20);
+        let mut a = ev(Kind::InboxSample, 0);
+        a.count = Some(9);
+        let mut b = ev(Kind::InboxSample, 24 * 19);
+        b.count = Some(2);
+        let s = summarise(&[a, b], now);
+        let w = &measure(&s, "wait.inbox_length").weekly;
+        assert_eq!(w.len(), TREND_WEEKS);
+        assert_eq!(w[TREND_WEEKS - 1], Some(2));
+        assert_eq!(w[TREND_WEEKS - 3], Some(9));
+        assert_eq!(w[0], None);
+    }
+
+    #[test]
+    fn notifications_are_followed_to_what_the_owner_did() {
+        let mut evs = vec![];
+        for (id, seen, acted) in [("n1", true, true), ("n2", true, false), ("n3", false, false)] {
+            let mut n = ev(Kind::NotificationSent, 0);
+            n.entity = Some(tag(id));
+            n.element = Some(tag("macos.approval"));
+            evs.push(n);
+            if seen {
+                let mut s = ev(Kind::DraftSeen, 1);
+                s.entity = Some(tag(id));
+                evs.push(s);
+            }
+            if acted {
+                evs.push(decided(id, 2, How::Approve, 1, "x"));
+            }
+        }
+        let s = summarise(&evs, at(3));
+        assert_eq!((tally_of(&s, "notify.seen").n, tally_of(&s, "notify.acted").n, tally_of(&s, "notify.ignored").n), (2, 1, 1));
+        assert_eq!(measure(&s, "notify.to_action").p50, Some(2 * 3_600_000));
+        assert_eq!(measure(&s, "notify.per_day").p50, Some(3));
+    }
+
+    #[test]
+    fn pages_search_errors_and_the_funnel_are_counted() {
+        let mut evs = vec![ev(Kind::ViewEnter, 0), ev(Kind::ViewEnter, 0), ev(Kind::ViewEnter, 10)];
+        for n in [0u32, 3] {
+            let mut l = ev(Kind::ViewLeave, 0);
+            l.count = Some(n);
+            evs.push(l);
+        }
+        for (flag, ms) in [(true, 0u64), (false, 4_000)] {
+            let mut x = ev(Kind::SearchUsed, 0);
+            x.flag = Some(flag);
+            x.duration_ms = Some(ms);
+            evs.push(x);
+        }
+        for k in ["conflict", "conflict", "server"] {
+            let mut t = ev(Kind::ToastError, 0);
+            t.element = Some(tag(k));
+            evs.push(t);
+        }
+        evs.push(ev(Kind::ToastError, 0));
+        for k in [
+            Kind::NewOpened,
+            Kind::NewDrafted,
+            Kind::NewSaved,
+            Kind::FixOpened,
+            Kind::FixHandEdit,
+            Kind::HelpOpen,
+            Kind::RageClick,
+            Kind::Retry,
+            Kind::NavBack,
+            Kind::NavForward,
+            Kind::ActionRefused,
+        ] {
+            evs.push(ev(k, 0));
+        }
+        let mut saved = ev(Kind::NewSaved, 0);
+        saved.entity = Some(tag("auto1"));
+        let mut run = ev(Kind::NewFirstRun, 3);
+        run.entity = Some(tag("auto1"));
+        let mut fixed = ev(Kind::FixApplied, 0);
+        fixed.at += Duration::minutes(5);
+        let mut good = ev(Kind::SetupFirstGoodRun, 1);
+        good.duration_ms = Some(60_000);
+        evs.extend([saved, run, fixed, good]);
+        let s = summarise(&evs, at(11));
+        assert_eq!(measure(&s, "nav.pages_per_sitting").n, 2, "two sittings: a gap of ten hours");
+        assert_eq!((tally_of(&s, "nav.dead_ends").n, tally_of(&s, "nav.dead_ends").of), (1, Some(3)));
+        assert_eq!((tally_of(&s, "nav.search_empty").n, measure(&s, "nav.time_to_find").p50), (1, Some(4_000)));
+        let errs = tally_of(&s, "errors.toasts");
+        assert_eq!(errs.n, 4);
+        assert_eq!(errs.parts, [("conflict".to_string(), 2), ("other".to_string(), 1), ("server".to_string(), 1)]);
+        assert_eq!(measure(&s, "setup.new_to_first_run").p50, Some(3 * 3_600_000));
+        assert_eq!(measure(&s, "setup.fix_to_applied").p50, Some(5 * 60_000));
+        assert_eq!(measure(&s, "setup.init_to_first_good_run").p50, Some(60_000));
+        assert_eq!(tally_of(&s, "setup.new_saved").of, Some(1));
+    }
+
+    #[test]
+    fn nothing_recorded_summarises_to_empty_measures() {
+        let s = summarise(&[], at(0));
+        assert!(s.measures.iter().all(|m| m.n == 0 && m.p50.is_none() && m.weekly.iter().all(Option::is_none)));
+        assert!(s.slowest.is_empty() && s.automations.is_empty());
+        assert!(s.tallies.iter().all(|t| t.key.starts_with("decide.")));
+    }
+}

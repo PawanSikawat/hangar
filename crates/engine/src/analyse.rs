@@ -430,6 +430,7 @@ impl Engine {
             applied_by: None,
         };
         self.inner.store.save_proposal(p.clone()).await?;
+        self.friction_suggestion(hangar_core::friction::Kind::SuggestionOffered, &p.facet);
         self.inner.store.use_signals(&ids, Some(&p.id)).await?;
         let _ = self.inner.store.use_signals(&rejected.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), Some(&p.id)).await;
         self.audit(
@@ -542,6 +543,9 @@ impl Engine {
                     detail["set"] = json!(set);
                 }
                 self.audit(actor, "definition.evolved", format!("proposal:{id}"), detail).await;
+                if !auto {
+                    self.friction_suggestion(hangar_core::friction::Kind::SuggestionAccepted, &p.facet);
+                }
             }
             Err(e) => {
                 let stale = matches!(&e, EngineError::Invalid(m) if m.contains("already there") || m.contains("symlink") || m.contains("outside") || m.contains("global guideline"));
@@ -635,6 +639,7 @@ impl Engine {
         };
         self.inner.store.add_signal(s).await?;
         self.audit("me", "proposal.rejected", format!("proposal:{id}"), json!({ "reason": p.reason })).await;
+        self.friction_suggestion(hangar_core::friction::Kind::SuggestionRejected, &p.facet);
         self.inner.bus.publish("proposal", Some(id));
         Ok(p)
     }
@@ -706,6 +711,7 @@ impl Engine {
             detail["applied_by"] = json!(by);
         }
         self.audit("me", "definition.reverted", format!("proposal:{id}"), detail).await;
+        self.friction_suggestion(hangar_core::friction::Kind::SuggestionReverted, &p.facet);
         self.inner.bus.publish("proposal", Some(id));
         self.inner.store.get_proposal(id).await.map_err(Into::into)
     }

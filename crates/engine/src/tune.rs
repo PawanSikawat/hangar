@@ -366,6 +366,7 @@ impl Engine {
             json!({ "automation": automation_id, "facet": s.facet, "from": s.from, "to": s.to, "runs": ev.runs.len(), "days": ev.days }),
         )
         .await;
+        self.friction_suggestion(hangar_core::friction::Kind::SuggestionOffered, &s.facet);
         self.alert(
             Alert::new(AlertKind::Learning).of(automation_id).at(format!("inbox/{}", s.id)),
             &format!("Run {} less often?", a.spec.name),
@@ -499,6 +500,7 @@ impl Engine {
             json!({ "automation": automation_id, "facet": s.facet, "from": from, "to": to, "cases": cases.len() }),
         )
         .await;
+        self.friction_suggestion(hangar_core::friction::Kind::SuggestionOffered, &s.facet);
         self.alert(
             Alert::new(AlertKind::Learning).of(automation_id).at(format!("inbox/{}", s.id)),
             &format!("Remind later about {} cases?", a.spec.name),
@@ -708,6 +710,7 @@ impl Engine {
             json!({ "automation": s.automation_id, "facet": s.facet, "file": rel, "from": s.from, "to": s.to, "evidence": s.evidence }),
         )
         .await;
+        self.friction_suggestion(hangar_core::friction::Kind::SuggestionAccepted, &s.facet);
         self.inner.bus.publish("suggestion", Some(id));
         Ok(preview(self.inner.store.get_suggestion(id).await?))
     }
@@ -720,6 +723,7 @@ impl Engine {
         }
         let s = self.inner.store.get_suggestion(id).await?;
         self.audit("me", "suggestion.dismissed", format!("suggestion:{id}"), json!({ "automation": s.automation_id, "to": s.to })).await;
+        self.friction_suggestion(hangar_core::friction::Kind::SuggestionRejected, &s.facet);
         self.inner.bus.publish("suggestion", Some(id));
         Ok(s)
     }
@@ -761,6 +765,7 @@ impl Engine {
             json!({ "file": rel, "from": s.to, "to": s.from, "automation": s.automation_id, "facet": s.facet }),
         )
         .await;
+        self.friction_suggestion(hangar_core::friction::Kind::SuggestionReverted, &s.facet);
         self.inner.bus.publish("suggestion", Some(id));
         self.inner.store.get_suggestion(id).await.map_err(Into::into)
     }
