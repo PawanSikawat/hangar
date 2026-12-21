@@ -1308,3 +1308,23 @@ async fn a_hidden_file_a_skill_reads_is_an_input_everywhere_and_a_change_to_it_s
     assert_eq!(settled, h.e.autopilot_print("digest").await.expect("print"));
     assert!(print_of_run(&h, StartRun::manual(Map::new())).await.is_some(), "a fresh print after the reload");
 }
+
+#[tokio::test]
+async fn hangars_own_atomic_write_temporaries_change_neither_the_print_the_stamp_nor_the_reload() {
+    let h = harness();
+    let print = h.e.autopilot_print("digest").await.expect("print");
+    let reg = h.e.registry();
+    let stamp = h.e.print_inputs(&reg, "digest").expect("inputs").stamp();
+    let fingerprint = reg.fingerprint;
+    // One left behind by a kill, one inside a folder the print reads, and the suffix the writers use.
+    let name = format!(".automation.yaml.{}{}", "01abc", hangar_core::registry::ATOMIC_TMP_SUFFIX);
+    std::fs::write(h.home.path().join("automations/digest").join(&name), "half written").expect("temp");
+    std::fs::write(h.home.path().join(".x.hangar-tmp"), "x").expect("temp");
+    assert!(!h.e.reload_if_changed(), "no reload for a temporary");
+    assert_eq!(print, h.e.autopilot_print("digest").await.expect("print"));
+    assert_eq!(stamp, h.e.print_inputs(&h.e.registry(), "digest").expect("inputs").stamp(), "the stamp ignores it");
+    assert_eq!(fingerprint, hangar_core::registry::fingerprint(h.home.path()));
+    // And one gone again by the end of a run changes nothing either.
+    std::fs::remove_file(h.home.path().join("automations/digest").join(&name)).expect("gone");
+    assert_eq!(stamp, h.e.print_inputs(&h.e.registry(), "digest").expect("inputs").stamp());
+}

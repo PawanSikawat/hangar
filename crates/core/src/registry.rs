@@ -595,8 +595,13 @@ pub(crate) fn yaml_hint(message: &str, text: &str) -> String {
     }
 }
 
+/// The suffix of the temporary file Hangar writes a definition through before renaming it into place
+/// (`.{name}.{id}.hangar-tmp`). The writers and [`is_junk`] both use it, so they cannot drift.
+pub const ATOMIC_TMP_SUFFIX: &str = ".hangar-tmp";
+
 /// OS and editor noise that is no input of anything: `.DS_Store`, `._*` (AppleDouble), `Thumbs.db`,
-/// editor swap and backup files (`*.swp`, `*.swo`, `*.swx`, `*~`, `.#*` locks) and `.git`. This is the
+/// editor swap and backup files (`*.swp`, `*.swo`, `*.swx`, `*~`, `.#*` locks), Hangar's own atomic-write
+/// temporaries (`*.hangar-tmp`) and `.git`. This is the
 /// one filter for "what the run sees": the copy of a skill into a run's workspace, the autopilot's
 /// print (its hash and its freshness stamp), the eval fingerprints and [`fingerprint`] (the reload
 /// trigger) all skip exactly these, so they can never disagree. A real hidden file (a skill's
@@ -608,7 +613,7 @@ pub fn is_junk(name: &std::ffi::OsStr) -> bool {
         || n.starts_with("._")
         || n.starts_with(".#")
         || n.ends_with('~')
-        || [".swp", ".swo", ".swx"].iter().any(|e| n.ends_with(e))
+        || [".swp", ".swo", ".swx", ATOMIC_TMP_SUFFIX].iter().any(|e| n.ends_with(e))
 }
 
 /// A dot-named file or folder is never loaded as a definition (a `.hidden.yaml` in `automations/`).

@@ -98,7 +98,7 @@ pub(crate) fn switch_off(action: &str, text: &str, rel: &str) -> Result<String> 
 
 /// What a print is made of, as paths: read by the hash and by the freshness check alike.
 #[derive(Debug, Clone)]
-pub(crate) struct PrintInputs {
+pub struct PrintInputs {
     dir: std::path::PathBuf,
     own: std::path::PathBuf,
     evals: std::path::PathBuf,
@@ -111,14 +111,14 @@ pub(crate) struct PrintInputs {
 /// What the inputs' files looked like: a fingerprint of (path, size, modification time) and the
 /// newest modification time among them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Stamp {
+pub struct Stamp {
     pub fingerprint: u64,
     pub newest: Option<std::time::SystemTime>,
 }
 
 impl PrintInputs {
     /// The files behind the inputs (the evals folder is no input), looked at now.
-    pub(crate) fn stamp(&self) -> Stamp {
+    pub fn stamp(&self) -> Stamp {
         use std::hash::{Hash as _, Hasher as _};
         let mut files: Vec<(std::path::PathBuf, u64, Option<std::time::SystemTime>)> = Vec::new();
         let mut stack: Vec<std::path::PathBuf> = std::iter::once(&self.dir)
@@ -255,7 +255,7 @@ impl Engine {
 
     /// The files and folders the print is made of, and so the ones whose change makes a run's
     /// snapshot stale: the one list both the hash and the freshness check read.
-    pub(crate) fn print_inputs(&self, reg: &Registry, automation_id: &str) -> Result<PrintInputs> {
+    pub fn print_inputs(&self, reg: &Registry, automation_id: &str) -> Result<PrintInputs> {
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         let r = reg.resolve(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         let root = self.layout().root();

@@ -138,7 +138,7 @@ pub(crate) fn write_atomic(path: &Path, text: &str, expected: &str) -> std::io::
         return Err(std::io::Error::new(std::io::ErrorKind::ResourceBusy, "the file changed on disk meanwhile; nothing was written"));
     }
     let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("definition");
-    let tmp = target.with_file_name(format!(".{name}.{}.hangar-tmp", hangar_core::model::new_id()));
+    let tmp = target.with_file_name(format!(".{name}.{}{}", hangar_core::model::new_id(), hangar_core::registry::ATOMIC_TMP_SUFFIX));
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let written = f.write_all(text.as_bytes()).and_then(|()| f.sync_all());
     if let Ok(meta) = std::fs::metadata(&target) {
@@ -170,7 +170,7 @@ fn write_new_via(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io:
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "the file already exists"));
     }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("definition");
-    let tmp = path.with_file_name(format!(".{name}.{}.hangar-tmp", hangar_core::model::new_id()));
+    let tmp = path.with_file_name(format!(".{name}.{}{}", hangar_core::model::new_id(), hangar_core::registry::ATOMIC_TMP_SUFFIX));
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     // Published by a hard link, which fails if the name is taken: unlike a
     // rename, it never replaces a file that appeared since the check above.
