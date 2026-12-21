@@ -741,6 +741,7 @@ impl Engine {
                 }
                 // Every offer carries the draft's full text into this chat: it must be the owner's own,
                 // which for a private chat with the bot is the owner's user id.
+                Interactive::Telegram { owner: owner.clone() }.validate().map_err(EngineError::Invalid)?;
                 if *chat != owner {
                     return Err(EngineError::Invalid(
                         "the draft's text is posted into the channel's chat, so it must be yours: the chat id and your Telegram user id must be the same number (a private chat with the bot has your id)".into(),
