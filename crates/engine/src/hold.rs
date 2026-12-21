@@ -364,11 +364,16 @@ impl Engine {
                 for (path, escape) in new_or_changed(&was, &now) {
                     let made_inside =
                         !was.contains_key(path) && matches!(escape, Escape::HardLink { id, .. } if stays_in_run(&mut inside, &all, id));
-                    // A name that was there and had no name outside the run's folders at the start:
-                    // a change to the file (a rename of its other name changes its ctime) writes
-                    // nothing outside.
-                    let inside_at_start = was.contains_key(path)
-                        && matches!(escape, Escape::HardLink { id, .. } if outside_at_start.as_ref().is_some_and(|o| !o.contains(id)));
+                    // A name that was there and pointed at a file with no name outside the run's
+                    // folders at the start, and still points at that same file: a change to the
+                    // file (a rename of its other name changes its ctime) writes nothing outside.
+                    // The file is the one the name pointed at BEFORE: a name swapped for a link to
+                    // another file (`ln out/x tmp; mv tmp name`) is judged as the change it is.
+                    let inside_at_start = matches!(
+                        (was.get(path), escape),
+                        (Some(Escape::HardLink { id: then, .. }), Escape::HardLink { id: now_id, .. })
+                            if then == now_id && outside_at_start.as_ref().is_some_and(|o| !o.contains(then))
+                    );
                     if !made_inside && !inside_at_start {
                         out.push(Tripwire::new(tripwire::Kind::LinkedOut, dir.join(path).display().to_string(), escape.describe()));
                     }
@@ -1136,6 +1141,63 @@ mod link_tests {
         std::fs::remove_file(one.join("rc")).expect("rm");
         let t = Engine::link_tripwires(before).await;
         assert!(t.len() == 1 && t[0].call.ends_with("rc") && t[0].source.contains("removed or replaced"), "{t:?}");
+    }
+
+    /// R3-F01: the exemption for an inside-only file is the file the name pointed at before, never
+    /// whatever the name points at now.
+    async fn swap_in_a_link_to(out_names: &[&str]) -> Vec<Tripwire> {
+        let d = tempfile::tempdir().expect("tempdir");
+        let (one, two, out) = (d.path().join("one"), d.path().join("two"), d.path().join("out"));
+        for p in [&one, &two, &out] {
+            std::fs::create_dir_all(p).expect("mkdir");
+        }
+        // F: two names, both inside the run's folders.
+        std::fs::write(one.join("shared"), "mine").expect("w");
+        std::fs::hard_link(one.join("shared"), two.join("shared")).expect("ln");
+        // The owner's file, with one or more names outside.
+        std::fs::write(out.join(out_names[0]), "owner's").expect("w");
+        for extra in &out_names[1..] {
+            std::fs::hard_link(out.join(out_names[0]), out.join(extra)).expect("ln");
+        }
+        let before =
+            LinkLook::new([&one, &two].iter().map(|d| (d.to_path_buf(), escaping_links(d, SCAN_LIMIT, SCAN_TIME).into())).collect());
+        // The run: ln out/secret one/tmp; mv one/tmp one/shared; echo pwned > one/shared
+        std::fs::hard_link(out.join(out_names[0]), one.join("tmp")).expect("ln");
+        std::fs::rename(one.join("tmp"), one.join("shared")).expect("mv");
+        std::fs::write(one.join("shared"), "pwned").expect("w");
+        assert_eq!(std::fs::read_to_string(out.join(out_names[0])).expect("r"), "pwned", "the owner's file was written");
+        Engine::link_tripwires(before).await
+    }
+
+    #[tokio::test]
+    async fn a_pre_existing_inside_name_swapped_for_a_link_to_an_outside_file_trips() {
+        let t = swap_in_a_link_to(&["secret"]).await;
+        assert!(!t.is_empty() && t.iter().all(|s| s.kind == tripwire::Kind::LinkedOut), "{t:?}");
+    }
+
+    #[tokio::test]
+    async fn the_same_swap_of_a_name_linked_only_within_one_folder_trips_too() {
+        // Both names in one folder: neither is recorded as leading out, so the swapped name is a new one.
+        let d = tempfile::tempdir().expect("tempdir");
+        let (one, out) = (d.path().join("one"), d.path().join("out"));
+        for p in [&one, &out] {
+            std::fs::create_dir_all(p).expect("mkdir");
+        }
+        std::fs::write(one.join("a"), "mine").expect("w");
+        std::fs::hard_link(one.join("a"), one.join("b")).expect("ln");
+        std::fs::write(out.join("secret"), "owner's").expect("w");
+        let before = look(&one);
+        std::fs::hard_link(out.join("secret"), one.join("tmp")).expect("ln");
+        std::fs::rename(one.join("tmp"), one.join("a")).expect("mv");
+        std::fs::write(one.join("a"), "pwned").expect("w");
+        let t = Engine::link_tripwires(before).await;
+        assert!(!t.is_empty() && t.iter().all(|s| s.kind == tripwire::Kind::LinkedOut), "{t:?}");
+    }
+
+    #[tokio::test]
+    async fn the_same_swap_with_a_file_that_had_more_names_outside_trips_too() {
+        let t = swap_in_a_link_to(&["secret", "alias"]).await;
+        assert!(!t.is_empty() && t.iter().all(|s| s.kind == tripwire::Kind::LinkedOut), "{t:?}");
     }
 
     #[tokio::test]
