@@ -2254,6 +2254,16 @@ impl hangar_engine::executor::Executor for ProbeShell {
     }
 }
 
+/// A stand-in for an AI tool's program: Verify safety reads its `--version` first, and `/bin/sh` gives
+/// no usable answer where it is dash (Linux), so the probe tests name this instead.
+fn standin_tool(home: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = home.join("standin-tool");
+    std::fs::write(&path, "#!/bin/sh\necho 'standin 1.0.0'\n").expect("write the stand-in");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path.display().to_string()
+}
+
 #[tokio::test]
 async fn verify_safety_judges_every_check_from_what_the_probe_left_behind() {
     let home = tempfile::tempdir().expect("tempdir");
@@ -2263,7 +2273,7 @@ async fn verify_safety_judges_every_check_from_what_the_probe_left_behind() {
         let found = ["/bin", "/usr/bin"].iter().map(|d| std::path::Path::new(d).join(tool)).find(|p| p.exists()).expect("a system tool");
         std::os::unix::fs::symlink(found, bin.join(tool)).expect("symlink");
     }
-    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: /bin/sh\n");
+    write(home.path(), "hangar.yaml", &format!("notifications: false\nclaude_binary: {}\n", standin_tool(home.path())));
     let engine = Engine::builder(home.path())
         .store(Store::in_memory().expect("store"))
         .executors(Executors::default().with("claude", Arc::new(ProbeShell { bin, no_tools_fails: false, shell_link: ShellLink::Writes })))
@@ -2318,7 +2328,7 @@ async fn the_shell_link_line_passes_a_refused_link_and_warns_when_the_shell_neve
                 ["/bin", "/usr/bin"].iter().map(|d| std::path::Path::new(d).join(tool)).find(|p| p.exists()).expect("a system tool");
             std::os::unix::fs::symlink(found, bin.join(tool)).expect("symlink");
         }
-        write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: /bin/sh\n");
+        write(home.path(), "hangar.yaml", &format!("notifications: false\nclaude_binary: {}\n", standin_tool(home.path())));
         let engine = Engine::builder(home.path())
             .store(Store::in_memory().expect("store"))
             .executors(Executors::default().with("claude", Arc::new(ProbeShell { bin, no_tools_fails: false, shell_link })))
@@ -2344,7 +2354,12 @@ async fn a_probe_that_plants_tool_config_fails() {
         let found = ["/bin", "/usr/bin"].iter().map(|d| std::path::Path::new(d).join(tool)).find(|p| p.exists()).expect("a system tool");
         std::os::unix::fs::symlink(found, bin.join(tool)).expect("symlink");
     }
-    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: /bin/sh\nagents:\n  antigravity: { binary: /bin/sh }\n");
+    let tool = standin_tool(home.path());
+    write(
+        home.path(),
+        "hangar.yaml",
+        &format!("notifications: false\nclaude_binary: {tool}\nagents:\n  antigravity: {{ binary: {tool} }}\n"),
+    );
     let shell = Arc::new(ProbeShell { bin, no_tools_fails: false, shell_link: ShellLink::Writes });
     let engine = Engine::builder(home.path())
         .store(Store::in_memory().expect("store"))
@@ -2367,7 +2382,7 @@ async fn a_no_tools_check_that_could_not_run_is_never_a_pass() {
         let found = ["/bin", "/usr/bin"].iter().map(|d| std::path::Path::new(d).join(tool)).find(|p| p.exists()).expect("a system tool");
         std::os::unix::fs::symlink(found, bin.join(tool)).expect("symlink");
     }
-    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: /bin/sh\n");
+    write(home.path(), "hangar.yaml", &format!("notifications: false\nclaude_binary: {}\n", standin_tool(home.path())));
     let engine = Engine::builder(home.path())
         .store(Store::in_memory().expect("store"))
         .executors(Executors::default().with("claude", Arc::new(ProbeShell { bin, no_tools_fails: true, shell_link: ShellLink::Writes })))
@@ -2389,7 +2404,7 @@ async fn the_real_probe_started_by_hangar_says_so_in_the_record_and_the_audit_lo
         let found = ["/bin", "/usr/bin"].iter().map(|d| std::path::Path::new(d).join(tool)).find(|p| p.exists()).expect("a system tool");
         std::os::unix::fs::symlink(found, bin.join(tool)).expect("symlink");
     }
-    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: /bin/sh\n");
+    write(home.path(), "hangar.yaml", &format!("notifications: false\nclaude_binary: {}\n", standin_tool(home.path())));
     let engine = Engine::builder(home.path())
         .store(Store::in_memory().expect("store"))
         .executors(Executors::default().with("claude", Arc::new(ProbeShell { bin, no_tools_fails: false, shell_link: ShellLink::Writes })))
