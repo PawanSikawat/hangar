@@ -196,7 +196,9 @@ async fn the_tally_counts_your_answers_and_your_rules_steer_proposals() {
     let v = h.e.answers_view().await.expect("view");
     let fams: Vec<&str> = v.tally.iter().map(|t| t.family.as_str()).collect();
     assert_eq!(fams, ["guideline.text", "action.contract"], "a deleted automation is left out");
-    assert_eq!(v.reasons[0], "not this");
+    // The "not this" text on the turned-down suggestions was written by the test, not typed by an owner: a suggestion has no
+    // owner reason, so only the rejected proposal's words are shown.
+    assert_eq!(v.reasons, ["Some RCs need the full list"]);
     assert!(v.rules.is_none() && v.problem.is_none());
 
     let preview = h.e.set_analyse_rules("Never propose rules about greetings.", None, true).await.expect("dry");

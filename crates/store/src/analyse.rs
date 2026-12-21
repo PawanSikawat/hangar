@@ -147,6 +147,9 @@ impl Store {
                     p.applied_by
                 ],
             )?;
+            // A proposal saved already rejected carries the owner's own words (the engine only
+            // ever saves pending ones; the demo and tests record past rejections this way).
+            c.execute("UPDATE proposals SET reason_by_owner = 1 WHERE id = ?1 AND status = 'rejected' AND reason IS NOT NULL", params![p.id])?;
             Ok(())
         })
         .await
