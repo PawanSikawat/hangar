@@ -116,5 +116,5 @@ case ":$PATH:" in
   *) echo "Add $DEST to your PATH, e.g.: export PATH=\"$DEST:\$PATH\"" ;;
 esac
 echo
-echo "Try everything on a demo home (offline, no Claude calls):  hangar test"
+echo "Try everything on a demo home (offline, no AI-tool calls): hangar test"
 echo "Then start your own:                                        hangar init && hangar serve --open"
