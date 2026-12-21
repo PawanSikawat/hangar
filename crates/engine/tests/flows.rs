@@ -622,7 +622,9 @@ async fn ai_tools_run_only_after_a_safety_check_and_run_with_picks_another() {
     write(
         r,
         "hangar.yaml",
-        &format!("notifications: false\nclaude_binary: sh\nagents:\n  codex: {{ binary: '{fake}', model: gpt-default, auto_verify: false }}\n"),
+        &format!(
+            "notifications: false\nclaude_binary: sh\nagents:\n  codex: {{ binary: '{fake}', model: gpt-default, auto_verify: false }}\n"
+        ),
     );
     write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__gmail__search]\n");
     write(r, "automations/plain/automation.yaml", "name: Plain\nexecutor: { type: claude, effort: high }\n");
