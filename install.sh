@@ -10,10 +10,10 @@
 #   HANGAR_INSTALL_DIR=/usr/local/bin sh install.sh
 #   HANGAR_ALLOW_UNVERIFIED=1 sh install.sh   # without the GitHub CLI: checksum only
 #
-# Releases are attested, which GitHub does only for public repositories, so
-# there are none while the repository is private (build from source). With a
-# signed-in GitHub CLI downloads go through it; otherwise curl.
-# Read this script before running it; do not pipe a download into a shell.
+#   curl -fsSL https://github.com/pecsorabs/hangar/releases/latest/download/install.sh | sh
+#
+# With a signed-in GitHub CLI downloads go through it; otherwise curl. Piping
+# this into sh runs it unread: to read it first, download it, then sh install.sh.
 set -eu
 
 REPO="${HANGAR_REPO:-pecsorabs/hangar}"

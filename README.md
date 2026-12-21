@@ -90,7 +90,7 @@ What a Hangar home is made of. Every field of every file: [Writing definitions](
 ## Get started
 
 ```sh
-gh release download -R pecsorabs/hangar -p install.sh && sh install.sh   # verified install (or build from source)
+curl -fsSL https://github.com/pecsorabs/hangar/releases/latest/download/install.sh | sh   # needs the GitHub CLI (gh) to verify the build
 hangar test            # an offline demo with sample data, opened in your browser
 hangar init            # example definitions in ~/Hangar
 hangar serve --open    # the app, at http://127.0.0.1:7878
@@ -119,3 +119,7 @@ Runs need an AI tool signed in (Claude Code, Codex or Antigravity) that has pass
 Built and tested: definitions and validation, the scheduler (cron and event sources with cases and follow-ups), the Claude Code, Codex, Antigravity and command executors with per-tool confinement and a safety check, preflight health checks, the inbox and outward actions, action items with triage, knowledge refresh, the audit log, the web UI and the CLI.
 
 Not built yet: export and import of automations, storage providers (Notion, Confluence), and a native macOS wrapper (menu bar, global capture hotkey). Plans: [Roadmap](docs/roadmap.md).
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option. Unless you say otherwise, any contribution you submit for inclusion in Hangar is licensed the same way, without any additional terms or conditions.

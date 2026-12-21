@@ -4,11 +4,13 @@ Installing Hangar, trying it offline, starting your own home, the command line, 
 
 ## Install
 
-Download a release binary (macOS on Apple silicon or Intel, Linux x86_64). Releases are attested, and until the first one is published there are none: build from source (below). With the [GitHub CLI](https://cli.github.com) installed:
+One command installs the release binary for your Mac (Apple silicon or Intel) or Linux x86_64 into `~/.local/bin`:
 
 ```sh
-gh release download -R pecsorabs/hangar -p install.sh && sh install.sh    # read it first; installs to ~/.local/bin
+curl -fsSL https://github.com/pecsorabs/hangar/releases/latest/download/install.sh | sh
 ```
+
+To read the script first: `curl -fsSLO https://github.com/pecsorabs/hangar/releases/latest/download/install.sh`, then `sh install.sh`. It needs the [GitHub CLI](https://cli.github.com) installed (not signed in) to check the binary's attestation.
 
 `install.sh` picks the binary for your machine, checks its SHA-256 and where it was built (the release's attestation must say this exact file came from this repository's release workflow, for that release's tag), and installs it (`HANGAR_VERSION=v0.2.0` for a specific release, `HANGAR_INSTALL_DIR` for another folder). The check needs the GitHub CLI installed (a version with `gh attestation verify --source-ref`), not signed in. Without the GitHub CLI `install.sh` refuses unless you set `HANGAR_ALLOW_UNVERIFIED=1`, which checks the SHA-256 only; with it, a failed check always refuses.
 
