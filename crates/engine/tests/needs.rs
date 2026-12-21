@@ -268,6 +268,12 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
     e.save_agent_verification(&verified(all)).await.expect("saved");
     assert!(e.needs().await.is_empty());
     e.save_agent_verification(&hangar_engine::agents::Verification { passed: false, ..verified(vec![check("ran")]) }).await.expect("saved");
-    assert!(e.needs().await.is_empty(), "a failed check is not this row");
+    // Not the "not run yet" row, but the one row a failed check leaves (#42), with its reason.
+    let needs = e.needs().await;
+    assert_eq!(keys(&needs), ["verify:claude"]);
+    assert_eq!(needs[0].kind, NeedKind::VerifyFailed);
+    assert_eq!(needs[0].title, "Claude Code 9.8.7 did not pass its safety check");
+    assert!(needs[0].detail.contains("Hangar will not run Claude Code until a check passes"), "{}", needs[0].detail);
+    assert_eq!(needs[0].href, "#/agents");
     assert!(e.agent_statuses(false).await.iter().all(|s| s.unchecked.is_empty()));
 }
