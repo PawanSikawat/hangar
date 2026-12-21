@@ -266,6 +266,24 @@ impl Store {
         .await
     }
 
+    /// A decision was undone (the draft waits again): forget where the draft was
+    /// decided, so a later decision is never credited to the chat of the earlier
+    /// one. Returns the offers whose messages said it was decided.
+    pub async fn clear_decided(&self, draft_id: &str) -> Result<Vec<Offer>> {
+        let id = draft_id.to_string();
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            let was = {
+                let mut q = tx.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE draft_id = ?1 AND decided_via IS NOT NULL"))?;
+                q.query_map([&id], offer)?.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            tx.execute("UPDATE remote_offers SET decided_via = NULL WHERE draft_id = ?1", [&id])?;
+            tx.commit()?;
+            Ok(was)
+        })
+        .await
+    }
+
     /// Forget closed offers made before `before` (their buttons are long dead).
     pub async fn prune_offers(&self, before: DateTime<Utc>) -> Result<usize> {
         self.call(move |c| {

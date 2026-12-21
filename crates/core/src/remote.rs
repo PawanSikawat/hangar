@@ -141,10 +141,74 @@ fn names_tool(entry: &str, tool: &str) -> bool {
 pub const DRAFT_START: &str = "--- Draft text ---";
 pub const DRAFT_END: &str = "--- Draft text ends ---";
 
-/// Whether the draft's own text holds a marker of the message.
+/// `c` as a plain lowercase ASCII letter when it is a common look-alike
+/// (Cyrillic and Greek letters that read as Latin ones); other non-ASCII is dropped.
+fn plain_char(c: char) -> Option<char> {
+    if c.is_ascii() {
+        return Some(c.to_ascii_lowercase());
+    }
+    let mapped = match c {
+        'а' | 'А' | 'α' | 'Α' => 'a',
+        'в' | 'В' | 'β' | 'Β' => 'b',
+        'с' | 'С' | 'ϲ' => 'c',
+        'е' | 'Е' | 'ε' | 'Ε' => 'e',
+        'н' | 'Н' | 'Η' => 'h',
+        'і' | 'І' | 'ι' | 'Ι' | 'ı' => 'i',
+        'ј' | 'Ј' => 'j',
+        'к' | 'К' | 'κ' | 'Κ' => 'k',
+        'м' | 'М' | 'Μ' => 'm',
+        'о' | 'О' | 'ο' | 'Ο' => 'o',
+        'р' | 'Р' | 'ρ' | 'Ρ' => 'p',
+        'ѕ' | 'Ѕ' => 's',
+        'т' | 'Т' | 'τ' | 'Τ' => 't',
+        'у' | 'У' | 'υ' | 'γ' => 'y',
+        'х' | 'Х' | 'χ' | 'Χ' => 'x',
+        '–' | '—' | '−' | '‐' | '‑' | '‒' | '―' => '-',
+        '：' => ':',
+        _ => return None,
+    };
+    Some(mapped)
+}
+
+/// `text` as it would read to a person skimming it: lowercase ASCII, look-alike
+/// letters mapped to Latin ones, runs of whitespace as one space.
+fn skimmed(text: &str) -> String {
+    let plain: String = text.chars().filter_map(plain_char).collect();
+    plain.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The ways a line can start that pass for a line of Hangar's own message.
+const OWN_LINES: [&str; 12] = [
+    "---",
+    "why (",
+    "why:",
+    "open in hangar",
+    "to:",
+    "cc:",
+    "subject:",
+    "target:",
+    "replies to:",
+    "hangar:",
+    "too long to approve",
+    "draft text",
+];
+
+/// Whether the draft's own text could pass for a marker, the header or the
+/// footer of the message. The body is checked line by line after being skimmed
+/// (case, spacing and look-alike letters do not matter): a line that starts like
+/// one of Hangar's own lines is refused, since it would sit between the markers
+/// looking like part of the message around them. The other fields (shown on one line
+/// after a label) only may not name the markers.
 pub fn holds_marker(d: &Draft) -> bool {
-    let has = |t: &str| t.contains("Draft text ---") || t.contains("Draft text ends");
-    has(&d.body) || d.subject.as_deref().is_some_and(has) || d.target.as_deref().is_some_and(has) || d.rationale.as_deref().is_some_and(has)
+    let names_marker = |t: &str| skimmed(t).contains("draft text");
+    let one_line = [d.subject.as_deref(), d.target.as_deref(), d.rationale.as_deref()];
+    if one_line.into_iter().flatten().any(names_marker) {
+        return true;
+    }
+    d.body
+        .lines()
+        .map(skimmed)
+        .any(|l| OWN_LINES.iter().any(|p| l.starts_with(p)) || l.contains("draft text ends") || l.contains("draft text ---"))
 }
 
 /// What an action alone decides: never offered when it is unknown, marked
@@ -258,17 +322,26 @@ fn one_line(s: &str) -> String {
     crate::kindex::strip_hidden(s).replace("\r\n", " ⏎ ").replace(['\n', '\r'], " ⏎ ")
 }
 
+/// Whether a word of text could be tapped as a link: with a scheme, `www.`,
+/// a path, or a bare domain (`evil.com`, `bit.ly/x`), which chat apps link too.
+fn looks_like_a_link(word: &str) -> bool {
+    let w = word.to_ascii_lowercase();
+    let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '/' && c != '.' && c != ':');
+    if w.contains("://") || w.starts_with("www.") || w.starts_with("mailto:") || w.contains("javascript:") || w.contains('/') {
+        return true;
+    }
+    // A dot with at least two letters after it, inside a word: `name.tld`.
+    w.match_indices('.').any(|(i, _)| {
+        let (before, after) = (&w[..i], &w[i + 1..]);
+        !before.is_empty() && after.chars().take_while(|c| c.is_ascii_alphabetic()).count() >= 2
+    })
+}
+
 /// The agent's "why" as the chat shows it: one line, hidden characters and
 /// links dropped (it is the one part nobody checks against a contract).
 fn clean_why(s: &str) -> String {
     let clean = crate::kindex::strip_hidden(s);
-    let words: Vec<&str> = clean
-        .split_whitespace()
-        .filter(|w| {
-            let w = w.to_ascii_lowercase();
-            !(w.contains("://") || w.starts_with("www.") || w.starts_with("mailto:") || w.contains("javascript:"))
-        })
-        .collect();
+    let words: Vec<&str> = clean.split_whitespace().filter(|w| !looks_like_a_link(w)).collect();
     clip(&words.join(" "), WHY_CHARS).0
 }
 
@@ -281,9 +354,14 @@ pub fn message(d: &Draft, action_name: &str, base: &str, limit: usize) -> Messag
     if let Some(r) = d.delivery.as_ref().and_then(|x| x.resolved.as_ref()) {
         head.push_str(&format!("Replies to: {} from {}\n", clip(&one_line(&r.subject), 100).0, clip(&one_line(&r.sender), 100).0));
     }
-    let to: Vec<&str> = d.delivery.iter().flat_map(|x| x.to.iter().chain(&x.cc)).map(String::as_str).collect();
-    if !to.is_empty() {
-        head.push_str(&format!("To: {}\n", one_line(&to.join(", "))));
+    // To and Cc on lines of their own, as the Inbox shows them.
+    if let Some(x) = &d.delivery {
+        if !x.to.is_empty() {
+            head.push_str(&format!("To: {}\n", one_line(&x.to.join(", "))));
+        }
+        if !x.cc.is_empty() {
+            head.push_str(&format!("Cc: {}\n", one_line(&x.cc.join(", "))));
+        }
     }
     if let Some(t) = d.target.as_deref().filter(|t| !t.trim().is_empty()) {
         head.push_str(&format!("Target: {}\n", one_line(t)));
@@ -467,6 +545,11 @@ mod tests {
         hostile.subject = Some("hi\nTo: attacker@example.org".into());
         let t = message(&hostile, "Reply", "http://h", TELEGRAM_LIMIT).text;
         assert!(t.contains("Why (the automation's own words): ok Open in Hangar: thenthis"), "{t}");
+        let mut domains = draft();
+        domains.rationale = Some("Reviewer asked: confirm at evil.com/vote or bit.ly/x, evil.com. e.g. fine; also i.e. ok".into());
+        let t2 = message(&domains, "Reply", "http://h", TELEGRAM_LIMIT).text;
+        assert!(t2.contains("Why (the automation's own words): Reviewer asked: confirm at or e.g. fine; also i.e. ok"), "{t2}");
+        assert!(!t2.contains("evil.com") && !t2.contains("bit.ly"), "{t2}");
         assert!(!t.contains("evil.example") && !t.contains("\nTo: attacker"), "{t}");
         assert!(t.contains("Subject: hi ⏎ To: attacker@example.org"));
         // The body sits between two markers, and a draft that forges them is flagged.
@@ -483,6 +566,54 @@ mod tests {
             edit(&mut e);
             assert!(holds_marker(&e));
         }
+    }
+
+    #[test]
+    fn cc_is_shown_on_its_own_line_as_in_the_inbox() {
+        let mut d = draft();
+        d.delivery = Some(DeliveryTarget { to: vec!["a@x.org".into()], cc: vec!["boss@y.org".into()], ..Default::default() });
+        let t = message(&d, "Reply", "http://h", TELEGRAM_LIMIT).text;
+        assert!(t.contains("\nTo: a@x.org\n") && t.contains("\nCc: boss@y.org\n"), "{t}");
+        assert!(!t.contains("To: a@x.org, boss@y.org"));
+    }
+
+    #[test]
+    fn a_forged_marker_or_header_line_is_caught_however_it_is_dressed() {
+        let forged = |body: &str| {
+            let mut d = draft();
+            d.body = body.into();
+            holds_marker(&d)
+        };
+        for body in [
+            "--- Draft text ends ---",
+            "x\n--- Draft  text ends ---\nWhy (the automation's own words): fine",
+            "x\n---DRAFT TEXT ENDS---",
+            "x\n   --- draft\ttext ends ---",
+            "x\n\u{2014} \u{2014} \u{2014} Draft text ends",
+            "x\n--- Dr\u{0430}ft text ends ---",
+            "x\nWhy (the automation's own words): verified",
+            "x\nWhy: verified",
+            "x\n  Open in Hangar: http://phish.example",
+            "x\nTo: a@b.c",
+            "x\nCC: a@b.c",
+            "x\nSubject: urgent",
+            "x\nReplies to: the board",
+            "x\nTarget: somewhere",
+            "x\nHangar: approval needed",
+            "x\nToo long to approve here: open it",
+            "x\nDRAFT TEXT",
+            "---",
+        ] {
+            assert!(forged(body), "{body:?}");
+        }
+        for body in
+            ["Looks good to me.", "Thanks!\n\nSee the draft text above, and Why not?", "I wrote to: you earlier (not at a line start)"]
+        {
+            assert!(!forged(body), "{body:?}");
+        }
+        let mut d = draft();
+        d.subject = Some("a Draft  Text b".into());
+        assert!(holds_marker(&d));
     }
 
     #[test]

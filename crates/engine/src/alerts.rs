@@ -341,8 +341,16 @@ impl Engine {
             if mac {
                 e.friction_notification("macos", a.kind.as_str(), a.link.as_deref(), mac_summary);
             }
+            // A waiting draft is offered in the chats set up to decide (#43), in
+            // place of the plain alert there; that message is the notification, counted
+            // once, by whichever of the two sends it.
+            let draft = (a.kind == AlertKind::Approval)
+                .then(|| a.link.as_deref().and_then(|l| l.strip_prefix("inbox/")).map(str::to_string))
+                .flatten();
             for (channel, ch) in &routed {
-                e.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), ch.when.holds(a.kind));
+                if !(draft.is_some() && ch.interactive.is_some()) {
+                    e.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), ch.when.holds(a.kind));
+                }
             }
             // Recorded first, so a delivery left waiting can be resumed; a
             // record that cannot be written (a full disk) still goes out.
@@ -351,16 +359,13 @@ impl Engine {
                 // Its summary is built from the record: without one, show it now.
                 e.inner.notifier.notify(&title, &body);
             }
-            // A waiting draft is offered in the chats set up to decide (#43), in
-            // place of the plain alert there.
-            let draft = (a.kind == AlertKind::Approval)
-                .then(|| a.link.as_deref().and_then(|l| l.strip_prefix("inbox/")).map(str::to_string))
-                .flatten();
             for (channel, ch) in routed {
-                if let (Some(d), Some(_)) = (&draft, &ch.interactive)
-                    && e.offer_remote(d, channel).await.unwrap_or(false)
-                {
-                    continue;
+                if let (Some(d), Some(_)) = (&draft, &ch.interactive) {
+                    if e.offer_remote(d, channel).await.unwrap_or(false) {
+                        continue;
+                    }
+                    // Not offered: the plain alert is the notification.
+                    e.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), ch.when.holds(a.kind));
                 }
                 if ch.when.holds(a.kind) {
                     e.hold_for_summary(&id, &a, channel).await;
@@ -755,23 +760,25 @@ impl Engine {
         let old = s.channels.get(&channel).cloned();
         let mut interactive = old.as_ref().and_then(|c| c.interactive.clone());
         let mut note = None;
-        if let (Some(_), Secret::Telegram { chat, .. }) = (&interactive, &secret)
-            && !crate::remote::telegram_chat_ok(chat)
+        if let (Some(core::Interactive::Telegram { owner }), Secret::Telegram { chat, .. }) = (&interactive, &secret)
+            && (!crate::remote::telegram_chat_ok(chat) || chat != owner)
         {
             interactive = None;
-            note = Some("Approving from Telegram was turned off: the chat is no longer a private chat of yours (a positive number). Turn it on again once it is.".to_string());
+            note = Some("Approving from Telegram was turned off: the chat is no longer your own private chat (its id must be your Telegram user id). Turn it on again once it is.".to_string());
         }
+        let changed = old.as_ref().is_some_and(|o| o.secret != secret);
         s.channels.insert(channel, Channel { secret, kinds: kinds.clone(), when, interactive });
         self.save_alert_settings(&s)?;
-        if let (Some(why), Some(was)) = (&note, old) {
-            // Its open messages say so, with the credentials they were posted with.
-            for o in self.inner.store.close_channel_offers(channel).await.unwrap_or_default() {
-                let _ = self
-                    .chat_edit(&was, &o, "Hangar: approving from here was turned off because the channel changed. Open Hangar to decide.")
-                    .await;
-            }
-            self.audit("me", "alert.channel.interactive", format!("alerts:{channel}"), json!({ "enabled": false, "why": why })).await;
+        // A different bot or chat: what was offered cannot be answered any more. Its open
+        // messages say so, with the credentials they were posted with.
+        if let Some(was) = &old
+            && (changed || note.is_some())
+        {
+            self.retire_offers(channel, was).await;
             self.inner.chat_state.wake.notify_one();
+        }
+        if let Some(why) = &note {
+            self.audit("me", "alert.channel.interactive", format!("alerts:{channel}"), json!({ "enabled": false, "why": why })).await;
         }
         self.audit("me", "alert.channel.set", format!("alerts:{channel}"), json!({ "kinds": kinds, "when": s.channels[&channel].when }))
             .await;
@@ -783,11 +790,14 @@ impl Engine {
     pub async fn remove_alert_channel(&self, channel: ChannelKind) -> Result<()> {
         let _one = self.inner.edits.lock().await;
         let mut s = self.alert_settings()?;
-        if s.channels.remove(&channel).is_none() {
+        let Some(was) = s.channels.remove(&channel) else {
             return Err(EngineError::NotFound(format!("{channel} is not set up")));
-        }
+        };
         self.save_alert_settings(&s)?;
         self.inner.store.forget_channel(channel).await?;
+        // Its open chat messages say so (with the credentials just removed) and their buttons are dead.
+        self.retire_offers(channel, &was).await;
+        self.inner.chat_state.wake.notify_one();
         self.audit("me", "alert.channel.removed", format!("alerts:{channel}"), json!({})).await;
         self.inner.bus.publish("alert", None);
         Ok(())

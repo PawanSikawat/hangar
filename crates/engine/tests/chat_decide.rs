@@ -396,12 +396,15 @@ async fn approving_in_telegram_decides_once_with_the_text_shown_and_names_the_ch
     let events = h.e.store().friction_since(chrono::Utc::now() - chrono::Duration::days(1)).await.expect("friction");
     let decided = events.iter().find(|f| f.kind == hangar_core::friction::Kind::DraftDecided).expect("decision");
     assert_eq!(decided.element.as_ref().map(|t| t.as_str()), Some("telegram"));
-    assert!(
-        events.iter().any(|f| f.kind == hangar_core::friction::Kind::NotificationSent
-            && f.element.as_ref().is_some_and(|t| t.as_str() == "telegram.approval")
-            && f.entity.as_ref().is_some_and(|t| t.as_str() == d.id)),
-        "the offer is the notification the time to decide is measured from"
-    );
+    let notified = events
+        .iter()
+        .filter(|f| {
+            f.kind == hangar_core::friction::Kind::NotificationSent
+                && f.element.as_ref().is_some_and(|t| t.as_str() == "telegram.approval")
+                && f.entity.as_ref().is_some_and(|t| t.as_str() == d.id)
+        })
+        .count();
+    assert_eq!(notified, 1, "one message is one notification, the one the time to decide is measured from");
 
     // Replay: the same button again decides nothing.
     tg_press(&h, 2, OWNER, OWNER, &buttons[0].1);
@@ -650,8 +653,20 @@ async fn a_chat_approval_waits_out_the_same_undo_window_as_the_inbox() {
     assert!(h.fake.calls("answerCallbackQuery")[0].body["text"].as_str().unwrap_or_default().contains("undo it in Hangar"));
     assert!(h.fake.calls("editMessageText")[0].body["text"].as_str().unwrap_or_default().contains("unless you undo it in Hangar"));
     // Undo is the Inbox's: the draft is waiting again, unchanged.
+    assert_eq!(h.e.store().decided_via(&d.id).await.expect("via"), Some(Via::Telegram));
     let back = h.e.undo_send(&d.id).await.expect("undone");
     assert_eq!((back.status, back.body.as_str()), (DraftStatus::Pending, "text"));
+    // The message that said "approved" says it was undone, and the draft is decided nowhere now.
+    until(|| h.fake.calls("editMessageText").len() == 2).await;
+    let edit = h.fake.calls("editMessageText")[1].body["text"].as_str().unwrap_or_default().to_string();
+    assert!(edit.contains("undone in Hangar") && edit.contains("waits for you"), "{edit}");
+    assert_eq!(h.e.store().decided_via(&d.id).await.expect("via"), None);
+    // A later decision in the Inbox is the Inbox's, never credited to the chat.
+    h.e.reject_draft(&d.id, None).await.expect("rejected in the Inbox");
+    let view = h.e.remote_view(&h.e.store().get_draft(&d.id).await.expect("draft")).await;
+    assert_eq!(view.decided_via, None);
+    let rejected = audit_of(&h.e, &format!("draft:{}", d.id)).await.into_iter().find(|a| a.action == "draft.rejected").expect("rejected");
+    assert_eq!(rejected.detail["channel"], "inbox");
 }
 
 #[tokio::test]
@@ -926,6 +941,11 @@ async fn an_interactive_channel_on_a_daily_summary_still_gets_the_offer_at_once(
     let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
     assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers").len(), 1);
+    // One message, one notification, and none held for a summary although the channel is on one.
+    h.e.friction_flush().await;
+    let events = h.e.store().friction_since(chrono::Utc::now() - chrono::Duration::days(1)).await.expect("friction");
+    let of_draft = |k| events.iter().filter(|f| f.kind == k && f.entity.as_ref().is_some_and(|t| t.as_str() == d.id)).count();
+    assert_eq!((of_draft(hangar_core::friction::Kind::NotificationSent), of_draft(hangar_core::friction::Kind::NotificationHeld)), (1, 0));
     // Offered once, however many times the alert is raised again for it.
     assert!(h.e.remote_view(&h.e.store().get_draft(&d.id).await.expect("draft")).await.offered_on == vec![ChannelKind::Telegram]);
 }
@@ -1045,6 +1065,14 @@ async fn the_tick_says_when_buttons_expired_and_the_supervisor_follows_the_setti
     assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending, "an expiry decides nothing");
 
     // A changed owner restarts the connection; Slack's tokens are kept when not given again.
+    // The chat and the owner move together (the chat must be the owner's own); the connection restarts.
+    h.e.set_alert_channel(
+        ChannelKind::Telegram,
+        Some(Secret::Telegram { token: TOKEN.into(), chat: "5999999999".into() }),
+        vec![Kind::Approval],
+    )
+    .await
+    .expect("new chat");
     h.e.set_alert_interactive(ChannelKind::Telegram, "5999999999".into(), None, None, None).await.expect("changed");
     h.e.set_alert_interactive(ChannelKind::Slack, "U02ZZZZZZ".into(), None, None, None).await.expect("owner only");
     assert!(
@@ -1055,7 +1083,7 @@ async fn the_tick_says_when_buttons_expired_and_the_supervisor_follows_the_setti
 
     // Stopping Hangar ends the supervisor and cancels the connections.
     h.e.stop_all_runs(Duration::from_millis(10)).await;
-    h.e.set_alert_interactive(ChannelKind::Telegram, OWNER.into(), None, None, None).await.expect("wakes it");
+    h.e.set_alert_interactive(ChannelKind::Telegram, "5999999999".into(), None, None, None).await.expect("wakes it");
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
@@ -1214,6 +1242,19 @@ async fn pointing_telegram_at_a_group_turns_deciding_off_and_says_so() {
     assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
     // And it cannot be turned on for it.
     assert!(h.e.set_alert_interactive(ChannelKind::Telegram, OWNER.into(), None, None, None).await.is_err());
+    // Nor for someone else's private chat: the text would go into it.
+    let other = Secret::Telegram { token: TOKEN.into(), chat: "5999999999".into() };
+    h.e.set_alert_channel(ChannelKind::Telegram, Some(other), vec![Kind::Approval]).await.expect("other chat");
+    let err = h.e.set_alert_interactive(ChannelKind::Telegram, OWNER.into(), None, None, None).await.expect_err("not the owner's chat");
+    assert!(err.to_string().contains("must be yours"), "{err}");
+    // Interactive on for the owner's own chat, then the chat moves to someone else's: turned off, and said.
+    let own = Secret::Telegram { token: TOKEN.into(), chat: OWNER.into() };
+    h.e.set_alert_channel(ChannelKind::Telegram, Some(own), vec![Kind::Approval]).await.expect("own chat");
+    h.e.set_alert_interactive(ChannelKind::Telegram, OWNER.into(), None, None, None).await.expect("on");
+    let moved = Secret::Telegram { token: TOKEN.into(), chat: "5999999999".into() };
+    let note = h.e.set_alert_channel_with(ChannelKind::Telegram, Some(moved), vec![Kind::Approval], None).await.expect("moved");
+    assert!(note.is_some_and(|n| n.contains("your own private chat")));
+    assert!(h.e.alert_settings().expect("settings").channels[&ChannelKind::Telegram].interactive.is_none());
 }
 
 /// 8: a hold that appears after the press was read is caught where the draft is claimed, and the draft goes back.
@@ -1290,4 +1331,53 @@ async fn a_strangers_refused_presses_are_audited_once_then_counted() {
         h.e.refusal_to_audit(&format!("p{i}"), t0);
     }
     assert_eq!(h.e.refusal_to_audit("k", t0), Some(0));
+}
+
+/// Offers that can no longer be answered are closed when the channel changes, and do not block new ones.
+#[tokio::test]
+async fn a_changed_bot_or_channel_closes_the_open_offers_and_a_removed_channel_does_too() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    slack_on(&h).await;
+    let d1 = propose(&h, "reply", "Re: one", "text").await;
+    until(|| h.fake.calls("sendMessage").len() == 1 && h.fake.calls("chat.postMessage").len() == 1).await;
+    let old_button = tg_buttons(&h.fake.calls("sendMessage")[0])[0].1.clone();
+
+    // A new bot token for the same chat: the old message cannot be answered through the new bot.
+    let new_bot = "987654321:AAEzyxwvutsrqponmlkjihgfedcba9876";
+    h.e.set_alert_channel(
+        ChannelKind::Telegram,
+        Some(Secret::Telegram { token: new_bot.into(), chat: OWNER.into() }),
+        vec![Kind::Approval],
+    )
+    .await
+    .expect("new bot");
+    until(|| !h.fake.calls("editMessageText").is_empty()).await;
+    assert!(h.fake.calls("editMessageText")[0].body["text"].as_str().unwrap_or_default().contains("channel changed"));
+    assert!(
+        h.e.remote_view(&h.e.store().get_draft(&d1.id).await.expect("draft")).await.offered_on.iter().all(|c| *c != ChannelKind::Telegram)
+    );
+    // A new draft is offered through the new bot.
+    propose(&h, "reply", "Re: two", "text").await;
+    until(|| h.fake.calls("sendMessage").len() == 2).await;
+
+    // The slack channel id changes: its open message is closed with the bot that posted it.
+    let other = "D02ZZZZZZ";
+    h.e.set_alert_interactive(ChannelKind::Slack, SLACK_USER.into(), None, None, Some(other.into())).await.expect("moved");
+    until(|| !h.fake.calls("chat.update").is_empty()).await;
+    assert!(h.fake.calls("chat.update")[0].body["text"].as_str().unwrap_or_default().contains("channel changed"));
+
+    // Removing the channel closes what is open in it, with the credentials it had, and kills the buttons.
+    let before = h.fake.calls("editMessageText").len();
+    h.e.remove_alert_channel(ChannelKind::Telegram).await.expect("removed");
+    until(|| h.fake.calls("editMessageText").len() > before).await;
+    assert!(h.fake.calls("editMessageText").last().expect("edit").body["text"].as_str().unwrap_or_default().contains("channel changed"));
+    let d2 = h.e.store().list_drafts(DraftFilter::default()).await.expect("drafts").into_iter().find(|d| d.id != d1.id).expect("second");
+    assert!(h.e.remote_view(&d2).await.offered_on.iter().all(|c| *c != ChannelKind::Telegram));
+    // Set up again within the day: the old message's button stays dead.
+    telegram_on(&h).await;
+    tg_press(&h, 1, OWNER, OWNER, &old_button);
+    until(|| !h.fake.calls("answerCallbackQuery").is_empty()).await;
+    assert!(h.fake.calls("answerCallbackQuery")[0].body["text"].as_str().unwrap_or_default().starts_with("Already decided"));
+    assert_eq!(h.e.store().get_draft(&d1.id).await.expect("draft").status, DraftStatus::Pending);
 }

@@ -352,7 +352,16 @@ impl Engine {
         if d.status != DraftStatus::Pending {
             return Ok(false);
         }
-        if store.offers_for(draft_id).await?.iter().any(|o| o.channel == channel && o.state == "open") {
+        // Already offered there, by a message that can still be answered: in the chat
+        // and through the bot as set up now, and not past its expiry.
+        let chat = self.chat_target(&ch);
+        let now = Utc::now();
+        if store
+            .offers_for(draft_id)
+            .await?
+            .iter()
+            .any(|o| o.channel == channel && o.state == "open" && o.chat == chat && o.expires_at > now)
+        {
             return Ok(true);
         }
         if let Some(why) = self.remote_refusal(&d).await {
@@ -388,6 +397,33 @@ impl Engine {
                 Ok(false)
             }
         }
+    }
+
+    /// A channel's connection to the chat changed (its bot, chat or tokens): the
+    /// open messages could not be answered any more, so they are closed, saying so,
+    /// with the credentials they were posted with.
+    pub(crate) async fn retire_offers(&self, channel: ChannelKind, was: &Channel) {
+        for o in self.inner.store.close_channel_offers(channel).await.unwrap_or_default() {
+            let _ = self.chat_edit(was, &o, "Hangar: this channel changed, so these buttons no longer work. Open Hangar to decide.").await;
+        }
+    }
+
+    /// A decision was undone: the messages that said it was decided say it was
+    /// undone and that the draft waits again, and it is no longer "decided" anywhere.
+    pub(crate) async fn undone_remote(&self, draft_id: &str) {
+        let Ok(was) = self.inner.store.clear_decided(draft_id).await else { return };
+        if was.is_empty() {
+            return;
+        }
+        let Ok(settings) = self.alert_settings() else { return };
+        for o in was {
+            if let Some(ch) = settings.channels.get(&o.channel) {
+                let _ = self
+                    .chat_edit(ch, &o, "Hangar: undone in Hangar; the draft waits for you in the Inbox. These buttons stay used.")
+                    .await;
+            }
+        }
+        self.inner.bus.publish("draft", Some(draft_id));
     }
 
     /// A draft's delivery has been checked (a reply Hangar reads before it can be
@@ -693,6 +729,7 @@ impl Engine {
         let _one = self.inner.edits.lock().await;
         let mut s = self.alert_settings()?;
         let ch = s.channels.get_mut(&channel).ok_or_else(|| EngineError::Invalid(format!("set up {channel} first")))?;
+        let was = ch.clone();
         let old = ch.interactive.clone();
         let cfg = match (&ch.secret, channel) {
             (Secret::Telegram { chat, .. }, ChannelKind::Telegram) => {
@@ -700,6 +737,13 @@ impl Engine {
                 if !telegram_chat_ok(chat) {
                     return Err(EngineError::Invalid(
                         "approving from Telegram needs a private chat with the bot: set the channel's chat id to your own chat (a positive number)".into(),
+                    ));
+                }
+                // Every offer carries the draft's full text into this chat: it must be the owner's own,
+                // which for a private chat with the bot is the owner's user id.
+                if *chat != owner {
+                    return Err(EngineError::Invalid(
+                        "the draft's text is posted into the channel's chat, so it must be yours: the chat id and your Telegram user id must be the same number (a private chat with the bot has your id)".into(),
                     ));
                 }
                 Interactive::Telegram { owner }
@@ -726,6 +770,10 @@ impl Engine {
             ch.kinds.sort_by_key(|k| k.as_str());
         }
         self.save_alert_settings(&s)?;
+        // A different owner, bot or channel: what was offered cannot be answered any more.
+        if was.interactive.is_some() && was.interactive != s.channels[&channel].interactive {
+            self.retire_offers(channel, &was).await;
+        }
         self.audit("me", "alert.channel.interactive", format!("alerts:{channel}"), json!({ "enabled": true, "owner": owner_id })).await;
         self.inner.chat_state.wake.notify_one();
         self.inner.bus.publish("alert", None);

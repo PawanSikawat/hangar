@@ -512,6 +512,8 @@ impl Engine {
         d.decided_at = None;
         self.inner.store.update_draft(d.clone(), DraftStatus::Pending).await?;
         self.audit("me", "draft.undone", format!("draft:{id}"), json!({})).await;
+        // The chat message that said it was decided says it was undone; it is "decided" nowhere now.
+        self.undone_remote(id).await;
         self.friction_step(hangar_core::friction::Kind::DraftUndone, Some(id));
         self.inner.bus.publish("draft", Some(id));
         Ok(d)
@@ -534,7 +536,9 @@ impl Engine {
                 d.send_at = None;
                 d.decided_at = None;
                 d.outcome = Some("Hangar stopped during the undo window; nothing was sent. Send it again when ready.".into());
+                let id = d.id.clone();
                 let _ = self.inner.store.update_draft(d, DraftStatus::Pending).await;
+                self.undone_remote(&id).await;
                 n += 1;
             }
         }
