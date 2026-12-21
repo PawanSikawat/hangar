@@ -13,13 +13,20 @@ const METRICS = [
   ["Waiting on you", "Inbox length", "3", "9", 1180, [4, 4, 3, 3, 4, 3, 3, 3]],
   ["Waiting on you", "Oldest row in the Inbox", "5h 20m", "2d 3h", 1180, [8, 7, 7, 6, 6, 6, 5, 5]],
   ["Waiting on you", "Held by something only you can do", "1h 50m", "1d 4h", 9, [3, 3, 2, 2, 2, 2, 2, 2]],
+  ["Waiting on Hangar", "Held while Hangar checks a tool (nothing for you to do)", "2m 40s", "6m 05s", 14, [4, 4, 3, 3, 3, 3, 3, 3]],
   ["Interruptions", "Notifications per day", "6", "14", 56, [9, 8, 8, 7, 7, 6, 6, 6]],
+  ["Interruptions", "Notifications per day: macos", "2", "6", 56, [3, 3, 3, 2, 2, 2, 2, 2]],
+  ["Interruptions", "Notifications per day: telegram", "3", "9", 56, [5, 4, 4, 4, 3, 3, 3, 3]],
+  ["Interruptions", "Notifications per day: slack", "0", "3", 56, [1, 1, 1, 1, 0, 0, 0, 0]],
   ["Interruptions", "Notification to action", "14m", "3h 05m", 301, [30, 26, 22, 20, 18, 16, 15, 14]],
   ["Interruptions", "Notification to action, in Telegram (#43)", "41 s", "6m 20s", 88, [120, 90, 70, 60, 52, 48, 44, 41]],
   ["Interruptions", "Notification to action, in Slack (#43)", "1m 05s", "9m 10s", 27, [0, 0, 150, 110, 90, 80, 70, 65]],
   ["Navigation", "Pages per sitting", "5", "13", 52, [7, 7, 6, 6, 6, 5, 5, 5]],
   ["Navigation", "Time to find with Go to… (⌘K)", "6 s", "21 s", 88, [11, 10, 9, 8, 7, 7, 6, 6]],
-  ["Setup and creation", "New… to first run", "11m", "2d 1h", 7, [20, 18, 15, 14, 12, 12, 11, 11]],
+  ["Setup and creation", "New… opened to drafted", "48 s", "3m 10s", 9, [70, 62, 60, 55, 52, 50, 49, 48]],
+  ["Setup and creation", "New… drafted to saved", "2m 05s", "8m 30s", 8, [4, 4, 3, 3, 3, 2, 2, 2]],
+  ["Setup and creation", "New… saved to first run", "11m", "2d 1h", 7, [20, 18, 15, 14, 12, 12, 11, 11]],
+  ["Setup and creation", "New… saved to enabled", "26m", "3d 2h", 6, [40, 36, 33, 30, 28, 27, 26, 26]],
   ["Setup and creation", "Fix… to applied", "2m 20s", "9m", 12, [5, 4, 4, 3, 3, 3, 2, 2]],
 ];
 /** Rates and counts that are not times. */
@@ -30,6 +37,7 @@ const RATES = [
   ["Decisions", "Sends undone in the window", "2%", "4 of 171"],
   ["Decisions", "Decided from (#43)", "Inbox 99 · Telegram 88 · Slack 27", "of 214; where each decision was made"],
   ["Interruptions", "Notifications seen / acted on / ignored", "78% / 61% / 22%", "336 sent in 8 weeks"],
+  ["Interruptions", "Notifications sent", "336", "macos 112 · slack 28 · telegram 196 (the same split for seen, acted on and ignored)"],
   ["Interruptions", "Held for a daily summary", "41", "quiet hours (#50) are not built yet"],
   ["Navigation", "Pages left without acting (dead ends)", "34%", "of 612 page visits"],
   ["Navigation", "Go to… with no result", "9%", "8 of 88"],
@@ -98,7 +106,7 @@ function exportDialog() {
 }
 
 function deleteDialog() {
-  dialog("Delete the whole friction log?", html`<div>This removes all 12,408 events from this machine for good. Hangar keeps recording afterwards unless you turn it off. Your drafts, runs and settings are not touched.</div>`,
+  dialog("Delete the whole friction log?", html`<div>This removes all 12,408 events from the log for good. Files you exported earlier stay in exports/ in your home folder; delete them there if you want them gone. Hangar keeps recording afterwards unless you turn it off. Your drafts, runs and settings are not touched.</div>`,
     html`${btn("Cancel", { kind: "quiet" })}${btn("Delete all", { kind: "danger", icon: "trash" })}`, { icon: "trash" });
 }
 
