@@ -345,6 +345,27 @@ async fn describe_it_drafts_and_saves_a_paused_automation() {
     assert_eq!(s, StatusCode::CONFLICT, "used once");
 }
 
+/// The owner `claude` was renamed `agent`: old API callers and old links still work, and answers say `agent`.
+#[tokio::test]
+async fn the_older_owner_claude_is_accepted_by_the_api_and_answered_as_agent() {
+    let a = app();
+    let (s, made) = a.send("POST", "/api/items", Some(json!({ "title": "Tidy notes", "priority": "optional", "owner": "claude" }))).await;
+    assert_eq!(s, StatusCode::OK, "{made}");
+    assert_eq!(made["owner"], "agent");
+    let id = made["id"].as_str().expect("id").to_string();
+    let (s, other) = a.send("POST", "/api/items", Some(json!({ "title": "Ask", "priority": "optional", "owner": "someone" }))).await;
+    assert_eq!(s, StatusCode::OK, "{other}");
+    for q in ["owner=claude", "owner=agent"] {
+        let list = a.get(&format!("/api/items?{q}")).await;
+        assert_eq!(list.as_array().map(Vec::len), Some(1), "{q}: {list}");
+        assert_eq!(list[0]["owner"], "agent");
+    }
+    let (s, v) = a.send("PATCH", &format!("/api/items/{id}"), Some(json!({ "owner": "me" }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = a.send("PATCH", &format!("/api/items/{id}"), Some(json!({ "owner": "claude" }))).await;
+    assert_eq!((s, v["owner"].clone()), (StatusCode::OK, json!("agent")), "{v}");
+}
+
 #[tokio::test]
 async fn items_are_created_filtered_edited_in_bulk_and_deleted() {
     let a = app();

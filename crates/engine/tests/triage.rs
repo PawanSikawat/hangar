@@ -1,5 +1,5 @@
 //! Triage you can steer (#14 slice 8): your rules in `triage.md`, and where
-//! Claude and you disagreed, recorded only from your own edit of an item
+//! triage and you disagreed, recorded only from your own edit of an item
 //! you captured. Triage and your edits never overwrite each other.
 
 use std::path::Path;
@@ -140,6 +140,18 @@ async fn your_edit_during_triage_is_never_lost() {
     let done = e2.store().get_item(&done.id).await.expect("item");
     assert_eq!(done.owner, Owner::Someone, "your edit stands");
     assert_eq!(done.triage.set_owner, None, "triage set nothing you had decided");
+}
+
+/// A triage answer that still says `claude` (an older prompt, a cached answer) means the agent.
+#[tokio::test]
+async fn a_triage_answer_naming_the_older_owner_claude_sets_the_agent() {
+    let h = harness();
+    h.exec.push_json(answer("optional", "claude"));
+    let item = h.e.capture_item("tidy the notes folder").await.expect("captures");
+    let done = triaged(&h.e, &item.id).await;
+    assert_eq!((done.triage.state, done.owner, done.triage.set_owner), (TriageState::Done, Owner::Agent, Some(Owner::Agent)));
+    let prompt = &h.exec.requests()[0].system_prompt;
+    assert!(prompt.contains("owner: `agent`") && !prompt.contains("Claude Code could"), "{prompt}");
 }
 
 #[tokio::test]

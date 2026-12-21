@@ -37,7 +37,7 @@ limits:                                # past a soft limit a run is only marked;
   time: { soft: 20m }
 on_finding:
   - { when: a required check fails, then: "draft a request for changes, for approval, with the failing output, and a required item" }
-  - { when: a missing licence header, then: a recommended item for Claude to open a follow-up PR }
+  - { when: a missing licence header, then: a recommended item for the agent to open a follow-up PR }
 lifecycle:
   case: a pull-request review thread on dev@
   done_when: the [MERGED] mail arrives, or the pull request is closed

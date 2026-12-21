@@ -279,7 +279,7 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     rejected_twice(engine).await?;
     engine.capture_item("Tell the author the NOTICE fix is merged, by Friday").await?;
     // Triage you can steer (#14 slice 8): two more captures; you raise one
-    // that Claude made optional, so Settings → Triage shows the disagreement.
+    // that triage made optional, so Settings → Triage shows the disagreement.
     engine.capture_item("Read the storage backend guide").await?;
     let uv = engine.capture_item("Look into uv workspaces before the plugins move").await?;
     engine.refresh_knowledge("lumen-repo").await?;

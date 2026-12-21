@@ -464,6 +464,15 @@ const MIGRATIONS: &[&str] = &[
     r#"
     UPDATE seen_events SET outcome = 'seeded' WHERE outcome IS NULL;
     "#,
+    // 33: the owner `claude` is now `agent` (any AI tool): items, the value
+    // triage set on them, and the owner values of recorded corrections. The
+    // hash-chained audit log keeps what it recorded.
+    r#"
+    UPDATE action_items SET owner = 'agent' WHERE owner = 'claude';
+    UPDATE action_items SET triage = json_set(triage, '$.set_owner', 'agent') WHERE json_extract(triage, '$.set_owner') = 'claude';
+    UPDATE triage_corrections SET claude = 'agent' WHERE field = 'owner' AND claude = 'claude';
+    UPDATE triage_corrections SET yours = 'agent' WHERE field = 'owner' AND yours = 'claude';
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -524,6 +533,49 @@ mod tests {
         migrate(&mut c).expect("migrates");
         let o: String = c.query_row("SELECT outcome FROM seen_events WHERE event_id = 'old'", [], |r| r.get(0)).expect("outcome");
         assert_eq!(o, "seeded");
+    }
+
+    #[test]
+    fn stored_owner_claude_becomes_agent_everywhere_it_is_kept() {
+        let mut c = Connection::open_in_memory().expect("open");
+        for sql in &MIGRATIONS[..32] {
+            c.execute_batch(sql).expect("older schema");
+        }
+        c.pragma_update(None, "user_version", 32).expect("version");
+        let item = |id: &str, owner: &str, triage: &str| {
+            c.execute(
+                "INSERT INTO action_items (id, title, detail, priority, owner, status, tags, triage, created_at, updated_at)
+                 VALUES (?1, 't', '', 'optional', ?2, 'open', '[]', ?3, '2026-11-30T10:00:00Z', '2026-11-30T10:00:00Z')",
+                rusqlite::params![id, owner, triage],
+            )
+            .expect("item");
+        };
+        item("a", "claude", r#"{"state":"done","set_owner":"claude","set_priority":"optional"}"#);
+        item("b", "me", r#"{"state":"done","set_owner":"me"}"#);
+        item("c", "someone", r#"{"state":"none"}"#);
+        let fix = |id: &str, field: &str, set: &str, yours: &str| {
+            c.execute(
+                "INSERT INTO triage_corrections (item_id, field, claude, yours, at) VALUES (?1, ?2, ?3, ?4, '2026-11-30T10:00:00Z')",
+                rusqlite::params![id, field, set, yours],
+            )
+            .expect("correction");
+        };
+        fix("a", "owner", "claude", "me");
+        fix("b", "owner", "me", "claude");
+        fix("c", "priority", "required", "optional");
+        migrate(&mut c).expect("migrates");
+        migrate(&mut c).expect("again");
+        let q = |sql: &str| -> Vec<String> {
+            c.prepare(sql).expect("prepare").query_map([], |r| r.get(0)).expect("query").collect::<rusqlite::Result<_>>().expect("rows")
+        };
+        assert_eq!(q("SELECT owner FROM action_items ORDER BY id"), ["agent", "me", "someone"]);
+        assert_eq!(q("SELECT json_extract(triage, '$.set_owner') FROM action_items WHERE id = 'a'"), ["agent"]);
+        assert_eq!(q("SELECT json_extract(triage, '$.set_priority') FROM action_items WHERE id = 'a'"), ["optional"]);
+        assert_eq!(q("SELECT json_extract(triage, '$.set_owner') FROM action_items WHERE id = 'b'"), ["me"]);
+        assert_eq!(
+            q("SELECT claude || '>' || yours FROM triage_corrections ORDER BY item_id"),
+            ["agent>me", "me>agent", "required>optional"]
+        );
     }
 
     #[test]

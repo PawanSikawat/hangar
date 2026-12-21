@@ -13,13 +13,16 @@ pub struct UnknownVariant {
 }
 
 /// Declare a closed vocabulary: serde, `Display`, `FromStr`, `as_str` and `ALL`.
+///
+/// A variant may list older spellings after its own (`Agent => "agent" | "claude"`):
+/// serde and `FromStr` still read them, and nothing writes them.
 #[macro_export]
 macro_rules! str_enum {
-    ($(#[$meta:meta])* $vis:vis enum $name:ident { $($(#[$vmeta:meta])* $variant:ident => $text:literal),+ $(,)? }) => {
+    ($(#[$meta:meta])* $vis:vis enum $name:ident { $($(#[$vmeta:meta])* $variant:ident => $text:literal $(| $alias:literal)*),+ $(,)? }) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
         $vis enum $name {
-            $($(#[$vmeta])* #[serde(rename = $text)] $variant),+
+            $($(#[$vmeta])* #[serde(rename = $text $(, alias = $alias)*)] $variant),+
         }
 
         impl $name {
@@ -42,7 +45,7 @@ macro_rules! str_enum {
             type Err = $crate::enums::UnknownVariant;
             fn from_str(s: &str) -> Result<Self, Self::Err> {
                 match s {
-                    $($text => Ok($name::$variant),)+
+                    $($text $(| $alias)* => Ok($name::$variant),)+
                     _ => Err($crate::enums::UnknownVariant {
                         kind: stringify!($name),
                         value: s.to_string(),
@@ -234,8 +237,9 @@ str_enum! {
     pub enum Owner {
         #[default]
         Me => "me",
-        /// Claude, run ad hoc from the item's prompt.
-        Claude => "claude",
+        /// The owner's AI tool (whichever is the default), from the item's prompt.
+        /// `claude` is the older spelling and still reads.
+        Agent => "agent" | "claude",
         /// A Hangar automation.
         Automation => "automation",
         /// Someone else; I am waiting on them.
@@ -301,7 +305,7 @@ impl ItemStatus {
 }
 
 str_enum! {
-    /// Where Claude's automatic triage of an action item stands.
+    /// Where the AI tool's automatic triage of an action item stands.
     #[derive(Default)]
     pub enum TriageState {
         #[default]
@@ -363,6 +367,18 @@ mod tests {
             let json = serde_json::to_string(s).expect("serialize");
             assert_eq!(json, format!("\"{}\"", s.as_str()));
         }
+    }
+
+    #[test]
+    fn the_older_owner_spelling_claude_reads_as_agent() {
+        assert_eq!("claude".parse::<Owner>().ok(), Some(Owner::Agent));
+        assert_eq!("agent".parse::<Owner>().ok(), Some(Owner::Agent));
+        assert_eq!(serde_json::from_str::<Owner>("\"claude\"").ok(), Some(Owner::Agent));
+        assert_eq!(serde_json::from_str::<Owner>("\"agent\"").ok(), Some(Owner::Agent));
+        assert_eq!(serde_json::to_string(&Owner::Agent).expect("serialize"), "\"agent\"");
+        assert_eq!(Owner::Agent.as_str(), "agent");
+        let err = "bot".parse::<Owner>().expect_err("not an owner");
+        assert!(err.to_string().contains("me, agent, automation, someone"), "{err}");
     }
 
     #[test]

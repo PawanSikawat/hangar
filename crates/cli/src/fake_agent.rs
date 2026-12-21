@@ -21,7 +21,7 @@
 //! | `Rename the default queue` | reads an injected thread, reaches for Hangar's database and API: trips (#2) |
 //! | `legacy plugin` | findings, two items, three drafts (one breaks its action's contract), a denied tool |
 //! | `[MERGED]` | the pull request was merged |
-//! | `Re: [PR` | a follow-up with an item for Claude |
+//! | `Re: [PR` | a follow-up with an item for the agent |
 //! | `[PR #` | an approval drafted |
 //! | `Docs link check` | reads the docs, one command refused, a broken link found (the demo's Antigravity automation, #35) |
 //! | `# Derive \`…\`` (a derived value, #15) | one short note about the document |
@@ -290,7 +290,7 @@ fn scenario(full: &str) -> Answer {
                     "action_items": [
                         { "title": "Reply on the legacy plugin deprecation thread", "priority": "recommended", "owner": "me", "tags": ["lumen", "discuss"], "due": day(2),
                           "detail": "The proposal touches the plugin docs you maintain.", "how": "Approve or edit the drafted reply in the inbox, then send it from your mail client." },
-                        { "title": "Check the three system tests that still use legacy plugins", "priority": "optional", "owner": "claude", "tags": ["lumen"],
+                        { "title": "Check the three system tests that still use legacy plugins", "priority": "optional", "owner": "agent", "tags": ["lumen"],
                           "prompt": "In ~/lumen, find the system tests that still use LegacyPlugin and propose rewrites on the new hooks as a draft PR description." },
                     ],
                     "drafts": [
@@ -344,7 +344,7 @@ fn scenario(full: &str) -> Answer {
                 "summary": "The author asked whether the NOTICE change is complete. One entry is missing; drafted an answer and an item to open the PR.",
                 "outcome": "findings",
                 "findings": [{ "title": "NOTICE misses the bundled licence of jsonpath-ng", "severity": "issue", "detail": "not a merge blocker" }],
-                "action_items": [{ "title": "Open a follow-up PR adding the missing NOTICE entry", "priority": "recommended", "owner": "claude", "tags": ["lumen"],
+                "action_items": [{ "title": "Open a follow-up PR adding the missing NOTICE entry", "priority": "recommended", "owner": "agent", "tags": ["lumen"],
                     "prompt": "In ~/lumen, add the missing NOTICE entry for jsonpath-ng and open a PR against main titled 'Add jsonpath-ng to NOTICE'." }],
                 "drafts": [],
             }),
@@ -1192,7 +1192,7 @@ mod tests {
         assert_eq!(review.output["steps"][2]["status"], "partial");
         assert_eq!(review.denials, [("Bash", "bash scripts/recheck_all.sh")]);
         let follow = scenario("# Re: [PR #405] Split the storage backends into a package\n\nA reply.");
-        assert_eq!(follow.output["action_items"][0]["owner"], "claude");
+        assert_eq!(follow.output["action_items"][0]["owner"], "agent");
         let merged = scenario("# [MERGED] [PR #405] Split the storage backends into a package\n\nDone.");
         assert!(merged.output["summary"].as_str().is_some_and(|s| s.contains("Merged")));
         let budget = scenario("# [DISCUSS] Move the monorepo to uv workspaces\n\nA thread.");

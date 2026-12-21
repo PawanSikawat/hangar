@@ -104,9 +104,9 @@ function wireProfile(slot, pr) {
   }));
 }
 
-/** #14 slice 8: triage you can steer: your rules, and where Claude and you disagreed. */
+/** #14 slice 8: triage you can steer: your rules, and where triage and you disagreed. */
 function triageCard(t, editing = false) {
-  const stats = grid(3, [kv("Triaged", `${t.triaged} item${t.triaged === 1 ? "" : "s"}`, "captured by you, last 30 days"), kv("Kept as Claude set them", `${t.kept} of ${t.triaged}`, "no change within 48 hours"), kv("Model", t.model, "triage_model in hangar.yaml")]);
+  const stats = grid(3, [kv("Triaged", `${t.triaged} item${t.triaged === 1 ? "" : "s"}`, "captured by you, last 30 days"), kv("Kept as triage set them", `${t.kept} of ${t.triaged}`, "no change within 48 hours"), kv("Model", t.model, "triage_model in hangar.yaml")]);
   const changes = t.corrections.length
     ? tbl(["Change", "Times", "Items"], t.corrections.map((g) => [html`${g.field} <b>${g.claude} → ${g.yours}</b>`, String(g.items.length), html`${g.items.slice(0, 2).map(([id, title], n) => html`${n ? ", " : ""}${lnk(title, `#/items/${id}`)}`)}${g.items.length > 2 ? `, and ${g.items.length - 2} more` : ""}`]))
     : html`<div class="empty-line">No disagreements in the last 30 days.</div>`;
@@ -116,9 +116,9 @@ function triageCard(t, editing = false) {
       ? html`<div class="pad">${alert(`${"triage.md"} cannot be used.`, `${t.problem[0].toUpperCase()}${t.problem.slice(1)}. Triage of new items fails, with this reason, until you fix it.`, "bad")}${btn("Edit rules", { cls: "sm", icon: "edit", data: { redit: "1" } })}</div>`
       : t.rules && t.rules.trim()
         ? html`<div class="pad"><div class="mono" style="white-space:pre-wrap">${t.rules}</div><div class="tune-btns" style="margin-top:8px">${btn("Edit rules", { cls: "sm", icon: "edit", data: { redit: "1" } })}</div></div>`
-        : html`<div class="empty-line">No rules yet: Claude triages by its own judgement. Write one when you see it get something wrong above. ${btn("Write rules", { cls: "sm", icon: "edit", data: { redit: "1" } })}</div>`;
-  return card({ icon: "sparkle", title: "Triage", aside: "how Claude sets priority and owner on items you capture", id: "triage-card",
-    body: html`${stats}<div class="pad"><b>Where Claude and you disagreed</b> <span class="muted">(changed within 48 hours of triage)</span></div>${changes}
+        : html`<div class="empty-line">No rules yet: triage uses the AI tool's own judgement. Write one when you see it get something wrong above. ${btn("Write rules", { cls: "sm", icon: "edit", data: { redit: "1" } })}</div>`;
+  return card({ icon: "sparkle", title: "Triage", aside: "how triage sets priority and owner on items you capture", id: "triage-card",
+    body: html`${stats}<div class="pad"><b>Where triage and you disagreed</b> <span class="muted">(changed within 48 hours of triage)</span></div>${changes}
       <div class="pad"><b>Your rules</b> <span class="muted">· triage.md${t.version ? ` · version ${t.version}` : ""}</span></div>${rules}`,
     note: "Your rules go into every triage as yours; the item's own text stays fenced as data. Only your own edit of one item counts as a disagreement: bulk changes, runs and Hangar never do. Nothing is written for you." });
 }

@@ -111,6 +111,9 @@ async fn a_run_ingests_items_and_applies_draft_policies() {
     let items = h.engine.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("items");
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].tags, ["backport"]);
+    // The run said `owner: claude`, the older spelling: it is stored as `agent`.
+    assert!(items.iter().any(|i| i.title == "Tidy notes" && i.owner == Owner::Agent), "{items:?}");
+    assert!(req.system_prompt.contains("`agent` (their AI tool does it"), "the ground rules name the agent owner");
 
     let drafts = h.engine.store().list_drafts(DraftFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("drafts");
     let by_action = |a: &str| drafts.iter().find(|d| d.action == a).expect("draft").clone();

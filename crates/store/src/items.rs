@@ -176,7 +176,7 @@ impl Store {
         .await
     }
 
-    /// Corrections since `since`: item, field, Claude's value, the owner's, when.
+    /// Corrections since `since`: item, field, the value triage set, the owner's, when.
     pub async fn triage_corrections(&self, since: chrono::DateTime<chrono::Utc>) -> Result<Vec<TriageCorrection>> {
         self.call(move |c| {
             let mut st = c.prepare("SELECT item_id, field, claude, yours, at FROM triage_corrections WHERE at >= ?1 ORDER BY at DESC")?;

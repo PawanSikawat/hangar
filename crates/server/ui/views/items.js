@@ -26,11 +26,15 @@ export function shellArg(text) {
 
 const TABS = [
   ["Mine", "mine", { owner: "me", status: "open,in_progress,blocked" }],
-  ["Claude", "claude", { owner: "claude", status: "open,in_progress,blocked" }],
+  ["Agent", "agent", { owner: "agent", status: "open,in_progress,blocked" }],
   ["Waiting", "waiting", { owner: "someone", status: "open,in_progress,blocked" }],
   ["All open", "open", { status: "open,in_progress,blocked" }],
   ["Resolved", "resolved", { status: "done,dropped" }],
 ];
+/** The command that runs a prompt non-interactively, per AI tool. */
+const TOOL_CMD = { claude: "claude -p", codex: "codex exec", antigravity: "agy -p" };
+/** The owner's default AI tool, from the settings; null when they cannot be read. */
+const defaultTool = async () => (await api("/meta").catch(() => null))?.settings?.default_agent || null;
 const NEXT_STATUS = { open: "in_progress", in_progress: "done", blocked: "in_progress", done: "open", dropped: "open" };
 
 export async function renderItems(host, params) {
@@ -38,7 +42,9 @@ export async function renderItems(host, params) {
   let p = params;
   let items = [];
 
-  const tab = () => TABS.find((t) => t[1] === (p.query.get("tab") || "mine")) || TABS[0];
+  // Old links say `tab=claude`; the owner is `agent` now.
+  const tab = () => TABS.find((t) => t[1] === ({ claude: "agent" }[p.query.get("tab")] || p.query.get("tab") || "mine")) || TABS[0];
+  const cmd = TOOL_CMD[await defaultTool()] || "";
   const listQuery = () => {
     const q = new URLSearchParams(tab()[2]);
     for (const k of ["priority", "tag", "q"]) if (p.query.get(k)) q.set(k, p.query.get(k));
@@ -92,7 +98,7 @@ export async function renderItems(host, params) {
   function renderRows() {
     if (!items.length) {
       const t = tab()[1];
-      const msg = { mine: "Nothing on your plate.", claude: "Nothing waiting for Claude.", waiting: "Not waiting on anyone.", open: "No open action items.", resolved: "Nothing resolved yet." }[t];
+      const msg = { mine: "Nothing on your plate.", agent: "Nothing waiting for the agent.", waiting: "Not waiting on anyone.", open: "No open action items.", resolved: "Nothing resolved yet." }[t];
       const filtered = ["q", "tag", "priority"].some((k) => p.query.get(k));
       patch(rowsEl, filtered
         ? empty("No items match.", "Clear the search or the filter.", { icon: "todo" })
@@ -175,7 +181,7 @@ export async function renderItems(host, params) {
         <div class="field"><label>Title</label>${input(it.title, { name: "title" })}</div>
         <div class="field"><label>Detail</label><textarea class="area sans" name="detail" rows="5">${it.detail}</textarea></div>
         <div class="field"><label>How (for a person)</label><textarea class="area sans" name="how" rows="4">${it.how || ""}</textarea></div>
-        <div class="field"><label>Prompt (for Claude)</label><textarea class="area sans" name="prompt" rows="4">${it.prompt || ""}</textarea></div>
+        <div class="field"><label>Prompt (for the AI tool)</label><textarea class="area sans" name="prompt" rows="4">${it.prompt || ""}</textarea></div>
         <div class="field"><label>Source link</label>${input(it.source_url || "", { name: "source_url", ph: "https://…" })}</div>
       </div>`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Save", { kind: "primary", data: { act: "yes" } })}`, { icon: "edit", wide: true });
     if (!r || r.act !== "yes") return;
@@ -192,10 +198,10 @@ export async function renderItems(host, params) {
     const statusSeg = html`<span class="seg" role="group" aria-label="Status">${ITEM_STATUSES.map((s) => html`<span class="${s === it.status ? "on" : ""}" data-status="${s}" role="button" tabindex="0">${label(s)}</span>`)}</span>`;
     const priSeg = html`<span class="seg" role="group" aria-label="Priority">${PRIORITIES.map((s, n) => html`<span class="${s === it.priority ? "on" : ""}" data-priority="${s}" role="button" tabindex="0" title="${n + 1}">${label(s)}</span>`)}</span>`;
     const triage = it.triage || {};
-    const triageNote = triage.state === "pending" ? html`<span class="muted">Claude is triaging…</span>`
-      : triage.state === "done" ? html`<span class="muted">Triaged by Claude${triage.confidence != null ? ` (${Math.round(triage.confidence * 100)}% sure)` : ""}${triage.rules ? ` with your rules (${triage.rules})` : ""}: ${triage.rationale || ""}${changedByYou(it) ? html` <span class="info">You changed what it set (see ${lnk("Settings → Triage", "#/settings")}).</span>` : ""}</span>`
+    const triageNote = triage.state === "pending" ? html`<span class="muted">Triaging…</span>`
+      : triage.state === "done" ? html`<span class="muted">Triaged${triage.confidence != null ? ` (${Math.round(triage.confidence * 100)}% sure)` : ""}${triage.rules ? ` with your rules (${triage.rules})` : ""}: ${triage.rationale || ""}${changedByYou(it) ? html` <span class="info">You changed what it set (see ${lnk("Settings → Triage", "#/settings")}).</span>` : ""}</span>`
       : triage.state === "failed" ? html`<span class="bad">Triage failed: ${ticks(triage.error || "")}</span>` : "";
-    const claudeCmd = it.prompt ? `claude ${shellArg(it.prompt)}` : "";
+    const promptCmd = it.prompt && cmd ? `${cmd} ${shellArg(it.prompt)}` : "";
     detail.innerHTML = v(html`
       ${dhead(html`<span class="chipset">${btn("Edit", { icon: "edit", cls: "sm", data: { edit: "1" }, kbd: "e" })}${btn("Triage", { icon: "sparkle", cls: "sm", data: { triage: "1" }, kbd: "t" })}${isReminder(it) ? btn("Too early", { icon: "clock", cls: "sm", data: { early: "1" }, kbd: "w" }) : ""}</span>`,
         html`${it.source_url ? btn("Source", { icon: "ext", cls: "sm", href: it.source_url, kbd: "o" }) : ""}${btn("Drop", { icon: "x", cls: "sm", data: { drop: "1" }, kbd: "x" })}${btn("", { icon: "trash", cls: "sm quiet", data: { delete: "1" }, title: "Delete" })}`,
@@ -204,7 +210,7 @@ export async function renderItems(host, params) {
       ${triageNote ? html`<div>${triageNote}</div>` : ""}
       ${card({ title: "Status and priority", body: html`<div class="pad chipset">${statusSeg}${priSeg}${it.status === "blocked" && it.blocked_on ? html`<span class="muted">blocked on ${it.blocked_on}</span>` : ""}${it.status === "dropped" && it.drop_reason ? html`<span class="muted">dropped: ${it.drop_reason}</span>` : ""}</div>` })}
       ${card({ title: "Owner, due date and tags", body: grid(3, [
-        kv("Owner", select(OWNERS.map((o) => [o, { me: "Me", claude: "Claude", automation: "An automation", someone: "Someone else" }[o]]), it.owner, { name: "owner" })),
+        kv("Owner", select(OWNERS.map((o) => [o, { me: "Me", agent: "Agent", automation: "An automation", someone: "Someone else" }[o]]), it.owner, { name: "owner" })),
         kv("Due", html`<input class="input" type="date" name="due" value="${it.due || ""}">`),
         kv("Tags", html`<span class="chipset">${it.tags.map((t) => html`<a class="chip" href="${hashFor("#/items", { tab: "open", tag: t })}">#${t}</a>`)}${input("", { name: "tag", ph: "add ↵" })}</span>`),
       ]) })}
@@ -213,7 +219,7 @@ export async function renderItems(host, params) {
       ${isReminder(it) ? card({ icon: "clock", title: "Was this reminder too early?", id: "too-early-card",
         body: html`<div class="pad">If waiting longer was fine, click <b>Too early</b>. When you say so for three different cases of <span class="mono">${it.automation_id || "its automation"}</span> while it reminds after the same number of days, Hangar suggests a week more in the Inbox; nothing changes until you click Change there. This case is reminded again one week later.</div>`,
         note: "Only your own click counts: new messages on the thread, runs and triage never do." }) : ""}
-      ${it.prompt ? card({ icon: "terminal", title: "Prompt for Claude", right: btn("Copy as a claude command", { icon: "copy", cls: "sm", data: { copy: claudeCmd } }), body: html`<div class="code box" style="margin:12px 16px;white-space:pre-wrap">${it.prompt}${cp(it.prompt)}</div>` }) : ""}
+      ${it.prompt ? card({ icon: "terminal", title: "Prompt for the AI tool", right: promptCmd ? btn(`Copy as a ${cmd} command`, { icon: "copy", cls: "sm", data: { copy: promptCmd } }) : "", body: html`<div class="code box" style="margin:12px 16px;white-space:pre-wrap">${it.prompt}${cp(it.prompt)}</div>` }) : ""}
       ${card({ title: "Where it came from", body: grid(3, [
         kv("Run", it.run_id ? lnk("open the run", `#/runs/${it.run_id}`) : "captured by hand"),
         kv("Automation", it.automation_id ? lnk(it.automation_id, `#/automations/${it.automation_id}`) : "—"),
@@ -239,7 +245,7 @@ export async function renderItems(host, params) {
   }
 
   async function retriage(it) {
-    try { renderDetail(await post(`/items/${it.id}/triage`)); toast("Claude is triaging it", "info"); } catch (e) { toast(e.message, "bad"); }
+    try { renderDetail(await post(`/items/${it.id}/triage`)); toast("Triaging it", "info"); } catch (e) { toast(e.message, "bad"); }
   }
 
   async function showDetail() {

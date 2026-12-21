@@ -48,7 +48,7 @@ pub struct Correction {
 
 /// What an owner's edit of `item` (now as `after`) means for corrections:
 /// per field, `Some(correction)` to record, or `None` to clear (the owner's
-/// value is Claude's again). Empty when the edit cannot count: a run's or an
+/// value is what triage set again). Empty when the edit cannot count: a run's or an
 /// automation's item, a triage not done, or later than 48 hours.
 pub fn corrections(item: &ActionItem, after: (Priority, Owner), now: DateTime<Utc>) -> Vec<(&'static str, Option<Correction>)> {
     let t: &Triage = &item.triage;
@@ -127,7 +127,7 @@ mod tests {
             assert!(corrections(&x, (Priority::Optional, Owner::Me), now).is_empty());
         }
         assert!(corrections(&i, (Priority::Optional, Owner::Me), now + chrono::Duration::hours(49)).is_empty());
-        // Claude set nothing: nothing to compare.
+        // triage set nothing: nothing to compare.
         let bare = ActionItem { triage: Triage { set_priority: None, set_owner: None, ..i.triage.clone() }, ..i };
         assert!(corrections(&bare, (Priority::Optional, Owner::Me), now).is_empty());
     }

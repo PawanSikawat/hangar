@@ -10,7 +10,7 @@ cat > "$HANGAR_RUN_DIR/result.json" <<JSON
   "findings": [],
   "action_items": [
     { "title": "Read the Hangar README", "priority": "recommended", "owner": "me", "tags": ["example"], "how": "Open README.md in the hangar repository." },
-    { "title": "Write a first real automation", "priority": "optional", "owner": "claude", "prompt": "Help me write a Hangar automation.yaml for ..." }
+    { "title": "Write a first real automation", "priority": "optional", "owner": "agent", "prompt": "Help me write a Hangar automation.yaml for ..." }
   ],
   "drafts": [
     { "action": "reply-by-hand", "subject": "Hello from Hangar", "body": "This is what an approval looks like.", "rationale": "Shows the inbox." }

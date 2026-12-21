@@ -1,7 +1,7 @@
 //! Triage you can steer (#14 slice 8): Settings → Triage.
 //!
-//! What the card shows (items you captured and Claude triaged in the last 30
-//! days, how many you kept as Claude set them, where you changed them) and
+//! What the card shows (items you captured and the AI tool triaged in the last 30
+//! days, how many you kept as triage set them, where you changed them) and
 //! your rules in `triage.md`, saved only with the hash you previewed. No
 //! model writes anything here: you write the rules.
 
@@ -34,7 +34,7 @@ pub struct CorrectionGroup {
 pub struct TriageView {
     /// The tool and model triage uses.
     pub model: String,
-    /// Items you captured that Claude triaged, in the last 30 days.
+    /// Items you captured that the AI tool triaged, in the last 30 days.
     pub triaged: usize,
     /// …of which you changed neither priority nor owner within 48 hours.
     pub kept: usize,
@@ -76,7 +76,7 @@ impl Engine {
             .iter()
             .filter(|i| i.run_id.is_none() && i.automation_id.is_none())
             .filter(|i| i.triage.state == TriageState::Done && i.triage.at.is_some_and(|at| at >= since))
-            // Claude set something (you may have decided first).
+            // triage set something (you may have decided first).
             .filter(|i| i.triage.set_priority.is_some() || i.triage.set_owner.is_some())
             .collect();
         let rows = self.inner.store.triage_corrections(since).await?;

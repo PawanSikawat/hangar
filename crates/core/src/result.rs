@@ -313,7 +313,7 @@ pub fn run_result_schema() -> Value {
     })
 }
 
-/// Claude's suggestion for one action item.
+/// The AI tool's suggestion for one action item.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TriageSuggestion {
     /// A cleaner title, when the captured text was rough.
@@ -401,7 +401,19 @@ mod tests {
             assert!(s.contains(v), "{v}");
         }
         let t = TriageSuggestion::parse(r#"{"priority":"optional","owner":"claude","rationale":"r","confidence":0.8}"#).expect("parses");
-        assert_eq!(t.owner, Owner::Claude);
+        assert_eq!(t.owner, Owner::Agent);
+        assert!(!s.contains("\"claude\""), "the schema offers only the current spelling");
+    }
+
+    #[test]
+    fn a_result_or_triage_answer_with_the_older_owner_claude_still_parses() {
+        let r = RunResult::parse(
+            r#"{"summary":"ok","outcome":"findings","action_items":[{"title":"Tidy","priority":"optional","owner":"claude","prompt":"p"}],"drafts":[]}"#,
+        )
+        .expect("parses");
+        assert_eq!(r.action_items[0].owner, Owner::Agent);
+        let t = TriageSuggestion::parse(r#"{"priority":"optional","owner":"agent","rationale":"r","confidence":0.8}"#).expect("parses");
+        assert_eq!(t.owner, Owner::Agent);
     }
 
     /// #40 Y5-F07: nothing the owner reads or copies keeps a hidden or reordering character.

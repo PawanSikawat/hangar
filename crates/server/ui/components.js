@@ -319,14 +319,14 @@ export const dotText = (tone, text) => html`<span class="${tone}"><span class="$
 // ---- Hangar vocabulary ------------------------------------------------------------
 
 export const PRIORITIES = ["required", "recommended", "optional"];
-export const OWNERS = ["me", "claude", "automation", "someone"];
+export const OWNERS = ["me", "agent", "automation", "someone"];
 export const ITEM_STATUSES = ["open", "in_progress", "blocked", "done", "dropped"];
 export const label = (s) => String(s ?? "").replace(/_/g, " ");
 
 /** Priority: a coloured square and the word. */
 export const pri = (p) => html`<span class="${cls("pri", p)}">${label(p)}</span>`;
 /** Owner, in words a person would use. */
-export const own = (o) => html`<span class="own">${{ me: "me", claude: "Claude", automation: "automation", someone: "waiting on someone" }[o] || o}</span>`;
+export const own = (o) => html`<span class="own">${{ me: "me", agent: "agent", automation: "automation", someone: "waiting on someone" }[o] || o}</span>`;
 const ITEM_RING = { open: ["", "hollow"], in_progress: ["info", "half"], blocked: ["warn", ""], done: ["ok", ""], dropped: ["", ""] };
 /** An item status as a ring and a word. */
 export const itemStatus = (s) => {

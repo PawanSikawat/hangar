@@ -180,11 +180,11 @@ export async function refreshBadges() {
   }
 }
 
-/** Quick capture: free text becomes an action item that Claude triages. */
+/** Quick capture: free text becomes an action item that the AI tool triages. */
 export async function capture(prefill = "") {
   const r = await dialog(
     "Capture an action item",
-    html`<div class="capture"><textarea name="text" placeholder="Tell Sam the brief is ready, by Friday" spellcheck="true">${prefill}</textarea></div><div class="muted">The first line is the title; anything after is detail. Claude suggests the owner, priority, tags and steps. <kbd>⌘↵</kbd> to save.</div>`,
+    html`<div class="capture"><textarea name="text" placeholder="Tell Sam the brief is ready, by Friday" spellcheck="true">${prefill}</textarea></div><div class="muted">The first line is the title; anything after is detail. Your AI tool suggests the owner, priority, tags and steps. <kbd>⌘↵</kbd> to save.</div>`,
     html`<button type="button" class="btn quiet" data-act="cancel">Cancel</button><button type="button" class="btn primary" data-act="save">Capture</button>`,
     {
       icon: "plus",
@@ -196,7 +196,7 @@ export async function capture(prefill = "") {
   if (!r || r.act !== "save" || !r.values.text.trim()) return;
   try {
     const item = await post("/items/capture", { text: r.values.text });
-    toast("Captured; Claude is triaging it", "ok", { href: `#/items/${item.id}`, label: "Open" });
+    toast("Captured; triaging it", "ok", { href: `#/items/${item.id}`, label: "Open" });
   } catch (e) {
     toast(`Couldn’t capture: ${e.message}`, "bad");
   }

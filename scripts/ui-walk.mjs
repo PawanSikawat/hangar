@@ -244,7 +244,7 @@ await step("shell-capture", async () => {
 await step("items-mine", async () => { await go("#/items"); await shoot("items-mine"); });
 await step("items-kb", async () => { await b.key("j"); await b.key("j"); await shoot("items-kb"); });
 await step("items-selected", async () => { await go(`#/items/${await itemId(/^Try the storage split/)}`); await shoot("items-selected"); });
-await step("items-triaged", async () => { await go(`#/items/${await itemId(/NOTICE fix is merged/)}`); await b.until("document.body.textContent.includes('Triaged by Claude')", 15000); await shoot("items-triaging"); });
+await step("items-triaged", async () => { await go(`#/items/${await itemId(/NOTICE fix is merged/)}`); await b.until("document.body.textContent.includes('Triaged (')", 15000); await shoot("items-triaging"); });
 await step("items-blocked", async () => {
   await b.key("b"); await b.type("The author's reply"); await shoot("items-blocked"); await b.click('.dialog [data-act="yes"]');
   // The key acts on the open item, not on a row highlighted earlier.
@@ -263,14 +263,21 @@ await step("items-done", async () => {
 });
 await step("items-filtered", async () => { await go("#/items?tab=open&priority=recommended&tag=lumen"); await shoot("items-filtered"); });
 await step("items-no-match", async () => { await go("#/items?q=kubernetes"); await shoot("items-no-match"); });
-await step("items-claude", async () => { await go("#/items?tab=claude"); await shoot("items-claude"); });
+await step("items-agent", async () => { await go("#/items?tab=agent"); await shoot("items-agent"); });
+// An old link (`tab=claude`, from before the owner was renamed `agent`) still opens the Agent tab.
+await step("items-agent-old-link", async () => {
+  await go("#/items?tab=claude");
+  await b.until("document.querySelector('.rows')?.textContent.includes('NOTICE entry')");
+  await expect(() => b.eval("document.querySelector('a.tab.on')?.textContent.trim() === 'Agent'"), "the Agent tab is the open one");
+});
 // #40 WEB-F02: the copied command single-quotes the agent's prompt, so a
 // shell passes it as written (its own ' included) and expands nothing.
-await step("items-claude-command", async () => {
+// The demo's default tool is claude, so the command is `claude -p`.
+await step("items-agent-command", async () => {
   await go(`#/items/${await itemId(/^Open a follow-up PR adding the missing NOTICE entry/)}`);
-  await b.until("document.querySelector('[data-copy^=\"claude \"]')");
-  const cmd = await b.eval("document.querySelector('[data-copy^=\"claude \"]').dataset.copy");
-  await expect(async () => cmd === "claude 'In ~/lumen, add the missing NOTICE entry for jsonpath-ng and open a PR against main titled '\\''Add jsonpath-ng to NOTICE'\\''.'", `one quoted argument: ${cmd}`);
+  await b.until("document.querySelector('[data-copy^=\"claude -p \"]')");
+  const cmd = await b.eval("document.querySelector('[data-copy^=\"claude -p \"]').dataset.copy");
+  await expect(async () => cmd === "claude -p 'In ~/lumen, add the missing NOTICE entry for jsonpath-ng and open a PR against main titled '\\''Add jsonpath-ng to NOTICE'\\''.'", `one quoted argument: ${cmd}`);
 });
 await step("items-waiting", async () => { await go("#/items?tab=waiting"); await shoot("items-waiting"); });
 await step("items-resolved", async () => { await go("#/items?tab=resolved"); await shoot("items-resolved"); });
@@ -1344,7 +1351,7 @@ await step("automations-tune-remind", async () => {
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('reminds after 14 days again'))"), "undone");
 });
 
-// Triage you can steer (#14 slice 8): your rules, and where Claude and you disagreed.
+// Triage you can steer (#14 slice 8): your rules, and where triage and you disagreed.
 await step("settings-triage", async () => {
   await go("#/settings");
   await expect(() => b.eval("document.getElementById('triage-card')?.textContent.includes('priority optional → recommended') && document.getElementById('triage-card').textContent.includes(\"pull-request review's deadline\")"), "the disagreement and your rules");

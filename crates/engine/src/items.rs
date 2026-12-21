@@ -37,7 +37,7 @@ pub struct NewItem {
     pub how: Option<String>,
     pub prompt: Option<String>,
     pub run_id: Option<String>,
-    /// Ask Claude to fill in owner, priority, tags and steps.
+    /// Ask the AI tool to fill in owner, priority, tags and steps.
     pub triage: bool,
 }
 
@@ -62,7 +62,7 @@ fn owner_tags(tags: Vec<String>, already: &[String]) -> std::result::Result<Vec<
 }
 
 impl Engine {
-    /// Create an item. With `triage`, Claude fills in what was left unset.
+    /// Create an item. With `triage`, the AI tool fills in what was left unset.
     pub async fn create_item(&self, n: NewItem) -> Result<ActionItem> {
         let title = n.title.trim().to_string();
         if title.is_empty() {
@@ -113,7 +113,7 @@ impl Engine {
         Ok(item)
     }
 
-    /// Quick capture: free text becomes an item that Claude triages.
+    /// Quick capture: free text becomes an item that the AI tool triages.
     pub async fn capture_item(&self, text: &str) -> Result<ActionItem> {
         let text = text.trim();
         let (title, detail) = match text.split_once('\n') {
@@ -157,7 +157,7 @@ impl Engine {
         self.inner
             .store
             .modify_item(id, move |item| {
-                // The owner deciding while Claude is still triaging wins over Claude.
+                // The owner deciding while the AI tool is still triaging wins over it.
                 if item.triage.state == TriageState::Pending && decides {
                     item.triage.state = TriageState::None;
                 }
@@ -230,7 +230,7 @@ impl Engine {
         closed.ok().and_then(std::result::Result::ok).map(|(after, _)| after)
     }
 
-    /// Ask Claude to triage an item again.
+    /// Ask the AI tool to triage an item again.
     pub async fn retriage_item(&self, id: &str) -> Result<ActionItem> {
         let now = Utc::now();
         // Only the triage changes, in one transaction, so a decision made
@@ -328,7 +328,7 @@ impl Engine {
             None => TriageSuggestion::parse(&out.text),
         });
         // Read again and save in one transaction: the owner may have edited
-        // the item while Claude was thinking, and their edit is never lost.
+        // the item while the AI tool was thinking, and their edit is never lost.
         let now = Utc::now();
         self.save_triage(id, move |item| {
             match suggestion {
@@ -410,7 +410,7 @@ impl Engine {
     }
 }
 
-/// Fill an item from Claude's suggestion without overwriting what the owner set.
+/// Fill an item from the AI tool's suggestion without overwriting what the owner set.
 fn apply_suggestion(item: &mut ActionItem, s: TriageSuggestion) {
     let untouched = item.triage.state == TriageState::Pending;
     if let Some(t) = s.title.filter(|t| !t.trim().is_empty()) {

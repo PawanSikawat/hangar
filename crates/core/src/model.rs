@@ -214,7 +214,7 @@ pub struct ActionItem {
     pub source_url: Option<WebUrl>,
     /// How to do it (for items I own).
     pub how: Option<String>,
-    /// A ready-to-run Claude prompt (for items Claude can do).
+    /// A ready-to-run prompt for the AI tool (for items it can do).
     pub prompt: Option<String>,
     pub blocked_on: Option<String>,
     pub drop_reason: Option<String>,
@@ -224,7 +224,7 @@ pub struct ActionItem {
     pub resolved_at: Option<DateTime<Utc>>,
 }
 
-/// Claude's suggestion for an item, and how sure it was.
+/// The AI tool's suggestion for an item, and how sure it was.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Triage {
     pub state: TriageState,

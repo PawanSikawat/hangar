@@ -65,7 +65,7 @@ Prefer your terminal? `hangar skills install` adds agent skills, for Claude Code
 ```text
 trigger ──► run ──► AI tool (confined) ──► result
 (schedule,                                      ├─ summary and findings
- event,                                         ├─ action items ──► Action items (yours, Claude's, waiting on others)
+ event,                                         ├─ action items ──► Action items (yours, your agent's, waiting on others)
  by hand)                                       └─ drafts ────────► Inbox ──► approve / reject ──► outward action
 ```
 
@@ -84,7 +84,7 @@ What a Hangar home is made of. Every field of every file: [Writing definitions](
 | **Action** | An outward action an approved draft carries out: by hand (`manual`) or by a program (`command`) | `actions.yaml` |
 | **Run** | One execution: its prompt, transcript, result, items and drafts | `state/hangar.db`, `runs/<id>/` |
 | **Case** | A thread of related runs (one mailing-list thread, one PR); follow-up runs see what earlier runs did | `state/hangar.db` |
-| **Action item** | Something to do: priority `required` / `recommended` / `optional`; owner `me` / `claude` / `automation` / `someone`; status `open` → `in_progress` / `blocked` → `done` / `dropped` | `state/hangar.db` |
+| **Action item** | Something to do: priority `required` / `recommended` / `optional`; owner `me` / `agent` / `automation` / `someone`; status `open` → `in_progress` / `blocked` → `done` / `dropped` | `state/hangar.db` |
 | **Health check** | Derived from what an automation declares (executor, tools, paths, connectors, knowledge) plus extra checks; a failure blocks runs and comes with a fix | computed |
 
 ## Get started
