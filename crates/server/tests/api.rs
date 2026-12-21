@@ -1643,6 +1643,32 @@ async fn alert_channels_and_history_through_the_api() {
     assert_eq!(a.send("DELETE", "/api/alerts/channels/slack", None).await.0, StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn deciding_from_a_chat_is_set_up_through_the_api_and_the_inbox_says_where_it_was_decided() {
+    let a = app();
+    let token = "123456789:AAEabcdefghijklmnopqrstuvwxyz0123";
+    // Not before the channel exists; never a @name; the token is never served.
+    let (s, _) = a.send("PUT", "/api/alerts/channels/telegram/interactive", Some(json!({ "owner": "5123456789" }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let secret = json!({ "secret": { "type": "telegram", "token": token, "chat": "5123456789" }, "kinds": ["run_failed"] });
+    assert_eq!(a.send("PUT", "/api/alerts/channels/telegram", Some(secret)).await.0, StatusCode::OK);
+    let (s, _) = a.send("PUT", "/api/alerts/channels/telegram/interactive", Some(json!({ "owner": "@pawan" }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, v) = a.send("PUT", "/api/alerts/channels/telegram/interactive", Some(json!({ "owner": "5123456789" }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(!v.to_string().contains("AAEabcdef"), "{v}");
+    let tg = v["channels"].as_array().and_then(|c| c.iter().find(|c| c["channel"] == "telegram")).cloned().unwrap_or_default();
+    assert_eq!(tg["interactive"]["masked"], "user …89");
+    assert!(tg["kinds"].as_array().is_some_and(|k| k.contains(&json!("approval"))), "a waiting draft is routed to it: {tg}");
+    // The Inbox's drafts carry what the chats say about them.
+    let drafts = a.get("/api/drafts").await;
+    assert!(drafts.as_array().is_some_and(|d| d.iter().all(|x| x["remote"].is_object())), "{drafts}");
+    // Off again; a second time, and a test for a channel that is not on, are not found.
+    assert_eq!(a.send("DELETE", "/api/alerts/channels/telegram/interactive", None).await.0, StatusCode::OK);
+    assert_eq!(a.send("DELETE", "/api/alerts/channels/telegram/interactive", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.send("POST", "/api/alerts/channels/telegram/interactive/test", None).await.0, StatusCode::NOT_FOUND);
+}
+
 /// An open live feed must not hold the server up after a stop signal (#40 X1-F08).
 #[tokio::test]
 async fn an_open_live_feed_does_not_hold_a_stop() {
@@ -1779,7 +1805,8 @@ async fn the_friction_log_is_written_in_batches_summarised_exported_and_deleted(
 
     let view = a.get("/api/friction").await;
     assert_eq!((view["enabled"].clone(), view["events"].as_u64(), view["retention_days"].as_i64()), (json!(true), Some(2), Some(180)));
-    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(16));
+    // 16 measures and, with #43, notification-to-action in Telegram and in Slack.
+    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(18));
     let dead = view["summary"]["tallies"].as_array().and_then(|t| t.iter().find(|x| x["key"] == "nav.dead_ends")).cloned();
     assert_eq!(dead.map(|d| (d["n"].as_u64(), d["of"].as_u64())), Some((Some(1), Some(0))), "a page left, none entered: a count, no rate");
 
