@@ -1176,6 +1176,8 @@ Everything Hangar tells you is one **alert**, of a fixed kind: `approval`, `run_
 
 ## hangar.yaml
 
+**Verify safety runs itself (`agents.<tool>.auto_verify`, on by default; #42).** An AI tool runs only after its installed version passed Verify safety. When a tool's version changes, Hangar notices (the tool's `--version` at start, before each run and on the scheduler's timer) and runs the same Verify safety probe in the background, with the tool's own login, once per new version. It costs what the button costs, a few cents on tools that report cost, and is counted in the spend ledger. The record and the audit line say it was started by Hangar. Meanwhile a run that needs the tool waits, queued and holding no run slot ("waiting for Verify safety" on the run); it starts when the check passes. If the check fails or cannot run (no network, signed out, out of credits), the run is blocked with the reason and the Inbox gets one row for the tool, with Re-check and Open, however many runs were waiting. A run that has waited 45 minutes is blocked loudly. A pass is quiet: an audit line and the AI tools page. Hangar checks a tool only when it is used (the default tool, or an automation that runs on it) and checks each version at most once by itself: after a failure, Re-check is yours to press. `auto_verify: false` for a tool restores the older behaviour for it: runs are blocked until you press Verify safety.
+
 ```yaml
 listen: 127.0.0.1:7878                 # loopback only
 max_concurrent_runs: 2
@@ -1183,7 +1185,7 @@ default_agent: claude                  # for automations without `executor:`, an
 agents:                                # per tool, all optional
   claude: { binary: claude, model: sonnet, effort: medium }
   codex: { binary: codex, model: gpt-6.2-sol }
-  antigravity: { binary: agy }
+  antigravity: { binary: agy, auto_verify: true }   # auto_verify: false turns off the automatic safety check for this tool (below)
 describe: auto                         # auto | off: write missing descriptions with the default tool
 claude_binary: claude                  # older spelling of agents.claude.binary
 triage_model: haiku                    # model for triaging action items (default: the tool's)

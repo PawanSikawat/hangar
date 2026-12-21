@@ -159,6 +159,47 @@ impl Engine {
             out.push(n);
         }
 
+        // A safety check that failed or could not run for the installed version (#42): one row
+        // per tool, whoever started the check, never one per blocked run.
+        for agent in Agent::ALL.iter().copied() {
+            let used = reg.settings.default_agent == agent
+                || reg.automations.values().any(|a| a.spec.enabled && reg.executor_of(&a.spec).agent() == Some(agent));
+            if !used {
+                continue;
+            }
+            let binary = reg.settings.binary(agent);
+            let Some(path) = hangar_confine::process::locate(&hangar_confine::process::resolve_program(&binary, std::path::Path::new("/")))
+            else {
+                continue;
+            };
+            let Some(current) = crate::agents::cached_version(&path) else { continue };
+            let stored = self.agent_verification(agent).await;
+            let (why, since) = match (self.auto_error(agent, &current), stored) {
+                (Some(why), _) => (format!("the check could not run: {why}"), None),
+                (None, Some(v)) if v.version == current && v.probe >= crate::agents::PROBE && !v.passed => {
+                    let why = v.checks.iter().find(|c| c.status == CheckStatus::Fail).map(|c| c.detail.clone()).unwrap_or_default();
+                    (why, Some(v.at))
+                }
+                _ => continue,
+            };
+            let mut n = row(
+                NeedKind::VerifyFailed,
+                format!("verify:{agent}"),
+                false,
+                None,
+                Some(agent.to_string()),
+                format!("{} {current} did not pass its safety check", agent.name()),
+                format!(
+                    "{} Hangar will not run {} until a check passes: press Re-check once it is fixed.",
+                    core::one_line(&why, 160),
+                    agent.name()
+                ),
+                "#/agents".into(),
+            );
+            n.since = since;
+            out.push(n);
+        }
+
         core::sort(&mut out);
         out
     }

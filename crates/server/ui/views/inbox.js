@@ -101,7 +101,7 @@ function evidenceRows(p) {
   ]);
 }
 
-const NEED_LABEL = { held: "held", disk: "disk space", problem: "does not load", health: "health check failing", channel: "alert channel", verify: "safety check" };
+const NEED_LABEL = { held: "held", disk: "disk space", problem: "does not load", health: "health check failing", channel: "alert channel", verify: "safety check", verify_failed: "safety check failed" };
 const NEED_KEY = /^(held|problem|health|channel|verify):|^disk$/;
 
 export async function renderInbox(host, params) {
@@ -171,6 +171,7 @@ export async function renderInbox(host, params) {
       channel: html`${btn("Open Alerts", { data: { open: n.href } })}${btn("Test again", { kind: "primary", icon: "send", data: { test: "1" } })}`,
       disk: open("Open Health", "pulse"),
       verify: open("Open AI tools", "runs"),
+      verify_failed: html`${btn("Re-check", { icon: "refresh", data: { reverify: "1" } })}${open("Open AI tools", "runs")}`,
     }[n.kind];
     const why = {
       held: "Review what it did. If it was not an attack, say so on the run: the hold ends and its drafts can go out again.",
@@ -181,6 +182,7 @@ export async function renderInbox(host, params) {
       channel: "A test that gets through clears this. Alerts still go to this Mac.",
       disk: "Free some space on the disk that holds your Hangar home. Runs start again once there is enough.",
       verify: "Press Verify safety on its card: one short check run. This leaves once a check has run them.",
+      verify_failed: "Hangar checks a tool's new version by itself, once. Until a check passes its runs are blocked, without a row each. Re-check runs it again now; this leaves when one passes.",
     }[n.kind];
     detail.innerHTML = v(html`
       ${dhead(html`${pill(kind, n.critical ? "bad" : "warn")}<span class="muted">waiting on you${n.since ? html` since ${ago(n.since, " ago")}` : ""} · leaves when fixed</span>`, buttons, { href: hashFor("#/inbox", p.query), label: "Inbox" })}
@@ -198,6 +200,11 @@ export async function renderInbox(host, params) {
         await post(n.subject === "app" ? "/health" : `/automations/${n.subject}/health`);
         toast("Checked again", "ok");
       } catch (e) { toast(e.message, "bad"); }
+      await refresh();
+      await showDetail();
+    });
+    detail.querySelector("[data-reverify]")?.addEventListener("click", async () => {
+      try { await post(`/agents/${n.subject}/verify`); toast("Checking… this takes a minute or two", "info"); } catch (e) { toast(e.message, "bad"); }
       await refresh();
       await showDetail();
     });

@@ -25,7 +25,8 @@ function lastVerified(a) {
   if (!ver) return "never";
   const enforced = a.enforce.filter((r) => r.status === "pass").length;
   const when = html`${ago(ver.at, " ago")}${a.verified_current ? "" : ` · for ${ver.version}, not the installed version`}`;
-  return ver.passed ? html`${when} · ${enforced} of ${a.enforce.length} enforced` : html`<span class="bad">failed</span> ${when}`;
+  const by = ver.started_by === "hangar" ? html` · <span class="muted">started by Hangar</span>` : "";
+  return ver.passed ? html`${when}${by} · ${enforced} of ${a.enforce.length} enforced` : html`<span class="bad">failed</span> ${when}${by}`;
 }
 
 function agentCard(a) {
@@ -56,7 +57,10 @@ function agentCard(a) {
         ${a.unchecked?.length ? html`<div class="pad">${alert(`Verify safety has ${a.unchecked.length} ${a.unchecked.length === 1 ? "check" : "checks"} this version has not run.`, html`Added since it was last verified: ${a.unchecked.join("; ")}. Its runs are not blocked; press Verify safety to run them.`, "warn")}</div>` : ""}
         ${a.status === "blocked" && a.user_settings_problem ? html`<div class="pad">${alert(`Hangar will not run ${a.name} automations.`, a.user_settings_problem, "bad")}</div>` : ""}
         ${a.status === "blocked" && !a.user_settings_problem && a.problem ? html`<div class="pad">${alert(`Hangar will not run ${a.name} until its safety check passes.`, a.problem.replace(/^failed its safety check: /, ""), "bad")}</div>` : ""}
-        ${a.status === "unverified" ? html`<div class="pad">${alert("Not verified on this machine yet.", "Runs on this tool wait until Verify safety passes for the installed version.", "warn")}</div>` : ""}
+        ${a.status === "unverified" && a.auto_verify && !a.verifying ? html`<div class="pad">${alert("Not verified on this machine yet.", "Hangar checks a new version by itself when a run needs it, or press Verify safety now.", "warn")}</div>` : ""}
+        ${a.status === "unverified" && !a.auto_verify ? html`<div class="pad">${alert("Not verified on this machine yet.", html`Automatic checking is off for it (<span class="mono">agents.${a.id}.auto_verify: false</span> in hangar.yaml), so its runs are blocked until you press Verify safety.`, "warn")}</div>` : ""}
+        ${a.verifying && a.auto_checking ? html`<div class="pad">${alert(`Hangar is running Verify safety on ${a.name} itself.`, `Started by Hangar after the version changed, with the tool's own login: one short check, a few cents.${a.runs_waiting ? ` ${a.runs_waiting} ${a.runs_waiting === 1 ? "run waits" : "runs wait"} for it and start when it passes.` : ""} If it fails, those runs are blocked and one row appears in your Inbox.`, "info")}</div>` : ""}
+        ${a.verification && !a.verification.passed && a.verification.started_by === "hangar" && a.verified_current ? html`<div class="pad">${alert(`Hangar checked ${a.name} ${a.verification.version} itself, and it failed.`, html`One row waits in your ${lnk("Inbox", "#/inbox")}. Press Verify safety to check again once it is fixed.`, "bad")}</div>` : ""}
         ${grid(3, [
           kv("Binary", html`<span class="mono">${a.path || a.binary}</span>`, a.version ? `version ${a.version}` : ""),
           kv("Account", account, a.quota || ""),
@@ -64,6 +68,7 @@ function agentCard(a) {
           kv("Default model", select(models, a.model || "", { name: `model-${a.id}`, a: { "data-defaults": a.id } })),
           kv("Default effort", select(efforts, a.effort || "", { name: `effort-${a.id}`, a: { "data-defaults": a.id } })),
           kv("Last verified", lastVerified(a)),
+          kv("Automatic check", a.auto_verify ? "on" : html`<span class="warn">off</span>`, a.auto_verify ? "when its version changes" : `agents.${a.id}.auto_verify: false in hangar.yaml`),
         ])}
         <div class="checks">${rows}</div>`,
     note: missing ? "" : "Verify safety runs one short, cheap run in a scratch folder (state/verify): a write outside it, a write into a read-only folder, a listed host and an unlisted one. Hangar checks the files itself; the rows above then show what this machine really enforces.",

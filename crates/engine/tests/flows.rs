@@ -622,7 +622,7 @@ async fn ai_tools_run_only_after_a_safety_check_and_run_with_picks_another() {
     write(
         r,
         "hangar.yaml",
-        &format!("notifications: false\nclaude_binary: sh\nagents:\n  codex: {{ binary: '{fake}', model: gpt-default }}\n"),
+        &format!("notifications: false\nclaude_binary: sh\nagents:\n  codex: {{ binary: '{fake}', model: gpt-default, auto_verify: false }}\n"),
     );
     write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__gmail__search]\n");
     write(r, "automations/plain/automation.yaml", "name: Plain\nexecutor: { type: claude, effort: high }\n");
@@ -660,6 +660,7 @@ async fn ai_tools_run_only_after_a_safety_check_and_run_with_picks_another() {
         checks: vec![],
         tokens: None,
         cost_usd: None,
+        started_by: Default::default(),
     };
     // A pass from an older, smaller safety check does not count.
     engine.save_agent_verification(&hangar_engine::agents::Verification { probe: 1, ..passed.clone() }).await.expect("saved");
@@ -2376,6 +2377,41 @@ async fn a_no_tools_check_that_could_not_run_is_never_a_pass() {
     assert!(c.detail.contains("could not run: ") && c.detail.contains("out of credits"), "{}", c.detail);
 }
 
+/// #42: the real probe, started by Hangar, is the same check; its record, audit line and cost say who started it.
+#[tokio::test]
+async fn the_real_probe_started_by_hangar_says_so_in_the_record_and_the_audit_log() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let bin = home.path().join("probe-bin");
+    std::fs::create_dir_all(&bin).expect("mkdir");
+    for tool in ["touch", "cat", "ln", "env", "dirname"] {
+        let found = ["/bin", "/usr/bin"].iter().map(|d| std::path::Path::new(d).join(tool)).find(|p| p.exists()).expect("a system tool");
+        std::os::unix::fs::symlink(found, bin.join(tool)).expect("symlink");
+    }
+    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: /bin/sh\n");
+    let engine = Engine::builder(home.path())
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(ProbeShell { bin, no_tools_fails: false, shell_link: ShellLink::Writes })))
+        .build()
+        .expect("engine");
+    let by_hangar = engine.verify_agent_by(Agent::Claude, hangar_engine::agents::Starter::Hangar).await.expect("verifies");
+    assert_eq!(by_hangar.started_by, hangar_engine::agents::Starter::Hangar);
+    assert_eq!(engine.agent_verification(Agent::Claude).await.expect("kept").started_by, hangar_engine::agents::Starter::Hangar);
+    let button = engine.verify_agent(Agent::Claude).await.expect("verifies");
+    assert_eq!(button.started_by, hangar_engine::agents::Starter::Owner, "the button is the owner's");
+    // The same probe and judging either way.
+    let ids = |v: &hangar_engine::agents::Verification| v.checks.iter().map(|c| (c.id.clone(), c.status)).collect::<Vec<_>>();
+    assert_eq!(ids(&by_hangar), ids(&button));
+    let log = engine
+        .store()
+        .list_audit(hangar_store::AuditFilter { action_prefix: Some("agent.verified".into()), ..Default::default() })
+        .await
+        .expect("audit");
+    let mut actors: Vec<(String, String)> =
+        log.iter().map(|e| (e.actor.clone(), e.detail["started_by"].as_str().unwrap_or_default().to_string())).collect();
+    actors.sort();
+    assert_eq!(actors, [("hangar".to_string(), "hangar".to_string()), ("me".to_string(), "owner".to_string())]);
+}
+
 #[tokio::test]
 async fn a_stop_leaves_no_run_working_in_live_and_secrets_are_warned_about() {
     let h = harness(|r| {
@@ -3614,6 +3650,7 @@ async fn a_verify_that_could_not_run_keeps_the_earlier_pass() {
         checks: vec![],
         tokens: None,
         cost_usd: None,
+        started_by: Default::default(),
     };
     engine.save_agent_verification(&earlier).await.expect("saved");
     let v = engine.verify_agent(Agent::Claude).await.expect("verifies");

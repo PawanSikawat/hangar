@@ -225,7 +225,7 @@ fn executor_entry(spec: &ExecutorSpec) -> String {
 fn agents_entry(agents: &BTreeMap<Agent, AgentSettings>) -> Option<String> {
     let lines: Vec<String> = agents
         .iter()
-        .filter(|(_, a)| a.binary.is_some() || a.model.is_some() || a.effort.is_some())
+        .filter(|(_, a)| a.binary.is_some() || a.model.is_some() || a.effort.is_some() || a.auto_verify.is_some())
         .map(|(id, a)| {
             format!(
                 "  {id}: {}",
@@ -233,6 +233,7 @@ fn agents_entry(agents: &BTreeMap<Agent, AgentSettings>) -> Option<String> {
                     ("binary", a.binary.as_deref().map(scalar)),
                     ("model", a.model.as_deref().map(scalar)),
                     ("effort", a.effort.as_deref().map(scalar)),
+                    ("auto_verify", a.auto_verify.map(|b| b.to_string())),
                 ])
             )
         })

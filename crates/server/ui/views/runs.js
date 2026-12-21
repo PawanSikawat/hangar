@@ -84,7 +84,7 @@ export async function renderRuns(host, params) {
       return;
     }
     patch(rowsEl, runs.map((r) => row(runRing(r.status), html`<a href="${hashFor(`#/runs/${r.id}`, p.query)}">${r.title}</a>`, ago(r.created_at),
-      meta([label(r.status), r.automation_id, label(r.trigger), r.possible_injection ? html`<span class="bad">possible injection</span>` : r.status !== "queued" && r.status !== "running" && r.closure !== "closed" ? label(r.closure) : ""]), { on: r.id === p.id, id: r.id })));
+      meta([r.waiting_for === "verify" ? html`<span class="warn">waiting for Verify safety</span>` : label(r.status), r.automation_id, label(r.trigger), r.possible_injection ? html`<span class="bad">possible injection</span>` : r.status !== "queued" && r.status !== "running" && r.closure !== "closed" ? label(r.closure) : ""]), { on: r.id === p.id, id: r.id })));
   }
 
   rowsEl.addEventListener("click", (e) => {
@@ -224,7 +224,7 @@ function renderRun(el, r, { back, keepTranscript = null }) {
     `${label(r.trigger)} run`,
     r.agent ? `${TOOL_NAME[r.agent] || r.agent}${r.model ? ` · ${r.model}` : ""}` : "",
     html`started ${ago(r.created_at, " ago")}`,
-    r.status === "blocked" || !r.started_at ? (r.status === "queued" ? "waiting for a slot" : r.status === "blocked" ? "did not start" : "") : active ? `running for ${fmtDuration(r.started_at, null)}` : `took ${fmtDuration(r.started_at, r.finished_at)}`,
+    r.status === "blocked" || !r.started_at ? (r.status === "queued" ? (r.waiting_for === "verify" ? "waiting for Verify safety" : "waiting for a slot") : r.status === "blocked" ? "did not start" : "") : active ? `running for ${fmtDuration(r.started_at, null)}` : `took ${fmtDuration(r.started_at, r.finished_at)}`,
     r.cost_usd != null ? usd(r.cost_usd) : r.tokens != null ? `${fmtTokens(r.tokens)} tokens` : "",
   ];
   const items = r.items.map((i) => ({ cells: [pri(i.priority), lnk(i.title, `#/items/${i.id}`), own(i.owner), itemStatus(i.status)], href: `#/items/${i.id}` }));
@@ -253,6 +253,7 @@ function renderRun(el, r, { back, keepTranscript = null }) {
     ${r.eval && r.context?.candidate_rule ? alert("An eval run with a proposed rule.", html`It checked “${r.context.candidate_rule}” for ${r.automation_id}: the rule was in this run's guidelines only, as an accept would add it; nothing was written and nothing it proposed was acted on.`, "info") : ""}
     ${r.eval?.startsWith("trial:") ? alert(`A twin on ${r.model}: nothing it proposed was acted on.`, html`Hangar ran a real run's input again on ${r.model}, as an eval run, to compare models for ${lnk(r.automation_id, `#/automations/${r.automation_id}`)}. Its drafts and items are kept only in the comparison: none reached the Inbox or your action items, and it is not in the Runs list.`, "info") : ""}
     ${r.eval && !r.eval.startsWith("trial:") && !r.context?.candidate_rule ? alert("An eval run: nothing it proposed was acted on.", html`Run by ${lnk(`${r.automation_id}'s evals`, `#/automations/${r.automation_id}`)} with the event or inputs in its eval file, and connectors read-only. Its drafts and items are kept only in the eval's result: none reached the Inbox or your action items, and it is not in the Runs list.`, "info") : ""}
+    ${r.waiting_for === "verify" ? alert("Waiting for Verify safety.", html`${TOOL_NAME[r.agent] || "The AI tool"} changed version and the new one has not passed Verify safety. Hangar is running the check itself; this run starts as soon as it passes, and is blocked if it fails or has not finished within 45 minutes. ${lnk("Open AI tools", "#/agents")}`, "info") : ""}
     ${held ? alert(`Possible prompt injection: ${r.automation_id} is held.`, `This run did something only a steered run would, after reading outside text. Until you decide, nothing from ${r.automation_id} runs or is carried out on its own: its auto drafts wait in the Inbox instead of being sent, and new events wait.`, "bad") : ""}
     ${r.trip ? tripCard(r) : ""}
     <div id="deadline-slot"></div>

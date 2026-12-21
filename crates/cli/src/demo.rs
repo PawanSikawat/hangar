@@ -202,6 +202,7 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
                 .collect(),
                 tokens: Some(18_400),
                 cost_usd: (agent == Agent::Claude).then_some(0.01),
+                started_by: Default::default(),
             })
             .await?;
     }

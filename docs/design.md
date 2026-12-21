@@ -49,6 +49,9 @@ At 1100 px and below, the sidebar becomes icons and a split page shows one pane 
 - a failing health check (its labels, never its output);
 - a failing alert channel;
 - an AI tool in use with safety checks its last verify has not run (#39).
+- an AI tool whose installed version failed Verify safety, or whose check could not run (#42): one row per tool, with Re-check and Open AI tools, however many runs it blocked.
+
+When an AI tool's version changes, Hangar runs Verify safety itself in the background (the AI tools page says "started by Hangar"); runs that need the tool wait ("waiting for Verify safety" on the run) and start when it passes, so a pass asks nothing of you. `agents.<tool>.auto_verify: false` in `hangar.yaml` turns it off for a tool.
 
 Each one's detail says what happened and has the one button that deals with it (Open the run, Fix…, Check again, Test again, Open Health, Open AI tools). It leaves when its cause does, and cannot be dismissed. Below them come the proposals, suggestions and drafts. The sidebar's Inbox count, the Overview's "Waiting on you" tile and the list count the same things (`Overview.inbox`).
 

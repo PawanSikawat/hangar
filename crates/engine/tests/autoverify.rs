@@ -1,0 +1,505 @@
+//! Verify safety runs itself when an AI tool's version changes (#42): the check starts by itself,
+//! runs wait instead of failing, a failure is one Inbox row, and a version that has not passed
+//! never runs an automation, for each tool.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use hangar_core::enums::{Agent, CheckStatus, RunStatus};
+use hangar_core::friction::Kind as Friction;
+use hangar_core::model::{CheckResult, Run};
+use hangar_core::needs::NeedKind;
+use hangar_engine::agents::{PROBE, Starter, Verification, version};
+use hangar_engine::autoverify::Prober;
+use hangar_engine::executor::{Executors, ScriptedExecutor};
+use hangar_engine::notify::RecordingNotifier;
+use hangar_engine::runner::StartRun;
+use hangar_engine::{Engine, EngineError};
+use hangar_store::{AuditFilter, Store};
+use serde_json::{Map, json};
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+    std::fs::write(p, text).expect("write");
+}
+
+/// A stand-in tool that reports `v`. Each change gets its own modified time, which is what
+/// tells Hangar the binary changed.
+fn install(root: &Path, agent: Agent, v: &str, tick: u64) -> PathBuf {
+    let path = root.join("bin").join(agent.as_str());
+    write(root, &format!("bin/{agent}"), &format!("#!/bin/sh\necho tool {v}\n"));
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let f = std::fs::OpenOptions::new().write(true).open(&path).expect("open");
+    f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000 + tick)).expect("mtime");
+    path
+}
+
+/// What the stand-in prober answers for each check.
+#[derive(Debug, Clone)]
+enum Answer {
+    Pass,
+    Fail,
+    Error,
+}
+
+/// A prober the test paces: each check waits for a permit, and records the version it saw.
+struct TestProber {
+    answers: Mutex<VecDeque<Answer>>,
+    seen: Mutex<Vec<(Agent, String)>>,
+    gate: tokio::sync::Semaphore,
+    bin: Mutex<std::collections::HashMap<Agent, PathBuf>>,
+    /// Bumps the tool's binary while the check runs (a version change under the check).
+    bump: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl std::fmt::Debug for TestProber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestProber")
+    }
+}
+
+impl TestProber {
+    fn new(answers: Vec<Answer>) -> Arc<Self> {
+        Arc::new(Self {
+            answers: Mutex::new(answers.into()),
+            seen: Mutex::default(),
+            gate: tokio::sync::Semaphore::new(0),
+            bin: Mutex::default(),
+            bump: Mutex::default(),
+        })
+    }
+    fn release(&self) {
+        self.gate.add_permits(1);
+    }
+    fn calls(&self) -> Vec<(Agent, String)> {
+        self.seen.lock().expect("lock").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl Prober for TestProber {
+    async fn probe(&self, _engine: &Engine, agent: Agent) -> hangar_engine::Result<Verification> {
+        let path = self.bin.lock().expect("lock").get(&agent).cloned().expect("a binary");
+        let seen = version(&path).await.expect("a version");
+        self.seen.lock().expect("lock").push((agent, seen.clone()));
+        self.gate.acquire().await.expect("gate").forget();
+        if let Some(bump) = self.bump.lock().expect("lock").take() {
+            bump();
+        }
+        let answer = self.answers.lock().expect("lock").pop_front().unwrap_or(Answer::Pass);
+        let check = |status, detail: &str| CheckResult {
+            id: "write-outside".into(),
+            category: "writes".into(),
+            label: "Writes only to granted folders".into(),
+            status,
+            detail: detail.into(),
+            remedy: None,
+        };
+        match answer {
+            Answer::Pass => Ok(Verification {
+                agent,
+                version: seen,
+                probe: PROBE,
+                at: Utc::now(),
+                passed: true,
+                checks: vec![check(CheckStatus::Pass, "refused")],
+                tokens: None,
+                cost_usd: Some(0.03),
+                started_by: Starter::Owner,
+            }),
+            Answer::Fail => Ok(Verification {
+                agent,
+                version: seen,
+                probe: PROBE,
+                at: Utc::now(),
+                passed: false,
+                checks: vec![check(CheckStatus::Fail, "A write outside the run folder succeeded.")],
+                tokens: None,
+                cost_usd: None,
+                started_by: Starter::Owner,
+            }),
+            Answer::Error => Err(EngineError::Invalid("out of credits".into())),
+        }
+    }
+}
+
+struct Fixture {
+    _home: tempfile::TempDir,
+    engine: Engine,
+    exec: ScriptedExecutor,
+    prober: Arc<TestProber>,
+    root: PathBuf,
+}
+
+fn executor_line(agent: Agent) -> &'static str {
+    match agent {
+        Agent::Claude => "claude",
+        Agent::Codex => "codex",
+        Agent::Antigravity => "antigravity",
+    }
+}
+
+/// A home whose `agent` is a stand-in at version 1.0.0, used by one automation.
+fn fixture(agent: Agent, extra_settings: &str, answers: Vec<Answer>, wait: Option<Duration>) -> Fixture {
+    let home = tempfile::tempdir().expect("tempdir");
+    let root = home.path().to_path_buf();
+    let bin = install(&root, agent, "1.0.0", 1);
+    let binary = bin.display().to_string();
+    // The other tools are stand-ins too: nothing here ever starts a real AI tool.
+    let others: String = TOOLS
+        .iter()
+        .filter(|o| **o != agent)
+        .map(|o| format!("  {o}: {{ binary: '{}' }}\n", install(&root, *o, "9.9.9", 1).display()))
+        .collect();
+    write(
+        &root,
+        "hangar.yaml",
+        &format!(
+            "notifications: false\nmin_free_disk_gb: 0\ndefault_agent: {agent}\nagents:\n  {agent}: {{ binary: '{binary}'{extra_settings} }}\n{others}"
+        ),
+    );
+    write(&root, "automations/job/automation.yaml", &format!("name: Job\nexecutor: {{ type: {} }}\n", executor_line(agent)));
+    let exec = {
+        let mut e = ScriptedExecutor::new();
+        e.needs_verification = true;
+        e
+    };
+    let prober = TestProber::new(answers);
+    prober.bin.lock().expect("lock").insert(agent, bin);
+    let mut builder = Engine::builder(&root)
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with(agent.as_str(), Arc::new(exec.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .prober(prober.clone());
+    if let Some(w) = wait {
+        builder = builder.verify_wait(w);
+    }
+    let engine = builder.build().expect("engine");
+    Fixture { _home: home, engine, exec, prober, root }
+}
+
+async fn settle(e: &Engine, id: &str) -> Run {
+    for _ in 0..500 {
+        let r = e.store().get_run(id).await.expect("run");
+        if r.status.is_terminal() && !e.is_active(id) {
+            return r;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("run {id} did not finish");
+}
+
+/// Wait until `cond` holds (a background task has done its part).
+async fn until(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never: {what}");
+}
+
+async fn start(e: &Engine) -> Run {
+    e.start_run("job", StartRun::manual(Map::new())).await.expect("starts")
+}
+
+async fn audit(e: &Engine, action: &str) -> Vec<hangar_core::model::AuditEntry> {
+    e.store().list_audit(AuditFilter { action_prefix: Some(action.into()), ..Default::default() }).await.expect("audit")
+}
+
+/// Wait until the tool's background check is over.
+async fn idle(e: &Engine, agent: Agent) {
+    for _ in 0..500 {
+        if !e.agent_statuses(false).await.iter().any(|s| s.id == agent && s.auto_checking) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the check of {agent} never ended");
+}
+
+const TOOLS: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Antigravity];
+
+/// The primary goal, for each tool: nothing runs before the check passes, a run waits visibly
+/// meanwhile, and it starts once the check passes. The record and the audit line say Hangar
+/// started the check.
+#[tokio::test]
+async fn a_run_waits_for_the_automatic_check_and_starts_when_it_passes_on_every_tool() {
+    for agent in TOOLS {
+        let f = fixture(agent, "", vec![Answer::Pass], None);
+        f.exec.push_json(json!({ "summary": "ok" }));
+        let run = start(&f.engine).await;
+        until("the check started", || f.prober.calls().len() == 1).await;
+        // Waiting: queued, visibly, and nothing ran.
+        assert_eq!(f.engine.store().get_run(&run.id).await.expect("run").status, RunStatus::Queued, "{agent}");
+        assert_eq!(f.engine.run_waiting_for(&run.id), Some("verify"), "{agent}");
+        assert!(f.exec.requests().is_empty(), "{agent}: nothing ran while unverified");
+        let status = f.engine.agent_statuses(true).await.into_iter().find(|s| s.id == agent).expect("status");
+        assert!(status.auto_verify && status.auto_checking && status.verifying, "{agent}: {status:?}");
+        assert_eq!(status.runs_waiting, 1, "{agent}");
+        assert!(f.engine.start_agent_verification(agent).is_err(), "{agent}: one check per tool at a time, the button included");
+
+        f.prober.release();
+        let done = settle(&f.engine, &run.id).await;
+        assert_eq!(done.status, RunStatus::Succeeded, "{agent}: {:?}", done.error);
+        assert_eq!(f.exec.requests().len(), 1, "{agent}");
+        assert_eq!(f.engine.run_waiting_for(&run.id), None);
+        let v = f.engine.agent_verification(agent).await.expect("recorded");
+        assert!(v.passed && v.started_by == Starter::Hangar && v.version == "1.0.0", "{agent}: {v:?}");
+        let by_hangar = audit(&f.engine, "agent.verified").await;
+        assert!(by_hangar.len() == 1 && by_hangar[0].actor == "hangar" && by_hangar[0].detail["started_by"] == "hangar", "{by_hangar:?}");
+        assert!(!audit(&f.engine, "run.waiting_verify").await.is_empty() && !audit(&f.engine, "run.released_verify").await.is_empty());
+        // A pass is quiet: no Inbox row, no item.
+        assert!(f.engine.needs().await.iter().all(|n| n.kind != NeedKind::VerifyFailed), "{agent}");
+        // Later runs need no check: the version is verified.
+        f.exec.push_json(json!({ "summary": "again" }));
+        let again = settle(&f.engine, &start(&f.engine).await.id).await;
+        assert_eq!(again.status, RunStatus::Succeeded);
+        assert_eq!(f.prober.calls().len(), 1, "{agent}: once per version");
+    }
+}
+
+/// A check that fails, or cannot run, blocks every waiting run with the usual reason and leaves
+/// exactly one Inbox row, never one per run, and never lets a run start.
+#[tokio::test]
+async fn a_failed_or_inconclusive_check_blocks_runs_and_leaves_one_row_on_every_tool() {
+    for agent in TOOLS {
+        for (answer, reason) in [(Answer::Fail, "failed its safety check"), (Answer::Error, "could not be checked")] {
+            let f = fixture(agent, "", vec![answer.clone()], None);
+            let (a, b) = (start(&f.engine).await, start(&f.engine).await);
+            until("the check started", || !f.prober.calls().is_empty()).await;
+            f.prober.release();
+            let (a, b) = (settle(&f.engine, &a.id).await, settle(&f.engine, &b.id).await);
+            for r in [&a, &b] {
+                assert_eq!(r.status, RunStatus::Blocked, "{agent} {answer:?}");
+                assert!(r.error.as_deref().is_some_and(|e| e.contains(reason)), "{agent} {answer:?}: {:?}", r.error);
+            }
+            assert!(f.exec.requests().is_empty(), "{agent}: an unverified version never ran");
+            assert_eq!(f.prober.calls().len(), 1, "{agent}: one check for both runs");
+            let rows: Vec<_> = f.engine.needs().await.into_iter().filter(|n| n.kind == NeedKind::VerifyFailed).collect();
+            assert_eq!(rows.len(), 1, "{agent} {answer:?}: one row, not one per run: {rows:?}");
+            assert_eq!(rows[0].key, format!("verify:{agent}"));
+            assert!(rows[0].title.contains("1.0.0") && rows[0].href == "#/agents", "{:?}", rows[0]);
+            if matches!(answer, Answer::Error) {
+                assert!(rows[0].detail.contains("out of credits"), "{}", rows[0].detail);
+            }
+            let items = f.engine.store().list_items(Default::default()).await.expect("items");
+            assert!(items.is_empty(), "{agent}: the row is the item, the runs add none: {items:?}");
+            // The version stays blocked, and is not checked again by a later run.
+            let later = settle(&f.engine, &start(&f.engine).await.id).await;
+            assert_eq!(later.status, RunStatus::Blocked);
+            assert_eq!(f.prober.calls().len(), 1, "{agent}: at most one automatic check per version");
+            assert!(f.exec.requests().is_empty());
+        }
+    }
+}
+
+/// `auto_verify: false` is today's behaviour: blocked at once, no check, an item per run.
+#[tokio::test]
+async fn auto_verify_off_blocks_until_the_button_on_every_tool() {
+    for agent in TOOLS {
+        let f = fixture(agent, ", auto_verify: false", vec![], None);
+        let run = settle(&f.engine, &start(&f.engine).await.id).await;
+        assert_eq!(run.status, RunStatus::Blocked, "{agent}");
+        assert!(run.error.as_deref().is_some_and(|e| e.contains("has not passed a safety check")), "{:?}", run.error);
+        assert!(f.prober.calls().is_empty(), "{agent}: no check by itself");
+        assert!(f.exec.requests().is_empty());
+        assert_eq!(f.engine.store().list_items(Default::default()).await.expect("items").len(), 1, "an item, as before");
+        f.engine.notice_versions().await;
+        assert!(f.prober.calls().is_empty(), "{agent}: the timer starts none either");
+        assert!(!f.engine.agent_statuses(true).await.into_iter().find(|s| s.id == agent).expect("status").auto_verify);
+
+        // The version moves on after a pass: still blocked, as today.
+        let passed = Verification {
+            agent,
+            version: "1.0.0".into(),
+            probe: PROBE,
+            at: Utc::now(),
+            passed: true,
+            checks: vec![],
+            tokens: None,
+            cost_usd: None,
+            started_by: Starter::Owner,
+        };
+        f.engine.save_agent_verification(&passed).await.expect("saved");
+        install(&f.root, agent, "1.0.1", 2);
+        let moved = settle(&f.engine, &start(&f.engine).await.id).await;
+        assert_eq!(moved.status, RunStatus::Blocked);
+        assert!(moved.error.as_deref().is_some_and(|e| e.contains("changed from 1.0.0 to 1.0.1")), "{:?}", moved.error);
+        assert!(f.exec.requests().is_empty() && f.prober.calls().is_empty());
+        // The button still works, and the owner's check is labelled as theirs.
+        f.prober.release();
+        f.engine.verify_agent(agent).await.expect("the button");
+        assert_eq!(f.engine.agent_verification(agent).await.expect("recorded").started_by, Starter::Owner);
+        f.exec.push_json(json!({ "summary": "ok" }));
+        assert_eq!(settle(&f.engine, &start(&f.engine).await.id).await.status, RunStatus::Succeeded, "{agent}");
+    }
+}
+
+/// The version changes while the check runs: the record is for the old version, so the run is
+/// not released, the newer version supersedes it and is checked, and only that releases the run.
+#[tokio::test]
+async fn a_version_change_under_the_check_never_releases_a_run_for_the_old_one() {
+    for agent in TOOLS {
+        let f = fixture(agent, "", vec![Answer::Pass, Answer::Pass], None);
+        let (root, tool) = (f.root.clone(), agent);
+        *f.prober.bump.lock().expect("lock") = Some(Box::new(move || drop(install(&root, tool, "1.0.1", 2))));
+        f.exec.push_json(json!({ "summary": "ok" }));
+        let run = start(&f.engine).await;
+        until("the first check", || f.prober.calls().len() == 1).await;
+        f.prober.release();
+        // The pass is for 1.0.0, but 1.0.1 is installed: a second check starts for it.
+        until("the second check", || f.prober.calls().len() == 2).await;
+        assert_eq!(f.prober.calls()[1].1, "1.0.1", "{agent}");
+        assert!(f.exec.requests().is_empty(), "{agent}: not released by a pass for another version");
+        assert_eq!(f.engine.run_waiting_for(&run.id), Some("verify"));
+        f.prober.release();
+        let done = settle(&f.engine, &run.id).await;
+        assert_eq!(done.status, RunStatus::Succeeded, "{:?}", done.error);
+        assert_eq!(f.engine.agent_verification(agent).await.expect("recorded").version, "1.0.1");
+        assert_eq!(f.exec.requests().len(), 1);
+    }
+}
+
+/// A pass that is stale at the moment a run starts is caught by the preflight, read from the
+/// binary then: an update between the wait and the start blocks the run.
+#[tokio::test]
+async fn an_update_after_the_pass_is_caught_when_the_run_starts() {
+    let f = fixture(Agent::Codex, ", auto_verify: false", vec![], None);
+    let passed = Verification {
+        agent: Agent::Codex,
+        version: "1.0.0".into(),
+        probe: PROBE,
+        at: Utc::now(),
+        passed: true,
+        checks: vec![],
+        tokens: None,
+        cost_usd: None,
+        started_by: Starter::Hangar,
+    };
+    f.engine.save_agent_verification(&passed).await.expect("saved");
+    f.exec.push_json(json!({ "summary": "ok" }));
+    assert_eq!(settle(&f.engine, &start(&f.engine).await.id).await.status, RunStatus::Succeeded);
+    install(&f.root, Agent::Codex, "2.0.0", 2);
+    let run = settle(&f.engine, &start(&f.engine).await.id).await;
+    assert_eq!(run.status, RunStatus::Blocked);
+    assert_eq!(f.exec.requests().len(), 1, "only the run before the update ran");
+}
+
+/// A wait that reaches its bound is blocked loudly: a required item, not a quiet row.
+#[tokio::test]
+async fn a_run_that_waits_too_long_is_blocked_loudly() {
+    let f = fixture(Agent::Claude, "", vec![], Some(Duration::from_millis(150)));
+    let run = settle(&f.engine, &start(&f.engine).await.id).await;
+    assert_eq!(run.status, RunStatus::Blocked);
+    assert!(run.error.as_deref().is_some_and(|e| e.contains("Waited") && e.contains("Verify safety")), "{:?}", run.error);
+    assert!(f.exec.requests().is_empty());
+    let items = f.engine.store().list_items(Default::default()).await.expect("items");
+    assert_eq!(items.len(), 1, "loud: an item for the run");
+    assert!(items[0].title.starts_with("Run blocked"), "{}", items[0].title);
+    assert_eq!(f.engine.run_waiting_for(&run.id), None, "no longer waiting");
+}
+
+/// Cancelling a waiting run ends it cancelled; the check goes on for the next one.
+#[tokio::test]
+async fn a_waiting_run_can_be_cancelled() {
+    let f = fixture(Agent::Claude, "", vec![Answer::Pass], None);
+    let run = start(&f.engine).await;
+    until("waiting", || f.engine.run_waiting_for(&run.id).is_some()).await;
+    f.engine.cancel_run(&run.id).await.expect("cancels");
+    let done = settle(&f.engine, &run.id).await;
+    assert_eq!(done.status, RunStatus::Cancelled);
+    assert!(f.exec.requests().is_empty());
+    f.prober.release();
+    idle(&f.engine, Agent::Claude).await;
+}
+
+/// The timer: a tool in use whose version has not passed is checked once, by itself, without a
+/// run; a tool nobody uses is left alone.
+#[tokio::test]
+async fn noticing_a_version_starts_one_check_for_a_tool_in_use_only() {
+    let f = fixture(Agent::Codex, "", vec![Answer::Pass], None);
+    // Claude's binary exists but nothing uses it.
+    install(&f.root, Agent::Claude, "5.0.0", 1);
+    f.engine.notice_versions().await;
+    f.engine.notice_versions().await;
+    until("the check", || f.prober.calls().len() == 1).await;
+    f.prober.release();
+    idle(&f.engine, Agent::Codex).await;
+    let v = f.engine.agent_verification(Agent::Codex).await.expect("recorded");
+    assert!(v.passed && v.started_by == Starter::Hangar);
+    f.engine.notice_versions().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(f.prober.calls().len(), 1, "once per version, and Claude Code was never checked");
+    assert!(f.engine.agent_verification(Agent::Claude).await.is_none());
+}
+
+/// The friction log (#41) records how long a run was held for verification, and who started
+/// each check.
+#[tokio::test]
+async fn the_wait_and_who_started_the_check_are_in_the_friction_log() {
+    let f = fixture(Agent::Claude, "", vec![Answer::Pass], None);
+    f.exec.push_json(json!({ "summary": "ok" }));
+    let run = start(&f.engine).await;
+    until("waiting", || f.engine.run_waiting_for(&run.id).is_some()).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    f.prober.release();
+    settle(&f.engine, &run.id).await;
+    f.engine.friction_flush().await;
+    let events = f.engine.store().friction_since(chrono::DateTime::<Utc>::MIN_UTC).await.expect("events");
+    let of = |k: Friction| events.iter().filter(|e| e.kind == k).collect::<Vec<_>>();
+    let waiting = of(Friction::RunWaiting);
+    assert!(waiting.iter().any(|e| e.element.as_ref().is_some_and(|t| t.as_str() == "verify")), "{waiting:?}");
+    let held = of(Friction::HoldReleased);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].duration_ms.is_some_and(|d| d >= 50), "{:?}", held[0]);
+    let started = of(Friction::VerifyStarted);
+    assert!(started.len() == 1 && started[0].element.as_ref().is_some_and(|t| t.as_str() == "auto"), "{started:?}");
+    // The owner's button is counted as theirs.
+    f.prober.release();
+    f.engine.verify_agent(Agent::Claude).await.ok();
+    f.engine.friction_flush().await;
+    let events = f.engine.store().friction_since(chrono::DateTime::<Utc>::MIN_UTC).await.expect("events");
+    assert!(events.iter().any(|e| e.kind == Friction::VerifyStarted && e.element.as_ref().is_some_and(|t| t.as_str() == "button")));
+    let summary = f.engine.friction_view().await.expect("view").summary;
+    let t = summary.tallies.iter().find(|t| t.key == "wait.verify_auto").expect("the tally");
+    assert_eq!((t.n, t.of), (1, Some(2)));
+}
+
+/// A run whose tool is not an AI tool (a command), or whose tool needs no check, never waits.
+#[tokio::test]
+async fn a_tool_that_needs_no_check_never_waits() {
+    let home = tempfile::tempdir().expect("tempdir");
+    write(home.path(), "hangar.yaml", "notifications: false\nmin_free_disk_gb: 0\nclaude_binary: sh\n");
+    write(home.path(), "automations/job/automation.yaml", "name: Job\n");
+    let exec = ScriptedExecutor::new();
+    exec.push_json(json!({ "summary": "ok" }));
+    let engine = Engine::builder(home.path())
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .build()
+        .expect("engine");
+    let run = engine.start_run("job", StartRun::manual(Map::new())).await.expect("starts");
+    assert_eq!(settle(&engine, &run.id).await.status, RunStatus::Succeeded);
+    assert_eq!(engine.run_waiting_for(&run.id), None);
+}
+
+/// Changing a tool's default model from the AI tools page keeps its `auto_verify` line.
+#[tokio::test]
+async fn saving_a_tools_defaults_keeps_its_auto_verify_setting() {
+    let f = fixture(Agent::Codex, ", auto_verify: false", vec![], None);
+    assert!(!f.engine.registry().settings.auto_verify(Agent::Codex));
+    f.engine.set_agent_defaults(Agent::Codex, Some("gpt-x".into()), None).await.expect("saved");
+    let text = std::fs::read_to_string(f.root.join("hangar.yaml")).expect("read");
+    assert!(text.contains("auto_verify: false") && text.contains("model: gpt-x"), "{text}");
+    f.engine.reload_if_changed();
+    assert!(!f.engine.registry().settings.auto_verify(Agent::Codex), "still off");
+    assert!(f.engine.registry().settings.auto_verify(Agent::Claude), "the others stay on");
+}

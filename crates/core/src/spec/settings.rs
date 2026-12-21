@@ -180,6 +180,11 @@ impl Settings {
         }
     }
 
+    /// Whether Hangar verifies a new version of the tool by itself (`agents.<tool>.auto_verify`, on by default).
+    pub fn auto_verify(&self, agent: Agent) -> bool {
+        self.agents.get(&agent).and_then(|a| a.auto_verify).unwrap_or(true)
+    }
+
     /// The tool's default model and effort from `agents:`.
     pub fn agent(&self, agent: Agent) -> AgentSettings {
         self.agents.get(&agent).cloned().unwrap_or_default()
@@ -212,6 +217,10 @@ pub struct AgentSettings {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Run Verify safety by itself when the tool's version changes (#42). On unless `false`:
+    /// off keeps the button as the only way to verify.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_verify: Option<bool>,
 }
 
 #[cfg(test)]
@@ -251,6 +260,11 @@ mod tests {
         let bad: Settings = yaml::from_str("agents:\n  codex: { effort: huge }\n").expect("parses");
         assert_eq!(bad.validate().len(), 1);
         assert!(yaml::from_str::<Settings>("agents:\n  cursor: {}\n").is_err(), "unknown tools are refused");
+        // #42: Verify safety runs itself for a new version unless a tool says otherwise.
+        assert!(s.auto_verify(Agent::Claude) && s.auto_verify(Agent::Codex));
+        let off: Settings = yaml::from_str("agents:\n  codex: { auto_verify: false }\n").expect("parses");
+        assert!(!off.auto_verify(Agent::Codex) && off.auto_verify(Agent::Antigravity));
+        assert!(yaml::from_str::<Settings>("agents:\n  codex: { auto_verify: sometimes }\n").is_err(), "a yes or no");
     }
 
     #[test]

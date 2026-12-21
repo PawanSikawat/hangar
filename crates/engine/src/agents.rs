@@ -205,6 +205,12 @@ fn version_of(text: &str) -> Option<String> {
 type VersionCache = HashMap<(PathBuf, Option<SystemTime>), String>;
 static VERSIONS: Mutex<Option<VersionCache>> = Mutex::new(None);
 
+/// The version of `path` as already read, without starting the tool (`needs` never does).
+pub(crate) fn cached_version(path: &Path) -> Option<String> {
+    let key = (path.to_path_buf(), std::fs::metadata(path).and_then(|m| m.modified()).ok());
+    VERSIONS.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.get(&key).cloned()))
+}
+
 /// The installed version of the program at `path`.
 pub async fn version(path: &Path) -> Option<String> {
     let key = (path.to_path_buf(), std::fs::metadata(path).and_then(|m| m.modified()).ok());
@@ -309,6 +315,30 @@ pub struct Verification {
     pub checks: Vec<CheckResult>,
     pub tokens: Option<u64>,
     pub cost_usd: Option<f64>,
+    /// Who started the check: the owner's button, or Hangar itself after a version change (#42).
+    #[serde(default)]
+    pub started_by: Starter,
+}
+
+/// Who started a Verify safety check (#42).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Starter {
+    /// The owner: the button, or `hangar verify`.
+    #[default]
+    Owner,
+    /// Hangar, in the background, for a version that had not passed.
+    Hangar,
+}
+
+impl Starter {
+    /// The audit actor for this starter.
+    pub fn actor(self) -> &'static str {
+        match self {
+            Starter::Owner => "me",
+            Starter::Hangar => "hangar",
+        }
+    }
 }
 
 fn verification_key(agent: Agent) -> String {
@@ -332,6 +362,21 @@ impl Engine {
 
     /// "Verify safety": run the tool once against a probe and judge the result.
     pub async fn verify_agent(&self, agent: Agent) -> Result<Verification> {
+        self.verify_agent_by(agent, Starter::Owner).await
+    }
+
+    /// "Verify safety", started by `by`: the same probe and judging either way, and the record
+    /// and the audit line say who started it (#42).
+    pub async fn verify_agent_by(&self, agent: Agent, by: Starter) -> Result<Verification> {
+        self.friction(hangar_core::friction::Kind::VerifyStarted, |e| {
+            e.element = hangar_core::friction::Tag::new(if by == Starter::Hangar { "auto" } else { "button" }).ok();
+        });
+        if let Some(prober) = &self.inner.prober {
+            let mut v = prober.probe(self, agent).await?;
+            v.started_by = by;
+            self.record_verification(&v, by).await?;
+            return Ok(v);
+        }
         let reg = self.registry();
         let settings = &reg.settings;
         let path = process::locate(&process::resolve_program(&settings.binary(agent), Path::new("/"))).ok_or_else(|| {
@@ -768,7 +813,15 @@ impl Engine {
             checks,
             tokens: sum(sum(out.as_ref().and_then(|o| o.tokens), nt_cost.0), link_cost.0),
             cost_usd: sum(sum(out.as_ref().and_then(|o| o.cost_usd), nt_cost.1), link_cost.1),
+            started_by: by,
         };
+        self.record_verification(&v, by).await?;
+        Ok(v)
+    }
+
+    /// Keep a finished check (unless it only could not run and an earlier pass stands) and audit it.
+    async fn record_verification(&self, v: &Verification, by: Starter) -> Result<()> {
+        let agent = v.agent;
         // A check that could not run at all (no credits, signed out), with no
         // breach seen, never replaces a pass for this version: the tool would
         // go from "not checked against the newest lines" to blocked (#39).
@@ -776,16 +829,16 @@ impl Engine {
         let kept = could_not_run
             && self.agent_verification(agent).await.is_some_and(|old| old.passed && old.version == v.version && old.probe >= PROBE);
         if !kept {
-            self.save_agent_verification(&v).await?;
+            self.save_agent_verification(v).await?;
         }
         self.audit(
-            "me",
+            by.actor(),
             "agent.verified",
             format!("agent:{agent}"),
-            json!({ "version": v.version, "passed": v.passed, "kept_earlier_pass": kept }),
+            json!({ "version": v.version, "passed": v.passed, "kept_earlier_pass": kept, "started_by": by }),
         )
         .await;
-        Ok(v)
+        Ok(())
     }
 
     /// The pinned-call probe: one session with a marker tool that no rule
@@ -959,6 +1012,12 @@ pub struct AgentStatus {
     /// not run (#39): named, never blocking. Only for a ready tool.
     pub unchecked: Vec<String>,
     pub verifying: bool,
+    /// The running check is Hangar's own, after a version change (#42).
+    pub auto_checking: bool,
+    /// Hangar verifies a new version by itself (`agents.<tool>.auto_verify`, #42).
+    pub auto_verify: bool,
+    /// Runs waiting for this tool's check (#42).
+    pub runs_waiting: usize,
     pub needs_verification: bool,
     pub enforce: Vec<Enforcement>,
 }
@@ -1053,6 +1112,9 @@ impl Engine {
             efforts: agent.efforts(),
             used_by: reg.automations.values().filter(|a| reg.executor_of(&a.spec).agent() == Some(agent)).map(|a| a.id.clone()).collect(),
             verifying: self.inner.verifying.lock().map(|v| v.contains(&agent)).unwrap_or(false),
+            auto_checking: self.auto_checking(agent),
+            auto_verify: reg.settings.auto_verify(agent),
+            runs_waiting: self.runs_waiting_for(agent),
             needs_verification: needs,
             verified_current,
             verification,
@@ -1084,6 +1146,7 @@ impl Engine {
                 tracing::warn!("verifying {agent} failed: {e}");
                 engine.alert(Alert::new(AlertKind::System).at("agents"), &format!("Could not verify {}", agent.name()), &e.to_string());
             }
+            engine.inner.verify_changed.notify_waiters();
             engine.inner.bus.publish("agents", Some(agent.as_str()));
             engine.refresh_health_in_background();
         });
@@ -1169,6 +1232,7 @@ mod tests {
             }],
             tokens: None,
             cost_usd: None,
+            started_by: Default::default(),
         };
         let rows = enforcement(Agent::Codex, Some(&v), None, &[]);
         let writes = rows.iter().find(|r| r.id == "writes").expect("row");
@@ -1218,6 +1282,7 @@ mod tests {
             checks,
             tokens: None,
             cost_usd: None,
+            started_by: Default::default(),
         };
         assert_eq!(unchecked_by(Agent::Claude, &v), vec!["Its file tool cannot write outside".to_string()]);
     }

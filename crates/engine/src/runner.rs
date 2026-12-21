@@ -377,6 +377,23 @@ impl Engine {
     }
 
     async fn execute(&self, run_id: &str, cancel: CancellationToken, retry_of: Option<String>) {
+        // A tool whose version has not passed Verify safety yet is being checked by Hangar (#42):
+        // the run waits here, queued and holding no slot, instead of failing. Whether it may
+        // start is still decided by the preflight below, from the version at that moment.
+        if let Ok(waiting) = self.inner.store.get_run(run_id).await {
+            match self.hold_for_verification(&waiting, &cancel).await {
+                crate::autoverify::Held::Go => {}
+                crate::autoverify::Held::Cancelled => {
+                    let mut run = waiting;
+                    run.status = RunStatus::Cancelled;
+                    run.error = Some("Cancelled before it started.".into());
+                    return self.finish(run, None).await;
+                }
+                crate::autoverify::Held::Blocked { why, row } => {
+                    return self.block_unverified(waiting, why, row).await;
+                }
+            }
+        }
         let slots = std::sync::Arc::clone(&self.inner.slots);
         let permit = tokio::select! {
             p = slots.acquire_owned() => p.ok(),
@@ -451,6 +468,12 @@ impl Engine {
         }
         if !blocking.is_empty() {
             self.friction_run_waiting(&run.id, &run.automation_id, "preflight");
+            // A failed check Hangar ran itself has one row in the Inbox: runs blocked by it are
+            // not each given another (#42).
+            let covered = match run.agent {
+                Some(agent) if blocking.iter().all(|c| c.id == "agent:verified") => self.failure_row_covers(agent).await,
+                _ => false,
+            };
             run.status = RunStatus::Blocked;
             run.error = Some(format!(
                 "Preflight checks failed: {}",
@@ -464,7 +487,7 @@ impl Engine {
                 })
                 .collect();
             // An eval run leaves nothing behind but its result (#3).
-            if !run.is_eval() {
+            if !run.is_eval() && !covered {
                 if let Err(e) = self.inner.store.save_items(items).await {
                     tracing::warn!("could not save items: {e}");
                 }
@@ -527,6 +550,33 @@ impl Engine {
             }
         }
         self.finish(run, Some(slot)).await;
+    }
+
+    /// End a run that waited for Verify safety and did not get it (#42), as `blocked` with the
+    /// reason. When the tool's one Inbox row tells the owner already (`row`), the run adds none;
+    /// a wait that ran out is loud: an item and an alert.
+    async fn block_unverified(&self, mut run: Run, why: String, row: bool) {
+        run.status = RunStatus::Blocked;
+        run.error = Some(why);
+        if !run.is_eval() && !row {
+            let item = ActionItem {
+                detail: run.error.clone().unwrap_or_default(),
+                ..engine_item(
+                    &run,
+                    format!("Run blocked: {}", first_line(&run.title)),
+                    Some("Open AI tools: press Verify safety, then Retry the run".into()),
+                )
+            };
+            if let Err(e) = self.inner.store.save_item(item).await {
+                tracing::warn!("could not save an item: {e}");
+            }
+            self.alert(
+                Alert::new(AlertKind::RunBlocked).of(&run.automation_id).at(format!("runs/{}", run.id)),
+                &format!("Blocked: {}", run.title),
+                run.error.as_deref().unwrap_or(""),
+            );
+        }
+        self.finish(run, None).await;
     }
 
     /// End a run that could not start (no free slot, a nearly full disk) as `blocked`, loudly:

@@ -1897,6 +1897,39 @@ await step("friction-off", async () => {
   await b.eval("document.querySelectorAll('.toast').forEach((t) => t.remove()); true");
 });
 
+// Verify safety runs itself (#42). The wrapper script of the demo's Codex is rewritten to report
+// a new version, as an update would: a run that needs it waits while Hangar checks the version,
+// and (the fakes have no sandbox) the check fails: the run is blocked and the Inbox has one row.
+await step("verify-auto", async () => {
+  const wrapper = join(home, "bin/codex");
+  writeFileSync(wrapper, readFileSync(wrapper, "utf8").replace("exec ", "HANGAR_FAKE_VERSION=0.0.1-demo exec "));
+  const { id } = await api("POST", "/automations/discussions/runs", {});
+  const waited = async (check, what, secs = 60) => {
+    for (let i = 0; i < secs * 10; i++) { if (await check()) return; await sleep(100); }
+    throw new Error(`expected: ${what}`);
+  };
+  await waited(async () => (await api("GET", `/runs/${id}`)).waiting_for === "verify", "the run waits for Verify safety", 20);
+  await go(`#/runs/${id}`);
+  await expect(() => b.eval("document.body.textContent.includes('Waiting for Verify safety.')"), "the run says what it waits for");
+  await shoot("runs-waiting-verify");
+  await go("#/agents");
+  await expect(() => b.eval("document.body.textContent.includes('Hangar is running Verify safety on Codex itself.')"), "the card says Hangar started the check");
+  await shoot("agents-auto-checking");
+  await waited(async () => (await api("GET", `/runs/${id}`)).status === "blocked", "the failed check blocks the run");
+  const run = await api("GET", `/runs/${id}`);
+  await expect(async () => /failed its safety check/.test(run.error || ""), `the usual reason: ${run.error}`);
+  const rows = (await api("GET", "/needs")).filter((n) => n.kind === "verify_failed");
+  await expect(async () => rows.length === 1 && rows[0].key === "verify:codex", `one Inbox row: ${JSON.stringify(rows.map((r) => r.key))}`);
+  await go(`#/runs/${id}`);
+  await shoot("runs-blocked-verify");
+  await go("#/agents");
+  await expect(() => b.eval("document.body.textContent.includes('Hangar checked Codex') && document.body.textContent.includes('started by Hangar')"), "the failure is attributed");
+  await shoot("agents-auto-failed");
+  await go("#/inbox/verify:codex");
+  await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('safety check failed') && !!document.querySelector('[data-reverify]')"), "the row, with Re-check");
+  await shoot("inbox-need-verify-failed");
+});
+
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,
 // and blocks it from then on.
 await step("agents-verify-failed", async () => {

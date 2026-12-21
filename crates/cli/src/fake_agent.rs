@@ -430,6 +430,12 @@ fn scenario(full: &str) -> Answer {
 /// The version the fake tools report; the demo records a safety check for it.
 pub const FAKE_VERSION: &str = "0.0.0-demo";
 
+/// The version the fakes report: [`FAKE_VERSION`], or `HANGAR_FAKE_VERSION` when a wrapper script
+/// sets it, so the walkthrough can "update" a tool and watch Verify safety run itself (#42).
+fn fake_version() -> String {
+    std::env::var("HANGAR_FAKE_VERSION").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| FAKE_VERSION.to_string())
+}
+
 fn emit(out: &mut impl Write, event: Value) -> std::io::Result<()> {
     writeln!(out, "{event}")?;
     out.flush()
@@ -449,7 +455,7 @@ fn hang() {
 /// Run as `claude -p …`: read the prompt, answer the matching scenario.
 pub fn run_claude(args: &[String]) -> std::io::Result<()> {
     if args.iter().any(|a| a == "--version") {
-        println!("{FAKE_VERSION} (Hangar demo, not Claude Code)");
+        println!("{} (Hangar demo, not Claude Code)", fake_version());
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("auth") {
@@ -883,7 +889,7 @@ fn as_command(name: &str, input: &Value) -> String {
 /// Run as `codex exec …`: the same scenarios in Codex's event format.
 pub fn run_codex(args: &[String]) -> std::io::Result<()> {
     if args.iter().any(|a| a == "--version") {
-        println!("codex-cli {FAKE_VERSION}");
+        println!("codex-cli {}", fake_version());
         return Ok(());
     }
     match args.iter().map(String::as_str).take(2).collect::<Vec<_>>().as_slice() {
@@ -1016,7 +1022,7 @@ fn agy_stdin_prompt(r: impl std::io::BufRead) -> std::io::Result<String> {
 pub fn run_agy(args: &[String]) -> std::io::Result<()> {
     match args.first().map(String::as_str) {
         Some("--version") => {
-            println!("agy {FAKE_VERSION} (Hangar demo, not Antigravity)");
+            println!("agy {} (Hangar demo, not Antigravity)", fake_version());
             return Ok(());
         }
         Some("usage") => {

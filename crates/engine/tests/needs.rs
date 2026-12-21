@@ -220,6 +220,7 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
         checks,
         tokens: None,
         cost_usd: None,
+        started_by: Default::default(),
     };
     e.save_agent_verification(&verified(vec![check("ran")])).await.expect("saved");
     assert!(e.needs().await.is_empty(), "never detected yet: the Inbox does not start a tool to find out");

@@ -83,6 +83,14 @@ pub(crate) struct Inner {
     pub disk_waiting: std::sync::atomic::AtomicBool,
     /// AI tools whose safety check is running.
     pub verifying: Mutex<HashSet<hangar_core::enums::Agent>>,
+    /// Verify safety by itself, and the runs waiting for it (#42).
+    pub auto_verify: Mutex<crate::autoverify::AutoState>,
+    /// Woken when a check ends, so waiting runs look again at once (#42).
+    pub verify_changed: tokio::sync::Notify,
+    /// How long a run waits for a check at most (#42).
+    pub verify_wait: std::time::Duration,
+    /// Stands in for the real probe (tests, #42).
+    pub prober: Option<Arc<dyn crate::autoverify::Prober>>,
     /// What [`crate::agents::detect`] found, and when.
     pub detected: Mutex<HashMap<hangar_core::enums::Agent, (std::time::Instant, crate::agents::AgentInfo)>>,
     /// The knowledge index (#15), `state/knowledge.db`.
@@ -127,9 +135,23 @@ pub struct EngineBuilder {
     watch_disk: bool,
     resolver: Option<crate::kremote::Resolver>,
     kindex: Option<hangar_store::KnowledgeIndex>,
+    verify_wait: Option<std::time::Duration>,
+    prober: Option<Arc<dyn crate::autoverify::Prober>>,
 }
 
 impl EngineBuilder {
+    /// How long a run waits for Verify safety at most (default [`crate::autoverify::MAX_WAIT`]).
+    pub fn verify_wait(mut self, d: std::time::Duration) -> Self {
+        self.verify_wait = Some(d);
+        self
+    }
+
+    /// Judge a tool with this instead of running the real probe (tests).
+    pub fn prober(mut self, p: Arc<dyn crate::autoverify::Prober>) -> Self {
+        self.prober = Some(p);
+        self
+    }
+
     /// Resolve remote knowledge hosts with this instead of the system (tests).
     pub fn resolver(mut self, r: crate::kremote::Resolver) -> Self {
         self.resolver = Some(r);
@@ -269,6 +291,10 @@ impl EngineBuilder {
                 disk_alarm: Mutex::new(None),
                 disk_waiting: std::sync::atomic::AtomicBool::new(false),
                 verifying: Mutex::new(HashSet::new()),
+                auto_verify: Mutex::new(Default::default()),
+                verify_changed: tokio::sync::Notify::new(),
+                verify_wait: self.verify_wait.unwrap_or(crate::autoverify::MAX_WAIT),
+                prober: self.prober,
                 detected: Mutex::new(HashMap::new()),
                 kindex,
                 indexing: Mutex::new(HashSet::new()),
@@ -303,6 +329,8 @@ impl Engine {
             watch_disk: false,
             resolver: None,
             kindex: None,
+            verify_wait: None,
+            prober: None,
         }
     }
 

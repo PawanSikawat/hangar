@@ -157,12 +157,15 @@ Two questions stay apart: what stops it firing on its own (`enabled`, pauses) an
 
 ## One Inbox (#28)
 
+Verify safety runs itself (`autoverify.rs`, #42): the scheduler's tick (and each run) notices a changed tool version from `--version` (cached by the binary's modified time), one background worker per tool runs the same probe once per version, and `execute` holds a run that needs the tool, queued and slot-free, until the gate (`agent_ready`, read again at start) is clear, a check ended without a pass, or 45 minutes passed. A failure is one `verify_failed` row in `needs`, not one item per run.
+
 `Engine::needs` (`needs.rs`) lists what waits on the owner besides drafts and suggestions. It is built from what Hangar already records, cheaply enough for every live event:
 - held automations (`Store::held_automations`);
 - the registry's problems;
 - each automation's cached health report (Fail checks outside `definition`, by label);
 - the app report (its `disk` row as its own need);
 - failing alert channels (`Store::failing_channels`);
+- an AI tool in use whose installed version failed Verify safety, or whose automatic check could not run (#42), from the stored check and the cached `--version` only (`verify_failed`, key `verify:<tool>`);
 - an AI tool in use whose passed check for its version lacks a check in `probe::later_checks` (#39), from the stored verification and the cached detection only (a day old at most): `needs` never starts a tool.
 
 Kinds, keys and the order are `hangar_core::needs`. `Engine::overview` counts the Inbox with the same functions the page lists it with (`wake_snoozed`, `stale_skipped_proposals`, `Engine::suggestions`, `needs`), so the sidebar, the Overview and the list agree.

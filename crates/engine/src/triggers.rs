@@ -227,6 +227,8 @@ impl Engine {
         if self.inner.store.paused_all().await.unwrap_or(false) {
             return;
         }
+        // A tool that updated is checked by Hangar (#42); only `--version`, until one changed.
+        self.notice_versions().await;
         let stale_due = self.inner.stale_checked.lock().map(|mut t| {
             let due = t.is_none_or(|at| at.elapsed() >= STALE_EVERY);
             if due {

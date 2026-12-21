@@ -21,6 +21,8 @@ str_enum! {
         Health => "health",
         Channel => "channel",
         Verify => "verify",
+        /// A safety check failed or could not run for the installed version (#42).
+        VerifyFailed => "verify_failed",
     }
 }
 

@@ -29,6 +29,8 @@ pub struct RunRow {
     #[serde(flatten)]
     run: Run,
     possible_injection: bool,
+    /// `verify` while the run waits for Verify safety on its tool (#42).
+    waiting_for: Option<&'static str>,
 }
 
 pub async fn list(State(e): State<Engine>, Query(q): Query<RunQuery>) -> ApiResult<Vec<RunRow>> {
@@ -48,7 +50,14 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<RunQuery>) -> ApiResu
         .filter(|i| !i.status.is_resolved())
         .filter_map(|i| i.run_id)
         .collect();
-    Ok(Json(e.store().list_runs(f).await?.into_iter().map(|run| RunRow { possible_injection: waiting.contains(&run.id), run }).collect()))
+    Ok(Json(
+        e.store()
+            .list_runs(f)
+            .await?
+            .into_iter()
+            .map(|run| RunRow { possible_injection: waiting.contains(&run.id), waiting_for: e.run_waiting_for(&run.id), run })
+            .collect(),
+    ))
 }
 
 #[derive(Serialize)]
@@ -56,6 +65,8 @@ pub struct RunDetail {
     #[serde(flatten)]
     run: Run,
     active: bool,
+    /// `verify` while the run waits for Verify safety on its tool (#42).
+    waiting_for: Option<&'static str>,
     /// Calls Hangar ran for it through Hangar-run tools (finished or refused).
     tool_calls: Vec<hangar_engine::tools::ToolCall>,
     /// What it looked up in its knowledge packs (#15): keys and counts, never text.
@@ -85,7 +96,18 @@ pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResul
     } else {
         vec![]
     };
-    Ok(Json(RunDetail { active: e.is_active(&id), run, items, drafts, case, tool_calls, lookups, trip, over_soft }))
+    Ok(Json(RunDetail {
+        active: e.is_active(&id),
+        waiting_for: e.run_waiting_for(&id),
+        run,
+        items,
+        drafts,
+        case,
+        tool_calls,
+        lookups,
+        trip,
+        over_soft,
+    }))
 }
 
 #[derive(Deserialize)]
