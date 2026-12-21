@@ -1,7 +1,7 @@
 // Self-test for the AI tools page's verify toast (ui/verify-toast.js): `node --test scripts/`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { reconcile, verifyToast } from "../crates/server/ui/verify-toast.js";
+import { reconcile, serialized, verifyToast } from "../crates/server/ui/verify-toast.js";
 
 const agent = (over = {}) => ({
   name: "Codex",
@@ -56,4 +56,38 @@ test("with no baseline the first list only seeds: nothing is toasted from stale 
   assert.deepEqual(first.toasts, []);
   assert.equal(first.known.get("codex"), "t4");
   assert.deepEqual(reconcile(first.known, list(["claude", "t3"], ["codex", "t4"])).toasts, [], "and the same list later says nothing");
+});
+
+test("a tool still verifying keeps its old known time, so its result toasts when it is done", () => {
+  const known = new Map([["claude", "t0"]]);
+  // The record is saved and announced while the verifying flag is still set: nothing toasts, nothing is absorbed.
+  const during = reconcile(known, list(["claude", "t1", { verifying: true }]));
+  assert.deepEqual(during.toasts, []);
+  assert.equal(during.known.get("claude"), "t0");
+  const after = reconcile(during.known, list(["claude", "t1"]));
+  assert.deepEqual(after.toasts.map((t) => t.kind), ["ok"]);
+  assert.equal(after.known.get("claude"), "t1");
+  // At the first list (no baseline) a tool that is verifying is seeded with its current record: its result still toasts later.
+  const seeded = reconcile(null, list(["claude", "t0", { verifying: true }]));
+  assert.deepEqual(reconcile(seeded.known, list(["claude", "t1"])).toasts.map((t) => t.kind), ["ok"]);
+});
+
+test("serialized runs one call at a time and re-runs once with the latest arguments", async () => {
+  const log = [];
+  const gates = [];
+  const slow = serialized((n) => new Promise((resolve) => { log.push(`start ${n}`); gates.push(() => { log.push(`end ${n}`); resolve(); }); }));
+  const a = slow(1);
+  await slow(2); // arrives while 1 runs: queued
+  await slow(3); // replaces 2: at most one queued
+  assert.deepEqual(log, ["start 1"], "nothing overlaps");
+  gates.shift()(); // 1 ends
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(log, ["start 1", "end 1", "start 3"], "one more run, with the latest");
+  gates.shift()();
+  await a;
+  assert.deepEqual(log, ["start 1", "end 1", "start 3", "end 3"]);
+  // And it is usable again afterwards, and a failing run does not wedge it.
+  const flaky = serialized(async (fail) => { if (fail) throw new Error("x"); });
+  await assert.rejects(flaky(true));
+  await flaky(false);
 });

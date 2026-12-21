@@ -3,7 +3,7 @@
 // tool and each tool's default model and effort.
 
 import { api, post, put } from "../api.js";
-import { reconcile } from "../verify-toast.js";
+import { reconcile, serialized } from "../verify-toast.js";
 import { html, v, head, card, kv, grid, btn, pill, lnk, select, alert, code, checkRing, skelCards } from "../components.js";
 import { layout, load, toast, ago } from "../page.js";
 import { onChange } from "../live.js";
@@ -127,15 +127,18 @@ export async function renderAgents(host) {
   // The record time the page last saw per tool: a toast only for a check that finished since
   // (verify-toast.js). No baseline (the fetch failed) seeds silently on the next list.
   let known = (await api("/agents").then((l) => reconcile(null, l).known, () => null));
-  const stop = onChange(["agents", "registry"], async (c) => {
-    if (busy || (document.activeElement && detail.contains(document.activeElement) && document.activeElement.tagName === "SELECT")) return;
-    // An agents change or a reconnect/resync ("*"): a check may have ended in it, for any tool.
+  // One run at a time (verify-toast.js `serialized`), so out-of-order fetches cannot move `known` back.
+  const handle = serialized(async (c) => {
+    // An agents change or a reconnect/resync ("*"): a check may have ended in it, for any tool. The
+    // toast never waits on the screen: only the redraw is skipped while you are typing or choosing.
     const list = c?.kind === "agents" || c?.kind === "*" ? await api("/agents").catch(() => null) : null;
-    await draw();
+    const editing = busy || (document.activeElement && detail.contains(document.activeElement) && document.activeElement.tagName === "SELECT");
+    if (!editing) await draw();
     if (!list) return;
     const r = reconcile(known, list);
     known = r.known;
     for (const t of r.toasts) toast(t.text, t.kind);
-  }, 300);
+  });
+  const stop = onChange(["agents", "registry"], handle, 300);
   return { teardown() { stop(); } };
 }
