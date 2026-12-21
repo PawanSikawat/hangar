@@ -79,6 +79,26 @@ pub(crate) fn rewrite(action: &str, text: &str, from: &str, to: &str, rel: &str)
     core::set_policy(&removed, action, back).map_err(bad)
 }
 
+/// The edit that switches an autopilot back: the policy to `approve` and the
+/// entry removed. When the entry cannot be removed (written in a form Hangar
+/// does not edit), the policy alone still stops it, and that is written.
+pub(crate) fn switch_off(action: &str, text: &str, rel: &str) -> Result<String> {
+    let bad = |e: String| EngineError::Invalid(format!("{rel}: {e}"));
+    if core::policy_in(text, action).ok_or_else(|| bad("the file does not load".into()))? != Policy::Auto {
+        return Err(EngineError::Conflict(format!("{rel}: `{action}` is not auto now, so nothing was changed")));
+    }
+    let policy_only = || core::set_policy(text, action, Policy::Approve).map_err(bad);
+    match core::remove_entry(text, action) {
+        Ok(removed) => core::set_policy(&removed, action, Policy::Approve)
+            .or_else(|_| policy_only())
+            .map_err(|e| EngineError::Invalid(format!("{rel}: {e}"))),
+        Err(_) => policy_only(),
+    }
+}
+
+/// The outcome a draft in an autopilot's undo window carries.
+pub const AUTO_NOTE: &str = "Autopilot: it sends once its undo window is over.";
+
 /// What the file holds for a suggestion: the entry written, or the policy.
 pub(crate) fn value_in(action: &str, text: &str) -> Option<String> {
     match core::entry_in(text, action) {
@@ -126,6 +146,8 @@ pub struct OnNote {
     pub undo_secs: u64,
     pub window: String,
     pub rules: Vec<String>,
+    /// The accepted suggestion, where Undo is (none for one written by hand).
+    pub suggestion_id: Option<String>,
 }
 
 /// What the runner does with an `auto` draft.
@@ -144,25 +166,56 @@ fn recipients(d: &Draft) -> Vec<String> {
 }
 
 impl Engine {
-    /// What produces an automation's drafts: its AI tool, model and effort, the
-    /// skills and guidelines it links (and its own), and `learned.md`. Kept on
-    /// every run; a draft counts toward an offer only under today's print.
+    /// What produces an automation's drafts, as one print kept on every run: the
+    /// inputs of `eval_fingerprint` (Hangar's version, the automation's own files
+    /// but for the blocks an autopilot writes itself, the skills and guidelines
+    /// it links, `hangar.yaml`, `connectors.yaml`, `actions.yaml`, the knowledge
+    /// versions, the profile values it uses, the AI tool, model and its version)
+    /// and `learned.md`. A draft counts toward an offer, and an autopilot keeps
+    /// sending, only under the print it was earned on.
     pub async fn autopilot_print(&self, automation_id: &str) -> Result<String> {
         use sha2::Digest as _;
         let reg = self.registry();
+        let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         let r = reg.resolve(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         let mut h = sha2::Sha256::new();
-        let spec = reg.settings.complete(&r.executor);
-        h.update(format!("tool {:?} {:?} {:?}\n", spec.agent(), spec.model(), spec.effort()));
+        h.update(format!("hangar {}\n", env!("CARGO_PKG_VERSION")));
+        let own = a.dir.join(hangar_core::layout::AUTOMATION_FILE);
+        crate::evals::hash_path_ex(
+            &mut h,
+            &a.dir,
+            Some(&a.dir.join(hangar_core::eval::EVALS_DIR)),
+            Some(&own),
+            &["permissions", "autopilot", "shadow"],
+        );
         for d in r.skills.iter().chain(&r.guidelines) {
             let dir = d.path.file_name().is_some_and(|f| f == "SKILL.md").then(|| d.path.parent()).flatten();
             crate::evals::hash_path(&mut h, dir.unwrap_or(&d.path), None, None);
+        }
+        let root = self.layout().root();
+        for f in ["hangar.yaml", "connectors.yaml"] {
+            crate::evals::hash_path(&mut h, &root.join(f), None, None);
+        }
+        crate::evals::hash_without_analyse_ex(&mut h, &root.join("actions.yaml"), true, &[]);
+        for k in &r.knowledge {
+            h.update(format!("knowledge {} {:?}\n", k.id, crate::knowledge::version(k).await));
+            crate::evals::hash_path(&mut h, &k.dir.join("knowledge.yaml"), None, None);
+        }
+        for key in reg.profile_keys_for(automation_id) {
+            h.update(format!("profile {key}={}\n", reg.profile.values.get(key).map_or("", |v| v.value.as_str())));
+        }
+        let spec = reg.settings.complete(&r.executor);
+        h.update(format!("tool {:?} {:?} {:?}\n", spec.agent(), spec.model(), spec.effort()));
+        if let Some(agent) = spec.agent() {
+            h.update(format!("version {:?}\n", self.detect_agent(agent, false).await.version));
         }
         h.update(format!("learned {}\n", self.learned_hash(automation_id)));
         Ok(h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect())
     }
 
-    /// The owner's decisions on an action's drafts from one automation, newest first.
+    /// The owner's decisions on an action's drafts from one automation, newest
+    /// decision first (by when the owner decided, not when the draft was made:
+    /// an older draft rejected today ends the record today).
     async fn autopilot_steps(&self, automation_id: &str, action: &str) -> Result<Vec<Step>> {
         let since = Utc::now() - Duration::days(core::WINDOW_DAYS);
         let drafts: Vec<Draft> =
@@ -176,57 +229,66 @@ impl Engine {
                 signals.entry(d).or_default().push((s.kind, s.at));
             }
         }
-        let undone: HashSet<String> = self
+        let undone: HashMap<String, DateTime<Utc>> = self
             .inner
             .store
             .list_audit(hangar_store::AuditFilter { action_prefix: Some("draft.undone".into()), limit: Some(5000), ..Default::default() })
             .await?
             .into_iter()
-            .filter_map(|e| e.subject.strip_prefix("draft:").map(str::to_string))
+            .filter_map(|e| e.subject.strip_prefix("draft:").map(|id| (id.to_string(), e.at)))
             .collect();
-        let mut out = Vec::new();
+        let mut out: Vec<(DateTime<Utc>, Step)> = Vec::new();
         for d in drafts {
             let run = runs.get(&d.run_id);
+            let decided = d.decided_at.unwrap_or(d.created_at);
             if d.shadow || run.is_some_and(|r| r.is_eval() || r.context.rerun_of.is_some() || r.context.history_before.is_some()) {
-                out.push(Step::Skip);
+                out.push((decided, Step::Skip));
                 continue;
             }
             // Only the owner's own decisions on drafts that waited for them.
             if d.policy == Policy::Auto {
-                out.push(Step::Skip);
+                out.push((decided, Step::Skip));
                 continue;
             }
             let mine = signals.get(&d.id).cloned().unwrap_or_default();
             let has = |k: SignalKind| mine.iter().find(|(s, _)| *s == k).map(|(_, at)| *at);
             let from_flagged = run.is_some_and(|r| suspect.contains(&r.id) || r.case_id.as_ref().is_some_and(|c| flagged.contains(c)));
-            out.push(match d.status {
-                DraftStatus::Rejected if has(SignalKind::DraftRejected).is_some() => Step::Break("you rejected a draft".into()),
-                DraftStatus::Sent | DraftStatus::Drafted if from_flagged => {
-                    Step::Break("a draft came from a run that tripped, or from a flagged case".into())
+            // Only a real send counts: a draft only saved in an outbox (`Drafted`) is no trust in sending.
+            let step = match d.status {
+                DraftStatus::Rejected => has(SignalKind::DraftRejected).map(|at| (at, Step::Break("you rejected a draft".into()))),
+                DraftStatus::Sent if from_flagged => {
+                    Some((decided, Step::Break("a draft came from a run that tripped, or from a flagged case".into())))
                 }
-                DraftStatus::Sent | DraftStatus::Drafted if undone.contains(&d.id) => Step::Break("you undid a draft in its window".into()),
-                DraftStatus::Sent | DraftStatus::Drafted if has(SignalKind::DraftEdited).is_some() => {
-                    Step::Break("you edited a draft".into())
+                DraftStatus::Sent if undone.contains_key(&d.id) => {
+                    Some((undone[&d.id], Step::Break("you undid a draft in its window".into())))
                 }
-                DraftStatus::Sent | DraftStatus::Drafted if !d.changed.is_empty() => Step::Break("the outbox changed a sent text".into()),
-                DraftStatus::Sent | DraftStatus::Drafted => match has(SignalKind::DraftAsWritten) {
-                    Some(at) => Step::Clean(Box::new(core::Row {
-                        draft_id: d.id.clone(),
-                        run_id: d.run_id.clone(),
-                        created_at: d.created_at,
-                        decided_at: at,
-                        print: run.and_then(|r| r.context.print.clone()),
-                        target: d.target.clone(),
-                        subject: d.subject.clone(),
-                        body: d.body.clone(),
-                        recipients: recipients(&d),
-                    })),
-                    None => Step::Skip,
-                },
-                _ => Step::Skip,
-            });
+                DraftStatus::Sent if has(SignalKind::DraftEdited).is_some() => {
+                    has(SignalKind::DraftEdited).map(|at| (at, Step::Break("you edited a draft".into())))
+                }
+                DraftStatus::Sent if !d.changed.is_empty() => Some((decided, Step::Break("the outbox changed a sent text".into()))),
+                DraftStatus::Sent => has(SignalKind::DraftAsWritten).map(|at| {
+                    (
+                        at,
+                        Step::Clean(Box::new(core::Row {
+                            draft_id: d.id.clone(),
+                            run_id: d.run_id.clone(),
+                            created_at: d.created_at,
+                            decided_at: at,
+                            print: run.and_then(|r| r.context.print.clone()),
+                            target: d.target.clone(),
+                            subject: d.subject.clone(),
+                            body: d.body.clone(),
+                            recipients: recipients(&d),
+                            pinned: d.delivery.as_ref().is_some_and(hangar_core::model::DeliveryTarget::pinned),
+                        })),
+                    )
+                }),
+                _ => None,
+            };
+            out.push(step.unwrap_or((decided, Step::Skip)));
         }
-        Ok(out)
+        out.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        Ok(out.into_iter().map(|(_, s)| s).collect())
     }
 
     /// Why an action may never be offered as an autopilot, from the definitions alone.
@@ -332,6 +394,7 @@ impl Engine {
 
     /// Look at every action of every automation, and offer where the record is long enough.
     pub async fn check_autopilots(&self) -> usize {
+        self.retry_autopilot_stops().await;
         let reg = self.registry();
         let pairs: Vec<(String, String)> = reg
             .automations
@@ -391,7 +454,7 @@ impl Engine {
                 body: &r.body,
                 recipients: &r.recipients,
             };
-            !spec.outside(&t).is_empty()
+            !spec.outside(&t, r.pinned).is_empty()
         });
         outside.then(|| "a draft you approved since is outside the proposed contract".into())
     }
@@ -443,7 +506,7 @@ impl Engine {
             first,
             last,
             record,
-            rules: spec.contract.describe(),
+            rules: spec.describe(),
             undo_secs: spec.undo_secs,
             window: spec.window_words(),
             since,
@@ -468,19 +531,35 @@ impl Engine {
         Ok(self.inner.store.suggestions(Some(automation_id), &[SuggestionStatus::Applied]).await?.into_iter().find(|s| s.facet == facet))
     }
 
-    /// What the runner does with an `auto` draft: an action without an
-    /// autopilot goes as it always did; one with it goes only inside its
-    /// contract and while what produces the drafts is what the record was made
-    /// under (otherwise Hangar switches it back), and after its undo window.
+    /// What the runner (and each undo window's timer) does with an `auto`
+    /// draft: an action without an autopilot goes as it always did; one with it
+    /// goes only while nothing has stopped it (the durable stop, read first and
+    /// failing closed), inside its contract, while what produces the drafts is
+    /// what the record was made under, and after its undo window.
     pub(crate) async fn autopilot_gate(&self, reg: &Registry, d: &Draft) -> Gate {
         let Some(spec) = reg.automations.get(&d.automation_id).and_then(|a| a.spec.autopilot.get(&d.action)) else { return Gate::Plain };
-        let broken = spec.outside(&DraftText {
-            automation: &d.automation_id,
-            target: d.target.as_deref(),
-            subject: d.subject.as_deref(),
-            body: &d.body,
-            recipients: &recipients(d),
-        });
+        // The owner's doubt comes first, and an unreadable record of it is doubt too.
+        match self.inner.store.autopilot_stop(&d.automation_id, &d.action).await {
+            Ok(None) => {}
+            Ok(Some((_, why, draft))) => {
+                self.revert_autopilot(&d.automation_id, &d.action, "stopped", &draft, &why).await;
+                return Gate::Waits(format!("Waiting for you: autopilot is stopped ({why})."));
+            }
+            Err(_) => return Gate::Waits("Waiting for you: Hangar could not check whether autopilot was stopped.".into()),
+        }
+        if reg.actions.get(&d.action).is_some_and(|a| a.never_auto) {
+            return Gate::Waits("Waiting for you: its action says never_auto: true.".into());
+        }
+        let broken = spec.outside(
+            &DraftText {
+                automation: &d.automation_id,
+                target: d.target.as_deref(),
+                subject: d.subject.as_deref(),
+                body: &d.body,
+                recipients: &recipients(d),
+            },
+            d.delivery.as_ref().is_some_and(hangar_core::model::DeliveryTarget::pinned),
+        );
         if !broken.is_empty() {
             return Gate::Waits(format!("Waiting for you: outside what autopilot sends on its own ({}).", broken.join("; ")));
         }
@@ -498,9 +577,10 @@ impl Engine {
                 };
                 let now = self.autopilot_print(&d.automation_id).await.ok();
                 if recorded.is_none() || now.is_none() || recorded != now {
-                    let why = "the model, a skill or a guideline changed since the record it was earned on".to_string();
+                    let why = "what produces the drafts (the model, a skill, a guideline or the definitions it reads) changed since the record it was earned on".to_string();
+                    self.stop_for(&d.automation_id, &d.action, &d.id, &why).await;
                     self.revert_autopilot(&d.automation_id, &d.action, "changed", &d.id, &why).await;
-                    return Gate::Waits(format!("Waiting for you: autopilot was switched back, since {why}."));
+                    return Gate::Waits("Waiting for you: autopilot was switched back, since what produces the drafts changed.".into());
                 }
             }
             Err(_) => return Gate::Waits("Waiting for you: Hangar could not check the autopilot's record.".into()),
@@ -508,15 +588,90 @@ impl Engine {
         Gate::Earned(spec.undo_secs)
     }
 
+    /// Why a draft waiting out its undo window must not go now, if it must not:
+    /// the automation was held, or the gate no longer lets it through (the
+    /// autopilot was stopped, switched off or narrowed, the print changed).
+    pub(crate) async fn autopilot_recheck(&self, d: &Draft) -> Option<String> {
+        if self.automation_held(&d.automation_id).await {
+            return Some(crate::hold::HELD_OUTCOME.to_string());
+        }
+        let reg = self.registry();
+        let on = reg
+            .automations
+            .get(&d.automation_id)
+            .is_some_and(|a| a.spec.autopilot.contains_key(&d.action) && a.spec.permissions.policy_for(&d.action) == Policy::Auto);
+        if !on {
+            return Some("Waiting for you: its autopilot is not on any more.".into());
+        }
+        match self.autopilot_gate(&reg, d).await {
+            Gate::Earned(_) => None,
+            Gate::Plain => Some("Waiting for you: its autopilot is not on any more.".into()),
+            Gate::Waits(why) => Some(why),
+        }
+    }
+
+    /// Record, durably, that the owner's doubt stopped this autopilot: before
+    /// anything else, so a file that cannot be written cannot keep it sending.
+    pub(crate) async fn stop_for(&self, automation_id: &str, action: &str, draft_id: &str, why: &str) -> bool {
+        match self.inner.store.stop_autopilot(automation_id, action, why, draft_id).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!("could not record that {automation_id}'s autopilot for {action} stopped: {e}");
+                false
+            }
+        }
+    }
+
+    /// The owner is undoing or rejecting `d`, a draft of an autopilot: stop it
+    /// first (the durable marker), and pull every sibling still waiting out its
+    /// undo window back to the Inbox. An error means nothing was stopped, and
+    /// the decision must not go on.
+    pub(crate) async fn autopilot_stop(&self, d: &Draft, how: &'static str) -> Result<()> {
+        let reg = self.registry();
+        if d.policy != Policy::Auto || !reg.automations.get(&d.automation_id).is_some_and(|a| a.spec.autopilot.contains_key(&d.action)) {
+            return Ok(());
+        }
+        let why = if how == "undone" { "you undid an automatic send" } else { "you rejected an automatic draft" };
+        self.inner.store.stop_autopilot(&d.automation_id, &d.action, why, &d.id).await?;
+        self.pull_back_siblings(&d.automation_id, &d.action, &d.id, why).await;
+        Ok(())
+    }
+
+    /// Drafts of this action still in their undo window go back to the Inbox.
+    async fn pull_back_siblings(&self, automation_id: &str, action: &str, except: &str, why: &str) {
+        let waiting = self
+            .inner
+            .store
+            .list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Sending], uncapped: true, ..Default::default() })
+            .await
+            .unwrap_or_default();
+        for mut d in waiting
+            .into_iter()
+            .filter(|d| d.automation_id == automation_id && d.action == action && d.policy == Policy::Auto && d.id != except)
+        {
+            if self.inner.store.transition_draft(&d.id, DraftStatus::Sending, DraftStatus::Pending).await.unwrap_or(false) {
+                d.status = DraftStatus::Pending;
+                d.send_at = None;
+                d.decided_at = None;
+                d.outcome = Some(format!("Waiting for you: autopilot was stopped ({why})."));
+                let _ = self.inner.store.update_draft(d.clone(), DraftStatus::Pending).await;
+                self.audit("hangar", "draft.waiting", format!("draft:{}", d.id), json!({ "why": d.outcome })).await;
+                self.inner.bus.publish("draft", Some(&d.id));
+            }
+        }
+    }
+
     /// Switch an autopilot back to `approve`: one atomic edit of the
-    /// automation's file (the policy and the entry, nothing else), the
-    /// suggestion marked undone with why, an audit entry, a friction event and
-    /// a notification. `how`: `rejected`, `undone` or `changed`. Idempotent:
-    /// a second call finds nothing to switch.
+    /// automation's file (the policy and, when it can be removed, the entry),
+    /// the suggestion marked undone with why, an audit entry, a friction event
+    /// and a notification, and then the durable stop is lifted. `how`: `rejected`,
+    /// `undone`, `changed` or `stopped`. Idempotent. When the file cannot be
+    /// written the stop stays in force, so nothing goes on its own meanwhile.
     pub(crate) async fn revert_autopilot(&self, automation_id: &str, action: &str, how: &'static str, draft_id: &str, why: &str) {
         let reg = self.registry();
         let on = reg.automations.get(automation_id).is_some_and(|a| a.spec.autopilot.contains_key(action));
         if !on {
+            let _ = self.inner.store.clear_autopilot_stop(automation_id, action).await;
             return;
         }
         let path = match self.automation_file_of(automation_id) {
@@ -525,11 +680,14 @@ impl Engine {
         };
         let rel = self.layout().relative(&path);
         let act = action.to_string();
-        let edited = self.edit_definition(&path, |t| rewrite(&act, t, "", "approve", &rel), "switching the autopilot back").await;
+        let edited = self.edit_definition(&path, |t| switch_off(&act, t, &rel), "switching the autopilot back").await;
         match edited {
             Ok(_) => {}
             // Already switched, by another decision or by hand.
-            Err(EngineError::Conflict(_)) => return,
+            Err(EngineError::Conflict(_)) => {
+                let _ = self.inner.store.clear_autopilot_stop(automation_id, action).await;
+                return;
+            }
             Err(e) => {
                 tracing::error!("could not switch {automation_id}'s autopilot for {action} back: {e}");
                 self.audit(
@@ -542,11 +700,12 @@ impl Engine {
                 self.alert(
                     Alert::new(AlertKind::System).of(automation_id).at(format!("automations/{automation_id}")),
                     "An autopilot could not be switched back",
-                    &format!("{why}. Hangar could not write {rel}: {e}. Set the action to `approve` there by hand."),
+                    &format!("{why}. Nothing goes on its own meanwhile, but Hangar could not write {rel}: {e}. Set the action to `approve` there by hand."),
                 );
                 return;
             }
         }
+        let _ = self.inner.store.clear_autopilot_stop(automation_id, action).await;
         let note = format!("{}{why}.", core::REVERTED);
         let mut subject = format!("automation:{automation_id}");
         if let Ok(Some(s)) = self.applied_autopilot(automation_id, action).await {
@@ -583,8 +742,7 @@ impl Engine {
         self.inner.bus.publish("draft", Some(draft_id));
     }
 
-    /// Switch back when the owner undid or rejected a draft the autopilot sent
-    /// (or would have): `how` is `undone` or `rejected`.
+    /// After the owner's undo or rejection has been decided: switch the file back.
     pub(crate) async fn autopilot_doubt(&self, d: &Draft, how: &'static str) {
         if d.policy != Policy::Auto {
             return;
@@ -593,12 +751,24 @@ impl Engine {
         self.revert_autopilot(&d.automation_id, &d.action, how, &d.id, what).await;
     }
 
+    /// Try again every switch-back that could not be written (at startup and
+    /// from `check_suggestions`).
+    pub async fn retry_autopilot_stops(&self) {
+        for (automation, action) in self.inner.store.autopilot_stops().await.unwrap_or_default() {
+            if let Ok(Some((_, why, draft))) = self.inner.store.autopilot_stop(&automation, &action).await {
+                self.revert_autopilot(&automation, &action, "stopped", &draft, &why).await;
+            }
+        }
+    }
+
     /// A draft of an autopilot starts its undo window instead of going at once.
     pub(crate) async fn begin_auto_window(&self, d: Draft, secs: u64) {
         let at = d.send_at.unwrap_or_else(|| Utc::now() + Duration::seconds(secs as i64));
         let mut d = d;
         d.send_at = Some(at);
         d.status = DraftStatus::Sending;
+        // What the Inbox reads to tell an automatic send from one the owner approved.
+        d.outcome = Some(AUTO_NOTE.into());
         if !self.inner.store.update_draft(d.clone(), DraftStatus::Sending).await.unwrap_or(false) {
             return;
         }
@@ -613,7 +783,7 @@ impl Engine {
             Alert::new(AlertKind::Delivery).of(&d.automation_id).at(format!("inbox/{}", d.id)),
             &format!(
                 "Autopilot sends in {}: {}",
-                AutopilotSpec { undo_secs: secs, contract: Default::default() }.window_words(),
+                AutopilotSpec { undo_secs: secs, contract: Default::default(), replies: false }.window_words(),
                 d.subject.as_deref().unwrap_or(&d.action)
             ),
             "Open it in the Inbox to undo it before it goes.",
@@ -641,14 +811,16 @@ impl Engine {
                     continue;
                 }
                 let facet = format!("{}{action}", core::FACET);
-                let since = applied.iter().filter(|s| s.automation_id == *id && s.facet == facet).filter_map(|s| s.decided_at).max();
+                let mine = applied.iter().filter(|s| s.automation_id == *id && s.facet == facet).max_by_key(|s| s.decided_at);
+                let since = mine.and_then(|s| s.decided_at);
                 out.push(OnNote {
                     automation: id.clone(),
                     action: action.clone(),
                     since,
                     undo_secs: spec.undo_secs,
                     window: spec.window_words(),
-                    rules: spec.contract.describe(),
+                    rules: spec.describe(),
+                    suggestion_id: mine.map(|s| s.id.clone()),
                 });
             }
         }
@@ -705,7 +877,7 @@ mod tests {
     const FILE: &str = "name: D\npermissions: { default: approve }\n";
 
     fn spec() -> AutopilotSpec {
-        AutopilotSpec { undo_secs: 600, contract: Default::default() }
+        AutopilotSpec { undo_secs: 600, contract: Default::default(), replies: false }
     }
 
     #[test]

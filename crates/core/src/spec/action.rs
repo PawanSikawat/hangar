@@ -56,8 +56,9 @@ pub struct ActionSpec {
     /// is decided in the Inbox, whatever the owner enabled there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub never_remote: bool,
-    /// Never offered as an autopilot (#44): drafts of this action always wait
-    /// for the owner, whatever the record of approvals says.
+    /// Never offered as an autopilot (#44), and a draft of it never goes out on
+    /// an `autopilot:` entry. A plain `auto` policy the owner wrote by hand is
+    /// the owner's own decision and is not touched.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub never_auto: bool,
     /// What Hangar may suggest for it (#14 slice 13).

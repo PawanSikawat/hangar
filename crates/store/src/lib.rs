@@ -10,6 +10,7 @@ mod alerts;
 mod analyse;
 mod answers;
 mod audit;
+mod autopilot;
 mod cases;
 mod codec;
 mod derived;

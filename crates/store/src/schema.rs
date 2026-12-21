@@ -518,6 +518,18 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX remote_tokens_by_offer ON remote_tokens (offer_id);
     "#,
+    // 36: an autopilot stopped by the owner's doubt (#44): the durable fact that
+    // outlives a switch-back that could not be written to the file.
+    r#"
+    CREATE TABLE autopilot_stops (
+        automation_id TEXT NOT NULL,
+        action        TEXT NOT NULL,
+        at            TEXT NOT NULL,
+        why           TEXT NOT NULL,
+        draft_id      TEXT NOT NULL,
+        PRIMARY KEY (automation_id, action)
+    );
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

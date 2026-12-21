@@ -2069,7 +2069,7 @@ await step("inbox-autopilot", async () => {
 await step("inbox-autopilot-confirm", async () => {
   await b.click("[data-change]");
   await b.until("document.querySelector('.dialog')?.textContent.includes('autopilot:')");
-  await expect(() => b.eval("document.querySelector('.dialog .diff')?.textContent.includes('digest-note: auto') && document.querySelector('.dialog').textContent.includes('only after 10 minutes')"), "both parts of the change and the window");
+  await expect(() => b.eval("document.querySelector('.dialog .diff')?.textContent.includes('digest-note: auto') && document.querySelector('.dialog').textContent.includes('only after 10 minutes') && document.querySelector('.dialog').textContent.includes('changes two parts of')"), "both parts of the change and the window");
   await shoot("inbox-autopilot-confirm");
 });
 await step("inbox-autopilot-applied", async () => {

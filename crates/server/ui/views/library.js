@@ -395,7 +395,9 @@ export async function renderActions(host) {
     // #44: "auto since <date>" for each automation whose autopilot is on.
     api("/autopilots").then((all) => all.forEach((n) => {
       const el = detail.querySelector(`.auto-since[data-action="${CSS.escape(n.action)}"]`);
-      if (el) el.append(`${n.automation}: auto since ${n.since ? new Date(n.since).toLocaleDateString(undefined, { day: "numeric", month: "short" }) : "you wrote it"} · undo window ${n.window}. `);
+      if (!el) return;
+      el.append(`${n.automation}: auto since ${n.since ? new Date(n.since).toLocaleDateString(undefined, { day: "numeric", month: "short" }) : "you wrote it"} · undo window ${n.window}. `);
+      if (n.suggestion_id) { const link = document.createElement("a"); link.href = `#/inbox/${n.suggestion_id}`; link.textContent = "Undo… "; el.append(link); }
     })).catch(() => {});
     showHistory(detail.querySelector("#actions-history"), "/actions/history", { named: true, aside: "changes made through Hangar to actions.yaml" });
     // #14 slice 10: tighter contracts, suggested from your own decisions.

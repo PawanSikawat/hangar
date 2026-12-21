@@ -589,7 +589,7 @@ list-reply:
   destination: [channel_id]            # only when it goes to no address (a Slack channel, an issue): see Destinations
   undo_secs: 60                        # default 60, at most 3600; 0 sends at once
   never_remote: true                   # optional: never offered in Telegram or Slack; decided in the Inbox only (#43)
-  never_auto: true                     # optional: never offered as an autopilot; its drafts always wait for you (#44)
+  never_auto: true                     # optional: never offered as an autopilot, and an autopilot entry for it never sends (#44)
   contract:                            # optional, on any kind: limits Hangar checks on every draft
     to: [dev@example.org]              # recipients: an address, or *@domain
     links: [github.com, "*.example.org"]   # hosts links may point to; [] = no links
@@ -1047,14 +1047,14 @@ When you have approved one action's drafts from one automation, with no edit, en
 
 **When it is offered.** All of these hold, for one action of one automation whose policy is `approve`:
 
-- the last 10 drafts of it (`analyse: { autopilot_after: 5–100 }`) were approved by you with no edit and sent, over at least 7 days;
+- the last 10 drafts of it (`analyse: { autopilot_after: 5–100 }`), in the order you decided them, were approved by you with no edit and really sent (a draft only saved in an outbox does not count), over at least 7 days. An approval made from Telegram or Slack counts like one made in the Inbox: you saw the full text there and it is bound to it;
 - none came from a run that tripped, a held automation or a case flagged for possible injection, and none was undone in its window or had its sent text changed by the outbox;
 - the action is not `destructive` (it sends with no tool its connector lists under `destructive`), not `never_auto: true` and not `never_remote: true`, and its connector is in `connectors.yaml`;
-- the model, the linked skills and guidelines and `learned.md` are what they were for every one of those drafts. A change to any of them starts the count again.
+- everything that shapes a draft is what it was for every one of those drafts: Hangar's version, the AI tool, model and effort, the automation's own file (but for `permissions`, `autopilot`, `analyse`, `limits` and `shadow`), its linked skills and guidelines, `learned.md`, the knowledge it reads, `hangar.yaml`, `connectors.yaml`, `actions.yaml` and the profile values it uses. A change to any of them starts the count again.
 
 Only your own decisions count. Evals, shadow runs, re-runs and drafts that went out on their own never do. An edit, a rejection or an undo ends the record, whatever came before.
 
-**What is offered.** One Inbox suggestion, "Let `team-note` drafts from `pr-digest` send on their own?", with the record (how many, over how many days, the last date, the newest drafts), a contract made of exactly what those drafts used, and an undo window of 10 minutes. The contract holds the recipients, the targets and the hosts they linked (no links when none did), and a length cap at the longest body, rounded up to 50 characters: nothing wider. **Change…** shows the diff, and writes only two things in `automation.yaml`, in one atomic edit that is undone if the file would no longer load:
+**What is offered.** One Inbox suggestion, "Let `team-note` drafts from `pr-digest` send on their own?", with the record (how many, over how many days, the last date, the newest drafts), a contract made of exactly what those drafts used, and an undo window of 10 minutes. The contract holds the recipients, the targets and the hosts they linked (no links when none did), and a length cap at the longest body, rounded up to 50 characters: nothing wider. Where the drafts named no recipient or no target, the autopilot allows none (a draft that names one waits for you), and a draft that replies in a thread or to a message goes on its own only when the record's did (`replies: true`). A wildcard in any host, recipient or target means no offer. **Change…** shows the diff, and writes only two things in `automation.yaml`, in one atomic edit that is undone if the file would no longer load:
 
 ```yaml
 permissions: { default: approve, team-note: auto }     # the policy
@@ -1073,7 +1073,8 @@ Nothing else changes. The action's own `contract:` in `actions.yaml` still appli
 
 - A draft that passes the autopilot's contract waits out its undo window (the draft shows "sends in…", and a notification says so), then goes as the automation's own send, audited as such. **Undo** works until it goes.
 - A draft outside the contract waits for you in the Inbox, with why, as any draft does. It does not switch anything back.
-- The **first rejection or undo** of an automatic draft switches the action back to `approve` (one atomic edit of the same two things, audited as `autopilot.reverted`) and leaves a note in the Inbox saying why. It is offered again only after 10 more drafts you approve unchanged.
+- The **first rejection or undo** of an automatic draft first records, in Hangar's database, that the autopilot is stopped (before the decision itself: if that cannot be recorded the undo or rejection does not go on), and pulls every other draft of it still waiting out its window back to the Inbox. Then it switches the action back to `approve` (one atomic edit of the policy and the entry, audited as `autopilot.reverted`; an entry written in a form Hangar does not edit is left and the policy alone is set to `approve`) and leaves a note in the Inbox saying why. If the file cannot be written, the stop still holds: nothing goes on its own, and Hangar retries the edit. It is offered again only after 10 more drafts you approve unchanged.
+- **Each window's timer asks again** when it ends: a draft goes only if the autopilot is still on, not stopped, the automation not held, the draft still inside the contract and what shapes it unchanged.
 - If the model, a linked skill or guideline or `learned.md` changes after you accepted, the next draft waits and the policy is switched back, since the record no longer describes what will send.
 - A hold, an unchecked reply or a draft refused by a contract behave as for any `auto` draft: nothing goes.
 

@@ -697,7 +697,7 @@ export async function renderInbox(host, params) {
       : chat && d.status === "rejected" ? alert(`Rejected from ${chat}.`, `You pressed Reject in ${chat}; the message there says so.`, "ok")
       : chat && ["sent", "approved", "drafted"].includes(d.status) ? alert(`Approved from ${chat}.`, `You pressed Approve in ${chat}${d.status === "approved" ? "; it is being sent now" : ""}. The Decision card below says what came of it.`, "ok") : "";
     const inboxOnly = pending && d.remote?.inbox_only ? alert(`Inbox only: ${d.remote.inbox_only}`, "Telegram and Slack never offer this draft; decide it here. The decision is recorded as made in the Inbox.", "info") : "";
-    const status = chatNote ? chatNote : d.status === "sending" && d.policy === "auto"
+    const status = chatNote ? chatNote : d.status === "sending" && d.outcome === "Autopilot: it sends once its undo window is over."
       ? alert(html`Autopilot: sends in <span id="send-left">${left()}</span> s.`, html`It goes on its own because ${d.action_name || d.action} is on autopilot for ${d.automation_id} and this draft is inside what it may send. <b>Undo</b> puts it back here unchanged and switches autopilot off for this action; so does rejecting it. Send now skips the wait.`, "info")
       : pending && /^Waiting for you: (outside what autopilot|autopilot was switched back)/.test(d.outcome || "") ? alert(String(d.outcome).replace(/^Waiting for you: /, "Waiting for you: ").replace(/^./, (c) => c.toUpperCase()), "Autopilot sends only what its contract allows, and only while the model, skills and guidelines are what the record was made under. Decide this one as you would any draft; it changes nothing about autopilot.", "warn")
       : d.status === "sending"

@@ -248,8 +248,6 @@ impl Engine {
             refs.push(hangar_core::model::KnowledgeRef { id: k.id.clone(), version, generation: self.knowledge_generation(&k.id) });
         }
         run.context.knowledge = refs;
-        // What produces its drafts, for an autopilot's record (#44).
-        run.context.print = self.autopilot_print(&run.automation_id).await.ok();
         let _ = self.save_run(run).await;
     }
 
@@ -513,6 +511,8 @@ impl Engine {
         let config_before = self.config_before(&run).await;
         let links_before = self.links_before(&run, self.inner.layout.live_dir_in(slot.index(), &run.id)).await;
         let invoked = self.invoke(&run, cancel, slot.index()).await;
+        // What produced its drafts, for an autopilot's record (#44): taken once the tool is done, so it never delays the run's start.
+        run.context.print = self.autopilot_print(&run.automation_id).await.ok();
         // Signs of injection are read from what the run did, however it ended (#2),
         // and AI-tool config that appeared where it may write (#37).
         let mut signals = self.transcript_tripwires(&run);

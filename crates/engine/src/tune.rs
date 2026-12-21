@@ -743,6 +743,10 @@ impl Engine {
             json!({ "automation": s.automation_id, "facet": s.facet, "file": rel, "from": s.from, "to": s.to, "evidence": s.evidence }),
         )
         .await;
+        if let Some(action) = crate::autopilot::action_of(&s) {
+            // Accepted: no old stop stays in force.
+            let _ = self.inner.store.clear_autopilot_stop(&s.automation_id, action).await;
+        }
         self.friction_suggestion(hangar_core::friction::Kind::SuggestionAccepted, &s.facet);
         self.inner.bus.publish("suggestion", Some(id));
         Ok(preview(self.inner.store.get_suggestion(id).await?))

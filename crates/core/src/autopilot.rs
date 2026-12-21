@@ -61,6 +61,10 @@ pub struct AutopilotSpec {
     pub undo_secs: u64,
     #[serde(default)]
     pub contract: ContractSpec,
+    /// Whether a draft may reply in a thread or to a message the run named
+    /// (its `delivery` pins one). Off unless every kind of draft in the record did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replies: bool,
 }
 
 impl AutopilotSpec {
@@ -78,8 +82,35 @@ impl AutopilotSpec {
     }
 
     /// What `d` breaks of the autopilot's contract: it then waits for the owner.
-    pub fn outside(&self, d: &DraftText<'_>) -> Vec<String> {
-        self.contract.violations(d)
+    /// A contract's empty `to` or `targets` would mean "anyone"; here an empty
+    /// list means none was ever used, so a draft that names one waits. `pinned`:
+    /// the draft replies in a thread or to a message the run named.
+    pub fn outside(&self, d: &DraftText<'_>, pinned: bool) -> Vec<String> {
+        let mut out = self.contract.violations(d);
+        if self.contract.to.is_empty() && !d.recipients.is_empty() {
+            out.push("recipients (the approved drafts named none)".into());
+        }
+        if self.contract.targets.is_empty() && d.target.is_some_and(|t| !t.trim().is_empty()) {
+            out.push("target (the approved drafts named none)".into());
+        }
+        if pinned && !self.replies {
+            out.push("replying in a thread or to a message (the approved drafts did not)".into());
+        }
+        out
+    }
+
+    /// The autopilot in words, one rule each: the contract's, and what it
+    /// leaves out, so the owner reads the whole of it.
+    pub fn describe(&self) -> Vec<String> {
+        let mut v = self.contract.describe();
+        if self.contract.to.is_empty() {
+            v.push("no recipients".into());
+        }
+        if self.contract.targets.is_empty() {
+            v.push("no target".into());
+        }
+        v.push(if self.replies { "may reply in a thread".into() } else { "no replies in a thread".into() });
+        v
     }
 
     /// The entry as one line of JSON: a suggestion's `to`.
@@ -125,6 +156,8 @@ pub struct Row {
     pub subject: Option<String>,
     pub body: String,
     pub recipients: Vec<String>,
+    /// It replied in a thread or to a message the run named.
+    pub pinned: bool,
 }
 
 impl Row {
@@ -198,12 +231,12 @@ pub fn offer(s: &Streak, after: usize) -> Result<Offer, String> {
     if days < MIN_DAYS {
         return Err(format!("the record spans {days} days, {MIN_DAYS} needed"));
     }
-    let spec = AutopilotSpec { undo_secs: DEFAULT_UNDO_SECS, contract: contract_from(&s.rows)? };
+    let spec = AutopilotSpec { undo_secs: DEFAULT_UNDO_SECS, contract: contract_from(&s.rows)?, replies: s.rows.iter().any(|r| r.pinned) };
     if let Some(p) = spec.validate().into_iter().next() {
         return Err(p);
     }
     // The real check, on every draft of the record: it must let all of them through.
-    if let Some(r) = s.rows.iter().find(|r| !spec.outside(&r.text()).is_empty()) {
+    if let Some(r) = s.rows.iter().find(|r| !spec.outside(&r.text(), r.pinned).is_empty()) {
         return Err(format!("its own contract would not let draft {} through", r.draft_id));
     }
     Ok(Offer {
@@ -223,8 +256,8 @@ pub fn contract_from(rows: &[Row]) -> Result<ContractSpec, String> {
     let to: BTreeSet<String> = rows.iter().flat_map(|r| r.recipients.iter().map(|a| a.trim().to_string())).collect();
     let targets: BTreeSet<String> =
         rows.iter().filter_map(|r| r.target.as_deref().map(|t| t.trim().to_string())).filter(|t| !t.is_empty()).collect();
-    if targets.iter().any(|t| t.contains('*')) {
-        return Err("a target holds `*`, which a contract would read as a wildcard".into());
+    if targets.iter().chain(&to).any(|t| t.contains('*')) {
+        return Err("a target or recipient holds `*`, which a contract would read as a wildcard".into());
     }
     let mut hosts = BTreeSet::new();
     for r in rows {
@@ -232,6 +265,9 @@ pub fn contract_from(rows: &[Row]) -> Result<ContractSpec, String> {
             for l in links(text) {
                 if !matches!(l.scheme.as_str(), "http" | "https" | "") || l.host.is_empty() {
                     return Err("a draft linked something other than a web page".into());
+                }
+                if l.host.contains('*') {
+                    return Err("a link host holds `*`, which a contract would read as a wildcard".into());
                 }
                 hosts.insert(l.host.to_ascii_lowercase());
             }
@@ -276,6 +312,9 @@ fn list(items: &[String]) -> String {
 /// The entry's lines, indented as a child of `autopilot:`.
 fn entry_lines(action: &str, spec: &AutopilotSpec) -> Vec<String> {
     let mut v = vec![format!("  {action}:"), format!("    undo_secs: {}", spec.undo_secs)];
+    if spec.replies {
+        v.push("    replies: true".into());
+    }
     let c = &spec.contract;
     let mut rules = Vec::new();
     if !c.to.is_empty() {
@@ -385,6 +424,7 @@ mod tests {
             subject: None,
             body: body.into(),
             recipients: to.iter().map(|s| s.to_string()).collect(),
+            pinned: false,
         }
     }
 
@@ -454,6 +494,7 @@ mod tests {
         AutopilotSpec {
             undo_secs: 600,
             contract: ContractSpec { to: vec!["team@example.org".into()], links: Some(vec![]), max_chars: Some(100), ..Default::default() },
+            replies: false,
         }
     }
 
@@ -505,7 +546,7 @@ mod tests {
         assert_eq!(AutopilotSpec::from_json(&spec().to_json()), Some(spec()));
         assert_eq!(AutopilotSpec::from_json("nope"), None);
         let d = DraftText { automation: "x", target: None, subject: None, body: &"y".repeat(200), recipients: &[] };
-        assert_eq!(spec().outside(&d).len(), 1);
+        assert_eq!(spec().outside(&d, false).len(), 1);
     }
 
     #[test]
@@ -523,6 +564,7 @@ mod tests {
                 must_not_contain: vec!["no".into()],
                 ..Default::default()
             },
+            replies: false,
         };
         let text = add_entry("name: D\n", "note", &full).expect("added");
         assert_eq!(entry_in(&text, "note"), Some(full));
@@ -546,8 +588,55 @@ mod tests {
             })
             .collect();
         assert!(offer(&Streak { rows, ended_by: None }, 10).is_ok());
-        let mut bad = AutopilotSpec { undo_secs: 600, contract: ContractSpec::default() };
+        let mut bad = AutopilotSpec { undo_secs: 600, contract: ContractSpec::default(), replies: false };
         bad.contract.max_chars = Some(0);
         assert!(!bad.validate().is_empty());
+    }
+
+    fn dt<'a>(recipients: &'a [String], target: Option<&'a str>) -> DraftText<'a> {
+        DraftText { automation: "a", target, subject: None, body: "hi", recipients }
+    }
+
+    #[test]
+    fn nothing_the_record_never_used_goes_on_its_own() {
+        // Empty `to` and `targets` in a contract mean anyone; in an autopilot they mean none.
+        let spec = AutopilotSpec { undo_secs: 60, contract: ContractSpec { links: Some(vec![]), ..Default::default() }, replies: false };
+        let to = vec!["x@example.org".to_string()];
+        assert!(spec.outside(&dt(&[], None), false).is_empty());
+        assert!(spec.outside(&dt(&to, None), false).iter().any(|r| r.contains("recipients")));
+        assert!(spec.outside(&dt(&[], Some("example/lumen#1")), false).iter().any(|r| r.contains("target")));
+        assert!(spec.outside(&dt(&[], None), true).iter().any(|r| r.contains("replying in a thread")));
+        assert!(AutopilotSpec { replies: true, ..spec.clone() }.outside(&dt(&[], None), true).is_empty());
+        let words = spec.describe();
+        assert!(
+            words.contains(&"no recipients".to_string())
+                && words.contains(&"no target".to_string())
+                && words.contains(&"no replies in a thread".to_string()),
+            "{words:?}"
+        );
+        // A record of replies earns `replies: true`, and the file says so.
+        let mut r = row(1, "x", &[]);
+        r.target = None;
+        r.pinned = true;
+        let rows = (0..10)
+            .map(|i| {
+                let mut r = r.clone();
+                r.created_at = at((9 - i) * 2);
+                r.decided_at = at((9 - i) * 2);
+                r
+            })
+            .collect();
+        let o = offer(&Streak { rows, ended_by: None }, 10).expect("offered");
+        assert!(o.spec.replies);
+        assert!(add_entry("name: D\n", "note", &o.spec).expect("added").contains("replies: true"));
+    }
+
+    #[test]
+    fn a_wildcard_in_a_host_a_recipient_or_a_target_is_never_offered() {
+        let mut r = row(1, "see https://*.evil.example/x", &[]);
+        assert!(contract_from(&[r.clone()]).is_err(), "a wildcard host");
+        r.body = "x".into();
+        r.recipients = vec!["*@example.org".into()];
+        assert!(contract_from(&[r]).is_err(), "a wildcard recipient");
     }
 }

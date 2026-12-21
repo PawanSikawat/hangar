@@ -15,7 +15,7 @@ import { showHistory } from "../history.js";
 import { showScope } from "../scope.js";
 import { showLimits } from "../limits.js";
 import { showWhy } from "../why.js";
-import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isGrant, isLimit } from "../suggest.js";
+import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isGrant, isLimit, isAutopilot } from "../suggest.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, setQuery } from "../page.js";
 import { put } from "../api.js";
 import { onChange } from "../live.js";
@@ -659,7 +659,9 @@ export async function renderAutomations(host, params) {
     // #44: "auto since <date>" on an action whose autopilot is on.
     api("/autopilots").then((all) => all.filter((n) => n.automation === a.id).forEach((n) => {
       const el = detail.querySelector(`.auto-since[data-action="${CSS.escape(n.action)}"]`);
-      if (el) el.textContent = `auto since ${n.since ? new Date(n.since).toLocaleDateString(undefined, { day: "numeric", month: "short" }) : "you wrote it"} · undo window ${n.window} · ${n.rules.join(" · ")}`;
+      if (!el) return;
+      el.textContent = `auto since ${n.since ? new Date(n.since).toLocaleDateString(undefined, { day: "numeric", month: "short" }) : "you wrote it"} · undo window ${n.window} · ${n.rules.join(" · ")} `;
+      if (n.suggestion_id) { const link = document.createElement("a"); link.href = `#/inbox/${n.suggestion_id}`; link.textContent = "Undo…"; el.append(link); }
     })).catch(() => {});
     showScope(detail.querySelector("#scope-slot"), a, () => showDetail());
     showLimits(detail.querySelector("#limits-slot"), a, () => showDetail());
@@ -676,7 +678,7 @@ export async function renderAutomations(host, params) {
         const offers = await loadOffers(`automation:${a.id}`);
         const grants = l.suggestions.filter(isGrant);
         // Soft limits (#25) are on the Limits card.
-        const settings = { ...l, suggestions: l.suggestions.filter((x) => !isGrant(x) && !isLimit(x)) };
+        const settings = { ...l, suggestions: l.suggestions.filter((x) => !isGrant(x) && !isLimit(x) && !isAutopilot(x)) };
         const inCard = !scheduled || decided;
         learnSlot.innerHTML = v(html`${offers.length && !inCard ? html`<div id="skip-offers">${offersBlock(offers)}</div>` : ""}${inCard ? learningCard(l, offers) : ""}${m ? modelCard(m) : ""}${scheduled || settings.suggestions.length ? settingsCard(settings) : ""}${l.skip?.length ? skipCard(a, l.skip) : ""}${hints.length ? stepsCard(hints) : ""}${grants.length || notes.length ? grantsCard(grants, notes) : ""}${gv?.lookup ? gapsCard(gv) : ""}`);
         wireOffers(learnSlot, offers, () => showDetail());

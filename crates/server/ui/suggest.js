@@ -31,7 +31,7 @@ export async function changeSetting(x) {
     dry = await post(`/suggestions/${x.id}/apply`, { dry_run: true });
   } catch (e) { toast(`Not changed: ${e.message}`, "bad"); return false; }
   const after = isAutopilot(x)
-    ? html`<div class="muted">${x.autopilot.action_name} drafts from ${x.name} then go on their own, but only inside what the contract above allows, and only after ${x.autopilot.window} in which Undo works. The first draft you reject or undo switches it back to approval. Undo it from the automation's Actions.</div>`
+    ? html`<div class="muted">${x.autopilot.action_name} drafts from ${x.name} then go on their own, but only inside what the contract above allows, and only after ${x.autopilot.window} in which Undo works. The first draft you reject or undo switches it back to approval. Undo it from this suggestion's page in the Inbox (also linked from “auto since” on the action).</div>`
     : isLimit(x)
     ? html`<div class="muted">Its runs only warn past ${x.to_words} instead of ${x.from_words}: they still stop at the hard limit, which this does not change. Undo it from the automation's Limits card.</div>`
     : isGrant(x)
@@ -44,7 +44,7 @@ export async function changeSetting(x) {
       ? html`<div class="muted">Its runs will use ${x.to} instead of ${x.from}; effort and its cap stay. Its evals found no difference, but they only cover what they check. Undo it from the automation's Learning card.</div>`
       : html`<div class="muted">About ${x.per_day[1]} runs a day instead of ${x.per_day[0]}. Undo it from the automation's Learning card.</div>`;
   const title = isAutopilot(x) ? `Let ${x.autopilot.action_name} drafts from ${x.name} send on their own?` : isLimit(x) ? `Raise ${x.name}'s soft ${limitWord(x)} limit to ${x.to_words}?` : isGrant(x) ? `Lower ${x.to_words.split(":")[0]} for ${x.name}?` : isContract(x) ? `Tighten ${x.name}?` : isReminder(x) ? `Remind about ${x.name} cases ${x.to_words}?` : isModel(x) ? `Use ${x.to} for ${x.name}?` : `Run ${x.name} ${x.to_words}?`;
-  const d = await dialog(title, html`<div>Hangar changes one line in <span class="mono">${dry.file}</span>:</div>${diff(lines(dry.diff))}${after}`,
+  const d = await dialog(title, html`<div>${isAutopilot(x) ? html`Hangar changes two parts of <span class="mono">${dry.file}</span>: the policy and the autopilot entry. Nothing else in the file changes:` : html`Hangar changes one line in <span class="mono">${dry.file}</span>:`}</div>${diff(lines(dry.diff))}${after}`,
     html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Change", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "clock", wide: true });
   if (d?.act !== "yes") return false;
   try {

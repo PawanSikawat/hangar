@@ -405,10 +405,12 @@ impl Engine {
                     Some(a) => (a.as_str(), false),
                     None => ("me", true),
                 };
-                // Held while it waited: the owner decides (the draft went back to pending).
-                if auto.is_some() && engine.automation_held(&d.automation_id).await {
-                    engine.wait_for_owner(d, actor, crate::hold::HELD_OUTCOME).await;
-                    return;
+                // Held, stopped or narrowed while it waited: the owner decides (the draft goes back to pending).
+                if auto.is_some() {
+                    if let Some(why) = engine.autopilot_recheck(&d).await {
+                        engine.wait_for_owner(d, actor, why).await;
+                        return;
+                    }
                 }
                 engine
                     .audit(
@@ -524,6 +526,12 @@ impl Engine {
 
     /// Undo a Send during its undo window: the draft is pending again, unchanged.
     pub async fn undo_send(&self, id: &str) -> Result<Draft> {
+        // An automatic send's undo stops its autopilot first, durably: if that
+        // cannot be recorded the undo does not go on.
+        let current = self.inner.store.get_draft(id).await?;
+        if current.status == DraftStatus::Sending {
+            self.autopilot_stop(&current, "undone").await?;
+        }
         if !self.inner.store.transition_draft(id, DraftStatus::Sending, DraftStatus::Pending).await? {
             let d = self.inner.store.get_draft(id).await?;
             return Err(EngineError::Conflict(format!("too late to undo: the draft is {}", d.status)));
@@ -531,6 +539,10 @@ impl Engine {
         let mut d = self.inner.store.get_draft(id).await?;
         d.send_at = None;
         d.decided_at = None;
+        // It is the owner's to decide now, not an automatic send any more.
+        if d.outcome.as_deref() == Some(crate::autopilot::AUTO_NOTE) {
+            d.outcome = None;
+        }
         self.inner.store.update_draft(d.clone(), DraftStatus::Pending).await?;
         self.audit("me", "draft.undone", format!("draft:{id}"), json!({})).await;
         // The chat message that said it was decided says it was undone; it is "decided" nowhere now.
@@ -622,6 +634,10 @@ impl Engine {
         {
             return Err(EngineError::Conflict("the draft changed after it was shown; open it in Hangar".into()));
         }
+        let before = self.inner.store.get_draft(id).await?;
+        if before.status == DraftStatus::Pending {
+            self.autopilot_stop(&before, "rejected").await?;
+        }
         if !self.inner.store.transition_draft(id, DraftStatus::Pending, DraftStatus::Rejected).await? {
             let d = self.inner.store.get_draft(id).await?;
             return Err(EngineError::Conflict(format!("the draft is already {}", d.status)));
@@ -643,21 +659,22 @@ impl Engine {
     /// Carry out an approved draft's action and record what happened.
     /// An automatic send whose message Hangar could not check goes back to
     /// the Inbox, where "not checked" is shown, with an approval alert.
-    pub(crate) async fn wait_for_owner(&self, mut d: Draft, actor: &str, why: &'static str) -> Draft {
+    pub(crate) async fn wait_for_owner(&self, mut d: Draft, actor: &str, why: impl Into<String>) -> Draft {
+        let why: String = why.into();
         if !self.inner.store.transition_draft(&d.id, DraftStatus::Approved, DraftStatus::Pending).await.unwrap_or(false) {
             return d;
         }
         d.status = DraftStatus::Pending;
         d.decided_at = None;
-        d.outcome = Some(why.into());
+        d.outcome = Some(why.clone());
         let _ = self.inner.store.update_draft(d.clone(), DraftStatus::Pending).await;
         self.audit(actor, "draft.waiting", format!("draft:{}", d.id), json!({ "why": why })).await;
         self.undone_remote(&d.id).await;
         self.inner.bus.publish("draft", Some(&d.id));
         self.alert(
             Alert::new(AlertKind::Approval).of(actor).at(format!("inbox/{}", d.id)),
-            "Approval needed: nobody has seen where an automatic reply goes",
-            &format!("{} draft for `{}`", d.subject.as_deref().unwrap_or("A"), d.action),
+            "Approval needed: an automatic send is waiting for you",
+            &format!("{} draft for `{}`: {}", d.subject.as_deref().unwrap_or("A"), d.action, why),
         );
         d
     }
@@ -788,7 +805,7 @@ impl Engine {
         }
         self.inner.bus.publish("draft", Some(&d.id));
         // Another approval unchanged may complete a record (#44).
-        if by_owner && matches!(d.status, DraftStatus::Sent | DraftStatus::Drafted) {
+        if by_owner && d.status == DraftStatus::Sent {
             let _ = self.suggest_autopilot(&d.automation_id, &d.action).await;
         }
         d
