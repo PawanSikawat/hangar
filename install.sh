@@ -93,16 +93,32 @@ else
   sha256sum -c "$asset.sha256" >/dev/null || fail "checksum mismatch; nothing was installed"
 fi
 
+# v0.1.0 was released before the repository moved from pecsorabs/hangar, and was signed under
+# that name. Its three archives are also pinned here, so its check never rests on a name this
+# repository no longer holds.
+moved=0
+if [ -z "${HANGAR_REPO:-}" ] && [ "$tag" = v0.1.0 ]; then moved=1; fi
 if [ "$have_gh" = 1 ]; then
-  # Releases made before the repository moved were signed under its old name.
   signer="$REPO"
-  if [ -z "${HANGAR_REPO:-}" ] && [ "$tag" = v0.1.0 ]; then signer=pecsorabs/hangar; fi
+  if [ "$moved" = 1 ]; then signer=pecsorabs/hangar; fi
   gh attestation verify "$asset" --repo "$signer" --bundle "$bundle" \
     --signer-workflow "$signer/.github/workflows/release.yml" --source-ref "refs/tags/$tag" \
     --deny-self-hosted-runners >/dev/null 2>verify.err \
-    || { cat verify.err >&2; fail "could not verify that $asset was built by $REPO's release workflow for $tag (changed since, or from another release); nothing was installed"; }
-  echo "Provenance verified: $asset was built by $REPO's release workflow for $tag."
-else
+    || { cat verify.err >&2; fail "could not verify that $asset was built by $signer's release workflow for $tag (changed since, or from another release); nothing was installed"; }
+  echo "Provenance verified: $asset was built by $signer's release workflow for $tag."
+fi
+if [ "$moved" = 1 ]; then
+  case "$asset" in
+    hangar-aarch64-apple-darwin.tar.gz) want=3ee643d408210764d83a716eef3d0dfeb1ab35572f61c32396e627fcb01b28fd ;;
+    hangar-x86_64-apple-darwin.tar.gz) want=23b4809145b603e7133c5db24e8c66dfe26ca33c8c0e0c3bfa5d52590d74553e ;;
+    hangar-x86_64-unknown-linux-gnu.tar.gz) want=c4ca3a868be5fade1c9f57626922cf72097b99bfce6ffed7ed939ae832abfb97 ;;
+    *) want="" ;;
+  esac
+  if command -v shasum >/dev/null 2>&1; then have="$(shasum -a 256 "$asset")"; else have="$(sha256sum "$asset")"; fi
+  have="${have%% *}"
+  [ -n "$want" ] && [ "$have" = "$want" ] || fail "$asset is not the published v0.1.0 archive; nothing was installed"
+fi
+if [ "$have_gh" != 1 ]; then
   echo "install.sh: WARNING: HANGAR_ALLOW_UNVERIFIED=1: only the checksum was checked, not where this build came from." >&2
 fi
 

@@ -152,12 +152,22 @@ ok "downloads that release" "logged 'curl https://github.com/PawanSikawat/hangar
 ok "pins its tag" "logged '--source-ref refs/tags/v9.9.9'"
 ok "never asks for the latest" "! logged 'releases/latest'"
 
-run moved 0 gh=1 HANGAR_VERSION=v0.1.0
+# v0.1.0 was signed before the repository moved: its attestation is checked under the old name,
+# and its archive must also be the published one (pinned), which this test's stand-in is not.
+run moved 1 gh=1 HANGAR_VERSION=v0.1.0
 ok "the release made before the repository moved verifies under its old name" \
   "logged 'attestation verify $T --repo pecsorabs/hangar --bundle $T.sigstore.json --signer-workflow pecsorabs/hangar/.github/workflows/release.yml --source-ref refs/tags/v0.1.0'"
 ok "and is still downloaded from the repository's current name" "logged 'releases/download/v0.1.0/$T'"
+ok "an archive that is not the published v0.1.0 is refused" "says 'is not the published v0.1.0 archive'"
+ok "nothing installed" "! installed"
+run moved-unverified 1 HANGAR_VERSION=v0.1.0 HANGAR_ALLOW_UNVERIFIED=1
+ok "the pin holds without gh too" "says 'is not the published v0.1.0 archive' && ! installed"
 run moved-other 0 gh=1 HANGAR_VERSION=v9.9.9
 ok "any later release verifies under the current name" "logged '--repo PawanSikawat/hangar'"
+run moved-spelling 0 gh=1 HANGAR_VERSION=v0.1.00
+ok "only v0.1.0 itself is the old one" "logged '--repo PawanSikawat/hangar' && ! logged 'pecsorabs'"
+run moved-own-repo 0 gh=1 HANGAR_VERSION=v0.1.0 HANGAR_REPO=someone/hangar
+ok "a repository named by HANGAR_REPO is checked under its own name, unpinned" "logged '--repo someone/hangar' && ! logged 'pecsorabs' && installed"
 
 run odd-tag 1 gh=1 'STUB_LATEST=v1;rm'
 ok "nothing installed" "! installed"
