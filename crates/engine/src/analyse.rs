@@ -615,7 +615,7 @@ impl Engine {
         let reason = reason.map(|r| core::cut(&r, MAX_TEXT)).filter(|r| !r.is_empty());
         let mut done = false;
         for from in [ProposalStatus::Pending, ProposalStatus::Snoozed] {
-            if self.inner.store.transition_proposal(id, from, ProposalStatus::Rejected, reason.clone(), None).await? {
+            if self.inner.store.transition_proposal_by(id, from, ProposalStatus::Rejected, reason.clone(), None, true).await? {
                 done = true;
                 break;
             }

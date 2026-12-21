@@ -530,6 +530,10 @@ const MIGRATIONS: &[&str] = &[
         reported      TEXT,
         PRIMARY KEY (automation_id, action)
     );
+    -- Whether a proposal's reason is text the owner typed (a rejection's reason). Every
+    -- other reason is a note Hangar wrote. Older rejections carry the owner's own words.
+    ALTER TABLE proposals ADD COLUMN reason_by_owner INTEGER NOT NULL DEFAULT 0;
+    UPDATE proposals SET reason_by_owner = 1 WHERE status = 'rejected' AND reason IS NOT NULL;
     "#,
 ];
 

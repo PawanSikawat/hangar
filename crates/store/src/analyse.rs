@@ -194,11 +194,26 @@ impl Store {
         reason: Option<String>,
         snooze_until: Option<DateTime<Utc>>,
     ) -> Result<bool> {
+        self.transition_proposal_by(id, from, to, reason, snooze_until, false).await
+    }
+
+    /// [`Self::transition_proposal`] saying who wrote `reason`: `by_owner` only for text the
+    /// owner typed. Whatever the reason, a transition that brings none leaves the old one
+    /// marked as not the owner's, so it is never shown as theirs for a later decision.
+    pub async fn transition_proposal_by(
+        &self,
+        id: &str,
+        from: ProposalStatus,
+        to: ProposalStatus,
+        reason: Option<String>,
+        snooze_until: Option<DateTime<Utc>>,
+        by_owner: bool,
+    ) -> Result<bool> {
         let id = id.to_string();
         self.call(move |c| {
             let n = c.execute(
-                "UPDATE proposals SET status = ?3, reason = coalesce(?4, reason), decided_at = ?5, snooze_until = ?6 WHERE id = ?1 AND status = ?2",
-                params![id, from.as_str(), to.as_str(), reason, Utc::now(), snooze_until],
+                "UPDATE proposals SET status = ?3, reason_by_owner = CASE WHEN ?4 IS NULL THEN 0 ELSE ?7 END, reason = coalesce(?4, reason), decided_at = ?5, snooze_until = ?6 WHERE id = ?1 AND status = ?2",
+                params![id, from.as_str(), to.as_str(), reason, Utc::now(), snooze_until, by_owner],
             )?;
             Ok(n == 1)
         })

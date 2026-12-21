@@ -105,7 +105,8 @@ impl Store {
     }
 
     /// Move a suggestion from `from` to `to`, only if it is still `from`.
-    /// Leaving `pending` stamps `decided_at`; going back to it clears it.
+    /// Leaving `pending` stamps `decided_at`; going back to it clears it. A move that brings no
+    /// reason drops an old one (an apply failure's text must not become a later decision's).
     pub async fn transition_suggestion(
         &self,
         id: &str,
@@ -117,7 +118,7 @@ impl Store {
         self.call(move |c| {
             let decided = (to != SuggestionStatus::Pending).then(Utc::now);
             let n = c.execute(
-                "UPDATE suggestions SET status = ?3, reason = coalesce(?4, reason), decided_at = ?5 WHERE id = ?1 AND status = ?2",
+                "UPDATE suggestions SET status = ?3, reason = CASE WHEN ?4 IS NOT NULL THEN ?4 WHEN ?3 = 'pending' THEN reason ELSE NULL END, decided_at = ?5 WHERE id = ?1 AND status = ?2",
                 params![id, from.as_str(), to.as_str(), reason, decided],
             )?;
             Ok(n == 1)

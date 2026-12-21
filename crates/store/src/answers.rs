@@ -39,7 +39,7 @@ impl Store {
         self.call(move |c| {
             let mut out = Vec::new();
             let mut q = c.prepare(
-                "SELECT element, facet, status, applied_by, reason, created_at, decided_at, accepted_at FROM proposals WHERE COALESCE(accepted_at, decided_at, created_at) >= ?1",
+                "SELECT element, facet, status, applied_by, reason, reason_by_owner, created_at, decided_at, accepted_at FROM proposals WHERE COALESCE(accepted_at, decided_at, created_at) >= ?1",
             )?;
             let rows = q.query_map([since], |r| {
                 let status: ProposalStatus = vocab(r, "status")?;
@@ -54,7 +54,8 @@ impl Store {
                     facet: r.get("facet")?,
                     answer,
                     at,
-                    reason: r.get("reason")?,
+                    // Only text the owner typed is theirs; the rest is a note Hangar wrote.
+                    reason: if r.get::<_, bool>("reason_by_owner")? { r.get("reason")? } else { None },
                     counts: !(by_hangar && status == ProposalStatus::Reverted),
                 })
             })?;
@@ -71,7 +72,8 @@ impl Store {
                     facet: r.get("facet")?,
                     answer: of_suggestion(status),
                     at: decided.unwrap_or(created),
-                    reason: r.get("reason")?,
+                    // The owner types no reason on a suggestion: what it holds is Hangar's own note.
+                    reason: None,
                     counts: true,
                 })
             })?;
