@@ -12,7 +12,7 @@ export * from "./components.js";
 /** Every page file; the gallery and the renderer load them all. */
 export const VIEW_FILES = [
   "overview", "inbox", "items", "runs", "cases", "automations", "skills", "guidelines", "knowledge",
-  "connectors", "actions", "health", "audit", "alerts", "agents", "settings", "shell", "system", "brand",
+  "connectors", "actions", "health", "audit", "alerts", "agents", "settings", "friction", "shell", "system", "brand",
 ];
 
 export const VIEWS = {};

@@ -62,7 +62,7 @@ async function open(url) {
 // ---- the page list, from the registry itself ----
 await s("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
 await open(`${base}/index.html`);
-const pages = JSON.parse(await evalJs(`import('./mock.js').then((m) => m.loadViews()).then((V) => JSON.stringify(Object.values(V).map((p) => ({ name: p.name, states: Object.entries(p.states).map(([k, st]) => ({ key: k, shape: st.shape || p.shape || 'split', tall: !!st.tall })) }))))`));
+const pages = JSON.parse(await evalJs(`import('./mock.js').then((m) => m.loadViews()).then((V) => JSON.stringify(Object.values(V).map((p) => ({ name: p.name, states: Object.entries(p.states).map(([k, st]) => ({ key: k, shape: st.shape || p.shape || 'split', tall: !!st.tall, narrow: !!st.narrow })) }))))`));
 problems = [];
 
 await mkdir(path.join(here, "shots"), { recursive: true });
@@ -72,7 +72,7 @@ let n = 0;
 for (const pg of pages.filter((p) => !only || only.includes(p.name))) {
   for (const st of pg.states) {
     for (const theme of themes) {
-      for (const w of st.shape === "split" ? [1440, 1000] : [1440]) {
+      for (const w of st.shape === "split" || st.narrow ? [1440, 1000] : [1440]) {
         await s("Emulation.setDeviceMetricsOverride", { width: w, height: 900, deviceScaleFactor: 2, mobile: false });
         problems = [];
         await open(`${base}/index.html?${new URLSearchParams({ view: pg.name, state: st.key, theme })}`);
