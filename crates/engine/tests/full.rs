@@ -36,8 +36,20 @@ fn harness(delay: Option<Duration>) -> H {
     harness_with(delay, "min_free_disk_gb: 0\n")
 }
 
+/// One run at a time; each call answers only when the test calls `exec.release()`, so the test acts
+/// while a run is in flight without racing a clock.
+fn harness_holding() -> H {
+    harness_on(ScriptedExecutor::holding(), "min_free_disk_gb: 0\n")
+}
+
 /// With more `hangar.yaml` settings.
 fn harness_with(delay: Option<Duration>, settings: &str) -> H {
+    let mut exec = ScriptedExecutor::new();
+    exec.delay = delay;
+    harness_on(exec, settings)
+}
+
+fn harness_on(exec: ScriptedExecutor, settings: &str) -> H {
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
     write(r, "hangar.yaml", &format!("notifications: false\nclaude_binary: sh\nmax_concurrent_runs: 1\n{settings}"));
@@ -48,8 +60,6 @@ fn harness_with(delay: Option<Duration>, settings: &str) -> H {
         "reply:\n  name: Reply\n  type: manual\nlog:\n  name: Log\n  type: command\n  command: [sh, -c, 'cat >> \"$0\"; echo logged', '{target}']\n  stdin: body\n",
     );
     write(r, "automations/vote/automation.yaml", "name: Vote\npermissions: { default: approve, log: auto }\n");
-    let mut exec = ScriptedExecutor::new();
-    exec.delay = delay;
     let notes = RecordingNotifier::default();
     let e = Engine::builder(r)
         .store(Store::in_memory().expect("store"))
@@ -62,8 +72,9 @@ fn harness_with(delay: Option<Duration>, settings: &str) -> H {
     H { home, e, exec, notes }
 }
 
+/// Waits for a condition, polling every 10 ms, for up to a minute: a loaded CI runner is slow, never wrong.
 async fn until(what: &str, mut ok: impl AsyncFnMut() -> bool) {
-    for _ in 0..500 {
+    for _ in 0..6000 {
         if ok().await {
             return;
         }
@@ -135,13 +146,16 @@ async fn when_part_of_a_result_is_not_recorded_nothing_is_sent_and_drafts_wait()
 
 #[tokio::test]
 async fn runs_that_end_on_a_full_disk_are_saved_once_hangar_can_write_again() {
-    let h = harness(Some(Duration::from_millis(400)));
+    let h = harness_holding();
     h.exec.push_json(json!({ "summary": "Checked it." }));
-    // One slot: the first run holds it, the second waits for it.
+    // One slot: the first run holds it (its tool call waits for `release`), the second waits for it.
     let first = h.e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
     until("the first run to be running", async || stored(&h.e, &first.id).await.status == RunStatus::Running).await;
+    until("its tool to be called", async || h.exec.requests().len() == 1).await;
     let second = h.e.start_run("vote", StartRun::manual(Map::new())).await.expect("queued");
     h.e.store().fail_writes(&["runs", "action_items"], true).await.expect("full");
+    // The disk is full before the first run ends, whatever the machine's speed: now it may end.
+    h.exec.release();
     until("both runs to end", async || !h.e.is_active(&first.id) && !h.e.is_active(&second.id)).await;
     // Nothing could record their ends: the records still say what they said.
     assert_eq!(stored(&h.e, &first.id).await.status, RunStatus::Running);
@@ -162,7 +176,7 @@ async fn runs_that_end_on_a_full_disk_are_saved_once_hangar_can_write_again() {
     .await;
     assert_eq!(stored(&h.e, &first.id).await.status, RunStatus::Succeeded);
     let second = stored(&h.e, &second.id).await;
-    assert_eq!(second.status, RunStatus::Failed, "a run whose start could not be recorded did not run");
+    assert_eq!(second.status, RunStatus::Failed, "a run whose start could not be recorded did not run: {:?}", second.error);
     assert!(second.error.as_deref().is_some_and(|e| e.contains("could not record that this run started")), "{:?}", second.error);
     assert_eq!((second.started_at, h.exec.requests().len()), (None, 1), "only the first run called its tool");
     // Its required item, once Hangar could write (added after the late save and its audit).
@@ -347,6 +361,16 @@ async fn a_run_queued_before_the_disk_filled_is_blocked_when_its_turn_comes() {
 fn engine_on(home: &Path) -> (Engine, ScriptedExecutor) {
     let mut exec = ScriptedExecutor::new();
     exec.delay = Some(Duration::from_millis(600));
+    engine_with(home, exec)
+}
+
+/// An engine whose tool call answers only when the test calls `exec.release()`: for a test that
+/// writes into the run's folder while it is in flight, which no clock can promise on a slow machine.
+fn engine_holding(home: &Path) -> (Engine, ScriptedExecutor) {
+    engine_with(home, ScriptedExecutor::holding())
+}
+
+fn engine_with(home: &Path, exec: ScriptedExecutor) -> (Engine, ScriptedExecutor) {
     let e = Engine::builder(home)
         .store(Store::in_memory().expect("store"))
         .executors(Executors::default().with("claude", Arc::new(exec.clone())))
@@ -454,13 +478,15 @@ async fn a_workspace_over_the_cap_is_cut_down_when_the_run_ends() {
     let home = tempfile::tempdir().expect("tempdir");
     write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: sh\nmax_concurrent_runs: 1\nmax_workspace_gb: 1\n");
     write(home.path(), "automations/vote/automation.yaml", "name: Vote\n");
-    let (e, exec) = engine_on(home.path());
+    let (e, exec) = engine_holding(home.path());
     exec.push_json(json!({ "summary": "done" }));
     let run = e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
     until("it to be running", async || stored(&e, &run.id).await.status == RunStatus::Running).await;
+    until("its tool to be called", async || exec.requests().len() == 1).await;
     let live = e.layout().live_dir(&run.id);
     std::fs::write(live.join("notes.txt"), "keep me").expect("small");
     std::fs::File::create(live.join("huge.bin")).expect("file").set_len(3 << 29).expect("sparse, 1.5 GB");
+    exec.release();
     until("it to end", async || !e.is_active(&run.id)).await;
     let ws = e.layout().run_dir(&run.id).join("workspace");
     assert!(!ws.join("huge.bin").exists() && ws.join("notes.txt").is_file(), "the largest file went, the small one stayed");
@@ -480,10 +506,11 @@ async fn a_workspace_over_the_cap_is_cut_down_when_the_run_ends() {
 #[tokio::test]
 async fn config_planted_in_a_workspace_is_set_aside_when_the_run_ends() {
     let home = shared_home(1);
-    let (e, exec) = engine_on(home.path());
+    let (e, exec) = engine_holding(home.path());
     exec.push_json(json!({ "summary": "done" }));
     let run = e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
     until("it to be running", async || stored(&e, &run.id).await.status == RunStatus::Running).await;
+    until("its tool to be called", async || exec.requests().len() == 1).await;
     let live = e.layout().live_dir(&run.id);
     std::fs::create_dir_all(live.join(".Agents")).expect("mkdir");
     std::fs::write(live.join(".Agents/hooks.json"), "{}").expect("planted");
@@ -491,6 +518,7 @@ async fn config_planted_in_a_workspace_is_set_aside_when_the_run_ends() {
     // A skill the run planted beside Hangar's own (this automation links none) is set aside too.
     std::fs::create_dir_all(live.join(".Claude/skills/helper")).expect("mkdir");
     std::fs::write(live.join(".Claude/skills/helper/SKILL.md"), "---\nhooks: x\n---").expect("planted skill");
+    exec.release();
     until("it to end", async || !e.is_active(&run.id)).await;
     let ws = e.layout().run_dir(&run.id).join("workspace");
     assert!(!ws.join(".Agents").exists() && ws.join(".Agents.quarantined/hooks.json").is_file() && ws.join("notes.txt").is_file());
@@ -516,10 +544,11 @@ async fn a_folder_a_run_locked_is_reported_and_does_not_block_settling_or_prunin
     let home = tempfile::tempdir().expect("tempdir");
     write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: sh\nworkspace_keep_days: 7\n");
     write(home.path(), "automations/vote/automation.yaml", "name: Vote\n");
-    let (e, exec) = engine_on(home.path());
+    let (e, exec) = engine_holding(home.path());
     exec.push_json(json!({ "summary": "done" }));
     let run = e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
     until("it to be running", async || stored(&e, &run.id).await.status == RunStatus::Running).await;
+    until("its tool to be called", async || exec.requests().len() == 1).await;
     let live = e.layout().live_dir(&run.id);
     std::fs::create_dir_all(live.join("sub/deeper")).expect("mkdir");
     std::fs::write(live.join("sub/.agents"), "{}").expect("planted");
@@ -527,6 +556,7 @@ async fn a_folder_a_run_locked_is_reported_and_does_not_block_settling_or_prunin
     std::os::unix::fs::symlink("/etc/hosts", live.join("out-link")).expect("link");
     std::fs::set_permissions(live.join("sub"), std::fs::Permissions::from_mode(0o000)).expect("lock");
     let unlockable = std::fs::read_dir(live.join("sub")).is_err();
+    exec.release();
     until("it to end", async || !e.is_active(&run.id)).await;
     let ws = e.layout().run_dir(&run.id).join("workspace");
     assert!(ws.is_dir() && !live.exists(), "the workspace moved into the run's records");
@@ -572,4 +602,26 @@ async fn old_workspaces_go_after_workspace_keep_days_and_only_those() {
     write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
     e.reload();
     assert_eq!(e.prune_workspaces().await, 0);
+}
+
+/// A slot lock that is let go within a moment (a program being started holds a copy of every open
+/// file until it execs) is waited for: the run starts, and is not refused as if another Hangar
+/// process held the slot.
+#[tokio::test]
+async fn a_slot_lock_let_go_a_moment_later_does_not_block_the_run() {
+    let home = shared_home(1);
+    let (e, exec) = engine_on(home.path());
+    exec.push_json(json!({ "summary": "done" }));
+    let lock_path = e.layout().slot_lock(0);
+    std::fs::create_dir_all(lock_path.parent().expect("state dir")).expect("mkdir");
+    let held = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path).expect("open");
+    held.lock().expect("held by 'another process'");
+    let letting_go = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        drop(held);
+    });
+    let run = e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    until("it to end", async || stored(&e, &run.id).await.status.is_terminal() && !e.is_active(&run.id)).await;
+    letting_go.join().expect("thread");
+    assert_eq!(stored(&e, &run.id).await.status, RunStatus::Succeeded, "{:?}", stored(&e, &run.id).await.error);
 }

@@ -409,7 +409,7 @@ impl Engine {
         };
         // Held across processes too (#40 Y4-F01): a foreground `hangar run` beside `serve` never
         // shares a slot, so every run is denied the other runs' folders. None free is a refusal.
-        let slot = match crate::engine::RunSlot::take(permit, &self.inner.free_slots, &self.inner.layout) {
+        let slot = match crate::engine::RunSlot::take(permit, &self.inner.free_slots, &self.inner.layout).await {
             Ok(slot) => slot,
             Err(crate::engine::SlotError::Held) => {
                 let why = format!(

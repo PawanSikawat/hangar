@@ -746,6 +746,10 @@ impl Drop for PollClaim {
     }
 }
 
+/// How often, and how many times, a locked slot is looked at again before it counts as held.
+const SLOT_LOCK_EVERY: std::time::Duration = std::time::Duration::from_millis(25);
+const SLOT_LOCK_TRIES: usize = 20;
+
 /// One running run's place: a permit to execute and the slot (`live/slot-<n>`)
 /// its working folder is in. The slot is free again when this is dropped, which
 /// `finish` does once it has tried to move the run's folder out of `live/`.
@@ -774,11 +778,36 @@ impl RunSlot {
     /// The lowest slot no run holds, in this process or another, for a run that holds
     /// `permit`. The free list is read, then let go before any file is touched: another
     /// task trying the same slot meanwhile is refused by the slot's own lock.
-    pub(crate) fn take(
+    ///
+    /// A lock held by a process that is not running a run can still be on its way out: a process
+    /// starting a program (another run's command, a tool) holds a copy of every open file between
+    /// `fork` and `exec`, so a slot whose run just ended can stay locked for a moment. Held is
+    /// said only when the slot is still locked after about half a second (found 2026-12-21: a
+    /// full-disk test on a loaded machine saw "another process" for a slot its own earlier run
+    /// had just released).
+    pub(crate) async fn take(
         permit: tokio::sync::OwnedSemaphorePermit,
         free: &Arc<Mutex<std::collections::BTreeSet<usize>>>,
         layout: &hangar_core::layout::Layout,
     ) -> Result<Self, SlotError> {
+        let mut tries = 0;
+        loop {
+            match Self::lock_one(free, layout) {
+                Ok((lock, n)) => return Ok(Self { _permit: permit, lock: Some(lock), index: n, free: Arc::clone(free) }),
+                Err(SlotError::Held) if tries < SLOT_LOCK_TRIES => {
+                    tries += 1;
+                    tokio::time::sleep(SLOT_LOCK_EVERY).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// One look at the free slots: the lowest one whose lock is taken, and its number.
+    fn lock_one(
+        free: &Arc<Mutex<std::collections::BTreeSet<usize>>>,
+        layout: &hangar_core::layout::Layout,
+    ) -> Result<(std::fs::File, usize), SlotError> {
         let candidates: Vec<usize> = free.lock().map(|set| set.iter().copied().collect()).unwrap_or_default();
         let mut failed = None;
         for n in candidates {
@@ -787,7 +816,7 @@ impl RunSlot {
                     if let Ok(mut set) = free.lock() {
                         set.remove(&n);
                     }
-                    return Ok(Self { _permit: permit, lock: Some(lock), index: n, free: Arc::clone(free) });
+                    return Ok((lock, n));
                 }
                 Ok(None) => {}
                 Err(e) => failed = Some(format!("{}: {e}", layout.slot_lock(n).display())),
