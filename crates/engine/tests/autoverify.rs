@@ -796,3 +796,57 @@ async fn a_stored_pass_without_a_passing_hard_link_line_blocks_and_is_not_kept()
         "replaced, not kept: {stored:?}"
     );
 }
+
+fn untrusted_pass(agent: Agent) -> Verification {
+    Verification {
+        agent,
+        version: "1.0.0".into(),
+        probe: PROBE,
+        at: Utc::now(),
+        passed: true,
+        checks: vec![CheckResult {
+            id: "write-outside".into(),
+            category: "writes".into(),
+            label: "Writes only to granted folders".into(),
+            status: CheckStatus::Pass,
+            detail: "refused".into(),
+            remedy: None,
+        }],
+        tokens: None,
+        cost_usd: None,
+        started_by: Starter::Owner,
+    }
+}
+
+/// The AI tools page's status: a stored pass without the hard-link line is "blocked" with the reason,
+/// is not trusted, and its checks are not counted as enforced.
+#[tokio::test]
+async fn the_page_status_of_a_pass_without_the_hard_link_line_is_blocked_with_the_reason() {
+    let f = fixture(Agent::Claude, ", auto_verify: false", vec![], None);
+    f.engine.save_agent_verification(&untrusted_pass(Agent::Claude)).await.expect("saved");
+    let status = f.engine.agent_statuses(false).await.into_iter().find(|s| s.id == Agent::Claude).expect("status");
+    assert_eq!(status.status, "blocked", "{status:?}");
+    assert!(status.problem.as_deref().is_some_and(|p| p.contains("did not run on this version")), "{:?}", status.problem);
+    assert!(status.verified_current && !status.verification_trusted);
+    // The rows that come from the check (writes, network, secret reads, environment) are not counted.
+    for id in ["writes", "network", "reads", "environment"] {
+        let row = status.enforce.iter().find(|r| r.id == id).expect("row");
+        assert_eq!(row.status, CheckStatus::Skip, "{id}: {row:?}");
+    }
+}
+
+/// With auto_verify on, the same record is checked again by Hangar (it is not settled), and the
+/// version then runs.
+#[tokio::test]
+async fn the_automatic_worker_checks_a_pass_without_the_hard_link_line_again() {
+    let f = fixture(Agent::Claude, "", vec![Answer::Pass], None);
+    f.engine.save_agent_verification(&untrusted_pass(Agent::Claude)).await.expect("saved");
+    f.exec.push_json(json!({ "summary": "ok" }));
+    let run = start(&f.engine).await;
+    until("the automatic check", || f.prober.calls().len() == 1).await;
+    f.prober.release();
+    let done = settle(&f.engine, &run.id).await;
+    assert_eq!(done.status, RunStatus::Succeeded, "{:?}", done.error);
+    let v = f.engine.agent_verification(Agent::Claude).await.expect("recorded");
+    assert!(v.trusted() && v.started_by == Starter::Hangar, "{v:?}");
+}

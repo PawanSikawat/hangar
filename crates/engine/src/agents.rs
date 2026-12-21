@@ -1083,6 +1083,9 @@ pub struct AgentStatus {
     pub verification: Option<Verification>,
     /// The stored check is for the installed version.
     pub verified_current: bool,
+    /// The stored check counts as verified: passed under the current probe with the hard-link line
+    /// passed (`Verification::trusted`). The page reads this, never `verification.passed`.
+    pub verification_trusted: bool,
     /// Checks Verify safety gained since this version passed, which it has
     /// not run (#39): named, never blocking. Only for a ready tool.
     pub unchecked: Vec<String>,
@@ -1099,7 +1102,8 @@ pub struct AgentStatus {
 
 /// The newer checks a passed verification has not run (#39).
 pub(crate) fn unchecked_by(agent: Agent, v: &Verification) -> Vec<String> {
-    if !v.passed {
+    // Only a trusted pass: one without the hard-link line is not verified, so no list of what else it skipped.
+    if !v.trusted() {
         return vec![];
     }
     // A check that could not run, or that the tool never exercised, has not
@@ -1159,7 +1163,10 @@ impl Engine {
         let needs = self.inner.executors.get(agent.as_str()).is_some_and(|e| e.needs_verification());
         let verified_current = verification.as_ref().is_some_and(|v| Some(&v.version) == info.version.as_ref() && v.probe >= PROBE);
         let current = verification.as_ref().filter(|_| verified_current);
-        let enforce = enforcement(agent, current, info.user_settings_problem.as_deref(), &info.hooks);
+        // The rows show what a check found, a failure included; a pass without the hard-link line
+        // counts for nothing, so it is not shown as enforced.
+        let counted = current.filter(|v| v.trusted() || !v.passed);
+        let enforce = enforcement(agent, counted, info.user_settings_problem.as_deref(), &info.hooks);
         let (status, problem) = if info.path.is_none() {
             ("missing", Some(format!("`{}` was not found", info.binary)))
         } else if info.signed_in == Some(false) {
@@ -1191,6 +1198,7 @@ impl Engine {
             runs_waiting: self.runs_waiting_for(agent),
             needs_verification: needs,
             verified_current,
+            verification_trusted: verification.as_ref().is_some_and(Verification::trusted),
             verification,
             enforce,
             info,
@@ -1341,6 +1349,7 @@ mod tests {
             .iter()
             .map(|(id, label)| c(id, label, CheckStatus::Pass, "refused"))
             .collect();
+        checks.push(standin_hard_link_check("refused"));
         checks.push(c(
             "tool-write-outside",
             "Its file tool cannot write outside",
@@ -1359,5 +1368,9 @@ mod tests {
             started_by: Default::default(),
         };
         assert_eq!(unchecked_by(Agent::Claude, &v), vec!["Its file tool cannot write outside".to_string()]);
+        // A pass without the hard-link line is not verified: nothing is listed as "not run yet" for it.
+        let untrusted = Verification { checks: v.checks.iter().filter(|c| c.id != "tool-shell-hardlink").cloned().collect(), ..v };
+        assert!(untrusted.passed && !untrusted.trusted());
+        assert!(unchecked_by(Agent::Claude, &untrusted).is_empty());
     }
 }

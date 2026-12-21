@@ -276,3 +276,51 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
     assert_eq!(needs[0].href, "#/agents");
     assert!(e.agent_statuses(false).await.iter().all(|s| s.unchecked.is_empty()));
 }
+
+/// A stored pass without the hard-link line (PROBE 6) is not verified: the Inbox has the failed
+/// row with the reason, not the "safety checks not run yet" row that lists what else it skipped.
+#[tokio::test]
+async fn a_pass_without_the_hard_link_line_is_a_failed_row_not_a_not_run_yet_row() {
+    use hangar_core::enums::Agent;
+    use hangar_core::model::CheckResult;
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    let bin = r.join("fake-claude");
+    write(r, "fake-claude", "#!/bin/sh\ncase \"$1\" in --version) echo '9.8.7 (Claude Code)';; *) echo '{\"loggedIn\":true}';; esac\n");
+    std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
+    write(
+        r,
+        "hangar.yaml",
+        &format!(
+            "notifications: false\nclaude_binary: {}\nmin_free_disk_gb: 0\nagents:\n  codex: {{ binary: no-codex-here }}\n  antigravity: {{ binary: no-agy-here }}\n",
+            bin.display()
+        ),
+    );
+    write(r, "automations/vote/automation.yaml", "name: Vote\nlifecycle: single\n");
+    let e = engine(r);
+    let untrusted = hangar_engine::agents::Verification {
+        agent: Agent::Claude,
+        version: "9.8.7".into(),
+        probe: hangar_engine::agents::PROBE,
+        at: Utc::now(),
+        passed: true,
+        checks: vec![CheckResult {
+            id: "ran".into(),
+            category: "x".into(),
+            label: "ran".into(),
+            status: CheckStatus::Pass,
+            detail: String::new(),
+            remedy: None,
+        }],
+        tokens: None,
+        cost_usd: None,
+        started_by: Default::default(),
+    };
+    assert!(!untrusted.trusted());
+    e.save_agent_verification(&untrusted).await.expect("saved");
+    e.agent_statuses(false).await; // detects the tool, so `needs` can read its version
+    let needs = e.needs().await;
+    assert_eq!(keys(&needs), ["verify:claude"]);
+    assert_eq!(needs[0].kind, NeedKind::VerifyFailed, "{:?}", needs[0]);
+    assert!(needs[0].detail.contains("did not run on this version"), "{}", needs[0].detail);
+}

@@ -26,7 +26,9 @@ function lastVerified(a) {
   const enforced = a.enforce.filter((r) => r.status === "pass").length;
   const when = html`${ago(ver.at, " ago")}${a.verified_current ? "" : ` · for ${ver.version}, not the installed version`}`;
   const by = ver.started_by === "hangar" ? html` · <span class="muted">started by Hangar</span>` : "";
-  return ver.passed ? html`${when}${by} · ${enforced} of ${a.enforce.length} enforced` : html`<span class="bad">failed</span> ${when}${by}`;
+  // Current-probe records count only when trusted (the hard-link line passed): `passed` alone is not enough.
+  const ok = ver.passed && (!a.verified_current || a.verification_trusted);
+  return ok ? html`${when}${by} · ${enforced} of ${a.enforce.length} enforced` : html`<span class="bad">failed</span> ${when}${by}`;
 }
 
 function agentCard(a) {
@@ -60,7 +62,7 @@ function agentCard(a) {
         ${a.status === "unverified" && a.auto_verify && !a.verifying ? html`<div class="pad">${alert("Not verified on this machine yet.", "Hangar checks a new version by itself when a run needs it, or press Verify safety now.", "warn")}</div>` : ""}
         ${a.status === "unverified" && !a.auto_verify ? html`<div class="pad">${alert("Not verified on this machine yet.", html`Automatic checking is off for it (<span class="mono">agents.${a.id}.auto_verify: false</span> in hangar.yaml), so its runs are blocked until you press Verify safety.`, "warn")}</div>` : ""}
         ${a.verifying && a.auto_checking ? html`<div class="pad">${alert(`Hangar is running Verify safety on ${a.name} itself.`, `Started by Hangar after the version changed, with the tool's own login: one short check, a few cents.${a.runs_waiting ? ` ${a.runs_waiting} ${a.runs_waiting === 1 ? "run waits" : "runs wait"} for it and start when it passes.` : ""} If it fails, those runs are blocked and one row appears in your Inbox.`, "info")}</div>` : ""}
-        ${a.verification && !a.verification.passed && a.verification.started_by === "hangar" && a.verified_current ? html`<div class="pad">${alert(`Hangar checked ${a.name} ${a.verification.version} itself, and it failed.`, html`One row waits in your ${lnk("Inbox", "#/inbox")}. Press Verify safety to check again once it is fixed.`, "bad")}</div>` : ""}
+        ${a.verification && !a.verification_trusted && a.verification.started_by === "hangar" && a.verified_current ? html`<div class="pad">${alert(`Hangar checked ${a.name} ${a.verification.version} itself, and it failed.`, html`One row waits in your ${lnk("Inbox", "#/inbox")}. Press Verify safety to check again once it is fixed.`, "bad")}</div>` : ""}
         ${grid(3, [
           kv("Binary", html`<span class="mono">${a.path || a.binary}</span>`, a.version ? `version ${a.version}` : ""),
           kv("Account", account, a.quota || ""),
@@ -126,7 +128,7 @@ export async function renderAgents(host) {
     const before = c?.kind === "agents" ? await api("/agents").catch(() => []) : [];
     const done = before.find((a) => a.id === c?.id && !a.verifying && a.verification);
     await draw();
-    if (done && c?.kind === "agents") toast(done.verification.passed ? `${done.name} verified: every safety check passed` : `${done.name} failed a safety check; Hangar will not run it until this passes`, done.verification.passed ? "ok" : "bad");
+    if (done && c?.kind === "agents") toast(done.verification_trusted ? `${done.name} verified: every safety check passed` : `${done.name} failed a safety check; Hangar will not run it until this passes`, done.verification_trusted ? "ok" : "bad");
   }, 300);
   return { teardown() { stop(); } };
 }
