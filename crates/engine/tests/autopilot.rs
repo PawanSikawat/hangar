@@ -1059,8 +1059,11 @@ async fn a_draft_whose_own_run_was_made_under_another_print_does_not_go() {
         }
     };
     assert_eq!(waiting(None).await, None, "made under the accepted print: it goes");
-    assert!(waiting(Some("old")).await.is_some_and(|w| w.contains("switched back")), "another print");
-    assert!(waiting(Some("none")).await.is_some(), "a run whose print could not be settled fails closed");
+    assert!(waiting(Some("old")).await.is_some_and(|w| w.contains("different inputs")), "another print: it waits, and says why");
+    assert!(waiting(Some("none")).await.is_some_and(|w| w.contains("could not be settled")), "a run with no print waits");
+    // Neither stopped nor switched back the autopilot: it is still on.
+    assert!(h.e.store().autopilot_stop("digest", "note").await.expect("read").is_none(), "no stop recorded");
+    assert_eq!(h.e.registry().automations["digest"].spec.permissions.policy_for("note"), Policy::Auto);
 }
 
 #[tokio::test]
@@ -1094,6 +1097,45 @@ async fn an_edit_during_a_run_leaves_it_without_a_print() {
         let x = e.store().get_run(&run.id).await.expect("run");
         if x.status.is_terminal() && !e.is_active(&run.id) {
             assert_eq!(x.context.print, None, "inputs changed mid-run: no print");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the run did not end");
+}
+
+#[tokio::test]
+async fn an_edit_to_another_automation_during_a_run_keeps_its_print() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(r, "actions.yaml", ACTIONS);
+    write(r, "automations/digest/automation.yaml", "name: PR digest\npermissions: { default: approve }\nsteps: [{ title: Read }]\n");
+    write(r, "automations/other/automation.yaml", FILE);
+    let exec = ScriptedExecutor::holding();
+    let e = Engine::builder(r)
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .build()
+        .expect("engine");
+    exec.push_json(json!({ "summary": "s" }));
+    let run = e.start_run("digest", StartRun::manual(Map::new())).await.expect("starts");
+    for _ in 0..1000 {
+        if e.store().get_run(&run.id).await.expect("run").status == RunStatus::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Let the start hash settle, then change what shapes drafts while the tool is still working.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    write(r, "automations/other/automation.yaml", "name: Other, renamed\npermissions: { default: approve }\n");
+    e.reload();
+    exec.release();
+    for _ in 0..1000 {
+        let x = e.store().get_run(&run.id).await.expect("run");
+        if x.status.is_terminal() && !e.is_active(&run.id) {
+            assert!(x.context.print.is_some(), "an edit elsewhere is no concern of this run");
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1183,4 +1225,47 @@ async fn definitions_edited_on_disk_before_the_registry_reloads_leave_the_run_wi
     )
     .expect("edit");
     assert_eq!(print_of_run(&h, StartRun::manual(Map::new())).await, None, "the run ran the snapshot, not the file");
+}
+
+#[tokio::test]
+async fn a_trial_with_another_model_waits_and_leaves_the_autopilot_on() {
+    let h = harness_with("name: PR digest\npermissions: { default: approve }\nexecutor: { type: claude, model: sonnet }\n");
+    let v = on(&h).await;
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "note", "target": "example/lumen#7", "subject": "Trial", "body": "Digest trial" }] }));
+    let mut trial = StartRun::manual(Map::new());
+    trial.model = Some("haiku".into());
+    let run = h.e.start_run("digest", trial).await.expect("starts");
+    for _ in 0..1000 {
+        if h.e.store().get_run(&run.id).await.expect("run").status.is_terminal() && !h.e.is_active(&run.id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let d = h.e.store().list_drafts(Default::default()).await.expect("drafts").into_iter().find(|d| d.run_id == run.id).expect("draft");
+    assert_eq!((d.status, d.policy), (DraftStatus::Pending, Policy::Approve), "its draft waits as an ordinary approval");
+    assert!(d.outcome.as_deref().is_some_and(|o| o.contains("another model or tool")), "{:?}", d.outcome);
+    // The autopilot was not touched: still auto, no stop, the suggestion still applied.
+    assert_eq!(h.e.registry().automations["digest"].spec.permissions.policy_for("note"), Policy::Auto);
+    assert!(h.e.store().autopilot_stop("digest", "note").await.expect("read").is_none());
+    assert_eq!(h.e.suggestion(&v.suggestion.id).await.expect("view").suggestion.status, SuggestionStatus::Applied);
+    // And the next ordinary run still goes on its own.
+    assert_eq!(propose(&h, "Digest ready").await.status, DraftStatus::Sending);
+}
+
+#[tokio::test]
+async fn an_edit_elsewhere_in_the_home_keeps_a_runs_print_and_an_edit_to_its_own_skill_drops_it() {
+    let file = "name: PR digest\npermissions: { default: approve }\nskills: [triage]\n";
+    let h = harness_raw(file);
+    write(h.home.path(), "skills/triage/SKILL.md", "---\nname: Triage\ndescription: x\n---\nsteps\n");
+    h.e.reload();
+    assert!(h.e.registry().problems.is_empty(), "{:#?}", h.e.registry().problems);
+    assert!(print_of_run(&h, StartRun::manual(Map::new())).await.is_some());
+    // Another automation, a global file nothing links, and the root settings: not this run's inputs...
+    std::fs::write(h.home.path().join("automations/other/automation.yaml"), "name: Other, renamed\npermissions: { default: approve }\n")
+        .expect("edit");
+    std::fs::write(h.home.path().join("automations/other/notes.txt"), "x").expect("edit");
+    assert!(print_of_run(&h, StartRun::manual(Map::new())).await.is_some(), "an unrelated edit does not drop the print");
+    // ...its own skill is, even before the registry reloads.
+    std::fs::write(h.home.path().join("skills/triage/SKILL.md"), "---\nname: Triage\ndescription: x\n---\nother steps\n").expect("edit");
+    assert_eq!(print_of_run(&h, StartRun::manual(Map::new())).await, None, "the run ran the old skill");
 }

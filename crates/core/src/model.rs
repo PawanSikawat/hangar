@@ -173,6 +173,10 @@ pub struct RunContext {
     /// counts drafts made under the print it is judged by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub print: Option<String>,
+    /// Why it has no print (it ran with another model or tool than the automation declares, or
+    /// what it ran from changed while it ran): the reason a draft of it waits for the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_note: Option<String>,
 }
 
 /// What Hangar did with one event from an event source.

@@ -511,15 +511,29 @@ impl Engine {
         let config_before = self.config_before(&run).await;
         let links_before = self.links_before(&run, self.inner.layout.live_dir_in(slot.index(), &run.id)).await;
         // What produces its drafts, for an autopilot's record (#44): hashed from the very registry
-        // snapshot the tool is started with, before it starts, and again when it ends. A run whose
-        // inputs changed meanwhile (or whose snapshot was already replaced) keeps no print, which
-        // fails closed.
+        // snapshot the tool is started with, before it starts, and again when it ends. The files
+        // the print is made of must be as the snapshot loaded them, at the start and at the end;
+        // an edit elsewhere in the home is no concern of this run. A run that asked for another
+        // tool or model, or whose inputs are not settled, keeps no print and says why: its drafts
+        // wait for the owner, and nothing else happens.
         let inputs = RunInputs::new(self.registry(), &run);
-        let root = self.layout().root().to_path_buf();
-        // A run that asked for another tool or model, or whose definitions on disk are not the
-        // ones it was started from, is not what an autopilot's record can describe: no print.
-        let started = match &inputs {
-            Ok(i) if !i.overridden && i.current(&root) => self.autopilot_print_parts(&i.reg, &run.automation_id).await.ok(),
+        let mut why_no_print: Option<&str> = None;
+        let paths = match &inputs {
+            Ok(i) if i.overridden => {
+                why_no_print = Some("it was made with another model or tool than the autopilot was earned with");
+                None
+            }
+            Ok(i) => self.print_inputs(&i.reg, &run.automation_id).ok(),
+            Err(_) => None,
+        };
+        let fresh = |stamp: &crate::autopilot::Stamp, loaded: std::time::SystemTime| stamp.newest.is_none_or(|t| t <= loaded);
+        let stamp0 = paths.as_ref().map(|p| p.stamp());
+        let started = match (&inputs, &stamp0) {
+            (Ok(i), Some(st)) if fresh(st, i.reg.loaded_at) => self.autopilot_print_parts(&i.reg, &run.automation_id).await.ok(),
+            (Ok(_), Some(_)) => {
+                why_no_print = Some("the files it runs from had changed before it started");
+                None
+            }
             _ => None,
         };
         // The tool's version is asked for beside the run, never before it.
@@ -536,14 +550,21 @@ impl Engine {
             Ok(i) => self.invoke(&run, cancel, slot.index(), i).await,
             Err(e) => Err(ExecError::Failed(e.to_string())),
         };
-        let ended = match &inputs {
-            Ok(i) if i.current(&root) => self.autopilot_print_parts(&i.reg, &run.automation_id).await.ok(),
+        let ended = match (&inputs, &paths) {
+            (Ok(i), Some(p)) if started.is_some() && Some(p.stamp()) == stamp0 => {
+                self.autopilot_print_parts(&i.reg, &run.automation_id).await.ok()
+            }
             _ => None,
         };
         run.context.print = match (started, ended, version.await) {
             (Some((a, _)), Some((b, _)), Ok(v)) if a == b => Some(crate::autopilot::combine_print(&a, &v)),
+            (Some(_), _, _) => {
+                why_no_print = Some("the inputs it ran from changed while it ran");
+                None
+            }
             _ => None,
         };
+        run.context.print_note = run.context.print.is_none().then(|| why_no_print.unwrap_or("its inputs could not be settled").to_string());
         // Signs of injection are read from what the run did, however it ended (#2),
         // and AI-tool config that appeared where it may write (#37).
         let mut signals = self.transcript_tripwires(&run);
@@ -1090,7 +1111,7 @@ impl Engine {
             // contract, and after its undo window; otherwise it waits (#44).
             let mut policy = policy;
             if policy == Policy::Auto && !refused {
-                match self.autopilot_gate(&reg, &d, run.context.print.as_deref()).await {
+                match self.autopilot_gate(&reg, &d, run.context.print.as_deref(), run.context.print_note.as_deref()).await {
                     crate::autopilot::Gate::Plain => {}
                     crate::autopilot::Gate::Earned(secs) => {
                         windows.insert(d.id.clone(), secs);
@@ -1758,11 +1779,6 @@ impl RunInputs {
         let exec = reg.settings.complete(&run_with(&r.executor, run.agent, run.model.clone()));
         let overridden = exec.agent() != declared.agent() || exec.model() != declared.model();
         Ok(Self { reg, exec, overridden })
-    }
-
-    /// Whether the definitions on disk are still the ones this snapshot was loaded from.
-    pub(crate) fn current(&self, root: &std::path::Path) -> bool {
-        hangar_core::registry::fingerprint(root) == self.reg.fingerprint
     }
 }
 

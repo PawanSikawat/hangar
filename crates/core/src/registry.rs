@@ -96,11 +96,14 @@ pub struct Registry {
     pub profile_uses: BTreeMap<String, Vec<crate::profile::Use>>,
     /// Changes whenever a definition file changes; see [`fingerprint`].
     pub fingerprint: u64,
+    /// When loading began: a definition file modified after it is not what was loaded.
+    pub loaded_at: std::time::SystemTime,
 }
 
 impl Registry {
     /// Load the home at `root`.
     pub fn load(root: impl Into<PathBuf>) -> Registry {
+        let loaded_at = std::time::SystemTime::now();
         let layout = Layout::new(root);
         let mut l = Loader { layout: layout.clone(), problems: Vec::new() };
         let settings = l.settings();
@@ -111,6 +114,7 @@ impl Registry {
         let knowledge = l.knowledge();
         let automations = l.automations();
         let mut reg = Registry {
+            loaded_at,
             fingerprint: fingerprint(layout.root()),
             layout,
             settings,

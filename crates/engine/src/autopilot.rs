@@ -96,6 +96,59 @@ pub(crate) fn switch_off(action: &str, text: &str, rel: &str) -> Result<String> 
     }
 }
 
+/// What a print is made of, as paths: read by the hash and by the freshness check alike.
+#[derive(Debug, Clone)]
+pub(crate) struct PrintInputs {
+    dir: std::path::PathBuf,
+    own: std::path::PathBuf,
+    evals: std::path::PathBuf,
+    docs: Vec<std::path::PathBuf>,
+    root_files: Vec<std::path::PathBuf>,
+    actions: std::path::PathBuf,
+    knowledge: Vec<(String, std::path::PathBuf)>,
+}
+
+/// What the inputs' files looked like: a fingerprint of (path, size, modification time) and the
+/// newest modification time among them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    pub fingerprint: u64,
+    pub newest: Option<std::time::SystemTime>,
+}
+
+impl PrintInputs {
+    /// The files behind the inputs (the evals folder is no input), looked at now.
+    pub(crate) fn stamp(&self) -> Stamp {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut files: Vec<(std::path::PathBuf, u64, Option<std::time::SystemTime>)> = Vec::new();
+        let mut stack: Vec<std::path::PathBuf> = std::iter::once(&self.dir)
+            .chain(&self.docs)
+            .chain(&self.root_files)
+            .chain(std::iter::once(&self.actions))
+            .chain(self.knowledge.iter().map(|(_, p)| p))
+            .cloned()
+            .collect();
+        while let Some(p) = stack.pop() {
+            if p == self.evals {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                files.push((p, 0, None));
+                continue;
+            };
+            if meta.is_dir() {
+                stack.extend(std::fs::read_dir(&p).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default());
+            } else {
+                files.push((p, meta.len(), meta.modified().ok()));
+            }
+        }
+        files.sort();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        files.hash(&mut h);
+        Stamp { fingerprint: h.finish(), newest: files.iter().filter_map(|f| f.2).max() }
+    }
+}
+
 /// The print: the parts of what shapes a draft, and the tool's installed version.
 pub(crate) fn combine_print(parts: &str, version: &Option<String>) -> String {
     use sha2::Digest as _;
@@ -194,7 +247,33 @@ impl Engine {
         Ok(combine_print(&parts, &version))
     }
 
-    /// Everything of the print but the AI tool's installed version (asking for it starts the
+    /// The files and folders the print is made of, and so the ones whose change makes a run's
+    /// snapshot stale: the one list both the hash and the freshness check read.
+    pub(crate) fn print_inputs(&self, reg: &Registry, automation_id: &str) -> Result<PrintInputs> {
+        let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
+        let r = reg.resolve(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
+        let root = self.layout().root();
+        let docs = r
+            .skills
+            .iter()
+            .chain(&r.guidelines)
+            .map(|d| {
+                let dir = d.path.file_name().is_some_and(|f| f == "SKILL.md").then(|| d.path.parent()).flatten();
+                dir.unwrap_or(&d.path).to_path_buf()
+            })
+            .collect();
+        Ok(PrintInputs {
+            dir: a.dir.clone(),
+            own: a.dir.join(hangar_core::layout::AUTOMATION_FILE),
+            evals: a.dir.join(hangar_core::eval::EVALS_DIR),
+            docs,
+            root_files: ["hangar.yaml", "connectors.yaml", hangar_core::profile::PROFILE_FILE].iter().map(|f| root.join(f)).collect(),
+            actions: root.join("actions.yaml"),
+            knowledge: r.knowledge.iter().map(|k| (k.id.clone(), k.dir.join("knowledge.yaml"))).collect(),
+        })
+    }
+
+    /// Everything of the print but the AI tool's installed version (which asking for starts the
     /// tool), and the tool it names. A run takes these at its start without waiting for the tool.
     pub(crate) async fn autopilot_print_parts(
         &self,
@@ -202,30 +281,21 @@ impl Engine {
         automation_id: &str,
     ) -> Result<(String, Option<hangar_core::enums::Agent>)> {
         use sha2::Digest as _;
-        let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
+        let inputs = self.print_inputs(reg, automation_id)?;
         let r = reg.resolve(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         let mut h = sha2::Sha256::new();
         h.update(format!("hangar {}\n", env!("CARGO_PKG_VERSION")));
-        let own = a.dir.join(hangar_core::layout::AUTOMATION_FILE);
-        crate::evals::hash_path_ex(
-            &mut h,
-            &a.dir,
-            Some(&a.dir.join(hangar_core::eval::EVALS_DIR)),
-            Some(&own),
-            &["permissions", "autopilot", "shadow"],
-        );
-        for d in r.skills.iter().chain(&r.guidelines) {
-            let dir = d.path.file_name().is_some_and(|f| f == "SKILL.md").then(|| d.path.parent()).flatten();
-            crate::evals::hash_path(&mut h, dir.unwrap_or(&d.path), None, None);
+        crate::evals::hash_path_ex(&mut h, &inputs.dir, Some(&inputs.evals), Some(&inputs.own), &["permissions", "autopilot", "shadow"]);
+        for d in &inputs.docs {
+            crate::evals::hash_path(&mut h, d, None, None);
         }
-        let root = self.layout().root();
-        for f in ["hangar.yaml", "connectors.yaml"] {
-            crate::evals::hash_path(&mut h, &root.join(f), None, None);
+        for f in inputs.root_files.iter().filter(|f| !f.ends_with(hangar_core::profile::PROFILE_FILE)) {
+            crate::evals::hash_path(&mut h, f, None, None);
         }
-        crate::evals::hash_without_analyse_ex(&mut h, &root.join("actions.yaml"), true, &[]);
-        for k in &r.knowledge {
-            h.update(format!("knowledge {} {:?}\n", k.id, crate::knowledge::version(k).await));
-            crate::evals::hash_path(&mut h, &k.dir.join("knowledge.yaml"), None, None);
+        crate::evals::hash_without_analyse_ex(&mut h, &inputs.actions, true, &[]);
+        for (k, (id, yaml)) in r.knowledge.iter().zip(&inputs.knowledge) {
+            h.update(format!("knowledge {id} {:?}\n", crate::knowledge::version(k).await));
+            crate::evals::hash_path(&mut h, yaml, None, None);
         }
         for key in reg.profile_keys_for(automation_id) {
             h.update(format!("profile {key}={}\n", reg.profile.values.get(key).map_or("", |v| v.value.as_str())));
@@ -559,7 +629,7 @@ impl Engine {
     /// goes only while nothing has stopped it (the durable stop, read first and
     /// failing closed), inside its contract, while what produces the drafts is
     /// what the record was made under, and after its undo window.
-    pub(crate) async fn autopilot_gate(&self, reg: &Registry, d: &Draft, own_print: Option<&str>) -> Gate {
+    pub(crate) async fn autopilot_gate(&self, reg: &Registry, d: &Draft, own_print: Option<&str>, own_note: Option<&str>) -> Gate {
         let Some(spec) = reg.automations.get(&d.automation_id).and_then(|a| a.spec.autopilot.get(&d.action)) else { return Gate::Plain };
         // The owner's doubt comes first, and an unreadable record of it is doubt too.
         match self.inner.store.autopilot_stop(&d.automation_id, &d.action).await {
@@ -599,12 +669,28 @@ impl Engine {
                     None => None,
                 };
                 let now = self.autopilot_print(&d.automation_id).await.ok();
-                // The draft's own run must have been made under the accepted print too, and a run whose print could not be settled fails closed.
-                if recorded.is_none() || now.is_none() || recorded != now || own_print.is_none() || own_print != recorded.as_deref() {
+                // What produces the drafts changed since the record was made: the earned autopilot
+                // no longer describes what will send. That stops it.
+                if recorded.is_none() || now.is_none() || recorded != now {
                     let why = "what produces the drafts (the model, a skill, a guideline or the definitions it reads) changed since the record it was earned on".to_string();
                     self.stop_for(&d.automation_id, &d.action, &d.id, &why).await;
                     self.revert_autopilot(&d.automation_id, &d.action, "changed", &d.id, &why).await;
                     return Gate::Waits("Waiting for you: autopilot was switched back, since what produces the drafts changed.".into());
+                }
+                // This draft's own run is another matter: a trial with another model, a run whose inputs
+                // could not be settled, one made under other inputs. Its draft waits, as any draft does;
+                // the autopilot itself is untouched.
+                match own_print {
+                    None => {
+                        let note = own_note.unwrap_or("the inputs it ran from could not be settled");
+                        return Gate::Waits(format!("Waiting for you: {note}."));
+                    }
+                    Some(p) if Some(p) != recorded.as_deref() => {
+                        return Gate::Waits(
+                            "Waiting for you: it was made under different inputs than the autopilot was earned with.".into(),
+                        );
+                    }
+                    Some(_) => {}
                 }
             }
             Err(_) => return Gate::Waits("Waiting for you: Hangar could not check the autopilot's record.".into()),
@@ -627,8 +713,9 @@ impl Engine {
         if !on {
             return Some("Waiting for you: its autopilot is not on any more.".into());
         }
-        let own = self.inner.store.get_run(&d.run_id).await.ok().and_then(|r| r.context.print);
-        match self.autopilot_gate(&reg, d, own.as_deref()).await {
+        let run = self.inner.store.get_run(&d.run_id).await.ok();
+        let (own, note) = (run.as_ref().and_then(|r| r.context.print.clone()), run.as_ref().and_then(|r| r.context.print_note.clone()));
+        match self.autopilot_gate(&reg, d, own.as_deref(), note.as_deref()).await {
             Gate::Earned(_) => None,
             Gate::Plain => Some("Waiting for you: its autopilot is not on any more.".into()),
             Gate::Waits(why) => Some(why),
