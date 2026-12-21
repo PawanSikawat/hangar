@@ -561,7 +561,7 @@ impl Loader {
                 Vec::new()
             }
         };
-        out.retain(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')));
+        out.retain(|p| p.file_name().is_none_or(is_definition_entry));
         out.sort();
         out
     }
@@ -595,6 +595,14 @@ pub(crate) fn yaml_hint(message: &str, text: &str) -> String {
     }
 }
 
+/// Whether a directory entry is part of the definitions: a name that starts with a dot (`.DS_Store`,
+/// an editor's swap file, a tool's folder) never is. The one filter the loaders, [`fingerprint`] and
+/// the autopilot's print (its hash and its freshness check) all use, so they can never disagree on
+/// which files count.
+pub fn is_definition_entry(name: &std::ffi::OsStr) -> bool {
+    !name.to_string_lossy().starts_with('.')
+}
+
 /// A fingerprint of every definition file (path, size, modification time): the
 /// root YAML files, everything under `automations/`, `skills/` and
 /// `guidelines/`, and each pack's `knowledge.yaml`. Nothing else in the home
@@ -618,7 +626,7 @@ pub fn fingerprint(root: &Path) -> u64 {
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for e in rd.filter_map(Result::ok) {
-            if e.file_name().to_string_lossy().starts_with('.') {
+            if !is_definition_entry(&e.file_name()) {
                 continue;
             }
             if e.file_type().is_ok_and(|t| t.is_dir()) {

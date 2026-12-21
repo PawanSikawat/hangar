@@ -1269,3 +1269,14 @@ async fn an_edit_elsewhere_in_the_home_keeps_a_runs_print_and_an_edit_to_its_own
     std::fs::write(h.home.path().join("skills/triage/SKILL.md"), "---\nname: Triage\ndescription: x\n---\nother steps\n").expect("edit");
     assert_eq!(print_of_run(&h, StartRun::manual(Map::new())).await, None, "the run ran the old skill");
 }
+
+#[tokio::test]
+async fn a_hidden_file_written_after_load_does_not_stop_the_autopilot_sending() {
+    let h = harness();
+    on(&h).await;
+    // Finder rewriting .DS_Store, an editor's swap file: no definition changed, nothing reloads.
+    std::fs::write(h.home.path().join("automations/digest/.DS_Store"), "x").expect("hidden file");
+    std::fs::write(h.home.path().join("automations/digest/.automation.yaml.swp"), "x").expect("swap file");
+    let d = propose(&h, "Digest ready").await;
+    assert_eq!(d.status, DraftStatus::Sending, "it keeps its print and goes into its undo window: {:?}", d.outcome);
+}

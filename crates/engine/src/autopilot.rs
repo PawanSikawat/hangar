@@ -137,7 +137,16 @@ impl PrintInputs {
                 continue;
             };
             if meta.is_dir() {
-                stack.extend(std::fs::read_dir(&p).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default());
+                stack.extend(
+                    std::fs::read_dir(&p)
+                        .map(|d| {
+                            d.flatten()
+                                .filter(|e| hangar_core::registry::is_definition_entry(&e.file_name()))
+                                .map(|e| e.path())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default(),
+                );
             } else {
                 files.push((p, meta.len(), meta.modified().ok()));
             }

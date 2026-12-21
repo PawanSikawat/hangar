@@ -147,7 +147,9 @@ pub(crate) fn hash_path_ex(h: &mut impl sha2::Digest, path: &Path, skip: Option<
         return;
     };
     if meta.is_dir() {
-        let mut kids: Vec<PathBuf> = std::fs::read_dir(path).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        let mut kids: Vec<PathBuf> = std::fs::read_dir(path)
+            .map(|d| d.flatten().filter(|e| hangar_core::registry::is_definition_entry(&e.file_name())).map(|e| e.path()).collect())
+            .unwrap_or_default();
         kids.sort();
         for k in kids {
             hash_path_ex(h, &k, skip, special, extra);
