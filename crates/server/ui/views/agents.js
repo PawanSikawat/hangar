@@ -3,6 +3,7 @@
 // tool and each tool's default model and effort.
 
 import { api, post, put } from "../api.js";
+import { verifyToast } from "../verify-toast.js";
 import { html, v, head, card, kv, grid, btn, pill, lnk, select, alert, code, checkRing, skelCards } from "../components.js";
 import { layout, load, toast, ago } from "../page.js";
 import { onChange } from "../live.js";
@@ -123,12 +124,16 @@ export async function renderAgents(host) {
   }
 
   await load(detail, () => draw(), { skel: skelCards(3), what: "AI tools" });
+  // The record time the page last saw per tool: a toast only for a check that finished since (verify-toast.js).
+  const known = new Map((await api("/agents").catch(() => [])).map((a) => [a.id, a.verification?.at]));
   const stop = onChange(["agents", "registry"], async (c) => {
     if (busy || (document.activeElement && detail.contains(document.activeElement) && document.activeElement.tagName === "SELECT")) return;
     const before = c?.kind === "agents" ? await api("/agents").catch(() => []) : [];
-    const done = before.find((a) => a.id === c?.id && !a.verifying && a.verification);
+    const done = before.find((a) => a.id === c?.id);
     await draw();
-    if (done && c?.kind === "agents") toast(done.verification_trusted ? `${done.name} verified: every safety check passed` : `${done.name} failed a safety check; Hangar will not run it until this passes`, done.verification_trusted ? "ok" : "bad");
+    const said = c?.kind === "agents" ? verifyToast(done, known.get(done?.id)) : null;
+    for (const a of before) known.set(a.id, a.verification?.at);
+    if (said) toast(said.text, said.kind);
   }, 300);
   return { teardown() { stop(); } };
 }
