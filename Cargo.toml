@@ -6,7 +6,7 @@ members = ["crates/core", "crates/confine", "crates/store", "crates/engine", "cr
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-license = "MIT"
+license-file = "LICENSE"   # MITNC-1.0 (SPDX: LicenseRef-MITNC-1.0); Cargo takes no SPDX `license` for it
 publish = false
 
 [workspace.lints.rust]
