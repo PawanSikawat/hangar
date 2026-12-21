@@ -510,9 +510,16 @@ impl Engine {
         self.record_knowledge(&mut run).await;
         let config_before = self.config_before(&run).await;
         let links_before = self.links_before(&run, self.inner.layout.live_dir_in(slot.index(), &run.id)).await;
+        // What produces its drafts, for an autopilot's record (#44): hashed as the run starts (in
+        // its own task, so it never delays the run) and again when it ends. A run whose inputs
+        // changed meanwhile keeps no print, which fails closed.
+        let started = {
+            let (engine, id) = (self.clone(), run.automation_id.clone());
+            tokio::spawn(async move { engine.autopilot_print(&id).await.ok() })
+        };
         let invoked = self.invoke(&run, cancel, slot.index()).await;
-        // What produced its drafts, for an autopilot's record (#44): taken once the tool is done, so it never delays the run's start.
-        run.context.print = self.autopilot_print(&run.automation_id).await.ok();
+        let ended = self.autopilot_print(&run.automation_id).await.ok();
+        run.context.print = started.await.ok().flatten().filter(|s| Some(s) == ended.as_ref());
         // Signs of injection are read from what the run did, however it ended (#2),
         // and AI-tool config that appeared where it may write (#37).
         let mut signals = self.transcript_tripwires(&run);
@@ -1053,7 +1060,7 @@ impl Engine {
             // contract, and after its undo window; otherwise it waits (#44).
             let mut policy = policy;
             if policy == Policy::Auto && !refused {
-                match self.autopilot_gate(&reg, &d).await {
+                match self.autopilot_gate(&reg, &d, run.context.print.as_deref()).await {
                     crate::autopilot::Gate::Plain => {}
                     crate::autopilot::Gate::Earned(secs) => {
                         windows.insert(d.id.clone(), secs);

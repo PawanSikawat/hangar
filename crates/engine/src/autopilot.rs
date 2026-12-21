@@ -536,7 +536,7 @@ impl Engine {
     /// goes only while nothing has stopped it (the durable stop, read first and
     /// failing closed), inside its contract, while what produces the drafts is
     /// what the record was made under, and after its undo window.
-    pub(crate) async fn autopilot_gate(&self, reg: &Registry, d: &Draft) -> Gate {
+    pub(crate) async fn autopilot_gate(&self, reg: &Registry, d: &Draft, own_print: Option<&str>) -> Gate {
         let Some(spec) = reg.automations.get(&d.automation_id).and_then(|a| a.spec.autopilot.get(&d.action)) else { return Gate::Plain };
         // The owner's doubt comes first, and an unreadable record of it is doubt too.
         match self.inner.store.autopilot_stop(&d.automation_id, &d.action).await {
@@ -576,7 +576,8 @@ impl Engine {
                     None => None,
                 };
                 let now = self.autopilot_print(&d.automation_id).await.ok();
-                if recorded.is_none() || now.is_none() || recorded != now {
+                // The draft's own run must have been made under the accepted print too, and a run whose print could not be settled fails closed.
+                if recorded.is_none() || now.is_none() || recorded != now || own_print.is_none() || own_print != recorded.as_deref() {
                     let why = "what produces the drafts (the model, a skill, a guideline or the definitions it reads) changed since the record it was earned on".to_string();
                     self.stop_for(&d.automation_id, &d.action, &d.id, &why).await;
                     self.revert_autopilot(&d.automation_id, &d.action, "changed", &d.id, &why).await;
@@ -591,7 +592,7 @@ impl Engine {
     /// Why a draft waiting out its undo window must not go now, if it must not:
     /// the automation was held, or the gate no longer lets it through (the
     /// autopilot was stopped, switched off or narrowed, the print changed).
-    pub(crate) async fn autopilot_recheck(&self, d: &Draft) -> Option<String> {
+    pub async fn autopilot_recheck(&self, d: &Draft) -> Option<String> {
         if self.automation_held(&d.automation_id).await {
             return Some(crate::hold::HELD_OUTCOME.to_string());
         }
@@ -603,7 +604,8 @@ impl Engine {
         if !on {
             return Some("Waiting for you: its autopilot is not on any more.".into());
         }
-        match self.autopilot_gate(&reg, d).await {
+        let own = self.inner.store.get_run(&d.run_id).await.ok().and_then(|r| r.context.print);
+        match self.autopilot_gate(&reg, d, own.as_deref()).await {
             Gate::Earned(_) => None,
             Gate::Plain => Some("Waiting for you: its autopilot is not on any more.".into()),
             Gate::Waits(why) => Some(why),
@@ -668,40 +670,39 @@ impl Engine {
     /// `undone`, `changed` or `stopped`. Idempotent. When the file cannot be
     /// written the stop stays in force, so nothing goes on its own meanwhile.
     pub(crate) async fn revert_autopilot(&self, automation_id: &str, action: &str, how: &'static str, draft_id: &str, why: &str) {
-        let reg = self.registry();
-        let on = reg.automations.get(automation_id).is_some_and(|a| a.spec.autopilot.contains_key(action));
-        if !on {
-            let _ = self.inner.store.clear_autopilot_stop(automation_id, action).await;
-            return;
-        }
+        // The stop is lifted only on a positive read of the file from disk: an
+        // automation the registry dropped (a file that does not load) or a file
+        // that cannot be read keeps it, and so does one that says `approve` but
+        // still holds the entry.
         let path = match self.automation_file_of(automation_id) {
             Ok(p) => p,
             Err(_) => return,
         };
         let rel = self.layout().relative(&path);
+        let read = crate::definitions::read_lf(&path, &rel).map_err(|e| e.to_string());
+        let parsed = read.and_then(|t| core::policy_in(&t, action).map(|p| (t, p)).ok_or_else(|| format!("{rel} does not load")));
+        let (text, policy) = match parsed {
+            Ok(x) => x,
+            Err(e) => {
+                self.revert_failed(automation_id, action, draft_id, why, &rel, &e).await;
+                return;
+            }
+        };
+        let entry = core::entry_in(&text, action).is_some();
+        if !entry {
+            if policy != Policy::Auto {
+                let _ = self.inner.store.clear_autopilot_stop(automation_id, action).await;
+            }
+            return;
+        }
         let act = action.to_string();
         let edited = self.edit_definition(&path, |t| switch_off(&act, t, &rel), "switching the autopilot back").await;
         match edited {
             Ok(_) => {}
-            // Already switched, by another decision or by hand.
-            Err(EngineError::Conflict(_)) => {
-                let _ = self.inner.store.clear_autopilot_stop(automation_id, action).await;
-                return;
-            }
+            // Not `auto` any more but the entry is still there: nothing sends, and the stop stays.
+            Err(EngineError::Conflict(_)) => return,
             Err(e) => {
-                tracing::error!("could not switch {automation_id}'s autopilot for {action} back: {e}");
-                self.audit(
-                    "hangar",
-                    "autopilot.revert_failed",
-                    format!("automation:{automation_id}"),
-                    json!({ "action": action, "draft": draft_id, "error": e.to_string() }),
-                )
-                .await;
-                self.alert(
-                    Alert::new(AlertKind::System).of(automation_id).at(format!("automations/{automation_id}")),
-                    "An autopilot could not be switched back",
-                    &format!("{why}. Nothing goes on its own meanwhile, but Hangar could not write {rel}: {e}. Set the action to `approve` there by hand."),
-                );
+                self.revert_failed(automation_id, action, draft_id, why, &rel, &e.to_string()).await;
                 return;
             }
         }
@@ -740,6 +741,23 @@ impl Engine {
         );
         self.inner.bus.publish("automation", Some(automation_id));
         self.inner.bus.publish("draft", Some(draft_id));
+    }
+
+    /// A switch-back that could not be done: on record and told, and the stop stays.
+    async fn revert_failed(&self, automation_id: &str, action: &str, draft_id: &str, why: &str, rel: &str, error: &str) {
+        tracing::error!("could not switch {automation_id}'s autopilot for {action} back: {error}");
+        self.audit(
+            "hangar",
+            "autopilot.revert_failed",
+            format!("automation:{automation_id}"),
+            json!({ "action": action, "draft": draft_id, "error": error }),
+        )
+        .await;
+        self.alert(
+            Alert::new(AlertKind::System).of(automation_id).at(format!("automations/{automation_id}")),
+            "An autopilot could not be switched back",
+            &format!("{why}. Nothing goes on its own meanwhile, but Hangar could not change {rel}: {error}. Set the action to `approve` there by hand."),
+        );
     }
 
     /// After the owner's undo or rejection has been decided: switch the file back.

@@ -995,3 +995,108 @@ async fn an_automatic_send_is_marked_until_you_undo_it_and_then_it_is_yours_to_d
     let sent = h.e.approve_draft(&d.id, DraftEdit::default()).await.expect("approved");
     assert_eq!(sent.status, DraftStatus::Sent);
 }
+
+#[tokio::test]
+async fn a_stop_is_lifted_only_on_a_positive_read_of_the_file() {
+    let h = harness();
+    on(&h).await;
+    let d = propose(&h, "Digest ready").await;
+    let mixed = file(&h).replacen("name: PR digest\n", "name: PR digest\r\n", 1);
+    write(h.home.path(), "automations/digest/automation.yaml", &mixed);
+    h.e.reload();
+    h.e.undo_send(&d.id).await.expect("undone");
+    let stopped = || async { h.e.store().autopilot_stop("digest", "note").await.expect("read").is_some() };
+    assert!(stopped().await, "the write failed: the stop holds");
+    // The file stops loading: the automation drops out of the registry, and the stop stays.
+    write(h.home.path(), "automations/digest/automation.yaml", "name: [");
+    h.e.reload();
+    h.e.retry_autopilot_stops().await;
+    assert!(stopped().await, "a file that does not load is not a switch-back");
+    // Fixed by hand, still auto with its entry: the stop still holds, and the next draft waits.
+    let fixed = mixed.replace("\r\n", "\n");
+    write(h.home.path(), "automations/digest/automation.yaml", &fixed);
+    h.e.reload();
+    let next = propose(&h, "Digest ready again").await;
+    assert_eq!(next.status, DraftStatus::Pending, "sends did not resume");
+    // The look it made also finished the switch-back, from a file it could read: now the stop is lifted.
+    assert!(!stopped().await, "a positive read of a file that says approve with no entry lifts it");
+    // `approve` with the entry still there is not positively off: a stop put back stays.
+    h.e.store().stop_autopilot("digest", "note", "again", &d.id).await.expect("stopped");
+    write(
+        h.home.path(),
+        "automations/digest/automation.yaml",
+        "name: PR digest\npermissions: { default: approve, note: approve }\nautopilot:\n  note:\n    undo_secs: 600\n",
+    );
+    h.e.reload();
+    assert!(h.e.registry().automations["digest"].spec.autopilot.contains_key("note"), "{}", file(&h));
+    h.e.retry_autopilot_stops().await;
+    assert!(stopped().await, "the entry is still in the file");
+    // Positively off: `approve` and no entry.
+    write(h.home.path(), "automations/digest/automation.yaml", "name: PR digest\npermissions: { default: approve, note: approve }\n");
+    h.e.reload();
+    h.e.retry_autopilot_stops().await;
+    assert!(!stopped().await);
+}
+
+#[tokio::test]
+async fn a_draft_whose_own_run_was_made_under_another_print_does_not_go() {
+    let h = harness();
+    on(&h).await;
+    let current = h.e.autopilot_print("digest").await.expect("print");
+    let waiting = |print: Option<&'static str>| {
+        let h = &h;
+        let current = current.clone();
+        async move {
+            let d = decide(h, 0, Opt { auto: true, status: Some(DraftStatus::Sending), other_print: print, ..Default::default() }).await;
+            let mut run = h.e.store().get_run(&d.run_id).await.expect("run");
+            if print.is_none() {
+                run.context.print = Some(current);
+            } else if print == Some("none") {
+                run.context.print = None;
+            }
+            h.e.store().save_run(run).await.expect("saved");
+            h.e.autopilot_recheck(&d).await
+        }
+    };
+    assert_eq!(waiting(None).await, None, "made under the accepted print: it goes");
+    assert!(waiting(Some("old")).await.is_some_and(|w| w.contains("switched back")), "another print");
+    assert!(waiting(Some("none")).await.is_some(), "a run whose print could not be settled fails closed");
+}
+
+#[tokio::test]
+async fn an_edit_during_a_run_leaves_it_without_a_print() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(r, "actions.yaml", ACTIONS);
+    write(r, "automations/digest/automation.yaml", "name: PR digest\npermissions: { default: approve }\nsteps: [{ title: Read }]\n");
+    let exec = ScriptedExecutor::holding();
+    let e = Engine::builder(r)
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .build()
+        .expect("engine");
+    exec.push_json(json!({ "summary": "s" }));
+    let run = e.start_run("digest", StartRun::manual(Map::new())).await.expect("starts");
+    for _ in 0..1000 {
+        if e.store().get_run(&run.id).await.expect("run").status == RunStatus::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Let the start hash settle, then change what shapes drafts while the tool is still working.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    write(r, "automations/digest/automation.yaml", "name: PR digest\npermissions: { default: approve }\nsteps: [{ title: Read more }]\n");
+    e.reload();
+    exec.release();
+    for _ in 0..1000 {
+        let x = e.store().get_run(&run.id).await.expect("run");
+        if x.status.is_terminal() && !e.is_active(&run.id) {
+            assert_eq!(x.context.print, None, "inputs changed mid-run: no print");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the run did not end");
+}

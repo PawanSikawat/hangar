@@ -231,7 +231,7 @@ pub fn offer(s: &Streak, after: usize) -> Result<Offer, String> {
     if days < MIN_DAYS {
         return Err(format!("the record spans {days} days, {MIN_DAYS} needed"));
     }
-    let spec = AutopilotSpec { undo_secs: DEFAULT_UNDO_SECS, contract: contract_from(&s.rows)?, replies: s.rows.iter().any(|r| r.pinned) };
+    let spec = AutopilotSpec { undo_secs: DEFAULT_UNDO_SECS, contract: contract_from(&s.rows)?, replies: s.rows.iter().all(|r| r.pinned) };
     if let Some(p) = spec.validate().into_iter().next() {
         return Err(p);
     }
@@ -638,5 +638,26 @@ mod tests {
         r.body = "x".into();
         r.recipients = vec!["*@example.org".into()];
         assert!(contract_from(&[r]).is_err(), "a wildcard recipient");
+    }
+
+    #[test]
+    fn a_mixed_record_of_replies_and_new_messages_does_not_allow_replies() {
+        let mk = |pinned: bool| {
+            let mut r = row(1, "x", &[]);
+            r.target = None;
+            r.pinned = pinned;
+            r
+        };
+        let rows: Vec<Row> = (0..10)
+            .map(|i| {
+                let mut r = mk(i % 2 == 0);
+                r.created_at = at((9 - i) * 2);
+                r.decided_at = at((9 - i) * 2);
+                r
+            })
+            .collect();
+        // `replies` stays off, so the drafts that replied would not pass: no offer at all.
+        let why = offer(&Streak { rows, ended_by: None }, 10).expect_err("a mixed record is not offered");
+        assert!(why.contains("would not let draft"), "{why}");
     }
 }
