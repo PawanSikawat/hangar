@@ -1100,3 +1100,43 @@ async fn an_edit_during_a_run_leaves_it_without_a_print() {
     }
     panic!("the run did not end");
 }
+
+#[tokio::test]
+async fn a_switch_back_that_keeps_failing_is_told_once_per_distinct_error() {
+    let h = harness();
+    on(&h).await;
+    let d = propose(&h, "Digest ready").await;
+    let mixed = file(&h).replacen("name: PR digest\n", "name: PR digest\r\n", 1);
+    write(h.home.path(), "automations/digest/automation.yaml", &mixed);
+    h.e.reload();
+    h.e.undo_send(&d.id).await.expect("undone");
+    let told = || async {
+        h.e.store().list_audit(Default::default()).await.expect("audit").iter().filter(|a| a.action == "autopilot.revert_failed").count()
+    };
+    assert_eq!(told().await, 1, "the first failure is told");
+    for _ in 0..2 {
+        h.e.retry_autopilot_stops().await;
+    }
+    // A draft meeting the stop retries too.
+    propose(&h, "Digest again").await;
+    assert_eq!(told().await, 1, "the same failure, retried, stays quiet");
+    // A different error is news.
+    write(h.home.path(), "automations/digest/automation.yaml", "name: [");
+    h.e.reload();
+    h.e.retry_autopilot_stops().await;
+    assert_eq!(told().await, 2, "a changed error is told again");
+    h.e.retry_autopilot_stops().await;
+    assert_eq!(told().await, 2);
+}
+
+#[tokio::test]
+async fn hangars_own_switch_back_note_is_not_one_of_your_reasons() {
+    let h = harness();
+    on(&h).await;
+    let d = propose(&h, "Digest ready").await;
+    h.e.undo_send(&d.id).await.expect("undone");
+    let s = h.e.store().suggestions(Some("digest"), &[SuggestionStatus::Undone]).await.expect("suggestions");
+    assert!(s.iter().any(|x| x.reason.as_deref().is_some_and(|r| r.starts_with("Switched back to approve"))), "it was switched back");
+    let view = h.e.answers_view().await.expect("answers");
+    assert!(view.reasons.iter().all(|r| !r.contains("Switched back")), "{:?}", view.reasons);
+}

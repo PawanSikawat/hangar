@@ -36,6 +36,27 @@ impl Store {
         .await
     }
 
+    /// Note the error a failing switch-back last reported. True when it is news
+    /// (the first report of this stop, or a different error): only then is it
+    /// told again, so a retry that keeps failing the same way stays quiet.
+    pub async fn note_autopilot_error(&self, automation_id: &str, action: &str, error: &str) -> Result<bool> {
+        let (a, x, e) = (automation_id.to_string(), action.to_string(), error.to_string());
+        self.call(move |c| {
+            let last: Option<Option<String>> = c
+                .query_row("SELECT reported FROM autopilot_stops WHERE automation_id = ?1 AND action = ?2", params![a, x], |r| r.get(0))
+                .optional()?;
+            match last {
+                Some(Some(prev)) if prev == e => Ok(false),
+                Some(_) => {
+                    c.execute("UPDATE autopilot_stops SET reported = ?3 WHERE automation_id = ?1 AND action = ?2", params![a, x, e])?;
+                    Ok(true)
+                }
+                None => Ok(true),
+            }
+        })
+        .await
+    }
+
     /// The autopilot is switched back (or on again): nothing is in force.
     pub async fn clear_autopilot_stop(&self, automation_id: &str, action: &str) -> Result<()> {
         let (a, x) = (automation_id.to_string(), action.to_string());

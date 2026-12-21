@@ -527,6 +527,7 @@ const MIGRATIONS: &[&str] = &[
         at            TEXT NOT NULL,
         why           TEXT NOT NULL,
         draft_id      TEXT NOT NULL,
+        reported      TEXT,
         PRIMARY KEY (automation_id, action)
     );
     "#,

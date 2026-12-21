@@ -133,7 +133,8 @@ impl Engine {
         let reasons = ds
             .iter()
             .filter(|d| matches!(d.answer, Answer::TurnedDown | Answer::PutBack))
-            .filter_map(|d| d.reason.clone().filter(|r| !r.trim().is_empty()))
+            // Hangar's own words (an autopilot it switched back) are not what the owner wrote.
+            .filter_map(|d| d.reason.clone().filter(|r| !r.trim().is_empty() && !r.starts_with(hangar_core::autopilot::REVERTED)))
             .take(3)
             .collect();
         let (rules, problem) = match self.analyse_rules() {

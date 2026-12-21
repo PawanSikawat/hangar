@@ -510,16 +510,32 @@ impl Engine {
         self.record_knowledge(&mut run).await;
         let config_before = self.config_before(&run).await;
         let links_before = self.links_before(&run, self.inner.layout.live_dir_in(slot.index(), &run.id)).await;
-        // What produces its drafts, for an autopilot's record (#44): hashed as the run starts (in
-        // its own task, so it never delays the run) and again when it ends. A run whose inputs
-        // changed meanwhile keeps no print, which fails closed.
-        let started = {
-            let (engine, id) = (self.clone(), run.automation_id.clone());
-            tokio::spawn(async move { engine.autopilot_print(&id).await.ok() })
+        // What produces its drafts, for an autopilot's record (#44): hashed from the very registry
+        // snapshot the tool is started with, before it starts, and again when it ends. A run whose
+        // inputs changed meanwhile (or whose snapshot was already replaced) keeps no print, which
+        // fails closed.
+        let snapshot = self.registry();
+        let started = self
+            .autopilot_print_parts(&snapshot, &run.automation_id)
+            .await
+            .ok()
+            .filter(|_| std::sync::Arc::ptr_eq(&snapshot, &self.registry()));
+        // The tool's version is asked for beside the run, never before it.
+        let version = {
+            let (engine, agent) = (self.clone(), started.as_ref().and_then(|(_, a)| *a));
+            tokio::spawn(async move {
+                match agent {
+                    Some(a) => engine.detect_agent(a, false).await.version,
+                    None => None,
+                }
+            })
         };
-        let invoked = self.invoke(&run, cancel, slot.index()).await;
-        let ended = self.autopilot_print(&run.automation_id).await.ok();
-        run.context.print = started.await.ok().flatten().filter(|s| Some(s) == ended.as_ref());
+        let invoked = self.invoke(&run, cancel, slot.index(), snapshot.clone()).await;
+        let ended = self.autopilot_print_parts(&self.registry(), &run.automation_id).await.ok();
+        run.context.print = match (started, ended, version.await) {
+            (Some((a, _)), Some((b, _)), Ok(v)) if a == b => Some(crate::autopilot::combine_print(&a, &v)),
+            _ => None,
+        };
         // Signs of injection are read from what the run did, however it ended (#2),
         // and AI-tool config that appeared where it may write (#37).
         let mut signals = self.transcript_tripwires(&run);
@@ -626,8 +642,13 @@ impl Engine {
     }
 
     /// Build the request and call the executor.
-    async fn invoke(&self, run: &Run, cancel: CancellationToken, slot: usize) -> std::result::Result<(ExecOutput, RunDir), ExecError> {
-        let reg = self.registry();
+    async fn invoke(
+        &self,
+        run: &Run,
+        cancel: CancellationToken,
+        slot: usize,
+        reg: std::sync::Arc<hangar_core::registry::Registry>,
+    ) -> std::result::Result<(ExecOutput, RunDir), ExecError> {
         let mut r = reg.resolve(&run.automation_id).ok_or_else(|| ExecError::Failed("the automation no longer exists".into()))?;
         // A check of a proposed rule (#14): this run's guidelines are what an
         // accept would leave, in the same place; nothing is written and the

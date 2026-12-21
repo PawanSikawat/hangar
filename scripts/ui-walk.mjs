@@ -146,7 +146,7 @@ await step("overview-default", async () => {
   await expect(() => b.eval("document.body.textContent.includes('Spend this month') && document.body.textContent.includes('of $300.00')"), "the spend card, against the home's cap");
   await shoot("overview-default");
 });
-// (Early in the walk, and left applied: see the note above.)
+// (Early in the walk, then undone so the home is as it was.)
 // Earned autopilot (#44): the digest's week notes were approved ten times
 // without a change, so Hangar offers to send them on their own. Change writes
 // the policy and a narrow contract; the first undo switches it back.
@@ -182,6 +182,12 @@ await step("automations-autopilot", async () => {
   await go("#/actions");
   await expect(() => b.eval("[...document.querySelectorAll('.auto-since')].some((e) => e.textContent.includes('pr-digest: auto since'))"), "auto since on the Actions page");
   await shoot("actions-autopilot");
+});
+await step("inbox-autopilot-undone", async () => {
+  const sid = (await api("GET", "/suggestions?status=applied")).find((x) => x.facet === "autopilot.digest-note").id;
+  await api("POST", `/suggestions/${sid}/undo`);
+  const file = readFileSync(join(home, "automations/pr-digest/automation.yaml"), "utf8");
+  if (file.includes("autopilot:") || file.includes("digest-note: auto")) throw new Error(`Undo puts it back: ${file}`);
 });
 // One Inbox (#28): a definition that does not load waits on you above the
 // drafts, with Fix…; the sidebar, the Overview and the list count the same.

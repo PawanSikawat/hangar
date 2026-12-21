@@ -96,6 +96,13 @@ pub(crate) fn switch_off(action: &str, text: &str, rel: &str) -> Result<String> 
     }
 }
 
+/// The print: the parts of what shapes a draft, and the tool's installed version.
+pub(crate) fn combine_print(parts: &str, version: &Option<String>) -> String {
+    use sha2::Digest as _;
+    let h = sha2::Sha256::digest(format!("{parts}|{version:?}").as_bytes());
+    h.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
 /// The outcome a draft in an autopilot's undo window carries.
 pub const AUTO_NOTE: &str = "Autopilot: it sends once its undo window is over.";
 
@@ -174,8 +181,27 @@ impl Engine {
     /// and `learned.md`. A draft counts toward an offer, and an autopilot keeps
     /// sending, only under the print it was earned on.
     pub async fn autopilot_print(&self, automation_id: &str) -> Result<String> {
+        self.autopilot_print_in(&self.registry(), automation_id).await
+    }
+
+    /// [`Self::autopilot_print`] for a given registry snapshot (the one a run is started with).
+    pub(crate) async fn autopilot_print_in(&self, reg: &Registry, automation_id: &str) -> Result<String> {
+        let (parts, agent) = self.autopilot_print_parts(reg, automation_id).await?;
+        let version = match agent {
+            Some(a) => self.detect_agent(a, false).await.version,
+            None => None,
+        };
+        Ok(combine_print(&parts, &version))
+    }
+
+    /// Everything of the print but the AI tool's installed version (asking for it starts the
+    /// tool), and the tool it names. A run takes these at its start without waiting for the tool.
+    pub(crate) async fn autopilot_print_parts(
+        &self,
+        reg: &Registry,
+        automation_id: &str,
+    ) -> Result<(String, Option<hangar_core::enums::Agent>)> {
         use sha2::Digest as _;
-        let reg = self.registry();
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         let r = reg.resolve(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         let mut h = sha2::Sha256::new();
@@ -206,11 +232,8 @@ impl Engine {
         }
         let spec = reg.settings.complete(&r.executor);
         h.update(format!("tool {:?} {:?} {:?}\n", spec.agent(), spec.model(), spec.effort()));
-        if let Some(agent) = spec.agent() {
-            h.update(format!("version {:?}\n", self.detect_agent(agent, false).await.version));
-        }
         h.update(format!("learned {}\n", self.learned_hash(automation_id)));
-        Ok(h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect())
+        Ok((h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect(), spec.agent()))
     }
 
     /// The owner's decisions on an action's drafts from one automation, newest
@@ -676,7 +699,10 @@ impl Engine {
         // still holds the entry.
         let path = match self.automation_file_of(automation_id) {
             Ok(p) => p,
-            Err(_) => return,
+            Err(e) => {
+                self.revert_failed(automation_id, action, draft_id, why, &format!("automations/{automation_id}"), &e.to_string()).await;
+                return;
+            }
         };
         let rel = self.layout().relative(&path);
         let read = crate::definitions::read_lf(&path, &rel).map_err(|e| e.to_string());
@@ -746,6 +772,10 @@ impl Engine {
     /// A switch-back that could not be done: on record and told, and the stop stays.
     async fn revert_failed(&self, automation_id: &str, action: &str, draft_id: &str, why: &str, rel: &str, error: &str) {
         tracing::error!("could not switch {automation_id}'s autopilot for {action} back: {error}");
+        // Told once per stop, and again only when the error changes; retries stay quiet.
+        if !self.inner.store.note_autopilot_error(automation_id, action, error).await.unwrap_or(true) {
+            return;
+        }
         self.audit(
             "hangar",
             "autopilot.revert_failed",
