@@ -402,14 +402,21 @@ impl Engine {
         // The slot it works in (`live/slot-<n>`), held until its folder has
         // left `live/`: a later run is denied every slot but its own.
         let Ok(mut run) = self.inner.store.get_run(run_id).await else { return };
-        let Some(permit) = permit else {
-            run.status = RunStatus::Cancelled;
-            run.error = Some("Cancelled before it started.".into());
-            return self.finish(run, None).await;
-        };
+        let Some(permit) = permit else { return self.cancelled_before_start(run).await };
         // Held across processes too (#40 Y4-F01): a foreground `hangar run` beside `serve` never
         // shares a slot, so every run is denied the other runs' folders. None free is a refusal.
-        let slot = match crate::engine::RunSlot::take(permit, &self.inner.free_slots, &self.inner.layout).await {
+        // Waiting for a slot another process still holds for a moment is cancelled like any wait.
+        let taken = tokio::select! {
+            t = crate::engine::RunSlot::take(permit, &self.inner.free_slots, &self.inner.layout) => Some(t),
+            () = cancel.cancelled() => None,
+        };
+        let Some(taken) = taken else { return self.cancelled_before_start(run).await };
+        // A cancel that arrived as the wait gave up is a cancel, not a refusal.
+        let gave_up_cancelled = matches!(taken, Err(crate::engine::SlotError::Held)) && cancel.is_cancelled();
+        if gave_up_cancelled {
+            return self.cancelled_before_start(run).await;
+        }
+        let slot = match taken {
             Ok(slot) => slot,
             Err(crate::engine::SlotError::Held) => {
                 let why = format!(
@@ -550,6 +557,13 @@ impl Engine {
             }
         }
         self.finish(run, Some(slot)).await;
+    }
+
+    /// End a run the owner cancelled before it took a slot.
+    async fn cancelled_before_start(&self, mut run: Run) {
+        run.status = RunStatus::Cancelled;
+        run.error = Some("Cancelled before it started.".into());
+        self.finish(run, None).await;
     }
 
     /// End a run that waited for Verify safety and did not get it (#42), as `blocked` with the

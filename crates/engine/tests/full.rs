@@ -625,3 +625,26 @@ async fn a_slot_lock_let_go_a_moment_later_does_not_block_the_run() {
     letting_go.join().expect("thread");
     assert_eq!(stored(&e, &run.id).await.status, RunStatus::Succeeded, "{:?}", stored(&e, &run.id).await.error);
 }
+
+/// A run waiting for a slot another process holds ends Cancelled when the owner cancels it, with no
+/// "Run blocked" item: the wait is cancel-aware, and a cancel that arrives as the wait gives up wins.
+#[tokio::test]
+async fn a_run_cancelled_while_a_slot_is_held_by_another_process_ends_cancelled_not_blocked() {
+    let home = shared_home(1);
+    let (e, exec) = engine_on(home.path());
+    let lock_path = e.layout().slot_lock(0);
+    std::fs::create_dir_all(lock_path.parent().expect("state dir")).expect("mkdir");
+    let held = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path).expect("open");
+    held.lock().expect("held by 'another process' for the whole test");
+    let run = e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    // Part way through the wait for the lock.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    e.cancel_run(&run.id).await.expect("cancels");
+    until("it to end", async || stored(&e, &run.id).await.status.is_terminal() && !e.is_active(&run.id)).await;
+    let done = stored(&e, &run.id).await;
+    assert_eq!((done.status, done.error.as_deref()), (RunStatus::Cancelled, Some("Cancelled before it started.")), "{done:?}");
+    let items = e.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("items");
+    assert!(items.iter().all(|i| !i.title.starts_with("Run blocked")), "{items:?}");
+    assert!(exec.requests().is_empty(), "it never ran");
+    drop(held);
+}

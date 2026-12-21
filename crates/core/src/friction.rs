@@ -695,10 +695,18 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
             new_saved.add(e.at, ms_between(*d, e.at));
         }
     }
-    let opened_fix = by_id(Kind::FixOpened, |e| e.entity.as_ref());
+    // A problem can be fixed more than once: each apply is measured from the latest opening of its
+    // problem at or before it, and a gap over an hour is an opening left open, not a fix.
+    let mut opened_fix: HashMap<&str, Vec<DateTime<Utc>>> = HashMap::new();
+    for e in of_kind(Kind::FixOpened) {
+        if let Some(i) = &e.entity {
+            opened_fix.entry(i.as_str()).or_default().push(e.at);
+        }
+    }
     let mut fix_time = Samples::default();
     for e in of_kind(Kind::FixApplied) {
-        if let Some(o) = e.entity.as_ref().and_then(|i| opened_fix.get(i.as_str())).filter(|o| **o <= e.at) {
+        let latest = e.entity.as_ref().and_then(|i| opened_fix.get(i.as_str())).and_then(|v| v.iter().filter(|o| **o <= e.at).max());
+        if let Some(o) = latest.filter(|o| e.at - **o <= Duration::hours(1)) {
             fix_time.add(e.at, ms_between(*o, e.at));
         }
     }
@@ -1291,6 +1299,33 @@ mod tests {
         let m = summarise(&evs, at(1));
         let m = measure(&m, "setup.fix_to_applied");
         assert_eq!((m.n, m.p50), (2, Some(6 * 60_000)), "a: 6 min, b: 6 min");
+    }
+
+    #[test]
+    fn a_fix_is_measured_from_the_latest_opening_of_its_problem_and_a_gap_over_an_hour_is_dropped() {
+        let step = |kind, min: i64, entity: &str| {
+            let mut e = ev(kind, 0);
+            e.at += Duration::minutes(min);
+            e.entity = Some(tag(entity));
+            e
+        };
+        // Opened at 0 and left; opened again at 20; applied at 26: from the second opening (6 min).
+        let s =
+            summarise(&[step(Kind::FixOpened, 0, "fix-a"), step(Kind::FixOpened, 20, "fix-a"), step(Kind::FixApplied, 26, "fix-a")], at(2));
+        assert_eq!(measure(&s, "setup.fix_to_applied").p50, Some(6 * 60_000));
+        // The same problem fixed twice: each apply from its own opening, not from the first.
+        let twice = [
+            step(Kind::FixOpened, 0, "fix-a"),
+            step(Kind::FixApplied, 4, "fix-a"),
+            step(Kind::FixOpened, 200, "fix-a"),
+            step(Kind::FixApplied, 209, "fix-a"),
+        ];
+        let m = summarise(&twice, at(5));
+        let m = measure(&m, "setup.fix_to_applied");
+        assert_eq!((m.n, m.p50, m.p90), (2, Some(4 * 60_000), Some(9 * 60_000)));
+        // An opening more than an hour before is no fix time.
+        let s = summarise(&[step(Kind::FixOpened, 0, "fix-a"), step(Kind::FixApplied, 90, "fix-a")], at(2));
+        assert_eq!(measure(&s, "setup.fix_to_applied").n, 0);
     }
 
     #[test]

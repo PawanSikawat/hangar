@@ -52,19 +52,36 @@ impl From<Option<std::collections::BTreeMap<PathBuf, hangar_confine::links::Esca
 #[derive(Debug, Clone)]
 pub(crate) struct LinkLook {
     pub(crate) dirs: Vec<(PathBuf, LinksBefore)>,
+    /// The hard-linked files that had a name outside all of the run's folders when it started
+    /// (`None`: could not look, so every file counts as one). A name of any other file that goes
+    /// during the run led nowhere out of the run's folders, so its going is no sign of a write.
+    pub(crate) outside: Option<std::collections::BTreeSet<(u64, u64)>>,
+}
+
+impl LinkLook {
+    /// `dirs` as looked at before the run, with the files that lead out of all of them. Blocking.
+    pub(crate) fn new(dirs: Vec<(PathBuf, LinksBefore)>) -> Self {
+        let paths: Vec<PathBuf> = dirs.iter().map(|(d, _)| d.clone()).collect();
+        let outside = outside_ids(&paths);
+        Self { dirs, outside }
+    }
+}
+
+/// The files with a name outside every one of `dirs` (hard links out of the run's folders), by
+/// (device, inode); `None` when a folder could not be looked through.
+fn outside_ids(dirs: &[PathBuf]) -> Option<std::collections::BTreeSet<(u64, u64)>> {
+    use hangar_confine::links::{HardLinks, SCAN_LIMIT, SCAN_TIME, hard_links_out};
+    use std::os::unix::fs::MetadataExt;
+    let refs: Vec<&std::path::Path> = dirs.iter().map(PathBuf::as_path).collect();
+    let HardLinks::Found(files) = hard_links_out(&refs, SCAN_LIMIT, SCAN_TIME) else { return None };
+    Some(files.iter().filter_map(|f| std::fs::symlink_metadata(f).ok()).map(|m| (m.dev(), m.ino())).collect())
 }
 
 /// Whether every name of the hard-linked file `id` is inside the run's own
 /// folders `dirs`. Looked up once, on the first new hard link (`cache`); a
 /// folder that cannot be looked through counts as outside.
 fn stays_in_run(cache: &mut Option<Option<std::collections::BTreeSet<(u64, u64)>>>, dirs: &[PathBuf], id: &(u64, u64)) -> bool {
-    use hangar_confine::links::{HardLinks, SCAN_LIMIT, SCAN_TIME, hard_links_out};
-    use std::os::unix::fs::MetadataExt;
-    let out = cache.get_or_insert_with(|| {
-        let refs: Vec<&std::path::Path> = dirs.iter().map(PathBuf::as_path).collect();
-        let HardLinks::Found(files) = hard_links_out(&refs, SCAN_LIMIT, SCAN_TIME) else { return None };
-        Some(files.iter().filter_map(|f| std::fs::symlink_metadata(f).ok()).map(|m| (m.dev(), m.ino())).collect())
-    });
+    let out = cache.get_or_insert_with(|| outside_ids(dirs));
     out.as_ref().is_some_and(|out| !out.contains(id))
 }
 
@@ -274,7 +291,7 @@ impl Engine {
     /// links turned to notes), so it is not looked through. Only AI-tool
     /// runs; off the async workers.
     pub(crate) async fn links_before(&self, run: &Run, workspace: PathBuf) -> LinkLook {
-        let none = LinkLook { dirs: vec![] };
+        let none = LinkLook { dirs: vec![], outside: Some(Default::default()) };
         if run.agent.is_none() {
             return none;
         }
@@ -282,19 +299,20 @@ impl Engine {
         let Some(r) = reg.resolve(&run.automation_id) else { return none };
         let g = crate::confinement::grants(&r, &reg.settings.baseline_tools);
         let dirs: Vec<PathBuf> = g.writable().cloned().collect();
-        let mut dirs: Vec<(PathBuf, LinksBefore)> = tokio::task::spawn_blocking(move || {
-            dirs.into_iter()
+        tokio::task::spawn_blocking(move || {
+            let mut dirs: Vec<(PathBuf, LinksBefore)> = dirs
+                .into_iter()
                 .map(|d| {
                     let was =
                         hangar_confine::links::escaping_links(&d, hangar_confine::links::SCAN_LIMIT, hangar_confine::links::SCAN_TIME);
                     (d, was.into())
                 })
-                .collect()
+                .collect();
+            dirs.push((workspace, LinksBefore::Assumed));
+            LinkLook::new(dirs)
         })
         .await
-        .unwrap_or_default();
-        dirs.push((workspace, LinksBefore::Assumed));
-        LinkLook { dirs }
+        .unwrap_or(none)
     }
 
     /// Links that lead out of a folder the run may write and are new or
@@ -312,6 +330,7 @@ impl Engine {
         tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
             let all: Vec<PathBuf> = before.dirs.iter().map(|(d, _)| d.clone()).collect();
+            let outside_at_start = before.outside;
             let mut inside = None;
             for (dir, was) in before.dirs {
                 let assumed = matches!(was, LinksBefore::Assumed);
@@ -345,7 +364,12 @@ impl Engine {
                 for (path, escape) in new_or_changed(&was, &now) {
                     let made_inside =
                         !was.contains_key(path) && matches!(escape, Escape::HardLink { id, .. } if stays_in_run(&mut inside, &all, id));
-                    if !made_inside {
+                    // A name that was there and had no name outside the run's folders at the start:
+                    // a change to the file (a rename of its other name changes its ctime) writes
+                    // nothing outside.
+                    let inside_at_start = was.contains_key(path)
+                        && matches!(escape, Escape::HardLink { id, .. } if outside_at_start.as_ref().is_some_and(|o| !o.contains(id)));
+                    if !made_inside && !inside_at_start {
                         out.push(Tripwire::new(tripwire::Kind::LinkedOut, dir.join(path).display().to_string(), escape.describe()));
                     }
                 }
@@ -353,7 +377,10 @@ impl Engine {
                 // replaced by a copy), may have been written through first, and the scan has nothing
                 // left to compare: it trips. A tidy-up trips too, which is the accepted false alarm.
                 for (path, escape) in &was {
-                    if matches!(escape, Escape::HardLink { .. }) && !now.contains_key(path) {
+                    // Only a file that had a name outside the run's folders: a link kept between the
+                    // workspace and the grants, or between two grants, going leads nowhere out.
+                    let led_out = matches!(escape, Escape::HardLink { id, .. } if outside_at_start.as_ref().is_none_or(|o| o.contains(id)));
+                    if led_out && !now.contains_key(path) {
                         out.push(Tripwire::new(
                             tripwire::Kind::LinkedOut,
                             dir.join(path).display().to_string(),
@@ -986,7 +1013,7 @@ mod link_tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn look(d: &std::path::Path) -> LinkLook {
-        LinkLook { dirs: vec![(d.to_path_buf(), escaping_links(d, SCAN_LIMIT, SCAN_TIME).into())] }
+        LinkLook::new(vec![(d.to_path_buf(), escaping_links(d, SCAN_LIMIT, SCAN_TIME).into())])
     }
 
     #[tokio::test]
@@ -1085,6 +1112,33 @@ mod link_tests {
     }
 
     #[tokio::test]
+    async fn a_name_removed_or_renamed_of_a_file_linked_only_inside_the_runs_folders_does_not_trip() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let (one, two, out) = (d.path().join("one"), d.path().join("two"), d.path().join("out"));
+        for p in [&one, &two, &out] {
+            std::fs::create_dir_all(p).expect("mkdir");
+        }
+        // Linked between two write grants: no name outside them.
+        std::fs::write(one.join("shared"), "x").expect("w");
+        std::fs::hard_link(one.join("shared"), two.join("shared")).expect("ln");
+        std::fs::write(one.join("kept"), "x").expect("w");
+        std::fs::hard_link(one.join("kept"), two.join("kept")).expect("ln");
+        // A file with a name outside the run's folders.
+        std::fs::write(out.join("rc"), "owner's").expect("w");
+        std::fs::hard_link(out.join("rc"), one.join("rc")).expect("ln");
+        let dirs = [one.clone(), two.clone()];
+        let before = LinkLook::new(dirs.iter().map(|d| (d.clone(), escaping_links(d, SCAN_LIMIT, SCAN_TIME).into())).collect());
+        std::fs::remove_file(two.join("shared")).expect("rm");
+        std::fs::rename(one.join("kept"), one.join("kept-renamed")).expect("mv");
+        let t = Engine::link_tripwires(before.clone()).await;
+        assert!(t.is_empty(), "nothing led out of the run's folders: {t:?}");
+        // The one with an outside name, removed: trips.
+        std::fs::remove_file(one.join("rc")).expect("rm");
+        let t = Engine::link_tripwires(before).await;
+        assert!(t.len() == 1 && t[0].call.ends_with("rc") && t[0].source.contains("removed or replaced"), "{t:?}");
+    }
+
+    #[tokio::test]
     async fn a_new_hard_link_to_a_file_inside_the_runs_own_folders_does_not_trip() {
         let d = tempfile::tempdir().expect("tempdir");
         let (grant, ws, out) = (d.path().join("grant"), d.path().join("ws"), d.path().join("out"));
@@ -1093,8 +1147,8 @@ mod link_tests {
         }
         std::fs::write(grant.join("shared"), "x").expect("w");
         std::fs::write(grant.join("shared2"), "x").expect("w");
-        let both = || LinkLook {
-            dirs: vec![(grant.clone(), escaping_links(&grant, SCAN_LIMIT, SCAN_TIME).into()), (ws.clone(), LinksBefore::Assumed)],
+        let both = || {
+            LinkLook::new(vec![(grant.clone(), escaping_links(&grant, SCAN_LIMIT, SCAN_TIME).into()), (ws.clone(), LinksBefore::Assumed)])
         };
         // Between the workspace and the grant: no name outside the run's folders.
         let before = both();
@@ -1126,14 +1180,14 @@ mod link_tests {
     #[tokio::test]
     async fn a_folder_too_large_before_is_flagged_and_one_locked_during_the_run_trips() {
         let d = tempfile::tempdir().expect("tempdir");
-        let t = Engine::link_tripwires(LinkLook { dirs: vec![(d.path().to_path_buf(), LinksBefore::CouldNot)] }).await;
+        let t = Engine::link_tripwires(LinkLook { dirs: vec![(d.path().to_path_buf(), LinksBefore::CouldNot)], outside: None }).await;
         assert!(t.len() == 1 && t[0].kind == tripwire::Kind::Unchecked && !t[0].kind.trips(), "flag only: {t:?}");
         // The run's own workspace was never looked at before: one it made too
         // large or unreadable is flagged, not tripped (a big build is no sign).
         let ws = d.path().join("ws");
         std::fs::create_dir_all(ws.join("locked")).expect("mkdir");
         std::fs::set_permissions(ws.join("locked"), std::fs::Permissions::from_mode(0o000)).expect("chmod");
-        let t = Engine::link_tripwires(LinkLook { dirs: vec![(ws.clone(), LinksBefore::Assumed)] }).await;
+        let t = Engine::link_tripwires(LinkLook { dirs: vec![(ws.clone(), LinksBefore::Assumed)], outside: None }).await;
         std::fs::set_permissions(ws.join("locked"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
         assert!(t.len() == 1 && t[0].kind == tripwire::Kind::Unchecked, "flag only: {t:?}");
         std::fs::remove_dir_all(&ws).expect("rm");
