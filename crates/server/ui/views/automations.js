@@ -563,7 +563,7 @@ export async function renderAutomations(host, params) {
     ];
     const docRows = (docs, kind) => docs.length ? html`<div class="links">${docs.map((d) => html`<a class="link-row" href="${d.local ? `#/${kind}s/${d.id}?automation=${a.id}` : `#/${kind}s/${d.id}`}"><b>${d.name}</b>${tag(d.local ? "local" : "global")}<span class="d">${d.description}</span></a>`)}</div>` : html`<div class="empty-line">None linked.</div>`;
     const connectors = a.connectors.length ? html`<div class="links">${a.connectors.map((c) => html`<div class="link-row"><b>${c.name}</b>${pill(c.level, c.level === "read" ? "" : c.level === "destructive" ? "bad" : "warn")}<div class="tools">${c.defined ? c.tools.map((t) => chip(t, "mono")) : html`<span class="bad">not defined in connectors.yaml</span>`}</div></div>`)}</div>` : html`<div class="empty-line">No connectors.</div>`;
-    const actions = tbl(["Action", "Kind", "Policy"], a.actions.map((x) => [html`${lnk(x.name, "#/actions")}<div class="sub2 auto-since" data-action="${x.id}"></div>`, x.kind, pill(x.policy, POLICY_TONE[x.policy])]));
+    const actions = tbl(["Action", "Kind", "Policy"], a.actions.map((x) => [html`${lnk(x.name, "#/actions")}<div class="ap-tag auto-since" data-action="${x.id}"></div>`, x.kind, pill(x.policy, POLICY_TONE[x.policy])]));
     const capRows = [
       ...caps.tools.map((t) => (t.run_by
         ? ["tool · run by Hangar", html`<span class="mono">${t.name}</span> <span class="muted">· ${t.commands.map((c) => c.id).join(", ")} · its credentials stay with Hangar</span>`]

@@ -535,4 +535,14 @@ mod tests {
         assert_eq!(ok("say (non-binding) after a +1"), Ok("say (non-binding) after a +1".into()), "different words are a new rule");
         assert_eq!(ok("Say (non-binding) after a +1."), Err("the rule is already there".into()));
     }
+
+    #[test]
+    fn autopilot_after_is_read_in_range_and_warns_outside_it() {
+        let a: AnalyseSpec = crate::yaml::from_str("autopilot_after: 20").expect("spec");
+        assert_eq!((a.autopilot_after(), a.warnings(AUTOMATION_SKIPPABLE, |_, _| false).len()), (20, 0));
+        let b: AnalyseSpec = crate::yaml::from_str("autopilot_after: 2").expect("spec");
+        assert_eq!(b.autopilot_after(), crate::autopilot::DEFAULT_AFTER);
+        assert!(b.warnings(AUTOMATION_SKIPPABLE, |_, _| false).iter().any(|w| w.contains("autopilot_after")));
+        assert!(!b.is_empty() && AnalyseSpec::default().autopilot_after() == 10);
+    }
 }

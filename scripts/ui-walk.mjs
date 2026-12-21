@@ -2057,19 +2057,19 @@ await step("verify-auto", async () => {
 // Earned autopilot (#44): the digest's week notes were approved ten times
 // without a change, so Hangar offers to send them on their own. Change writes
 // the policy and a narrow contract; the first undo switches it back.
-const autopilotOffer = async () => (await api("GET", "/suggestions?status=pending")).find((x) => x.facet === "autopilot.team-note");
+const autopilotOffer = async () => (await api("GET", "/suggestions?status=pending")).find((x) => x.facet === "autopilot.digest-note");
 await step("inbox-autopilot", async () => {
   await go("#/inbox");
   await expect(() => b.eval("document.querySelector('.rows')?.textContent.includes('earned autopilot') && document.querySelector('.rows')?.textContent.includes('you approved the last 10 unchanged')"), "the offer row, with its record");
   await shoot("inbox-autopilot-row");
   await go(`#/inbox/${(await autopilotOffer()).id}`);
-  await expect(() => b.eval("document.body.textContent.includes('send on their own?') && document.body.textContent.includes('github.com') && document.body.textContent.includes('Undo window: 10 minutes')"), "the record, the contract and the undo window");
+  await expect(() => b.eval("document.body.textContent.includes('send on their own?') && document.body.textContent.includes('github.com') && document.body.textContent.includes('Undo window') && document.body.textContent.includes('10 minutes:')"), "the record, the contract and the undo window");
   await shoot("inbox-autopilot");
 });
 await step("inbox-autopilot-confirm", async () => {
   await b.click("[data-change]");
   await b.until("document.querySelector('.dialog')?.textContent.includes('autopilot:')");
-  await expect(() => b.eval("document.querySelector('.dialog .ev-diff')?.textContent.includes('team-note: auto') && document.querySelector('.dialog').textContent.includes('only after 10 minutes')"), "both parts of the change and the window");
+  await expect(() => b.eval("document.querySelector('.dialog .diff')?.textContent.includes('digest-note: auto') && document.querySelector('.dialog').textContent.includes('only after 10 minutes')"), "both parts of the change and the window");
   await shoot("inbox-autopilot-confirm");
 });
 await step("inbox-autopilot-applied", async () => {
@@ -2077,7 +2077,7 @@ await step("inbox-autopilot-applied", async () => {
   await b.click('.dialog [data-act="yes"]');
   await expect(async () => (await api("GET", `/suggestions/${sid}`)).status === "applied", "applied");
   const file = readFileSync(join(home, "automations/pr-digest/automation.yaml"), "utf8");
-  if (!file.includes("team-note: auto") || !file.includes("undo_secs: 600") || !file.includes('links: ["github.com"]')) throw new Error(`only the policy and the entry are written: ${file}`);
+  if (!file.includes("digest-note: auto") || !file.includes("undo_secs: 600") || !file.includes('links: ["github.com"]')) throw new Error(`only the policy and the entry are written: ${file}`);
   await go(`#/inbox/${sid}`);
   await expect(() => b.eval("document.body.textContent.includes('On since')"), "the decided suggestion says since when");
   await shoot("inbox-autopilot-applied");

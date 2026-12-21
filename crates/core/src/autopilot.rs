@@ -507,4 +507,47 @@ mod tests {
         let d = DraftText { automation: "x", target: None, subject: None, body: &"y".repeat(200), recipients: &[] };
         assert_eq!(spec().outside(&d).len(), 1);
     }
+
+    #[test]
+    fn an_entry_written_by_hand_has_a_default_window_and_every_rule_is_written_back() {
+        let s: AutopilotSpec = serde_json::from_str("{}").expect("empty");
+        assert_eq!(s.undo_secs, DEFAULT_UNDO_SECS);
+        let full = AutopilotSpec {
+            undo_secs: 60,
+            contract: ContractSpec {
+                to: vec!["a@example.org".into()],
+                targets: vec!["x/y#1".into()],
+                links: Some(vec![]),
+                max_chars: Some(10),
+                must_contain: vec!["ok".into()],
+                must_not_contain: vec!["no".into()],
+                ..Default::default()
+            },
+        };
+        let text = add_entry("name: D\n", "note", &full).expect("added");
+        assert_eq!(entry_in(&text, "note"), Some(full));
+        // Blank lines inside and after the block are kept where they were.
+        let spaced = "name: D\nautopilot:\n  a:\n    undo_secs: 60\n\n  b:\n    undo_secs: 60\n\nsteps: []\n";
+        let gone = remove_entry(spaced, "a").expect("removed");
+        assert_eq!(gone, "name: D\nautopilot:\n  b:\n    undo_secs: 60\n\nsteps: []\n");
+        assert_eq!(remove_entry(&gone, "b").expect("last"), "name: D\n\nsteps: []\n");
+    }
+
+    #[test]
+    fn a_target_with_a_stray_space_still_passes_its_own_contract_and_a_bad_cap_is_a_problem() {
+        let mut r = row(1, "x", &[]);
+        r.target = Some("example/lumen#1 ".into());
+        let rows = (0..10)
+            .map(|i| {
+                let mut r = r.clone();
+                r.created_at = at((9 - i) * 2);
+                r.decided_at = at((9 - i) * 2);
+                r
+            })
+            .collect();
+        assert!(offer(&Streak { rows, ended_by: None }, 10).is_ok());
+        let mut bad = AutopilotSpec { undo_secs: 600, contract: ContractSpec::default() };
+        bad.contract.max_chars = Some(0);
+        assert!(!bad.validate().is_empty());
+    }
 }

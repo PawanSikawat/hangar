@@ -100,6 +100,7 @@ struct Opt {
     undone: bool,
     auto: bool,
     changed_text: bool,
+    nosignal: bool,
     other_print: Option<&'static str>,
     body: Option<String>,
     to: Option<&'static str>,
@@ -193,7 +194,7 @@ async fn decide(h: &H, days_ago: i64, o: Opt) -> Draft {
         at: at + chrono::Duration::hours(1),
         used_by: None,
     };
-    if !o.auto && !o.shadow {
+    if !o.auto && !o.shadow && !o.nosignal {
         h.e.store().add_signal(signal).await.expect("signal");
     }
     if o.tripped {
@@ -679,4 +680,111 @@ async fn other_automations_and_actions_are_not_touched_by_an_offer_or_its_accept
     assert_eq!(std::fs::read_to_string(h.home.path().join("automations/other/automation.yaml")).expect("other"), other_before);
     assert_eq!(std::fs::read_to_string(h.home.path().join("actions.yaml")).expect("actions"), actions_before);
     assert_eq!(h.e.registry().automations["other"].spec.permissions.policy_for("note"), Policy::Approve);
+}
+
+#[tokio::test]
+async fn a_send_nobody_decided_says_nothing_and_an_undefined_action_is_not_judged() {
+    let h = harness();
+    record(&h, 9, 12).await;
+    decide(&h, 0, Opt { nosignal: true, ..Default::default() }).await;
+    assert!(offered(&h, "note").await.is_none(), "a send with no decision of yours is no approval");
+    assert!(h.e.suggest_autopilot("digest", "ghost").await.expect("judged").is_none());
+    assert!(h.e.suggest_autopilot("nobody", "note").await.expect("judged").is_none());
+}
+
+#[tokio::test]
+async fn a_pending_offer_goes_stale_when_the_policy_is_held_or_a_wider_draft_was_approved() {
+    // The owner wrote auto by hand meanwhile.
+    let h = harness();
+    record(&h, 10, 12).await;
+    let v = offered(&h, "note").await.expect("offered");
+    write(h.home.path(), "automations/digest/automation.yaml", "name: PR digest\npermissions: { default: approve, note: auto }\n");
+    h.e.reload();
+    let s = h.e.suggestion(&v.suggestion.id).await.expect("view");
+    assert_eq!(s.suggestion.status, SuggestionStatus::Stale, "{:?}", s.suggestion.reason);
+    // Held.
+    let h = harness();
+    record(&h, 10, 12).await;
+    let v = offered(&h, "note").await.expect("offered");
+    h.e.store().trip("digest", "r").await.expect("trip");
+    let s = h.e.suggestion(&v.suggestion.id).await.expect("view");
+    assert!(s.suggestion.reason.as_deref().is_some_and(|r| r.contains("held")), "{:?}", s.suggestion.reason);
+    // A clean approval outside the proposed contract: the owner saw a narrower contract than the record now needs.
+    let h = harness();
+    record(&h, 10, 12).await;
+    let v = offered(&h, "note").await.expect("offered");
+    decide(&h, 0, Opt { body: Some("see https://other.example/x".into()), ..Default::default() }).await;
+    let s = h.e.suggestion(&v.suggestion.id).await.expect("view");
+    assert!(s.suggestion.reason.as_deref().is_some_and(|r| r.contains("outside the proposed contract")), "{:?}", s.suggestion.reason);
+    // An edit since shortens the record below what is needed.
+    let h = harness();
+    record(&h, 10, 12).await;
+    let v = offered(&h, "note").await.expect("offered");
+    decide(&h, 0, Opt { edited: true, ..Default::default() }).await;
+    let s = h.e.suggestion(&v.suggestion.id).await.expect("view");
+    assert!(s.suggestion.reason.as_deref().is_some_and(|r| r.contains("record ended")), "{:?}", s.suggestion.reason);
+}
+
+#[tokio::test]
+async fn a_change_a_stop_caught_while_being_written_is_settled_from_the_file_at_startup() {
+    let h = harness();
+    record(&h, 10, 12).await;
+    let v = offered(&h, "note").await.expect("offered");
+    let id = v.suggestion.id.clone();
+    // Claimed, but the file was not written: it waits again.
+    h.e.store().transition_suggestion(&id, SuggestionStatus::Pending, SuggestionStatus::Applying, None).await.expect("claimed");
+    h.e.settle_applying_suggestions().await;
+    assert_eq!(h.e.store().get_suggestion(&id).await.expect("s").status, SuggestionStatus::Pending);
+    // Claimed and written: applied.
+    h.e.store().transition_suggestion(&id, SuggestionStatus::Pending, SuggestionStatus::Applying, None).await.expect("claimed");
+    let spec = AutopilotSpec::from_json(&v.suggestion.to).expect("spec");
+    let text = hangar_core::autopilot::add_entry(
+        &hangar_core::autopilot::set_policy(&file(&h), "note", Policy::Auto).expect("policy"),
+        "note",
+        &spec,
+    )
+    .expect("entry");
+    write(h.home.path(), "automations/digest/automation.yaml", &text);
+    h.e.reload();
+    h.e.settle_applying_suggestions().await;
+    assert_eq!(h.e.store().get_suggestion(&id).await.expect("s").status, SuggestionStatus::Applied);
+}
+
+#[tokio::test]
+async fn an_autopilot_written_by_hand_sends_after_its_window_and_shows_what_it_sent_since() {
+    let h = harness_with(
+        "name: PR digest\npermissions: { default: approve, note: auto }\nautopilot:\n  note:\n    undo_secs: 1\n    contract:\n      links: [\"github.com\"]\n",
+    );
+    let d = propose(&h, "Digest https://github.com/example/lumen/pull/9").await;
+    assert_eq!(d.status, DraftStatus::Sending);
+    let id = d.id.clone();
+    wait_for("the send", || async { h.e.store().get_draft(&id).await.expect("draft").status == DraftStatus::Sent }).await;
+    let on = h.e.autopilots().await.expect("on");
+    assert_eq!((on.len(), on[0].since, on[0].action.as_str()), (1, None, "note"), "written by hand: no date");
+    // A record made for the same action, applied, shows its sent and waiting drafts.
+    let h = harness();
+    let v = on_with_record(&h).await;
+    write(h.home.path(), "automations/digest/automation.yaml", &file(&h).replace("undo_secs: 600", "undo_secs: 1"));
+    h.e.reload();
+    let d = propose(&h, "Digest https://github.com/example/lumen/pull/9").await;
+    let id = d.id.clone();
+    wait_for("the send", || async { h.e.store().get_draft(&id).await.expect("draft").status == DraftStatus::Sent }).await;
+    let view = h.e.suggestion(&v.suggestion.id).await.expect("view");
+    assert_eq!(view.autopilot.and_then(|a| a.since), Some((1, 0)));
+    assert!(h.e.autopilots().await.expect("on")[0].since.is_some());
+}
+
+async fn on_with_record(h: &H) -> SuggestionView {
+    record(h, 10, 12).await;
+    let v = offered(h, "note").await.expect("offered");
+    accept(h, &v).await;
+    v
+}
+
+#[tokio::test]
+async fn rejecting_a_waiting_draft_of_a_plain_auto_action_changes_nothing() {
+    let h = harness_with("name: PR digest\npermissions: { default: approve, note: auto }\n");
+    let held = decide(&h, 0, Opt { auto: true, status: Some(DraftStatus::Pending), ..Default::default() }).await;
+    h.e.reject_draft(&held.id, None).await.expect("rejected");
+    assert_eq!(h.e.registry().automations["digest"].spec.permissions.policy_for("note"), Policy::Auto, "no autopilot, nothing to switch");
 }

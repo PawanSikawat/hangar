@@ -388,7 +388,7 @@ export async function renderActions(host) {
         a.kind,
         a.command ? html`<span class="mono">${a.command.join(" ")}</span>` : a.delivery || "you, by hand",
         a.contract.length ? html`<span class="chipset">${a.contract.map((r) => html`<span class="chip">${r}</span>`)}</span>` : html`<span class="muted">none</span>`,
-        html`<span class="chipset">${Object.entries(a.policies).map(([auto, pol]) => html`<span class="chip">${auto}: <b class="${pol === "auto" ? "warn" : ""}">${pol}</b></span>`)}</span><div class="sub2 auto-since" data-action="${a.id}"></div>`,
+        html`<span class="chipset">${Object.entries(a.policies).map(([auto, pol]) => html`<span class="chip">${auto}: <b class="${pol === "auto" ? "warn" : ""}">${pol}</b></span>`)}</span><div class="ap-tag auto-since" data-action="${a.id}"></div>`,
       ])) }) : empty("No actions.", "Define outward actions in actions.yaml.", { icon: "send" })}
       <div id="contract-learning"></div>
       <div id="actions-history"></div>`);

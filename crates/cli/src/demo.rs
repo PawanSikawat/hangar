@@ -355,10 +355,13 @@ async fn earned_autopilot(engine: &Engine) -> Result<()> {
             id: hangar_core::model::new_id(),
             run_id: run.id.clone(),
             automation_id: "pr-digest".into(),
-            action: "team-note".into(),
+            action: "digest-note".into(),
             target: None,
             subject: Some(format!("Weekly digest {}", i + 1)),
-            body: format!("Merged this week: 12 PRs, 3 reviews waiting. Details: https://github.com/example/lumen/pulls (digest {}).", i + 1),
+            body: format!(
+                "Merged this week: 12 PRs, 3 reviews waiting. Details: https://github.com/example/lumen/pulls (digest {}).",
+                i + 1
+            ),
             rationale: None,
             policy: Policy::Approve,
             status: DraftStatus::Sent,
@@ -380,7 +383,7 @@ async fn earned_autopilot(engine: &Engine) -> Result<()> {
             draft_id: Some(draft.id.clone()),
             before: None,
             after: None,
-            detail: "team-note".into(),
+            detail: "digest-note".into(),
             at: at + chrono::Duration::hours(2),
             used_by: None,
         };
@@ -388,7 +391,7 @@ async fn earned_autopilot(engine: &Engine) -> Result<()> {
         engine.store().save_draft(draft).await?;
         engine.store().add_signal(signal).await?;
     }
-    engine.suggest_autopilot("pr-digest", "team-note").await?;
+    engine.suggest_autopilot("pr-digest", "digest-note").await?;
     Ok(())
 }
 

@@ -6,7 +6,7 @@ executor: { type: claude, effort: low, max_budget_usd: 2 }
 skills: [summarize-thread]
 capabilities:
   connectors: { github: read }
-permissions: { default: never, team-note: approve }   # it only reports; the week's note is yours to approve
+permissions: { default: never, digest-note: approve }   # it only reports; the digest note is yours to approve
 health:
   - name: GitHub login
     command: [sh, -c, "echo 'You are not logged into any GitHub hosts.'; exit 1"]

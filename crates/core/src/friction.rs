@@ -1354,4 +1354,17 @@ mod tests {
         assert!(s.slowest.is_empty() && s.automations.is_empty());
         assert!(s.tallies.iter().all(|t| t.key.starts_with("decide.")));
     }
+
+    #[test]
+    fn automatic_sends_and_reverted_autopilots_are_counted_per_automation_and_in_the_trust_tallies() {
+        let mut sent = ev(Kind::DraftAutoSent, 1);
+        sent.automation = Some(tag("pr-digest"));
+        sent.action = Some(tag("team-note"));
+        let evs = vec![sent.clone(), sent, ev(Kind::SuggestionAccepted, 0), ev(Kind::AutopilotReverted, 2)];
+        let s = summarise(&evs, at(5));
+        let row = s.automations.iter().find(|r| r.automation == "pr-digest").expect("row");
+        assert_eq!((row.auto_sent, row.n), (2, 0));
+        assert_eq!((tally_of(&s, "trust.auto_sent").n, tally_of(&s, "trust.autopilot_reverted").n), (2, 1));
+        assert_eq!(tally_of(&s, "trust.autopilot_reverted").of, Some(1));
+    }
 }

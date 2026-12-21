@@ -1071,4 +1071,13 @@ inputs: [{ name: a }, { name: a }]
         assert!(p.iter().any(|m| m == "limits.time needs `soft`"), "{p:?}");
         assert!(crate::yaml::from_str::<AutomationSpec>("name: x\nlimits: { memory: { soft: 1 } }\n").is_err());
     }
+
+    #[test]
+    fn an_autopilot_entry_must_name_a_plain_action_and_have_a_window() {
+        let ok: AutomationSpec = crate::yaml::from_str("name: A\nautopilot: { note: { undo_secs: 60 } }\n").expect("spec");
+        assert!(ok.validate().is_empty());
+        let bad: AutomationSpec = crate::yaml::from_str("name: A\nautopilot: { 'No Good': { undo_secs: 0 } }\n").expect("spec");
+        let p = bad.validate();
+        assert!(p.iter().any(|m| m.starts_with("autopilot:")) && p.iter().any(|m| m.contains("undo window")), "{p:?}");
+    }
 }

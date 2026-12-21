@@ -697,3 +697,40 @@ impl Engine {
 
 /// How long the Inbox keeps the note of a switched-back autopilot, in days.
 pub const NOTE_DAYS: i64 = 14;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FILE: &str = "name: D\npermissions: { default: approve }\n";
+
+    fn spec() -> AutopilotSpec {
+        AutopilotSpec { undo_secs: 600, contract: Default::default() }
+    }
+
+    #[test]
+    fn switching_on_and_off_is_refused_unless_the_file_is_as_the_suggestion_saw_it() {
+        let on = rewrite("note", FILE, "approve", &spec().to_json(), "a.yaml").expect("on");
+        assert_eq!(value_in("note", &on), Some(spec().to_json()));
+        assert_eq!(value_in("note", FILE).as_deref(), Some("approve"));
+        // Already auto, or already with an entry: refused, nothing changed.
+        assert!(
+            matches!(rewrite("note", &on, "approve", &spec().to_json(), "a.yaml"), Err(EngineError::Conflict(m)) if m.contains("and has an autopilot"))
+        );
+        let auto_only = FILE.replace("default: approve", "default: approve, note: auto");
+        assert!(
+            matches!(rewrite("note", &auto_only, "approve", &spec().to_json(), "a.yaml"), Err(EngineError::Conflict(m)) if m.contains("is auto now"))
+        );
+        // Off: needs the entry written, and the one the suggestion wrote.
+        let off = rewrite("note", &on, &spec().to_json(), "approve", "a.yaml").expect("off");
+        assert!(core::entry_in(&off, "note").is_none() && core::policy_in(&off, "note") == Some(Policy::Approve));
+        assert!(
+            matches!(rewrite("note", FILE, "", "approve", "a.yaml"), Err(EngineError::Conflict(m)) if m.contains("not as it was written"))
+        );
+        let other = AutopilotSpec { undo_secs: 60, ..spec() };
+        assert!(matches!(rewrite("note", &on, &other.to_json(), "approve", "a.yaml"), Err(EngineError::Conflict(_))));
+        assert!(matches!(rewrite("note", "name: [", "approve", &spec().to_json(), "a.yaml"), Err(EngineError::Invalid(_))));
+        assert_eq!(words("nope"), "nope");
+        assert!(words(&spec().to_json()).contains("undo for 10 minutes"));
+    }
+}

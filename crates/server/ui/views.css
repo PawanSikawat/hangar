@@ -211,3 +211,8 @@ ul.plain li { margin: 2px 0; }
 
 /* #32: the "left out" list inside the describe dialog's alert */
 ul.tight { margin: 4px 0 0; padding-left: 18px; }
+
+/* Earned autopilot (#44) */
+ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
+.ap-tag { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; color: var(--muted); font-size: var(--fs-sm); line-height: 1.4; }
+.chipset + .ap-tag, .pill + .ap-tag { margin-left: 8px; }
