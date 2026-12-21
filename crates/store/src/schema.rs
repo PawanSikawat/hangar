@@ -469,7 +469,7 @@ const MIGRATIONS: &[&str] = &[
     // hash-chained audit log keeps what it recorded.
     r#"
     UPDATE action_items SET owner = 'agent' WHERE owner = 'claude';
-    UPDATE action_items SET triage = json_set(triage, '$.set_owner', 'agent') WHERE json_extract(triage, '$.set_owner') = 'claude';
+    UPDATE action_items SET triage = json_set(triage, '$.set_owner', 'agent') WHERE json_valid(triage) AND json_extract(triage, '$.set_owner') = 'claude';
     UPDATE triage_corrections SET claude = 'agent' WHERE field = 'owner' AND claude = 'claude';
     UPDATE triage_corrections SET yours = 'agent' WHERE field = 'owner' AND yours = 'claude';
     "#,
@@ -553,6 +553,8 @@ mod tests {
         item("a", "claude", r#"{"state":"done","set_owner":"claude","set_priority":"optional"}"#);
         item("b", "me", r#"{"state":"done","set_owner":"me"}"#);
         item("c", "someone", r#"{"state":"none"}"#);
+        // A value that is not JSON is left as it is, and does not stop the migration.
+        item("d", "claude", "not json");
         let fix = |id: &str, field: &str, set: &str, yours: &str| {
             c.execute(
                 "INSERT INTO triage_corrections (item_id, field, claude, yours, at) VALUES (?1, ?2, ?3, ?4, '2026-11-30T10:00:00Z')",
@@ -568,7 +570,8 @@ mod tests {
         let q = |sql: &str| -> Vec<String> {
             c.prepare(sql).expect("prepare").query_map([], |r| r.get(0)).expect("query").collect::<rusqlite::Result<_>>().expect("rows")
         };
-        assert_eq!(q("SELECT owner FROM action_items ORDER BY id"), ["agent", "me", "someone"]);
+        assert_eq!(q("SELECT owner FROM action_items ORDER BY id"), ["agent", "me", "someone", "agent"]);
+        assert_eq!(q("SELECT triage FROM action_items WHERE id = 'd'"), ["not json"]);
         assert_eq!(q("SELECT json_extract(triage, '$.set_owner') FROM action_items WHERE id = 'a'"), ["agent"]);
         assert_eq!(q("SELECT json_extract(triage, '$.set_priority') FROM action_items WHERE id = 'a'"), ["optional"]);
         assert_eq!(q("SELECT json_extract(triage, '$.set_owner') FROM action_items WHERE id = 'b'"), ["me"]);
