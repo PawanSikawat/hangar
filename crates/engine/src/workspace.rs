@@ -372,6 +372,10 @@ fn copy_tree(src: &Path, dst: &Path, open: &mut Vec<std::path::PathBuf>, secrets
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
+        // What the print hashes is what a run sees: junk is neither copied nor hashed.
+        if hangar_core::registry::is_junk(&entry.file_name()) {
+            continue;
+        }
         let to = dst.join(entry.file_name());
         if entry.file_type()?.is_symlink() {
             let target = std::fs::canonicalize(entry.path()).unwrap_or_else(|_| entry.path());
@@ -764,5 +768,29 @@ mod tests {
         copy_dir(&ws, &skills, &[], Links::Follow, None).expect("copies");
         assert_eq!(std::fs::read_to_string(skills.join("file-link")).expect("r"), "not the run's");
         assert!(!std::fs::symlink_metadata(skills.join("dir-link")).expect("there").file_type().is_symlink());
+    }
+
+    #[test]
+    fn a_skill_is_copied_with_its_real_hidden_files_and_without_junk() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let home = t.path().join("home");
+        fs::create_dir_all(home.join("skills/verify")).expect("mkdir");
+        fs::write(home.join("skills/verify/SKILL.md"), "# Verify").expect("write");
+        fs::write(home.join("skills/verify/.config.json"), "{}").expect("a hidden input the skill reads");
+        for junk in [".DS_Store", "._SKILL.md", "SKILL.md.swp", "SKILL.md~", ".#SKILL.md", "Thumbs.db"] {
+            fs::write(home.join("skills/verify").join(junk), "x").expect("junk");
+        }
+        fs::create_dir_all(home.join("skills/verify/.git")).expect("mkdir");
+        fs::write(home.join("skills/verify/.git/HEAD"), "ref").expect("write");
+        fs::create_dir_all(home.join("automations/a")).expect("mkdir");
+        fs::write(home.join("automations/a/automation.yaml"), "name: A\nskills: [verify]").expect("write");
+        let reg = Registry::load(&home);
+        let rd = RunDir::new(t.path().join("runs/r1"));
+        rd.prepare(&reg.resolve("a").expect("resolves"), &reg.profile, "task", "system", &[]).expect("prepares");
+        let skill = rd.workspace().join(".claude/skills/verify");
+        assert!(skill.join(".config.json").is_file(), "a hidden file the skill reads is copied");
+        for junk in [".DS_Store", "._SKILL.md", "SKILL.md.swp", "SKILL.md~", ".#SKILL.md", "Thumbs.db", ".git"] {
+            assert!(!skill.join(junk).exists(), "{junk} is junk and is not copied");
+        }
     }
 }

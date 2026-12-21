@@ -1280,3 +1280,31 @@ async fn a_hidden_file_written_after_load_does_not_stop_the_autopilot_sending() 
     let d = propose(&h, "Digest ready").await;
     assert_eq!(d.status, DraftStatus::Sending, "it keeps its print and goes into its undo window: {:?}", d.outcome);
 }
+
+#[tokio::test]
+async fn a_hidden_file_a_skill_reads_is_an_input_everywhere_and_a_change_to_it_stops_the_autopilot() {
+    let file = "name: PR digest\npermissions: { default: approve }\nskills: [triage]\n";
+    let h = harness_raw(file);
+    write(h.home.path(), "skills/triage/SKILL.md", "---\nname: Triage\ndescription: x\n---\nsteps\n");
+    write(h.home.path(), "skills/triage/.config.json", "{\"mode\": \"short\"}");
+    h.e.reload();
+    assert!(h.e.registry().problems.is_empty(), "{:#?}", h.e.registry().problems);
+    let (print, evals) = (h.e.autopilot_print("digest").await.expect("print"), h.e.eval_fingerprint("digest").await.expect("fingerprint"));
+    // The earned autopilot, then a change to the hidden file the run reads.
+    let v = on(&h).await;
+    assert_eq!(h.e.suggestion(&v.suggestion.id).await.expect("view").suggestion.status, SuggestionStatus::Applied);
+    write(h.home.path(), "skills/triage/.config.json", "{\"mode\": \"long\"}");
+    // It is a reload trigger: the registry notices without anyone touching a visible file.
+    assert!(h.e.reload_if_changed(), "a real hidden input is part of the reload fingerprint");
+    assert_ne!(print, h.e.autopilot_print("digest").await.expect("print"), "the print changed");
+    assert_ne!(evals, h.e.eval_fingerprint("digest").await.expect("fingerprint"), "the eval fingerprint changed");
+    let d = propose(&h, "Digest ready").await;
+    assert_eq!(d.status, DraftStatus::Pending, "the skill it ran under is not the one the autopilot was earned with: {:?}", d.outcome);
+    // Junk beside it changes nothing, and a later run has a print again (nothing is stuck unreloaded).
+    let settled = h.e.autopilot_print("digest").await.expect("print");
+    std::fs::write(h.home.path().join("skills/triage/.DS_Store"), "x").expect("junk");
+    std::fs::write(h.home.path().join("skills/triage/SKILL.md.swp"), "x").expect("junk");
+    assert!(!h.e.reload_if_changed(), "junk is no reload trigger");
+    assert_eq!(settled, h.e.autopilot_print("digest").await.expect("print"));
+    assert!(print_of_run(&h, StartRun::manual(Map::new())).await.is_some(), "a fresh print after the reload");
+}

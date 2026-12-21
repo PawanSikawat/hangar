@@ -140,10 +140,7 @@ impl PrintInputs {
                 stack.extend(
                     std::fs::read_dir(&p)
                         .map(|d| {
-                            d.flatten()
-                                .filter(|e| hangar_core::registry::is_definition_entry(&e.file_name()))
-                                .map(|e| e.path())
-                                .collect::<Vec<_>>()
+                            d.flatten().filter(|e| !hangar_core::registry::is_junk(&e.file_name())).map(|e| e.path()).collect::<Vec<_>>()
                         })
                         .unwrap_or_default(),
                 );

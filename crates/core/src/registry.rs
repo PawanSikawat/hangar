@@ -561,7 +561,7 @@ impl Loader {
                 Vec::new()
             }
         };
-        out.retain(|p| p.file_name().is_none_or(is_definition_entry));
+        out.retain(|p| !p.file_name().is_some_and(ignored_as_definition));
         out.sort();
         out
     }
@@ -595,12 +595,26 @@ pub(crate) fn yaml_hint(message: &str, text: &str) -> String {
     }
 }
 
-/// Whether a directory entry is part of the definitions: a name that starts with a dot (`.DS_Store`,
-/// an editor's swap file, a tool's folder) never is. The one filter the loaders, [`fingerprint`] and
-/// the autopilot's print (its hash and its freshness check) all use, so they can never disagree on
-/// which files count.
-pub fn is_definition_entry(name: &std::ffi::OsStr) -> bool {
-    !name.to_string_lossy().starts_with('.')
+/// OS and editor noise that is no input of anything: `.DS_Store`, `._*` (AppleDouble), `Thumbs.db`,
+/// editor swap and backup files (`*.swp`, `*.swo`, `*.swx`, `*~`, `.#*` locks) and `.git`. This is the
+/// one filter for "what the run sees": the copy of a skill into a run's workspace, the autopilot's
+/// print (its hash and its freshness stamp), the eval fingerprints and [`fingerprint`] (the reload
+/// trigger) all skip exactly these, so they can never disagree. A real hidden file (a skill's
+/// `.config.json`) is not junk: the run reads it, so a change to it counts everywhere.
+/// (Which *definition* files exist is another rule, `ignored_as_definition`, below.)
+pub fn is_junk(name: &std::ffi::OsStr) -> bool {
+    let n = name.to_string_lossy();
+    matches!(n.as_ref(), ".DS_Store" | "Thumbs.db" | ".git")
+        || n.starts_with("._")
+        || n.starts_with(".#")
+        || n.ends_with('~')
+        || [".swp", ".swo", ".swx"].iter().any(|e| n.ends_with(e))
+}
+
+/// A dot-named file or folder is never loaded as a definition (a `.hidden.yaml` in `automations/`).
+/// This is about which definitions exist, not about what a run sees: see [`is_junk`].
+fn ignored_as_definition(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with('.')
 }
 
 /// A fingerprint of every definition file (path, size, modification time): the
@@ -626,7 +640,7 @@ pub fn fingerprint(root: &Path) -> u64 {
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for e in rd.filter_map(Result::ok) {
-            if !is_definition_entry(&e.file_name()) {
+            if is_junk(&e.file_name()) {
                 continue;
             }
             if e.file_type().is_ok_and(|t| t.is_dir()) {
