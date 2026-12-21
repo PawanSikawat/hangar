@@ -68,6 +68,8 @@ pub(crate) fn hidden_text(d: &Draft) -> Vec<String> {
     let mut fields: Vec<(&str, &str)> = vec![("the body", d.body.as_str())];
     fields.extend(d.target.as_deref().map(|t| ("the target", t)));
     fields.extend(d.subject.as_deref().map(|t| ("the subject", t)));
+    // The agent's "why" is shown beside the text in the Inbox and in a chat (#43).
+    fields.extend(d.rationale.as_deref().map(|t| ("the reason", t)));
     if let Some(x) = &d.delivery {
         fields.extend(x.to.iter().chain(&x.cc).map(|a| ("a recipient", a.as_str())));
     }
@@ -299,13 +301,29 @@ impl Engine {
             let d = self.inner.store.get_draft(id).await?;
             return Err(EngineError::Conflict(format!("the draft is already {}", d.status)));
         }
-        // The text shown is the text decided: checked again now that the draft is
-        // claimed, where nothing can change it any more.
-        if let Some(h) = &origin.expect
-            && *h != hangar_core::remote::text_hash(&self.inner.store.get_draft(id).await?)
-        {
-            let _ = self.inner.store.transition_draft(id, next, DraftStatus::Pending).await;
-            return Err(EngineError::Conflict("the draft changed after it was shown; open it in Hangar".into()));
+        // From a chat, the draft must still be the text that was shown, and
+        // still allowed there: checked again now that it is claimed, where nothing
+        // can change it any more. A hold or a flag that appeared since the press was
+        // read is caught here. (In the Inbox the owner reads the page, with its
+        // warning, and may approve a held draft on purpose: no such check.)
+        let claimed = self.inner.store.get_draft(id).await?;
+        let refusal = if origin.expect.as_deref().is_some_and(|h| h != hangar_core::remote::text_hash(&claimed)) {
+            Some("the draft changed after it was shown; open it in Hangar".to_string())
+        } else if origin.via != hangar_core::remote::Via::Inbox {
+            self.remote_refusal(&claimed).await.map(|why| format!("not decided here: {} Open it in Hangar", why.reason()))
+        } else {
+            None
+        };
+        if let Some(why) = refusal {
+            // Put back as it was: pending, undecided.
+            if self.inner.store.transition_draft(id, next, DraftStatus::Pending).await.unwrap_or(false) {
+                let mut back = claimed;
+                back.status = DraftStatus::Pending;
+                back.decided_at = None;
+                back.send_at = None;
+                let _ = self.inner.store.update_draft(back, DraftStatus::Pending).await;
+            }
+            return Err(EngineError::Conflict(why));
         }
         // The owner's decision is evidence for what the automation should learn (#4).
         self.record_decision(&current, Some(&edited), None).await;
@@ -870,6 +888,10 @@ mod tests {
         }
         d.body = "hello \u{fe0f}\u{fe0f}".into();
         assert!(!hidden_text(&d).is_empty());
+        // The agent's "why" is shown beside the text, so a hidden character there refuses the draft too (#43).
+        d.body = "fine".into();
+        d.rationale = Some("because\u{200b}this".into());
+        assert!(hidden_text(&d).iter().any(|r| r.contains("the reason") && r.contains("U+200B")));
     }
 
     /// #40 OUT-F03: a timer that cannot claim its window sends nothing.

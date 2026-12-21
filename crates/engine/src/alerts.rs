@@ -95,6 +95,20 @@ pub(crate) fn quoted(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// Removes a request's private folder (its URL and token) however the request
+/// ends, a cancelled one included: the guard drops with the future.
+struct ScratchGuard(PathBuf);
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Request folders older than this, found at startup, were left by a Hangar that
+/// stopped mid-request.
+const STALE_SCRATCH: Duration = Duration::from_secs(300);
+
 /// One request of `curl`: where, what to say, an optional header, how long
 /// it may take, and whether the answer's body is wanted (chat replies are;
 /// an alert's is not).
@@ -141,6 +155,7 @@ impl CurlSender {
             let program = process::locate(&self.curl).ok_or("curl was not found")?;
             let dir = self.scratch.join(new_id());
             hangar_confine::private_dir(&dir).map_err(|_| "no private folder for the request".to_string())?;
+            let _guard = ScratchGuard(dir.clone());
             let body = dir.join("body.json");
             let config = dir.join("request.conf");
             let pins = addrs
@@ -163,7 +178,6 @@ impl CurlSender {
             }
             let written = crate::authority::write_private(&body, &r.body).and_then(|_| crate::authority::write_private(&config, &text));
             if written.is_err() {
-                let _ = std::fs::remove_dir_all(&dir);
                 return Err("the request could not be written".into());
             }
             let sink = if r.keep_body { answer.display().to_string() } else { "/dev/null".to_string() };
@@ -215,7 +229,6 @@ impl CurlSender {
             } else {
                 String::new()
             };
-            let _ = std::fs::remove_dir_all(&dir);
             let out = out.map_err(|_| "curl could not run".to_string())?;
             // Only the status: curl's stderr can hold the address, and with it a token.
             let code = String::from_utf8_lossy(&out.stdout).trim().parse::<u16>().ok().filter(|c| *c != 0);
@@ -254,6 +267,8 @@ pub struct AlertsView {
     pub macos_waiting: usize,
     pub notifications: bool,
     pub kinds: Vec<(Kind, &'static str)>,
+    /// Something the last change did that the owner should be told (#43), set by the route that made it.
+    pub note: Option<String>,
 }
 
 impl Engine {
@@ -615,8 +630,24 @@ impl Engine {
         }
     }
 
+    /// Remove request folders (each holds a URL and a token) that a stopped
+    /// Hangar left behind: those not touched for five minutes. Returns how many.
+    pub fn sweep_alert_scratch(&self) -> usize {
+        let dir = self.layout().root().join(hangar_core::layout::STATE_DIR).join("scratch").join("alerts");
+        let Ok(entries) = std::fs::read_dir(&dir) else { return 0 };
+        let mut n = 0;
+        for e in entries.flatten() {
+            let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age >= STALE_SCRATCH);
+            if old && std::fs::remove_dir_all(e.path()).is_ok() {
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// At startup (`serve`): send what a stopped Hangar left waiting.
     pub async fn resume_alerts(&self) -> usize {
+        self.sweep_alert_scratch();
         // A summary claimed but not settled when it stopped is sent again.
         let _ = self.inner.store.reset_digesting().await;
         // A settings file that cannot be read says nothing about the channels:
@@ -676,6 +707,7 @@ impl Engine {
             macos_muted: s.macos_muted,
             notifications: self.registry().settings.notifications,
             problem,
+            note: None,
             kinds: Kind::ALL.iter().map(|k| (*k, k.label())).collect(),
         }
     }
@@ -683,17 +715,19 @@ impl Engine {
     /// Set up or change a channel. A secret of `None` keeps the stored one
     /// (changing its kinds only).
     pub async fn set_alert_channel(&self, channel: ChannelKind, secret: Option<Secret>, kinds: Vec<Kind>) -> Result<()> {
-        self.set_alert_channel_with(channel, secret, kinds, None).await
+        self.set_alert_channel_with(channel, secret, kinds, None).await.map(|_| ())
     }
 
-    /// [`Self::set_alert_channel`], with its timing (#31) in the same write.
+    /// [`Self::set_alert_channel`], with its timing (#31) in the same write. Returns
+    /// a note when the change turned off deciding from the chat (#43), because
+    /// the new address is not a private chat the owner alone is in.
     pub async fn set_alert_channel_with(
         &self,
         channel: ChannelKind,
         secret: Option<Secret>,
         kinds: Vec<Kind>,
         when: Option<core::When>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         if let Some(w) = &when {
             w.validate().map_err(EngineError::Invalid)?;
         }
@@ -716,13 +750,33 @@ impl Engine {
         // Its timing (#31) is kept unless given.
         let when = when.unwrap_or_else(|| s.channels.get(&channel).map(|c| c.when.clone()).unwrap_or_default());
         // Deciding from the chat (#43) is kept when the secret or kinds change.
-        let interactive = s.channels.get(&channel).and_then(|c| c.interactive.clone());
+        // ...unless the new secret points Telegram at a group or a channel, which
+        // has members the owner does not control: then it is turned off, and said.
+        let old = s.channels.get(&channel).cloned();
+        let mut interactive = old.as_ref().and_then(|c| c.interactive.clone());
+        let mut note = None;
+        if let (Some(_), Secret::Telegram { chat, .. }) = (&interactive, &secret)
+            && !crate::remote::telegram_chat_ok(chat)
+        {
+            interactive = None;
+            note = Some("Approving from Telegram was turned off: the chat is no longer a private chat of yours (a positive number). Turn it on again once it is.".to_string());
+        }
         s.channels.insert(channel, Channel { secret, kinds: kinds.clone(), when, interactive });
         self.save_alert_settings(&s)?;
+        if let (Some(why), Some(was)) = (&note, old) {
+            // Its open messages say so, with the credentials they were posted with.
+            for o in self.inner.store.close_channel_offers(channel).await.unwrap_or_default() {
+                let _ = self
+                    .chat_edit(&was, &o, "Hangar: approving from here was turned off because the channel changed. Open Hangar to decide.")
+                    .await;
+            }
+            self.audit("me", "alert.channel.interactive", format!("alerts:{channel}"), json!({ "enabled": false, "why": why })).await;
+            self.inner.chat_state.wake.notify_one();
+        }
         self.audit("me", "alert.channel.set", format!("alerts:{channel}"), json!({ "kinds": kinds, "when": s.channels[&channel].when }))
             .await;
         self.inner.bus.publish("alert", None);
-        Ok(())
+        Ok(note)
     }
 
     /// Remove a channel and drop what waited for it.

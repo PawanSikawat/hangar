@@ -205,6 +205,14 @@ impl std::fmt::Debug for Dialer {
     }
 }
 
+/// Slack's Socket Mode hosts are `wss-<name>.slack.com`; a workspace's own
+/// subdomain (`team.slack.com`, which a member can influence) is not one.
+fn is_socket_host(host: &str) -> bool {
+    host.strip_suffix(".slack.com")
+        .and_then(|label| label.strip_prefix("wss-"))
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+}
+
 /// How long dialling may take.
 const DIAL_SECS: u64 = 15;
 
@@ -223,8 +231,8 @@ impl Dialer {
                 if uri.scheme_str() != Some("wss") || uri.port_u16().is_some_and(|p| p != 443) {
                     return Err("Slack's socket address must be wss:// on port 443".into());
                 }
-                if !(host == SLACK_HOST || host.ends_with(".slack.com")) {
-                    return Err(format!("{host} is not a Slack host"));
+                if !is_socket_host(&host) {
+                    return Err(format!("{host} is not one of Slack's socket hosts"));
                 }
                 let name = host.clone();
                 let resolve = self.resolve.clone();
@@ -276,6 +284,8 @@ pub struct ChatKit {
     /// Waits between reconnects: the first, and the most.
     pub backoff_first: Duration,
     pub backoff_max: Duration,
+    /// A connection that stayed up this long counts as working: the wait is back to the first.
+    pub stable_after: Duration,
 }
 
 impl std::fmt::Debug for ChatKit {
@@ -295,6 +305,7 @@ impl ChatKit {
             poll_secs: 25,
             backoff_first: Duration::from_secs(2),
             backoff_max: Duration::from_secs(300),
+            stable_after: Duration::from_secs(60),
         }
     }
 
@@ -308,6 +319,7 @@ impl ChatKit {
             poll_secs: 1,
             backoff_first: Duration::from_secs(2),
             backoff_max: Duration::from_secs(30),
+            stable_after: Duration::from_secs(60),
         }
     }
 
@@ -322,6 +334,7 @@ impl ChatKit {
             poll_secs: 1,
             backoff_first: Duration::from_millis(20),
             backoff_max: Duration::from_millis(200),
+            stable_after: Duration::from_millis(300),
         }
     }
 }
@@ -345,6 +358,23 @@ mod tests {
         assert_eq!(loopback_target("http://localhost/x"), Ok(("localhost:80".to_string(), "/x".to_string())));
         for bad in ["https://127.0.0.1/x", "http://example.org/x", "http://10.0.0.1/x", "nonsense"] {
             assert!(loopback_target(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_wss_hosts_are_slacks_socket() {
+        for good in ["wss-primary.slack.com", "wss-backup.slack.com", "wss-primary-2.slack.com"] {
+            assert!(is_socket_host(good), "{good}");
+        }
+        for bad in [
+            "team.slack.com",
+            "slack.com",
+            "wss-.slack.com",
+            "wss-a.b.slack.com",
+            "wss-primary.slack.com.evil.example",
+            "wss-a_b.slack.com",
+        ] {
+            assert!(!is_socket_host(bad), "{bad}");
         }
     }
 
@@ -386,6 +416,10 @@ mod tests {
             "ws://wss-primary.slack.com/link",
             "wss://evil.example/link",
             "wss://slack.com.evil.example/link",
+            "wss://myteam.slack.com/link",
+            "wss://slack.com/link",
+            "wss://wss-.evil.slack.com/link",
+            "wss://wss-Primary.slack.com/link",
             "wss://wss-primary.slack.com:8443/link",
             "not a url",
         ] {

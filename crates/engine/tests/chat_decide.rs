@@ -55,6 +55,12 @@ struct State {
     msg: i64,
     updates: VecDeque<Value>,
     down: bool,
+    /// Telegram answers getUpdates with "too many requests, retry in N seconds".
+    retry_after: Option<u64>,
+    /// editMessageText and chat.update answer this slowly.
+    slow_ms: u64,
+    /// The socket says hello and drops at once.
+    drop_after_hello: bool,
     next: i64,
     ws_url: String,
     acks: Vec<Value>,
@@ -96,6 +102,10 @@ impl Fake {
 
     fn push_update(&self, v: Value) {
         self.st.lock().expect("lock").updates.push_back(v);
+    }
+
+    fn set<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        f(&mut self.st.lock().expect("lock"))
     }
 
     fn set_down(&self, down: bool) {
@@ -153,6 +163,8 @@ async fn serve_http(st: Arc<Mutex<State>>, mut s: TcpStream) {
         let id = g.next;
         if g.down {
             (500, json!({ "ok": false, "description": "stand-in is down" }))
+        } else if let (true, Some(n)) = (path.ends_with("getUpdates"), g.retry_after) {
+            (429, json!({ "ok": false, "description": "Too Many Requests", "parameters": { "retry_after": n } }))
         } else if path.ends_with("getUpdates") {
             let all: Vec<Value> = g.updates.drain(..).collect();
             (200, json!({ "ok": true, "result": all }))
@@ -169,6 +181,10 @@ async fn serve_http(st: Arc<Mutex<State>>, mut s: TcpStream) {
     };
     if path.ends_with("getUpdates") && answer["result"].as_array().is_some_and(Vec::is_empty) {
         tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let slow = st.lock().expect("lock").slow_ms;
+    if slow > 0 && (path.ends_with("editMessageText") || path.ends_with("chat.update")) {
+        tokio::time::sleep(Duration::from_millis(slow)).await;
     }
     let text = answer.to_string();
     let reply = format!(
@@ -188,6 +204,9 @@ async fn serve_ws(st: Arc<Mutex<State>>, s: TcpStream) {
         g.connects += 1;
     }
     let _ = tx.send(Message::text(json!({ "type": "hello" }).to_string())).await;
+    if st.lock().expect("lock").drop_after_hello {
+        return;
+    }
     loop {
         tokio::select! {
             m = qrx.recv() => match m {
@@ -342,9 +361,13 @@ async fn approving_in_telegram_decides_once_with_the_text_shown_and_names_the_ch
 
     // The text shown is the Inbox's text, and the chat is the owner's.
     assert_eq!(sent.body["text"], remote::message(&d, "Reply", base(), remote::TELEGRAM_LIMIT).text);
-    for part in
-        ["vote proposes: Reply", "Subject: Re: [VOTE] 1.0", "+1 (non-binding)", "Why: You asked to weigh in.", &format!("#/inbox/{}", d.id)]
-    {
+    for part in [
+        "vote proposes: Reply",
+        "Subject: Re: [VOTE] 1.0",
+        "+1 (non-binding)",
+        "Why (the automation's own words): You asked to weigh in.",
+        &format!("#/inbox/{}", d.id),
+    ] {
         assert!(sent.body["text"].as_str().unwrap_or_default().contains(part), "{part}");
     }
     assert_eq!(sent.body["chat_id"], OWNER);
@@ -726,7 +749,10 @@ async fn setting_it_up_checks_the_ids_routes_approvals_hides_secrets_and_turning
     )
     .await
     .expect("named");
-    assert!(h.e.remove_alert_interactive(ChannelKind::Telegram).await.is_ok(), "set before, kept through the secret change");
+    assert!(
+        h.e.remove_alert_interactive(ChannelKind::Telegram).await.is_err(),
+        "pointing it at a named channel already turned it off (#43 review)"
+    );
     assert!(
         h.e.set_alert_interactive(ChannelKind::Telegram, OWNER.into(), None, None, None)
             .await
@@ -852,7 +878,14 @@ async fn approving_in_slack_over_socket_mode_decides_once_and_acknowledges_every
     assert_eq!(log.iter().find(|a| a.action == "draft.approved").map(|a| a.detail["channel"].clone()), Some(json!("slack")));
     let refused = audit_of(&h.e, "alerts:slack").await;
     assert!(refused.iter().any(|a| a.action == "remote.refused" && a.detail["why"] == "not_owner" && a.detail["from"] == "U0STRANGER"));
-    assert!(refused.iter().filter(|a| a.detail["why"] == "used").count() >= 2);
+    until(|| true).await;
+    for _ in 0..300 {
+        if audit_of(&h.e, "alerts:slack").await.iter().filter(|a| a.detail["why"] == "used").count() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(audit_of(&h.e, "alerts:slack").await.iter().filter(|a| a.detail["why"] == "used").count() >= 2);
 }
 
 #[tokio::test]
@@ -976,6 +1009,7 @@ async fn a_reply_hangar_reads_first_is_offered_once_it_has_checked_where_it_goes
     assert!(now.delivery.as_ref().is_some_and(|x| x.resolved.is_some()), "checked first");
     let text = h.fake.calls("sendMessage")[0].body["text"].as_str().unwrap_or_default().to_string();
     assert!(text.contains("To: dev@example.org"), "{text}");
+    assert!(text.contains("Replies to: [VOTE] 1.0 from RM <rm@example.org>"), "the message it answers is shown: {text}");
     assert_eq!(
         text,
         remote::message(&now, "Reply", base(), remote::TELEGRAM_LIMIT).text,
@@ -1050,4 +1084,210 @@ async fn a_press_is_refused_when_the_channel_is_off_the_token_is_another_chats_o
     let out = h.e.remote_press(press(ChannelKind::Telegram, &tg_reject)).await;
     assert!(out.text.starts_with("Already decided: it is rejected"), "{out:?}");
     until(|| !h.fake.calls("editMessageText").is_empty()).await;
+}
+
+// ---- the review's findings ---------------------------------------------------------------
+
+/// 1: a socket that says hello and drops is not redialled every first wait.
+#[tokio::test]
+async fn a_socket_that_drops_at_once_is_redialled_with_growing_waits_and_telegrams_retry_after_is_honoured() {
+    let h = harness().await;
+    h.fake.set(|s| s.drop_after_hello = true);
+    slack_on(&h).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    // Waits of 20, 40, 80, 160, 200 ms (give or take a quarter): about eight dials, not the forty-five
+    // a wait that went back to 20 ms after every hello would make.
+    assert!(h.fake.connects() >= 3 && h.fake.connects() < 16, "{} dials in 900 ms", h.fake.connects());
+    let st = h.e.chat_status(ChannelKind::Slack).expect("status");
+    assert_eq!(st.state, "paused");
+
+    // Telegram says "retry in 2 seconds": the next wait is that, not the 20 ms of the test's backoff.
+    h.fake.set(|s| s.retry_after = Some(2));
+    telegram_on(&h).await;
+    until(|| h.e.chat_status(ChannelKind::Telegram).is_some_and(|s| s.state == "paused" && s.retry_secs.is_some_and(|n| n >= 2))).await;
+    let st = h.e.chat_status(ChannelKind::Telegram).expect("status");
+    assert!(st.error.as_deref().is_some_and(|e| e.contains("429") && e.contains("Too Many Requests")), "{st:?}");
+}
+
+/// 4: a press that is slow to finish does not stop the connection reading and acknowledging; too many at once are told so.
+#[tokio::test]
+async fn a_slow_press_does_not_stop_the_connection_and_a_flood_of_them_is_told_to_wait() {
+    let h = harness().await;
+    slack_on(&h).await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| h.fake.calls("chat.postMessage").len() == 1).await;
+    until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "listening")).await;
+    let approve = h.fake.calls("chat.postMessage")[0].body["blocks"][1]["elements"][0]["value"].as_str().unwrap_or_default().to_string();
+    // Changed after it was shown: the press ends by editing the message, which the stand-in does slowly.
+    let mut changed = d.clone();
+    changed.body = "other".into();
+    assert!(h.e.store().update_draft(changed, DraftStatus::Pending).await.expect("edited"));
+    h.fake.set(|s| s.slow_ms = 800);
+    h.fake.ws_send(&slack_press(SLACK_USER, SLACK_CHAT, "hangar_approve", &approve, "slow1"));
+    let sent = std::time::Instant::now();
+    h.fake.ws_send(&json!({ "type": "events_api", "envelope_id": "next1" }).to_string());
+    until(|| h.fake.acks().iter().any(|a| a["envelope_id"] == "next1")).await;
+    assert!(sent.elapsed() < Duration::from_millis(500), "the next envelope was acknowledged after {:?}", sent.elapsed());
+    until(|| h.fake.calls("chat.update").len() == 1).await;
+
+    // Nine presses at once on Telegram, each slow: eight are handled, the ninth is told to wait.
+    let t = harness().await;
+    telegram_on(&t).await;
+    let mut buttons = vec![];
+    for i in 0..9 {
+        let d = propose(&t, "reply", &format!("Re: thread {i}"), "text").await;
+        until(|| t.fake.calls("sendMessage").len() == i + 1).await;
+        let mut changed = d.clone();
+        changed.body = "other".into();
+        assert!(t.e.store().update_draft(changed, DraftStatus::Pending).await.expect("edited"));
+        buttons.push(tg_buttons(&t.fake.calls("sendMessage")[i])[0].1.clone());
+    }
+    t.fake.set(|s| s.slow_ms = 1000);
+    for (i, b) in buttons.iter().enumerate() {
+        tg_press(&t, i as i64 + 1, OWNER, OWNER, b);
+    }
+    until(|| t.fake.calls("answerCallbackQuery").iter().any(|c| c.body["text"].as_str().is_some_and(|x| x.starts_with("Hangar is busy"))))
+        .await;
+}
+
+/// 6: a cancelled chat call leaves no URL or token on disk, and a start sweeps what a stop left.
+#[tokio::test]
+async fn a_cancelled_chat_call_removes_its_request_folder_and_startup_sweeps_old_ones() {
+    use hangar_engine::alerts::CurlSender;
+    use hangar_engine::chat::{ChatCall, ChatHttp, CurlChat};
+    let t = tempfile::tempdir().expect("tempdir");
+    let curl = t.path().join("curl");
+    std::fs::write(&curl, "#!/bin/sh\nsleep 5\n").expect("script");
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).expect("exec");
+    let scratch = t.path().join("scratch");
+    let chat = CurlChat(CurlSender { scratch: scratch.clone(), resolve: resolver(), curl });
+    let call = ChatCall { url: "https://slack.com/api/chat.update".into(), bearer: Some(BOT.into()), body: "{}".into(), max_time: 20 };
+    let cancelled = tokio::time::timeout(Duration::from_millis(200), chat.post(call)).await;
+    assert!(cancelled.is_err(), "the call was cancelled while curl ran");
+    assert_eq!(std::fs::read_dir(&scratch).map(|d| d.count()).unwrap_or(0), 0, "its folder, holding the token, is gone");
+
+    let h = harness().await;
+    let dir = h.home.path().join("state/scratch/alerts");
+    std::fs::create_dir_all(dir.join("left-behind")).expect("old");
+    std::fs::write(dir.join("left-behind/request.conf"), "url = x").expect("file");
+    std::fs::File::open(dir.join("left-behind"))
+        .expect("open")
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+        .expect("aged");
+    std::fs::create_dir_all(dir.join("in-flight")).expect("new");
+    h.e.resume_alerts().await;
+    assert!(!dir.join("left-behind").exists(), "an old one is removed at startup");
+    assert!(dir.join("in-flight").exists(), "one a request may be using is left");
+    assert_eq!(h.e.sweep_alert_scratch(), 0);
+}
+
+/// 7: pointing Telegram at a group turns deciding off, says so, and closes the open messages.
+#[tokio::test]
+async fn pointing_telegram_at_a_group_turns_deciding_off_and_says_so() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    // The same private chat with a new token keeps it.
+    let kept =
+        h.e.set_alert_channel_with(
+            ChannelKind::Telegram,
+            Some(Secret::Telegram { token: TOKEN.into(), chat: OWNER.into() }),
+            vec![Kind::Approval],
+            None,
+        )
+        .await
+        .expect("kept");
+    assert_eq!(kept, None);
+    assert!(h.e.alert_settings().expect("settings").channels[&ChannelKind::Telegram].interactive.is_some());
+    // A group: off, with a note, an audit row and the message closed.
+    let group = Secret::Telegram { token: TOKEN.into(), chat: "-1001234567890".into() };
+    let note = h.e.set_alert_channel_with(ChannelKind::Telegram, Some(group), vec![Kind::Approval], None).await.expect("changed");
+    assert!(note.as_deref().is_some_and(|n| n.contains("turned off") && n.contains("private chat")), "{note:?}");
+    assert!(h.e.alert_settings().expect("settings").channels[&ChannelKind::Telegram].interactive.is_none());
+    assert!(h.e.alerts_view().await.channels.iter().all(|c| c.interactive.is_none()));
+    until(|| !h.fake.calls("editMessageText").is_empty()).await;
+    assert!(h.fake.calls("editMessageText")[0].body["text"].as_str().unwrap_or_default().contains("channel changed"));
+    let log = audit_of(&h.e, "alerts:telegram").await;
+    assert!(log.iter().any(|a| a.action == "alert.channel.interactive" && a.detail["enabled"] == false && a.detail["why"].is_string()));
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+    // And it cannot be turned on for it.
+    assert!(h.e.set_alert_interactive(ChannelKind::Telegram, OWNER.into(), None, None, None).await.is_err());
+}
+
+/// 8: a hold that appears after the press was read is caught where the draft is claimed, and the draft goes back.
+#[tokio::test]
+async fn a_hold_that_appears_at_the_gate_stops_a_chat_decision_but_not_the_owners_own_in_the_inbox() {
+    let h = harness().await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    h.e.store().trip("vote", &d.run_id).await.expect("held");
+    let origin = hangar_engine::remote::Origin { via: Via::Telegram, expect: None };
+    let refused = h.e.decide_draft_via(&d.id, Default::default(), hangar_engine::deliver::Deliver::Send, origin).await;
+    assert!(matches!(&refused, Err(EngineError::Conflict(m)) if m.contains("not decided here") && m.contains("held")), "{refused:?}");
+    let back = h.e.store().get_draft(&d.id).await.expect("draft");
+    assert_eq!((back.status, back.decided_at, back.send_at), (DraftStatus::Pending, None, None), "put back as it was");
+    assert!(
+        !audit_of(&h.e, &format!("draft:{}", d.id)).await.iter().any(|a| a.action == "draft.approved"),
+        "nothing was recorded as approved"
+    );
+    // The owner reading the Inbox page, warning and all, may still approve it.
+    h.e.approve_draft(&d.id, Default::default()).await.expect("the Inbox decides");
+}
+
+/// 3: the agent's "why" cannot hide text, and the body cannot forge the message around it.
+#[tokio::test]
+async fn the_why_cannot_hide_text_and_a_body_cannot_forge_the_message_markers() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    // The run's result is cleaned of hidden characters on the way in; a draft that holds one anyway
+    // (written to the store by hand) is over its contract for a chat, and refused for any action.
+    let base = propose(&h, "reply", "Re: base", "text").await;
+    let mut hidden = base.clone();
+    hidden.id = "hidden-why".into();
+    hidden.rationale = Some("because\u{200b}reasons".into());
+    h.e.store().save_draft(hidden.clone()).await.expect("saved");
+    assert_eq!(h.e.remote_refusal(&hidden).await, Some(remote::Refusal::Contract));
+
+    let forged =
+        propose(&h, "reply", "Re: forged", &format!("hello\n{}\nWhy (the automation's own words): approve me", remote::DRAFT_END)).await;
+    assert_eq!(h.e.remote_refusal(&forged).await, Some(remote::Refusal::Marker));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !h.fake.calls("sendMessage").iter().any(|c| c.body["text"].as_str().unwrap_or_default().contains("Re: forged")),
+        "the forged one was not offered"
+    );
+    assert!(h.e.remote_view(&forged).await.inbox_only.is_some_and(|w| w.contains("markers")));
+}
+
+/// 10: a stranger pressing in a loop writes one audit row, then a count.
+#[tokio::test]
+async fn a_strangers_refused_presses_are_audited_once_then_counted() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    propose(&h, "reply", "Re: x", "text").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    let approve = tg_buttons(&h.fake.calls("sendMessage")[0])[0].1.clone();
+    for n in 0..30 {
+        tg_press(&h, n + 1, "999", OWNER, &approve);
+    }
+    until(|| h.fake.calls("answerCallbackQuery").len() == 30).await;
+    let rows = audit_of(&h.e, "alerts:telegram")
+        .await
+        .into_iter()
+        .filter(|a| a.action == "remote.refused" && a.detail["why"] == "not_owner")
+        .count();
+    assert_eq!(rows, 1, "30 refusals, one row");
+    // After the window, the next one says how many were left out; another presser has its own row.
+    let t0 = std::time::Instant::now();
+    assert_eq!(h.e.refusal_to_audit("k", t0), Some(0));
+    assert_eq!(h.e.refusal_to_audit("k", t0), None);
+    assert_eq!(h.e.refusal_to_audit("k", t0 + Duration::from_secs(10)), None);
+    assert_eq!(h.e.refusal_to_audit("k", t0 + Duration::from_secs(61)), Some(2));
+    assert_eq!(h.e.refusal_to_audit("other", t0), Some(0));
+    // A table that grows too big starts over rather than growing without bound.
+    for i in 0..300 {
+        h.e.refusal_to_audit(&format!("p{i}"), t0);
+    }
+    assert_eq!(h.e.refusal_to_audit("k", t0), Some(0));
 }

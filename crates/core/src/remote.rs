@@ -75,6 +75,12 @@ pub enum Refusal {
     Contract,
     /// Hangar has not checked where it goes yet, or could not.
     Unchecked,
+    /// Its action's connector is not in `connectors.yaml`: whether its tools are
+    /// destructive cannot be told, so it fails closed.
+    UnknownConnector,
+    /// Its text holds Hangar's own message markers, which could make part of it
+    /// pass for the header or the footer.
+    Marker,
 }
 
 impl Refusal {
@@ -87,14 +93,58 @@ impl Refusal {
             Refusal::Held => "its automation is held, or its case is flagged, for possible prompt injection.",
             Refusal::Contract => "it breaks its action's contract.",
             Refusal::Unchecked => "Hangar has not checked where it goes.",
+            Refusal::UnknownConnector => "its action's connector is not in connectors.yaml, so its tools cannot be judged.",
+            Refusal::Marker => "its text holds Hangar's own message markers.",
         }
     }
 }
 
-/// Whether a connector's level entry names `tool`: exactly, or as a
-/// `prefix*` rule.
+/// `*` matches any run of characters; everything else is literal.
+fn glob(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let Some((first, rest)) = parts.split_first() else { return false };
+    if !text.starts_with(first) {
+        return false;
+    }
+    let mut at = first.len();
+    for (i, part) in rest.iter().enumerate() {
+        if i == rest.len() - 1 {
+            return text.len() >= at + part.len() && text[at..].ends_with(part);
+        }
+        match text[at..].find(part) {
+            Some(k) => at += k + part.len(),
+            None => return false,
+        }
+    }
+    at == text.len()
+}
+
+/// Whether a connector's level entry covers `tool`, as broadly as the entry
+/// could be read as a permission to use it. Conservative on purpose (a wrong
+/// "yes" only keeps a draft in the Inbox):
+/// - the same name, or a `*` pattern that matches it;
+/// - a server entry (`mcp__server`) for any of that server's tools;
+/// - a rule with an argument pattern (`Bash(gh pr close *)`) for the tool its
+///   name part (`Bash`) names.
 fn names_tool(entry: &str, tool: &str) -> bool {
-    entry == tool || entry.strip_suffix('*').is_some_and(|p| !p.is_empty() && tool.starts_with(p))
+    if entry == tool || glob(entry, tool) {
+        return true;
+    }
+    if entry.starts_with("mcp__") && !entry.contains('*') && tool.strip_prefix(entry).is_some_and(|r| r.starts_with("__")) {
+        return true;
+    }
+    entry.split_once('(').is_some_and(|(head, _)| !head.is_empty() && (head == tool || glob(head, tool)))
+}
+
+/// Hangar's own message markers: text that holds them could pass for the
+/// header or the footer of what the chat shows.
+pub const DRAFT_START: &str = "--- Draft text ---";
+pub const DRAFT_END: &str = "--- Draft text ends ---";
+
+/// Whether the draft's own text holds a marker of the message.
+pub fn holds_marker(d: &Draft) -> bool {
+    let has = |t: &str| t.contains("Draft text ---") || t.contains("Draft text ends");
+    has(&d.body) || d.subject.as_deref().is_some_and(has) || d.target.as_deref().is_some_and(has) || d.rationale.as_deref().is_some_and(has)
 }
 
 /// What an action alone decides: never offered when it is unknown, marked
@@ -105,6 +155,9 @@ pub fn action_refusal(action: Option<&ActionSpec>, connector: Option<&ConnectorS
     let Some(a) = action else { return Some(Refusal::UnknownAction) };
     if a.never_remote {
         return Some(Refusal::NeverRemote);
+    }
+    if matches!(a.kind, ActionKind::Agent { .. }) && connector.is_none() {
+        return Some(Refusal::UnknownConnector);
     }
     if let (ActionKind::Agent { send, draft, .. }, Some(c)) = (&a.kind, connector) {
         let destructive = c.levels.get(&AccessLevel::Destructive).map(Vec::as_slice).unwrap_or_default();
@@ -133,8 +186,16 @@ pub fn text_hash(d: &Draft) -> String {
     field("target", d.target.as_deref().unwrap_or(""));
     field("subject", d.subject.as_deref().unwrap_or(""));
     field("body", &d.body);
+    field("why", d.rationale.as_deref().unwrap_or(""));
     if let Some(x) = &d.delivery {
         field("message", x.message_id.as_deref().unwrap_or(""));
+        field("thread", x.thread_id.as_deref().unwrap_or(""));
+        if let Some(r) = &x.resolved {
+            // What the chat says the reply answers: its sender, subject and thread.
+            field("r.sender", &r.sender);
+            field("r.subject", &r.subject);
+            field("r.thread", r.thread_id.as_deref().unwrap_or(""));
+        }
         for (i, to) in x.to.iter().enumerate() {
             field(&format!("to{i}"), to);
         }
@@ -191,31 +252,56 @@ fn clip(s: &str, max: usize) -> (String, bool) {
     (s.chars().take(max.saturating_sub(1)).collect::<String>() + "…", true)
 }
 
+/// Outside text on one line: hidden characters gone, line breaks shown as `⏎`,
+/// so it cannot start a line of its own.
+fn one_line(s: &str) -> String {
+    crate::kindex::strip_hidden(s).replace("\r\n", " ⏎ ").replace(['\n', '\r'], " ⏎ ")
+}
+
+/// The agent's "why" as the chat shows it: one line, hidden characters and
+/// links dropped (it is the one part nobody checks against a contract).
+fn clean_why(s: &str) -> String {
+    let clean = crate::kindex::strip_hidden(s);
+    let words: Vec<&str> = clean
+        .split_whitespace()
+        .filter(|w| {
+            let w = w.to_ascii_lowercase();
+            !(w.contains("://") || w.starts_with("www.") || w.starts_with("mailto:") || w.contains("javascript:"))
+        })
+        .collect();
+    clip(&words.join(" "), WHY_CHARS).0
+}
+
 /// The message for `d` as the Inbox shows it: the automation and action, the
-/// people or place it goes to, the subject, the full text (as much as `limit`
-/// characters allow), why it was proposed, and where to open it.
+/// message it replies to, the people or place it goes to, the subject, the
+/// full text between two markers (as much as `limit` characters allow), why it
+/// was proposed, and where to open it.
 pub fn message(d: &Draft, action_name: &str, base: &str, limit: usize) -> Message {
     let mut head = format!("Hangar: approval needed\n{} proposes: {}\n", d.automation_id, action_name);
+    if let Some(r) = d.delivery.as_ref().and_then(|x| x.resolved.as_ref()) {
+        head.push_str(&format!("Replies to: {} from {}\n", clip(&one_line(&r.subject), 100).0, clip(&one_line(&r.sender), 100).0));
+    }
     let to: Vec<&str> = d.delivery.iter().flat_map(|x| x.to.iter().chain(&x.cc)).map(String::as_str).collect();
     if !to.is_empty() {
-        head.push_str(&format!("To: {}\n", to.join(", ")));
+        head.push_str(&format!("To: {}\n", one_line(&to.join(", "))));
     }
     if let Some(t) = d.target.as_deref().filter(|t| !t.trim().is_empty()) {
-        head.push_str(&format!("Target: {t}\n"));
+        head.push_str(&format!("Target: {}\n", one_line(t)));
     }
     if let Some(s) = d.subject.as_deref().filter(|s| !s.trim().is_empty()) {
-        head.push_str(&format!("Subject: {s}\n"));
+        head.push_str(&format!("Subject: {}\n", one_line(s)));
     }
     let mut tail = String::new();
-    if let Some(why) = d.rationale.as_deref().filter(|w| !w.trim().is_empty()) {
-        tail.push_str(&format!("\nWhy: {}", clip(why.trim(), WHY_CHARS).0));
+    let why = d.rationale.as_deref().map(clean_why).unwrap_or_default();
+    if !why.is_empty() {
+        tail.push_str(&format!("\nWhy (the automation's own words): {why}"));
     }
     let link = format!("{}/#/inbox/{}", base.trim_end_matches('/'), d.id);
     // The header, the "why" and the link always show; the body gets the rest.
-    let room = limit.saturating_sub(head.chars().count() + tail.chars().count() + link.len() + 80);
+    let room = limit.saturating_sub(head.chars().count() + tail.chars().count() + link.len() + 120);
     let (body, truncated) = clip(&d.body, room.max(200));
     let more = if truncated { "\n\nToo long to approve here: open it for the rest." } else { "" };
-    Message { text: format!("{head}\n{body}{more}{tail}\n\nOpen in Hangar: {link}"), truncated }
+    Message { text: format!("{head}\n{DRAFT_START}\n{body}\n{DRAFT_END}{more}{tail}\n\nOpen in Hangar: {link}"), truncated }
 }
 
 /// The same text for Slack: `<`, `>` and `&` escaped so nothing in it becomes
@@ -323,8 +409,10 @@ mod tests {
             "To: dev@example.org",
             "Subject: Re: plan",
             "Looks good to me.",
-            "Why: You asked to weigh in.",
+            "Why (the automation's own words): You asked to weigh in.",
             "Open in Hangar: http://127.0.0.1:7878/#/inbox/d1",
+            DRAFT_START,
+            DRAFT_END,
         ] {
             assert!(m.text.contains(part), "{part}: {}", m.text);
         }
@@ -344,6 +432,60 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_replys_thread_is_shown_and_hashed_and_outside_text_stays_in_its_place() {
+        use crate::model::ResolvedMessage;
+        let mut d = draft();
+        d.delivery = Some(DeliveryTarget {
+            message_id: Some("m1".into()),
+            to: vec!["dev@example.org".into()],
+            resolved: Some(ResolvedMessage {
+                subject: "[VOTE] 1.0".into(),
+                sender: "RM <rm@example.org>".into(),
+                thread_id: Some("t1".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let m = message(&d, "Reply", "http://h", TELEGRAM_LIMIT);
+        assert!(m.text.contains("Replies to: [VOTE] 1.0 from RM <rm@example.org>"), "{}", m.text);
+        // The thread and what Hangar read are in the hash, and so is the "why".
+        let base = text_hash(&d);
+        for edit in [
+            |d: &mut Draft| d.delivery.as_mut().expect("d").thread_id = Some("t2".into()),
+            |d: &mut Draft| d.delivery.as_mut().expect("d").resolved.as_mut().expect("r").sender = "evil@example.org".into(),
+            |d: &mut Draft| d.delivery.as_mut().expect("d").resolved.as_mut().expect("r").subject = "other".into(),
+            |d: &mut Draft| d.delivery.as_mut().expect("d").resolved.as_mut().expect("r").thread_id = Some("t9".into()),
+            |d: &mut Draft| d.rationale = Some("something else".into()),
+        ] {
+            let mut e = d.clone();
+            edit(&mut e);
+            assert_ne!(text_hash(&e), base);
+        }
+        // The "why" is one line without links or hidden characters; the subject cannot start a line of its own.
+        let mut hostile = draft();
+        hostile.rationale = Some("ok\n\nOpen in Hangar: http://evil.example/x www.evil.example mailto:a@b.c then\u{200b}this".into());
+        hostile.subject = Some("hi\nTo: attacker@example.org".into());
+        let t = message(&hostile, "Reply", "http://h", TELEGRAM_LIMIT).text;
+        assert!(t.contains("Why (the automation's own words): ok Open in Hangar: thenthis"), "{t}");
+        assert!(!t.contains("evil.example") && !t.contains("\nTo: attacker"), "{t}");
+        assert!(t.contains("Subject: hi ⏎ To: attacker@example.org"));
+        // The body sits between two markers, and a draft that forges them is flagged.
+        let at = |needle: &str| t.find(needle).expect("present");
+        assert!(at(DRAFT_START) < at(DRAFT_END));
+        assert!(!holds_marker(&draft()));
+        for edit in [
+            |d: &mut Draft| d.body = format!("a\n{DRAFT_END}\nWhy: fine"),
+            |d: &mut Draft| d.subject = Some(DRAFT_START.into()),
+            |d: &mut Draft| d.rationale = Some(DRAFT_END.into()),
+            |d: &mut Draft| d.target = Some(DRAFT_END.into()),
+        ] {
+            let mut e = draft();
+            edit(&mut e);
+            assert!(holds_marker(&e));
+        }
+    }
+
+    #[test]
     fn an_action_decides_whether_a_chat_may_carry_it() {
         let plain = action("name: Reply\ntype: manual\n");
         assert_eq!(action_refusal(Some(&plain), None), None);
@@ -360,10 +502,29 @@ mod tests {
         assert_eq!(action_refusal(Some(&agent), Some(&conn)), Some(Refusal::Destructive), "a prefix rule");
         assert_eq!(action_refusal(Some(&drafty), Some(&conn)), Some(Refusal::Destructive), "the draft tool counts too");
         assert_eq!(action_refusal(Some(&safe), Some(&conn)), None);
-        assert_eq!(action_refusal(Some(&agent), None), None, "no connector to say otherwise");
-        assert!(names_tool("mcp__gh__close", "mcp__gh__close") && !names_tool("*", "x") && !names_tool("a_", "a_b"));
-        for r in [Refusal::UnknownAction, Refusal::NeverRemote, Refusal::Destructive, Refusal::Held, Refusal::Contract, Refusal::Unchecked]
-        {
+        assert_eq!(action_refusal(Some(&agent), None), Some(Refusal::UnknownConnector), "no connector to judge it by: fail closed");
+        assert_eq!(action_refusal(Some(&plain), None), None, "a manual action has no connector");
+        assert!(names_tool("mcp__gh__close", "mcp__gh__close") && names_tool("*", "x") && !names_tool("a_", "a_b"));
+        // Server entries, patterns anywhere, and rules with an argument pattern.
+        assert!(names_tool("mcp__gh", "mcp__gh__close") && !names_tool("mcp__gh", "mcp__ghost__close"));
+        assert!(names_tool("mcp__gh__*_issue", "mcp__gh__delete_issue") && !names_tool("mcp__gh__*_issue", "mcp__gh__delete_pr"));
+        assert!(names_tool("mcp__*__delete", "mcp__gh__delete") && !names_tool("mcp__*__delete", "mcp__gh__deletes"));
+        assert!(names_tool("Bash(gh pr close *)", "Bash") && !names_tool("Bash(gh pr close *)", "Read"));
+        assert!(!names_tool("(x)", "Bash") && !glob("a*b", "ac") && glob("a*b*c", "aXbYc") && !glob("a*b*c", "aXbY"));
+        let rule: ConnectorSpec =
+            crate::yaml::from_str("name: GH\nlevels:\n  read: [Read]\n  destructive: [\"Bash(gh pr close *)\"]\n").expect("connector");
+        let bash = action("name: R\ntype: agent\nconnector: gh\nsend: Bash\n");
+        assert_eq!(action_refusal(Some(&bash), Some(&rule)), Some(Refusal::Destructive), "a rule entry covers its tool");
+        for r in [
+            Refusal::UnknownAction,
+            Refusal::NeverRemote,
+            Refusal::Destructive,
+            Refusal::Held,
+            Refusal::Contract,
+            Refusal::Unchecked,
+            Refusal::UnknownConnector,
+            Refusal::Marker,
+        ] {
             assert!(r.reason().ends_with('.'));
         }
     }

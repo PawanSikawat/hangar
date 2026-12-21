@@ -50,8 +50,10 @@ pub struct ChannelBody {
 /// Set up a channel, or change its kinds (no secret: the stored one stays)
 /// and its timing.
 pub async fn set_channel(State(e): State<Engine>, Path(ch): Path<String>, Json(b): Json<ChannelBody>) -> ApiResult<AlertsView> {
-    e.set_alert_channel_with(channel(&ch)?, b.secret, b.kinds, b.when).await?;
-    Ok(Json(e.alerts_view().await))
+    let note = e.set_alert_channel_with(channel(&ch)?, b.secret, b.kinds, b.when).await?;
+    let mut view = e.alerts_view().await;
+    view.note = note;
+    Ok(Json(view))
 }
 
 pub async fn remove_channel(State(e): State<Engine>, Path(ch): Path<String>) -> ApiResult<AlertsView> {

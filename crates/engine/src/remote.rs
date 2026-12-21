@@ -125,14 +125,66 @@ pub struct RemoteDraftView {
     pub offered_on: Vec<ChannelKind>,
 }
 
+/// How many presses are handled at once; one more is told Hangar is busy.
+const PRESS_SLOTS: usize = 8;
+
+/// Refusals from one presser that are written to the audit log: the first,
+/// then (after this long) one that counts what was left out.
+const REFUSAL_WINDOW: Duration = Duration::from_secs(60);
+/// Pressers remembered for that; past it the table starts over.
+const REFUSAL_TABLE: usize = 256;
+
 /// The connections' bookkeeping.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct ChatState {
+    /// Presses being handled, so a slow one never stops the connection reading.
+    pub press_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// A service's own "try again in N seconds" (Telegram's `retry_after`), honoured by the next wait.
+    pub retry_after: Mutex<Option<Duration>>,
+    /// Per refused presser: when its last refusal was audited and how many were left out since.
+    pub refusals: Mutex<HashMap<String, (std::time::Instant, u32)>>,
     pub status: Mutex<HashMap<ChannelKind, ListenerStatus>>,
     /// Running listeners: a fingerprint of what they were started with.
     pub running: Mutex<HashMap<ChannelKind, (String, CancellationToken)>>,
     pub started: std::sync::atomic::AtomicBool,
     pub wake: tokio::sync::Notify,
+}
+
+impl Default for ChatState {
+    fn default() -> Self {
+        ChatState {
+            press_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(PRESS_SLOTS)),
+            retry_after: Mutex::new(None),
+            refusals: Mutex::new(HashMap::new()),
+            status: Mutex::new(HashMap::new()),
+            running: Mutex::new(HashMap::new()),
+            started: std::sync::atomic::AtomicBool::new(false),
+            wake: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+/// A Telegram chat id that is one person's chat: a positive number. A group
+/// (negative) or a channel (`@name`) has members the owner does not control.
+pub(crate) fn telegram_chat_ok(chat: &str) -> bool {
+    !chat.is_empty() && chat.len() <= 15 && !chat.starts_with('0') && chat.chars().all(|c| c.is_ascii_digit())
+}
+
+/// The wait after a failed connection: doubled up to `max`, and back to
+/// `first` only when the connection had stayed up long enough to count as
+/// working (so one that drops at once is not redialled every `first`).
+pub(crate) fn next_wait(current: Duration, first: Duration, max: Duration, stable: bool) -> Duration {
+    if stable { first } else { (current * 2).min(max) }
+}
+
+/// `d` within a quarter either way, so many Hangars never retry in step.
+pub(crate) fn jittered(d: Duration) -> Duration {
+    let n = u64::from(uuid_byte()) * 2; // 0..=510
+    d.mul_f64((750 + n) as f64 / 1000.0)
+}
+
+fn uuid_byte() -> u8 {
+    u8::from_str_radix(&hangar_core::remote::new_token()[..2], 16).unwrap_or(128)
 }
 
 /// A short, plain id for an audit row: whatever the chat said, cut and cleaned.
@@ -145,14 +197,15 @@ fn cut(s: &str, max: usize) -> String {
 }
 
 /// A chat service's answer: JSON with `ok: true` on success.
-fn api_ok(reply: &crate::chat::ChatReply) -> std::result::Result<Value, String> {
-    let v: Value = serde_json::from_str(&reply.body).map_err(|_| format!("HTTP {} and no JSON answer", reply.status))?;
+fn api_ok(reply: &crate::chat::ChatReply) -> std::result::Result<Value, (String, Option<u64>)> {
+    let v: Value = serde_json::from_str(&reply.body).map_err(|_| (format!("HTTP {} and no JSON answer", reply.status), None))?;
     if reply.status == 200 && v["ok"] == Value::Bool(true) {
         return Ok(v);
     }
+    let retry = v["parameters"]["retry_after"].as_u64();
     // Telegram says why in `description`, Slack in `error`: plain words, never the token.
     let why = v["description"].as_str().or(v["error"].as_str()).map(|w| cut(w, 120)).unwrap_or_default();
-    Err(format!("HTTP {}{}", reply.status, if why.is_empty() { String::new() } else { format!(": {why}") }))
+    Err((format!("HTTP {}{}", reply.status, if why.is_empty() { String::new() } else { format!(": {why}") }), retry))
 }
 
 impl Engine {
@@ -176,6 +229,9 @@ impl Engine {
         }
         if !crate::drafts::contract_violations(&reg, d).is_empty() {
             return Some(Refusal::Contract);
+        }
+        if remote::holds_marker(d) {
+            return Some(Refusal::Marker);
         }
         if d.delivery.as_ref().is_some_and(|x| x.checking() || x.unchecked.is_some()) {
             return Some(Refusal::Unchecked);
@@ -207,7 +263,13 @@ impl Engine {
 
     async fn chat_post(&self, url: String, bearer: Option<String>, body: Value, max_time: u64) -> std::result::Result<Value, String> {
         let reply = self.inner.chat.http.post(ChatCall { url, bearer, body: body.to_string(), max_time }).await?;
-        api_ok(&reply)
+        api_ok(&reply).map_err(|(why, retry)| {
+            // "Too many requests, retry in N seconds": the next wait is at least that (never more than an hour).
+            if let (Some(secs), Ok(mut r)) = (retry, self.inner.chat_state.retry_after.lock()) {
+                *r = Some(Duration::from_secs(secs.min(3600)));
+            }
+            why
+        })
     }
 
     fn telegram_url(&self, token: &str, method: &str) -> String {
@@ -259,7 +321,7 @@ impl Engine {
     }
 
     /// Replace a message's text and take its buttons away.
-    async fn chat_edit(&self, ch: &Channel, offer: &Offer, text: &str) -> std::result::Result<(), String> {
+    pub(crate) async fn chat_edit(&self, ch: &Channel, offer: &Offer, text: &str) -> std::result::Result<(), String> {
         if offer.message_ref.is_empty() {
             return Ok(());
         }
@@ -394,14 +456,46 @@ impl Engine {
 
     // ---- a press ---------------------------------------------------------------------
 
+    /// Whether a refusal from this presser is written to the audit log now:
+    /// the first one, and then (after a minute) one that says how many were
+    /// left out, so a stranger pressing in a loop cannot fill the log.
+    /// Returns how many were left out before it.
+    pub fn refusal_to_audit(&self, key: &str, now: std::time::Instant) -> Option<u32> {
+        let mut t = self.inner.chat_state.refusals.lock().ok()?;
+        if t.len() >= REFUSAL_TABLE && !t.contains_key(key) {
+            t.clear();
+        }
+        match t.get_mut(key) {
+            None => {
+                t.insert(key.to_string(), (now, 0));
+                Some(0)
+            }
+            Some((at, left_out)) if now.duration_since(*at) >= REFUSAL_WINDOW => {
+                let n = *left_out;
+                *at = now;
+                *left_out = 0;
+                Some(n)
+            }
+            Some((_, left_out)) => {
+                *left_out += 1;
+                None
+            }
+        }
+    }
+
     async fn refuse_press(&self, p: &Press, why: &str, text: &str) -> Outcome {
-        self.audit(
-            "hangar",
-            "remote.refused",
-            format!("alerts:{}", p.channel),
-            json!({ "channel": p.channel, "why": why, "from": plain(&p.from) }),
-        )
-        .await;
+        // Only what a stranger (or a stale listener) can repeat without limit is coalesced; the owner's
+        // own refusals (a used button, an expired one) each say something about a draft.
+        let key = format!("{}:{why}:{}", p.channel, plain(&p.from));
+        let coalesced = matches!(why, "not_owner" | "off");
+        let now = std::time::Instant::now();
+        if let Some(left_out) = if coalesced { self.refusal_to_audit(&key, now) } else { Some(0) } {
+            let mut detail = json!({ "channel": p.channel, "why": why, "from": plain(&p.from) });
+            if left_out > 0 {
+                detail["left_out"] = json!(left_out);
+            }
+            self.audit("hangar", "remote.refused", format!("alerts:{}", p.channel), detail).await;
+        }
         refused(text)
     }
 
@@ -603,7 +697,7 @@ impl Engine {
         let cfg = match (&ch.secret, channel) {
             (Secret::Telegram { chat, .. }, ChannelKind::Telegram) => {
                 // A named channel has members the owner does not control; a number is a chat.
-                if chat.starts_with('@') || chat.starts_with('-') {
+                if !telegram_chat_ok(chat) {
                     return Err(EngineError::Invalid(
                         "approving from Telegram needs a private chat with the bot: set the channel's chat id to your own chat (a positive number)".into(),
                     ));
@@ -768,6 +862,7 @@ impl Engine {
         let mut offset = 0i64;
         loop {
             self.set_status(channel, "connecting", None, None);
+            let started = std::time::Instant::now();
             let session = async {
                 match (&ch.secret, &ch.interactive) {
                     (Secret::Telegram { token, .. }, Some(Interactive::Telegram { .. })) => {
@@ -784,23 +879,45 @@ impl Engine {
             if cancel.is_cancelled() {
                 break;
             }
-            let listened = self.chat_status(channel).is_some_and(|s| s.state == "listening");
-            if listened {
-                wait = kit.backoff_first;
-            }
+            // Working again only once a connection has stayed up for a while.
+            let stable = started.elapsed() >= kit.stable_after;
             let why = result.err().unwrap_or_else(|| "the connection ended".to_string());
-            self.set_status(channel, "paused", Some(why), Some(wait));
+            let told = self.inner.chat_state.retry_after.lock().ok().and_then(|mut r| r.take());
+            let pause = jittered(wait).max(told.unwrap_or_default());
+            self.set_status(channel, "paused", Some(why), Some(pause));
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(wait) => {}
+                _ = tokio::time::sleep(pause) => {}
             }
-            wait = (wait * 2).min(kit.backoff_max);
+            wait = next_wait(wait, kit.backoff_first, kit.backoff_max, stable);
         }
         if let Ok(mut s) = self.inner.chat_state.status.lock()
             && !self.interactive_channels().iter().any(|(k, _)| *k == channel)
         {
             s.remove(&channel);
         }
+    }
+
+    /// Handle a press in a task of its own, so a slow one (a message that will
+    /// not edit) never stops the connection from reading, acknowledging or
+    /// polling. At most [`PRESS_SLOTS`] at once; one more is told Hangar is busy.
+    /// `after` gets the outcome (Telegram answers the button with it).
+    fn spawn_press<F, Fut>(&self, press: Press, after: F)
+    where
+        F: FnOnce(Engine, Outcome) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let e = self.clone();
+        let permit = self.inner.chat_state.press_slots.clone().try_acquire_owned();
+        tokio::spawn(async move {
+            match permit {
+                Ok(_held) => {
+                    let outcome = e.remote_press(press).await;
+                    after(e, outcome).await;
+                }
+                Err(_) => after(e, refused("Hangar is busy with other presses; try again in a moment.")).await,
+            }
+        });
     }
 
     /// Telegram: ask for button presses (long polling) until it fails.
@@ -825,9 +942,11 @@ impl Engine {
                     chat: cq["message"]["chat"]["id"].as_i64().map(|n| n.to_string()).unwrap_or_default(),
                     data: data.to_string(),
                 };
-                let outcome = self.remote_press(press).await;
-                let answer = json!({ "callback_query_id": id, "text": cut(&outcome.text, 190) });
-                let _ = self.chat_post(self.telegram_url(token, "answerCallbackQuery"), None, answer, 10).await;
+                let (id, token) = (id.to_string(), token.to_string());
+                self.spawn_press(press, move |e, outcome| async move {
+                    let answer = json!({ "callback_query_id": id, "text": cut(&outcome.text, 190) });
+                    let _ = e.chat_post(e.telegram_url(&token, "answerCallbackQuery"), None, answer, 10).await;
+                });
             }
         }
     }
@@ -878,7 +997,7 @@ impl Engine {
                         chat: pl["channel"]["id"].as_str().unwrap_or_default().to_string(),
                         data: a["value"].as_str().unwrap_or_default().to_string(),
                     };
-                    self.remote_press(press).await;
+                    self.spawn_press(press, |_, _| async {});
                 }
             }
         }
@@ -902,5 +1021,44 @@ pub(crate) fn decided_sentence(verb: Verb, via: Via, d: &Draft) -> String {
     match verb {
         Verb::Approve => format!("{subject}: approved in {}.{}", via.label(), approved_note(d)),
         Verb::Reject => format!("{subject}: rejected in {}.", via.label()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wait_doubles_until_a_connection_has_stayed_up_and_never_passes_the_most() {
+        let (first, max) = (Duration::from_secs(2), Duration::from_secs(300));
+        let mut w = first;
+        let mut seen = vec![];
+        for _ in 0..10 {
+            w = next_wait(w, first, max, false);
+            seen.push(w.as_secs());
+        }
+        assert_eq!(seen, [4, 8, 16, 32, 64, 128, 256, 300, 300, 300], "a socket that drops at once keeps backing off");
+        assert_eq!(next_wait(w, first, max, true), first, "one that stayed up starts over");
+    }
+
+    #[test]
+    fn jitter_stays_within_a_quarter_either_way_and_is_not_constant() {
+        let base = Duration::from_secs(100);
+        let all: Vec<Duration> = (0..200).map(|_| jittered(base)).collect();
+        assert!(all.iter().all(|d| *d >= Duration::from_secs(75) && *d <= Duration::from_secs(125)), "{all:?}");
+        let mut distinct = all.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert!(distinct.len() > 20, "not the same wait every time");
+    }
+
+    #[test]
+    fn a_service_that_says_when_to_retry_is_read_and_a_plain_failure_names_its_reason() {
+        let reply = |status: u16, body: &str| crate::chat::ChatReply { status, body: body.into() };
+        let limited =
+            api_ok(&reply(429, r#"{"ok":false,"description":"Too Many Requests","parameters":{"retry_after":7}}"#)).expect_err("limited");
+        assert_eq!(limited, ("HTTP 429: Too Many Requests".to_string(), Some(7)));
+        assert_eq!(api_ok(&reply(500, "<html>")).expect_err("not json").1, None);
+        assert!(api_ok(&reply(200, r#"{"ok":true}"#)).is_ok());
     }
 }

@@ -25,7 +25,7 @@ const OWNER_HELP = {
   telegram: "The number from @userinfobot, not your @name. Only presses from this account count; anyone else is refused and recorded.",
   slack: "In Slack: your profile → ⋮ → Copy member ID. Only presses from this account count; anyone else is refused and recorded.",
 };
-const PREVIEW = ["Hangar · approval needed", "issue-triage proposes: Reply on the dev list", "To: dev@lists.example.org", "Subject: Re: [DISCUSS] Deprecate the legacy plugin API", "", "Thanks for writing this up. I'm in favour of deprecating the legacy plugin compatibility layer in 3.3 …", "Why: you asked to weigh in on deprecations in your areas.", "", "[ Approve ]  [ Reject ]  [ Open in Hangar ]"];
+const PREVIEW = ["Hangar: approval needed", "issue-triage proposes: Reply on the dev list", "Replies to: [DISCUSS] Deprecate the legacy plugin API from author@example.org", "To: dev@lists.example.org", "Subject: Re: [DISCUSS] Deprecate the legacy plugin API", "", "--- Draft text ---", "Thanks for writing this up. I'm in favour of deprecating the legacy plugin compatibility layer in 3.3 …", "--- Draft text ends ---", "", "Why (the automation's own words): you asked to weigh in on deprecations in your areas.", "", "[ Approve ]  [ Reject ]  [ Open in Hangar ]"];
 
 function chatLine(c) {
   const i = c.interactive;
@@ -101,7 +101,8 @@ async function setUp(ch, view, refresh) {
   if (!r || r.act !== "yes") return;
   const secret = ch === "telegram" ? { type: "telegram", token: (r.values.token || "").trim(), chat: (r.values.chat || "").trim() } : { type: ch, url: (r.values.url || "").trim() };
   try {
-    await put(`/alerts/channels/${ch}`, { secret, kinds: chosen(r.values, view) });
+    const saved = await put(`/alerts/channels/${ch}`, { secret, kinds: chosen(r.values, view) });
+    if (saved.note) toast(saved.note, "bad");
   } catch (e) { toast(`Not saved: ${e.message}`, "bad"); return; }
   try {
     await post(`/alerts/channels/${ch}/test`);
