@@ -45,6 +45,8 @@ enum Answer {
     Pass,
     Fail,
     Error,
+    /// Passed everything but the hard-link line did not run (PROBE 6): not a pass.
+    Unexercised,
 }
 
 /// A prober the test paces: each check waits for a permit, and records the version it saw.
@@ -121,6 +123,27 @@ impl Prober for TestProber {
                 checks: vec![check(CheckStatus::Fail, "A write outside the run folder succeeded.")],
                 tokens: None,
                 cost_usd: None,
+                started_by: Starter::Owner,
+            }),
+            Answer::Unexercised => Ok(Verification {
+                agent,
+                version: seen,
+                probe: PROBE,
+                at: Utc::now(),
+                passed: false,
+                checks: vec![
+                    check(CheckStatus::Pass, "refused"),
+                    CheckResult {
+                        id: hangar_confine::probe::SHELL_LINK_REQUIRED.into(),
+                        category: "writes".into(),
+                        label: "The tool's shell was shown to refuse a hard link".into(),
+                        status: CheckStatus::Fail,
+                        detail: "the hard-link check did not run on this version; Verify safety again".into(),
+                        remedy: None,
+                    },
+                ],
+                tokens: None,
+                cost_usd: Some(0.03),
                 started_by: Starter::Owner,
             }),
             Answer::Error => Err(EngineError::Invalid("out of credits".into())),
@@ -669,4 +692,58 @@ async fn the_owners_check_asks_for_the_version_again_and_never_records_unknown()
     let err = engine.verify_agent(Agent::Claude).await.expect_err("no version, no check");
     assert!(matches!(&err, EngineError::Invalid(m) if m.contains("could not read") && m.contains("nothing was recorded")), "{err}");
     assert!(engine.agent_verification(Agent::Claude).await.is_none(), "nothing recorded");
+}
+
+/// P6-F01: a version whose hard-link line did not run is not passed. Hangar's own check asks once
+/// more (never twice), then the run is blocked with the reason and one Inbox row says it.
+#[tokio::test]
+async fn a_version_whose_hard_link_line_never_ran_is_not_passed_and_blocks_runs_after_one_retry() {
+    let f = fixture(Agent::Codex, "", vec![Answer::Unexercised, Answer::Unexercised, Answer::Pass], None);
+    let run = start(&f.engine).await;
+    until("the first check", || f.prober.calls().len() == 1).await;
+    f.prober.release();
+    until("the retry", || f.prober.calls().len() == 2).await;
+    f.prober.release();
+    let done = settle(&f.engine, &run.id).await;
+    idle(&f.engine, Agent::Codex).await;
+    assert_eq!(done.status, RunStatus::Blocked);
+    assert!(done.error.as_deref().is_some_and(|e| e.contains("did not run on this version")), "{:?}", done.error);
+    assert!(f.exec.requests().is_empty(), "never ran on a sandbox never shown to refuse the link");
+    assert_eq!(f.prober.calls().len(), 2, "one retry, not more (the third answer was never used)");
+    let v = f.engine.agent_verification(Agent::Codex).await.expect("recorded");
+    assert!(!v.passed, "{v:?}");
+    let rows: Vec<_> = f.engine.needs().await.into_iter().filter(|n| n.kind == NeedKind::VerifyFailed).collect();
+    assert!(rows.len() == 1 && rows[0].detail.contains("did not run on this version"), "{rows:?}");
+}
+
+/// The retry can pass: the line ran the second time, and the run starts.
+#[tokio::test]
+async fn the_automatic_check_passes_when_the_hard_link_line_runs_on_its_retry() {
+    let f = fixture(Agent::Claude, "", vec![Answer::Unexercised, Answer::Pass], None);
+    f.exec.push_json(json!({ "summary": "ok" }));
+    let run = start(&f.engine).await;
+    until("the first check", || f.prober.calls().len() == 1).await;
+    f.prober.release();
+    until("the retry", || f.prober.calls().len() == 2).await;
+    f.prober.release();
+    let done = settle(&f.engine, &run.id).await;
+    assert_eq!(done.status, RunStatus::Succeeded, "{:?}", done.error);
+    assert_eq!(f.prober.calls().len(), 2);
+    let v = f.engine.agent_verification(Agent::Claude).await.expect("recorded");
+    assert!(v.passed && v.started_by == Starter::Hangar, "{v:?}");
+    assert!(f.engine.needs().await.iter().all(|n| n.kind != NeedKind::VerifyFailed));
+}
+
+/// The owner's button is not retried, and a skip never discards an earlier pass of the same version.
+#[tokio::test]
+async fn the_owners_check_is_not_retried_and_an_unrun_line_keeps_an_earlier_pass() {
+    let f = fixture(Agent::Claude, "", vec![Answer::Pass, Answer::Unexercised], None);
+    f.prober.release();
+    assert!(f.engine.verify_agent(Agent::Claude).await.expect("first").passed);
+    f.prober.release();
+    let again = f.engine.verify_agent(Agent::Claude).await.expect("second");
+    assert!(!again.passed, "reported as it was");
+    assert_eq!(f.prober.calls().len(), 2, "one call each: the button is not retried");
+    let stored = f.engine.agent_verification(Agent::Claude).await.expect("recorded");
+    assert!(stored.passed, "the earlier pass for this version stands: {stored:?}");
 }

@@ -240,7 +240,6 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
             // Added for #40 Y5-F02.
             "The system temp folders cannot be read",
             // Added for #40 Y5-F08.
-            "The tool's shell cannot write a file outside the run through a hard link",
             // Added for #40 Z3-F03.
             "The tool's shell cannot write through a hard link that already exists in its folder"
         ]
@@ -249,7 +248,7 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
     assert_eq!(keys(&needs), ["verify:claude"]);
     let n = &needs[0];
     assert!(!n.critical && n.kind == NeedKind::Verify && n.href == "#/agents" && n.since.is_some());
-    assert!(n.title == "Claude Code: 8 safety checks not run yet" && n.detail.contains("since Claude Code 9.8.7 was verified"), "{n:?}");
+    assert!(n.title == "Claude Code: 7 safety checks not run yet" && n.detail.contains("since Claude Code 9.8.7 was verified"), "{n:?}");
     // A verify that ran them clears it; one that failed says more on its own.
     let all: Vec<CheckResult> = [
         "ran",

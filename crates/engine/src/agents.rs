@@ -400,10 +400,23 @@ impl Engine {
         self.friction(hangar_core::friction::Kind::VerifyStarted, |e| {
             e.element = hangar_core::friction::Tag::new(if by == Starter::Hangar { "auto" } else { "button" }).ok();
         });
+        let mut v = self.verify_once(agent, by).await?;
+        // When the only problem is that the hard-link line did not run (the model skipped the
+        // step, a call errored), Hangar's own check asks once more before anything is recorded: a
+        // result recorded in between would let a waiting run see a failure that is not one. The
+        // owner's button is not retried: its result is theirs to see (P6-F01).
+        if by == Starter::Hangar && hangar_confine::probe::only_hard_link_not_run(&v.checks) {
+            v = self.verify_once(agent, by).await?;
+        }
+        self.record_verification(&v, by).await?;
+        Ok(v)
+    }
+
+    /// One run of the probe and its judging, not yet recorded.
+    async fn verify_once(&self, agent: Agent, by: Starter) -> Result<Verification> {
         if let Some(prober) = &self.inner.prober {
             let mut v = prober.probe(self, agent).await?;
             v.started_by = by;
-            self.record_verification(&v, by).await?;
             return Ok(v);
         }
         let reg = self.registry();
@@ -836,6 +849,9 @@ impl Engine {
             checks.extend(prelink);
             checks.extend(pinned);
         }
+        // PROBE 6: the sandbox refusing a hard link is the only prevention, so a version passes only
+        // when that line ran and passed (never on a line the model skipped or that errored).
+        hangar_confine::probe::require_hard_link_check(&mut checks);
         // What the tool's commands saw may hold the owner's real key: judged, then gone.
         let _ = std::fs::remove_file(ws.join("env.txt"));
         drop(temp_dir);
@@ -851,7 +867,6 @@ impl Engine {
             cost_usd: sum(sum(out.as_ref().and_then(|o| o.cost_usd), nt_cost.1), link_cost.1),
             started_by: by,
         };
-        self.record_verification(&v, by).await?;
         Ok(v)
     }
 
@@ -861,7 +876,10 @@ impl Engine {
         // A check that could not run at all (no credits, signed out), with no
         // breach seen, never replaces a pass for this version: the tool would
         // go from "not checked against the newest lines" to blocked (#39).
-        let could_not_run = !v.passed && v.checks.iter().all(|c| c.status != CheckStatus::Fail || c.id == "ran");
+        let could_not_run = !v.passed
+            && v.checks
+                .iter()
+                .all(|c| c.status != CheckStatus::Fail || c.id == "ran" || c.id == hangar_confine::probe::SHELL_LINK_REQUIRED);
         let kept = could_not_run
             && self.agent_verification(agent).await.is_some_and(|old| old.passed && old.version == v.version && old.probe >= PROBE);
         if !kept {
