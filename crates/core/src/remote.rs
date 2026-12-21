@@ -303,7 +303,9 @@ fn is_closing(c: char) -> bool {
 /// - an `@` or a look-alike of it is written `[at]`, and `://` is written `[://]`;
 /// - an ASCII dot between two ASCII digits is left as it is (`$3.50`, `0.5%`, `v2.1`, `2.1.3`: a
 ///   host cannot end in an all-digit label), except in a run of digits with three or more such
-///   dots, which is an IPv4 address (`1.2.3.4` is written `1[.]2[.]3[.]4`).
+///   dots, which may be a dotted-quad address (`1.2.3.4` is written `1[.]2[.]3[.]4`; so is a
+///   number in four dotted groups, `1.800.555.1234`). Dotless or shortened addresses
+///   (`2130706433`, `127.1`) stay: chat apps do not turn them into links.
 fn defang(word: &str) -> String {
     let chars: Vec<char> = word.chars().collect();
     // The dots of every run `digits.digits.digits.digits…` with three or more dots.
@@ -609,6 +611,8 @@ mod tests {
             ("v2.1", "v2.1"),
             ("1,000.50", "1,000.50"),
             ("5551234567", "5551234567"),
+            ("1.800.555.1234", "1[.]800[.]555[.]1234"),
+            ("10.2.1.4", "10[.]2[.]1[.]4"),
             ("v2.1.3.", "v2.1.3."),
             ("1\u{ff0e}2\u{ff0e}3", "1[.]2[.]3"),
             ("Done.", "Done."),
