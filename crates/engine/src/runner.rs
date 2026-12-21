@@ -514,12 +514,14 @@ impl Engine {
         // snapshot the tool is started with, before it starts, and again when it ends. A run whose
         // inputs changed meanwhile (or whose snapshot was already replaced) keeps no print, which
         // fails closed.
-        let snapshot = self.registry();
-        let started = self
-            .autopilot_print_parts(&snapshot, &run.automation_id)
-            .await
-            .ok()
-            .filter(|_| std::sync::Arc::ptr_eq(&snapshot, &self.registry()));
+        let inputs = RunInputs::new(self.registry(), &run);
+        let root = self.layout().root().to_path_buf();
+        // A run that asked for another tool or model, or whose definitions on disk are not the
+        // ones it was started from, is not what an autopilot's record can describe: no print.
+        let started = match &inputs {
+            Ok(i) if !i.overridden && i.current(&root) => self.autopilot_print_parts(&i.reg, &run.automation_id).await.ok(),
+            _ => None,
+        };
         // The tool's version is asked for beside the run, never before it.
         let version = {
             let (engine, agent) = (self.clone(), started.as_ref().and_then(|(_, a)| *a));
@@ -530,8 +532,14 @@ impl Engine {
                 }
             })
         };
-        let invoked = self.invoke(&run, cancel, slot.index(), snapshot.clone()).await;
-        let ended = self.autopilot_print_parts(&self.registry(), &run.automation_id).await.ok();
+        let invoked = match &inputs {
+            Ok(i) => self.invoke(&run, cancel, slot.index(), i).await,
+            Err(e) => Err(ExecError::Failed(e.to_string())),
+        };
+        let ended = match &inputs {
+            Ok(i) if i.current(&root) => self.autopilot_print_parts(&i.reg, &run.automation_id).await.ok(),
+            _ => None,
+        };
         run.context.print = match (started, ended, version.await) {
             (Some((a, _)), Some((b, _)), Ok(v)) if a == b => Some(crate::autopilot::combine_print(&a, &v)),
             _ => None,
@@ -647,8 +655,9 @@ impl Engine {
         run: &Run,
         cancel: CancellationToken,
         slot: usize,
-        reg: std::sync::Arc<hangar_core::registry::Registry>,
+        inputs: &RunInputs,
     ) -> std::result::Result<(ExecOutput, RunDir), ExecError> {
+        let reg = inputs.reg.clone();
         let mut r = reg.resolve(&run.automation_id).ok_or_else(|| ExecError::Failed("the automation no longer exists".into()))?;
         // A check of a proposed rule (#14): this run's guidelines are what an
         // accept would leave, in the same place; nothing is written and the
@@ -668,7 +677,7 @@ impl Engine {
             r.guidelines = mine.into_values().chain(globals).collect();
         }
         let spec = &r.automation.spec;
-        let mut exec_spec = reg.settings.complete(&run_with(&r.executor, run.agent, run.model.clone()));
+        let mut exec_spec = inputs.exec.clone();
         if let (ExecutorSpec::Claude { max_budget_usd, .. }, Some(cap)) = (&mut exec_spec, run.context.max_budget_usd) {
             *max_budget_usd = Some(cap);
         }
@@ -1729,6 +1738,32 @@ pub(crate) fn engine_item(run: &Run, title: String, how: Option<String>) -> Acti
 fn file_label(path: &std::path::Path) -> String {
     // A file name the run chose: no control, hidden or reordering character (#40 Y5-F07).
     hangar_core::kindex::strip_hidden(&path.display().to_string()).chars().filter(|c| !c.is_control()).take(80).collect()
+}
+
+/// What one run executes from: the registry snapshot taken as it starts and the executor
+/// resolved for it (the automation's own, or "Run with" another tool or model). Both the call to
+/// the tool and the print an autopilot's record is judged by (#44) are derived from this one
+/// value, so the print can never describe anything but what the run executed.
+pub(crate) struct RunInputs {
+    pub reg: std::sync::Arc<hangar_core::registry::Registry>,
+    pub exec: ExecutorSpec,
+    /// The run asked for another tool or model than the automation declares.
+    pub overridden: bool,
+}
+
+impl RunInputs {
+    pub(crate) fn new(reg: std::sync::Arc<hangar_core::registry::Registry>, run: &Run) -> std::result::Result<Self, ExecError> {
+        let r = reg.resolve(&run.automation_id).ok_or_else(|| ExecError::Failed("the automation no longer exists".into()))?;
+        let declared = reg.settings.complete(&r.executor);
+        let exec = reg.settings.complete(&run_with(&r.executor, run.agent, run.model.clone()));
+        let overridden = exec.agent() != declared.agent() || exec.model() != declared.model();
+        Ok(Self { reg, exec, overridden })
+    }
+
+    /// Whether the definitions on disk are still the ones this snapshot was loaded from.
+    pub(crate) fn current(&self, root: &std::path::Path) -> bool {
+        hangar_core::registry::fingerprint(root) == self.reg.fingerprint
+    }
 }
 
 /// The executor for a run: the automation's own, or "Run with" another tool

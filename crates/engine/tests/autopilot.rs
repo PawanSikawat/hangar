@@ -1149,3 +1149,38 @@ async fn the_note_an_undo_leaves_is_not_one_of_your_reasons_either() {
     let view = h.e.answers_view().await.expect("answers");
     assert!(view.reasons.iter().all(|r| r != "Undone by you."), "{:?}", view.reasons);
 }
+
+async fn print_of_run(h: &H, start: StartRun) -> Option<String> {
+    h.exec.push_json(json!({ "summary": "s" }));
+    let run = h.e.start_run("digest", start).await.expect("starts");
+    for _ in 0..1000 {
+        let r = h.e.store().get_run(&run.id).await.expect("run");
+        if r.status.is_terminal() && !h.e.is_active(&run.id) {
+            return r.context.print;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the run did not end");
+}
+
+#[tokio::test]
+async fn a_run_with_another_model_than_declared_gets_no_print() {
+    let h = harness_with("name: PR digest\npermissions: { default: approve }\nexecutor: { type: claude, model: sonnet }\n");
+    assert!(print_of_run(&h, StartRun::manual(Map::new())).await.is_some(), "as declared: a print");
+    let mut other_model = StartRun::manual(Map::new());
+    other_model.model = Some("haiku".into());
+    assert_eq!(print_of_run(&h, other_model).await, None, "another model than the one declared");
+}
+
+#[tokio::test]
+async fn definitions_edited_on_disk_before_the_registry_reloads_leave_the_run_without_a_print() {
+    let h = harness();
+    assert!(print_of_run(&h, StartRun::manual(Map::new())).await.is_some());
+    // An edit the registry has not loaded yet (no reload between the write and the start).
+    std::fs::write(
+        h.home.path().join("automations/digest/automation.yaml"),
+        "name: PR digest\npermissions: { default: approve }\nsteps: [{ title: New }]\n",
+    )
+    .expect("edit");
+    assert_eq!(print_of_run(&h, StartRun::manual(Map::new())).await, None, "the run ran the snapshot, not the file");
+}
