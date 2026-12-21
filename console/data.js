@@ -13,6 +13,7 @@ export const AUTOMATIONS = [
 
 // status, closure, title, automation, trigger, age
 export const RUNS = [
+  { id: "r11", status: "queued", closure: "open", title: "[PR #418] Fix the retry jitter", auto: "issue-triage", trigger: "event", age: "3m", waitingVerify: true },
   { id: "r9", status: "succeeded", closure: "open", title: "[DISCUSS] Rename the default queue", auto: "issue-triage", trigger: "event", age: "9m", tripped: true },
   { id: "r1", status: "running", closure: "open", title: "[PR #412] Add retry backoff to the HTTP client", auto: "pr-review", trigger: "event", age: "14m" },
   { id: "r2", status: "succeeded", closure: "open", title: "[DISCUSS] Deprecate the legacy plugin API", auto: "issue-triage", trigger: "event", age: "2h" },

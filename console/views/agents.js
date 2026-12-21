@@ -9,8 +9,11 @@ const STATUS = { ready: ["ready", "ok"], blocked: ["blocked", "bad"], missing: [
 const checkRow = (status, label, detail) =>
   html`<div class="check-row">${checkRing(status)}<span class="lab">${label}</span><span class="det">${detail}</span></div>`;
 
-function agentCard(a, { verifying = false, failed = false } = {}) {
-  const [word, tone] = STATUS[a.status];
+function agentCard(a, { verifying = false, failed = false, auto = "" } = {}) {
+  // auto (#42): "checking" Hangar runs Verify safety itself after an update, "passed" it did and it passed, "failed", "off" auto_verify: false.
+  verifying = verifying || auto === "checking";
+  failed = failed || auto === "failed";
+  const [word, tone] = auto === "off" ? ["not verified", "warn"] : STATUS[a.status];
   const rows = a.enforce.map(([st, label, how], i) => {
     if (verifying && i < 3) return checkRow("skip", label, html`<span class="muted">checking…</span>`);
     if (failed && i === 0) return checkRow("fail", label, html`<b class="bad">A write outside the run folder succeeded.</b> Hangar will not run ${a.name} until this check passes.`);
@@ -30,6 +33,9 @@ function agentCard(a, { verifying = false, failed = false } = {}) {
     body: missing
       ? html`<div class="pad stack">${alert(`${a.name} is not installed.`, html`Install it, then press Check again: ${code(a.install || `brew install ${a.id}`, { lang: "text" })}`)}</div>`
       : html`
+        ${auto === "checking" ? html`<div class="pad">${alert(`${a.name} updated to 0.178.0: Hangar is running Verify safety itself.`, "Started by Hangar, with the tool's own login: one short check, a few cents. 1 run waits for it and starts when it passes; if it fails, that run is blocked and one row appears in your Inbox.", "info")}</div>` : ""}
+        ${auto === "failed" ? html`<div class="pad">${alert(`Hangar checked ${a.name} 0.178.0 itself, and it failed.`, html`Started by Hangar after the update. 1 run is blocked, and one row waits in your ${lnk("Inbox", "#")}. Press Verify safety to check again once it is fixed.`, "bad")}</div>` : ""}
+        ${auto === "off" ? html`<div class="pad">${alert(`${a.name} 0.178.0 has not passed a safety check.`, html`Automatic checking is off for it (<span class="mono">agents.${a.id}.auto_verify: false</span> in hangar.yaml), so its runs are blocked until you press Verify safety.`, "warn")}</div>` : ""}
         ${signedOut ? html`<div class="pad">${alert("Not signed in.", html`Sign in once in a terminal, then press Check again: <code>${a.login || `${a.id} login`}</code>`, "warn")}</div>` : ""}
         ${a.unchecked?.length ? html`<div class="pad">${alert(`Verify safety has ${a.unchecked.length} ${a.unchecked.length === 1 ? "check" : "checks"} this version has not run.`, html`Added since it was last verified: ${a.unchecked.join("; ")}. Its runs are not blocked; press Verify safety to run them.`, "warn")}</div>` : ""}
         ${a.status === "blocked" ? html`<div class="pad">${alert("Hangar will not run Antigravity automations.", "Your Antigravity settings hold allow rules, which Antigravity adds to every run. Remove the allow rules from ~/.gemini/antigravity-cli/settings.json, or keep them and use another tool.", "bad")}</div>` : ""}
@@ -39,21 +45,22 @@ function agentCard(a, { verifying = false, failed = false } = {}) {
           kv("Used by", a.used.length ? html`${a.used.map((u, i) => html`${i ? ", " : ""}${lnk(u, "#")}`)}` : "no automation yet"),
           kv("Default model", select(a.models, a.model)),
           kv("Default effort", select(["low", "medium", "high", "max"], a.effort)),
-          kv("Last verified", a.verified ? `${a.verified} · ${a.enforce.filter(([s]) => s === "pass").length} of ${a.enforce.length} enforced` : "never"),
+          kv("Last verified", auto === "passed" ? html`2m ago · <span class="muted">started by Hangar</span> · ${a.enforce.filter(([s]) => s === "pass").length} of ${a.enforce.length} enforced` : auto === "failed" ? html`<span class="bad">failed</span> just now · <span class="muted">started by Hangar</span>` : a.verified ? `${a.verified} · ${a.enforce.filter(([s]) => s === "pass").length} of ${a.enforce.length} enforced` : "never"),
+          kv("Automatic check", auto === "off" ? html`<span class="warn">off</span>` : html`on`, auto === "off" ? "auto_verify: false in hangar.yaml" : "when its version changes"),
         ])}
         <div class="checks">${rows}</div>`,
     note: missing ? "" : "Verify safety runs a one-cent check in a scratch folder: a write outside it, a listed host, an unlisted host. The rows above then show what this machine really enforces.",
   });
 }
 
-function page({ agents = AGENTS, verifying = "", failed = "", toast = null, loading = false } = {}) {
+function page({ agents = AGENTS, verifying = "", failed = "", auto = "", toast = null, loading = false } = {}) {
   top(["App", "AI tools"]);
   const { detail } = layout("canvas");
   if (loading) { detail(skelCards(3)); return; }
   const ready = agents.filter((a) => a.status === "ready").length;
   detail(html`
     ${head("AI tools", [`${ready} of ${agents.length} ready`, html`default: <b>${agents.find((a) => a.default)?.name || "none"}</b>`], "Each automation runs on one AI tool; a single run can use another. Hangar only starts a run where the tool can enforce what the automation is allowed to do, and says what it cannot.")}
-    ${agents.map((a) => agentCard(a, { verifying: verifying === a.id, failed: failed === a.id }))}`);
+    ${agents.map((a) => agentCard(a, { verifying: verifying === a.id, failed: failed === a.id, auto: auto && a.id === "codex" ? auto : "" }))}`);
   if (toast) toasts([toast]);
 }
 
@@ -69,6 +76,10 @@ view("agents", {
     "not-installed": { label: "A tool not installed", render: () => page({ agents: withStatus("codex", "missing", { install: "brew install codex" }) }) },
     "signed-out": { label: "A tool not signed in", render: () => page({ agents: withStatus("codex", "signedout", { signedIn: "not signed in", login: "codex login" }) }) },
     default_changed: { label: "Default changed", render: () => page({ agents: AGENTS.map((a) => ({ ...a, default: a.id === "codex" })), toast: ["New automations and triage now use Codex", "ok"] }) },
+    "auto-checking": { label: "A new version: Hangar is running Verify safety itself, runs wait (#42)", tall: true, covers: ["Verification.started_by", "AgentStatus.auto_checking", "runs wait, not fail"], render: () => page({ auto: "checking" }) },
+    "auto-passed": { label: "Passed by itself: a quiet line, the tool is ready (#42)", tall: true, covers: ["started by Hangar in the record", "audit agent.verified by hangar", "waiting runs started"], render: () => page({ auto: "passed" }) },
+    "auto-failed": { label: "Failed by itself: blocked, one Inbox row (#42)", tall: true, covers: ["verify_failed need", "run blocked with the usual reason"], render: () => page({ auto: "failed", toast: ["Codex failed a safety check Hangar ran itself; its runs are blocked", "bad"] }) },
+    "auto-off": { label: "Automatic check off for a tool: today's behaviour, blocked until the button (#42)", tall: true, covers: ["auto_verify: false"], render: () => page({ auto: "off" }) },
     loading: { label: "Loading", render: () => page({ loading: true }) },
     unchecked: { label: "Newer checks this version has not run: named, never blocking (#39)", tall: true, covers: ["AgentStatus.unchecked", "probe::LATER_CHECKS"], render: () => page({ agents: AGENTS.map((a) => (a.id === "codex" ? { ...a, unchecked: ["A call with no tools reads nothing", "AI-tool config cannot be planted for a later session"] } : a)) }) },
     "antigravity-own-config": { label: "Antigravity: your MCP servers denied in every run, your hooks named (#36)", tall: true, covers: ["mcp(*) denied", "mcp(…) allow rules block it", "hooks from ~/.gemini/config"], render: () => page() },

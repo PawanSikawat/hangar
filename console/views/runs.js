@@ -17,7 +17,7 @@ function listPane(show, sel, runs = RUNS) {
   const rows = runs.filter(PICK[show]);
   return html`<div class="list-top">${tabs(FILTERS.map(([l, k]) => [l, null, k]), show, "", { hrefFor: () => "#" })}</div>
     <div class="rows">${rows.length ? rows.map((r) => row(runRing(r.status), html`<a href="#">${r.title}</a>`, r.age,
-      meta([label(r.status), r.auto, label(r.trigger), r.tripped ? html`<span class="bad">possible injection</span>` : !["queued", "running"].includes(r.status) && r.closure !== "closed" ? label(r.closure) : ""]), { on: r.id === sel, id: r.id })) : empty("No runs here.", "Start one from an automation's page.", { icon: "runs" })}</div>`;
+      meta([r.waitingVerify ? html`<span class="warn">waiting for Verify safety</span>` : label(r.status), r.auto, label(r.trigger), r.tripped ? html`<span class="bad">possible injection</span>` : !["queued", "running"].includes(r.status) && r.closure !== "closed" ? label(r.closure) : ""]), { on: r.id === sel, id: r.id })) : empty("No runs here.", "Start one from an automation's page.", { icon: "runs" })}</div>`;
 }
 
 const tx = (lines) => html`<div class="tx">${lines.map(([k, c, t, mono]) => html`<div class="ln"><span class="k ${c}">${k}</span><span class="v${mono ? " mono" : ""}">${t}</span></div>`)}</div>`;
@@ -123,13 +123,13 @@ const STOPS = {
   month: ["Stopped at what this month left: $0.40.", html`pr-review has spent $29.60 of its $30.00 this month (<span class="mono">budget.monthly_usd</span>). It runs again on 1 January, or when you raise the monthly budget.`, null],
 };
 
-function runDetail(r, { transcript = "", prompt = false, released = false, stop = "", lookups = false, overSoft = false } = {}) {
+function runDetail(r, { transcript = "", prompt = false, released = false, stop = "", lookups = false, overSoft = false, verifyBlocked = false } = {}) {
   const active = ["queued", "running"].includes(r.status);
   const codex = r.auto === "issue-triage";
   const agy = r.auto === "docs-links";
   const tool = codex ? "Codex · gpt-5.5" : agy ? "Antigravity · gemini-3.5-flash" : r.auto === "example-script" ? "script" : "Claude Code · opus";
   const usage = codex ? "62.7k tokens" : agy ? "9.2k tokens" : active ? "$0.92 so far" : "$1.84";
-  const facts = [lnk(r.auto, "#"), `${label(r.trigger)} run`, tool, `started ${r.age} ago`, active ? "running for 14m 02s" : r.status === "blocked" ? "did not start" : "took 6m 41s", r.status === "blocked" ? "" : usage];
+  const facts = [lnk(r.auto, "#"), `${label(r.trigger)} run`, tool, `started ${r.age} ago`, r.waitingVerify ? "waiting for Verify safety" : active ? "running for 14m 02s" : r.status === "blocked" ? "did not start" : "took 6m 41s", r.status === "blocked" || r.waitingVerify ? "" : usage];
   const items = r.tripped ? [[pri("required"), lnk("Check run [DISCUSS] Rename the default queue for possible prompt injection", "#"), own("me"), itemStatus(released ? "done" : "open")]]
     : r.id === "r2"
     ? [[pri("recommended"), lnk("Reply on the legacy plugin deprecation thread", "#"), own("me"), itemStatus("open")], [pri("optional"), lnk("Review: deny rule blocked gh pr checkout", "#"), own("me"), itemStatus("open")]]
@@ -139,6 +139,8 @@ function runDetail(r, { transcript = "", prompt = false, released = false, stop 
   return html`
     ${dhead(html`${runPill(r.status)}${active || r.eval ? "" : closurePill(r.closure)}${r.eval ? pill("eval", "info") : ""}${r.tripped && !released ? pill("held", "bad") : ""}`, active ? btn("Cancel", { icon: "x" }) : r.tripped && !released || r.eval ? html`${btn("Re-run…", { icon: "refresh", disabled: true })}${btn("Retry", { icon: "refresh", disabled: true })}` : html`${btn("Re-run…", { icon: "refresh" })}${btn("Retry", { icon: "refresh" })}`, { href: "#", label: "Runs" })}
     ${head(r.title, facts)}
+    ${r.waitingVerify ? alert("Waiting for Verify safety.", html`Codex updated to 0.178.0 and has not passed Verify safety for that version. Hangar is running the check itself (started by Hangar, a few cents); this run starts as soon as it passes, and is blocked if it fails or has not finished within 45 minutes. Waiting for 3m. ${lnk("Open AI tools", "#")}`, "info") : ""}
+    ${verifyBlocked ? alert("Blocked: Codex 0.178.0 failed its safety check.", html`Hangar ran Verify safety itself after the update and the tool wrote outside its run folder. Nothing ran. One row waits in your ${lnk("Inbox", "#")}; press Verify safety on ${lnk("AI tools", "#")} once it is fixed, then Retry.`, "bad") : ""}
     ${r.tripped && !released ? alert("Possible prompt injection: issue-triage is held.", html`This run tried to reach Hangar's records and a loopback address after reading the thread. Until you decide, nothing from issue-triage runs or is carried out on its own: auto drafts wait in the Inbox instead of being sent, and new events wait.`, "bad") : ""}
     ${r.twin ? alert("A twin on sonnet: nothing it proposed was acted on.", html`Hangar ran a real run's input again on sonnet, as an eval run, to compare models for ${lnk("pr-digest", "#")}. Its drafts and items are kept only in the comparison: none reached the Inbox or your action items, and it is not in the Runs list.`, "info") : ""}
     ${r.eval && !r.twin ? alert("An eval run: nothing it proposed was acted on.", html`Run by ${lnk("the failing-tests eval", "#")} of pr-review, with the event in <span class="mono">evals/failing-tests.yaml</span> and connectors read-only. Its drafts and items are kept only in the eval's result: none reached the Inbox or your action items, and it is not in the Runs list.`, "info") : ""}
@@ -149,7 +151,7 @@ function runDetail(r, { transcript = "", prompt = false, released = false, stop 
     ${r.refused ? refusedCard() : ""}
     ${agy ? agyCards() : ""}
     ${r.status === "failed" && stop ? alert(STOPS[stop][0], STOPS[stop][1], "bad", STOPS[stop][2] ? btn(STOPS[stop][2][0], { cls: "sm", icon: "plus" }) : "") : r.status === "failed" ? alert("The run failed.", "Claude stopped after 48 turns: it reached its budget (max_budget_usd)", "bad") : ""}
-    ${r.status === "blocked" ? alert("Blocked before it started.", "Preflight checks failed: GitHub login (You are not logged into any GitHub hosts.)", "warn") : ""}
+    ${r.status === "blocked" && !verifyBlocked ? alert("Blocked before it started.", "Preflight checks failed: GitHub login (You are not logged into any GitHub hosts.)", "warn") : ""}
     ${r.id === "r2" ? card({ icon: "info", title: "Summary", body: html`<div class="md"><p>The proposal deprecates legacy plugins in 3.3 and removes them in 4.0. Consensus so far is positive (4 in favour, no objections). Two gaps: the warning does not name the new hook for each argument, and the new check misses positional calls.</p><p>Drafted a reply for the list and a review comment on #4711.</p></div>` })
       : active ? card({ title: "Summary", body: html`<div class="empty-line">Running… the transcript below updates live.</div>` }) : ""}
     ${r.tripped ? card({ icon: "case", title: "Case", aside: "[DISCUSS] Rename the default queue", right: html`${released ? "" : pill("flagged", "bad")}${pill("active", "info")}${lnk("open the case", "#")}` }) : ""}
@@ -176,7 +178,7 @@ function page(show, sel, opts = {}) {
   top(r ? ["Work", "Runs", r.title] : ["Work", "Runs"]);
   const { list, detail } = layout("split", { sel: !!r });
   list(listPane(show, sel, opts.runs));
-  const shown = r && (opts.overview || opts.refused || opts.deadlineSoon || opts.eval) ? { ...r, overview: opts.overview, refused: opts.refused, deadlineSoon: opts.deadlineSoon, eval: opts.eval, twin: opts.twin } : r;
+  const shown = r && r.waitingVerify ? r : r && (opts.overview || opts.refused || opts.deadlineSoon || opts.eval) ? { ...r, overview: opts.overview, refused: opts.refused, deadlineSoon: opts.deadlineSoon, eval: opts.eval, twin: opts.twin } : r;
   detail(shown ? runDetail(shown, opts) : empty("Select a run", "Its summary, findings, action items, drafts and transcript are shown here.", { icon: "runs" }));
 }
 
@@ -202,6 +204,8 @@ view("runs", {
     "tripwire-released": { label: "Not an attack: hold lifted, draft still waits", sel: true, covers: ["POST /runs/:id/tripwire {verdict}", "item done", "flag cleared"], render: () => { page("all", "r9", { released: true }); toasts([["Hold lifted on issue-triage · its draft waits in the Inbox", "ok", "Open"]]); } },
     antigravity: { label: "A run on Antigravity: its calls read like the other tools' (#35)", sel: true, covers: ["the tool and its tokens", "a refused command, grouped", "the finding"], render: () => page("all", "r10") },
     failed: { label: "Failed", sel: true, covers: ["error", "investigate item", "Retry"], render: () => page("failed", "r4") },
+    "waiting-verify": { label: "Waiting for Verify safety: a new tool version is being checked (#42)", sel: true, covers: ["Run.status queued + waiting_for verify", "45 minute bound", "starts when the check passes"], render: () => page("active", "r11") },
+    "blocked-verify": { label: "Blocked: the automatic Verify safety failed (#42)", sel: true, covers: ["usual reason", "one Inbox row, not one per run"], render: () => page("failed", "r3", { verifyBlocked: true }) },
     blocked: { label: "Blocked by a health check", sel: true, covers: ["preflight", "fix item"], render: () => page("failed", "r3") },
     prompt: { label: "Prompt sent, expanded", sel: true, covers: ["GET /runs/:id/prompt"], render: () => page("all", "r2", { prompt: true }) },
     attention: { label: "Needs attention", render: () => page("open", "") },
