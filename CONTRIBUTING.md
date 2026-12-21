@@ -1,6 +1,6 @@
 # Contributing
 
-Building, testing and changing Hangar. Working rules for contributors and AI agents are in [CLAUDE.md](CLAUDE.md); how the code is laid out is [docs/architecture.md](docs/architecture.md), and where new pieces plug in is [docs/extending.md](docs/extending.md).
+Building, testing and changing Hangar. Working rules for contributors and AI agents are in [AGENTS.md](AGENTS.md); how the code is laid out is [docs/architecture.md](docs/architecture.md), and where new pieces plug in is [docs/extending.md](docs/extending.md).
 
 ```sh
 cargo test --workspace

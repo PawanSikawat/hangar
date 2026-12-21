@@ -1,4 +1,4 @@
-# CLAUDE.md
+# AGENTS.md
 
 Hangar is a local-first control plane for personal agentic automations: a Rust
 workspace (`core`, `confine`, `store`, `engine`, `server`, `cli`) that runs automations
@@ -6,17 +6,17 @@ defined as plain files in a home folder (`~/Hangar`), confines what each agent
 may touch, and turns runs into findings, action items and drafts that a person
 approves. The UI is vanilla ES modules embedded in the binary.
 
-This file holds the **always-on rules**. Situational detail is in the on-demand
+These are the rules for any AI agent working on this repository (Claude Code, Codex, Antigravity or another), and for people. This file holds the **always-on rules**. Situational detail is in the on-demand
 reference files below; read the matching one when its trigger applies.
 
-## Reference files (`.claude/rules/`, read on demand)
+## Reference files (`.agents/rules/`, read on demand)
 
 | File | Read when… |
 |---|---|
-| `.claude/rules/architecture.md` | you need to know which crate or module holds something, how a run flows, or where a new kind of thing plugs in. |
-| `.claude/rules/security.md` | touching confinement, path or network grants, permissions, drafts and actions, the server guard, or anything an agent could use to reach outside its job. |
-| `.claude/rules/ui.md` | changing anything under `crates/server/ui/`, the mockups on the `designs` branch, or the UI walkthrough. |
-| `.claude/rules/releasing.md` | cutting a release, changing CI, the release workflow, `install.sh`, or `hangar test`. |
+| `.agents/rules/architecture.md` | you need to know which crate or module holds something, how a run flows, or where a new kind of thing plugs in. |
+| `.agents/rules/security.md` | touching confinement, path or network grants, permissions, drafts and actions, the server guard, or anything an agent could use to reach outside its job. |
+| `.agents/rules/ui.md` | changing anything under `crates/server/ui/`, the mockups on the `designs` branch, or the UI walkthrough. |
+| `.agents/rules/releasing.md` | cutting a release, changing CI, the release workflow, `install.sh`, or `hangar test`. |
 
 `README.md` is for the public: what Hangar is, what it does, its components and the shortest start, linking to the rest. User docs live in `docs/` (`getting-started.md`, `using-the-app.md`, `definitions.md`, `principles.md`, `architecture.md`, `extending.md`, `design.md`, `releasing.md`); building and testing is `CONTRIBUTING.md`. Where Hangar goes next, and why, is `docs/roadmap.md`: check it before starting a feature, and keep it current when one lands or a new idea is agreed.
 
@@ -39,13 +39,13 @@ Hangar supports Claude Code, Codex and Antigravity alike. Every feature uses the
 
 The 2026-12-16 review found that every serious hole was a guarantee assumed instead of checked (`docs/roadmap.md`). So:
 
-1. **Verify, never assume, what an AI tool enforces.** Test it for real (a throwaway `claude -p` / `codex exec` with the exact flags), record the dated fact in `.claude/rules/security.md`, and add a line to Verify safety that Hangar judges itself.
+1. **Verify, never assume, what an AI tool enforces.** Test it for real (a throwaway `claude -p`, `codex exec` or `agy -p` with the exact flags, started from a clean environment: one started inside another agent's session inherits its settings), record the dated fact in `.agents/rules/security.md`, and add a line to Verify safety that Hangar judges itself.
 2. **Scope every rule.** No bare allow rule for a tool that takes a path, host or program; prefer a tool's own validation to a blanket rule that skips it.
 3. **Outside text is data.** Anything from an agent, event, connector or file is validated at the engine boundary into a narrow form (an `http(s)` link, a plain name), escaped in the UI, fenced and labelled in prompts. Escaping is not validation. In code it is an `Outside<T>` (`hangar_core::outside`): out only through a validator (`WebUrl`, `ProgramName`, `HostName`, `ModelName`) or `prompt::outside`; a raw read is a function with `#[allow(clippy::disallowed_methods)]` and a reason.
 4. **One gate per outward call**, checked against what the owner saw: text, recipients, count.
-5. **Never run or load anything an agent can write** (a clone's git config, a workspace's `.claude/`, a shared temp folder).
+5. **Never run or load anything an agent can write** (a clone's git config, a workspace's `.claude/`, `.codex/` or `.agents/`, a shared temp folder).
 6. **Decisions are compare-and-set.** Never read-modify-write a status.
-7. **`crates/confine` is reviewed line by line.** It holds everything that confines a run (`hangar-confine`: grants, executors, processes, the approver, Hangar-run tools, Verify safety's probe) and depends on `hangar-core` only, never the store. A change there needs a probe line in Verify safety or a test for each guarantee it makes, and a `/code-review high` before it is committed.
+7. **`crates/confine` is reviewed line by line.** It holds everything that confines a run (`hangar-confine`: grants, executors, processes, the approver, Hangar-run tools, Verify safety's probe) and depends on `hangar-core` only, never the store. A change there needs a probe line in Verify safety or a test for each guarantee it makes, and an independent high-effort code review before it is committed (`/code-review high` in Claude Code).
 
 ## Code quality standard
 
@@ -61,7 +61,7 @@ A feature is done when its whole surface is: engine, API, UI (mockups first), do
 
 ## UI changes: mockups first (hard rule)
 
-Every UI design or change starts with mockups on the `designs` branch, before any code in `crates/server/ui/`, including small ones (a field, a filter, a dialog). Details and the checklist: `.claude/rules/ui.md`.
+Every UI design or change starts with mockups on the `designs` branch, before any code in `crates/server/ui/`, including small ones (a field, a filter, a dialog). Details and the checklist: `.agents/rules/ui.md`.
 
 ## Checks before a change is done
 
@@ -79,20 +79,20 @@ CI runs the same on every push (`.github/workflows/ci.yml`). `sh scripts/ci-loca
 ## Commits and GitHub
 
 - Never commit secrets or personal information; the `personal-info` hook reads its patterns from outside the repo. Sample data uses neutral names and paths.
-- How this machine's owner commits and pushes (who commits, which account) is in `CLAUDE.local.md`, which is not in the repo. Without it, ask before committing or pushing.
+- How this machine's owner commits and pushes (who commits, which account) is in `AGENTS.local.md`, which is not in the repo: read it when it exists. Without it, ask before committing or pushing.
 
 ## Self-learning
 
-When the owner states something fundamental about how Hangar should work or how code here should be written, add it here at once (if always-on) or to the matching `.claude/rules/` file (if situational), so it never has to be said twice.
+When the owner states something fundamental about how Hangar should work or how code here should be written, add it here at once (if always-on) or to the matching `.agents/rules/` file (if situational), so it never has to be said twice.
 
 ## Keeping docs in step
 
 | When you change… | update… |
 |---|---|
 | a definition field or format | `docs/definitions.md` (it is also what `hangar docs` prints), the starter (`crates/cli/starter/`), the demo (`crates/cli/demo/`) if it shows there |
-| a crate, module or extension point | `docs/architecture.md`, `docs/extending.md`, `.claude/rules/architecture.md` |
+| a crate, module or extension point | `docs/architecture.md`, `docs/extending.md`, `.agents/rules/architecture.md` |
 | the UI | the mockups on `designs`, `docs/design.md`, `docs/using-the-app.md`, the walkthrough, and the README's screenshots if they show it (`node scripts/readme-shots.mjs`) |
 | a CLI command | `docs/getting-started.md` (and the README's Get started if one of its four commands), and `skills/` if a skill relies on it |
-| the release process or CI | `docs/releasing.md`, `.claude/rules/releasing.md` |
-| what a tool or the sandbox enforces | `.claude/rules/security.md` (dated fact), Verify safety's probe (`crates/confine/src/probe.rs`), `docs/definitions.md` |
+| the release process or CI | `docs/releasing.md`, `.agents/rules/releasing.md` |
+| what a tool or the sandbox enforces | `.agents/rules/security.md` (dated fact), Verify safety's probe (`crates/confine/src/probe.rs`), `docs/definitions.md` |
 | a roadmap item (started, landed, dropped) | `docs/roadmap.md` |

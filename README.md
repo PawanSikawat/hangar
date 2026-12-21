@@ -34,7 +34,7 @@ Click **Save**, then **Run** (or resume it to run on its schedule). What it want
   <img alt="A reply waiting in the Inbox with Send, Reject and Create draft buttons, flagged because the run tripped a prompt-injection check." src="docs/assets/screens/inbox-draft-light.png" width="100%">
 </picture>
 
-Prefer your terminal? `hangar skills install` adds Claude Code skills that design an automation with you from a description of the job ([Getting started](docs/getting-started.md#writing-definitions-with-claude)).
+Prefer your terminal? `hangar skills install` adds agent skills, for Claude Code, Codex and Antigravity alike, that design an automation with you from a description of the job ([Getting started](docs/getting-started.md#writing-definitions-with-your-ai-tool)).
 
 ## What it does
 
@@ -77,7 +77,7 @@ What a Hangar home is made of. Every field of every file: [Writing definitions](
 |---|---|---|
 | **Automation** | A trigger, steps, an executor, capabilities, linked skills, knowledge and guidelines, permissions, and rules for findings | `automations/<id>/automation.yaml` |
 | **Trigger** | `manual`, `schedule` (cron) or `event` (a program that reports new events) | in the automation |
-| **Skill** | How to do a task. Global skills are shared; local skills belong to one automation. Each is a Claude Code skill. | `skills/<id>/SKILL.md`, `automations/<id>/skills/<id>/SKILL.md` |
+| **Skill** | How to do a task. Global skills are shared; local skills belong to one automation. Each is an agent skill: a folder with a `SKILL.md`, the format Claude Code, Codex and Antigravity share. | `skills/<id>/SKILL.md`, `automations/<id>/skills/<id>/SKILL.md` |
 | **Knowledge** | Deep, changing context (a codebase, notes, a mailing list), read-only to agents, with freshness tracking | `knowledge/<id>/knowledge.yaml` |
 | **Guideline** | How an automation must behave (tone, format, conventions) | `guidelines/<id>.md`, `automations/<id>/guidelines/<id>.md` |
 | **Connector** | A service (GitHub, Gmail…) and the tools each access level grants (`read` < `draft` < `write` < `destructive`) | `connectors.yaml` |
@@ -102,7 +102,7 @@ Runs need an AI tool signed in (Claude Code, Codex or Antigravity) that has pass
 
 | File | For |
 |---|---|
-| [Getting started](docs/getting-started.md) | Installing, the offline demo, your own home, every command, writing definitions with Claude |
+| [Getting started](docs/getting-started.md) | Installing, the offline demo, your own home, every command, writing definitions with your AI tool |
 | [Using the app](docs/using-the-app.md) | The pages of the web app, their keys, and when a run counts as closed |
 | [Writing definitions](docs/definitions.md) | Every field of every file (automations, skills, knowledge, guidelines, connectors, actions), with examples |
 | [Principles](docs/principles.md) | The rules Hangar is built on |
@@ -122,4 +122,4 @@ Not built yet: export and import of automations, storage providers (Notion, Conf
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option. Unless you say otherwise, any contribution you submit for inclusion in Hangar is licensed the same way, without any additional terms or conditions.
+[MIT](LICENSE). Unless you say otherwise, a contribution you submit for inclusion in Hangar is licensed the same way.

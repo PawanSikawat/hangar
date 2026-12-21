@@ -4,7 +4,7 @@ Where Hangar goes next, and the principles that decide how. Each item is a
 GitHub issue, tracked together in the roadmap epic (#13); keep this file and
 the epic in step. Each entry says
 what it is, why it matters for "Hangar can be trusted blindly", and where it
-plugs in. Picking one up means building its whole surface (CLAUDE.md, "Always
+plugs in. Picking one up means building its whole surface (AGENTS.md, "Always
 complete a picked feature"), mockups first for anything visible.
 
 ## The lesson of the 2026-12-16 security review
@@ -22,10 +22,10 @@ checked.**
 The fixes are in. The principles below exist so the next guarantee is checked
 before anything relies on it.
 
-## Principles (also in CLAUDE.md)
+## Principles (also in AGENTS.md)
 
 1. **Verify, never assume, what a tool enforces.** A confinement claim needs a
-   dated, empirical fact in `.claude/rules/security.md` and a probe line in
+   dated, empirical fact in `.agents/rules/security.md` and a probe line in
    Verify safety that Hangar judges itself.
 2. **Scope every rule.** No bare allow rule for a tool that takes a path, a host
    or a program. Prefer the tool's own validation over a blanket rule that

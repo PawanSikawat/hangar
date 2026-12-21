@@ -631,7 +631,7 @@ impl Engine {
                 crate::confinement::DenyRead::Pattern(_) => None,
             })
             .collect();
-        let system = prompt::system_prompt(&r, &actions);
+        let system = prompt::system_prompt(&r, &actions, exec_spec.agent());
         let mut task = prompt::task_prompt(&r, run, case.as_ref(), &history, &workdir);
         let previous = match &run.context.rerun_of {
             Some(prev) => self.inner.store.get_run(prev).await.ok(),

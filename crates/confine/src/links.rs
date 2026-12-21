@@ -4,7 +4,7 @@
 //! is refused or resolved by the tools checked so far, but a hard link cannot
 //! be seen by any path check: Codex's `apply_patch` and Antigravity's
 //! `write_file` wrote through one in place, into a file outside the run and
-//! into a read-only grant (`.claude/rules/security.md`). So Hangar looks for
+//! into a read-only grant (`.agents/rules/security.md`). So Hangar looks for
 //! such links itself, whatever each tool enforced: before and after a run in
 //! the workspace and every write grant ([`escaping_links`]), and when a
 //! workspace settles ([`neutralize`]), so a re-run's `previous/` copy cannot

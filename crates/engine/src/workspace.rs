@@ -17,6 +17,9 @@ use hangar_core::registry::Resolved;
 
 /// The skills Hangar copied into a run's workspace, one id per line, in the run's records.
 pub const LINKED_SKILLS_FILE: &str = "linked-skills.txt";
+/// Where a run's linked skills are, relative to its workspace: Claude Code loads them from
+/// there; the prompt names each one's path for Codex and Antigravity.
+pub const SKILLS_DIR: &str = ".claude/skills";
 pub const PROMPT_FILE: &str = "prompt.md";
 pub const SYSTEM_PROMPT_FILE: &str = "system-prompt.md";
 pub const TRANSCRIPT_FILE: &str = "transcript.jsonl";
@@ -61,7 +64,7 @@ impl RunDir {
         system_prompt: &str,
         secrets: &[PathBuf],
     ) -> std::io::Result<()> {
-        let skills = self.workspace().join(".claude").join("skills");
+        let skills = self.workspace().join(SKILLS_DIR);
         hangar_store::private_dir(&self.root)?;
         std::fs::create_dir_all(&skills)?;
         for skill in &r.skills {

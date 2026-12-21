@@ -50,7 +50,7 @@ A facet is one part of a definition that Hangar may suggest changing from eviden
 3. **Gather evidence in the engine.** It comes only from the owner's own decisions or Hangar's records, never from text a run or an event wrote. Leave out eval runs, re-runs where they would be steered, tripped or flagged runs, and flagged cases.
 4. **Wire a suggestion into `crates/engine/src/tune.rs`.** Give it a facet id and, when it is not an automation, an element prefix (`action:<id>`). Add its branches to `rewrite_facet`, `value_in`, `words`, `no_longer`, the "what" labels of apply and undo, and `suggestion_file`. There is no fallback: a facet without its own branch is refused, never handled as a schedule (`limits.rs` shows a facet in its own module, #25). Change and Undo must write exactly one value, with the previewed hash.
 5. **Make security facets only tighten.** Check that the new value allows nothing the old one refused.
-6. **Do the rest of the surface:** the Inbox detail (`ui/suggest.js`, `ui/views/inbox.js`), a Learning card, `docs/definitions.md`, `.claude/rules/security.md`, the roadmap, the demo, an engine flow test, a walk state and a scenario.
+6. **Do the rest of the surface:** the Inbox detail (`ui/suggest.js`, `ui/views/inbox.js`), a Learning card, `docs/definitions.md`, `.agents/rules/security.md`, the roadmap, the demo, an engine flow test, a walk state and a scenario.
 
 ### A new fix for a definition that does not load (#14 slice 16)
 

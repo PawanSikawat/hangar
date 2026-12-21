@@ -188,9 +188,10 @@ enum ProfileCommand {
 enum SkillsCommand {
     /// List the skills this binary ships.
     List,
-    /// Copy them into a Claude Code skills folder (default: ~/.claude/skills).
+    /// Copy them where your AI tools load skills: ~/.agents/skills (Codex, Antigravity) and
+    /// ~/.claude/skills (Claude Code).
     Install {
-        /// The skills folder (a project's `.claude/skills` works too).
+        /// One skills folder instead (a project's `.agents/skills` or `.claude/skills` works too).
         #[arg(long)]
         to: Option<PathBuf>,
         /// Replace skills you have edited.
@@ -502,23 +503,30 @@ fn skills(command: SkillsCommand) -> Result<()> {
             println!("Install them with: hangar skills install");
         }
         SkillsCommand::Install { to, force } => {
-            let dir = match to {
-                Some(d) => d,
-                None => std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set; pass --to")?.join(".claude/skills"),
+            let targets = match to {
+                Some(d) => vec![(d, "the AI tool that reads this folder")],
+                None => skill_folders(&std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set; pass --to")?),
             };
-            for (name, written) in docs::install_skills(&dir, force)? {
-                if written {
-                    println!("  installed {}", dir.join(name).display());
-                } else {
-                    println!("  kept {} (you edited it; --force replaces it)", dir.join(name).display());
+            for (dir, tools) in targets {
+                println!("For {tools}, in {}:", dir.display());
+                for (name, written) in docs::install_skills(&dir, force)? {
+                    if written {
+                        println!("  installed {name}");
+                    } else {
+                        println!("  kept {name} (you edited it; --force replaces it)");
+                    }
                 }
             }
-            println!(
-                "\nClaude Code picks them up in new sessions. They read formats from `hangar docs`, so they stay in step with this binary."
-            );
+            println!("\nNew sessions pick them up. They read formats from `hangar docs`, so they stay in step with this binary.");
         }
     }
     Ok(())
+}
+
+/// Where each AI tool loads a user's skills (checked 2026-12-21): the shared `~/.agents/skills`
+/// for Codex and Antigravity, and `~/.claude/skills` for Claude Code.
+fn skill_folders(home: &std::path::Path) -> Vec<(PathBuf, &'static str)> {
+    vec![(home.join(".agents/skills"), "Codex and Antigravity"), (home.join(".claude/skills"), "Claude Code")]
 }
 
 fn init(home: &std::path::Path) -> Result<()> {

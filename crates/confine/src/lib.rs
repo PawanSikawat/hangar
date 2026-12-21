@@ -13,7 +13,7 @@
 //!
 //! It depends on `hangar-core` only, never on the store. Every guarantee made
 //! here has a probe line or a test, and a change here gets `/code-review high`
-//! (CLAUDE.md).
+//! (AGENTS.md).
 
 pub mod approver;
 pub mod confinement;

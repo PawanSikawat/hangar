@@ -10,7 +10,7 @@ description: >-
 
 # Writing a Hangar skill
 
-A Hangar skill is a Claude Code skill: a folder with a `SKILL.md`, copied into
+A Hangar skill is an agent skill (the `SKILL.md` format Claude Code, Codex and Antigravity share): a folder with a `SKILL.md`, copied into
 every run of every automation that links it (global skills by id; local
 skills automatically). It holds **how to do one task**. Behaviour rules belong
 in guidelines, hard limits in the automation's capabilities and permissions,

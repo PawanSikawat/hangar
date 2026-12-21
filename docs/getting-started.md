@@ -1,6 +1,6 @@
 # Getting started
 
-Installing Hangar, trying it offline, starting your own home, the command line, and writing definitions with Claude. What Hangar is: the [README](../README.md).
+Installing Hangar, trying it offline, starting your own home, the command line, and writing definitions with your AI tool. What Hangar is: the [README](../README.md).
 
 ## Install
 
@@ -36,7 +36,7 @@ hangar serve --open    # the app, at http://127.0.0.1:7878
 
 The app answers only a browser you opened from the terminal: `hangar serve --open` signs it in, and `hangar open` signs in another browser or tab later (a one-time link, good for 30 seconds). Each browser keeps its session until it sits unused for 30 days; Settings → Sessions, or `hangar open --rotate`, signs every browser out.
 
-The example `example-script` automation runs offline and shows the whole flow: a summary, action items and a draft in the inbox. `example-review` uses Claude to review a GitHub PR. `hangar-tour` runs on your default AI tool over your own home, read-only: it suggests tags and drafts a note to self, so a first run is safe and cheap.
+The example `example-script` automation runs offline and shows the whole flow: a summary, action items and a draft in the inbox. `example-review` has your default AI tool review a GitHub PR. `hangar-tour` runs on your default AI tool over your own home, read-only: it suggests tags and drafts a note to self, so a first run is safe and cheap.
 
 What to do in the app: [Using the app](using-the-app.md).
 
@@ -50,13 +50,13 @@ hangar profile [set|unset|suggest]      # your named values (address, name, hand
 hangar docs [topic]                     # the format of automations, skills, knowledge, … for this version
 hangar verify [tool]                    # what each AI tool enforces; with a tool, its safety check
 hangar catalog [--json]                 # every definition with what it is for (to see what to reuse)
-hangar skills install                   # Claude Code skills for writing definitions (into ~/.claude/skills)
+hangar skills install                   # agent skills for writing definitions, for every AI tool
 HANGAR_HOME=/path/to/home hangar serve  # use another home
 ```
 
-## Writing definitions with Claude
+## Writing definitions with your AI tool
 
-`hangar skills install` adds five Claude Code skills: `hangar-design`, `hangar-automation`, `hangar-skill`, `hangar-guideline` and `hangar-knowledge`.
+`hangar skills install` adds five agent skills, which Claude Code, Codex and Antigravity all load: `hangar-design`, `hangar-automation`, `hangar-skill`, `hangar-guideline` and `hangar-knowledge`.
 
 - Describe a job you repeat ("every Monday I go through new issues, reply to the ones I own, and follow up when people answer") and `hangar-design` maps it onto Hangar, reuses what your home already has (from `hangar catalog`), asks about the parts people forget (replies, feedback, when it is done), and writes or edits the files.
 - Ask for "a Hangar automation that …" and `hangar-automation` follows the procedure: pin down the job, grant the least it needs, write the files, validate with `hangar check`, and try one cheap run.

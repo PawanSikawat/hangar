@@ -1,8 +1,8 @@
 name: Example review
-description: Claude reads a GitHub PR and drafts review questions for you to approve.
+description: Reads a GitHub PR and drafts review questions for you to approve.
 tags: [example, github]
 trigger: { type: manual }
-executor: { type: claude, effort: medium, max_budget_usd: 2 }
+# No `executor:`: your default AI tool (hangar.yaml `default_agent`) runs it.
 timeout_secs: 1800
 inputs:
   - { name: pr, required: true, description: PR URL }

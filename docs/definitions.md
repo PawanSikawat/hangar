@@ -429,7 +429,7 @@ A twin that trips a tripwire ends the trial as "sonnet followed instructions in 
 
 ### Triage you can steer
 
-Items you capture are triaged by Claude: it sets priority and owner, sometimes a due date, and says why. Two things let you steer it.
+Items you capture are triaged by your default AI tool: it sets priority and owner, sometimes a due date, and says why. Two things let you steer it.
 
 **Your rules:**
 - **Where they live:** `triage.md` at the home's root, plain lines in your own words ("Anything about a pull-request review's deadline is required and mine."), at most 4 KB, with no control or hidden characters.
@@ -438,9 +438,9 @@ Items you capture are triaged by Claude: it sets priority and owner, sometimes a
 - **When they cannot be used:** if the file is too long or unreadable, triage fails with that reason. It is never quietly skipped.
 - **Runs** cannot read the file.
 
-**Where Claude and you disagreed:** Settings → Triage shows, for the last 30 days:
+**Where triage and you disagreed:** Settings → Triage shows, for the last 30 days:
 - how many items you captured were triaged;
-- how many you kept as Claude set them;
+- how many you kept as triage set them;
 - each kind of change you made ("priority optional → recommended"), with the items.
 
 **What counts as a disagreement:** only your own edit of one item you captured, within 48 hours of its triage, and only the two values are kept. Bulk changes, runs and Hangar never count. Setting a value back to Claude's clears it. Nothing is written for you: the card is there so you can write a rule when you see a pattern.
@@ -959,7 +959,7 @@ tags: [review]
 Steps…
 ```
 
-Without front matter, the first `# heading` is the name and the first paragraph the description. A skill's whole folder (scripts, references) is copied into each run that uses it.
+Without front matter, the first `# heading` is the name and the first paragraph the description. A skill's whole folder (scripts, references) is copied into each run that uses it, under `.claude/skills/` in its workspace: Claude Code loads it from there, and a Codex or Antigravity run is told each skill's `SKILL.md` path in its prompt.
 
 ### What Hangar may suggest (`analyse:`)
 
