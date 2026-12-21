@@ -494,7 +494,18 @@ mod tests {
         drop(gate);
         assert!(waiting.await.expect("joined").is_ok(), "a run started during recovery goes on once it is over");
         assert!(started.elapsed() >= std::time::Duration::from_millis(400));
-        let gate = recovery_gate(t.path()).expect("again");
+        // Another test forking a program at this moment holds a copy of the lock's descriptor
+        // until that program starts (it is closed on exec), so the lock may stay taken for an
+        // instant after the run let go: allow that, up to a second (2026-12-21, under coverage).
+        let mut again = recovery_gate(t.path());
+        for _ in 0..20 {
+            if again.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            again = recovery_gate(t.path());
+        }
+        let gate = again.expect("again");
         assert!(matches!(hold_foreground_for(t.path(), 2).await, Err(LockError::Recovering(_))), "a recovery that never ends is said");
         drop(gate);
         let file = t.path().join("not-a-folder");
