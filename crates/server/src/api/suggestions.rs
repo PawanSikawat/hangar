@@ -18,6 +18,11 @@ pub struct SuggestionQuery {
     status: Option<String>,
 }
 
+/// The autopilots that are on, for the "auto since" note (#44).
+pub async fn autopilots(State(e): State<Engine>) -> ApiResult<Vec<hangar_engine::autopilot::OnNote>> {
+    Ok(Json(e.autopilots().await?))
+}
+
 pub async fn list(State(e): State<Engine>, Query(q): Query<SuggestionQuery>) -> ApiResult<Vec<SuggestionView>> {
     let statuses = parse_list::<SuggestionStatus>(q.status.as_deref())?;
     Ok(Json(e.suggestions(None, &statuses).await?))

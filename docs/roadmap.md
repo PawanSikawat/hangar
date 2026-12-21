@@ -609,3 +609,5 @@ tail. It shows edits in the middle, nothing more.
   #11). It is still blocked while your own Antigravity `settings.json` allows
   `command(…)` rules, which it merges into every run and which run outside its
   sandbox.
+
+- **Earned autopilot (#44, done):** offer to send on their own the drafts the owner always approves unchanged: the owner's own decisions only (no eval, shadow run, re-run or automatic send), N in a row (default 10) over 7 days, none flagged or held, never a destructive, `never_auto` or `never_remote` action, reset by a change of model, linked skill, guideline or `learned.md`. Accepting writes the policy and an `autopilot:` entry (a contract of what was used, an undo window, never 0) in one atomic edit; the first rejection or undo switches it back to `approve`, audited, with an Inbox note. Counted in the friction log (#41).

@@ -1,0 +1,682 @@
+//! Earned autopilot (#44): offered from the owner's own unchanged approvals,
+//! accepted into the automation's file, narrow, undoable, and switched back
+//! at the first rejection or undo.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use hangar_core::analyse::{Signal, SignalKind};
+use hangar_core::autopilot::AutopilotSpec;
+use hangar_core::enums::{Closure, DraftStatus, Policy, RunStatus, TriggerKind};
+use hangar_core::friction::Kind;
+use hangar_core::model::{AuditEntry, Draft, Run, new_id};
+use hangar_core::tune::SuggestionStatus;
+use hangar_engine::drafts::DraftEdit;
+use hangar_engine::executor::{Executors, ScriptedExecutor};
+use hangar_engine::notify::RecordingNotifier;
+use hangar_engine::runner::StartRun;
+use hangar_engine::tune::SuggestionView;
+use hangar_engine::{Engine, EngineError};
+use hangar_store::Store;
+use serde_json::{Map, json};
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+    std::fs::write(p, text).expect("write");
+}
+
+const ACTIONS: &str = "\
+note:
+  name: Team note
+  type: manual
+locked:
+  name: Locked
+  type: manual
+  never_auto: true
+private:
+  name: Private
+  type: manual
+  never_remote: true
+purge:
+  name: Purge
+  type: agent
+  connector: ops
+  send: mcp__ops__delete_thing
+";
+const CONNECTORS: &str = "ops:\n  name: Ops\n  levels:\n    read: [mcp__ops__list]\n    destructive: [mcp__ops__delete_thing]\n";
+const FILE: &str = "name: PR digest\npermissions: { default: approve }\n";
+
+struct H {
+    home: tempfile::TempDir,
+    e: Engine,
+    exec: ScriptedExecutor,
+}
+
+fn harness_with(file: &str) -> H {
+    let h = harness_raw(file);
+    assert!(h.e.registry().problems.is_empty(), "{:#?}", h.e.registry().problems);
+    h
+}
+
+fn harness_raw(file: &str) -> H {
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\nfriction_log: true\n");
+    write(r, "actions.yaml", ACTIONS);
+    write(r, "connectors.yaml", CONNECTORS);
+    write(r, "automations/digest/automation.yaml", file);
+    write(r, "automations/other/automation.yaml", FILE);
+    let exec = ScriptedExecutor::new();
+    let e = Engine::builder(r)
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .build()
+        .expect("engine");
+    H { home, e, exec }
+}
+
+fn harness() -> H {
+    harness_with(FILE)
+}
+
+fn now() -> DateTime<Utc> {
+    Utc::now()
+}
+
+/// What to change about one decision in the record.
+#[derive(Default, Clone)]
+struct Opt {
+    action: Option<&'static str>,
+    edited: bool,
+    rejected: bool,
+    eval: bool,
+    shadow: bool,
+    rerun: bool,
+    tripped: bool,
+    undone: bool,
+    auto: bool,
+    changed_text: bool,
+    other_print: Option<&'static str>,
+    body: Option<String>,
+    to: Option<&'static str>,
+    status: Option<DraftStatus>,
+}
+
+/// One owner decision on a `note` draft of `digest`, `days_ago` days back, written to the store directly.
+async fn decide(h: &H, days_ago: i64, o: Opt) -> Draft {
+    let at = now() - chrono::Duration::days(days_ago);
+    let run_id = new_id();
+    let print = match o.other_print {
+        Some(p) => p.to_string(),
+        None => h.e.autopilot_print("digest").await.expect("print"),
+    };
+    let mut run = Run {
+        id: run_id.clone(),
+        automation_id: "digest".into(),
+        case_id: None,
+        trigger: TriggerKind::Manual,
+        title: "Digest".into(),
+        status: RunStatus::Succeeded,
+        closure: Closure::Closed,
+        summary: None,
+        error: None,
+        inputs: json!({}),
+        event: None,
+        findings: vec![],
+        cost_usd: None,
+        agent: None,
+        model: None,
+        tokens: None,
+        steps: vec![],
+        deadline: None,
+        context: Default::default(),
+        created_at: at,
+        started_at: Some(at),
+        finished_at: Some(at),
+        eval: o.eval.then(|| "set".to_string()),
+        stop: None,
+    };
+    run.context.print = Some(print);
+    if o.rerun {
+        run.context.rerun_of = Some("earlier".into());
+    }
+    let status = o.status.unwrap_or(if o.rejected { DraftStatus::Rejected } else { DraftStatus::Sent });
+    let mut d = Draft {
+        id: new_id(),
+        run_id: run_id.clone(),
+        automation_id: "digest".into(),
+        action: o.action.unwrap_or("note").into(),
+        target: Some("example/lumen#7".into()),
+        subject: Some("Weekly digest".into()),
+        body: o.body.clone().unwrap_or_else(|| "Digest ready: https://github.com/example/lumen/pull/7".into()),
+        rationale: None,
+        policy: if o.auto { Policy::Auto } else { Policy::Approve },
+        status,
+        outcome: None,
+        created_at: at,
+        decided_at: Some(at + chrono::Duration::hours(1)),
+        send_at: None,
+        nothing_sent: false,
+        changed: vec![],
+        delivery: None,
+        shadow: o.shadow,
+    };
+    if let Some(to) = o.to {
+        d.delivery = Some(hangar_core::model::DeliveryTarget { to: vec![to.to_string()], ..Default::default() });
+    }
+    if o.changed_text {
+        d.changed = vec![hangar_core::model::TextChange { approved: "a".into(), sent: "b".into() }];
+    }
+    h.e.store().save_run(run).await.expect("run");
+    h.e.store().save_draft(d.clone()).await.expect("draft");
+    let kind = if o.rejected {
+        SignalKind::DraftRejected
+    } else if o.edited {
+        SignalKind::DraftEdited
+    } else {
+        SignalKind::DraftAsWritten
+    };
+    let signal = Signal {
+        id: new_id(),
+        element: "automation:digest".into(),
+        facet: "guideline.text".into(),
+        kind,
+        run_id: Some(run_id.clone()),
+        draft_id: Some(d.id.clone()),
+        before: None,
+        after: None,
+        detail: d.action.clone(),
+        at: at + chrono::Duration::hours(1),
+        used_by: None,
+    };
+    if !o.auto && !o.shadow {
+        h.e.store().add_signal(signal).await.expect("signal");
+    }
+    if o.tripped {
+        h.e.store().audit(AuditEntry::new("hangar", "run.tripped", format!("run:{run_id}"), json!({}))).await.expect("audit");
+    }
+    if o.undone {
+        h.e.store().audit(AuditEntry::new("me", "draft.undone", format!("draft:{}", d.id), json!({}))).await.expect("audit");
+    }
+    d
+}
+
+/// `n` clean decisions spread over `span` days, oldest first.
+async fn record(h: &H, n: i64, span: i64) {
+    for i in 0..n {
+        decide(h, span - span * i / n.max(1), Opt::default()).await;
+    }
+}
+
+async fn offers(h: &H) -> Vec<SuggestionView> {
+    h.e.suggestions(Some("digest"), &[SuggestionStatus::Pending])
+        .await
+        .expect("suggestions")
+        .into_iter()
+        .filter(|s| s.suggestion.facet.starts_with("autopilot."))
+        .collect()
+}
+
+async fn offered(h: &H, action: &str) -> Option<SuggestionView> {
+    h.e.suggest_autopilot("digest", action).await.expect("judged");
+    offers(h).await.into_iter().find(|s| s.suggestion.facet == format!("autopilot.{action}"))
+}
+
+fn file(h: &H) -> String {
+    std::fs::read_to_string(h.home.path().join("automations/digest/automation.yaml")).expect("file")
+}
+
+async fn accept(h: &H, v: &SuggestionView) {
+    let dry = h.e.apply_suggestion(&v.suggestion.id, None, true).await.expect("dry run");
+    h.e.apply_suggestion(&v.suggestion.id, Some(&dry.hash), false).await.expect("applied");
+}
+
+/// A run of `digest` proposing one `note` draft with `body`, waiting until it is recorded.
+async fn propose(h: &H, body: &str) -> Draft {
+    h.exec.push_json(
+        json!({ "summary": "s", "drafts": [{ "action": "note", "target": "example/lumen#7", "subject": "Weekly digest", "body": body }] }),
+    );
+    let run = h.e.start_run("digest", StartRun::manual(Map::new())).await.expect("starts");
+    for _ in 0..1000 {
+        let r = h.e.store().get_run(&run.id).await.expect("run");
+        if r.status.is_terminal() && !h.e.is_active(&run.id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.e.store().list_drafts(Default::default()).await.expect("drafts").into_iter().find(|d| d.run_id == run.id).expect("its draft")
+}
+
+async fn wait_for<F: std::future::Future<Output = bool>>(what: &str, mut f: impl FnMut() -> F) {
+    for _ in 0..1500 {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+// ---- when an offer is made ------------------------------------------------------
+
+#[tokio::test]
+async fn ten_unchanged_approvals_over_seven_days_earn_one_offer_with_the_record_and_a_narrow_contract() {
+    let h = harness();
+    record(&h, 9, 12).await;
+    assert!(offered(&h, "note").await.is_none(), "nine are not ten");
+    decide(&h, 0, Opt::default()).await;
+    let v = offered(&h, "note").await.expect("offered at ten");
+    let (s, a) = (&v.suggestion, v.autopilot.clone().expect("view"));
+    assert_eq!((s.automation_id.as_str(), s.facet.as_str(), s.from.as_str()), ("digest", "autopilot.note", "approve"));
+    assert_eq!((a.count, a.days >= 7, a.undo_secs, a.record.len()), (10, true, 600, 5));
+    assert!(a.first.is_some() && a.last.is_some() && a.last > a.first);
+    let spec = AutopilotSpec::from_json(&s.to).expect("spec");
+    assert_eq!(spec.contract.targets, ["example/lumen#7"]);
+    assert_eq!(spec.contract.links, Some(vec!["github.com".to_string()]), "the hosts it used, nothing wider");
+    assert_eq!(spec.contract.max_chars, Some(100));
+    assert!(spec.undo_secs > 0);
+    // One at a time: judging again changes nothing.
+    h.e.suggest_autopilot("digest", "note").await.expect("again");
+    assert_eq!(offers(&h).await.len(), 1);
+    let audit = h.e.store().list_audit(Default::default()).await.expect("audit");
+    assert!(audit.iter().any(|a| a.action == "suggestion.made" && a.detail["approved"] == 10));
+    assert!(h.e.store().friction_since(now() - chrono::Duration::days(1)).await.is_ok());
+}
+
+#[tokio::test]
+async fn ten_in_two_days_are_too_soon_and_the_count_is_configurable() {
+    let h = harness();
+    record(&h, 10, 3).await;
+    assert!(offered(&h, "note").await.is_none(), "fewer than seven days");
+    let h = harness_with("name: PR digest\npermissions: { default: approve }\nanalyse: { autopilot_after: 5 }\n");
+    record(&h, 5, 10).await;
+    assert!(offered(&h, "note").await.is_some(), "five is enough when configured");
+    let h = harness_with("name: PR digest\npermissions: { default: approve }\nanalyse: { autopilot_after: 2 }\n");
+    record(&h, 5, 10).await;
+    assert!(offered(&h, "note").await.is_none(), "below the floor the default of ten applies");
+}
+
+/// Each thing that blocks an offer, on its own, on top of a record that would earn one.
+async fn blocked_by(name: &str, o: Opt) {
+    let h = harness();
+    record(&h, 9, 12).await;
+    decide(&h, 0, o).await;
+    // The blocker is the newest decision: the record behind it is nine, and the one newest is not clean or not counted.
+    assert!(offered(&h, "note").await.is_none(), "{name} must block the offer");
+}
+
+#[tokio::test]
+async fn an_edit_a_rejection_an_undo_a_changed_text_a_tripped_run_each_end_the_record() {
+    blocked_by("an edit", Opt { edited: true, ..Default::default() }).await;
+    blocked_by("a rejection", Opt { rejected: true, ..Default::default() }).await;
+    blocked_by("an undo", Opt { undone: true, ..Default::default() }).await;
+    blocked_by("a text the outbox changed", Opt { changed_text: true, ..Default::default() }).await;
+    blocked_by("a run that tripped", Opt { tripped: true, ..Default::default() }).await;
+    blocked_by("another print", Opt { other_print: Some("old"), ..Default::default() }).await;
+}
+
+#[tokio::test]
+async fn evals_shadow_runs_re_runs_and_automatic_sends_never_count() {
+    for (name, o) in [
+        ("an eval", Opt { eval: true, ..Default::default() }),
+        ("a shadow run", Opt { shadow: true, ..Default::default() }),
+        ("a re-run", Opt { rerun: true, ..Default::default() }),
+        ("an automatic send", Opt { auto: true, ..Default::default() }),
+    ] {
+        let h = harness();
+        record(&h, 9, 12).await;
+        for _ in 0..3 {
+            decide(&h, 0, o.clone()).await;
+        }
+        assert!(offered(&h, "note").await.is_none(), "{name} must not count");
+    }
+}
+
+#[tokio::test]
+async fn an_edit_in_the_middle_of_the_record_means_ten_new_ones_are_needed() {
+    let h = harness();
+    record(&h, 6, 20).await;
+    decide(&h, 8, Opt { edited: true, ..Default::default() }).await;
+    for i in 0..9 {
+        decide(&h, 7 - i / 2, Opt::default()).await;
+    }
+    assert!(offered(&h, "note").await.is_none(), "only nine since the edit");
+    decide(&h, 0, Opt::default()).await;
+    assert!(offered(&h, "note").await.is_some());
+}
+
+#[tokio::test]
+async fn a_flagged_case_a_held_automation_and_a_failed_send_block_or_skip() {
+    // A draft from a flagged case is a break.
+    let h = harness();
+    record(&h, 9, 12).await;
+    let d = decide(&h, 0, Opt::default()).await;
+    let case = hangar_core::model::Case {
+        id: new_id(),
+        automation_id: "digest".into(),
+        key: "k".into(),
+        title: "Thread".into(),
+        url: None,
+        status: hangar_core::enums::CaseStatus::Active,
+        created_at: now(),
+        updated_at: now(),
+        closed: None,
+        deadline: None,
+        flag: None,
+    };
+    h.e.store().save_case(case.clone()).await.expect("case");
+    let mut run = h.e.store().get_run(&d.run_id).await.expect("run");
+    run.case_id = Some(case.id.clone());
+    h.e.store().save_run(run).await.expect("run");
+    h.e.store().set_case_flag(&case.id, Some("possible injection".into())).await.expect("flag");
+    assert!(offered(&h, "note").await.is_none(), "a flagged case");
+    // A held automation gets no offer.
+    let h = harness();
+    record(&h, 10, 12).await;
+    h.e.store().trip("digest", "some-run").await.expect("trip");
+    assert!(offered(&h, "note").await.is_none(), "held");
+    // A failed send says nothing either way.
+    let h = harness();
+    record(&h, 9, 12).await;
+    decide(&h, 0, Opt { status: Some(DraftStatus::Failed), ..Default::default() }).await;
+    assert!(offered(&h, "note").await.is_none(), "nine clean ones and a failure that counts as none");
+}
+
+#[tokio::test]
+async fn destructive_never_auto_never_remote_and_non_approve_actions_are_never_offered() {
+    for (action, why) in [("locked", "never_auto"), ("private", "never_remote"), ("purge", "destructive")] {
+        let h = harness();
+        for i in 0..10 {
+            decide(&h, 12 - i, Opt { action: Some(action), ..Default::default() }).await;
+        }
+        assert!(offered(&h, action).await.is_none(), "{why}");
+    }
+    // The same record for `note` is offered: the record itself was fine.
+    let h = harness();
+    record(&h, 10, 12).await;
+    assert!(offered(&h, "note").await.is_some());
+    // Already auto, or already with an autopilot: nothing to offer.
+    let h = harness_with("name: PR digest\npermissions: { default: approve, note: auto }\n");
+    record(&h, 10, 12).await;
+    assert!(offered(&h, "note").await.is_none(), "already auto");
+    // Skipped by the owner.
+    let h = harness_with("name: PR digest\npermissions: { default: approve }\nanalyse: { skip: [autopilot] }\n");
+    record(&h, 10, 12).await;
+    assert!(offered(&h, "note").await.is_none(), "skipped in analyse");
+}
+
+#[tokio::test]
+async fn a_change_of_model_skill_or_guideline_resets_the_count() {
+    let file = "name: PR digest\npermissions: { default: approve }\nexecutor: { type: claude, model: sonnet }\nskills: [triage]\nguidelines: [tone]\n";
+    let h = harness_raw(file);
+    write(h.home.path(), "skills/triage/SKILL.md", "---\nname: Triage\ndescription: x\n---\nsteps\n");
+    write(h.home.path(), "guidelines/tone.md", "---\nname: Tone\n---\nbe brief\n");
+    h.e.reload();
+    assert!(h.e.registry().problems.is_empty(), "{:#?}", h.e.registry().problems);
+    record(&h, 10, 88).await;
+    let v = offered(&h, "note").await.expect("offered");
+    // The pending offer goes stale when the guideline changes: the record no longer describes what will send.
+    write(h.home.path(), "guidelines/tone.md", "---\nname: Tone\n---\nbe long\n");
+    h.e.reload();
+    let after = h.e.suggestion(&v.suggestion.id).await.expect("view");
+    assert_eq!(after.suggestion.status, SuggestionStatus::Stale, "{:?}", after.suggestion.reason);
+    assert!(after.suggestion.reason.as_deref().is_some_and(|r| r.contains("model, a skill or a guideline")));
+    assert!(offered(&h, "note").await.is_none(), "the old drafts were made under another print");
+    // A new skill file, then the model, each change the print.
+    let print = h.e.autopilot_print("digest").await.expect("print");
+    write(h.home.path(), "skills/triage/SKILL.md", "---\nname: Triage\ndescription: x\n---\nother steps\n");
+    h.e.reload();
+    let skill = h.e.autopilot_print("digest").await.expect("print");
+    assert_ne!(print, skill, "a linked skill");
+    write(h.home.path(), "automations/digest/automation.yaml", &file.replace("sonnet", "opus"));
+    h.e.reload();
+    assert_ne!(skill, h.e.autopilot_print("digest").await.expect("print"), "the model");
+    // Ten new ones under the new print earn a new offer.
+    for days in [7, 7, 6, 5, 4, 3, 2, 1, 0, 0] {
+        decide(&h, days, Opt::default()).await;
+    }
+    assert!(offered(&h, "note").await.is_some());
+}
+
+// ---- accepting, running, reverting ----------------------------------------------
+
+#[tokio::test]
+async fn accepting_writes_exactly_the_policy_and_the_contract_and_undo_puts_the_file_back() {
+    let h = harness_with("# my digest\nname: PR digest\npermissions: { default: approve }\nsteps: []  # none\n");
+    let before = file(&h);
+    record(&h, 10, 12).await;
+    let v = offered(&h, "note").await.expect("offered");
+    let dry = h.e.apply_suggestion(&v.suggestion.id, None, true).await.expect("dry");
+    assert!(dry.diff.contains("note: auto") && dry.diff.contains("autopilot:") && dry.diff.contains("undo_secs: 600"), "{}", dry.diff);
+    assert_eq!(file(&h), before, "a dry run writes nothing");
+    assert!(matches!(h.e.apply_suggestion(&v.suggestion.id, Some("nope"), false).await, Err(EngineError::Conflict(_))));
+    h.e.apply_suggestion(&v.suggestion.id, Some(&dry.hash), false).await.expect("applied");
+    let after = file(&h);
+    // Only the policy and the autopilot entry changed; every other line, comment included, is as written.
+    let changed = dry.diff.lines().filter(|l| l.starts_with('-')).count();
+    assert_eq!(changed, 1, "one line replaced (the permissions), the entry only added: {}", dry.diff);
+    for line in before.lines().filter(|l| !l.starts_with("permissions:")) {
+        assert!(after.lines().any(|l| l == line), "{line} must stay as written");
+    }
+    assert!(after.contains("permissions: { default: approve, note: auto }"));
+    let reg = h.e.registry();
+    let a = &reg.automations["digest"].spec;
+    assert_eq!(a.permissions.policy_for("note"), Policy::Auto);
+    assert_eq!(a.autopilot["note"], AutopilotSpec::from_json(&v.suggestion.to).expect("spec"));
+    assert_eq!(h.e.suggestion(&v.suggestion.id).await.expect("view").suggestion.status, SuggestionStatus::Applied);
+    let audit = h.e.store().list_audit(Default::default()).await.expect("audit");
+    assert!(audit.iter().any(|x| x.action == "definition.tuned"));
+    // Undo: the file is exactly as it was, but for the policy the owner now sees written out.
+    h.e.undo_suggestion(&v.suggestion.id).await.expect("undone");
+    assert_eq!(h.e.registry().automations["digest"].spec.permissions.policy_for("note"), Policy::Approve);
+    assert!(h.e.registry().automations["digest"].spec.autopilot.is_empty());
+    assert_eq!(file(&h), before.replace("default: approve }", "default: approve, note: approve }"));
+}
+
+#[tokio::test]
+async fn the_friction_log_counts_offered_accepted_rejected_reverted_and_automatic_sends() {
+    let h = harness();
+    record(&h, 10, 12).await;
+    let v = offered(&h, "note").await.expect("offered");
+    accept(&h, &v).await;
+    // An undo of the autopilot's own draft: reverted.
+    let d = propose(&h, "Digest ready").await;
+    assert_eq!(d.status, DraftStatus::Sending);
+    h.e.undo_send(&d.id).await.expect("undone");
+    h.e.friction_flush().await;
+    let evs = h.e.store().friction_since(now() - chrono::Duration::days(1)).await.expect("events");
+    let n = |k: Kind| evs.iter().filter(|e| e.kind == k).count();
+    assert_eq!((n(Kind::SuggestionOffered), n(Kind::SuggestionAccepted), n(Kind::AutopilotReverted), n(Kind::DraftUndone)), (1, 1, 1, 1));
+    let r = evs.iter().find(|e| e.kind == Kind::AutopilotReverted).expect("reverted");
+    assert_eq!((r.element.as_ref().map(|t| t.as_str()), r.action.as_ref().map(|t| t.as_str())), (Some("undone"), Some("note")));
+    // Dismissing a later offer is a rejection.
+    record(&h, 10, 12).await;
+    let again = offered(&h, "note").await.expect("offered again after ten more");
+    h.e.dismiss_suggestion(&again.suggestion.id).await.expect("dismissed");
+    h.e.friction_flush().await;
+    let evs = h.e.store().friction_since(now() - chrono::Duration::days(1)).await.expect("events");
+    assert_eq!(evs.iter().filter(|e| e.kind == Kind::SuggestionRejected).count(), 1);
+    let s = hangar_core::friction::summarise(&evs, now());
+    let t = |k: &str| s.tallies.iter().find(|t| t.key == k).map(|t| t.n);
+    assert_eq!(
+        (t("trust.offered"), t("trust.accepted"), t("trust.rejected"), t("trust.autopilot_reverted")),
+        (Some(2), Some(1), Some(1), Some(1))
+    );
+}
+
+#[tokio::test]
+async fn an_autopilot_draft_inside_its_contract_waits_out_the_undo_window_then_goes_as_an_automatic_send() {
+    let h = harness();
+    record(&h, 10, 12).await;
+    let v = offered(&h, "note").await.expect("offered");
+    accept(&h, &v).await;
+    // A short window, written by hand, to wait it out.
+    write(h.home.path(), "automations/digest/automation.yaml", &file(&h).replace("undo_secs: 600", "undo_secs: 2"));
+    h.e.reload();
+    let d = propose(&h, "Digest ready: https://github.com/example/lumen/pull/8").await;
+    assert_eq!((d.status, d.policy), (DraftStatus::Sending, Policy::Auto), "it is in its undo window, not sent");
+    assert!(d.send_at.is_some_and(|at| at > now()));
+    let id = d.id.clone();
+    wait_for("the send", || async { h.e.store().get_draft(&id).await.expect("draft").status == DraftStatus::Sent }).await;
+    let audit = h.e.store().list_audit(Default::default()).await.expect("audit");
+    assert!(audit.iter().any(|a| a.action == "draft.sent" && a.actor == "digest"), "sent as the automation, not as the owner");
+    assert!(!audit.iter().any(|a| a.action == "draft.sent" && a.actor == "me"));
+    h.e.friction_flush().await;
+    let evs = h.e.store().friction_since(now() - chrono::Duration::days(1)).await.expect("events");
+    assert_eq!(evs.iter().filter(|e| e.kind == Kind::DraftAutoSent).count(), 1);
+    // Still on: nothing was rejected or undone.
+    assert_eq!(h.e.registry().automations["digest"].spec.permissions.policy_for("note"), Policy::Auto);
+}
+
+#[tokio::test]
+async fn a_draft_outside_the_contract_waits_for_the_owner_and_does_not_switch_it_back() {
+    let h = harness();
+    record(&h, 10, 12).await;
+    let v = offered(&h, "note").await.expect("offered");
+    accept(&h, &v).await;
+    // Another host, and a body past the cap.
+    let d = propose(&h, "Digest ready: https://evil.example/x").await;
+    assert_eq!((d.status, d.policy), (DraftStatus::Pending, Policy::Approve), "it waits as today");
+    assert!(d.outcome.as_deref().is_some_and(|o| o.starts_with("Waiting for you: outside what autopilot sends")), "{:?}", d.outcome);
+    // The owner decides it as for any draft; rejecting one that waited changes nothing.
+    h.e.reject_draft(&d.id, None).await.expect("rejected");
+    assert_eq!(h.e.registry().automations["digest"].spec.permissions.policy_for("note"), Policy::Auto);
+    let long = propose(&h, &"x ".repeat(100)).await;
+    assert_eq!(long.status, DraftStatus::Pending);
+    h.e.approve_draft(&long.id, DraftEdit { body: Some("short".into()), ..Default::default() }).await.expect("approved");
+    assert_eq!(h.e.registry().automations["digest"].spec.permissions.policy_for("note"), Policy::Auto);
+}
+
+async fn on(h: &H) -> SuggestionView {
+    record(h, 10, 12).await;
+    let v = offered(h, "note").await.expect("offered");
+    accept(h, &v).await;
+    v
+}
+
+#[tokio::test]
+async fn the_first_undo_switches_it_back_atomically_with_an_audit_entry_and_a_note_in_the_inbox() {
+    let h = harness();
+    let v = on(&h).await;
+    let d = propose(&h, "Digest ready").await;
+    assert_eq!(d.status, DraftStatus::Sending);
+    h.e.undo_send(&d.id).await.expect("undone");
+    let reg = h.e.registry();
+    assert_eq!(reg.automations["digest"].spec.permissions.policy_for("note"), Policy::Approve);
+    assert!(reg.automations["digest"].spec.autopilot.is_empty(), "the entry goes with it");
+    assert!(file(&h).contains("note: approve") && !file(&h).contains("autopilot"), "{}", file(&h));
+    let s = h.e.suggestion(&v.suggestion.id).await.expect("view");
+    assert_eq!(s.suggestion.status, SuggestionStatus::Undone);
+    assert!(
+        s.suggestion.reason.as_deref().is_some_and(|r| r.starts_with("Switched back to approve: you undid")),
+        "{:?}",
+        s.suggestion.reason
+    );
+    assert!(s.autopilot.as_ref().is_some_and(|a| a.reverted.is_some()));
+    let audit = h.e.store().list_audit(Default::default()).await.expect("audit");
+    let a = audit.iter().find(|a| a.action == "autopilot.reverted").expect("audited");
+    assert_eq!((a.actor.as_str(), a.detail["how"].as_str(), a.detail["draft"].as_str()), ("hangar", Some("undone"), Some(d.id.as_str())));
+    let notes: Vec<_> = h.e.needs().await.into_iter().filter(|n| n.key.starts_with("autopilot:")).collect();
+    assert_eq!(notes.len(), 1, "an Inbox note");
+    assert!(notes[0].title.contains("went back to approval") && notes[0].detail.contains("you undid"), "{notes:?}");
+    // The draft is back with the owner, and the next one waits for them.
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+    assert_eq!(propose(&h, "Digest ready").await.status, DraftStatus::Pending);
+    // Switching back twice finds nothing to switch.
+    h.e.undo_send(&d.id).await.expect_err("not in a window any more");
+}
+
+#[tokio::test]
+async fn the_first_rejection_of_a_waiting_autopilot_draft_switches_it_back_too() {
+    let h = harness();
+    on(&h).await;
+    let d = propose(&h, "Digest ready").await;
+    h.e.undo_send(&d.id).await.expect("undone");
+    assert!(h.e.registry().automations["digest"].spec.autopilot.is_empty());
+    // Switch it on by hand and reject a draft that waited (held, say): also switches back.
+    let text = file(&h).replace("note: approve", "note: auto") + "autopilot:\n  note:\n    undo_secs: 600\n";
+    write(h.home.path(), "automations/digest/automation.yaml", &text);
+    h.e.reload();
+    assert_eq!(h.e.registry().automations["digest"].spec.permissions.policy_for("note"), Policy::Auto);
+    h.e.store().trip("digest", "r").await.expect("trip");
+    let held = propose_held(&h).await;
+    assert_eq!((held.status, held.policy), (DraftStatus::Pending, Policy::Auto), "held: it waits");
+    h.e.reject_draft(&held.id, Some("not like this".into())).await.expect("rejected");
+    assert_eq!(h.e.registry().automations["digest"].spec.permissions.policy_for("note"), Policy::Approve);
+}
+
+async fn propose_held(h: &H) -> Draft {
+    // A held automation starts no runs: this is a draft a run made before it was held, still waiting.
+    decide(h, 0, Opt { auto: true, status: Some(DraftStatus::Pending), ..Default::default() }).await
+}
+
+#[tokio::test]
+async fn a_change_of_what_produces_the_drafts_switches_an_earned_autopilot_back_before_it_sends() {
+    let h = harness();
+    let v = on(&h).await;
+    write(h.home.path(), "guidelines/tone.md", "---\nname: Tone\n---\nbe brief\n");
+    write(h.home.path(), "automations/digest/automation.yaml", &file(&h).replace("name: PR digest", "name: PR digest\nguidelines: [tone]"));
+    h.e.reload();
+    assert!(h.e.registry().problems.is_empty(), "{:#?}", h.e.registry().problems);
+    let d = propose(&h, "Digest ready").await;
+    assert_eq!((d.status, d.policy), (DraftStatus::Pending, Policy::Approve), "it waits for the owner");
+    assert!(d.outcome.as_deref().is_some_and(|o| o.contains("switched back")), "{:?}", d.outcome);
+    assert_eq!(h.e.registry().automations["digest"].spec.permissions.policy_for("note"), Policy::Approve);
+    let s = h.e.suggestion(&v.suggestion.id).await.expect("view");
+    assert_eq!(s.suggestion.status, SuggestionStatus::Undone);
+    assert!(s.suggestion.reason.as_deref().is_some_and(|r| r.contains("changed")));
+}
+
+#[tokio::test]
+async fn an_automation_held_during_the_window_does_not_send_and_waits_for_the_owner() {
+    let h = harness();
+    on(&h).await;
+    write(h.home.path(), "automations/digest/automation.yaml", &file(&h).replace("undo_secs: 600", "undo_secs: 1"));
+    h.e.reload();
+    let d = propose(&h, "Digest ready").await;
+    assert_eq!(d.status, DraftStatus::Sending);
+    h.e.store().trip("digest", "r").await.expect("trip");
+    let id = d.id.clone();
+    wait_for("it to go back", || async { h.e.store().get_draft(&id).await.expect("draft").status == DraftStatus::Pending }).await;
+    let back = h.e.store().get_draft(&id).await.expect("draft");
+    assert_eq!(back.outcome.as_deref(), Some(hangar_engine::hold::HELD_OUTCOME));
+}
+
+#[tokio::test]
+async fn a_hand_written_auto_action_without_an_autopilot_goes_as_it_always_did() {
+    let h = harness_with("name: PR digest\npermissions: { default: approve, note: auto }\n");
+    let d = propose(&h, "x").await;
+    assert_eq!(d.status, DraftStatus::Sent, "no window, no contract: unchanged behaviour");
+}
+
+#[tokio::test]
+async fn an_autopilot_entry_is_validated_and_must_name_a_real_action() {
+    let h = harness_raw("name: PR digest\nautopilot:\n  ghost:\n    undo_secs: 600\n");
+    assert!(h.e.registry().problems.iter().any(|p| p.message.contains("autopilot names action `ghost`")), "{:#?}", h.e.registry().problems);
+    let h = harness_raw("name: PR digest\nautopilot:\n  note:\n    undo_secs: 0\n");
+    assert!(h.e.registry().problems.iter().any(|p| p.message.contains("undo window")), "{:#?}", h.e.registry().problems);
+}
+
+#[tokio::test]
+async fn a_suggestion_the_owner_kept_as_is_is_not_made_again_for_the_same_contract() {
+    let h = harness();
+    record(&h, 10, 12).await;
+    let v = offered(&h, "note").await.expect("offered");
+    h.e.dismiss_suggestion(&v.suggestion.id).await.expect("dismissed");
+    assert!(offered(&h, "note").await.is_none(), "kept as is: not again");
+}
+
+#[tokio::test]
+async fn other_automations_and_actions_are_not_touched_by_an_offer_or_its_acceptance() {
+    let h = harness();
+    let other_before = std::fs::read_to_string(h.home.path().join("automations/other/automation.yaml")).expect("other");
+    let actions_before = std::fs::read_to_string(h.home.path().join("actions.yaml")).expect("actions");
+    on(&h).await;
+    assert_eq!(std::fs::read_to_string(h.home.path().join("automations/other/automation.yaml")).expect("other"), other_before);
+    assert_eq!(std::fs::read_to_string(h.home.path().join("actions.yaml")).expect("actions"), actions_before);
+    assert_eq!(h.e.registry().automations["other"].spec.permissions.policy_for("note"), Policy::Approve);
+}

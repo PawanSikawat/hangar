@@ -1831,3 +1831,124 @@ async fn the_friction_log_is_written_in_batches_summarised_exported_and_deleted(
     assert_eq!((s, v["deleted"].as_u64()), (StatusCode::OK, Some(2)));
     assert_eq!(a.get("/api/friction").await["events"], 0);
 }
+
+/// #44: an earned autopilot is offered, accepted, shown as "auto since", and switched back by an undo, all through the API.
+#[tokio::test]
+async fn an_earned_autopilot_is_offered_accepted_and_switched_back_through_the_api() {
+    use hangar_core::analyse::{Signal, SignalKind};
+    use hangar_core::enums::{Closure, DraftStatus, Policy, RunStatus, TriggerKind};
+    let a = app();
+    write(a._home.path(), "automations/vote/automation.yaml", "name: Vote\npermissions: { default: approve }\n");
+    a.engine.reload();
+    let print = a.engine.autopilot_print("vote").await.expect("print");
+    for i in 0..10i64 {
+        let at = chrono::Utc::now() - chrono::Duration::days(12 - i);
+        let run = hangar_core::model::Run {
+            id: format!("ar{i}"),
+            automation_id: "vote".into(),
+            case_id: None,
+            trigger: TriggerKind::Manual,
+            title: "Vote".into(),
+            status: RunStatus::Succeeded,
+            closure: Closure::Closed,
+            summary: None,
+            error: None,
+            inputs: json!({}),
+            event: None,
+            findings: vec![],
+            cost_usd: None,
+            agent: None,
+            model: None,
+            tokens: None,
+            steps: vec![],
+            deadline: None,
+            context: hangar_core::model::RunContext { print: Some(print.clone()), ..Default::default() },
+            created_at: at,
+            started_at: Some(at),
+            finished_at: Some(at),
+            eval: None,
+            stop: None,
+        };
+        a.engine.store().save_run(run).await.expect("run");
+        let d = hangar_core::model::Draft {
+            id: format!("ad{i}"),
+            run_id: format!("ar{i}"),
+            automation_id: "vote".into(),
+            action: "reply".into(),
+            target: None,
+            subject: Some("+1".into()),
+            body: "+1 (non-binding)".into(),
+            rationale: None,
+            policy: Policy::Approve,
+            status: DraftStatus::Sent,
+            outcome: None,
+            created_at: at,
+            decided_at: Some(at),
+            send_at: None,
+            nothing_sent: false,
+            changed: vec![],
+            delivery: None,
+            shadow: false,
+        };
+        a.engine.store().save_draft(d).await.expect("draft");
+        let s = Signal {
+            id: format!("as{i}"),
+            element: "automation:vote".into(),
+            facet: "guideline.text".into(),
+            kind: SignalKind::DraftAsWritten,
+            run_id: Some(format!("ar{i}")),
+            draft_id: Some(format!("ad{i}")),
+            before: None,
+            after: None,
+            detail: "reply".into(),
+            at,
+            used_by: None,
+        };
+        a.engine.store().add_signal(s).await.expect("signal");
+    }
+    assert!(a.engine.suggest_autopilot("vote", "reply").await.expect("judged").is_some());
+    let list = a.get("/api/suggestions?status=pending").await;
+    let s = &list[0];
+    assert_eq!(
+        (s["facet"].as_str(), s["autopilot"]["count"].as_u64(), s["autopilot"]["undo_secs"].as_u64()),
+        (Some("autopilot.reply"), Some(10), Some(600)),
+        "{s}"
+    );
+    let id = s["id"].as_str().expect("id").to_string();
+    let detail = a.get(&format!("/api/suggestions/{id}")).await;
+    assert_eq!(detail["autopilot"]["record"].as_array().map(Vec::len), Some(5), "{detail}");
+    let (st, dry) = a.send("POST", &format!("/api/suggestions/{id}/apply"), Some(json!({ "dry_run": true }))).await;
+    assert_eq!(st, StatusCode::OK, "{dry}");
+    assert!(dry["diff"].as_str().is_some_and(|d| d.contains("reply: auto") && d.contains("autopilot:")), "{dry}");
+    let (st, done) = a.send("POST", &format!("/api/suggestions/{id}/apply"), Some(json!({ "hash": dry["hash"] }))).await;
+    assert_eq!((st, done["suggestion"]["status"].as_str()), (StatusCode::OK, Some("applied")), "{done}");
+    let on = a.get("/api/autopilots").await;
+    assert_eq!(
+        (on[0]["automation"].as_str(), on[0]["action"].as_str(), on[0]["window"].as_str()),
+        (Some("vote"), Some("reply"), Some("10 minutes")),
+        "{on}"
+    );
+    assert!(on[0]["since"].is_string());
+    // A draft the autopilot sent waits in its window; undoing it through the API switches the autopilot back.
+    a.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "subject": "+1", "body": "+1 (non-binding)" }] }));
+    let (st, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
+    assert_eq!(st, StatusCode::OK, "{run}");
+    let rid = run["id"].as_str().expect("run").to_string();
+    let mut draft = Value::Null;
+    for _ in 0..1000 {
+        let ds = a.get("/api/drafts?status=sending").await;
+        if let Some(d) = ds.as_array().and_then(|d| d.iter().find(|d| d["run_id"] == rid.as_str())) {
+            draft = d.clone();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(draft.is_object(), "the autopilot's draft is in its undo window");
+    let did = draft["id"].as_str().expect("draft id").to_string();
+    let (st, _) = a.send("POST", &format!("/api/drafts/{did}/undo"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(a.get("/api/autopilots").await, json!([]), "switched back");
+    let needs = a.get("/api/needs").await;
+    assert!(needs.as_array().is_some_and(|n| n.iter().any(|n| n["kind"] == "autopilot")), "{needs}");
+    assert_eq!(a.get(&format!("/api/suggestions/{id}")).await["status"].as_str(), Some("undone"));
+}

@@ -53,7 +53,7 @@ At 1100 px and below, the sidebar becomes icons and a split page shows one pane 
 
 When an AI tool's version changes, Hangar runs Verify safety itself in the background (the AI tools page says "started by Hangar"); runs that need the tool wait ("waiting for Verify safety" on the run) and start when it passes, so a pass asks nothing of you. `agents.<tool>.auto_verify: false` in `hangar.yaml` turns it off for a tool.
 
-Each one's detail says what happened and has the one button that deals with it (Open the run, Fix…, Check again, Test again, Open Health, Open AI tools). It leaves when its cause does, and cannot be dismissed. Below them come the proposals, suggestions and drafts. The sidebar's Inbox count, the Overview's "Waiting on you" tile and the list count the same things (`Overview.inbox`).
+Each one's detail says what happened and has the one button that deals with it (Open the run, Fix…, Check again, Test again, Open Health, Open AI tools). It leaves when its cause does, and cannot be dismissed. A switched-back autopilot (#44) has such a row for 14 days ("Autopilot for … went back to approval", with why; it leaves by itself). Below them come the proposals, suggestions and drafts. The sidebar's Inbox count, the Overview's "Waiting on you" tile and the list count the same things (`Overview.inbox`).
 
 **New… on Automations** (#32): a sentence, then the file Hangar would write, the actions to tick (none by default, each with or without a contract), what was left out, and Save, which opens the new automation paused.
 

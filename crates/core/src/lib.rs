@@ -16,6 +16,7 @@
 pub mod alerts;
 pub mod analyse;
 pub mod answers;
+pub mod autopilot;
 pub mod cap_tune;
 pub mod closure;
 pub mod compat;

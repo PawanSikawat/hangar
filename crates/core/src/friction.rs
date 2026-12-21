@@ -103,6 +103,8 @@ str_enum! {
         SuggestionAccepted => "suggestion.accepted",
         SuggestionRejected => "suggestion.rejected",
         SuggestionReverted => "suggestion.reverted",
+        /// An autopilot switched back to approval by the first rejection or undo of an auto-sent draft (#44).
+        AutopilotReverted => "autopilot.reverted",
         ActionRefused => "action.refused",
         Click => "click",
         Key => "key",
@@ -379,6 +381,8 @@ pub struct PerAutomation {
     pub approved: usize,
     pub edited: usize,
     pub rejected: usize,
+    /// Sent on their own, by an earned autopilot (#44): the decisions it took off the owner.
+    pub auto_sent: usize,
 }
 
 /// Everything the Friction page shows.
@@ -391,7 +395,7 @@ pub struct Summary {
 }
 
 /// One automation's and action's decisions: timings, then approved, edited and rejected counts.
-type Group = (Vec<u64>, usize, usize, usize);
+type Group = (Vec<u64>, usize, usize, usize, usize);
 
 /// Collects samples with the wall time each was taken, to give a window and a weekly view.
 #[derive(Default)]
@@ -836,6 +840,13 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         tally("trust.rejected", "Trust", "Suggestions rejected", sug(Kind::SuggestionRejected), Some(sug(Kind::SuggestionOffered))),
         tally("trust.auto_sent", "Trust", "Sent automatically", count_of(Kind::DraftAutoSent), None),
         tally("trust.reverted", "Trust", "Put back by you", sug(Kind::SuggestionReverted), None),
+        tally(
+            "trust.autopilot_reverted",
+            "Trust",
+            "Autopilots switched back by a rejection or an undo",
+            count_of(Kind::AutopilotReverted),
+            Some(sug(Kind::SuggestionAccepted)),
+        ),
     ];
     tallies.retain(|t| t.n > 0 || t.of.is_some_and(|o| o > 0) || t.key.starts_with("decide."));
 
@@ -867,9 +878,16 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
             None => {}
         }
     }
+    for e in of_kind(Kind::DraftAutoSent) {
+        let key = (
+            e.automation.as_ref().map(|t| t.as_str().to_string()).unwrap_or_default(),
+            e.action.as_ref().map(|t| t.as_str().to_string()).unwrap_or_default(),
+        );
+        groups.entry(key).or_default().4 += 1;
+    }
     let mut automations: Vec<PerAutomation> = groups
         .into_iter()
-        .map(|((automation, action), (mut d, approved, edited, rejected))| {
+        .map(|((automation, action), (mut d, approved, edited, rejected, auto_sent))| {
             d.sort_unstable();
             PerAutomation {
                 automation,
@@ -880,6 +898,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
                 approved,
                 edited,
                 rejected,
+                auto_sent,
             }
         })
         .collect();

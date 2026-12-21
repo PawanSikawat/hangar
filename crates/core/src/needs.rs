@@ -20,6 +20,8 @@ str_enum! {
         Problem => "problem",
         Health => "health",
         Channel => "channel",
+        /// An autopilot Hangar switched back to approval (#44).
+        Autopilot => "autopilot",
         Verify => "verify",
         /// A safety check failed or could not run for the installed version (#42).
         VerifyFailed => "verify_failed",

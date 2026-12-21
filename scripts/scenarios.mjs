@@ -1035,6 +1035,27 @@ JSON
   } finally { await s.kill(); rmSync(home, { recursive: true, force: true }); }
 }, { skip: PERSONAL ? "" : "set HANGAR_SCENARIO_MAIL to your own address to run it" });
 
+await scenario(30, "Earned autopilot: offered from ten unchanged approvals, written as the policy and a narrow contract only, shown as auto since, undone exactly", async () => {
+  const s = demo;
+  const x = (await s.get("/suggestions?status=pending")).find((y) => y.facet === "autopilot.team-note");
+  check(x?.automation_id === "pr-digest" && x.autopilot?.count === 10 && x.autopilot.undo_secs === 600, "the digest's ten unchanged approvals got one offer", JSON.stringify(x).slice(0, 240));
+  check(x?.autopilot?.rules.some((r) => r.includes("github.com")) && !x.autopilot.rules.some((r) => r.includes("*")), "its contract is what the drafts used, nothing wider", JSON.stringify(x?.autopilot?.rules));
+  check((await s.get("/needs")).every((n) => n.kind !== "autopilot"), "no note yet");
+  const file = join(demoDir, "automations/pr-digest/automation.yaml");
+  const before = readFileSync(file, "utf8");
+  const dry = await s.api("POST", `/suggestions/${x.id}/apply`, { dry_run: true });
+  check(dry.status === 200 && dry.json.diff.includes("autopilot:") && readFileSync(file, "utf8") === before, "the preview shows both parts and writes nothing", dry.json?.diff);
+  const ok = await s.api("POST", `/suggestions/${x.id}/apply`, { hash: dry.json.hash });
+  const after = readFileSync(file, "utf8");
+  check(ok.status === 200 && after.includes("autopilot:") && after.includes("undo_secs: 600") && after.split("\n").filter((l) => before.split("\n").includes(l)).length >= before.split("\n").length - 1, "only the policy line and the autopilot entry changed", after);
+  const on = (await s.get("/autopilots")).find((n) => n.automation === "pr-digest");
+  check(on?.action === "team-note" && on.window === "10 minutes" && on.since, "shown as auto since", JSON.stringify(on));
+  check((await s.get("/automations/pr-digest")).spec.permissions["team-note"] === "auto", "reloaded: the action is auto");
+  const undo = await s.api("POST", `/suggestions/${x.id}/undo`);
+  check(undo.status === 200 && readFileSync(file, "utf8") === before, "undo puts the file back, byte for byte", undo.status);
+  check((await s.get("/autopilots")).length === 0, "off again");
+});
+
 // A typo (`99`, `S4`) must not pass by running nothing.
 const unknown = only.filter((n) => !known.has(n));
 if (unknown.length) {

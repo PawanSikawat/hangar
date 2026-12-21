@@ -388,10 +388,15 @@ export async function renderActions(host) {
         a.kind,
         a.command ? html`<span class="mono">${a.command.join(" ")}</span>` : a.delivery || "you, by hand",
         a.contract.length ? html`<span class="chipset">${a.contract.map((r) => html`<span class="chip">${r}</span>`)}</span>` : html`<span class="muted">none</span>`,
-        html`<span class="chipset">${Object.entries(a.policies).map(([auto, pol]) => html`<span class="chip">${auto}: <b class="${pol === "auto" ? "warn" : ""}">${pol}</b></span>`)}</span>`,
+        html`<span class="chipset">${Object.entries(a.policies).map(([auto, pol]) => html`<span class="chip">${auto}: <b class="${pol === "auto" ? "warn" : ""}">${pol}</b></span>`)}</span><div class="sub2 auto-since" data-action="${a.id}"></div>`,
       ])) }) : empty("No actions.", "Define outward actions in actions.yaml.", { icon: "send" })}
       <div id="contract-learning"></div>
       <div id="actions-history"></div>`);
+    // #44: "auto since <date>" for each automation whose autopilot is on.
+    api("/autopilots").then((all) => all.forEach((n) => {
+      const el = detail.querySelector(`.auto-since[data-action="${CSS.escape(n.action)}"]`);
+      if (el) el.append(`${n.automation}: auto since ${n.since ? new Date(n.since).toLocaleDateString(undefined, { day: "numeric", month: "short" }) : "you wrote it"} · undo window ${n.window}. `);
+    })).catch(() => {});
     showHistory(detail.querySelector("#actions-history"), "/actions/history", { named: true, aside: "changes made through Hangar to actions.yaml" });
     // #14 slice 10: tighter contracts, suggested from your own decisions.
     const slot = detail.querySelector("#contract-learning");

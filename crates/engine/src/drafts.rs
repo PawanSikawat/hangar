@@ -354,7 +354,7 @@ impl Engine {
             .await;
             self.inner.bus.publish("draft", Some(id));
             self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Approve, origin.via, &d)).await;
-            self.send_after_undo_window(id.to_string(), at, Duration::from_secs(undo), origin.via);
+            self.send_after_undo_window(id.to_string(), at, Duration::from_secs(undo), origin.via, None);
             // Your decision, as saved, is evidence about the contract too (#14 slice 10).
             let _ = self.suggest_contract(&d.action).await;
             return Ok(d);
@@ -378,7 +378,17 @@ impl Engine {
     }
 
     /// When the undo window ends, send, unless Undo put the draft back.
-    fn send_after_undo_window(&self, id: String, at: chrono::DateTime<Utc>, wait: Duration, via: hangar_core::remote::Via) {
+    /// `auto`: the automation whose autopilot sent it (#44): it goes as that
+    /// automation's own send, never as the owner's, and not at all when the
+    /// automation was held meanwhile.
+    pub(crate) fn send_after_undo_window(
+        &self,
+        id: String,
+        at: chrono::DateTime<Utc>,
+        wait: Duration,
+        via: hangar_core::remote::Via,
+        auto: Option<String>,
+    ) {
         let engine = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
@@ -391,15 +401,24 @@ impl Engine {
             // The page swaps the countdown for "Sending now" at once.
             engine.inner.bus.publish("draft", Some(&id));
             if let Ok(d) = engine.inner.store.get_draft(&id).await {
+                let (actor, by_owner) = match &auto {
+                    Some(a) => (a.as_str(), false),
+                    None => ("me", true),
+                };
+                // Held while it waited: the owner decides (the draft went back to pending).
+                if auto.is_some() && engine.automation_held(&d.automation_id).await {
+                    engine.wait_for_owner(d, actor, crate::hold::HELD_OUTCOME).await;
+                    return;
+                }
                 engine
                     .audit(
-                        "me",
+                        actor,
                         "draft.approved",
                         format!("draft:{id}"),
                         json!({ "action": d.action, "mode": Deliver::Send, "channel": via }),
                     )
                     .await;
-                engine.carry_out(d, "me", true, Deliver::Send).await;
+                engine.carry_out(d, actor, by_owner, Deliver::Send).await;
             }
         });
     }
@@ -518,6 +537,8 @@ impl Engine {
         self.undone_remote(id).await;
         self.friction_step(hangar_core::friction::Kind::DraftUndone, Some(id));
         self.inner.bus.publish("draft", Some(id));
+        // The first undo of an autopilot's send switches it back (#44).
+        self.autopilot_doubt(&d, "undone").await;
         Ok(d)
     }
 
@@ -612,6 +633,8 @@ impl Engine {
         self.friction_rejected(&d, origin.via);
         let _ = self.suggest_contract(&d.action).await;
         self.audit("me", "draft.rejected", format!("draft:{id}"), json!({ "reason": d.outcome, "channel": origin.via })).await;
+        // The first rejection of an autopilot's draft switches it back (#44).
+        self.autopilot_doubt(&d, "rejected").await;
         self.inner.bus.publish("draft", Some(id));
         self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Reject, origin.via, &d)).await;
         Ok(d)
@@ -764,6 +787,10 @@ impl Engine {
             tracing::warn!("could not save a draft: {e}");
         }
         self.inner.bus.publish("draft", Some(&d.id));
+        // Another approval unchanged may complete a record (#44).
+        if by_owner && matches!(d.status, DraftStatus::Sent | DraftStatus::Drafted) {
+            let _ = self.suggest_autopilot(&d.automation_id, &d.action).await;
+        }
         d
     }
 

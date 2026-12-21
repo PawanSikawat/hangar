@@ -16,6 +16,7 @@ github-comment:
   name: Comment on a GitHub PR
   description: Posts the approved text as a PR comment. `target` is the PR's full URL.
   type: command
+  never_auto: true   # a public comment: Hangar never offers to send these on their own (`hangar docs actions`)
   command: [gh, pr, comment, "{target}", --body-file, "-"]
   stdin: body
   # contract:

@@ -589,6 +589,7 @@ list-reply:
   destination: [channel_id]            # only when it goes to no address (a Slack channel, an issue): see Destinations
   undo_secs: 60                        # default 60, at most 3600; 0 sends at once
   never_remote: true                   # optional: never offered in Telegram or Slack; decided in the Inbox only (#43)
+  never_auto: true                     # optional: never offered as an autopilot; its drafts always wait for you (#44)
   contract:                            # optional, on any kind: limits Hangar checks on every draft
     to: [dev@example.org]              # recipients: an address, or *@domain
     links: [github.com, "*.example.org"]   # hosts links may point to; [] = no links
@@ -973,6 +974,7 @@ By default, Hangar may suggest any change in this section for any automation or 
 analyse:
   skip: [trigger.schedule, executor.model]   # facets Hangar never suggests for this automation
   min_signals: 5                              # your decisions before a guideline rule is proposed (3–20; default 3)
+  autopilot_after: 10                         # drafts approved unchanged before an autopilot is offered (5–100; default 10)
   auto: low                                   # Hangar applies its own Low-risk rule when every eval passes with it
 
 # actions.yaml, per action
@@ -980,7 +982,7 @@ analyse: { skip: [action.contract] }          # or one rule: action.contract.lin
 ```
 
 - **What can be skipped:**
-  - for an automation: `guideline.text`, `automation.steps`, `trigger.schedule`, `lifecycle.stale_after_days`, `executor.model`, `capabilities.connectors` (connector levels, or one connector: `capabilities.connectors.github`; the notes about unused programs are never skipped) and `knowledge.gaps`;
+  - for an automation: `guideline.text`, `automation.steps`, `trigger.schedule`, `lifecycle.stale_after_days`, `executor.model`, `capabilities.connectors` (connector levels, or one connector: `capabilities.connectors.github`; the notes about unused programs are never skipped), `knowledge.gaps` and `autopilot` (or one action: `autopilot.team-note`);
   - for an action: `action.contract`, or one rule, such as `action.contract.links`.
 - **A skip stops offers only.** No suggestion or proposal is made, no model is called, and the cards stay quiet. A pending one goes stale when it is next read, and nothing is written.
 - **What keeps going:**
@@ -1038,6 +1040,44 @@ analyse: { skip: [action.contract] }          # or one rule: action.contract.lin
 - **It pauses itself:** for 30 days after you revert a rule Hangar applied, and while an accepted rule is judged worse.
 - **Never at startup:** a check that a restart interrupted leaves the rule waiting.
 - Any other value (`auto: medium`) is a health warning and applies nothing.
+
+### Earned autopilot: send on their own what you always approve (#44)
+
+When you have approved one action's drafts from one automation, with no edit, enough times in a row, Hangar offers to let that kind of draft go on its own. It is never switched on silently, it is as narrow as what you actually approved, and it switches itself back at the first sign of doubt.
+
+**When it is offered.** All of these hold, for one action of one automation whose policy is `approve`:
+
+- the last 10 drafts of it (`analyse: { autopilot_after: 5–100 }`) were approved by you with no edit and sent, over at least 7 days;
+- none came from a run that tripped, a held automation or a case flagged for possible injection, and none was undone in its window or had its sent text changed by the outbox;
+- the action is not `destructive` (it sends with no tool its connector lists under `destructive`), not `never_auto: true` and not `never_remote: true`, and its connector is in `connectors.yaml`;
+- the model, the linked skills and guidelines and `learned.md` are what they were for every one of those drafts. A change to any of them starts the count again.
+
+Only your own decisions count. Evals, shadow runs, re-runs and drafts that went out on their own never do. An edit, a rejection or an undo ends the record, whatever came before.
+
+**What is offered.** One Inbox suggestion, "Let `team-note` drafts from `pr-digest` send on their own?", with the record (how many, over how many days, the last date, the newest drafts), a contract made of exactly what those drafts used, and an undo window of 10 minutes. The contract holds the recipients, the targets and the hosts they linked (no links when none did), and a length cap at the longest body, rounded up to 50 characters: nothing wider. **Change…** shows the diff, and writes only two things in `automation.yaml`, in one atomic edit that is undone if the file would no longer load:
+
+```yaml
+permissions: { default: approve, team-note: auto }     # the policy
+autopilot:                                             # the contract and the window
+  team-note:
+    undo_secs: 600                                     # 1 to 3600, never 0
+    contract:
+      to: ["team@example.org"]
+      links: ["github.com"]
+      max_chars: 600
+```
+
+Nothing else changes. The action's own `contract:` in `actions.yaml` still applies on top, and **Keep as is** is remembered for that contract. You can write an `autopilot:` entry by hand, too; without one, an `auto` action goes as it always did (at once, no window).
+
+**What it does.**
+
+- A draft that passes the autopilot's contract waits out its undo window (the draft shows "sends in…", and a notification says so), then goes as the automation's own send, audited as such. **Undo** works until it goes.
+- A draft outside the contract waits for you in the Inbox, with why, as any draft does. It does not switch anything back.
+- The **first rejection or undo** of an automatic draft switches the action back to `approve` (one atomic edit of the same two things, audited as `autopilot.reverted`) and leaves a note in the Inbox saying why. It is offered again only after 10 more drafts you approve unchanged.
+- If the model, a linked skill or guideline or `learned.md` changes after you accepted, the next draft waits and the policy is switched back, since the record no longer describes what will send.
+- A hold, an unchecked reply or a draft refused by a contract behave as for any `auto` draft: nothing goes.
+
+An automation's page shows "auto since <date>" on the action, and so does the Actions page. **Undo** on the suggestion puts the policy back and removes the entry. `analyse: { skip: [autopilot] }` stops the offers. The Friction page counts offered, accepted, kept as is, switched back, and what was sent automatically.
 
 ### Learning from your decisions
 

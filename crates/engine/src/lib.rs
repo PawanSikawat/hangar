@@ -21,6 +21,7 @@ pub mod analyse;
 pub mod answers;
 pub mod authority;
 pub mod auto;
+pub mod autopilot;
 pub mod autoverify;
 pub mod budget;
 pub mod bus;

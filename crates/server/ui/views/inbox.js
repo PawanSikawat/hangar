@@ -13,7 +13,7 @@ import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { fixProblem } from "../fix.js";
 import { copyText } from "../utils.js";
-import { changeSetting, keepSetting, isReminder, isModel, isContract, isGrant, isLimit, actionOf } from "../suggest.js";
+import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, actionOf } from "../suggest.js";
 
 /** The action's contract, each rule ticked against the draft's text (Hangar checks it, not the agent). */
 /** The entry to open after deciding `after`: the waiting one that follows it
@@ -102,8 +102,10 @@ function evidenceRows(p) {
   ]);
 }
 
-const NEED_LABEL = { held: "held", disk: "disk space", problem: "does not load", health: "health check failing", channel: "alert channel", verify: "safety check", verify_failed: "safety check failed" };
-const NEED_KEY = /^(held|problem|health|channel|verify):|^disk$/;
+const NEED_LABEL = { held: "held", disk: "disk space", problem: "does not load", health: "health check failing", channel: "alert channel", autopilot: "autopilot off", verify: "safety check", verify_failed: "safety check failed" };
+const NEED_KEY = /^(held|problem|health|channel|verify|autopilot):|^disk$/;
+/** A day as the owner reads it: 18 Dec. */
+const day = (iso) => (iso ? new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short" }) : "");
 
 export async function renderInbox(host, params) {
   const { list, detail, select: selectPane } = layout(host, "split");
@@ -147,9 +149,9 @@ export async function renderInbox(host, params) {
       { on: x.id === p.id, id: x.id },
     )), ...suggestions.map((x) => row(
       runRing("queued"),
-      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">${isLimit(x) ? `Raise ${x.name}'s soft ${x.facet.split(".")[1]} limit` : isGrant(x) ? `Lower ${x.to_words.split(":")[0]} for ${x.name}` : isContract(x) ? `Tighten ${x.name}: ${x.to_words}` : isReminder(x) ? `Remind later about ${x.name} cases` : isModel(x) ? `Use ${x.to} for ${x.name}` : `Run ${x.automation_id} less often`}</a>`,
+      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">${isAutopilot(x) ? `Let ${x.autopilot.action_name} drafts from ${x.name} send on their own?` : isLimit(x) ? `Raise ${x.name}'s soft ${x.facet.split(".")[1]} limit` : isGrant(x) ? `Lower ${x.to_words.split(":")[0]} for ${x.name}` : isContract(x) ? `Tighten ${x.name}: ${x.to_words}` : isReminder(x) ? `Remind later about ${x.name} cases` : isModel(x) ? `Use ${x.to} for ${x.name}` : `Run ${x.automation_id} less often`}</a>`,
       ago(x.created_at),
-      meta([html`<span class="info">${isContract(x) ? "tighter contract" : isGrant(x) ? "narrower grant" : "suggested setting"}</span>`, isLimit(x) ? `${x.runs} measured runs over it` : isGrant(x) ? `its last ${x.runs} runs used ${x.to} at most` : isContract(x) ? (x.runs ? `would have caught ${x.runs} of your refusals` : `from ${x.days} drafts it kept`) : isReminder(x) ? `from your Too early on ${x.days} cases` : isModel(x) ? `from ${x.runs} of its evals` : `from ${x.runs} of its runs`]),
+      meta([html`<span class="info">${isAutopilot(x) ? "earned autopilot" : isContract(x) ? "tighter contract" : isGrant(x) ? "narrower grant" : "suggested setting"}</span>`, isAutopilot(x) ? `you approved the last ${x.runs} unchanged · over ${x.days} days · last on ${day(x.autopilot?.last)}` : isLimit(x) ? `${x.runs} measured runs over it` : isGrant(x) ? `its last ${x.runs} runs used ${x.to} at most` : isContract(x) ? (x.runs ? `would have caught ${x.runs} of your refusals` : `from ${x.days} drafts it kept`) : isReminder(x) ? `from your Too early on ${x.days} cases` : isModel(x) ? `from ${x.runs} of its evals` : `from ${x.runs} of its runs`]),
       { on: x.id === p.id, id: x.id },
     )), ...drafts.map((d) => row(
       runRing(RING[d.status] || "cancelled"),
@@ -171,6 +173,7 @@ export async function renderInbox(host, params) {
       health: html`${btn("Check again", { icon: "refresh", data: { recheck: "1" } })}${open(n.subject === "app" ? "Open Health" : "Open its checks", "pulse")}`,
       channel: html`${btn("Open Alerts", { data: { open: n.href } })}${btn("Test again", { kind: "primary", icon: "send", data: { test: "1" } })}`,
       disk: open("Open Health", "pulse"),
+      autopilot: open("See why", "right"),
       verify: open("Open AI tools", "runs"),
       verify_failed: html`${btn("Re-check", { icon: "refresh", data: { reverify: "1" } })}${open("Open AI tools", "runs")}`,
     }[n.kind];
@@ -181,6 +184,7 @@ export async function renderInbox(host, params) {
         ? "Hangar itself is affected until these pass. They run again on a reload, or now with Check again."
         : "Its runs are blocked before they start until these pass. Checks run again after each run, on a reload, or now with Check again.",
       channel: "A test that gets through clears this. Alerts still go to this Mac.",
+      autopilot: "It is offered again by itself once the record is long enough again: you do not need to do anything.",
       disk: "Free some space on the disk that holds your Hangar home. Runs start again once there is enough.",
       verify: "Press Verify safety on its card: one short check run. This leaves once a check has run them.",
       verify_failed: "Hangar checks a tool's new version by itself, once. Until a check passes its runs are blocked, without a row each. Re-check runs it again now; this leaves when one passes.",
@@ -408,6 +412,35 @@ export async function renderInbox(host, params) {
     detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };
   }
 
+  /** Earned autopilot (#44): let one action's drafts go on their own, from the owner's unchanged approvals. */
+  function renderAutopilot(x) {
+    shown = x;
+    const a = x.autopilot || { record: [], rules: [], count: x.runs, days: x.days, window: "", action_name: x.facet.replace("autopilot.", "") };
+    setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, `${a.action_name} autopilot`]);
+    const pending = x.status === "pending";
+    const reverted = !!a.reverted;
+    detail.innerHTML = v(html`
+      ${dhead(html`${pill(pending ? "earned autopilot" : reverted ? "switched back" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : reverted ? "warn" : "")}<span class="muted">from your own decisions · you decide</span>`,
+        pending ? html`${btn("Keep as is", { icon: "x", data: { keep: "1" }, kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", data: { change: "1" }, kbd: "a" })}` : x.status === "applied" ? btn("Undo", { icon: "refresh", data: { undo: "1" } }) : "",
+        { href: hashFor("#/inbox", p.query), label: "Inbox" })}
+      ${head(`Let ${a.action_name} drafts from ${x.name} send on their own?`, [lnk(x.automation_id, `#/automations/${x.automation_id}`), `you approved the last ${a.count} unchanged`, `over ${a.days} days`, `last on ${day(a.last)}`, html`suggested ${ago(x.created_at, " ago")}`])}
+      ${x.status === "applied" ? alert(`On since ${day(x.decided_at)}.`, a.since ? `${a.since[0]} sent on their own so far, ${a.since[1]} waiting for you. The first draft you reject or undo switches it back.` : "No draft has gone on its own yet.", "ok") : ""}
+      ${reverted ? alert("Switched back to approval.", x.reason.replace("Switched back to approve: ", "").replace(/^./, (c) => c.toUpperCase()) + " It is offered again after more drafts you approve unchanged.", "warn") : ""}
+      ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
+      ${x.status === "dismissed" ? alert("Kept as is.", `${x.name}'s ${a.action_name} drafts keep waiting for you.`) : ""}
+      ${card({ icon: "check", title: "The record", tag: a.count, aside: html`${day(a.first)} to ${day(a.last)}`,
+        body: html`<div class="pad">${a.count} drafts approved with no edit, over ${a.days} days: none flagged or held, none from a case flagged for injection, none from an eval, a shadow run or a re-run.</div>${a.record.length ? tbl(["Draft", "You", ""], a.record.map((d) => [lnk(d.subject, `#/inbox/${d.draft_id}`), "approved as written", day(d.at)])) : ""}`,
+        note: "The newest few of them. An edit, a rejection or an undo ends a record; so does a change to the model, a linked skill or a guideline." })}
+      ${card({ icon: "shield", title: "What may go on its own", aside: html`<span class="mono">${x.file}</span>`,
+        body: html`<div class="pad"><span class="chipset">${a.rules.map((r) => html`<span class="chip">${r}</span>`)}</span></div><div class="pad">Undo window: <b>${a.window}</b>. Each draft waits that long before it goes, and Undo stops it.</div>`,
+        note: "Built from what these drafts actually used and nothing wider. A draft outside it waits for you, as today." })}
+      ${alert("Guard rails:", "The first draft you reject or undo switches it back to approval, and says why here. A change to the model, a linked skill or a guideline starts the count again.", "warn")}`);
+    if (x.status === "applied") detail.querySelector("[data-undo]").onclick = async () => { if (await undoSetting(x)) { await refresh(); await showDetail(); } };
+    if (!pending) return;
+    detail.querySelector("[data-change]").onclick = async () => { if (await changeSetting(x)) next(x.id); };
+    detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };
+  }
+
   /** A suggested setting (#14 slice 7): a cheaper model, from a check of the automation's evals. */
   function renderModel(x) {
     shown = x;
@@ -444,6 +477,7 @@ export async function renderInbox(host, params) {
 
   /** A suggested setting (#14 slice 5): a slower schedule, from the automation's own runs. */
   function renderSuggestion(x) {
+    if (isAutopilot(x)) return renderAutopilot(x);
     if (isContract(x)) return renderContract(x);
     if (isGrant(x)) return renderGrant(x);
     if (isReminder(x)) return renderReminder(x);
@@ -662,7 +696,10 @@ export async function renderInbox(host, params) {
       : chat && d.status === "rejected" ? alert(`Rejected from ${chat}.`, `You pressed Reject in ${chat}; the message there says so.`, "ok")
       : chat && ["sent", "approved", "drafted"].includes(d.status) ? alert(`Approved from ${chat}.`, `You pressed Approve in ${chat}${d.status === "approved" ? "; it is being sent now" : ""}. The Decision card below says what came of it.`, "ok") : "";
     const inboxOnly = pending && d.remote?.inbox_only ? alert(`Inbox only: ${d.remote.inbox_only}`, "Telegram and Slack never offer this draft; decide it here. The decision is recorded as made in the Inbox.", "info") : "";
-    const status = chatNote ? chatNote : d.status === "sending"
+    const status = chatNote ? chatNote : d.status === "sending" && d.policy === "auto"
+      ? alert(html`Autopilot: sends in <span id="send-left">${left()}</span> s.`, html`It goes on its own because ${d.action_name || d.action} is on autopilot for ${d.automation_id} and this draft is inside what it may send. <b>Undo</b> puts it back here unchanged and switches autopilot off for this action; so does rejecting it. Send now skips the wait.`, "info")
+      : pending && /^Waiting for you: (outside what autopilot|autopilot was switched back)/.test(d.outcome || "") ? alert(String(d.outcome).replace(/^Waiting for you: /, "Waiting for you: ").replace(/^./, (c) => c.toUpperCase()), "Autopilot sends only what its contract allows, and only while the model, skills and guidelines are what the record was made under. Decide this one as you would any draft; it changes nothing about autopilot.", "warn")
+      : d.status === "sending"
       ? alert(html`Sending in <span id="send-left">${left()}</span> s.`, html`Undo puts it back in the Inbox unchanged; Send now skips the wait. Then ${d.via} replies in the thread through Claude Code, with only the tools to find the thread and send.`, "info")
       : d.status === "approved" && agent ? alert("Sending now.", html`The countdown stopped; Claude Code is delivering it through ${d.via}. Undo is no longer possible. This updates when it is done.`, "info")
       : d.status === "sent" && d.outcome === "Sent by hand." ? alert("Sent by hand.", "You sent it yourself after Hangar could not; its action item is closed.", "ok")

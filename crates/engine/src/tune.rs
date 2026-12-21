@@ -106,6 +106,8 @@ pub struct SuggestionView {
     /// For a connector level (#14 slice 11), since it was applied: runs, and
     /// runs refused a tool of a level it took away.
     pub grant_measure: Option<(usize, usize)>,
+    /// For an autopilot (#44): the record, the contract and the window.
+    pub autopilot: Option<crate::autopilot::AutopilotView>,
 }
 
 /// What Change would write (a dry run), and what it wrote.
@@ -209,6 +211,8 @@ fn rewrite_facet(s: &Suggestion, text: &str, from: &str, to: &str, rel: &str) ->
     let facet = s.facet.as_str();
     if let Some(action) = crate::contract_tune::action_of(s) {
         crate::contract_tune::rewrite(action, facet, text, from, to, rel)
+    } else if let Some(action) = crate::autopilot::action_of(s) {
+        crate::autopilot::rewrite(action, text, from, to, rel)
     } else if let Some(c) = crate::cap_tune::connector_of(s) {
         crate::cap_tune::rewrite(c, text, from, to, rel)
     } else if facet == LIFECYCLE_STALE.id {
@@ -229,6 +233,8 @@ fn value_in(s: &Suggestion, text: &str) -> Option<String> {
     let facet = s.facet.as_str();
     if let Some(action) = crate::contract_tune::action_of(s) {
         crate::contract_tune::value_in(action, facet, text, &s.to)
+    } else if let Some(action) = crate::autopilot::action_of(s) {
+        crate::autopilot::value_in(action, text)
     } else if let Some(c) = crate::cap_tune::connector_of(s) {
         crate::cap_tune::value_in(c, text)
     } else if facet == LIFECYCLE_STALE.id {
@@ -248,6 +254,8 @@ fn value_in(s: &Suggestion, text: &str) -> Option<String> {
 fn words(facet: &str, value: &str) -> String {
     if facet.starts_with(crate::contract_tune::FACET) {
         crate::contract_tune::words(facet, value)
+    } else if facet.starts_with(hangar_core::autopilot::FACET) {
+        crate::autopilot::words(value)
     } else if let Some(c) = facet.strip_prefix(crate::cap_tune::FACET) {
         format!("{c}: {value}")
     } else if facet == LIFECYCLE_STALE.id {
@@ -305,7 +313,7 @@ impl Engine {
             }
             self.check_limits(&id).await;
         }
-        made + self.check_contracts().await
+        made + self.check_contracts().await + self.check_autopilots().await
     }
 
     /// Suggest a slower schedule for one automation when its runs show it.
@@ -554,6 +562,25 @@ impl Engine {
                 model_measure: None,
                 grant_measure: None,
                 contract,
+                autopilot: None,
+                suggestion: s,
+            });
+        }
+        if crate::autopilot::action_of(&s).is_some() {
+            let autopilot = self.autopilot_view(&s).await;
+            let reg = self.registry();
+            let a = reg.automations.get(&s.automation_id);
+            return Ok(SuggestionView {
+                name: a.map_or_else(|| s.automation_id.clone(), |a| a.spec.name.clone()),
+                file: a.map(|a| self.layout().relative(&a.dir.join(layout::AUTOMATION_FILE))).unwrap_or_default(),
+                from_words: words(&s.facet, &s.from),
+                to_words: words(&s.facet, &s.to),
+                per_day: [0.0, 0.0],
+                measure: None,
+                model_measure: None,
+                grant_measure: None,
+                contract: None,
+                autopilot,
                 suggestion: s,
             });
         }
@@ -578,6 +605,7 @@ impl Engine {
             per_day: if s.facet == TRIGGER_SCHEDULE.id { [per_day(&s.from), per_day(&s.to)] } else { [0.0, 0.0] },
             measure,
             contract: None,
+            autopilot: None,
             grant_measure: if s.status == SuggestionStatus::Applied { self.grant_measure(&s).await } else { None },
             suggestion: s,
         })
@@ -590,6 +618,9 @@ impl Engine {
         }
         if crate::contract_tune::action_of(s).is_some() {
             return self.contract_no_longer(s).await;
+        }
+        if crate::autopilot::action_of(s).is_some() {
+            return self.autopilot_no_longer(s).await;
         }
         if crate::cap_tune::connector_of(s).is_some() {
             return self.grant_no_longer(s).await;
@@ -685,6 +716,8 @@ impl Engine {
         let (from, to, facet) = (s.from.clone(), s.to.clone(), s.facet.clone());
         let what = if facet.starts_with(crate::contract_tune::FACET) {
             "this contract rule"
+        } else if facet.starts_with(hangar_core::autopilot::FACET) {
+            "this autopilot"
         } else if facet.starts_with(crate::cap_tune::FACET) {
             "this connector level"
         } else if facet == LIFECYCLE_STALE.id {
@@ -738,6 +771,8 @@ impl Engine {
         let rel = self.layout().relative(&path);
         let what = if s.facet.starts_with(crate::contract_tune::FACET) {
             "the old contract"
+        } else if s.facet.starts_with(hangar_core::autopilot::FACET) {
+            "the old policy"
         } else if s.facet.starts_with(crate::cap_tune::FACET) {
             "the old connector level"
         } else if s.facet == LIFECYCLE_STALE.id {

@@ -196,6 +196,10 @@ pub struct AnalyseSpec {
     /// evals all pass with it (#14 slice 14). Anything else is ignored.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub auto: serde_json::Value,
+    /// Drafts of one action approved unchanged before Hangar offers to send
+    /// them on their own (#44; 5 to 100, default 10).
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub autopilot_after: serde_json::Value,
 }
 
 /// The one `analyse: { auto: … }` value Hangar acts on.
@@ -213,6 +217,7 @@ pub const AUTOMATION_SKIPPABLE: &[&str] = &[
     "knowledge.gaps",
     "limits.cost.soft",
     "limits.time.soft",
+    "autopilot",
 ];
 /// What an action may skip (also one rule: `action.contract.links`).
 pub const ACTION_SKIPPABLE: &[&str] = &["action.contract"];
@@ -226,7 +231,7 @@ pub const DEFAULT_MIN_SIGNALS: usize = 3;
 impl AnalyseSpec {
     /// Nothing set.
     pub fn is_empty(&self) -> bool {
-        self.skip.is_null() && self.min_signals.is_null() && self.auto.is_null()
+        self.skip.is_null() && self.min_signals.is_null() && self.auto.is_null() && self.autopilot_after.is_null()
     }
 
     /// Whether Hangar may apply its own Low-risk rules here (`auto: low`).
@@ -250,6 +255,15 @@ impl AnalyseSpec {
 
     fn min_value(&self) -> Option<u32> {
         self.min_signals.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| MIN_SIGNALS.contains(n))
+    }
+
+    /// Drafts approved unchanged before an autopilot is offered (#44).
+    pub fn autopilot_after(&self) -> usize {
+        self.autopilot_after
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| crate::autopilot::AFTER_RANGE.contains(n))
+            .map_or(crate::autopilot::DEFAULT_AFTER, |n| n as usize)
     }
 
     /// Decisions needed before a guideline rule is proposed.
@@ -281,6 +295,9 @@ impl AnalyseSpec {
         );
         if !self.min_signals.is_null() && self.min_value().is_none() {
             out.push(format!("min_signals: `{}` is not a number from 3 to 20, so the default 3 is used", self.min_signals));
+        }
+        if !self.autopilot_after.is_null() && self.autopilot_after.as_u64() != Some(self.autopilot_after() as u64) {
+            out.push(format!("autopilot_after: `{}` is not a number from 5 to 100, so the default 10 is used", self.autopilot_after));
         }
         if !self.auto.is_null() && !self.auto_low() {
             out.push(format!("auto: `{}` is not `low`, so Hangar applies nothing itself", self.auto));

@@ -563,7 +563,7 @@ export async function renderAutomations(host, params) {
     ];
     const docRows = (docs, kind) => docs.length ? html`<div class="links">${docs.map((d) => html`<a class="link-row" href="${d.local ? `#/${kind}s/${d.id}?automation=${a.id}` : `#/${kind}s/${d.id}`}"><b>${d.name}</b>${tag(d.local ? "local" : "global")}<span class="d">${d.description}</span></a>`)}</div>` : html`<div class="empty-line">None linked.</div>`;
     const connectors = a.connectors.length ? html`<div class="links">${a.connectors.map((c) => html`<div class="link-row"><b>${c.name}</b>${pill(c.level, c.level === "read" ? "" : c.level === "destructive" ? "bad" : "warn")}<div class="tools">${c.defined ? c.tools.map((t) => chip(t, "mono")) : html`<span class="bad">not defined in connectors.yaml</span>`}</div></div>`)}</div>` : html`<div class="empty-line">No connectors.</div>`;
-    const actions = tbl(["Action", "Kind", "Policy"], a.actions.map((x) => [lnk(x.name, "#/actions"), x.kind, pill(x.policy, POLICY_TONE[x.policy])]));
+    const actions = tbl(["Action", "Kind", "Policy"], a.actions.map((x) => [html`${lnk(x.name, "#/actions")}<div class="sub2 auto-since" data-action="${x.id}"></div>`, x.kind, pill(x.policy, POLICY_TONE[x.policy])]));
     const capRows = [
       ...caps.tools.map((t) => (t.run_by
         ? ["tool · run by Hangar", html`<span class="mono">${t.name}</span> <span class="muted">· ${t.commands.map((c) => c.id).join(", ")} · its credentials stay with Hangar</span>`]
@@ -656,6 +656,11 @@ export async function renderAutomations(host, params) {
       }).catch(() => {});
     }
     showWhy(detail.querySelector(".why-host"), a.id, () => showDetail());
+    // #44: "auto since <date>" on an action whose autopilot is on.
+    api("/autopilots").then((all) => all.filter((n) => n.automation === a.id).forEach((n) => {
+      const el = detail.querySelector(`.auto-since[data-action="${CSS.escape(n.action)}"]`);
+      if (el) el.textContent = `auto since ${n.since ? new Date(n.since).toLocaleDateString(undefined, { day: "numeric", month: "short" }) : "you wrote it"} · undo window ${n.window} · ${n.rules.join(" · ")}`;
+    })).catch(() => {});
     showScope(detail.querySelector("#scope-slot"), a, () => showDetail());
     showLimits(detail.querySelector("#limits-slot"), a, () => showDetail());
     showHistory(detail.querySelector("#history-slot"), `/automations/${a.id}/history`);

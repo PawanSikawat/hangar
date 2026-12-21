@@ -168,6 +168,11 @@ pub struct RunContext {
     /// this, the real run's start, so it never sees the run it shadows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_before: Option<DateTime<Utc>>,
+    /// What produced it (#44): a hash of the AI tool, model, linked skills and
+    /// guidelines and `learned.md` it ran under. An autopilot's record only
+    /// counts drafts made under the print it is judged by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print: Option<String>,
 }
 
 /// What Hangar did with one event from an event source.

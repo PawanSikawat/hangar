@@ -24,6 +24,7 @@
 //!   undo_secs: 60
 //!   destination: [channel_id]   # no address: the target is this field's exact value
 //!   never_remote: true          # optional: never offered in Telegram or Slack (#43)
+//!   never_auto: true            # optional: never offered as an autopilot (#44)
 //!   contract:                   # optional, on any kind: see `crate::contract`
 //!     to: [dev@example.org]
 //!     links: [github.com]
@@ -55,6 +56,10 @@ pub struct ActionSpec {
     /// is decided in the Inbox, whatever the owner enabled there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub never_remote: bool,
+    /// Never offered as an autopilot (#44): drafts of this action always wait
+    /// for the owner, whatever the record of approvals says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub never_auto: bool,
     /// What Hangar may suggest for it (#14 slice 13).
     #[serde(default, skip_serializing_if = "crate::analyse::AnalyseSpec::is_empty")]
     pub analyse: crate::analyse::AnalyseSpec,

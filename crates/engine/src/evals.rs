@@ -122,7 +122,7 @@ fn hash_without_analyse(h: &mut impl sha2::Digest, path: &Path, per_entry: bool)
 /// Feed a file, or a folder's files in name order, into a hash (`skip`: a
 /// path left out; `special`: the automation's own file, hashed in its place
 /// by [`hash_without_analyse`]).
-fn hash_path(h: &mut impl sha2::Digest, path: &Path, skip: Option<&Path>, special: Option<&Path>) {
+pub(crate) fn hash_path(h: &mut impl sha2::Digest, path: &Path, skip: Option<&Path>, special: Option<&Path>) {
     if skip.is_some_and(|s| path == s) {
         return;
     }

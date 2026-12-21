@@ -262,6 +262,11 @@ impl Registry {
                     push(format!("permissions name action `{action}`, which is not in actions.yaml"));
                 }
             }
+            for action in a.spec.autopilot.keys() {
+                if !self.actions.contains_key(action) {
+                    push(format!("autopilot names action `{action}`, which is not in actions.yaml"));
+                }
+            }
             if let Some(rb) = &a.spec.runbook {
                 if !crate::paths::within(&a.dir.join(rb), &a.dir) {
                     push(format!("runbook `{rb}` must be a file inside the automation folder"));

@@ -128,6 +128,7 @@ pub fn routes() -> Router<Engine> {
         .route("/automations/{id}/learning", get(proposals::learning))
         .route("/automations/{id}/history", get(proposals::automation_history))
         .route("/actions/history", get(proposals::actions_history))
+        .route("/autopilots", get(suggestions::autopilots))
         .route("/suggestions", get(suggestions::list))
         .route("/suggestions/{id}", get(suggestions::get))
         .route("/suggestions/{id}/apply", post(suggestions::apply))

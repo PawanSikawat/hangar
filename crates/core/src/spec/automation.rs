@@ -61,6 +61,11 @@ pub struct AutomationSpec {
     pub guidelines: Vec<String>,
     #[serde(default)]
     pub permissions: PermissionsSpec,
+    /// Earned autopilot (#44), by action id: the undo window and the contract
+    /// of an action whose `auto` policy the owner accepted. Without an entry an
+    /// `auto` action goes as it always did.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub autopilot: BTreeMap<String, crate::autopilot::AutopilotSpec>,
     /// What to do for each kind of finding.
     #[serde(default)]
     pub on_finding: Vec<FindingRule>,
@@ -156,6 +161,12 @@ impl AutomationSpec {
         }
         if let Some(l) = &self.limits {
             l.validate(&mut p);
+        }
+        for (action, a) in &self.autopilot {
+            if let Err(e) = slug::validate(action) {
+                p.push(format!("autopilot: {e}"));
+            }
+            p.extend(a.validate().into_iter().map(|m| format!("autopilot `{action}`: {m}")));
         }
         self.trigger.validate(&mut p);
         if let Some(e) = &self.executor {

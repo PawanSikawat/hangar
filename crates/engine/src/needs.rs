@@ -98,6 +98,8 @@ impl Engine {
             ));
         }
 
+        out.extend(self.autopilot_notes().await);
+
         if let Some(app) = self.cached_health("app") {
             out.extend(app_needs(&app));
         }

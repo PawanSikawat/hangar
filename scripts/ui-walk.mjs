@@ -2054,6 +2054,68 @@ await step("verify-auto", async () => {
   writeFileSync(wrapper, readFileSync(wrapper, "utf8").replace('[ "$1" = --version ] || sleep 6\n', ""));
 });
 
+// Earned autopilot (#44): the digest's week notes were approved ten times
+// without a change, so Hangar offers to send them on their own. Change writes
+// the policy and a narrow contract; the first undo switches it back.
+const autopilotOffer = async () => (await api("GET", "/suggestions?status=pending")).find((x) => x.facet === "autopilot.team-note");
+await step("inbox-autopilot", async () => {
+  await go("#/inbox");
+  await expect(() => b.eval("document.querySelector('.rows')?.textContent.includes('earned autopilot') && document.querySelector('.rows')?.textContent.includes('you approved the last 10 unchanged')"), "the offer row, with its record");
+  await shoot("inbox-autopilot-row");
+  await go(`#/inbox/${(await autopilotOffer()).id}`);
+  await expect(() => b.eval("document.body.textContent.includes('send on their own?') && document.body.textContent.includes('github.com') && document.body.textContent.includes('Undo window: 10 minutes')"), "the record, the contract and the undo window");
+  await shoot("inbox-autopilot");
+});
+await step("inbox-autopilot-confirm", async () => {
+  await b.click("[data-change]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('autopilot:')");
+  await expect(() => b.eval("document.querySelector('.dialog .ev-diff')?.textContent.includes('team-note: auto') && document.querySelector('.dialog').textContent.includes('only after 10 minutes')"), "both parts of the change and the window");
+  await shoot("inbox-autopilot-confirm");
+});
+await step("inbox-autopilot-applied", async () => {
+  const sid = (await autopilotOffer()).id;
+  await b.click('.dialog [data-act="yes"]');
+  await expect(async () => (await api("GET", `/suggestions/${sid}`)).status === "applied", "applied");
+  const file = readFileSync(join(home, "automations/pr-digest/automation.yaml"), "utf8");
+  if (!file.includes("team-note: auto") || !file.includes("undo_secs: 600") || !file.includes('links: ["github.com"]')) throw new Error(`only the policy and the entry are written: ${file}`);
+  await go(`#/inbox/${sid}`);
+  await expect(() => b.eval("document.body.textContent.includes('On since')"), "the decided suggestion says since when");
+  await shoot("inbox-autopilot-applied");
+});
+await step("automations-autopilot", async () => {
+  await go("#/automations/pr-digest");
+  await expect(() => b.eval("[...document.querySelectorAll('.auto-since')].some((e) => e.textContent.includes('auto since') && e.textContent.includes('undo window 10 minutes'))"), "auto since on the action");
+  await shoot("automations-autopilot");
+  await go("#/actions");
+  await expect(() => b.eval("[...document.querySelectorAll('.auto-since')].some((e) => e.textContent.includes('pr-digest: auto since'))"), "auto since on the Actions page");
+  await shoot("actions-autopilot");
+});
+// A hand-written autopilot on the team note shows a draft in its window, and the note an undo leaves.
+await step("inbox-autopilot-window", async () => {
+  const f = join(home, "automations/team-note/automation.yaml");
+  const original = readFileSync(f, "utf8");
+  writeFileSync(f, original.replace("team-note: approve }", "team-note: auto }") + 'autopilot:\n  team-note:\n    undo_secs: 600\n    contract:\n      links: ["github.com"]\n');
+  await api("POST", "/reload");
+  try {
+    await api("POST", "/automations/team-note/runs", { inputs: { week: "w50" } });
+    let draft;
+    await expect(async () => (draft = (await api("GET", "/drafts?status=sending")).find((d) => d.automation_id === "team-note")), "the draft waits in its undo window");
+    await go(`#/inbox/${draft.id}`);
+    await expect(() => b.eval("document.body.textContent.includes('Autopilot: sends in')"), "the countdown says autopilot");
+    await shoot("inbox-autopilot-window");
+    await api("POST", `/drafts/${draft.id}/undo`);
+    await expect(async () => !readFileSync(f, "utf8").includes("autopilot:") && readFileSync(f, "utf8").includes("team-note: approve"), "the first undo switches it back");
+    await go("#/inbox");
+    await expect(() => b.eval("document.querySelector('.rows')?.textContent.includes('went back to approval')"), "the note in the Inbox");
+    await go(`#/inbox/${(await api("GET", "/needs")).find((n) => n.kind === "autopilot").key}`);
+    await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('autopilot off') && document.body.textContent.includes('you undid an automatic send')"), "the note says why");
+    await shoot("inbox-autopilot-reverted");
+  } finally {
+    writeFileSync(f, original);
+    await api("POST", "/reload");
+  }
+});
+
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,
 // and blocks it from then on.
 await step("agents-verify-failed", async () => {

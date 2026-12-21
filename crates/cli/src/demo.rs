@@ -274,6 +274,10 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     quiet_threads(engine).await?;
     review_costs(engine).await?;
 
+    // The digest's week notes you approved ten times without a change (#44):
+    // Hangar offers to let them send on their own.
+    earned_autopilot(engine).await?;
+
     // Your decisions on earlier review drafts (#4): two edits and a rejection,
     // from which Hangar proposes one rule for the review's guidelines.
     learned_from(engine).await?;
@@ -309,6 +313,83 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
         items: store.list_items(Default::default()).await?.len(),
         drafts: store.list_drafts(Default::default()).await?.len(),
     })
+}
+
+/// Ten of the digest's past runs, each with a week note you approved as
+/// written (records: they happened before the demo began), over twelve days;
+/// then the check that offers an autopilot for them (#44).
+async fn earned_autopilot(engine: &Engine) -> Result<()> {
+    use hangar_core::analyse::{Signal, SignalKind};
+    use hangar_core::enums::{Closure, DraftStatus, Policy, TriggerKind};
+    let now = chrono::Utc::now();
+    let print = engine.autopilot_print("pr-digest").await?;
+    for i in 0..10_i64 {
+        let at = now - chrono::Duration::days(13 - i);
+        let run = hangar_core::model::Run {
+            id: hangar_core::model::new_id(),
+            automation_id: "pr-digest".into(),
+            case_id: None,
+            trigger: TriggerKind::Manual,
+            title: "Weekly PR digest".into(),
+            status: RunStatus::Succeeded,
+            closure: Closure::Closed,
+            summary: None,
+            error: None,
+            inputs: json!({}),
+            event: None,
+            findings: vec![],
+            cost_usd: Some(0.04),
+            agent: Some(Agent::Claude),
+            model: None,
+            tokens: None,
+            steps: vec![],
+            deadline: None,
+            context: hangar_core::model::RunContext { print: Some(print.clone()), ..Default::default() },
+            created_at: at,
+            started_at: Some(at),
+            finished_at: Some(at + chrono::Duration::seconds(30)),
+            eval: None,
+            stop: None,
+        };
+        let draft = hangar_core::model::Draft {
+            id: hangar_core::model::new_id(),
+            run_id: run.id.clone(),
+            automation_id: "pr-digest".into(),
+            action: "team-note".into(),
+            target: None,
+            subject: Some(format!("Weekly digest {}", i + 1)),
+            body: format!("Merged this week: 12 PRs, 3 reviews waiting. Details: https://github.com/example/lumen/pulls (digest {}).", i + 1),
+            rationale: None,
+            policy: Policy::Approve,
+            status: DraftStatus::Sent,
+            outcome: Some("Marked as carried out by hand.".into()),
+            created_at: at,
+            decided_at: Some(at + chrono::Duration::hours(2)),
+            send_at: None,
+            nothing_sent: false,
+            changed: vec![],
+            delivery: None,
+            shadow: false,
+        };
+        let signal = Signal {
+            id: hangar_core::model::new_id(),
+            element: "automation:pr-digest".into(),
+            facet: "guideline.text".into(),
+            kind: SignalKind::DraftAsWritten,
+            run_id: Some(run.id.clone()),
+            draft_id: Some(draft.id.clone()),
+            before: None,
+            after: None,
+            detail: "team-note".into(),
+            at: at + chrono::Duration::hours(2),
+            used_by: None,
+        };
+        engine.store().save_run(run).await?;
+        engine.store().save_draft(draft).await?;
+        engine.store().add_signal(signal).await?;
+    }
+    engine.suggest_autopilot("pr-digest", "team-note").await?;
+    Ok(())
 }
 
 /// Eleven of the CI watch's past scheduled runs, as records (they happened

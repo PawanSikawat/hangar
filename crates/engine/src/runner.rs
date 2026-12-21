@@ -248,6 +248,8 @@ impl Engine {
             refs.push(hangar_core::model::KnowledgeRef { id: k.id.clone(), version, generation: self.knowledge_generation(&k.id) });
         }
         run.context.knowledge = refs;
+        // What produces its drafts, for an autopilot's record (#44).
+        run.context.print = self.autopilot_print(&run.automation_id).await.ok();
         let _ = self.save_run(run).await;
     }
 
@@ -987,6 +989,8 @@ impl Engine {
         let reg = self.registry();
         let permissions = reg.automations.get(&run.automation_id).map(|a| a.spec.permissions.clone()).unwrap_or_default();
         let mut classified: Vec<(Draft, Policy, Vec<String>, bool)> = Vec::new();
+        // Undo windows of earned autopilots (#44), by draft id.
+        let mut windows: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         let proposed_drafts = result.drafts.len();
         if proposed_drafts > hangar_core::model::MAX_DRAFTS_PER_RUN {
             over.push(format!("it proposed {proposed_drafts} drafts; only the first {} were kept", hangar_core::model::MAX_DRAFTS_PER_RUN));
@@ -1044,6 +1048,22 @@ impl Engine {
                 d.status = DraftStatus::Rejected;
                 d.decided_at = Some(now);
                 d.outcome = Some(refusal.unwrap_or_else(|| crate::drafts::contract_outcome(&broken)));
+            }
+            // An action with an autopilot sends on its own only inside its
+            // contract, and after its undo window; otherwise it waits (#44).
+            let mut policy = policy;
+            if policy == Policy::Auto && !refused {
+                match self.autopilot_gate(&reg, &d).await {
+                    crate::autopilot::Gate::Plain => {}
+                    crate::autopilot::Gate::Earned(secs) => {
+                        windows.insert(d.id.clone(), secs);
+                    }
+                    crate::autopilot::Gate::Waits(note) => {
+                        policy = Policy::Approve;
+                        d.policy = Policy::Approve;
+                        d.outcome = Some(note);
+                    }
+                }
             }
             match policy {
                 _ if refused => {}
@@ -1145,11 +1165,17 @@ impl Engine {
             } else {
                 go
             };
-            let approved = go
-                && unsaved.is_empty()
-                && self.inner.store.transition_draft(&d.id, DraftStatus::Pending, DraftStatus::Approved).await.unwrap_or(false);
+            // An outbox that can only draft sends nothing, so it has no window.
+            let draft_only = matches!(
+                self.registry().actions.get(&d.action).map(|a| &a.kind),
+                Some(hangar_core::spec::action::ActionKind::Agent { send: None, .. })
+            );
+            let window = windows.get(&d.id).copied().filter(|_| go && !draft_only);
+            let next = if window.is_some() { DraftStatus::Sending } else { DraftStatus::Approved };
+            let approved =
+                go && unsaved.is_empty() && self.inner.store.transition_draft(&d.id, DraftStatus::Pending, next).await.unwrap_or(false);
             if approved {
-                d.status = DraftStatus::Approved;
+                d.status = next;
                 d.decided_at = Some(now);
             }
             if d.status != DraftStatus::Rejected {
@@ -1165,12 +1191,9 @@ impl Engine {
             self.inner.bus.publish("draft", Some(&d.id));
             match policy {
                 _ if refused => {}
+                _ if approved && window.is_some() => self.begin_auto_window(d, window.unwrap_or_default()).await,
                 _ if approved => {
                     // An outbox that can only draft gets a draft, never a failure.
-                    let draft_only = matches!(
-                        self.registry().actions.get(&d.action).map(|a| &a.kind),
-                        Some(hangar_core::spec::action::ActionKind::Agent { send: None, .. })
-                    );
                     let mode = if draft_only { crate::deliver::Deliver::Draft } else { crate::deliver::Deliver::Send };
                     self.carry_out(d, &run.automation_id, false, mode).await;
                 }
