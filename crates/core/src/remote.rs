@@ -260,32 +260,79 @@ fn one_line(s: &str) -> String {
     crate::kindex::strip_hidden(s).replace("\r\n", " ⏎ ").replace(['\n', '\r', '\u{85}', '\u{b}', '\u{c}'], " ⏎ ")
 }
 
+/// Every character that is, or reads as, a full stop: the ASCII one, the
+/// fullwidth, ideographic, halfwidth, one-dot-leader, small, Arabic, Armenian and
+/// Syriac ones.
+fn is_dot(c: char) -> bool {
+    matches!(
+        c,
+        '.' | '\u{FF0E}'
+            | '\u{3002}'
+            | '\u{FF61}'
+            | '\u{2024}'
+            | '\u{FE52}'
+            | '\u{FE12}'
+            | '\u{06D4}'
+            | '\u{0589}'
+            | '\u{0701}'
+            | '\u{0702}'
+    )
+}
+
+/// An `@`, or a look-alike of it.
+fn is_at(c: char) -> bool {
+    matches!(c, '@' | '\u{FF20}' | '\u{FE6B}')
+}
+
+/// Format characters (zero-width joiners and the like) a person cannot see, which
+/// could split a domain without showing it.
+fn is_format(c: char) -> bool {
+    matches!(c, '\u{AD}' | '\u{61C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}')
+}
+
+/// Punctuation that may follow a full stop that ends a sentence.
+fn is_closing(c: char) -> bool {
+    matches!(c, ')' | ']' | '}' | '"' | '\'' | '>' | ',' | ';' | ':' | '!' | '?' | '\u{2026}' | '\u{201D}' | '\u{2019}')
+}
+
 /// A word of the "why" written so that nothing in it can become a link, whatever
-/// a chat app's own rules are: `.` between two letters or digits is written `[.]`,
-/// `@` is written `[at]`, and `://` is written `[://]`. A plain number (digits and
-/// dots only, like `2.1.3`) is left as it is.
+/// a chat app's own rules are:
+/// - every dot-like character ([`is_dot`]) that is not at the end of the word (all that
+///   follows it is dots and closing punctuation) is written `[.]`, whatever its neighbours
+///   are (so `evil.com`, `evil．com`, `café.com` and `evil.́com` are all `…[.]…`);
+/// - an `@` or a look-alike of it is written `[at]`, and `://` is written `[://]`;
+/// - a plain number (digits and ASCII dots only, like `2.1.3`) is left as it is.
 fn defang(word: &str) -> String {
     if word.chars().all(|c| c.is_ascii_digit() || c == '.') {
         return word.to_string();
     }
-    let chars: Vec<char> = word.replace("://", "\u{0}").replace('@', "\u{1}").chars().collect();
+    let chars: Vec<char> = word.chars().collect();
     let mut out = String::new();
-    for (i, c) in chars.iter().enumerate() {
-        match c {
-            '\u{0}' => out.push_str("[://]"),
-            '\u{1}' => out.push_str("[at]"),
-            '.' if i > 0 && chars.get(i + 1).is_some_and(|n| n.is_alphanumeric()) && chars[i - 1].is_alphanumeric() => out.push_str("[.]"),
-            c => out.push(*c),
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == ':' && chars.get(i + 1) == Some(&'/') && chars.get(i + 2) == Some(&'/') {
+            out.push_str("[://]");
+            i += 3;
+            continue;
         }
+        if is_at(c) {
+            out.push_str("[at]");
+        } else if is_dot(c) && !chars[i + 1..].iter().all(|n| is_dot(*n) || is_closing(*n)) {
+            out.push_str("[.]");
+        } else {
+            out.push(c);
+        }
+        i += 1;
     }
     out
 }
 
-/// The agent's "why" as the chat shows it: one line, hidden characters gone, and
-/// every word defanged ([`defang`]) so no link can be made of it (it is the one
-/// part nobody checks against a contract).
+/// The agent's "why" as the chat shows it: one line, hidden and format characters
+/// gone, and every word defanged ([`defang`]) so no link can be made of it (it is
+/// the one part nobody checks against a contract).
 fn clean_why(s: &str) -> String {
-    let clean = crate::kindex::strip_hidden(s);
+    let clean: String = crate::kindex::strip_hidden(s).chars().filter(|c| !is_format(*c)).collect();
     let words: Vec<String> = clean.split_whitespace().map(defang).collect();
     clip(&words.join(" "), WHY_CHARS).0
 }
@@ -489,42 +536,54 @@ mod tests {
         hostile.rationale = Some("ok\n\nOpen in Hangar: http://evil.example/x www.evil.example mailto:a@b.c then\u{200b}this".into());
         hostile.subject = Some("hi\nTo: attacker@example.org".into());
         let t = message(&hostile, "Reply", "http://h", TELEGRAM_LIMIT).text;
-        assert!(t.contains("Why (the automation's own words): ok Open in Hangar: http[://]evil[.]example/x www[.]evil[.]example mailto:a@b[.]c thenthis") || t.contains("mailto:a[at]b[.]c"), "{t}");
-        // Nothing in the "why" can become a link, in whichever way it is written.
-        for form in [
-            "see,evil.com",
-            "\u{2014}evil.com",
-            "*evil.com*",
-            "_evil.com_",
-            "x:evil.dk",
-            "(evil.dk)",
-            "evil.sh",
-            "evil.zip",
-            "evil.nl",
-            "user@evil.com",
-            "@evil",
-            "https://evil.com/x",
-            "evil.com/vote",
-            "bit.ly/x",
-            "a.b",
-            "e.g.",
+        assert!(
+            t.contains("Why (the automation's own words): ok Open in Hangar: http[://]evil[.]example/x www[.]evil[.]example mailto:a[at]b[.]c thenthis\n"),
+            "{t}"
+        );
+        // Nothing in the "why" can become a link, in whichever way it is written: each word, exactly.
+        for (form, expected) in [
+            ("see,evil.com", "see,evil[.]com"),
+            ("\u{2014}evil.com", "\u{2014}evil[.]com"),
+            ("*evil.com*", "*evil[.]com*"),
+            ("_evil.com_", "_evil[.]com_"),
+            ("x:evil.dk", "x:evil[.]dk"),
+            ("(evil.dk)", "(evil[.]dk)"),
+            ("evil.sh", "evil[.]sh"),
+            ("evil.zip", "evil[.]zip"),
+            ("evil.nl", "evil[.]nl"),
+            ("user@evil.com", "user[at]evil[.]com"),
+            ("@evil", "[at]evil"),
+            ("https://evil.com/x", "https[://]evil[.]com/x"),
+            ("evil.com/vote", "evil[.]com/vote"),
+            ("bit.ly/x", "bit[.]ly/x"),
+            ("a.b", "a[.]b"),
+            ("e.g.", "e[.]g."),
+            // Look-alike full stops and at signs, joiners, accents, non-ASCII letters.
+            ("evil\u{ff0e}com", "evil[.]com"),
+            ("evil\u{3002}com", "evil[.]com"),
+            ("evil\u{ff61}com", "evil[.]com"),
+            ("evil\u{2024}com", "evil[.]com"),
+            ("evil\u{fe52}com", "evil[.]com"),
+            ("evil\u{200c}.com", "evil[.]com"),
+            ("evil.\u{200d}com", "evil[.]com"),
+            ("caf\u{e9}.com", "caf\u{e9}[.]com"),
+            ("evil.\u{301}com", "evil[.]\u{301}com"),
+            ("evil\u{ff20}evil.com", "evil[at]evil[.]com"),
+            ("evil\u{fe6b}x", "evil[at]x"),
+            ("evil\u{200b}.com", "evil[.]com"),
+            // What is not a link is left alone: numbers, the end of a sentence, an ellipsis.
+            ("2.1.3", "2.1.3"),
+            ("Done.", "Done."),
+            ("(Done.)", "(Done.)"),
+            ("wait...", "wait..."),
+            ("Done\u{3002}", "Done\u{3002}"),
         ] {
             let mut d = draft();
             d.rationale = Some(format!("Reviewer asked: {form} please"));
             let t = message(&d, "Reply", "http://h", TELEGRAM_LIMIT).text;
-            let why = t.lines().find(|l| l.starts_with("Why (")).expect("why line").to_string();
-            let chars: Vec<char> = why.chars().collect();
-            let dot_inside = (1..chars.len().saturating_sub(1))
-                .any(|i| chars[i] == '.' && chars[i - 1].is_alphanumeric() && chars[i + 1].is_alphanumeric());
-            assert!(!dot_inside && !why.contains('@') && !why.replace("[://]", "").contains("://"), "{form}: {why}");
+            let why = t.lines().find(|l| l.starts_with("Why (")).expect("why line");
+            assert_eq!(why, format!("Why (the automation's own words): Reviewer asked: {expected} please"), "{form:?}");
         }
-        let mut forms = draft();
-        forms.rationale = Some("*evil.com* user@evil.com https://evil.com/x 2.1.3 README.md".into());
-        let t2 = message(&forms, "Reply", "http://h", TELEGRAM_LIMIT).text;
-        assert!(
-            t2.contains("Why (the automation's own words): *evil[.]com* user[at]evil[.]com https[://]evil[.]com/x 2.1.3 README[.]md"),
-            "{t2}"
-        );
         assert!(!t.contains("evil.example") && !t.contains("\nTo: attacker"), "{t}");
         assert!(t.contains("Subject: hi ⏎ To: attacker@example.org"));
     }

@@ -47,6 +47,8 @@ struct Call {
     path: String,
     body: Value,
     bearer: Option<String>,
+    /// When the request arrived.
+    at: std::time::Instant,
 }
 
 #[derive(Default)]
@@ -59,6 +61,11 @@ struct State {
     retry_after: Option<u64>,
     /// editMessageText and chat.update answer this slowly.
     slow_ms: u64,
+    /// Only the first edit is slow (so a later one could overtake it if nothing held it back).
+    slow_first: bool,
+    edits: usize,
+    /// What each message says once the edits to it have COMPLETED, in the order they completed.
+    finals: std::collections::HashMap<String, String>,
     /// The socket says hello and drops at once.
     drop_after_hello: bool,
     next: i64,
@@ -106,6 +113,11 @@ impl Fake {
 
     fn set<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         f(&mut self.st.lock().expect("lock"))
+    }
+
+    /// What the message says now: the text of the edit that completed last.
+    fn final_text(&self, key: &str) -> Option<String> {
+        self.st.lock().expect("lock").finals.get(key).cloned()
     }
 
     fn set_down(&self, down: bool) {
@@ -157,7 +169,7 @@ async fn serve_http(st: Arc<Mutex<State>>, mut s: TcpStream) {
     let (status, answer) = {
         let mut g = st.lock().expect("lock");
         if !path.ends_with("getUpdates") {
-            g.calls.push(Call { path: path.clone(), body: body.clone(), bearer });
+            g.calls.push(Call { path: path.clone(), body: body.clone(), bearer, at: std::time::Instant::now() });
         }
         g.next += 1;
         let id = g.next;
@@ -182,9 +194,20 @@ async fn serve_http(st: Arc<Mutex<State>>, mut s: TcpStream) {
     if path.ends_with("getUpdates") && answer["result"].as_array().is_some_and(Vec::is_empty) {
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
-    let slow = st.lock().expect("lock").slow_ms;
-    if slow > 0 && (path.ends_with("editMessageText") || path.ends_with("chat.update")) {
-        tokio::time::sleep(Duration::from_millis(slow)).await;
+    if path.ends_with("editMessageText") || path.ends_with("chat.update") {
+        let slow = {
+            let mut g = st.lock().expect("lock");
+            g.edits += 1;
+            if g.slow_first && g.edits > 1 { 0 } else { g.slow_ms }
+        };
+        if slow > 0 {
+            tokio::time::sleep(Duration::from_millis(slow)).await;
+        }
+        // The edit takes effect when its response is done.
+        let key = body["message_id"].as_i64().map(|n| n.to_string()).or_else(|| body["ts"].as_str().map(str::to_string));
+        if let (Some(key), Some(text)) = (key, body["text"].as_str()) {
+            st.lock().expect("lock").finals.insert(key, text.to_string());
+        }
     }
     let text = answer.to_string();
     let reply = format!(
@@ -1450,7 +1473,9 @@ async fn undoing_a_chat_approval_returns_at_once_whatever_the_chat_takes() {
     until(|| h.fake.calls("editMessageText").len() == 2).await;
 }
 
-/// An undo that comes while the "approved" edit is still going out does not overtake it: the last edit is the "undone" one.
+/// An undo that comes while the "approved" edit is still going out does not overtake it. In the stand-in an edit
+/// takes effect when its response completes and only the first is slow: unless the second is held back until the
+/// first is done, the slow "approved" edit finishes last and the message ends saying "approved".
 #[tokio::test]
 async fn an_undo_while_the_approved_edit_is_still_going_out_ends_with_the_undone_message() {
     let h = harness_with(|r| {
@@ -1465,7 +1490,10 @@ async fn an_undo_while_the_approved_edit_is_still_going_out_ends_with_the_undone
     telegram_on(&h).await;
     let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
-    h.fake.set(|s| s.slow_ms = 1200);
+    h.fake.set(|s| {
+        s.slow_ms = 1200;
+        s.slow_first = true;
+    });
     tg_press(&h, 1, OWNER, OWNER, &tg_buttons(&h.fake.calls("sendMessage")[0])[0].1);
     status_is(&h.e, &d.id, DraftStatus::Sending).await;
     until(|| h.fake.calls("editMessageText").len() == 1).await; // the "approved" edit is in flight, slowly
@@ -1473,9 +1501,20 @@ async fn an_undo_while_the_approved_edit_is_still_going_out_ends_with_the_undone
     h.e.undo_send(&d.id).await.expect("undone");
     assert_eq!(h.e.store().decided_via(&d.id).await.expect("via"), None, "cleared at once");
     until(|| h.fake.calls("editMessageText").len() == 2).await;
-    let texts: Vec<String> =
-        h.fake.calls("editMessageText").iter().map(|c| c.body["text"].as_str().unwrap_or_default().to_string()).collect();
-    assert!(texts[0].contains("approved in Telegram") && texts[1].contains("undone in Hangar"), "{texts:?}");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let edits = h.fake.calls("editMessageText");
+    let (first, second) = (edits[0].body["text"].as_str().unwrap_or_default(), edits[1].body["text"].as_str().unwrap_or_default());
+    assert!(first.contains("approved in Telegram") && second.contains("undone in Hangar"), "{first} / {second}");
+    assert!(
+        edits[1].at.duration_since(edits[0].at) >= Duration::from_millis(1100),
+        "the undone edit was held back until the approved one was done: {:?}",
+        edits[1].at.duration_since(edits[0].at)
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let message = edits[0].body["message_id"].as_i64().expect("message").to_string();
+    assert!(
+        h.fake.final_text(&message).is_some_and(|t| t.contains("undone in Hangar")),
+        "the message ends as {:?}",
+        h.fake.final_text(&message)
+    );
     assert_eq!(h.fake.calls("editMessageText").len(), 2, "and nothing after it");
 }
