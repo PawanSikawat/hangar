@@ -12,7 +12,7 @@ Every push to `main` and every pull request runs `.github/workflows/ci.yml`:
 - **End-to-end scenarios**: `scripts/scenarios.mjs` on the same build (the real-mail scenario is skipped; it needs `HANGAR_SCENARIO_MAIL`).
 - **Release smoke test**: a release build on `ubuntu-22.04`, the runner the release builds Linux binaries on, then `hangar --version` and `hangar test --no-serve` (10 minutes at most), exactly as the release does.
 
-**Locally:** `sh scripts/ci-local.sh [BASE]` runs every job above on the committed HEAD (the release smoke test as `hangar test --no-serve` on this machine, not on Ubuntu 22.04) (uncommitted changes are refused), with coverage against `BASE` (default `origin/main`, so every unpushed commit counts). It runs every job even after one fails, prints each job's result by its CI name, and exits non-zero if any failed; logs are in `$TMPDIR/hangar-ci-local/`. Use it when GitHub Actions cannot run, and push only after it passes. On macOS without rustup's `llvm-tools`, set `LLVM_COV` and `LLVM_PROFDATA`.
+**Locally (optional):** `sh scripts/ci-local.sh [BASE]` runs every job above on the committed HEAD (the release smoke test as `hangar test --no-serve` on this machine, not on Ubuntu 22.04) (uncommitted changes are refused), with coverage against `BASE` (default `origin/main`, so every unpushed commit counts). It runs every job even after one fails, prints each job's result by its CI name, and exits non-zero if any failed; logs are in `$TMPDIR/hangar-ci-local/`. Use it when you want every job before pushing, or when GitHub Actions cannot run. On macOS without rustup's `llvm-tools`, set `LLVM_COV` and `LLVM_PROFDATA`.
 
 ## Cutting a release
 

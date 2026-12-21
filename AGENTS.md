@@ -76,7 +76,7 @@ cargo llvm-cov clean --workspace && cargo llvm-cov --workspace --lcov --output-p
 
 **Coverage:** at least 95% of the Rust lines a change adds or edits (outside tests) must run in the tests; CI enforces it (`coverage` job). Cover a behaviour at the lowest layer that shows it; a line no test can reach is a design smell, not an exemption. Clean first: old test binaries left in the coverage folder report lines from earlier versions of a file as uncovered (comments included).
 
-CI runs the same on every push (`.github/workflows/ci.yml`). `sh scripts/ci-local.sh` runs every CI job locally on the committed HEAD (on macOS; GitHub runs Linux); run it before pushing.
+CI runs every job on every push (`.github/workflows/ci.yml`), on Linux, and is the gate: before pushing, run `cargo fmt --all`, clippy and the tests of what you changed; then watch CI to green and fix what fails. `sh scripts/ci-local.sh` runs every CI job locally (on macOS) when you want the full set before pushing.
 
 ## Commits and GitHub
 
