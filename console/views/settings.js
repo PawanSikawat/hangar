@@ -56,18 +56,18 @@ function triageCard(mode = "default") {
   const corrections = [
     [html`priority <b>optional → recommended</b>`, "1", lnk("Look into uv workspaces before the next wave of reviews", "#")],
   ];
-  const stats = grid(3, [kv("Triaged", "4 items", "captured by you, last 30 days"), kv("Kept as Claude set them", "3 of 4", "no change within 48 hours"), kv("Model", "Claude Code · haiku", "triage_model in hangar.yaml")]);
+  const stats = grid(3, [kv("Triaged", "4 items", "captured by you, last 30 days"), kv("Kept as triage set them", "3 of 4", "no change within 48 hours"), kv("Model", "Claude Code · haiku", "triage_model in hangar.yaml")]);
   const rules = mode === "editing"
     ? html`<div class="pad"><textarea class="area sans" rows="4">${RULES}
 The owner of a reply on a review thread is me.</textarea><div class="tune-btns" style="margin-top:8px">${btn("Cancel", { cls: "sm" })}${btn("Save…", { cls: "sm", kind: "primary" })}</div></div>`
     : mode === "none"
-      ? html`<div class="empty-line">No rules yet: Claude triages by its own judgement. Write one when you see it get something wrong below.${btn("Write rules", { cls: "sm", icon: "edit" })}</div>`
+      ? html`<div class="empty-line">No rules yet: triage uses the AI tool's own judgement. Write one when you see it get something wrong below.${btn("Write rules", { cls: "sm", icon: "edit" })}</div>`
       : mode === "broken"
         ? html`<div class="pad">${alert("triage.md cannot be used.", "It is 5.1 KB; triage rules are at most 4 KB. Triage of new items fails, with this reason, until you shorten it.", "bad")}</div>`
         : html`<div class="pad"><div class="mono" style="white-space:pre-wrap">${RULES}</div><div class="tune-btns" style="margin-top:8px">${btn("Edit rules", { cls: "sm", icon: "edit" })}</div></div>`;
-  return card({ icon: "sparkle", title: "Triage", aside: "how Claude sets priority and owner on items you capture", id: "triage-card",
+  return card({ icon: "sparkle", title: "Triage", aside: "how triage sets priority and owner on items you capture", id: "triage-card",
     body: html`${stats}
-      <div class="pad"><b>Where Claude and you disagreed</b> <span class="muted">(changed within 48 hours of triage)</span></div>
+      <div class="pad"><b>Where triage and you disagreed</b> <span class="muted">(changed within 48 hours of triage)</span></div>
       ${tbl(["Change", "Times", "Items"], corrections)}
       <div class="pad"><b>Your rules</b> <span class="muted">· triage.md · version 3a9f</span></div>${rules}`,
     note: "Your rules go into every triage as yours; the item's own text stays fenced as data. Only your own edit of one item counts as a disagreement: bulk changes, runs and Hangar never do. Nothing is written for you." });
@@ -130,7 +130,7 @@ view("settings", {
     "profile-add": { label: "Adding a value", covers: ["POST /profile"], render: () => { page(); addDialog(); } },
     "profile-remove-used": { label: "Removing a value that is still used is refused", covers: ["DELETE /profile/:key → 409", "names the users"], render: () => { page(); toasts([["Not removed: `dev_list` is used by list-reply (instructions), list-reply (contract.to), pr-review (description): remove those references first", "bad"]]); } },
     "profile-secret": { label: "A secret is refused", covers: ["key or value that looks like a credential"], render: () => { page(); toasts([["Not added: github_token looks like a credential. A profile is read into prompts; give credentials to a Hangar-run tool instead.", "bad"]]); } },
-    triage: { tall: true, label: "Triage: where Claude and you disagreed, and your rules", covers: ["GET /triage", "corrections by change", "kept as set"], render: () => page() },
+    triage: { tall: true, label: "Triage: where it and you disagreed, and your rules", covers: ["GET /triage", "corrections by change", "kept as set"], render: () => page() },
     "triage-edit": { tall: true, label: "Editing your triage rules", covers: ["PUT /triage/rules {text, hash}"], render: () => page({ triage: "editing" }) },
     "triage-confirm": { tall: true, label: "Save: the change first", covers: ["the diff", "atomic, audited"], render: () => { page({ triage: "editing" }); dialog("Save your triage rules?", html`<div>Hangar writes <span class="mono">triage.md</span>; the next triage uses it.</div>${diff([["+", "The owner of a reply on a review thread is me."]])}`, dialogActions("Save", { icon: "check" }), { icon: "edit" }); } },
     "triage-none": { tall: true, label: "Triage: no rules yet", render: () => page({ triage: "none" }) },

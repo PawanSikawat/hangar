@@ -46,7 +46,7 @@ function caseView({ closed = "", stale = false } = {}) {
     ${lifecycle({ closed, stale })}
     ${card({ icon: "runs", title: "Runs", tag: runs.length, body: tbl(["Status", "Run", "Trigger", ["Started", "nw"], "Summary"], runs) })}
     ${card({ icon: "todo", title: "Action items", tag: 2, body: tbl(["Priority", "Item", "Owner", "Status"], closed
-      ? [[pri("recommended"), lnk("Run the tests for PR #371", "#"), own("me"), itemStatus("done")], [pri("recommended"), lnk("Open a follow-up PR adding the missing NOTICE entry", "#"), own("claude"), itemStatus("open")]]
+      ? [[pri("recommended"), lnk("Run the tests for PR #371", "#"), own("me"), itemStatus("done")], [pri("recommended"), lnk("Open a follow-up PR adding the missing NOTICE entry", "#"), own("agent"), itemStatus("open")]]
       : stale ? [[pri("recommended"), lnk("Check on a case open 16 days: [PR #412] Add retry backoff to the HTTP client", "#"), own("me"), itemStatus("open")], [pri("optional"), lnk("Wait for the storage split to be [MERGED]", "#"), own("someone"), itemStatus("blocked")]]
         : [[pri("required"), lnk("Re-run the tests on Python 3.13 before approving", "#"), own("me"), itemStatus("open")], [pri("optional"), lnk("Wait for the storage split to be [MERGED]", "#"), own("someone"), itemStatus("blocked")]]) })}`);
 }

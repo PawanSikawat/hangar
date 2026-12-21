@@ -30,11 +30,11 @@ function page() {
     ${card({ title: "Form controls", body: html`<div class="form two">
       ${field("Text", input("hangar", { ph: "placeholder" }), { help: "Help text under a field." })}
       ${field("Required", input("", { ph: "empty" }), { req: true, err: "This field is required." })}
-      ${field("Select", select([["me", "Me"], ["claude", "Claude"]], "claude"))}
+      ${field("Select", select([["me", "Me"], ["agent", "Agent"]], "agent"))}
       ${field("Search", input("", { ph: "Search titles and detail", icon: "search", type: "search" }))}
       <div class="field"><label>Checks</label><div class="chipset">${check("Checked", true)}${check("Unchecked")}${toggle("Toggle on", true)}${toggle("Toggle off")}</div></div>
       <div class="field"><label>Segments</label><span class="seg"><span class="on">open</span><span>in progress</span><span>blocked</span><span>done</span></span></div></div>` })}
-    ${card({ title: "Tabs, stats, steps", body: html`<div class="pad stack">${tabs([["Mine", 6], ["Claude", 2], ["Waiting", 1]], "Mine")}${stats([["required", 3, "bad"], ["recommended", 2], ["optional", 1]], 0)}${steps([["Read", "done"], ["Verify", "cur"], ["Draft", ""]])}</div>` })}
+    ${card({ title: "Tabs, stats, steps", body: html`<div class="pad stack">${tabs([["Mine", 6], ["Agent", 2], ["Waiting", 1]], "Mine")}${stats([["required", 3, "bad"], ["recommended", 2], ["optional", 1]], 0)}${steps([["Read", "done"], ["Verify", "cur"], ["Draft", ""]])}</div>` })}
     ${card({ title: "List rows", body: html`<div class="rows" style="padding:6px">${row(runRing("running"), "Selected row", "14m", meta(["running", "pr-review", "event"]), { on: true })}${row(runRing("succeeded"), "A row", "2h", meta(["succeeded", "issue-triage", "event"]))}${row(runRing("failed"), "A failed row", "5h", meta(["failed", "issue-triage"]))}</div>` })}
     ${card({ title: "Alerts", body: html`<div class="pad stack">${alert("Neutral.", "Context for what follows.")}${alert("Done.", "It worked.", "ok")}${alert("Careful.", "Something needs a look.", "warn")}${alert("Failed.", "What went wrong and what to do.", "bad", btn("Retry", { icon: "refresh", cls: "sm" }))}</div>` })}
     <div class="pair">${card({ title: "Empty", body: empty("Nothing here yet.", "What would be here, and how to add it.", { icon: "todo" }) })}${card({ title: "Loading", body: html`<div class="pad">${skelRows(3)}</div>` })}</div>

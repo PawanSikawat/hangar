@@ -35,9 +35,9 @@ view("shell", {
     "palette-none": { label: "Go to… nothing matches", render: (c) => { under(c); palette("kubernetes", []); document.querySelector(".pal .pl").innerHTML = '<div class="empty"><b>Nothing matches.</b><span>Try an automation, an item or a page name.</span></div>'; } },
     capture: {
       label: "Quick capture (c)", covers: ["POST /items/capture", "⌘↵ saves"],
-      render: (c) => { under(c); dialog("Capture an action item", html`<div class="capture"><textarea>Tell the author the NOTICE fix is merged, by Friday</textarea></div><div class="muted">The first line is the title; anything after is detail. Claude suggests the owner, priority, tags and a plan. <kbd>⌘</kbd><kbd>↵</kbd> to save.</div>`, dialogActions("Capture"), { icon: "plus" }); },
+      render: (c) => { under(c); dialog("Capture an action item", html`<div class="capture"><textarea>Tell the author the NOTICE fix is merged, by Friday</textarea></div><div class="muted">The first line is the title; anything after is detail. Your AI tool suggests the owner, priority, tags and a plan. <kbd>⌘</kbd><kbd>↵</kbd> to save.</div>`, dialogActions("Capture"), { icon: "plus" }); },
     },
-    toasts: { label: "Toasts", covers: ["ok", "info", "warn", "bad", "with a link"], render: (c) => { under(c); toasts([["Run started", "ok", "Watch it"], ["Claude is triaging it", "info"], ["Paused", "warn"], ["The action failed: gh exited 1", "bad"]]); } },
+    toasts: { label: "Toasts", covers: ["ok", "info", "warn", "bad", "with a link"], render: (c) => { under(c); toasts([["Run started", "ok", "Watch it"], ["Triaging it", "info"], ["Paused", "warn"], ["The action failed: gh exited 1", "bad"]]); } },
     help: { label: "Keyboard help (?)", render: (c) => { under(c); toasts([["j/k move · ↵ open · c capture · ⌘K go to · on items: d done, s status, 1–3 priority, x drop, t triage", "info"]]); } },
     offline: { label: "Reconnecting", offline: true, render: (c) => under(c) },
     locked: { label: "No session: open Hangar from the terminal", locked: true, covers: ["every /api call needs a session (#10)", "hangar open", "copy"], render: () => locked() },
