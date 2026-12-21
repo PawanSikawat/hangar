@@ -10,6 +10,7 @@ node scripts/ui-smoke.mjs --base http://127.0.0.1:7878 overview items runs   # J
 cargo build --release && node scripts/ui-walk.mjs --out /tmp/walk            # every screen, driven like a person
 node scripts/scenarios.mjs                                                    # end-to-end scenarios against throwaway homes
 sh scripts/ci-local.sh                                                        # every CI job on the committed HEAD
+node scripts/readme-shots.mjs                                                 # the README's screenshots, after a UI change they show
 ```
 
 - `scripts/ui-walk.mjs` starts `hangar test` and walks through every screen with clicks and keys. It checks that shortcuts act on the right item and that edits land in the definition files, fails on any JavaScript error, and saves each screen in both themes (and 1000 px wide), named like the mockups on the `designs` branch.

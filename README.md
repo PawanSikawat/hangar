@@ -11,6 +11,31 @@ Hangar is a local-first control plane for agentic automations, running on your M
 
 Scheduled agents are now built into the coding tools themselves. Hangar is the layer around them for work that reads untrusted input and touches the outside world: mailing lists, pull requests, inboxes, shared docs.
 
+## A new automation in one sentence
+
+Open **Automations**, click **New…** and say what you want done, in your own words:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/new-automation-dark.png">
+  <img alt="The New automation dialog with the sentence: Every Monday at 9, summarise my open pull requests and post a team note." src="docs/assets/screens/new-automation-light.png" width="100%">
+</picture>
+
+Your AI tool drafts the automation and you see the exact file Hangar will write. Hangar, not the AI tool, decides what it may do. Every new automation starts safe: nothing sent without your approval, read-only connectors, no programs, hosts or write access, at most 15 minutes a run and $5 a month, and paused. Anything more it would need is listed for you to add yourself.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/new-automation-drafted-dark.png">
+  <img alt="The drafted automation.yaml: a Monday 9:00 schedule, two steps, read-only GitHub access, nothing sent without approval." src="docs/assets/screens/new-automation-drafted-light.png" width="100%">
+</picture>
+
+Click **Save**, then **Run** (or resume it to run on its schedule). What it wants to send waits in your **Inbox**: read it, edit it, press `a` to send or `r` to reject. When a run looks like it was steered by what it read, Hangar holds its drafts and says why.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/inbox-draft-dark.png">
+  <img alt="A reply waiting in the Inbox with Send, Reject and Create draft buttons, flagged because the run tripped a prompt-injection check." src="docs/assets/screens/inbox-draft-light.png" width="100%">
+</picture>
+
+Prefer your terminal? `hangar skills install` adds Claude Code skills that design an automation with you from a description of the job ([Getting started](docs/getting-started.md#writing-definitions-with-claude)).
+
 ## What it does
 
 - **Confinement it checks rather than assumes.**

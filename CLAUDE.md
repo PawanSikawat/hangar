@@ -91,7 +91,7 @@ When the owner states something fundamental about how Hangar should work or how 
 |---|---|
 | a definition field or format | `docs/definitions.md` (it is also what `hangar docs` prints), the starter (`crates/cli/starter/`), the demo (`crates/cli/demo/`) if it shows there |
 | a crate, module or extension point | `docs/architecture.md`, `docs/extending.md`, `.claude/rules/architecture.md` |
-| the UI | the mockups on `designs`, `docs/design.md`, `docs/using-the-app.md`, the walkthrough |
+| the UI | the mockups on `designs`, `docs/design.md`, `docs/using-the-app.md`, the walkthrough, and the README's screenshots if they show it (`node scripts/readme-shots.mjs`) |
 | a CLI command | `docs/getting-started.md` (and the README's Get started if one of its four commands), and `skills/` if a skill relies on it |
 | the release process or CI | `docs/releasing.md`, `.claude/rules/releasing.md` |
 | what a tool or the sandbox enforces | `.claude/rules/security.md` (dated fact), Verify safety's probe (`crates/confine/src/probe.rs`), `docs/definitions.md` |
