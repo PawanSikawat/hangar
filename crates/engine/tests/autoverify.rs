@@ -567,10 +567,25 @@ async fn a_slow_version_does_not_hold_the_scheduler() {
     let f = fixture(Agent::Claude, "", vec![], None);
     write(&f.root, "bin/claude", "#!/bin/sh\nsleep 4\necho tool 2.0.0\n");
     let t = std::time::Instant::now();
-    // What the tick calls: it returns at once, and a second call while one look goes does nothing.
+    // The whole tick, which also runs the stale pass and the disk check (once none had a health
+    // report yet, that asked the tool's version and waited for it): it returns at once.
+    f.engine.tick().await;
+    f.engine.tick().await;
     f.engine.notice_versions_in_background();
-    f.engine.notice_versions_in_background();
-    assert!(t.elapsed() < Duration::from_secs(1), "took {:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
+}
+
+/// A version look that failed is not repeated for a minute, so a hanging tool costs one wait.
+#[tokio::test]
+async fn a_failed_version_look_is_not_repeated_at_once() {
+    let d = tempfile::tempdir().expect("tempdir");
+    write(d.path(), "tool", "#!/bin/sh\necho ran >> \"$0.count\"\necho nothing to see\n");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(d.path().join("tool"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert_eq!(version(&d.path().join("tool")).await, None);
+    assert_eq!(version(&d.path().join("tool")).await, None);
+    let runs = std::fs::read_to_string(d.path().join("tool.count")).expect("count");
+    assert_eq!(runs.lines().count(), 1, "asked once");
 }
 
 /// FCORR-F04 / VSURF-F02: a wait that ends blocked is no release, and a release by the check is

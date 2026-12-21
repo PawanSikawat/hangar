@@ -205,6 +205,11 @@ fn version_of(text: &str) -> Option<String> {
 type VersionCache = HashMap<(PathBuf, Option<SystemTime>), String>;
 static VERSIONS: Mutex<Option<VersionCache>> = Mutex::new(None);
 
+/// When a version look last failed, by the same key, and how long that is remembered.
+static FAILED_VERSIONS: Mutex<std::collections::BTreeMap<(PathBuf, Option<SystemTime>), std::time::Instant>> =
+    Mutex::new(std::collections::BTreeMap::new());
+const VERSION_RETRY: Duration = Duration::from_secs(60);
+
 /// The version of `path` as already read, without starting the tool (`needs` never does).
 pub(crate) fn cached_version(path: &Path) -> Option<String> {
     let key = (path.to_path_buf(), std::fs::metadata(path).and_then(|m| m.modified()).ok());
@@ -217,8 +222,22 @@ pub async fn version(path: &Path) -> Option<String> {
     if let Some(v) = VERSIONS.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.get(&key).cloned())) {
         return Some(v);
     }
-    let out = output(path, &["--version"], 20).await?;
-    let v = version_of(&out.stdout).or_else(|| version_of(&out.stderr))?;
+    // A look that failed (timed out, unreadable) is not asked again for a minute: a tool whose
+    // `--version` hangs costs one wait, not one per caller (#42 review VSAFE-F03).
+    let failed_recently = || FAILED_VERSIONS.lock().ok().is_some_and(|m| m.get(&key).is_some_and(|at| at.elapsed() < VERSION_RETRY));
+    if failed_recently() {
+        return None;
+    }
+    let read = async {
+        let out = output(path, &["--version"], 20).await?;
+        version_of(&out.stdout).or_else(|| version_of(&out.stderr))
+    };
+    let Some(v) = read.await else {
+        if let Ok(mut m) = FAILED_VERSIONS.lock() {
+            m.insert(key, std::time::Instant::now());
+        }
+        return None;
+    };
     if let Ok(mut m) = VERSIONS.lock() {
         m.get_or_insert_with(HashMap::new).insert(key, v.clone());
     }

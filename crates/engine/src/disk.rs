@@ -121,9 +121,15 @@ impl Engine {
     /// turns low or worse.
     pub async fn check_disk(&self) {
         let check = disk_check(self.registry().settings.min_free_disk_gb, self.free_disk(true).await);
+        // The rest of the report is kept as it is. With none yet, one without the default AI
+        // tool's row is made (that row starts the tool to ask its version, which the tick must
+        // not wait for), and the full one follows in the background.
         let mut checks = match self.cached_health("app") {
             Some(r) => r.checks,
-            None => self.app_health(&self.registry()).await.checks,
+            None => {
+                self.refresh_health_in_background();
+                self.app_health_with(&self.registry(), false).await.checks
+            }
         };
         checks.retain(|c| c.id != "disk");
         checks.insert(0, check.clone());

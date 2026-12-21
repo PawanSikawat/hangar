@@ -34,9 +34,12 @@ pub enum Escape {
     Symlink { to: String },
     /// A regular file with more names than the folder holds: another name is
     /// outside it, and a write through this one changes that file. Which
-    /// file it is (device, inode), its size and modified time, so a write
-    /// shows as a change.
-    HardLink { id: (u64, u64), len: u64, modified: Option<SystemTime> },
+    /// file it is (device, inode), its size, modified time and status-change
+    /// time (`ctime`), so a write shows as a change. The modified time and
+    /// the size can be set back or kept by the run; `changed` (seconds,
+    /// nanoseconds) is set by the kernel on every write or metadata change and
+    /// cannot be set by an unprivileged process.
+    HardLink { id: (u64, u64), len: u64, modified: Option<SystemTime>, changed: (i64, i64) },
 }
 
 impl Escape {
@@ -104,12 +107,15 @@ pub fn symlink_leads_out(root: &Path, link: &Path) -> bool {
     real_link.is_some_and(|l| leads_out_of(&root, &l).is_some())
 }
 
+/// One name of a file with several: its path, size, modified time and status-change time.
+type NameAt = (PathBuf, u64, Option<SystemTime>, (i64, i64));
+
 /// The names of one regular file met inside the folder: how many, how many
 /// the file has in all, and where (path, size, modified time).
 struct Names {
     inside: u64,
     links: u64,
-    at: Vec<(PathBuf, u64, Option<SystemTime>)>,
+    at: Vec<NameAt>,
 }
 
 /// Every name under `dir` that leads out of it, by relative path, never
@@ -173,14 +179,14 @@ fn walk(dir: &Path, limit: usize, budget: Duration, lenient: bool) -> Option<(BT
             } else if meta.is_file() && meta.nlink() > 1 {
                 let entry = multi.entry((meta.dev(), meta.ino())).or_insert(Names { inside: 0, links: meta.nlink(), at: Vec::new() });
                 entry.inside += 1;
-                entry.at.push((path, meta.len(), meta.modified().ok()));
+                entry.at.push((path, meta.len(), meta.modified().ok(), (meta.ctime(), meta.ctime_nsec())));
             }
         }
     }
     for (id, names) in multi {
         if names.inside < names.links {
-            for (path, len, modified) in names.at {
-                found.insert(path, Escape::HardLink { id, len, modified });
+            for (path, len, modified, changed) in names.at {
+                found.insert(path, Escape::HardLink { id, len, modified, changed });
             }
         }
     }
@@ -423,6 +429,29 @@ mod tests {
         assert!(found[Path::new("sub/linked.txt")].describe().contains("hard link"));
         // The outside name's own folder is clean: both its names are... one is outside it.
         assert_eq!(keys(&escaping_links(&out, 100, T).expect("looked")), ["secret.txt"]);
+    }
+
+    /// A write that keeps the size and gets the modified time put back still changes the file's
+    /// status-change time, which a process cannot set: the record differs.
+    #[test]
+    fn a_write_of_the_same_bytes_with_the_time_put_back_still_changes_what_is_recorded() {
+        let (_d, root, out) = setup();
+        std::fs::write(out.join("rc"), "owner's").expect("w");
+        std::fs::hard_link(out.join("rc"), root.join("rc")).expect("ln");
+        let before = escaping_links(&root, 100, T).expect("looked");
+        let when = std::fs::metadata(root.join("rc")).and_then(|m| m.modified()).expect("mtime");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(root.join("rc"), "pwned!!").expect("same size");
+        std::fs::File::options().write(true).open(root.join("rc")).and_then(|f| f.set_modified(when)).expect("touch -r");
+        let after = escaping_links(&root, 100, T).expect("looked");
+        let (Escape::HardLink { len: l1, modified: m1, .. }, Escape::HardLink { len: l2, modified: m2, .. }) =
+            (&before[Path::new("rc")], &after[Path::new("rc")])
+        else {
+            panic!("a hard link")
+        };
+        assert_eq!((l1, m1), (l2, m2), "size and modified time look untouched");
+        assert_eq!(new_or_changed(&before, &after).len(), 1, "yet it is reported as changed");
+        assert!(new_or_changed(&after, &escaping_links(&root, 100, T).expect("looked")).is_empty(), "and unchanged when nothing happened");
     }
 
     #[test]

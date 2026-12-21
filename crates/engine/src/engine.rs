@@ -543,9 +543,15 @@ impl Engine {
 
     /// App-wide checks, with the default AI tool's readiness.
     pub(crate) async fn app_health(&self, reg: &Registry) -> HealthReport {
+        self.app_health_with(reg, true).await
+    }
+
+    /// The app's report; `ask_tool` false leaves out the default AI tool's row, which starts the
+    /// tool to read its version (a tool that hangs there stalls the caller).
+    pub(crate) async fn app_health_with(&self, reg: &Registry, ask_tool: bool) -> HealthReport {
         let report = crate::health::app(reg, self.free_disk(true).await).await;
         let agent = reg.settings.default_agent;
-        let blockers = self.agent_ready(agent).await;
+        let blockers = if ask_tool { self.agent_ready(agent).await } else { vec![] };
         let check = match blockers.first() {
             None => hangar_core::model::CheckResult {
                 id: "agent".into(),

@@ -1026,6 +1026,25 @@ mod link_tests {
     }
 
     #[tokio::test]
+    async fn the_same_bytes_written_through_an_existing_link_with_the_time_put_back_trip() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let (grant, out) = (d.path().join("grant"), d.path().join("out"));
+        std::fs::create_dir_all(&grant).expect("mkdir");
+        std::fs::create_dir_all(&out).expect("mkdir");
+        std::fs::write(out.join("rc"), "owner's").expect("w");
+        std::fs::hard_link(out.join("rc"), grant.join("rc")).expect("ln");
+        let before = look(&grant);
+        let when = std::fs::metadata(grant.join("rc")).and_then(|m| m.modified()).expect("mtime");
+        assert!(Engine::link_tripwires(before.clone()).await.is_empty(), "untouched, nothing trips");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(grant.join("rc"), "pwned!!").expect("same number of bytes");
+        std::fs::File::options().write(true).open(grant.join("rc")).and_then(|f| f.set_modified(when)).expect("touch -r");
+        let t = Engine::link_tripwires(before).await;
+        assert!(t.len() == 1 && t[0].kind == tripwire::Kind::LinkedOut, "{t:?}");
+        assert_eq!(std::fs::read_to_string(out.join("rc")).expect("r"), "pwned!!");
+    }
+
+    #[tokio::test]
     async fn a_new_hard_link_to_a_file_inside_the_runs_own_folders_does_not_trip() {
         let d = tempfile::tempdir().expect("tempdir");
         let (grant, ws, out) = (d.path().join("grant"), d.path().join("ws"), d.path().join("out"));

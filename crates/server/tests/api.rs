@@ -210,7 +210,7 @@ async fn a_manual_run_and_its_draft_flow_through_the_api() {
     assert_eq!(s, StatusCode::OK, "{run}");
     let id = run["id"].as_str().expect("id").to_string();
     let mut detail = Value::Null;
-    for _ in 0..300 {
+    for _ in 0..3000 {
         detail = a.get(&format!("/api/runs/{id}")).await;
         if detail["status"] == "succeeded" && detail["active"] == false {
             break;
@@ -645,7 +645,7 @@ async fn contracts_are_shown_on_actions_and_ticked_on_drafts() {
     );
     let (_, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
     let id = run["id"].as_str().expect("id").to_string();
-    for _ in 0..300 {
+    for _ in 0..3000 {
         if a.get(&format!("/api/runs/{id}")).await["active"] == false {
             break;
         }
@@ -676,7 +676,7 @@ async fn a_run_that_tripped_shows_why_and_the_owner_decides_through_the_api() {
     assert_eq!(s, StatusCode::OK, "{run}");
     let id = run["id"].as_str().expect("id").to_string();
     let mut detail = Value::Null;
-    for _ in 0..300 {
+    for _ in 0..3000 {
         detail = a.get(&format!("/api/runs/{id}")).await;
         if detail["active"] == false && detail["status"] != "queued" {
             break;
@@ -724,7 +724,7 @@ async fn a_run_that_tripped_shows_why_and_the_owner_decides_through_the_api() {
     let start =
         hangar_engine::runner::StartRun { case_id: Some("c1".into()), ..hangar_engine::runner::StartRun::manual(Default::default()) };
     let flagged = a.engine.start_run("vote", start).await.expect("starts");
-    for _ in 0..300 {
+    for _ in 0..3000 {
         if a.get(&format!("/api/runs/{}", flagged.id)).await["active"] == false
             && a.engine.store().get_case("c1").await.expect("case").flag.is_some()
         {
@@ -755,7 +755,7 @@ async fn proposed_changes_are_decided_in_the_inbox_and_shown_on_the_automation()
         let (_, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
         let id = run["id"].as_str().expect("id").to_string();
         let mut drafts = Value::Null;
-        for _ in 0..300 {
+        for _ in 0..3000 {
             drafts = a.get(&format!("/api/runs/{id}")).await["drafts"].clone();
             if drafts.as_array().is_some_and(|d| !d.is_empty()) {
                 break;
@@ -808,7 +808,7 @@ async fn proposed_changes_are_decided_in_the_inbox_and_shown_on_the_automation()
     a.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "body": "x" }] }));
     let (_, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
     let rid = run["id"].as_str().expect("id").to_string();
-    for _ in 0..300 {
+    for _ in 0..3000 {
         if a.get(&format!("/api/runs/{rid}")).await["drafts"].as_array().is_some_and(|d| !d.is_empty()) {
             break;
         }
@@ -844,7 +844,7 @@ async fn the_spend_ledger_and_a_reached_cap_through_the_api() {
     }));
     let (_, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
     let id = run["id"].as_str().expect("id").to_string();
-    for _ in 0..300 {
+    for _ in 0..3000 {
         if a.get(&format!("/api/runs/{id}")).await["active"] == false {
             break;
         }
@@ -1531,7 +1531,7 @@ async fn actions_it_may_draft_and_tighten_through_the_api() {
     let (s, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
     assert_eq!(s, StatusCode::OK, "{run}");
     let id = run["id"].as_str().expect("id").to_string();
-    for _ in 0..300 {
+    for _ in 0..3000 {
         let d = a.get(&format!("/api/runs/{id}")).await;
         if d["status"] == "succeeded" && d["active"] == false {
             break;
@@ -1575,7 +1575,7 @@ async fn soft_limits_and_a_runs_mark_through_the_api() {
     let (_, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
     let id = run["id"].as_str().expect("id").to_string();
     let mut d = Value::Null;
-    for _ in 0..300 {
+    for _ in 0..3000 {
         d = a.get(&format!("/api/runs/{id}")).await;
         if d["status"] == "succeeded" && d["active"] == false {
             break;

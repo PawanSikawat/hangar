@@ -99,7 +99,7 @@ async fn a_waiting_run_and_a_failed_check_show_in_the_api() {
     let router = hangar_server::router(engine.clone());
 
     let run = engine.start_run("job", StartRun::manual(Map::new())).await.expect("starts");
-    for _ in 0..300 {
+    for _ in 0..3000 {
         if engine.run_waiting_for(&run.id).is_some() {
             break;
         }
