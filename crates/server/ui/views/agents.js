@@ -3,7 +3,7 @@
 // tool and each tool's default model and effort.
 
 import { api, post, put } from "../api.js";
-import { verifyToast } from "../verify-toast.js";
+import { reconcile } from "../verify-toast.js";
 import { html, v, head, card, kv, grid, btn, pill, lnk, select, alert, code, checkRing, skelCards } from "../components.js";
 import { layout, load, toast, ago } from "../page.js";
 import { onChange } from "../live.js";
@@ -124,16 +124,18 @@ export async function renderAgents(host) {
   }
 
   await load(detail, () => draw(), { skel: skelCards(3), what: "AI tools" });
-  // The record time the page last saw per tool: a toast only for a check that finished since (verify-toast.js).
-  const known = new Map((await api("/agents").catch(() => [])).map((a) => [a.id, a.verification?.at]));
+  // The record time the page last saw per tool: a toast only for a check that finished since
+  // (verify-toast.js). No baseline (the fetch failed) seeds silently on the next list.
+  let known = (await api("/agents").then((l) => reconcile(null, l).known, () => null));
   const stop = onChange(["agents", "registry"], async (c) => {
     if (busy || (document.activeElement && detail.contains(document.activeElement) && document.activeElement.tagName === "SELECT")) return;
-    const before = c?.kind === "agents" ? await api("/agents").catch(() => []) : [];
-    const done = before.find((a) => a.id === c?.id);
+    // An agents change or a reconnect/resync ("*"): a check may have ended in it, for any tool.
+    const list = c?.kind === "agents" || c?.kind === "*" ? await api("/agents").catch(() => null) : null;
     await draw();
-    const said = c?.kind === "agents" ? verifyToast(done, known.get(done?.id)) : null;
-    for (const a of before) known.set(a.id, a.verification?.at);
-    if (said) toast(said.text, said.kind);
+    if (!list) return;
+    const r = reconcile(known, list);
+    known = r.known;
+    for (const t of r.toasts) toast(t.text, t.kind);
   }, 300);
   return { teardown() { stop(); } };
 }

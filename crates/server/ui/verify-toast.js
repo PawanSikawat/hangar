@@ -6,6 +6,19 @@
 // change that is not a check (saving model defaults) says nothing. A pass whose hard-link line did
 // not run is not a failure: it needs Verify safety again.
 
+/** What the page knows about each tool's record time, and which toasts a fresh `/agents` list earns.
+ *  `known` is a Map of tool id to record time, or `null` when there is no baseline yet (the first
+ *  fetch failed): then the list only seeds it and nothing toasts, since nothing says what changed.
+ *  Every tool whose record changed gets its own toast (changes arrive debounced, so two tools can
+ *  finish in one window, and a reconnect carries no tool at all); `newKnown` is decided after all of
+ *  them. Returns `{ toasts, known }`. */
+export function reconcile(known, agents) {
+  const next = new Map(agents.map((a) => [a.id, a.verification?.at]));
+  if (!known) return { toasts: [], known: next };
+  const toasts = agents.map((a) => verifyToast(a, known.get(a.id))).filter(Boolean);
+  return { toasts, known: next };
+}
+
 /** `a` is an AgentStatus from `/agents`; `knownAt` the record time the page last saw for it (or undefined). */
 export function verifyToast(a, knownAt) {
   const ver = a?.verification;
