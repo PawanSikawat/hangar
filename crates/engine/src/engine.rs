@@ -33,6 +33,9 @@ pub(crate) struct Inner {
     pub alert_sender: Arc<dyn crate::alerts::AlertSender>,
     /// Retries without waiting (an injected sender, in tests).
     pub fast_alerts: bool,
+    /// The Telegram and Slack connections that let a draft be decided in a chat (#43).
+    pub chat: crate::chat::ChatKit,
+    pub chat_state: crate::remote::ChatState,
     /// Held while a delivery is counted against the hour's cap and recorded.
     pub alert_gate: tokio::sync::Mutex<()>,
     /// Drafts from Describe it (#32), kept for Save.
@@ -132,6 +135,7 @@ pub struct EngineBuilder {
     executors: Executors,
     notifier: Option<Arc<dyn Notifier>>,
     alert_sender: Option<Arc<dyn crate::alerts::AlertSender>>,
+    chat: Option<crate::chat::ChatKit>,
     auto_describe: bool,
     analyse: bool,
     evals_on_change: bool,
@@ -186,6 +190,13 @@ impl EngineBuilder {
     /// Send alerts with this instead of `curl` (tests: nothing reaches the network).
     pub fn alert_sender(mut self, s: Arc<dyn crate::alerts::AlertSender>) -> Self {
         self.alert_sender = Some(s);
+        self
+    }
+
+    /// Reach Telegram and Slack with these connections instead of the real
+    /// services (tests and the demo: stand-ins on loopback, never the network).
+    pub fn chat_kit(mut self, kit: crate::chat::ChatKit) -> Self {
+        self.chat = Some(kit);
         self
     }
 
@@ -250,14 +261,16 @@ impl EngineBuilder {
         let free_slots = Arc::new(Mutex::new((0..slot_count).collect()));
         let resolver = self.resolver.unwrap_or_else(crate::kremote::system_resolver);
         let fast_alerts = self.alert_sender.is_some();
+        let curl = || crate::alerts::CurlSender {
+            scratch: layout.root().join(hangar_core::layout::STATE_DIR).join("scratch").join("alerts"),
+            resolve: resolver.clone(),
+            curl: PathBuf::from("curl"),
+        };
         let alert_sender: Arc<dyn crate::alerts::AlertSender> = match self.alert_sender {
             Some(s) => s,
-            None => Arc::new(crate::alerts::CurlSender {
-                scratch: layout.root().join(hangar_core::layout::STATE_DIR).join("scratch").join("alerts"),
-                resolve: resolver.clone(),
-                curl: PathBuf::from("curl"),
-            }),
+            None => Arc::new(curl()),
         };
+        let chat = self.chat.unwrap_or_else(|| crate::chat::ChatKit::real(curl(), resolver.clone()));
         Ok(Engine {
             inner: Arc::new(Inner {
                 layout,
@@ -268,6 +281,8 @@ impl EngineBuilder {
                 notifier,
                 alert_sender,
                 fast_alerts,
+                chat,
+                chat_state: Default::default(),
                 alert_gate: tokio::sync::Mutex::new(()),
                 digesting: std::sync::atomic::AtomicBool::new(false),
                 stopping: std::sync::atomic::AtomicBool::new(false),
@@ -327,6 +342,7 @@ impl Engine {
             executors: Executors::default(),
             notifier: None,
             alert_sender: None,
+            chat: None,
             auto_describe: false,
             analyse: false,
             evals_on_change: false,

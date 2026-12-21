@@ -139,6 +139,9 @@ impl Engine {
         )
         .await;
         self.inner.bus.publish("draft", Some(id));
+        if refused.is_none() {
+            self.offer_checked(id).await;
+        }
         self.inner.store.get_draft(id).await.ok()
     }
 

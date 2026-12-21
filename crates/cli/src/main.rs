@@ -449,6 +449,8 @@ async fn start(engine: Engine, addr: SocketAddr, open: bool) -> Result<()> {
         tracing::warn!("{}: {}", p.file, p.message);
     }
     engine.spawn_scheduler();
+    // Telegram and Slack connections for the chats set up to decide drafts (#43): outbound only.
+    engine.spawn_chat();
     engine.describe_in_background();
     engine.index_all_in_background();
     engine.evals_in_background();
@@ -506,6 +508,8 @@ async fn test(dir: Option<PathBuf>, listen: SocketAddr, open: bool, serve: bool)
         .evals_on_change(serve)
         // Offline: alerts to a channel set up in the demo are recorded, never sent (#26).
         .alert_sender(std::sync::Arc::new(hangar_engine::alerts::RecordingSender::answering(200)))
+        // The same for Telegram and Slack: offers are recorded in the demo folder, never posted (#43).
+        .chat_kit(hangar_engine::chat::ChatKit::recording(&dir.join("state"), hangar_engine::kremote::system_resolver()))
         .build()
         .with_context(|| format!("cannot open {}", dir.display()))?;
     println!("Seeding the demo…");

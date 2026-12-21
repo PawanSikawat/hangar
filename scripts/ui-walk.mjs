@@ -1701,6 +1701,110 @@ await step("alerts-kinds-timing", async () => {
   await api("DELETE", "/alerts/channels/webhook");
 });
 
+// Approve where you are (#43): Telegram (the demo's stand-in records every call in state/chat-calls.jsonl
+// and reads presses from state/chat-updates.json; nothing reaches Telegram or Slack).
+const CHAT_OWNER = "5123456789";
+const CHAT_TOKEN = "123456789:AAEabcdefghijklmnopqrstuvwxyz0123";
+const chatCalls = () => {
+  try { return readFileSync(join(home, "state/chat-calls.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; }
+};
+const chatPress = (data, from = CHAT_OWNER) => writeFileSync(join(home, "state/chat-updates.json"), JSON.stringify([{
+  update_id: Date.now(), callback_query: { id: `cq${Date.now()}`, from: { id: Number(from) }, message: { message_id: 1, chat: { id: Number(CHAT_OWNER) } }, data },
+}]));
+const freshReply = async () => {
+  const ev = (await api("GET", "/automations/discussions/events")).find((x) => /legacy plugin/.test(x.title || ""));
+  return (await api("POST", `/automations/discussions/events/${encodeURIComponent(ev.event_id)}/run`)).id;
+};
+const offerButtons = (c) => c.body.reply_markup.inline_keyboard[0].map((x) => [x.text, x.callback_data]);
+const waitFor = async (check, what, secs = 20) => {
+  for (let i = 0; i < secs * 10; i++) { const v = await check(); if (v) return v; await sleep(100); }
+  throw new Error(`expected: ${what}`);
+};
+
+await step("alerts-chat-off", async () => {
+  await api("PUT", "/alerts/channels/telegram", { secret: { type: "telegram", token: CHAT_TOKEN, chat: CHAT_OWNER }, kinds: ["run_failed"] });
+  await go("#/alerts");
+  await b.until("document.getElementById('channel-telegram')?.textContent.includes('Approve from Telegram: off')", 8000);
+  await shoot("alerts-chat-off");
+});
+await step("alerts-chat-bad-owner", async () => {
+  await b.click('[data-chat="telegram"]');
+  await b.until("document.querySelector('.dialog input[name=owner]')");
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('Never offered in chat') && document.querySelector('.dialog').textContent.includes('never_remote: true')"), "what is never offered, in the dialog");
+  await b.type("@pawan", ".dialog input[name=owner]");
+  await shoot("alerts-chat-setup-telegram");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('not a @name'))"), "a @name is refused");
+  await shoot("alerts-chat-bad-owner");
+}, { expected: /status of 422 .*\/alerts\/channels\/telegram\/interactive$/ });
+await step("alerts-chat-on", async () => {
+  await b.click('[data-chat="telegram"]');
+  await b.until("document.querySelector('.dialog input[name=owner]')");
+  await b.type(CHAT_OWNER, ".dialog input[name=owner]");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('a test offer is in Telegram'))"), "saved, with a test offer");
+  await b.until("document.getElementById('channel-telegram')?.textContent.includes('Approve from Telegram: on') && document.getElementById('channel-telegram').textContent.includes('Listening')", 10000);
+  await expect(() => b.eval("!document.body.textContent.includes('AAEabcdef') && document.getElementById('channel-telegram').textContent.includes('user …89')"), "the owner is shown masked, the token never");
+  await shoot("alerts-chat-on");
+  // The test offer: a press from a stranger is refused, then the owner's reaches Hangar and decides nothing.
+  const offer = await waitFor(() => chatCalls().find((c) => c.method === "sendMessage" && /test offer/.test(c.body.text)), "the test offer was posted");
+  chatPress(offerButtons(offer)[0][1], "999");
+  await waitFor(async () => (await api("GET", "/audit?limit=100")).some((a) => a.action === "remote.refused" && a.detail.why === "not_owner"), "a stranger's press is refused and audited");
+  chatPress(offerButtons(offer)[0][1]);
+  await waitFor(async () => (await api("GET", "/audit?limit=100")).some((a) => a.action === "alert.remote.test" && a.detail.pressed), "the owner's test press arrived");
+  await waitFor(() => chatCalls().some((c) => c.method === "editMessageText" && /Nothing was decided/.test(c.body.text)), "the test message says nothing was decided");
+});
+await step("inbox-via-telegram", async () => {
+  const runIdNew = await freshReply();
+  const offer = await waitFor(() => chatCalls().find((c) => c.method === "sendMessage" && /proposes: Reply on the dev list/.test(c.body.text)), "the draft is offered in Telegram, once Hangar has checked where it goes", 40);
+  const d = (await api("GET", "/drafts?limit=1000")).find((x) => x.run_id === runIdNew);
+  await expect(async () => offer.body.text.includes(d.body.slice(0, 40)) && offer.body.text.includes(d.subject), "the message shows the draft's own text and subject");
+  await expect(async () => JSON.stringify(offerButtons(offer).map((x) => x[0])) === '["Approve","Reject"]', "Approve and Reject");
+  await go(`#/inbox/${d.id}`);
+  await b.until("document.querySelector('.dhead')");
+  chatPress(offerButtons(offer)[0][1]);
+  await waitFor(async () => (await api("GET", "/drafts?limit=1000")).find((x) => x.id === d.id).status === "sending", "Approve in Telegram starts the same undo window");
+  await expect(() => b.eval("document.body.textContent.includes('Approved from Telegram') && document.body.textContent.includes('from Telegram')"), "the Inbox says it was decided from Telegram");
+  await waitFor(() => chatCalls().some((c) => c.method === "editMessageText" && /approved in Telegram/.test(c.body.text) && /undo it in Hangar/.test(c.body.text)), "the chat message says so, with the undo window");
+  await shoot("inbox-via-telegram-sending");
+  const log = (await api("GET", `/audit?limit=200`)).filter((a) => a.subject === `draft:${d.id}`);
+  await expect(async () => log.some((a) => a.action === "draft.sending" && a.detail.channel === "telegram"), "the audit log names the channel");
+  // The same button again, and Undo (the Inbox's): the draft waits again, its button stays used.
+  chatPress(offerButtons(offer)[0][1]);
+  await waitFor(async () => (await api("GET", "/audit?limit=200")).some((a) => a.action === "remote.refused" && a.detail.why === "used"), "a second press is refused as used");
+  await api("POST", `/drafts/${d.id}/undo`);
+  // Rejected from Telegram, on a second draft.
+  const second = await freshReply();
+  const offer2 = await waitFor(() => chatCalls().filter((c) => c.method === "sendMessage" && /proposes: Reply on the dev list/.test(c.body.text)).find((c) => c !== offer), "a second offer", 40);
+  chatPress(offerButtons(offer2)[1][1]);
+  const rejectedId = await waitFor(async () => (await api("GET", "/drafts?limit=1000")).find((x) => x.run_id === second && x.status === "rejected")?.id, "Reject in Telegram rejects the draft");
+  await go(`#/inbox/${rejectedId}?show=decided`);
+  await expect(() => b.eval("document.body.textContent.includes('Rejected from Telegram')"), "the Inbox says it was rejected from Telegram");
+  await shoot("inbox-via-telegram-rejected");
+});
+await step("inbox-only", async () => {
+  const comment = (await api("GET", "/drafts?status=pending&limit=1000")).find((x) => x.action === "github-comment");
+  await go(`#/inbox/${comment.id}`);
+  await expect(() => b.eval("document.body.textContent.includes('Inbox only: its action says never_remote: true.')"), "an action marked never_remote is Inbox only");
+  await shoot("inbox-inbox-only-action");
+  await expect(async () => !chatCalls().some((c) => c.method === "sendMessage" && /github-comment|Comment on a GitHub PR/.test(c.body.text || "")), "its text never reached the chat");
+});
+await step("alerts-chat-paused", async () => {
+  // Slack's socket cannot open in the demo: the buttons pause with the reason, and the Inbox keeps working.
+  await api("PUT", "/alerts/channels/slack", { secret: { type: "slack", url: "https://hooks.slack.com/services/T0/B0/demo" }, kinds: ["run_failed"] });
+  await api("PUT", "/alerts/channels/slack/interactive", { owner: "U02ABCD8Q", bot_token: ["xoxb", "1234567890-abcdefghijkl"].join("-"), app_token: ["xapp", "1-A0123-4567890-abcdef"].join("-"), channel: "D02ABCD8Q" });
+  await go("#/alerts");
+  await b.until("document.getElementById('channel-slack')?.textContent.includes('Approve from Slack: paused')", 15000);
+  await expect(() => b.eval("document.getElementById('channel-slack').textContent.includes('The Inbox still works and nothing is decided on a timeout') && !document.body.textContent.includes('xoxb-')"), "paused, with why, and no token");
+  await shoot("alerts-chat-paused");
+  await api("DELETE", "/alerts/channels/slack/interactive");
+  await api("DELETE", "/alerts/channels/slack");
+  await api("DELETE", "/alerts/channels/telegram/interactive");
+  await go("#/alerts");
+  await b.until("document.getElementById('channel-telegram')?.textContent.includes('Approve from Telegram: off')", 8000);
+  await api("DELETE", "/alerts/channels/telegram");
+});
+
 // Drafts only for its own actions (#23): the discussions automation set back to
 // the old default, then tightened from its page.
 await step("automations-scope-warn", async () => {

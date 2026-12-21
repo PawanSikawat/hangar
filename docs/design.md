@@ -67,7 +67,7 @@ It never shows a program's output or an event's text.
 
 **Overview** (`views/overview.js`): the "Waiting on you" tile (what it is made of) and card (needs first, then drafts), my next items, spend, recent runs.
 
-**Alerts** (`views/alerts.js`): this Mac and each channel as a card (configured or not, at once or daily with what waits, last sent or failing, Test, Kinds and timing…, Remove), then the history in Hangar's own words. A secret is typed once in the Set up dialog and only ever shown masked.
+**Alerts** (`views/alerts.js`): this Mac and each channel as a card (configured or not, at once or daily with what waits, last sent or failing, Test, Kinds and timing…, Remove), then the history in Hangar's own words. A secret is typed once in the Set up dialog and only ever shown masked. Telegram and Slack cards also say whether approving from the chat is on (**Approve from chat…**: your account id, for Slack the two tokens and the channel, what the message will look like, what is never offered; **Send a test offer**), with its connection (listening, or paused with why and when it retries) and the last press (#43). The Inbox says when a draft was decided from Telegram or Slack ("Approved from Telegram", the Decision card's "from"), and why a draft is Inbox only ("Inbox only: …") when a chat is set up.
 
 **Limits** (`ui/limits.js`): each soft limit beside its hard one, with how many of the last measured runs passed it; a run over one says so on its page, against today's limit.
 

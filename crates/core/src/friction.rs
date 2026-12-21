@@ -538,6 +538,8 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
     // Notifications per day, and what the owner did about each.
     let mut per_day: BTreeMap<chrono::NaiveDate, u64> = BTreeMap::new();
     let (mut notif_to_action, mut seen_n, mut acted_n, mut with_entity) = (Samples::default(), 0usize, 0usize, 0usize);
+    // The same, for the chats that can carry a decision (#43).
+    let (mut to_action_telegram, mut to_action_slack) = (Samples::default(), Samples::default());
     for e in of_kind(Kind::NotificationSent) {
         *per_day.entry(e.at.date_naive()).or_default() += 1;
         if let Some(id) = &e.entity {
@@ -549,6 +551,11 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
             if let Some(t) = after(&decided) {
                 acted_n += 1;
                 notif_to_action.add(t, ms_between(e.at, t));
+                match e.element.as_ref().and_then(|el| el.as_str().split('.').next()) {
+                    Some("telegram") => to_action_telegram.add(t, ms_between(e.at, t)),
+                    Some("slack") => to_action_slack.add(t, ms_between(e.at, t)),
+                    _ => {}
+                }
             }
         }
     }
@@ -604,6 +611,8 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         m(&held, "wait.held", "Waiting on you", "Held by something only you can do", Unit::Ms),
         m(&notes_per_day, "notify.per_day", "Interruptions", "Notifications per day", Unit::Count),
         m(&notif_to_action, "notify.to_action", "Interruptions", "Notification to action", Unit::Ms),
+        m(&to_action_telegram, "notify.to_action_telegram", "Interruptions", "Notification to action, in Telegram", Unit::Ms),
+        m(&to_action_slack, "notify.to_action_slack", "Interruptions", "Notification to action, in Slack", Unit::Ms),
         m(&pages_per_sitting, "nav.pages_per_sitting", "Navigation", "Pages per sitting", Unit::Count),
         m(&search_time, "nav.time_to_find", "Navigation", "Time to find with Go to… (⌘K)", Unit::Ms),
         m(&new_first_run, "setup.new_to_first_run", "Setup and creation", "New… saved to first run", Unit::Ms),
@@ -621,6 +630,14 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
             sizes.parts.push((b.to_string(), n));
         }
     }
+    // Where each decision was made: its element, and the Inbox for the older ones that name none.
+    let mut by_channel = tally("decide.by_channel", "Decisions", "Decided from", decisions.len(), Some(decisions.len()));
+    for place in ["inbox", "telegram", "slack"] {
+        let n = decisions.iter().filter(|e| e.element.as_ref().map_or("inbox", |t| t.as_str()) == place).count();
+        if n > 0 {
+            by_channel.parts.push((place.to_string(), n));
+        }
+    }
     let sent = count_of(Kind::DraftAutoSent) + decisions.iter().filter(|e| e.how != Some(How::Reject)).count();
     let enters = count_of(Kind::ViewEnter);
     let dead_ends = of_kind(Kind::ViewLeave).filter(|e| e.count == Some(0)).count();
@@ -636,6 +653,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         tally("decide.edited", "Decisions", "Edited then decided", by_how(How::Edit), Some(decisions.len())),
         tally("decide.rejected", "Decisions", "Rejected", by_how(How::Reject), Some(decisions.len())),
         sizes,
+        by_channel,
         tally("decide.undone", "Decisions", "Sends undone in the window", count_of(Kind::DraftUndone), Some(sent)),
         tally(
             "wait.verify_auto",
@@ -933,6 +951,29 @@ mod tests {
         assert_eq!((tally_of(&s, "notify.seen").n, tally_of(&s, "notify.acted").n, tally_of(&s, "notify.ignored").n), (2, 1, 1));
         assert_eq!(measure(&s, "notify.to_action").p50, Some(2 * 3_600_000));
         assert_eq!(measure(&s, "notify.per_day").p50, Some(3));
+    }
+
+    #[test]
+    fn decisions_and_notification_times_are_told_per_channel() {
+        let mut evs = vec![];
+        for (id, chat, ms) in [("d1", "telegram", 40_000u64), ("d2", "slack", 90_000), ("d3", "telegram", 20_000), ("d4", "inbox", 5_000)] {
+            let mut n = ev(Kind::NotificationSent, 0);
+            n.entity = Some(tag(id));
+            n.element = Some(tag(&format!("{chat}.approval")));
+            evs.push(n);
+            let mut d = decided(id, 1, How::Approve, ms, "x");
+            d.element = Some(tag(chat));
+            evs.push(d);
+        }
+        // An older decision names no channel: it was the Inbox.
+        evs.push(decided("d5", 1, How::Reject, 1, "x"));
+        let s = summarise(&evs, at(3));
+        let by = tally_of(&s, "decide.by_channel");
+        assert_eq!((by.n, by.of), (5, Some(5)));
+        assert_eq!(by.parts, [("inbox".to_string(), 2), ("telegram".to_string(), 2), ("slack".to_string(), 1)]);
+        assert_eq!(measure(&s, "notify.to_action_telegram").n, 2);
+        assert_eq!(measure(&s, "notify.to_action_slack").n, 1);
+        assert_eq!(measure(&s, "notify.to_action_slack").p50, Some(3_600_000));
     }
 
     #[test]

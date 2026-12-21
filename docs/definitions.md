@@ -588,6 +588,7 @@ list-reply:
   instructions: Find the thread by its subject, then reply in it as plain text, to dev@example.org.
   destination: [channel_id]            # only when it goes to no address (a Slack channel, an issue): see Destinations
   undo_secs: 60                        # default 60, at most 3600; 0 sends at once
+  never_remote: true                   # optional: never offered in Telegram or Slack; decided in the Inbox only (#43)
   contract:                            # optional, on any kind: limits Hangar checks on every draft
     to: [dev@example.org]              # recipients: an address, or *@domain
     links: [github.com, "*.example.org"]   # hosts links may point to; [] = no links
@@ -1173,6 +1174,21 @@ Everything Hangar tells you is one **alert**, of a fixed kind: `approval`, `run_
   - Switching a channel back to "at once" sends what was waiting as one summary.
   - This Mac's summary is one notification.
 - **Sending:** Hangar's own `curl`, resolving the host each time and refusing a private address, with no proxy and no redirects; only the HTTP status is kept. Each send is tried 3 times. At most 5 alerts of one kind go to a channel in an hour; the next one after that says how many were held back. A channel that keeps failing is told about once on this Mac, never to itself. Alerts waiting when Hangar stopped are sent when it starts again. **Test** sends a fixed message.
+
+### Approve where you are (#43)
+
+Telegram and Slack can carry the decision on a waiting draft, so a draft that is already right can be approved without opening the app. It is opt in per channel (Alerts → the channel's **Approve from chat…**) and never replaces the Inbox.
+
+- **What the chat shows:** the same as the Inbox: the automation and the action, where it goes (the people the run named, the target, the subject), the full text, and why it was proposed, with **Approve**, **Reject** and **Open in Hangar** (a link to the Inbox on this Mac; Telegram does not take a local address in a button, so there it is in the text). A text too long to read in the message is cut, says so, and gets **Reject** and Open only: Hangar will not approve text you were not shown.
+- **Outbound only.** Telegram: Hangar asks for button presses (`getUpdates` long polling) with the bot you already set up; the chat must be your own private chat (a positive number), and the owner is your Telegram user id (from `@userinfobot`). Slack: Socket Mode, an outbound WebSocket opened with an app-level token (`xapp-…`, `connections:write`), a bot token (`xoxb-…`, `chat:write`) that posts, the channel (a direct message with the app is best) and your member id. Hangar still listens on loopback only and needs no public address.
+- **One decision per text.** Each button carries a one-time token bound to the draft, a hash of the exact text and recipients shown, and an expiry of 24 hours. A press goes through the same gate as the Inbox, which refuses it if the draft changed, was decided somewhere else, or the button was used or expired. A decision anywhere (the Inbox, Telegram, Slack) edits the other messages to say what happened and where. An approval waits out the same undo window as in the Inbox (Undo is in the Inbox); nothing is decided by a timeout or a lost connection.
+- **Only you.** Every press is checked against the owner id you gave and the chat the offer was posted in, before the button is touched; anyone else is refused and audited (`remote.refused`). A compromised chat account can approve only what Hangar offered there, and only for actions you allowed remotely.
+- **Never offered in a chat** (Inbox only, with the reason on the draft's page): a draft of a held automation or a flagged case (possible prompt injection), a draft over its action's contract, an action marked `never_remote: true`, an action whose send or draft tool its connector lists under `destructive`, and a reply Hangar has not (or could not) check where it goes. The same checks run again at the press.
+- **Recorded.** The audit log names the channel of every decision (`channel`: `inbox`, `telegram` or `slack` on `draft.sending`, `draft.approved` and `draft.rejected`), and the friction log keeps where each decision was made and the time from the notification to the decision per channel.
+- **Secrets** (the bot and app tokens, your ids) live in `state/alerts.json` (0600) with the channel's own secret, never in a definition, the audit log or a log line, and are shown masked.
+- A **test offer** (Send a test offer) posts a message whose Approve button only checks that your press reaches Hangar; nothing is decided.
+- Turning it on routes `approval` ("A draft waits") to the channel: the offer replaces the plain alert there, even for a channel on a daily summary. A channel that cannot post the offer gets the plain alert.
+- **macOS notification buttons are not built.** They need a signed native helper app, which is the native macOS wrapper on the roadmap; until then a macOS notification opens the Inbox.
 
 ## hangar.yaml
 

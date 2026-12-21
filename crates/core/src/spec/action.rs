@@ -23,6 +23,7 @@
 //!   draft: mcp__gmail__create_draft     # optional: "Create draft" instead of sending
 //!   undo_secs: 60
 //!   destination: [channel_id]   # no address: the target is this field's exact value
+//!   never_remote: true          # optional: never offered in Telegram or Slack (#43)
 //!   contract:                   # optional, on any kind: see `crate::contract`
 //!     to: [dev@example.org]
 //!     links: [github.com]
@@ -50,6 +51,10 @@ pub struct ActionSpec {
     /// ([`crate::contract`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract: Option<crate::contract::ContractSpec>,
+    /// Never offered in Telegram or Slack (#43): every draft for this action
+    /// is decided in the Inbox, whatever the owner enabled there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub never_remote: bool,
     /// What Hangar may suggest for it (#14 slice 13).
     #[serde(default, skip_serializing_if = "crate::analyse::AnalyseSpec::is_empty")]
     pub analyse: crate::analyse::AnalyseSpec,

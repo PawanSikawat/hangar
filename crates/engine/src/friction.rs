@@ -135,23 +135,25 @@ impl Engine {
     }
 
     /// The owner decided a draft: `current` as it was proposed, `edited` as approved (the same text is an approval as is).
-    pub(crate) fn friction_decided(&self, current: &Draft, edited: &Draft) {
+    pub(crate) fn friction_decided(&self, current: &Draft, edited: &Draft, via: hangar_core::remote::Via) {
         let changed = current.body != edited.body || current.subject != edited.subject || current.target != edited.target;
         let (how, bucket) = if changed {
             (friction::How::Edit, Some(friction::edit_bucket(&current.body, &edited.body)))
         } else {
             (friction::How::Approve, None)
         };
-        self.friction_decision(current, how, bucket);
+        self.friction_decision(current, how, bucket, via);
     }
 
     /// The owner rejected a draft.
-    pub(crate) fn friction_rejected(&self, d: &Draft) {
-        self.friction_decision(d, friction::How::Reject, None);
+    pub(crate) fn friction_rejected(&self, d: &Draft, via: hangar_core::remote::Via) {
+        self.friction_decision(d, friction::How::Reject, None, via);
     }
 
-    fn friction_decision(&self, d: &Draft, how: friction::How, bucket: Option<friction::Bucket>) {
+    /// `via`: where it was decided (`inbox`, `telegram`, `slack`), kept as the event's element (#43).
+    fn friction_decision(&self, d: &Draft, how: friction::How, bucket: Option<friction::Bucket>, via: hangar_core::remote::Via) {
         self.friction(Kind::DraftDecided, |e| {
+            e.element = tag(via.as_str());
             e.entity = tag(&d.id);
             e.automation = tag(&d.automation_id);
             e.action = tag(&d.action);

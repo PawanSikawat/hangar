@@ -1,0 +1,906 @@
+//! Deciding a draft from Telegram or Slack (#43).
+//!
+//! A draft that is waiting for the owner can be offered in a chat with two
+//! buttons, Approve and Reject, if the owner turned that on for the channel.
+//! Every guarantee of the Inbox holds, and is checked here rather than
+//! trusted:
+//!
+//! - **One decision per text.** Each button carries a one-time token bound to
+//!   the draft, a hash of the exact text and recipients shown, and an expiry
+//!   (24 hours). The press goes through the same gate as the Inbox
+//!   ([`Engine::decide_draft_via`], [`Engine::reject_draft_via`]), which
+//!   compares the hash again where the draft is claimed and refuses a draft that
+//!   changed, was decided elsewhere, or a token that is used or expired.
+//! - **Only the owner.** Every press is checked against the owner's account id
+//!   (and the chat the offer was posted in) before the token is touched, so a
+//!   stranger can neither decide nor burn a button. Refusals are audited.
+//! - **Never offered** for a held automation, a flagged case, a draft over its
+//!   contract, an action marked `never_remote` or one that sends with a
+//!   `destructive` tool, or text too long to read in the chat (those can only
+//!   be rejected or opened). The same check runs again at the press.
+//! - **A decision anywhere closes the others**: every open message of the
+//!   draft is edited to say what happened and where.
+//! - **Nothing is decided by a timeout or a lost connection.** A connection that
+//!   fails is retried with backoff; the Inbox keeps working.
+//!
+//! Connections are outbound only (`chat.rs`): Telegram `getUpdates` long
+//! polling and Slack Socket Mode.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use futures::{SinkExt, StreamExt};
+use hangar_core::alerts::{Channel, ChannelKind, Interactive, Kind as AlertKind, Secret};
+use hangar_core::enums::DraftStatus;
+use hangar_core::model::Draft;
+use hangar_core::remote::{self, Refusal, Verb, Via};
+use hangar_core::spec::action::ActionKind;
+use hangar_store::{Offer, TokenUse};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_util::sync::CancellationToken;
+
+use crate::chat::ChatCall;
+use crate::deliver::Deliver;
+use crate::drafts::DraftEdit;
+use crate::{Engine, EngineError, Result};
+
+/// A Socket Mode connection that stays silent this long is dropped and
+/// opened again (Slack pings far more often).
+const SILENCE: Duration = Duration::from_secs(120);
+
+/// Offers older than this are forgotten.
+const KEEP_OFFERS_DAYS: i64 = 30;
+
+/// Where a decision was made, and what it must still match.
+#[derive(Debug, Clone)]
+pub struct Origin {
+    pub via: Via,
+    /// The hash of the text the owner saw ([`remote::text_hash`]): the gate
+    /// refuses the decision if the draft no longer has it.
+    pub expect: Option<String>,
+}
+
+impl Origin {
+    /// A decision in the Inbox: nothing was shown in a message to match.
+    pub fn inbox() -> Origin {
+        Origin { via: Via::Inbox, expect: None }
+    }
+}
+
+/// A button pressed in a chat, as the connection saw it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Press {
+    pub channel: ChannelKind,
+    /// The account that pressed it (Telegram user id, Slack member id).
+    pub from: String,
+    /// The chat or channel the message is in.
+    pub chat: String,
+    /// The button's payload.
+    pub data: String,
+}
+
+/// What a press came to, in words for the chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub ok: bool,
+    pub text: String,
+}
+
+fn refused(text: &str) -> Outcome {
+    Outcome { ok: false, text: text.to_string() }
+}
+
+/// A channel's connection, as the Alerts page shows it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ListenerStatus {
+    /// `connecting`, `listening` or `paused` (it failed; it will retry).
+    pub state: &'static str,
+    pub since: DateTime<Utc>,
+    /// Why it is paused (never a token).
+    pub error: Option<String>,
+    pub retry_secs: Option<u64>,
+    /// The last press from the owner.
+    pub last_press: Option<DateTime<Utc>>,
+}
+
+/// A channel's interactivity as the page shows it: masked, with its connection.
+#[derive(Debug, Clone, Serialize)]
+pub struct InteractiveView {
+    pub masked: String,
+    pub status: Option<ListenerStatus>,
+}
+
+/// What the Inbox shows about a draft and the chats.
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteDraftView {
+    /// Why no chat is offered this draft, when a chat is set up and would be.
+    pub inbox_only: Option<String>,
+    /// Where it was decided, when that was a chat.
+    pub decided_via: Option<Via>,
+    /// The chats it is offered in right now.
+    pub offered_on: Vec<ChannelKind>,
+}
+
+/// The connections' bookkeeping.
+#[derive(Debug, Default)]
+pub(crate) struct ChatState {
+    pub status: Mutex<HashMap<ChannelKind, ListenerStatus>>,
+    /// Running listeners: a fingerprint of what they were started with.
+    pub running: Mutex<HashMap<ChannelKind, (String, CancellationToken)>>,
+    pub started: std::sync::atomic::AtomicBool,
+    pub wake: tokio::sync::Notify,
+}
+
+/// A short, plain id for an audit row: whatever the chat said, cut and cleaned.
+fn plain(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(32).collect()
+}
+
+fn cut(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { s.to_string() } else { s.chars().take(max - 1).collect::<String>() + "…" }
+}
+
+/// A chat service's answer: JSON with `ok: true` on success.
+fn api_ok(reply: &crate::chat::ChatReply) -> std::result::Result<Value, String> {
+    let v: Value = serde_json::from_str(&reply.body).map_err(|_| format!("HTTP {} and no JSON answer", reply.status))?;
+    if reply.status == 200 && v["ok"] == Value::Bool(true) {
+        return Ok(v);
+    }
+    // Telegram says why in `description`, Slack in `error`: plain words, never the token.
+    let why = v["description"].as_str().or(v["error"].as_str()).map(|w| cut(w, 120)).unwrap_or_default();
+    Err(format!("HTTP {}{}", reply.status, if why.is_empty() { String::new() } else { format!(": {why}") }))
+}
+
+impl Engine {
+    // ---- what may be offered --------------------------------------------------------
+
+    /// Why `d` is never offered in a chat, or `None` when it may be. Failing
+    /// to read the hold fails closed.
+    pub async fn remote_refusal(&self, d: &Draft) -> Option<Refusal> {
+        let reg = self.registry();
+        let action = reg.actions.get(&d.action);
+        let connector = action.and_then(|a| match &a.kind {
+            ActionKind::Agent { connector, .. } => reg.connectors.get(connector),
+            _ => None,
+        });
+        if let Some(r) = remote::action_refusal(action, connector) {
+            return Some(r);
+        }
+        let Ok(run) = self.inner.store.get_run(&d.run_id).await else { return Some(Refusal::Held) };
+        if run.is_eval() || self.held(&run).await {
+            return Some(Refusal::Held);
+        }
+        if !crate::drafts::contract_violations(&reg, d).is_empty() {
+            return Some(Refusal::Contract);
+        }
+        if d.delivery.as_ref().is_some_and(|x| x.checking() || x.unchecked.is_some()) {
+            return Some(Refusal::Unchecked);
+        }
+        None
+    }
+
+    /// The channels set up to carry decisions.
+    fn interactive_channels(&self) -> Vec<(ChannelKind, Channel)> {
+        let Ok(s) = self.alert_settings() else { return vec![] };
+        s.channels.into_iter().filter(|(_, c)| c.interactive.is_some()).collect()
+    }
+
+    /// What the Inbox shows about `d`.
+    pub async fn remote_view(&self, d: &Draft) -> RemoteDraftView {
+        let store = &self.inner.store;
+        let offers = store.offers_for(&d.id).await.unwrap_or_default();
+        let offered_on = offers.iter().filter(|o| o.state == "open").map(|o| o.channel).collect();
+        let decided_via = store.decided_via(&d.id).await.ok().flatten();
+        let inbox_only = if d.status == DraftStatus::Pending && !self.interactive_channels().is_empty() {
+            self.remote_refusal(d).await.map(|r| r.reason().to_string())
+        } else {
+            None
+        };
+        RemoteDraftView { inbox_only, decided_via, offered_on }
+    }
+
+    // ---- the chat APIs --------------------------------------------------------------
+
+    async fn chat_post(&self, url: String, bearer: Option<String>, body: Value, max_time: u64) -> std::result::Result<Value, String> {
+        let reply = self.inner.chat.http.post(ChatCall { url, bearer, body: body.to_string(), max_time }).await?;
+        api_ok(&reply)
+    }
+
+    fn telegram_url(&self, token: &str, method: &str) -> String {
+        format!("{}/bot{token}/{method}", self.inner.chat.telegram)
+    }
+
+    /// Post `text` with its buttons; the message's reference (Telegram's
+    /// `message_id`, Slack's `ts`).
+    async fn chat_send(
+        &self,
+        ch: &Channel,
+        m: &remote::Message,
+        approve: Option<&str>,
+        reject: &str,
+        link: &str,
+    ) -> std::result::Result<String, String> {
+        match (&ch.secret, &ch.interactive) {
+            (Secret::Telegram { token, chat }, Some(Interactive::Telegram { .. })) => {
+                let mut row = vec![];
+                if let Some(a) = approve {
+                    row.push(json!({ "text": "Approve", "callback_data": a }));
+                }
+                row.push(json!({ "text": "Reject", "callback_data": reject }));
+                let body = json!({ "chat_id": chat, "text": m.text, "reply_markup": { "inline_keyboard": [row] } });
+                let v = self.chat_post(self.telegram_url(token, "sendMessage"), None, body, 15).await?;
+                v["result"]["message_id"].as_i64().map(|n| n.to_string()).ok_or_else(|| "Telegram did not name the message".to_string())
+            }
+            (_, Some(Interactive::Slack { bot_token, channel, .. })) => {
+                let mut buttons = vec![];
+                if let Some(a) = approve {
+                    buttons.push(json!({ "type": "button", "action_id": "hangar_approve", "style": "primary", "value": a, "text": { "type": "plain_text", "text": "Approve" } }));
+                }
+                buttons.push(json!({ "type": "button", "action_id": "hangar_reject", "value": reject, "text": { "type": "plain_text", "text": "Reject" } }));
+                buttons.push(json!({ "type": "button", "action_id": "hangar_open", "url": link, "text": { "type": "plain_text", "text": "Open in Hangar" } }));
+                let body = json!({
+                    "channel": channel,
+                    "text": remote::slack_text(m),
+                    "blocks": [
+                        { "type": "section", "text": { "type": "plain_text", "text": m.text, "emoji": false } },
+                        { "type": "actions", "elements": buttons },
+                    ],
+                });
+                let v =
+                    self.chat_post(format!("{}/api/chat.postMessage", self.inner.chat.slack), Some(bot_token.clone()), body, 15).await?;
+                v["ts"].as_str().map(str::to_string).ok_or_else(|| "Slack did not name the message".to_string())
+            }
+            _ => Err("this channel cannot carry decisions".into()),
+        }
+    }
+
+    /// Replace a message's text and take its buttons away.
+    async fn chat_edit(&self, ch: &Channel, offer: &Offer, text: &str) -> std::result::Result<(), String> {
+        if offer.message_ref.is_empty() {
+            return Ok(());
+        }
+        match (&ch.secret, &ch.interactive) {
+            (Secret::Telegram { token, .. }, Some(Interactive::Telegram { .. })) => {
+                let body = json!({ "chat_id": offer.chat, "message_id": offer.message_ref.parse::<i64>().unwrap_or(0), "text": text });
+                self.chat_post(self.telegram_url(token, "editMessageText"), None, body, 15).await.map(|_| ())
+            }
+            (_, Some(Interactive::Slack { bot_token, .. })) => {
+                let body = json!({ "channel": offer.chat, "ts": offer.message_ref, "text": remote::slack_text(&remote::Message { text: text.to_string(), truncated: false }), "blocks": [] });
+                self.chat_post(format!("{}/api/chat.update", self.inner.chat.slack), Some(bot_token.clone()), body, 15).await.map(|_| ())
+            }
+            _ => Err("this channel cannot carry decisions".into()),
+        }
+    }
+
+    // ---- offering --------------------------------------------------------------------
+
+    /// Offer a waiting draft in `channel`. `Ok(true)`: it is offered there now
+    /// (or already was); `Ok(false)`: it must not be, or cannot be, and the
+    /// caller falls back to a plain alert.
+    pub(crate) async fn offer_remote(&self, draft_id: &str, channel: ChannelKind) -> Result<bool> {
+        let Some(ch) = self.alert_settings()?.channels.get(&channel).cloned().filter(|c| c.interactive.is_some()) else {
+            return Ok(false);
+        };
+        let store = &self.inner.store;
+        let d = store.get_draft(draft_id).await?;
+        if d.status != DraftStatus::Pending {
+            return Ok(false);
+        }
+        if store.offers_for(draft_id).await?.iter().any(|o| o.channel == channel && o.state == "open") {
+            return Ok(true);
+        }
+        if let Some(why) = self.remote_refusal(&d).await {
+            // A draft still being checked is offered once it has been: not worth a row.
+            if why != Refusal::Unchecked {
+                self.audit("hangar", "remote.not_offered", format!("draft:{draft_id}"), json!({ "channel": channel, "why": why.reason() }))
+                    .await;
+            }
+            return Ok(false);
+        }
+        let reg = self.registry();
+        let name = reg.actions.get(&d.action).map_or(d.action.as_str(), |a| a.name.as_str()).to_string();
+        let base = self.alert_base();
+        let limit = if channel == ChannelKind::Slack { remote::SLACK_LIMIT } else { remote::TELEGRAM_LIMIT };
+        let m = remote::message(&d, &name, &base, limit);
+        let link = format!("{}/#/inbox/{}", base.trim_end_matches('/'), d.id);
+        let chat = self.chat_target(&ch);
+        let result = self.post_offer(&ch, channel, &d.id, remote::text_hash(&d), chat, &m, m.truncated, &link).await;
+        match result {
+            Ok(_) => {
+                self.friction_notification(channel.as_str(), AlertKind::Approval.as_str(), Some(&format!("inbox/{}", d.id)), false);
+                self.audit(
+                    "hangar",
+                    "remote.offered",
+                    format!("draft:{draft_id}"),
+                    json!({ "channel": channel, "truncated": m.truncated }),
+                )
+                .await;
+                Ok(true)
+            }
+            Err(e) => {
+                tracing::warn!("could not offer a draft in {channel}: {e}");
+                Ok(false)
+            }
+        }
+    }
+
+    /// A draft's delivery has been checked (a reply Hangar reads before it can be
+    /// decided): offer it now in every chat set up to carry approvals, unless it
+    /// already is. Before that it was not offered, so the plain alert went.
+    pub(crate) async fn offer_checked(&self, draft_id: &str) {
+        for (channel, ch) in self.interactive_channels() {
+            if ch.kinds.contains(&AlertKind::Approval) {
+                let _ = self.offer_remote(draft_id, channel).await;
+            }
+        }
+    }
+
+    /// The chat or channel an offer goes to.
+    fn chat_target(&self, ch: &Channel) -> String {
+        match (&ch.secret, &ch.interactive) {
+            (Secret::Telegram { chat, .. }, _) => chat.clone(),
+            (_, Some(Interactive::Slack { channel, .. })) => channel.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// Record an offer and its two tokens, post it, and keep the message's
+    /// reference. A post that fails leaves no offer behind.
+    #[allow(clippy::too_many_arguments)]
+    async fn post_offer(
+        &self,
+        ch: &Channel,
+        channel: ChannelKind,
+        draft_id: &str,
+        hash: String,
+        chat: String,
+        m: &remote::Message,
+        no_approve: bool,
+        link: &str,
+    ) -> std::result::Result<String, String> {
+        let now = Utc::now();
+        let (approve, reject) = (remote::new_token(), remote::new_token());
+        let offer = Offer {
+            id: hangar_core::model::new_id(),
+            draft_id: draft_id.to_string(),
+            channel,
+            text_hash: hash,
+            chat,
+            message_ref: String::new(),
+            created_at: now,
+            expires_at: now + chrono::Duration::hours(remote::TOKEN_HOURS),
+            state: "open".into(),
+            decided_via: None,
+        };
+        let tokens = vec![(remote::token_key(&approve), Verb::Approve), (remote::token_key(&reject), Verb::Reject)];
+        self.inner.store.add_offer(offer.clone(), tokens).await.map_err(|e| e.to_string())?;
+        let a = remote::callback_data(Verb::Approve, &approve);
+        let r = remote::callback_data(Verb::Reject, &reject);
+        match self.chat_send(ch, m, (!no_approve).then_some(a.as_str()), &r, link).await {
+            Ok(reference) => {
+                let _ = self.inner.store.set_offer_message(&offer.id, &reference).await;
+                Ok(reference)
+            }
+            Err(e) => {
+                let _ = self.inner.store.drop_offer(&offer.id).await;
+                Err(e)
+            }
+        }
+    }
+
+    // ---- a press ---------------------------------------------------------------------
+
+    async fn refuse_press(&self, p: &Press, why: &str, text: &str) -> Outcome {
+        self.audit(
+            "hangar",
+            "remote.refused",
+            format!("alerts:{}", p.channel),
+            json!({ "channel": p.channel, "why": why, "from": plain(&p.from) }),
+        )
+        .await;
+        refused(text)
+    }
+
+    /// A button was pressed in a chat. Checked in this order, each step before
+    /// the next can have any effect: the channel is set up; the presser is the
+    /// owner and the chat is the one offered in; the token is Hangar's, unused
+    /// and in time; the draft is still waiting, unchanged and still allowed
+    /// in a chat; then the same gate as the Inbox.
+    pub async fn remote_press(&self, p: Press) -> Outcome {
+        let Some(via) = Via::of(p.channel) else { return refused("This channel cannot decide drafts.") };
+        let Some(ch) = self.alert_settings().ok().and_then(|s| s.channels.get(&p.channel).cloned()) else {
+            return self.refuse_press(&p, "off", "Deciding from here is turned off.").await;
+        };
+        let Some(cfg) = ch.interactive.clone() else {
+            return self.refuse_press(&p, "off", "Deciding from here is turned off.").await;
+        };
+        // Who: the owner's own account, before any token is looked at.
+        if p.from != cfg.owner() {
+            return self.refuse_press(&p, "not_owner", "Only the owner can decide here.").await;
+        }
+        if p.chat != self.chat_target(&ch) {
+            return self.refuse_press(&p, "wrong_chat", "This is not the chat Hangar offered it in.").await;
+        }
+        if let Ok(mut s) = self.inner.chat_state.status.lock()
+            && let Some(st) = s.get_mut(&p.channel)
+        {
+            st.last_press = Some(Utc::now());
+        }
+        let Some((_, token)) = remote::parse_callback(&p.data) else {
+            return self.refuse_press(&p, "bad_button", "Hangar does not know this button.").await;
+        };
+        let used = match self.inner.store.use_token(&remote::token_key(token), Utc::now()).await {
+            Ok(u) => u,
+            Err(e) => {
+                tracing::warn!("a button could not be checked: {e}");
+                return refused("Hangar could not check this button; use the Inbox.");
+            }
+        };
+        let (offer, verb) = match used {
+            TokenUse::Consumed(o, v) => (o, v),
+            TokenUse::Used => {
+                return self.refuse_press(&p, "used", "Already decided: this button was used or the draft was decided elsewhere.").await;
+            }
+            TokenUse::Expired => return self.refuse_press(&p, "expired", "This button expired. Open Hangar to decide.").await,
+            TokenUse::Unknown => return self.refuse_press(&p, "unknown", "Hangar does not know this button.").await,
+        };
+        if offer.channel != p.channel || offer.chat != p.chat {
+            return self.refuse_press(&p, "wrong_offer", "This button belongs to another chat.").await;
+        }
+        if offer.draft_id.starts_with("test-") {
+            return self.test_pressed(&ch, &offer).await;
+        }
+        let id = offer.draft_id.clone();
+        let store = &self.inner.store;
+        let Ok(d) = store.get_draft(&id).await else {
+            return self.stop_offer(&ch, &offer, "That draft no longer exists.").await;
+        };
+        if d.status != DraftStatus::Pending {
+            let text = format!("Already decided: it is {} now.", d.status);
+            return self.stop_offer(&ch, &offer, &text).await;
+        }
+        if remote::text_hash(&d) != offer.text_hash {
+            self.audit("me", "remote.refused", format!("draft:{id}"), json!({ "channel": p.channel, "why": "changed" })).await;
+            return self.stop_offer(&ch, &offer, "This draft changed after it was shown. Nothing was decided; open it in Hangar.").await;
+        }
+        if let Some(why) = self.remote_refusal(&d).await {
+            self.audit("me", "remote.refused", format!("draft:{id}"), json!({ "channel": p.channel, "why": why.reason() })).await;
+            let text = format!("Not decided here: {} Open it in Hangar.", why.reason());
+            return self.stop_offer(&ch, &offer, &text).await;
+        }
+        let origin = Origin { via, expect: Some(offer.text_hash.clone()) };
+        let decided = match verb {
+            Verb::Approve => {
+                let draft_only =
+                    matches!(self.registry().actions.get(&d.action).map(|a| &a.kind), Some(ActionKind::Agent { send: None, .. }));
+                let mode = if draft_only { Deliver::Draft } else { Deliver::Send };
+                self.decide_draft_via(&id, DraftEdit::default(), mode, origin).await
+            }
+            Verb::Reject => self.reject_draft_via(&id, None, origin).await,
+        };
+        match decided {
+            Ok(done) => {
+                // `decide`/`reject` closed every open message, this one included.
+                let text = if verb == Verb::Approve { format!("Approved.{}", approved_note(&done)) } else { "Rejected.".to_string() };
+                Outcome { ok: true, text }
+            }
+            Err(EngineError::Conflict(m)) | Err(EngineError::Invalid(m)) => {
+                let text = format!("Not decided: {m}");
+                self.stop_offer(&ch, &offer, &cut(&text, 180)).await
+            }
+            Err(_) => self.stop_offer(&ch, &offer, "Not decided: Hangar could not record it. Use the Inbox.").await,
+        }
+    }
+
+    /// End an offer without a decision: its message says why.
+    async fn stop_offer(&self, ch: &Channel, offer: &Offer, text: &str) -> Outcome {
+        let _ = self.inner.store.finish_offer(&offer.id).await;
+        let _ = self.chat_edit(ch, offer, &format!("Hangar: {text}")).await;
+        refused(text)
+    }
+
+    async fn test_pressed(&self, ch: &Channel, offer: &Offer) -> Outcome {
+        let _ = self.inner.store.finish_offer(&offer.id).await;
+        let text = "Test: your press reached Hangar from the right account. Nothing was decided.";
+        let _ = self.chat_edit(ch, offer, &format!("Hangar: {text}")).await;
+        self.audit("me", "alert.remote.test", format!("alerts:{}", offer.channel), json!({ "pressed": true })).await;
+        self.inner.bus.publish("alert", None);
+        Outcome { ok: true, text: text.to_string() }
+    }
+
+    // ---- a decision elsewhere closes the chat messages ---------------------------------
+
+    /// A draft was decided (in `via`): every open message of it says so.
+    pub(crate) fn close_remote(&self, draft_id: &str, via: Via, text: String) {
+        let e = self.clone();
+        let id = draft_id.to_string();
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move { e.close_remote_now(&id, via, &text).await });
+        }
+    }
+
+    /// [`Self::close_remote`], waiting for the edits. `text` is the whole sentence.
+    pub async fn close_remote_now(&self, draft_id: &str, via: Via, text: &str) {
+        let Ok(open) = self.inner.store.close_offers(draft_id, via).await else { return };
+        if open.is_empty() {
+            return;
+        }
+        let Ok(settings) = self.alert_settings() else { return };
+        for o in open {
+            if let Some(ch) = settings.channels.get(&o.channel) {
+                if let Err(err) = self.chat_edit(ch, &o, &format!("Hangar: {text}")).await {
+                    tracing::warn!("could not update a message in {}: {err}", o.channel);
+                }
+            }
+        }
+    }
+
+    /// A draft was replaced by a newer one: its messages say so and stop.
+    pub(crate) fn close_replaced(&self, draft_id: &str) {
+        let e = self.clone();
+        let id = draft_id.to_string();
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move {
+                let Ok(open) = e.inner.store.close_offers(&id, Via::Inbox).await else { return };
+                let Ok(settings) = e.alert_settings() else { return };
+                for o in open {
+                    if let Some(ch) = settings.channels.get(&o.channel) {
+                        let _ = e.chat_edit(ch, &o, "Hangar: replaced by a newer draft. Open Hangar for it.").await;
+                    }
+                }
+            });
+        }
+    }
+
+    /// Expired buttons say so (nothing is decided by the expiry), and old
+    /// offers are forgotten. Run from the scheduler's tick.
+    pub async fn remote_upkeep(&self) {
+        let now = Utc::now();
+        if let Ok(expired) = self.inner.store.expire_offers(now).await
+            && !expired.is_empty()
+            && let Ok(settings) = self.alert_settings()
+        {
+            for o in expired {
+                if let Some(ch) = settings.channels.get(&o.channel) {
+                    let _ = self.chat_edit(ch, &o, "Hangar: these buttons expired. Open Hangar to decide.").await;
+                }
+            }
+        }
+        let _ = self.inner.store.prune_offers(now - chrono::Duration::days(KEEP_OFFERS_DAYS)).await;
+    }
+
+    pub(crate) fn spawn_remote_upkeep(&self) {
+        if self.interactive_channels().is_empty() {
+            return;
+        }
+        let e = self.clone();
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move { e.remote_upkeep().await });
+        }
+    }
+
+    // ---- setting it up -----------------------------------------------------------------
+
+    /// Turn on deciding from `channel`'s chat for the owner `owner`. For Slack
+    /// the tokens and channel are kept when `None`. A draft waiting is an
+    /// `approval` alert, so that kind is routed to the channel.
+    pub async fn set_alert_interactive(
+        &self,
+        channel: ChannelKind,
+        owner: String,
+        bot_token: Option<String>,
+        app_token: Option<String>,
+        slack_channel: Option<String>,
+    ) -> Result<()> {
+        let _one = self.inner.edits.lock().await;
+        let mut s = self.alert_settings()?;
+        let ch = s.channels.get_mut(&channel).ok_or_else(|| EngineError::Invalid(format!("set up {channel} first")))?;
+        let old = ch.interactive.clone();
+        let cfg = match (&ch.secret, channel) {
+            (Secret::Telegram { chat, .. }, ChannelKind::Telegram) => {
+                // A named channel has members the owner does not control; a number is a chat.
+                if chat.starts_with('@') || chat.starts_with('-') {
+                    return Err(EngineError::Invalid(
+                        "approving from Telegram needs a private chat with the bot: set the channel's chat id to your own chat (a positive number)".into(),
+                    ));
+                }
+                Interactive::Telegram { owner }
+            }
+            (_, ChannelKind::Slack) => {
+                let (ob, oa, oc) = match old {
+                    Some(Interactive::Slack { bot_token, app_token, channel, .. }) => (Some(bot_token), Some(app_token), Some(channel)),
+                    _ => (None, None, None),
+                };
+                Interactive::Slack {
+                    owner,
+                    bot_token: bot_token.or(ob).unwrap_or_default(),
+                    app_token: app_token.or(oa).unwrap_or_default(),
+                    channel: slack_channel.or(oc).unwrap_or_default(),
+                }
+            }
+            _ => return Err(EngineError::Invalid(format!("{channel} cannot carry decisions; Telegram and Slack can"))),
+        };
+        cfg.validate().map_err(EngineError::Invalid)?;
+        let owner_id = cfg.owner().to_string();
+        ch.interactive = Some(cfg);
+        if !ch.kinds.contains(&AlertKind::Approval) {
+            ch.kinds.push(AlertKind::Approval);
+            ch.kinds.sort_by_key(|k| k.as_str());
+        }
+        self.save_alert_settings(&s)?;
+        self.audit("me", "alert.channel.interactive", format!("alerts:{channel}"), json!({ "enabled": true, "owner": owner_id })).await;
+        self.inner.chat_state.wake.notify_one();
+        self.inner.bus.publish("alert", None);
+        Ok(())
+    }
+
+    /// Turn it off again: open messages say so and their buttons are dead.
+    pub async fn remove_alert_interactive(&self, channel: ChannelKind) -> Result<()> {
+        let _one = self.inner.edits.lock().await;
+        let mut s = self.alert_settings()?;
+        let ch = s.channels.get_mut(&channel).ok_or_else(|| EngineError::NotFound(format!("{channel} is not set up")))?;
+        let was = ch.clone();
+        if ch.interactive.take().is_none() {
+            return Err(EngineError::NotFound(format!("approving from {channel} is not on")));
+        }
+        self.save_alert_settings(&s)?;
+        // Edited with the credentials just taken out of the settings.
+        for o in self.inner.store.close_channel_offers(channel).await.unwrap_or_default() {
+            let _ = self.chat_edit(&was, &o, "Hangar: approving from here was turned off. Open Hangar to decide.").await;
+        }
+        self.audit("me", "alert.channel.interactive", format!("alerts:{channel}"), json!({ "enabled": false })).await;
+        self.inner.chat_state.wake.notify_one();
+        self.inner.bus.publish("alert", None);
+        Ok(())
+    }
+
+    /// Post a test offer: pressing Approve checks the chat reaches Hangar from
+    /// the owner's account. Nothing is decided.
+    pub async fn test_alert_interactive(&self, channel: ChannelKind) -> Result<()> {
+        let ch = self
+            .alert_settings()?
+            .channels
+            .get(&channel)
+            .cloned()
+            .filter(|c| c.interactive.is_some())
+            .ok_or_else(|| EngineError::NotFound(format!("approving from {channel} is not on")))?;
+        let id = format!("test-{}", hangar_core::model::new_id());
+        let m = remote::Message {
+            text: "Hangar: a test offer. Press Approve to check that this chat reaches Hangar from your account. Nothing is decided."
+                .into(),
+            truncated: false,
+        };
+        let link = format!("{}/#/alerts", self.alert_base().trim_end_matches('/'));
+        let sent = self.post_offer(&ch, channel, &id, String::new(), self.chat_target(&ch), &m, false, &link).await;
+        self.audit("me", "alert.remote.test", format!("alerts:{channel}"), json!({ "sent": sent.is_ok() })).await;
+        sent.map(|_| ()).map_err(|e| EngineError::Conflict(format!("the test offer was not posted: {e}")))
+    }
+
+    /// The connection's status, for the page.
+    pub fn chat_status(&self, channel: ChannelKind) -> Option<ListenerStatus> {
+        self.inner.chat_state.status.lock().ok().and_then(|s| s.get(&channel).cloned())
+    }
+
+    pub(crate) fn interactive_view(&self, channel: ChannelKind, c: Option<&Channel>) -> Option<InteractiveView> {
+        let i = c?.interactive.as_ref()?;
+        Some(InteractiveView { masked: i.masked(), status: self.chat_status(channel) })
+    }
+
+    // ---- the connections --------------------------------------------------------------
+
+    fn set_status(&self, channel: ChannelKind, state: &'static str, error: Option<String>, retry: Option<Duration>) {
+        if let Ok(mut s) = self.inner.chat_state.status.lock() {
+            let keep = s.get(&channel).and_then(|o| o.last_press);
+            let since = match s.get(&channel) {
+                Some(o) if o.state == state => o.since,
+                _ => Utc::now(),
+            };
+            s.insert(channel, ListenerStatus { state, since, error, retry_secs: retry.map(|d| d.as_secs()), last_press: keep });
+            drop(s);
+            self.inner.bus.publish("alert", None);
+        }
+    }
+
+    /// Start the connections of every channel set up to decide, and keep them
+    /// in step with the settings, until Hangar stops. Called once by `serve`.
+    pub fn spawn_chat(&self) {
+        if self.inner.chat_state.started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let e = self.clone();
+        tokio::spawn(async move {
+            while !e.inner.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                e.chat_reconcile();
+                tokio::select! {
+                    _ = e.inner.chat_state.wake.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+            }
+            e.chat_reconcile_stop();
+        });
+    }
+
+    fn chat_reconcile_stop(&self) {
+        if let Ok(mut r) = self.inner.chat_state.running.lock() {
+            for (_, (_, c)) in r.drain() {
+                c.cancel();
+            }
+        }
+    }
+
+    /// Start, replace or stop a connection per channel to match the settings.
+    pub(crate) fn chat_reconcile(&self) {
+        let want: HashMap<ChannelKind, Channel> = self.interactive_channels().into_iter().collect();
+        let Ok(mut running) = self.inner.chat_state.running.lock() else { return };
+        for (k, (_, cancel)) in running.iter() {
+            if !want.contains_key(k) {
+                cancel.cancel();
+            }
+        }
+        running.retain(|k, _| want.contains_key(k));
+        if let Ok(mut s) = self.inner.chat_state.status.lock() {
+            s.retain(|k, _| want.contains_key(k));
+        }
+        for (channel, ch) in want {
+            let print = remote::token_key(&serde_json::to_string(&(&ch.secret, &ch.interactive)).unwrap_or_default());
+            if running.get(&channel).is_some_and(|(p, c)| *p == print && !c.is_cancelled()) {
+                continue;
+            }
+            if let Some((_, old)) = running.remove(&channel) {
+                old.cancel();
+            }
+            let cancel = CancellationToken::new();
+            running.insert(channel, (print, cancel.clone()));
+            let e = self.clone();
+            tokio::spawn(async move { e.listen(channel, ch, cancel).await });
+        }
+    }
+
+    /// One channel's connection, for as long as it is wanted: sessions one
+    /// after another, a failed one waiting with backoff.
+    async fn listen(&self, channel: ChannelKind, ch: Channel, cancel: CancellationToken) {
+        let kit = self.inner.chat.clone();
+        let mut wait = kit.backoff_first;
+        let mut offset = 0i64;
+        loop {
+            self.set_status(channel, "connecting", None, None);
+            let session = async {
+                match (&ch.secret, &ch.interactive) {
+                    (Secret::Telegram { token, .. }, Some(Interactive::Telegram { .. })) => {
+                        self.telegram_session(token, &cancel, &mut offset).await
+                    }
+                    (_, Some(Interactive::Slack { app_token, .. })) => self.slack_session(app_token, &cancel).await,
+                    _ => Err("not set up to decide".to_string()),
+                }
+            };
+            let result = tokio::select! {
+                _ = cancel.cancelled() => break,
+                r = session => r,
+            };
+            if cancel.is_cancelled() {
+                break;
+            }
+            let listened = self.chat_status(channel).is_some_and(|s| s.state == "listening");
+            if listened {
+                wait = kit.backoff_first;
+            }
+            let why = result.err().unwrap_or_else(|| "the connection ended".to_string());
+            self.set_status(channel, "paused", Some(why), Some(wait));
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(wait) => {}
+            }
+            wait = (wait * 2).min(kit.backoff_max);
+        }
+        if let Ok(mut s) = self.inner.chat_state.status.lock()
+            && !self.interactive_channels().iter().any(|(k, _)| *k == channel)
+        {
+            s.remove(&channel);
+        }
+    }
+
+    /// Telegram: ask for button presses (long polling) until it fails.
+    async fn telegram_session(&self, token: &str, cancel: &CancellationToken, offset: &mut i64) -> std::result::Result<(), String> {
+        let kit = &self.inner.chat;
+        loop {
+            let body = json!({ "offset": *offset, "timeout": kit.poll_secs, "allowed_updates": ["callback_query"] });
+            let v = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                v = self.chat_post(self.telegram_url(token, "getUpdates"), None, body, kit.poll_secs + 10) => v?,
+            };
+            self.set_status(ChannelKind::Telegram, "listening", None, None);
+            for u in v["result"].as_array().into_iter().flatten() {
+                if let Some(n) = u["update_id"].as_i64() {
+                    *offset = (*offset).max(n + 1);
+                }
+                let cq = &u["callback_query"];
+                let (Some(id), Some(data)) = (cq["id"].as_str(), cq["data"].as_str()) else { continue };
+                let press = Press {
+                    channel: ChannelKind::Telegram,
+                    from: cq["from"]["id"].as_i64().map(|n| n.to_string()).unwrap_or_default(),
+                    chat: cq["message"]["chat"]["id"].as_i64().map(|n| n.to_string()).unwrap_or_default(),
+                    data: data.to_string(),
+                };
+                let outcome = self.remote_press(press).await;
+                let answer = json!({ "callback_query_id": id, "text": cut(&outcome.text, 190) });
+                let _ = self.chat_post(self.telegram_url(token, "answerCallbackQuery"), None, answer, 10).await;
+            }
+        }
+    }
+
+    /// Slack: open Socket Mode and handle button presses until it drops.
+    async fn slack_session(&self, app_token: &str, cancel: &CancellationToken) -> std::result::Result<(), String> {
+        let kit = &self.inner.chat;
+        let v = self.chat_post(format!("{}/api/apps.connections.open", kit.slack), Some(app_token.to_string()), json!({}), 15).await?;
+        let url = v["url"].as_str().ok_or("Slack gave no socket address")?.to_string();
+        let mut ws = kit.dialer.dial(&url).await?;
+        loop {
+            let next = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                n = tokio::time::timeout(SILENCE, ws.next()) => n.map_err(|_| "the connection went silent".to_string())?,
+            };
+            let msg = match next {
+                Some(Ok(m)) => m,
+                Some(Err(e)) => return Err(format!("the connection failed: {e}")),
+                None => return Err("the connection closed".into()),
+            };
+            let text = match msg {
+                Message::Text(t) => t,
+                Message::Close(_) => return Err("Slack closed the connection".into()),
+                _ => continue,
+            };
+            let Ok(env) = serde_json::from_str::<Value>(text.as_str()) else { continue };
+            match env["type"].as_str() {
+                Some("hello") => self.set_status(ChannelKind::Slack, "listening", None, None),
+                // Slack asks for a new connection, which is not a failure.
+                Some("disconnect") => return Ok(()),
+                _ => {}
+            }
+            // Every envelope is acknowledged first, within Slack's three seconds.
+            if let Some(eid) = env["envelope_id"].as_str() {
+                ws.send(Message::text(json!({ "envelope_id": eid }).to_string()))
+                    .await
+                    .map_err(|e| format!("the connection failed: {e}"))?;
+            }
+            if env["type"] == "interactive" && env["payload"]["type"] == "block_actions" {
+                let pl = &env["payload"];
+                for a in pl["actions"].as_array().into_iter().flatten() {
+                    if a["action_id"].as_str().is_none_or(|id| id == "hangar_open") {
+                        continue;
+                    }
+                    let press = Press {
+                        channel: ChannelKind::Slack,
+                        from: pl["user"]["id"].as_str().unwrap_or_default().to_string(),
+                        chat: pl["channel"]["id"].as_str().unwrap_or_default().to_string(),
+                        data: a["value"].as_str().unwrap_or_default().to_string(),
+                    };
+                    self.remote_press(press).await;
+                }
+            }
+        }
+    }
+}
+
+/// What an approval means for the sender, in a few words: the undo window.
+fn approved_note(d: &Draft) -> String {
+    match (d.status, d.send_at) {
+        (DraftStatus::Sending, Some(at)) => {
+            let secs = (at - Utc::now()).num_seconds().max(0);
+            format!(" It goes out in {secs} s unless you undo it in Hangar.")
+        }
+        _ => String::new(),
+    }
+}
+
+/// The sentence a closed message gets for a decision made in `via`.
+pub(crate) fn decided_sentence(verb: Verb, via: Via, d: &Draft) -> String {
+    let subject = cut(d.subject.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&d.action), 80);
+    match verb {
+        Verb::Approve => format!("{subject}: approved in {}.{}", via.label(), approved_note(d)),
+        Verb::Reject => format!("{subject}: rejected in {}.", via.label()),
+    }
+}

@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
-use hangar_core::alerts::{self as core, Alert, Channel, ChannelKind, Kind, Secret, Severity};
+use hangar_core::alerts::{self as core, Alert, Channel, ChannelKind, Kind, Kind as AlertKind, Secret, Severity};
 use hangar_core::model::new_id;
 use hangar_store::{AlertRow, ChannelStatus, Delivery};
 use serde::Serialize;
@@ -95,8 +95,37 @@ pub(crate) fn quoted(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// One request of `curl`: where, what to say, an optional header, how long
+/// it may take, and whether the answer's body is wanted (chat replies are;
+/// an alert's is not).
+pub(crate) struct CurlJob {
+    pub host: String,
+    pub url: String,
+    pub body: String,
+    pub header: Option<String>,
+    pub max_time: u64,
+    pub keep_body: bool,
+}
+
 impl AlertSender for CurlSender {
     fn send(&self, r: SendRequest) -> Pin<Box<dyn Future<Output = std::result::Result<u16, String>> + Send + '_>> {
+        Box::pin(async move {
+            let job = CurlJob { host: r.host, url: r.url, body: r.body, header: None, max_time: 10, keep_body: false };
+            self.run(job).await.map(|(code, _)| code)
+        })
+    }
+}
+
+/// What a [`CurlJob`] comes to: the status and body, or why nothing answered.
+pub(crate) type CurlAnswer<'a> = Pin<Box<dyn Future<Output = std::result::Result<(u16, String), String>> + Send + 'a>>;
+
+/// Bytes of an answer kept (a long poll's updates fit well inside).
+const ANSWER_CAP: u64 = 1 << 20;
+
+impl CurlSender {
+    /// Run `job`: the HTTP status and the answer's body (empty unless asked
+    /// for), or why nothing answered.
+    pub(crate) fn run(&self, r: CurlJob) -> CurlAnswer<'_> {
         Box::pin(async move {
             let host = r.host.clone();
             let resolve = self.resolve.clone();
@@ -122,17 +151,23 @@ impl AlertSender for CurlSender {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            let text = format!(
+            let answer = dir.join("answer");
+            let mut text = format!(
                 "url = \"{}\"\nheader = \"Content-Type: application/json\"\ndata-binary = \"@{}\"\nresolve = \"{}:443:{pins}\"\n",
                 quoted(&r.url),
                 quoted(&body.display().to_string()),
                 quoted(&r.host)
             );
+            if let Some(h) = &r.header {
+                text.push_str(&format!("header = \"{}\"\n", quoted(h)));
+            }
             let written = crate::authority::write_private(&body, &r.body).and_then(|_| crate::authority::write_private(&config, &text));
             if written.is_err() {
                 let _ = std::fs::remove_dir_all(&dir);
                 return Err("the request could not be written".into());
             }
+            let sink = if r.keep_body { answer.display().to_string() } else { "/dev/null".to_string() };
+            let max_time = r.max_time.to_string();
             let args: Vec<String> = [
                 "-q",
                 "--globoff",
@@ -144,9 +179,9 @@ impl AlertSender for CurlSender {
                 "--connect-timeout",
                 "8",
                 "--max-time",
-                "10",
+                max_time.as_str(),
                 "--output",
-                "/dev/null",
+                sink.as_str(),
                 "--write-out",
                 "%{http_code}",
                 "-K",
@@ -167,18 +202,24 @@ impl AlertSender for CurlSender {
                 env: Default::default(),
                 clear_env: Some(env),
                 stdin: None,
-                timeout: Duration::from_secs(20),
+                timeout: Duration::from_secs(r.max_time + 10),
             };
             let out = process::run_capped(spec, 4096).await;
+            let body = if r.keep_body {
+                use std::io::Read;
+                let mut text = String::new();
+                if let Ok(f) = std::fs::File::open(&answer) {
+                    let _ = f.take(ANSWER_CAP).read_to_string(&mut text);
+                }
+                text
+            } else {
+                String::new()
+            };
             let _ = std::fs::remove_dir_all(&dir);
             let out = out.map_err(|_| "curl could not run".to_string())?;
             // Only the status: curl's stderr can hold the address, and with it a token.
-            String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .parse::<u16>()
-                .ok()
-                .filter(|c| *c != 0)
-                .ok_or_else(|| "nothing answered".to_string())
+            let code = String::from_utf8_lossy(&out.stdout).trim().parse::<u16>().ok().filter(|c| *c != 0);
+            code.map(|c| (c, body)).ok_or_else(|| "nothing answered".to_string())
         })
     }
 }
@@ -197,6 +238,8 @@ pub struct ChannelView {
     pub waiting: usize,
     /// When its last summary went.
     pub digest_at: Option<chrono::DateTime<Utc>>,
+    /// Deciding drafts from this chat (#43): masked, with its connection; none when off.
+    pub interactive: Option<crate::remote::InteractiveView>,
 }
 
 /// The Alerts page.
@@ -230,13 +273,13 @@ impl Engine {
         }
     }
 
-    fn save_alert_settings(&self, s: &core::Settings) -> Result<()> {
+    pub(crate) fn save_alert_settings(&self, s: &core::Settings) -> Result<()> {
         let text = serde_json::to_string_pretty(s).map_err(|e| EngineError::Invalid(e.to_string()))?;
         crate::authority::write_private(&self.alerts_path(), &text).map_err(|e| EngineError::Io(format!("state/{FILE}: {e}")))
     }
 
     /// The link base for alerts: this app, as it listens.
-    fn alert_base(&self) -> String {
+    pub(crate) fn alert_base(&self) -> String {
         format!("http://{}", self.registry().settings.listen)
     }
 
@@ -293,7 +336,17 @@ impl Engine {
                 // Its summary is built from the record: without one, show it now.
                 e.inner.notifier.notify(&title, &body);
             }
+            // A waiting draft is offered in the chats set up to decide (#43), in
+            // place of the plain alert there.
+            let draft = (a.kind == AlertKind::Approval)
+                .then(|| a.link.as_deref().and_then(|l| l.strip_prefix("inbox/")).map(str::to_string))
+                .flatten();
             for (channel, ch) in routed {
+                if let (Some(d), Some(_)) = (&draft, &ch.interactive)
+                    && e.offer_remote(d, channel).await.unwrap_or(false)
+                {
+                    continue;
+                }
                 if ch.when.holds(a.kind) {
                     e.hold_for_summary(&id, &a, channel).await;
                 } else {
@@ -610,6 +663,7 @@ impl Engine {
                 when: c.map(|c| c.when.clone()).unwrap_or_default(),
                 waiting: self.inner.store.digest_waiting(*kind).await.unwrap_or(0),
                 digest_at: self.inner.store.digest_state(kind.as_str()).await.ok().and_then(|d| d.at),
+                interactive: self.interactive_view(*kind, c),
             });
         }
         let mac_at = self.inner.store.digest_state(hangar_store::MAC_CHANNEL).await.ok().and_then(|d| d.at);
@@ -661,7 +715,9 @@ impl Engine {
         kinds.dedup();
         // Its timing (#31) is kept unless given.
         let when = when.unwrap_or_else(|| s.channels.get(&channel).map(|c| c.when.clone()).unwrap_or_default());
-        s.channels.insert(channel, Channel { secret, kinds: kinds.clone(), when });
+        // Deciding from the chat (#43) is kept when the secret or kinds change.
+        let interactive = s.channels.get(&channel).and_then(|c| c.interactive.clone());
+        s.channels.insert(channel, Channel { secret, kinds: kinds.clone(), when, interactive });
         self.save_alert_settings(&s)?;
         self.audit("me", "alert.channel.set", format!("alerts:{channel}"), json!({ "kinds": kinds, "when": s.channels[&channel].when }))
             .await;

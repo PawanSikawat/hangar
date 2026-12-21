@@ -1,0 +1,288 @@
+//! Offers made in a chat (#43): one message per draft per channel, and the
+//! one-time tokens its buttons carry. A token is stored as the SHA-256 of
+//! the secret that is in the button (a copy of the database cannot make a
+//! button), is bound to its offer (draft, the hash of the text shown, an
+//! expiry) and is used at most once: [`Store::use_token`] decides that in one
+//! step, so two presses at once cannot both win.
+
+use chrono::{DateTime, Utc};
+use hangar_core::alerts::ChannelKind;
+use hangar_core::remote::{Verb, Via};
+use rusqlite::{OptionalExtension, Row, params};
+use serde::Serialize;
+
+use crate::{Result, Store};
+
+/// One message offered in a chat.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Offer {
+    pub id: String,
+    pub draft_id: String,
+    pub channel: ChannelKind,
+    /// The hash of the draft's text and recipients as shown.
+    pub text_hash: String,
+    /// The chat or channel it was posted in.
+    pub chat: String,
+    /// Telegram's `message_id`, or Slack's `ts`; empty until it is posted.
+    pub message_ref: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    /// `open`, or `closed` once a decision (or the expiry) closed it.
+    pub state: String,
+    /// Where the draft was decided, once it was.
+    pub decided_via: Option<Via>,
+}
+
+/// What pressing a token found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenUse {
+    /// First use, in time: the offer and what the button decides.
+    Consumed(Offer, Verb),
+    /// Used before (or its offer was closed by a decision elsewhere).
+    Used,
+    /// Past its expiry.
+    Expired,
+    /// Not a token Hangar made.
+    Unknown,
+}
+
+const COLUMNS: &str = "id, draft_id, channel, text_hash, chat, message_ref, created_at, expires_at, state, decided_via";
+
+fn offer(r: &Row<'_>) -> rusqlite::Result<Offer> {
+    let channel: String = r.get("channel")?;
+    Ok(Offer {
+        id: r.get("id")?,
+        draft_id: r.get("draft_id")?,
+        channel: channel.parse().map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e)))?,
+        text_hash: r.get("text_hash")?,
+        chat: r.get("chat")?,
+        message_ref: r.get("message_ref")?,
+        created_at: r.get("created_at")?,
+        expires_at: r.get("expires_at")?,
+        state: r.get("state")?,
+        decided_via: r.get::<_, Option<String>>("decided_via")?.and_then(|s| s.parse().ok()),
+    })
+}
+
+impl Store {
+    /// Record an offer and the two tokens (as their hashes) its buttons carry.
+    pub async fn add_offer(&self, o: Offer, tokens: Vec<(String, Verb)>) -> Result<()> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                &format!("INSERT INTO remote_offers ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"),
+                params![
+                    o.id,
+                    o.draft_id,
+                    o.channel.as_str(),
+                    o.text_hash,
+                    o.chat,
+                    o.message_ref,
+                    o.created_at,
+                    o.expires_at,
+                    o.state,
+                    o.decided_via.map(Via::as_str)
+                ],
+            )?;
+            for (hash, verb) in tokens {
+                tx.execute(
+                    "INSERT INTO remote_tokens (token_hash, offer_id, verb) VALUES (?1, ?2, ?3)",
+                    params![hash, o.id, verb.as_str()],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// The message the chat gave the offer, once it is posted.
+    pub async fn set_offer_message(&self, id: &str, message_ref: &str) -> Result<()> {
+        let (id, m) = (id.to_string(), message_ref.to_string());
+        self.call(move |c| {
+            c.execute("UPDATE remote_offers SET message_ref = ?1 WHERE id = ?2", params![m, id])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Forget an offer that was never posted.
+    pub async fn drop_offer(&self, id: &str) -> Result<()> {
+        let id = id.to_string();
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            tx.execute("DELETE FROM remote_tokens WHERE offer_id = ?1", [&id])?;
+            tx.execute("DELETE FROM remote_offers WHERE id = ?1", [&id])?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Press a token. It is consumed here, before anything is decided, and
+    /// with it the other button of its offer, so one message decides once.
+    pub async fn use_token(&self, token_hash: &str, now: DateTime<Utc>) -> Result<TokenUse> {
+        let hash = token_hash.to_string();
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            let found: Option<(String, String, Option<DateTime<Utc>>)> = tx
+                .query_row("SELECT offer_id, verb, used_at FROM remote_tokens WHERE token_hash = ?1", [&hash], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()?;
+            let Some((offer_id, verb, used)) = found else { return Ok(TokenUse::Unknown) };
+            let o = tx.query_row(&format!("SELECT {COLUMNS} FROM remote_offers WHERE id = ?1"), [&offer_id], offer)?;
+            if used.is_some() || o.state != "open" {
+                return Ok(TokenUse::Used);
+            }
+            if o.expires_at <= now {
+                return Ok(TokenUse::Expired);
+            }
+            let Ok(verb) = verb.parse::<Verb>() else { return Ok(TokenUse::Unknown) };
+            tx.execute("UPDATE remote_tokens SET used_at = ?1 WHERE offer_id = ?2 AND used_at IS NULL", params![now, offer_id])?;
+            tx.commit()?;
+            Ok(TokenUse::Consumed(o, verb))
+        })
+        .await
+    }
+
+    /// Close every open offer of a draft (a decision was made, in `via`), and
+    /// kill their tokens. Returns the offers that were open, to edit their
+    /// messages.
+    pub async fn close_offers(&self, draft_id: &str, via: Via) -> Result<Vec<Offer>> {
+        let id = draft_id.to_string();
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            let open = {
+                let mut q = tx.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE draft_id = ?1 AND state = 'open'"))?;
+                q.query_map([&id], offer)?.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            tx.execute(
+                "UPDATE remote_offers SET state = 'closed', decided_via = ?1 WHERE draft_id = ?2 AND state = 'open'",
+                params![via.as_str(), id],
+            )?;
+            tx.execute(
+                "UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id IN (SELECT id FROM remote_offers WHERE draft_id = ?2)",
+                params![Utc::now(), id],
+            )?;
+            tx.commit()?;
+            Ok(open)
+        })
+        .await
+    }
+
+    /// End one offer without a decision (a refusal said why): its tokens die.
+    pub async fn finish_offer(&self, id: &str) -> Result<()> {
+        let id = id.to_string();
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            tx.execute("UPDATE remote_offers SET state = 'closed' WHERE id = ?1", [&id])?;
+            tx.execute("UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id = ?2", params![Utc::now(), id])?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Close every open offer in a channel (it was turned off); the offers that were open.
+    pub async fn close_channel_offers(&self, channel: ChannelKind) -> Result<Vec<Offer>> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            let open = {
+                let mut q = tx.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE channel = ?1 AND state = 'open'"))?;
+                q.query_map([channel.as_str()], offer)?.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for o in &open {
+                tx.execute("UPDATE remote_offers SET state = 'closed' WHERE id = ?1", [&o.id])?;
+                tx.execute("UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id = ?2", params![Utc::now(), o.id])?;
+            }
+            tx.commit()?;
+            Ok(open)
+        })
+        .await
+    }
+
+    /// Open offers whose buttons have expired: closed here (no decision), and
+    /// returned so their messages can say so.
+    pub async fn expire_offers(&self, now: DateTime<Utc>) -> Result<Vec<Offer>> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            let all = {
+                let mut q = tx.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE state = 'open'"))?;
+                q.query_map([], offer)?.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let due: Vec<Offer> = all.into_iter().filter(|o| o.expires_at <= now).collect();
+            for o in &due {
+                tx.execute("UPDATE remote_offers SET state = 'closed' WHERE id = ?1", [&o.id])?;
+                tx.execute("UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id = ?2", params![now, o.id])?;
+            }
+            tx.commit()?;
+            Ok(due)
+        })
+        .await
+    }
+
+    /// The offers of a draft, newest first.
+    pub async fn offers_for(&self, draft_id: &str) -> Result<Vec<Offer>> {
+        let id = draft_id.to_string();
+        self.call(move |c| {
+            let mut q = c.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE draft_id = ?1 ORDER BY created_at DESC"))?;
+            Ok(q.query_map([&id], offer)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// Where a draft was decided, when a chat offer says it was decided in one.
+    pub async fn decided_via(&self, draft_id: &str) -> Result<Option<Via>> {
+        let id = draft_id.to_string();
+        self.call(move |c| {
+            let v: Option<String> = c
+                .query_row("SELECT decided_via FROM remote_offers WHERE draft_id = ?1 AND decided_via IS NOT NULL LIMIT 1", [&id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            Ok(v.and_then(|s| s.parse().ok()))
+        })
+        .await
+    }
+
+    /// Make every offer `hours` older, as if that long had passed (tests).
+    #[cfg(feature = "test-support")]
+    pub async fn age_offers(&self, hours: i64) -> Result<()> {
+        self.call(move |c| {
+            let rows: Vec<(String, DateTime<Utc>, DateTime<Utc>)> = {
+                let mut q = c.prepare("SELECT id, created_at, expires_at FROM remote_offers")?;
+                q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+            };
+            for (id, created, expires) in rows {
+                let back = chrono::Duration::hours(hours);
+                c.execute(
+                    "UPDATE remote_offers SET created_at = ?1, expires_at = ?2 WHERE id = ?3",
+                    params![created - back, expires - back, id],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Forget closed offers made before `before` (their buttons are long dead).
+    pub async fn prune_offers(&self, before: DateTime<Utc>) -> Result<usize> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            let old: Vec<String> = {
+                let mut q = tx.prepare("SELECT id, created_at FROM remote_offers WHERE state = 'closed'")?;
+                let rows: Vec<(String, DateTime<Utc>)> =
+                    q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+                rows.into_iter().filter(|(_, at)| *at < before).map(|(id, _)| id).collect()
+            };
+            for id in &old {
+                tx.execute("DELETE FROM remote_tokens WHERE offer_id = ?1", [id])?;
+                tx.execute("DELETE FROM remote_offers WHERE id = ?1", [id])?;
+            }
+            tx.commit()?;
+            Ok(old.len())
+        })
+        .await
+    }
+}

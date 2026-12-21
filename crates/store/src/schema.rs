@@ -494,6 +494,30 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX friction_by_time ON friction (at);
     "#,
+    // 35: deciding a draft from a chat (#43). One offer per message posted;
+    // its buttons' tokens are kept as hashes, never as the secret in the button.
+    r#"
+    CREATE TABLE remote_offers (
+        id          TEXT PRIMARY KEY,
+        draft_id    TEXT NOT NULL,
+        channel     TEXT NOT NULL,
+        text_hash   TEXT NOT NULL,
+        chat        TEXT NOT NULL,
+        message_ref TEXT NOT NULL,
+        created_at  TEXT NOT NULL,
+        expires_at  TEXT NOT NULL,
+        state       TEXT NOT NULL,
+        decided_via TEXT
+    );
+    CREATE INDEX remote_offers_by_draft ON remote_offers (draft_id);
+    CREATE TABLE remote_tokens (
+        token_hash TEXT PRIMARY KEY,
+        offer_id   TEXT NOT NULL,
+        verb       TEXT NOT NULL,
+        used_at    TEXT
+    );
+    CREATE INDEX remote_tokens_by_offer ON remote_tokens (offer_id);
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

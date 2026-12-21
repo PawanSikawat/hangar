@@ -87,3 +87,34 @@ pub async fn set_muted(State(e): State<Engine>, Json(b): Json<MutedBody>) -> Api
     }
     Ok(Json(e.alerts_view().await))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InteractiveBody {
+    /// The owner's own account id: Telegram user id, Slack member id.
+    owner: String,
+    /// Slack only; left out, the stored one stays.
+    #[serde(default)]
+    bot_token: Option<String>,
+    #[serde(default)]
+    app_token: Option<String>,
+    #[serde(default)]
+    channel: Option<String>,
+}
+
+/// Turn on deciding drafts from a chat (#43), or change its owner or tokens.
+pub async fn set_interactive(State(e): State<Engine>, Path(ch): Path<String>, Json(b): Json<InteractiveBody>) -> ApiResult<AlertsView> {
+    e.set_alert_interactive(channel(&ch)?, b.owner, b.bot_token, b.app_token, b.channel).await?;
+    Ok(Json(e.alerts_view().await))
+}
+
+pub async fn remove_interactive(State(e): State<Engine>, Path(ch): Path<String>) -> ApiResult<AlertsView> {
+    e.remove_alert_interactive(channel(&ch)?).await?;
+    Ok(Json(e.alerts_view().await))
+}
+
+/// Post a test offer: pressing Approve decides nothing.
+pub async fn test_interactive(State(e): State<Engine>, Path(ch): Path<String>) -> ApiResult<Value> {
+    e.test_alert_interactive(channel(&ch)?).await?;
+    Ok(Json(json!({ "sent": true })))
+}

@@ -18,6 +18,7 @@ list-reply:
 github-comment:
   name: Comment on a GitHub PR
   description: Posts the body as a PR comment with gh. (In this demo it always fails, to show a failed action.)
+  never_remote: true   # decided in the Inbox only, never from Telegram or Slack
   type: command
   contract:
     targets: ["https://github.com/example/lumen/pull/*"]

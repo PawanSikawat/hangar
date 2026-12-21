@@ -17,6 +17,7 @@ use serde_json::json;
 
 use crate::deliver::{AgentAction, Deliver, Delivered, Failure};
 use crate::process;
+pub use crate::remote::Origin;
 use crate::{Engine, EngineError, Result};
 
 /// The default time a command action may take.
@@ -191,6 +192,7 @@ impl Engine {
             d.outcome = Some(format!("Replaced by a newer draft ({}) from run {}.", newer.id, newer.run_id));
             let _ = self.inner.store.update_draft(d, DraftStatus::Superseded).await;
             self.audit("hangar", "draft.superseded", format!("draft:{}", old.id), json!({ "by": newer.id })).await;
+            self.close_replaced(&old.id);
             self.inner.bus.publish("draft", Some(&old.id));
             n += 1;
         }
@@ -229,11 +231,22 @@ impl Engine {
     /// actions that can, **create a draft** in the outbox instead. An agent
     /// action's Send waits out its undo window first.
     pub async fn decide_draft(&self, id: &str, edit: DraftEdit, mode: Deliver) -> Result<Draft> {
+        self.decide_draft_via(id, edit, mode, Origin::inbox()).await
+    }
+
+    /// [`Self::decide_draft`] for a decision made in `origin.via` (the Inbox, or
+    /// a chat, #43). With `origin.expect` the draft must still be the text the
+    /// owner was shown: the hash is compared before the draft is claimed and
+    /// again once it is (a draft that changed in between is put back).
+    pub async fn decide_draft_via(&self, id: &str, edit: DraftEdit, mode: Deliver, origin: Origin) -> Result<Draft> {
         if edit.body.as_deref().is_some_and(|b| b.trim().is_empty()) {
             return Err(EngineError::Invalid("the body cannot be empty".into()));
         }
         let reg = self.registry();
         let current = self.inner.store.get_draft(id).await?;
+        if origin.expect.as_deref().is_some_and(|h| h != hangar_core::remote::text_hash(&current)) {
+            return Err(EngineError::Conflict("the draft changed after it was shown; open it in Hangar".into()));
+        }
         let kind = reg.actions.get(&current.action).map(|a| a.kind.clone());
         let undo = match (&kind, mode) {
             (Some(ActionKind::Agent { send: None, .. }), Deliver::Send) => {
@@ -286,9 +299,17 @@ impl Engine {
             let d = self.inner.store.get_draft(id).await?;
             return Err(EngineError::Conflict(format!("the draft is already {}", d.status)));
         }
+        // The text shown is the text decided: checked again now that the draft is
+        // claimed, where nothing can change it any more.
+        if let Some(h) = &origin.expect
+            && *h != hangar_core::remote::text_hash(&self.inner.store.get_draft(id).await?)
+        {
+            let _ = self.inner.store.transition_draft(id, next, DraftStatus::Pending).await;
+            return Err(EngineError::Conflict("the draft changed after it was shown; open it in Hangar".into()));
+        }
         // The owner's decision is evidence for what the automation should learn (#4).
         self.record_decision(&current, Some(&edited), None).await;
-        self.friction_decided(&current, &edited);
+        self.friction_decided(&current, &edited, origin.via);
         let mut d = self.inner.store.get_draft(id).await?;
         if let Some(b) = edit.body {
             d.body = b;
@@ -310,11 +331,12 @@ impl Engine {
                 "me",
                 "draft.sending",
                 format!("draft:{id}"),
-                json!({ "action": d.action, "send_at": at, "target": d.target, "subject": d.subject, "body": d.body }),
+                json!({ "action": d.action, "send_at": at, "target": d.target, "subject": d.subject, "body": d.body, "channel": origin.via }),
             )
             .await;
             self.inner.bus.publish("draft", Some(id));
-            self.send_after_undo_window(id.to_string(), at, Duration::from_secs(undo));
+            self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Approve, origin.via, &d));
+            self.send_after_undo_window(id.to_string(), at, Duration::from_secs(undo), origin.via);
             // Your decision, as saved, is evidence about the contract too (#14 slice 10).
             let _ = self.suggest_contract(&d.action).await;
             return Ok(d);
@@ -327,9 +349,10 @@ impl Engine {
             "me",
             "draft.approved",
             format!("draft:{id}"),
-            json!({ "action": d.action, "mode": mode, "target": d.target, "subject": d.subject, "body": d.body }),
+            json!({ "action": d.action, "mode": mode, "target": d.target, "subject": d.subject, "body": d.body, "channel": origin.via }),
         )
         .await;
+        self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Approve, origin.via, &d));
         let done = self.carry_out(d, "me", true, mode).await;
         // Your decision, as saved, is evidence about the contract too (#14 slice 10).
         let _ = self.suggest_contract(&done.action).await;
@@ -337,7 +360,7 @@ impl Engine {
     }
 
     /// When the undo window ends, send, unless Undo put the draft back.
-    fn send_after_undo_window(&self, id: String, at: chrono::DateTime<Utc>, wait: Duration) {
+    fn send_after_undo_window(&self, id: String, at: chrono::DateTime<Utc>, wait: Duration, via: hangar_core::remote::Via) {
         let engine = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
@@ -350,7 +373,14 @@ impl Engine {
             // The page swaps the countdown for "Sending now" at once.
             engine.inner.bus.publish("draft", Some(&id));
             if let Ok(d) = engine.inner.store.get_draft(&id).await {
-                engine.audit("me", "draft.approved", format!("draft:{id}"), json!({ "action": d.action, "mode": Deliver::Send })).await;
+                engine
+                    .audit(
+                        "me",
+                        "draft.approved",
+                        format!("draft:{id}"),
+                        json!({ "action": d.action, "mode": Deliver::Send, "channel": via }),
+                    )
+                    .await;
                 engine.carry_out(d, "me", true, Deliver::Send).await;
             }
         });
@@ -368,7 +398,13 @@ impl Engine {
         }
         let d = self.inner.store.get_draft(id).await?;
         self.inner.bus.publish("draft", Some(id));
-        self.audit("me", "draft.approved", format!("draft:{id}"), json!({ "action": d.action, "mode": Deliver::Send, "now": true })).await;
+        self.audit(
+            "me",
+            "draft.approved",
+            format!("draft:{id}"),
+            json!({ "action": d.action, "mode": Deliver::Send, "now": true, "channel": hangar_core::remote::Via::Inbox }),
+        )
+        .await;
         Ok(self.carry_out(d, "me", true, Deliver::Send).await)
     }
 
@@ -530,6 +566,17 @@ impl Engine {
     }
 
     pub async fn reject_draft(&self, id: &str, reason: Option<String>) -> Result<Draft> {
+        self.reject_draft_via(id, reason, Origin::inbox()).await
+    }
+
+    /// [`Self::reject_draft`] for a decision made in `origin.via` (#43); with
+    /// `origin.expect` the draft must still be the text that was shown.
+    pub async fn reject_draft_via(&self, id: &str, reason: Option<String>, origin: Origin) -> Result<Draft> {
+        if let Some(h) = &origin.expect
+            && *h != hangar_core::remote::text_hash(&self.inner.store.get_draft(id).await?)
+        {
+            return Err(EngineError::Conflict("the draft changed after it was shown; open it in Hangar".into()));
+        }
         if !self.inner.store.transition_draft(id, DraftStatus::Pending, DraftStatus::Rejected).await? {
             let d = self.inner.store.get_draft(id).await?;
             return Err(EngineError::Conflict(format!("the draft is already {}", d.status)));
@@ -538,10 +585,11 @@ impl Engine {
         d.outcome = reason.filter(|r| !r.trim().is_empty()).map(|r| format!("Rejected: {r}"));
         self.inner.store.update_draft(d.clone(), DraftStatus::Rejected).await?;
         self.record_decision(&d, None, d.outcome.as_deref()).await;
-        self.friction_rejected(&d);
+        self.friction_rejected(&d, origin.via);
         let _ = self.suggest_contract(&d.action).await;
-        self.audit("me", "draft.rejected", format!("draft:{id}"), json!({ "reason": d.outcome })).await;
+        self.audit("me", "draft.rejected", format!("draft:{id}"), json!({ "reason": d.outcome, "channel": origin.via })).await;
         self.inner.bus.publish("draft", Some(id));
+        self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Reject, origin.via, &d));
         Ok(d)
     }
 

@@ -47,6 +47,7 @@ pub mod paths;
 pub mod profile;
 pub mod reference;
 pub mod registry;
+pub mod remote;
 pub mod result;
 pub mod scope;
 pub mod secrets;

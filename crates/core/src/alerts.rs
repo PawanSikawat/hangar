@@ -476,6 +476,92 @@ pub fn slack_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// Deciding a draft from the chat itself (#43), opt in per channel. It holds
+/// the owner's own account id, checked on every press, and for Slack the two
+/// tokens Socket Mode needs (Telegram reuses the bot token and chat of its
+/// secret). Stored in `state/alerts.json` beside the channel's secret and
+/// never shown: [`Interactive::masked`] is what the page sees.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Interactive {
+    /// The owner's Telegram user id (a number).
+    Telegram { owner: String },
+    /// The owner's member id, the bot token that posts, the app-level token
+    /// that opens Socket Mode, and the channel (or direct message) offers go to.
+    Slack { owner: String, bot_token: String, app_token: String, channel: String },
+}
+
+// Tokens never reach a log through `{:?}`.
+impl std::fmt::Debug for Interactive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Interactive::Telegram { owner } => f.debug_struct("Telegram").field("owner", owner).finish(),
+            Interactive::Slack { owner, channel, .. } => {
+                f.debug_struct("Slack").field("owner", owner).field("channel", channel).finish_non_exhaustive()
+            }
+        }
+    }
+}
+
+impl Interactive {
+    pub fn kind(&self) -> ChannelKind {
+        match self {
+            Interactive::Telegram { .. } => ChannelKind::Telegram,
+            Interactive::Slack { .. } => ChannelKind::Slack,
+        }
+    }
+
+    /// The owner's account id: the only presser Hangar accepts.
+    pub fn owner(&self) -> &str {
+        match self {
+            Interactive::Telegram { owner } | Interactive::Slack { owner, .. } => owner,
+        }
+    }
+
+    /// Checked when the owner enters it. An id, never a name: a `@name` can be
+    /// taken over by someone else.
+    pub fn validate(&self) -> Result<(), String> {
+        let upper = |s: &str, first: &[char], min: usize| {
+            s.len() >= min && s.len() <= 20 && s.starts_with(first) && s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        };
+        match self {
+            Interactive::Telegram { owner } => {
+                if owner.is_empty() || owner.len() > 15 || owner.starts_with('0') || !owner.chars().all(|c| c.is_ascii_digit()) {
+                    return Err("a Telegram user id is a number, like 5123456789 (from @userinfobot), not a @name".into());
+                }
+                Ok(())
+            }
+            Interactive::Slack { owner, bot_token, app_token, channel } => {
+                if !upper(owner, &['U', 'W'], 3) {
+                    return Err("a Slack member id looks like U02ABCD8Q (profile, then Copy member ID), not a name".into());
+                }
+                let tok = |t: &str, prefix: &str| {
+                    t.starts_with(prefix) && t.len() >= 20 && t.len() <= 300 && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                };
+                if !tok(bot_token, "xoxb-") {
+                    return Err("a Slack bot token starts with xoxb-".into());
+                }
+                if !tok(app_token, "xapp-") {
+                    return Err("a Slack app-level token starts with xapp-".into());
+                }
+                if !upper(channel, &['C', 'D', 'G'], 3) {
+                    return Err("a Slack channel id looks like D02ABCD8Q (a direct message) or C02ABCD8Q".into());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Shown on the page: enough to recognise it, never enough to use it.
+    pub fn masked(&self) -> String {
+        let tail = |s: &str| s.chars().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<String>();
+        match self {
+            Interactive::Telegram { owner } => format!("user …{}", tail(owner)),
+            Interactive::Slack { owner, channel, .. } => format!("member …{}, channel …{}, tokens •••••", tail(owner), tail(channel)),
+        }
+    }
+}
+
 /// One channel: its secret and the kinds routed to it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Channel {
@@ -484,6 +570,9 @@ pub struct Channel {
     /// At once, or in a daily summary (#31). Older settings read as at once.
     #[serde(default)]
     pub when: When,
+    /// Deciding drafts from the chat (#43); off unless set up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<Interactive>,
 }
 
 /// The owner's alert settings, kept in `state/alerts.json` and written only
@@ -735,6 +824,7 @@ mod tests {
                 secret: Secret::Slack { url: "https://hooks.slack.com/x".into() },
                 kinds: vec![Kind::Held],
                 when: When::Daily("09:00".into()),
+                interactive: None,
             },
         );
         s.macos_muted.push(Kind::Learning);
@@ -746,5 +836,39 @@ mod tests {
         let old: Settings = serde_json::from_str(old).expect("older settings");
         assert_eq!(old.channels[&ChannelKind::Slack].when, When::Now, "older settings read as at once");
         assert_eq!(old.macos_when, When::Now);
+        assert_eq!(old.channels[&ChannelKind::Slack].interactive, None, "older settings are not interactive");
+    }
+
+    #[test]
+    fn interactive_ids_are_checked_masked_and_never_in_debug() {
+        let tg = |o: &str| Interactive::Telegram { owner: o.into() };
+        assert!(tg("5123456789").validate().is_ok());
+        for bad in ["", "@pawan", "0123", "12 3", "1234567890123456", "-100123"] {
+            assert!(tg(bad).validate().is_err(), "{bad}");
+        }
+        assert_eq!((tg("5123456789").kind(), tg("5123456789").owner()), (ChannelKind::Telegram, "5123456789"));
+        assert_eq!(tg("5123456789").masked(), "user …89");
+        let slack = |o: &str, b: &str, a: &str, c: &str| Interactive::Slack {
+            owner: o.into(),
+            bot_token: b.into(),
+            app_token: a.into(),
+            channel: c.into(),
+        };
+        let bot = "xoxb-1234567890-abcdefghijkl";
+        let app = concat!("xapp", "-1-A0123-4567890-abcdef");
+        let ok = slack("U02ABCD8Q", bot, app, "D02ABCD8Q");
+        assert!(ok.validate().is_ok());
+        assert_eq!(ok.kind(), ChannelKind::Slack);
+        assert_eq!(ok.masked(), "member …8Q, channel …8Q, tokens •••••");
+        for bad in [
+            slack("pawan", bot, app, "D02ABCD8Q"),
+            slack("U02ABCD8Q", "xoxp-1234567890-abcdefghijkl", app, "D02ABCD8Q"),
+            slack("U02ABCD8Q", bot, "xapp-short", "D02ABCD8Q"),
+            slack("U02ABCD8Q", bot, app, "#general"),
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        let shown = format!("{ok:?} {:?}", tg("5123456789"));
+        assert!(!shown.contains("xoxb") && !shown.contains("xapp"), "{shown}");
     }
 }

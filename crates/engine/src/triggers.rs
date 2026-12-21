@@ -223,6 +223,7 @@ impl Engine {
         // Daily alert summaries (#31) first: they go even while everything is
         // paused or the disk is nearly full, when they matter most.
         self.spawn_digests();
+        self.spawn_remote_upkeep();
         self.reload_if_changed();
         if self.inner.store.paused_all().await.unwrap_or(false) {
             return;

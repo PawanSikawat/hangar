@@ -147,6 +147,8 @@ pub fn routes() -> Router<Engine> {
         .route("/alerts/macos", put(alerts::set_muted))
         .route("/alerts/channels/{ch}", put(alerts::set_channel).delete(alerts::remove_channel))
         .route("/alerts/channels/{ch}/test", post(alerts::test_channel))
+        .route("/alerts/channels/{ch}/interactive", put(alerts::set_interactive).delete(alerts::remove_interactive))
+        .route("/alerts/channels/{ch}/interactive/test", post(alerts::test_interactive))
         .route("/automations/{id}/scope", get(automations::scope))
         .route("/automations/{id}/limits", get(automations::limits))
         .route("/automations/{id}/why", get(automations::why))

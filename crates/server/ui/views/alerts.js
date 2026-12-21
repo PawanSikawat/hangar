@@ -19,6 +19,25 @@ const BLURB = {
 const ACCEPTED = "Teams answers before it posts; if a test does not appear, check the workflow's run history.";
 const reached = (ch) => ch === "teams" ? "Teams accepted the test; it should appear in the channel shortly" : `a test reached ${NAMES[ch]}`;
 
+// #43: Telegram and Slack can also carry the decision on a waiting draft.
+const CAN_DECIDE = ["telegram", "slack"];
+const OWNER_HELP = {
+  telegram: "The number from @userinfobot, not your @name. Only presses from this account count; anyone else is refused and recorded.",
+  slack: "In Slack: your profile → ⋮ → Copy member ID. Only presses from this account count; anyone else is refused and recorded.",
+};
+const PREVIEW = ["Hangar · approval needed", "issue-triage proposes: Reply on the dev list", "To: dev@lists.example.org", "Subject: Re: [DISCUSS] Deprecate the legacy plugin API", "", "Thanks for writing this up. I'm in favour of deprecating the legacy plugin compatibility layer in 3.3 …", "Why: you asked to weigh in on deprecations in your areas.", "", "[ Approve ]  [ Reject ]  [ Open in Hangar ]"];
+
+function chatLine(c) {
+  const i = c.interactive;
+  const who = NAMES[c.channel];
+  if (!i) return html`<div class="muted">Approve from ${who}: off. Decide a draft with a button in the chat; the Inbox stays the fallback.</div>`;
+  const st = i.status || {};
+  const paused = st.state === "paused";
+  return html`<div><b>Approve from ${who}: ${paused ? html`<span class="warn">paused</span>` : "on"}</b> · <span class="mono">${i.masked}</span> · never for held, flagged, over-contract or Inbox-only drafts</div>
+    ${paused ? html`<div class="warn">Buttons paused: ${st.error || "no connection"} since ${ago(st.since, "")}. The Inbox still works and nothing is decided on a timeout. Retrying${st.retry_secs ? `, next try in ${st.retry_secs} s` : ""}.</div>`
+      : html`<div class="muted">${st.state === "listening" ? "Listening (outbound only)." : "Connecting…"} ${st.last_press ? `Last press ${ago(st.last_press, " ago")}, from you.` : ""}</div>`}`;
+}
+
 const FILTERS = [["Everything", ""], ["Runs", "run_failed"], ["Held", "held"], ["Budget", "budget"], ["Limits", "limits"], ["Learning", "learning"]];
 
 function kindsList(kinds) {
@@ -43,10 +62,10 @@ function channelCard(c) {
     : st.last_sent ? `Last sent ${ago(st.last_sent, " ago")}.` : c.configured ? "Nothing sent yet." : "";
   const note = c.configured && c.channel === "teams" && !failing ? html` <span class="muted">${ACCEPTED}</span>` : "";
   const actions = c.configured
-    ? html`${btn("Test", { cls: "sm", data: { test: c.channel } })}${btn("Kinds and timing…", { cls: "sm", data: { kinds: c.channel } })}${btn("Remove", { cls: "sm", data: { remove: c.channel } })}`
+    ? html`${btn("Test", { cls: "sm", data: { test: c.channel } })}${btn("Kinds and timing…", { cls: "sm", data: { kinds: c.channel } })}${CAN_DECIDE.includes(c.channel) ? html`${c.interactive ? btn("Send a test offer", { cls: "sm", data: { offer: c.channel } }) : ""}${btn("Approve from chat…", { cls: "sm", data: { chat: c.channel } })}` : ""}${btn("Remove", { cls: "sm", data: { remove: c.channel } })}`
     : btn("Set up…", { cls: "sm", kind: "primary", data: { setup: c.channel } });
   return card({ icon: "bell", title: NAMES[c.channel], aside: status, id: `channel-${c.channel}`,
-    body: html`<div class="pad stack"><div>${c.configured ? html`${timingText(c.when, c.waiting)} · ${kindsList(c.kinds)} · <span class="mono">${c.masked}</span>` : html`<span class="muted">${BLURB[c.channel]}</span>`}</div>${last ? html`<div class="muted">${last}${note}</div>` : ""}<div class="tune-btns">${actions}</div></div>` });
+    body: html`<div class="pad stack"><div>${c.configured ? html`${timingText(c.when, c.waiting)} · ${kindsList(c.kinds)} · <span class="mono">${c.masked}</span>` : html`<span class="muted">${BLURB[c.channel]}</span>`}</div>${last ? html`<div class="muted">${last}${note}</div>` : ""}${c.configured && CAN_DECIDE.includes(c.channel) ? chatLine(c) : ""}<div class="tune-btns">${actions}</div></div>` });
 }
 
 function macCard(view) {
@@ -91,6 +110,38 @@ async function setUp(ch, view, refresh) {
   refresh();
 }
 
+async function approveFromChat(ch, view, refresh) {
+  const c = view.channels.find((x) => x.channel === ch);
+  const slack = ch === "slack";
+  const on = !!c.interactive;
+  const body = html`<div class="stack">
+    ${field(slack ? "Your Slack member id" : "Your Telegram user id", input("", { name: "owner", ph: slack ? "U02ABCD8Q" : "5123456789" }), { help: OWNER_HELP[ch] })}
+    ${slack ? html`${field("Bot token", input("", { name: "bot_token", ph: "xoxb-…" }), { help: `Posts the message and updates it (chat:write). Kept in Hangar's private state, shown masked.${on ? " Leave empty to keep the stored one." : ""}` })}${field("App-level token", input("", { name: "app_token", ph: "xapp-…" }), { help: `Opens Socket Mode (connections:write), an outbound WebSocket. Kept in Hangar's private state, shown masked.${on ? " Leave empty to keep the stored one." : ""}` })}${field("Channel id", input("", { name: "channel", ph: "D02ABCD8Q" }), { help: "Where offers are posted: a direct message with the app is best." })}`
+      : html`<div class="muted">Hangar asks Telegram for updates (long polling) with the bot you already set up: no public address, nothing listens on this Mac but the app. Use a chat with only you in it: the chat id above must be your own.</div>`}
+    <div><b>What you will see in ${NAMES[ch]}</b></div><div class="mono ev-diff">${PREVIEW.map((l) => html`<div>${l || html`&nbsp;`}</div>`)}</div>
+    <div class="muted">Each button works once, for 24 hours, for exactly the text shown. Approve goes through the same gate as the Inbox: if the draft changed, was decided elsewhere or the button was used, Hangar refuses and says so. An approval waits out the same undo window; Undo is in the Inbox. A draft too long to read in the chat can only be rejected there. Turning this on sends "A draft waits" to this channel as an offer instead of a plain alert.</div>
+    <div class="muted"><b>Never offered in chat:</b> drafts from a held automation or a case flagged for possible injection, drafts over their action's contract, actions marked <span class="mono">never_remote: true</span> in <span class="mono">actions.yaml</span>, and actions that use a connector's <span class="mono">destructive</span> tools. They wait in the Inbox.</div></div>`;
+  const r = await dialog(`Approve from ${NAMES[ch]}`, body,
+    html`${on ? btn("Turn off", { kind: "quiet", data: { act: "off" } }) : ""}${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Save and send a test offer", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "bell", wide: true });
+  if (!r) return;
+  if (r.act === "off") {
+    try { await del(`/alerts/channels/${ch}/interactive`); toast(`Approving from ${NAMES[ch]} is off`, "ok"); refresh(); } catch (e) { toast(e.message, "bad"); }
+    return;
+  }
+  if (r.act !== "yes") return;
+  const v = r.values;
+  const payload = { owner: (v.owner || "").trim() };
+  if (slack) for (const k of ["bot_token", "app_token", "channel"]) if ((v[k] || "").trim()) payload[k] = v[k].trim();
+  try {
+    await put(`/alerts/channels/${ch}/interactive`, payload);
+  } catch (e) { toast(`Not saved: ${e.message}`, "bad"); return; }
+  try {
+    await post(`/alerts/channels/${ch}/interactive/test`);
+    toast(`Saved · a test offer is in ${NAMES[ch]}: press Approve there; nothing is decided`, "ok");
+  } catch (e) { toast(`Saved, but the test offer failed: ${e.message}`, "bad"); }
+  refresh();
+}
+
 async function editKinds(ch, view, refresh) {
   const c = view.channels.find((x) => x.channel === ch);
   const r = await dialog(`Kinds and timing for ${NAMES[ch]}`, html`<div class="stack">${timingFields(c.when)}<div><b>Kinds to send</b></div>${kindChecks(view, c.kinds)}</div>`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Save", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "bell", wide: true });
@@ -131,6 +182,11 @@ export async function renderAlerts(host, params) {
         a.link ? lnk(a.text, `#/${a.link}`) : a.text, a.sent_to.join(", ") || html`<span class="muted">nowhere</span>`,
       ])), note: "The links in an alert open this app, so they work on this Mac only." }) : empty("No alerts yet.", "When Hangar has something to tell you, it is kept here, and sent to the channels you set up.", { icon: "bell" })}`);
     detail.querySelectorAll("[data-setup]").forEach((b) => (b.onclick = () => setUp(b.dataset.setup, view, draw)));
+    detail.querySelectorAll("[data-chat]").forEach((b) => (b.onclick = () => approveFromChat(b.dataset.chat, view, draw)));
+    detail.querySelectorAll("[data-offer]").forEach((b) => (b.onclick = async () => {
+      try { await post(`/alerts/channels/${b.dataset.offer}/interactive/test`); toast(`A test offer is in ${NAMES[b.dataset.offer]}: press Approve there; nothing is decided`, "ok"); } catch (e) { toast(`Test offer failed: ${e.message}`, "bad"); }
+      draw();
+    }));
     detail.querySelectorAll("[data-kinds]").forEach((b) => (b.onclick = () => editKinds(b.dataset.kinds, view, draw)));
     detail.querySelector("[data-mutes]")?.addEventListener("click", () => editMutes(view, draw));
     detail.querySelectorAll("[data-test]").forEach((b) => (b.onclick = async () => {

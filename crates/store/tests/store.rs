@@ -818,3 +818,83 @@ async fn a_deleted_item_leaves_no_text_in_the_database_files() {
     s.delete_item(&it.id).await.expect("delete");
     assert!(!holds(marker), "the text is in neither the file nor the write-ahead log");
 }
+
+fn offer(id: &str, draft: &str, channel: hangar_core::alerts::ChannelKind, hours: i64) -> hangar_store::Offer {
+    let now = Utc::now();
+    hangar_store::Offer {
+        id: id.into(),
+        draft_id: draft.into(),
+        channel,
+        text_hash: "h".into(),
+        chat: "1".into(),
+        message_ref: String::new(),
+        created_at: now,
+        expires_at: now + chrono::Duration::hours(hours),
+        state: "open".into(),
+        decided_via: None,
+    }
+}
+
+#[tokio::test]
+async fn a_chat_token_is_used_once_in_time_and_takes_its_sibling_with_it() {
+    use hangar_core::alerts::ChannelKind;
+    use hangar_core::remote::{Verb, Via};
+    use hangar_store::TokenUse;
+    let s = Store::in_memory().expect("store");
+    let tokens = vec![("ta".to_string(), Verb::Approve), ("tr".to_string(), Verb::Reject)];
+    s.add_offer(offer("o1", "d1", ChannelKind::Telegram, 24), tokens.clone()).await.expect("offer");
+    s.set_offer_message("o1", "77").await.expect("message");
+    assert_eq!(s.use_token("nope", Utc::now()).await.expect("unknown"), TokenUse::Unknown);
+    let TokenUse::Consumed(o, v) = s.use_token("ta", Utc::now()).await.expect("first") else { panic!("first use") };
+    assert_eq!((o.draft_id.as_str(), o.message_ref.as_str(), v), ("d1", "77", Verb::Approve));
+    assert_eq!(s.use_token("ta", Utc::now()).await.expect("replay"), TokenUse::Used);
+    assert_eq!(s.use_token("tr", Utc::now()).await.expect("sibling"), TokenUse::Used, "one message decides once");
+
+    // Past its expiry, nothing is consumed.
+    s.add_offer(offer("o2", "d2", ChannelKind::Slack, 24), vec![("tb".into(), Verb::Approve)]).await.expect("offer");
+    assert_eq!(s.use_token("tb", Utc::now() + chrono::Duration::hours(25)).await.expect("late"), TokenUse::Expired);
+    assert!(matches!(s.use_token("tb", Utc::now()).await.expect("in time"), TokenUse::Consumed(..)), "an expired press consumed nothing");
+
+    // A decision closes every open offer of the draft and says where it was made.
+    s.add_offer(offer("o3", "d3", ChannelKind::Telegram, 24), vec![("tc".into(), Verb::Approve)]).await.expect("offer");
+    s.add_offer(offer("o4", "d3", ChannelKind::Slack, 24), vec![("td".into(), Verb::Approve)]).await.expect("offer");
+    assert_eq!(s.decided_via("d3").await.expect("none yet"), None);
+    let closed = s.close_offers("d3", Via::Inbox).await.expect("closes");
+    assert_eq!(closed.len(), 2);
+    assert!(s.close_offers("d3", Via::Inbox).await.expect("again").is_empty());
+    assert_eq!(s.use_token("tc", Utc::now()).await.expect("dead"), TokenUse::Used);
+    assert_eq!(s.decided_via("d3").await.expect("via"), Some(Via::Inbox));
+    assert_eq!(s.offers_for("d3").await.expect("offers").len(), 2);
+
+    // An offer that was never posted leaves nothing behind.
+    s.add_offer(offer("o5", "d5", ChannelKind::Telegram, 24), vec![("te".into(), Verb::Approve)]).await.expect("offer");
+    s.drop_offer("o5").await.expect("dropped");
+    assert_eq!(s.use_token("te", Utc::now()).await.expect("gone"), TokenUse::Unknown);
+
+    // Finishing one offer, closing a channel's, expiring and pruning.
+    s.add_offer(offer("o6", "d6", ChannelKind::Telegram, 24), vec![("tf".into(), Verb::Approve)]).await.expect("offer");
+    s.finish_offer("o6").await.expect("finished");
+    assert_eq!(s.use_token("tf", Utc::now()).await.expect("finished"), TokenUse::Used);
+    s.add_offer(offer("o7", "d7", ChannelKind::Slack, 24), vec![("tg".into(), Verb::Approve)]).await.expect("offer");
+    assert_eq!(s.close_channel_offers(ChannelKind::Slack).await.expect("channel").len(), 2, "o2 (pressed, never closed) and o7");
+    assert!(s.prune_offers(Utc::now() - chrono::Duration::days(30)).await.expect("keeps recent") == 0);
+    assert!(
+        s.prune_offers(Utc::now() + chrono::Duration::days(1)).await.expect("prunes closed") == 5,
+        "o2, o3, o4, o6 and o7; o1 (pressed, never closed) stays"
+    );
+    assert!(s.offers_for("d3").await.expect("pruned").is_empty());
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn offers_past_their_expiry_are_closed_once() {
+    use hangar_core::alerts::ChannelKind;
+    use hangar_core::remote::Verb;
+    let s = Store::in_memory().expect("store");
+    s.add_offer(offer("o8", "d8", ChannelKind::Slack, 1), vec![("th".into(), Verb::Approve)]).await.expect("offer");
+    s.add_offer(offer("o9", "d9", ChannelKind::Slack, 24), vec![("ti".into(), Verb::Approve)]).await.expect("offer");
+    s.age_offers(2).await.expect("aged");
+    let due = s.expire_offers(Utc::now()).await.expect("expired");
+    assert_eq!(due.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["o8"]);
+    assert!(s.expire_offers(Utc::now()).await.expect("once").is_empty());
+}

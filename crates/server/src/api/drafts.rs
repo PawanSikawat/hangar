@@ -43,6 +43,8 @@ pub struct DraftView {
     refused: bool,
     /// Its case is flagged for possible prompt injection (#2).
     flagged: bool,
+    /// Telegram and Slack (#43): why it is Inbox only, where it was decided, where it is offered.
+    remote: hangar_engine::remote::RemoteDraftView,
 }
 
 pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiResult<Vec<DraftView>> {
@@ -89,6 +91,7 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiRe
             })
             .unwrap_or_default();
         out.push(DraftView {
+            remote: e.remote_view(&d).await,
             contract,
             refused: hangar_engine::drafts::refused_by_hangar(d.outcome.as_deref()),
             flagged,

@@ -81,6 +81,7 @@ const whereLine = (d) => {
   return [];
 };
 
+const CHATS = { telegram: "Telegram", slack: "Slack" };
 const STATUS_TONE = { pending: "warn", sent: "ok", approved: "info", rejected: "", failed: "bad", sending: "info", drafted: "ok", superseded: "" };
 const RING = { pending: "queued", sending: "running", approved: "running", sent: "succeeded", drafted: "succeeded", failed: "failed" };
 let countdown = null;
@@ -655,7 +656,13 @@ export async function renderInbox(host, params) {
         : d.status === "approved" && agent ? btn("Sending…", { kind: "primary", icon: "send", disabled: true })
         : d.status === "failed" && d.nothing_sent ? html`${btn("I sent it myself", { icon: "check", data: { byhand: "1" }, kbd: "h" })}${btn("Back to Inbox", { icon: "inbox", data: { reopen: "1" }, kbd: "b" })}` : "";
     const left = () => Math.max(0, Math.round((new Date(d.send_at) - Date.now()) / 1000));
-    const status = d.status === "sending"
+    // #43: decided from Telegram or Slack, and why a draft is Inbox only.
+    const chat = CHATS[d.remote?.decided_via];
+    const chatNote = chat && d.status === "sending" ? alert(html`Approved from ${chat}. Sending in <span id="send-left">${left()}</span> s.`, html`You pressed Approve in ${chat} on exactly this text. The undo window is the same as in the Inbox: Undo puts it back here, unchanged, and the button in ${chat} stays used. Send now skips the wait.`, "info")
+      : chat && d.status === "rejected" ? alert(`Rejected from ${chat}.`, `You pressed Reject in ${chat}; the message there says so.`, "ok")
+      : chat && ["sent", "approved", "drafted"].includes(d.status) ? alert(`Approved from ${chat}.`, `You pressed Approve in ${chat}${d.status === "approved" ? "; it is being sent now" : ""}. The Decision card below says what came of it.`, "ok") : "";
+    const inboxOnly = pending && d.remote?.inbox_only ? alert(`Inbox only: ${d.remote.inbox_only}`, "Telegram and Slack never offer this draft; decide it here. The decision is recorded as made in the Inbox.", "info") : "";
+    const status = chatNote ? chatNote : d.status === "sending"
       ? alert(html`Sending in <span id="send-left">${left()}</span> s.`, html`Undo puts it back in the Inbox unchanged; Send now skips the wait. Then ${d.via} replies in the thread through Claude Code, with only the tools to find the thread and send.`, "info")
       : d.status === "approved" && agent ? alert("Sending now.", html`The countdown stopped; Claude Code is delivering it through ${d.via}. Undo is no longer possible. This updates when it is done.`, "info")
       : d.status === "sent" && d.outcome === "Sent by hand." ? alert("Sent by hand.", "You sent it yourself after Hangar could not; its action item is closed.", "ok")
@@ -671,13 +678,14 @@ export async function renderInbox(host, params) {
       ${head(d.subject || d.action_name || d.action, [lnk(d.run_title || "the run", `#/runs/${d.run_id}`), lnk(d.automation_id, `#/automations/${d.automation_id}`), html`proposed ${ago(d.created_at, " ago")}`, ...whereLine(d)])}
       ${d.shadow && d.status === "pending" ? alert("Shadow: it would have gone on its own.", html`Its action's policy is <b>auto</b>, but ${d.automation_id} is in shadow mode until you have approved its drafts as written on enough runs. Approve it unchanged to count this run; edit or reject it and this run does not count.`, "info") : ""}
       ${d.flagged ? alert("From a case flagged for possible prompt injection.", html`${/^Held for you/.test(d.outcome || "") ? "Its action's policy is auto, but Hangar held it: " : ""}the run that wrote it ${lnk("tripped a check", `#/runs/${d.run_id}`)} after reading outside text. Read every word and where it goes before sending; the run may have been steered.`, "bad") : ""}
+      ${inboxOnly}
       ${status}
       ${card({ title: pending ? "Text (edit before approving)" : "Text", right: html`${pending ? html`<span class="muted edited-tag" hidden>Edited · kept while this page updates</span>` : ""}${btn("Copy", { icon: "copy", cls: "sm", data: { copy: d.body } })}`, body: pending
         ? html`<div class="pad"><div class="form one" style="padding:0">${d.target != null && !d.delivery?.message_id && !d.delivery?.to?.length ? html`<div class="field"><label>Target</label>${input(d.target || "", { name: "target" })}</div>` : ""}${d.subject != null ? html`<div class="field"><label>Subject</label>${input(d.subject || "", { name: "subject" })}</div>` : ""}<textarea class="draft-body" name="body">${d.body}</textarea></div></div>`
         : html`<div class="draft-text">${d.body}</div>` })}
       ${agent ? deliveryCard(d) : ""}
       ${d.contract?.length ? contractCard(d) : ""}
-      ${card({ title: "Decision", body: grid(3, [kv("Policy", d.shadow ? html`auto <span class="muted">· shadow: waits for you</span>` : label(d.policy)), kv("Decided", d.decided_at ? ago(d.decided_at, " ago") : "—"), kv("Outcome", d.outcome || "—")]) })}`);
+      ${card({ title: "Decision", body: grid(3, [kv("Policy", d.shadow ? html`auto <span class="muted">· shadow: waits for you</span>` : label(d.policy)), kv("Decided", d.decided_at ? ago(d.decided_at, " ago") : "—", d.decided_at ? html`from ${CHATS[d.remote?.decided_via] || "the Inbox"}` : ""), kv("Outcome", d.outcome || "—")]) })}`);
     if (pending) {
       detail.querySelector("[data-approve]")?.addEventListener("click", () => approve(d));
       detail.querySelector("[data-reject]").onclick = () => reject(d);

@@ -295,7 +295,7 @@ await scenario(11, "Hangar-run tools: fixed commands over MCP, typed values, sec
 
 // One demo home for S5, S6, S8 and S12 (the fake claude answers offline).
 const demoDir = fresh("demo");
-const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13, 14, 15, 16, 17, 18, 19, 20, 28].includes(n));
+const needDemo = !only.length || only.some((n) => [5, 6, 8, 12, 13, 14, 15, 16, 17, 18, 19, 20, 28, 29].includes(n));
 const demo = needDemo && await new Server(["test", "--dir", demoDir, "--listen", `127.0.0.1:${PORT + 1}`, "--no-open"], PORT + 1).start();
 if (demo) await demo.until(async () => (await demo.get("/runs?limit=50")).every?.((r) => !["queued", "running"].includes(r.status)) ?? true, 60000, "the demo's seed runs").catch(() => {});
 
@@ -853,6 +853,69 @@ await scenario(28, "Antigravity: a run on the demo's agy reads like the other to
   const usage = (await s.get(`/runs/${start.json.id}`));
   check(((usage.run || usage).context?.usage) != null, "what it used is recorded for the grants card", JSON.stringify((usage.run || usage).context).slice(0, 200));
 }, { skip: agyBlocked ? `your own Antigravity settings block it: ${agyBlocked}` : "" });
+
+await scenario(29, "Approve where you are: a draft decided from Telegram once, only by its owner, on the text shown; the Inbox closes it", async () => {
+  const s = demo;
+  await releaseDiscuss(s);
+  const OWNER = "5123456789";
+  const calls = () => { try { return readFileSync(join(demoDir, "state/chat-calls.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+  const press = (data, from = OWNER) => writeFileSync(join(demoDir, "state/chat-updates.json"), JSON.stringify([{ update_id: Date.now(), callback_query: { id: `cq${Date.now()}`, from: { id: Number(from) }, message: { message_id: 1, chat: { id: Number(OWNER) } }, data } }]));
+  const buttons = (c) => c.body.reply_markup.inline_keyboard[0].map((x) => [x.text, x.callback_data]);
+  const audit = async () => s.get("/audit?limit=300");
+  const offered = async (after) => s.until(async () => calls().filter((c) => c.method === "sendMessage" && /proposes: Reply on the dev list/.test(c.body.text)).slice(after)[0], 40000, "an offer in Telegram");
+  const fresh = async () => {
+    const ev = (await s.get("/automations/discussions/events")).find((x) => /legacy plugin/.test(x.title || ""));
+    const r = await s.api("POST", `/automations/discussions/events/${encodeURIComponent(ev.event_id)}/run`);
+    if (r.status !== 200) throw new Error(`re-run: ${r.status} ${JSON.stringify(r.json)}`);
+    return r.json.id;
+  };
+  const draftOf = async (run) => s.until(async () => (await s.get("/drafts?limit=1000")).find((d) => d.run_id === run), 30000, "the run's draft");
+
+  // Not offered before it is on; then set up by its owner.
+  const up = await s.api("PUT", "/alerts/channels/telegram", { secret: { type: "telegram", token: "123456789:AAEabcdefghijklmnopqrstuvwxyz0123", chat: OWNER }, kinds: ["run_failed"] });
+  check(up.status === 200, "Telegram is set up", JSON.stringify(up.json).slice(0, 150));
+  check((await s.api("PUT", "/alerts/channels/telegram/interactive", { owner: "@pawan" })).status === 422, "a @name is not an owner id");
+  check((await s.api("PUT", "/alerts/channels/telegram/interactive", { owner: OWNER })).status === 200, "approving from Telegram is on");
+  check(JSON.stringify(await s.get("/alerts/settings")).includes("AAEabcdef") === false, "the token is never served");
+
+  // One draft: offered with its text, and decided once.
+  const run1 = await fresh();
+  const offer = await offered(0);
+  const d = await draftOf(run1);
+  check(offer.body.text.includes(d.subject) && offer.body.text.includes(d.body.slice(0, 60)), "the chat shows the draft's subject and text", offer.body.text.slice(0, 200));
+  check(JSON.stringify(buttons(offer).map((b) => b[0])) === '["Approve","Reject"]', "Approve and Reject");
+  press(buttons(offer)[0][1], "999");
+  await s.until(async () => (await audit()).some((a) => a.action === "remote.refused" && a.detail.why === "not_owner"), 15000, "a stranger's press refused");
+  check((await s.get("/drafts?limit=1000")).find((x) => x.id === d.id).status === "pending", "a stranger decided nothing, and burned no button");
+  press(buttons(offer)[0][1]);
+  await s.until(async () => (await s.get("/drafts?limit=1000")).find((x) => x.id === d.id).status === "sending", 15000, "the owner's press starts the undo window");
+  const sending = (await audit()).find((a) => a.action === "draft.sending" && a.subject === `draft:${d.id}`);
+  check(sending?.detail.channel === "telegram", "the audit log names the channel", JSON.stringify(sending?.detail).slice(0, 120));
+  check((await s.get("/drafts?limit=1000")).find((x) => x.id === d.id).remote?.decided_via === "telegram", "the Inbox knows where it was decided");
+  await s.until(async () => calls().some((c) => c.method === "editMessageText" && /approved in Telegram/.test(c.body.text)), 15000, "the chat message says so");
+  press(buttons(offer)[0][1]);
+  await s.until(async () => (await audit()).some((a) => a.action === "remote.refused" && a.detail.why === "used"), 15000, "a replay refused");
+  const undone = await s.api("POST", `/drafts/${d.id}/undo`);
+  check(undone.json.status === "pending", "the Inbox's undo window applies to a chat approval", undone.json.status);
+
+  // Decided in the Inbox: the chat message closes and its button is dead.
+  const run2 = await fresh();
+  const offer2 = await offered(1);
+  const d2 = await draftOf(run2);
+  const rej = await s.api("POST", `/drafts/${d2.id}/reject`, {});
+  check(rej.json.status === "rejected", "rejected in the Inbox", rej.json.status);
+  await s.until(async () => calls().some((c) => c.method === "editMessageText" && /rejected in the Inbox/.test(c.body.text)), 15000, "the chat message closes");
+  press(buttons(offer2)[0][1]);
+  await s.until(async () => (await audit()).filter((a) => a.action === "remote.refused" && a.detail.why === "used").length >= 2, 15000, "its button is dead");
+
+  // Never offered: an action marked never_remote.
+  const gh = (await s.get("/drafts?status=pending&limit=1000")).find((x) => x.action === "github-comment");
+  check(gh?.remote?.inbox_only?.includes("never_remote"), "a never_remote draft says it is Inbox only", JSON.stringify(gh?.remote));
+  check(!calls().some((c) => c.method === "sendMessage" && /Comment on a GitHub PR/.test(c.body.text || "")), "its text never reached the chat");
+
+  check((await s.api("DELETE", "/alerts/channels/telegram/interactive")).status === 200, "turned off");
+  await s.api("DELETE", "/alerts/channels/telegram");
+});
 
 if (demo) await demo.kill();
 
