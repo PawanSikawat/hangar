@@ -1902,7 +1902,9 @@ await step("friction-off", async () => {
 // and (the fakes have no sandbox) the check fails: the run is blocked and the Inbox has one row.
 await step("verify-auto", async () => {
   const wrapper = join(home, "bin/codex");
-  writeFileSync(wrapper, readFileSync(wrapper, "utf8").replace("exec ", "HANGAR_FAKE_VERSION=0.0.1-demo exec "));
+  // The check of the fake takes a few seconds, as a real one does, so the page can show it
+  // running: on a fast machine it otherwise ends before the page loads. `--version` stays instant.
+  writeFileSync(wrapper, readFileSync(wrapper, "utf8").replace("exec ", '[ "$1" = --version ] || sleep 6\nHANGAR_FAKE_VERSION=0.0.1-demo exec '));
   const { id } = await api("POST", "/automations/discussions/runs", {});
   const waited = async (check, what, secs = 60) => {
     for (let i = 0; i < secs * 10; i++) { if (await check()) return; await sleep(100); }
@@ -1928,6 +1930,8 @@ await step("verify-auto", async () => {
   await go("#/inbox/verify:codex");
   await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('safety check failed') && !!document.querySelector('[data-reverify]')"), "the row, with Re-check");
   await shoot("inbox-need-verify-failed");
+  // Back to an instant fake (the new version stays), so the next checks do not wait.
+  writeFileSync(wrapper, readFileSync(wrapper, "utf8").replace('[ "$1" = --version ] || sleep 6\n', ""));
 });
 
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,
