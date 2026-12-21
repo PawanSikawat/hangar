@@ -373,6 +373,8 @@ mod tests {
         assert!(log.contains("\"method\":\"sendMessage\"") && !log.contains("bot1:x"), "never the token");
         assert!(ChatKit::recording(dir.path(), Resolver(Arc::new(|_: &str| Ok(vec![])))).dialer.local);
         assert!(tls_connector().is_ok());
+        let kit = ChatKit::recording(dir.path(), Resolver(Arc::new(|_: &str| Ok(vec![]))));
+        assert!(format!("{kit:?} {:?} {:?}", kit.dialer, kit.dialer.resolve).contains("local: true"));
     }
 
     #[tokio::test]

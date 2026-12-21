@@ -1775,9 +1775,9 @@ await step("inbox-via-telegram", async () => {
   await api("POST", `/drafts/${d.id}/undo`);
   // Rejected from Telegram, on a second draft.
   const second = await freshReply();
-  const offer2 = await waitFor(() => chatCalls().filter((c) => c.method === "sendMessage" && /proposes: Reply on the dev list/.test(c.body.text)).find((c) => c !== offer), "a second offer", 40);
+  const offer2 = await waitFor(() => chatCalls().filter((c) => c.method === "sendMessage" && /proposes: Reply on the dev list/.test(c.body.text))[1], "a second offer", 40);
   chatPress(offerButtons(offer2)[1][1]);
-  const rejectedId = await waitFor(async () => (await api("GET", "/drafts?limit=1000")).find((x) => x.run_id === second && x.status === "rejected")?.id, "Reject in Telegram rejects the draft");
+  const rejectedId = await waitFor(async () => (await api("GET", "/drafts?limit=1000")).find((x) => x.run_id === second && x.status === "rejected" && /^Re: \[DISCUSS\] Deprecate/.test(x.subject || ""))?.id, "Reject in Telegram rejects the draft");
   await go(`#/inbox/${rejectedId}?show=decided`);
   await expect(() => b.eval("document.body.textContent.includes('Rejected from Telegram')"), "the Inbox says it was rejected from Telegram");
   await shoot("inbox-via-telegram-rejected");

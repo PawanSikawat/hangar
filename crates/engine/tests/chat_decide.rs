@@ -982,3 +982,72 @@ async fn a_reply_hangar_reads_first_is_offered_once_it_has_checked_where_it_goes
         "the text shown is the Inbox's, recipients included"
     );
 }
+
+#[tokio::test]
+async fn a_newer_draft_for_the_same_reply_closes_the_older_ones_message() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    propose(&h, "reply", "Re: same thread", "first version").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    let newer = propose(&h, "reply", "Re: same thread", "second version").await;
+    until(|| !h.fake.calls("editMessageText").is_empty()).await;
+    assert!(h.fake.calls("editMessageText")[0].body["text"].as_str().unwrap_or_default().contains("replaced by a newer draft"));
+    until(|| h.fake.calls("sendMessage").len() == 2).await;
+    assert_eq!(h.e.store().get_draft(&newer.id).await.expect("draft").status, DraftStatus::Pending);
+}
+
+#[tokio::test]
+async fn the_tick_says_when_buttons_expired_and_the_supervisor_follows_the_settings_until_hangar_stops() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    slack_on(&h).await;
+    until(|| h.e.chat_status(ChannelKind::Telegram).is_some_and(|s| s.state == "listening")).await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| h.fake.calls("sendMessage").len() == 1 && h.fake.calls("chat.postMessage").len() == 1).await;
+    h.e.store().age_offers(25).await.expect("aged");
+    h.e.tick().await;
+    until(|| h.fake.calls("editMessageText").len() == 1 && h.fake.calls("chat.update").len() == 1).await;
+    assert!(h.fake.calls("editMessageText")[0].body["text"].as_str().unwrap_or_default().contains("expired"));
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending, "an expiry decides nothing");
+
+    // A changed owner restarts the connection; Slack's tokens are kept when not given again.
+    h.e.set_alert_interactive(ChannelKind::Telegram, "5999999999".into(), None, None, None).await.expect("changed");
+    h.e.set_alert_interactive(ChannelKind::Slack, "U02ZZZZZZ".into(), None, None, None).await.expect("owner only");
+    assert!(
+        matches!(h.e.alert_settings().expect("settings").channels[&ChannelKind::Slack].interactive, Some(hangar_core::alerts::Interactive::Slack { ref bot_token, .. }) if bot_token == BOT)
+    );
+    let before = h.fake.connects();
+    until(|| h.fake.connects() > before).await;
+
+    // Stopping Hangar ends the supervisor and cancels the connections.
+    h.e.stop_all_runs(Duration::from_millis(10)).await;
+    h.e.set_alert_interactive(ChannelKind::Telegram, OWNER.into(), None, None, None).await.expect("wakes it");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+#[tokio::test]
+async fn a_press_is_refused_when_the_channel_is_off_the_token_is_another_chats_or_the_draft_is_already_decided() {
+    let h = harness().await;
+    let press = |channel, data: &str| Press { channel, from: OWNER.into(), chat: OWNER.into(), data: data.into() };
+    // Slack is not set up at all, then set up without approving.
+    assert!(h.e.remote_press(press(ChannelKind::Slack, "a.0123456789abcdef0123456789abcdef")).await.text.contains("turned off"));
+    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK_WEBHOOK.into() }), vec![]).await.expect("slack");
+    assert!(h.e.remote_press(press(ChannelKind::Slack, "a.0123456789abcdef0123456789abcdef")).await.text.contains("turned off"));
+
+    telegram_on(&h).await;
+    slack_on(&h).await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| h.fake.calls("sendMessage").len() == 1 && h.fake.calls("chat.postMessage").len() == 1).await;
+    // A Slack button pressed through Telegram, by the right account in the right chat.
+    let slack_button =
+        h.fake.calls("chat.postMessage")[0].body["blocks"][1]["elements"][1]["value"].as_str().unwrap_or_default().to_string();
+    let out = h.e.remote_press(press(ChannelKind::Telegram, &slack_button)).await;
+    assert!(!out.ok && out.text.contains("another chat"), "{out:?}");
+
+    // Decided behind the offer's back: the press says so and the message closes.
+    let tg_reject = tg_buttons(&h.fake.calls("sendMessage")[0])[1].1.clone();
+    assert!(h.e.store().transition_draft(&d.id, DraftStatus::Pending, DraftStatus::Rejected).await.expect("decided"));
+    let out = h.e.remote_press(press(ChannelKind::Telegram, &tg_reject)).await;
+    assert!(out.text.starts_with("Already decided: it is rejected"), "{out:?}");
+    until(|| !h.fake.calls("editMessageText").is_empty()).await;
+}
