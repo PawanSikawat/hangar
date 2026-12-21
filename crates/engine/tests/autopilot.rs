@@ -788,3 +788,27 @@ async fn rejecting_a_waiting_draft_of_a_plain_auto_action_changes_nothing() {
     h.e.reject_draft(&held.id, None).await.expect("rejected");
     assert_eq!(h.e.registry().automations["digest"].spec.permissions.policy_for("note"), Policy::Auto, "no autopilot, nothing to switch");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_switch_back_that_cannot_be_written_is_loud_and_leaves_the_file_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = harness();
+    on(&h).await;
+    let d = propose(&h, "Digest ready").await;
+    let dir = h.home.path().join("automations/digest");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).expect("lock");
+    // Running as root can write anyway: then there is nothing to prove here.
+    let locked = std::fs::write(dir.join("probe"), "x").is_err();
+    let before = file(&h);
+    h.e.undo_send(&d.id).await.expect("undone");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("unlock");
+    if locked {
+        assert_eq!(file(&h), before, "nothing was written");
+        let audit = h.e.store().list_audit(Default::default()).await.expect("audit");
+        assert!(
+            audit.iter().any(|a| a.action == "autopilot.revert_failed" && a.detail["draft"] == d.id.as_str()),
+            "the failure is on record"
+        );
+    }
+}
