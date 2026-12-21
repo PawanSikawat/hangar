@@ -100,11 +100,13 @@ fn serve_open_signs_the_browser_in_on_the_port_it_bound() {
     for name in ["open", "xdg-open"] {
         use std::os::unix::fs::PermissionsExt as _;
         let p = bin.join(name);
+        // The modes are listed before the page is copied out: once the test has the page, it
+        // spends the code and Hangar removes the page, which a slow `ls` would then miss.
         let script = format!(
-            "#!/bin/sh\nfor page; do :; done\necho \"$0 $*\" >> '{}'\ncat \"$page\" >> '{}'\nls -ld \"$page\" \"$(dirname \"$page\")\" >> '{}'\n",
+            "#!/bin/sh\nfor page; do :; done\necho \"$0 $*\" >> '{}'\nls -ld \"$page\" \"$(dirname \"$page\")\" >> '{}'\ncat \"$page\" >> '{}'\n",
             argv.display(),
-            pages.display(),
-            modes.display()
+            modes.display(),
+            pages.display()
         );
         std::fs::write(&p, script).expect("opener");
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
