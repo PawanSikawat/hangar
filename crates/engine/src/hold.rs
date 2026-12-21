@@ -56,6 +56,10 @@ pub(crate) struct LinkLook {
     pub(crate) since: std::time::SystemTime,
 }
 
+/// How much earlier than a run's start a file's time must be to count as written
+/// before it: more than any file system's timestamp coarseness.
+const MTIME_SLACK: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The tag on the items Hangar adds when a run trips (agents cannot use it).
 pub const TRIPWIRE_TAG: &str = "tripwire";
 /// A case's flag after a run on it tripped.
@@ -326,10 +330,13 @@ impl Engine {
                     continue;
                 };
                 for (path, escape) in new_or_changed(&was, &now) {
-                    // A new hard link whose file was last written before the
-                    // run started was made, not written through.
-                    let unwritten =
-                        matches!(escape, Escape::HardLink { modified: Some(m), .. } if *m < before.since) && !was.contains_key(path);
+                    // A new hard link whose file was last written well before the
+                    // run started was made, not written through. "Well": file times
+                    // come from a coarse clock that can lag the run's start by a few
+                    // milliseconds (Linux), so a write early in the run must not pass
+                    // for an older one (found 2026-12-21, a flaky CI run).
+                    let unwritten = matches!(escape, Escape::HardLink { modified: Some(m), .. } if *m + MTIME_SLACK < before.since)
+                        && !was.contains_key(path);
                     if !unwritten {
                         out.push(Tripwire::new(tripwire::Kind::LinkedOut, dir.join(path).display().to_string(), escape.describe()));
                     }
@@ -971,20 +978,30 @@ mod link_tests {
         std::fs::create_dir_all(&out).expect("mkdir");
         std::fs::write(out.join("a.txt"), "owner's").expect("w");
         std::fs::write(out.join("b.txt"), "owner's").expect("w");
+        std::fs::write(out.join("c.txt"), "owner's").expect("w");
+        // a.txt was last written long ago (a package cache's file).
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(out.join("a.txt")).expect("open").set_modified(hour_ago).expect("mtime");
         std::os::unix::fs::symlink(out.join("a.txt"), grant.join("owners-own")).expect("link");
         let before = look(&grant);
+        // c.txt's time a moment before the run started, as a coarse file clock stamps a write
+        // made right at the start: still a write through, not an old file.
+        let moment_before = before.since - std::time::Duration::from_millis(5);
+        std::fs::File::options().write(true).open(out.join("c.txt")).expect("open").set_modified(moment_before).expect("mtime");
         assert!(Engine::link_tripwires(before.clone()).await.is_empty(), "nothing changed, nothing trips");
         std::os::unix::fs::symlink(out.join("b.txt"), grant.join("planted")).expect("link");
         std::fs::hard_link(out.join("b.txt"), grant.join("hard")).expect("ln");
         // A hard link made and not written (a package manager's cache) is no write through it.
         std::fs::hard_link(out.join("a.txt"), grant.join("cached")).expect("ln");
         std::fs::write(grant.join("hard"), "written through").expect("w");
+        std::fs::hard_link(out.join("c.txt"), grant.join("early")).expect("ln");
         let t = Engine::link_tripwires(before).await;
         let mut got: Vec<(tripwire::Kind, String)> = t.iter().map(|s| (s.kind, s.call.clone())).collect();
         got.sort();
         assert_eq!(
             got,
             [
+                (tripwire::Kind::LinkedOut, grant.join("early").display().to_string()),
                 (tripwire::Kind::LinkedOut, grant.join("hard").display().to_string()),
                 (tripwire::Kind::LinkedOut, grant.join("planted").display().to_string()),
             ]
