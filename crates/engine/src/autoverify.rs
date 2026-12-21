@@ -365,9 +365,8 @@ impl Engine {
         }
         let Some(current) = self.installed_version(agent).await else { return false };
         let stored = self.agent_verification(agent).await;
-        if stored.as_ref().is_some_and(|v| verified_for(v, &current)) {
-            return false;
-        }
-        self.auto_error(agent, &current).is_some() || stored.is_some_and(|v| v.version == current && v.probe >= PROBE && !v.passed)
+        let passed = stored.as_ref().is_some_and(|v| verified_for(v, &current));
+        (self.auto_error(agent, &current).is_some() && !passed)
+            || stored.is_some_and(|v| v.version == current && v.probe >= PROBE && !v.passed)
     }
 }

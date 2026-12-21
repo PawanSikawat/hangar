@@ -218,22 +218,12 @@ impl Engine {
     pub(crate) async fn friction_step_once(&self, kind: Kind, id: &str) {
         // A claim is spent only when the step is recorded: with the log off nothing is, and the
         // step must still count once it is on (#41 review FPRIV-F01).
-        if !self.friction_on() {
+        // The claim comes last, so a log that is off, or a look that failed, spends nothing.
+        if !self.friction_on() || self.inner.store.has_friction(kind, id).await.unwrap_or(true) {
             return;
         }
-        let claimed = self.inner.friction_once.lock().is_ok_and(|mut s| s.insert((kind, id.to_string())));
-        if !claimed {
-            return;
-        }
-        match self.inner.store.has_friction(kind, id).await {
-            Ok(false) => self.friction_step(kind, Some(id)),
-            Ok(true) => {}
-            // Could not tell: give the claim back, a later moment tries again.
-            Err(_) => {
-                if let Ok(mut s) = self.inner.friction_once.lock() {
-                    s.remove(&(kind, id.to_string()));
-                }
-            }
+        if self.inner.friction_once.lock().is_ok_and(|mut s| s.insert((kind, id.to_string()))) {
+            self.friction_step(kind, Some(id));
         }
     }
 
@@ -338,40 +328,23 @@ impl Engine {
         self.friction_flush().await;
         // What the log promises to keep, no more: rows past the retention go before they are handed
         // out, though no scheduler has run to prune them (#41 review FPRIV-F05).
-        if let Err(e) = self.inner.store.prune_friction().await {
-            tracing::debug!("the friction log could not be pruned before an export: {e}");
-        }
+        let _ = self.inner.store.prune_friction().await;
         let events = self.inner.store.friction_since(DateTime::<Utc>::MIN_UTC).await?;
         let text = match format {
             Format::Csv => friction::to_csv(&events),
             Format::Json => serde_json::to_string_pretty(&events).map_err(|e| EngineError::Invalid(e.to_string()))?,
         };
         let path = match out {
-            Some(p) => {
-                write_new_private(p, &text).map_err(|e| EngineError::Io(format!("{}: {e}", p.display())))?;
-                p.to_path_buf()
-            }
+            Some(p) => p.to_path_buf(),
             None => {
                 let dir = self.layout().root().join("exports");
                 hangar_store::private_dir(&dir).map_err(|e| EngineError::Io(format!("exports/: {e}")))?;
-                // Two exports in the same moment get different names, never an error.
+                // Milliseconds and a few random digits: two exports in one moment never meet.
                 let stamp = Utc::now().format("%Y%m%d-%H%M%S%.3f").to_string().replace('.', "");
-                let mut n = 0;
-                loop {
-                    let name = if n == 0 {
-                        format!("friction-{stamp}.{}", format.extension())
-                    } else {
-                        format!("friction-{stamp}-{n}.{}", format.extension())
-                    };
-                    let path = dir.join(name);
-                    match write_new_private(&path, &text) {
-                        Ok(()) => break path,
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
-                        Err(e) => return Err(EngineError::Io(format!("{}: {e}", path.display()))),
-                    }
-                }
+                dir.join(format!("friction-{stamp}-{}.{}", &hangar_core::model::new_id()[20..24], format.extension()))
             }
         };
+        write_new_private(&path, &text).map_err(|e| EngineError::Io(format!("{}: {e}", path.display())))?;
         self.audit("me", "friction.exported", "friction".into(), json!({ "events": events.len(), "format": format.extension() })).await;
         Ok(Exported { path, events: events.len() })
     }

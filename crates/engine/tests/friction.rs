@@ -341,3 +341,17 @@ async fn an_export_holds_no_row_past_the_retention_and_two_at_once_both_succeed(
     assert_ne!(a.path, b.path);
     assert!(a.path.exists() && b.path.exists());
 }
+
+/// A step already in the log (an earlier process) is not recorded again.
+#[tokio::test]
+async fn a_once_ever_step_already_in_the_log_is_not_recorded_again() {
+    let h = harness("");
+    let add = |kind| {
+        let mut e = Event::new(&hangar_core::friction::Tag::fresh("engine"), kind, Utc::now());
+        e.entity = hangar_core::friction::Tag::new("vote").ok();
+        e
+    };
+    h.e.store().add_friction(vec![add(Kind::NewSaved), add(Kind::NewEnabled)]).await.expect("earlier");
+    h.e.set_paused("vote", false).await.expect("resumed");
+    assert_eq!(of(&events(&h.e).await, Kind::NewEnabled).len(), 1, "the earlier one only");
+}

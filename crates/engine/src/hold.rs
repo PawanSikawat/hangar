@@ -62,12 +62,8 @@ fn stays_in_run(cache: &mut Option<Option<std::collections::BTreeSet<(u64, u64)>
     use std::os::unix::fs::MetadataExt;
     let out = cache.get_or_insert_with(|| {
         let refs: Vec<&std::path::Path> = dirs.iter().map(PathBuf::as_path).collect();
-        match hard_links_out(&refs, SCAN_LIMIT, SCAN_TIME) {
-            HardLinks::Found(files) => {
-                Some(files.iter().filter_map(|f| std::fs::symlink_metadata(f).ok()).map(|m| (m.dev(), m.ino())).collect())
-            }
-            HardLinks::Unchecked(_) => None,
-        }
+        let HardLinks::Found(files) = hard_links_out(&refs, SCAN_LIMIT, SCAN_TIME) else { return None };
+        Some(files.iter().filter_map(|f| std::fs::symlink_metadata(f).ok()).map(|m| (m.dev(), m.ino())).collect())
     });
     out.as_ref().is_some_and(|out| !out.contains(id))
 }

@@ -1165,6 +1165,11 @@ mod tests {
         let s = summarise(&[decided("d1", 0, How::Approve, 1_000, "x"), undone], at(3));
         assert_eq!(tally_of(&s, "decide.approved").n, 0);
         assert_eq!(s.automations.len(), 0);
+        // Events with no draft id cannot be matched: a decision stands, an undo is only counted.
+        let mut anon = decided("d2", 0, How::Reject, 5, "x");
+        anon.entity = None;
+        let s = summarise(&[anon, ev(Kind::DraftUndone, 1)], at(3));
+        assert_eq!((tally_of(&s, "decide.rejected").n, tally_of(&s, "decide.undone").n), (1, 1));
     }
 
     #[test]
@@ -1216,7 +1221,12 @@ mod tests {
         let mut enabled = ev(Kind::NewEnabled, 0);
         enabled.at += Duration::minutes(25);
         enabled.entity = Some(tag("auto1"));
-        let s = summarise(&[ev(Kind::NewOpened, 0), drafted, saved, enabled], at(1));
+        // Steps that join nothing (a draft nobody opened, a run of an unknown automation) add no time.
+        let mut stray = ev(Kind::NewFirstRun, 0);
+        stray.entity = Some(tag("unknown"));
+        let s = summarise(&[ev(Kind::NewOpened, 0), drafted, saved, enabled, ev(Kind::NewDrafted, 10), stray], at(11));
+        assert_eq!(measure(&s, "setup.new_opened_to_drafted").n, 1);
+        assert_eq!(measure(&s, "setup.new_to_first_run").n, 0);
         assert_eq!(measure(&s, "setup.new_opened_to_drafted").p50, Some(4 * 60_000));
         assert_eq!(measure(&s, "setup.new_drafted_to_saved").p50, Some(6 * 60_000));
         assert_eq!(measure(&s, "setup.new_saved_to_enabled").p50, Some(15 * 60_000));
