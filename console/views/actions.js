@@ -6,6 +6,11 @@ const ACTIONS = [
   { id: "reply-by-hand", name: "Reply by hand", desc: "Anything you carry out yourself.", kind: "manual", cmd: null, pol: { "example-script": "approve" } },
 ];
 
+// #44 Earned autopilot: team-note runs on its own for pr-digest, inside its contract, after a 10 minute undo window.
+const AP_NOTE = "auto since 18 Dec · undo window 10 min";
+const TEAM_NOTE = { id: "team-note", name: "Team note", desc: "A note to the team through Gmail; Send waits a minute so you can undo.", kind: "agent", cmd: null, delivery: "Claude Code sends it through Gmail with mcp__claude_ai_Gmail__send_message; 60 s to undo, 10 minutes under autopilot", pol: { "pr-digest": "auto", "pr-review": "approve" }, ap: { "pr-digest": AP_NOTE }, contract: ["to team@example.org", "links only to github.com", "at most 600 characters"] };
+const LONG_NOTE = { ...TEAM_NOTE, id: "team-note-weekly-digest-for-the-platform-and-docs-working-group", name: "Weekly digest for the platform and docs working group", pol: { "pr-digest-for-the-platform-and-docs-working-group": "auto" }, ap: { "pr-digest-for-the-platform-and-docs-working-group": AP_NOTE } };
+
 function historyCard() {
   const rows = [
     [pill("you"), html`<b>Team note</b>: contract rule <b>links only to github.com</b> added<div class="sub2">6d ago · from ${lnk("a suggestion", "#")}</div>`, "6 drafts since, 1 refused by it"],
@@ -24,7 +29,7 @@ function page(list = ACTIONS, learning = "", history = false) {
       a.kind,
       a.cmd ? html`<span class="mono">${a.cmd}</span>` : a.delivery || "you, by hand",
       a.contract ? html`<span class="chipset">${a.contract.map((r) => html`<span class="chip">${r}</span>`)}</span>` : html`<span class="muted">none</span>`,
-      html`<span class="chipset">${Object.entries(a.pol).map(([au, p]) => html`<span class="chip">${au}: <b class="${p === "auto" ? "warn" : ""}">${p}</b></span>`)}</span>`,
+      html`<span class="chipset">${Object.entries(a.pol).map(([au, p]) => html`<span class="chip">${au}: <b class="${p === "auto" ? "warn" : ""}">${p}</b></span>${a.ap?.[au] ? html`<span class="ap-tag">${a.ap[au]}</span>` : ""}`)}</span>`,
     ])) }) : empty("No actions.", "Define outward actions in actions.yaml.", { icon: "send" })}
     ${learning ? learningCard(learning) : ""}
     ${history ? historyCard() : ""}`);
@@ -58,6 +63,8 @@ view("actions", {
     "learning-stop": { label: "Three contract suggestions turned down: Stop suggesting here", covers: ["action.contract family, per action", "kept as is and undone count; applied breaks it"], render: () => page(ACTIONS, "stop") },
     "learning-stop-confirm": { label: "Stop suggesting contract rules: the exact change first", covers: ["<action>: analyse: skip in actions.yaml"], render: () => { page(ACTIONS, "stop"); dialog("Stop suggesting contract rules for Team note?", html`<div>Hangar adds one line to <span class="mono">team-note</span> in <span class="mono">actions.yaml</span>:</div>${diff([["@", "team-note:"], ["+", "  analyse: { skip: [action.contract] }"]])}<div class="muted">A rule already applied keeps its Undo. Undo removes exactly this line.</div>`, dialogActions("Stop suggesting", { icon: "x" }), { icon: "sparkle" }); } },
     history: { label: "History of actions.yaml, per action", covers: ["GET /actions/history", "owner from the row, never from the file alone"], render: () => page(ACTIONS, "applied", true) },
+    autopilot: { tall: true, narrow: true, label: "Autopilot on: auto since 18 Dec, undo window 10 min (#44)", covers: ["policy auto", "the note beside the action", "autopilot.undo_secs"], render: () => page([...ACTIONS, TEAM_NOTE]) },
+    "autopilot-long": { tall: true, narrow: true, label: "Edge: a very long action and automation name (#44)", covers: ["chips wrap, nothing overflows"], render: () => page([...ACTIONS, LONG_NOTE]) },
     "learning-applied": { label: "A tighter contract, applied and measured", covers: ["drafts since, refused by the rule", "Undo"], render: () => page(ACTIONS, "applied") },
   },
 });

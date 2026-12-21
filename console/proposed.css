@@ -1,1 +1,8 @@
 /* Staging for styles a mockup proposes before they are built; empty when none are pending. */
+
+/* #44 Earned autopilot */
+/* The three guard rails, one sentence each. */
+ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
+/* "auto since 18 Dec · undo window 10 min", beside an action's policy. */
+.ap-tag { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; color: var(--muted); font-size: var(--fs-sm); line-height: 1.4; }
+.chipset + .ap-tag, .pill + .ap-tag { margin-left: 8px; }

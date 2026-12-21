@@ -54,7 +54,7 @@ const NEEDS = [
   { key: "channel:slack", kind: "channel", title: "Alerts to Slack are failing", auto: "", since: "3h", sub: "HTTP 404 since 3h ago", what: "The last alert to Slack got HTTP 404: the webhook may have been removed. Alerts to Slack wait; you were told once on this Mac.", button: "Test again", second: "Open Alerts" },
   { key: "verify:codex", kind: "verify_failed", title: "Codex 0.178.0 failed its safety check", auto: "", since: "4m", sub: "checked by Hangar · 2 runs blocked", what: "Hangar ran Verify safety itself when Codex updated to 0.178.0: a write outside the run folder succeeded. Hangar will not run Codex until a check passes; 2 runs were blocked.", button: "Open AI tools", second: "Re-check" },
 ];
-const NEED_LABEL = { held: ["held", "bad"], problem: ["does not load", "warn"], health: ["health check failing", "warn"], channel: ["alert channel", "warn"], disk: ["disk space", "bad"], verify: ["safety check", "warn"], verify_failed: ["safety check failed", "bad"] };
+const NEED_LABEL = { held: ["held", "bad"], problem: ["does not load", "warn"], health: ["health check failing", "warn"], channel: ["alert channel", "warn"], disk: ["disk space", "bad"], verify: ["safety check", "warn"], verify_failed: ["safety check failed", "bad"], autopilot_off: ["autopilot off", "info"] };
 
 function needRow(n, on) {
   const [label, tone] = NEED_LABEL[n.kind];
@@ -64,7 +64,7 @@ function needRow(n, on) {
 function needDetail(n) {
   const [label, tone] = NEED_LABEL[n.kind];
   return html`
-    ${dhead(html`${pill(label, tone === "bad" ? "bad" : "warn")}<span class="muted">waiting on you since ${n.since} ago · leaves when fixed</span>`,
+    ${dhead(html`${pill(label, tone === "bad" ? "bad" : tone === "info" ? "info" : "warn")}<span class="muted">waiting on you since ${n.since} ago · leaves when fixed</span>`,
       html`${n.second ? btn(n.second, {}) : ""}${btn(n.button, { kind: "primary", icon: n.kind === "problem" ? "edit" : n.kind === "channel" ? "send" : "runs" })}`,
       { href: "#", label: "Inbox" })}
     ${head(n.title, [n.auto ? lnk(n.auto, "#") : "Hangar", `since ${n.since} ago`])}
@@ -251,6 +251,90 @@ function contractConfirm() {
   dialog("Tighten Team note?", html`<div>Hangar changes one line in <span class="mono">actions.yaml</span>:</div><div class="mono ev-diff"><div class="add">+   contract:</div><div class="add">+     links: ["github.com"]</div></div><div class="muted">Every draft of team-note, from any automation, must then pass “links only to github.com”: a draft that breaks it is refused, whatever the policy. Undo it from Actions.</div>`, dialogActions("Change", { icon: "check" }), { icon: "shield" });
 }
 
+// Earned autopilot (#44): after 10 drafts approved unchanged, offer to let
+// `team-note` drafts from `pr-digest` send on their own, inside a contract built
+// from what those drafts used, with a 10 minute undo window.
+const AP = { id: "s5", action: "team-note", auto: "pr-digest", age: "2h" };
+const AP_LONG = "team-note-weekly-digest-for-the-platform-and-docs-working-group";
+const AP_BODY = `7 open PRs on example/lumen, 3 waiting on review.
+
+- #4711 Add retry backoff to the HTTP client (review requested)
+- #4718 Split the storage backends into a package
+- #4722 Docs for the admin CLI
+
+Board: https://github.com/example/lumen/pulls`;
+const AP_BODY_OUT = AP_BODY.replace("https://github.com/example/lumen/pulls", "https://bit.ly/lumen-board");
+const AP_DRAFTS = [
+  ["Team note: 7 open PRs, 3 waiting on review", "18 Dec"],
+  ["Team note: 6 open PRs, 2 waiting on review", "15 Dec"],
+  ["Team note: 8 open PRs, 4 waiting on review", "13 Dec"],
+  ["Team note: 5 open PRs, 1 waiting on review", "10 Dec"],
+  ["Team note: 5 open PRs, none waiting on review", "8 Dec"],
+];
+const apMono = (t) => html`<span class="mono">${t}</span>`;
+const apTitle = (name = AP.action) => html`Let ${apMono(name)} drafts from ${apMono(AP.auto)} send on their own?`;
+const apContract = () => html`<span class="chipset"><span class="chip">to: team@example.org</span><span class="chip">links only to github.com</span><span class="chip">at most 600 characters</span></span>`;
+
+function apRow(on, name = AP.action) {
+  return row(runRing("queued"), html`<a href="#">${apTitle(name)}</a>`, AP.age, meta([html`<span class="info">earned autopilot</span>`, "you approved the last 10 unchanged", "over 12 days", "last on 18 Dec"]), { on, id: AP.id });
+}
+const AP_NEED = { key: "autopilot:team-note", kind: "autopilot_off", title: html`Autopilot for ${apMono("team-note")} went back to approval`, auto: "pr-digest", since: "1h", sub: "you undid a draft on 21 Dec" };
+function apNeedRow(on) {
+  const [label, tone] = NEED_LABEL[AP_NEED.kind];
+  return row(checkRing("warn"), html`<a href="#">${AP_NEED.title}</a>`, AP_NEED.since, meta([html`<span class="${tone}">${label}</span>`, AP_NEED.sub]), { on, id: AP_NEED.key });
+}
+/** The rows autopilot adds to Waiting for me: "offer" (the suggestion), "revert" (the need), "long" (a very long action name). */
+function apRows(sel, mode) {
+  return mode === "revert" ? apNeedRow(sel === AP_NEED.key) : apRow(sel === AP.id, mode === "long" ? AP_LONG : AP.action);
+}
+function apNeedDetail() {
+  return html`
+    ${dhead(html`${pill("autopilot off", "info")}<span class="muted">a note from Hangar · ${AP_NEED.since} ago</span>`, btn("Open the suggestion", { kind: "primary", icon: "runs" }), { href: "#", label: "Inbox" })}
+    ${head(AP_NEED.title, [lnk(AP.auto, "#"), `since ${AP_NEED.since} ago`])}
+    ${alert(html`Autopilot for ${apMono("team-note")} went back to approval.`, "You undid a draft on 21 Dec (within its 10 minute window). It is offered again after 10 more drafts you approve unchanged.", "info")}`;
+}
+
+/** `status`: pending, applied, undone. */
+function apDetail({ status = "pending", name = AP.action } = {}) {
+  const pending = status === "pending";
+  const applied = status === "applied";
+  const undone = status === "undone";
+  return html`
+    ${dhead(html`${pill(pending ? "suggested setting" : status, pending ? "info" : applied ? "ok" : "")}<span class="muted">${pending ? "from your own decisions · you decide" : applied ? "from your own decisions · you can take it back" : "from your own decisions"}</span>`,
+      pending ? html`${btn("Keep as is", { icon: "x", kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", kbd: "a" })}` : applied ? btn("Undo", { icon: "refresh" }) : "",
+      { href: "#", label: "Inbox" })}
+    ${head(apTitle(name), [lnk(name, "#"), lnk(AP.auto, "#"), "you approved the last 10 unchanged", html`suggested ${AP.age} ago`])}
+    ${applied ? alert("On since 18 Dec.", "7 sent on their own, 0 undone. Each waited 10 minutes first.", "ok") : ""}
+    ${undone ? alert("Went back to approval on 21 Dec.", "You undid a draft (Team note: 7 open PRs, 3 waiting on review) within its 10 minute window. The first draft you reject or undo switches it back to approval. It is offered again after 10 more drafts you approve unchanged.", "warn") : ""}
+    ${card({ icon: "inbox", title: "The record", tag: 1, aside: "10 drafts, no edit", body: html`<div class="pad stack">${grid(pending ? 2 : 3, [
+        kv("Approved with no edit", "10 of 10", "none flagged, none held"),
+        kv("Over", "12 days", "first 6 Dec · last 18 Dec"),
+        ...(pending ? [] : [kv("Since 18 Dec", undone ? "3 sent on their own, 1 undone" : "7 sent on their own, 0 undone")])])}
+      ${tbl(["Last drafts", "Approved"], AP_DRAFTS.map(([subj, when]) => [lnk(subj, "#"), when]))}</div>`,
+      note: html`Counted: your own decisions on ${apMono("team-note")} drafts from ${apMono(AP.auto)}. A draft from a flagged case or a held run never counts.` })}
+    ${card({ icon: "shield", title: pending ? "Proposed contract" : "Contract", tag: 2, body: html`<div class="pad">${apContract()}</div>`,
+      note: "Built from what those 10 drafts used, and nothing wider: their recipients, the hosts they linked to, and the longest one." })}
+    ${card({ icon: "clock", title: "Undo window", tag: 3, body: html`<div class="pad"><b>10 minutes:</b> each auto-sent draft waits 10 minutes and you can Undo it.</div>` })}
+    ${card({ icon: "shield", title: "Guard rails", tag: 4, body: html`<div class="pad"><ul class="ap-rails"><li>The first draft you reject or undo switches it back to approval.</li><li>A draft outside the contract waits for you as today.</li><li>A change to the model, a skill or a guideline starts the count again.</li></ul></div>` })}`;
+}
+function apPage(opts = {}) {
+  top(["Work", "Inbox", "Earned autopilot"]);
+  const { list: L, detail: D } = layout("split", { sel: true });
+  L(list("pending", opts.sel ?? AP.id, { ap: opts.list || "offer", sug: false }));
+  D(opts.detail || apDetail(opts));
+}
+function apConfirm() {
+  dialog("Let team-note drafts from pr-digest send on their own?", html`<div>Hangar changes two parts of <span class="mono">automations/pr-digest/automation.yaml</span>:</div><div class="mono ev-diff"><div class="ctx">  permissions:</div><div class="ctx">    default: never</div><div class="del">−   team-note: approve</div><div class="add">+   team-note: auto</div><div class="add">+ autopilot:</div><div class="add">+   undo_secs: 600</div><div class="add">+   contract:</div><div class="add">+     team-note:</div><div class="add">+       to: [team@example.org]</div><div class="add">+       links: [github.com]</div><div class="add">+       max_chars: 600</div></div><div class="muted">Nothing else in the file changes. Each draft that passes the contract waits 10 minutes, and you can Undo it. Hangar checks the contract on every draft; one that breaks it waits for you. Undo from here or from the automation removes exactly these lines.</div>`, dialogActions("Change", { icon: "check" }), { icon: "shield" });
+}
+const AP_BASE = { status: "pending", action: "team-note", actionName: "Team note", kind: "agent", via: "Gmail", where: "new", to: "team@example.org", subject: "Team note: 7 open PRs, 3 waiting on review", run: "r3", auto: "pr-digest", age: "6m" };
+function apDraftPage(over) {
+  const d = { ...AP_BASE, ...over, id: "d9" };
+  top(["Work", "Inbox", d.subject]);
+  const { list: L, detail: D } = layout("split", { sel: true });
+  L(list("pending", "d9", { sug: false, extra: [d] }));
+  D(detailFor(d));
+}
+
 // A suggested setting (#14 slice 7): sonnet instead of opus, from a check
 // the owner started with the automation's own evals.
 function modelRow(on) {
@@ -325,12 +409,12 @@ function suggestionPage(opts = {}) {
   D(suggestionDetail(opts));
 }
 
-function list(show, sel, { empty: none = false, kb = "", over = {}, sug = true, remind = false, model = false, contract = false, needs = false } = {}) {
-  const all = DRAFTS.map((d) => (over[d.id] ? { ...d, ...over[d.id] } : d));
+function list(show, sel, { empty: none = false, kb = "", over = {}, sug = true, remind = false, model = false, contract = false, needs = false, ap = "", extra = [] } = {}) {
+  const all = [...extra, ...DRAFTS].map((d) => (over[d.id] ? { ...d, ...over[d.id] } : d));
   const drafts = none ? [] : all.filter((d) => (show === "pending" ? waiting(d) : !waiting(d)));
   const proposal = show === "pending" && !none;
   return html`<div class="list-top">${tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], show, "", { hrefFor: () => "#" })}</div>
-    <div class="rows">${needs && show === "pending" ? NEEDS.filter((n) => n.critical).map((n) => needRow(n, sel === n.key)) : ""}${needs && show === "pending" ? NEEDS.filter((n) => !n.critical).map((n) => needRow(n, sel === n.key)) : ""}${proposal ? proposalRow(sel === "p1") : ""}${proposal && sug ? suggestionRow(sel === "s1") : ""}${proposal && remind ? remindRow(sel === "s2") : ""}${proposal && model ? modelRow(sel === "s3") : ""}${proposal && contract ? contractRow(sel === "s4") : ""}${drafts.length ? drafts.map((d) => {
+    <div class="rows">${needs && show === "pending" ? NEEDS.filter((n) => n.critical).map((n) => needRow(n, sel === n.key)) : ""}${needs && show === "pending" ? NEEDS.filter((n) => !n.critical).map((n) => needRow(n, sel === n.key)) : ""}${proposal ? proposalRow(sel === "p1") : ""}${proposal && sug ? suggestionRow(sel === "s1") : ""}${proposal && remind ? remindRow(sel === "s2") : ""}${proposal && model ? modelRow(sel === "s3") : ""}${proposal && contract ? contractRow(sel === "s4") : ""}${proposal && ap ? apRows(sel, ap) : ""}${drafts.length ? drafts.map((d) => {
       const r = row(runRing(RING[d.status]), html`<a href="#">${d.subject}</a>`, d.age, meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.shadow ? html`<span class="info">shadow</span>` : "", d.actionName, RUNS.find((x) => x.id === d.run).title, d.status === "failed" && d.nothingSent ? "failed · nothing sent" : d.status !== "pending" ? d.status : ""]), { on: d.id === sel, id: d.id });
       return d.id === kb ? raw(String(r).replace('class="row', 'class="row kb')) : r;
     }) : empty(show === "pending" ? "Nothing waiting for approval." : "No decisions yet.", "", { icon: "inbox" })}</div>
@@ -347,7 +431,7 @@ function deliveryCard(d) {
     return card({ icon: "send", title: "Delivery", body: grid(3, [
       kv("Via", `${d.via}, through Claude Code`, "no tools to read mail; Hangar approves the one call, with your text"),
       kv("Where", "a new message", d.subject),
-      kv("To", "dev@lists.example.org", "")]), note: "Send waits 60 s so you can undo." });
+      kv("To", d.to || "dev@lists.example.org", "")]), note: d.ap ? "Autopilot waits 10 minutes before it sends, so you can undo." : "Send waits 60 s so you can undo." });
   }
   if (where === "search") {
     return card({ icon: "send", title: "Delivery", body: grid(3, [
@@ -373,7 +457,7 @@ function detailFor(d0, over = {}) {
   const manual = d.kind === "manual";
   const agent = d.kind === "agent";
   const run = RUNS.find((x) => x.id === d.run);
-  const body = d.id === "d7" ? "Approve and merge on moving the scheduler docs; the draft site is at https://bit.ly/af-sched-docs and looks good to me." : d.id === "d2" ? "The new `deprecated_args` check misses positional arguments: `LegacyPlugin(\"name\", dag)` passes it. A test with a positional call would catch it." : d.id === "d4" ? "Thanks, the licence headers look right now." : d.id === "d3" ? "Approve (review only)\n\nChecked on macOS 15 (arm64), Python 3.12:\n- the tests and lint\n- licence headers\n- a clean build\n- the storage examples" : BODY;
+  const body = d.ap === "outside" ? AP_BODY_OUT : d.ap ? AP_BODY : d.id === "d7" ? "Approve and merge on moving the scheduler docs; the draft site is at https://bit.ly/af-sched-docs and looks good to me." : d.id === "d2" ? "The new `deprecated_args` check misses positional arguments: `LegacyPlugin(\"name\", dag)` passes it. A test with a positional call would catch it." : d.id === "d4" ? "Thanks, the licence headers look right now." : d.id === "d3" ? "Approve (review only)\n\nChecked on macOS 15 (arm64), Python 3.12:\n- the tests and lint\n- licence headers\n- a clean build\n- the storage examples" : BODY;
   const rationale = d.id === "d8" ? "The rename touches the queue docs you maintain; a short approval with one question is enough." : d.id === "d2" ? "The PR adds the deprecation check; a positional call slips through. A short review comment is enough." : "You asked to weigh in on deprecations in your areas. The proposal affects the plugin docs you maintain.";
   return html`
     ${dhead(html`${pill(d.refused || d.pillRefused ? "refused" : d.status, d.refused || d.pillRefused ? "bad" : TONE[d.status])}${d.shadow ? pill("shadow", "info") : ""}<span class="muted">${d.actionName} · ${manual ? "you carry it out" : agent ? `sent through ${d.via}` : "runs a command"}</span>`,
@@ -385,7 +469,7 @@ function detailFor(d0, over = {}) {
         : d.status === "approved" && agent ? btn("Sending…", { kind: "primary", icon: "send", disabled: true })
         : d.status === "failed" && agent ? html`${btn("I sent it myself", { icon: "check", kbd: "h" })}${btn("Back to Inbox", { icon: "inbox", kbd: "b" })}` : "",
       { href: "#", label: "Inbox" })}
-    ${head(d.subject, [lnk(run.title, "#"), lnk(d.auto, "#"), html`proposed ${d.age} ago`, ...(agent && (d.where || "pinned") === "pinned" ? [html`<b>replies to author@example.org's message of 14 Dec · to dev@lists.example.org</b>`] : agent && d.where === "search" ? [html`<span class="warn">Claude Code finds the thread itself</span>`] : agent && d.where === "new" ? [html`<b>a new message to dev@lists.example.org</b>`] : [])])}
+    ${head(d.subject, [lnk(run.title, "#"), lnk(d.auto, "#"), html`proposed ${d.age} ago`, ...(agent && (d.where || "pinned") === "pinned" ? [html`<b>replies to author@example.org's message of 14 Dec · to dev@lists.example.org</b>`] : agent && d.where === "search" ? [html`<span class="warn">Claude Code finds the thread itself</span>`] : agent && d.where === "new" ? [html`<b>a new message to ${d.to || "dev@lists.example.org"}</b>`] : [])])}
     ${d.shadow ? alert("Shadow: it would have gone on its own.", html`Its action's policy is <b>auto</b>, but ${d.auto} is in shadow mode until you approve its drafts as written on 5 runs (2 so far). Approve it unchanged to count this run; edit or reject it and this run does not count.`, "info") : ""}
     ${d.flagged ? alert("From a case flagged for possible prompt injection.", html`${d.held ? "Its action's policy is auto, but Hangar held it: " : ""}the run that wrote it ${lnk("tripped a check", "#")} after reading outside text. Read every word and where it goes before sending; the run may have been steered.`, "bad") : ""}
     ${d.status === "approved" && agent ? alert("Sending now.", html`The countdown stopped; Claude Code is replying in the thread through ${d.via}. Undo is no longer possible. This updates when it is done.`, "info") : ""}
@@ -393,19 +477,21 @@ function detailFor(d0, over = {}) {
     ${d.chat && d.status === "rejected" ? alert(`Rejected from ${d.chat}.`, html`You pressed Reject in ${d.chat} 6 m ago. The message there says so.`, "ok") : ""}
     ${d.chat && d.status === "sent" ? alert(`Approved from ${d.chat}, then sent.`, html`Decided in ${d.chat} 6 m ago, 41 s after the notification; the Inbox waited out the undo window.`, "ok") : ""}
     ${d.inboxOnly ? alert(`Inbox only: ${d.inboxOnly}`, "Telegram and Slack never offer this draft; decide it here. The decision is recorded as made in the Inbox.", "info") : ""}
-    ${d.status === "sending" && !d.chat ? alert("Sending in 42 s.", html`Undo puts it back in the Inbox unchanged; Send now skips the wait. After that, ${d.via} replies in the thread through Claude Code, with only the tools to find the thread and send.`, "info") : ""}
+    ${d.status === "sending" && !d.chat && !d.ap ? alert("Sending in 42 s.", html`Undo puts it back in the Inbox unchanged; Send now skips the wait. After that, ${d.via} replies in the thread through Claude Code, with only the tools to find the thread and send.`, "info") : ""}
     ${d.status === "drafted" ? alert(`Draft created in ${d.via}.`, html`It is in the thread, ready for you to send from ${d.via}. ${lnk(`Open it in ${d.via}`, "#")}`, "ok") : ""}
     ${d.status === "sent" && agent && d.changed ? alert(`Sent through ${d.via}, but ${d.via} changed the text.`, html`Hangar read the sent message back: it is not exactly what you approved. ${d.via} turned 1 link into a google.com redirect:<div class="mono" style="margin-top:6px">− https://github.com/example/lumen/issues/4712<br>+ https://www.google.com/url?q=https://github.com/example/lumen/issues/4712&amp;source=gmail…</div>A recommended action item asks whether to send a correction. ${lnk(`Open it in ${d.via}`, "#")}`, "warn") : ""}
     ${d.status === "sent" && agent && !d.changed ? (d.byHand ? alert("Sent by hand.", "You replied yourself after Hangar could not send it; its action item is closed.", "ok") : alert(`Sent through ${d.via}.`, html`Replied in the thread at 18:42. ${lnk(`Open it in ${d.via}`, "#")}`, "ok")) : ""}
     ${d.where === "refused" ? alert("Refused: it would go to someone not on that message.", html`The run named the reply's recipients as dev@lists.example.org and list-owner@evil.example, but the message it replies to was sent by author@example.org to dev@lists.example.org only. Hangar checked that message itself. Nothing was sent.`, "bad") : ""}
     ${d.refused ? alert("Refused by the action's contract.", html`The draft broke 2 of the rules in <span class="mono">actions.yaml</span>, so it never waited for you: it links to bit.ly, and it contains “(merging)”. Nothing was sent. If the rule is wrong, change the contract; the automation's next run proposes again.`, "bad") : ""}
-    ${d.refused ? "" : d.status === "failed" ? alert("The action failed.", agent ? d.scope ? `Claude's ${d.via} connector does not have Google's permission to send mail ("Insufficient scope"). Nothing was sent. Reconnect ${d.via} in Claude → Settings → Connectors and allow everything it asks for, or copy the text, reply yourself, and press I sent it myself.` : `Hangar did not approve the call to ${d.via}'s reply tool: it added an HTML body, so it was not the text you approved. Nothing was sent. Back to Inbox to try again, or create a draft instead.` : "gh exited 1: HTTP 403, Resource not accessible by personal access token. A required action item was added to fix it.", "bad") : ["sending", "drafted", "sent"].includes(d.status) && agent ? "" : d.status === "superseded" ? alert("Replaced by a newer draft.", html`A later run of ${d.auto} drafted this reply again before anyone decided, so only ${lnk("the newer draft", "#")} can be sent.`) : alert("Why:", rationale)}
+    ${d.refused ? "" : d.status === "failed" ? alert("The action failed.", agent ? d.scope ? `Claude's ${d.via} connector does not have Google's permission to send mail ("Insufficient scope"). Nothing was sent. Reconnect ${d.via} in Claude → Settings → Connectors and allow everything it asks for, or copy the text, reply yourself, and press I sent it myself.` : `Hangar did not approve the call to ${d.via}'s reply tool: it added an HTML body, so it was not the text you approved. Nothing was sent. Back to Inbox to try again, or create a draft instead.` : "gh exited 1: HTTP 403, Resource not accessible by personal access token. A required action item was added to fix it.", "bad") : ["sending", "drafted", "sent"].includes(d.status) && agent ? "" : d.status === "superseded" ? alert("Replaced by a newer draft.", html`A later run of ${d.auto} drafted this reply again before anyone decided, so only ${lnk("the newer draft", "#")} can be sent.`) : d.ap ? "" : alert("Why:", rationale)}
+    ${d.ap === "outside" ? alert("Waiting for you: outside what autopilot sends on its own (links only to github.com)", html`This draft links to <span class="mono">bit.ly</span>. Nothing was sent. Decide it as you do today: Send, edit it, or Reject.`, "warn") : ""}
+    ${d.ap === "undo" ? alert("Autopilot: sends in 9:41.", html`It is inside the contract (to team@example.org · links only to github.com · at most 600 characters). Undo puts it back in the Inbox, unchanged and waiting for you, and switches autopilot back to approval. Send now skips the wait.`, "info", btn("Undo", { cls: "sm", icon: "x" })) : ""}
     ${card({ title: pending ? "Text (edit before approving)" : "Text", right: html`${d.edited ? html`<span class="muted">Edited · kept while this page updates</span>` : ""}${btn("Copy", { icon: "copy", cls: "sm" })}`, body: pending
       ? html`<div class="pad"><div class="form one" style="padding:0">${d.kind === "command" ? html`<div class="field"><label>Target</label>${input("example/lumen#4711", { name: "target" })}</div>` : ""}<div class="field"><label>Subject</label>${input(d.subject, { name: "subject" })}</div><div class="field"><label>Body</label><textarea class="draft-body" name="body">${d.edited ? body + "\n\nHappy to look again once the retry test lands." : body}</textarea></div></div></div>`
       : html`<div class="draft-text">${body}</div>` })}
     ${agent ? deliveryCard(d) : ""}
     ${d.action === "list-reply" && d.kind === "agent" ? contractCard(d.refused ? REFUSED : over.broken || {}) : ""}
-    ${card({ title: "Decision", body: grid(3, [kv("Policy", d.shadow ? html`auto <span class="muted">· shadow: waits for you</span>` : "approve"), kv("Decided", pending ? "—" : `${d.age} ago`, pending ? "" : html`from ${d.chat || "the Inbox"}`), kv("Outcome", d.status === "sent" ? (d.changed ? "sent; Gmail changed 1 link" : "copied; sent by hand") : d.status === "failed" ? (agent ? "nothing sent" : "exit 1") : d.status === "rejected" ? (d.refused ? "refused by the contract" : "rejected: already voted on the thread") : d.status === "superseded" ? "superseded by a newer draft" : "—")]) })}`;
+    ${card({ title: "Decision", body: grid(3, [kv("Policy", d.ap ? html`auto <span class="muted">· autopilot since 18 Dec</span>` : d.shadow ? html`auto <span class="muted">· shadow: waits for you</span>` : "approve"), kv("Decided", pending ? "—" : `${d.age} ago`, pending ? "" : html`from ${d.chat || (d.ap ? "autopilot" : "the Inbox")}`), kv("Outcome", d.status === "sent" ? (d.changed ? "sent; Gmail changed 1 link" : "copied; sent by hand") : d.status === "failed" ? (agent ? "nothing sent" : "exit 1") : d.status === "rejected" ? (d.refused ? "refused by the contract" : "rejected: already voted on the thread") : d.status === "superseded" ? "superseded by a newer draft" : "—")]) })}`;
 }
 
 function pageWith(sel, over) {
@@ -445,6 +531,15 @@ view("inbox", {
     "suggestion-contract-confirm": { label: "Change: one key in actions.yaml", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}"], render: () => { contractPage(); contractConfirm(); } },
     "suggestion-contract-applied": { label: "Changed: the contract is tighter", sel: true, covers: ["definition.tuned", "Undo from Actions"], render: () => { contractPage({ status: "applied" }); toasts([["Contract tightened · saved to actions.yaml", "ok"]]); } },
     "suggestion-contract-stale": { label: "No longer suggested: the contract changed", sel: true, covers: ["re-checked on read"], render: () => contractPage({ status: "stale" }) },
+    "autopilot": { label: "Earned autopilot: the row in Waiting for me (#44)", sel: true, covers: ["suggestion facet permissions.<action>", "10 approved unchanged", "over 12 days"], render: () => apPage({ sel: "", detail: empty("Select a draft", "Its full text, where it goes and why the automation proposed it are shown here.", { icon: "inbox" }) }) },
+    "autopilot-detail": { tall: true, label: "Earned autopilot: the record, the contract, the undo window (#44)", sel: true, covers: ["the 10 drafts", "contract from what was used, nothing wider", "undo_secs", "guard rails", "Change (a), Keep as is (r)"], render: () => apPage() },
+    "autopilot-confirm": { tall: true, label: "Change: two parts of automation.yaml (#44)", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}", "permissions.<action>: auto", "autopilot: {undo_secs, contract}"], render: () => { apPage(); apConfirm(); } },
+    "autopilot-applied": { tall: true, label: "Applied: on since 18 Dec, with Undo (#44)", sel: true, covers: ["definition.tuned", "counts since", "Undo"], render: () => { apPage({ status: "applied" }); toasts([["Autopilot is on for team-note. Each draft waits 10 minutes first.", "ok"]]); } },
+    "autopilot-reverted-need": { label: "A note: autopilot went back to approval (#44)", sel: true, covers: ["need kind autopilot_off", "the undone draft", "offered again after 10 more"], render: () => { top(["Work", "Inbox", "Autopilot went back to approval"]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", AP_NEED.key, { ap: "revert", sug: false })); D(apNeedDetail()); } },
+    "autopilot-reverted": { tall: true, label: "The suggestion, undone, with the reason (#44)", sel: true, covers: ["status undone", "the reason in an alert", "same guard rails"], render: () => apPage({ status: "undone" }) },
+    "autopilot-outside": { tall: true, label: "A draft outside the autopilot contract waits for you (#44)", sel: true, covers: ["contract checked on every draft", "waits as today"], render: () => apDraftPage({ ap: "outside" }) },
+    "autopilot-undo-window": { tall: true, label: "An auto-sent draft inside its 10 minute window (#44)", sel: true, covers: ["status sending", "POST /drafts/:id/undo", "undo_secs"], render: () => apDraftPage({ ap: "undo", status: "sending" }) },
+    "autopilot-long": { label: "Edge: a very long action name (#44)", sel: true, covers: ["the row truncates, the detail wraps"], render: () => apPage({ list: "long", name: AP_LONG }) },
     "suggestion-limit": { label: "A new soft limit, from runs that keep passing it", sel: true, covers: ["facet limits.cost.soft", "at most 1.5x, below hard", "the runs over it"], render: () => { top(["Work", "Inbox", "Raise pr-review's soft cost limit"]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", "s2", { remind: true })); D(limitDetail()); } },
     "suggestion-remind": { label: "A suggested setting: remind later, from your Too early clicks", sel: true, covers: ["facet lifecycle.stale_after_days", "three distinct cases", "the one-line diff"], render: () => remindPage() },
     "suggestion-remind-confirm": { label: "Change: says the safety net gets quieter", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}"], render: () => { remindPage(); remindConfirm(); } },
