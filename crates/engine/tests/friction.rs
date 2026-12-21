@@ -300,3 +300,44 @@ async fn the_first_run_of_a_new_automation_and_a_run_that_cannot_start_are_recor
     let waiting = of(&evs, Kind::RunWaiting);
     assert!(waiting.iter().any(|e| e.element.as_ref().is_some_and(|t| matches!(t.as_str(), "preflight" | "start"))), "{waiting:?}");
 }
+
+/// FPRIV-F01 / VSURF-F03: a once-ever step is not spent while the log is off.
+#[tokio::test]
+async fn a_once_ever_step_is_not_spent_while_the_log_is_off() {
+    let h = harness("friction_log: false\n");
+    h.e.store()
+        .add_friction(vec![{
+            let mut e = Event::new(&hangar_core::friction::Tag::fresh("engine"), Kind::NewSaved, Utc::now());
+            e.entity = hangar_core::friction::Tag::new("vote").ok();
+            e
+        }])
+        .await
+        .expect("saved");
+    h.e.set_paused("vote", true).await.expect("paused");
+    h.e.set_paused("vote", false).await.expect("resumed with the log off");
+    assert!(of(&events(&h.e).await, Kind::NewEnabled).is_empty(), "nothing is recorded while it is off");
+    write(h.home.path(), "hangar.yaml", "notifications: true\nclaude_binary: sh\nmin_free_disk_gb: 0\nfriction_log: true\n");
+    h.e.reload();
+    h.e.set_paused("vote", true).await.expect("paused");
+    h.e.set_paused("vote", false).await.expect("resumed with the log on");
+    h.e.set_paused("vote", true).await.expect("paused");
+    h.e.set_paused("vote", false).await.expect("again");
+    assert_eq!(of(&events(&h.e).await, Kind::NewEnabled).len(), 1, "recorded once, once the log is on");
+}
+
+/// FPRIV-F05: an export holds only what the retention keeps, and two exports in a moment both work.
+#[tokio::test]
+async fn an_export_holds_no_row_past_the_retention_and_two_at_once_both_succeed() {
+    let h = harness("");
+    h.e.store()
+        .add_friction(vec![Event::new(&hangar_core::friction::Tag::fresh("old"), Kind::Click, Utc::now() - chrono::Duration::days(200))])
+        .await
+        .expect("old event");
+    let (a, b) = (
+        h.e.friction_export(Format::Json, None).await.expect("first"),
+        h.e.friction_export(Format::Json, None).await.expect("second, the same moment"),
+    );
+    assert_eq!((a.events, b.events), (0, 0), "the 200-day-old row was pruned first");
+    assert_ne!(a.path, b.path);
+    assert!(a.path.exists() && b.path.exists());
+}

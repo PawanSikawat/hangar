@@ -1998,9 +1998,17 @@ await step("friction-off", async () => {
   await shoot("friction-off");
   // Off records nothing: a batch is refused quietly.
   const sent = await api("POST", "/friction/events", { session: "walk-1", events: [{ kind: "click", element: "walk.check" }] });
-  if (sent.recorded !== 0) throw new Error("off must record nothing");
+  if (sent.recorded !== 0 || sent.enabled !== false) throw new Error("off must record nothing and say it is off");
+  // The page's own batch while it is off pauses its recorder; turning the log on must wake it.
+  await b.eval("import('/friction.js').then((m) => { m.record('click', { element: 'walk.while-off' }); return m.flushFriction(); }).then(() => true)");
   await b.eval("document.querySelector('input[name=\"friction\"]').click(); true");
   await expect(() => b.eval("!document.body.textContent.includes('Recording is off.')"), "on again");
+  await b.eval("import('/friction.js').then((m) => { m.record('click', { element: 'walk.after-on' }); return m.flushFriction(); }).then(() => true)");
+  const woke = await api("POST", "/friction/export", { format: "json" });
+  const wokeEvents = JSON.parse(readFileSync(woke.path, "utf8"));
+  rmSync(woke.path);
+  if (!wokeEvents.some((e) => e.element === "walk.after-on")) throw new Error("the page did not resume recording when the log was turned on");
+  if (wokeEvents.some((e) => e.element === "walk.while-off")) throw new Error("an event from while it was off was kept");
   await b.eval("document.querySelectorAll('.toast').forEach((t) => t.remove()); true");
 });
 

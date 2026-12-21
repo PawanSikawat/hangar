@@ -197,11 +197,13 @@ impl Engine {
         });
     }
 
-    /// The owner cleared a hold that had lasted `held`.
-    pub(crate) fn friction_hold_released(&self, run_id: &str, automation: &str, held: chrono::Duration) {
+    /// A hold ended after `held`: the owner cleared it, or (`why` = `verify`) Hangar's own safety
+    /// check finished and released the run, which the summaries keep apart.
+    pub(crate) fn friction_hold_released(&self, run_id: &str, automation: &str, held: chrono::Duration, why: Option<&str>) {
         self.friction(Kind::HoldReleased, |e| {
             e.entity = tag(run_id);
             e.automation = tag(automation);
+            e.element = why.and_then(tag);
             e.duration_ms = Some(ms(held));
         });
     }
@@ -214,9 +216,24 @@ impl Engine {
     /// Record `kind` for `id` once ever: the first claim in this process wins, and one already in
     /// the log (an earlier process) stops it too.
     pub(crate) async fn friction_step_once(&self, kind: Kind, id: &str) {
+        // A claim is spent only when the step is recorded: with the log off nothing is, and the
+        // step must still count once it is on (#41 review FPRIV-F01).
+        if !self.friction_on() {
+            return;
+        }
         let claimed = self.inner.friction_once.lock().is_ok_and(|mut s| s.insert((kind, id.to_string())));
-        if claimed && !self.inner.store.has_friction(kind, id).await.unwrap_or(true) {
-            self.friction_step(kind, Some(id));
+        if !claimed {
+            return;
+        }
+        match self.inner.store.has_friction(kind, id).await {
+            Ok(false) => self.friction_step(kind, Some(id)),
+            Ok(true) => {}
+            // Could not tell: give the claim back, a later moment tries again.
+            Err(_) => {
+                if let Ok(mut s) = self.inner.friction_once.lock() {
+                    s.remove(&(kind, id.to_string()));
+                }
+            }
         }
     }
 
@@ -319,20 +336,42 @@ impl Engine {
     /// Write the log to a local file: `out`, or a new file under `exports/` in the home. Never overwrites.
     pub async fn friction_export(&self, format: Format, out: Option<&Path>) -> Result<Exported> {
         self.friction_flush().await;
+        // What the log promises to keep, no more: rows past the retention go before they are handed
+        // out, though no scheduler has run to prune them (#41 review FPRIV-F05).
+        if let Err(e) = self.inner.store.prune_friction().await {
+            tracing::debug!("the friction log could not be pruned before an export: {e}");
+        }
         let events = self.inner.store.friction_since(DateTime::<Utc>::MIN_UTC).await?;
         let text = match format {
             Format::Csv => friction::to_csv(&events),
             Format::Json => serde_json::to_string_pretty(&events).map_err(|e| EngineError::Invalid(e.to_string()))?,
         };
         let path = match out {
-            Some(p) => p.to_path_buf(),
+            Some(p) => {
+                write_new_private(p, &text).map_err(|e| EngineError::Io(format!("{}: {e}", p.display())))?;
+                p.to_path_buf()
+            }
             None => {
                 let dir = self.layout().root().join("exports");
                 hangar_store::private_dir(&dir).map_err(|e| EngineError::Io(format!("exports/: {e}")))?;
-                dir.join(format!("friction-{}.{}", Utc::now().format("%Y%m%d-%H%M%S"), format.extension()))
+                // Two exports in the same moment get different names, never an error.
+                let stamp = Utc::now().format("%Y%m%d-%H%M%S%.3f").to_string().replace('.', "");
+                let mut n = 0;
+                loop {
+                    let name = if n == 0 {
+                        format!("friction-{stamp}.{}", format.extension())
+                    } else {
+                        format!("friction-{stamp}-{n}.{}", format.extension())
+                    };
+                    let path = dir.join(name);
+                    match write_new_private(&path, &text) {
+                        Ok(()) => break path,
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
+                        Err(e) => return Err(EngineError::Io(format!("{}: {e}", path.display()))),
+                    }
+                }
             }
         };
-        write_new_private(&path, &text).map_err(|e| EngineError::Io(format!("{}: {e}", path.display())))?;
         self.audit("me", "friction.exported", "friction".into(), json!({ "events": events.len(), "format": format.extension() })).await;
         Ok(Exported { path, events: events.len() })
     }

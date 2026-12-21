@@ -336,9 +336,10 @@ pub enum Unit {
 /// One measure: p50 and p90 over the window, and the weekly p50 (oldest first, `null` for a week without samples).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Measure {
-    pub key: &'static str,
+    /// Fixed, except the per-channel notification measures (`notify.per_day.<channel>`).
+    pub key: String,
     pub area: &'static str,
-    pub label: &'static str,
+    pub label: String,
     pub unit: Unit,
     pub p50: Option<u64>,
     pub p90: Option<u64>,
@@ -401,7 +402,7 @@ impl Samples {
         self.0.push((at, v));
     }
 
-    fn measure(&self, key: &'static str, area: &'static str, label: &'static str, unit: Unit, now: DateTime<Utc>) -> Measure {
+    fn measure(&self, key: &str, area: &'static str, label: &str, unit: Unit, now: DateTime<Utc>) -> Measure {
         let mut all: Vec<u64> = self.0.iter().map(|(_, v)| *v).collect();
         all.sort_unstable();
         let mut weeks: Vec<Vec<u64>> = vec![vec![]; TREND_WEEKS];
@@ -418,12 +419,34 @@ impl Samples {
                 percentile(&w, 50)
             })
             .collect();
-        Measure { key, area, label, unit, p50: percentile(&all, 50), p90: percentile(&all, 90), n: all.len(), weekly }
+        Measure {
+            key: key.to_string(),
+            area,
+            label: label.to_string(),
+            unit,
+            p50: percentile(&all, 50),
+            p90: percentile(&all, 90),
+            n: all.len(),
+            weekly,
+        }
     }
 }
 
 fn ms_between(from: DateTime<Utc>, to: DateTime<Utc>) -> u64 {
     (to - from).num_milliseconds().max(0) as u64
+}
+
+/// Time between two steps that cannot be joined on an id: each `to` is measured from the nearest
+/// earlier `from` less than an hour before it (one owner, one step at a time).
+fn steps(mut from: Vec<DateTime<Utc>>, to: Vec<DateTime<Utc>>) -> Samples {
+    from.sort();
+    let mut out = Samples::default();
+    for t in to {
+        if let Some(f) = from.iter().rev().find(|f| **f <= t && (t - **f) < Duration::hours(1)) {
+            out.add(t, ms_between(*f, t));
+        }
+    }
+    out
 }
 
 /// Sittings: a session's events in time order, split where the gap exceeds [`SITTING_GAP_SECS`].
@@ -486,7 +509,25 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
     }
     let (mut ready_to_decided, mut seen_to_decided, mut page, mut inputs) =
         (Samples::default(), Samples::default(), Samples::default(), Samples::default());
-    for e in of_kind(Kind::DraftDecided) {
+    // The decisions that stand: a draft is decided once. Approve, undo, then decide again is one
+    // decision (the last), and an undone one that was not decided again is none (it is pending).
+    let mut last_decided: HashMap<&str, DateTime<Utc>> = HashMap::new();
+    let mut last_undone: HashMap<&str, DateTime<Utc>> = HashMap::new();
+    for (map, kind) in [(&mut last_decided, Kind::DraftDecided), (&mut last_undone, Kind::DraftUndone)] {
+        for e in of_kind(kind) {
+            if let Some(id) = &e.entity {
+                let slot = map.entry(id.as_str()).or_insert(e.at);
+                *slot = (*slot).max(e.at);
+            }
+        }
+    }
+    let decisions: Vec<&Event> = of_kind(Kind::DraftDecided)
+        .filter(|e| match &e.entity {
+            None => true,
+            Some(id) => last_decided.get(id.as_str()) == Some(&e.at) && last_undone.get(id.as_str()).is_none_or(|u| *u < e.at),
+        })
+        .collect();
+    for e in &decisions {
         if let Some(d) = e.duration_ms {
             ready_to_decided.add(e.at, d);
         }
@@ -524,45 +565,103 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         }
     }
 
-    let (mut inbox_len, mut inbox_oldest, mut held) = (Samples::default(), Samples::default(), Samples::default());
+    let (mut inbox_len, mut inbox_oldest, mut held, mut verify_wait) =
+        (Samples::default(), Samples::default(), Samples::default(), Samples::default());
     for e in of_kind(Kind::InboxSample) {
         inbox_len.add(e.at, u64::from(e.count.unwrap_or(0)));
         inbox_oldest.add(e.at, e.duration_ms.unwrap_or(0));
     }
+    // A run waiting for a safety check Hangar runs itself is kept apart (`element` verify): the owner
+    // did nothing in it, so it must not mix with the holds only the owner can clear.
     for e in of_kind(Kind::HoldReleased) {
         if let Some(d) = e.duration_ms {
-            held.add(e.at, d);
+            if e.element.as_ref().is_some_and(|t| t.as_str() == "verify") {
+                verify_wait.add(e.at, d);
+            } else {
+                held.add(e.at, d);
+            }
         }
     }
 
-    // Notifications per day, and what the owner did about each.
-    let mut per_day: BTreeMap<chrono::NaiveDate, u64> = BTreeMap::new();
-    let (mut notif_to_action, mut seen_n, mut acted_n, mut with_entity) = (Samples::default(), 0usize, 0usize, 0usize);
-    // The same, for the chats that can carry a decision (#43).
-    let (mut to_action_telegram, mut to_action_slack) = (Samples::default(), Samples::default());
+    // Notifications per channel and day, and what the owner did about each. A channel is the part of
+    // the element before the first dot (`telegram.approval`).
+    #[derive(Default)]
+    struct Channel {
+        per_day: BTreeMap<chrono::NaiveDate, u64>,
+        sent: usize,
+        with_entity: usize,
+        seen: usize,
+        acted: usize,
+        /// Notification to action, for the chats that can carry a decision (#43) and every other channel alike.
+        to_action: Samples,
+    }
+    let mut channels: BTreeMap<String, Channel> = BTreeMap::new();
+    let mut notif_to_action = Samples::default();
     for e in of_kind(Kind::NotificationSent) {
-        *per_day.entry(e.at.date_naive()).or_default() += 1;
+        let name =
+            e.element.as_ref().map(|t| t.as_str().split('.').next().unwrap_or("other").to_string()).unwrap_or_else(|| "other".into());
+        let ch = channels.entry(name).or_default();
+        *ch.per_day.entry(e.at.date_naive()).or_default() += 1;
+        ch.sent += 1;
         if let Some(id) = &e.entity {
-            with_entity += 1;
+            ch.with_entity += 1;
             let after = |m: &HashMap<&str, DateTime<Utc>>| m.get(id.as_str()).copied().filter(|t| *t >= e.at);
             if after(&seen).or_else(|| after(&decided)).is_some() {
-                seen_n += 1;
+                ch.seen += 1;
             }
             if let Some(t) = after(&decided) {
-                acted_n += 1;
+                ch.acted += 1;
                 notif_to_action.add(t, ms_between(e.at, t));
-                match e.element.as_ref().and_then(|el| el.as_str().split('.').next()) {
-                    Some("telegram") => to_action_telegram.add(t, ms_between(e.at, t)),
-                    Some("slack") => to_action_slack.add(t, ms_between(e.at, t)),
-                    _ => {}
-                }
+                ch.to_action.add(t, ms_between(e.at, t));
             }
         }
     }
-    let mut notes_per_day = Samples::default();
-    for (day, n) in &per_day {
-        notes_per_day.add(day.and_hms_opt(12, 0, 0).map(|t| t.and_utc()).unwrap_or(now), *n);
+    // The same, for the chats that can carry a decision (#43): one tally per channel, not a second one.
+    let none = Samples::default();
+    let to_action_of = |chat: &str| channels.get(chat).map_or(&none, |c| &c.to_action);
+    let (to_action_telegram, to_action_slack) = (to_action_of("telegram"), to_action_of("slack"));
+    let (seen_n, acted_n, with_entity) = channels.values().fold((0, 0, 0), |a, c| (a.0 + c.seen, a.1 + c.acted, a.2 + c.with_entity));
+    // Every day counts, a quiet one as 0: from the log's first day (the log may be younger than the
+    // window) to today.
+    let first_day = events
+        .iter()
+        .map(|e| e.at.date_naive())
+        .min()
+        .unwrap_or_else(|| now.date_naive())
+        .max((now - Duration::days(RETENTION_DAYS)).date_naive());
+    let per_day_samples = |days: &BTreeMap<chrono::NaiveDate, u64>| {
+        let mut out = Samples::default();
+        let mut day = first_day;
+        while day <= now.date_naive() {
+            out.add(day.and_hms_opt(12, 0, 0).map(|t| t.and_utc()).unwrap_or(now), days.get(&day).copied().unwrap_or(0));
+            let Some(next) = day.succ_opt() else { break };
+            day = next;
+        }
+        out
+    };
+    let mut all_days: BTreeMap<chrono::NaiveDate, u64> = BTreeMap::new();
+    for c in channels.values() {
+        for (d, n) in &c.per_day {
+            *all_days.entry(*d).or_default() += n;
+        }
     }
+    let notes_per_day = if channels.is_empty() { Samples::default() } else { per_day_samples(&all_days) };
+    let notes_by_channel: Vec<Measure> = channels
+        .iter()
+        .map(|(name, c)| {
+            per_day_samples(&c.per_day).measure(
+                &format!("notify.per_day.{name}"),
+                "Interruptions",
+                &format!("Notifications per day: {name}"),
+                Unit::Count,
+                now,
+            )
+        })
+        .collect();
+    let by_channel = |f: fn(&Channel) -> usize| -> Vec<(String, usize)> {
+        channels.iter().map(|(n, c)| (n.clone(), f(c))).filter(|(_, n)| *n > 0).collect()
+    };
+    let notify_parts = (by_channel(|c| c.sent), by_channel(|c| c.seen), by_channel(|c| c.acted), by_channel(|c| c.with_entity - c.seen));
 
     let mut search_time = Samples::default();
     let mut search_empty = 0;
@@ -575,22 +674,24 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         }
     }
 
-    // New… and Fix…: time between steps, joined on the automation (New…) or the nearest earlier opening (Fix…).
-    let mut new_first_run = Samples::default();
+    // New… and Fix…: time between steps. Opened and drafted carry no automation yet, so those join on
+    // the nearest earlier step; the steps after saving join on the automation.
+    let at_of = |k: Kind| of_kind(k).map(|e| e.at).collect::<Vec<_>>();
     let saved = first(Kind::NewSaved);
-    for e in of_kind(Kind::NewFirstRun) {
-        if let Some(s) = e.entity.as_ref().and_then(|id| saved.get(id.as_str())) {
-            new_first_run.add(e.at, ms_between(*s, e.at));
+    let after_saved = |k: Kind| {
+        let mut out = Samples::default();
+        for e in of_kind(k) {
+            if let Some(s) = e.entity.as_ref().and_then(|id| saved.get(id.as_str())) {
+                out.add(e.at, ms_between(*s, e.at));
+            }
         }
-    }
-    let mut fix_time = Samples::default();
-    let mut opened: Vec<DateTime<Utc>> = of_kind(Kind::FixOpened).map(|e| e.at).collect();
-    opened.sort();
-    for e in of_kind(Kind::FixApplied) {
-        if let Some(o) = opened.iter().rev().find(|o| **o <= e.at && (e.at - **o) < Duration::hours(1)) {
-            fix_time.add(e.at, ms_between(*o, e.at));
-        }
-    }
+        out
+    };
+    let new_first_run = after_saved(Kind::NewFirstRun);
+    let new_enabled = after_saved(Kind::NewEnabled);
+    let new_drafted = steps(at_of(Kind::NewOpened), at_of(Kind::NewDrafted));
+    let new_saved = steps(at_of(Kind::NewDrafted), at_of(Kind::NewSaved));
+    let fix_time = steps(at_of(Kind::FixOpened), at_of(Kind::FixApplied));
     let mut first_good = Samples::default();
     for e in of_kind(Kind::SetupFirstGoodRun) {
         if let Some(d) = e.duration_ms {
@@ -598,7 +699,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         }
     }
 
-    let m = |s: &Samples, key, area, label, unit| s.measure(key, area, label, unit, now);
+    let m = |s: &Samples, key: &str, area, label: &str, unit| s.measure(key, area, label, unit, now);
     let measures = vec![
         m(&ready_to_seen, "decide.ready_to_seen", "Decisions", "Draft ready to seen", Unit::Ms),
         m(&ready_to_decided, "decide.ready_to_decided", "Decisions", "Draft ready to decided", Unit::Ms),
@@ -609,19 +710,27 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         m(&inbox_len, "wait.inbox_length", "Waiting on you", "Inbox length", Unit::Count),
         m(&inbox_oldest, "wait.inbox_oldest", "Waiting on you", "Oldest row in the Inbox", Unit::Ms),
         m(&held, "wait.held", "Waiting on you", "Held by something only you can do", Unit::Ms),
+        m(&verify_wait, "wait.verify", "Waiting on Hangar", "Held while Hangar checks a tool (nothing for you to do)", Unit::Ms),
         m(&notes_per_day, "notify.per_day", "Interruptions", "Notifications per day", Unit::Count),
         m(&notif_to_action, "notify.to_action", "Interruptions", "Notification to action", Unit::Ms),
-        m(&to_action_telegram, "notify.to_action_telegram", "Interruptions", "Notification to action, in Telegram", Unit::Ms),
-        m(&to_action_slack, "notify.to_action_slack", "Interruptions", "Notification to action, in Slack", Unit::Ms),
+        m(to_action_telegram, "notify.to_action_telegram", "Interruptions", "Notification to action, in Telegram", Unit::Ms),
+        m(to_action_slack, "notify.to_action_slack", "Interruptions", "Notification to action, in Slack", Unit::Ms),
         m(&pages_per_sitting, "nav.pages_per_sitting", "Navigation", "Pages per sitting", Unit::Count),
         m(&search_time, "nav.time_to_find", "Navigation", "Time to find with Go to… (⌘K)", Unit::Ms),
+        m(&new_drafted, "setup.new_opened_to_drafted", "Setup and creation", "New… opened to drafted", Unit::Ms),
+        m(&new_saved, "setup.new_drafted_to_saved", "Setup and creation", "New… drafted to saved", Unit::Ms),
         m(&new_first_run, "setup.new_to_first_run", "Setup and creation", "New… saved to first run", Unit::Ms),
+        m(&new_enabled, "setup.new_saved_to_enabled", "Setup and creation", "New… saved to enabled", Unit::Ms),
         m(&fix_time, "setup.fix_to_applied", "Setup and creation", "Fix… to applied", Unit::Ms),
         m(&first_good, "setup.init_to_first_good_run", "Setup and creation", "Setup to the first good run", Unit::Ms),
     ];
 
+    let mut measures = measures;
+    // The per-channel notification measures follow the total.
+    let pos = measures.iter().position(|m| m.key == "notify.per_day").map_or(measures.len(), |i| i + 1);
+    measures.splice(pos..pos, notes_by_channel);
+
     // Rates and counts.
-    let decisions: Vec<&Event> = of_kind(Kind::DraftDecided).collect();
     let by_how = |h: How| decisions.iter().filter(|e| e.how == Some(h)).count();
     let mut sizes = tally("decide.edit_size", "Decisions", "Edits by how much changed", by_how(How::Edit), Some(decisions.len()));
     for b in Bucket::ALL {
@@ -638,7 +747,12 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
             by_channel.parts.push((place.to_string(), n));
         }
     }
-    let sent = count_of(Kind::DraftAutoSent) + decisions.iter().filter(|e| e.how != Some(How::Reject)).count();
+    // Sends, undone ones included: each draft that was ever approved once.
+    let sent_ids: std::collections::HashSet<&str> =
+        of_kind(Kind::DraftDecided).filter(|e| e.how != Some(How::Reject)).filter_map(|e| e.entity.as_ref().map(Tag::as_str)).collect();
+    let sent = count_of(Kind::DraftAutoSent)
+        + sent_ids.len()
+        + of_kind(Kind::DraftDecided).filter(|e| e.entity.is_none() && e.how != Some(How::Reject)).count();
     let enters = count_of(Kind::ViewEnter);
     let dead_ends = of_kind(Kind::ViewLeave).filter(|e| e.count == Some(0)).count();
     let mut errors = tally("errors.toasts", "Errors and confusion", "Error toasts", count_of(Kind::ToastError), None);
@@ -662,10 +776,13 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
             of_kind(Kind::VerifyStarted).filter(|e| e.element.as_ref().is_some_and(|t| t.as_str() == "auto")).count(),
             Some(count_of(Kind::VerifyStarted)),
         ),
-        tally("notify.sent", "Interruptions", "Notifications sent", count_of(Kind::NotificationSent), None),
-        tally("notify.seen", "Interruptions", "Seen after they were sent", seen_n, Some(with_entity)),
-        tally("notify.acted", "Interruptions", "Acted on", acted_n, Some(with_entity)),
-        tally("notify.ignored", "Interruptions", "Ignored", with_entity - seen_n, Some(with_entity)),
+        Tally {
+            parts: notify_parts.0,
+            ..tally("notify.sent", "Interruptions", "Notifications sent", count_of(Kind::NotificationSent), None)
+        },
+        Tally { parts: notify_parts.1, ..tally("notify.seen", "Interruptions", "Seen after they were sent", seen_n, Some(with_entity)) },
+        Tally { parts: notify_parts.2, ..tally("notify.acted", "Interruptions", "Acted on", acted_n, Some(with_entity)) },
+        Tally { parts: notify_parts.3, ..tally("notify.ignored", "Interruptions", "Ignored", with_entity - seen_n, Some(with_entity)) },
         tally("notify.held", "Interruptions", "Held for a daily summary", count_of(Kind::NotificationHeld), None),
         tally("nav.dead_ends", "Navigation", "Pages left without acting (dead ends)", dead_ends, Some(enters)),
         tally("nav.back_forward", "Navigation", "Back and forward", count_of(Kind::NavBack) + count_of(Kind::NavForward), None),
@@ -1031,6 +1148,78 @@ mod tests {
         assert_eq!(measure(&s, "setup.fix_to_applied").p50, Some(5 * 60_000));
         assert_eq!(measure(&s, "setup.init_to_first_good_run").p50, Some(60_000));
         assert_eq!(tally_of(&s, "setup.new_saved").of, Some(1));
+    }
+
+    #[test]
+    fn a_draft_decided_again_after_an_undo_is_one_decision() {
+        let mut undone = ev(Kind::DraftUndone, 1);
+        undone.entity = Some(tag("d1"));
+        // Approved, undone, edited and approved again: one decision (the last), one undo, one send.
+        let evs = [decided("d1", 0, How::Approve, 1_000, "x"), undone.clone(), decided("d1", 2, How::Edit, 9_000, "x")];
+        let s = summarise(&evs, at(3));
+        assert_eq!((tally_of(&s, "decide.approved").n, tally_of(&s, "decide.edited").n, tally_of(&s, "decide.edited").of), (0, 1, Some(1)));
+        assert_eq!(measure(&s, "decide.ready_to_decided").n, 1);
+        assert_eq!(measure(&s, "decide.ready_to_decided").p50, Some(9_000));
+        assert_eq!((tally_of(&s, "decide.undone").n, tally_of(&s, "decide.undone").of), (1, Some(1)), "one draft was sent");
+        // Undone and not decided again: it is pending, so it is no decision.
+        let s = summarise(&[decided("d1", 0, How::Approve, 1_000, "x"), undone], at(3));
+        assert_eq!(tally_of(&s, "decide.approved").n, 0);
+        assert_eq!(s.automations.len(), 0);
+    }
+
+    #[test]
+    fn a_wait_for_hangars_own_check_is_kept_apart_from_holds_only_the_owner_can_clear() {
+        let mut own = ev(Kind::HoldReleased, 0);
+        own.duration_ms = Some(60_000);
+        let mut verify = ev(Kind::HoldReleased, 0);
+        verify.duration_ms = Some(3_000);
+        verify.element = Some(tag("verify"));
+        let s = summarise(&[own, verify], at(1));
+        assert_eq!((measure(&s, "wait.held").n, measure(&s, "wait.held").p50), (1, Some(60_000)));
+        assert_eq!((measure(&s, "wait.verify").n, measure(&s, "wait.verify").p50), (1, Some(3_000)));
+    }
+
+    #[test]
+    fn notifications_are_counted_per_channel_and_per_day_with_quiet_days_as_zero() {
+        let day = |d: i64, h: i64, channel: &str, id: Option<&str>| {
+            let mut n = ev(Kind::NotificationSent, d * 24 + h);
+            n.element = Some(tag(&format!("{channel}.approval")));
+            n.entity = id.map(tag);
+            n
+        };
+        let evs = [day(0, 1, "macos", Some("a")), day(0, 2, "macos", None), day(3, 1, "slack", Some("b")), ev(Kind::Click, 0)];
+        let s = summarise(&evs, at(3 * 24 + 5));
+        let macos = measure(&s, "notify.per_day.macos");
+        assert_eq!(
+            (macos.n, macos.p50, macos.label.as_str()),
+            (4, Some(0), "Notifications per day: macos"),
+            "four days, two of them quiet"
+        );
+        assert_eq!((measure(&s, "notify.per_day.slack").n, measure(&s, "notify.per_day.slack").p50), (4, Some(0)));
+        let total = measure(&s, "notify.per_day");
+        assert_eq!((total.n, total.p90), (4, Some(2)), "quiet days are in the total too");
+        let sent = tally_of(&s, "notify.sent");
+        assert_eq!((sent.n, sent.parts.clone()), (3, vec![("macos".to_string(), 2), ("slack".to_string(), 1)]));
+        assert_eq!(tally_of(&s, "notify.ignored").parts, [("macos".to_string(), 1), ("slack".to_string(), 1)]);
+        let keys: Vec<&str> = s.measures.iter().map(|m| m.key.as_str()).collect();
+        let pos = keys.iter().position(|k| *k == "notify.per_day").expect("total");
+        assert_eq!(&keys[pos + 1..pos + 3], ["notify.per_day.macos", "notify.per_day.slack"], "channels follow the total");
+    }
+
+    #[test]
+    fn the_new_funnel_has_a_time_for_each_step() {
+        let mut saved = ev(Kind::NewSaved, 0);
+        saved.at += Duration::minutes(10);
+        saved.entity = Some(tag("auto1"));
+        let mut drafted = ev(Kind::NewDrafted, 0);
+        drafted.at += Duration::minutes(4);
+        let mut enabled = ev(Kind::NewEnabled, 0);
+        enabled.at += Duration::minutes(25);
+        enabled.entity = Some(tag("auto1"));
+        let s = summarise(&[ev(Kind::NewOpened, 0), drafted, saved, enabled], at(1));
+        assert_eq!(measure(&s, "setup.new_opened_to_drafted").p50, Some(4 * 60_000));
+        assert_eq!(measure(&s, "setup.new_drafted_to_saved").p50, Some(6 * 60_000));
+        assert_eq!(measure(&s, "setup.new_saved_to_enabled").p50, Some(15 * 60_000));
     }
 
     #[test]

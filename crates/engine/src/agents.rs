@@ -831,6 +831,9 @@ impl Engine {
         if !kept {
             self.save_agent_verification(v).await?;
         }
+        if v.passed || kept {
+            self.clear_auto_error(agent);
+        }
         self.audit(
             by.actor(),
             "agent.verified",

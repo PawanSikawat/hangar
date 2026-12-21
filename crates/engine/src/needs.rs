@@ -162,9 +162,7 @@ impl Engine {
         // A safety check that failed or could not run for the installed version (#42): one row
         // per tool, whoever started the check, never one per blocked run.
         for agent in Agent::ALL.iter().copied() {
-            let used = reg.settings.default_agent == agent
-                || reg.automations.values().any(|a| a.spec.enabled && reg.executor_of(&a.spec).agent() == Some(agent));
-            if !used {
+            if !self.agent_in_use(agent) {
                 continue;
             }
             let binary = reg.settings.binary(agent);
@@ -174,7 +172,9 @@ impl Engine {
             };
             let Some(current) = crate::agents::cached_version(&path) else { continue };
             let stored = self.agent_verification(agent).await;
-            let (why, since) = match (self.auto_error(agent, &current), stored) {
+            // A pass for this version replaces an earlier error of the automatic check.
+            let passed = stored.as_ref().is_some_and(|v| crate::autoverify::verified_for(v, &current));
+            let (why, since) = match (self.auto_error(agent, &current).filter(|_| !passed), stored) {
                 (Some(why), _) => (format!("the check could not run: {why}"), None),
                 (None, Some(v)) if v.version == current && v.probe >= crate::agents::PROBE && !v.passed => {
                     let why = v.checks.iter().find(|c| c.status == CheckStatus::Fail).map(|c| c.detail.clone()).unwrap_or_default();

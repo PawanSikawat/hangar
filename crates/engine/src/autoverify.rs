@@ -57,6 +57,8 @@ pub struct AutoState {
     told: HashMap<Agent, String>,
     /// Runs waiting for a tool's check, and since when.
     waiting: HashMap<String, (Agent, Instant)>,
+    /// A look at the tools' versions is going (one at a time).
+    noticing: bool,
 }
 
 /// Whether a run may start, wait or must stop.
@@ -82,7 +84,7 @@ pub(crate) enum Held {
     },
 }
 
-fn verified_for(v: &Verification, current: &str) -> bool {
+pub(crate) fn verified_for(v: &Verification, current: &str) -> bool {
     v.version == current && v.passed && v.probe >= PROBE
 }
 
@@ -111,6 +113,20 @@ impl Engine {
     /// What a run is waiting for, when it waits: `verify`.
     pub fn run_waiting_for(&self, run_id: &str) -> Option<&'static str> {
         self.auto_state(|s| s.waiting.contains_key(run_id)).unwrap_or(false).then_some("verify")
+    }
+
+    /// The check of `agent` that could not run is over: a pass for the version replaced it, so the
+    /// Inbox row that told of it goes (#42 review VSURF-F01).
+    pub(crate) fn clear_auto_error(&self, agent: Agent) {
+        self.auto_state(|s| s.errors.remove(&agent));
+    }
+
+    /// Whether `agent` is a tool Hangar will start: the default, or the executor of an enabled
+    /// automation. Its failed check has an Inbox row exactly when this holds (`needs`).
+    pub(crate) fn agent_in_use(&self, agent: Agent) -> bool {
+        let reg = self.registry();
+        reg.settings.default_agent == agent
+            || reg.automations.values().any(|a| a.spec.enabled && reg.executor_of(&a.spec).agent() == Some(agent))
     }
 
     /// A check that could not run for `agent`'s version `current`, and why.
@@ -184,7 +200,7 @@ impl Engine {
     async fn auto_verify_loop(&self, agent: Agent) {
         loop {
             let Some(current) = self.installed_version(agent).await else { return };
-            if self.agent_verification(agent).await.is_some_and(|v| verified_for(&v, &current)) {
+            if self.checked_for(agent, &current).await {
                 return;
             }
             if self.auto_state(|s| s.tried.get(&agent) == Some(&current)).unwrap_or(true) {
@@ -192,6 +208,14 @@ impl Engine {
             }
             // One check per tool at a time, the owner's button included.
             let took = self.inner.verifying.lock().map(|mut v| v.insert(agent)).unwrap_or(false);
+            // The owner's check may have ended between the look above and taking the slot: its
+            // result, a failure too, stands (#42 review VSAFE-F02).
+            if took && self.checked_for(agent, &current).await {
+                if let Ok(mut v) = self.inner.verifying.lock() {
+                    v.remove(&agent);
+                }
+                return;
+            }
             if !took {
                 let woken = self.inner.verify_changed.notified();
                 tokio::pin!(woken);
@@ -230,6 +254,12 @@ impl Engine {
         }
     }
 
+    /// Whether the stored check is for `current` at the current probe, passed or failed: that
+    /// version is not checked again by Hangar (a failure stands until the owner presses Re-check).
+    async fn checked_for(&self, agent: Agent, current: &str) -> bool {
+        self.agent_verification(agent).await.is_some_and(|v| v.version == current && v.probe >= PROBE)
+    }
+
     /// One alert per tool version that fails (the Inbox row is the lasting one).
     fn tell_failure(&self, agent: Agent, version: &str, why: &str) {
         let first = self.auto_state(|s| s.told.insert(agent, version.to_string()).as_deref() != Some(version)).unwrap_or(false);
@@ -246,15 +276,26 @@ impl Engine {
     /// the binary's modified time), and start the one check each needs. Called at start and
     /// by the scheduler's timer.
     pub async fn notice_versions(&self) {
-        let reg = self.registry();
         for agent in Agent::ALL.iter().copied() {
-            let used = reg.settings.default_agent == agent
-                || reg.automations.values().any(|a| a.spec.enabled && reg.executor_of(&a.spec).agent() == Some(agent));
-            if used {
+            if self.agent_in_use(agent) {
                 // Starts the check itself when the version has not passed.
                 let _ = self.verify_gate(agent).await;
             }
         }
+    }
+
+    /// [`Engine::notice_versions`] off the scheduler's tick, one look at a time: a tool whose
+    /// `--version` hangs (20 s each) must not hold every schedule and poll behind it (#42 review
+    /// VSAFE-F03).
+    pub fn notice_versions_in_background(&self) {
+        if !self.auto_state(|s| !std::mem::replace(&mut s.noticing, true)).unwrap_or(false) {
+            return;
+        }
+        let engine = self.clone();
+        tokio::spawn(async move {
+            engine.notice_versions().await;
+            engine.auto_state(|s| s.noticing = false);
+        });
     }
 
     /// Hold a run while the check its tool needs is pending or running. Returns when the run may
@@ -299,7 +340,10 @@ impl Engine {
         if waiting {
             self.auto_state(|s| s.waiting.remove(&run.id));
             let held_for = chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
-            self.friction_hold_released(&run.id, &run.automation_id, held_for);
+            // Only a real release counts, and apart from the holds only the owner can clear.
+            if matches!(held, Held::Go) {
+                self.friction_hold_released(&run.id, &run.automation_id, held_for, Some("verify"));
+            }
             self.audit(
                 "hangar",
                 "run.released_verify",
@@ -312,14 +356,18 @@ impl Engine {
         held
     }
 
-    /// Whether a run blocked for `agent` is covered by the tool's one Inbox row: Hangar verifies
-    /// it by itself and the installed version has a failed record or a check that could not run.
+    /// Whether a run blocked for `agent` is covered by the tool's one Inbox row: the row exists
+    /// (the tool is in use, `needs`), Hangar verifies it by itself and the installed version has
+    /// a failed record or a check that could not run, that no pass has replaced.
     pub(crate) async fn failure_row_covers(&self, agent: Agent) -> bool {
-        if !self.registry().settings.auto_verify(agent) {
+        if !self.registry().settings.auto_verify(agent) || !self.agent_in_use(agent) {
             return false;
         }
         let Some(current) = self.installed_version(agent).await else { return false };
-        self.auto_error(agent, &current).is_some()
-            || self.agent_verification(agent).await.is_some_and(|v| v.version == current && v.probe >= PROBE && !v.passed)
+        let stored = self.agent_verification(agent).await;
+        if stored.as_ref().is_some_and(|v| verified_for(v, &current)) {
+            return false;
+        }
+        self.auto_error(agent, &current).is_some() || stored.is_some_and(|v| v.version == current && v.probe >= PROBE && !v.passed)
     }
 }

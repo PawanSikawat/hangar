@@ -26,7 +26,9 @@ pub struct Batch {
 
 /// Record a tab's events: best effort, capped, only the kinds a page may say.
 pub async fn events(State(e): State<Engine>, Json(b): Json<Batch>) -> ApiResult<Value> {
-    Ok(Json(json!({ "recorded": e.record_page_friction(b.session.as_str(), b.events).await })))
+    // `enabled` is what lets the page tell "recording is off" from "nothing here was kept".
+    let recorded = e.record_page_friction(b.session.as_str(), b.events).await;
+    Ok(Json(json!({ "recorded": recorded, "enabled": e.friction_on() })))
 }
 
 pub async fn view(State(e): State<Engine>) -> ApiResult<FrictionView> {

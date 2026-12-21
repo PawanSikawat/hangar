@@ -459,6 +459,7 @@ async fn the_wait_and_who_started_the_check_are_in_the_friction_log() {
     let held = of(Friction::HoldReleased);
     assert_eq!(held.len(), 1, "{held:?}");
     assert!(held[0].duration_ms.is_some_and(|d| d >= 50), "{:?}", held[0]);
+    assert_eq!(held[0].element.as_ref().map(|t| t.as_str()), Some("verify"), "kept apart from the owner's holds");
     let started = of(Friction::VerifyStarted);
     assert!(started.len() == 1 && started[0].element.as_ref().is_some_and(|t| t.as_str() == "auto"), "{started:?}");
     // The owner's button is counted as theirs.
@@ -502,4 +503,96 @@ async fn saving_a_tools_defaults_keeps_its_auto_verify_setting() {
     f.engine.reload_if_changed();
     assert!(!f.engine.registry().settings.auto_verify(Agent::Codex), "still off");
     assert!(f.engine.registry().settings.auto_verify(Agent::Claude), "the others stay on");
+}
+
+/// VSAFE-F01: a run blocked for a tool the Inbox row does not cover (a disabled automation started by
+/// hand) is still told to the owner: an item, because no row exists for an unused tool.
+#[tokio::test]
+async fn a_run_blocked_by_a_failed_check_of_a_tool_without_an_inbox_row_leaves_an_item() {
+    let f = fixture(Agent::Codex, "", vec![Answer::Fail], None);
+    let yaml = std::fs::read_to_string(f.root.join("hangar.yaml")).expect("read").replace("default_agent: codex", "default_agent: claude");
+    write(&f.root, "hangar.yaml", &yaml);
+    write(&f.root, "automations/job/automation.yaml", "name: Job\nenabled: false\nexecutor: { type: codex }\n");
+    f.engine.reload();
+    let run = start(&f.engine).await;
+    until("the check started", || !f.prober.calls().is_empty()).await;
+    f.prober.release();
+    let run = settle(&f.engine, &run.id).await;
+    assert_eq!(run.status, RunStatus::Blocked, "{:?}", run.error);
+    assert!(f.engine.needs().await.iter().all(|n| n.kind != NeedKind::VerifyFailed), "no row: the tool is not in use");
+    let items = f.engine.store().list_items(Default::default()).await.expect("items");
+    assert!(!items.is_empty(), "so the run leaves its own item");
+}
+
+/// VSAFE-F02: the worker that waited for the owner's check does not probe again after it: a failure
+/// stands, and a second probe cannot overwrite it with a pass.
+#[tokio::test]
+async fn the_automatic_check_does_not_run_again_after_the_owners_check_failed() {
+    let f = fixture(Agent::Claude, "", vec![Answer::Fail], None);
+    f.engine.start_agent_verification(Agent::Claude).expect("the button");
+    until("the owner's check", || f.prober.calls().len() == 1).await;
+    let run = start(&f.engine).await;
+    until("waiting", || f.engine.run_waiting_for(&run.id).is_some()).await;
+    f.prober.release();
+    let done = settle(&f.engine, &run.id).await;
+    idle(&f.engine, Agent::Claude).await;
+    assert_eq!(done.status, RunStatus::Blocked);
+    assert_eq!(f.prober.calls().len(), 1, "no second probe");
+    let v = f.engine.agent_verification(Agent::Claude).await.expect("recorded");
+    assert!(!v.passed && v.started_by == Starter::Owner, "the owner's failure stands: {v:?}");
+    assert!(f.exec.requests().is_empty());
+}
+
+/// VSURF-F01: the Inbox row of a check that could not run goes when the owner's Re-check passes.
+#[tokio::test]
+async fn the_row_of_a_check_that_could_not_run_goes_when_a_recheck_passes() {
+    let f = fixture(Agent::Codex, "", vec![Answer::Error, Answer::Pass], None);
+    let run = start(&f.engine).await;
+    until("the check started", || !f.prober.calls().is_empty()).await;
+    f.prober.release();
+    settle(&f.engine, &run.id).await;
+    let rows = |n: Vec<hangar_core::needs::Need>| n.into_iter().filter(|n| n.kind == NeedKind::VerifyFailed).count();
+    assert_eq!(rows(f.engine.needs().await), 1);
+    f.prober.release();
+    let v = f.engine.verify_agent(Agent::Codex).await.expect("re-check");
+    assert!(v.passed);
+    assert_eq!(rows(f.engine.needs().await), 0, "no row says it will not run a tool that passed");
+    f.exec.push_json(json!({ "summary": "ok" }));
+    assert_eq!(settle(&f.engine, &start(&f.engine).await.id).await.status, RunStatus::Succeeded);
+}
+
+/// VSAFE-F03: a tool whose `--version` is slow does not hold the scheduler's tick.
+#[tokio::test]
+async fn a_slow_version_does_not_hold_the_scheduler() {
+    let f = fixture(Agent::Claude, "", vec![], None);
+    write(&f.root, "bin/claude", "#!/bin/sh\nsleep 4\necho tool 2.0.0\n");
+    let t = std::time::Instant::now();
+    // What the tick calls: it returns at once, and a second call while one look goes does nothing.
+    f.engine.notice_versions_in_background();
+    f.engine.notice_versions_in_background();
+    assert!(t.elapsed() < Duration::from_secs(1), "took {:?}", t.elapsed());
+}
+
+/// FCORR-F04 / VSURF-F02: a wait that ends blocked is no release, and a release by the check is
+/// kept apart from the holds only the owner can clear.
+#[tokio::test]
+async fn a_blocked_wait_is_no_release_and_a_released_one_is_kept_apart_in_the_summary() {
+    let f = fixture(Agent::Claude, "", vec![], Some(Duration::from_millis(150)));
+    let run = settle(&f.engine, &start(&f.engine).await.id).await;
+    assert_eq!(run.status, RunStatus::Blocked);
+    f.engine.friction_flush().await;
+    let events = f.engine.store().friction_since(chrono::DateTime::<Utc>::MIN_UTC).await.expect("events");
+    assert!(events.iter().all(|e| e.kind != Friction::HoldReleased), "a timeout is not a release");
+    assert!(events.iter().any(|e| e.kind == Friction::RunWaiting), "but the wait was recorded");
+
+    let f = fixture(Agent::Claude, "", vec![Answer::Pass], None);
+    f.exec.push_json(json!({ "summary": "ok" }));
+    let run = start(&f.engine).await;
+    until("waiting", || f.engine.run_waiting_for(&run.id).is_some()).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    f.prober.release();
+    settle(&f.engine, &run.id).await;
+    let summary = f.engine.friction_view().await.expect("view").summary;
+    let m = |k: &str| summary.measures.iter().find(|m| m.key == k).expect("measure").n;
+    assert_eq!((m("wait.verify"), m("wait.held")), (1, 0), "the owner's own holds stay clean");
 }

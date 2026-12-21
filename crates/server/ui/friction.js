@@ -47,20 +47,27 @@ async function flush() {
   const events = queue.splice(0, BATCH);
   try {
     const r = await post("/friction/events", { session: SESSION, events });
-    // Recording is off (or nothing was kept): stop asking for a while.
-    if (r && r.recorded === 0) pausedUntil = Date.now() + 10 * 60 * 1000;
-    else pausedUntil = 0;
+    // Recording is off: stop asking for a while. A batch that kept nothing (only refused kinds, a
+    // write that failed) is no reason to stop.
+    pausedUntil = r && r.enabled === false ? Date.now() + 10 * 60 * 1000 : 0;
   } catch { /* best effort: the batch is dropped */ }
   if (queue.length) flush();
 }
 
 // ---- what the page is showing ---------------------------------------------------
 
+/** Recording was just switched on: ask again at once, and drop what was queued while it was off. */
+export function resumeFriction() {
+  pausedUntil = 0;
+  queue = [];
+}
+
 let view = viewOf();
 let viewSince = mono();
 let viewActs = 0;
 let seenAt = mono();
 let actsSinceSeen = 0;
+let current; // the draft the address names now
 const seen = new Set();
 
 function enterView() {
@@ -73,12 +80,17 @@ function enterView() {
     record("view.enter", { element: view });
   }
   const draft = draftOf();
-  if (draft && !seen.has(draft)) {
-    seen.add(draft);
+  // Every arrival at a draft restarts the clock for deciding it, a return to one seen earlier too;
+  // "seen" is recorded the first time only.
+  if (draft && draft !== current) {
     seenAt = mono();
     actsSinceSeen = 0;
-    record("draft.seen", { entity: draft });
+    if (!seen.has(draft)) {
+      seen.add(draft);
+      record("draft.seen", { entity: draft });
+    }
   }
+  current = draft;
 }
 
 // ---- what was pressed -----------------------------------------------------------

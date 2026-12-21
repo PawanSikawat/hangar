@@ -5,6 +5,7 @@ import { api, post, put, del } from "../api.js";
 import { html, v, head, card, kv, grid, btn, toggle, skelDetail, tbl, lnk, select, empty, alert, spark } from "../components.js";
 import { layout, load, toast, dialog, confirmAction } from "../page.js";
 import { setCrumbs } from "../shell.js";
+import { resumeFriction } from "../friction.js";
 
 /** A duration in milliseconds as `38 s`, `4m 10s`, `1h 12m` or `2d 3h`. */
 export function fmtMs(ms) {
@@ -90,6 +91,7 @@ export async function renderFriction(host) {
     detail.querySelector('input[name="friction"]').onchange = async (e) => {
       try {
         await put("/friction/setting", { on: e.target.checked });
+        if (e.target.checked) resumeFriction();
         toast(e.target.checked ? "Recording friction" : "Friction is no longer recorded", e.target.checked ? "ok" : "warn");
       } catch (err) { toast(`Not changed: ${err.message}`, "bad"); }
       draw();
@@ -105,7 +107,7 @@ export async function renderFriction(host) {
       } catch (err) { toast(`Not exported: ${err.message}`, "bad"); }
     };
     detail.querySelector("[data-fdelete]").onclick = async () => {
-      if (!(await confirmAction("Delete the whole friction log?", `This removes all ${f.events.toLocaleString("en")} events from this machine for good. Hangar keeps recording afterwards unless you turn it off. Your drafts, runs and settings are not touched.`, { label: "Delete all", danger: true, icon: "trash" }))) return;
+      if (!(await confirmAction("Delete the whole friction log?", `This removes all ${f.events.toLocaleString("en")} events from the log for good. Files you exported earlier stay in exports/ in your home folder; delete them there if you want them gone. Hangar keeps recording afterwards unless you turn it off. Your drafts, runs and settings are not touched.`, { label: "Delete all", danger: true, icon: "trash" }))) return;
       try {
         const done = await del("/friction");
         toast(`Deleted ${done.deleted.toLocaleString("en")} events`, "ok");

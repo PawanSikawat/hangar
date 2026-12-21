@@ -1790,7 +1790,7 @@ async fn the_friction_log_is_written_in_batches_summarised_exported_and_deleted(
         { "kind": "draft.decided" },
         { "kind": "view.leave", "element": "inbox", "duration_ms": 1200, "count": 0, "flag": false, "mono_ms": 9 } ] });
     let (s, v) = a.send("POST", "/api/friction/events", Some(batch)).await;
-    assert_eq!((s, v["recorded"].as_u64()), (StatusCode::OK, Some(2)), "{v}");
+    assert_eq!((s, v["recorded"].as_u64(), v["enabled"].clone()), (StatusCode::OK, Some(2), json!(true)), "{v}");
 
     // Text cannot be sent: a sentence is not an id, and no other field exists.
     for bad in [
@@ -1805,8 +1805,8 @@ async fn the_friction_log_is_written_in_batches_summarised_exported_and_deleted(
 
     let view = a.get("/api/friction").await;
     assert_eq!((view["enabled"].clone(), view["events"].as_u64(), view["retention_days"].as_i64()), (json!(true), Some(2), Some(180)));
-    // 16 measures and, with #43, notification-to-action in Telegram and in Slack.
-    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(18));
+    // 16 fixed measures, wait.verify, three New… step times, and (#43) notification-to-action in Telegram and in Slack.
+    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(22));
     let dead = view["summary"]["tallies"].as_array().and_then(|t| t.iter().find(|x| x["key"] == "nav.dead_ends")).cloned();
     assert_eq!(dead.map(|d| (d["n"].as_u64(), d["of"].as_u64())), Some((Some(1), Some(0))), "a page left, none entered: a count, no rate");
 
@@ -1823,7 +1823,7 @@ async fn the_friction_log_is_written_in_batches_summarised_exported_and_deleted(
     let (s, v) = a.send("PUT", "/api/friction/setting", Some(json!({ "on": false }))).await;
     assert_eq!((s, v["enabled"].clone()), (StatusCode::OK, json!(false)));
     let (_, v) = a.send("POST", "/api/friction/events", Some(json!({ "session": "tab-1", "events": [{ "kind": "click" }] }))).await;
-    assert_eq!(v["recorded"], 0);
+    assert_eq!((v["recorded"].clone(), v["enabled"].clone()), (json!(0), json!(false)));
     assert_eq!(a.get("/api/friction").await["enabled"], false);
 
     // Delete all empties it.
