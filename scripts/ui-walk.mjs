@@ -1956,7 +1956,12 @@ await step("friction-default", async () => {
   const exported = await api("POST", "/friction/export", { format: "json" });
   const events = JSON.parse(readFileSync(exported.path, "utf8"));
   const kinds = new Set(events.map((e) => e.kind));
-  for (const k of ["click", "view.enter", "view.leave", "draft.ready", "draft.decided"]) if (!kinds.has(k)) throw new Error(`no ${k} event`);
+  for (const k of ["click", "view.enter", "view.leave", "draft.ready", "draft.decided", "new.opened", "new.drafted", "new.saved"]) if (!kinds.has(k)) throw new Error(`no ${k} event`);
+  // The New… the walk went through is one flow: opened, drafted and saved join on ids.
+  const opened = events.find((e) => e.kind === "new.opened");
+  const drafted = events.find((e) => e.kind === "new.drafted" && e.element === opened.entity);
+  const saved = events.find((e) => e.kind === "new.saved" && drafted && e.element === drafted.entity);
+  if (!drafted || !saved) throw new Error("New… opened, drafted and saved are not joined by ids");
   for (const e of events) {
     for (const f of ["session", "element", "entity", "automation", "action"]) if (e[f] != null && !idLike.test(e[f])) throw new Error(`${f} is not an id: ${e[f]}`);
     if (Object.keys(e).some((f) => !["session", "kind", "element", "entity", "automation", "action", "how", "bucket", "count", "duration_ms", "flag", "mono_ms", "at"].includes(f))) throw new Error("an unlisted field");

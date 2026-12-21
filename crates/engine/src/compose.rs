@@ -93,6 +93,12 @@ impl Engine {
 
     /// Draft an automation from `sentence`. Nothing is written.
     pub async fn describe_automation(&self, sentence: &str) -> Result<DescribeView> {
+        self.describe_automation_in(sentence, None).await
+    }
+
+    /// [`Engine::describe_automation`] as a step of the New… flow `flow` (an id the page made when
+    /// the owner opened New…; a redraft keeps it), for the friction log.
+    pub async fn describe_automation_in(&self, sentence: &str, flow: Option<&str>) -> Result<DescribeView> {
         let sentence = core::clean(sentence, core::MAX_SENTENCE, true);
         if sentence.is_empty() {
             return Err(EngineError::Invalid("describe the job in a sentence first".into()));
@@ -191,7 +197,8 @@ impl Engine {
             }
             kept.push(KeptDraft { id: id.clone(), at: Instant::now(), answer, shown: shown(&draft) });
         }
-        self.friction_step(hangar_core::friction::Kind::NewDrafted, None);
+        // The draft's id is the entity (a save names it), the flow the element (the opening names it).
+        self.friction_step_of(hangar_core::friction::Kind::NewDrafted, Some(&id), flow);
         Ok(DescribeView { draft_id: id, draft, problem, tool: agent.name(), cost_usd: out.cost_usd })
     }
 
@@ -251,7 +258,7 @@ impl Engine {
         )
         .await;
         self.inner.bus.publish("registry", None);
-        self.friction_step(hangar_core::friction::Kind::NewSaved, Some(&draft.id));
+        self.friction_step_of(hangar_core::friction::Kind::NewSaved, Some(&draft.id), Some(draft_id));
         Ok(draft.id)
     }
 }

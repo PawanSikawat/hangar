@@ -436,19 +436,6 @@ fn ms_between(from: DateTime<Utc>, to: DateTime<Utc>) -> u64 {
     (to - from).num_milliseconds().max(0) as u64
 }
 
-/// Time between two steps that cannot be joined on an id: each `to` is measured from the nearest
-/// earlier `from` less than an hour before it (one owner, one step at a time).
-fn steps(mut from: Vec<DateTime<Utc>>, to: Vec<DateTime<Utc>>) -> Samples {
-    from.sort();
-    let mut out = Samples::default();
-    for t in to {
-        if let Some(f) = from.iter().rev().find(|f| **f <= t && (t - **f) < Duration::hours(1)) {
-            out.add(t, ms_between(*f, t));
-        }
-    }
-    out
-}
-
 /// Sittings: a session's events in time order, split where the gap exceeds [`SITTING_GAP_SECS`].
 /// Returns, per sitting, its events' indexes.
 fn sittings(events: &[Event]) -> Vec<Vec<usize>> {
@@ -674,9 +661,47 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         }
     }
 
-    // New… and Fix…: time between steps. Opened and drafted carry no automation yet, so those join on
-    // the nearest earlier step; the steps after saving join on the automation.
-    let at_of = |k: Kind| of_kind(k).map(|e| e.at).collect::<Vec<_>>();
+    // New… and Fix…: time between steps, each joined on an id the flow carries, never on order or
+    // time: a New… flow's id (opened, then each draft's `element`), a draft's id (drafted, then
+    // saved's `element`), the automation (saved, first run, enabled), a problem's fix id (opened,
+    // applied). Two flows in flight cannot cross, and a redraft is measured from the first draft.
+    let by_id = |k: Kind, id: fn(&Event) -> Option<&Tag>| {
+        let mut m: HashMap<&str, DateTime<Utc>> = HashMap::new();
+        for e in of_kind(k) {
+            if let Some(i) = id(e) {
+                let slot = m.entry(i.as_str()).or_insert(e.at);
+                *slot = (*slot).min(e.at);
+            }
+        }
+        m
+    };
+    let (opened_flow, drafted_draft) = (by_id(Kind::NewOpened, |e| e.entity.as_ref()), by_id(Kind::NewDrafted, |e| e.entity.as_ref()));
+    let drafted_flow = by_id(Kind::NewDrafted, |e| e.element.as_ref());
+    let joined = |to: &HashMap<&str, DateTime<Utc>>, from: &HashMap<&str, DateTime<Utc>>| {
+        let mut out = Samples::default();
+        for (id, t) in to {
+            if let Some(f) = from.get(id) {
+                out.add(*t, ms_between(*f, *t));
+            }
+        }
+        out
+    };
+    let new_drafted = joined(&drafted_flow, &opened_flow);
+    // Drafted counts once per flow, a redraft included.
+    let drafted_flows = drafted_flow.len() + of_kind(Kind::NewDrafted).filter(|e| e.element.is_none()).count();
+    let mut new_saved = Samples::default();
+    for e in of_kind(Kind::NewSaved) {
+        if let Some(d) = e.element.as_ref().and_then(|i| drafted_draft.get(i.as_str())) {
+            new_saved.add(e.at, ms_between(*d, e.at));
+        }
+    }
+    let opened_fix = by_id(Kind::FixOpened, |e| e.entity.as_ref());
+    let mut fix_time = Samples::default();
+    for e in of_kind(Kind::FixApplied) {
+        if let Some(o) = e.entity.as_ref().and_then(|i| opened_fix.get(i.as_str())).filter(|o| **o <= e.at) {
+            fix_time.add(e.at, ms_between(*o, e.at));
+        }
+    }
     let saved = first(Kind::NewSaved);
     let after_saved = |k: Kind| {
         let mut out = Samples::default();
@@ -689,9 +714,6 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
     };
     let new_first_run = after_saved(Kind::NewFirstRun);
     let new_enabled = after_saved(Kind::NewEnabled);
-    let new_drafted = steps(at_of(Kind::NewOpened), at_of(Kind::NewDrafted));
-    let new_saved = steps(at_of(Kind::NewDrafted), at_of(Kind::NewSaved));
-    let fix_time = steps(at_of(Kind::FixOpened), at_of(Kind::FixApplied));
     let mut first_good = Samples::default();
     for e in of_kind(Kind::SetupFirstGoodRun) {
         if let Some(d) = e.duration_ms {
@@ -793,7 +815,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         tally("errors.help", "Errors and confusion", "Help (?) opened", count_of(Kind::HelpOpen), None),
         tally("errors.rage", "Errors and confusion", "Rage clicks", count_of(Kind::RageClick), None),
         tally("setup.new_opened", "Setup and creation", "New… opened", count_of(Kind::NewOpened), None),
-        tally("setup.new_drafted", "Setup and creation", "New… drafted", count_of(Kind::NewDrafted), Some(count_of(Kind::NewOpened))),
+        tally("setup.new_drafted", "Setup and creation", "New… drafted", drafted_flows, Some(count_of(Kind::NewOpened))),
         tally("setup.new_saved", "Setup and creation", "New… saved", count_of(Kind::NewSaved), Some(count_of(Kind::NewOpened))),
         tally("setup.new_first_run", "Setup and creation", "New… first run", count_of(Kind::NewFirstRun), Some(count_of(Kind::NewOpened))),
         tally("setup.new_enabled", "Setup and creation", "New… enabled", count_of(Kind::NewEnabled), Some(count_of(Kind::NewOpened))),
@@ -1117,7 +1139,6 @@ mod tests {
             Kind::NewOpened,
             Kind::NewDrafted,
             Kind::NewSaved,
-            Kind::FixOpened,
             Kind::FixHandEdit,
             Kind::HelpOpen,
             Kind::RageClick,
@@ -1132,11 +1153,14 @@ mod tests {
         saved.entity = Some(tag("auto1"));
         let mut run = ev(Kind::NewFirstRun, 3);
         run.entity = Some(tag("auto1"));
+        let mut fix_opened = ev(Kind::FixOpened, 0);
+        fix_opened.entity = Some(tag("fix-a"));
         let mut fixed = ev(Kind::FixApplied, 0);
+        fixed.entity = Some(tag("fix-a"));
         fixed.at += Duration::minutes(5);
         let mut good = ev(Kind::SetupFirstGoodRun, 1);
         good.duration_ms = Some(60_000);
-        evs.extend([saved, run, fixed, good]);
+        evs.extend([saved, run, fix_opened, fixed, good]);
         let s = summarise(&evs, at(11));
         assert_eq!(measure(&s, "nav.pages_per_sitting").n, 2, "two sittings: a gap of ten hours");
         assert_eq!((tally_of(&s, "nav.dead_ends").n, tally_of(&s, "nav.dead_ends").of), (1, Some(3)));
@@ -1212,24 +1236,61 @@ mod tests {
     }
 
     #[test]
-    fn the_new_funnel_has_a_time_for_each_step() {
-        let mut saved = ev(Kind::NewSaved, 0);
-        saved.at += Duration::minutes(10);
-        saved.entity = Some(tag("auto1"));
-        let mut drafted = ev(Kind::NewDrafted, 0);
-        drafted.at += Duration::minutes(4);
-        let mut enabled = ev(Kind::NewEnabled, 0);
-        enabled.at += Duration::minutes(25);
-        enabled.entity = Some(tag("auto1"));
-        // Steps that join nothing (a draft nobody opened, a run of an unknown automation) add no time.
-        let mut stray = ev(Kind::NewFirstRun, 0);
-        stray.entity = Some(tag("unknown"));
-        let s = summarise(&[ev(Kind::NewOpened, 0), drafted, saved, enabled, ev(Kind::NewDrafted, 10), stray], at(11));
-        assert_eq!(measure(&s, "setup.new_opened_to_drafted").n, 1);
+    fn the_new_funnel_has_a_time_for_each_step_joined_on_ids() {
+        let step = |kind, min: i64, entity: &str, element: Option<&str>| {
+            let mut e = ev(kind, 0);
+            e.at += Duration::minutes(min);
+            e.entity = Some(tag(entity));
+            e.element = element.map(tag);
+            e
+        };
+        // Two flows in flight (a, b), flow a drafted twice, saved in the other order of their drafts.
+        let evs = [
+            step(Kind::NewOpened, 0, "flow-a", None),
+            step(Kind::NewOpened, 1, "flow-b", None),
+            step(Kind::NewDrafted, 4, "draft-a1", Some("flow-a")),
+            step(Kind::NewDrafted, 6, "draft-b", Some("flow-b")),
+            step(Kind::NewDrafted, 8, "draft-a2", Some("flow-a")),
+            step(Kind::NewSaved, 10, "auto-b", Some("draft-b")),
+            step(Kind::NewSaved, 12, "auto-a", Some("draft-a2")),
+            step(Kind::NewEnabled, 25, "auto-a", None),
+            // Joins nothing: a run of an unknown automation, a save of a draft never seen.
+            step(Kind::NewFirstRun, 5, "unknown", None),
+            step(Kind::NewSaved, 6, "auto-x", Some("draft-x")),
+        ];
+        let s = summarise(&evs, at(1));
+        let opened_to_drafted = measure(&s, "setup.new_opened_to_drafted");
+        // a: 0 to its first draft at 4 min; b: 1 to 6 min. The redraft adds no sample.
+        assert_eq!((opened_to_drafted.n, opened_to_drafted.p50, opened_to_drafted.p90), (2, Some(4 * 60_000), Some(5 * 60_000)));
+        let drafted_to_saved = measure(&s, "setup.new_drafted_to_saved");
+        // b: 6 to 10 min; a: its second draft (8) to 12 min. Each save is measured from its own draft.
+        assert_eq!((drafted_to_saved.n, drafted_to_saved.p50), (2, Some(4 * 60_000)));
+        let enabled = measure(&s, "setup.new_saved_to_enabled");
+        assert_eq!((enabled.n, enabled.p50), (1, Some(13 * 60_000)));
         assert_eq!(measure(&s, "setup.new_to_first_run").n, 0);
-        assert_eq!(measure(&s, "setup.new_opened_to_drafted").p50, Some(4 * 60_000));
-        assert_eq!(measure(&s, "setup.new_drafted_to_saved").p50, Some(6 * 60_000));
-        assert_eq!(measure(&s, "setup.new_saved_to_enabled").p50, Some(15 * 60_000));
+        let drafted = tally_of(&s, "setup.new_drafted");
+        assert_eq!((drafted.n, drafted.of), (2, Some(2)), "drafted once per flow, a redraft included");
+    }
+
+    #[test]
+    fn fix_flows_are_joined_on_the_problem_so_two_in_flight_never_cross() {
+        let step = |kind, min: i64, entity: Option<&str>| {
+            let mut e = ev(kind, 0);
+            e.at += Duration::minutes(min);
+            e.entity = entity.map(tag);
+            e
+        };
+        let evs = [
+            step(Kind::FixOpened, 0, Some("fix-a")),
+            step(Kind::FixOpened, 1, Some("fix-b")),
+            step(Kind::FixApplied, 6, Some("fix-a")),
+            step(Kind::FixApplied, 7, Some("fix-b")),
+            step(Kind::FixApplied, 8, None),
+            step(Kind::FixApplied, 9, Some("fix-never-opened")),
+        ];
+        let m = summarise(&evs, at(1));
+        let m = measure(&m, "setup.fix_to_applied");
+        assert_eq!((m.n, m.p50), (2, Some(6 * 60_000)), "a: 6 min, b: 6 min");
     }
 
     #[test]

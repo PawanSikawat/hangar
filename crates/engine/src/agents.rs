@@ -218,6 +218,16 @@ pub(crate) fn cached_version(path: &Path) -> Option<String> {
 
 /// The installed version of the program at `path`.
 pub async fn version(path: &Path) -> Option<String> {
+    version_with(path, false).await
+}
+
+/// [`version`] for the owner's own check: a failed look in the last minute is not trusted, the
+/// tool is asked again (#42 review VERIFY-F02).
+pub async fn version_fresh(path: &Path) -> Option<String> {
+    version_with(path, true).await
+}
+
+async fn version_with(path: &Path, fresh: bool) -> Option<String> {
     let key = (path.to_path_buf(), std::fs::metadata(path).and_then(|m| m.modified()).ok());
     if let Some(v) = VERSIONS.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.get(&key).cloned())) {
         return Some(v);
@@ -225,7 +235,7 @@ pub async fn version(path: &Path) -> Option<String> {
     // A look that failed (timed out, unreadable) is not asked again for a minute: a tool whose
     // `--version` hangs costs one wait, not one per caller (#42 review VSAFE-F03).
     let failed_recently = || FAILED_VERSIONS.lock().ok().is_some_and(|m| m.get(&key).is_some_and(|at| at.elapsed() < VERSION_RETRY));
-    if failed_recently() {
+    if !fresh && failed_recently() {
         return None;
     }
     let read = async {
@@ -401,7 +411,14 @@ impl Engine {
         let path = process::locate(&process::resolve_program(&settings.binary(agent), Path::new("/"))).ok_or_else(|| {
             EngineError::Invalid(format!("{} is not installed (`{}` was not found)", agent.name(), settings.binary(agent)))
         })?;
-        let version = version(&path).await.unwrap_or_else(|| "unknown".into());
+        // A record for a version nobody could read would never match the installed one: the owner is
+        // told, and nothing is recorded (the memo of a failed read is not trusted for this).
+        let version = version_fresh(&path).await.ok_or_else(|| {
+            EngineError::Invalid(format!(
+                "Hangar could not read {}'s version (`--version` gave no usable answer), so the check was not run and nothing was recorded. Try again.",
+                agent.name()
+            ))
+        })?;
         let executor =
             self.inner.executors.get(agent.as_str()).ok_or_else(|| EngineError::Invalid(format!("no executor for {}", agent.name())))?;
 
@@ -850,9 +867,7 @@ impl Engine {
         if !kept {
             self.save_agent_verification(v).await?;
         }
-        if v.passed || kept {
-            self.clear_auto_error(agent);
-        }
+        self.clear_auto_error(agent, &v.version);
         self.audit(
             by.actor(),
             "agent.verified",

@@ -151,7 +151,7 @@ async fn the_model_sees_only_the_window_and_its_fix_is_checked_kept_and_applied(
     assert!(matches!(err, EngineError::Conflict(_)), "{err}");
     // Asked once, applied once, counted: the Fix… steps (#41).
     h.e.friction_flush().await;
-    let kinds: Vec<_> =
+    let mut kinds: Vec<_> =
         h.e.store()
             .friction_since(chrono::Utc::now() - chrono::Duration::days(1))
             .await
@@ -159,7 +159,8 @@ async fn the_model_sees_only_the_window_and_its_fix_is_checked_kept_and_applied(
             .into_iter()
             .map(|f| f.kind.as_str())
             .collect();
-    assert_eq!(kinds, ["fix.asked", "fix.applied"]);
+    kinds.sort_unstable();
+    assert_eq!(kinds, ["fix.applied", "fix.asked", "fix.opened"], "the opening is recorded too (#41 review FRIC-F01)");
 }
 
 #[tokio::test]
@@ -204,7 +205,7 @@ async fn settings_and_profile_are_never_sent_and_profile_references_point_to_set
     assert!(!v.ask.possible && v.ask.why_not.as_deref().is_some_and(|w| w.contains("never sent")), "{v:#?}");
     assert!(v.ask.sent.is_empty());
     h.e.friction_flush().await;
-    let hand: Vec<_> =
+    let mut hand: Vec<_> =
         h.e.store()
             .friction_since(chrono::Utc::now() - chrono::Duration::days(1))
             .await
@@ -212,7 +213,8 @@ async fn settings_and_profile_are_never_sent_and_profile_references_point_to_set
             .into_iter()
             .map(|f| f.kind.as_str())
             .collect();
-    assert_eq!(hand, ["fix.hand_edit"], "nothing Hangar or a model may fix: a hand edit");
+    hand.sort_unstable();
+    assert_eq!(hand, ["fix.hand_edit", "fix.opened"], "nothing Hangar or a model may fix: a hand edit, after the opening");
     assert!(h.e.ask_fix("hangar.yaml", &key).await.is_err());
     assert!(h.exec.requests().is_empty(), "no model was asked");
 
@@ -332,4 +334,22 @@ async fn a_cancelled_ask_frees_its_problem_and_other_tools_show_no_dollar_cap() 
     let key = key_of(&h.e, FILE);
     let v = h.e.fix_preview(FILE, &key).await.expect("preview");
     assert!(v.ask.why_not.as_deref().is_some_and(|w| w.contains("mixes line endings")), "{v:#?}");
+}
+
+/// The friction log (#41): a fix's opening and its apply share an id, so the time between them is
+/// measured for that problem.
+#[tokio::test]
+async fn a_fixs_opening_and_apply_share_an_id_and_the_summary_times_them() {
+    let h = harness(&GOOD.replace("description: Writes a note", "description: Note: writes a note"));
+    let key = key_of(&h.e, FILE);
+    let v = h.e.fix_preview(FILE, &key).await.expect("preview");
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    h.e.apply_fix(FILE, &key, &v.hash, None).await.expect("apply");
+    h.e.friction_flush().await;
+    let events = h.e.store().friction_since(chrono::DateTime::<chrono::Utc>::MIN_UTC).await.expect("events");
+    let of = |k: hangar_core::friction::Kind| events.iter().find(|e| e.kind == k).and_then(|e| e.entity.clone());
+    let (opened, applied) = (of(hangar_core::friction::Kind::FixOpened), of(hangar_core::friction::Kind::FixApplied));
+    assert!(opened.is_some() && opened == applied, "{opened:?} {applied:?}");
+    let m = h.e.friction_view().await.expect("view").summary.measures;
+    assert_eq!(m.iter().find(|m| m.key == "setup.fix_to_applied").map(|m| m.n), Some(1));
 }

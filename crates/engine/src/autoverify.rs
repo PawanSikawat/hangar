@@ -115,10 +115,15 @@ impl Engine {
         self.auto_state(|s| s.waiting.contains_key(run_id)).unwrap_or(false).then_some("verify")
     }
 
-    /// The check of `agent` that could not run is over: a pass for the version replaced it, so the
-    /// Inbox row that told of it goes (#42 review VSURF-F01).
-    pub(crate) fn clear_auto_error(&self, agent: Agent) {
-        self.auto_state(|s| s.errors.remove(&agent));
+    /// A newer result for `agent`'s `version` (a pass or a real failure) replaces the note that its
+    /// automatic check could not run, so the Inbox row shows what the result says (#42 review
+    /// VSURF-F01, VERIFY-F01).
+    pub(crate) fn clear_auto_error(&self, agent: Agent, version: &str) {
+        self.auto_state(|s| {
+            if s.errors.get(&agent).is_some_and(|(v, _)| v == version) {
+                s.errors.remove(&agent);
+            }
+        });
     }
 
     /// Whether `agent` is a tool Hangar will start: the default, or the executor of an enabled

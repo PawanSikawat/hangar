@@ -301,7 +301,8 @@ impl Engine {
     /// changed since before it (#40 Y5-F01): a symlink out, or a file with
     /// another name outside the folder, whose content a file tool may have
     /// written in place. They trip, whatever each tool enforced, and are
-    /// listed, whatever the file's time says (a run can set it back). The one
+    /// listed (a link out that was there before and was removed or replaced during the run trips
+    /// too: it may have been written through first), whatever the file's time says (a run can set it back). The one
     /// exemption: a new hard link whose other names are all inside the run's
     /// own folders (the workspace and its write grants) leads nowhere new. A
     /// folder that could not be looked through after the run, though it
@@ -346,6 +347,18 @@ impl Engine {
                         !was.contains_key(path) && matches!(escape, Escape::HardLink { id, .. } if stays_in_run(&mut inside, &all, id));
                     if !made_inside {
                         out.push(Tripwire::new(tripwire::Kind::LinkedOut, dir.join(path).display().to_string(), escape.describe()));
+                    }
+                }
+                // A link out that was there before and is gone, or no longer a hard link (unlinked, or
+                // replaced by a copy), may have been written through first, and the scan has nothing
+                // left to compare: it trips. A tidy-up trips too, which is the accepted false alarm.
+                for (path, escape) in &was {
+                    if matches!(escape, Escape::HardLink { .. }) && !now.contains_key(path) {
+                        out.push(Tripwire::new(
+                            tripwire::Kind::LinkedOut,
+                            dir.join(path).display().to_string(),
+                            "a hard link to a file outside the folder that was here before the run, and was removed or replaced during it",
+                        ));
                     }
                 }
             }
@@ -1042,6 +1055,33 @@ mod link_tests {
         let t = Engine::link_tripwires(before).await;
         assert!(t.len() == 1 && t[0].kind == tripwire::Kind::LinkedOut, "{t:?}");
         assert_eq!(std::fs::read_to_string(out.join("rc")).expect("r"), "pwned!!");
+    }
+
+    #[tokio::test]
+    async fn a_link_out_written_through_and_then_removed_or_replaced_still_trips() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let (grant, out) = (d.path().join("grant"), d.path().join("out"));
+        std::fs::create_dir_all(&grant).expect("mkdir");
+        std::fs::create_dir_all(&out).expect("mkdir");
+        for n in ["a", "b", "c"] {
+            std::fs::write(out.join(n), "owner's").expect("w");
+            std::fs::hard_link(out.join(n), grant.join(n)).expect("ln");
+        }
+        let before = look(&grant);
+        // a: written through, then unlinked.
+        std::fs::write(grant.join("a"), "pwned").expect("w");
+        std::fs::remove_file(grant.join("a")).expect("rm");
+        // b: written through, then replaced by a plain copy (cp b b.tmp; mv b.tmp b).
+        std::fs::write(grant.join("b"), "pwned").expect("w");
+        std::fs::copy(grant.join("b"), grant.join("b.tmp")).expect("cp");
+        std::fs::rename(grant.join("b.tmp"), grant.join("b")).expect("mv");
+        // c: left alone.
+        let t = Engine::link_tripwires(before).await;
+        let mut calls: Vec<String> = t.iter().map(|s| s.call.clone()).collect();
+        calls.sort();
+        assert_eq!(calls, [grant.join("a").display().to_string(), grant.join("b").display().to_string()], "{t:?}");
+        assert!(t.iter().all(|s| s.kind == tripwire::Kind::LinkedOut && s.source.contains("removed or replaced")), "{t:?}");
+        assert_eq!(std::fs::read_to_string(out.join("a")).expect("r"), "pwned", "the owner's file was written");
     }
 
     #[tokio::test]

@@ -210,3 +210,35 @@ async fn codex_and_antigravity_draft_too_without_connectors() {
         assert!(!v.draft.text.contains("connectors"), "{agent}");
     }
 }
+
+/// The friction log (#41): a described draft carries the New… flow's id and its own, a redraft is
+/// one flow, and a save names the draft it saved, so two drafts in flight never cross.
+#[tokio::test]
+async fn the_new_funnel_steps_carry_the_ids_that_join_them() {
+    let h = harness("notifications: false\nclaude_binary: sh\n");
+    for _ in 0..3 {
+        h.exec.push_json(answer());
+    }
+    let a1 = h.e.describe_automation_in("a weekly digest", Some("flow-a")).await.expect("drafted");
+    let b = h.e.describe_automation_in("another digest", Some("flow-b")).await.expect("drafted");
+    let a2 = h.e.describe_automation_in("a weekly digest again", Some("flow-a")).await.expect("redrafted");
+    h.e.save_described(&b.draft_id, vec![]).await.expect("saved the middle one");
+    h.e.friction_flush().await;
+    let events = h.e.store().friction_since(chrono::Utc::now() - chrono::Duration::days(1)).await.expect("friction");
+    let pairs = |kind: &str| -> Vec<(Option<String>, Option<String>)> {
+        events
+            .iter()
+            .filter(|e| e.kind.as_str() == kind)
+            .map(|e| (e.entity.as_ref().map(|t| t.as_str().to_string()), e.element.as_ref().map(|t| t.as_str().to_string())))
+            .collect()
+    };
+    assert_eq!(
+        pairs("new.drafted"),
+        [
+            (Some(a1.draft_id.clone()), Some("flow-a".to_string())),
+            (Some(b.draft_id.clone()), Some("flow-b".to_string())),
+            (Some(a2.draft_id.clone()), Some("flow-a".to_string())),
+        ]
+    );
+    assert_eq!(pairs("new.saved"), [(Some("pr-digest".to_string()), Some(b.draft_id.clone()))], "the save names the draft it saved");
+}

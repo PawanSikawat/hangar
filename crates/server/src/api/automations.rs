@@ -126,11 +126,14 @@ pub async fn grant(State(e): State<Engine>, Path(id): Path<String>, Json(b): Jso
 #[serde(deny_unknown_fields)]
 pub struct DescribeBody {
     sentence: String,
+    /// The id of this New… flow (for the friction log); ignored when it is not an id.
+    #[serde(default)]
+    flow: Option<String>,
 }
 
 /// Describe it (#32): a draft from a sentence. Nothing is written.
 pub async fn describe(State(e): State<Engine>, Json(b): Json<DescribeBody>) -> ApiResult<hangar_engine::compose::DescribeView> {
-    Ok(Json(e.describe_automation(&b.sentence).await?))
+    Ok(Json(e.describe_automation_in(&b.sentence, b.flow.as_deref()).await?))
 }
 
 #[derive(Deserialize)]

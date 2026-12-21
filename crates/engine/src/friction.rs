@@ -210,7 +210,16 @@ impl Engine {
 
     /// A step of an automation's creation or a fix, with the automation it is about.
     pub(crate) fn friction_step(&self, kind: Kind, entity: Option<&str>) {
-        self.friction(kind, |e| e.entity = entity.and_then(tag));
+        self.friction_step_of(kind, entity, None);
+    }
+
+    /// A step with the id of the flow it belongs to in `element`: the steps of one New… flow or
+    /// one described draft are joined on these ids, never on their order or their times.
+    pub(crate) fn friction_step_of(&self, kind: Kind, entity: Option<&str>, element: Option<&str>) {
+        self.friction(kind, |e| {
+            e.entity = entity.and_then(tag);
+            e.element = element.and_then(tag);
+        });
     }
 
     /// Record `kind` for `id` once ever: the first claim in this process wins, and one already in

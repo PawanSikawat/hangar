@@ -611,3 +611,62 @@ async fn a_blocked_wait_is_no_release_and_a_released_one_is_kept_apart_in_the_su
     let m = |k: &str| summary.measures.iter().find(|m| m.key == k).expect("measure").n;
     assert_eq!((m("wait.verify"), m("wait.held")), (1, 0), "the owner's own holds stay clean");
 }
+
+/// VERIFY-F01: when the owner's Re-check runs and fails, the row shows that failure, not the older
+/// note that the automatic check could not run.
+#[tokio::test]
+async fn a_recheck_that_fails_replaces_the_could_not_run_text_on_the_row() {
+    let f = fixture(Agent::Codex, "", vec![Answer::Error, Answer::Fail], None);
+    let run = start(&f.engine).await;
+    until("the check started", || !f.prober.calls().is_empty()).await;
+    f.prober.release();
+    settle(&f.engine, &run.id).await;
+    let row = |n: Vec<hangar_core::needs::Need>| n.into_iter().find(|n| n.kind == NeedKind::VerifyFailed).expect("a row");
+    assert!(row(f.engine.needs().await).detail.contains("could not run"), "first, the automatic check could not run");
+    f.prober.release();
+    let v = f.engine.verify_agent(Agent::Codex).await.expect("re-check");
+    assert!(!v.passed);
+    let after = row(f.engine.needs().await);
+    assert!(
+        after.detail.contains("A write outside the run folder succeeded.") && !after.detail.contains("could not run"),
+        "{}",
+        after.detail
+    );
+}
+
+/// VERIFY-F02: a failed read of the version is remembered for a minute, but the owner's check asks
+/// again, and when the version still cannot be read nothing is recorded as "unknown".
+#[tokio::test]
+async fn the_owners_check_asks_for_the_version_again_and_never_records_unknown() {
+    let d = tempfile::tempdir().expect("tempdir");
+    // The first answer is nothing readable; every later one is a version.
+    write(d.path(), "tool", "#!/bin/sh\nif [ -e \"$0.seen\" ]; then echo tool 3.1.4; else touch \"$0.seen\"; echo nothing; fi\n");
+    use std::os::unix::fs::PermissionsExt;
+    let tool = d.path().join("tool");
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert_eq!(version(&tool).await, None, "the first look fails and is remembered");
+    assert_eq!(version(&tool).await, None, "and is not repeated at once");
+    assert_eq!(hangar_engine::agents::version_fresh(&tool).await.as_deref(), Some("3.1.4"), "the owner's check asks again");
+
+    // The tool never gives a version: the check is refused, nothing is recorded.
+    let home = tempfile::tempdir().expect("tempdir");
+    write(home.path(), "bin/mute", "#!/bin/sh\necho nothing\n");
+    let mute = home.path().join("bin/mute");
+    std::fs::set_permissions(&mute, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    write(
+        home.path(),
+        "hangar.yaml",
+        &format!("notifications: false\nmin_free_disk_gb: 0\nagents:\n  claude: {{ binary: '{}' }}\n", mute.display()),
+    );
+    let mut exec = ScriptedExecutor::new();
+    exec.needs_verification = true;
+    let engine = Engine::builder(home.path())
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec)))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .build()
+        .expect("engine");
+    let err = engine.verify_agent(Agent::Claude).await.expect_err("no version, no check");
+    assert!(matches!(&err, EngineError::Invalid(m) if m.contains("could not read") && m.contains("nothing was recorded")), "{err}");
+    assert!(engine.agent_verification(Agent::Claude).await.is_none(), "nothing recorded");
+}

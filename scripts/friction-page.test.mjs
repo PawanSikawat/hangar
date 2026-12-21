@@ -16,6 +16,10 @@ globalThis.window = { addEventListener: (k, f) => { listeners[k] = f; } };
 globalThis.document = { addEventListener() {}, querySelector: () => null, visibilityState: "visible" };
 globalThis.setInterval = () => 0;
 globalThis.MutationObserver = class { observe() {} };
+// A clock the test owns: durations are exact, however loaded the machine is.
+let fakeNow = 1000;
+Object.defineProperty(globalThis, "performance", { value: { now: () => fakeNow }, configurable: true });
+const advance = (ms) => { fakeNow += ms; };
 
 const page = await import(join(dir, "friction.js"));
 const api = await import(join(dir, "api.js"));
@@ -23,21 +27,20 @@ const go = (hash) => { location.hash = hash; listeners.hashchange(); };
 const sentKinds = () => api.sent.flatMap((s) => s.body.events.map((e) => e.kind));
 const A = "aaaaaaaa11111111";
 const B = "bbbbbbbb22222222";
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 test("the time to decide runs from the latest arrival at a draft, a return to an earlier one included", async () => {
   page.startFriction();
   go(`#/inbox/${A}`);
-  await sleep(30);
+  advance(30);
   go(`#/inbox/${B}`);
-  await sleep(30);
+  advance(30);
   go(`#/inbox/${A}`); // back to A: its clock restarts here
-  await sleep(60);
+  advance(60);
   page.noteRequest(`/drafts/${A}/approve`, "POST", 200);
   await page.flushFriction();
   const input = api.sent.flatMap((s) => s.body.events).find((e) => e.kind === "decision.input");
   assert.equal(input.entity, A);
-  assert.ok(input.duration_ms >= 55 && input.duration_ms < 150, `measured from the return to A: ${input.duration_ms}`);
+  assert.equal(input.duration_ms, 60, "measured from the return to A, not from the first arrival (120) or from B (90)");
   assert.equal(sentKinds().filter((k) => k === "draft.seen").length, 2, "A and B, each seen once though A was visited twice");
 });
 

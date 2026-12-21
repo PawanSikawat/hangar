@@ -98,6 +98,11 @@ pub struct AskView {
     pub max_usd: Option<f64>,
 }
 
+/// The id of one problem's Fix… flow, for the friction log: its opening and its apply share it.
+fn fix_flow(file: &str, key: &str) -> String {
+    format!("fix-{}", &sha(&format!("{file}\0{key}"))[..16])
+}
+
 fn sha(text: &str) -> String {
     sha2::Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -293,6 +298,7 @@ impl Engine {
     /// change, and what asking the default tool would send.
     pub async fn fix_preview(&self, file: &str, key: &str) -> Result<FixView> {
         let (path, kind, p) = self.fix_target(file, key)?;
+        self.friction_step(hangar_core::friction::Kind::FixOpened, Some(&fix_flow(file, key)));
         let text = std::fs::read_to_string(&path).map_err(|e| file_error(file, e))?;
         let (fixed, fixes, left) = if p.message.contains("{{profile.") { (text.clone(), vec![], None) } else { chain(kind, &text) };
         let mut diff = Vec::new();
@@ -510,7 +516,7 @@ impl Engine {
         let (old_l, new_l) = (deffix::lines(&text), deffix::lines(&new_text));
         let changed: Vec<usize> = (0..old_l.len().max(new_l.len())).filter(|&i| old_l.get(i) != new_l.get(i)).map(|i| i + 1).collect();
         let access = !deffix::plain_change(kind, &text, &new_text, &changed, &changed);
-        self.friction_step(hangar_core::friction::Kind::FixApplied, None);
+        self.friction_step(hangar_core::friction::Kind::FixApplied, Some(&fix_flow(file, key)));
         self.audit(
             "me",
             "definition.fixed",
