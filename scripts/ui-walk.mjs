@@ -1688,6 +1688,8 @@ await step("alerts-setup-teams", async () => {
 await step("alerts-kinds-timing", async () => {
   await api("PUT", "/alerts/channels/webhook", { secret: { type: "webhook", url: "https://ntfy.sh/hangar-demo" }, kinds: ["run_failed", "limits"] });
   await go("#/alerts");
+  // The page may already be #/alerts: wait for the live refresh to draw the new channel.
+  await b.until("document.querySelector('[data-kinds=\"webhook\"]')", 8000);
   await b.click('[data-kinds="webhook"]');
   await b.until("document.querySelector('.dialog select[name=when]')");
   await b.eval("(() => { const s = document.querySelector('.dialog select[name=when]'); s.value = 'daily'; s.dispatchEvent(new Event('change')); document.querySelector('.dialog input[name=at]').value = '09:00'; return true; })()");
