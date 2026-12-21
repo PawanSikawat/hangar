@@ -7,14 +7,14 @@ Installing Hangar, trying it offline, starting your own home, the command line, 
 One command installs the release binary for your Mac (Apple silicon or Intel) or Linux x86_64 into `~/.local/bin`:
 
 ```sh
-curl -fsSL https://github.com/pecsorabs/hangar/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/PawanSikawat/hangar/releases/latest/download/install.sh | sh
 ```
 
-To read the script first: `curl -fsSLO https://github.com/pecsorabs/hangar/releases/latest/download/install.sh`, then `sh install.sh`. It needs the [GitHub CLI](https://cli.github.com) installed (not signed in) to check the binary's attestation.
+To read the script first: `curl -fsSLO https://github.com/PawanSikawat/hangar/releases/latest/download/install.sh`, then `sh install.sh`. It needs the [GitHub CLI](https://cli.github.com) installed (not signed in) to check the binary's attestation.
 
 `install.sh` picks the binary for your machine, checks its SHA-256 and where it was built (the release's attestation must say this exact file came from this repository's release workflow, for that release's tag), and installs it (`HANGAR_VERSION=v0.2.0` for a specific release, `HANGAR_INSTALL_DIR` for another folder). The check needs the GitHub CLI installed (a version with `gh attestation verify --source-ref`), not signed in. Without the GitHub CLI `install.sh` refuses unless you set `HANGAR_ALLOW_UNVERIFIED=1`, which checks the SHA-256 only; with it, a failed check always refuses.
 
-From source: `cargo install --git https://github.com/pecsorabs/hangar hangar`, or `cargo build --release` in a clone.
+From source: `cargo install --git https://github.com/PawanSikawat/hangar hangar`, or `cargo build --release` in a clone.
 
 Runs need an AI tool signed in: [Claude Code](https://claude.com/claude-code) (`claude`), [Codex](https://github.com/openai/codex) (`codex`) or Antigravity (`agy`). Each must pass `hangar verify <tool>` (or Verify safety on the AI tools page) once per installed version before it runs anything. The demo below needs none of them.
 

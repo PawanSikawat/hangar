@@ -47,9 +47,9 @@ Each archive is attested (`actions/attest-build-provenance`) after CI passed on 
 `install.sh` resolves the release's tag first, downloads that tag's archive, checksum and bundle, and runs
 
 ```sh
-gh attestation verify hangar-<target>.tar.gz --repo pecsorabs/hangar \
+gh attestation verify hangar-<target>.tar.gz --repo PawanSikawat/hangar \
   --bundle hangar-<target>.tar.gz.sigstore.json \
-  --signer-workflow pecsorabs/hangar/.github/workflows/release.yml \
+  --signer-workflow PawanSikawat/hangar/.github/workflows/release.yml \
   --source-ref refs/tags/<tag> --deny-self-hosted-runners
 ```
 
@@ -58,9 +58,9 @@ offline against the bundle, so `gh` needs to be installed but not signed in (che
 `install.sh` itself is trusted on first use: check it before running it.
 
 ```sh
-gh release download v0.2.0 -R pecsorabs/hangar -p install.sh -p install.sh.sigstore.json
-gh attestation verify install.sh --repo pecsorabs/hangar --bundle install.sh.sigstore.json \
-  --signer-workflow pecsorabs/hangar/.github/workflows/release.yml --source-ref refs/tags/v0.2.0
+gh release download v0.2.0 -R PawanSikawat/hangar -p install.sh -p install.sh.sigstore.json
+gh attestation verify install.sh --repo PawanSikawat/hangar --bundle install.sh.sigstore.json \
+  --signer-workflow PawanSikawat/hangar/.github/workflows/release.yml --source-ref refs/tags/v0.2.0
 ```
 
 What it does not cover: anyone who can push a `v*` tag can release with an edited `release.yml`, and the attestation would still name that workflow. Restrict who can create `v*` tags with a tag ruleset (below).

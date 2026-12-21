@@ -10,13 +10,13 @@
 #   HANGAR_INSTALL_DIR=/usr/local/bin sh install.sh
 #   HANGAR_ALLOW_UNVERIFIED=1 sh install.sh   # without the GitHub CLI: checksum only
 #
-#   curl -fsSL https://github.com/pecsorabs/hangar/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/PawanSikawat/hangar/releases/latest/download/install.sh | sh
 #
 # With a signed-in GitHub CLI downloads go through it; otherwise curl. Piping
 # this into sh runs it unread: to read it first, download it, then sh install.sh.
 set -eu
 
-REPO="${HANGAR_REPO:-pecsorabs/hangar}"
+REPO="${HANGAR_REPO:-PawanSikawat/hangar}"
 VERSION="${HANGAR_VERSION:-latest}"
 DEST="${HANGAR_INSTALL_DIR:-$HOME/.local/bin}"
 
@@ -94,8 +94,11 @@ else
 fi
 
 if [ "$have_gh" = 1 ]; then
-  gh attestation verify "$asset" --repo "$REPO" --bundle "$bundle" \
-    --signer-workflow "$REPO/.github/workflows/release.yml" --source-ref "refs/tags/$tag" \
+  # Releases made before the repository moved were signed under its old name.
+  signer="$REPO"
+  if [ -z "${HANGAR_REPO:-}" ] && [ "$tag" = v0.1.0 ]; then signer=pecsorabs/hangar; fi
+  gh attestation verify "$asset" --repo "$signer" --bundle "$bundle" \
+    --signer-workflow "$signer/.github/workflows/release.yml" --source-ref "refs/tags/$tag" \
     --deny-self-hosted-runners >/dev/null 2>verify.err \
     || { cat verify.err >&2; fail "could not verify that $asset was built by $REPO's release workflow for $tag (changed since, or from another release); nothing was installed"; }
   echo "Provenance verified: $asset was built by $REPO's release workflow for $tag."

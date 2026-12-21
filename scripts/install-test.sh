@@ -105,14 +105,14 @@ ok() { if ! eval "$2"; then echo "FAIL $case_name: $1"; failures=$((failures + 1
 installed() { [ -x "$case_dir/bin/hangar" ]; }
 says() { cat "$case_dir/out" "$case_dir/err" | grep -q -- "$1"; }
 logged() { grep -q -- "$1" "$case_dir/log"; }
-VERIFY="attestation verify $T --repo pecsorabs/hangar --bundle $T.sigstore.json --signer-workflow pecsorabs/hangar/.github/workflows/release.yml"
+VERIFY="attestation verify $T --repo PawanSikawat/hangar --bundle $T.sigstore.json --signer-workflow PawanSikawat/hangar/.github/workflows/release.yml"
 
 run verified 0 gh=1 STUB_GH_AUTHED=1
 ok "installed" installed
 ok "says verified, naming the tag" "says 'Provenance verified: .* for v1.2.3'"
 ok "no warning" "! says WARNING"
-ok "resolves the latest tag first" "logged 'gh release view -R pecsorabs/hangar'"
-ok "downloads that tag, bundle included" "logged 'release download v1.2.3 -R pecsorabs/hangar -p $T -p $T.sha256 -p $T.sigstore.json'"
+ok "resolves the latest tag first" "logged 'gh release view -R PawanSikawat/hangar'"
+ok "downloads that tag, bundle included" "logged 'release download v1.2.3 -R PawanSikawat/hangar -p $T -p $T.sha256 -p $T.sigstore.json'"
 ok "verifies against the bundle: release workflow, that tag, GitHub's runners" \
   "logged '$VERIFY --source-ref refs/tags/v1.2.3 --deny-self-hosted-runners'"
 
@@ -133,8 +133,8 @@ ok "still refused: gh is there, so it must check" "! installed"
 
 run signed-out 0 gh=1
 ok "installed" installed
-ok "resolves the latest tag through its redirect" "logged 'curl https://github.com/pecsorabs/hangar/releases/latest'"
-ok "downloads that tag's files with curl" "logged 'curl https://github.com/pecsorabs/hangar/releases/download/v1.2.3/$T.sigstore.json'"
+ok "resolves the latest tag through its redirect" "logged 'curl https://github.com/PawanSikawat/hangar/releases/latest'"
+ok "downloads that tag's files with curl" "logged 'curl https://github.com/PawanSikawat/hangar/releases/download/v1.2.3/$T.sigstore.json'"
 ok "still verifies, offline, pinned to the tag" "logged '--source-ref refs/tags/v1.2.3'"
 
 run no-gh 1
@@ -148,9 +148,16 @@ ok "installed" installed
 ok "warns that only the checksum was checked" "says 'WARNING: HANGAR_ALLOW_UNVERIFIED=1: only the checksum'"
 
 run pinned 0 gh=1 HANGAR_VERSION=v9.9.9
-ok "downloads that release" "logged 'curl https://github.com/pecsorabs/hangar/releases/download/v9.9.9/$T'"
+ok "downloads that release" "logged 'curl https://github.com/PawanSikawat/hangar/releases/download/v9.9.9/$T'"
 ok "pins its tag" "logged '--source-ref refs/tags/v9.9.9'"
 ok "never asks for the latest" "! logged 'releases/latest'"
+
+run moved 0 gh=1 HANGAR_VERSION=v0.1.0
+ok "the release made before the repository moved verifies under its old name" \
+  "logged 'attestation verify $T --repo pecsorabs/hangar --bundle $T.sigstore.json --signer-workflow pecsorabs/hangar/.github/workflows/release.yml --source-ref refs/tags/v0.1.0'"
+ok "and is still downloaded from the repository's current name" "logged 'releases/download/v0.1.0/$T'"
+run moved-other 0 gh=1 HANGAR_VERSION=v9.9.9
+ok "any later release verifies under the current name" "logged '--repo PawanSikawat/hangar'"
 
 run odd-tag 1 gh=1 'STUB_LATEST=v1;rm'
 ok "nothing installed" "! installed"
