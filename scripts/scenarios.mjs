@@ -882,7 +882,7 @@ await scenario(29, "Approve where you are: a draft decided from Telegram once, o
   const run1 = await fresh();
   const offer = await offered(0);
   const d = await draftOf(run1);
-  check(offer.body.text.includes(d.subject) && offer.body.text.includes(d.body.slice(0, 60)), "the chat shows the draft's subject and text", offer.body.text.slice(0, 200));
+  check(offer.body.text.includes(d.subject) && offer.body.text.includes(d.body.split("\n")[0]), "the chat shows the draft's subject and text", offer.body.text.slice(0, 200));
   check(JSON.stringify(buttons(offer).map((b) => b[0])) === '["Approve","Reject"]', "Approve and Reject");
   press(buttons(offer)[0][1], "999");
   await s.until(async () => (await audit()).some((a) => a.action === "remote.refused" && a.detail.why === "not_owner"), 15000, "a stranger's press refused");

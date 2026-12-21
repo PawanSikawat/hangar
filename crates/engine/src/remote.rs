@@ -230,9 +230,6 @@ impl Engine {
         if !crate::drafts::contract_violations(&reg, d).is_empty() {
             return Some(Refusal::Contract);
         }
-        if remote::holds_marker(d) {
-            return Some(Refusal::Marker);
-        }
         if d.delivery.as_ref().is_some_and(|x| x.checking() || x.unchecked.is_some()) {
             return Some(Refusal::Unchecked);
         }
@@ -415,15 +412,21 @@ impl Engine {
         if was.is_empty() {
             return;
         }
-        let Ok(settings) = self.alert_settings() else { return };
-        for o in was {
-            if let Some(ch) = settings.channels.get(&o.channel) {
-                let _ = self
-                    .chat_edit(ch, &o, "Hangar: undone in Hangar; the draft waits for you in the Inbox. These buttons stay used.")
-                    .await;
-            }
-        }
         self.inner.bus.publish("draft", Some(draft_id));
+        let Ok(settings) = self.alert_settings() else { return };
+        // The edits go out in a task of their own: an undo (or a start-up) never waits on the network.
+        let e = self.clone();
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move {
+                for o in was {
+                    if let Some(ch) = settings.channels.get(&o.channel) {
+                        let _ = e
+                            .chat_edit(ch, &o, "Hangar: undone in Hangar; the draft waits for you in the Inbox. These buttons stay used.")
+                            .await;
+                    }
+                }
+            });
+        }
     }
 
     /// A draft's delivery has been checked (a reply Hangar reads before it can be

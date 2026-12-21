@@ -451,6 +451,8 @@ impl Engine {
         self.inner.store.update_draft(d.clone(), DraftStatus::Pending).await?;
         self.close_failure_items(&d, ItemStatus::Dropped, "The draft went back to the Inbox; nothing was sent.").await;
         self.audit("me", "draft.reopened", format!("draft:{id}"), json!({ "failure": failure })).await;
+        // A chat approval that then failed: its message is stale, and it is decided nowhere now.
+        self.undone_remote(id).await;
         self.inner.bus.publish("draft", Some(id));
         Ok(d)
     }
@@ -627,6 +629,7 @@ impl Engine {
         d.outcome = Some(why.into());
         let _ = self.inner.store.update_draft(d.clone(), DraftStatus::Pending).await;
         self.audit(actor, "draft.waiting", format!("draft:{}", d.id), json!({ "why": why })).await;
+        self.undone_remote(&d.id).await;
         self.inner.bus.publish("draft", Some(&d.id));
         self.alert(
             Alert::new(AlertKind::Approval).of(actor).at(format!("inbox/{}", d.id)),

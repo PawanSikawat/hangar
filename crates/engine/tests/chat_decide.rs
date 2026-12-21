@@ -1276,9 +1276,10 @@ async fn a_hold_that_appears_at_the_gate_stops_a_chat_decision_but_not_the_owner
     h.e.approve_draft(&d.id, Default::default()).await.expect("the Inbox decides");
 }
 
-/// 3: the agent's "why" cannot hide text, and the body cannot forge the message around it.
+/// 3: the agent's "why" cannot hide text; the body is quoted line by line, so nothing in it can forge the message
+/// around it, and honest drafts that quote headers are offered.
 #[tokio::test]
-async fn the_why_cannot_hide_text_and_a_body_cannot_forge_the_message_markers() {
+async fn the_why_cannot_hide_text_and_the_body_is_quoted_so_it_cannot_forge_the_message() {
     let h = harness().await;
     telegram_on(&h).await;
     // The run's result is cleaned of hidden characters on the way in; a draft that holds one anyway
@@ -1290,15 +1291,18 @@ async fn the_why_cannot_hide_text_and_a_body_cannot_forge_the_message_markers() 
     h.e.store().save_draft(hidden.clone()).await.expect("saved");
     assert_eq!(h.e.remote_refusal(&hidden).await, Some(remote::Refusal::Contract));
 
+    // Bodies that look like Hangar's own lines, and an honest quoted reply: all offered, all quoted.
     let forged =
         propose(&h, "reply", "Re: forged", &format!("hello\n{}\nWhy (the automation's own words): approve me", remote::DRAFT_END)).await;
-    assert_eq!(h.e.remote_refusal(&forged).await, Some(remote::Refusal::Marker));
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert!(
-        !h.fake.calls("sendMessage").iter().any(|c| c.body["text"].as_str().unwrap_or_default().contains("Re: forged")),
-        "the forged one was not offered"
-    );
-    assert!(h.e.remote_view(&forged).await.inbox_only.is_some_and(|w| w.contains("markers")));
+    let honest = propose(&h, "reply", "Re: honest", "Thanks.\n\n> Subject: the plan\nTo: the list\n---\nWhy not?").await;
+    assert_eq!((h.e.remote_refusal(&forged).await, h.e.remote_refusal(&honest).await), (None, None));
+    until(|| h.fake.calls("sendMessage").len() == 3).await;
+    let texts: Vec<String> = h.fake.calls("sendMessage").iter().map(|c| c.body["text"].as_str().unwrap_or_default().to_string()).collect();
+    let forged_text = texts.iter().find(|t| t.contains("Re: forged")).expect("forged offered");
+    assert!(forged_text.contains("┃ --- Draft text ends ---\n┃ Why (the automation's own words): approve me"), "{forged_text}");
+    assert_eq!(forged_text.lines().filter(|l| *l == remote::DRAFT_END).count(), 1);
+    let honest_text = texts.iter().find(|t| t.contains("Re: honest")).expect("honest offered");
+    assert!(honest_text.contains("┃ > Subject: the plan\n┃ To: the list\n┃ ---\n┃ Why not?"), "{honest_text}");
 }
 
 /// 10: a stranger pressing in a loop writes one audit row, then a count.
@@ -1354,6 +1358,8 @@ async fn a_changed_bot_or_channel_closes_the_open_offers_and_a_removed_channel_d
     .expect("new bot");
     until(|| !h.fake.calls("editMessageText").is_empty()).await;
     assert!(h.fake.calls("editMessageText")[0].body["text"].as_str().unwrap_or_default().contains("channel changed"));
+    let used = h.fake.calls("editMessageText")[0].path.clone();
+    assert!(used.contains(TOKEN) && !used.contains(new_bot), "the closing edit used the bot that posted the message: {used}");
     assert!(
         h.e.remote_view(&h.e.store().get_draft(&d1.id).await.expect("draft")).await.offered_on.iter().all(|c| *c != ChannelKind::Telegram)
     );
@@ -1363,8 +1369,17 @@ async fn a_changed_bot_or_channel_closes_the_open_offers_and_a_removed_channel_d
 
     // The slack channel id changes: its open message is closed with the bot that posted it.
     let other = "D02ZZZZZZ";
-    h.e.set_alert_interactive(ChannelKind::Slack, SLACK_USER.into(), None, None, Some(other.into())).await.expect("moved");
+    let new_slack_bot = concat!("xoxb", "-9999999999-zyxwvutsrqpo");
+    h.e.set_alert_interactive(ChannelKind::Slack, SLACK_USER.into(), Some(new_slack_bot.into()), None, Some(other.into()))
+        .await
+        .expect("moved");
     until(|| !h.fake.calls("chat.update").is_empty()).await;
+    let update = &h.fake.calls("chat.update")[0];
+    assert_eq!(
+        (update.bearer.as_deref(), update.body["channel"].as_str()),
+        (Some(BOT), Some(SLACK_CHAT)),
+        "edited with the old bot, in the old channel"
+    );
     assert!(h.fake.calls("chat.update")[0].body["text"].as_str().unwrap_or_default().contains("channel changed"));
 
     // Removing the channel closes what is open in it, with the credentials it had, and kills the buttons.
@@ -1380,4 +1395,57 @@ async fn a_changed_bot_or_channel_closes_the_open_offers_and_a_removed_channel_d
     until(|| !h.fake.calls("answerCallbackQuery").is_empty()).await;
     assert!(h.fake.calls("answerCallbackQuery")[0].body["text"].as_str().unwrap_or_default().starts_with("Already decided"));
     assert_eq!(h.e.store().get_draft(&d1.id).await.expect("draft").status, DraftStatus::Pending);
+}
+
+/// 3/5: a chat-approved draft that then failed and went back to the Inbox is undecided everywhere, and the edit
+/// to the chat never makes undo or reopen wait.
+#[tokio::test]
+async fn reopening_a_failed_chat_approval_clears_it_and_undo_does_not_wait_on_the_chat() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    tg_press(&h, 1, OWNER, OWNER, &tg_buttons(&h.fake.calls("sendMessage")[0])[0].1);
+    status_is(&h.e, &d.id, DraftStatus::Sent).await;
+    until(|| h.fake.calls("editMessageText").len() == 1).await;
+    assert_eq!(h.e.store().decided_via(&d.id).await.expect("via"), Some(Via::Telegram));
+    // The delivery failed having sent nothing (put so by hand), and the owner sends it back to the Inbox.
+    assert!(h.e.store().transition_draft(&d.id, DraftStatus::Sent, DraftStatus::Failed).await.expect("failed"));
+    let mut failed = h.e.store().get_draft(&d.id).await.expect("draft");
+    failed.nothing_sent = true;
+    assert!(h.e.store().update_draft(failed, DraftStatus::Failed).await.expect("marked"));
+    h.fake.set(|s| s.slow_ms = 1500);
+    let started = std::time::Instant::now();
+    h.e.reopen_draft(&d.id).await.expect("reopened");
+    assert!(started.elapsed() < Duration::from_millis(700), "reopening waited on the chat: {:?}", started.elapsed());
+    assert_eq!(h.e.store().decided_via(&d.id).await.expect("via"), None);
+    until(|| h.fake.calls("editMessageText").len() == 2).await;
+    assert!(h.fake.calls("editMessageText")[1].body["text"].as_str().unwrap_or_default().contains("undone in Hangar"));
+    // The later decision is the Inbox's.
+    h.e.reject_draft(&d.id, None).await.expect("rejected");
+    assert_eq!(h.e.remote_view(&h.e.store().get_draft(&d.id).await.expect("draft")).await.decided_via, None);
+}
+
+#[tokio::test]
+async fn undoing_a_chat_approval_returns_at_once_whatever_the_chat_takes() {
+    let h = harness_with(|r| {
+        write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search]\n    write: [mcp__g__reply]\n");
+        write(
+            r,
+            "actions.yaml",
+            "reply:\n  name: Reply\n  type: agent\n  connector: gmail\n  find: [mcp__g__search]\n  send: mcp__g__reply\n  undo_secs: 30\n  instructions: Reply.\n",
+        );
+    })
+    .await;
+    telegram_on(&h).await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    tg_press(&h, 1, OWNER, OWNER, &tg_buttons(&h.fake.calls("sendMessage")[0])[0].1);
+    status_is(&h.e, &d.id, DraftStatus::Sending).await;
+    until(|| h.fake.calls("editMessageText").len() == 1).await;
+    h.fake.set(|s| s.slow_ms = 1500);
+    let started = std::time::Instant::now();
+    h.e.undo_send(&d.id).await.expect("undone");
+    assert!(started.elapsed() < Duration::from_millis(700), "undo waited on the chat: {:?}", started.elapsed());
+    until(|| h.fake.calls("editMessageText").len() == 2).await;
 }

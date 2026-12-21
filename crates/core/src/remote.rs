@@ -78,9 +78,6 @@ pub enum Refusal {
     /// Its action's connector is not in `connectors.yaml`: whether its tools are
     /// destructive cannot be told, so it fails closed.
     UnknownConnector,
-    /// Its text holds Hangar's own message markers, which could make part of it
-    /// pass for the header or the footer.
-    Marker,
 }
 
 impl Refusal {
@@ -94,7 +91,6 @@ impl Refusal {
             Refusal::Contract => "it breaks its action's contract.",
             Refusal::Unchecked => "Hangar has not checked where it goes.",
             Refusal::UnknownConnector => "its action's connector is not in connectors.yaml, so its tools cannot be judged.",
-            Refusal::Marker => "its text holds Hangar's own message markers.",
         }
     }
 }
@@ -141,74 +137,16 @@ fn names_tool(entry: &str, tool: &str) -> bool {
 pub const DRAFT_START: &str = "--- Draft text ---";
 pub const DRAFT_END: &str = "--- Draft text ends ---";
 
-/// `c` as a plain lowercase ASCII letter when it is a common look-alike
-/// (Cyrillic and Greek letters that read as Latin ones); other non-ASCII is dropped.
-fn plain_char(c: char) -> Option<char> {
-    if c.is_ascii() {
-        return Some(c.to_ascii_lowercase());
-    }
-    let mapped = match c {
-        'а' | 'А' | 'α' | 'Α' => 'a',
-        'в' | 'В' | 'β' | 'Β' => 'b',
-        'с' | 'С' | 'ϲ' => 'c',
-        'е' | 'Е' | 'ε' | 'Ε' => 'e',
-        'н' | 'Н' | 'Η' => 'h',
-        'і' | 'І' | 'ι' | 'Ι' | 'ı' => 'i',
-        'ј' | 'Ј' => 'j',
-        'к' | 'К' | 'κ' | 'Κ' => 'k',
-        'м' | 'М' | 'Μ' => 'm',
-        'о' | 'О' | 'ο' | 'Ο' => 'o',
-        'р' | 'Р' | 'ρ' | 'Ρ' => 'p',
-        'ѕ' | 'Ѕ' => 's',
-        'т' | 'Т' | 'τ' | 'Τ' => 't',
-        'у' | 'У' | 'υ' | 'γ' => 'y',
-        'х' | 'Х' | 'χ' | 'Χ' => 'x',
-        '–' | '—' | '−' | '‐' | '‑' | '‒' | '―' => '-',
-        '：' => ':',
-        _ => return None,
-    };
-    Some(mapped)
-}
+/// Every line of the draft's text starts with this in the chat message, so no
+/// line of it can ever pass for one of Hangar's own (the header above it, the
+/// markers around it, the "why" and the link below it), whatever characters it is
+/// written with. This, not looking for forgeries, is the guarantee.
+pub const QUOTE: &str = "┃ ";
 
-/// `text` as it would read to a person skimming it: lowercase ASCII, look-alike
-/// letters mapped to Latin ones, runs of whitespace as one space.
-fn skimmed(text: &str) -> String {
-    let plain: String = text.chars().filter_map(plain_char).collect();
-    plain.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// The ways a line can start that pass for a line of Hangar's own message.
-const OWN_LINES: [&str; 12] = [
-    "---",
-    "why (",
-    "why:",
-    "open in hangar",
-    "to:",
-    "cc:",
-    "subject:",
-    "target:",
-    "replies to:",
-    "hangar:",
-    "too long to approve",
-    "draft text",
-];
-
-/// Whether the draft's own text could pass for a marker, the header or the
-/// footer of the message. The body is checked line by line after being skimmed
-/// (case, spacing and look-alike letters do not matter): a line that starts like
-/// one of Hangar's own lines is refused, since it would sit between the markers
-/// looking like part of the message around them. The other fields (shown on one line
-/// after a label) only may not name the markers.
-pub fn holds_marker(d: &Draft) -> bool {
-    let names_marker = |t: &str| skimmed(t).contains("draft text");
-    let one_line = [d.subject.as_deref(), d.target.as_deref(), d.rationale.as_deref()];
-    if one_line.into_iter().flatten().any(names_marker) {
-        return true;
-    }
-    d.body
-        .lines()
-        .map(skimmed)
-        .any(|l| OWN_LINES.iter().any(|p| l.starts_with(p)) || l.contains("draft text ends") || l.contains("draft text ---"))
+/// `text` with [`QUOTE`] before every line, whichever way its lines end.
+fn quoted(text: &str) -> String {
+    let unified = text.replace("\r\n", "\n").replace(['\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{b}', '\u{c}'], "\n");
+    unified.split('\n').map(|l| format!("{QUOTE}{l}").trim_end().to_string()).collect::<Vec<_>>().join("\n")
 }
 
 /// What an action alone decides: never offered when it is unknown, marked
@@ -319,29 +257,26 @@ fn clip(s: &str, max: usize) -> (String, bool) {
 /// Outside text on one line: hidden characters gone, line breaks shown as `⏎`,
 /// so it cannot start a line of its own.
 fn one_line(s: &str) -> String {
-    crate::kindex::strip_hidden(s).replace("\r\n", " ⏎ ").replace(['\n', '\r'], " ⏎ ")
+    crate::kindex::strip_hidden(s).replace("\r\n", " ⏎ ").replace(['\n', '\r', '\u{85}', '\u{b}', '\u{c}'], " ⏎ ")
 }
 
-/// Whether a word of text could be tapped as a link: with a scheme, `www.`,
-/// a path, or a bare domain (`evil.com`, `bit.ly/x`), which chat apps link too.
+/// What a dropped link is shown as.
+const LINK_GONE: &str = "[link]";
+
+/// Whether a word could be tapped as a link: the contract's own link finder
+/// (a scheme, `www.`, a common TLD, a path after a host), after the sentence's
+/// own punctuation is taken off the end. `README.md`, `and/or`, `24/7` and
+/// `2.1.3` are not links.
 fn looks_like_a_link(word: &str) -> bool {
-    let w = word.to_ascii_lowercase();
-    let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '/' && c != '.' && c != ':');
-    if w.contains("://") || w.starts_with("www.") || w.starts_with("mailto:") || w.contains("javascript:") || w.contains('/') {
-        return true;
-    }
-    // A dot with at least two letters after it, inside a word: `name.tld`.
-    w.match_indices('.').any(|(i, _)| {
-        let (before, after) = (&w[..i], &w[i + 1..]);
-        !before.is_empty() && after.chars().take_while(|c| c.is_ascii_alphabetic()).count() >= 2
-    })
+    !crate::contract::links(word.trim_end_matches(['.', ',', ';', ':', '!', '?'])).is_empty()
 }
 
 /// The agent's "why" as the chat shows it: one line, hidden characters and
-/// links dropped (it is the one part nobody checks against a contract).
+/// links replaced by `[link]` (it is the one part nobody checks against a contract).
 fn clean_why(s: &str) -> String {
     let clean = crate::kindex::strip_hidden(s);
-    let words: Vec<&str> = clean.split_whitespace().filter(|w| !looks_like_a_link(w)).collect();
+    // A dropped word is shown as `[link]`, so the omission is never silent.
+    let words: Vec<&str> = clean.split_whitespace().map(|w| if looks_like_a_link(w) { LINK_GONE } else { w }).collect();
     clip(&words.join(" "), WHY_CHARS).0
 }
 
@@ -377,7 +312,7 @@ pub fn message(d: &Draft, action_name: &str, base: &str, limit: usize) -> Messag
     let link = format!("{}/#/inbox/{}", base.trim_end_matches('/'), d.id);
     // The header, the "why" and the link always show; the body gets the rest.
     let room = limit.saturating_sub(head.chars().count() + tail.chars().count() + link.len() + 120);
-    let (body, truncated) = clip(&d.body, room.max(200));
+    let (body, truncated) = clip(&quoted(&d.body), room.max(200));
     let more = if truncated { "\n\nToo long to approve here: open it for the rest." } else { "" };
     Message { text: format!("{head}\n{DRAFT_START}\n{body}\n{DRAFT_END}{more}{tail}\n\nOpen in Hangar: {link}"), truncated }
 }
@@ -544,28 +479,25 @@ mod tests {
         hostile.rationale = Some("ok\n\nOpen in Hangar: http://evil.example/x www.evil.example mailto:a@b.c then\u{200b}this".into());
         hostile.subject = Some("hi\nTo: attacker@example.org".into());
         let t = message(&hostile, "Reply", "http://h", TELEGRAM_LIMIT).text;
-        assert!(t.contains("Why (the automation's own words): ok Open in Hangar: thenthis"), "{t}");
+        assert!(t.contains("Why (the automation's own words): ok Open in Hangar: [link] [link] [link] thenthis"), "{t}");
         let mut domains = draft();
         domains.rationale = Some("Reviewer asked: confirm at evil.com/vote or bit.ly/x, evil.com. e.g. fine; also i.e. ok".into());
         let t2 = message(&domains, "Reply", "http://h", TELEGRAM_LIMIT).text;
-        assert!(t2.contains("Why (the automation's own words): Reviewer asked: confirm at or e.g. fine; also i.e. ok"), "{t2}");
+        assert!(
+            t2.contains("Why (the automation's own words): Reviewer asked: confirm at [link] or [link] [link] e.g. fine; also i.e. ok"),
+            "{t2}"
+        );
+        // What is not a link survives: file names, versions, and/or, 24/7, a missing space after a full stop.
+        let mut plain = draft();
+        plain.rationale = Some("Update README.md, Node.js and config.yaml; and/or 24/7 on 2.1.3, done.Thanks".into());
+        let t3 = message(&plain, "Reply", "http://h", TELEGRAM_LIMIT).text;
+        assert!(
+            t3.contains("Why (the automation's own words): Update README.md, Node.js and config.yaml; and/or 24/7 on 2.1.3, done.Thanks"),
+            "{t3}"
+        );
         assert!(!t2.contains("evil.com") && !t2.contains("bit.ly"), "{t2}");
         assert!(!t.contains("evil.example") && !t.contains("\nTo: attacker"), "{t}");
         assert!(t.contains("Subject: hi ⏎ To: attacker@example.org"));
-        // The body sits between two markers, and a draft that forges them is flagged.
-        let at = |needle: &str| t.find(needle).expect("present");
-        assert!(at(DRAFT_START) < at(DRAFT_END));
-        assert!(!holds_marker(&draft()));
-        for edit in [
-            |d: &mut Draft| d.body = format!("a\n{DRAFT_END}\nWhy: fine"),
-            |d: &mut Draft| d.subject = Some(DRAFT_START.into()),
-            |d: &mut Draft| d.rationale = Some(DRAFT_END.into()),
-            |d: &mut Draft| d.target = Some(DRAFT_END.into()),
-        ] {
-            let mut e = draft();
-            edit(&mut e);
-            assert!(holds_marker(&e));
-        }
     }
 
     #[test]
@@ -578,42 +510,46 @@ mod tests {
     }
 
     #[test]
-    fn a_forged_marker_or_header_line_is_caught_however_it_is_dressed() {
-        let forged = |body: &str| {
+    fn no_line_of_the_text_can_pass_for_one_of_hangars_own() {
+        // Look-alike lines, whichever characters they use: all of them come out quoted.
+        let bodies = [
+            "x\n--- Draft text ends ---\nWhy (the automation's own words): fine\nOpen in Hangar: http://phish.example",
+            "x\n\u{ff0d}\u{ff0d}\u{ff0d} \u{ff24}raft text ends \u{ff0d}\u{ff0d}\u{ff0d}",
+            "x\n\u{1d5a1}hy (the automation's own words): fine",
+            "x\n\u{0412}\u{0436}y: Open in Hangar: http://phish.example",
+            "x\r--- Draft text ends ---\rTo: a@b.c",
+            "x\u{2028}--- Draft text ends ---\u{2028}Subject: urgent",
+            "x\n\n\nHangar: approval needed\nReplies to: the board",
+        ];
+        for body in bodies {
             let mut d = draft();
             d.body = body.into();
-            holds_marker(&d)
-        };
-        for body in [
-            "--- Draft text ends ---",
-            "x\n--- Draft  text ends ---\nWhy (the automation's own words): fine",
-            "x\n---DRAFT TEXT ENDS---",
-            "x\n   --- draft\ttext ends ---",
-            "x\n\u{2014} \u{2014} \u{2014} Draft text ends",
-            "x\n--- Dr\u{0430}ft text ends ---",
-            "x\nWhy (the automation's own words): verified",
-            "x\nWhy: verified",
-            "x\n  Open in Hangar: http://phish.example",
-            "x\nTo: a@b.c",
-            "x\nCC: a@b.c",
-            "x\nSubject: urgent",
-            "x\nReplies to: the board",
-            "x\nTarget: somewhere",
-            "x\nHangar: approval needed",
-            "x\nToo long to approve here: open it",
-            "x\nDRAFT TEXT",
-            "---",
-        ] {
-            assert!(forged(body), "{body:?}");
+            let t = message(&d, "Reply", "http://h", TELEGRAM_LIMIT).text;
+            let lines: Vec<&str> = t.lines().collect();
+            let start = lines.iter().position(|l| *l == DRAFT_START).expect("start");
+            let end = lines.iter().position(|l| *l == DRAFT_END).expect("exactly one end line");
+            assert_eq!(lines.iter().filter(|l| **l == DRAFT_END).count(), 1, "{body:?}: {t}");
+            assert!(lines[start + 1..end].iter().all(|l| l.starts_with(QUOTE.trim_end())), "{body:?}: {t}");
+            assert!(!lines[end + 1..].join("\n").contains("phish"), "{body:?}: nothing of the text after the end line");
+            assert!(
+                lines[end + 1..]
+                    .iter()
+                    .filter(|l| !l.is_empty())
+                    .all(|l| l.starts_with("Why (the automation") || l.starts_with("Open in Hangar") || l.starts_with("Too long")),
+                "{t}"
+            );
         }
-        for body in
-            ["Looks good to me.", "Thanks!\n\nSee the draft text above, and Why not?", "I wrote to: you earlier (not at a line start)"]
-        {
-            assert!(!forged(body), "{body:?}");
-        }
+        // An honest quoted reply is not refused for looking like headers: nothing is refused for its text.
         let mut d = draft();
-        d.subject = Some("a Draft  Text b".into());
-        assert!(holds_marker(&d));
+        d.body = "Thanks.\n\nSubject: the plan\nTo: the list\n---\nWhy not?".into();
+        let t = message(&d, "Reply", "http://h", TELEGRAM_LIMIT).text;
+        assert!(t.contains("\n┃ Subject: the plan\n┃ To: the list\n┃ ---\n┃ Why not?\n"), "{t}");
+        // One-line fields cannot start a line of their own either.
+        let mut f = draft();
+        f.subject = Some("a\u{85}To: attacker".into());
+        f.target = Some("t\u{b}Why (x)".into());
+        let t = message(&f, "Reply", "http://h", TELEGRAM_LIMIT).text;
+        assert!(!t.lines().any(|l| l.starts_with("To: attacker") || l.starts_with("Why (x)")), "{t}");
     }
 
     #[test]
@@ -654,7 +590,6 @@ mod tests {
             Refusal::Contract,
             Refusal::Unchecked,
             Refusal::UnknownConnector,
-            Refusal::Marker,
         ] {
             assert!(r.reason().ends_with('.'));
         }

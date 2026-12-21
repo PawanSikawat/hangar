@@ -1758,7 +1758,7 @@ await step("inbox-via-telegram", async () => {
   const runIdNew = await freshReply();
   const offer = await waitFor(() => chatCalls().find((c) => c.method === "sendMessage" && /proposes: Reply on the dev list/.test(c.body.text)), "the draft is offered in Telegram, once Hangar has checked where it goes", 40);
   const d = (await api("GET", "/drafts?limit=1000")).find((x) => x.run_id === runIdNew);
-  await expect(async () => offer.body.text.includes(d.body.slice(0, 40)) && offer.body.text.includes(d.subject), "the message shows the draft's own text and subject");
+  await expect(async () => offer.body.text.includes(d.body.split("\n")[0]) && offer.body.text.includes(d.subject), "the message shows the draft's own text and subject");
   await expect(async () => JSON.stringify(offerButtons(offer).map((x) => x[0])) === '["Approve","Reject"]', "Approve and Reject");
   await go(`#/inbox/${d.id}`);
   await b.until("document.querySelector('.dhead')");

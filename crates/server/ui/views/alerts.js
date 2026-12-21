@@ -25,7 +25,7 @@ const OWNER_HELP = {
   telegram: "The number from @userinfobot, not your @name. Only presses from this account count; anyone else is refused and recorded.",
   slack: "In Slack: your profile → ⋮ → Copy member ID. Only presses from this account count; anyone else is refused and recorded.",
 };
-const PREVIEW = ["Hangar: approval needed", "issue-triage proposes: Reply on the dev list", "Replies to: [DISCUSS] Deprecate the legacy plugin API from author@example.org", "To: dev@lists.example.org", "Subject: Re: [DISCUSS] Deprecate the legacy plugin API", "", "--- Draft text ---", "Thanks for writing this up. I'm in favour of deprecating the legacy plugin compatibility layer in 3.3 …", "--- Draft text ends ---", "", "Why (the automation's own words): you asked to weigh in on deprecations in your areas.", "", "[ Approve ]  [ Reject ]  [ Open in Hangar ]"];
+const PREVIEW = ["Hangar: approval needed", "issue-triage proposes: Reply on the dev list", "Replies to: [DISCUSS] Deprecate the legacy plugin API from author@example.org", "To: dev@lists.example.org", "Subject: Re: [DISCUSS] Deprecate the legacy plugin API", "", "--- Draft text ---", "┃ Thanks for writing this up. I'm in favour of deprecating the legacy plugin compatibility layer in 3.3 …", "--- Draft text ends ---", "", "Why (the automation's own words): you asked to weigh in on deprecations in your areas.", "", "[ Approve ]  [ Reject ]  [ Open in Hangar ]"];
 
 function chatLine(c) {
   const i = c.interactive;
