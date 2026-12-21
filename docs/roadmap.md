@@ -420,6 +420,21 @@ Asked for by the owner (2026-12-19): five features that make Hangar simpler, not
 - **Alerts in a daily digest (#31, done):** per channel, now or one summary a day; critical kinds always at once.
 - **Describe it (#32, done):** a new automation from one sentence, drafted with the safest defaults that Hangar enforces after the model, previewed, saved paused.
 
+### Frictionless (#41–#50)
+
+Asked for by the owner (2026-12-21): Hangar must be as intuitive as possible, and every human-in-the-loop step as frictionless as possible, without weakening the primary goal. Measured first, locally only:
+
+- **Friction log (#41):** time, clicks, keys and waits behind every decision, interruption and setup step, recorded on this machine only, with no text, exportable, with an off switch. The baseline for the rest.
+- **Verify safety runs itself (#42):** a new tool version is checked in the background, and runs wait instead of failing; the owner is asked only when it fails.
+- **Approve where you are (#43):** decide drafts from a notification, Slack or Telegram, bound to the exact text shown.
+- **Earned autopilot (#44):** after an unbroken record of unchanged approvals, offer `auto` with a narrow contract; it reverts at the first rejection.
+- **Batch approvals (#45):** similar drafts decided together, each through its own gate.
+- **Recommended answers (#46):** every question shows the recommended choice, why, and its effect; Enter accepts.
+- **A two-minute first run (#47):** find tools and logins, check them, and try starters in shadow before switching them on.
+- **From an example (#48):** a new automation from a real case, which becomes its first eval.
+- **Today (#49):** one view of now, since you were last here, and next.
+- **Interrupt wisely (#50):** urgency, quiet hours, snooze and one digest.
+
 ### All three AI tools, everywhere (#33–#37)
 
 Asked for by the owner (2026-12-19): every feature works with Claude Code, Codex and Antigravity unless a tool strictly cannot. Describe it (#32) now does.

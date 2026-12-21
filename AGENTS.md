@@ -29,6 +29,8 @@ An automation must never do anything its owner did not allow. Every decision ran
 3. **Failures are loud and attributable.** A run that cannot do its job is `failed` or `blocked` with a reason and a required action item, never a silent success.
 4. Then speed, polish and new features.
 
+**Then effortless for the owner (2026-12-21).** Hangar must be as intuitive as possible, and every human-in-the-loop step as frictionless as possible: find rather than ask, recommend rather than question, and never ask twice. Friction is measured, not guessed (the friction log, #41), and that data never leaves the machine: no network path, no text, only counts, durations and ids.
+
 When a choice trades the first three against convenience, the first three win. Do not hand the owner a safety-versus-convenience choice when a safe-by-construction option exists; take it and say so.
 
 ## All three AI tools, everywhere
