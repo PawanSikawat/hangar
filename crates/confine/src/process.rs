@@ -158,9 +158,9 @@ impl Group {
 }
 
 fn kill_group(pid: u32) {
-    if let Some(args) = group_kill_args(pid) {
+    group_kill_args(pid).into_iter().for_each(|args| {
         let _ = std::process::Command::new("kill").args(args).stderr(Stdio::null()).stdout(Stdio::null()).status();
-    }
+    });
 }
 
 /// `kill`'s arguments for the process group `pid` leads. The `--` is needed: Ubuntu 22.04's
