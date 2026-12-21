@@ -18,6 +18,6 @@ node scripts/readme-shots.mjs                                                 # 
 - CI runs all of the above on every push; tagging `vX.Y.Z` publishes a release ([docs/releasing.md](docs/releasing.md)).
 - In debug builds the UI is served from `crates/server/ui/` on every request: edit, refresh, no rebuild. UI changes start with mockups on the `designs` branch ([docs/design.md](docs/design.md)).
 
-Contributions are licensed under the repository's [`MITNC-1.0`](LICENSE), as the README says.
+Contributions are dual licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), as the README says.
 
 Security holes: report them privately, as [SECURITY.md](SECURITY.md) says, not in an issue.

@@ -122,8 +122,6 @@ Not built yet: export and import of automations, storage providers (Notion, Conf
 
 ## License
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
 
-Hangar is licensed under the [MIT + No Claude License (`MITNC-1.0`)](LICENSE), from [the-shop/mitnc](https://github.com/the-shop/mitnc): MIT terms for everyone except Anthropic, PBC, its affiliates and the systems it operates, to which no rights are granted. You remain free to use Hangar with any AI tool you choose, Claude Code included (section 2(c)). `MITNC-1.0` is source-available, not an OSI open-source license, so GitHub shows it as "Other".
-
-Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in Hangar is licensed as above, without any additional terms or conditions.
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Hangar by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
