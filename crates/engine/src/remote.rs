@@ -179,7 +179,7 @@ pub(crate) fn next_wait(current: Duration, first: Duration, max: Duration, stabl
 
 /// `d` within a quarter either way, so many Hangars never retry in step.
 pub(crate) fn jittered(d: Duration) -> Duration {
-    let n = u64::from(uuid_byte()) * 2; // 0..=510
+    let n = u64::from(uuid_byte()) * 500 / 255; // 0..=500
     d.mul_f64((750 + n) as f64 / 1000.0)
 }
 
