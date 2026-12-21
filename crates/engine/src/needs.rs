@@ -132,7 +132,7 @@ impl Engine {
                 continue;
             }
             let Some(v) = self.agent_verification(agent).await else { continue };
-            if Some(&v.version) != info.version.as_ref() || v.probe < crate::agents::PROBE {
+            if Some(&v.version) != info.version.as_ref() || !v.trusted() {
                 continue;
             }
             let missing = crate::agents::unchecked_by(agent, &v);
@@ -176,8 +176,8 @@ impl Engine {
             let passed = stored.as_ref().is_some_and(|v| crate::autoverify::verified_for(v, &current));
             let (why, since) = match (self.auto_error(agent, &current).filter(|_| !passed), stored) {
                 (Some(why), _) => (format!("the check could not run: {why}"), None),
-                (None, Some(v)) if v.version == current && v.probe >= crate::agents::PROBE && !v.passed => {
-                    let why = v.checks.iter().find(|c| c.status == CheckStatus::Fail).map(|c| c.detail.clone()).unwrap_or_default();
+                (None, Some(v)) if v.version == current && v.probe >= crate::agents::PROBE && !v.trusted() => {
+                    let why = v.reason();
                     (why, Some(v.at))
                 }
                 _ => continue,

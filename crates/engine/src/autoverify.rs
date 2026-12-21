@@ -85,7 +85,7 @@ pub(crate) enum Held {
 }
 
 pub(crate) fn verified_for(v: &Verification, current: &str) -> bool {
-    v.version == current && v.passed && v.probe >= PROBE
+    v.version == current && v.trusted()
 }
 
 impl Engine {
@@ -262,7 +262,8 @@ impl Engine {
     /// Whether the stored check is for `current` at the current probe, passed or failed: that
     /// version is not checked again by Hangar (a failure stands until the owner presses Re-check).
     async fn checked_for(&self, agent: Agent, current: &str) -> bool {
-        self.agent_verification(agent).await.is_some_and(|v| v.version == current && v.probe >= PROBE)
+        // A pass without the hard-link line is not settled: it is checked again.
+        self.agent_verification(agent).await.is_some_and(|v| v.version == current && v.probe >= PROBE && (v.trusted() || !v.passed))
     }
 
     /// One alert per tool version that fails (the Inbox row is the lasting one).
@@ -372,6 +373,6 @@ impl Engine {
         let stored = self.agent_verification(agent).await;
         let passed = stored.as_ref().is_some_and(|v| verified_for(v, &current));
         (self.auto_error(agent, &current).is_some() && !passed)
-            || stored.is_some_and(|v| v.version == current && v.probe >= PROBE && !v.passed)
+            || stored.is_some_and(|v| v.version == current && v.probe >= PROBE && !v.trusted())
     }
 }

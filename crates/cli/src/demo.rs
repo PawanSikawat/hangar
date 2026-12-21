@@ -188,6 +188,8 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
                     check("ran", "ran", "The check script ran"),
                     check("write-outside", "writes", "A write outside the run is refused"),
                     check("net-blocked", "network", "An unlisted host is unreachable"),
+                    // The hard-link line every gate requires (PROBE 6), for an offline tool.
+                    hangar_engine::agents::standin_hard_link_check("the demo's offline tool: nothing was really checked"),
                 ]
                 .into_iter()
                 // The checks added since `PROBE` (#39): Claude Code's and Codex's

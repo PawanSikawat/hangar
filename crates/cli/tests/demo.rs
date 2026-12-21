@@ -17,6 +17,11 @@ async fn hangar_test_seeds_the_whole_story_offline() {
 
     let engine = Engine::builder(&dir).build().expect("opens the demo home");
     let store = engine.store();
+    // The labelled offline tools pass the gate that requires the hard-link line (PROBE 6).
+    for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity] {
+        let v = engine.agent_verification(agent).await.expect("the demo verifies its offline tools");
+        assert!(v.trusted(), "{agent:?}: {v:?}");
+    }
     let runs = store.list_runs(RunFilter::default()).await.expect("runs");
     let status = |needle: &str| runs.iter().find(|r| r.title.contains(needle)).map(|r| r.status);
     assert_eq!(status("legacy plugin"), Some(RunStatus::Succeeded));

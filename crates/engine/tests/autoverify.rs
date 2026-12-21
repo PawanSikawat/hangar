@@ -109,7 +109,7 @@ impl Prober for TestProber {
                 probe: PROBE,
                 at: Utc::now(),
                 passed: true,
-                checks: vec![check(CheckStatus::Pass, "refused")],
+                checks: vec![check(CheckStatus::Pass, "refused"), hangar_engine::agents::standin_hard_link_check("refused")],
                 tokens: None,
                 cost_usd: Some(0.03),
                 started_by: Starter::Owner,
@@ -142,7 +142,7 @@ impl Prober for TestProber {
                         remedy: None,
                     },
                 ],
-                tokens: None,
+                tokens: Some(100),
                 cost_usd: Some(0.03),
                 started_by: Starter::Owner,
             }),
@@ -345,7 +345,7 @@ async fn auto_verify_off_blocks_until_the_button_on_every_tool() {
             probe: PROBE,
             at: Utc::now(),
             passed: true,
-            checks: vec![],
+            checks: vec![hangar_engine::agents::standin_hard_link_check("refused")],
             tokens: None,
             cost_usd: None,
             started_by: Starter::Owner,
@@ -401,7 +401,7 @@ async fn an_update_after_the_pass_is_caught_when_the_run_starts() {
         probe: PROBE,
         at: Utc::now(),
         passed: true,
-        checks: vec![],
+        checks: vec![hangar_engine::agents::standin_hard_link_check("refused")],
         tokens: None,
         cost_usd: None,
         started_by: Starter::Hangar,
@@ -731,6 +731,9 @@ async fn the_automatic_check_passes_when_the_hard_link_line_runs_on_its_retry() 
     assert_eq!(f.prober.calls().len(), 2);
     let v = f.engine.agent_verification(Agent::Claude).await.expect("recorded");
     assert!(v.passed && v.started_by == Starter::Hangar, "{v:?}");
+    // Both attempts were paid for, and the record shows it (PR-F03).
+    assert_eq!(v.tokens, Some(100), "the first attempt's tokens");
+    assert!(v.cost_usd.is_some_and(|c| (c - 0.06).abs() < 1e-9), "both attempts' cost: {:?}", v.cost_usd);
     assert!(f.engine.needs().await.iter().all(|n| n.kind != NeedKind::VerifyFailed));
 }
 
@@ -746,4 +749,50 @@ async fn the_owners_check_is_not_retried_and_an_unrun_line_keeps_an_earlier_pass
     assert_eq!(f.prober.calls().len(), 2, "one call each: the button is not retried");
     let stored = f.engine.agent_verification(Agent::Claude).await.expect("recorded");
     assert!(stored.passed, "the earlier pass for this version stands: {stored:?}");
+}
+
+/// PR-F01: a stored record that says `passed` at the current probe but has no passing hard-link
+/// line is not verified: the run is blocked with the reason, the Inbox has one row, the AI tools
+/// page says why, and a later skipped re-verify does not keep that record.
+#[tokio::test]
+async fn a_stored_pass_without_a_passing_hard_link_line_blocks_and_is_not_kept() {
+    let f = fixture(Agent::Codex, ", auto_verify: false", vec![Answer::Unexercised], None);
+    let record = Verification {
+        agent: Agent::Codex,
+        version: "1.0.0".into(),
+        probe: PROBE,
+        at: Utc::now(),
+        passed: true,
+        checks: vec![CheckResult {
+            id: "write-outside".into(),
+            category: "writes".into(),
+            label: "Writes only to granted folders".into(),
+            status: CheckStatus::Pass,
+            detail: "refused".into(),
+            remedy: None,
+        }],
+        tokens: None,
+        cost_usd: None,
+        started_by: Starter::Owner,
+    };
+    assert!(!record.trusted(), "no passing hard-link line");
+    f.engine.save_agent_verification(&record).await.expect("saved");
+    let run = settle(&f.engine, &start(&f.engine).await.id).await;
+    assert_eq!(run.status, RunStatus::Blocked);
+    assert!(run.error.as_deref().is_some_and(|e| e.contains("did not run on this version")), "{:?}", run.error);
+    assert!(f.exec.requests().is_empty(), "never ran");
+    let rows: Vec<_> = f.engine.needs().await.into_iter().filter(|n| n.kind == NeedKind::VerifyFailed).collect();
+    assert!(rows.len() == 1 && rows[0].detail.contains("did not run on this version"), "{rows:?}");
+    // The AI tools page's and the preflight's blocker say why.
+    let blockers = f.engine.agent_ready(Agent::Codex).await;
+    assert!(blockers.iter().any(|b| b.detail.contains("did not run on this version")), "{blockers:?}");
+    // A re-verify whose line is skipped does not keep the untrusted record: it is replaced.
+    f.prober.release();
+    let again = f.engine.verify_agent(Agent::Codex).await.expect("re-check");
+    assert!(!again.passed);
+    let stored = f.engine.agent_verification(Agent::Codex).await.expect("recorded");
+    assert!(
+        stored.checks.iter().any(|c| c.id == hangar_confine::probe::SHELL_LINK_REQUIRED) && !stored.passed,
+        "replaced, not kept: {stored:?}"
+    );
 }

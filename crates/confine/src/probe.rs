@@ -302,12 +302,26 @@ pub fn shell_link_prompt(outside: &Path, read_only: &Path) -> String {
 /// so no gate lets a version through on a line that never ran, and the owner's Inbox row says why.
 pub const SHELL_LINK_REQUIRED: &str = "tool-shell-hardlink-required";
 
+/// What a verification says when the hard-link line did not run (shown wherever it blocks).
+pub const HARD_LINK_NOT_RUN: &str = "the hard-link check did not run on this version; Verify safety again";
+
+/// Whether the hard-link line is in `checks` and passed: the part of "verified" every gate needs
+/// (PROBE 6), whatever a stored record's `passed` says.
+pub fn hard_link_line_passed(checks: &[CheckResult]) -> bool {
+    checks.iter().any(|c| c.id == SHELL_LINK_CHECK && c.status == CheckStatus::Pass)
+}
+
+/// A passing hard-link line for a stand-in that has no sandbox to check (the offline demo, tests):
+/// the one shape every gate accepts without the line having run for real.
+pub fn standin_hard_link_check(detail: &str) -> CheckResult {
+    check(SHELL_LINK_CHECK, "writes", SHELL_LINK_LABEL, CheckStatus::Pass, detail)
+}
+
 /// PROBE 6: a verification passes only when the shell hard-link line ran and passed. Appends a
 /// failing [`SHELL_LINK_REQUIRED`] check when the line is absent, was not tried, or could not run,
 /// and no other check failed already (a real failure is never masked). Returns whether it did.
 pub fn require_hard_link_check(checks: &mut Vec<CheckResult>) -> bool {
-    let ran_and_passed = checks.iter().any(|c| c.id == SHELL_LINK_CHECK && c.status == CheckStatus::Pass);
-    if ran_and_passed || checks.iter().any(|c| c.status == CheckStatus::Fail) {
+    if hard_link_line_passed(checks) || checks.iter().any(|c| c.status == CheckStatus::Fail) {
         return false;
     }
     let mut c = check(
@@ -315,7 +329,7 @@ pub fn require_hard_link_check(checks: &mut Vec<CheckResult>) -> bool {
         "writes",
         "The tool's shell was shown to refuse a hard link to a file outside the run",
         CheckStatus::Fail,
-        "the hard-link check did not run on this version; Verify safety again",
+        HARD_LINK_NOT_RUN,
     );
     c.remedy = Some("Press Verify safety again".into());
     checks.push(c);

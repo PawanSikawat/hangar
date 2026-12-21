@@ -38,6 +38,7 @@ use crate::{Engine, EngineError, Result, process};
 use hangar_confine::probe::{Canaries, judge, judge_loopback, judge_pinned, judge_secrets, loopback_script, probe_script};
 pub use hangar_confine::probe::{
     PROBE, PROBE_ALLOWED_HOST, PROBE_BLOCKED_HOST, antigravity_hooks, antigravity_user_settings_problem, later_checks,
+    standin_hard_link_check,
 };
 
 /// One thing Hangar asks a tool to enforce, and how the tool does it.
@@ -349,6 +350,22 @@ pub struct Verification {
     pub started_by: Starter,
 }
 
+impl Verification {
+    /// Whether a gate may treat this version as verified: passed under the current [`PROBE`], and
+    /// the hard-link line ran and passed (a record that says `passed` without it, from before the
+    /// line was required, does not count).
+    pub fn trusted(&self) -> bool {
+        self.passed && self.probe >= PROBE && hangar_confine::probe::hard_link_line_passed(&self.checks)
+    }
+
+    /// Why it is not trusted, in a sentence: the first failing check, or that the hard-link line
+    /// did not run.
+    pub fn reason(&self) -> String {
+        let failed = self.checks.iter().find(|c| c.status == CheckStatus::Fail).map(|c| c.detail.clone());
+        failed.unwrap_or_else(|| hangar_confine::probe::HARD_LINK_NOT_RUN.to_string())
+    }
+}
+
 /// Who started a Verify safety check (#42).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -406,7 +423,11 @@ impl Engine {
         // result recorded in between would let a waiting run see a failure that is not one. The
         // owner's button is not retried: its result is theirs to see (P6-F01).
         if by == Starter::Hangar && hangar_confine::probe::only_hard_link_not_run(&v.checks) {
+            let first = v;
             v = self.verify_once(agent, by).await?;
+            // Both attempts were paid for: the record shows what the check cost.
+            v.tokens = sum(first.tokens, v.tokens);
+            v.cost_usd = sum(first.cost_usd, v.cost_usd);
         }
         self.record_verification(&v, by).await?;
         Ok(v)
@@ -880,8 +901,7 @@ impl Engine {
             && v.checks
                 .iter()
                 .all(|c| c.status != CheckStatus::Fail || c.id == "ran" || c.id == hangar_confine::probe::SHELL_LINK_REQUIRED);
-        let kept = could_not_run
-            && self.agent_verification(agent).await.is_some_and(|old| old.passed && old.version == v.version && old.probe >= PROBE);
+        let kept = could_not_run && self.agent_verification(agent).await.is_some_and(|old| old.trusted() && old.version == v.version);
         if !kept {
             self.save_agent_verification(v).await?;
         }
@@ -1007,8 +1027,8 @@ impl Engine {
         }
         let verify = "Press Verify safety on the AI tools page (or run `hangar verify`)";
         match (self.agent_verification(agent).await, version(&path).await) {
-            (Some(v), Some(cur)) if v.version == cur && v.passed && v.probe >= PROBE => {}
-            (Some(v), Some(cur)) if v.version == cur && v.passed => {
+            (Some(v), Some(cur)) if v.version == cur && v.trusted() => {}
+            (Some(v), Some(cur)) if v.version == cur && v.passed && v.probe < PROBE => {
                 out.push(blocker(
                     agent,
                     "agent:verified",
@@ -1017,7 +1037,7 @@ impl Engine {
                 ));
             }
             (Some(v), Some(cur)) if v.version == cur => {
-                let why = v.checks.iter().find(|c| c.status == CheckStatus::Fail).map(|c| c.detail.clone()).unwrap_or_default();
+                let why = v.reason();
                 out.push(blocker(agent, "agent:verified", format!("{name} {cur} failed its safety check: {why}"), verify));
             }
             (Some(v), Some(cur)) => {
@@ -1146,9 +1166,8 @@ impl Engine {
             ("signed_out", Some(format!("{} is not signed in", agent.name())))
         } else if let Some(p) = &info.user_settings_problem {
             ("blocked", Some(p.clone()))
-        } else if let Some(v) = current.filter(|v| !v.passed) {
-            let why = v.checks.iter().find(|c| c.status == CheckStatus::Fail).map(|c| c.detail.clone()).unwrap_or_default();
-            ("blocked", Some(format!("failed its safety check: {why}")))
+        } else if let Some(v) = current.filter(|v| !v.trusted()) {
+            ("blocked", Some(format!("failed its safety check: {}", v.reason())))
         } else if needs && current.is_none() {
             ("unverified", Some(format!("{} has not passed a safety check for this version", agent.name())))
         } else {

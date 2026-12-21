@@ -217,7 +217,7 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
         probe: hangar_engine::agents::PROBE,
         at: Utc::now(),
         passed: true,
-        checks,
+        checks: [checks, vec![hangar_engine::agents::standin_hard_link_check("refused")]].concat(),
         tokens: None,
         cost_usd: None,
         started_by: Default::default(),
