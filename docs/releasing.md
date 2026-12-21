@@ -76,7 +76,7 @@ This is the end-to-end check #12 leaves open until the repository is public.
 
 ## Installing
 
-See the README's Install section. There are no releases while the repository is private (they cannot be attested). `install.sh` downloads through the GitHub CLI when it is signed in, otherwise with plain `curl`, and either way checks provenance as above. Binaries installed this way are not quarantined by macOS, so they run without a Gatekeeper prompt; a binary downloaded with a browser needs `xattr -d com.apple.quarantine hangar` first.
+See [Getting started](getting-started.md#install). `install.sh` downloads through the GitHub CLI when it is signed in, otherwise with plain `curl`, and either way checks provenance as above. Binaries installed this way are not quarantined by macOS, so they run without a Gatekeeper prompt; a binary downloaded with a browser needs `xattr -d com.apple.quarantine hangar` first.
 
 ## Checking a release by hand
 

@@ -18,7 +18,7 @@ reference files below; read the matching one when its trigger applies.
 | `.claude/rules/ui.md` | changing anything under `crates/server/ui/`, the mockups on the `designs` branch, or the UI walkthrough. |
 | `.claude/rules/releasing.md` | cutting a release, changing CI, the release workflow, `install.sh`, or `hangar test`. |
 
-User docs live in `docs/` (`definitions.md`, `architecture.md`, `extending.md`, `design.md`, `releasing.md`). Where Hangar goes next, and why, is `docs/roadmap.md`: check it before starting a feature, and keep it current when one lands or a new idea is agreed.
+`README.md` is for the public: what Hangar is, what it does, its components and the shortest start, linking to the rest. User docs live in `docs/` (`getting-started.md`, `using-the-app.md`, `definitions.md`, `principles.md`, `architecture.md`, `extending.md`, `design.md`, `releasing.md`); building and testing is `CONTRIBUTING.md`. Where Hangar goes next, and why, is `docs/roadmap.md`: check it before starting a feature, and keep it current when one lands or a new idea is agreed.
 
 ## Primary goal: Hangar can be trusted blindly
 
@@ -91,8 +91,8 @@ When the owner states something fundamental about how Hangar should work or how 
 |---|---|
 | a definition field or format | `docs/definitions.md` (it is also what `hangar docs` prints), the starter (`crates/cli/starter/`), the demo (`crates/cli/demo/`) if it shows there |
 | a crate, module or extension point | `docs/architecture.md`, `docs/extending.md`, `.claude/rules/architecture.md` |
-| the UI | the mockups on `designs`, `docs/design.md`, the walkthrough |
-| a CLI command | `README.md`, and `skills/` if a skill relies on it |
+| the UI | the mockups on `designs`, `docs/design.md`, `docs/using-the-app.md`, the walkthrough |
+| a CLI command | `docs/getting-started.md` (and the README's Get started if one of its four commands), and `skills/` if a skill relies on it |
 | the release process or CI | `docs/releasing.md`, `.claude/rules/releasing.md` |
 | what a tool or the sandbox enforces | `.claude/rules/security.md` (dated fact), Verify safety's probe (`crates/confine/src/probe.rs`), `docs/definitions.md` |
 | a roadmap item (started, landed, dropped) | `docs/roadmap.md` |

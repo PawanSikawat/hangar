@@ -1,0 +1,62 @@
+# Getting started
+
+Installing Hangar, trying it offline, starting your own home, the command line, and writing definitions with Claude. What Hangar is: the [README](../README.md).
+
+## Install
+
+Download a release binary (macOS on Apple silicon or Intel, Linux x86_64). Releases are attested, and until the first one is published there are none: build from source (below). With the [GitHub CLI](https://cli.github.com) installed:
+
+```sh
+gh release download -R pecsorabs/hangar -p install.sh && sh install.sh    # read it first; installs to ~/.local/bin
+```
+
+`install.sh` picks the binary for your machine, checks its SHA-256 and where it was built (the release's attestation must say this exact file came from this repository's release workflow, for that release's tag), and installs it (`HANGAR_VERSION=v0.2.0` for a specific release, `HANGAR_INSTALL_DIR` for another folder). The check needs the GitHub CLI installed (a version with `gh attestation verify --source-ref`), not signed in. Without the GitHub CLI `install.sh` refuses unless you set `HANGAR_ALLOW_UNVERIFIED=1`, which checks the SHA-256 only; with it, a failed check always refuses.
+
+From source: `cargo install --git https://github.com/pecsorabs/hangar hangar`, or `cargo build --release` in a clone.
+
+Runs need an AI tool signed in: [Claude Code](https://claude.com/claude-code) (`claude`), [Codex](https://github.com/openai/codex) (`codex`) or Antigravity (`agy`). Each must pass `hangar verify <tool>` (or Verify safety on the AI tools page) once per installed version before it runs anything. The demo below needs none of them.
+
+## Try it: `hangar test`
+
+```sh
+hangar test        # a demo home with sample data, served at http://127.0.0.1:7879 and opened in your browser
+```
+
+It creates a demo home in a new temporary folder and plays a whole story through the real engine: mailing-list events become runs and cases, a reply becomes a follow-up, a `[MERGED]` mail closes a case, one run fails, one is blocked by a health check, one keeps running, drafts wait in the inbox and Claude triages a captured item. It is offline and free: the demo's `claude`, `codex` and `agy` are built-in fakes, and your real Hangar is untouched. Its Docs link check runs on Antigravity: start it from its page. Like a real Antigravity, the fake is refused while your own Antigravity settings allow commands outside its sandbox. `--dir` picks the folder, `--listen` the address, `--no-open` keeps the browser closed, and `--no-serve` seeds and exits.
+
+## Your own home
+
+```sh
+hangar init            # example definitions in ~/Hangar (keeps existing files)
+hangar check           # validate definitions and run every health check (--fix applies Hangar's own fixes)
+hangar serve --open    # the app, at http://127.0.0.1:7878
+```
+
+The app answers only a browser you opened from the terminal: `hangar serve --open` signs it in, and `hangar open` signs in another browser or tab later (a one-time link, good for 30 seconds). Each browser keeps its session until it sits unused for 30 days; Settings → Sessions, or `hangar open --rotate`, signs every browser out.
+
+The example `example-script` automation runs offline and shows the whole flow: a summary, action items and a draft in the inbox. `example-review` uses Claude to review a GitHub PR. `hangar-tour` runs on your default AI tool over your own home, read-only: it suggests tags and drafts a note to self, so a first run is safe and cheap.
+
+What to do in the app: [Using the app](using-the-app.md).
+
+## Commands
+
+```sh
+hangar open [--print] [--rotate]        # open the running app signed in; print the link; sign every browser out
+hangar run <automation> -i name=value   # run one automation in the foreground
+hangar eval <automation> [--accept]     # run its evals (evals/*.yaml) on its real tool and judge them; nothing is acted on
+hangar profile [set|unset|suggest]      # your named values (address, name, handles), used as {{profile.key}}
+hangar docs [topic]                     # the format of automations, skills, knowledge, … for this version
+hangar verify [tool]                    # what each AI tool enforces; with a tool, its safety check
+hangar catalog [--json]                 # every definition with what it is for (to see what to reuse)
+hangar skills install                   # Claude Code skills for writing definitions (into ~/.claude/skills)
+HANGAR_HOME=/path/to/home hangar serve  # use another home
+```
+
+## Writing definitions with Claude
+
+`hangar skills install` adds five Claude Code skills: `hangar-design`, `hangar-automation`, `hangar-skill`, `hangar-guideline` and `hangar-knowledge`.
+
+- Describe a job you repeat ("every Monday I go through new issues, reply to the ones I own, and follow up when people answer") and `hangar-design` maps it onto Hangar, reuses what your home already has (from `hangar catalog`), asks about the parts people forget (replies, feedback, when it is done), and writes or edits the files.
+- Ask for "a Hangar automation that …" and `hangar-automation` follows the procedure: pin down the job, grant the least it needs, write the files, validate with `hangar check`, and try one cheap run.
+
+The skills hold only procedure; every format detail comes from `hangar docs`, so they stay in step with your binary. Writing them by hand: [Writing definitions](definitions.md).
