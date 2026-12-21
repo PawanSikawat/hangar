@@ -22,6 +22,8 @@ token*.json
 .claude/settings.local.json
 CLAUDE.local.md
 AGENTS.local.md
+# Agents' own worktrees, made inside the clone
+/.claude/worktrees/
 
 # --- OS / editors -------------------------------------------------------------
 .DS_Store

@@ -226,6 +226,13 @@ mod tests {
         }
     }
 
+    /// A run id no other test process on this machine uses: a sweep looks at every process, so
+    /// two test suites running at once (two worktrees, say) must not share marks (2026-12-21).
+    fn unique(prefix: &str) -> String {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        format!("{prefix}-{}-{nanos}", std::process::id())
+    }
+
     fn alive(pid: u32) -> bool {
         Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
     }
@@ -239,21 +246,22 @@ mod tests {
     #[test]
     fn a_helper_that_left_the_group_is_found_by_its_mark_or_its_directory_and_killed() {
         let t = tempfile::tempdir().expect("tempdir");
-        let (live, elsewhere) = (t.path().join("live/r1"), t.path().join("elsewhere"));
+        let (r1, r2) = (unique("r1"), unique("r2"));
+        let (live, elsewhere) = (t.path().join("live").join(&r1), t.path().join("elsewhere"));
         std::fs::create_dir_all(&live).expect("mkdir");
         std::fs::create_dir_all(&elsewhere).expect("mkdir");
         // Marked, working elsewhere, no start known: the mark alone.
-        let mut marked = helper(&elsewhere, Some("r1"), false);
+        let mut marked = helper(&elsewhere, Some(&r1), false);
         // In the workspace without a mark (the environment cleared).
         let mut inside = helper(&live, None, true);
         // Another run's mark, elsewhere, and a bystander: both stay.
-        let mut other_run = helper(&elsewhere, Some("r2"), false);
+        let mut other_run = helper(&elsewhere, Some(&r2), false);
         let mut bystander = helper(&elsewhere, None, false);
         for c in [&marked, &inside, &other_run, &bystander] {
             ready(c);
         }
         let (m, i, o, b) = (marked.id(), inside.id(), other_run.id(), bystander.id());
-        let got = sweep_with(&Tools::SYSTEM, "r1", &live, since_a_minute_ago());
+        let got = sweep_with(&Tools::SYSTEM, &r1, &live, since_a_minute_ago());
         assert!(got.killed.contains(&m) && got.killed.contains(&i), "{got:?}");
         assert!(!got.killed.contains(&o) && !got.killed.contains(&b), "{got:?}");
         assert!(got.remaining.is_empty() && !got.blind, "{got:?}");
@@ -267,39 +275,40 @@ mod tests {
         // Without a start time the directory is not used: a shell the owner opened there is safe.
         let mut shell = helper(&live, None, true);
         ready(&shell);
-        let got = sweep_with(&Tools::SYSTEM, "r1", &live, None);
+        let got = sweep_with(&Tools::SYSTEM, &r1, &live, None);
         assert!(got.killed.is_empty() && got.remaining.is_empty(), "{got:?}");
         // Nor one that started before the run did.
-        let got = sweep_with(&Tools::SYSTEM, "r1", &live, Some(chrono::Utc::now() + chrono::Duration::seconds(3600)));
+        let got = sweep_with(&Tools::SYSTEM, &r1, &live, Some(chrono::Utc::now() + chrono::Duration::seconds(3600)));
         assert!(got.killed.is_empty(), "{got:?}");
         assert!(alive(shell.id()));
         shell.kill().expect("stops");
         shell.wait().expect("reaped");
         // Nothing running for a run: nothing done.
-        assert_eq!(sweep_with(&Tools::SYSTEM, "r1", &live, since_a_minute_ago()), Survivors::default());
+        assert_eq!(sweep_with(&Tools::SYSTEM, &r1, &live, since_a_minute_ago()), Survivors::default());
     }
 
     /// #40 Z3-F01: what cannot be stopped is reported, never ignored; a sweep that cannot look says so.
     #[test]
     fn what_cannot_be_stopped_is_reported_and_a_sweep_that_cannot_look_says_so() {
         let t = tempfile::tempdir().expect("tempdir");
-        let live = t.path().join("live/r9");
+        let r9 = unique("r9");
+        let live = t.path().join("live").join(&r9);
         std::fs::create_dir_all(&live).expect("mkdir");
-        let mut stubborn = helper(&live, Some("r9"), false);
+        let mut stubborn = helper(&live, Some(&r9), false);
         ready(&stubborn);
         // A `kill` that does nothing: the process outlives every round.
         let tools = Tools { kill: "true", rounds: 2, pause: Duration::from_millis(10), ..Tools::SYSTEM };
-        let got = sweep_with(&tools, "r9", &live, None);
+        let got = sweep_with(&tools, &r9, &live, None);
         assert_eq!(got.remaining, [stubborn.id()], "{got:?}");
         assert_eq!(got.killed, [stubborn.id()]);
         stubborn.kill().expect("stops");
         stubborn.wait().expect("reaped");
         // `ps` that cannot be run: blind, nothing claimed.
         let blind = Tools { ps: "/no/such/ps", ..Tools::SYSTEM };
-        assert_eq!(sweep_with(&blind, "r9", &live, None), Survivors { blind: true, ..Survivors::default() });
+        assert_eq!(sweep_with(&blind, &r9, &live, None), Survivors { blind: true, ..Survivors::default() });
         // `lsof` that cannot be run: the mark still works, and the sweep says it did not look at directories.
         let no_lsof = Tools { lsof: "/no/such/lsof", ..Tools::SYSTEM };
-        let got = sweep_with(&no_lsof, "r9", &live, since_a_minute_ago());
+        let got = sweep_with(&no_lsof, &r9, &live, since_a_minute_ago());
         assert!(got.blind && got.remaining.is_empty(), "{got:?}");
     }
 
