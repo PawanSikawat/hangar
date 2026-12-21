@@ -301,12 +301,37 @@ fn is_closing(c: char) -> bool {
 ///   follows it is dots and closing punctuation) is written `[.]`, whatever its neighbours
 ///   are (so `evil.com`, `evil．com`, `café.com` and `evil.́com` are all `…[.]…`);
 /// - an `@` or a look-alike of it is written `[at]`, and `://` is written `[://]`;
-/// - a plain number (digits and ASCII dots only, like `2.1.3`) is left as it is.
+/// - an ASCII dot between two ASCII digits is left as it is (`$3.50`, `0.5%`, `v2.1`, `2.1.3`: a
+///   host cannot end in an all-digit label), except in a run of digits with three or more such
+///   dots, which is an IPv4 address (`1.2.3.4` is written `1[.]2[.]3[.]4`).
 fn defang(word: &str) -> String {
-    if word.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        return word.to_string();
-    }
     let chars: Vec<char> = word.chars().collect();
+    // The dots of every run `digits.digits.digits.digits…` with three or more dots.
+    let mut address_dot = vec![false; chars.len()];
+    let mut at = 0;
+    while at < chars.len() {
+        if !chars[at].is_ascii_digit() {
+            at += 1;
+            continue;
+        }
+        let mut dots = vec![];
+        loop {
+            while at < chars.len() && chars[at].is_ascii_digit() {
+                at += 1;
+            }
+            if chars.get(at) == Some(&'.') && chars.get(at + 1).is_some_and(char::is_ascii_digit) {
+                dots.push(at);
+                at += 1;
+            } else {
+                break;
+            }
+        }
+        if dots.len() >= 3 {
+            for d in dots {
+                address_dot[d] = true;
+            }
+        }
+    }
     let mut out = String::new();
     let mut i = 0;
     while i < chars.len() {
@@ -316,7 +341,10 @@ fn defang(word: &str) -> String {
             i += 3;
             continue;
         }
-        if is_at(c) {
+        let between_digits = c == '.' && i > 0 && chars[i - 1].is_ascii_digit() && chars.get(i + 1).is_some_and(char::is_ascii_digit);
+        if between_digits && !address_dot[i] {
+            out.push(c);
+        } else if is_at(c) {
             out.push_str("[at]");
         } else if is_dot(c) && !chars[i + 1..].iter().all(|n| is_dot(*n) || is_closing(*n)) {
             out.push_str("[.]");
@@ -573,6 +601,16 @@ mod tests {
             ("evil\u{200b}.com", "evil[.]com"),
             // What is not a link is left alone: numbers, the end of a sentence, an ellipsis.
             ("2.1.3", "2.1.3"),
+            ("1.2.3.4", "1[.]2[.]3[.]4"),
+            ("203.0.113.7", "203[.]0[.]113[.]7"),
+            ("ip:10.0.0.1)", "ip:10[.]0[.]0[.]1)"),
+            ("$3.50", "$3.50"),
+            ("0.5%", "0.5%"),
+            ("v2.1", "v2.1"),
+            ("1,000.50", "1,000.50"),
+            ("5551234567", "5551234567"),
+            ("v2.1.3.", "v2.1.3."),
+            ("1\u{ff0e}2\u{ff0e}3", "1[.]2[.]3"),
             ("Done.", "Done."),
             ("(Done.)", "(Done.)"),
             ("wait...", "wait..."),
