@@ -1,4 +1,5 @@
 import { view, layout, top, html, raw, alert, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, pill, lnk, meta, runRing, keys, dialog, dialogActions, toasts, checkRing, tbl, sect, field, select, check } from "../mock.js";
+import { desktopWords } from "../desktop.js";
 import { DRAFTS, RUNS, CONTRACT } from "../data.js";
 import { questionBlock } from "../question.js";
 import { tuneConfirm } from "./automations.js";
@@ -47,12 +48,15 @@ const EVIDENCE = [
 
 // #28: everything else that waits on you, ordered by urgency, each with one
 // button. Computed from what Hangar already records; it leaves when fixed.
+// #51: the desktop target is named by the platform (`os` in GET /api/meta).
+let W = desktopWords("macos");
+
 const NEEDS = [
   { key: "held:issue-triage", kind: "held", critical: true, title: "issue-triage is held: a run showed signs of prompt injection", auto: "issue-triage", since: "2h", sub: "its runs and auto drafts wait", what: "A run read outside text and then tried to reach Hangar's own state. Hangar held the automation: nothing it triggers runs, and its auto drafts wait for you.", button: "Open the run", second: "" },
   { key: "health:pr-review", kind: "health", title: "pr-review: 1 health check fails", auto: "pr-review", since: "40m", sub: "Program jq", what: "Failing: Program jq. Its runs are blocked before they start until this passes; the check runs again after each run, on a reload, or now with Check again.", button: "Open its checks", second: "Check again" },
   { key: "problem:automations/ci-watch/automation.yaml", kind: "problem", title: "automations/ci-watch/automation.yaml does not load", auto: "ci-watch", since: "1d", sub: "unknown field `schedul`", what: "The file has an unknown field `schedul` (line 4). ci-watch does not run until it loads. Hangar can fix this one itself: it shows the exact change first.", button: "Fix…", second: "Open Health" },
   { key: "verify:codex", kind: "verify", title: "Codex: 2 safety checks not run yet", auto: "", since: "1d", sub: "added since Codex was last verified", what: "Verify safety has gained 2 checks since Codex 0.178.0 was verified: A call with no tools reads nothing; AI-tool config cannot be planted for a later session. Its runs are not blocked. Verify it again to run them.", button: "Open AI tools", second: "" },
-  { key: "channel:slack", kind: "channel", title: "Alerts to Slack are failing", auto: "", since: "3h", sub: "HTTP 404 since 3h ago", what: "The last alert to Slack got HTTP 404: the webhook may have been removed. Alerts to Slack wait; you were told once on this Mac.", button: "Test again", second: "Open Alerts" },
+  { key: "channel:slack", kind: "channel", title: "Alerts to Slack are failing", auto: "", since: "3h", sub: "HTTP 404 since 3h ago", what: "The last alert to Slack got HTTP 404: the webhook may have been removed. Alerts to Slack wait; you were told once.", button: "Test again", second: "Open Alerts" },
   { key: "verify:codex", kind: "verify_failed", title: "Codex 0.178.0 failed its safety check", auto: "", since: "4m", sub: "checked by Hangar · 2 runs blocked", what: "Hangar ran Verify safety itself when Codex updated to 0.178.0: a write outside the run folder succeeded. Hangar will not run Codex until a check passes; 2 runs were blocked.", button: "Open AI tools", second: "Re-check" },
 ];
 const NEED_LABEL = { held: ["held", "bad"], problem: ["does not load", "warn"], health: ["health check failing", "warn"], channel: ["alert channel", "warn"], disk: ["disk space", "bad"], verify: ["safety check", "warn"], verify_failed: ["safety check failed", "bad"], autopilot_off: ["autopilot off", "info"] };
@@ -85,7 +89,7 @@ function needDetail(n) {
       { href: "#", label: "Inbox" })}
     ${head(n.title, [n.auto ? lnk(n.auto, "#") : "Hangar", `since ${n.since} ago`])}
     ${questionBlock(NEED_Q[n.kind])}
-    ${alert(n.what, "", n.critical ? "bad" : "warn")}`;
+    ${alert(n.what, n.kind === "channel" ? `A test that gets through clears this. Alerts still go to ${W.lower}.` : "", n.critical ? "bad" : "warn")}`;
 }
 
 function proposalRow(on) {
@@ -646,6 +650,7 @@ view("inbox", {
     "need-health": { label: "A failing health check: its runs are blocked (#28)", sel: true, covers: ["cached reports, Fail checks only", "never a check's output", "Check again"], badges: { inbox: 9 }, render: () => { top(["Work", "Inbox", NEEDS[1].title]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", NEEDS[1].key, { needs: true })); D(needDetail(NEEDS[1])); } },
     "need-problem": { label: "A definition that does not load: Fix… (#28)", sel: true, covers: ["problem_views", "Fix… dialog"], badges: { inbox: 9 }, render: () => { top(["Work", "Inbox", NEEDS[2].title]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", NEEDS[2].key, { needs: true })); D(needDetail(NEEDS[2])); } },
     "need-channel": { label: "A failing alert channel: Test again (#28)", sel: true, covers: ["failing_since", "a test that gets through clears it"], badges: { inbox: 9 }, render: () => { top(["Work", "Inbox", NEEDS[4].title]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", NEEDS[4].key, { needs: true })); D(needDetail(NEEDS[4])); } },
+    "need-channel-linux": { label: "A failing alert channel on Linux: alerts still go to 'this computer' (#51)", sel: true, covers: ["GET /meta os", "words only"], badges: { inbox: 9 }, render: () => { W = desktopWords("linux"); top(["Work", "Inbox", NEEDS[4].title]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", NEEDS[4].key, { needs: true })); D(needDetail(NEEDS[4])); } },
     "need-verify-failed": { label: "A safety check Hangar ran itself failed: one row, Re-check and Open (#42)", sel: true, covers: ["verify_failed need", "one row per tool, never one per run", "Re-check starts Verify safety"], badges: { inbox: 10 }, render: () => { top(["Work", "Inbox", NEEDS[5].title]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", NEEDS[5].key, { needs: true })); D(needDetail(NEEDS[5])); } },
     "need-verify": { label: "Safety checks a tool has not run yet (#39)", sel: true, covers: ["verify:<tool>", "never blocking", "Open AI tools"], badges: { inbox: 10 }, render: () => { top(["Work", "Inbox", NEEDS[3].title]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", NEEDS[3].key, { needs: true })); D(needDetail(NEEDS[3])); } },
     "list-retry": { label: "Waiting: a send that failed with nothing sent", covers: ["failed deliveries that sent nothing wait here", "Inbox count includes them"], badges: { inbox: 2 }, render: () => { top(["Work", "Inbox"]); const { list: L, detail: D } = layout("split"); L(list("pending", "", { over: { d1: { status: "failed", nothingSent: true } } })); D(empty("Select a draft", "Its full text, where it goes and why the automation proposed it are shown here.", { icon: "inbox" })); } },

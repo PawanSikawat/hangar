@@ -13,11 +13,11 @@ const STARTERS = [
 const found = (tone, what, why, right = "", off = false) =>
   html`<div class="setup-row${off ? " off" : ""}">${ring(tone)}<div class="what"><b>${what}</b><span class="why">${why}</span></div><span>${right}</span></div>`;
 
-const proposal = () => card({
+const proposal = (codex = "not installed") => card({
   icon: "search", title: "Found on this machine", aside: "nothing has been changed",
   body: html`
     ${found("ok", "Claude Code", "signed in (subscription) · version 2.4.0", pill("will be the default", "ok"))}
-    ${found("", "Codex", "not installed", "", true)}
+    ${found("", "Codex", codex, "", true)}
     ${found("warn", "Antigravity", "found, not signed in: run agy login to use it", pill("not signed in", "warn"), true)}
     ${found("ok", "GitHub CLI", "signed in · Hangar runs a few fixed read-only gh commands with your login; the token is never stored", pill("read only"))}
     ${found("ok", "Gmail", "connected in your Claude account · starters may search and read it, never send", pill("read only"))}`,
@@ -59,7 +59,7 @@ function page({ mode = "find", loading = false } = {}) {
   top(["Work", "Set up"]);
   const { detail } = layout("canvas");
   if (loading) { detail(skelCards(3)); return; }
-  const cur = { find: 0, "tool-failed": 0, "no-tool": 0, "no-starters": 0, resume: 1, checking: 1, trying: 2, done: 3, "done-failed": 3 }[mode];
+  const cur = { find: 0, "tool-failed": 0, "no-tool": 0, "no-starters": 0, "foreign-cpu": 0, resume: 1, checking: 1, trying: 2, done: 3, "done-failed": 3 }[mode];
   const bar = steps([["Find", cur > 0 ? "done" : "cur", 1], ["Check", cur > 1 ? "done" : cur === 1 ? "cur" : "", 2], ["Try", cur > 2 ? "done" : cur === 2 ? "cur" : "", 3], ["Switch on", cur === 3 ? "cur" : "", 4]]);
   const lede = "Hangar looks at what you already have, checks your AI tool, and tries a few starters on your real data. You confirm once; nothing is switched on or sent until you say so.";
   const body = {
@@ -76,6 +76,7 @@ function page({ mode = "find", loading = false } = {}) {
         ${found("", "Claude Code", "not installed", "", true)}${found("", "Codex", "not installed", "", true)}${found("", "Antigravity", "not installed", "", true)}${found("ok", "GitHub CLI", "signed in", pill("read only"))}` })}
       ${card({ icon: "play", title: "Try the offline demo", aside: "needs no account", body: html`<div class="pad stack"><div>A demo home with fake tools: runs, drafts and findings, without calling any AI service or touching your files.</div>${code("hangar test", { lang: "text" })}</div>`, note: "Installing an AI tool is yours to do; when you have, this page finds it." })}
       <div class="setup-go">${btn("Check again", { icon: "refresh" })}${btn("Not now", { kind: "quiet" })}</div>`,
+    "foreign-cpu": html`${proposal("`codex` cannot run on this machine: it is built for x86_64 and this machine is aarch64 (no build for this machine's CPU)".replaceAll("`", ""))}${startersCard()}${confirmBar()}`,
     "no-starters": html`${proposal()}
       ${alert("No starter fits yet.", html`Starters read GitHub or Gmail. Sign in to the GitHub CLI (<code>gh auth login</code>) or connect Gmail in your Claude account, then press Check again. Meanwhile Hangar can still set Claude Code as the default.`, "info")}
       <div class="setup-go">${btn("Use Claude Code as the default", { kind: "primary", icon: "check" })}${btn("Check again", { icon: "refresh" })}${btn("Not now", { kind: "quiet" })}</div>`,
@@ -99,6 +100,7 @@ view("start", {
     "tool-failed": { tall: true, label: "A tool failed its check: shown with the reason, the next one offered", covers: ["skipped tool with its reason", "next tool proposed", "connector starters need Claude Code"], render: () => page({ mode: "tool-failed" }) },
     "no-tool": { tall: true, label: "No AI tool at all: the offline demo", covers: ["offline_demo", "hangar test"], render: () => page({ mode: "no-tool" }) },
     "no-starters": { tall: true, label: "A tool but nothing to start from", covers: ["no gh and no connector", "no starter offered"], render: () => page({ mode: "no-starters" }) },
+    "foreign-cpu": { tall: true, label: "A tool built for another CPU: not installed, with the reason (#52)", covers: ["ToolFinding.reason for a missing tool", "cannot run on this machine"], render: () => page({ mode: "foreign-cpu" }) },
     resume: { tall: true, label: "Resumed after a restart, from the step where it stopped", covers: ["Progress in Hangar's own state", "POST /setup/resume", "friction: setup.abandoned"], render: () => page({ mode: "resume" }) },
     loading: { label: "Looking…", render: () => page({ loading: true }) },
     error: { tall: true, label: "Setting up failed: the reason, and where to retry", render: () => { page({ mode: "tool-failed" }); toasts([["Could not set Codex as the default: automation example-review needs Claude Code", "bad"]]); } },

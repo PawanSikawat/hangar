@@ -2,7 +2,11 @@
 // (macOS, Slack, Microsoft Teams, Telegram, a webhook) get the kinds the owner routes to them.
 // What leaves the Mac is only Hangar's own words: the automation's id, the
 // kind, numbers and a link back to this app.
+import { desktopWords, sentWord } from "../desktop.js";
 import { view, layout, top, html, head, card, tbl, tabs, empty, lnk, btn, pill, alert, field, input, check, select, dialog, dialogActions, toasts, skelDetail, checkPill } from "../mock.js";
+
+// #51: the desktop target is named by the platform the server runs on (`os` in GET /api/meta).
+let W = desktopWords("macos");
 
 const KINDS = [
   ["approval", "A draft waits"], ["run_failed", "A run failed"], ["run_blocked", "A run was blocked"], ["held", "Possible prompt injection"],
@@ -28,8 +32,8 @@ const chatBtn = (chat) => chat === "on" || chat === "paused" ? html`${btn("Send 
 function channels({ failing = false, slack = true, teams = false, daily = false, chat = "", slackChat = "" } = {}) {
   const row = (name, status, kinds, last, actions) => card({ icon: "bell", title: name, aside: status, body: html`<div class="pad stack"><div>${kinds}</div><div class="muted">${last}</div><div class="tune-btns">${actions}</div></div>` });
   return html`<div class="grid two">
-    ${row("macOS notifications", checkPill("pass"), html`Every kind but <span class="mono">learning</span> · muted: learning`, "On this Mac only, with the full detail.", btn("Kinds…", { cls: "sm" }))}
-    ${slack ? row("Slack", failing ? checkPill("fail") : checkPill("pass"), html`held, run_failed, budget, disk, source, delivery, limits · <span class="mono">hooks.slack.com/…/•••••</span>`, failing ? html`<span class="bad">Last 3 sends failed: HTTP 404. Alerts wait; you were told once on this Mac.</span>` : html`Last sent 4m ago.${chatLine(slackChat, "Slack", "U02…8Q")}`, html`${btn("Test", { cls: "sm" })}${btn("Kinds…", { cls: "sm" })}${chatBtn(slackChat)}${btn("Remove", { cls: "sm" })}`)
+    ${row(W.card, checkPill("pass"), html`Every kind but <span class="mono">learning</span> · muted: learning`, `On ${W.lower} only, with the full detail.`, btn("Kinds…", { cls: "sm" }))}
+    ${slack ? row("Slack", failing ? checkPill("fail") : checkPill("pass"), html`held, run_failed, budget, disk, source, delivery, limits · <span class="mono">hooks.slack.com/…/•••••</span>`, failing ? html`<span class="bad">Last 3 sends failed: HTTP 404. Alerts wait; you were told once on ${W.lower}.</span>` : html`Last sent 4m ago.${chatLine(slackChat, "Slack", "U02…8Q")}`, html`${btn("Test", { cls: "sm" })}${btn("Kinds…", { cls: "sm" })}${chatBtn(slackChat)}${btn("Remove", { cls: "sm" })}`)
       : row("Slack", pill("not set up"), html`<span class="muted">An incoming webhook in your workspace.</span>`, "", btn("Set up…", { cls: "sm", kind: "primary" }))}
     ${teams ? row("Microsoft Teams", checkPill("pass"), html`held, run_failed, budget, disk, source, delivery, limits · <span class="mono">logic.azure.com/…/•••••</span>`, html`Last sent 1m ago. <span class="muted">Teams answers before it posts; if a test does not appear, check the workflow's run history.</span>`, html`${btn("Test", { cls: "sm" })}${btn("Kinds…", { cls: "sm" })}${btn("Remove", { cls: "sm" })}`)
       : row("Microsoft Teams", pill("not set up"), html`<span class="muted">A workflow in a channel, made from Teams' Workflows.</span>`, "", btn("Set up…", { cls: "sm", kind: "primary" }))}
@@ -39,18 +43,19 @@ function channels({ failing = false, slack = true, teams = false, daily = false,
   </div>`;
 }
 
-function page({ kind = "", none = false, loading = false, failing = false, slack = true, teams = false, daily = false, chat = "", slackChat = "" } = {}) {
+function page({ os = "macos", kind = "", none = false, loading = false, failing = false, slack = true, teams = false, daily = false, chat = "", slackChat = "" } = {}) {
+  W = desktopWords(os);
   top(["Govern", "Alerts"]);
   const { detail } = layout("canvas");
   if (loading) { detail(skelDetail(3)); return; }
   const rows = none ? [] : ROWS.filter((r) => !kind || r[1] === kind);
   detail(html`
-    ${head("Alerts", ["kept 90 days", "the text sent out is Hangar's own"], "Everything Hangar tells you, and where it goes. What leaves this Mac names the automation, what happened and a link back here; never a run's title, text or errors.")}
+    ${head("Alerts", ["kept 90 days", "the text sent out is Hangar's own"], `Everything Hangar tells you, and where it goes. What leaves ${W.lower} names the automation, what happened and a link back here; never a run's title, text or errors.`)}
     ${channels({ failing, slack, teams, daily, chat, slackChat })}
     ${tabs([["Everything", null, ""], ["Runs", null, "run_failed"], ["Held", null, "held"], ["Budget", null, "budget"], ["Limits", null, "limits"], ["Learning", null, "learning"]], kind, "", { hrefFor: () => "#" })}
     ${rows.length ? card({ icon: "bell", title: "History", body: tbl([["When", "nw"], "Kind", "Automation", "Sent", "To"], rows.map(([when, k, auto, text, to]) => [
-      `${when} ago`, html`<span class="mono">${k}</span>`, auto ? lnk(auto, "#") : html`<span class="muted">—</span>`, text, to.join(", "),
-    ])), note: "The links in an alert open this app, so they work on this Mac only." }) : empty("No alerts yet.", "When Hangar has something to tell you, it is kept here, and sent to the channels you set up.", { icon: "bell" })}`);
+      `${when} ago`, html`<span class="mono">${k}</span>`, auto ? lnk(auto, "#") : html`<span class="muted">—</span>`, text, to.map((x) => sentWord(x === "macOS" ? "macos" : x, W)).join(", "),
+    ])), note: `The links in an alert open this app, so they work on ${W.lower} only.` }) : empty("No alerts yet.", "When Hangar has something to tell you, it is kept here, and sent to the channels you set up.", { icon: "bell" })}`);
 }
 
 // #31: each channel (and this Mac) takes alerts at once or in one daily summary.
@@ -73,12 +78,12 @@ const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 function urgencyCard({ digest = "09:00", held = 0 } = {}) {
   return card({ icon: "bell", title: "What interrupts you", aside: html`<span class="muted">decided by Hangar, the same for every channel</span>`, body: html`<div class="pad stack">
     ${tbl(["Urgency", "What happens", "Which alerts"], URGENCY.map(([u, tone, what, which]) => [html`<span class="${tone}">${u}</span>`, what, html`<span class="muted">${which}</span>`]))}
-    <div class="grid two">${field("One digest at", input(digest, { name: "digest", type: "time" }), { help: "Local time, for every channel and this Mac: counts and a link, never a draft's text. Low alerts wait for it; a channel on a daily summary uses it too." })}<div class="quiet-line"><span><b>Next digest</b> tomorrow at ${digest}</span>${held ? html`<span>${held} alerts waiting for it</span>` : ""}</div></div></div>` });
+    <div class="grid two">${field("One digest at", input(digest, { name: "digest", type: "time" }), { help: `Local time, for every channel and ${W.lower}: counts and a link, never a draft's text. Low alerts wait for it; a channel on a daily summary uses it too.` })}<div class="quiet-line"><span><b>Next digest</b> tomorrow at ${digest}</span>${held ? html`<span>${held} alerts waiting for it</span>` : ""}</div></div></div>` });
 }
 function quietCard({ held = 3, now = true } = {}) {
   return card({ icon: "bell", title: "Quiet hours", aside: html`<span class="muted">per channel and day, in your time zone</span>`, body: html`<div class="pad stack">
     ${tbl(["Where", "Quiet", "Critical alerts", "Held now"], [
-      ["This Mac", html`<span class="mono">22:00 to 07:00</span>, every day`, "break through", now ? html`<span class="info">${held} held, until 07:00</span>` : "—"],
+      [W.name, html`<span class="mono">22:00 to 07:00</span>, every day`, "break through", now ? html`<span class="info">${held} held, until 07:00</span>` : "—"],
       ["Slack", html`<span class="mono">12:00 to 13:00</span>, Mon to Fri`, "break through", "—"],
       ["Telegram", html`<span class="mono">20:00 to 08:00</span>, every day`, html`<span class="warn">held too (you turned this on)</span>`, now ? html`<span class="info">2 held, until 08:00</span>` : "—"],
     ])}
@@ -87,10 +92,10 @@ function quietCard({ held = 3, now = true } = {}) {
 }
 function quietDialog({ bad = false, optout = false } = {}) {
   const body = html`<div class="stack">
-    ${field("Where", select([["macos", "This Mac"], ["slack", "Slack"], ["telegram", "Telegram"]], "telegram", { name: "target" }))}
+    ${field("Where", select([["macos", W.name], ["slack", "Slack"], ["telegram", "Telegram"]], "telegram", { name: "target" }))}
     <div class="quiet-times">${field("Quiet from", input(bad ? "25:00" : "20:00", { name: "start", type: "time" }), { err: bad ? "A time looks like 20:00." : "" })}${field("Until", input("08:00", { name: "end", type: "time" }), { help: "The next morning when it is earlier than the start." })}</div>
     ${field("On the nights that start on", html`<div class="quiet-days">${DAYS.map((d, i) => check(d, i < 7))}</div>`)}
-    <div class="quiet-opt">${check("Let critical alerts break through (recommended)", !optout, { name: "critical_through" })}${optout ? html`<div class="snz-note"><b>Off:</b> a held automation, low disk or a draft about to miss its deadline will wait for the morning here. Hangar still shows them on this Mac and in the Inbox.</div>` : html`<div class="snz-note">A held automation, low disk and a draft whose deadline passes within the hour are sent at once, whatever the hour.</div>`}</div>
+    <div class="quiet-opt">${check("Let critical alerts break through (recommended)", !optout, { name: "critical_through" })}${optout ? html`<div class="snz-note"><b>Off:</b> a held automation, low disk or a draft about to miss its deadline will wait for the morning here. Hangar still shows them on ${W.lower} and in the Inbox.</div>` : html`<div class="snz-note">A held automation, low disk and a draft whose deadline passes within the hour are sent at once, whatever the hour.</div>`}</div>
     <div class="muted">Read on your clock like a schedule: across a daylight-saving change the window still ends at its wall-clock time.</div></div>`;
   dialog("Quiet hours", body, dialogActions("Save", { icon: "check" }), { icon: "bell", wide: true });
 }
@@ -98,7 +103,7 @@ function quietPage({ held = 3 } = {}) {
   top(["Govern", "Alerts"]);
   const { detail } = layout("canvas");
   detail(html`
-    ${head("Alerts", ["kept 90 days", "the text sent out is Hangar's own"], "Everything Hangar tells you, and where it goes. What leaves this Mac names the automation, what happened and a link back here; never a run's title, text or errors.")}
+    ${head("Alerts", ["kept 90 days", "the text sent out is Hangar's own"], `Everything Hangar tells you, and where it goes. What leaves ${W.lower} names the automation, what happened and a link back here; never a run's title, text or errors.`)}
     ${urgencyCard({ held: 4 })}
     ${quietCard({ held })}
     ${channels({ daily: true })}`);
@@ -131,7 +136,7 @@ function interactive(kind = "telegram", { bad = false, testing = false } = {}) {
   const body = html`<div class="stack">
     ${field(tg ? "Your Telegram user id" : "Your Slack member id", input(bad ? "@pawan" : tg ? "5123456789" : "U02ABCD8Q", { name: "owner" }), { help: tg ? "The number from @userinfobot, not your @name. Only presses from this account count; anyone else is refused and recorded." : "In Slack: your profile → ⋮ → Copy member ID. Only presses from this account count; anyone else is refused and recorded." })}
     ${bad ? alert("That is not a Telegram user id.", "It is a number, like 5123456789. A @name can be taken over by someone else, so Hangar does not accept one.", "bad") : ""}
-    ${tg ? html`<div class="muted">Hangar asks Telegram for updates (long polling) with the bot you already set up: no public address, nothing listens on this Mac but the app. Use a chat with only you in it.</div>` : html`${field("Bot token", input("", { ph: "xoxb-…" }), { help: "Posts the message and updates it (chat:write). Kept in Hangar's private state, shown masked." })}${field("App-level token", input("", { ph: "xapp-…" }), { help: "Opens Socket Mode (connections:write), an outbound WebSocket. Kept in Hangar's private state, shown masked." })}${field("Channel id", input("D02ABCD8Q", { name: "channel" }), { help: "Where offers are posted: a direct message with the app is best." })}`}
+    ${tg ? html`<div class="muted">Hangar asks Telegram for updates (long polling) with the bot you already set up: no public address, nothing listens on ${W.lower} but the app. Use a chat with only you in it.</div>` : html`${field("Bot token", input("", { ph: "xoxb-…" }), { help: "Posts the message and updates it (chat:write). Kept in Hangar's private state, shown masked." })}${field("App-level token", input("", { ph: "xapp-…" }), { help: "Opens Socket Mode (connections:write), an outbound WebSocket. Kept in Hangar's private state, shown masked." })}${field("Channel id", input("D02ABCD8Q", { name: "channel" }), { help: "Where offers are posted: a direct message with the app is best." })}`}
     <div><b>What you will see in ${tg ? "Telegram" : "Slack"}</b></div>${PREVIEW}
     <div class="muted">Each button works once, for 24 hours, for exactly the text shown. Approve goes through the same gate as the Inbox: if the draft changed, was decided elsewhere or the button was used, Hangar refuses and says so. An approval waits out the same undo window; Undo is in the Inbox.</div>
     ${NEVER}
@@ -167,6 +172,8 @@ view("alerts", {
     "chat-tested": { label: "The test press came back from the right account (#43)", covers: ["alert.remote.test"], render: () => { page({ chat: "on" }); toasts([["Test offer reached Telegram and the press came back from you · nothing was decided", "ok"]]); } },
     "chat-paused": { label: "Slack's socket cannot open: buttons paused, the Inbox works (#43)", covers: ["backoff", "nothing decided by a timeout", "listener status"], render: () => page({ slackChat: "paused" }) },
     tested: { label: "Test sent", covers: ["alert.channel.test"], render: () => { page(); toasts([["Test sent to Slack", "ok"]]); } },
+    "linux-desktop": { label: "On Linux: the desktop target is 'This computer', its card 'Desktop notifications' (#51)", covers: ["GET /meta os", "stored key stays macos", "words only"], render: () => page({ os: "linux" }) },
+    "linux-quiet": { label: "On Linux: quiet hours name 'This computer' (#51)", covers: ["quiet table row", "Where option"], render: () => { W = desktopWords("linux"); quietPage(); } },
     empty: { label: "No alerts yet", render: () => page({ none: true }) },
     loading: { label: "Loading", render: () => page({ loading: true }) },
   },

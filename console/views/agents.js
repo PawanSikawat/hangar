@@ -4,6 +4,7 @@
 import { view, layout, top, html, head, card, kv, grid, btn, pill, tag, lnk, select, alert, code, checkRing, toasts, skelCards } from "../mock.js";
 import { AGENTS } from "../data.js";
 
+// #52: a tool built for another CPU is "not installed", with the reason from AgentStatus.problem.
 const STATUS = { ready: ["ready", "ok"], blocked: ["blocked", "bad"], missing: ["not installed", ""], signedout: ["not signed in", "warn"] };
 
 const checkRow = (status, label, detail) =>
@@ -31,7 +32,7 @@ function agentCard(a, { verifying = false, failed = false, auto = "" } = {}) {
     aside: html`${pill(word, tone)}`,
     right,
     body: missing
-      ? html`<div class="pad stack">${alert(`${a.name} is not installed.`, html`Install it, then press Check again: ${code(a.install || `brew install ${a.id}`, { lang: "text" })}`)}</div>`
+      ? html`<div class="pad stack">${alert(`${a.name} is not installed.`, a.unrunnable ? html`${a.problem.replaceAll("`", "")}. Install the build for this machine, then press Check again: ${code(a.install || `brew install ${a.id}`, { lang: "text" })}` : html`Install it, then press Check again: ${code(a.install || `brew install ${a.id}`, { lang: "text" })}`)}</div>`
       : html`
         ${auto === "checking" ? html`<div class="pad">${alert(`${a.name} updated to 0.178.0: Hangar is running Verify safety itself.`, "Started by Hangar, with the tool's own login: one short check, a few cents. 1 run waits for it and starts when it passes; if it fails, that run is blocked and one row appears in your Inbox.", "info")}</div>` : ""}
         ${auto === "failed" ? html`<div class="pad">${alert(`Hangar checked ${a.name} 0.178.0 itself, and it failed.`, html`Started by Hangar after the update. 1 run is blocked, and one row waits in your ${lnk("Inbox", "#")}. Press Verify safety to check again once it is fixed.`, "bad")}</div>` : ""}
@@ -74,6 +75,7 @@ view("agents", {
     verified: { label: "Verified", render: () => page({ toast: [html`Codex verified: 3 of 5 enforced, as expected · <b>62.7k tokens</b>`, "ok"] }) },
     "verify-failed": { label: "A check failed", covers: ["tool blocked until it passes"], render: () => page({ failed: "codex", toast: ["Codex failed a safety check; Hangar will not run it until it passes", "bad"] }) },
     "not-installed": { label: "A tool not installed", render: () => page({ agents: withStatus("codex", "missing", { install: "brew install codex" }) }) },
+    "foreign-cpu": { tall: true, label: "A tool built for another CPU: not installed, with the reason (#52)", covers: ["AgentStatus.unrunnable", "problem: cannot run on this machine"], render: () => page({ agents: withStatus("codex", "missing", { install: "brew install codex", unrunnable: "x", problem: "`codex` cannot run on this machine: it is built for x86_64 and this machine is aarch64 (no build for this machine's CPU)" }) }) },
     "signed-out": { label: "A tool not signed in", render: () => page({ agents: withStatus("codex", "signedout", { signedIn: "not signed in", login: "codex login" }) }) },
     default_changed: { label: "Default changed", render: () => page({ agents: AGENTS.map((a) => ({ ...a, default: a.id === "codex" })), toast: ["New automations and triage now use Codex", "ok"] }) },
     "auto-checking": { label: "A new version: Hangar is running Verify safety itself, runs wait (#42)", tall: true, covers: ["Verification.started_by", "AgentStatus.auto_checking", "runs wait, not fail"], render: () => page({ auto: "checking" }) },
