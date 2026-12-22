@@ -6,7 +6,7 @@
 
 - [ ] `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings` are clean
 - [ ] `cargo test --workspace` passes, with a test for the change
-- [ ] `node --test scripts/` passes (if anything under `crates/server/ui/` or `scripts/` changed)
+- [ ] `node --test scripts/*.test.mjs` passes (if anything under `crates/server/ui/` or `scripts/` changed)
 - [ ] For a UI change: mockups on the `designs` branch, and `scripts/ui-walk.mjs` passes
 - [ ] Docs updated where behaviour changed
 

@@ -149,7 +149,7 @@ jobs:
         with:
           node-version: 22
       - name: JavaScript unit tests
-        run: node --test scripts/
+        run: node --test scripts/*.test.mjs
       - run: cargo build --release --locked -p hangar
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         if: github.event_name == 'push' && steps.release-cache.outputs.cache-hit != 'true'
