@@ -462,7 +462,7 @@ impl<S: crate::Scope> Engine<S> {
                         Ok(Offered::Handled)
                     }
                     Fallback::Lookup => {
-                        self.deliver_plain_for(&d, channel, &ch, at).await;
+                        let _ = self.deliver_plain_for(&d, channel, &ch, at).await;
                         Ok(Offered::Handled)
                     }
                 }
@@ -473,13 +473,16 @@ impl<S: crate::Scope> Engine<S> {
     /// The plain alert of a waiting draft, for a caller that has no alert in hand: the approval alert raised
     /// for it is read back and delivered to this channel as its route says. With none recorded yet the alert
     /// path has not got to this channel, and it makes (or falls back from) its own offer.
-    pub(crate) async fn deliver_plain_for(&self, d: &Draft, channel: ChannelKind, ch: &Channel, at: chrono::DateTime<Utc>) {
+    /// `true` when nothing more is owed to the channel: the alert was delivered (now or before) or held for
+    /// its summary; `false` when no approval alert was recorded to deliver.
+    pub(crate) async fn deliver_plain_for(&self, d: &Draft, channel: ChannelKind, ch: &Channel, at: chrono::DateTime<Utc>) -> bool {
         let link = format!("inbox/{}", d.id);
         let rows = self.inner.store.list_alerts(Some(AlertKind::Approval), Some(d.automation_id.clone()), 200).await.unwrap_or_default();
-        let Some(row) = rows.into_iter().find(|r| r.link.as_deref() == Some(link.as_str())) else { return };
+        let Some(row) = rows.into_iter().find(|r| r.link.as_deref() == Some(link.as_str())) else { return false };
         let alert = Self::alert_of(&row);
         let route = self.route_for(hangar_core::alerts::urgency(&alert, at), &ch.when, &ch.quiet, at);
         self.deliver_plain(&row.id, &alert, channel, ch, route).await;
+        true
     }
 
     /// A decision that landed while an offer was being posted closed the offers it found, not this
@@ -808,20 +811,31 @@ impl<S: crate::Scope> Engine<S> {
     /// Finish the notifications of offers whose holder died between claiming and posting: the claim is taken
     /// over by a compare-and-set (one sweeper wins, in whichever process), and a draft still waiting gets
     /// its plain alert, unless one already went there.
+    ///
+    /// A claim that is taken is always finished somewhere. The channel is read from the settings whether or not
+    /// it still carries decisions, so a chat turned back to plain alerts still gets its plain alert; for a
+    /// channel that is gone, or an alert that was never recorded, this Mac is told instead.
     pub(crate) async fn sweep_abandoned_claims(&self, now: chrono::DateTime<Utc>) {
         for o in self.inner.store.take_abandoned_claims(now).await.unwrap_or_default() {
-            let Some(ch) = self.interactive_channels().into_iter().find(|(k, _)| *k == o.channel).map(|(_, c)| c) else { continue };
             let Ok(d) = self.inner.store.get_draft(&o.draft_id).await else { continue };
-            if d.status == DraftStatus::Pending {
-                self.deliver_plain_for(&d, o.channel, &ch, now).await;
+            if d.status != DraftStatus::Pending {
+                continue; // decided meanwhile: nothing is waiting for the owner
+            }
+            let channel = self.alert_settings().ok().and_then(|s| s.channels.get(&o.channel).cloned());
+            let told = match channel {
+                Some(ch) => self.deliver_plain_for(&d, o.channel, &ch, now).await,
+                None => false,
+            };
+            if !told {
+                self.inner
+                    .notifier
+                    .notify("A draft waits for you", "Open Hangar to decide it: the message that should have told you did not go out.");
             }
         }
     }
 
     pub(crate) fn spawn_remote_upkeep(&self) {
-        if self.interactive_channels().is_empty() {
-            return;
-        }
+        // Always: a claim left by a dead holder is finished whether or not a channel still carries decisions.
         let e = self.clone();
         if let Ok(h) = tokio::runtime::Handle::try_current() {
             h.spawn(async move { e.remote_upkeep().await });
@@ -1332,6 +1346,15 @@ mod tests {
         lock_for(&map, "next");
         let m = map.lock().expect("map");
         assert!(m.contains_key("d0") && m.len() < 10, "{} kept", m.len());
+    }
+
+    /// A channel that does not carry decisions (or is not there) is never offered a draft, and nothing is claimed.
+    #[tokio::test]
+    async fn a_channel_without_decisions_is_not_offered_and_claims_nothing() {
+        let (_t, e, d) = engine_with_decided(DraftStatus::Pending, "vote").await;
+        let found = e.offer_remote(&d.id, ChannelKind::Telegram, Utc::now(), Fallback::Held).await.expect("answers");
+        assert_eq!(found, Offered::Not);
+        assert!(e.store().offers_for(&d.id).await.expect("offers").iter().all(|o| o.id == "o1"), "no claim was made");
     }
 
     #[tokio::test]

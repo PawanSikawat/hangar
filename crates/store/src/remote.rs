@@ -245,12 +245,15 @@ impl Store {
         .await
     }
 
-    /// Close every open offer in a channel (it was turned off); the offers that were open.
+    /// Close every open offer in a channel (it was turned off); the offers that were open. A claim with no
+    /// message yet is left alone: it has nothing to edit, and its notification is finished by its holder or,
+    /// if that died, by [`Store::take_abandoned_claims`], never lost here.
     pub async fn close_channel_offers(&self, channel: ChannelKind) -> Result<Vec<Offer>> {
         self.call(move |c| {
             let tx = c.transaction()?;
             let open = {
-                let mut q = tx.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE channel = ?1 AND state = 'open'"))?;
+                let mut q = tx
+                    .prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE channel = ?1 AND state = 'open' AND message_ref <> ''"))?;
                 q.query_map([channel.as_str()], offer)?.collect::<rusqlite::Result<Vec<_>>>()?
             };
             for o in &open {

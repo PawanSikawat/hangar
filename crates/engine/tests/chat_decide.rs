@@ -273,6 +273,7 @@ struct H {
     exec: ScriptedExecutor,
     fake: Fake,
     sender: RecordingSender,
+    notifier: RecordingNotifier,
 }
 
 fn resolver() -> hangar_engine::kremote::Resolver {
@@ -297,16 +298,17 @@ async fn harness_with(extra: impl FnOnce(&Path)) -> H {
     extra(r);
     let exec = ScriptedExecutor::new();
     let sender = RecordingSender::answering(200);
+    let notifier = RecordingNotifier::default();
     let e = Engine::builder(r)
         .store(Store::in_memory().expect("store"))
         .executors(Executors::default().with("claude", Arc::new(exec.clone())))
-        .notifier(Arc::new(RecordingNotifier::default()))
+        .notifier(Arc::new(notifier.clone()))
         .alert_sender(Arc::new(sender.clone()))
         .chat_kit(ChatKit::local(&fake.http, &fake.http, resolver()))
         .build()
         .expect("engine");
     assert!(e.registry().problems.is_empty(), "{:#?}", e.registry().problems);
-    H { home, e, exec, fake, sender }
+    H { home, e, exec, fake, sender, notifier }
 }
 
 async fn until(f: impl Fn() -> bool) {
@@ -1721,7 +1723,7 @@ async fn two_engines() -> (H, Engine) {
     // The second one starts after the channel is set up, as a second process would.
     let b = build(&ScriptedExecutor::new());
     let sender2 = sender.clone();
-    (H { home, e: a, exec, fake, sender: sender2 }, b)
+    (H { home, e: a, exec, fake, sender: sender2, notifier: RecordingNotifier::default() }, b)
 }
 
 fn one_draft() -> Value {
@@ -1933,18 +1935,19 @@ async fn unoffered_draft_with_chat_set_up() -> (H, Engine, Draft) {
     write(r, "automations/vote/automation.yaml", "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\n");
     let exec = ScriptedExecutor::new();
     let sender = RecordingSender::answering(200);
+    let notifier = RecordingNotifier::default();
     let (root, http) = (r.to_path_buf(), fake.http.clone());
     let build = |exec: &ScriptedExecutor| {
         Engine::builder(&root)
             .executors(Executors::default().with("claude", Arc::new(exec.clone())))
-            .notifier(Arc::new(RecordingNotifier::default()))
+            .notifier(Arc::new(notifier.clone()))
             .alert_sender(Arc::new(sender.clone()))
             .chat_kit(ChatKit::local(&http, &http, resolver()))
             .build()
             .expect("engine")
     };
     let a = build(&exec);
-    let h = H { home, e: a, exec, fake, sender: sender.clone() };
+    let h = H { home, e: a, exec, fake, sender: sender.clone(), notifier: notifier.clone() };
     let run_id = started(&h).await;
     let d = draft_of(&h.e, &run_id).await;
     for _ in 0..3000 {
@@ -2071,4 +2074,63 @@ async fn a_released_hold_whose_offer_fails_is_still_delivered_in_the_folded_mess
     let n = h.e.send_digests_at(Local::now() + Dur::hours(3)).await;
     assert_eq!(n, 1, "the folded message went: {:?}", h.sender.requests());
     assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty());
+}
+
+fn told_this_mac(h: &H) -> usize {
+    h.notifier.sent.lock().expect("lock").iter().filter(|(t, _)| t == "A draft waits for you").count()
+}
+
+/// The owner turned decisions off in the chat while the claim sat there unposted: the channel still exists,
+/// so the sweep sends the plain alert there (turning decisions off never retires the claim and loses it).
+#[tokio::test]
+async fn a_dead_claim_in_a_chat_turned_back_to_plain_alerts_is_finished_there() {
+    let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
+    h.e.store().add_offer(dead_holders_claim(&d.id), vec![]).await.expect("claimed");
+    h.e.remove_alert_interactive(ChannelKind::Telegram).await.expect("turned off");
+    assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers")[0].state, "open", "an unposted claim is not retired by it");
+    h.e.remote_upkeep().await;
+    assert_eq!(h.sender.requests().len(), 1, "{:?}", h.sender.requests());
+    assert_eq!(told_this_mac(&h), 0);
+    assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers")[0].state, "closed");
+}
+
+/// The channel is gone altogether: this Mac is told instead, never nobody.
+#[tokio::test]
+async fn a_dead_claim_in_a_removed_channel_tells_this_mac() {
+    let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
+    h.e.store().add_offer(dead_holders_claim(&d.id), vec![]).await.expect("claimed");
+    h.e.remove_alert_channel(ChannelKind::Telegram).await.expect("removed");
+    h.e.remote_upkeep().await;
+    assert!(h.sender.requests().is_empty());
+    assert_eq!(told_this_mac(&h), 1);
+    h.e.remote_upkeep().await;
+    assert_eq!(told_this_mac(&h), 1, "once: the claim was taken");
+}
+
+/// An alert that was never recorded leaves nothing to send to the channel: this Mac is told.
+#[tokio::test]
+async fn a_dead_claim_whose_alert_was_never_recorded_tells_this_mac() {
+    let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
+    let mut lone = h.e.store().get_draft(&d.id).await.expect("draft");
+    lone.id = "no-alert".into();
+    h.e.store().save_draft(lone).await.expect("saved");
+    h.e.store().add_offer(dead_holders_claim("no-alert"), vec![]).await.expect("claimed");
+    h.e.remote_upkeep().await;
+    assert!(h.sender.requests().is_empty());
+    assert_eq!(told_this_mac(&h), 1);
+}
+
+/// A draft decided meanwhile is waiting for nobody: the sweep closes the claim and tells no one. An offer of a
+/// draft that is no longer waiting posts nothing either.
+#[tokio::test]
+async fn a_decided_draft_is_neither_swept_nor_offered() {
+    let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
+    h.e.store().add_offer(dead_holders_claim(&d.id), vec![]).await.expect("claimed");
+    h.e.reject_draft(&d.id, None).await.expect("rejected");
+    h.e.remote_upkeep().await;
+    assert!(h.sender.requests().is_empty(), "{:?}", h.sender.requests());
+    assert_eq!(told_this_mac(&h), 0);
+    assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers")[0].state, "closed");
+    h.e.offer_checked(&d.id).await;
+    assert!(h.fake.calls("sendMessage").is_empty());
 }

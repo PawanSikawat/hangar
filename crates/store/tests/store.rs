@@ -878,6 +878,9 @@ async fn a_chat_token_is_used_once_in_time_and_takes_its_sibling_with_it() {
     s.finish_offer("o6").await.expect("finished");
     assert_eq!(s.use_token("tf", Utc::now()).await.expect("finished"), TokenUse::Used);
     s.add_offer(offer("o7", "d7", ChannelKind::Slack, 24), vec![("tg".into(), Verb::Approve)]).await.expect("offer");
+    s.set_offer_message("o7", "78").await.expect("posted");
+    s.set_offer_message("o2", "79").await.expect("posted");
+    s.add_offer(offer("o10", "d10", ChannelKind::Slack, 24), vec![]).await.expect("unposted claim");
     assert_eq!(s.close_channel_offers(ChannelKind::Slack).await.expect("channel").len(), 2, "o2 (pressed, never closed) and o7");
     assert!(s.prune_offers(Utc::now() - chrono::Duration::days(30)).await.expect("keeps recent") == 0);
     assert!(
