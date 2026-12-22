@@ -258,6 +258,61 @@ await step("inbox-flagged", async () => {
   await expect(() => b.eval("document.body.textContent.includes('From a case flagged for possible prompt injection.')"), "the flag on its draft");
   await shoot("inbox-flagged");
 });
+// Approve similar drafts as one batch (#45): the review's replies to the dev list wait together. The
+// flagged reply stays on its own row; the group opens as a list of whole drafts; x takes one out; a approves the
+// rest through the per-draft gate, with one shared undo window and an Undo each.
+const groupKey = async () => (await api("GET", "/drafts/groups")).find((g) => g.automation_id === "pr-review" && g.action === "list-reply")?.key;
+await step("inbox-group-row", async () => {
+  const g = (await api("GET", "/drafts/groups")).find((x) => x.automation_id === "pr-review");
+  if (!g || g.drafts.length !== 4 || g.drafts.some((d) => !/^[0-9a-f]{64}$/.test(d.text_hash))) throw new Error(`the group of four replies, each with a hash: ${JSON.stringify(g?.drafts?.length)}`);
+  await go("#/inbox");
+  await expect(() => b.eval("document.querySelector('.rows')?.textContent.includes('4 Reply on the dev list drafts from pr-review') && !document.querySelector('.rows')?.textContent.includes('Pin the CI image')"), "one row for the group, its members not listed beside it");
+  await expect(() => b.eval("document.querySelector('.rows')?.textContent.includes('Rename the default queue')"), "the flagged reply still on its own row");
+  await shoot("inbox-group-row");
+});
+await step("inbox-group-review", async () => {
+  await go(`#/inbox/${await groupKey()}`);
+  await expect(() => b.eval("document.querySelectorAll('.batch-item').length === 4 && [...document.querySelectorAll('.batch-item .draft-text')].every((t) => t.scrollHeight <= t.clientHeight + 1 && t.textContent.trim().length > 20)"), "four drafts, every text whole and unscrolled");
+  await expect(() => b.eval("document.querySelector('[data-bapprove]')?.textContent.includes('Approve 4') && document.querySelector('.keys')?.textContent.includes('take out')"), "Approve 4, and the batch's keys");
+  await b.key("j");
+  await expect(() => b.eval("document.querySelectorAll('.batch-item')[1]?.classList.contains('kb')"), "j moves to the second draft");
+  await shoot("inbox-group-review");
+});
+await step("inbox-group-taken-out", async () => {
+  await b.key("x");
+  await expect(() => b.eval("document.querySelectorAll('.batch-item.out').length === 1 && document.querySelector('[data-bapprove]')?.textContent.includes('Approve 3')"), "x takes the second draft out: Approve 3");
+  await shoot("inbox-group-taken-out");
+  await b.key("x");
+  await expect(() => b.eval("document.querySelectorAll('.batch-item.out').length === 0 && document.querySelector('[data-bapprove]')?.textContent.includes('Approve 4')"), "x again puts it back");
+  await b.key("x");
+});
+await step("inbox-group-reject", async () => {
+  await b.key("r");
+  await expect(() => b.eval("document.querySelector('.dialog')?.textContent.includes('Reject these 3 drafts?')"), "the reject dialog names how many");
+  await shoot("inbox-group-reject");
+  await b.click('.dialog [data-act="no"]');
+  await sleep(200);
+  if ((await api("GET", "/drafts/groups")).find((x) => x.automation_id === "pr-review")?.drafts.length !== 4) throw new Error("cancelling the dialog rejected something");
+});
+await step("inbox-group-result", async () => {
+  const members = new Set((await api("GET", "/drafts/groups")).find((x) => x.automation_id === "pr-review").drafts.map((d) => d.id));
+  const before = (await api("GET", "/drafts?limit=1000")).filter((d) => members.has(d.id));
+  await b.key("a");
+  await expect(() => b.eval("document.body.textContent.includes('3 decided') && document.querySelectorAll('[data-bundo]').length === 3"), "three decided, each with its own Undo");
+  const sending = (await api("GET", "/drafts?limit=1000")).filter((d) => d.status === "sending" && before.some((x) => x.id === d.id));
+  if (sending.length !== 3 || new Set(sending.map((d) => d.send_at)).size !== 1) throw new Error(`three drafts in one window: ${JSON.stringify(sending.map((d) => d.send_at))}`);
+  const kept = before.filter((d) => !sending.some((x) => x.id === d.id));
+  if (kept.length !== 1 || kept[0].status !== "pending") throw new Error("the one taken out still waits");
+  await shoot("inbox-group-result");
+  // Undo one: it is back in the Inbox on its own; the other two keep their window.
+  await b.click("[data-bundo]");
+  await expect(() => b.eval("document.body.textContent.includes('undone: back in the Inbox') && document.querySelectorAll('[data-bundo]').length === 2"), "that one is undone, the others still wait out the window");
+  const after = (await api("GET", "/drafts?limit=1000")).filter((d) => before.some((x) => x.id === d.id));
+  if (after.filter((d) => d.status === "pending").length !== 2) throw new Error("the undone and the taken-out drafts wait");
+  // Time and keys per decided draft are in the friction log, for drafts decided together.
+  await b.eval("import('/friction.js').then((m) => m.flushFriction()).then(() => true)");
+  await expect(async () => (await api("GET", "/friction")).summary?.measures?.find((m) => m.key === "decide.grouped_inputs")?.n >= 2, "the two grouped decisions that stand (one was undone) measured");
+});
 await step("cases-flagged", async () => {
   const run = await api("GET", `/runs/${await runId(/Rename the default queue/)}`);
   await go(`#/cases/${run.case_id}`);

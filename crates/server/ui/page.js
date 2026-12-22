@@ -323,7 +323,8 @@ function listKeys(e) {
     return;
   }
   const custom = pageKeyMap[e.key] || globalKeyMap[e.key];
-  if (custom) { e.preventDefault(); custom(e); return; }
+  // A page key that returns `false` passes the key on (the Inbox's j/k mean the list's outside a batch).
+  if (custom) { const done = custom(e); if (done !== false) { e.preventDefault(); return; } }
   const list = document.querySelector("#view .list");
   if (e.key === "/" ) {
     const s = document.querySelector("#view .list input[type=search], #view .list input[name=q], #view .detail input[type=search]");

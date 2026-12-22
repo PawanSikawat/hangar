@@ -9,6 +9,7 @@ The web UI (`crates/server/ui/`) is plain JavaScript modules with no build step.
 - **Every name goes somewhere.** An automation, run, item, draft, skill or knowledge pack shown anywhere links to its page.
 - **Every state is designed.** Empty states say what to do next; loading shows a skeleton shaped like the content; errors are a quiet alert with Retry.
 - **The URL is the state.** Tabs, filters and selection live in the hash, so every screen is linkable and Back works.
+- **Read it all, then decide many (#45).** A batch of similar drafts lists each one whole (nothing scrolls or is cut), the key cursor is the one violet thing, a draft taken out is struck through and dimmed, and one that changed while the page was open is taken out and marked in amber until it is read again. Approve and Reject say how many.
 - **Few clicks.** Anything done often has a single key, shown next to its button (`kbd`) or in the list footer. Fields edit in place; dialogs only for what needs a sentence (a drop reason, a block reason, a run's inputs).
 
 ## Tokens

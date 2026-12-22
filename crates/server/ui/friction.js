@@ -33,6 +33,8 @@ const tag = (s) => String(s ?? "").replace(/[^A-Za-z0-9._:#-]/g, "-").slice(0, 6
 /** The page the address names: `#/inbox/abc?x=1` is `inbox`. */
 const viewOf = () => tag(((location.hash || "#/overview").slice(2).split(/[/?]/)[0]) || "overview") || "overview";
 const draftOf = () => (/^#\/inbox\/([0-9a-f]{8,64})/.exec(location.hash) || [])[1];
+/** An open batch of similar drafts (#45): its id is `group:<automation>:<action>`, never text. */
+const groupOf = () => (/^#\/inbox\/(group:[A-Za-z0-9._:#-]+)/.exec(location.hash) || [])[1];
 
 /** Queue one event. `fields`: element, entity, count, duration_ms, flag. */
 export function record(kind, fields = {}) {
@@ -80,17 +82,18 @@ function enterView() {
     record("view.enter", { element: view });
   }
   const draft = draftOf();
-  // Every arrival at a draft restarts the clock for deciding it, a return to one seen earlier too;
-  // "seen" is recorded the first time only.
-  if (draft && draft !== current) {
+  const here = draft || groupOf();
+  // Every arrival at a draft (or a batch) restarts the clock for deciding it, a return to one seen earlier too;
+  // "seen" is recorded the first time only, and only for a draft.
+  if (here && here !== current) {
     seenAt = mono();
     actsSinceSeen = 0;
-    if (!seen.has(draft)) {
+    if (draft && !seen.has(draft)) {
       seen.add(draft);
       record("draft.seen", { entity: draft });
     }
   }
-  current = draft;
+  current = here;
 }
 
 // ---- what was pressed -----------------------------------------------------------
@@ -208,6 +211,17 @@ export function noteRequest(path, method, status) {
     actsSinceSeen = 0;
     seenAt = mono();
   }
+}
+
+/** A batch was decided (#45): one decision.input per decided draft, the batch's keys and time shared out
+ *  between them (rounded up), so time and keys per draft compare with drafts decided one at a time. */
+export function noteBatch(ids) {
+  if (!ids.length) return;
+  const count = Math.ceil(actsSinceSeen / ids.length);
+  const duration_ms = Math.round((mono() - seenAt) / ids.length);
+  for (const entity of ids) record("decision.input", { entity, count, duration_ms });
+  actsSinceSeen = 0;
+  seenAt = mono();
 }
 
 // ---- start ----------------------------------------------------------------------

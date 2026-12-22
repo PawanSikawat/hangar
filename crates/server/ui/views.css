@@ -216,3 +216,15 @@ ul.tight { margin: 4px 0 0; padding-left: 18px; }
 ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .ap-tag { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; color: var(--muted); font-size: var(--fs-sm); line-height: 1.4; }
 .chipset + .ap-tag, .pill + .ap-tag { margin-left: 8px; }
+
+/* #45 Approve similar drafts as one batch */
+/* The group's drafts, each whole. The cursor (j/k) is the selected one, so it is violet. */
+.batch { display: grid; gap: 12px; padding: 0 0 24px; }
+.batch-item.kb { box-shadow: 0 0 0 1px var(--accent); }
+.batch-item .h .r { display: inline-flex; gap: 8px; align-items: center; }
+.batch-item .to { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 8px 16px; color: var(--muted); font-size: var(--fs-sm); border-bottom: 1px solid var(--line-soft); }
+.batch-item .why { padding: 0 16px 12px; color: var(--muted); font-size: var(--fs-sm); }
+/* Taken out: still readable, plainly not in the batch. */
+.batch-item.out { opacity: .6; }
+.batch-item.out .draft-text { text-decoration: line-through; text-decoration-color: var(--line-strong); }
+.batch-item.changed { box-shadow: 0 0 0 1px var(--warn); opacity: 1; }

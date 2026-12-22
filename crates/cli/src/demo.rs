@@ -277,6 +277,9 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     // The digest's week notes you approved ten times without a change (#44):
     // Hangar offers to let them send on their own.
     earned_autopilot(engine).await?;
+    // Four short replies from the review waiting together (#45): one automation, one action, the list
+    // it has answered before.
+    batch_replies(engine).await?;
 
     // Your decisions on earlier review drafts (#4): two edits and a rejection,
     // from which Hangar proposes one rule for the review's guidelines.
@@ -392,6 +395,86 @@ async fn earned_autopilot(engine: &Engine) -> Result<()> {
         engine.store().add_signal(signal).await?;
     }
     engine.suggest_autopilot("pr-digest", "digest-note").await?;
+    Ok(())
+}
+
+/// One reply the review sent to the dev list earlier, and four more waiting (#45): the Inbox shows them
+/// as one batch to read together. Records, as the run and the draft are written straight to the store.
+async fn batch_replies(engine: &Engine) -> Result<()> {
+    use hangar_core::enums::{Closure, DraftStatus, Policy, TriggerKind};
+    let now = chrono::Utc::now();
+    let list = "dev@lists.example.org";
+    let replies = [
+        (
+            "[PR #409] Retry the artifact upload",
+            "Thanks, the retry now backs off as asked.\n\nOne nit: the last attempt's log line says \"retrying\" when it has given up.\n\nApprove otherwise.",
+            true,
+        ),
+        ("[PR #431] Pin the CI image", "Pinning by hash is the right call.\n\nApprove.", false),
+        (
+            "[PR #429] Docs: describe the plugin hooks",
+            "The hook table reads well.\n\nCould the example show the return value too?\n\nApprove after that.",
+            false,
+        ),
+        (
+            "[PR #426] Rename the queue option",
+            "The rename is consistent across the docs and the tests.\n\nPlease keep the old name as an alias for one release.\n\nApprove with that change.",
+            false,
+        ),
+        ("[PR #424] Fix a typo in the retry guide", "Thanks, nothing to add.\n\nApprove.", false),
+    ];
+    for (i, (title, body, earlier)) in replies.into_iter().enumerate() {
+        let at = if earlier { now - chrono::Duration::days(3) } else { now - chrono::Duration::minutes(50 - 5 * i as i64) };
+        let run = hangar_core::model::Run {
+            id: hangar_core::model::new_id(),
+            automation_id: "pr-review".into(),
+            case_id: None,
+            trigger: TriggerKind::Manual,
+            title: format!("Re: {title}"),
+            status: RunStatus::Succeeded,
+            closure: Closure::Closed,
+            summary: None,
+            error: None,
+            inputs: json!({}),
+            event: None,
+            findings: vec![],
+            // Not measured: these records must not count in the review's cost history (#25).
+            cost_usd: None,
+            agent: None,
+            model: None,
+            tokens: None,
+            steps: vec![],
+            deadline: None,
+            context: Default::default(),
+            created_at: at,
+            started_at: Some(at),
+            finished_at: Some(at + chrono::Duration::seconds(20)),
+            eval: None,
+            stop: None,
+        };
+        let draft = hangar_core::model::Draft {
+            id: hangar_core::model::new_id(),
+            run_id: run.id.clone(),
+            automation_id: "pr-review".into(),
+            action: "list-reply".into(),
+            target: None,
+            subject: Some(format!("Re: {title}")),
+            body: body.into(),
+            rationale: Some("A short review of a small change; you approve these as written.".into()),
+            policy: Policy::Approve,
+            status: if earlier { DraftStatus::Sent } else { DraftStatus::Pending },
+            outcome: earlier.then(|| "Sent through Gmail.".into()),
+            created_at: at,
+            decided_at: earlier.then(|| at + chrono::Duration::hours(1)),
+            send_at: None,
+            nothing_sent: false,
+            changed: vec![],
+            delivery: Some(hangar_core::model::DeliveryTarget { to: vec![list.into()], ..Default::default() }),
+            shadow: false,
+        };
+        engine.store().save_run(run).await?;
+        engine.store().save_draft(draft).await?;
+    }
     Ok(())
 }
 
