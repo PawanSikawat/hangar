@@ -64,6 +64,7 @@ ui() {
   rm -rf "$out/smoke"
   cargo build --release --locked -p hangar &&
     target/release/hangar test --no-serve --dir "$out/smoke" &&
+    node --test scripts/ &&
     node scripts/ui-walk.mjs --out "$out/walk" &&
     node scripts/scenarios.mjs
 }

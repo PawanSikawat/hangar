@@ -148,6 +148,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
+      - name: JavaScript unit tests
+        run: node --test scripts/
       - run: cargo build --release --locked -p hangar
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         if: github.event_name == 'push' && steps.release-cache.outputs.cache-hit != 'true'
