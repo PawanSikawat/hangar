@@ -150,6 +150,14 @@ pub struct OnNote {
     pub suggestion_id: Option<String>,
 }
 
+/// What an automation's print is now: the hash, or why there is none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrintNow {
+    Print(String),
+    /// What it may read cannot be fingerprinted in full; the reason, as a sentence.
+    Unsettled(String),
+}
+
 /// What the runner does with an `auto` draft.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Gate {
@@ -173,14 +181,24 @@ impl<S: crate::Scope> Engine<S> {
     /// A draft counts toward an offer, and an autopilot keeps sending, only under the print it was
     /// earned on.
     pub async fn autopilot_print(&self, automation_id: &str) -> Result<String> {
+        match self.autopilot_print_now(automation_id).await? {
+            PrintNow::Print(p) => Ok(p),
+            PrintNow::Unsettled(why) => Err(EngineError::Invalid(why)),
+        }
+    }
+
+    /// [`Self::autopilot_print`], saying why when there is none (what the automation may read cannot be
+    /// fingerprinted in full), so that whatever stops an autopilot for it can say the true reason.
+    pub async fn autopilot_print_now(&self, automation_id: &str) -> Result<PrintNow> {
         let manifest = self.current_manifest(automation_id).await?;
+        if let Some(why) = manifest.unsettled.clone() {
+            return Ok(PrintNow::Unsettled(why));
+        }
         let version = match manifest.tool {
             Some(a) => self.detect_agent(a, false).await.version,
             None => None,
         };
-        manifest.print(&version).ok_or_else(|| {
-            EngineError::Invalid(format!("what it may read is too large to list: {}", manifest.unsettled.unwrap_or_default()))
-        })
+        Ok(manifest.print(&version).map_or_else(|| PrintNow::Unsettled("its inputs could not be settled".into()), PrintNow::Print))
     }
 
     /// The owner's decisions on an action's drafts from one automation, newest
@@ -296,7 +314,10 @@ impl<S: crate::Scope> Engine<S> {
         if self.inner.store.trigger_state(automation_id).await?.tripped_by.is_some() {
             return Ok(Err("it is held after a possible prompt injection".into()));
         }
-        let print = self.autopilot_print(automation_id).await?;
+        let print = match self.autopilot_print_now(automation_id).await? {
+            PrintNow::Print(p) => p,
+            PrintNow::Unsettled(why) => return Ok(Err(why)),
+        };
         let after = reg.automations.get(automation_id).map_or(core::DEFAULT_AFTER, |a| a.spec.analyse.autopilot_after());
         let streak = core::streak(self.autopilot_steps(automation_id, action).await?, &print);
         Ok(core::offer(&streak, after))
@@ -411,8 +432,10 @@ impl<S: crate::Scope> Engine<S> {
             Ok(_) => {}
             Err(e) => return Some(format!("it could not be checked again ({e})")),
         }
-        let (print, steps) = match (self.autopilot_print(&s.automation_id).await, self.autopilot_steps(&s.automation_id, action).await) {
-            (Ok(p), Ok(st)) => (p, st),
+        let (print, steps) = match (self.autopilot_print_now(&s.automation_id).await, self.autopilot_steps(&s.automation_id, action).await)
+        {
+            (Ok(PrintNow::Print(p)), Ok(st)) => (p, st),
+            (Ok(PrintNow::Unsettled(why)), _) => return Some(why),
             _ => return Some("it could not be checked again".into()),
         };
         let streak = core::streak(steps, &print);
@@ -555,14 +578,23 @@ impl<S: crate::Scope> Engine<S> {
                     },
                     None => None,
                 };
-                let now = self.autopilot_print(&d.automation_id).await.ok();
+                let (now, unsettled) = match self.autopilot_print_now(&d.automation_id).await {
+                    Ok(PrintNow::Print(p)) => (Some(p), None),
+                    Ok(PrintNow::Unsettled(why)) => (None, Some(why)),
+                    Err(_) => (None, None),
+                };
                 // What produces the drafts changed since the record was made: the earned autopilot
                 // no longer describes what will send. That stops it.
                 if recorded.is_none() || now.is_none() || recorded != now {
-                    let why = "what produces the drafts (the model, a skill, a guideline or the definitions it reads) changed since the record it was earned on".to_string();
+                    let why = unsettled.clone().unwrap_or_else(|| {
+                        "what produces the drafts (the model, a skill, a guideline or the definitions it reads) changed since the record it was earned on".to_string()
+                    });
                     self.stop_for(&d.automation_id, &d.action, &d.id, &why).await;
                     self.scope.owner_files().revert_autopilot(&self.inner, &d.automation_id, &d.action, "changed", &d.id, &why).await;
-                    return Gate::Waits("Waiting for you: autopilot was switched back, since what produces the drafts changed.".into());
+                    return Gate::Waits(match unsettled {
+                        Some(why) => format!("Waiting for you: autopilot was switched back, since {why}."),
+                        None => "Waiting for you: autopilot was switched back, since what produces the drafts changed.".into(),
+                    });
                 }
                 // This draft's own run is another matter: a trial with another model, a run whose inputs
                 // could not be settled, one made under other inputs. Its draft waits, as any draft does;

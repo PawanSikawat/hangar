@@ -1366,6 +1366,7 @@ async fn what_a_run_may_read_in_place_is_in_its_manifest_and_what_it_may_not_cha
     let unchanged: Vec<Change> = vec![
         ("the automation's evals", Box::new(|| write(home, "automations/digest/evals/e1.yaml", "name: e1\n"))),
         ("editor junk in its folder", Box::new(|| write(home, "automations/digest/.DS_Store", "x"))),
+        ("interpreter bytecode the program wrote", Box::new(|| write(home, "automations/digest/__pycache__/run.pyc", "x"))),
         ("a swap file beside the program", Box::new(|| write(home, "automations/digest/run.sh.swp", "x"))),
         ("junk in a pack", Box::new(|| std::fs::write(pack.join(".DS_Store"), "x").expect("write"))),
         (
@@ -1388,6 +1389,56 @@ async fn what_a_run_may_read_in_place_is_in_its_manifest_and_what_it_may_not_cha
     for (what, change) in unchanged {
         assert_eq!(settled, print_after(&h, change).await, "{what} does not change the print");
     }
+}
+
+#[tokio::test]
+async fn a_program_and_a_config_a_command_executor_names_outside_its_folder_are_in_its_manifest() {
+    let shared = tempfile::tempdir().expect("tempdir");
+    let (prog, cfg) = (shared.path().join("ext.sh"), shared.path().join("conf.yaml"));
+    std::fs::write(&prog, "echo one\n").expect("write");
+    std::fs::write(&cfg, "a: 1\n").expect("write");
+    let file = format!(
+        "name: PR digest\npermissions: {{ default: approve }}\nexecutor: {{ type: command, command: [sh, \"{}\", \"--config={}\"] }}\n",
+        prog.display(),
+        cfg.display()
+    );
+    let h = harness_raw(&file);
+    let base = h.e.autopilot_print("digest").await.expect("print");
+    std::fs::write(&prog, "echo two\n").expect("write");
+    let moved = print_after(&h, || {}).await;
+    assert_ne!(base, moved, "the program outside its folder changed");
+    std::fs::write(&cfg, "a: 2\n").expect("write");
+    assert_ne!(moved, print_after(&h, || {}).await, "an --option=file outside its folder changed");
+}
+
+#[tokio::test]
+async fn caches_a_program_writes_into_its_folder_do_not_change_the_print() {
+    let file = "name: PR digest\npermissions: { default: approve }\nexecutor: { type: command, command: [python3, run.py] }\n";
+    let h = harness_raw(file);
+    write(h.home.path(), "automations/digest/run.py", "print(1)\n");
+    let base = h.e.autopilot_print("digest").await.expect("print");
+    write(h.home.path(), "automations/digest/__pycache__/run.cpython-312.pyc", "bytecode");
+    write(h.home.path(), "automations/digest/.pytest_cache/v/cache", "x");
+    assert_eq!(base, print_after(&h, || {}).await, "bytecode and tool caches are generated, never inputs");
+}
+
+#[tokio::test]
+async fn what_cannot_be_fingerprinted_stops_an_earned_autopilot_with_that_reason() {
+    let h = harness();
+    on(&h).await;
+    // A link that leads nowhere in the automation's folder: what a run may read cannot be listed in full.
+    std::os::unix::fs::symlink(h.home.path().join("nowhere"), h.home.path().join("automations/digest/dangling")).expect("link");
+    let d = propose(&h, "Digest ready").await;
+    assert_eq!(d.status, DraftStatus::Pending, "it waits for the owner");
+    let outcome = d.outcome.clone().unwrap_or_default();
+    assert!(outcome.contains("cannot be resolved"), "the reason is the true one: {outcome}");
+    assert!(!outcome.contains("what produces the drafts changed"), "{outcome}");
+    assert!(matches!(h.e.autopilot_print_now("digest").await.expect("now"), hangar_engine::autopilot::PrintNow::Unsettled(_)));
+    assert!(h.e.autopilot_print("digest").await.is_err(), "no print is made of it");
+    // Switched back to approve, and the note on the suggestion says the true reason.
+    assert_eq!(h.e.registry().automations["digest"].spec.permissions.policy_for("note"), Policy::Approve);
+    let undone = h.e.store().suggestions(Some("digest"), &[SuggestionStatus::Undone]).await.expect("suggestions");
+    assert!(undone.iter().any(|x| x.reason.as_deref().is_some_and(|r| r.contains("cannot be resolved"))), "{undone:?}");
 }
 
 #[tokio::test]

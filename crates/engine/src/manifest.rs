@@ -15,7 +15,12 @@
 //!   manifest by being a grant. Each file is its path, hash and mode, with the same exclusions as the
 //!   staged files (junk, Hangar's temporaries) and the automation's `evals/` and own file (the latter
 //!   is in the definitions, without the blocks an autopilot writes). A folder the run may write is
-//!   no input (the run itself changes it), so only its grant is in the manifest, in the definitions;
+//!   no input (the run itself changes it), so only its grant is in the manifest, in the definitions.
+//!   Links are followed as the run follows them, every file is hashed whole, a repository is listed by
+//!   its `HEAD`, `packed-refs`, `config`, `refs/` and `hooks/` (not its objects), and generated caches
+//!   (`__pycache__`, `*.pyc` and the like) are left out. **It fails closed:** whatever cannot be
+//!   fingerprinted in full (too many files or bytes, a link that cannot be resolved or that loops)
+//!   leaves the manifest `unsettled`, with the reason, and there is then no print;
 //! - **the definitions** the run executes from, read from the same registry snapshot as the run (the
 //!   automation's own file without the blocks an autopilot writes itself, its runbook, its guidelines, the
 //!   actions, connectors and settings, the knowledge it links, the profile values it uses, the AI tool and
@@ -98,70 +103,171 @@ impl Manifest {
     }
 }
 
-/// The most files a reach may list before it is called too large (a print is then not made).
-const REACH_LIMIT: usize = 50_000;
-/// A file larger than this is listed by its size, as the evals' fingerprint does.
-const HASH_LIMIT: u64 = 4 * 1024 * 1024;
+/// The most files a reach may list before it is called too large to fingerprint.
+const REACH_FILES: usize = 50_000;
+/// The most bytes of content a reach may hash (every file is hashed whole, never by size alone).
+const REACH_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Interpreter and tool caches that a run (or its program) writes into the folder it reads from, so
+/// that listing them would change the print after every run. They are generated, never inputs: a
+/// directory with one of these names, a `.cache` directory of `node_modules`, and files ending in
+/// `.pyc` or `.pyo` are left out of the reach. Nothing else is.
+const CACHE_DIRS: &[&str] = &["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"];
+const CACHE_SUFFIXES: &[&str] = &[".pyc", ".pyo"];
+
+fn is_cache(name: &str, parent: Option<&str>) -> bool {
+    CACHE_DIRS.contains(&name) || CACHE_SUFFIXES.iter().any(|s| name.ends_with(s)) || (name == ".cache" && parent == Some("node_modules"))
+}
 
 /// What a run may read in place (see the module doc), derived from the run's own grants: the
 /// automation's folder (without `evals/` and its own file), every folder the grants give it read-only
-/// and each program file a command executor names outside that folder. `Err` carries why it is too
-/// large to list.
+/// and each file a command executor names outside that folder. It fails closed: `Err` carries why
+/// something could not be fingerprinted in full (too many files or bytes, a link that cannot be
+/// resolved or that loops), and then there is no print.
+///
+/// A command executor runs from the automation's folder. Each of its arguments is a candidate, with
+/// the value after `--option=` taken when it has one; a candidate that resolves, against that folder,
+/// to an existing file outside it is in the reach (`python run.py`, `sh /opt/x/run.sh`,
+/// `--config=../shared/x.yaml`). A program found on `PATH` is not: its name is no file here.
 pub fn reach_of(r: &Resolved<'_>, grants: &Grants) -> std::result::Result<Vec<FileEntry>, String> {
-    let dir = &r.automation.dir;
-    let mut roots: Vec<(String, PathBuf, Vec<PathBuf>)> = vec![(
-        "automation".into(),
-        dir.clone(),
-        vec![dir.join(hangar_core::eval::EVALS_DIR), dir.join(hangar_core::layout::AUTOMATION_FILE)],
-    )];
-    roots.extend(grants.read_only().map(|p| (p.display().to_string(), p.clone(), Vec::new())));
-    if let hangar_core::spec::automation::ExecutorSpec::Command { command } = &r.executor {
-        for arg in command.iter().filter(|a| a.contains('/')) {
-            let file = hangar_core::paths::resolve(arg, dir);
-            if file.is_file() && !hangar_core::paths::within(&file, dir) {
-                roots.push((file.display().to_string(), file, Vec::new()));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for (label, root, skip) in &roots {
-        walk(label, root, Path::new(""), &skip.iter().map(PathBuf::as_path).collect::<Vec<_>>(), REACH_LIMIT, &mut out)?;
-    }
-    Ok(out)
+    reach_with(r, grants, REACH_FILES, REACH_BYTES)
 }
 
-fn walk(label: &str, root: &Path, rel: &Path, skip: &[&Path], limit: usize, out: &mut Vec<FileEntry>) -> std::result::Result<(), String> {
-    let here = root.join(rel);
-    let shown = if rel.as_os_str().is_empty() { label.to_string() } else { format!("{label}/{}", rel.display()) };
-    let entry = |hash: String, mode: u32| FileEntry { path: shown.clone(), hash, mode };
-    let Ok(meta) = std::fs::symlink_metadata(&here) else {
-        out.push(entry("missing".into(), 0));
-        return Ok(());
-    };
-    if meta.is_dir() {
-        let mut names: Vec<_> = std::fs::read_dir(&here).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
-        names.sort();
-        for name in names {
-            if hangar_core::registry::is_junk(&name) || skip.contains(&here.join(&name).as_path()) {
-                continue;
+fn reach_with(r: &Resolved<'_>, grants: &Grants, files: usize, bytes: u64) -> std::result::Result<Vec<FileEntry>, String> {
+    let dir = hangar_core::paths::real(&r.automation.dir);
+    let mut roots: Vec<(String, PathBuf)> = vec![("automation".into(), dir.clone())];
+    roots.extend(grants.read_only().map(|p| (p.display().to_string(), hangar_core::paths::real(p))));
+    if let hangar_core::spec::automation::ExecutorSpec::Command { command } = &r.executor {
+        for arg in command {
+            let value = match arg.strip_prefix("--").and_then(|a| a.split_once('=')) {
+                Some((_, v)) => v,
+                None => arg,
+            };
+            let file = hangar_core::paths::real(&hangar_core::paths::resolve(value, &dir));
+            if !value.is_empty() && file.is_file() && !hangar_core::paths::within(&file, &dir) {
+                roots.push((file.display().to_string(), file));
             }
-            walk(label, root, &rel.join(name), skip, limit, out)?;
         }
-    } else if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(&here).map(|t| format!("{t:?}")).unwrap_or_default();
-        out.push(entry(hash_hex(format!("link {target}").as_bytes()), 0));
-    } else if meta.is_file() {
-        let hash = if meta.len() <= HASH_LIMIT {
-            std::fs::read(&here).map_or_else(|_| "unreadable".to_string(), |b| hash_hex(&b))
-        } else {
-            hash_hex(format!("large {}", meta.len()).as_bytes())
-        };
-        out.push(entry(hash, crate::workspace::mode_of(&meta)));
     }
-    if out.len() > limit {
-        return Err(format!("{label} holds more than {limit} files to list"));
+    let mut w = Walker {
+        out: Vec::new(),
+        files,
+        bytes_left: bytes,
+        skip: vec![dir.join(hangar_core::eval::EVALS_DIR), dir.join(hangar_core::layout::AUTOMATION_FILE)],
+    };
+    for (label, root) in &roots {
+        w.walk(label, root, root, &mut Vec::new())?;
     }
-    Ok(())
+    Ok(w.out)
+}
+
+/// The walk of a reach: every entry, in name order, with what it holds.
+struct Walker {
+    out: Vec<FileEntry>,
+    files: usize,
+    bytes_left: u64,
+    /// Paths left out: the automation's `evals/` and its own file.
+    skip: Vec<PathBuf>,
+}
+
+impl Walker {
+    fn entry(&mut self, shown: &str, hash: String, mode: u32) -> std::result::Result<(), String> {
+        self.out.push(FileEntry { path: shown.to_string(), hash, mode });
+        if self.out.len() > self.files {
+            return Err(format!("what this automation can read is too large to fingerprint (more than {} files)", self.files));
+        }
+        Ok(())
+    }
+
+    /// One entry at `here` (shown as `shown`, `canon` being its real path and `stack` the real folders
+    /// being walked above it). A link is followed, as the run follows it: the entry records the link
+    /// and what it leads to is walked under the same name.
+    fn walk(&mut self, shown: &str, here: &Path, canon: &Path, stack: &mut Vec<PathBuf>) -> std::result::Result<(), String> {
+        let Ok(meta) = std::fs::symlink_metadata(here) else { return self.entry(shown, "missing".into(), 0) };
+        if !meta.file_type().is_symlink() {
+            return self.walk_real(shown, here, canon, &meta, stack);
+        }
+        let text = std::fs::read_link(here).map(|t| format!("{t:?}")).unwrap_or_default();
+        let Ok(target) = std::fs::canonicalize(here) else { return Err(format!("{shown} is a link that cannot be resolved")) };
+        if stack.contains(&target) {
+            return Err(format!("{shown} is a link that loops"));
+        }
+        self.entry(shown, hash_hex(format!("link {text}").as_bytes()), 0)?;
+        let Ok(meta) = std::fs::metadata(&target) else { return Err(format!("{shown} is a link that cannot be resolved")) };
+        self.walk_real(shown, &target, &target, &meta, stack)
+    }
+
+    fn walk_real(
+        &mut self,
+        shown: &str,
+        here: &Path,
+        canon: &Path,
+        meta: &std::fs::Metadata,
+        stack: &mut Vec<PathBuf>,
+    ) -> std::result::Result<(), String> {
+        if meta.is_dir() {
+            stack.push(canon.to_path_buf());
+            let mut names: Vec<_> = std::fs::read_dir(here).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
+            names.sort();
+            let parent = here.file_name().map(|n| n.to_string_lossy().into_owned());
+            for name in names {
+                let text = name.to_string_lossy();
+                let (child, child_canon) = (here.join(&name), canon.join(&name));
+                if self.skip.contains(&child) {
+                    continue;
+                }
+                let child_shown = format!("{shown}/{text}");
+                if name == ".git" {
+                    self.git(&child_shown, &child, &child_canon, stack)?;
+                } else if !hangar_core::registry::is_junk(&name) && !is_cache(&text, parent.as_deref()) {
+                    self.walk(&child_shown, &child, &child_canon, stack)?;
+                }
+            }
+            stack.pop();
+        } else if meta.is_file() {
+            self.hash_file(shown, here, meta)?;
+        }
+        Ok(())
+    }
+
+    /// A repository's state a run can read with `git log`, `git diff` against another ref and the like:
+    /// `HEAD`, `packed-refs`, `config`, every file under `refs/` and `hooks/`. Not the object store or the
+    /// index: a ref that moves or appears changes a listed file. (`is_junk` leaves `.git` out of every
+    /// other fingerprint, where only the files in the tree are inputs.) A `.git` that is a file points at
+    /// the real one and is listed as that file.
+    fn git(&mut self, shown: &str, here: &Path, canon: &Path, stack: &mut Vec<PathBuf>) -> std::result::Result<(), String> {
+        let Ok(meta) = std::fs::symlink_metadata(here) else { return Ok(()) };
+        if !meta.is_dir() {
+            return self.walk(shown, here, canon, stack);
+        }
+        for f in ["HEAD", "packed-refs", "config", "refs", "hooks"] {
+            let (path, canon) = (here.join(f), canon.join(f));
+            if std::fs::symlink_metadata(&path).is_ok() {
+                self.walk(&format!("{shown}/{f}"), &path, &canon, stack)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A file is hashed whole, streamed, so a same-size edit is seen; the bytes of a reach are budgeted.
+    fn hash_file(&mut self, shown: &str, here: &Path, meta: &std::fs::Metadata) -> std::result::Result<(), String> {
+        use sha2::Digest as _;
+        use std::io::Read as _;
+        self.bytes_left = self.bytes_left.checked_sub(meta.len()).ok_or_else(|| {
+            "what this automation can read is too large to fingerprint (more bytes of files than a print covers)".to_string()
+        })?;
+        let Ok(mut file) = std::fs::File::open(here) else { return self.entry(shown, "unreadable".into(), 0) };
+        let mut hash = sha2::Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => hash.update(&buf[..n]),
+                Err(_) => return self.entry(shown, "unreadable".into(), 0),
+            }
+        }
+        self.entry(shown, hash.finalize().iter().map(|b| format!("{b:02x}")).collect(), crate::workspace::mode_of(meta))
+    }
 }
 
 /// A definition as a hash of its JSON, without the keys that decide nothing about what a run does.
@@ -221,37 +327,149 @@ impl<S: crate::Scope> Engine<S> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_tree_is_listed_without_junk_skips_links_unfollowed_and_a_missing_root_named() {
-        let t = tempfile::tempdir().expect("tempdir");
-        let root = t.path();
-        std::fs::create_dir_all(root.join("sub")).expect("mkdir");
-        std::fs::write(root.join("a.txt"), "a").expect("write");
-        std::fs::write(root.join("sub/b.txt"), "b").expect("write");
-        std::fs::write(root.join(".DS_Store"), "junk").expect("write");
-        std::fs::write(root.join("skipped.txt"), "s").expect("write");
-        std::os::unix::fs::symlink("a.txt", root.join("link")).expect("link");
-        let mut out = Vec::new();
-        walk("r", root, Path::new(""), &[&root.join("skipped.txt")], 100, &mut out).expect("walks");
-        let paths: Vec<&str> = out.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, ["r/a.txt", "r/link", "r/sub/b.txt"]);
-        assert_eq!(out[0].hash, hash_hex(b"a"));
-        let mut gone = Vec::new();
-        walk("gone", &root.join("nothing"), Path::new(""), &[], 100, &mut gone).expect("walks");
-        assert_eq!((gone[0].path.as_str(), gone[0].hash.as_str()), ("gone", "missing"));
+    fn walker(files: usize, bytes: u64) -> Walker {
+        Walker { out: Vec::new(), files, bytes_left: bytes, skip: Vec::new() }
+    }
+
+    /// Walk `root` and return the entries as (path, hash).
+    fn list(root: &Path, w: &mut Walker) -> std::result::Result<Vec<(String, String)>, String> {
+        let root = hangar_core::paths::real(root);
+        w.walk("r", &root, &root, &mut Vec::new())?;
+        Ok(w.out.iter().map(|f| (f.path.clone(), f.hash.clone())).collect())
+    }
+
+    fn paths(l: &[(String, String)]) -> Vec<&str> {
+        l.iter().map(|(p, _)| p.as_str()).collect()
     }
 
     #[test]
-    fn a_tree_past_the_limit_is_too_large_and_no_print_is_made_of_it() {
+    fn a_tree_is_listed_without_junk_or_caches_and_a_missing_root_is_named() {
         let t = tempfile::tempdir().expect("tempdir");
+        let root = t.path();
+        for d in ["sub", "__pycache__", "node_modules/.cache", "node_modules/pkg", "other/.cache"] {
+            std::fs::create_dir_all(root.join(d)).expect("mkdir");
+        }
+        for f in [
+            "a.txt",
+            "sub/b.txt",
+            ".DS_Store",
+            "__pycache__/x.pyc",
+            "sub/y.pyc",
+            "node_modules/.cache/c",
+            "node_modules/pkg/i.js",
+            "other/.cache/k",
+        ] {
+            std::fs::write(root.join(f), f).expect("write");
+        }
+        let l = list(root, &mut walker(100, 1 << 20)).expect("walks");
+        assert_eq!(paths(&l), ["r/a.txt", "r/node_modules/pkg/i.js", "r/other/.cache/k", "r/sub/b.txt"]);
+        assert_eq!(l[0].1, hash_hex(b"a.txt"));
+        let gone = list(&root.join("nothing"), &mut walker(100, 1 << 20)).expect("walks");
+        assert_eq!(gone, [("r".to_string(), "missing".to_string())]);
+    }
+
+    #[test]
+    fn a_file_root_is_hashed_not_called_missing() {
+        let t = tempfile::tempdir().expect("tempdir");
+        std::fs::write(t.path().join("run.sh"), "one").expect("write");
+        let l = list(&t.path().join("run.sh"), &mut walker(10, 1 << 20)).expect("walks");
+        assert_eq!(l, [("r".to_string(), hash_hex(b"one"))]);
+    }
+
+    #[test]
+    fn a_link_is_followed_to_what_it_leads_to_and_one_that_cannot_be_is_unsettled() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let (root, elsewhere) = (t.path().join("root"), t.path().join("elsewhere"));
+        std::fs::create_dir_all(root.join("sub")).expect("mkdir");
+        std::fs::create_dir_all(elsewhere.join("deep")).expect("mkdir");
+        std::fs::write(elsewhere.join("f.txt"), "one").expect("write");
+        std::fs::write(elsewhere.join("deep/g.txt"), "g").expect("write");
+        std::os::unix::fs::symlink(elsewhere.join("f.txt"), root.join("file-link")).expect("link");
+        std::os::unix::fs::symlink(&elsewhere, root.join("dir-link")).expect("link");
+        let first = list(&root, &mut walker(100, 1 << 20)).expect("walks");
+        assert_eq!(paths(&first), ["r/dir-link", "r/dir-link/deep/g.txt", "r/dir-link/f.txt", "r/file-link", "r/file-link"]);
+        // What a link leads to changes the entries, though the link itself did not.
+        std::fs::write(elsewhere.join("f.txt"), "two").expect("write");
+        std::fs::write(elsewhere.join("deep/g.txt"), "h").expect("write");
+        let second = list(&root, &mut walker(100, 1 << 20)).expect("walks");
+        assert_ne!(first, second);
+        // A root that is itself a link is walked as what it leads to.
+        std::os::unix::fs::symlink(&root, t.path().join("root-link")).expect("link");
+        let through = list(&t.path().join("root-link"), &mut walker(100, 1 << 20)).expect("walks");
+        assert_eq!(through, second);
+        // A loop and a dangling link are not fingerprinted.
+        std::os::unix::fs::symlink(&root, root.join("sub/up")).expect("link");
+        let why = list(&root, &mut walker(100, 1 << 20)).expect_err("loops");
+        assert!(why.contains("loops"), "{why}");
+        std::fs::remove_file(root.join("sub/up")).expect("rm");
+        std::os::unix::fs::symlink(t.path().join("nowhere"), root.join("dangling")).expect("link");
+        let why = list(&root, &mut walker(100, 1 << 20)).expect_err("dangles");
+        assert!(why.contains("cannot be resolved"), "{why}");
+    }
+
+    #[test]
+    fn a_repository_is_listed_by_its_refs_and_not_its_objects() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let git = t.path().join(".git");
+        for d in ["refs/heads", "hooks", "objects/ab"] {
+            std::fs::create_dir_all(git.join(d)).expect("mkdir");
+        }
+        for (f, c) in [
+            ("HEAD", "ref: refs/heads/main"),
+            ("config", "c"),
+            ("packed-refs", "p"),
+            ("refs/heads/main", "1"),
+            ("refs/heads/other", "2"),
+            ("hooks/pre-push", "h"),
+            ("objects/ab/cd", "o"),
+            ("index", "i"),
+        ] {
+            std::fs::write(git.join(f), c).expect("write");
+        }
+        std::fs::write(t.path().join("file.txt"), "x").expect("write");
+        let first = list(t.path(), &mut walker(100, 1 << 20)).expect("walks");
+        let seen = paths(&first);
+        for p in ["r/.git/HEAD", "r/.git/config", "r/.git/packed-refs", "r/.git/refs/heads/other", "r/.git/hooks/pre-push", "r/file.txt"] {
+            assert!(seen.contains(&p), "{p} in {seen:?}");
+        }
+        assert!(seen.iter().all(|p| !p.contains("objects") && !p.ends_with("index")), "{seen:?}");
+        // A branch that is not checked out moves.
+        std::fs::write(git.join("refs/heads/other"), "3").expect("write");
+        assert_ne!(first, list(t.path(), &mut walker(100, 1 << 20)).expect("walks"));
+        // A `.git` that is a file (a worktree) is listed as that file.
+        let wt = tempfile::tempdir().expect("tempdir");
+        std::fs::write(wt.path().join(".git"), "gitdir: /elsewhere").expect("write");
+        assert_eq!(paths(&list(wt.path(), &mut walker(10, 1 << 20)).expect("walks")), ["r/.git"]);
+    }
+
+    #[test]
+    fn a_large_file_is_hashed_whole_and_a_reach_past_its_budget_is_unsettled() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let mut big = vec![7u8; 5 * 1024 * 1024];
+        std::fs::write(t.path().join("big.bin"), &big).expect("write");
+        let first = list(t.path(), &mut walker(10, 1 << 30)).expect("walks");
+        *big.last_mut().expect("last") = 8;
+        std::fs::write(t.path().join("big.bin"), &big).expect("write");
+        assert_ne!(first, list(t.path(), &mut walker(10, 1 << 30)).expect("walks"), "a same-size edit is seen");
+        let why = list(t.path(), &mut walker(10, 1024)).expect_err("over the bytes");
+        assert!(why.contains("too large to fingerprint"), "{why}");
         for n in 0..3 {
             std::fs::write(t.path().join(format!("f{n}")), "x").expect("write");
         }
-        let mut out = Vec::new();
-        let why = walk("big", t.path(), Path::new(""), &[], 2, &mut out).expect_err("too many");
-        assert!(why.contains("more than 2 files"), "{why}");
-        let m =
-            Manifest { hangar: "x".into(), tool: None, files: vec![], reach: vec![], unsettled: Some(why), definitions: BTreeMap::new() };
+        let why = list(t.path(), &mut walker(2, 1 << 30)).expect_err("over the files");
+        assert!(why.contains("(more than 2 files)"), "{why}");
+    }
+
+    #[test]
+    fn an_unsettled_manifest_has_no_print() {
+        let m = Manifest {
+            hangar: "x".into(),
+            tool: None,
+            files: vec![],
+            reach: vec![],
+            unsettled: Some("too large".into()),
+            definitions: BTreeMap::new(),
+        };
         assert_eq!(m.print(&None), None);
         assert!(Manifest { unsettled: None, ..m }.print(&None).is_some());
     }
