@@ -39,7 +39,24 @@ export function whenLocked(fn) { lockedHandler = fn; }
  * `seen`: the fingerprint of the item the owner decided on, as it was drawn (#62). The server compares it
  * with the item's current one and decides nothing if it changed, or if none is sent.
  */
-export async function api(path, { method = "GET", body, seen } = {}) {
+export async function api(path, opts = {}) {
+  const write = (opts.method || "GET") !== "GET";
+  if (write) writes++;
+  try {
+    return await request(path, opts);
+  } finally {
+    if (write && --writes === 0) for (const f of idleCallbacks.splice(0)) f();
+  }
+}
+
+let writes = 0;
+const idleCallbacks = [];
+/** Whether a change (any request that is not a read) is still waiting for its answer. */
+export const writesOutstanding = () => writes > 0;
+/** Run `fn` once no change is outstanding (now, if none is). */
+export function afterWrites(fn) { if (writes === 0) fn(); else idleCallbacks.push(fn); }
+
+async function request(path, { method = "GET", body, seen }) {
   const headers = {};
   if (seen) headers["X-Hangar-Seen"] = seen;
   const t = token();

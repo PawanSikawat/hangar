@@ -97,16 +97,17 @@ async function checked(draftId) {
  * says so, and the owner reads it again and presses `a` once more (#62).
  */
 async function approveOpen() {
+  const sending = () => b.eval("!!document.querySelector('[data-sendnow]')");
   await b.key("a");
-  for (let i = 0; i < 20; i++) {
-    if (await b.eval("!!document.querySelector('[data-sendnow]')")) return;
-    if (await b.eval("document.body.textContent.includes('While you were looking')")) {
-      await shoot("inbox-changed-since-you-looked");
-      await b.key("a");
-      return;
-    }
+  for (let i = 0; i < 40; i++) {
+    if (await sending()) return;
     await sleep(100);
   }
+  // The pane was drawn again for a change and says so; the decision keys are quiet for a moment after that, so
+  // the owner reads it and presses once more (#62).
+  if (await b.eval("document.body.textContent.includes('While you were looking')")) await shoot("inbox-changed-since-you-looked");
+  await sleep(3000);
+  await b.key("a");
 }
 
 /** Fail the step unless `check()` turns true within a few seconds. */
@@ -411,6 +412,33 @@ await step("inbox-decision-names-what-was-seen", async () => {
   if (none.status !== 422) throw new Error(`no seen is refused: ${none.status}`);
   if ((await api("GET", "/drafts?status=pending&limit=1000")).find((x) => x.id === d.id)?.status !== "pending") throw new Error("a refused decision decided something");
 });
+await step("inbox-redraw-for-a-change-never-lets-a-keystroke-decide", async () => {
+  // An item changed under a pane being edited is drawn again (#62). Typing goes on in the same field, and a key
+  // meant for a text field never decides the item, even when the redraw has taken focus off the field.
+  const d = (await api("GET", "/drafts?status=pending&limit=1000")).find((x) => x.automation_id === "pr-review");
+  const pending = async () => (await api("GET", "/drafts?status=pending&limit=1000")).some((x) => x.id === d.id);
+  await go(`#/inbox/${d.id}`);
+  await b.until("document.querySelector('textarea[name=\"body\"]')", 8000);
+  await b.eval(`(() => { const t = document.querySelector('textarea[name="body"]'); t.focus(); t.setSelectionRange(0, 0); return true; })()`);
+  await b.key("Z");
+  // The server refuses a decision on this draft as changed since it was drawn: the page draws it again.
+  const refuse = () => b.eval(`import('/api.js').then((m) => m.api('/drafts/${d.id}/reject', { method: 'POST', body: {}, seen: '${"0".repeat(64)}' })).catch(() => true).then(() => true)`);
+  await refuse();
+  await expect(() => b.eval("document.body.textContent.includes('While you were looking')"), "the notice says it changed and nothing was decided");
+  await expect(() => b.eval("document.activeElement?.name === 'body' && document.activeElement.value.startsWith('Z')"), "the same field keeps focus and the typed text");
+  await b.key("Q");
+  await expect(() => b.eval("document.activeElement?.name === 'body' && document.activeElement.value.startsWith('ZQ')"), "typing goes on where it was");
+  if (!(await pending())) throw new Error("a keystroke typed into the body decided the draft");
+  // Focus off the field when the redraw lands: the decision keys stay quiet.
+  await b.eval("(() => { document.activeElement.blur(); return true; })()");
+  await sleep(3200); // the quiet moment from the first redraw is over
+  await refuse();
+  await sleep(300);
+  await b.key("a");
+  await sleep(700);
+  if (!(await pending())) throw new Error("a key pressed right after a redraw for a change decided the draft");
+  await shoot("inbox-redraw-for-a-change");
+}, { expected: /status of 409 .*\/reject$/ });
 await step("cases-flagged", async () => {
   const run = await api("GET", `/runs/${await runId(/Rename the default queue/)}`);
   await go(`#/cases/${run.case_id}`);

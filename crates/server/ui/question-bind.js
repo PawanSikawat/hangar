@@ -3,6 +3,7 @@
 // is no second path to answer by. Which key does what, and the timing, are in `question-keys.js`.
 
 import { record } from "./friction.js";
+import { keyGuard } from "./key-guard.js";
 import { guarded, keyAction, press, session } from "./question-keys.js";
 
 const clock = () => performance.now();
@@ -54,6 +55,8 @@ const interactive = (el) => !!el && el !== document.body && (/^(A|BUTTON|SUMMARY
 
 function onKey(e) {
   if (!primary || !primary.block.isConnected) return;
+  // Just after an item was drawn again for a change, no key decides (key-guard.js, #62).
+  if (keyGuard.quiet()) return;
   const a = document.activeElement;
   const mine = a && primary.block.contains(a) && a.dataset?.q;
   const target = !interactive(a) ? "none" : mine ? (a.dataset.q === primary.recommended ? "recommended" : "choice") : "other";

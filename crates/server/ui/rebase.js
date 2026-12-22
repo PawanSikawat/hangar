@@ -20,10 +20,41 @@ export function mergeEdits(before, fresh) {
   return { values, changed };
 }
 
-const WORDS = { body: "the text", subject: "the subject", target: "the target", rule: "the rule" };
+/**
+ * Put the owner's edits back with `set(name, value)`, which says whether the field was there. Returns what was
+ * actually restored and what was not (the field is gone: the item is no longer waiting for a decision).
+ */
+export function putBack(values, set) {
+  const restored = [];
+  const lost = {};
+  for (const [name, value] of Object.entries(values)) {
+    if (set(name, value)) restored.push(name);
+    else lost[name] = value;
+  }
+  return { restored, lost };
+}
 
-/** The notice: nothing was decided, what changed if it can be said, and that the owner's edits are kept. */
-export function changedNotice(changed, kept) {
+/** The caret to restore in a field that was drawn again: where it was, within the new length. */
+export function caret(at, length) {
+  if (!at) return null;
+  const clamp = (n) => Math.max(0, Math.min(length, n ?? length));
+  return [clamp(at.start), clamp(at.end)];
+}
+
+const WORDS = { body: "the text", subject: "the subject", target: "the target", rule: "the rule" };
+const SHOWN = 280;
+
+/**
+ * The notice. Nothing was decided. What changed is named if it can be; the owner's edits are said to be kept only
+ * when they were put back, and when they could not be (the item is no longer there to edit) their text is in the
+ * notice, so it is not lost.
+ */
+export function changedNotice(changed, restored, lost = {}) {
   const what = changed.length ? `${changed.map((n) => WORDS[n] || n).join(" and ")} changed` : "it changed";
-  return `While you were looking, ${what}. Nothing was decided${kept ? "; your edits are kept" : ""}: read it again, then decide.`;
+  const text = Object.values(lost).join("\n");
+  if (text) {
+    const cut = text.length > SHOWN ? `${text.slice(0, SHOWN)}…` : text;
+    return `While you were looking, ${what}, and it is no longer waiting for a decision. Nothing was decided and your edit was not used. Your text: “${cut}”`;
+  }
+  return `While you were looking, ${what}. Nothing was decided${restored ? "; your edits are kept" : ""}: read it again, then decide.`;
 }

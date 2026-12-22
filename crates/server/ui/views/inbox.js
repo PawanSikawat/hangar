@@ -6,8 +6,9 @@
 // alert channel, low disk; each with the one button that deals with it, and
 // gone once its cause is.
 
-import { api, post, whenChanged } from "../api.js";
-import { mergeEdits, changedNotice } from "../rebase.js";
+import { api, post, whenChanged, writesOutstanding, afterWrites } from "../api.js";
+import { mergeEdits, putBack, caret, changedNotice } from "../rebase.js";
+import { keyGuard } from "../key-guard.js";
 import { html, v, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, skelDetail, pill, lnk, label, meta, runRing, alert, ticks, checkRing, tbl } from "../components.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, heldWhileEditing, hasEdits } from "../page.js";
 import { onChange } from "../live.js";
@@ -1039,8 +1040,8 @@ export async function renderInbox(host, params) {
       return undefined;
     }
     // What is on screen, never the live list: a refresh may have changed the item since it was drawn, and a
-    // decision must name what the owner was shown (#62).
-    if (shown?.id !== p.id) return undefined;
+    // decision must name what the owner was shown (#62). Just after a redraw for a change, no key decides.
+    if (keyGuard.quiet() || shown?.id !== p.id) return undefined;
     return shown.group ? current() : shown;
   };
   const isGroup = (x) => x && Array.isArray(x.drafts) && /^group:/.test(x.id || "");
@@ -1077,20 +1078,28 @@ export async function renderInbox(host, params) {
   });
   /** The text fields of the pane as it holds them: what each was drawn with and what it holds now. */
   const fieldsOf = () => [...detail.querySelectorAll('textarea[name], input[name]:not([type="checkbox"]):not([type="radio"]):not([type="hidden"])')];
+  /** Put `value` in the field `name`; whether the field is there. */
   const setField = (name, value) => {
     const f = detail.querySelector(`[name="${CSS.escape(name)}"]`);
-    if (f && f.value !== value) { f.value = value; f.dispatchEvent(new Event("input", { bubbles: true })); }
+    if (!f) return false;
+    if (f.value !== value) { f.value = value; f.dispatchEvent(new Event("input", { bubbles: true })); }
+    return true;
   };
 
   /**
    * The one way an item that changed under the pane is drawn again (#62), whether a live update found it behind
    * or the server refused a decision on it: the item is read as it is now and drawn through `showDetail` (so the
    * pane is exactly what a fresh open shows), what the owner typed is put back (only what they typed: a field
-   * they never touched takes the new value), they are told what changed, and focus goes to the pane itself,
-   * where no key presses a button. Nothing was decided.
+   * they never touched takes the new value) with the caret where it was, and they are told what changed and what
+   * was kept or not. Nothing was decided. Focus stays in the field they were typing in; only when that field is
+   * gone does it go to the pane. Either way the decision keys are quiet for a moment (`key-guard.js`), so a
+   * keystroke meant for a text field cannot decide the item.
    */
   let redrawing = null;
   const redrawChanged = () => (redrawing ??= (async () => {
+    const active = document.activeElement;
+    const at = active && detail.contains(active) && active.name ? { name: active.name, start: active.selectionStart, end: active.selectionEnd } : null;
+    keyGuard.arm();
     const before = fieldsOf().map((f) => ({ name: f.name, drawn: f.defaultValue, value: f.value }));
     await refresh();
     await showDetail();
@@ -1098,23 +1107,40 @@ export async function renderInbox(host, params) {
     const { values, changed } = mergeEdits(before, fresh);
     // A rule being edited is drawn in its editing state before its text goes back.
     if ("rule" in values && !detail.querySelector('input[name="rule"]')) { detail.querySelector("[data-pedit]")?.click(); decorateSnooze(); }
-    for (const [name, value] of Object.entries(values)) setField(name, value);
-    toast(changedNotice(changed, Object.keys(values).length > 0), "info");
-    detail.tabIndex = -1;
-    detail.focus({ preventScroll: true });
+    const { restored, lost } = putBack(values, setField);
+    toast(changedNotice(changed, restored.length > 0, lost), "info");
+    const f = at && detail.querySelector(`[name="${CSS.escape(at.name)}"]`);
+    if (f) {
+      f.focus({ preventScroll: true });
+      const c = caret(at, f.value.length);
+      try { f.setSelectionRange(c[0], c[1]); } catch { /* not a text field */ }
+    } else {
+      detail.tabIndex = -1;
+      detail.focus({ preventScroll: true });
+    }
+    keyGuard.arm();
   })().finally(() => { redrawing = null; }));
   /** A pane being edited is not redrawn from the stored text (#40 WEB-F03), so what it shows can fall behind the item. */
   const behindWhileEditing = () => {
     if (!shown || shown.group || !hasEdits(detail)) return false;
     const live = isProposal(shown) ? proposals.find((x) => x.id === shown.id) : drafts.find((x) => x.id === shown.id);
-    return !!live && live.seen !== shown.seen;
+    // An item that is no longer pending was decided (maybe by this very press): drawn normally, not as a change.
+    return !!live && live.status === "pending" && live.seen !== shown.seen;
   };
   // Every decision call goes through `api`, which says so when the server refused one as changed since it was drawn.
   const stopChanged = whenChanged(() => redrawChanged());
-  const stop = onChange(["draft", "proposal", "eval", "suggestion", "health", "registry", "alert", "automation", "snooze"], async () => {
+  const live = async () => {
     await refresh();
     if (behindWhileEditing()) { await redrawChanged(); return; }
     await refreshDetail(showDetail);
+  };
+  // While any decision is outstanding the page's own update (the server's event for that very decision can arrive before
+  // its answer) waits: it runs once the answer is in, so a press that succeeds is never reported as a change.
+  let deferred = false;
+  const stop = onChange(["draft", "proposal", "eval", "suggestion", "health", "registry", "alert", "automation", "snooze"], async () => {
+    if (!writesOutstanding()) return live();
+    if (!deferred) { deferred = true; afterWrites(() => setTimeout(() => { deferred = false; live(); }, 0)); }
+    return undefined;
   });
   return {
     async update(next) {
