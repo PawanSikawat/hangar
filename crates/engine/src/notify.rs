@@ -172,7 +172,10 @@ impl Notifier for RecordingNotifier {
 
 #[cfg(test)]
 mod tests {
-    use super::{DesktopCall, DesktopStatus, MacNotifier, Notifier, RecordingNotifier, applescript_string, notification_script, plain_text, run_script};
+    use super::{
+        DesktopCall, DesktopStatus, MacNotifier, Notifier, RecordingNotifier, applescript_string, notification_script, plain_text,
+        run_script,
+    };
 
     #[test]
     fn applescript_strings_cannot_break_out() {

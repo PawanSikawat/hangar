@@ -222,7 +222,8 @@ mod tests {
                 let stream = stream.into_std().expect("ok");
                 stream.set_nonblocking(true).expect("ok");
                 // A fresh service per client, sharing the record.
-                let service = Service { received: service.received.clone(), capabilities: service.capabilities.clone(), hang: service.hang };
+                let service =
+                    Service { received: service.received.clone(), capabilities: service.capabilities.clone(), hang: service.hang };
                 let conn = zbus::connection::Builder::unix_stream(stream)
                     .server(zbus::Guid::generate())
                     .p2p()
@@ -244,7 +245,16 @@ mod tests {
         let n = LinuxNotifier::with(Some(address), Duration::from_secs(10));
         n.send("Failed: Sam's run", "It broke\nbadly\u{7}").await.expect("sent");
         let got = received.lock().expect("ok").clone();
-        let want = ("Hangar".to_string(), 0, "dialog-information".to_string(), "Failed: Sam's run".to_string(), "It broke badly".to_string(), vec![], 0, -1);
+        let want = (
+            "Hangar".to_string(),
+            0,
+            "dialog-information".to_string(),
+            "Failed: Sam's run".to_string(),
+            "It broke badly".to_string(),
+            vec![],
+            0,
+            -1,
+        );
         assert_eq!(got, vec![want]);
         task.abort();
     }
@@ -360,13 +370,17 @@ mod tests {
 
     #[test]
     fn the_bus_is_found_as_the_specification_says() {
-        let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
+        let env =
+            |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
         let yes = |_: &str| true;
         let no = |_: &str| false;
         assert_eq!(session_address(env(&[("DBUS_SESSION_BUS_ADDRESS", "unix:path=/x/bus")]), no).as_deref(), Some("unix:path=/x/bus"));
         assert_eq!(session_address(env(&[("XDG_RUNTIME_DIR", "/run/user/1000")]), yes).as_deref(), Some("unix:path=/run/user/1000/bus"));
         // An empty address falls through; no runtime folder, a relative one or no socket there means no bus.
-        assert_eq!(session_address(env(&[("DBUS_SESSION_BUS_ADDRESS", " "), ("XDG_RUNTIME_DIR", "/r")]), yes).as_deref(), Some("unix:path=/r/bus"));
+        assert_eq!(
+            session_address(env(&[("DBUS_SESSION_BUS_ADDRESS", " "), ("XDG_RUNTIME_DIR", "/r")]), yes).as_deref(),
+            Some("unix:path=/r/bus")
+        );
         assert_eq!(session_address(env(&[]), yes), None);
         assert_eq!(session_address(env(&[("XDG_RUNTIME_DIR", "run")]), yes), None);
         assert_eq!(session_address(env(&[("XDG_RUNTIME_DIR", "/run/user/1000")]), no), None);
