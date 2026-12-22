@@ -865,6 +865,9 @@ impl RunEngine {
 
         let mut env = BTreeMap::new();
         env.insert("HANGAR_AUTOMATION".into(), run.automation_id.clone());
+        // Python never writes bytecode (`__pycache__`) beside the files a run reads in place: bytecode is
+        // something Python runs, so it is part of the run's reach (#65), and a run must not change it.
+        env.insert("PYTHONDONTWRITEBYTECODE".into(), "1".into());
         // Names the run on every process it starts: what is still running for it when it ends is
         // found by this and stopped before its workspace is settled (#40 Z3-F01).
         env.insert(hangar_confine::survivors::RUN_ENV.into(), run.id.clone());

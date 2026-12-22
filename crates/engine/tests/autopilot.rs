@@ -1366,7 +1366,6 @@ async fn what_a_run_may_read_in_place_is_in_its_manifest_and_what_it_may_not_cha
     let unchanged: Vec<Change> = vec![
         ("the automation's evals", Box::new(|| write(home, "automations/digest/evals/e1.yaml", "name: e1\n"))),
         ("editor junk in its folder", Box::new(|| write(home, "automations/digest/.DS_Store", "x"))),
-        ("interpreter bytecode the program wrote", Box::new(|| write(home, "automations/digest/__pycache__/run.pyc", "x"))),
         ("a swap file beside the program", Box::new(|| write(home, "automations/digest/run.sh.swp", "x"))),
         ("junk in a pack", Box::new(|| std::fs::write(pack.join(".DS_Store"), "x").expect("write"))),
         (
@@ -1395,12 +1394,16 @@ async fn what_a_run_may_read_in_place_is_in_its_manifest_and_what_it_may_not_cha
 async fn a_program_and_a_config_a_command_executor_names_outside_its_folder_are_in_its_manifest() {
     let shared = tempfile::tempdir().expect("tempdir");
     let (prog, cfg) = (shared.path().join("ext.sh"), shared.path().join("conf.yaml"));
+    let tests = shared.path().join("tests");
+    std::fs::create_dir_all(&tests).expect("mkdir");
+    std::fs::write(tests.join("t.txt"), "one").expect("write");
     std::fs::write(&prog, "echo one\n").expect("write");
     std::fs::write(&cfg, "a: 1\n").expect("write");
     let file = format!(
-        "name: PR digest\npermissions: {{ default: approve }}\nexecutor: {{ type: command, command: [sh, \"{}\", \"--config={}\"] }}\n",
+        "name: PR digest\npermissions: {{ default: approve }}\nexecutor: {{ type: command, command: [sh, \"{}\", \"--config={}\", \"-d={}\"] }}\n",
         prog.display(),
-        cfg.display()
+        cfg.display(),
+        tests.display()
     );
     let h = harness_raw(&file);
     let base = h.e.autopilot_print("digest").await.expect("print");
@@ -1408,18 +1411,33 @@ async fn a_program_and_a_config_a_command_executor_names_outside_its_folder_are_
     let moved = print_after(&h, || {}).await;
     assert_ne!(base, moved, "the program outside its folder changed");
     std::fs::write(&cfg, "a: 2\n").expect("write");
-    assert_ne!(moved, print_after(&h, || {}).await, "an --option=file outside its folder changed");
+    let cfg_moved = print_after(&h, || {}).await;
+    assert_ne!(moved, cfg_moved, "an --option=file outside its folder changed");
+    std::fs::write(tests.join("t.txt"), "two").expect("write");
+    assert_ne!(cfg_moved, print_after(&h, || {}).await, "a folder named by -o=dir outside its folder changed");
 }
 
 #[tokio::test]
-async fn caches_a_program_writes_into_its_folder_do_not_change_the_print() {
+async fn bytecode_python_runs_is_part_of_the_reach_and_a_run_is_told_never_to_write_it() {
     let file = "name: PR digest\npermissions: { default: approve }\nexecutor: { type: command, command: [python3, run.py] }\n";
     let h = harness_raw(file);
     write(h.home.path(), "automations/digest/run.py", "print(1)\n");
     let base = h.e.autopilot_print("digest").await.expect("print");
-    write(h.home.path(), "automations/digest/__pycache__/run.cpython-312.pyc", "bytecode");
-    write(h.home.path(), "automations/digest/.pytest_cache/v/cache", "x");
-    assert_eq!(base, print_after(&h, || {}).await, "bytecode and tool caches are generated, never inputs");
+    // Bytecode that is there (a sourceless .pyc imports and runs) is something the run is given.
+    write(h.home.path(), "automations/digest/__pycache__/run.cpython-312.pyc", "planted");
+    assert_ne!(base, print_after(&h, || {}).await, "a planted .pyc changes the print");
+    // So no run writes any: every run Hangar starts is told so, whatever executes it.
+    let h = harness();
+    h.exec.push_json(json!({ "summary": "s" }));
+    let run = h.e.start_run("digest", StartRun::manual(Map::new())).await.expect("starts");
+    for _ in 0..1000 {
+        if h.e.store().get_run(&run.id).await.expect("run").status.is_terminal() && !h.e.is_active(&run.id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let sent = h.exec.requests();
+    assert_eq!(sent[0].env.get("PYTHONDONTWRITEBYTECODE").map(String::as_str), Some("1"));
 }
 
 #[tokio::test]

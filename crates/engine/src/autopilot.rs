@@ -303,7 +303,12 @@ impl<S: crate::Scope> Engine<S> {
     }
 
     /// The streak of clean decisions and the offer it earns, for one action of one automation.
-    async fn autopilot_offer(&self, automation_id: &str, action: &str) -> Result<std::result::Result<core::Offer, String>> {
+    async fn autopilot_offer(
+        &self,
+        automation_id: &str,
+        action: &str,
+        now: Option<PrintNow>,
+    ) -> Result<std::result::Result<core::Offer, String>> {
         let reg = self.registry();
         if !reg.actions.contains_key(action) || !reg.automations.contains_key(automation_id) {
             return Ok(Err("it is not defined".into()));
@@ -314,7 +319,11 @@ impl<S: crate::Scope> Engine<S> {
         if self.inner.store.trigger_state(automation_id).await?.tripped_by.is_some() {
             return Ok(Err("it is held after a possible prompt injection".into()));
         }
-        let print = match self.autopilot_print_now(automation_id).await? {
+        let now = match now {
+            Some(n) => n,
+            None => self.autopilot_print_now(automation_id).await?,
+        };
+        let print = match now {
             PrintNow::Print(p) => p,
             PrintNow::Unsettled(why) => return Ok(Err(why)),
         };
@@ -327,7 +336,13 @@ impl<S: crate::Scope> Engine<S> {
     /// decisions earn it (once: never while one is open, never again for one
     /// the owner kept as is or undid).
     pub async fn suggest_autopilot(&self, automation_id: &str, action: &str) -> Result<Option<Suggestion>> {
-        let Ok(offer) = self.autopilot_offer(automation_id, action).await? else { return Ok(None) };
+        self.suggest_autopilot_at(automation_id, action, None).await
+    }
+
+    /// [`Self::suggest_autopilot`] with the automation's print already taken (a pass over every action
+    /// of one automation takes it once, not once per action).
+    async fn suggest_autopilot_at(&self, automation_id: &str, action: &str, now: Option<PrintNow>) -> Result<Option<Suggestion>> {
+        let Ok(offer) = self.autopilot_offer(automation_id, action, now).await? else { return Ok(None) };
         let facet = format!("{}{action}", core::FACET);
         let to = offer.spec.to_json();
         let past = self.inner.store.suggestions(Some(automation_id), &[]).await?;
@@ -403,8 +418,12 @@ impl Engine {
             })
             .collect();
         let mut made = 0;
+        let mut prints: HashMap<String, Option<PrintNow>> = HashMap::new();
         for (id, action) in pairs {
-            match self.suggest_autopilot(&id, &action).await {
+            if !prints.contains_key(&id) {
+                prints.insert(id.clone(), self.autopilot_print_now(&id).await.ok());
+            }
+            match self.suggest_autopilot_at(&id, &action, prints[&id].clone()).await {
                 Ok(s) => made += usize::from(s.is_some()),
                 Err(e) => tracing::warn!("could not judge {id}'s autopilot for {action}: {e}"),
             }
