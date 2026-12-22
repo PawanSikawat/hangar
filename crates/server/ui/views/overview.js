@@ -89,7 +89,7 @@ export async function renderOverview(host) {
   const draw = async () => {
     const [o, today, runs, meta, ledger, automations] = await Promise.all([
       api("/overview"),
-      api(since ? `/today?since=${encodeURIComponent(since)}&known=${known ? 1 : 0}` : "/today"),
+      api(since ? `/today?since=${encodeURIComponent(since)}&known=${known ? "true" : "false"}` : "/today"),
       api("/runs?limit=8"),
       api("/meta"),
       api("/costs?months=3"),
