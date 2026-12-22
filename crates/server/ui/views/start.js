@@ -24,7 +24,7 @@ function toolRow(t, proposed) {
     missing: "not installed",
   }[t.state] || t.reason || t.state;
   const right = t.id === proposed ? pill(t.default ? "stays the default" : "will be the default", "ok")
-    : t.t.state === "blocked" ? pill("passed over", "bad")
+    : t.state === "blocked" ? pill("passed over", "bad")
     : t.state === "signed_out" ? pill("not signed in", "warn") : "";
   return found(TONE[t.state] ?? "", t.name, why, right, t.id !== proposed);
 }
