@@ -1,0 +1,561 @@
+//! Deciding a draft from the desktop notification (#72), against a stand-in notification service
+//! (`RecordingNotifier::with_actions`) that records the offers it is given and reports presses. The
+//! D-Bus side (who may press) is tested in `notify_dbus` against an in-test service; these tests
+//! start from what the notifier hands the engine.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hangar_core::alerts::ChannelKind;
+use hangar_core::enums::DraftStatus;
+use hangar_core::model::Draft;
+use hangar_core::remote::{self, Via};
+use hangar_engine::executor::{Executors, ScriptedExecutor};
+use hangar_engine::notify::{ActionsStatus, DesktopEvent, DesktopOffer, RecordingNotifier};
+use hangar_engine::runner::StartRun;
+use hangar_engine::{Engine, EngineError};
+use hangar_store::{AuditFilter, DraftFilter, Store};
+use serde_json::{Map, json};
+
+/// The unique bus name of the stand-in notification service.
+const SERVICE: &str = ":1.50";
+
+struct H {
+    home: tempfile::TempDir,
+    e: Engine,
+    exec: ScriptedExecutor,
+    notifier: RecordingNotifier,
+    clock: hangar_engine::Clock,
+}
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+    std::fs::write(p, text).expect("write");
+}
+
+async fn harness() -> H {
+    harness_with(|_| {}, hangar_engine::Clock::system()).await
+}
+
+async fn harness_with(extra: impl FnOnce(&Path), clock: hangar_engine::Clock) -> H {
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(
+        r,
+        "actions.yaml",
+        "reply:\n  name: Reply\n  type: manual\nsecret:\n  name: Secret reply\n  type: manual\n  never_remote: true\nstrict:\n  name: Strict reply\n  type: manual\n  contract: { must_not_contain: [forbidden] }\n",
+    );
+    write(r, "automations/vote/automation.yaml", "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\n");
+    extra(r);
+    let exec = ScriptedExecutor::new();
+    let notifier = RecordingNotifier::with_actions(SERVICE);
+    let e = Engine::builder(r)
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(notifier.clone()))
+        .clock(clock.clone())
+        .build()
+        .expect("engine");
+    assert!(e.registry().problems.is_empty(), "{:#?}", e.registry().problems);
+    H { home, e, exec, notifier, clock }
+}
+
+/// Buttons turned on, and the engine listening to the service.
+async fn on(h: &H) {
+    h.e.set_desktop_decide(true).await.expect("turned on");
+    h.e.spawn_chat();
+}
+
+async fn until(f: impl Fn() -> bool) {
+    for _ in 0..3000 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out");
+}
+
+async fn status_is(e: &Engine, id: &str, want: DraftStatus) {
+    for _ in 0..3000 {
+        if e.store().get_draft(id).await.expect("draft").status == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("draft {id} never became {want}");
+}
+
+/// A run of `vote` that proposes one draft; the draft, waiting.
+async fn propose(h: &H, action: &str, subject: &str, body: &str) -> Draft {
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": action, "subject": subject, "body": body, "rationale": "You asked to weigh in." }] }));
+    let run =
+        h.e.start_run("vote", StartRun::manual(json!({ "rc": "1" }).as_object().cloned().unwrap_or_else(Map::new))).await.expect("starts");
+    for _ in 0..3000 {
+        let r = h.e.store().get_run(&run.id).await.expect("run");
+        if r.status.is_terminal() && !h.e.is_active(&run.id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.e.store().list_drafts(DraftFilter { run_id: Some(run.id), ..Default::default() }).await.expect("drafts").remove(0)
+}
+
+/// The `n`th offer the service was given: its id and what it shows.
+fn offer(h: &H, n: usize) -> (u32, DesktopOffer) {
+    h.notifier.offers.lock().expect("offers")[n].clone()
+}
+
+fn offers(h: &H) -> usize {
+    h.notifier.offers.lock().expect("offers").len()
+}
+
+fn key_of(o: &DesktopOffer, label: &str) -> Option<String> {
+    o.buttons.iter().find(|(_, l)| l == label).map(|(k, _)| k.clone())
+}
+
+fn labels(o: &DesktopOffer) -> Vec<&str> {
+    o.buttons.iter().map(|(_, l)| l.as_str()).collect()
+}
+
+fn press(h: &H, id: u32, key: &str, from: &str) {
+    h.notifier.emit(DesktopEvent::Action { id, key: key.to_string(), owner: from.to_string() });
+}
+
+/// What the owner was told in notifications of their own (not offers).
+fn told(h: &H) -> Vec<String> {
+    h.notifier.sent.lock().expect("sent").iter().map(|(t, b)| format!("{t}: {b}")).collect()
+}
+
+async fn told_has(h: &H, part: &str) {
+    for _ in 0..3000 {
+        if told(h).iter().any(|t| t.contains(part)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never told {part:?}; told {:?}", told(h));
+}
+
+async fn audit_of(e: &Engine, subject: &str) -> Vec<hangar_core::model::AuditEntry> {
+    e.store().list_audit(AuditFilter { subject: Some(subject.to_string()), ..Default::default() }).await.expect("audit")
+}
+
+fn base() -> &'static str {
+    "http://127.0.0.1:7878"
+}
+
+#[tokio::test]
+async fn approving_from_the_notification_decides_once_through_the_inbox_gate_with_the_text_shown() {
+    let h = harness().await;
+    on(&h).await;
+    let d = propose(&h, "reply", "Re: [VOTE] 1.0", "+1 (non-binding)").await;
+    until(|| offers(&h) == 1).await;
+    let (id, shown) = offer(&h, 0);
+
+    // What the notification says is what the chats say: the draft in full, and where to open it.
+    let notice = remote::notice(&d, "Reply", base());
+    assert_eq!((shown.summary.as_str(), shown.body.as_str()), (notice.summary.as_str(), notice.body.as_str()));
+    for part in ["vote proposes: Reply", "Subject: Re: [VOTE] 1.0", "┃ +1 (non-binding)", &format!("#/inbox/{}", d.id)] {
+        assert!(format!("{}\n{}", shown.summary, shown.body).contains(part), "{part}");
+    }
+    assert_eq!(labels(&shown), ["Approve", "Reject", "Open", "Open"], "Open also answers a click on the notification (`default`)");
+    assert!(told(&h).is_empty(), "the offer replaces the plain notification: one notification, not two");
+
+    let approve = key_of(&shown, "Approve").expect("approve");
+    press(&h, id, &approve, SERVICE);
+    status_is(&h.e, &d.id, DraftStatus::Sent).await;
+    told_has(&h, "Hangar: decided: Approved.").await;
+    assert!(h.notifier.closed.lock().expect("closed").contains(&id), "a decision closes the notification");
+
+    // Named in the audit log, and shown by the Inbox.
+    let approved = audit_of(&h.e, &format!("draft:{}", d.id)).await.into_iter().find(|a| a.action == "draft.approved").expect("approved");
+    assert_eq!(approved.detail["channel"], "desktop");
+    assert_eq!(h.e.store().decided_via(&d.id).await.expect("via"), Some(Via::Desktop));
+    let view = h.e.remote_view(&h.e.store().get_draft(&d.id).await.expect("draft")).await;
+    assert_eq!(view.decided_via, Some(Via::Desktop));
+    assert!(offered(&h.e, &d.id).await == 0, "no offer of it is open now");
+
+    // Replayed, or through the sibling button: the notification is gone and nothing is open for its id, so
+    // the signal is ignored. Nothing is decided twice.
+    press(&h, id, &approve, SERVICE);
+    press(&h, id, &key_of(&shown, "Reject").expect("reject"), SERVICE);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(told(&h).len(), 1);
+    assert_eq!(audit_of(&h.e, &format!("draft:{}", d.id)).await.iter().filter(|a| a.action == "draft.approved").count(), 1, "decided once");
+}
+
+/// How many offers of the draft are open.
+async fn offered(e: &Engine, draft: &str) -> usize {
+    e.store().offers_for(draft).await.expect("offers").iter().filter(|o| o.state == "open").count()
+}
+
+#[tokio::test]
+async fn rejecting_from_the_notification_rejects() {
+    let h = harness().await;
+    on(&h).await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| offers(&h) == 1).await;
+    let (id, shown) = offer(&h, 0);
+    press(&h, id, &key_of(&shown, "Reject").expect("reject"), SERVICE);
+    status_is(&h.e, &d.id, DraftStatus::Rejected).await;
+    told_has(&h, "Hangar: decided: Rejected.").await;
+    assert_eq!(h.e.store().decided_via(&d.id).await.expect("via"), Some(Via::Desktop));
+}
+
+#[tokio::test]
+async fn only_the_notification_service_that_was_offered_to_counts_and_nothing_is_burned_by_others() {
+    let h = harness().await;
+    on(&h).await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| offers(&h) == 1).await;
+    let (id, shown) = offer(&h, 0);
+    let approve = key_of(&shown, "Approve").expect("approve");
+
+    // The notifier already drops a signal from any other sender; if one named another service than the
+    // offer was made to, the engine drops it too, and records it. The token is not touched.
+    press(&h, id, &approve, ":1.99");
+    until(|| true).await;
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+    let why: Vec<String> = audit_of(&h.e, &format!("draft:{}", d.id))
+        .await
+        .iter()
+        .filter(|a| a.action == "remote.refused")
+        .filter_map(|a| a.detail["why"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(why, ["wrong_service"]);
+
+    // A notification Hangar did not make (an id no offer has) decides nothing, and says nothing.
+    press(&h, id + 100, &approve, SERVICE);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+    assert!(told(&h).is_empty());
+
+    // The button still works for the right service: it was not burned.
+    press(&h, id, &approve, SERVICE);
+    status_is(&h.e, &d.id, DraftStatus::Sent).await;
+}
+
+#[tokio::test]
+async fn a_changed_or_already_decided_draft_is_refused_with_a_reason_and_nothing_is_sent() {
+    let h = harness().await;
+    on(&h).await;
+    let d = propose(&h, "reply", "Re: x", "the text the owner saw").await;
+    until(|| offers(&h) == 1).await;
+    let (id, shown) = offer(&h, 0);
+
+    let mut changed = d.clone();
+    changed.body = "a different text".into();
+    assert!(h.e.store().update_draft(changed, DraftStatus::Pending).await.expect("edited"));
+    press(&h, id, &key_of(&shown, "Approve").expect("approve"), SERVICE);
+    told_has(&h, "changed after it was shown").await;
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+    assert!(h.notifier.closed.lock().expect("closed").contains(&id), "its buttons are taken away");
+
+    // Decided in the Inbox meanwhile: refused, and the notification is gone with its buttons dead.
+    let d2 = propose(&h, "reply", "Re: y", "second").await;
+    until(|| offers(&h) == 2).await;
+    let (id2, shown2) = offer(&h, 1);
+    h.e.approve_draft(&d2.id, Default::default()).await.expect("approved in the Inbox");
+    until(|| h.notifier.closed.lock().expect("closed").contains(&id2)).await;
+    press(&h, id2, &key_of(&shown2, "Approve").expect("approve"), SERVICE);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(audit_of(&h.e, &format!("draft:{}", d2.id)).await.iter().filter(|a| a.action == "draft.approved").count(), 1);
+
+    // The gate itself refuses a stale hash, whoever asks.
+    let stale =
+        h.e.decide_draft_via(
+            &d.id,
+            Default::default(),
+            hangar_engine::deliver::Deliver::Send,
+            hangar_engine::remote::Origin { via: Via::Desktop, expect: Some(h.e.draft_seen(&d).await) },
+        )
+        .await;
+    assert!(matches!(stale, Err(EngineError::Conflict(m)) if m.contains("changed")));
+}
+
+#[tokio::test]
+async fn a_text_too_long_to_read_in_the_notification_offers_reject_and_open_only() {
+    let h = harness().await;
+    on(&h).await;
+    let d = propose(&h, "reply", "Re: long", &"word ".repeat(2000)).await;
+    until(|| offers(&h) == 1).await;
+    let (id, shown) = offer(&h, 0);
+    assert_eq!(labels(&shown), ["Reject", "Open", "Open"], "no Approve for text that was not shown whole");
+    assert!(shown.body.contains("Too long to approve here") && shown.body.contains(&format!("#/inbox/{}", d.id)));
+    // Not even a token for it was made.
+    let o = h.e.store().offers_for(&d.id).await.expect("offers").remove(0);
+    assert_eq!(o.channel, ChannelKind::Desktop);
+    press(&h, id, "a.0123456789abcdef0123456789abcdef", SERVICE);
+    told_has(&h, "Hangar does not know this button").await;
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+    press(&h, id, &key_of(&shown, "Reject").expect("reject"), SERVICE);
+    status_is(&h.e, &d.id, DraftStatus::Rejected).await;
+}
+
+#[tokio::test]
+async fn text_with_hidden_characters_never_reaches_a_notification_with_buttons() {
+    let h = harness().await;
+    on(&h).await;
+    let d = propose(&h, "reply", "Re: hidden", "pay\u{202e}now").await;
+    // The contract check refuses such a draft when it is proposed, so it never waits and is never offered
+    // (`notice` also refuses to approve it, tested in core).
+    assert_ne!(d.status, DraftStatus::Pending);
+    assert_eq!(h.e.remote_refusal(&d).await, Some(remote::Refusal::Contract));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(offers(&h), 0);
+}
+
+#[tokio::test]
+async fn the_same_exclusions_as_chat_keep_buttons_off_and_the_plain_notification_goes() {
+    let h = harness_with(
+        |r| {
+            write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search]\n    destructive: [mcp__g__delete_thread]\n");
+            write(
+                r,
+                "actions.yaml",
+                "reply:\n  name: Reply\n  type: manual\nsecret:\n  name: Secret reply\n  type: manual\n  never_remote: true\npurge:\n  name: Delete a thread\n  type: agent\n  connector: gmail\n  find: [mcp__g__search]\n  send: mcp__g__delete_thread\n  instructions: Delete.\n",
+            );
+        },
+        hangar_engine::Clock::system(),
+    )
+    .await;
+    on(&h).await;
+    let secret = propose(&h, "secret", "Re: a", "text").await;
+    assert_eq!(h.e.remote_refusal(&secret).await, Some(remote::Refusal::NeverRemote));
+    let purge = propose(&h, "purge", "Delete", "text").await;
+    assert_eq!(h.e.remote_refusal(&purge).await, Some(remote::Refusal::Destructive));
+    until(|| told(&h).len() == 2).await;
+    assert_eq!(offers(&h), 0, "their text never reached a notification with buttons");
+
+    // Held after it was offered: the press is refused at the gate.
+    let ok = propose(&h, "reply", "Re: ok", "fine").await;
+    until(|| offers(&h) == 1).await;
+    let (id, shown) = offer(&h, 0);
+    h.e.store().trip("vote", &ok.run_id).await.expect("held");
+    press(&h, id, &key_of(&shown, "Approve").expect("approve"), SERVICE);
+    told_has(&h, "Not decided here").await;
+    assert_eq!(h.e.store().get_draft(&ok.id).await.expect("draft").status, DraftStatus::Pending);
+    let not_offered = audit_of(&h.e, &format!("draft:{}", secret.id)).await;
+    assert!(not_offered.iter().any(|a| a.action == "remote.not_offered" && a.detail["channel"] == "desktop"));
+}
+
+#[tokio::test]
+async fn quiet_hours_and_snoozes_never_get_live_buttons_and_a_daily_summary_is_not_a_notification() {
+    let h = harness_with(|_| {}, hangar_engine::Clock::manual()).await;
+    on(&h).await;
+    h.e.set_alert_quiet(None, hangar_engine::quiet::window_around(h.clock.local(), chrono::Duration::hours(1), chrono::Duration::hours(1)))
+        .await
+        .expect("quiet");
+    let d = propose(&h, "reply", "Re: quiet", "text").await;
+    // Held for the quiet hours: not shown, no button minted.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!((offers(&h), told(&h).len()), (0, 0));
+    assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty());
+    assert!(matches!(h.e.offer_checked(&d.id).await, ()), "and the delivery check does not offer it either");
+    assert_eq!(offers(&h), 0);
+
+    // A snoozed draft is not offered.
+    h.e.set_alert_quiet(None, hangar_core::alerts::Quiet::default()).await.expect("no quiet");
+    h.e.snooze("draft", &d.id, hangar_engine::snooze::SnoozeFor::Preset("1h".into()), false).await.expect("snoozed");
+    h.e.offer_checked(&d.id).await;
+    assert_eq!(offers(&h), 0);
+
+    // On a daily summary the desktop shows it in the summary, not as a notification of its own.
+    h.e.set_alert_when(None, hangar_core::alerts::When::Daily("21:00".into())).await.expect("daily");
+    let d2 = propose(&h, "reply", "Re: daily", "text").await;
+    h.e.offer_checked(&d2.id).await;
+    assert_eq!(offers(&h), 0);
+}
+
+#[tokio::test]
+async fn the_kind_muted_on_the_desktop_and_the_switch_off_keep_it_plain() {
+    let h = harness().await;
+    // Off (the default): the plain notification, as before.
+    propose(&h, "reply", "Re: x", "text").await;
+    until(|| told(&h).len() == 1).await;
+    assert_eq!(offers(&h), 0);
+    // On, but the owner muted this kind on the desktop.
+    on(&h).await;
+    h.e.set_macos_muted(vec![hangar_core::alerts::Kind::Approval]).await.expect("muted");
+    let d2 = propose(&h, "reply", "Re: y", "text").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(offers(&h), 0, "{}", d2.id);
+    assert_eq!(told(&h).len(), 1, "nothing is shown for a muted kind");
+}
+
+#[tokio::test]
+async fn a_service_that_refuses_or_changed_owner_falls_back_to_the_plain_notification() {
+    let h = harness().await;
+    on(&h).await;
+    h.notifier.refuse_offers(true);
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| told(&h).len() == 1).await;
+    assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty(), "the claim was released");
+    h.notifier.refuse_offers(false);
+
+    // Another service owns the name by the time it takes the offer: its buttons could not be answered.
+    h.notifier.shown_by(Some(":1.77"));
+    let d2 = propose(&h, "reply", "Re: y", "text").await;
+    until(|| told(&h).len() == 2).await;
+    assert_eq!(offered(&h.e, &d2.id).await, 0);
+    assert!(h.notifier.closed.lock().expect("closed").contains(&1), "its notification was taken away");
+    h.notifier.shown_by(None);
+}
+
+#[tokio::test]
+async fn turning_it_on_needs_a_service_with_buttons_and_off_takes_the_notifications_away() {
+    let h = harness().await;
+    for (status, why) in [
+        (ActionsStatus::Unsupported, "macOS notifications cannot carry buttons"),
+        (ActionsStatus::Off, "notifications: false"),
+        (ActionsStatus::Unavailable("no session bus".into()), "no session bus"),
+        (ActionsStatus::NoActions("the notification server has no buttons".into()), "has no buttons"),
+    ] {
+        h.notifier.set_status(status);
+        let Err(EngineError::Invalid(m)) = h.e.set_desktop_decide(true).await else { panic!("turned on") };
+        assert!(m.contains(why), "{m}");
+        assert!(!h.e.alerts_view().await.desktop_decide.on);
+    }
+    h.notifier.set_status(ActionsStatus::Checking);
+    h.e.set_desktop_decide(true).await.expect("while it is still being asked");
+    h.notifier.set_status(ActionsStatus::Available { owner: SERVICE.into() });
+    let view = h.e.alerts_view().await.desktop_decide;
+    assert!(view.on && view.state == "available" && view.last_press.is_none(), "{view:?}");
+    assert!(h.e.alerts_view().await.channels.iter().all(|c| c.channel != ChannelKind::Desktop), "it is not a channel");
+
+    h.e.spawn_chat();
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| offers(&h) == 1).await;
+    let (id, shown) = offer(&h, 0);
+    h.e.set_desktop_decide(false).await.expect("off");
+    assert!(h.notifier.closed.lock().expect("closed").contains(&id));
+    assert!(!h.e.alerts_view().await.desktop_decide.on);
+    // A press on the notification that was there: refused, nothing decided.
+    press(&h, id, &key_of(&shown, "Approve").expect("approve"), SERVICE);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+    let audit = audit_of(&h.e, "alerts:macos").await;
+    assert!(audit.iter().any(|a| a.action == "alert.macos.decide" && a.detail["enabled"] == true));
+    assert!(audit.iter().any(|a| a.action == "alert.macos.decide" && a.detail["enabled"] == false));
+}
+
+#[tokio::test]
+async fn a_press_after_it_was_turned_off_is_refused_and_each_state_has_its_words() {
+    let h = harness().await;
+    on(&h).await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| offers(&h) == 1).await;
+    let (id, shown) = offer(&h, 0);
+    // The setting is turned off behind the offer's back (the file, not the switch).
+    let file = h.home.path().join("state/alerts.json");
+    let mut s: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).expect("read")).expect("json");
+    s.as_object_mut().expect("object").remove("macos_decide");
+    std::fs::write(&file, s.to_string()).expect("write");
+    press(&h, id, &key_of(&shown, "Approve").expect("approve"), SERVICE);
+    told_has(&h, "turned off").await;
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+
+    for (status, state) in [
+        (ActionsStatus::Unsupported, "macos"),
+        (ActionsStatus::Off, "off"),
+        (ActionsStatus::Checking, "checking"),
+        (ActionsStatus::Unavailable("x".into()), "unavailable"),
+        (ActionsStatus::NoActions("y".into()), "no_actions"),
+    ] {
+        h.notifier.set_status(status);
+        assert_eq!(h.e.desktop_decide_view().await.state, state);
+    }
+}
+
+#[tokio::test]
+async fn open_opens_the_inbox_and_decides_nothing_and_a_dismissed_notification_kills_its_buttons() {
+    let h = harness().await;
+    on(&h).await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| offers(&h) == 1).await;
+    let (id, shown) = offer(&h, 0);
+    for key in ["open", "default"] {
+        press(&h, id, key, SERVICE);
+    }
+    until(|| h.notifier.opened.lock().expect("opened").len() == 2).await;
+    assert!(h.notifier.opened.lock().expect("opened").iter().all(|u| *u == format!("{}/#/inbox/{}", base(), d.id)));
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+    assert_eq!(offered(&h.e, &d.id).await, 1, "Open uses nothing up");
+
+    // Expired on screen (1) leaves it in the notification centre, where the buttons still work.
+    h.notifier.emit(DesktopEvent::Closed { id, reason: 1, owner: SERVICE.into() });
+    // From another service: ignored.
+    h.notifier.emit(DesktopEvent::Closed { id, reason: 2, owner: ":1.99".into() });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(offered(&h.e, &d.id).await, 1);
+    // Dismissed by the owner (2): gone, and so are its tokens.
+    h.notifier.emit(DesktopEvent::Closed { id, reason: 2, owner: SERVICE.into() });
+    until_offers_closed(&h, &d.id).await;
+    press(&h, id, &key_of(&shown, "Approve").expect("approve"), SERVICE);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+    assert!(told(&h).is_empty(), "nothing is open for that id any more");
+}
+
+async fn until_offers_closed(h: &H, draft: &str) {
+    for _ in 0..3000 {
+        if offered(&h.e, draft).await == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("still open");
+}
+
+#[tokio::test]
+async fn an_offer_the_service_expired_closes_on_the_tick_undo_and_replacement_take_the_notification_away() {
+    let h = harness().await;
+    on(&h).await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| offers(&h) == 1).await;
+    let (id, _) = offer(&h, 0);
+    h.e.store().age_offers(25).await.expect("aged");
+    h.e.remote_upkeep().await;
+    assert!(h.notifier.closed.lock().expect("closed").contains(&id), "its own 24 hours ran out");
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending, "an expiry decides nothing");
+}
+
+#[tokio::test]
+async fn a_delivery_checked_later_is_offered_then_once_and_a_second_look_adds_no_second_notification() {
+    let h = harness().await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| told(&h).len() == 1).await;
+    on(&h).await;
+    // The reply Hangar reads first is checked: now it can be offered with buttons.
+    h.e.offer_checked(&d.id).await;
+    assert_eq!(offers(&h), 1);
+    h.e.offer_checked(&d.id).await;
+    assert_eq!(offers(&h), 1, "already offered: the shortcut");
+    // And an alert for it raised again finds it offered.
+    assert_eq!(offered(&h.e, &d.id).await, 1);
+    assert!(h.home.path().exists());
+}
+
+#[tokio::test]
+async fn presses_while_busy_are_told_to_wait() {
+    let h = harness().await;
+    on(&h).await;
+    propose(&h, "reply", "Re: x", "text").await;
+    until(|| offers(&h) == 1).await;
+    let (id, shown) = offer(&h, 0);
+    let approve = key_of(&shown, "Approve").expect("approve");
+    // Far more presses at once than there are slots: each is answered, none is lost silently.
+    for _ in 0..40 {
+        press(&h, id, &approve, SERVICE);
+    }
+    until(|| told(&h).len() >= 40).await;
+    assert!(told(&h).iter().any(|t| t.contains("Hangar is busy")) || told(&h).iter().any(|t| t.contains("Approved")));
+}

@@ -213,7 +213,8 @@ impl<S: crate::Scope> Engine<S> {
     /// whose offer, naming the delay and carrying Stop, was just posted): the first is kept, and the countdown starts at
     /// once when it may. Nothing else counts: a desktop notification is only handed to the operating system (Hangar
     /// cannot know it was seen), a plain chat alert or a webhook may reach nobody, and Teams answers before it posts.
-    /// When a desktop notification gets its own Stop (#72), that offer may call this too; until then none does.
+    /// A desktop notification with buttons (#72) carries Approve and Reject but no Stop and never names a delay, so it
+    /// does not call this either: only a message that can stop the countdown starts it.
     pub async fn note_delivered(&self, draft_id: &str, via: &str, seen: Option<&str>) {
         // Where it goes is still being read: what was shown is not what the countdown will go on, so nothing counts yet.
         if self

@@ -304,6 +304,8 @@ pub struct AlertsView {
     pub macos_quiet_waiting: usize,
     pub digest_at: Option<String>,
     pub notifications: bool,
+    /// Deciding a draft from the desktop notification (#72): the owner's switch and what this machine can do.
+    pub desktop_decide: crate::desktop::DesktopDecideView,
     pub kinds: Vec<(Kind, &'static str)>,
     /// Something the last change did that the owner should be told (#43), set by the route that made it.
     pub note: Option<String>,
@@ -373,7 +375,14 @@ impl<S: crate::Scope> Engine<S> {
         // A daily Mac (#31) shows a non-critical alert in its summary instead; quiet hours and low
         // urgency hold it for their own release. With a snooze in play, "at once" waits for the
         // check below, which needs the database.
-        let defer = shown && mac_route == core::Route::Now && self.inner.snoozing.load(std::sync::atomic::Ordering::SeqCst);
+        let snooze_defer = shown && mac_route == core::Route::Now && self.inner.snoozing.load(std::sync::atomic::Ordering::SeqCst);
+        // A waiting draft is shown on the desktop with its buttons (#72) when the owner turned that on: the
+        // notification is made where the database can be asked (quiet hours and snoozes are checked there),
+        // and falls back to this plain one when it is not offered.
+        let draft =
+            (a.kind == AlertKind::Approval).then(|| a.link.as_deref().and_then(|l| l.strip_prefix("inbox/")).map(str::to_string)).flatten();
+        let buttons = shown && mac_route == core::Route::Now && settings.macos_decide && draft.is_some();
+        let defer = snooze_defer || buttons;
         if shown && mac_route == core::Route::Now && !defer {
             // With `notifications: false` the notifier only records, as before.
             self.inner.notifier.notify(title, body);
@@ -397,6 +406,10 @@ impl<S: crate::Scope> Engine<S> {
             let silenced = e.alert_silenced(&a).await;
             if silenced {
                 tracing::debug!("an alert about a snoozed row was recorded and not sent");
+            } else if let (true, Some(d)) = (buttons, &draft) {
+                if !matches!(e.offer_desktop(d, now).await, Ok(crate::remote::Offered::Handled | crate::remote::Offered::Lost)) {
+                    e.inner.notifier.notify(&title, &body);
+                }
             } else if defer {
                 e.inner.notifier.notify(&title, &body);
             }
@@ -434,9 +447,6 @@ impl<S: crate::Scope> Engine<S> {
             // once, by whichever of the two sends it. Never during quiet hours or for the digest:
             // a button is minted only when it can be answered, and a held one is minted fresh when
             // the hours end (`release_held`), so a draft never has two live buttons.
-            let draft = (a.kind == AlertKind::Approval)
-                .then(|| a.link.as_deref().and_then(|l| l.strip_prefix("inbox/")).map(str::to_string))
-                .flatten();
             let offers = |ch: &Channel, r: core::Route| {
                 draft.is_some() && ch.interactive.is_some() && matches!(r, core::Route::Now | core::Route::Summary)
             };
@@ -1113,7 +1123,8 @@ impl<S: crate::Scope> Engine<S> {
             Err(e) => (core::Settings::default(), Some(e.to_string())),
         };
         let mut channels = Vec::new();
-        for kind in ChannelKind::ALL {
+        let targets: Vec<ChannelKind> = ChannelKind::targets().collect();
+        for kind in &targets {
             let c = s.channels.get(kind);
             channels.push(ChannelView {
                 channel: *kind,
@@ -1144,6 +1155,7 @@ impl<S: crate::Scope> Engine<S> {
             digest_at: s.digest_at,
             macos_muted: s.macos_muted,
             notifications: self.registry().settings.notifications,
+            desktop_decide: self.desktop_decide_view().await,
             problem,
             note: None,
             kinds: Kind::ALL.iter().map(|k| (*k, k.label())).collect(),

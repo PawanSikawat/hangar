@@ -154,6 +154,16 @@ pub(crate) enum Offered {
     Changed,
 }
 
+/// What [`Engine::offer_gate`] found.
+pub(crate) enum Gate {
+    /// Not to be offered (now, or at all).
+    Not,
+    /// Offered already, by a message that can still be answered.
+    Already,
+    /// To be offered: the draft.
+    Go(Box<Draft>),
+}
+
 /// What [`Engine::post_offer`] did.
 enum Posted {
     /// Posted, and its message reference kept.
@@ -198,6 +208,9 @@ pub(crate) struct ChatState {
     /// Per refused presser: when its last refusal was audited and how many were left out since.
     pub refusals: Mutex<HashMap<String, (crate::Mono, u32)>>,
     pub status: Mutex<HashMap<ChannelKind, ListenerStatus>>,
+    /// The last press on a desktop notification (#72), and whether its listener is running.
+    pub desktop_press: Mutex<Option<DateTime<Utc>>>,
+    pub desktop_started: std::sync::atomic::AtomicBool,
     /// Running listeners: a fingerprint of what they were started with.
     pub running: Mutex<HashMap<ChannelKind, (String, CancellationToken)>>,
     pub started: std::sync::atomic::AtomicBool,
@@ -213,6 +226,8 @@ impl Default for ChatState {
             retry_after: Mutex::new(None),
             refusals: Mutex::new(HashMap::new()),
             status: Mutex::new(HashMap::new()),
+            desktop_press: Mutex::new(None),
+            desktop_started: std::sync::atomic::AtomicBool::new(false),
             running: Mutex::new(HashMap::new()),
             started: std::sync::atomic::AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
@@ -433,6 +448,54 @@ impl<S: crate::Scope> Engine<S> {
         Ok(Offered::Not)
     }
 
+    /// What every offer of a waiting draft (a chat's, the desktop notification's) checks first, in one place:
+    /// the draft is still waiting, not snoozed (#50: a button minted now would be a second way to decide what
+    /// the owner asked not to be asked about), and not in the target's quiet hours (no button is minted
+    /// then; a draft held for them is offered fresh, once, when they end). `summary_ok`: a target on a daily
+    /// summary is offered too (the chats), or only one that shows it now (the desktop).
+    ///
+    /// Then [`Gate::Already`] when a message that was posted can still be answered (in this chat, through
+    /// this configuration of it, not past its expiry; only a shortcut that spares the message being built:
+    /// a claim not posted yet is not one, so a caller that meets it goes on to the claim itself, which is
+    /// what decides), and last whether the draft may be offered outside the Inbox at all
+    /// ([`Self::remote_refusal`], audited).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn offer_gate(
+        &self,
+        draft_id: &str,
+        channel: ChannelKind,
+        when: &hangar_core::alerts::When,
+        quiet: &hangar_core::alerts::Quiet,
+        summary_ok: bool,
+        at: chrono::DateTime<Utc>,
+        chat: &str,
+        config: &str,
+    ) -> Result<Gate> {
+        use hangar_core::alerts::{Route, Urgency};
+        let store = &self.inner.store;
+        let d = store.get_draft(draft_id).await?;
+        if d.status != DraftStatus::Pending || self.is_snoozed("draft", draft_id).await {
+            return Ok(Gate::Not);
+        }
+        let route = self.route_for(Urgency::Normal, when, quiet, at);
+        if route == Route::Quiet || (!summary_ok && route != Route::Now) {
+            return Ok(Gate::Not);
+        }
+        let now = self.now();
+        if store.offers_for(draft_id).await?.iter().any(|o| o.is_live(channel, chat, config, now) && !o.retiring && !o.message_ref.is_empty()) {
+            return Ok(Gate::Already);
+        }
+        if let Some(why) = self.remote_refusal(&d).await {
+            // A draft still being checked is offered once it has been: not worth a row.
+            if why != Refusal::Unchecked {
+                self.audit("hangar", "remote.not_offered", format!("draft:{draft_id}"), json!({ "channel": channel, "why": why.reason() }))
+                    .await;
+            }
+            return Ok(Gate::Not);
+        }
+        Ok(Gate::Go(Box::new(d)))
+    }
+
     async fn offer_remote_once(
         &self,
         draft_id: &str,
@@ -449,43 +512,12 @@ impl<S: crate::Scope> Engine<S> {
         // caller whose insert took the claim posts. If its post fails the claim is released, so the next
         // caller tries again.
         let store = &self.inner.store;
-        let d = store.get_draft(draft_id).await?;
-        if d.status != DraftStatus::Pending {
-            return Ok(Offered::Not);
-        }
-        // A snoozed draft (#50) is not offered: the owner put it away, and a button minted now would be a second
-        // way to decide what they asked not to be asked about.
-        if self.is_snoozed("draft", draft_id).await {
-            return Ok(Offered::Not);
-        }
-        // Quiet hours (#50): no button is minted now. A draft held for them is offered fresh, once,
-        // when they end (`release`), so folding or delaying a notification never resends a button.
-        if self.route_for(hangar_core::alerts::Urgency::Normal, &ch.when, &ch.quiet, at) == hangar_core::alerts::Route::Quiet {
-            return Ok(Offered::Not);
-        }
-        // Already offered there, by a message that was posted and can still be answered: in the chat
-        // and through the bot as set up now, and not past its expiry. Only a shortcut that spares the
-        // message being built; a claim not posted yet is not one, so a caller that meets it goes on to
-        // the claim itself, which is what decides.
-        let chat = self.chat_target(&ch);
-        let config = self.chat_config(&ch);
-        let now = self.now();
-        if store
-            .offers_for(draft_id)
-            .await?
-            .iter()
-            .any(|o| o.is_live(channel, &chat, &config, now) && !o.retiring && !o.message_ref.is_empty())
-        {
-            return Ok(Offered::Handled);
-        }
-        if let Some(why) = self.remote_refusal(&d).await {
-            // A draft still being checked is offered once it has been: not worth a row.
-            if why != Refusal::Unchecked {
-                self.audit("hangar", "remote.not_offered", format!("draft:{draft_id}"), json!({ "channel": channel, "why": why.reason() }))
-                    .await;
-            }
-            return Ok(Offered::Not);
-        }
+        let (chat, config) = (self.chat_target(&ch), self.chat_config(&ch));
+        let d = match self.offer_gate(draft_id, channel, &ch.when, &ch.quiet, true, at, &chat, &config).await? {
+            Gate::Not => return Ok(Offered::Not),
+            Gate::Already => return Ok(Offered::Handled),
+            Gate::Go(d) => *d,
+        };
         let reg = self.policy_now();
         let name = reg.action(&d.action).map_or(d.action.as_str(), |a| a.name.as_str()).to_string();
         let base = self.alert_base();
@@ -586,7 +618,7 @@ impl<S: crate::Scope> Engine<S> {
 
     /// A decision that landed while an offer was being posted closed the offers it found, not this
     /// one: an offer of a draft that is no longer waiting is closed at once, like any other.
-    async fn close_if_decided_meanwhile(&self, draft_id: &str) {
+    pub(crate) async fn close_if_decided_meanwhile(&self, draft_id: &str) {
         let store = &self.inner.store;
         if store.get_draft(draft_id).await.is_ok_and(|d| d.status != DraftStatus::Pending) {
             let via = store.decided_via(draft_id).await.ok().flatten().unwrap_or(Via::Inbox);
@@ -651,6 +683,8 @@ impl<S: crate::Scope> Engine<S> {
                 let _ = self.offer_remote(draft_id, channel, self.now(), Fallback::Lookup).await;
             }
         }
+        // The desktop notification too, when the owner turned buttons on there (#72).
+        let _ = self.offer_desktop(draft_id, self.now()).await;
     }
 
     /// A fingerprint of the bot and chat a channel is set up with, kept on each offer made under it: a changed
@@ -783,7 +817,7 @@ impl<S: crate::Scope> Engine<S> {
         }
     }
 
-    async fn refuse_press(&self, p: &Press, why: &str, text: &str) -> Outcome {
+    pub(crate) async fn refuse_press(&self, p: &Press, why: &str, text: &str) -> Outcome {
         // Only what a stranger (or a stale listener) can repeat without limit is coalesced; the owner's
         // own refusals (a used button, an expired one) each say something about a draft.
         let key = format!("{}:{why}:{}", p.channel, plain(&p.from));
@@ -851,8 +885,16 @@ impl Engine {
         {
             st.last_press = Some(self.now());
         }
+        self.press_offer(&p, via, Some(&ch)).await
+    }
+
+    /// The part of a press every way of deciding shares (a chat's, the desktop notification's), once the
+    /// presser has been checked: the token is Hangar's, unused and in time; the draft is still waiting,
+    /// unchanged and still allowed outside the Inbox; then the same gate as the Inbox. `ch` is the chat that
+    /// carried it (its message is edited to say what came of it); the desktop notification has none.
+    pub(crate) async fn press_offer(&self, p: &Press, via: Via, ch: Option<&Channel>) -> Outcome {
         let Some((_, token)) = remote::parse_callback(&p.data) else {
-            return self.refuse_press(&p, "bad_button", "Hangar does not know this button.").await;
+            return self.refuse_press(p, "bad_button", "Hangar does not know this button.").await;
         };
         let used = match self.inner.store.use_token(&remote::token_key(token), self.now()).await {
             Ok(u) => u,
@@ -864,25 +906,28 @@ impl Engine {
         let (offer, verb) = match used {
             TokenUse::Consumed(o, v) => (*o, v),
             TokenUse::Used => {
-                return self.refuse_press(&p, "used", "Already decided: this button was used or the draft was decided elsewhere.").await;
+                return self.refuse_press(p, "used", "Already decided: this button was used or the draft was decided elsewhere.").await;
             }
-            TokenUse::Expired => return self.refuse_press(&p, "expired", "This button expired. Open Hangar to decide.").await,
-            TokenUse::Unknown => return self.refuse_press(&p, "unknown", "Hangar does not know this button.").await,
+            TokenUse::Expired => return self.refuse_press(p, "expired", "This button expired. Open Hangar to decide.").await,
+            TokenUse::Unknown => return self.refuse_press(p, "unknown", "Hangar does not know this button.").await,
         };
         if offer.channel != p.channel || offer.chat != p.chat {
-            return self.refuse_press(&p, "wrong_offer", "This button belongs to another chat.").await;
+            return self.refuse_press(p, "wrong_offer", "This button belongs to another chat.").await;
         }
         if offer.draft_id.starts_with("test-") {
-            return self.test_pressed(&ch, &offer).await;
+            return match ch {
+                Some(ch) => self.test_pressed(ch, &offer).await,
+                None => self.refuse_press(p, "wrong_offer", "This button belongs to another chat.").await,
+            };
         }
         let id = offer.draft_id.clone();
         let store = &self.inner.store;
         let Ok(d) = store.get_draft(&id).await else {
-            return self.stop_offer(&ch, &offer, "That draft no longer exists.").await;
+            return self.stop_offer(ch, &offer, "That draft no longer exists.").await;
         };
         if d.status != DraftStatus::Pending {
             let text = format!("Already decided: it is {} now.", d.status);
-            return self.stop_offer(&ch, &offer, &text).await;
+            return self.stop_offer(ch, &offer, &text).await;
         }
         // Stop (#75) decides nothing: it only keeps a draft waiting, so it asks neither for the text hash nor for the
         // checks that keep a decision out of a chat.
@@ -890,19 +935,19 @@ impl Engine {
             return match self.stop_countdown(&id).await {
                 Ok(_) => Outcome { ok: true, text: "Stopped. It waits for you in Hangar.".to_string() },
                 Err(EngineError::Conflict(m)) | Err(EngineError::Invalid(m)) => {
-                    self.stop_offer(&ch, &offer, &cut(&format!("Not stopped: {m}"), 180)).await
+                    self.stop_offer(ch, &offer, &cut(&format!("Not stopped: {m}"), 180)).await
                 }
-                Err(_) => self.stop_offer(&ch, &offer, "Not stopped: Hangar could not record it. Use the Inbox.").await,
+                Err(_) => self.stop_offer(ch, &offer, "Not stopped: Hangar could not record it. Use the Inbox.").await,
             };
         }
         if self.draft_seen(&d).await != offer.text_hash {
             self.audit("me", "remote.refused", format!("draft:{id}"), json!({ "channel": p.channel, "why": "changed" })).await;
-            return self.stop_offer(&ch, &offer, "This draft changed after it was shown. Nothing was decided; open it in Hangar.").await;
+            return self.stop_offer(ch, &offer, "This draft changed after it was shown. Nothing was decided; open it in Hangar.").await;
         }
         if let Some(why) = self.remote_refusal(&d).await {
             self.audit("me", "remote.refused", format!("draft:{id}"), json!({ "channel": p.channel, "why": why.reason() })).await;
             let text = format!("Not decided here: {} Open it in Hangar.", why.reason());
-            return self.stop_offer(&ch, &offer, &text).await;
+            return self.stop_offer(ch, &offer, &text).await;
         }
         let origin = Origin { via, expect: Some(offer.text_hash.clone()) };
         let decided = match verb {
@@ -923,18 +968,24 @@ impl Engine {
             }
             Err(EngineError::Conflict(m)) | Err(EngineError::Invalid(m)) => {
                 let text = format!("Not decided: {m}");
-                self.stop_offer(&ch, &offer, &cut(&text, 180)).await
+                self.stop_offer(ch, &offer, &cut(&text, 180)).await
             }
-            Err(_) => self.stop_offer(&ch, &offer, "Not decided: Hangar could not record it. Use the Inbox.").await,
+            Err(_) => self.stop_offer(ch, &offer, "Not decided: Hangar could not record it. Use the Inbox.").await,
         }
     }
 }
 
 impl<S: crate::Scope> Engine<S> {
     /// End an offer without a decision: its message says why.
-    async fn stop_offer(&self, ch: &Channel, offer: &Offer, text: &str) -> Outcome {
+    async fn stop_offer(&self, ch: Option<&Channel>, offer: &Offer, text: &str) -> Outcome {
         let _ = self.inner.store.finish_offer(&offer.id).await;
-        let _ = self.chat_edit(ch, offer, &format!("Hangar: {text}")).await;
+        match ch {
+            Some(ch) => {
+                let _ = self.chat_edit(ch, offer, &format!("Hangar: {text}")).await;
+            }
+            // The desktop notification is taken away; the reason is told in a notification of its own.
+            None => self.close_desktop(offer).await,
+        }
         refused(text)
     }
 
@@ -974,9 +1025,12 @@ impl<S: crate::Scope> Engine<S> {
                     return;
                 }
                 *last = Some(seq);
-                let Ok(settings) = e.alert_settings() else { return };
+                let settings = e.alert_settings().ok();
                 for o in offers {
-                    if let Some(ch) = settings.channels.get(&o.channel)
+                    // The desktop notification is taken away, not edited.
+                    if o.channel == ChannelKind::Desktop {
+                        e.close_desktop(&o).await;
+                    } else if let Some(ch) = settings.as_ref().and_then(|s| s.channels.get(&o.channel))
                         && let Err(err) = e.chat_edit(ch, &o, &text).await
                     {
                         tracing::warn!("could not update a message in {}: {err}", o.channel);
@@ -997,18 +1051,22 @@ impl<S: crate::Scope> Engine<S> {
     pub async fn remote_upkeep(&self) {
         let now = self.now();
         self.replace_expiring_stops(now).await;
-        if let Ok(expired) = self.inner.store.expire_offers(now).await
-            && !expired.is_empty()
-            && let Ok(settings) = self.alert_settings()
-        {
+        if let Ok(expired) = self.inner.store.expire_offers(now).await {
+            let settings = self.alert_settings().ok();
             for o in expired {
+                // A desktop notification never carries a Stop (#72), so nothing of a countdown depends on it: it is
+                // taken away.
+                if o.channel == ChannelKind::Desktop {
+                    self.close_desktop(&o).await;
+                    continue;
+                }
                 // A draft whose countdown is still live must not be left with a Stop that has gone dead (#75): its
                 // message is replaced by a fresh one, with a new Stop.
                 let live = matches!(
                     self.inner.store.countdown(&o.draft_id).await,
                     Ok(Some(c)) if matches!(c.state.as_str(), "awaiting" | "running" | "paused")
                 );
-                if let Some(ch) = settings.channels.get(&o.channel) {
+                if let Some(ch) = settings.as_ref().and_then(|s| s.channels.get(&o.channel)) {
                     let text = if live {
                         "Hangar: these buttons expired; a fresh message follows."
                     } else {
@@ -1033,6 +1091,10 @@ impl<S: crate::Scope> Engine<S> {
         let margin = chrono::Duration::minutes(10).max(chrono::Duration::seconds(tick * 4));
         let Ok(expiring) = self.inner.store.open_offers_expiring(now + margin).await else { return };
         for o in expiring {
+            // A desktop notification has no Stop to go dead (#72); it is taken away when it expires.
+            if o.channel == ChannelKind::Desktop {
+                continue;
+            }
             let live = matches!(
                 self.inner.store.countdown(&o.draft_id).await,
                 Ok(Some(c)) if matches!(c.state.as_str(), "awaiting" | "running" | "paused")
@@ -1232,6 +1294,7 @@ impl Engine {
         if self.inner.chat_state.started.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        self.spawn_desktop();
         let e = self.clone();
         tokio::spawn(async move {
             while !e.inner.stopping.load(std::sync::atomic::Ordering::SeqCst) {

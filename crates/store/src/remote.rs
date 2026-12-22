@@ -369,7 +369,7 @@ impl Store {
         let r = message_ref.to_string();
         self.call(move |c| {
             Ok(c.query_row(
-                &format!("SELECT {COLUMNS} FROM remote_offers WHERE channel = ?1 AND message_ref = ?2 AND state = 'open' ORDER BY created_at DESC LIMIT 1"),
+                &format!("SELECT {COLUMNS} FROM remote_offers WHERE channel = ?1 AND message_ref = ?2 AND state = 'open' AND retiring = 0 ORDER BY created_at DESC LIMIT 1"),
                 params![channel.as_str(), r],
                 offer,
             )
