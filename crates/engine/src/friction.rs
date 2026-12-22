@@ -74,7 +74,7 @@ pub struct Exported {
     pub events: usize,
 }
 
-fn tag(s: &str) -> Option<Tag> {
+pub(crate) fn tag(s: &str) -> Option<Tag> {
     Tag::new(s).ok()
 }
 
@@ -106,10 +106,18 @@ impl Engine {
         };
         let (store, engine) = (self.inner.store.clone(), self.clone());
         handle.spawn(async move {
+            // Counted down however the write ends, a panic included, so a flush never waits for a write
+            // that is gone.
+            struct Written(Engine);
+            impl Drop for Written {
+                fn drop(&mut self) {
+                    self.0.inner.friction_pending.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _written = Written(engine);
             if let Err(err) = store.add_friction(vec![e]).await {
                 tracing::debug!("a friction event was dropped: {err}");
             }
-            engine.inner.friction_pending.fetch_sub(1, Ordering::SeqCst);
         });
     }
 
@@ -199,6 +207,15 @@ impl Engine {
         });
     }
 
+    /// Held notifications went out as one message (#50): `how` is `digest` or `quiet`, `n` how many were
+    /// folded in. A count and an id, never text.
+    pub(crate) fn friction_folded(&self, channel: &str, how: &str, n: usize) {
+        self.friction(Kind::NotificationFolded, |e| {
+            e.element = tag(&format!("{channel}.{how}"));
+            e.count = Some(u32::try_from(n).unwrap_or(u32::MAX));
+        });
+    }
+
     /// A run is waiting on something only the owner can do.
     /// Every friction write about a run goes through here or `friction_hold_released`, which leave
     /// eval and shadow runs out: nobody is waiting on those (#48).
@@ -270,6 +287,8 @@ impl Engine {
         if !self.friction_on() || run.is_eval() {
             return;
         }
+        // Events are written in batches: what this question reads may still be queued.
+        self.friction_flush().await;
         let store = &self.inner.store;
         let id = run.automation_id.as_str();
         if store.has_friction(Kind::NewSaved, id).await.unwrap_or(false) {

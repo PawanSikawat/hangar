@@ -24,6 +24,7 @@ mod kindex;
 mod remote;
 mod runs;
 mod schema;
+mod snooze;
 mod spend;
 mod state;
 mod trial;
@@ -34,7 +35,7 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 
-pub use alerts::{AlertRow, ChannelStatus, Delivery, DigestOutcome, DigestState, MAC as MAC_CHANNEL};
+pub use alerts::{AlertRow, ChannelStatus, Delivery, DigestOutcome, DigestState, HeldRow, MAC as MAC_CHANNEL, MAC_LOW, MAC_QUIET};
 pub use audit::{AuditFilter, ChainCheck};
 pub use cases::CaseFilter;
 pub use derived::{Derived, DerivedStore};
@@ -45,6 +46,7 @@ pub use kgap::{GapMark, GapRow};
 pub use kindex::{Changed, DocChange, DocStat, Entry, Fetch, HITS_PER_DOC, Hit, KnowledgeIndex, Node, PackIndex};
 pub use remote::{Offer, TokenUse};
 pub use runs::RunFilter;
+pub use snooze::{KEEP_RETURNED_DAYS, SnoozeRow};
 pub use spend::{Cap, SpendRow, Totals};
 pub use state::{KEEP_VERSIONS, KnowledgeState, KnowledgeVersion, TriggerState};
 pub use tune::RunYield;
@@ -144,6 +146,22 @@ impl Store {
                         ))?;
                     }
                 }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Tests only: make every read of these tables fail ("no such table"), as an unreadable source
+    /// would, by renaming them aside (`hide = true`), or put them back (`false`).
+    #[cfg(feature = "test-support")]
+    pub async fn hide_tables(&self, tables: &[&str], hide: bool) -> Result<()> {
+        let tables: Vec<String> = tables.iter().map(|t| t.to_string()).collect();
+        self.call(move |c| {
+            for t in &tables {
+                let sql =
+                    if hide { format!("ALTER TABLE {t} RENAME TO {t}_hidden") } else { format!("ALTER TABLE {t}_hidden RENAME TO {t}") };
+                c.execute_batch(&sql)?;
             }
             Ok(())
         })

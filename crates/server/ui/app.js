@@ -9,7 +9,7 @@ import { installGlobalBehaviours } from "./page.js";
 import { installPalette } from "./palette.js";
 import { installShell, syncShell, refreshBadges, libraryHash } from "./shell.js";
 import { startLive, onChange } from "./live.js";
-import { signIn, whenLocked } from "./api.js";
+import { api, signIn, whenLocked } from "./api.js";
 import { startFriction } from "./friction.js";
 import { renderLocked } from "./views/locked.js";
 import { renderOverview } from "./views/overview.js";
@@ -24,6 +24,7 @@ import { renderAlerts } from "./views/alerts.js";
 import { renderSettings } from "./views/settings.js";
 import { renderFriction } from "./views/friction.js";
 import { renderAgents } from "./views/agents.js";
+import { renderStart } from "./views/start.js";
 
 route("#/overview", renderOverview);
 route("#/inbox", renderInbox, { group: "inbox" });
@@ -49,6 +50,7 @@ route("#/health", renderHealth);
 route("#/audit", renderAudit);
 route("#/alerts", renderAlerts);
 route("#/agents", renderAgents);
+route("#/start", renderStart);
 route("#/settings", renderSettings);
 route("#/settings/friction", renderFriction);
 
@@ -71,6 +73,11 @@ if (session.authed) {
   startLive();
   startFriction();
   refreshBadges();
+  // First visit (#47): a home that never ran anything, or a setup left half-done, opens the first-run page.
+  if (!location.hash || location.hash === "#/overview") {
+    const offered = await api("/setup").then((s) => s.offer, () => false);
+    if (offered) location.hash = "#/start";
+  }
   onChange(null, refreshBadges, 800);
   startRouter(view);
 } else {

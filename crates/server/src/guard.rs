@@ -38,11 +38,16 @@ fn open_route(method: &Method, path: &str) -> bool {
         || (*method == Method::POST && path == "/api/session")
 }
 
+/// The token in a request's headers.
+pub fn token_in(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()).map(String::from)
+}
+
 /// The token of a request: the header, or (the live feed only, which
 /// `EventSource` opens without headers) the `token` query parameter.
 pub fn token_of(req: &Request) -> Option<String> {
-    if let Some(t) = req.headers().get(TOKEN_HEADER).and_then(|v| v.to_str().ok()) {
-        return Some(t.to_string());
+    if let Some(t) = token_in(req.headers()) {
+        return Some(t);
     }
     if req.uri().path() == "/api/events" {
         return query_token(req.uri());

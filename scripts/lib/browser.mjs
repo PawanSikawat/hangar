@@ -29,7 +29,10 @@ export async function launch({ width = 1440, height = 1000, chrome = CHROME } = 
   // CI runners (Ubuntu 24.04) restrict the user namespaces Chrome's sandbox needs.
   const sandbox = process.env.CI ? ["--no-sandbox"] : [];
   const profile = mkdtempSync(join(tmpdir(), "hangar-chrome-"));
-  const proc = spawn(chrome, ["--headless=new", "--disable-gpu", "--hide-scrollbars", ...sandbox, `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+  // A throwaway browser never touches the owner's keychain or password store: on macOS, Chrome otherwise
+  // asks the keychain for its storage key and shows "Keychain Not Found" on the owner's screen.
+  const secrets = ["--use-mock-keychain", "--password-store=basic"];
+  const proc = spawn(chrome, ["--headless=new", "--disable-gpu", "--hide-scrollbars", ...secrets, ...sandbox, `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
   let stderr = "";
   proc.stderr.on("data", (d) => { stderr = (stderr + d).slice(-2000); });
   let exited = null;

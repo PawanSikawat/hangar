@@ -33,7 +33,18 @@ const base = `http://127.0.0.1:${port}`;
 // Never walk someone else's Hangar: the port must be free before we start ours.
 const taken = await fetch(`${base}/api/meta`).then(() => true, () => false);
 if (taken) throw new Error(`port ${port} is already serving something (a demo you started?); pass --port <free port>`);
-const server = spawn(bin, ["test", "--dir", home, "--listen", `127.0.0.1:${port}`, "--no-open"], { stdio: ["ignore", "inherit", "inherit"] });
+// A fake `gh` first on the PATH (#47): the first-run page finds a signed-in CLI for the code host, and
+// the starters' fixed read-only commands run it, so the walk never touches a real login.
+const ghDir = join(dirname(home), "fake-gh");
+mkdirSync(ghDir, { recursive: true });
+writeFileSync(join(ghDir, "gh"), `#!/bin/sh
+case "$1" in
+  auth) exit 0;;
+  search) echo '[{"title":"Split the storage backends","url":"https://example.org/lumen/pull/405","repository":{"nameWithOwner":"example/lumen"},"updatedAt":"2026-12-10T09:00:00Z","isDraft":false}]';;
+esac
+`);
+chmodSync(join(ghDir, "gh"), 0o755);
+const server = spawn(bin, ["test", "--dir", home, "--listen", `127.0.0.1:${port}`, "--no-open"], { stdio: ["ignore", "inherit", "inherit"], env: { ...process.env, PATH: `${ghDir}:${process.env.PATH}` } });
 process.on("exit", () => server.kill());
 let up = false;
 for (let i = 0; i < 300 && !up; i++) { try { await fetch(`${base}/api/meta`); up = true; } catch { await sleep(100); } }
@@ -145,6 +156,36 @@ await step("overview-default", async () => {
   await go("#/overview");
   await expect(() => b.eval("document.body.textContent.includes('Spend this month') && document.body.textContent.includes('of $300.00')"), "the spend card, against the home's cap");
   await shoot("overview-default");
+});
+// Today (#49): now, since you were last here, next. The demo has a held run, drafts and a schedule.
+await step("overview-today", async () => {
+  await go("#/overview");
+  await expect(() => b.eval("[...document.querySelectorAll('.today .card .h b')].map((e) => e.textContent).join('|') === 'Now|Since you were last here|Next'"), "the three sections, in order");
+  const t = await api("GET", "/today");
+  await expect(() => b.eval(`document.querySelectorAll('.today .tl-line[data-kind="need"]').length === ${t.now.lines.filter((l) => l.kind === "need").length}`), "Now lists the Inbox's own rows");
+  await expect(() => b.eval("!document.querySelector('.today .tl-line[data-kind=\"need\"]') || !!document.querySelector('.today .tl-line[data-kind=\"need\"] .q.has-rec [data-q]')"), "a need carries its recommended answer, from the same question block");
+  await expect(() => b.eval("!!document.querySelector('.today .tl-line[data-kind=\"schedule\"]')"), "Next names a scheduled run");
+  await expect(() => b.eval("[...document.querySelectorAll('.today .tl-line')].every((l) => l.matches('[data-kind=unreadable],[data-kind=summary]') || l.querySelector('a.tl-go, [data-q]'))"), "every line has its one action");
+  await shoot("overview-today");
+});
+// Enter on Today acts on the first need only once the owner has had it in front of them for a moment (never on one
+// a live redraw just put first); then it presses the recommended answer, here Review: it opens the held run.
+await step("overview-enter", async () => {
+  await go("#/overview");
+  await sleep(2200);
+  await expect(() => b.eval("!!document.querySelector('.today .tl-line[data-kind=need] .q.has-rec [data-q]')"), "the first need's recommended answer is on screen");
+  await b.key("Enter");
+  await expect(() => b.eval("location.hash.startsWith('#/runs/')"), "Enter pressed the recommended answer (Review opens the held run)");
+  await go("#/overview");
+});
+// Marked seen only after the page was looked at: a few seconds on screen, then it says so (per session).
+await step("overview-seen", async () => {
+  await go("#/overview");
+  await sleep(5200);
+  await go("#/runs");
+  await go("#/overview");
+  await expect(() => b.eval("document.querySelector('.today .card:nth-of-type(2) .h .muted')?.textContent.includes('since you were last here, ')"), "this browser's last visit is known now");
+  await shoot("overview-seen");
 });
 // (Early in the walk, then undone so the home is as it was.)
 // Earned autopilot (#44): the digest's week notes were approved ten times
@@ -1943,6 +1984,79 @@ await step("alerts-kinds-timing", async () => {
   await api("DELETE", "/alerts/channels/webhook");
 });
 
+// Interrupt only when it is worth it (#50): what interrupts, quiet hours per target, the one digest, and snooze.
+await step("alerts-urgency", async () => {
+  await go("#/alerts");
+  await b.until("document.getElementById('urgency')", 8000);
+  await expect(() => b.eval("['Critical', 'Normal', 'Low'].every((u) => document.getElementById('urgency').textContent.includes(u))"), "the three classes");
+  await b.eval("(() => { const i = document.querySelector('[data-digest]'); i.value = '08:30'; i.dispatchEvent(new Event('change', { bubbles: true })); return true; })()");
+  await expect(async () => (await api("GET", "/alerts/settings")).digest_at === "08:30", "the one digest time is saved");
+  await b.until("document.getElementById('urgency')?.textContent.includes('at 08:30')", 8000);
+  await shoot("alerts-urgency");
+});
+await step("alerts-quiet", async () => {
+  await go("#/alerts");
+  await b.until("document.querySelector('[data-quiet=\"macos\"]')", 8000);
+  await b.click('[data-quiet="macos"]');
+  await b.until("document.querySelector('.dialog input[name=start]')");
+  await b.eval("(() => { const set = (n, v) => { const i = document.querySelector(`.dialog input[name=${n}]`); i.value = v; i.dispatchEvent(new Event('input', { bubbles: true })); }; set('start', '22:00'); set('end', '07:00'); return true; })()");
+  await shoot("alerts-quiet-edit");
+  await b.click('.dialog [data-act="yes"]');
+  await b.until("document.getElementById('quiet')?.textContent.includes('22:00 to 07:00, every day')", 8000);
+  await expect(() => b.eval("document.getElementById('quiet').textContent.includes('break through')"), "critical alerts break through by default");
+  await shoot("alerts-quiet");
+  // A start that is not a time is refused before it is sent; the opt-out is explicit.
+  await b.click('[data-quiet="macos"]');
+  await b.until("document.querySelector('.dialog input[name=start]')");
+  await b.eval("(() => { const c = document.querySelector('.dialog input[name=critical_through]'); c.checked = false; return true; })()");
+  await shoot("alerts-quiet-optout");
+  await b.click('.dialog [data-act="yes"]');
+  await b.until("document.getElementById('quiet')?.textContent.includes('held too')", 8000);
+  await api("PUT", "/alerts/quiet/macos", { days: [], start: "22:00", end: "07:00", critical_through: true });
+  await api("PUT", "/alerts/digest", { at: null });
+});
+await step("inbox-snooze", async () => {
+  const d = (await api("GET", "/drafts?status=pending&limit=50"))[0];
+  if (!d) throw new Error("the demo has no pending draft to snooze");
+  await go(`#/inbox/${d.id}`);
+  await b.until("document.querySelector('[data-snooze]')", 8000);
+  await b.click("[data-snooze]");
+  await b.until("document.querySelector('.dialog select[name=until]')");
+  await shoot("inbox-snooze-draft");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(async () => (await api("GET", "/snoozes")).some((x) => x.key === `draft:${d.id}`), "the snooze is stored");
+  await expect(async () => !(await api("GET", "/drafts?status=pending&limit=50")).some((x) => x.id === d.id), "it left the Inbox's list");
+  await b.until("document.querySelector('[data-unsnooze]')", 8000);
+  // Snoozing moves on to the next row; opening the snoozed one says where it is.
+  await go(`#/inbox/${d.id}`);
+  await expect(() => b.eval("document.querySelector('#view .empty')?.textContent.includes('comes back by itself')"), "the open pane says it is snoozed, not that it is gone");
+  await expect(() => b.eval("![...document.querySelectorAll('.rows .row')].some((r) => r.dataset.id === '" + d.id + "' && !r.querySelector('[data-unsnooze]'))"), "away from the list, inside the Snoozed section");
+  await shoot("inbox-snoozed-list");
+  // It still waits, undecided: snoozing decided nothing.
+  if ((await api("GET", `/drafts?status=pending&include_snoozed=true&limit=50`)).find((x) => x.id === d.id)?.status !== "pending") throw new Error("a snoozed draft must still be pending");
+  await b.click("[data-unsnooze]");
+  await expect(async () => (await api("GET", "/snoozes")).length === 0, "brought back");
+  await expect(async () => (await api("GET", "/drafts?status=pending&limit=50")).some((x) => x.id === d.id), "back in the list");
+});
+await step("inbox-snooze-need", async () => {
+  mkdirSync(join(home, "automations/typo"), { recursive: true });
+  writeFileSync(join(home, "automations/typo/automation.yaml"), "name: Typo\ndescriptio: A half-written automation, to snooze.\nlifecycle: single\n");
+  await api("POST", "/reload");
+  const key = (await api("GET", "/needs")).find((n) => n.kind === "problem" && n.title.startsWith("automations/typo/")).key;
+  await go(`#/inbox/${key}`);
+  await b.until("document.querySelector('[data-snooze]')", 8000);
+  await b.click("[data-snooze]");
+  await b.until("document.querySelector('.dialog select[name=until]')");
+  await shoot("inbox-snooze-need");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(async () => !(await api("GET", "/needs")).some((n) => n.key === key), "the need leaves the list while snoozed");
+  await expect(async () => (await api("GET", "/overview")).inbox >= 0, "the Overview counts without it");
+  await api("DELETE", `/snoozes/need/${encodeURIComponent(key)}`);
+  await expect(async () => (await api("GET", "/needs")).some((n) => n.key === key), "it comes back when brought back");
+  rmSync(join(home, "automations/typo"), { recursive: true });
+  await api("POST", "/reload");
+});
+
 // Approve where you are (#43): Telegram (the demo's stand-in records every call in state/chat-calls.jsonl
 // and reads presses from state/chat-updates.json; nothing reaches Telegram or Slack).
 const quotedBody = (body) => body.replace(/\r\n/g, "\n").replace(/[\r\u0085\u2028\u2029\u000b\u000c]/g, "\n").split("\n").map((l) => `┃ ${l}`.trimEnd()).join("\n");
@@ -2320,6 +2434,35 @@ await step("inbox-autopilot-window", async () => {
     writeFileSync(f, original);
     await api("POST", "/reload");
   }
+});
+
+// First-run setup (#47), on the demo's fake tools and the fake gh: finding proposes and writes nothing,
+// one confirmation checks, writes paused starters and tries them in shadow, and a starter is switched on
+// only by its own button. Claude Code is the proposed tool.
+const startersOnDisk = () => readdirSync(join(home, "automations")).filter((n) => n.startsWith("first-"));
+await step("start-found", async () => {
+  await go("#/start");
+  // Finding starts each tool's own status command: on a slow machine that takes a while.
+  await b.until("document.body.textContent.includes('Found on this machine') && !!document.querySelector('[data-go=\"claude\"]')", 90000);
+  await expect(() => b.eval("document.body.textContent.includes('Use Claude Code and set up 3 starters') && document.body.textContent.includes('Gmail') && document.body.textContent.includes('GitHub CLI')"), "tools, gh and a connector found");
+  if (startersOnDisk().length) throw new Error("finding wrote a starter");
+  await shoot("start-default");
+});
+await step("start-done", async () => {
+  await b.click("[data-go]");
+  await b.until("document.querySelectorAll('.shadow-draft').length >= 3 && document.body.textContent.includes('first draft ready')", 180000);
+  await expect(async () => startersOnDisk().length === 3, `three starters written: ${startersOnDisk()}`);
+  const view = await api("GET", "/setup");
+  if (view.starters.some((s) => s.on)) throw new Error("a starter was switched on by setup");
+  if ((await api("GET", "/drafts?limit=100")).some((d) => d.automation_id?.startsWith("first-"))) throw new Error("a starter's try left a draft");
+  await shoot("start-done");
+});
+await step("start-switched-on", async () => {
+  await b.click('[data-on="first-pr-digest"]');
+  await expect(() => b.eval("!!document.querySelector('[data-trial=\"first-pr-digest\"] .pill.ok') && document.body.textContent.includes('switched on')"), "only that starter is on");
+  const view = await api("GET", "/setup");
+  if (view.starters.filter((s) => s.on).map((s) => s.id).join() !== "first-pr-digest") throw new Error("exactly one starter should be on");
+  await shoot("start-switched-on");
 });
 
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,

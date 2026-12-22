@@ -85,7 +85,15 @@ str_enum! {
         HoldReleased => "hold.released",
         VerifyStarted => "verify.started",
         NotificationSent => "notification.sent",
+        /// Held for a daily summary, the digest or quiet hours (#50); `element` is `channel.kind`.
         NotificationHeld => "notification.held",
+        /// Several held notifications went out as one message (#50): `element` is `channel.digest` or
+        /// `channel.quiet`, `count` how many were folded in. Counts and ids only, never text.
+        NotificationFolded => "notification.folded",
+        /// A row was snoozed (#50): `element` is the row's kind, `duration_ms` how long for.
+        SnoozeSet => "snooze.set",
+        /// A snoozed row came back (#50): `element` is its kind, `duration_ms` how long it was away.
+        SnoozeReturned => "snooze.returned",
         InboxSample => "inbox.sample",
         NewOpened => "new.opened",
         NewDrafted => "new.drafted",
@@ -99,6 +107,12 @@ str_enum! {
         FixCancelled => "fix.cancelled",
         FixHandEdit => "fix.hand_edit",
         SetupFirstGoodRun => "setup.first_good_run",
+        /// A step of first-run setup was reached (#47); `element` is the step.
+        SetupStep => "setup.step",
+        /// The first starter tried in shadow produced something to look at (#47); `duration_ms` since the home was made.
+        SetupFirstGoodTry => "setup.first_good_try",
+        /// First-run setup was left unfinished (#47); `element` is the step where it stopped.
+        SetupAbandoned => "setup.abandoned",
         SuggestionOffered => "suggestion.offered",
         SuggestionAccepted => "suggestion.accepted",
         SuggestionRejected => "suggestion.rejected",
@@ -450,6 +464,20 @@ fn ms_between(from: DateTime<Utc>, to: DateTime<Utc>) -> u64 {
     (to - from).num_milliseconds().max(0) as u64
 }
 
+/// Whether an event is the owner acting on something (deciding, answering, fixing, releasing), not looking.
+fn is_action(k: Kind) -> bool {
+    matches!(
+        k,
+        Kind::DecisionInput
+            | Kind::DraftDecided
+            | Kind::QuestionResolved
+            | Kind::FixApplied
+            | Kind::HoldReleased
+            | Kind::SuggestionAccepted
+            | Kind::SuggestionRejected
+    )
+}
+
 /// Sittings: a session's events in time order, split where the gap exceeds [`SITTING_GAP_SECS`].
 /// Returns, per sitting, its events' indexes.
 fn sittings(events: &[Event]) -> Vec<Vec<usize>> {
@@ -562,8 +590,13 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
     }
 
     let sits = sittings(events);
-    let (mut per_sitting, mut pages_per_sitting) = (Samples::default(), Samples::default());
+    let (mut per_sitting, mut pages_per_sitting, mut first_action) = (Samples::default(), Samples::default(), Samples::default());
     for s in &sits {
+        // From the sitting's first event to the first thing the owner did about something (#49).
+        let start = events[*s.first().unwrap_or(&0)].at;
+        if let Some(&i) = s.iter().find(|&&i| is_action(events[i].kind)) {
+            first_action.add(events[i].at, ms_between(start, events[i].at));
+        }
         let at = events[*s.last().unwrap_or(&0)].at;
         let decisions = s.iter().filter(|&&i| events[i].kind == Kind::DecisionInput).count();
         let views = s.iter().filter(|&&i| events[i].kind == Kind::ViewEnter).count();
@@ -756,6 +789,19 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
             first_good.add(e.at, d);
         }
     }
+    let mut first_try = Samples::default();
+    for e in of_kind(Kind::SetupFirstGoodTry) {
+        if let Some(d) = e.duration_ms {
+            first_try.add(e.at, d);
+        }
+    }
+    let mut abandoned =
+        tally("setup.abandoned", "Setup and creation", "First-run setup left unfinished", count_of(Kind::SetupAbandoned), None);
+    let mut left_at: BTreeMap<String, usize> = BTreeMap::new();
+    for e in of_kind(Kind::SetupAbandoned) {
+        *left_at.entry(e.element.as_ref().map(|t| t.as_str().to_string()).unwrap_or_else(|| "other".into())).or_default() += 1;
+    }
+    abandoned.parts = left_at.into_iter().collect();
 
     // Questions with a recommendation (#46): the time to answer, by whether the recommendation was
     // taken, so a before and after (the weekly trend) and with and without one can be read.
@@ -809,6 +855,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         m(to_action_telegram, "notify.to_action_telegram", "Interruptions", "Notification to action, in Telegram", Unit::Ms),
         m(to_action_slack, "notify.to_action_slack", "Interruptions", "Notification to action, in Slack", Unit::Ms),
         m(&pages_per_sitting, "nav.pages_per_sitting", "Navigation", "Pages per sitting", Unit::Count),
+        m(&first_action, "nav.time_to_first_action", "Navigation", "Time to the first action in a sitting", Unit::Ms),
         m(&search_time, "nav.time_to_find", "Navigation", "Time to find with Go to… (⌘K)", Unit::Ms),
         m(&new_drafted, "setup.new_opened_to_drafted", "Setup and creation", "New… opened to drafted", Unit::Ms),
         m(&new_saved, "setup.new_drafted_to_saved", "Setup and creation", "New… drafted to saved", Unit::Ms),
@@ -816,6 +863,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         m(&new_enabled, "setup.new_saved_to_enabled", "Setup and creation", "New… saved to enabled", Unit::Ms),
         m(&fix_time, "setup.fix_to_applied", "Setup and creation", "Fix… to applied", Unit::Ms),
         m(&first_good, "setup.init_to_first_good_run", "Setup and creation", "Setup to the first good run", Unit::Ms),
+        m(&first_try, "setup.init_to_first_good_try", "Setup and creation", "Setup to the first starter's shadow draft", Unit::Ms),
     ];
 
     let mut measures = measures;
@@ -892,7 +940,22 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         Tally { parts: notify_parts.1, ..tally("notify.seen", "Interruptions", "Seen after they were sent", seen_n, Some(with_entity)) },
         Tally { parts: notify_parts.2, ..tally("notify.acted", "Interruptions", "Acted on", acted_n, Some(with_entity)) },
         Tally { parts: notify_parts.3, ..tally("notify.ignored", "Interruptions", "Ignored", with_entity - seen_n, Some(with_entity)) },
-        tally("notify.held", "Interruptions", "Held for a daily summary", count_of(Kind::NotificationHeld), None),
+        tally("notify.held", "Interruptions", "Held for a summary or quiet hours", count_of(Kind::NotificationHeld), None),
+        tally(
+            "notify.folded",
+            "Interruptions",
+            "Held notifications folded into one message",
+            of_kind(Kind::NotificationFolded).map(|e| e.count.unwrap_or(0) as usize).sum(),
+            None,
+        ),
+        tally("notify.snoozed", "Interruptions", "Rows snoozed", count_of(Kind::SnoozeSet), None),
+        tally(
+            "notify.snooze_returned",
+            "Interruptions",
+            "Snoozed rows that came back",
+            count_of(Kind::SnoozeReturned),
+            Some(count_of(Kind::SnoozeSet)),
+        ),
         tally("nav.dead_ends", "Navigation", "Pages left without acting (dead ends)", dead_ends, Some(enters)),
         tally("nav.back_forward", "Navigation", "Back and forward", count_of(Kind::NavBack) + count_of(Kind::NavForward), None),
         tally("nav.search_empty", "Navigation", "Go to… with no result", search_empty, Some(searches.len())),
@@ -937,6 +1000,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         tally("setup.new_first_run", "Setup and creation", "New… first run", count_of(Kind::NewFirstRun), Some(count_of(Kind::NewOpened))),
         tally("setup.new_enabled", "Setup and creation", "New… enabled", count_of(Kind::NewEnabled), Some(count_of(Kind::NewOpened))),
         tally("setup.new_abandoned", "Setup and creation", "New… given up", count_of(Kind::NewAbandoned), Some(count_of(Kind::NewOpened))),
+        abandoned,
         tally("setup.fix_opened", "Setup and creation", "Fix… opened", count_of(Kind::FixOpened), None),
         tally("setup.fix_applied", "Setup and creation", "Fix… applied", count_of(Kind::FixApplied), Some(count_of(Kind::FixOpened))),
         tally("setup.hand_edits", "Setup and creation", "Problems that needed a hand edit", count_of(Kind::FixHandEdit), None),
@@ -1276,6 +1340,38 @@ mod tests {
         assert_eq!(measure(&s, "notify.per_day").p50, Some(3));
     }
 
+    /// #50: held, folded and snoozed are counted, as counts only; none of them can be posted by the page.
+    #[test]
+    fn held_folded_and_snoozed_notifications_are_counted() {
+        let mut folded = ev(Kind::NotificationFolded, 0);
+        folded.element = Some(tag("slack.quiet"));
+        folded.count = Some(3);
+        let mut other = ev(Kind::NotificationFolded, 1);
+        other.count = None;
+        let mut set = ev(Kind::SnoozeSet, 0);
+        set.element = Some(tag("draft"));
+        set.duration_ms = Some(3_600_000);
+        let evs = vec![
+            ev(Kind::NotificationHeld, 0),
+            ev(Kind::NotificationHeld, 0),
+            folded,
+            other,
+            set.clone(),
+            set,
+            ev(Kind::SnoozeReturned, 2),
+        ];
+        let s = summarise(&evs, at(3));
+        assert_eq!(tally_of(&s, "notify.held").n, 2);
+        assert_eq!(tally_of(&s, "notify.folded").n, 3, "the alerts folded, not the messages");
+        let snoozed = tally_of(&s, "notify.snoozed");
+        assert_eq!(snoozed.n, 2);
+        let back = tally_of(&s, "notify.snooze_returned");
+        assert_eq!((back.n, back.of), (1, Some(2)));
+        for k in [Kind::NotificationFolded, Kind::SnoozeSet, Kind::SnoozeReturned, Kind::NotificationHeld] {
+            assert!(!k.from_page(), "{k}: only Hangar records it");
+        }
+    }
+
     #[test]
     fn decisions_and_notification_times_are_told_per_channel() {
         let mut evs = vec![];
@@ -1356,6 +1452,25 @@ mod tests {
         assert_eq!(measure(&s, "setup.fix_to_applied").p50, Some(5 * 60_000));
         assert_eq!(measure(&s, "setup.init_to_first_good_run").p50, Some(60_000));
         assert_eq!(tally_of(&s, "setup.new_saved").of, Some(1));
+    }
+
+    #[test]
+    fn first_run_setup_is_measured_by_its_first_shadow_draft_and_where_it_was_left() {
+        let mut first = ev(Kind::SetupFirstGoodTry, 1);
+        first.duration_ms = Some(90_000);
+        let mut left = ev(Kind::SetupAbandoned, 2);
+        left.element = Some(tag("check"));
+        let mut left_again = ev(Kind::SetupAbandoned, 3);
+        left_again.element = Some(tag("check"));
+        let mut other = ev(Kind::SetupAbandoned, 4);
+        other.element = None;
+        let s = summarise(&[ev(Kind::SetupStep, 0), first, left, left_again, other], at(5));
+        assert_eq!(measure(&s, "setup.init_to_first_good_try").p50, Some(90_000));
+        let t = tally_of(&s, "setup.abandoned");
+        assert_eq!(t.n, 3);
+        assert_eq!(t.parts, [("check".to_string(), 2), ("other".to_string(), 1)]);
+        assert!(!Kind::SetupStep.from_page() && !Kind::SetupFirstGoodTry.from_page(), "only Hangar records these");
+        assert!(!Kind::SetupAbandoned.from_page(), "the page asks the server, which records it once per attempt");
     }
 
     #[test]
@@ -1553,5 +1668,20 @@ mod tests {
         assert_eq!((row.auto_sent, row.n), (2, 0));
         assert_eq!((tally_of(&s, "trust.auto_sent").n, tally_of(&s, "trust.autopilot_reverted").n), (2, 1));
         assert_eq!(tally_of(&s, "trust.autopilot_reverted").of, Some(1));
+    }
+    #[test]
+    fn time_to_the_first_action_runs_from_the_sittings_start_to_its_first_decision() {
+        let mut look = ev(Kind::ViewEnter, 0);
+        look.at = at(0);
+        let mut act = ev(Kind::QuestionResolved, 0);
+        act.at = at(0) + Duration::seconds(12);
+        let mut act2 = ev(Kind::DraftDecided, 0);
+        act2.at = at(0) + Duration::seconds(40);
+        // A second sitting, ten hours later, in which the owner only looks: no sample.
+        let mut only_looking = ev(Kind::ViewEnter, 10);
+        only_looking.at = at(10);
+        let s = summarise(&[look, act2, act, only_looking], at(11));
+        let m = measure(&s, "nav.time_to_first_action");
+        assert_eq!((m.n, m.p50), (1, Some(12_000)), "the first action, not the second; a sitting without one adds nothing");
     }
 }

@@ -4,7 +4,7 @@
 //! atomically), and an approved draft is carried out by its action from
 //! `actions.yaml`, never by the agent. Every step is audited with the final text.
 
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -643,7 +643,7 @@ impl Engine {
                 )
                 .await;
                 self.alert(
-                    Alert::new(AlertKind::Delivery).of(&d.automation_id).at(format!("inbox/{}", d.id)),
+                    Alert::new(AlertKind::Delivery, Rules::normal()).of(&d.automation_id).at(format!("inbox/{}", d.id)),
                     "An approved action may not have gone out",
                     msg,
                 );
@@ -718,7 +718,7 @@ impl Engine {
         self.undone_remote(&d.id).await;
         self.inner.bus.publish("draft", Some(&d.id));
         self.alert(
-            Alert::new(AlertKind::Approval).of(actor).at(format!("inbox/{}", d.id)),
+            Alert::new(AlertKind::Approval, Rules::approval(&d.id)).of(actor).at(format!("inbox/{}", d.id)),
             "Approval needed: an automatic send is waiting for you",
             &format!("{} draft for `{}`: {}", d.subject.as_deref().unwrap_or("A"), d.action, why),
         );
@@ -838,7 +838,7 @@ impl Engine {
                 self.audit(actor, "draft.failed", format!("draft:{}", d.id), json!({ "action": d.action, "error": msg })).await;
                 self.follow_up_failed_action(&d, &msg, FAILED_HOW).await;
                 self.alert(
-                    Alert::new(AlertKind::Delivery).of(&d.automation_id).at(format!("inbox/{}", d.id)),
+                    Alert::new(AlertKind::Delivery, Rules::normal()).of(&d.automation_id).at(format!("inbox/{}", d.id)),
                     "An approved action failed",
                     &msg,
                 );
@@ -889,7 +889,7 @@ impl Engine {
             self.refresh_closure(&d.run_id).await;
         }
         self.alert(
-            Alert::new(AlertKind::Delivery).of(&d.automation_id).at(format!("inbox/{}", d.id)),
+            Alert::new(AlertKind::Delivery, Rules::normal()).of(&d.automation_id).at(format!("inbox/{}", d.id)),
             "Sent, but the outbox changed the text",
             &what,
         );

@@ -1301,6 +1301,13 @@ async fn an_unfinished_run_near_its_deadline_gets_one_reminder() {
     assert_eq!(item.priority, Priority::Required);
     assert!(item.detail.contains("1 draft(s) waiting"), "{}", item.detail);
     assert!(h.notes.sent.lock().expect("lock").iter().any(|(t, _)| t.contains("the vote closes")));
+    // The alert declared its own urgency rule (#50): critical once its deadline is within the hour, kept with it.
+    let stored = e.store().list_alerts(Some(hangar_core::alerts::Kind::Deadline), None, 5).await.expect("alerts");
+    let deadline = run.deadline.as_ref().expect("deadline").at;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].rules, hangar_core::alerts::Rules::deadline(deadline));
+    assert_eq!(stored[0].rules.urgency.at(deadline - chrono::Duration::minutes(59)), hangar_core::alerts::Urgency::Critical);
+    assert_eq!(stored[0].rules.urgency.at(deadline - chrono::Duration::minutes(61)), hangar_core::alerts::Urgency::Normal);
 
     // Far from its deadline: nothing yet.
     let later = (chrono::Utc::now() + chrono::Duration::hours(30)).to_rfc3339();

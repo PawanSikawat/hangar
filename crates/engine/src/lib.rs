@@ -66,18 +66,25 @@ pub mod overview_run;
 pub mod profile;
 pub mod prompt;
 pub mod question;
+pub mod quiet;
 pub mod remote;
 pub mod resolve;
 pub mod runner;
 pub mod scope;
+pub mod setup;
+pub mod snooze;
 pub mod sources;
 pub mod steps;
+pub mod today;
 pub mod triage;
 pub mod triggers;
 pub mod tripwire;
 pub mod tune;
 pub mod why;
 pub mod workspace;
+
+#[cfg(test)]
+mod quiet_tests;
 
 pub use engine::{Engine, EngineBuilder, LiveFeed};
 pub use error::EngineError;

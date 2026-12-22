@@ -20,6 +20,8 @@ pub struct CaseFilter {
     pub with_deadline: bool,
     /// No limit at all: a check that must see every matching case (#40 Y3-F03).
     pub uncapped: bool,
+    /// Only cases closed after this moment, newest closing first (#49).
+    pub closed_after: Option<DateTime<Utc>>,
 }
 
 const COLUMNS: &str = "id, automation_id, key, title, url, status, created_at, updated_at, closed, deadline";
@@ -179,7 +181,14 @@ impl Store {
             if f.with_deadline {
                 sql.push_str(" AND deadline IS NOT NULL");
             }
-            sql.push_str(" ORDER BY updated_at DESC LIMIT ?");
+            let order = if let Some(t) = f.closed_after {
+                sql.push_str(" AND closed IS NOT NULL AND julianday(json_extract(closed, '$.at')) > julianday(?)");
+                args.push(Sql::Text(t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)));
+                " ORDER BY julianday(json_extract(closed, '$.at')) DESC LIMIT ?"
+            } else {
+                " ORDER BY updated_at DESC LIMIT ?"
+            };
+            sql.push_str(order);
             args.push(Sql::Integer(if f.uncapped { -1 } else { f.limit.unwrap_or(200).min(5000) as i64 }));
             let mut stmt = c.prepare(&sql)?;
             Ok(stmt.query_map(params_from_iter(args), from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)

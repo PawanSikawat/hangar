@@ -25,7 +25,11 @@ pub async fn autopilots(State(e): State<Engine>) -> ApiResult<Vec<hangar_engine:
 
 pub async fn list(State(e): State<Engine>, Query(q): Query<SuggestionQuery>) -> ApiResult<Vec<SuggestionView>> {
     let statuses = parse_list::<SuggestionStatus>(q.status.as_deref())?;
-    Ok(Json(e.suggestions(None, &statuses).await?))
+    let mut all = e.suggestions(None, &statuses).await?;
+    // A snoozed suggestion is left out of the list until it returns (#50).
+    let away = e.snoozed_keys().await;
+    all.retain(|s| !away.contains(&hangar_engine::snooze::key("suggestion", &s.suggestion.id)));
+    Ok(Json(all))
 }
 
 /// One evidence run, as the Inbox lists it.

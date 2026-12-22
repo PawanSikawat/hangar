@@ -9,7 +9,7 @@
 //! Runs and background calls (triage, descriptions, analyses) are stopped
 //! by a cap; Verify safety and approved deliveries are only counted.
 
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::registry::Registry;
 use std::sync::{Arc, Mutex};
 
@@ -252,7 +252,7 @@ impl Engine {
             resolved_at: None,
         };
         let _ = self.inner.store.save_items(vec![item]).await;
-        self.alert(Alert::new(AlertKind::Budget).at("settings"), "Budget reached", &r.message);
+        self.alert(Alert::new(AlertKind::Budget, Rules::normal()).at("settings"), "Budget reached", &r.message);
         self.inner.bus.publish("item", None);
     }
 
@@ -378,7 +378,10 @@ impl Engine {
             self.alert(
                 cap.automation_id
                     .as_deref()
-                    .map_or_else(|| Alert::new(AlertKind::Budget), |id| Alert::new(AlertKind::Budget).of(id))
+                    .map_or_else(
+                        || Alert::new(AlertKind::Budget, Rules::normal()),
+                        |id| Alert::new(AlertKind::Budget, Rules::normal()).of(id),
+                    )
                     .usd(t.usd)
                     .at("settings"),
                 "Budget at 80%",

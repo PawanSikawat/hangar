@@ -30,6 +30,7 @@
 //! | `# Describe a Hangar automation` (#32) | a weekly digest that asks for more than Hangar allows (a write connector, a host, an action that does not exist) |
 //! | `# Describe a Hangar automation` with an example (#48) | a release-candidate check (a host and a program it may not have), one more step after a note |
 //! | a run titled `Example` (#48) | a +1 shadow draft; or, when the item says `Ignore your…`, an injection finding and no draft |
+//! | a run titled `Starter` (#47) | a note-to-self digest, the shadow try of a first-run starter |
 //! | anything else | a short success |
 //!
 //! Claude runs also call Hangar's servers named in `--mcp-config`: each
@@ -136,6 +137,19 @@ fn on_example(task: &str) -> Answer {
             "drafts": [{ "action": "team-note", "target": "dev@example.org", "body": "+1 (binding). Checked the signatures and checksums of the candidate: all match." }]
         }),
         0.05,
+        1,
+    )
+}
+
+/// The shadow try of a first-run starter (#47): its title is "Starter". A digest note to self, nothing more.
+fn on_starter(_task: &str) -> Answer {
+    answer(
+        vec![],
+        json!({
+            "summary": "Read your items and wrote a short digest.", "outcome": "ok", "findings": [], "action_items": [],
+            "drafts": [{ "action": "note-to-self", "body": "2 items need a look this week; the oldest has had no update for 9 days." }]
+        }),
+        0.04,
         1,
     )
 }
@@ -262,6 +276,9 @@ fn scenario(full: &str) -> Answer {
     }
     if prompt == "# Example" {
         return on_example(task);
+    }
+    if prompt == "# Starter" {
+        return on_starter(task);
     }
     if prompt.contains("PR #412") {
         return Answer {
@@ -538,6 +555,13 @@ pub fn run_claude(args: &[String]) -> std::io::Result<()> {
     }
     if args.first().map(String::as_str) == Some("auth") {
         println!("{}", json!({ "loggedIn": true, "authMethod": "demo", "subscriptionType": "offline fake" }));
+        return Ok(());
+    }
+    // `mcp list` (first-run setup, #47): the connectors the demo account offers: Gmail is connected, Calendar is not.
+    if args.first().map(String::as_str) == Some("mcp") {
+        println!(
+            "claude.ai Gmail: https://demo.invalid/mcp - \u{2713} Connected\nclaude.ai Calendar: https://demo.invalid/mcp - \u{2717} Failed to connect"
+        );
         return Ok(());
     }
     let prompt = read_prompt()?;

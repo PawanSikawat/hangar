@@ -4,6 +4,7 @@
 mod demo;
 mod docs;
 mod fake_agent;
+mod first_run;
 mod starter;
 
 use std::net::SocketAddr;
@@ -49,8 +50,17 @@ enum Command {
         #[arg(long)]
         rotate: bool,
     },
-    /// Create a home with example definitions (existing files are kept).
-    Init,
+    /// Create a home with example definitions (existing files are kept), then find your AI
+    /// tools and GitHub login, check them and try a few starters on your real data. You
+    /// confirm once; nothing is switched on or sent.
+    Init {
+        /// Confirm setup without asking (it still never switches anything on).
+        #[arg(long)]
+        yes: bool,
+        /// Only write the files; skip finding and trying.
+        #[arg(long)]
+        no_setup: bool,
+    },
     /// Validate the definitions and run every health check. Each definition
     /// problem Hangar can fix by itself shows its fix.
     Check {
@@ -572,7 +582,8 @@ fn skill_folders(home: &std::path::Path) -> Vec<(PathBuf, &'static str)> {
     vec![(home.join(".agents/skills"), "Codex and Antigravity"), (home.join(".claude/skills"), "Claude Code")]
 }
 
-fn init(home: &std::path::Path) -> Result<()> {
+async fn init(home: &std::path::Path, yes: bool, no_setup: bool) -> Result<()> {
+    use std::io::IsTerminal as _;
     let written = starter::write(home)?;
     println!("Hangar home: {}", home.display());
     if written.is_empty() {
@@ -582,8 +593,16 @@ fn init(home: &std::path::Path) -> Result<()> {
             println!("  created {f}");
         }
     }
-    println!("\nNext: `hangar check`, then `hangar serve --open`.");
-    Ok(())
+    // Finding and trying start the owner's AI tools, so they run only where someone is there to
+    // answer (a terminal), or when asked for with --yes.
+    if no_setup || !(yes || std::io::stdin().is_terminal()) {
+        println!(
+            "\nNext: `hangar check`, then `hangar serve --open` (its first-run page finds your AI tools and tries a few starters), or `hangar init --yes` here."
+        );
+        return Ok(());
+    }
+    let engine = Engine::builder(home).build().with_context(|| format!("cannot open {}", home.display()))?;
+    first_run::run(&engine, &mut std::io::stdin().lock(), &mut std::io::stdout(), yes).await
 }
 
 async fn check(home: PathBuf, fix: bool, yes: bool, json: bool) -> Result<()> {

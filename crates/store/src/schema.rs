@@ -540,6 +540,50 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE drafts ADD COLUMN action_hash TEXT;
     "#,
+    // 38: interrupting only when it is worth it (#50). Snoozes are rows with the time they end: whether a
+    // row is hidden is computed from `until` when it is read, never from a timer, so a stopped Hangar
+    // loses none. A held delivery remembers what held it (`held_as`: the daily summary, the digest
+    // or quiet hours) so a claim that is undone puts it back where it was.
+    r#"
+    CREATE TABLE snoozes (
+        key              TEXT PRIMARY KEY,
+        kind             TEXT NOT NULL,
+        until            TEXT NOT NULL,
+        silence_critical INTEGER NOT NULL DEFAULT 0,
+        created_at       TEXT NOT NULL,
+        returned_at      TEXT
+    );
+    ALTER TABLE alert_deliveries ADD COLUMN held_as TEXT;
+    -- What an alert declared about itself when it was raised: its urgency rule, when it lapses, whether a snooze
+    -- may hold it back (JSON). Older alerts have none, and are read as always delivered.
+    ALTER TABLE alerts ADD COLUMN rules TEXT;
+    UPDATE alert_deliveries SET held_as = 'digest' WHERE state IN ('digest', 'digesting');
+    "#,
+    // 39: what a snooze was set on, and which alerts held for this Mac were shown (#50 review). A snooze
+    // names the cause it was set on (a hold's run), so a new cause is never pre-snoozed; a held Mac alert
+    // is shown once by its id (`released_at`), never by a time that a later insert could fall behind.
+    r#"
+    ALTER TABLE snoozes ADD COLUMN cause TEXT NOT NULL DEFAULT '';
+    ALTER TABLE alerts ADD COLUMN released_at TEXT;
+    UPDATE alerts SET released_at = at
+      WHERE (',' || sent_to || ',') LIKE '%,macos (summary),%'
+        AND at <= coalesce((SELECT digest_at FROM alert_channels WHERE channel = 'macos'), '0');
+    UPDATE alerts SET released_at = at
+      WHERE (',' || sent_to || ',') LIKE '%,macos (low),%'
+        AND at <= coalesce((SELECT digest_at FROM alert_channels WHERE channel = 'macos-low'), '0');
+    UPDATE alerts SET released_at = at
+      WHERE (',' || sent_to || ',') LIKE '%,macos (quiet),%'
+        AND at <= coalesce((SELECT digest_at FROM alert_channels WHERE channel = 'macos-quiet'), '0');
+    "#,
+    // 40: when a need's cause began (#50 review): a disk that went low, a health check that started failing. A snooze
+    // names the episode it was set in, so a new episode is never pre-snoozed, and reading never has to guess when
+    // one ended: only the event that knows (the check passing) ends it.
+    r#"
+    CREATE TABLE episodes (
+        key   TEXT PRIMARY KEY,
+        since TEXT NOT NULL
+    );
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

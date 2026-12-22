@@ -22,7 +22,7 @@ use std::fmt::Debug;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::enums::{Agent, CheckStatus};
 use hangar_core::model::Run;
 use serde_json::json;
@@ -211,35 +211,26 @@ impl Engine {
             if self.auto_state(|s| s.tried.get(&agent) == Some(&current)).unwrap_or(true) {
                 return;
             }
-            // One check per tool at a time, the owner's button included.
-            let took = self.inner.verifying.lock().map(|mut v| v.insert(agent)).unwrap_or(false);
+            // One check per tool at a time, the owner's button and setup's included.
+            let slot = self.claim_verify(agent);
             // The owner's check may have ended between the look above and taking the slot: its
             // result, a failure too, stands (#42 review VSAFE-F02).
-            if took && self.checked_for(agent, &current).await {
-                if let Ok(mut v) = self.inner.verifying.lock() {
-                    v.remove(&agent);
-                }
+            if slot.is_some() && self.checked_for(agent, &current).await {
                 return;
             }
-            if !took {
+            let Some(slot) = slot else {
                 let woken = self.inner.verify_changed.notified();
                 tokio::pin!(woken);
                 woken.as_mut().enable();
                 tokio::select! { () = woken => {}, () = tokio::time::sleep(LOOK_EVERY) => {} }
                 continue;
-            }
+            };
             self.auto_state(|s| {
                 s.tried.insert(agent, current.clone());
                 s.errors.remove(&agent);
             });
             self.inner.bus.publish("agents", Some(agent.as_str()));
-            let outcome = self.verify_agent_by(agent, Starter::Hangar).await;
-            if let Ok(mut v) = self.inner.verifying.lock() {
-                v.remove(&agent);
-            }
-            if let Ok(mut m) = self.inner.detected.lock() {
-                m.remove(&agent);
-            }
+            let outcome = self.verify_slotted(agent, Starter::Hangar, slot).await;
             match outcome {
                 Ok(v) if v.passed => {}
                 Ok(v) => {
@@ -271,7 +262,7 @@ impl Engine {
         let first = self.auto_state(|s| s.told.insert(agent, version.to_string()).as_deref() != Some(version)).unwrap_or(false);
         if first {
             self.alert(
-                Alert::new(AlertKind::System).at("agents"),
+                Alert::new(AlertKind::System, Rules::critical()).at("agents"),
                 &format!("{} {version} did not pass its safety check", agent.name()),
                 &hangar_core::needs::one_line(why, 200),
             );

@@ -16,6 +16,12 @@ pub struct DraftFilter {
     /// No limit at all: for the recoveries and de-duplication that must see
     /// every draft of a status (#40 Y3-F11).
     pub uncapped: bool,
+    /// Only drafts decided after this moment, newest decision first (#49: what went out since).
+    pub decided_after: Option<chrono::DateTime<chrono::Utc>>,
+    /// Only drafts with this policy (#49: what went out on its own).
+    pub policy: Option<hangar_core::enums::Policy>,
+    /// Only drafts that are, or are not, shadow drafts.
+    pub shadow: Option<bool>,
 }
 
 /// One action's drafts for one automation (#23): see
@@ -259,7 +265,22 @@ impl Store {
                 sql.push_str(" AND run_id = ?");
                 args.push(Sql::Text(r));
             }
-            sql.push_str(" ORDER BY created_at DESC LIMIT ?");
+            if let Some(p) = f.policy {
+                sql.push_str(" AND policy = ?");
+                args.push(Sql::Text(p.as_str().into()));
+            }
+            if let Some(s) = f.shadow {
+                sql.push_str(" AND shadow = ?");
+                args.push(Sql::Integer(i64::from(s)));
+            }
+            let order = if let Some(t) = f.decided_after {
+                sql.push_str(" AND decided_at IS NOT NULL AND julianday(decided_at) > julianday(?)");
+                args.push(Sql::Text(t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)));
+                " ORDER BY julianday(decided_at) DESC LIMIT ?"
+            } else {
+                " ORDER BY created_at DESC LIMIT ?"
+            };
+            sql.push_str(order);
             args.push(Sql::Integer(if f.uncapped { -1 } else { f.limit.unwrap_or(200).min(5000) as i64 }));
             let mut stmt = c.prepare(&sql)?;
             Ok(stmt.query_map(params_from_iter(args), from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)

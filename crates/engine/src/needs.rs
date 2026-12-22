@@ -32,9 +32,18 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 impl Engine {
-    /// Everything besides drafts and suggestions that waits on the owner,
-    /// critical first. A source that cannot be read is a row that says so.
+    /// Everything besides drafts and suggestions that waits on the owner and is not snoozed (#50),
+    /// critical first: the Inbox's list, and everything built on it (the Overview's Today). A snooze
+    /// leaves a row out only while it runs; the cause is untouched, so a held automation stays blocked.
     pub async fn needs(&self) -> Vec<Need> {
+        let mut all = self.needs_all().await;
+        let keys: std::collections::HashSet<String> = self.snoozed_with(Some(&all)).await.into_iter().map(|s| s.key).collect();
+        all.retain(|n| !keys.contains(&crate::snooze::key("need", &n.key)));
+        all
+    }
+
+    /// Every need, snoozed or not. A source that cannot be read is a row that says so.
+    pub async fn needs_all(&self) -> Vec<Need> {
         let reg = self.registry();
         let mut out = Vec::new();
         let row =
@@ -47,7 +56,14 @@ impl Engine {
              detail: String,
              href: String| Need { kind, key, critical, automation, subject, title, detail, href, since: None, question: None };
 
-        let held = or_unreadable(&mut out, "holds", self.store().held_automations().await);
+        let held_read = self.store().held_automations().await;
+        // A source read that works is the authority that it is readable: its "could not read" episode is over.
+        if let Ok(held) = &held_read {
+            let _ = self.store().end_episode("health:unreadable-holds").await;
+            // The holds read cleanly: a snooze of a hold that is no longer one is over (a new hold is a new cause).
+            let _ = self.store().end_snoozes_outside("need:held:", &|k| held.iter().any(|(id, _)| k == format!("need:held:{id}")));
+        }
+        let held = or_unreadable(&mut out, "holds", held_read);
         for (id, run) in held.into_iter().filter(|(id, _)| reg.automations.contains_key(id)) {
             let signals = match self.store().get_run(&run).await {
                 Ok(r) => self.run_trip(&r).await.ok().flatten().map(|t| t.signals.len()),
@@ -126,7 +142,15 @@ impl Engine {
             out.extend(app_needs(&app));
         }
 
-        for (channel, st) in or_unreadable(&mut out, "alert channels", self.store().failing_channels().await) {
+        let channels_read = self.store().failing_channels().await;
+        if let Ok(failing) = &channels_read {
+            let _ = self.store().end_episode("health:unreadable-alert-channels").await;
+            // Read cleanly: a channel that is not failing works, so the need (and its snooze) is over.
+            let alive = |k: &str| failing.iter().any(|(c, _)| k.ends_with(&format!("channel:{c}")));
+            let _ = self.store().end_snoozes_outside("need:channel:", &alive);
+            let _ = self.store().end_episodes_outside("channel:", &|k| failing.iter().any(|(c, _)| k == format!("channel:{c}")), "");
+        }
+        for (channel, st) in or_unreadable(&mut out, "alert channels", channels_read) {
             let got = match st.last_code {
                 Some(code) if code > 0 => format!("HTTP {code}"),
                 _ => "no answer".into(),
@@ -228,6 +252,11 @@ impl Engine {
             out.push(n);
         }
 
+        // Every cause has an identity of its own (#50): the episode it began in. A hold's is its run; the rest
+        // get the time the need was first seen waiting, kept until the check that knows says it is over.
+        for n in out.iter_mut().filter(|n| n.kind != NeedKind::Held && n.since.is_none()) {
+            n.since = self.inner.store.episode_since(&n.key, chrono::Utc::now()).await.ok();
+        }
         core::sort(&mut out);
         out
     }

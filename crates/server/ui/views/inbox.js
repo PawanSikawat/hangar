@@ -11,11 +11,13 @@ import { html, v, row, tabs, dhead, head, card, kv, grid, btn, input, empty, ske
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, heldWhileEditing, hasEdits } from "../page.js";
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
-import { fixProblem } from "../fix.js";
+import { needHandlers } from "../need-handlers.js";
 import { copyText } from "../utils.js";
 import { noteBatch } from "../friction.js";
 import { questionOf } from "../question.js";
 import { bindQuestion } from "../question-bind.js";
+import { snoozeRow, snoozedBlock, wireSnoozed, backNote, loadSnoozed, keyOf } from "../snooze.js";
+import { when } from "../quiet.js";
 import { freeze, staleness, isStale, members, request, reload, inFlight, keepResult } from "../batch.js";
 import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, actionOf } from "../suggest.js";
 
@@ -118,6 +120,7 @@ export async function renderInbox(host, params) {
   let proposals = [];
   let suggestions = [];
   let needs = [];
+  let snoozed = []; // rows the owner snoozed (#50): away, or back with their note
   let groups = []; // drafts that may be decided together (#45), computed by the server on every refresh
   // The open batch (#45): a frozen snapshot of what is drawn, what was taken out, how the live group differs, the result.
   let batch = { key: "", snapshot: null, out: new Set(), stale: { added: [], changed: [], gone: [] }, cursor: 0, result: null, vanished: false };
@@ -142,12 +145,15 @@ export async function renderInbox(host, params) {
     suggestions = showing() === "pending" ? await api("/suggestions?status=pending") : [];
     needs = showing() === "pending" ? await api("/needs") : [];
     groups = showing() === "pending" ? (await api("/drafts/groups")).map((g) => ({ ...g, id: g.key })) : [];
+    snoozed = showing() === "pending" ? await loadSnoozed() : [];
     syncBatch();
     patch(top, tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], showing(), "", { hrefFor: (s) => hashFor("#/inbox", { show: s }) }));
     const grouped = new Set(groups.flatMap((g) => g.drafts.map((d) => d.id)));
     const single = drafts.filter((d) => !grouped.has(d.id));
+    const away = snoozedBlock(snoozed, (x) => hashFor(`#/inbox/${x.id}`, p.query));
     if (!single.length && !groups.length && !proposals.length && !suggestions.length && !needs.length) {
-      patch(rowsEl, empty(showing() === "pending" ? "Nothing waits on you." : "No decisions yet.", "", { icon: "inbox" }));
+      patch(rowsEl, [empty(showing() === "pending" ? (snoozed.length ? "Nothing waits on you right now." : "Nothing waits on you.") : "No decisions yet.", snoozed.length && showing() === "pending" ? "What you snoozed comes back at its time." : "", { icon: "inbox" }), away]);
+      wireSnoozed(rowsEl, async () => { await refresh(); await showDetail(); });
       return;
     }
     patch(rowsEl, [...needs.map((n) => row(
@@ -180,7 +186,8 @@ export async function renderInbox(host, params) {
       ago(d.created_at),
       meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.shadow ? html`<span class="info">shadow</span>` : "", d.action_name || d.action, d.run_title || d.automation_id, d.status === "failed" && d.nothing_sent ? "failed · nothing sent" : d.status !== "pending" ? label(d.status) : ""]),
       { on: d.id === p.id, id: d.id },
-    ))]);
+    )), away]);
+    wireSnoozed(rowsEl, async () => { await refresh(); await showDetail(); });
   }
 
   /** Something besides a draft that waits on you (#28): what happened, and the one button. */
@@ -199,28 +206,8 @@ export async function renderInbox(host, params) {
       verify: "Press Verify safety on its card: one short check run. This leaves once a check has run them.",
       verify_failed: "Hangar checks a tool's new version by itself, once. Until a check passes its runs are blocked, without a row each. Re-check runs it again now; this leaves when one passes.",
     }[n.kind];
-    // The same handlers the row's buttons had: each choice the question offers is one of these. Releasing a hold
-    // is not here: the owner decides that on the run, after looking.
-    const go = () => { location.hash = n.href; };
-    const again = async (what, ok, bad, path) => {
-      try { await post(path); toast(ok, what); } catch (e) { toast(bad(e), "bad"); }
-      await refresh();
-      await showDetail();
-    };
-    const handlers = {
-      open: go,
-      review: go,
-      fix: async () => {
-        const view = (await api("/definitions/problems")).find((x) => x.key === n.subject);
-        if (!view) { toast("This problem is gone or changed; the list will update.", "info"); await refresh(); return false; }
-        if (!view.fixable) { location.hash = n.href; return undefined; }
-        await fixProblem(view, async () => { await refresh(); await showDetail(); });
-        return undefined;
-      },
-      recheck: () => again("ok", "Checked again", (e) => e.message, n.subject === "app" ? "/health" : `/automations/${n.subject}/health`),
-      reverify: () => again("info", "Checking… this takes a minute or two", (e) => e.message, `/agents/${n.subject}/verify`),
-      test: () => again("ok", "The test got through", (e) => `Test failed: ${e.message}`, `/alerts/channels/${n.subject}/test`),
-    };
+    // The same handlers wherever a need is asked (the Today page's Now uses them too).
+    const handlers = needHandlers(n, async () => { await refresh(); await showDetail(); });
     detail.innerHTML = v(html`
       ${dhead(html`${pill(kind, n.critical ? "bad" : "warn")}<span class="muted">waiting on you${n.since ? html` since ${ago(n.since, " ago")}` : ""} · leaves when fixed</span>`, "", { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(n.title, [n.automation ? lnk(n.automation, `#/automations/${n.automation}`) : "Hangar"])}
@@ -958,10 +945,54 @@ export async function renderInbox(host, params) {
     return batchDecide("reject", r.values.reason);
   }
 
+  /** The open item's snooze, when it can be snoozed: a Snooze… button beside its own, and the note when it came back (#50). */
+  function snoozable() {
+    const id = p.id;
+    if (!id || showing() !== "pending") return null;
+    const need = needs.find((n) => n.key === id);
+    if (need) return { kind: "need", id, critical: need.critical, held: need.kind === "held" || need.critical, deadline: "" };
+    if (suggestions.some((x) => x.id === id && x.status === "pending")) return { kind: "suggestion", id };
+    const d = drafts.find((x) => x.id === id && x.status === "pending");
+    return d ? { kind: "draft", id, deadline: d.snooze_limit ? when(d.snooze_limit) : "" } : null;
+  }
+  const decorateSnooze = () => {
+    const sn = snoozable();
+    if (!sn) return;
+    const bar = detail.querySelector(".dhead");
+    if (bar && !bar.querySelector("[data-snooze]")) {
+      const right = bar.querySelector(".r") || bar.appendChild(Object.assign(document.createElement("span"), { className: "r" }));
+      right.insertAdjacentHTML("afterbegin", v(btn("Snooze…", { cls: "sm", icon: "clock", data: { snooze: "1" }, title: "Snooze (z)" })));
+      right.querySelector("[data-snooze]").onclick = () => snoozeOpen();
+    }
+    const back = snoozed.find((x) => x.key === keyOf(sn.kind, sn.id) && x.returned);
+    if (back && !detail.querySelector(".snz-back-note")) {
+      const head = detail.querySelector(".dhead");
+      head?.insertAdjacentHTML("afterend", `<div class="snz-back-note">${v(backNote(back))}</div>`);
+    }
+  };
+  async function snoozeOpen() {
+    const sn = snoozable();
+    if (!sn) return toast("Nothing here can be snoozed", "info");
+    if (await snoozeRow(sn)) { await refresh(); await showDetail(); next(sn.id); }
+    return undefined;
+  }
+
   async function showDetail() {
+    await showDetailInner();
+    decorateSnooze();
+  }
+
+  async function showDetailInner() {
     selectPane(!!p.id);
     if (!p.id) return renderDetail(null);
     const want = p.id;
+    // A snoozed row is not in any list: say so, rather than looking it up as something that is gone (#50).
+    const away = snoozed.find((x) => x.id === want && !x.returned);
+    if (away) {
+      detail.innerHTML = v(empty("Snoozed", `Away until ${when(away.until)}; it comes back by itself.`, { icon: "clock", btns: btn("Bring back now", { cls: "sm", data: { unsnooze: `${away.kind}/${away.id}` } }) }));
+      wireSnoozed(detail, async () => { await refresh(); await showDetail(); });
+      return;
+    }
     const stale = () => p.id !== want; // another item was opened meanwhile (#40 WEB-F08)
     setKeys(false);
     if (/^group:/.test(p.id)) return renderGroup(want);
@@ -1013,6 +1044,7 @@ export async function renderInbox(host, params) {
   const isSuggestion = (x) => x && "to_words" in x;
   const decideSetting = async (x, how) => { if (x.status === "pending" && await how(x)) next(x.id); };
   const stopKeys = pageKeys({
+    z: () => { if (acting("z", "snooze")) snoozeOpen(); },
     a: (e) => { if (e?.repeat) return; const d = acting("a", "approve"); if (isGroup(d)) { batchApprove(); return; } if (isSuggestion(d)) { decideSetting(d, changeSetting); return; } if (isProposal(d)) { if (d.status === "pending") accept(d); return; } if (d && d.status === "pending" && d.can_send && !stillChecking(d)) approve(d); },
     e: () => { const d = acting("e", "edit"); if (isProposal(d) && d.status === "pending") { renderProposal(d, { editing: true }); detail.querySelector('input[name="rule"]')?.focus(); } },
     d: () => { const d = acting("d", "draft"); if (d && d.status === "pending" && d.can_draft && !stillChecking(d)) approve(d, "draft"); },
@@ -1039,7 +1071,7 @@ export async function renderInbox(host, params) {
     const tag = detail.querySelector(".edited-tag");
     if (tag) tag.hidden = !hasEdits(detail);
   });
-  const stop = onChange(["draft", "proposal", "eval", "suggestion", "health", "registry", "alert", "automation"], async () => {
+  const stop = onChange(["draft", "proposal", "eval", "suggestion", "health", "registry", "alert", "automation", "snooze"], async () => {
     await refresh();
     await refreshDetail(showDetail);
   });

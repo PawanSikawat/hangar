@@ -143,6 +143,9 @@ pub(crate) struct ChatState {
     /// applied, so the last edit sent is always the latest state of the draft.
     pub edit_seq: std::sync::atomic::AtomicU64,
     pub edit_locks: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<Option<u64>>>>>,
+    /// One at a time per draft through the check "is it offered already?" and the post, so the alert and
+    /// the delivery check, which both offer a draft, can never both find no offer and both post one.
+    pub offer_locks: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     /// A service's own "try again in N seconds" (Telegram's `retry_after`), honoured by the next wait.
     pub retry_after: Mutex<Option<Duration>>,
     /// Per refused presser: when its last refusal was audited and how many were left out since.
@@ -160,6 +163,7 @@ impl Default for ChatState {
             press_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(PRESS_SLOTS)),
             edit_seq: std::sync::atomic::AtomicU64::new(0),
             edit_locks: Mutex::new(HashMap::new()),
+            offer_locks: Mutex::new(HashMap::new()),
             retry_after: Mutex::new(None),
             refusals: Mutex::new(HashMap::new()),
             status: Mutex::new(HashMap::new()),
@@ -346,13 +350,28 @@ impl Engine {
     /// Offer a waiting draft in `channel`. `Ok(true)`: it is offered there now
     /// (or already was); `Ok(false)`: it must not be, or cannot be, and the
     /// caller falls back to a plain alert.
-    pub(crate) async fn offer_remote(&self, draft_id: &str, channel: ChannelKind) -> Result<bool> {
+    pub(crate) async fn offer_remote(&self, draft_id: &str, channel: ChannelKind, at: chrono::DateTime<Utc>) -> Result<bool> {
         let Some(ch) = self.alert_settings()?.channels.get(&channel).cloned().filter(|c| c.interactive.is_some()) else {
             return Ok(false);
         };
+        // The alert and the delivery check each offer a draft, whichever comes first, and may run at the
+        // same moment: this is the one place that decides, one at a time per draft, against the stored
+        // offers, so a draft is offered once and, if a post fails, the next caller tries again.
+        let Some(gate) = lock_for(&self.inner.chat_state.offer_locks, draft_id) else { return Ok(false) };
+        let _one_at_a_time = gate.lock().await;
         let store = &self.inner.store;
         let d = store.get_draft(draft_id).await?;
         if d.status != DraftStatus::Pending {
+            return Ok(false);
+        }
+        // A snoozed draft (#50) is not offered: the owner put it away, and a button minted now would be a second
+        // way to decide what they asked not to be asked about.
+        if self.is_snoozed("draft", draft_id).await {
+            return Ok(false);
+        }
+        // Quiet hours (#50): no button is minted now. A draft held for them is offered fresh, once,
+        // when they end (`release`), so folding or delaying a notification never resends a button.
+        if self.route_for(hangar_core::alerts::Urgency::Normal, &ch.when, &ch.quiet, at) == hangar_core::alerts::Route::Quiet {
             return Ok(false);
         }
         // Already offered there, by a message that can still be answered: in the chat
@@ -385,6 +404,7 @@ impl Engine {
         let result = self.post_offer(&ch, channel, &d.id, remote::text_hash(&d), chat, &m, m.truncated, &link).await;
         match result {
             Ok(_) => {
+                self.close_if_decided_meanwhile(draft_id).await;
                 self.friction_notification(channel.as_str(), AlertKind::Approval.as_str(), Some(&format!("inbox/{}", d.id)), false);
                 self.audit(
                     "hangar",
@@ -399,6 +419,16 @@ impl Engine {
                 tracing::warn!("could not offer a draft in {channel}: {e}");
                 Ok(false)
             }
+        }
+    }
+
+    /// A decision that landed while an offer was being posted closed the offers it found, not this
+    /// one: an offer of a draft that is no longer waiting is closed at once, like any other.
+    async fn close_if_decided_meanwhile(&self, draft_id: &str) {
+        let store = &self.inner.store;
+        if store.get_draft(draft_id).await.is_ok_and(|d| d.status != DraftStatus::Pending) {
+            let via = store.decided_via(draft_id).await.ok().flatten().unwrap_or(Via::Inbox);
+            self.close_remote(draft_id, via, "this was decided while it was being offered here. Open Hangar to see it.".into()).await;
         }
     }
 
@@ -427,10 +457,10 @@ impl Engine {
     /// A draft's delivery has been checked (a reply Hangar reads before it can be
     /// decided): offer it now in every chat set up to carry approvals, unless it
     /// already is. Before that it was not offered, so the plain alert went.
-    pub(crate) async fn offer_checked(&self, draft_id: &str) {
+    pub async fn offer_checked(&self, draft_id: &str) {
         for (channel, ch) in self.interactive_channels() {
             if ch.kinds.contains(&AlertKind::Approval) {
-                let _ = self.offer_remote(draft_id, channel).await;
+                let _ = self.offer_remote(draft_id, channel, Utc::now()).await;
             }
         }
     }
@@ -658,13 +688,7 @@ impl Engine {
             return;
         }
         let seq = self.inner.chat_state.edit_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let lock = {
-            let Ok(mut m) = self.inner.chat_state.edit_locks.lock() else { return };
-            if m.len() > 1024 {
-                m.retain(|_, l| std::sync::Arc::strong_count(l) > 1);
-            }
-            m.entry(draft_id.to_string()).or_default().clone()
-        };
+        let Some(lock) = lock_for(&self.inner.chat_state.edit_locks, draft_id) else { return };
         let e = self.clone();
         if let Ok(h) = tokio::runtime::Handle::try_current() {
             h.spawn(async move {
@@ -1070,6 +1094,20 @@ fn approved_note(d: &Draft) -> String {
 }
 
 /// The sentence a closed message gets for a decision made in `via`.
+/// The lock for `key` in a map of per-draft locks, made on first use. Locks nobody holds or waits for
+/// are dropped once the map grows past a bound, so it never grows without end; one in use is never
+/// dropped, so two callers never get different locks for one key.
+fn lock_for<T: Default>(
+    map: &Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<T>>>>,
+    key: &str,
+) -> Option<std::sync::Arc<tokio::sync::Mutex<T>>> {
+    let mut m = map.lock().ok()?;
+    if m.len() > 1024 {
+        m.retain(|_, l| std::sync::Arc::strong_count(l) > 1);
+    }
+    Some(m.entry(key.to_string()).or_default().clone())
+}
+
 pub(crate) fn decided_sentence(verb: Verb, via: Via, d: &Draft) -> String {
     let subject = cut(d.subject.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&d.action), 80);
     match verb {
@@ -1187,6 +1225,55 @@ mod tests {
         e.store().close_offers(&d.id, Via::Telegram).await.expect("decided in Telegram");
         assert_eq!(e.store().decided_via(&d.id).await.expect("via"), Some(Via::Telegram));
         (t, e, d)
+    }
+
+    #[test]
+    fn per_draft_locks_are_shared_while_in_use_and_dropped_once_unused() {
+        let map: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>> = Mutex::new(HashMap::new());
+        let held = lock_for(&map, "d0").expect("lock");
+        assert!(std::sync::Arc::ptr_eq(&held, &lock_for(&map, "d0").expect("lock")), "one lock per key");
+        for i in 1..=1025 {
+            lock_for(&map, &format!("d{i}"));
+        }
+        // Past the bound: the next call drops every lock nobody holds, and keeps the one in use.
+        lock_for(&map, "next");
+        let m = map.lock().expect("map");
+        assert!(m.contains_key("d0") && m.len() < 10, "{} kept", m.len());
+    }
+
+    #[tokio::test]
+    async fn an_offer_posted_while_its_draft_was_decided_is_closed_at_once() {
+        let (_t, e, d) = engine_with_decided(DraftStatus::Sending, "vote").await;
+        let now = Utc::now();
+        let late = Offer {
+            id: "o2".into(),
+            draft_id: d.id.clone(),
+            channel: ChannelKind::Slack,
+            text_hash: "h".into(),
+            chat: "C1".into(),
+            message_ref: "2".into(),
+            created_at: now,
+            expires_at: now + chrono::Duration::hours(24),
+            state: "open".into(),
+            decided_via: None,
+        };
+        e.store().add_offer(late, vec![]).await.expect("offer");
+        e.close_if_decided_meanwhile(&d.id).await;
+        let offers = e.store().offers_for(&d.id).await.expect("offers");
+        assert!(offers.iter().all(|o| o.state == "closed"), "{offers:?}");
+        assert_eq!(e.store().decided_via(&d.id).await.expect("via"), Some(Via::Telegram), "where it was decided is kept");
+
+        // A draft still waiting keeps its offer.
+        let (_t2, e2, d2) = engine_with_decided(DraftStatus::Pending, "vote").await;
+        let open = Offer {
+            id: "o3".into(),
+            draft_id: d2.id.clone(),
+            state: "open".into(),
+            ..e.store().offers_for(&d.id).await.expect("offers")[0].clone()
+        };
+        e2.store().add_offer(open, vec![]).await.expect("offer");
+        e2.close_if_decided_meanwhile(&d2.id).await;
+        assert!(e2.store().offers_for(&d2.id).await.expect("offers").iter().any(|o| o.id == "o3" && o.state == "open"));
     }
 
     #[tokio::test]

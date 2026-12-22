@@ -42,6 +42,10 @@ pub struct Session {
     pub label: String,
     pub created_at: DateTime<Utc>,
     pub last_used: DateTime<Utc>,
+    /// The newest moment of news this browser has actually looked at on the Today page (#49). Per
+    /// session, so one browser never hides another's news; it goes when the session does.
+    #[serde(default)]
+    pub last_seen: Option<DateTime<Utc>>,
 }
 
 fn sha256(s: &str) -> String {
@@ -154,7 +158,14 @@ pub fn claim(home: &Path, code: &str, label: &str) -> Option<String> {
     let now = Utc::now();
     let hash = sha256(&token);
     let mut list = sessions(home);
-    list.push(Session { id: hash[..8].to_string(), hash, label: label.chars().take(60).collect(), created_at: now, last_used: now });
+    list.push(Session {
+        id: hash[..8].to_string(),
+        hash,
+        label: label.chars().take(60).collect(),
+        created_at: now,
+        last_used: now,
+        last_seen: None,
+    });
     save(home, &list).ok()?;
     Some(token)
 }
@@ -233,6 +244,32 @@ pub fn check(home: &Path, token: &str) -> bool {
         let _ = save(home, &list);
     }
     true
+}
+
+/// When the browser holding `token` last looked at the Today page (#49). `None` for a session that
+/// never has, and for a token that is not a live session.
+pub fn last_seen(home: &Path, token: &str) -> Option<DateTime<Utc>> {
+    let hash = sha256(token);
+    sessions(home).into_iter().find(|s| same(&s.hash, &hash)).and_then(|s| s.last_seen)
+}
+
+/// Note that the browser holding `token` has looked at everything up to `through`. It only moves
+/// forward, never past now, and writes under the sessions lock as a compare-and-set, so a sign-out in
+/// between stays a sign-out. Returns the session's last-seen after the call, `None` when the token is
+/// not a live session or the file cannot be written.
+pub fn mark_seen(home: &Path, token: &str, through: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let hash = sha256(token);
+    let _w = write_lock(home).ok()?;
+    let mut list = sessions(home);
+    let live = list.iter_mut().find(|s| same(&s.hash, &hash))?;
+    let to = through.min(Utc::now());
+    if live.last_seen.is_none_or(|old| to > old) {
+        live.last_seen = Some(to);
+        let kept = to;
+        save(home, &list).ok()?;
+        return Some(kept);
+    }
+    live.last_seen
 }
 
 /// Sign every browser out.
@@ -613,6 +650,7 @@ mod tests {
             label: String::new(),
             created_at: Utc::now(),
             last_used: Utc::now() - Duration::days(IDLE_DAYS + 1),
+            last_seen: None,
         };
         save(home, &[s]).expect("save");
         assert!(sessions(home).is_empty());
@@ -629,10 +667,39 @@ mod tests {
             label: String::new(),
             created_at: Utc::now(),
             last_used: Utc::now() - Duration::days(2),
+            last_seen: None,
         };
         save(home, &[s]).expect("save");
         assert!(check(home, &token));
         assert!(Utc::now() - sessions(home)[0].last_used < Duration::minutes(1), "touched");
+    }
+
+    #[test]
+    fn last_seen_is_per_session_forward_only_never_in_the_future_and_goes_with_the_session() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let home = t.path();
+        let a = claim(home, &new_code(home).expect("code"), "Safari").expect("session");
+        let b = claim(home, &new_code(home).expect("code"), "Firefox").expect("session");
+        assert_eq!(last_seen(home, &a), None, "never looked");
+        let noon = Utc::now() - Duration::hours(3);
+        assert_eq!(mark_seen(home, &a, noon), Some(noon));
+        assert_eq!((last_seen(home, &a), last_seen(home, &b)), (Some(noon), None), "the other browser is not touched");
+        assert_eq!(mark_seen(home, &a, noon - Duration::hours(1)), Some(noon), "never backwards");
+        let later = mark_seen(home, &a, Utc::now() + Duration::days(9)).expect("clamped");
+        assert!(later <= Utc::now() && later > noon, "never in the future");
+        assert_eq!(mark_seen(home, &"0".repeat(64), noon), None, "not a session");
+        assert_eq!(last_seen(home, &"0".repeat(64)), None);
+        rotate(home).expect("rotate");
+        assert_eq!((last_seen(home, &a), mark_seen(home, &a, noon)), (None, None), "gone with the session");
+    }
+
+    #[test]
+    fn a_session_written_before_last_seen_existed_still_reads() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let old = r#"[{"hash":"h","id":"i","label":"x","created_at":"2026-12-01T00:00:00Z","last_used":"2999-01-01T00:00:00Z"}]"#;
+        write_private(&sessions_path(t.path()), old).expect("write");
+        assert_eq!(sessions(t.path()).len(), 1);
+        assert_eq!(sessions(t.path())[0].last_seen, None);
     }
 
     #[test]
@@ -646,6 +713,7 @@ mod tests {
             label: String::new(),
             created_at: Utc::now(),
             last_used: Utc::now() - Duration::days(2),
+            last_seen: None,
         };
         for _ in 0..200 {
             save(&home, &[idle()]).expect("save");

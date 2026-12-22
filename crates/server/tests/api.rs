@@ -1879,8 +1879,9 @@ async fn the_friction_log_is_written_in_batches_summarised_exported_and_deleted(
     let view = a.get("/api/friction").await;
     assert_eq!((view["enabled"].clone(), view["events"].as_u64(), view["retention_days"].as_i64()), (json!(true), Some(2), Some(180)));
     // 16 fixed measures, wait.verify, three New… step times, (#43) notification-to-action in Telegram and in Slack,
-    // (#45) seen-to-decided and inputs per draft, one at a time and in a batch, and (#46) four question times.
-    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(30));
+    // (#45) seen-to-decided and inputs per draft, one at a time and in a batch, (#46) four question times,
+    // (#47) setup to the first starter's shadow draft, and (#49) the time to the first action in a sitting.
+    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(32));
     let dead = view["summary"]["tallies"].as_array().and_then(|t| t.iter().find(|x| x["key"] == "nav.dead_ends")).cloned();
     assert_eq!(dead.map(|d| (d["n"].as_u64(), d["of"].as_u64())), Some((Some(1), Some(0))), "a page left, none entered: a count, no rate");
 
@@ -2245,4 +2246,142 @@ capabilities:
     let tally = |k: &str| view["summary"]["tallies"].as_array().and_then(|t| t.iter().find(|x| x["key"] == k)).cloned().expect("tally");
     assert_eq!((tally("question.taken")["n"].as_u64(), tally("question.taken")["of"].as_u64()), (Some(1), Some(1)));
     assert_eq!((tally("question.left")["n"].as_u64(), tally("question.left")["of"].as_u64()), (Some(1), Some(2)));
+}
+
+/// Today (#49): what the page shows, and that "since" is per session and moves only when told.
+#[tokio::test]
+async fn today_is_per_session_and_moves_forward_only_when_the_page_says_it_looked() {
+    let a = app();
+    let call = |method: &'static str, uri: &'static str, token: String, body: Option<Value>| {
+        let mut b = Request::builder().method(method).uri(uri).header("host", "127.0.0.1:7878").header("x-hangar-token", token);
+        if method != "GET" {
+            b = b.header("x-hangar", "1");
+        }
+        let req = match body {
+            Some(v) => b.header("content-type", "application/json").body(Body::from(v.to_string())),
+            None => b.body(Body::empty()),
+        }
+        .expect("request");
+        let router = a.router.clone();
+        async move {
+            let res = router.oneshot(req).await.expect("response");
+            let status = res.status();
+            let bytes = res.into_body().collect().await.expect("body").to_bytes();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+        }
+    };
+    let second = {
+        let code = hangar_engine::authority::new_code(a._home.path()).expect("code");
+        hangar_engine::authority::claim(a._home.path(), &code, "Firefox").expect("session")
+    };
+    let (s, t) = call("GET", "/api/today", a.token.clone(), None).await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    for k in ["generated_at", "since", "since_known", "now", "news", "next", "quiet"] {
+        assert!(t.get(k).is_some(), "{k} in {t}");
+    }
+    assert_eq!(t["since_known"], false, "a browser that has not looked");
+    // Reading it again (a background refresh) moves nothing.
+    assert_eq!(call("GET", "/api/today", a.token.clone(), None).await.1["since_known"], false);
+    // The page says it looked, through the time it was computed.
+    let through = t["generated_at"].clone();
+    let (s, v) = call("POST", "/api/today/seen", a.token.clone(), Some(json!({ "through": through }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let first = call("GET", "/api/today", a.token.clone(), None).await.1;
+    assert_eq!((first["since_known"].clone(), first["since"].clone()), (json!(true), through.clone()));
+    // A page keeps its own starting point across refreshes.
+    let kept = call("GET", "/api/today?since=2026-01-02T03:04:05Z&known=true", a.token.clone(), None).await.1;
+    assert_eq!((kept["since"].clone(), kept["since_known"].clone()), (json!("2026-01-02T03:04:05Z"), json!(true)));
+    // A first-ever visit keeps saying so, although its session got a stored last-seen mid-visit.
+    let first_look = call("GET", "/api/today?since=2026-01-02T03:04:05Z&known=false", a.token.clone(), None).await.1;
+    assert_eq!(first_look["since_known"], false, "the stored last-seen moved; the page's starting point did not");
+    // Another browser is not affected by it.
+    assert_eq!(call("GET", "/api/today", second.clone(), None).await.1["since_known"], false);
+    // Keeping a starting point across refreshes does not change what a first look says about itself.
+    let again = call("GET", "/api/today?since=2026-01-02T03:04:05Z", second.clone(), None).await.1;
+    assert_eq!((again["since_known"].clone(), again["since"].clone()), (json!(false), json!("2026-01-02T03:04:05Z")));
+    // It only moves forward, and never past now.
+    let old = json!("2020-01-01T00:00:00Z");
+    call("POST", "/api/today/seen", a.token.clone(), Some(json!({ "through": old }))).await;
+    assert_eq!(call("GET", "/api/today", a.token.clone(), None).await.1["since"], through, "never back");
+    call("POST", "/api/today/seen", second.clone(), Some(json!({ "through": "2999-01-01T00:00:00Z" }))).await;
+    let s2 = call("GET", "/api/today", second.clone(), None).await.1;
+    assert!(s2["since"].as_str().is_some_and(|t| t < "2100"), "clamped to now: {s2}");
+    // A token that is no session cannot note anything; a bad body is refused.
+    assert_eq!(call("POST", "/api/today/seen", "0".repeat(64), Some(json!({ "through": through }))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        call("POST", "/api/today/seen", a.token.clone(), Some(json!({ "through": "yesterday" }))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+}
+
+#[tokio::test]
+async fn quiet_hours_the_digest_and_snoozes_are_set_and_listed_through_the_api() {
+    let a = app();
+    // Quiet hours (#50): this Mac, checked; a channel that is not set up is not found.
+    let q = json!({ "days": [0, 1, 2, 3, 4], "start": "22:00", "end": "07:00", "critical_through": true });
+    let (s, v) = a.send("PUT", "/api/alerts/quiet/macos", Some(q.clone())).await;
+    assert_eq!(
+        (s, v["macos_quiet"]["start"].clone(), v["macos_quiet"]["critical_through"].clone()),
+        (StatusCode::OK, json!("22:00"), json!(true))
+    );
+    let bad = json!({ "days": [9], "start": "22:00", "end": "07:00" });
+    assert_eq!(a.send("PUT", "/api/alerts/quiet/macos", Some(bad)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(a.send("PUT", "/api/alerts/quiet/slack", Some(q)).await.0, StatusCode::NOT_FOUND, "not set up");
+    assert_eq!(a.send("PUT", "/api/alerts/quiet/pager", Some(json!({ "days": [] }))).await.0, StatusCode::NOT_FOUND);
+    // The one digest.
+    let (s, v) = a.send("PUT", "/api/alerts/digest", Some(json!({ "at": "08:30" }))).await;
+    assert_eq!((s, v["digest_at"].clone()), (StatusCode::OK, json!("08:30")));
+    assert_eq!(a.send("PUT", "/api/alerts/digest", Some(json!({ "at": "8" }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // A draft to snooze.
+    a.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "body": "+1" }] }));
+    let (_, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
+    let id = run["id"].as_str().expect("id").to_string();
+    for _ in 0..3000 {
+        let d = a.get(&format!("/api/runs/{id}")).await;
+        if d["status"] == "succeeded" && d["active"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let draft = a.get("/api/drafts?status=pending").await[0]["id"].as_str().expect("draft").to_string();
+    // Snoozing: a preset or a time, not both; only rows that can be snoozed.
+    assert_eq!(a.send("POST", "/api/snoozes", Some(json!({ "kind": "draft", "id": draft }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let both = json!({ "kind": "draft", "id": draft, "preset": "1h", "until": "2999-01-01T00:00:00Z" });
+    assert_eq!(a.send("POST", "/api/snoozes", Some(both)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        a.send("POST", "/api/snoozes", Some(json!({ "kind": "run", "id": draft, "preset": "1h" }))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (s, v) = a.send("POST", "/api/snoozes", Some(json!({ "kind": "draft", "id": draft, "preset": "3h" }))).await;
+    assert_eq!((s, v["key"].clone(), v["clamped"].clone()), (StatusCode::OK, json!(format!("draft:{draft}")), Value::Null), "{v}");
+    assert_eq!(a.get("/api/drafts?status=pending").await, json!([]), "left out of the Inbox's list while it is away");
+    assert_eq!(a.get("/api/drafts?status=pending&include_snoozed=true").await.as_array().map(Vec::len), Some(1));
+    let rows = a.get("/api/snoozes").await;
+    assert_eq!((rows[0]["kind"].clone(), rows[0]["returned"].clone()), (json!("draft"), json!(false)), "{rows}");
+    // Snoozing decides nothing: the draft still waits.
+    assert_eq!(a.get("/api/drafts?status=pending&include_snoozed=true").await[0]["status"], "pending");
+    assert_eq!(a.send("DELETE", &format!("/api/snoozes/draft/{draft}"), None).await.0, StatusCode::OK);
+    assert_eq!(a.send("DELETE", &format!("/api/snoozes/draft/{draft}"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.get("/api/drafts?status=pending").await.as_array().map(Vec::len), Some(1), "back");
+    // A time the owner picked, in the past, is refused.
+    let past = json!({ "kind": "draft", "id": draft, "until": "2000-01-01T00:00:00Z" });
+    assert_eq!(a.send("POST", "/api/snoozes", Some(past)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // A draft with a deadline says how late a snooze of it may end, so the dialog can show it (#50 review).
+    a.exec.push_json(json!({
+        "summary": "s", "deadline": { "at": "2999-01-01T00:00:00Z", "what": "the vote closes" },
+        "drafts": [{ "action": "reply", "body": "+2" }]
+    }));
+    let (_, run2) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
+    let id2 = run2["id"].as_str().expect("id").to_string();
+    for _ in 0..3000 {
+        let d = a.get(&format!("/api/runs/{id2}")).await;
+        if d["status"] == "succeeded" && d["active"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pending = a.get("/api/drafts?status=pending").await;
+    let limits: Vec<(Value, Value)> =
+        pending.as_array().expect("list").iter().map(|d| (d["body"].clone(), d["snooze_limit"].clone())).collect();
+    assert!(limits.contains(&(json!("+1"), Value::Null)) && limits.contains(&(json!("+2"), json!("2999-01-01T00:00:00Z"))), "{limits:?}");
 }

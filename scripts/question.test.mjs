@@ -3,7 +3,7 @@
 // while typing, with a dialog open, on a repeat, or when another control owns Enter.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { enterGate, keyAction, press, session } from "../crates/server/ui/question-keys.js";
+import { enterGate, guarded, keyAction, press, session } from "../crates/server/ui/question-keys.js";
 import { questionBlock } from "../crates/server/ui/question.js";
 import { v } from "../crates/server/ui/components.js";
 
@@ -161,4 +161,26 @@ test("a recommendation that no longer applies is not shown, and offers no key", 
   assert.ok(!held.includes("has-rec") && !held.includes("⏎") && !held.includes("<kbd>"), "no recommended button, no key hint");
   assert.ok(held.includes('data-q="accept"') && held.includes('data-q="reject"'), "the choices stay clickable");
   assert.ok(v(questionBlock(null)) === "", "nothing asked, nothing drawn");
+});
+
+test("one answer at a time per question, across a redraw that binds it again", async () => {
+  let release;
+  const slow = new Promise((r) => { release = r; });
+  let posts = 0;
+  const handler = async () => { posts += 1; await slow; return undefined; };
+  const first = guarded("test:alerts", handler);
+  // A live redraw draws the question again and binds a new block; a second Enter there is the same question.
+  // (Raced against a short timer so a broken guard fails this test instead of waiting on the slow answer.)
+  const second = await Promise.race([guarded("test:alerts", handler), new Promise((r) => setTimeout(() => r("ran the handler again"), 50))]);
+  assert.deepEqual(second, { ran: false });
+  assert.equal(posts, 1, "the second press posted nothing");
+  assert.deepEqual(await guarded("test:other", async () => "x"), { ran: true, value: "x" }, "another question is free");
+  release();
+  assert.deepEqual(await first, { ran: true, value: undefined });
+  assert.deepEqual(await guarded("test:alerts", async () => false), { ran: true, value: false }, "free again once it ended");
+});
+
+test("a handler that throws frees the question", async () => {
+  await assert.rejects(guarded("test:throws", async () => { throw new Error("boom"); }), /boom/);
+  assert.equal((await guarded("test:throws", async () => 1)).ran, true);
 });

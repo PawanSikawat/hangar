@@ -50,12 +50,17 @@ pub(crate) struct Inner {
     /// Held for the length of one shadow run of a draft made from an example (#48), by the task
     /// that owns the run, until the run has ended.
     pub trial_gate: Arc<tokio::sync::Mutex<()>>,
+    /// First-run setup (#47): whether it is going, and what its tries showed (memory only).
+    pub setup: Mutex<crate::setup::SetupMem>,
     /// Shadow runs (#48), by run id: the private registry snapshot the run executes from (the live
     /// registry plus its unsaved draft, which nothing else ever sees) and the example it was given,
     /// which is never written to the run's row.
     pub shadow: Mutex<HashMap<String, ShadowRun>>,
     /// A pass of daily summaries (#31) is going: `tick` starts at most one.
     pub digesting: std::sync::atomic::AtomicBool,
+    /// Some row may be snoozed (#50): set when one is, and at start when one is stored. While it is
+    /// off, an alert never needs to look.
+    pub snoozing: std::sync::atomic::AtomicBool,
     /// Set once Hangar is stopping (`stop_all_runs`): no run starts after it.
     pub stopping: std::sync::atomic::AtomicBool,
     /// Cancellation for runs that are queued or executing.
@@ -299,9 +304,11 @@ impl EngineBuilder {
                 chat_state: Default::default(),
                 alert_gate: tokio::sync::Mutex::new(()),
                 digesting: std::sync::atomic::AtomicBool::new(false),
+                snoozing: std::sync::atomic::AtomicBool::new(false),
                 stopping: std::sync::atomic::AtomicBool::new(false),
                 described: Mutex::new(Vec::new()),
                 trial_gate: Arc::new(tokio::sync::Mutex::new(())),
+                setup: Mutex::new(Default::default()),
                 shadow: Mutex::new(HashMap::new()),
                 active: Mutex::new(HashMap::new()),
                 slots,
@@ -385,6 +392,7 @@ impl Engine {
         if let Ok(mut h) = self.inner.health.write() {
             h.clear();
         }
+        self.end_gone_episodes(&fresh);
         self.inner.bus.publish("registry", None);
         self.refresh_health_in_background();
         self.describe_in_background();
@@ -485,16 +493,66 @@ impl Engine {
         }
     }
 
+    /// A load is the authority on which definitions exist and which do not load (#50): the episodes of a problem that is
+    /// no longer there and of an automation that was deleted are over, and their snoozes with them. What a load says
+    /// nothing about (a check that has not run since the cache was emptied) is left alone.
+    fn end_gone_episodes(&self, reg: &Registry) {
+        let fix_keys: Vec<String> = reg.problems.iter().map(hangar_core::deffix::problem_key).collect();
+        let problems = hangar_core::needs::problem_keys(&fix_keys);
+        // An automation is gone only when nothing of it is left: not loaded, not named by a problem (a file that
+        // does not load is still its definition, half-written or mid-edit), and no folder on disk.
+        let named: std::collections::HashSet<&str> =
+            reg.problems.iter().filter(|p| p.kind == Some("automation")).filter_map(|p| p.id.as_deref()).collect();
+        let root = self.inner.layout.root().join("automations");
+        let exists = |id: &str| reg.automations.contains_key(id) || named.contains(id) || root.join(id).exists();
+        let store = &self.inner.store;
+        let _ = store.end_episodes_outside("problem:", &|k| problems.iter().any(|p| p == k), "");
+        let _ = store.end_episodes_outside(
+            "health:",
+            &|k| k == "health:app" || k.strip_prefix("health:").is_some_and(exists),
+            "health:unreadable-",
+        );
+    }
+
     /// The cached health report for a subject, if one was computed.
     pub fn cached_health(&self, subject: &str) -> Option<HealthReport> {
         self.inner.health.read().ok().and_then(|h| h.get(subject).cloned())
     }
 
-    pub(crate) fn cache_health(&self, report: &HealthReport) {
+    /// Write a health report into the cache. A report is the authority on whether a check fails, so it is also where an
+    /// episode of failing ends (#50): a report that passes ends the need's episode, and its snooze with it, at the moment
+    /// it is written (never at a read, which may not happen between a pass and the next failure).
+    pub(crate) async fn cache_health(&self, report: &HealthReport) {
         if let Ok(mut h) = self.inner.health.write() {
             h.insert(report.subject.clone(), report.clone());
         }
+        self.end_passed_episodes(report).await;
         self.inner.bus.publish("health", Some(&report.subject));
+    }
+
+    /// The episodes a fresh report says are over.
+    async fn end_passed_episodes(&self, report: &HealthReport) {
+        use hangar_core::enums::CheckStatus;
+        // Only a complete report is proof that a check passes (a cold-cache one is a stand-in).
+        if report.partial {
+            return;
+        }
+        let store = &self.inner.store;
+        let fails = |keep: &dyn Fn(&hangar_core::model::CheckResult) -> bool| {
+            report.checks.iter().any(|c| c.status == CheckStatus::Fail && keep(c))
+        };
+        if report.subject == "app" {
+            if !fails(&|c| c.id != "disk") {
+                let _ = store.end_episode("health:app").await;
+            }
+            if report.checks.iter().any(|c| c.id == "disk" && c.status == CheckStatus::Pass) {
+                let _ = store.end_episode("disk").await;
+            }
+        } else if let Some(id) = report.subject.strip_prefix("automation:")
+            && !fails(&|c| c.category != "definition")
+        {
+            let _ = store.end_episode(&format!("health:{id}")).await;
+        }
     }
 
     /// Compute (and cache) one automation's health.
@@ -506,7 +564,7 @@ impl Engine {
     /// reports are cached.
     pub(crate) async fn automation_health_in(&self, reg: &Arc<Registry>, id: &str) -> HealthReport {
         let report = self.full_automation_health(reg, id).await;
-        self.cache_if_current(reg, &report);
+        self.cache_if_current(reg, &report).await;
         report
     }
 
@@ -525,9 +583,9 @@ impl Engine {
     /// Cache a report only while the definitions it was computed from are
     /// still the loaded ones: a check started before a reload must never
     /// overwrite what the reload's own checks found (#28).
-    fn cache_if_current(&self, reg: &Arc<Registry>, report: &HealthReport) {
+    async fn cache_if_current(&self, reg: &Arc<Registry>, report: &HealthReport) {
         if Arc::ptr_eq(reg, &self.registry()) {
-            self.cache_health(report);
+            self.cache_health(report).await;
         }
     }
 
@@ -570,7 +628,7 @@ impl Engine {
         let autos = futures::future::join_all(ids.iter().map(|id| self.full_automation_health(&reg, id))).await;
         reports.extend(autos);
         for r in &reports {
-            self.cache_if_current(&reg, r);
+            self.cache_if_current(&reg, r).await;
         }
         reports
     }
@@ -610,7 +668,8 @@ impl Engine {
         let env: Vec<(String, String)> = hangar_core::secrets::env_vars();
         checks.extend(crate::health::proxy_credentials_check(&env, &reg.settings.pass_env));
         checks.push(crate::health::audit_chain(self.inner.store.verify_audit().await.map_err(|e| e.to_string())));
-        HealthReport::new(report.subject, checks)
+        // Without the default AI tool's real row it is not the whole report.
+        HealthReport { partial: !ask_tool, ..HealthReport::new(report.subject, checks) }
     }
 
     /// Fail runs interrupted by a restart and attach an investigate item to each.
@@ -680,6 +739,8 @@ impl Engine {
         if swept > 0 {
             tracing::info!("cleared what {swept} shadow run(s) of an example left");
         }
+        // A setup left unfinished is told to the friction log, once, at the step where it stopped (#47).
+        self.setup_note_abandoned().await;
         // Workspaces a stop left in `live/` move into their runs' records.
         // Each walks its files (`settle` looks for links), so off the workers.
         let mut set_aside = Vec::new();

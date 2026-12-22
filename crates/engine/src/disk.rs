@@ -7,7 +7,7 @@
 //! nothing is written to a disk that is nearly full. A run already going
 //! is #18's.
 
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -124,16 +124,16 @@ impl Engine {
         // The rest of the report is kept as it is. With none yet, one without the default AI
         // tool's row is made (that row starts the tool to ask its version, which the tick must
         // not wait for), and the full one follows in the background.
-        let mut checks = match self.cached_health("app") {
-            Some(r) => r.checks,
+        let (mut checks, partial) = match self.cached_health("app") {
+            Some(r) => (r.checks, r.partial),
             None => {
                 self.refresh_health_in_background();
-                self.app_health_with(&self.registry(), false).await.checks
+                (self.app_health_with(&self.registry(), false).await.checks, true)
             }
         };
         checks.retain(|c| c.id != "disk");
         checks.insert(0, check.clone());
-        self.cache_health(&hangar_core::model::HealthReport::new("app", checks));
+        self.cache_health(&hangar_core::model::HealthReport { partial, ..hangar_core::model::HealthReport::new("app", checks) }).await;
         let level = check.status;
         let due = self.inner.disk_alarm.lock().map(|mut last| {
             let worse = |s: CheckStatus| matches!((s, level), (CheckStatus::Warn, CheckStatus::Fail));
@@ -142,7 +142,7 @@ impl Engine {
                 None => true,
                 Some((at, was)) => worse(was) || at.elapsed() >= DISK_ALARM_EVERY,
             };
-            // Room again: the next low is news.
+            // Room again: the next low is news (and a new episode, so never pre-snoozed: see `snooze`).
             *last = if due {
                 Some((Instant::now(), level))
             } else if matches!(level, CheckStatus::Pass) {
@@ -152,9 +152,13 @@ impl Engine {
             };
             due
         });
-        if due.unwrap_or(false) && self.inner.watch_disk {
+        let due = due.unwrap_or(false);
+        if matches!(level, CheckStatus::Pass) {
+            let _ = self.inner.store.end_episode("disk").await;
+        }
+        if due && self.inner.watch_disk {
             self.alert(
-                Alert::new(AlertKind::Disk).at("health"),
+                Alert::new(AlertKind::Disk, Rules::critical().about_need("disk", None)).at("health"),
                 "Disk space low",
                 &format!("{} on the disk that holds the Hangar home. Free some disk space.", check.detail),
             );

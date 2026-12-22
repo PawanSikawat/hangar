@@ -15,7 +15,7 @@
 //!   installed, its current version passed verification, and (Antigravity) the
 //!   user's own settings cannot widen the run.
 
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -411,9 +411,61 @@ impl Engine {
         self.verify_agent_by(agent, Starter::Owner).await
     }
 
-    /// "Verify safety", started by `by`: the same probe and judging either way, and the record
-    /// and the audit line say who started it (#42).
+    /// Take the tool's one Verify safety slot, or `None` while a check of it is running (the owner's
+    /// button, Hangar's own after an update, or setup's). Two probes of one tool would delete each
+    /// other's canary and secret files and could record a pass built on clobbered files.
+    pub(crate) fn claim_verify(&self, agent: Agent) -> Option<VerifySlot> {
+        let took = self.inner.verifying.lock().map(|mut v| v.insert(agent)).unwrap_or(false);
+        took.then(|| VerifySlot { engine: self.clone(), agent })
+    }
+
+    /// "Verify safety", started by `by`: **the one way a check runs**. It takes the tool's slot (waiting
+    /// for a running check and returning its result when that one recorded a result for the installed
+    /// version, so a second caller never probes at the same time), runs, records, and gives the slot back
+    /// (which clears the detected cache and publishes the change). The record and the audit line say who
+    /// started it (#42).
     pub async fn verify_agent_by(&self, agent: Agent, by: Starter) -> Result<Verification> {
+        self.verify_agent_since(agent, by, Utc::now()).await
+    }
+
+    /// A result recorded at or after `since` for the installed version at the current probe, if any.
+    pub(crate) async fn recorded_since(&self, agent: Agent, since: chrono::DateTime<Utc>) -> Option<Verification> {
+        let binary = self.registry().settings.binary(agent);
+        let current = version(&process::locate(&process::resolve_program(&binary, Path::new("/")))?).await?;
+        self.agent_verification(agent).await.filter(|v| v.at >= since && v.version == current && v.probe >= PROBE)
+    }
+
+    /// [`Engine::verify_agent_by`] for a caller that has been waiting since `since`. A result recorded
+    /// since then stands in for a new probe, and is looked for again **after** the slot is won: the
+    /// check this caller waited for may have recorded its result and given the slot back between the
+    /// caller's last look and its claim, and a second full probe would then be run for nothing.
+    pub(crate) async fn verify_agent_since(&self, agent: Agent, by: Starter, since: chrono::DateTime<Utc>) -> Result<Verification> {
+        loop {
+            if let Some(slot) = self.claim_verify(agent) {
+                if let Some(v) = self.recorded_since(agent, since).await {
+                    drop(slot);
+                    return Ok(v);
+                }
+                return self.verify_slotted(agent, by, slot).await;
+            }
+            let woken = self.inner.verify_changed.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            tokio::select! { () = woken => {}, () = tokio::time::sleep(Duration::from_secs(2)) => {} }
+            if let Some(v) = self.recorded_since(agent, since).await {
+                return Ok(v);
+            }
+        }
+    }
+
+    /// A check run under the slot it holds; the slot is given back when it ends, however it ends.
+    pub(crate) async fn verify_slotted(&self, agent: Agent, by: Starter, slot: VerifySlot) -> Result<Verification> {
+        let out = self.verify_body(agent, by).await;
+        drop(slot);
+        out
+    }
+
+    async fn verify_body(&self, agent: Agent, by: Starter) -> Result<Verification> {
         self.friction(hangar_core::friction::Kind::VerifyStarted, |e| {
             e.element = hangar_core::friction::Tag::new(if by == Starter::Hangar { "auto" } else { "button" }).ok();
         });
@@ -1208,31 +1260,44 @@ impl Engine {
     /// Start "Verify safety" in the background; the result arrives as an
     /// `agents` change on the bus. Refused while one is running.
     pub fn start_agent_verification(&self, agent: Agent) -> Result<()> {
-        {
-            let mut v = self.inner.verifying.lock().map_err(|_| EngineError::Conflict("busy".into()))?;
-            if !v.insert(agent) {
-                return Err(EngineError::Conflict(format!("{} is being verified already", agent.name())));
-            }
-        }
+        let Some(slot) = self.claim_verify(agent) else {
+            return Err(EngineError::Conflict(format!("{} is being verified already", agent.name())));
+        };
         self.inner.bus.publish("agents", Some(agent.as_str()));
         let engine = self.clone();
         tokio::spawn(async move {
-            let outcome = engine.verify_agent(agent).await;
-            if let Ok(mut v) = engine.inner.verifying.lock() {
-                v.remove(&agent);
-            }
-            if let Ok(mut m) = engine.inner.detected.lock() {
-                m.remove(&agent);
-            }
+            let outcome = engine.verify_slotted(agent, Starter::Owner, slot).await;
             if let Err(e) = outcome {
                 tracing::warn!("verifying {agent} failed: {e}");
-                engine.alert(Alert::new(AlertKind::System).at("agents"), &format!("Could not verify {}", agent.name()), &e.to_string());
+                engine.alert(
+                    Alert::new(AlertKind::System, Rules::critical()).at("agents"),
+                    &format!("Could not verify {}", agent.name()),
+                    &e.to_string(),
+                );
             }
-            engine.inner.verify_changed.notify_waiters();
-            engine.inner.bus.publish("agents", Some(agent.as_str()));
             engine.refresh_health_in_background();
         });
         Ok(())
+    }
+}
+
+/// A tool's Verify safety slot (see [`Engine::claim_verify`]): given back on drop, which also clears the
+/// tool's detected cache and tells waiters and the page.
+pub(crate) struct VerifySlot {
+    engine: Engine,
+    agent: Agent,
+}
+
+impl Drop for VerifySlot {
+    fn drop(&mut self) {
+        if let Ok(mut v) = self.engine.inner.verifying.lock() {
+            v.remove(&self.agent);
+        }
+        if let Ok(mut m) = self.engine.inner.detected.lock() {
+            m.remove(&self.agent);
+        }
+        self.engine.inner.verify_changed.notify_waiters();
+        self.engine.inner.bus.publish("agents", Some(self.agent.as_str()));
     }
 }
 

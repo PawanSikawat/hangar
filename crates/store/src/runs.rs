@@ -28,6 +28,9 @@ pub struct RunFilter {
     pub uncapped: bool,
     /// Only runs created at or before this moment: a window that ends at a given run (#46).
     pub created_until: Option<DateTime<Utc>>,
+    /// Only runs that finished after this moment, newest finish first: "what ended since" (#49), so a
+    /// cap applies to the news itself and never hides an old run that only just finished.
+    pub finished_after: Option<DateTime<Utc>>,
 }
 
 /// Ids bound in one `IN (…)` lookup.
@@ -207,7 +210,14 @@ impl Store {
                 // Bound the way `created_at` was stored, so the two compare as the same text.
                 args.push(Sql::Text(until.format("%F %T%.f%:z").to_string()));
             }
-            sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
+            let order = if let Some(t) = f.finished_after {
+                sql.push_str(" AND finished_at IS NOT NULL AND julianday(finished_at) > julianday(?)");
+                args.push(Sql::Text(t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)));
+                " ORDER BY julianday(finished_at) DESC, id DESC LIMIT ?"
+            } else {
+                " ORDER BY created_at DESC, id DESC LIMIT ?"
+            };
+            sql.push_str(order);
             args.push(Sql::Integer(if f.uncapped { -1 } else { f.limit.unwrap_or(200).min(5000) as i64 }));
             let mut stmt = c.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(args), from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;

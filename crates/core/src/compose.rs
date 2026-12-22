@@ -336,6 +336,28 @@ pub fn verify(text: &str, ticked: &[String]) -> Result<AutomationSpec, String> {
 /// [`verify`] for a draft that `item` (from an example, #48) declares exactly one input, the one the
 /// example arrives in, optional and without a default.
 pub fn verify_with(text: &str, ticked: &[String], item: bool) -> Result<AutomationSpec, String> {
+    verify_shape(text, ticked, item, false)
+}
+
+/// Whether every tool is a Hangar-run `gh` with fixed arguments only: no values the run could pass,
+/// not marked `reviewed`, and valid as the loader judges it (so each command is a known read-only one).
+/// What a starter (#47) may hold in place of "no programs".
+fn only_fixed_read_only_tools(tools: &[crate::spec::automation::ToolSpec]) -> bool {
+    !tools.is_empty()
+        && tools.iter().all(|t| {
+            t.hangar()
+                .is_some_and(|h| h.name == "gh" && !h.reviewed && h.validate().is_empty() && h.commands.iter().all(|c| c.params.is_empty()))
+        })
+}
+
+/// [`verify_with`] for a starter (#47): the same checks, except that Hangar-run read-only `gh` commands
+/// with fixed arguments are allowed (a starter reads GitHub through the owner's `gh` login, which a
+/// Describe it draft may not ask for). Everything else is as narrow as a described draft.
+pub fn verify_starter(text: &str, ticked: &[String]) -> Result<AutomationSpec, String> {
+    verify_shape(text, ticked, false, true)
+}
+
+fn verify_shape(text: &str, ticked: &[String], item: bool, starter: bool) -> Result<AutomationSpec, String> {
     let spec: AutomationSpec = serde_norway::from_str(text).map_err(|e| format!("it does not read back: {e}"))?;
     let caps = &spec.capabilities;
     let checks = [
@@ -346,7 +368,10 @@ pub fn verify_with(text: &str, ticked: &[String], item: bool) -> Result<Automati
         ),
         (caps.connectors.values().all(|l| *l == crate::enums::AccessLevel::Read), "a connector above read"),
         (
-            caps.tools.is_empty() && caps.paths.is_empty() && caps.network == NetworkSpec::default() && caps.secrets.is_empty(),
+            (caps.tools.is_empty() || starter && only_fixed_read_only_tools(&caps.tools))
+                && caps.paths.is_empty()
+                && caps.network == NetworkSpec::default()
+                && caps.secrets.is_empty(),
             "programs, paths, hosts or secrets",
         ),
         (

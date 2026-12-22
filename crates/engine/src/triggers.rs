@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Timelike as _, Utc};
 use futures::FutureExt as _;
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::enums::{CaseCloser, CaseStatus, CatchUp, EventOutcome, TriggerKind};
 use hangar_core::model::{Case, EventRecord, Run, new_id};
 use hangar_core::spec::automation::{EventSourceSpec, FirstPoll, OnUpdate, TriggerSpec};
@@ -57,7 +57,7 @@ pub fn next_fire_in<Z: TimeZone>(tz: &Z, cron: &str, now: DateTime<Utc>) -> Opti
 /// happens twice (clocks went back), the moment the clocks jump when it never
 /// happens (clocks went forward). `None` only for a zone with no valid time
 /// within a day of it.
-fn instant_of<Z: TimeZone>(tz: &Z, naive: NaiveDateTime, both: bool) -> Vec<DateTime<Utc>> {
+pub(crate) fn instant_of<Z: TimeZone>(tz: &Z, naive: NaiveDateTime, both: bool) -> Vec<DateTime<Utc>> {
     use chrono::LocalResult;
     match tz.from_local_datetime(&naive) {
         LocalResult::Single(t) => vec![t.with_timezone(&Utc)],
@@ -364,7 +364,7 @@ impl Engine {
             resolved_at: None,
         };
         let _ = self.inner.store.save_items(vec![item]).await;
-        self.alert(Alert::new(AlertKind::System).of(id).at(format!("automations/{id}")), &title, &detail);
+        self.alert(Alert::new(AlertKind::System, Rules::critical()).of(id).at(format!("automations/{id}")), &title, &detail);
         self.inner.bus.publish("item", None);
     }
 
@@ -649,6 +649,10 @@ impl Engine {
         }
         self.inner.store.set_paused(id, paused).await?;
         self.audit("me", if paused { "trigger.paused" } else { "trigger.resumed" }, format!("automation:{id}"), json!({})).await;
+        // Friction events are written in batches: the save's own `new.saved` may still be queued.
+        if !paused && self.friction_on() {
+            self.friction_flush().await;
+        }
         if !paused && self.inner.store.has_friction(hangar_core::friction::Kind::NewSaved, id).await.unwrap_or(false) {
             // The first time a New… automation is switched on.
             self.friction_step_once(hangar_core::friction::Kind::NewEnabled, id).await;
@@ -667,7 +671,7 @@ impl Engine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn hourly() -> cron::Schedule {
@@ -705,7 +709,7 @@ mod tests {
 
     /// New York in 2026: UTC-5, UTC-4 from 2026-03-08 07:00Z to 2026-11-01 06:00Z.
     #[derive(Clone, Copy, Debug)]
-    struct NewYork;
+    pub(crate) struct NewYork;
 
     impl NewYork {
         fn offset_at(utc: NaiveDateTime) -> chrono::FixedOffset {

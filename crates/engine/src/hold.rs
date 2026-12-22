@@ -6,7 +6,7 @@
 //! event, manual, retry or re-run), and drafts waiting out their undo window
 //! go back to the Inbox. The signals themselves are in `tripwire.rs`.
 
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::enums::{DraftStatus, ItemStatus, Priority};
 use hangar_core::model::{Draft, Run};
 use hangar_core::spec::action::ActionKind;
@@ -555,7 +555,9 @@ impl Engine {
         )
         .await;
         self.alert(
-            Alert::new(AlertKind::Held).of(&run.automation_id).at(format!("runs/{}", run.id)),
+            Alert::new(AlertKind::Held, Rules::critical().about_need(&format!("held:{}", run.automation_id), Some(&run.id)))
+                .of(&run.automation_id)
+                .at(format!("runs/{}", run.id)),
             &format!("Possible prompt injection: {}", run.title),
             &if trips {
                 format!("{} is held until you look at the run.", run.automation_id)

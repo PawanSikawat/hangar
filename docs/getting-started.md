@@ -38,6 +38,17 @@ The app answers only a browser you opened from the terminal: `hangar serve --ope
 
 The example `example-script` automation runs offline and shows the whole flow: a summary, action items and a draft in the inbox. `example-review` has your default AI tool review a GitHub PR. `hangar-tour` runs on your default AI tool over your own home, read-only: it suggests tags and drafts a note to self, so a first run is safe and cheap.
 
+### Find, check and try: the two-minute first run
+
+In a terminal, `hangar init` goes on from the files (`hangar init --yes` also when there is no terminal, `--no-setup` to write only the files). The app's first-run page (`#/start`, offered on the first visit to a home that has never run anything, and again for a setup left half-done) does the same:
+
+1. **Find.** It looks at which of Claude Code, Codex and Antigravity are installed and signed in, whether the GitHub CLI is signed in (`gh auth status`; only its exit status is read, and no token is ever stored), and which connectors of your Claude account (`claude mcp list`) your home defines. It shows what it found and proposes the default tool and up to three starters that fit. Finding changes nothing: no file, no setting.
+2. **Confirm once.** This is the only step that writes. Hangar first runs Verify safety on the chosen tool, and only if it passes writes the default tool (when it changes) and the starters, each paused, read-only, capped at $5 a month and drafting only a note to yourself. A tool that fails its check (or does not run it) is passed over with the reason and the next one is offered; with no usable tool the offline demo (`hangar test`) is offered.
+3. **Try.** Each starter is tried once, one at a time, on your real data as a shadow run: the same private copy and eval run as New… from an example, so nothing it drafts is saved and nothing is sent. Its first draft is shown.
+4. **Switch on.** A starter stays paused until you switch it on (the button, or the question in the terminal; `--yes` never switches anything on).
+
+The starters are `first-pr-digest`, `first-review-queue` and `first-issue-digest` (they need `gh`), and `first-mail-digest` (needs the Gmail connector in your Claude account, so Claude Code). Setup's progress is kept in Hangar's state, so a restart offers it again from the step where it stopped. `hangar check` validates the starters like any definition.
+
 What to do in the app: [Using the app](using-the-app.md).
 
 ## Commands

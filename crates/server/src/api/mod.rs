@@ -10,6 +10,7 @@ mod library;
 mod profile;
 mod proposals;
 mod runs;
+mod setup;
 mod suggestions;
 mod system;
 
@@ -23,6 +24,8 @@ pub fn routes() -> Router<Engine> {
         .route("/meta", get(system::meta))
         .route("/overview", get(system::overview))
         .route("/needs", get(system::needs))
+        .route("/today", get(system::today))
+        .route("/today/seen", post(system::seen))
         .route("/events", get(system::events))
         .route("/health", get(system::health).post(system::recheck_health))
         .route("/audit", get(system::audit))
@@ -43,6 +46,14 @@ pub fn routes() -> Router<Engine> {
         .route("/friction/events", post(friction::events))
         .route("/friction/export", post(friction::export))
         .route("/friction/setting", put(friction::set_setting))
+        // first-run setup (#47)
+        .route("/setup", get(setup::view))
+        .route("/setup/detect", post(setup::detect))
+        .route("/setup/start", post(setup::start))
+        .route("/setup/resume", post(setup::resume))
+        .route("/setup/dismiss", post(setup::dismiss))
+        .route("/setup/abandon", post(setup::abandon))
+        .route("/setup/starters/{id}/on", post(setup::switch_on))
         // automations
         .route("/agents", get(agents::list))
         .route("/agents/default", put(agents::set_default))
@@ -147,6 +158,10 @@ pub fn routes() -> Router<Engine> {
         .route("/alerts", get(alerts::list))
         .route("/alerts/settings", get(alerts::settings))
         .route("/alerts/macos", put(alerts::set_muted))
+        .route("/alerts/quiet/{target}", put(alerts::set_quiet))
+        .route("/alerts/digest", put(alerts::set_digest))
+        .route("/snoozes", get(alerts::snoozed).post(alerts::snooze))
+        .route("/snoozes/{kind}/{id}", axum::routing::delete(alerts::unsnooze))
         .route("/alerts/channels/{ch}", put(alerts::set_channel).delete(alerts::remove_channel))
         .route("/alerts/channels/{ch}/test", post(alerts::test_channel))
         .route("/alerts/channels/{ch}/interactive", put(alerts::set_interactive).delete(alerts::remove_interactive))

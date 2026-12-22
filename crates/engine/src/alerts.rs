@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
-use hangar_core::alerts::{self as core, Alert, Channel, ChannelKind, Kind, Kind as AlertKind, Secret, Severity};
+use hangar_core::alerts::{self as core, Alert, Channel, ChannelKind, Kind, Kind as AlertKind, Secret};
 use hangar_core::model::new_id;
 use hangar_store::{AlertRow, ChannelStatus, Delivery};
 use serde::Serialize;
@@ -33,6 +33,35 @@ pub const FILE: &str = "alerts.json";
 /// Attempts per delivery, and the waits between them.
 const ATTEMPTS: u32 = 3;
 const BACKOFF: [u64; 3] = [5, 30, 120];
+
+/// One channel's claim in a pass of [`Engine::send_digests_at`]: its batch, and the rows still worth saying.
+struct Claim {
+    ch: ChannelKind,
+    c: Channel,
+    st: hangar_store::DigestState,
+    batch: String,
+    rows: Vec<hangar_store::HeldRow>,
+}
+
+/// What this Mac has held that is due: each bucket is (every id read, the rows that still apply).
+#[derive(Default)]
+struct MacHeld {
+    summary: (Vec<String>, Vec<AlertRow>),
+    low: (Vec<String>, Vec<AlertRow>),
+    quiet: (Vec<String>, Vec<AlertRow>),
+    summary_due: bool,
+    low_due: bool,
+    at: Option<chrono::NaiveTime>,
+    summary_at: Option<chrono::DateTime<Utc>>,
+    low_at: Option<chrono::DateTime<Utc>>,
+}
+
+impl MacHeld {
+    /// The rows the digest counts: the summary's and the low ones.
+    fn digest_rows(&self) -> impl Iterator<Item = &AlertRow> {
+        self.summary.1.iter().chain(self.low.1.iter())
+    }
+}
 
 /// One request a sender makes: the host to pin, the address and a JSON body.
 #[derive(Debug, Clone, PartialEq)]
@@ -253,6 +282,9 @@ pub struct ChannelView {
     pub digest_at: Option<chrono::DateTime<Utc>>,
     /// Deciding drafts from this chat (#43): masked, with its connection; none when off.
     pub interactive: Option<crate::remote::InteractiveView>,
+    /// Its quiet hours (#50), and the alerts they hold now.
+    pub quiet: core::Quiet,
+    pub quiet_waiting: usize,
 }
 
 /// The Alerts page.
@@ -265,6 +297,10 @@ pub struct AlertsView {
     /// When this Mac shows alerts (#31), and what waits for its summary.
     pub macos_when: core::When,
     pub macos_waiting: usize,
+    /// This Mac's quiet hours (#50), the alerts they hold now, and the one digest's time.
+    pub macos_quiet: core::Quiet,
+    pub macos_quiet_waiting: usize,
+    pub digest_at: Option<String>,
     pub notifications: bool,
     pub kinds: Vec<(Kind, &'static str)>,
     /// Something the last change did that the owner should be told (#43), set by the route that made it.
@@ -298,9 +334,24 @@ impl Engine {
         format!("http://{}", self.registry().settings.listen)
     }
 
+    /// Where an alert of `urgency` goes for a target at `now`: its timing, its quiet hours and whether
+    /// critical alerts break through them. The one place that asks [`core::route`].
+    pub(crate) fn route_for(
+        &self,
+        urgency: core::Urgency,
+        when: &core::When,
+        quiet: &core::Quiet,
+        now: chrono::DateTime<Utc>,
+    ) -> core::Route {
+        let digest = self.alert_settings().is_ok_and(|s| s.digest_at.is_some());
+        core::route(urgency, when, crate::quiet::quiet_end(quiet, now).is_some(), quiet.critical_through, digest)
+    }
+
     /// Raise an alert: this Mac's notification (unless muted or off) with the
     /// full detail, the record in Hangar's own words, and a delivery to each
-    /// channel routed its kind. Never waits on the network.
+    /// channel routed its kind. Never waits on the network. How urgent it is
+    /// (`core::urgency`) and each target's quiet hours decide what goes at once
+    /// and what waits: quiet hours hold it, low urgency waits for the digest.
     pub(crate) fn alert(&self, a: Alert, title: &str, body: &str) {
         let settings = match self.alert_settings() {
             Ok(s) => s,
@@ -310,24 +361,54 @@ impl Engine {
                 core::Settings::default()
             }
         };
+        let now = Utc::now();
+        let urgency = core::urgency(&a, now);
         let shown = !settings.macos_muted.contains(&a.kind);
-        // A daily Mac (#31) shows a non-critical alert in its summary instead.
-        let mac_summary = shown && settings.macos_when.holds(a.kind);
-        if shown && !mac_summary {
+        let mac_route = self.route_for(urgency, &settings.macos_when, &settings.macos_quiet, now);
+        // A daily Mac (#31) shows a non-critical alert in its summary instead; quiet hours and low
+        // urgency hold it for their own release. With a snooze in play, "at once" waits for the
+        // check below, which needs the database.
+        let defer = shown && mac_route == core::Route::Now && self.inner.snoozing.load(std::sync::atomic::Ordering::SeqCst);
+        if shown && mac_route == core::Route::Now && !defer {
             // With `notifications: false` the notifier only records, as before.
             self.inner.notifier.notify(title, body);
         }
         let mac = shown && self.registry().settings.notifications;
-        let routed: Vec<(ChannelKind, Channel)> = settings.channels.into_iter().filter(|(_, c)| c.kinds.contains(&a.kind)).collect();
+        let routed: Vec<(ChannelKind, Channel, core::Route)> = settings
+            .channels
+            .into_iter()
+            .filter(|(_, c)| c.kinds.contains(&a.kind))
+            .map(|(k, c)| {
+                let route = self.route_for(urgency, &c.when, &c.quiet, now);
+                (k, c, route)
+            })
+            .collect();
         let e = self.clone();
         let (title, body) = (title.to_string(), body.to_string());
         let task = async move {
-            let mut to: Vec<String> = match (mac, mac_summary) {
-                (true, true) => vec!["macos (summary)".into()],
-                (true, false) => vec!["macos".into()],
+            // A row the owner snoozed is left alone, but a critical alert about it still goes unless
+            // they said otherwise: snoozing changes what the list shows and what is routine, never
+            // what is urgent.
+            let silenced = e.alert_silenced(&a).await;
+            if silenced {
+                tracing::debug!("an alert about a snoozed row was recorded and not sent");
+            } else if defer {
+                e.inner.notifier.notify(&title, &body);
+            }
+            let (mac, routed) = if silenced { (false, Vec::new()) } else { (mac, routed) };
+            let mut to: Vec<String> = match (mac, mac_route) {
+                (true, core::Route::Now) => vec!["macos".into()],
+                (true, core::Route::Summary) => vec!["macos (summary)".into()],
+                (true, core::Route::Digest) => vec!["macos (low)".into()],
+                (true, core::Route::Quiet) => vec!["macos (quiet)".into()],
                 _ => vec![],
             };
-            to.extend(routed.iter().map(|(k, c)| if c.when.holds(a.kind) { format!("{k} (summary)") } else { k.as_str().to_string() }));
+            to.extend(routed.iter().map(|(k, _, r)| match r {
+                core::Route::Now => k.as_str().to_string(),
+                core::Route::Summary => format!("{k} (summary)"),
+                core::Route::Digest => format!("{k} (digest)"),
+                core::Route::Quiet => format!("{k} (quiet)"),
+            }));
             let row = AlertRow {
                 id: new_id(),
                 at: Utc::now(),
@@ -336,41 +417,48 @@ impl Engine {
                 link: a.link.clone(),
                 text: core::outward(&a, &e.alert_base()),
                 sent_to: to,
+                rules: a.rules.clone(),
             };
             let id = row.id.clone();
             if mac {
-                e.friction_notification("macos", a.kind.as_str(), a.link.as_deref(), mac_summary);
+                e.friction_notification("macos", a.kind.as_str(), a.link.as_deref(), mac_route != core::Route::Now);
             }
             // A waiting draft is offered in the chats set up to decide (#43), in
             // place of the plain alert there; that message is the notification, counted
-            // once, by whichever of the two sends it.
+            // once, by whichever of the two sends it. Never during quiet hours or for the digest:
+            // a button is minted only when it can be answered, and a held one is minted fresh when
+            // the hours end (`release_held`), so a draft never has two live buttons.
             let draft = (a.kind == AlertKind::Approval)
                 .then(|| a.link.as_deref().and_then(|l| l.strip_prefix("inbox/")).map(str::to_string))
                 .flatten();
-            for (channel, ch) in &routed {
-                if !(draft.is_some() && ch.interactive.is_some()) {
-                    e.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), ch.when.holds(a.kind));
+            let offers = |ch: &Channel, r: core::Route| {
+                draft.is_some() && ch.interactive.is_some() && matches!(r, core::Route::Now | core::Route::Summary)
+            };
+            for (channel, ch, route) in &routed {
+                if !offers(ch, *route) {
+                    e.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), *route != core::Route::Now);
                 }
             }
             // Recorded first, so a delivery left waiting can be resumed; a
             // record that cannot be written (a full disk) still goes out.
             let saved = e.inner.store.save_alert(row).await.is_ok();
-            if !saved && mac_summary {
+            if !saved && mac && mac_route != core::Route::Now {
                 // Its summary is built from the record: without one, show it now.
                 e.inner.notifier.notify(&title, &body);
             }
-            for (channel, ch) in routed {
-                if let (Some(d), Some(_)) = (&draft, &ch.interactive) {
-                    if e.offer_remote(d, channel).await.unwrap_or(false) {
+            for (channel, ch, route) in routed {
+                if let (Some(d), true) = (&draft, offers(&ch, route)) {
+                    if e.offer_remote(d, channel, now).await.unwrap_or(false) {
                         continue;
                     }
                     // Not offered: the plain alert is the notification.
-                    e.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), ch.when.holds(a.kind));
+                    e.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), route != core::Route::Now);
                 }
-                if ch.when.holds(a.kind) {
-                    e.hold_for_summary(&id, &a, channel).await;
-                } else {
-                    e.deliver_new(&id, &a, channel, &ch.secret).await;
+                match route {
+                    core::Route::Now => e.deliver_new(&id, &a, channel, &ch.secret).await,
+                    core::Route::Summary => e.hold(&id, &a, channel, "digest").await,
+                    core::Route::Digest => e.hold(&id, &a, channel, "low").await,
+                    core::Route::Quiet => e.hold(&id, &a, channel, "quiet").await,
                 }
             }
             e.inner.bus.publish("alert", Some(&id));
@@ -383,15 +471,16 @@ impl Engine {
         }
     }
 
-    /// A delivery that waits for the channel's daily summary (#31): no cap,
-    /// nothing sent now.
-    async fn hold_for_summary(&self, alert_id: &str, a: &Alert, channel: ChannelKind) {
+    /// A delivery that waits (#31, #50): for the channel's summary (`digest`), for the digest because it
+    /// is low urgency (`low`), or for quiet hours to end (`quiet`). No cap, nothing sent now, kept in the
+    /// database so a restart loses none.
+    async fn hold(&self, alert_id: &str, a: &Alert, channel: ChannelKind, state: &str) {
         let d = Delivery {
             id: new_id(),
             alert_id: alert_id.to_string(),
             channel,
             kind: a.kind,
-            state: "digest".into(),
+            state: state.into(),
             attempts: 0,
             code: 0,
             at: Utc::now(),
@@ -422,7 +511,7 @@ impl Engine {
             let _gate = self.inner.alert_gate.lock().await;
             let since = Utc::now() - chrono::Duration::hours(1);
             let used = store.capped_since(channel, a.kind, since).await.unwrap_or(0);
-            if a.kind.severity() != Severity::Critical && used >= core::PER_KIND_HOUR {
+            if core::urgency(a, Utc::now()) != core::Urgency::Critical && used >= core::PER_KIND_HOUR {
                 d.state = "suppressed".into();
                 let _ = store.add_delivery(d).await;
                 return;
@@ -527,88 +616,322 @@ impl Engine {
         code
     }
 
-    /// Daily summaries (#31) due at `now`: each daily channel at or after its
-    /// time, once per local day; a channel switched to "at once" with alerts
-    /// still waiting, at once. Claimed before sending, settled after; a
-    /// summary that did not go waits again and is retried after 15 minutes,
-    /// then hourly. This Mac's, as one notification. Returns how many went.
+    /// What waits is sent when it is due at `now` (#31, #50), one message per channel and pass, folded
+    /// from everything held for it:
+    /// - the digest: each daily channel at its time (the one digest time, when the owner set it, for
+    ///   all of them), low urgency alerts at that time too (09:00 unless set), once per local day, the
+    ///   same counts for every channel; a channel switched to "at once" with alerts still waiting, at
+    ///   once;
+    /// - what quiet hours held, as soon as they are over, including after a Hangar that was stopped
+    ///   through their end (the first pass after the start).
+    ///
+    /// Nothing goes while the target's quiet hours run (the digest is never critical). Claimed before
+    /// sending, settled after; one that did not go waits again and is retried after 15 minutes, then
+    /// hourly. This Mac's, as one notification. Returns how many went.
     pub async fn send_digests_at(&self, now: chrono::DateTime<chrono::Local>) -> usize {
         let Ok(settings) = self.alert_settings() else { return 0 };
         let store = &self.inner.store;
+        let now_utc = now.with_timezone(&Utc);
+        let digest_at = |own: Option<chrono::NaiveTime>| settings.digest_time().or(own);
+        let default_at = chrono::NaiveTime::parse_from_str(core::DEFAULT_DIGEST_AT, "%H:%M").unwrap_or_default();
         let mut channels: std::collections::BTreeSet<ChannelKind> =
-            settings.channels.iter().filter(|(_, c)| c.when.at().is_some()).map(|(k, _)| *k).collect();
+            settings.channels.iter().filter(|(_, c)| digest_at(c.when.at()).is_some()).map(|(k, _)| *k).collect();
         channels.extend(store.channels_waiting().await.unwrap_or_default());
+        channels.extend(store.channels_low().await.unwrap_or_default());
+        channels.extend(store.channels_quiet().await.unwrap_or_default());
         let base = self.alert_base();
-        let mut sent = 0;
+
+        // Phase 1: claim. Each channel's due rows move to `digesting` under a batch, durably, before anything is
+        // sent. Every row is checked against what is true now: a draft decided, expired or snoozed meanwhile, a
+        // hold released, a disk with room again no longer needs saying, and is dropped (it is settled with the
+        // rest, never left behind).
+        let mut claims: Vec<Claim> = Vec::new();
         for ch in channels {
             // A removed channel's waiting alerts were dropped with it.
             let Some(c) = settings.channels.get(&ch) else { continue };
             let st = store.digest_state(ch.as_str()).await.unwrap_or_default();
-            if st.retry.is_some_and(|r| r > now.with_timezone(&Utc)) {
+            // What became critical while held goes out at once: a digest's backoff is about the digest.
+            self.promote_critical(ch, c, now_utc).await;
+            if st.retry.is_some_and(|r| r > now_utc) {
                 continue;
             }
-            let due = c.when.at().is_none_or(|at| core::digest_due(at, now.naive_local(), st.on));
-            if !due {
+            // Nothing else is sent inside the channel's quiet hours; it all waits, in the database.
+            if crate::quiet::quiet_end(&c.quiet, now_utc).is_some() {
                 continue;
             }
-            let batch = new_id();
+            let at = digest_at(c.when.at());
+            // `claim_day`: the digest is due, so its day is recorded; a channel at once with only
+            // old summary rows waiting gets them without using up the day.
+            let (mut states, claim_day) = match at {
+                Some(at) if core::digest_due(at, now.naive_local(), st.on) => (vec!["digest", "low", "suppressed"], true),
+                Some(_) => (vec![], false),
+                None if core::digest_due(default_at, now.naive_local(), st.on) => (vec!["digest", "low", "suppressed"], true),
+                None => (vec!["digest", "suppressed"], false),
+            };
+            states.push("quiet");
+            // The batch says whether it used up the day, so an undone claim (a restart) reopens the day only
+            // when this one did: releasing what quiet hours held never makes a second summary.
+            let batch = format!("{}:{}", if claim_day { "day" } else { "nod" }, new_id());
             let rows = {
                 let _gate = self.inner.alert_gate.lock().await;
-                store.claim_digest(ch, &batch, now.date_naive()).await.unwrap_or_default()
+                store.claim_held(ch, &batch, &states, claim_day.then(|| now.date_naive())).await.unwrap_or_default()
             };
             if rows.is_empty() {
                 continue; // nothing that day: nothing is sent
             }
+            let mut keep = Vec::with_capacity(rows.len());
+            for r in &rows {
+                let row = store.get_alert(&r.alert_id).await.ok().flatten();
+                if let Some(row) = &row
+                    && !self.held_applies(row).await
+                {
+                    continue;
+                }
+                // A draft that still waits is offered fresh in a chat that can decide, once (`offer_remote` keeps one
+                // live offer per draft): that message is its notification, so it is left out of the folded one.
+                if r.kind == AlertKind::Approval && c.interactive.is_some() && self.reoffer(row.as_ref(), ch, now_utc).await {
+                    continue;
+                }
+                keep.push(r.clone());
+            }
+            claims.push(Claim { ch, c: c.clone(), st, batch, rows: keep });
+        }
+
+        // The Mac's rows are read once, by id, under the same checks.
+        let mac = self.read_mac_held(&settings, now).await;
+
+        // Phase 2: one digest. Its counts are exactly the rows this pass claimed (every channel's and the Mac's,
+        // each alert once), so nothing already shown and nothing claimed-but-uncounted is in them.
+        let mut digest_rows: std::collections::BTreeMap<String, (AlertKind, Option<String>)> = Default::default();
+        for cl in &claims {
+            for r in cl.rows.iter().filter(|r| r.held_as != "quiet") {
+                digest_rows.insert(r.alert_id.clone(), (r.kind, r.automation.clone()));
+            }
+        }
+        for r in mac.digest_rows() {
+            digest_rows.insert(r.id.clone(), (r.kind, r.automation.clone()));
+        }
+
+        // Phase 3: send and settle, one message per channel. A stop between the send and the settling puts the
+        // rows back (`reset_digesting`) and they go again: at least once, never lost, and a message can rarely
+        // arrive twice.
+        let mut sent = 0;
+        for cl in claims {
+            let digest = cl.rows.iter().any(|r| r.held_as != "quiet");
+            let mut all = digest_rows.clone();
+            for r in &cl.rows {
+                all.entry(r.alert_id.clone()).or_insert((r.kind, r.automation.clone()));
+            }
+            // A quiet-only message counts its own rows; a digest counts the one digest's.
+            let rows: Vec<(AlertKind, Option<String>)> =
+                if digest { all.values().cloned().collect() } else { cl.rows.iter().map(|r| (r.kind, r.automation.clone())).collect() };
             let counts = core::digest_counts(&rows);
-            let since = st.at.map(|t| hangar_core::why::since_text(&t.with_timezone(&chrono::Local), &now));
-            let (url, body) = c.secret.digest_request(&counts, since.as_deref(), &base, &Utc::now().to_rfc3339());
-            let code = self.send_retrying(SendRequest { host: c.secret.host(), url, body }).await;
+            let nothing = cl.rows.is_empty();
+            let mut code = 200;
+            if !nothing {
+                let since = cl.st.at.map(|t| hangar_core::why::since_text(&t.with_timezone(&chrono::Local), &now));
+                let (url, body) = if digest {
+                    cl.c.secret.digest_request(&counts, since.as_deref(), &base, &Utc::now().to_rfc3339())
+                } else {
+                    cl.c.secret.quiet_request(&counts, &base, &Utc::now().to_rfc3339())
+                };
+                code = self.send_retrying(SendRequest { host: cl.c.secret.host(), url, body }).await;
+            }
             let ok = (200..300).contains(&code);
             let refused = (400..500).contains(&code) && code != 408 && code != 429;
-            let wait = if st.retry.is_some() { chrono::Duration::hours(1) } else { chrono::Duration::minutes(15) };
+            let wait = if cl.st.retry.is_some() { chrono::Duration::hours(1) } else { chrono::Duration::minutes(15) };
             let outcome = if ok {
                 hangar_store::DigestOutcome::Sent
             } else if refused {
                 hangar_store::DigestOutcome::Refused
             } else {
-                hangar_store::DigestOutcome::Retry(now.with_timezone(&Utc) + wait)
+                hangar_store::DigestOutcome::Retry(now_utc + wait)
             };
-            let _ = store.finish_digest(ch, &batch, outcome, Utc::now()).await;
-            self.note_channel(ch, code).await;
-            sent += usize::from(ok);
+            let _ = store.finish_batch(cl.ch, &cl.batch, outcome, Utc::now(), digest).await;
+            if !nothing {
+                self.note_channel(cl.ch, code).await;
+                if ok {
+                    self.friction_folded(cl.ch.as_str(), if digest { "digest" } else { "quiet" }, cl.rows.len());
+                }
+            }
+            sent += usize::from(ok && !nothing);
         }
-        // This Mac: daily at its time, or at once when switched back from
-        // daily with alerts still held. Recorded only after it is shown, so a
-        // stop in between shows it again; it covers alerts up to the moment
-        // it was read, never one saved while it was being shown.
+        let mac_counts: Vec<(AlertKind, Option<String>)> = digest_rows.values().cloned().collect();
+        sent += self.show_mac_digests(now, &mac, &mac_counts).await;
+        if sent > 0 {
+            self.inner.bus.publish("alert", None);
+        }
+        sent
+    }
+
+    /// The alert a stored row was: its kind, its subject and the rules it declared.
+    fn alert_of(row: &AlertRow) -> Alert {
+        Alert {
+            kind: row.kind,
+            automation: row.automation.clone(),
+            link: row.link.clone(),
+            count: None,
+            usd: None,
+            rules: row.rules.clone(),
+        }
+    }
+
+    /// Whether a held alert has stopped mattering, by the `lapses` rule it declared when it was raised. Release
+    /// only reads this; it does not know what any kind of alert is about. A read that fails means it still matters.
+    pub(crate) async fn lapsed(&self, rules: &core::Rules) -> bool {
+        let store = &self.inner.store;
+        match &rules.lapses {
+            core::Lapse::Never => false,
+            core::Lapse::DraftLeavesPending(id) => {
+                store.get_draft(id).await.is_ok_and(|d| d.status != hangar_core::enums::DraftStatus::Pending)
+            }
+            core::Lapse::SuggestionDecided(id) => {
+                store.get_suggestion(id).await.is_ok_and(|s| s.status != hangar_core::tune::SuggestionStatus::Pending)
+            }
+            core::Lapse::ProposalDecided(id) => store.get_proposal(id).await.is_ok_and(|p| {
+                !matches!(p.status, hangar_core::analyse::ProposalStatus::Pending | hangar_core::analyse::ProposalStatus::Snoozed)
+            }),
+        }
+    }
+
+    /// Whether a held alert is still to be said when it is released (#50): it has not lapsed, and a snooze of its item
+    /// does not hold it back. Both are read from what the alert declared.
+    pub(crate) async fn held_applies(&self, row: &AlertRow) -> bool {
+        !self.lapsed(&row.rules).await && !self.alert_silenced(&Self::alert_of(row)).await
+    }
+
+    /// An alert that became critical while it was held goes out as critical (#50): its urgency rule is read now, and
+    /// when it says critical and the route for this target is "now" (quiet hours let critical through), it is sent at
+    /// once, on its own, and its held record is settled. Run before the quiet-hours check, so it also breaks through
+    /// hours that have not ended.
+    async fn promote_critical(&self, ch: ChannelKind, c: &Channel, now: chrono::DateTime<Utc>) {
+        let store = &self.inner.store;
+        for (delivery, alert_id) in store.held_alerts(ch).await.unwrap_or_default() {
+            let Some(row) = store.get_alert(&alert_id).await.ok().flatten() else { continue };
+            let alert = Self::alert_of(&row);
+            if core::urgency(&alert, now) != core::Urgency::Critical
+                || self.route_for(core::Urgency::Critical, &c.when, &c.quiet, now) != core::Route::Now
+                || !self.held_applies(&row).await
+            {
+                continue;
+            }
+            // The send is recorded (pending) before it is made, then the held record is settled: a stop between the
+            // two sends it a second time, never not at all.
+            self.deliver_new(&alert_id, &alert, ch, &c.secret).await;
+            let _ = store.update_delivery(&delivery, "promoted", 0, 0, None).await;
+        }
+    }
+
+    /// Offer a draft whose alert quiet hours held, fresh, in the chat (it is still pending, is not snoozed and the
+    /// chat can carry the decision); true when it is offered now or already was.
+    async fn reoffer(&self, row: Option<&AlertRow>, channel: ChannelKind, at: chrono::DateTime<Utc>) -> bool {
+        let Some(draft) = row.and_then(|r| r.link.as_deref()).and_then(|l| l.strip_prefix("inbox/")) else { return false };
+        self.offer_remote(draft, channel, at).await.unwrap_or(false)
+    }
+
+    /// This Mac's side of [`Self::promote_critical`]: a held alert whose urgency rule now says critical is shown at once,
+    /// on its own, unless this Mac's quiet hours opted out of critical alerts.
+    async fn promote_mac_critical(&self, settings: &core::Settings, now: chrono::DateTime<Utc>) {
+        let store = &self.inner.store;
+        if self.route_for(core::Urgency::Critical, &settings.macos_when, &settings.macos_quiet, now) != core::Route::Now {
+            return;
+        }
+        for tag in ["macos (summary)", "macos (low)", "macos (quiet)"] {
+            for row in store.mac_held_tag(tag).await.unwrap_or_default() {
+                if core::urgency(&Self::alert_of(&row), now) != core::Urgency::Critical || !self.held_applies(&row).await {
+                    continue;
+                }
+                // Shown first, released after: a stop between shows it again, never loses it.
+                self.inner.notifier.notify(row.kind.label(), &row.text);
+                let _ = store.mac_release(vec![row.id.clone()], Utc::now()).await;
+            }
+        }
+    }
+
+    /// The alerts held for this Mac that are due now, by id: its summary's (#31), the digest's low ones and what
+    /// its quiet hours held, each checked against what is true now.
+    async fn read_mac_held(&self, settings: &core::Settings, now: chrono::DateTime<chrono::Local>) -> MacHeld {
+        let store = &self.inner.store;
+        let now_utc = now.with_timezone(&Utc);
+        let mut mac = MacHeld::default();
+        self.promote_mac_critical(settings, now_utc).await;
+        if crate::quiet::quiet_end(&settings.macos_quiet, now_utc).is_some() {
+            return mac;
+        }
         let st = store.digest_state(hangar_store::MAC_CHANNEL).await.unwrap_or_default();
-        let due = match settings.macos_when.at() {
+        mac.at = settings.digest_time().filter(|_| settings.macos_when.at().is_some()).or(settings.macos_when.at());
+        mac.summary_at = st.at;
+        mac.summary_due = match mac.at {
             Some(at) => core::digest_due(at, now.naive_local(), st.on),
             None => true,
         };
-        if due {
-            let until = Utc::now();
-            let rows = store.mac_held(st.at, until).await.unwrap_or_default();
-            if !rows.is_empty() {
-                let counts = core::digest_counts(&rows);
-                let since = st.at.map(|t| hangar_core::why::since_text(&t.with_timezone(&chrono::Local), &now));
-                let n = rows.len();
-                self.inner.notifier.notify(
-                    &format!(
-                        "Hangar: {n} alert{} {}",
-                        if n == 1 { "" } else { "s" },
-                        since.map_or("today".to_string(), |s| format!("since {s}"))
-                    ),
-                    &core::digest_text(&counts, None, &base),
-                );
-                let _ = store.mac_digest_sent(until, now.date_naive()).await;
-                sent += 1;
-            } else if settings.macos_when.at().is_some() {
-                let _ = store.mac_digest_sent(st.at.unwrap_or(until), now.date_naive()).await;
+        let default_at = chrono::NaiveTime::parse_from_str(core::DEFAULT_DIGEST_AT, "%H:%M").unwrap_or_default();
+        let low_state = store.digest_state(hangar_store::MAC_LOW).await.unwrap_or_default();
+        mac.low_at = low_state.at;
+        mac.low_due = core::digest_due(settings.digest_time().unwrap_or(default_at), now.naive_local(), low_state.on);
+        for (tag, due, into) in [("macos (summary)", mac.summary_due, 0), ("macos (low)", mac.low_due, 1), ("macos (quiet)", true, 2)] {
+            if !due {
+                continue;
+            }
+            for row in store.mac_held_tag(tag).await.unwrap_or_default() {
+                let (read, applies) = (row.id.clone(), self.held_applies(&row).await);
+                let bucket = match into {
+                    0 => &mut mac.summary,
+                    1 => &mut mac.low,
+                    _ => &mut mac.quiet,
+                };
+                bucket.0.push(read);
+                if applies {
+                    bucket.1.push(row);
+                }
             }
         }
-        if sent > 0 {
-            self.inner.bus.publish("alert", None);
+        mac
+    }
+
+    /// This Mac's side of [`Self::send_digests_at`]: its daily summary and the low-urgency alerts as one
+    /// notification (at the one digest time), and what its quiet hours held as another (once they end). Shown
+    /// first, then recorded by id: a stop in between shows it again, once; never lost. An alert saved while it was
+    /// shown is simply still waiting for the next one.
+    async fn show_mac_digests(&self, now: chrono::DateTime<chrono::Local>, mac: &MacHeld, counts: &[(AlertKind, Option<String>)]) -> usize {
+        let store = &self.inner.store;
+        let base = self.alert_base();
+        let at = Utc::now();
+        let mut sent = 0;
+        let n = mac.summary.1.len() + mac.low.1.len();
+        if n > 0 {
+            let since = mac.summary_at.map(|t| hangar_core::why::since_text(&t.with_timezone(&chrono::Local), &now));
+            self.inner.notifier.notify(
+                &format!(
+                    "Hangar: {n} alert{} {}",
+                    if n == 1 { "" } else { "s" },
+                    since.map_or("today".to_string(), |s| format!("since {s}"))
+                ),
+                &core::digest_text(&core::digest_counts(counts), None, &base),
+            );
+            self.friction_folded("macos", "digest", n);
+            sent += 1;
+        }
+        if mac.summary_due && (!mac.summary.0.is_empty() || mac.at.is_some()) {
+            let when = if mac.summary.0.is_empty() { mac.summary_at.unwrap_or(at) } else { at };
+            let _ = store.mac_shown(hangar_store::MAC_CHANNEL, mac.summary.0.clone(), when, Some(now.date_naive())).await;
+        }
+        if mac.low_due {
+            let when = if mac.low.0.is_empty() { mac.low_at.unwrap_or(at) } else { at };
+            let _ = store.mac_shown(hangar_store::MAC_LOW, mac.low.0.clone(), when, Some(now.date_naive())).await;
+        }
+        if !mac.quiet.1.is_empty() {
+            let own = core::digest_counts(&mac.quiet.1.iter().map(|r| (r.kind, r.automation.clone())).collect::<Vec<_>>());
+            let k = mac.quiet.1.len();
+            self.inner.notifier.notify(
+                &format!("Hangar: {k} alert{} held during quiet hours", if k == 1 { "" } else { "s" }),
+                &core::quiet_text(&own, &base),
+            );
+            self.friction_folded("macos", "quiet", k);
+            sent += 1;
+        }
+        if !mac.quiet.0.is_empty() {
+            let _ = store.mac_shown(hangar_store::MAC_QUIET, mac.quiet.0.clone(), at, None).await;
         }
         sent
     }
@@ -630,6 +953,7 @@ impl Engine {
         if let Ok(h) = tokio::runtime::Handle::try_current() {
             h.spawn(async move {
                 done.0.send_digests_at(chrono::Local::now()).await;
+                done.0.return_snoozes(Utc::now()).await;
                 drop(done);
             });
         }
@@ -653,6 +977,7 @@ impl Engine {
     /// At startup (`serve`): send what a stopped Hangar left waiting.
     pub async fn resume_alerts(&self) -> usize {
         self.sweep_alert_scratch();
+        self.load_snoozing().await;
         // A summary claimed but not settled when it stopped is sent again.
         let _ = self.inner.store.reset_digesting().await;
         // A settings file that cannot be read says nothing about the channels:
@@ -673,7 +998,7 @@ impl Engine {
                 let _ = self.inner.store.update_delivery(&d.id, "dropped", d.attempts, d.code, None).await;
                 continue;
             };
-            let a = Alert { kind: row.kind, automation: row.automation, link: row.link, count: None, usd: None };
+            let a = Alert { kind: row.kind, automation: row.automation, link: row.link, count: None, usd: None, rules: row.rules };
             let secret = ch.secret.clone();
             self.attempt(Delivery { attempts: 0, ..d }, &a, &secret, 0).await;
             n += 1;
@@ -700,15 +1025,24 @@ impl Engine {
                 waiting: self.inner.store.digest_waiting(*kind).await.unwrap_or(0),
                 digest_at: self.inner.store.digest_state(kind.as_str()).await.ok().and_then(|d| d.at),
                 interactive: self.interactive_view(*kind, c),
+                quiet: c.map(|c| c.quiet.clone()).unwrap_or_default(),
+                quiet_waiting: self.inner.store.quiet_waiting(*kind).await.unwrap_or(0),
             });
         }
-        let mac_at = self.inner.store.digest_state(hangar_store::MAC_CHANNEL).await.ok().and_then(|d| d.at);
-        let macos_waiting =
-            if matches!(s.macos_when, core::When::Daily(_)) { self.inner.store.mac_waiting(mac_at).await.unwrap_or(0) } else { 0 };
+        let macos_waiting = if matches!(s.macos_when, core::When::Daily(_)) {
+            self.inner.store.mac_waiting_tag("macos (summary)").await.unwrap_or(0)
+        } else {
+            0
+        };
+        let macos_quiet_waiting =
+            if s.macos_quiet.is_on() { self.inner.store.mac_waiting_tag("macos (quiet)").await.unwrap_or(0) } else { 0 };
         AlertsView {
             channels,
             macos_when: s.macos_when,
             macos_waiting,
+            macos_quiet: s.macos_quiet,
+            macos_quiet_waiting,
+            digest_at: s.digest_at,
             macos_muted: s.macos_muted,
             notifications: self.registry().settings.notifications,
             problem,
@@ -767,7 +1101,8 @@ impl Engine {
             note = Some("Approving from Telegram was turned off: the chat is no longer your own private chat (its id must be your Telegram user id). Turn it on again once it is.".to_string());
         }
         let changed = old.as_ref().is_some_and(|o| o.secret != secret);
-        s.channels.insert(channel, Channel { secret, kinds: kinds.clone(), when, interactive });
+        let quiet = old.as_ref().map(|c| c.quiet.clone()).unwrap_or_default();
+        s.channels.insert(channel, Channel { secret, kinds: kinds.clone(), when, interactive, quiet });
         self.save_alert_settings(&s)?;
         // A different bot or chat: what was offered cannot be answered any more. Its open
         // messages say so, with the credentials they were posted with.
@@ -839,6 +1174,40 @@ impl Engine {
         self.save_alert_settings(&s)?;
         let subject = channel.map_or("macos".to_string(), |c| c.as_str().to_string());
         self.audit("me", "alert.channel.when", format!("alerts:{subject}"), json!({ "when": when })).await;
+        self.inner.bus.publish("alert", None);
+        Ok(())
+    }
+
+    /// Quiet hours for a channel (or this Mac, `None`), or none when `quiet` has no days (#50). Whether
+    /// critical alerts break through is in it, and is the owner's explicit word.
+    pub async fn set_alert_quiet(&self, channel: Option<ChannelKind>, quiet: core::Quiet) -> Result<()> {
+        if quiet.is_on() || !quiet.days.is_empty() {
+            quiet.validate().map_err(EngineError::Invalid)?;
+        }
+        let _one = self.inner.edits.lock().await;
+        let mut s = self.alert_settings()?;
+        match channel {
+            Some(ch) => s.channels.get_mut(&ch).ok_or_else(|| EngineError::NotFound(format!("{ch} is not set up")))?.quiet = quiet.clone(),
+            None => s.macos_quiet = quiet.clone(),
+        }
+        self.save_alert_settings(&s)?;
+        let subject = channel.map_or("macos".to_string(), |c| c.as_str().to_string());
+        self.audit("me", "alert.channel.quiet", format!("alerts:{subject}"), json!({ "quiet": quiet })).await;
+        self.inner.bus.publish("alert", None);
+        Ok(())
+    }
+
+    /// The one digest's time of day, for every channel and this Mac (#50); `None` goes back to
+    /// 09:00 for low alerts and each daily channel's own time.
+    pub async fn set_digest_at(&self, at: Option<String>) -> Result<()> {
+        if let Some(t) = &at {
+            core::When::Daily(t.clone()).validate().map_err(EngineError::Invalid)?;
+        }
+        let _one = self.inner.edits.lock().await;
+        let mut s = self.alert_settings()?;
+        s.digest_at = at.clone();
+        self.save_alert_settings(&s)?;
+        self.audit("me", "alert.digest.at", "alerts:digest".into(), json!({ "at": at })).await;
         self.inner.bus.publish("alert", None);
         Ok(())
     }

@@ -40,6 +40,24 @@ export function press(root, id) {
   return true;
 }
 
+const inFlight = new Set();
+
+/**
+ * Run `fn` for the question `key` unless an answer to it is still being carried out. The set lives here, not in
+ * one binding: a live redraw during a slow answer (a re-check, a test message) draws the question again and binds
+ * it anew, and a second press on that new block must not post the same thing again. One answer at a time per
+ * question, whichever choice it was. Returns `{ ran: false }` when one was in flight, else `{ ran: true, value }`.
+ */
+export async function guarded(key, fn) {
+  if (inFlight.has(key)) return { ran: false };
+  inFlight.add(key);
+  try {
+    return { ran: true, value: await fn() };
+  } finally {
+    inFlight.delete(key);
+  }
+}
+
 /** How long a decision keeps a redraw of the same question from counting as a new one, in ms. */
 const SETTLE_MS = 10000;
 

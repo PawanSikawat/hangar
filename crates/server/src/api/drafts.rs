@@ -18,6 +18,9 @@ use crate::error::ApiResult;
 pub struct DraftQuery {
     status: Option<String>,
     limit: Option<usize>,
+    /// Include drafts the owner snoozed (#50), which the Inbox's list leaves out until they return.
+    #[serde(default)]
+    include_snoozed: bool,
 }
 
 /// A draft with the title of the run that proposed it.
@@ -47,6 +50,8 @@ pub struct DraftView {
     refused: bool,
     /// Its case is flagged for possible prompt injection (#2).
     flagged: bool,
+    /// The latest a snooze of this draft may end (#50): its earliest deadline, when it has one and it is ahead.
+    snooze_limit: Option<chrono::DateTime<chrono::Utc>>,
     /// Telegram and Slack (#43): why it is Inbox only, where it was decided, where it is offered.
     remote: hangar_engine::remote::RemoteDraftView,
 }
@@ -61,6 +66,7 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiRe
             ..Default::default()
         })
         .await?;
+    let drafts = if q.include_snoozed { drafts } else { e.awake_drafts(drafts).await };
     let mut out = Vec::with_capacity(drafts.len());
     for d in drafts {
         out.push(view(&e, d).await);
@@ -101,7 +107,10 @@ async fn view(e: &Engine, d: Draft) -> DraftView {
             })
         })
         .unwrap_or_default();
+    let snooze_limit =
+        if d.status == DraftStatus::Pending { e.draft_deadline(&d).await.filter(|at| *at > chrono::Utc::now()) } else { None };
     DraftView {
+        snooze_limit,
         remote: e.remote_view(&d).await,
         contract,
         refused: hangar_engine::drafts::refused_by_hangar(d.outcome.as_deref()),

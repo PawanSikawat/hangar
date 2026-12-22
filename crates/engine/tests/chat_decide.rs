@@ -378,6 +378,16 @@ fn tg_press(h: &H, n: i64, from: &str, chat: &str, data: &str) {
     }));
 }
 
+/// The text Hangar answered the press with that Telegram called `callback_query_id` (`tg_press` numbers them `cq<n>`).
+fn answer_to(h: &H, callback_query_id: &str) -> String {
+    h.fake
+        .calls("answerCallbackQuery")
+        .iter()
+        .find(|c| c.body["callback_query_id"] == callback_query_id)
+        .map(|c| c.body["text"].as_str().unwrap_or_default().to_string())
+        .unwrap_or_else(|| panic!("no answer to {callback_query_id}"))
+}
+
 async fn audit_of(e: &Engine, subject: &str) -> Vec<hangar_core::model::AuditEntry> {
     e.store().list_audit(AuditFilter { subject: Some(subject.to_string()), ..Default::default() }).await.expect("audit")
 }
@@ -480,11 +490,9 @@ async fn a_press_from_anyone_else_or_anywhere_else_is_refused_audited_and_burns_
     tg_press(&h, 1, "999", OWNER, &approve); // someone else, in the owner's chat (a group, a forward)
     tg_press(&h, 2, OWNER, "999", &approve); // the owner, in another chat
     until(|| h.fake.calls("answerCallbackQuery").len() == 2).await;
-    let answers: Vec<String> =
-        h.fake.calls("answerCallbackQuery").iter().map(|c| c.body["text"].as_str().unwrap_or_default().to_string()).collect();
-    // The two presses are handled concurrently, so their answers come in either order.
-    assert!(answers.iter().any(|a| a == "Only the owner can decide here."), "{answers:?}");
-    assert!(answers.iter().any(|a| a.contains("not the chat")), "{answers:?}");
+    // The two presses are handled concurrently, so the answers come in either order: each is matched to its press.
+    assert_eq!(answer_to(&h, "cq1"), "Only the owner can decide here.");
+    assert!(answer_to(&h, "cq2").contains("not the chat"), "{}", answer_to(&h, "cq2"));
     assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
     let refused = audit_of(&h.e, "alerts:telegram").await;
     let why: Vec<&str> = refused.iter().filter(|a| a.action == "remote.refused").filter_map(|a| a.detail["why"].as_str()).collect();
@@ -760,11 +768,9 @@ async fn a_test_offer_checks_the_press_from_the_owner_and_decides_nothing() {
     tg_press(&h, 1, "999", OWNER, &tg_buttons(&sent)[0].1);
     tg_press(&h, 2, OWNER, OWNER, &tg_buttons(&sent)[0].1);
     until(|| h.fake.calls("answerCallbackQuery").len() == 2).await;
-    let answers: Vec<String> =
-        h.fake.calls("answerCallbackQuery").iter().map(|c| c.body["text"].as_str().unwrap_or_default().to_string()).collect();
-    // The two presses are handled concurrently, so their answers come in either order.
-    assert!(answers.iter().any(|a| a == "Only the owner can decide here."), "{answers:?}");
-    assert!(answers.iter().any(|a| a.starts_with("Test: your press reached Hangar")), "{answers:?}");
+    // The two presses are handled concurrently, so the answers come in either order: each is matched to its press.
+    assert_eq!(answer_to(&h, "cq1"), "Only the owner can decide here.");
+    assert!(answer_to(&h, "cq2").starts_with("Test: your press reached Hangar"), "{}", answer_to(&h, "cq2"));
     let log = audit_of(&h.e, "alerts:telegram").await;
     assert!(log.iter().any(|a| a.action == "alert.remote.test" && a.detail["pressed"] == true));
     assert!(h.e.store().list_drafts(DraftFilter::default()).await.expect("drafts").is_empty());
@@ -1076,6 +1082,52 @@ async fn a_reply_hangar_reads_first_is_offered_once_it_has_checked_where_it_goes
     );
 }
 
+/// The alert and the delivery check both offer a draft, and the check can run again at the same moment (a
+/// restart resumes it while a run's own is still going): however many run at once, the draft is offered once.
+#[tokio::test]
+async fn checks_and_alerts_running_at_the_same_moment_offer_a_draft_once() {
+    let h = harness_with(|r| {
+        write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search, mcp__g__get]\n    write: [mcp__g__reply]\n");
+        write(
+            r,
+            "actions.yaml",
+            "reply:\n  name: Reply\n  type: agent\n  connector: gmail\n  find: [mcp__g__search]\n  send: mcp__g__reply\n  verify: mcp__g__get\n  undo_secs: 60\n",
+        );
+    })
+    .await;
+    telegram_on(&h).await;
+    let message = json!({ "id": "m1", "threadId": "t1", "subject": "[VOTE] 1.0", "sender": "RM <rm@example.org>", "toRecipients": ["dev@example.org"], "viewUrl": "https://mail.example.org/m1" }).to_string();
+    const CHECKS: usize = 8;
+    h.exec.push_transcript(vec![]);
+    for _ in 0..=CHECKS {
+        h.exec.push_transcript(called("mcp__g__get", &message));
+    }
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "subject": "Re: [VOTE] 1.0", "body": "+1", "delivery": { "message_id": "m1", "to": ["dev@example.org"] } }] }));
+    let run = h.e.start_run("vote", StartRun::manual(json!({ "rc": "1" }).as_object().cloned().unwrap_or_default())).await.expect("starts");
+    // As soon as the draft is saved, run more checks of it beside the run's own.
+    let id = loop {
+        if let Some(d) =
+            h.e.store().list_drafts(DraftFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("drafts").first()
+        {
+            break d.id.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    };
+    let checks: Vec<_> = (0..CHECKS)
+        .map(|_| {
+            let (e, id) = (h.e.clone(), id.clone());
+            tokio::spawn(async move { e.resolve_delivery(&id).await })
+        })
+        .collect();
+    for c in checks {
+        c.await.expect("check");
+    }
+    until(|| !h.fake.calls("sendMessage").is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(h.fake.calls("sendMessage").len(), 1, "one offer, however many checks and alerts met");
+    assert_eq!(h.e.store().offers_for(&id).await.expect("offers").iter().filter(|o| o.state == "open").count(), 1);
+}
+
 #[tokio::test]
 async fn a_newer_draft_for_the_same_reply_closes_the_older_ones_message() {
     let h = harness().await;
@@ -1168,8 +1220,8 @@ async fn a_socket_that_drops_at_once_is_redialled_with_growing_waits_and_telegra
     // Waits of 20, 40, 80, 160, 200 ms (give or take a quarter): about eight dials, not the forty-five
     // a wait that went back to 20 ms after every hello would make.
     assert!(h.fake.connects() >= 3 && h.fake.connects() < 16, "{} dials in 900 ms", h.fake.connects());
-    let st = h.e.chat_status(ChannelKind::Slack).expect("status");
-    assert_eq!(st.state, "paused");
+    // Between dials it waits ("paused"); a sample can land on a dial ("connecting"), so wait for the wait.
+    until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "paused")).await;
 
     // Telegram says "retry in 2 seconds": the next wait is that, not the 20 ms of the test's backoff.
     h.fake.set(|s| s.retry_after = Some(2));
@@ -1536,4 +1588,90 @@ async fn an_undo_while_the_approved_edit_is_still_going_out_ends_with_the_undone
         h.fake.final_text(&message)
     );
     assert_eq!(h.fake.calls("editMessageText").len(), 2, "and nothing after it");
+}
+
+/// #50: folding or delaying a notification never resends or reuses a one-time button. During quiet hours
+/// no button is minted (neither for the alert nor when a checked reply is offered); when they end the
+/// draft is offered fresh, once, however many passes run, and the folded message carries no button.
+#[tokio::test]
+async fn quiet_hours_mint_no_button_and_their_end_offers_the_draft_fresh_exactly_once() {
+    use chrono::{Duration as Dur, Local};
+    let h = harness().await;
+    telegram_on(&h).await;
+    h.e.set_alert_channel(
+        ChannelKind::Telegram,
+        Some(Secret::Telegram { token: TOKEN.into(), chat: OWNER.into() }),
+        vec![Kind::RunFailed, Kind::Approval],
+    )
+    .await
+    .expect("kinds");
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(Local::now(), Dur::hours(1), Dur::hours(1)))
+        .await
+        .expect("quiet");
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| {
+        let e = h.e.clone();
+        futures::executor::block_on(async move { e.store().quiet_waiting(ChannelKind::Telegram).await.unwrap_or(0) }) == 1
+    })
+    .await;
+    assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty(), "no button during quiet hours");
+    assert!(h.fake.calls("sendMessage").is_empty());
+    // A reply Hangar has now checked is not offered either.
+    h.e.offer_checked(&d.id).await;
+    assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty());
+    // The hours end: the draft is offered fresh, and what was held is not also sent as a plain message.
+    let n = h.e.send_digests_at(Local::now() + Dur::hours(3)).await;
+    assert_eq!(n, 0, "the offer is the notification: nothing folded is sent: {:?}", h.sender.requests());
+    offers_posted(&h.e, &d.id, 1).await;
+    let calls = h.fake.calls("sendMessage");
+    assert_eq!(calls.len(), 1);
+    let first = tg_buttons(&calls[0]);
+    assert!(first.len() >= 2, "approve and reject: one set of buttons");
+    assert!(h.sender.requests().is_empty(), "no plain folded message for a draft that is offered");
+    // Passing again (or the checked offer) mints nothing new: never two live buttons for one draft.
+    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(4)).await, 0);
+    h.e.offer_checked(&d.id).await;
+    assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers").len(), 1);
+    assert_eq!(h.fake.calls("sendMessage").len(), 1);
+    assert_eq!(h.e.store().quiet_waiting(ChannelKind::Telegram).await.expect("none"), 0);
+}
+
+/// OUT-F01: a draft the owner snoozed is never offered a button: not when quiet hours end, not when a checked
+/// reply is offered. Bringing it back offers it, once.
+#[tokio::test]
+async fn a_snoozed_draft_is_not_offered_until_it_is_brought_back() {
+    use chrono::{Duration as Dur, Local};
+    use hangar_engine::snooze::SnoozeFor;
+    let h = harness().await;
+    telegram_on(&h).await;
+    h.e.set_alert_channel(
+        ChannelKind::Telegram,
+        Some(Secret::Telegram { token: TOKEN.into(), chat: OWNER.into() }),
+        vec![Kind::RunFailed, Kind::Approval],
+    )
+    .await
+    .expect("kinds");
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(Local::now(), Dur::hours(1), Dur::hours(1)))
+        .await
+        .expect("quiet");
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| {
+        let e = h.e.clone();
+        futures::executor::block_on(async move { e.store().quiet_waiting(ChannelKind::Telegram).await.unwrap_or(0) }) == 1
+    })
+    .await;
+    h.e.snooze("draft", &d.id, SnoozeFor::Preset("3h".into()), false).await.expect("snoozed");
+    // The hours end and a checked reply is offered: the snooze keeps both from minting a button, and the
+    // held alert (about a draft that is away) is dropped, so nothing is sent at all.
+    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(3)).await, 0);
+    h.e.offer_checked(&d.id).await;
+    assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty(), "no button for a snoozed draft");
+    assert!(h.fake.calls("sendMessage").is_empty() && h.sender.requests().is_empty());
+    // Brought back (and the hours are over for good), it is offered, once.
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_core::alerts::Quiet::default()).await.expect("no quiet");
+    h.e.unsnooze("draft", &d.id).await.expect("back");
+    h.e.offer_checked(&d.id).await;
+    offers_posted(&h.e, &d.id, 1).await;
+    h.e.offer_checked(&d.id).await;
+    assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers").len(), 1);
 }

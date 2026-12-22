@@ -3,7 +3,7 @@
 // is no second path to answer by. Which key does what, and the timing, are in `question-keys.js`.
 
 import { record } from "./friction.js";
-import { keyAction, press, session } from "./question-keys.js";
+import { guarded, keyAction, press, session } from "./question-keys.js";
 
 const clock = () => performance.now();
 
@@ -33,16 +33,15 @@ export function bindQuestion(root, q, handlers, { id, primary: isPrimary = true 
   const sess = sessionFor(id || q.kind);
   const fresh = sess.open(id || q.kind, q.kind, !!q.recommended && ids.includes(q.recommended));
   openedAt.set(id || q.kind, location.hash);
-  let busy = false;
+  const key = id || q.kind;
   block.querySelectorAll("[data-q]").forEach((b) => {
     const choice = b.dataset.q;
     b.onclick = async () => {
-      // One answer at a time: a second press while the first is being carried out does nothing.
-      if (busy || !handlers[choice]) return;
-      busy = true;
-      try {
-        if ((await handlers[choice]()) !== false) sess.resolve(choice, q.recommended);
-      } finally { busy = false; }
+      // One answer at a time per question, across redraws (`guarded`): a second press while the first is being
+      // carried out does nothing.
+      if (!handlers[choice]) return;
+      const r = await guarded(key, () => handlers[choice]());
+      if (r.ran && r.value !== false) sess.resolve(choice, q.recommended);
     };
   });
   if (!isPrimary) return;

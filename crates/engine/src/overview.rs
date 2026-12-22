@@ -80,6 +80,7 @@ impl Engine {
         let today = chrono::Local::now().date_naive();
         // Drafts that need a decision: pending, sending (Undo is still open),
         // and deliveries that failed without sending anything.
+        let away = self.snoozed_keys().await;
         let waiting_drafts = store
             .list_drafts(DraftFilter {
                 statuses: vec![DraftStatus::Pending, DraftStatus::Sending, DraftStatus::Failed],
@@ -89,9 +90,15 @@ impl Engine {
             .await?
             .iter()
             .filter(|d| d.status != DraftStatus::Failed || d.nothing_sent)
+            .filter(|d| !away.contains(&crate::snooze::key("draft", &d.id)))
             .count();
         let waiting_suggestions = store.proposals(None, &[hangar_core::analyse::ProposalStatus::Pending]).await?.len()
-            + store.suggestions(None, &[hangar_core::tune::SuggestionStatus::Pending]).await?.len();
+            + store
+                .suggestions(None, &[hangar_core::tune::SuggestionStatus::Pending])
+                .await?
+                .iter()
+                .filter(|s| !away.contains(&crate::snooze::key("suggestion", &s.id)))
+                .count();
         let needs = self.needs().await;
         let waiting_critical = needs.iter().filter(|n| n.critical).count();
         let runs_active = store

@@ -102,6 +102,9 @@ pub struct TrialView {
     /// Why it failed, was empty, or did not run. The draft can still be saved paused.
     pub why: Option<String>,
     pub cost_usd: Option<f64>,
+    /// Not tried because another try held the gate (#47 waits and tries again; it is not a result).
+    #[serde(default)]
+    pub busy: bool,
 }
 
 impl TrialView {
@@ -140,6 +143,17 @@ impl Drop for Claim<'_> {
             }
         }
     }
+}
+
+/// What a shadow try runs: a verified definition, the request that starts it, and what to say when
+/// another try holds the gate. Built by the caller, after the definition passed its own checks.
+pub(crate) struct ShadowDef {
+    pub id: String,
+    pub spec: AutomationSpec,
+    /// The name of its scratch folder.
+    pub scratch: &'static str,
+    pub req: StartRun,
+    pub busy: &'static str,
 }
 
 /// A run of the shadow try of an example (#48): an eval run of an `example-` set.
@@ -260,20 +274,43 @@ impl Engine {
         })
     }
 
+    /// Try a draft made from an example: it is verified as a described draft, then tried on the example.
+    async fn shadow_trial(&self, draft: &Draft, text: &str) -> TrialView {
+        let spec = match hangar_core::compose::verify_with(&draft.text, &[], true) {
+            Ok(s) => s,
+            Err(e) => return TrialView::not_run(e),
+        };
+        let mut req = StartRun::manual(core::inputs(text));
+        req.title = Some("Example".into());
+        req.actor = "example".into();
+        self.shadow_trial_of(ShadowDef {
+            id: draft.id.clone(),
+            spec,
+            scratch: "example",
+            req,
+            busy: "another example is being tried: wait for it to finish, then draft again",
+        })
+        .await
+    }
+
     /// One shadow run at a time: a second asks the owner to wait. The run is owned by a task of its
     /// own, which holds the gate until the run has ended; this request only waits for its answer.
     /// If the request is dropped (the client went away), `stop` cancels the run, and the task
     /// cleans up and releases the gate after it has ended: the cost bound and "one at a time" hold.
-    async fn shadow_trial(&self, draft: &Draft, text: &str) -> TrialView {
+    ///
+    /// The one way anything is tried before it is switched on (#48, #47): an example's draft and a
+    /// first-run starter both come through here, so both get the private registry snapshot, the gate,
+    /// the drop guard and the purge.
+    pub(crate) async fn shadow_trial_of(&self, def: ShadowDef) -> TrialView {
         let Ok(gate) = Arc::clone(&self.inner.trial_gate).try_lock_owned() else {
-            return TrialView::not_run("another example is being tried: wait for it to finish, then draft again");
+            return TrialView { busy: true, ..TrialView::not_run(def.busy) };
         };
         let stop = CancellationToken::new();
         let owned_by_request = stop.clone().drop_guard();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let (engine, draft, text) = (self.clone(), draft.clone(), text.to_string());
+        let engine = self.clone();
         tokio::spawn(async move {
-            let view = engine.shadow_task(&draft, &text, &stop).await;
+            let view = engine.shadow_task(def, &stop).await;
             // The run has ended and its traces are gone: only now may another try start.
             drop(gate);
             let _ = tx.send(view);
@@ -283,19 +320,16 @@ impl Engine {
         view
     }
 
-    /// Run `draft` once on `text` as an eval run (#3): the run is marked as one before it exists, so
+    /// Run `def` once as an eval run (#3): the run is marked as one before it exists, so
     /// ingest stops after its status, no draft, item, case or notification is written, and connectors
-    /// are read-only. The draft's automation exists only in the run's own registry snapshot (the
-    /// live registry plus the draft, with a manual trigger): nothing else ever sees it.
-    async fn shadow_task(&self, draft: &Draft, text: &str, stop: &CancellationToken) -> TrialView {
-        let mut spec: AutomationSpec = match hangar_core::compose::verify_with(&draft.text, &[], true) {
-            Ok(s) => s,
-            Err(e) => return TrialView::not_run(e),
-        };
+    /// are read-only. The automation exists only in the run's own registry snapshot (the
+    /// live registry plus the definition, with a manual trigger): nothing else ever sees it.
+    async fn shadow_task(&self, def: ShadowDef, stop: &CancellationToken) -> TrialView {
+        let ShadowDef { id, mut spec, scratch, req, .. } = def;
         spec.trigger = TriggerSpec::Manual;
-        let dir = self.scratch_dir("example");
+        let dir = self.scratch_dir(scratch);
         let automation = Automation {
-            id: draft.id.clone(),
+            id: id.clone(),
             dir: dir.clone(),
             spec,
             local_skills: Default::default(),
@@ -303,17 +337,14 @@ impl Engine {
             runbook: None,
         };
         let mut reg = (*self.registry()).clone();
-        reg.automations.insert(draft.id.clone(), automation);
+        reg.automations.insert(id.clone(), automation);
         let snapshot = Arc::new(reg);
-        let (cap, _) = self.eval_cap(&snapshot, &draft.id);
-        // Given as the declared input, as a manual run's inputs are: the prompt shows it in a data fence.
-        let mut req = StartRun::manual(core::inputs(text));
-        req.title = Some("Example".into());
-        req.actor = "example".into();
+        let (cap, _) = self.eval_cap(&snapshot, &id);
+        let mut req = req;
         req.context.max_budget_usd = Some(cap);
         let set_id = format!("{}{}", core::SHADOW_SET_PREFIX, hangar_core::model::new_id());
         let shadow = ShadowRun { reg: snapshot, inputs: Default::default() };
-        let view = match self.start_run_with(&draft.id, req, Some(set_id), Some(shadow)).await {
+        let view = match self.start_run_with(&id, req, Some(set_id), Some(shadow)).await {
             Err(e) => TrialView::not_run(e.to_string()),
             Ok(run) => {
                 let wait = self.wait_for(&run.id);
@@ -362,6 +393,7 @@ impl Engine {
             empty,
             why,
             cost_usd: run.cost_usd,
+            busy: false,
         }
     }
 
