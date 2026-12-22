@@ -1204,7 +1204,7 @@ Every automation's page says in one line why it does not run now (paused, held, 
 
 Everything Hangar tells you is one **alert**, of a fixed kind: `approval`, `run_failed`, `run_blocked`, `held`, `budget`, `disk`, `source`, `delivery`, `deadline`, `limits`, `evals`, `knowledge`, `learning` or `system`. The **Alerts** page (Govern) keeps them for 90 days and sends them on.
 
-- **This Mac** gets a notification with the full detail, as before (`notifications: false` in `hangar.yaml` turns them off). Kinds can be muted from the page.
+- **This Mac** gets a notification with the full detail, as before (`notifications: false` in `hangar.yaml` turns them off). Kinds can be muted from the page. On **Linux** the same notification appears through the desktop's notification service (`org.freedesktop.Notifications` on the session D-Bus), with the same title and text, shortened and stripped of control characters. Hangar talks to it in its own process, so no program is started and the text is on no command line. Without a desktop session (SSH, a server, a service started outside one), or when nothing answers within a few seconds, the notification is skipped quietly: nothing fails or waits, alerts still reach your channels, and Health's "Desktop notifications" row says why and suggests routing alerts to a chat.
 - **Channels:** Slack (an incoming webhook), Microsoft Teams (a workflow), Telegram (a bot token and a chat id) and a webhook (any `https` address that takes JSON: ntfy, Discord, your own). Each gets the kinds you pick; a new channel gets every kind but `learning`. WhatsApp is not planned.
 - **Teams:** in a channel, Workflows → "Post to a channel when a webhook request is received", then paste its URL. Hangar posts an Adaptive Card: the kind as a heading (red for critical, amber for a warning) and the same text as the other channels. The URL must be on `logic.azure.com` or `api.powerplatform.com` with `/workflows/` in its path; the old Office 365 connector addresses (`webhook.office.com`), which Microsoft is retiring, are refused, and so are government and other national clouds. The workflow must let anyone with the link trigger it. Teams answers before it posts, so "sent" means Teams accepted it: if a test does not appear, check the workflow's run history.
 - **What leaves the Mac is only Hangar's own words:** the automation's id, what happened, numbers and a link back to this app, for example `pr-review: a run failed. Open: http://127.0.0.1:7878/#/runs/…`. Never a run's title, text, errors, a draft or an event. The link works only on this Mac. The webhook gets JSON: `kind`, `severity`, `automation`, `text`, `link`, `at`.
@@ -1283,7 +1283,7 @@ agents:                                # per tool, all optional
 describe: auto                         # auto | off: write missing descriptions with the default tool
 claude_binary: claude                  # older spelling of agents.claude.binary
 triage_model: haiku                    # model for triaging action items (default: the tool's)
-notifications: true                    # macOS notifications for approvals and failures
+notifications: true                    # desktop notifications (macOS, Linux) for approvals and failures
 tick_secs: 15                          # how often the scheduler wakes
 min_free_disk_gb: 5                    # below: Health warns and tells you; below a fifth: runs wait (0: off)
 max_workspace_gb: 5                    # a finished run's workspace is cut down to this (largest files first); a re-run refuses a bigger copy (0: no cap)
