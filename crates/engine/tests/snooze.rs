@@ -108,9 +108,13 @@ async fn a_snoozed_suggestion_leaves_the_suggestions_list() {
         decided_at: None,
     };
     e.store().add_suggestion(s).await.expect("suggestion");
+    assert_eq!(e.overview().await.expect("overview").waiting_suggestions, 1);
+    assert_eq!(e.today_since(None, true).await.now.lines.iter().filter(|l| l.kind == "suggestions").count(), 1);
     let out = e.snooze("suggestion", "s1", SnoozeFor::Preset("3h".into()), false).await.expect("snoozed");
     assert!(out.clamped.is_none());
     assert!(e.snoozed_keys().await.contains("suggestion:s1"));
+    assert_eq!(e.overview().await.expect("overview").waiting_suggestions, 0, "the badge counts without it");
+    assert_eq!(e.today_since(None, true).await.now.lines.iter().filter(|l| l.kind == "suggestions").count(), 0);
     assert_eq!(e.snoozed_rows().await[0].title, "vote: trigger.schedule");
     assert!(e.snooze("suggestion", "nope", SnoozeFor::Preset("1h".into()), false).await.is_err());
 }

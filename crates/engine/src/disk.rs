@@ -142,7 +142,7 @@ impl Engine {
                 None => true,
                 Some((at, was)) => worse(was) || at.elapsed() >= DISK_ALARM_EVERY,
             };
-            // Room again: the next low is news.
+            // Room again: the next low is news (and a new episode, so never pre-snoozed: see `snooze`).
             *last = if due {
                 Some((Instant::now(), level))
             } else if matches!(level, CheckStatus::Pass) {
@@ -152,7 +152,11 @@ impl Engine {
             };
             due
         });
-        if due.unwrap_or(false) && self.inner.watch_disk {
+        let due = due.unwrap_or(false);
+        if matches!(level, CheckStatus::Pass) {
+            let _ = self.inner.store.clear_snooze(&crate::snooze::key("need", "disk")).await;
+        }
+        if due && self.inner.watch_disk {
             self.alert(
                 Alert::new(AlertKind::Disk).at("health"),
                 "Disk space low",

@@ -2366,4 +2366,22 @@ async fn quiet_hours_the_digest_and_snoozes_are_set_and_listed_through_the_api()
     // A time the owner picked, in the past, is refused.
     let past = json!({ "kind": "draft", "id": draft, "until": "2000-01-01T00:00:00Z" });
     assert_eq!(a.send("POST", "/api/snoozes", Some(past)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // A draft with a deadline says how late a snooze of it may end, so the dialog can show it (#50 review).
+    a.exec.push_json(json!({
+        "summary": "s", "deadline": { "at": "2999-01-01T00:00:00Z", "what": "the vote closes" },
+        "drafts": [{ "action": "reply", "body": "+2" }]
+    }));
+    let (_, run2) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
+    let id2 = run2["id"].as_str().expect("id").to_string();
+    for _ in 0..3000 {
+        let d = a.get(&format!("/api/runs/{id2}")).await;
+        if d["status"] == "succeeded" && d["active"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pending = a.get("/api/drafts?status=pending").await;
+    let limits: Vec<(Value, Value)> =
+        pending.as_array().expect("list").iter().map(|d| (d["body"].clone(), d["snooze_limit"].clone())).collect();
+    assert!(limits.contains(&(json!("+1"), Value::Null)) && limits.contains(&(json!("+2"), json!("2999-01-01T00:00:00Z"))), "{limits:?}");
 }

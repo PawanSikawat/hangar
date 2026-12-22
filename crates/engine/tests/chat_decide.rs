@@ -1635,3 +1635,43 @@ async fn quiet_hours_mint_no_button_and_their_end_offers_the_draft_fresh_exactly
     assert_eq!(h.fake.calls("sendMessage").len(), 1);
     assert_eq!(h.e.store().quiet_waiting(ChannelKind::Telegram).await.expect("none"), 0);
 }
+
+/// OUT-F01: a draft the owner snoozed is never offered a button: not when quiet hours end, not when a checked
+/// reply is offered. Bringing it back offers it, once.
+#[tokio::test]
+async fn a_snoozed_draft_is_not_offered_until_it_is_brought_back() {
+    use chrono::{Duration as Dur, Local};
+    use hangar_engine::snooze::SnoozeFor;
+    let h = harness().await;
+    telegram_on(&h).await;
+    h.e.set_alert_channel(
+        ChannelKind::Telegram,
+        Some(Secret::Telegram { token: TOKEN.into(), chat: OWNER.into() }),
+        vec![Kind::RunFailed, Kind::Approval],
+    )
+    .await
+    .expect("kinds");
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(Local::now(), Dur::hours(1), Dur::hours(1)))
+        .await
+        .expect("quiet");
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| {
+        let e = h.e.clone();
+        futures::executor::block_on(async move { e.store().quiet_waiting(ChannelKind::Telegram).await.unwrap_or(0) }) == 1
+    })
+    .await;
+    h.e.snooze("draft", &d.id, SnoozeFor::Preset("3h".into()), false).await.expect("snoozed");
+    // The hours end and a checked reply is offered: the snooze keeps both from minting a button, and the
+    // held alert (about a draft that is away) is dropped, so nothing is sent at all.
+    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(3)).await, 0);
+    h.e.offer_checked(&d.id).await;
+    assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty(), "no button for a snoozed draft");
+    assert!(h.fake.calls("sendMessage").is_empty() && h.sender.requests().is_empty());
+    // Brought back (and the hours are over for good), it is offered, once.
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_core::alerts::Quiet::default()).await.expect("no quiet");
+    h.e.unsnooze("draft", &d.id).await.expect("back");
+    h.e.offer_checked(&d.id).await;
+    offers_posted(&h.e, &d.id, 1).await;
+    h.e.offer_checked(&d.id).await;
+    assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers").len(), 1);
+}

@@ -132,7 +132,7 @@ export async function renderOverview(host) {
     seen.drawn(today.news.unreadable.length ? null : today.generated_at);
   };
   await load(detail, draw, { skel: skelCards(3), what: "today" });
-  const off = onChange(["run", "item", "draft", "health", "registry", "trigger", "spend", "proposal", "suggestion", "alert", "automation", "case"], draw, 800);
+  const off = onChange(["run", "item", "draft", "health", "registry", "trigger", "spend", "proposal", "suggestion", "alert", "automation", "case", "snooze"], draw, 800);
   const visibility = () => { seen.visibility(); trust.visibility(); };
   document.addEventListener("visibilitychange", visibility);
   return () => {

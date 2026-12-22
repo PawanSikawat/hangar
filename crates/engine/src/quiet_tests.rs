@@ -68,6 +68,50 @@ async fn slack(h: &H, kinds: Vec<Kind>) {
     h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK.into() }), kinds).await.expect("slack");
 }
 
+/// A draft of the `vote` automation in `status`.
+fn draft(id: &str, status: hangar_core::enums::DraftStatus) -> hangar_core::model::Draft {
+    hangar_core::model::Draft {
+        id: id.into(),
+        run_id: "r".into(),
+        automation_id: "vote".into(),
+        action: "reply".into(),
+        target: None,
+        subject: Some("Re: x".into()),
+        body: "text".into(),
+        rationale: None,
+        policy: hangar_core::enums::Policy::Approve,
+        status,
+        outcome: None,
+        created_at: Utc::now(),
+        decided_at: None,
+        send_at: None,
+        nothing_sent: false,
+        changed: vec![],
+        delivery: None,
+        shadow: false,
+    }
+}
+
+/// A finished run `r` of `vote` (what a draft belongs to), reporting `deadline` when given.
+async fn save_run(h: &H, deadline: Option<chrono::DateTime<Utc>>) {
+    let run: hangar_core::model::Run = serde_json::from_value(serde_json::json!({
+        "id": "r", "automation_id": "vote", "case_id": null, "trigger": "manual", "title": "Vote", "status": "succeeded",
+        "closure": "closed", "summary": null, "error": null, "inputs": {}, "event": null, "findings": [], "cost_usd": null,
+        "deadline": deadline.map(|at| serde_json::json!({ "at": at, "what": "the vote closes" })),
+        "created_at": Utc::now(), "started_at": null, "finished_at": null,
+    }))
+    .expect("a run");
+    h.e.store().save_run(run).await.expect("run");
+}
+
+/// Raise `kind` for `vote` about the page `link`, and wait until its record is saved.
+async fn raise_at(h: &H, kind: Kind, link: &str) {
+    let before = h.e.store().list_alerts(None, None, 100).await.expect("alerts").len();
+    h.e.alert(Alert::new(kind).of("vote").at(link), "Title", "Body");
+    until(|| async { h.e.store().list_alerts(None, None, 100).await.expect("alerts").len() == before + 1 }).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+}
+
 fn quiet_now() -> Quiet {
     window_around(Local::now(), Dur::hours(1), Dur::hours(1))
 }
@@ -138,6 +182,7 @@ async fn critical_alerts_break_quiet_hours_unless_the_channel_opted_out() {
     let dir = home(false);
     let h = engine(dir.path(), &dir.path().join("t.db"));
     slack(&h, vec![Kind::Held, Kind::RunFailed]).await;
+    h.e.store().trip("vote", "r1").await.expect("held");
     h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now()).await.expect("quiet");
     // By default: critical goes at once, normal is held.
     raise(&h, Kind::Held).await;
@@ -263,6 +308,7 @@ async fn a_snooze_hides_a_need_by_the_clock_and_comes_back_after_a_restart_with_
             until: Utc::now() - Dur::minutes(1),
             silence_critical: false,
             created_at: Utc::now() - Dur::hours(4),
+            cause: "r1".into(),
             returned_at: None,
         })
         .await
@@ -323,19 +369,173 @@ async fn a_snoozed_mac_notification_waits_for_the_check_and_a_critical_one_still
     // A row with no snooze is not silenced; a snoozed draft's routine alerts are, its critical ones are not.
     assert!(h.e.snooze("need", "disk", SnoozeFor::Preset("3h".into()), false).await.is_err(), "there is no disk need");
     assert!(!h.e.alert_silenced(&Alert::new(Kind::RunFailed).at("inbox/d1"), hangar_core::alerts::Urgency::Normal).await);
-    h.e.inner
-        .store
-        .set_snooze(hangar_store::SnoozeRow {
-            key: "draft:d1".into(),
-            kind: "draft".into(),
-            until: Utc::now() + Dur::hours(1),
-            silence_critical: false,
-            created_at: Utc::now(),
-            returned_at: None,
-        })
-        .await
-        .expect("draft snooze");
+    save_run(&h, None).await;
+    h.e.store().save_draft(draft("d1", hangar_core::enums::DraftStatus::Pending)).await.expect("draft");
+    h.e.snooze("draft", "d1", SnoozeFor::Preset("1h".into()), false).await.expect("draft snooze");
     assert!(h.e.alert_silenced(&Alert::new(Kind::Approval).at("inbox/d1"), hangar_core::alerts::Urgency::Normal).await);
     assert!(!h.e.alert_silenced(&Alert::new(Kind::Approval).at("inbox/d1"), hangar_core::alerts::Urgency::Critical).await);
     assert!(!h.e.alert_silenced(&Alert::new(Kind::Approval).at("inbox/d2"), hangar_core::alerts::Urgency::Normal).await);
+}
+
+// ---- #50 review: a snooze covers only what it was set on, while it waits ----
+
+use hangar_core::enums::DraftStatus;
+
+/// SNZ-F01: a snooze hides a draft only while it is pending. Decided elsewhere (and then sent, failed or in its
+/// undo window) it is back in every list, its snooze is gone, and what happens to it is never silenced.
+#[tokio::test]
+async fn a_decided_draft_is_never_covered_by_its_old_snooze() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    save_run(&h, None).await;
+    h.e.store().save_draft(draft("d1", DraftStatus::Pending)).await.expect("draft");
+    h.e.snooze("draft", "d1", SnoozeFor::Preset("1h".into()), false).await.expect("snoozed");
+    let listed = |h: &H| {
+        let e = h.e.clone();
+        async move {
+            let all = e.store().list_drafts(hangar_store::DraftFilter::default()).await.expect("drafts");
+            e.awake_drafts(all).await.len()
+        }
+    };
+    assert_eq!(listed(&h).await, 0, "away while it waits");
+    assert_eq!(h.e.overview().await.expect("overview").waiting_drafts, 0, "and not counted");
+    // Approved elsewhere (a chat, another window): sending, with its undo window open.
+    assert!(h.e.store().transition_draft("d1", DraftStatus::Pending, DraftStatus::Sending).await.expect("sending"));
+    assert_eq!(listed(&h).await, 1, "back in the list: it is not the state it was snoozed in");
+    assert!(!h.e.is_snoozed("draft", "d1").await);
+    assert!(h.e.store().active_snooze("draft:d1", Utc::now()).await.expect("row").is_none(), "the snooze is gone");
+    assert_eq!(h.e.overview().await.expect("overview").waiting_drafts, 1, "counted again");
+    // Then it fails: the failure is news, whatever was once snoozed.
+    assert!(h.e.store().transition_draft("d1", DraftStatus::Sending, DraftStatus::Failed).await.expect("failed"));
+    assert!(!h.e.alert_silenced(&Alert::new(Kind::Delivery).at("inbox/d1"), hangar_core::alerts::Urgency::Normal).await);
+    // A snooze cannot be set on what is not waiting.
+    assert!(h.e.snooze("draft", "d1", SnoozeFor::Preset("1h".into()), false).await.is_err());
+}
+
+/// SNZ-F05: a snooze set on one hold never covers the next one, nor its alert.
+#[tokio::test]
+async fn a_new_hold_is_never_pre_snoozed() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    slack(&h, vec![Kind::Held]).await;
+    h.e.store().trip("vote", "r1").await.expect("held");
+    h.e.snooze("need", "held:vote", SnoozeFor::Preset("1h".into()), true).await.expect("snoozed, critical silenced too");
+    assert!(h.e.needs().await.is_empty());
+    assert!(h.e.alert_silenced(&Alert::new(Kind::Held).of("vote").at("runs/r1"), hangar_core::alerts::Urgency::Critical).await);
+    // The owner clears the hold; a new run trips it again.
+    h.e.store().release_trip("vote", None).await.expect("released");
+    h.e.store().trip("vote", "r2").await.expect("held again");
+    assert_eq!(h.e.needs().await.len(), 1, "the new hold is in the list at once");
+    assert!(!h.e.is_snoozed("need", "held:vote").await);
+    raise_at(&h, Kind::Held, "runs/r2").await;
+    until(|| async { h.sender.requests().len() == 1 }).await;
+    assert!(h.e.store().active_snooze("need:held:vote", Utc::now()).await.expect("row").is_none());
+    // Even before anything read the list: the alert of a different hold is not silenced by the old snooze.
+    h.e.store().release_trip("vote", None).await.expect("released");
+    h.e.store().trip("vote", "r3").await.expect("held");
+    h.e.snooze("need", "held:vote", SnoozeFor::Preset("1h".into()), true).await.expect("snoozed");
+    h.e.store().release_trip("vote", None).await.expect("released");
+    h.e.store().trip("vote", "r4").await.expect("held again");
+    assert!(!h.e.alert_silenced(&Alert::new(Kind::Held).of("vote").at("runs/r4"), hangar_core::alerts::Urgency::Critical).await);
+}
+
+/// OUT-F02: what a held alert said is checked when it is released, and what no longer applies is left out: a
+/// draft decided or snoozed meanwhile, and a hold that was lifted.
+#[tokio::test]
+async fn held_alerts_that_no_longer_apply_are_dropped_when_quiet_hours_end() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    slack(&h, vec![Kind::Approval, Kind::Held, Kind::RunFailed]).await;
+    save_run(&h, None).await;
+    for id in ["gone", "snoozed", "waits"] {
+        h.e.store().save_draft(draft(id, DraftStatus::Pending)).await.expect("draft");
+    }
+    h.e.store().trip("vote", "r1").await.expect("held");
+    h.e.set_alert_quiet(Some(ChannelKind::Slack), Quiet { critical_through: false, ..quiet_now() }).await.expect("quiet");
+    for (kind, link) in [
+        (Kind::Approval, "inbox/gone"),
+        (Kind::Approval, "inbox/snoozed"),
+        (Kind::Approval, "inbox/waits"),
+        (Kind::Held, "runs/r1"),
+        (Kind::RunFailed, "runs/rx"),
+    ] {
+        raise_at(&h, kind, link).await;
+    }
+    assert_eq!(h.e.store().quiet_waiting(ChannelKind::Slack).await.expect("held"), 5);
+    // Meanwhile: one draft is rejected, one is snoozed, the hold is lifted.
+    assert!(h.e.store().transition_draft("gone", DraftStatus::Pending, DraftStatus::Rejected).await.expect("rejected"));
+    h.e.snooze("draft", "snoozed", SnoozeFor::Preset("3h".into()), false).await.expect("snoozed");
+    h.e.store().release_trip("vote", None).await.expect("released");
+    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(3)).await, 1);
+    let words = text(&h.sender.requests()[0].body);
+    assert_eq!(
+        words,
+        "Hangar, held during quiet hours: A draft waits: 1 (vote 1); A run failed: 1 (vote 1). Open: http://127.0.0.1:7878/#/alerts"
+    );
+    assert_eq!(h.e.store().quiet_waiting(ChannelKind::Slack).await.expect("none"), 0, "all settled, the dropped ones too");
+}
+
+/// ST-F02: a digest that claims what quiet hours held counts it. The counts are exactly what the pass claimed.
+#[tokio::test]
+async fn a_digest_counts_what_quiet_hours_held_that_it_claimed() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    slack(&h, vec![Kind::RunFailed, Kind::Budget]).await;
+    h.e.set_alert_channel_with(
+        ChannelKind::Slack,
+        None,
+        vec![Kind::RunFailed, Kind::Budget],
+        Some(hangar_core::alerts::When::Daily("00:00".into())),
+    )
+    .await
+    .expect("daily");
+    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now()).await.expect("quiet");
+    raise(&h, Kind::RunFailed).await; // held by quiet hours
+    h.e.set_alert_quiet(Some(ChannelKind::Slack), Quiet::default()).await.expect("no quiet");
+    raise(&h, Kind::Budget).await; // held for the daily summary
+    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(3)).await, 1);
+    let words = text(&h.sender.requests()[0].body);
+    assert!(words.contains("A run failed: 1") && words.contains("Budget: 1"), "both claimed, both counted: {words}");
+}
+
+/// ST-F01: this Mac's digest counts only what it has not shown yet, however old the table.
+#[tokio::test]
+async fn this_macs_digest_never_recounts_what_it_already_showed() {
+    use chrono::TimeZone;
+    let dir = home(true);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    h.e.set_alert_when(None, hangar_core::alerts::When::Daily("09:00".into())).await.expect("daily");
+    let at = |days: i64| {
+        Local.from_local_datetime(&(Local::now().date_naive() + Dur::days(days)).and_hms_opt(9, 5, 0).expect("t")).single().expect("local")
+    };
+    raise(&h, Kind::RunFailed).await;
+    assert_eq!(h.e.send_digests_at(at(0)).await, 1);
+    raise(&h, Kind::RunFailed).await;
+    assert_eq!(h.e.send_digests_at(at(1)).await, 1);
+    let notes = h.notes.sent.lock().expect("lock").clone();
+    let digests: Vec<_> = notes.iter().filter(|(t, _)| t.starts_with("Hangar: ")).collect();
+    assert_eq!(digests.len(), 2);
+    assert!(digests[1].1.contains("A run failed: 1 (vote 1)"), "only the new one: {}", digests[1].1);
+}
+
+/// The claim, send and settle order loses nothing: a stop after a send and before its settling puts the rows
+/// back, and they go again (once more, which is the documented price of never losing one).
+#[tokio::test]
+async fn a_stop_between_the_send_and_the_settling_loses_nothing_and_repeats_it_once() {
+    let dir = home(false);
+    let db = dir.path().join("t.db");
+    let h = engine(dir.path(), &db);
+    slack(&h, vec![Kind::RunFailed]).await;
+    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now()).await.expect("quiet");
+    raise(&h, Kind::RunFailed).await;
+    // A pass claimed the row and sent, and Hangar died before settling it.
+    let rows = h.e.store().claim_held(ChannelKind::Slack, "nod:crashed", &["quiet"], None).await.expect("claim");
+    assert_eq!(rows.len(), 1);
+    drop(h);
+    let h = engine(dir.path(), &db);
+    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(3)).await, 0, "claimed rows are not sent by a second pass");
+    h.e.resume_alerts().await;
+    assert_eq!(h.e.store().quiet_waiting(ChannelKind::Slack).await.expect("back"), 1, "put back at the start");
+    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(3)).await, 1, "sent again");
+    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(4)).await, 0, "and settled this time");
 }

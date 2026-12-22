@@ -19,6 +19,7 @@ use chrono::{DateTime, Datelike as _, Duration, Local, TimeZone, Utc};
 use hangar_core::alerts::{Alert, Kind as AlertKind, Urgency};
 use hangar_core::enums::DraftStatus;
 use hangar_core::friction::Kind as FrictionKind;
+use hangar_core::needs::Need;
 use hangar_store::SnoozeRow;
 use serde::Serialize;
 use serde_json::json;
@@ -103,17 +104,9 @@ impl Engine {
                 if d.status != DraftStatus::Pending {
                     return Err(EngineError::Conflict("that draft is not waiting any more".into()));
                 }
-                let run = self.inner.store.get_run(&d.run_id).await.ok();
-                let case = match run.as_ref().and_then(|r| r.case_id.as_deref()) {
-                    Some(c) => self.inner.store.get_case(c).await.ok(),
-                    None => None,
-                };
-                let deadline = case.and_then(|c| c.deadline).or_else(|| run.and_then(|r| r.deadline));
-                match deadline {
-                    Some(dl) if dl.at <= now => {
-                        Err(EngineError::Conflict("its deadline has passed: decide it instead of snoozing it".into()))
-                    }
-                    Some(dl) => Ok(Some((dl.at, "its deadline".into()))),
+                match self.draft_deadline(&d).await {
+                    Some(at) if at <= now => Err(EngineError::Conflict("its deadline has passed: decide it instead of snoozing it".into())),
+                    Some(at) => Ok(Some((at, "its deadline".into()))),
                     None => Ok(None),
                 }
             }
@@ -137,6 +130,25 @@ impl Engine {
         }
     }
 
+    /// The earliest deadline that applies to a draft: its run's and its case's, whichever comes first.
+    pub async fn draft_deadline(&self, d: &hangar_core::model::Draft) -> Option<DateTime<Utc>> {
+        let run = self.inner.store.get_run(&d.run_id).await.ok();
+        let case = match run.as_ref().and_then(|r| r.case_id.as_deref()) {
+            Some(c) => self.inner.store.get_case(c).await.ok(),
+            None => None,
+        };
+        [case.and_then(|c| c.deadline), run.and_then(|r| r.deadline)].into_iter().flatten().map(|dl| dl.at).min()
+    }
+
+    /// What a snooze of this row is set on: the cause that, once it is a different one, the snooze no longer
+    /// covers (a hold's run, a problem's key). Empty when the row has no instance of its own.
+    async fn snooze_cause(&self, kind: &str, id: &str) -> String {
+        if kind != "need" {
+            return String::new();
+        }
+        self.needs_all().await.into_iter().find(|n| n.key == id).and_then(|n| n.subject).unwrap_or_default()
+    }
+
     /// Snooze a row until `when`, cut at its limit. `silence_critical` is the owner's explicit word that
     /// critical alerts about it may be silenced too; without it they still go.
     pub async fn snooze(&self, kind: &str, id: &str, when: SnoozeFor, silence_critical: bool) -> Result<SnoozeOutcome> {
@@ -155,9 +167,18 @@ impl Engine {
             _ => (asked, None),
         };
         let key = key(kind, id);
+        let cause = self.snooze_cause(kind, id).await;
         self.inner
             .store
-            .set_snooze(SnoozeRow { key: key.clone(), kind: kind.into(), until, silence_critical, created_at: now, returned_at: None })
+            .set_snooze(SnoozeRow {
+                key: key.clone(),
+                kind: kind.into(),
+                until,
+                silence_critical,
+                created_at: now,
+                cause,
+                returned_at: None,
+            })
             .await?;
         self.inner.snoozing.store(true, std::sync::atomic::Ordering::SeqCst);
         self.audit(
@@ -186,14 +207,64 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether a snooze still covers what it was set on. THE one answer (#50): every list, count, offer,
+    /// notification and digest asks it, through [`Self::snoozed_keys`], [`Self::is_snoozed`] or
+    /// [`Self::alert_silenced`]. A snooze covers an item only while the item is still in the state it was
+    /// snoozed in: a draft that is pending, a suggestion that is pending, a need that is still waiting for
+    /// the same cause. Anything else (decided, failed, sending, gone, a new hold) voids it.
+    async fn snooze_valid(&self, r: &SnoozeRow, needs: &[Need]) -> bool {
+        let id = r.key.split_once(':').map(|(_, i)| i).unwrap_or_default();
+        match r.kind.as_str() {
+            "draft" => self.inner.store.get_draft(id).await.is_ok_and(|d| d.status == DraftStatus::Pending),
+            "suggestion" => {
+                self.inner.store.get_suggestion(id).await.is_ok_and(|s| s.status == hangar_core::tune::SuggestionStatus::Pending)
+            }
+            "need" => needs.iter().any(|n| n.key == id && n.subject.as_deref().unwrap_or_default() == r.cause),
+            _ => false,
+        }
+    }
+
+    /// The snoozes running now that still cover what they were set on. One that no longer does is removed.
+    /// `needs`: the current needs when the caller has them (it avoids reading them twice).
+    pub(crate) async fn snoozed_with(&self, needs: Option<&[Need]>) -> Vec<SnoozeRow> {
+        let rows = self.inner.store.active_snoozes(Utc::now()).await.unwrap_or_default();
+        if rows.is_empty() {
+            return rows;
+        }
+        let fetched;
+        let needs = match needs {
+            Some(n) => n,
+            None if rows.iter().any(|r| r.kind == "need") => {
+                fetched = self.needs_all().await;
+                &fetched
+            }
+            None => &[],
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            if self.snooze_valid(&r, needs).await {
+                out.push(r);
+            } else {
+                let _ = self.inner.store.clear_snooze(&r.key).await;
+            }
+        }
+        out
+    }
+
     /// The keys of the rows snoozed right now: what a list leaves out.
     pub async fn snoozed_keys(&self) -> HashSet<String> {
-        self.inner.store.active_snoozes(Utc::now()).await.unwrap_or_default().into_iter().map(|s| s.key).collect()
+        self.snoozed_with(None).await.into_iter().map(|s| s.key).collect()
+    }
+
+    /// The snooze covering this item right now, if any.
+    pub(crate) async fn snooze_of(&self, kind: &str, id: &str) -> Option<SnoozeRow> {
+        let key = key(kind, id);
+        self.snoozed_with(None).await.into_iter().find(|s| s.key == key)
     }
 
     /// Whether this row is snoozed right now.
     pub async fn is_snoozed(&self, kind: &str, id: &str) -> bool {
-        self.inner.store.active_snooze(&key(kind, id), Utc::now()).await.ok().flatten().is_some()
+        self.snooze_of(kind, id).await.is_some()
     }
 
     /// Pending drafts the owner has not snoozed: the Inbox's list, and anything that counts what waits.
@@ -207,9 +278,9 @@ impl Engine {
     pub async fn snoozed_rows(&self) -> Vec<SnoozedRow> {
         let now = Utc::now();
         let store = &self.inner.store;
-        let mut rows = store.active_snoozes(now).await.unwrap_or_default();
+        let needs = self.needs_all().await;
+        let mut rows = self.snoozed_with(Some(&needs)).await;
         rows.extend(store.ended_snoozes(now).await.unwrap_or_default());
-        let needs = if rows.iter().any(|r| r.kind == "need") { self.needs_all().await } else { Vec::new() };
         let mut out = Vec::new();
         for r in rows {
             let id = r.key.split_once(':').map(|(_, i)| i.to_string()).unwrap_or_default();
@@ -274,19 +345,29 @@ impl Engine {
         if !self.inner.snoozing.load(std::sync::atomic::Ordering::SeqCst) {
             return false;
         }
-        let mut keys = Vec::new();
+        // The items an alert is about, and for a hold the cause it is about (its run): a snooze set on an earlier
+        // hold never covers a new one.
+        let mut keys: Vec<(String, Option<String>)> = Vec::new();
         if let Some(id) = a.link.as_deref().and_then(|l| l.strip_prefix("inbox/")) {
-            keys.push(key("draft", id));
-            keys.push(key("suggestion", id));
+            keys.push((key("draft", id), None));
+            keys.push((key("suggestion", id), None));
         }
         match (a.kind, a.automation.as_deref()) {
-            (AlertKind::Held, Some(auto)) => keys.push(key("need", &format!("held:{auto}"))),
-            (AlertKind::Disk, _) => keys.push(key("need", "disk")),
+            (AlertKind::Held, Some(auto)) => {
+                keys.push((
+                    key("need", &format!("held:{auto}")),
+                    a.link.as_deref().and_then(|l| l.strip_prefix("runs/")).map(str::to_string),
+                ));
+            }
+            (AlertKind::Disk, _) => keys.push((key("need", "disk"), None)),
             _ => {}
         }
-        let now = Utc::now();
-        for k in keys {
-            if let Some(s) = self.inner.store.active_snooze(&k, now).await.ok().flatten() {
+        let running = self.snoozed_with(None).await;
+        for (k, cause) in keys {
+            if let Some(s) = running.iter().find(|s| s.key == k) {
+                if cause.as_ref().is_some_and(|c| *c != s.cause) {
+                    continue;
+                }
                 return urgency != Urgency::Critical || s.silence_critical;
             }
         }

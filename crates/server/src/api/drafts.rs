@@ -50,6 +50,8 @@ pub struct DraftView {
     refused: bool,
     /// Its case is flagged for possible prompt injection (#2).
     flagged: bool,
+    /// The latest a snooze of this draft may end (#50): its earliest deadline, when it has one and it is ahead.
+    snooze_limit: Option<chrono::DateTime<chrono::Utc>>,
     /// Telegram and Slack (#43): why it is Inbox only, where it was decided, where it is offered.
     remote: hangar_engine::remote::RemoteDraftView,
 }
@@ -105,7 +107,10 @@ async fn view(e: &Engine, d: Draft) -> DraftView {
             })
         })
         .unwrap_or_default();
+    let snooze_limit =
+        if d.status == DraftStatus::Pending { e.draft_deadline(&d).await.filter(|at| *at > chrono::Utc::now()) } else { None };
     DraftView {
+        snooze_limit,
         remote: e.remote_view(&d).await,
         contract,
         refused: hangar_engine::drafts::refused_by_hangar(d.outcome.as_deref()),

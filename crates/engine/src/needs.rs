@@ -37,7 +37,7 @@ impl Engine {
     /// leaves a row out only while it runs; the cause is untouched, so a held automation stays blocked.
     pub async fn needs(&self) -> Vec<Need> {
         let mut all = self.needs_all().await;
-        let keys = self.snoozed_keys().await;
+        let keys: std::collections::HashSet<String> = self.snoozed_with(Some(&all)).await.into_iter().map(|s| s.key).collect();
         all.retain(|n| !keys.contains(&crate::snooze::key("need", &n.key)));
         all
     }

@@ -364,6 +364,11 @@ impl Engine {
         if d.status != DraftStatus::Pending {
             return Ok(false);
         }
+        // A snoozed draft (#50) is not offered: the owner put it away, and a button minted now would be a second
+        // way to decide what they asked not to be asked about.
+        if self.is_snoozed("draft", draft_id).await {
+            return Ok(false);
+        }
         // Quiet hours (#50): no button is minted now. A draft held for them is offered fresh, once,
         // when they end (`release`), so folding or delaying a notification never resends a button.
         if self.route_for(hangar_core::alerts::Urgency::Normal, &ch.when, &ch.quiet, at) == hangar_core::alerts::Route::Quiet {

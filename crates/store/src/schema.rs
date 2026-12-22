@@ -556,6 +556,22 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE alert_deliveries ADD COLUMN held_as TEXT;
     UPDATE alert_deliveries SET held_as = 'digest' WHERE state IN ('digest', 'digesting');
     "#,
+    // 39: what a snooze was set on, and which alerts held for this Mac were shown (#50 review). A snooze
+    // names the cause it was set on (a hold's run), so a new cause is never pre-snoozed; a held Mac alert
+    // is shown once by its id (`released_at`), never by a time that a later insert could fall behind.
+    r#"
+    ALTER TABLE snoozes ADD COLUMN cause TEXT NOT NULL DEFAULT '';
+    ALTER TABLE alerts ADD COLUMN released_at TEXT;
+    UPDATE alerts SET released_at = at
+      WHERE (',' || sent_to || ',') LIKE '%,macos (summary),%'
+        AND at <= coalesce((SELECT digest_at FROM alert_channels WHERE channel = 'macos'), '0');
+    UPDATE alerts SET released_at = at
+      WHERE (',' || sent_to || ',') LIKE '%,macos (low),%'
+        AND at <= coalesce((SELECT digest_at FROM alert_channels WHERE channel = 'macos-low'), '0');
+    UPDATE alerts SET released_at = at
+      WHERE (',' || sent_to || ',') LIKE '%,macos (quiet),%'
+        AND at <= coalesce((SELECT digest_at FROM alert_channels WHERE channel = 'macos-quiet'), '0');
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

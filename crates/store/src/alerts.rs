@@ -339,7 +339,7 @@ impl Store {
     /// turned daily) move to `digesting` under `batch`, and today is
     /// recorded. Returns each claimed alert's kind and automation.
     pub async fn claim_digest(&self, channel: ChannelKind, batch: &str, today: chrono::NaiveDate) -> Result<Vec<(Kind, Option<String>)>> {
-        let rows = self.claim_held(channel, batch, &["digest", "low", "suppressed"], Some(today)).await?;
+        let rows = self.claim_held(channel, &format!("day:{batch}"), &["digest", "low", "suppressed"], Some(today)).await?;
         Ok(rows.into_iter().map(|r| (r.kind, r.automation)).collect())
     }
 
@@ -384,24 +384,6 @@ impl Store {
         .await
     }
 
-    /// What waits in any channel's digest or on this Mac's (#50), each alert once whatever number of
-    /// places it waits in: what the one digest counts.
-    pub async fn digest_union(&self) -> Result<Vec<(Kind, Option<String>)>> {
-        self.call(move |c| {
-            let mut q = c.prepare(
-                "SELECT kind, automation FROM (
-                   SELECT alert_id AS id, kind, automation FROM alert_deliveries WHERE state IN ('digest', 'low', 'suppressed', 'digesting')
-                   UNION
-                   SELECT id, kind, automation FROM alerts
-                     WHERE (',' || sent_to || ',') LIKE '%,macos (summary),%' OR (',' || sent_to || ',') LIKE '%,macos (low),%'
-                 ) GROUP BY id ORDER BY kind",
-            )?;
-            let rows = q.query_map([], |r| Ok((parse::<Kind>(r.get(0)?)?, r.get::<_, Option<String>>(1)?)))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })
-        .await
-    }
-
     /// Channels with alerts held by quiet hours.
     pub async fn channels_quiet(&self) -> Result<Vec<ChannelKind>> {
         self.call(move |c| {
@@ -439,7 +421,7 @@ impl Store {
     /// batch move (compare-and-set): never alerts that arrived meanwhile,
     /// nor ones a removal dropped meanwhile.
     pub async fn finish_digest(&self, channel: ChannelKind, batch: &str, outcome: DigestOutcome, at: DateTime<Utc>) -> Result<()> {
-        self.finish_batch(channel, batch, outcome, at, true).await
+        self.finish_batch(channel, &format!("day:{batch}"), outcome, at, true).await
     }
 
     /// [`Self::finish_digest`]; `digest` says whether the batch was the day's summary (its time is
@@ -473,8 +455,8 @@ impl Store {
                         params![batch],
                     )?;
                     tx.execute(
-                        "UPDATE alert_channels SET digest_on = CASE WHEN ?3 THEN NULL ELSE digest_on END, digest_retry = ?2 WHERE channel = ?1",
-                        params![channel.as_str(), retry, digest],
+                        "UPDATE alert_channels SET digest_on = CASE WHEN ?3 LIKE 'day:%' THEN NULL ELSE digest_on END, digest_retry = ?2 WHERE channel = ?1",
+                        params![channel.as_str(), retry, batch],
                     )?;
                 }
                 // Refused for good (a revoked webhook): these are not sent,
@@ -496,7 +478,7 @@ impl Store {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute(
                 "UPDATE alert_channels SET digest_on = NULL
-                 WHERE channel IN (SELECT DISTINCT channel FROM alert_deliveries WHERE state = 'digesting')",
+                 WHERE channel IN (SELECT DISTINCT channel FROM alert_deliveries WHERE state = 'digesting' AND batch LIKE 'day:%')",
                 [],
             )?;
             let n =
@@ -507,42 +489,55 @@ impl Store {
         .await
     }
 
-    /// The alerts held for this Mac's summary (#31): kept with
-    /// `macos (summary)`, after `since` and up to `until` (read only).
-    pub async fn mac_held(&self, since: Option<DateTime<Utc>>, until: DateTime<Utc>) -> Result<Vec<(Kind, Option<String>)>> {
+    /// The alerts held for this Mac under `tag` (`macos (summary)`, `macos (low)`, `macos (quiet)`) and
+    /// not yet shown, oldest first. By id, not by time: an alert saved a moment late is still found.
+    pub async fn mac_held_tag(&self, tag: &str) -> Result<Vec<AlertRow>> {
+        let like = format!("%,{tag},%");
         self.call(move |c| {
-            let mut q = c.prepare(
-                "SELECT kind, automation FROM alerts WHERE (',' || sent_to || ',') LIKE '%,macos (summary),%'
-                 AND (?1 IS NULL OR at > ?1) AND at <= ?2 ORDER BY at",
-            )?;
-            let rows = q.query_map(params![since, until], |r| Ok((parse::<Kind>(r.get(0)?)?, r.get::<_, Option<String>>(1)?)))?;
+            let mut q = c.prepare("SELECT * FROM alerts WHERE (',' || sent_to || ',') LIKE ?1 AND released_at IS NULL ORDER BY at, id")?;
+            let rows = q.query_map(params![like], alert_from)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await
     }
 
-    /// This Mac's summary was shown, covering alerts up to `until`: recorded
-    /// only after it was, so a stop in between shows it again.
-    pub async fn mac_digest_sent(&self, until: DateTime<Utc>, today: chrono::NaiveDate) -> Result<()> {
+    /// How many alerts held under `tag` are waiting to be shown.
+    pub async fn mac_waiting_tag(&self, tag: &str) -> Result<usize> {
+        let like = format!("%,{tag},%");
         self.call(move |c| {
-            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            mark_day(&tx, MAC, today)?;
-            tx.execute("UPDATE alert_channels SET digest_at = ?2 WHERE channel = ?1", params![MAC, until])?;
-            tx.commit()?;
-            Ok(())
+            let n: i64 = c.query_row(
+                "SELECT count(*) FROM alerts WHERE (',' || sent_to || ',') LIKE ?1 AND released_at IS NULL",
+                params![like],
+                |r| r.get(0),
+            )?;
+            Ok(usize::try_from(n).unwrap_or(0))
         })
         .await
     }
 
-    /// How many alerts wait for this Mac's next summary.
-    pub async fn mac_waiting(&self, since: Option<DateTime<Utc>>) -> Result<usize> {
+    /// These held alerts (`ids`, exactly the ones that were shown) were shown at `at`: recorded only after
+    /// they were, so a stop in between shows them again, once (at least once, never lost). `marker`
+    /// (`MAC_CHANNEL`, `MAC_LOW`, `MAC_QUIET`) keeps the day and the time of the last one; `today` is
+    /// recorded when a summary's day is used up.
+    pub async fn mac_shown(&self, marker: &str, ids: Vec<String>, at: DateTime<Utc>, today: Option<chrono::NaiveDate>) -> Result<()> {
+        let marker = marker.to_string();
         self.call(move |c| {
-            let n: i64 = c.query_row(
-                "SELECT count(*) FROM alerts WHERE (',' || sent_to || ',') LIKE '%,macos (summary),%' AND (?1 IS NULL OR at > ?1)",
-                params![since],
-                |r| r.get(0),
-            )?;
-            Ok(n as usize)
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for id in &ids {
+                tx.execute("UPDATE alerts SET released_at = ?2 WHERE id = ?1 AND released_at IS NULL", params![id, at])?;
+            }
+            match today {
+                Some(day) => mark_day(&tx, &marker, day)?,
+                None => {
+                    tx.execute(
+                        "INSERT INTO alert_channels (channel, told) VALUES (?1, 0) ON CONFLICT(channel) DO NOTHING",
+                        params![marker],
+                    )?;
+                }
+            }
+            tx.execute("UPDATE alert_channels SET digest_at = ?2 WHERE channel = ?1", params![marker, at])?;
+            tx.commit()?;
+            Ok(())
         })
         .await
     }
@@ -562,35 +557,6 @@ pub struct HeldRow {
 /// from its daily summary's, so each is released on its own terms.
 pub const MAC_LOW: &str = "macos-low";
 pub const MAC_QUIET: &str = "macos-quiet";
-
-impl Store {
-    /// The alerts held for this Mac under `tag` (`macos (low)`, `macos (quiet)`), after `since` and up
-    /// to `until`: each as (alert id, kind, automation, link).
-    pub async fn mac_held_tag(&self, tag: &str, since: Option<DateTime<Utc>>, until: DateTime<Utc>) -> Result<Vec<AlertRow>> {
-        let like = format!("%,{tag},%");
-        self.call(move |c| {
-            let mut q = c.prepare(
-                "SELECT * FROM alerts WHERE (',' || sent_to || ',') LIKE ?3 AND (?1 IS NULL OR at > ?1) AND at <= ?2 ORDER BY at",
-            )?;
-            let rows = q.query_map(params![since, until, like], alert_from)?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })
-        .await
-    }
-
-    /// A Mac release was shown, covering alerts up to `until` (`marker`: `MAC_LOW` or `MAC_QUIET`).
-    pub async fn mac_released(&self, marker: &str, until: DateTime<Utc>, today: chrono::NaiveDate) -> Result<()> {
-        let marker = marker.to_string();
-        self.call(move |c| {
-            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            mark_day(&tx, &marker, today)?;
-            tx.execute("UPDATE alert_channels SET digest_at = ?2 WHERE channel = ?1", params![marker, until])?;
-            tx.commit()?;
-            Ok(())
-        })
-        .await
-    }
-}
 
 /// How a claimed summary ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -757,7 +723,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn this_macs_summary_counts_the_alerts_held_for_it() {
+    async fn this_macs_held_alerts_are_shown_once_by_id_whatever_their_time() {
         let s = Store::in_memory().expect("store");
         let now = Utc::now();
         let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 19).expect("d");
@@ -765,13 +731,64 @@ mod tests {
         a.sent_to = vec!["macos (summary)".into(), "slack".into()];
         s.save_alert(a).await.expect("m1");
         s.save_alert(alert("m2", Kind::Held, None, now - Duration::hours(1))).await.expect("shown at once");
-        assert_eq!(s.mac_waiting(None).await.expect("waiting"), 1);
-        let rows = s.mac_held(None, now).await.expect("held");
-        assert_eq!(rows, [(Kind::RunFailed, Some("x".to_string()))]);
-        assert!(s.mac_held(None, now - Duration::hours(3)).await.expect("before").is_empty(), "only up to the claim");
-        s.mac_digest_sent(now, today).await.expect("sent");
+        assert_eq!(s.mac_waiting_tag("macos (summary)").await.expect("waiting"), 1);
+        let rows = s.mac_held_tag("macos (summary)").await.expect("held");
+        assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["m1"]);
+        // A row saved with an older time after the read (its time was taken before the save) is not skipped.
+        let mut late = alert("m3", Kind::RunFailed, None, now - Duration::hours(5));
+        late.sent_to = vec!["macos (summary)".into()];
+        s.save_alert(late).await.expect("late");
+        s.mac_shown(MAC, vec!["m1".into()], now, Some(today)).await.expect("shown");
         let st = s.digest_state(MAC).await.expect("state");
         assert_eq!((st.on, st.at.is_some()), (Some(today), true));
-        assert_eq!(s.mac_waiting(st.at).await.expect("none since"), 0);
+        let rest = s.mac_held_tag("macos (summary)").await.expect("held");
+        assert_eq!(
+            rest.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["m3"],
+            "only what was shown is released, and the late one is still waiting"
+        );
+        // Not shown (a crash before this call) means shown again: nothing is lost.
+        assert_eq!(s.mac_waiting_tag("macos (summary)").await.expect("waiting"), 1);
+        s.mac_shown(MAC_LOW, vec![], now, None).await.expect("a marker with no day");
+        assert_eq!(s.digest_state(MAC_LOW).await.expect("state").on, None);
+    }
+
+    /// A batch that claimed the summary's day reopens it when a stop undoes the claim; one that only released
+    /// what quiet hours held does not, so a restart cannot send the day's summary twice.
+    #[tokio::test]
+    async fn a_restart_reopens_the_day_only_for_a_batch_that_claimed_it() {
+        let s = Store::in_memory().expect("store");
+        let now = Utc::now();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 19).expect("d");
+        let d = |id: &str, state: &str| Delivery {
+            id: id.into(),
+            alert_id: "a".into(),
+            channel: ChannelKind::Slack,
+            kind: Kind::RunFailed,
+            state: state.into(),
+            attempts: 0,
+            code: 0,
+            at: now,
+            next_try: None,
+            automation: None,
+        };
+        // The day's summary was sent and recorded; quiet hours then released a held one, and Hangar stopped.
+        s.add_delivery(d("1", "digest")).await.expect("1");
+        s.claim_held(ChannelKind::Slack, "day:b1", &["digest"], Some(today)).await.expect("claim");
+        s.finish_batch(ChannelKind::Slack, "day:b1", DigestOutcome::Sent, now, true).await.expect("sent");
+        s.add_delivery(d("2", "quiet")).await.expect("2");
+        s.claim_held(ChannelKind::Slack, "nod:b2", &["quiet"], None).await.expect("claim");
+        assert_eq!(s.reset_digesting().await.expect("restart"), 1);
+        assert_eq!(s.digest_state("slack").await.expect("state").on, Some(today), "the day stays used up");
+        assert_eq!(s.quiet_waiting(ChannelKind::Slack).await.expect("held"), 1, "and the held one waits again, as quiet");
+        // A claim of the day that was cut off does reopen it.
+        s.add_delivery(d("3", "digest")).await.expect("3");
+        s.claim_held(ChannelKind::Slack, "day:b3", &["digest"], Some(today)).await.expect("claim");
+        s.reset_digesting().await.expect("restart");
+        assert_eq!(s.digest_state("slack").await.expect("state").on, None);
+        // The same on a failed send: only a batch of the day reopens it.
+        s.claim_held(ChannelKind::Slack, "nod:b4", &["quiet"], None).await.expect("claim");
+        s.finish_batch(ChannelKind::Slack, "nod:b4", DigestOutcome::Retry(now), now, false).await.expect("retry");
+        assert_eq!(s.quiet_waiting(ChannelKind::Slack).await.expect("held"), 1);
     }
 }

@@ -953,7 +953,7 @@ export async function renderInbox(host, params) {
     if (need) return { kind: "need", id, critical: need.critical, held: need.kind === "held" || need.critical, deadline: "" };
     if (suggestions.some((x) => x.id === id && x.status === "pending")) return { kind: "suggestion", id };
     const d = drafts.find((x) => x.id === id && x.status === "pending");
-    return d ? { kind: "draft", id, deadline: "" } : null;
+    return d ? { kind: "draft", id, deadline: d.snooze_limit ? when(d.snooze_limit) : "" } : null;
   }
   const decorateSnooze = () => {
     const sn = snoozable();
@@ -1071,7 +1071,7 @@ export async function renderInbox(host, params) {
     const tag = detail.querySelector(".edited-tag");
     if (tag) tag.hidden = !hasEdits(detail);
   });
-  const stop = onChange(["draft", "proposal", "eval", "suggestion", "health", "registry", "alert", "automation"], async () => {
+  const stop = onChange(["draft", "proposal", "eval", "suggestion", "health", "registry", "alert", "automation", "snooze"], async () => {
     await refresh();
     await refreshDetail(showDetail);
   });
