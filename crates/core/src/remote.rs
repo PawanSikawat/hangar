@@ -40,6 +40,7 @@ str_enum! {
         Telegram => "telegram",
         Slack => "slack",
         Countdown => "countdown",
+        Desktop => "desktop",
     }
 }
 
@@ -49,6 +50,7 @@ impl Via {
         match channel {
             ChannelKind::Telegram => Some(Via::Telegram),
             ChannelKind::Slack => Some(Via::Slack),
+            ChannelKind::Desktop => Some(Via::Desktop),
             _ => None,
         }
     }
@@ -60,6 +62,7 @@ impl Via {
             Via::Telegram => "Telegram",
             Via::Slack => "Slack",
             Via::Countdown => "the countdown",
+            Via::Desktop => "the notification",
         }
     }
 }
@@ -416,6 +419,32 @@ pub fn message_with(d: &Draft, action_name: &str, base: &str, limit: usize, coun
     Message { text: format!("{head}\n{DRAFT_START}\n{body}\n{DRAFT_END}{more}{tail}{note}\n\nOpen in Hangar: {link}"), truncated }
 }
 
+/// The most characters a desktop notification carries. Servers show a notification as they like and
+/// may cut it, so this is well under what the chats take; past it Approve is not offered.
+pub const DESKTOP_LIMIT: usize = 1000;
+
+/// A desktop notification for a draft (#72): the chat message's text, split into a summary line and a body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub summary: String,
+    pub body: String,
+    /// Everything the owner decides on is in the notification, exactly: the draft's text fits, and none
+    /// of it had to be changed to be shown (no hidden or control character was dropped). Approve is
+    /// offered only then; Reject and Open always.
+    pub approvable: bool,
+}
+
+/// The notification for `d`: the message the chats show ([`message`], with [`DESKTOP_LIMIT`]), its first
+/// line as the summary and the rest as the body. A body that needs a character dropped to be shown as
+/// plain text is not the text the owner would decide on, so it cannot be approved there.
+pub fn notice(d: &Draft, action_name: &str, base: &str) -> Notice {
+    let m = message(d, action_name, base, DESKTOP_LIMIT);
+    let (summary, rest) = m.text.split_once('\n').unwrap_or((m.text.as_str(), ""));
+    let body = crate::kindex::strip_hidden(rest);
+    let approvable = !m.truncated && body == rest;
+    Notice { summary: summary.to_string(), body, approvable }
+}
+
 /// The same text for Slack: `<`, `>` and `&` escaped so nothing in it becomes
 /// a link or a mention.
 pub fn slack_text(m: &Message) -> String {
@@ -452,6 +481,38 @@ mod tests {
 
     fn action(yaml: &str) -> ActionSpec {
         crate::yaml::from_str(yaml).expect("action")
+    }
+
+    #[test]
+    fn a_notification_carries_the_chats_text_and_approves_only_what_fits_exactly() {
+        let d = draft();
+        let n = notice(&d, "Reply on the list", "http://127.0.0.1:7878/");
+        assert_eq!(n.summary, "Hangar: approval needed");
+        assert!(
+            n.approvable && n.body.contains("┃ Looks good to me.") && n.body.contains("Open in Hangar: http://127.0.0.1:7878/#/inbox/d1")
+        );
+        assert!(n.body.contains(DRAFT_START) && n.body.contains(DRAFT_END) && !n.body.contains("approval needed"));
+        // The whole message, as the chat shows it, less its first line.
+        let m = message(&d, "Reply on the list", "http://127.0.0.1:7878/", DESKTOP_LIMIT);
+        assert_eq!(format!("{}\n{}", n.summary, n.body), m.text);
+        // Too long: the message says so, and Approve is not offered.
+        let mut long = draft();
+        long.body = "x".repeat(DESKTOP_LIMIT);
+        let n = notice(&long, "Reply", "http://h");
+        assert!(!n.approvable && n.body.contains("Too long to approve here"));
+        // A hidden character would have to be dropped to show it: not the text decided on.
+        let mut hidden = draft();
+        hidden.body = "pay\u{202e}now\u{0}!".into();
+        let n = notice(&hidden, "Reply", "http://h");
+        assert!(!n.approvable && !n.body.contains('\u{202e}') && !n.body.contains('\u{0}'));
+    }
+
+    #[test]
+    fn the_desktop_is_a_way_to_decide_and_a_channel_that_is_never_a_target() {
+        assert_eq!(Via::of(ChannelKind::Desktop), Some(Via::Desktop));
+        assert_eq!(Via::Desktop.label(), "the notification");
+        assert!(ChannelKind::targets().all(|k| k != ChannelKind::Desktop) && ChannelKind::targets().count() == 4);
+        assert_eq!("desktop".parse::<Via>().ok(), Some(Via::Desktop));
     }
 
     #[test]

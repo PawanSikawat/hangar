@@ -12,14 +12,19 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::StreamExt;
+use tokio::sync::broadcast;
 use zbus::Connection;
 use zbus::Variant;
+use zbus::{MatchRule, MessageStream};
 
 use crate::clock::{Clock, Mono};
-use crate::notify::{DesktopCall, DesktopStatus, Notifier};
+use crate::notify::{ActionsStatus, DesktopCall, DesktopEvent, DesktopOffer, DesktopStatus, Notifier, Shown};
 
 const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
+const BUS: &str = "org.freedesktop.DBus";
+const BUS_PATH: &str = "/org/freedesktop/DBus";
 
 /// How long connecting, or the service answering one call, may take.
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -69,12 +74,41 @@ struct Session {
     conn: Connection,
     /// The server renders the body as markup (so event text is escaped).
     markup: bool,
+    /// The server shows the body (the text of a draft), and takes actions (buttons).
+    body: bool,
+    actions: bool,
+    /// The task that reads the service's signals, ended when the last copy of this session is dropped.
+    _watch: Arc<Watch>,
+}
+
+/// Aborts its task when dropped.
+#[derive(Debug)]
+struct Watch(tokio::task::JoinHandle<()>);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// What a look at the session found, without waiting.
+enum Peek {
+    NoBus,
+    /// A connection is being opened, or none was tried yet (the look starts a try in the background).
+    Checking,
+    /// The last try failed: why.
+    Failed(String),
+    Open(Session),
 }
 
 #[derive(Debug)]
 struct Inner {
     address: Option<String>,
     timeout: Duration,
+    /// What the notification service reports, once checked ([`signal`]).
+    events: broadcast::Sender<DesktopEvent>,
+    /// What the Open button runs with Hangar's own link.
+    opener: std::path::PathBuf,
     /// Where the timeouts count time (a test advances a manual clock).
     clock: Clock,
     session: tokio::sync::Mutex<Option<Session>>,
@@ -105,6 +139,8 @@ impl LinuxNotifier {
             inner: Arc::new(Inner {
                 address,
                 timeout,
+                events: broadcast::channel(64).0,
+                opener: "xdg-open".into(),
                 clock,
                 session: tokio::sync::Mutex::new(None),
                 failed: std::sync::Mutex::new(None),
@@ -168,19 +204,42 @@ impl LinuxNotifier {
         let caps = conn.call_method(Some(SERVICE), PATH, Some(SERVICE), "GetCapabilities", &());
         let reply = self.inner.clock.timeout(self.inner.timeout, caps).await.map_err(|_| SendError::TimedOut)?.map_err(step)?;
         let capabilities: Vec<String> = reply.body().deserialize().map_err(|e| SendError::Failed(e.to_string()))?;
-        Ok(Session { conn, markup: capabilities.iter().any(|c| c == "body-markup") })
+        let has = |c: &str| capabilities.iter().any(|x| x == c);
+        // Listen before anything is shown, so no press can come before the listener is there.
+        let watch = self.watch(&conn).await?;
+        Ok(Session { conn, markup: has("body-markup"), body: has("body"), actions: has("actions"), _watch: watch })
+    }
+
+    /// Start reading the notification service's signals: a task that passes on only what [`signal`] accepts.
+    async fn watch(&self, conn: &Connection) -> Result<Arc<Watch>, SendError> {
+        let step = |e: zbus::Error| SendError::Failed(e.to_string());
+        let rule = MatchRule::builder().msg_type(zbus::message::Type::Signal).interface(SERVICE).path(PATH).build().map_err(step)?;
+        let mut stream = MessageStream::for_match_rule(rule, conn, None).await.map_err(step)?;
+        let (conn, events, timeout, clock) = (conn.clone(), self.inner.events.clone(), self.inner.timeout, self.inner.clock.clone());
+        let task = tokio::spawn(async move {
+            while let Some(Ok(msg)) = stream.next().await {
+                if let Some(event) = signal(&conn, &msg, timeout, &clock).await {
+                    let _ = events.send(event);
+                }
+            }
+        });
+        Ok(Arc::new(Watch(task)))
     }
 
     /// Show one notification, waiting for the service's id for it.
     async fn send(&self, title: &str, body: &str) -> Result<(), SendError> {
         let session = self.session().await?;
-        let call = DesktopCall::new(title, body, session.markup);
+        self.deliver(&session, &DesktopCall::new(title, body, session.markup)).await.map(|_| ())
+    }
+
+    /// Hand `call` to the service: the id it gave the notification.
+    async fn deliver(&self, session: &Session, call: &DesktopCall) -> Result<u32, SendError> {
         let hints: std::collections::HashMap<&str, Variant<'_>> = call.hints.iter().map(|(k, v)| (*k, Variant::from(v.as_str()))).collect();
         let args = (call.app_name, call.replaces_id, call.icon, &call.summary, &call.body, &call.actions, hints, call.expire_timeout);
         let sent = session.conn.call_method(Some(SERVICE), PATH, Some(SERVICE), "Notify", &args);
         let out = self.inner.clock.timeout(self.inner.timeout, sent).await;
         let failed = match out {
-            Ok(Ok(_)) => return Ok(()),
+            Ok(Ok(reply)) => return reply.body().deserialize::<u32>().map_err(|e| SendError::Failed(e.to_string())),
             Ok(Err(e)) => SendError::Failed(e.to_string()),
             Err(_) => SendError::TimedOut,
         };
@@ -221,16 +280,67 @@ impl Notifier for LinuxNotifier {
     /// `Checking`, and the first look starts the try in the background (Health and the
     /// scheduler's disk pass must not wait on a service that hangs).
     async fn desktop_status(&self) -> DesktopStatus {
-        if self.inner.address.is_none() {
-            return DesktopStatus::Unavailable(SendError::NoBus.to_string());
+        match self.peek() {
+            Peek::NoBus => DesktopStatus::Unavailable(SendError::NoBus.to_string()),
+            Peek::Checking => DesktopStatus::Checking,
+            Peek::Failed(why) => DesktopStatus::Unavailable(why),
+            Peek::Open(_) => DesktopStatus::Available,
         }
-        let Ok(slot) = self.inner.session.try_lock() else { return DesktopStatus::Checking };
-        if slot.is_some() {
-            return DesktopStatus::Available;
+    }
+
+    /// Whether this service can show a draft with buttons: it lists `actions` and `body`, and names its owner.
+    async fn actions_status(&self) -> ActionsStatus {
+        match self.peek() {
+            Peek::NoBus => ActionsStatus::Unavailable(SendError::NoBus.to_string()),
+            Peek::Checking => ActionsStatus::Checking,
+            Peek::Failed(why) => ActionsStatus::Unavailable(why),
+            Peek::Open(session) => self.actions_of(&session).await,
+        }
+    }
+
+    async fn show_offer(&self, offer: &DesktopOffer) -> Result<Shown, String> {
+        let session = self.session().await.map_err(|e| e.to_string())?;
+        if let ActionsStatus::NoActions(why) | ActionsStatus::Unavailable(why) = self.actions_of(&session).await {
+            return Err(why);
+        }
+        let owner =
+            name_owner(&session.conn, self.inner.timeout, &self.inner.clock).await.ok_or("the notification service has no owner")?;
+        let id = self.deliver(&session, &DesktopCall::offer(offer, session.markup)).await.map_err(|e| e.to_string())?;
+        Ok(Shown { id, owner })
+    }
+
+    async fn close_notification(&self, id: u32) {
+        let Ok(session) = self.session().await else { return };
+        let args = (id,);
+        let closing = session.conn.call_method(Some(SERVICE), PATH, Some(SERVICE), "CloseNotification", &args);
+        let _ = self.inner.clock.timeout(self.inner.timeout, closing).await;
+    }
+
+    fn open_link(&self, url: &str) {
+        if let Err(e) = crate::notify::open_url(&self.inner.opener, url) {
+            tracing::debug!("could not open the Inbox: {e}");
+        }
+    }
+
+    fn events(&self) -> broadcast::Receiver<DesktopEvent> {
+        self.inner.events.subscribe()
+    }
+}
+
+impl LinuxNotifier {
+    /// What is known now, never waiting; the first look starts the connection in the background (Health and
+    /// the scheduler must not wait on a service that hangs).
+    fn peek(&self) -> Peek {
+        if self.inner.address.is_none() {
+            return Peek::NoBus;
+        }
+        let Ok(slot) = self.inner.session.try_lock() else { return Peek::Checking };
+        if let Some(s) = slot.as_ref() {
+            return Peek::Open(s.clone());
         }
         drop(slot);
         if let Some(why) = self.recent_failure() {
-            return DesktopStatus::Unavailable(why);
+            return Peek::Failed(why);
         }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let me = self.clone();
@@ -238,7 +348,54 @@ impl Notifier for LinuxNotifier {
                 let _ = me.session().await;
             });
         }
-        DesktopStatus::Checking
+        Peek::Checking
+    }
+
+    async fn actions_of(&self, session: &Session) -> ActionsStatus {
+        if !session.actions {
+            return ActionsStatus::NoActions("the notification server has no buttons (it does not list `actions`)".into());
+        }
+        if !session.body {
+            return ActionsStatus::NoActions(
+                "the notification server does not show a notification's text (it does not list `body`)".into(),
+            );
+        }
+        match name_owner(&session.conn, self.inner.timeout, &self.inner.clock).await {
+            Some(owner) => ActionsStatus::Available { owner },
+            None => ActionsStatus::Unavailable("the notification service did not name its owner".into()),
+        }
+    }
+}
+
+/// The unique bus name that owns `org.freedesktop.Notifications` now, as the bus says.
+async fn name_owner(conn: &Connection, timeout: Duration, clock: &Clock) -> Option<String> {
+    let args = (SERVICE,);
+    let asking = conn.call_method(Some(BUS), BUS_PATH, Some(BUS), "GetNameOwner", &args);
+    let reply = clock.timeout(timeout, asking).await.ok()?.ok()?;
+    reply.body().deserialize::<String>().ok()
+}
+
+/// What a signal on the notification interface means, if it counts: it came from the unique name that
+/// owns `org.freedesktop.Notifications` now (the bus sets a message's sender; nothing on it can forge
+/// that). Anything else, from any other name, is dropped. Whether the id is one Hangar was given by
+/// `Notify` is the caller's to check against the offers it made.
+async fn signal(conn: &Connection, msg: &zbus::Message, timeout: Duration, clock: &Clock) -> Option<DesktopEvent> {
+    let header = msg.header();
+    let sender = header.sender()?.to_string();
+    let member = header.member()?.to_string();
+    if name_owner(conn, timeout, clock).await? != sender {
+        return None;
+    }
+    match member.as_str() {
+        "ActionInvoked" => {
+            let (id, key): (u32, String) = msg.body().deserialize().ok()?;
+            Some(DesktopEvent::Action { id, key, owner: sender })
+        }
+        "NotificationClosed" => {
+            let (id, reason): (u32, u32) = msg.body().deserialize().ok()?;
+            Some(DesktopEvent::Closed { id, reason, owner: sender })
+        }
+        _ => None,
     }
 }
 
@@ -255,13 +412,28 @@ mod tests {
     type Received = Arc<Mutex<Vec<(String, u32, String, String, String, Vec<String>, usize, i32)>>>;
 
     /// A bus daemon's `Hello`, which a client sends first.
-    struct Daemon;
+    struct Daemon {
+        /// The unique name that owns the notification service; none: nobody does.
+        owner: Option<String>,
+    }
+
+    /// The service's unique name in these tests.
+    const OWNER: &str = ":1.99";
 
     #[interface(name = "org.freedesktop.DBus")]
     impl Daemon {
         fn hello(&self) -> String {
             ":1.7".into()
         }
+
+        fn get_name_owner(&self, name: String) -> zbus::fdo::Result<String> {
+            match (&self.owner, name.as_str()) {
+                (Some(o), SERVICE) => Ok(o.clone()),
+                _ => Err(zbus::fdo::Error::NameHasNoOwner(format!("{name} has no owner"))),
+            }
+        }
+
+        fn add_match(&self, _rule: String) {}
     }
 
     /// A notification service that records each call, with the capabilities it was told to have.
@@ -272,6 +444,8 @@ mod tests {
         hang: bool,
         /// Never answers `GetCapabilities`.
         hang_caps: bool,
+        /// The ids `CloseNotification` was asked to close.
+        closed: Arc<Mutex<Vec<u32>>>,
     }
 
     #[interface(name = "org.freedesktop.Notifications")]
@@ -301,6 +475,41 @@ mod tests {
             }
             42
         }
+
+        fn close_notification(&self, id: u32) {
+            self.closed.lock().expect("ok").push(id);
+        }
+    }
+
+    /// What [`serve_full`] set up.
+    struct Served {
+        address: String,
+        _dir: tempfile::TempDir,
+        received: Received,
+        closed: Arc<Mutex<Vec<u32>>>,
+        /// The service's end of every client connection, to send signals from.
+        conns: Arc<Mutex<Vec<zbus::Connection>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Served {
+        /// A signal of the notification interface, sent to the client as if `sender` had sent it.
+        async fn signal<B>(&self, sender: &str, member: &str, body: &B)
+        where
+            B: serde::Serialize + zbus::zvariant::DynamicType,
+        {
+            // No sender at all when `sender` is empty (a message that names nobody).
+            let builder = zbus::Message::signal(PATH, SERVICE, member);
+            let msg = if sender.is_empty() { builder } else { builder.sender(sender) }.build(body).expect("built");
+            let conns = self.conns.lock().expect("ok").clone();
+            for c in conns {
+                c.send(&msg).await.expect("sent");
+            }
+        }
+
+        async fn action(&self, sender: &str, id: u32, key: &str) {
+            self.signal(sender, "ActionInvoked", &(id, key.to_string())).await;
+        }
     }
 
     /// Serve one client on a private socket, as a session bus with a notification service would.
@@ -315,12 +524,27 @@ mod tests {
         hang: bool,
         hang_caps: bool,
     ) -> (String, tempfile::TempDir, Received, tokio::task::JoinHandle<()>) {
+        let s = serve_full(capabilities, hang, hang_caps, Some(OWNER)).await;
+        (s.address, s._dir, s.received, s.task)
+    }
+
+    /// The whole stand-in: `owner` is the unique name the bus says owns the service (none: nobody).
+    async fn serve_full(capabilities: &[&str], hang: bool, hang_caps: bool, owner: Option<&str>) -> Served {
         let dir = tempfile::tempdir().expect("ok");
         let path = dir.path().join("bus");
         let listener = tokio::net::UnixListener::bind(&path).expect("ok");
         let received = Received::default();
-        let service =
-            Service { received: received.clone(), capabilities: capabilities.iter().map(|c| c.to_string()).collect(), hang, hang_caps };
+        let closed = Arc::new(Mutex::new(Vec::new()));
+        let conns = Arc::new(Mutex::new(Vec::new()));
+        let owner = owner.map(str::to_string);
+        let service = Service {
+            received: received.clone(),
+            capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
+            hang,
+            hang_caps,
+            closed: closed.clone(),
+        };
+        let kept = conns.clone();
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let stream = stream.into_std().expect("ok");
@@ -331,20 +555,21 @@ mod tests {
                     capabilities: service.capabilities.clone(),
                     hang: service.hang,
                     hang_caps: service.hang_caps,
+                    closed: service.closed.clone(),
                 };
                 let conn = zbus::connection::Builder::unix_stream(stream)
                     .server(zbus::Guid::generate())
                     .p2p()
-                    .serve_at("/org/freedesktop/DBus", Daemon)
+                    .serve_at("/org/freedesktop/DBus", Daemon { owner: owner.clone() })
                     .serve_at(PATH, service)
                     .build()
                     .await
                     .expect("ok");
                 // Keep serving until the test ends.
-                std::mem::forget(conn);
+                kept.lock().expect("ok").push(conn);
             }
         });
-        (format!("unix:path={}", path.display()), dir, received, task)
+        Served { address: format!("unix:path={}", path.display()), _dir: dir, received, closed, conns, task }
     }
 
     /// `f`, which must not wait on the (manual) clock: a regression fails here in seconds
@@ -464,7 +689,7 @@ mod tests {
                 let conn = zbus::connection::Builder::unix_stream(stream)
                     .server(zbus::Guid::generate())
                     .p2p()
-                    .serve_at("/org/freedesktop/DBus", Daemon)
+                    .serve_at("/org/freedesktop/DBus", Daemon { owner: None })
                     .build()
                     .await
                     .expect("ok");
@@ -619,5 +844,179 @@ mod tests {
         let n = LinuxNotifier::from_env(&Clock::system());
         // Whatever this machine has, asking never panics or hangs.
         let _ = n.desktop_status().await;
+    }
+
+    // ---- buttons (#72) -------------------------------------------------------------------
+
+    fn offer() -> DesktopOffer {
+        DesktopOffer {
+            summary: "Hangar: approval needed".into(),
+            body: "vote proposes: Reply\n┃ +1 <b>ok</b> & more\u{7}".into(),
+            buttons: vec![("a.tok1".into(), "Approve".into()), ("r.tok2".into(), "Reject".into()), ("open".into(), "Open".into())],
+        }
+    }
+
+    async fn next(rx: &mut broadcast::Receiver<DesktopEvent>) -> DesktopEvent {
+        tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("an event in time").expect("open")
+    }
+
+    /// The buttons exist only where the server lists `actions` and `body`, and the answer names why.
+    #[tokio::test]
+    async fn buttons_need_a_server_that_lists_actions_and_body_and_the_status_says_why() {
+        for (caps, want) in [
+            (vec!["body", "actions"], ActionsStatus::Available { owner: OWNER.into() }),
+            (vec!["body"], ActionsStatus::NoActions("the notification server has no buttons (it does not list `actions`)".into())),
+            (
+                vec!["actions"],
+                ActionsStatus::NoActions("the notification server does not show a notification's text (it does not list `body`)".into()),
+            ),
+        ] {
+            let s = serve_full(&caps, false, false, Some(OWNER)).await;
+            let n = LinuxNotifier::with(Some(s.address.clone()), Duration::from_secs(10), Clock::system());
+            let mut status = n.actions_status().await;
+            for _ in 0..100_000 {
+                if status != ActionsStatus::Checking {
+                    break;
+                }
+                tokio::task::yield_now().await;
+                status = n.actions_status().await;
+            }
+            assert_eq!(status, want, "{caps:?}");
+            s.task.abort();
+        }
+        // No session bus, and a bus without the service.
+        let none = LinuxNotifier::with(None, Duration::from_secs(1), Clock::system());
+        assert!(matches!(none.actions_status().await, ActionsStatus::Unavailable(w) if w.contains("no session bus")));
+        let s = serve_full(&["body", "actions"], false, false, None).await;
+        let n = LinuxNotifier::with(Some(s.address.clone()), Duration::from_secs(10), Clock::system());
+        let mut status = n.actions_status().await;
+        while status == ActionsStatus::Checking {
+            tokio::task::yield_now().await;
+            status = n.actions_status().await;
+        }
+        assert!(matches!(&status, ActionsStatus::Unavailable(w) if w.contains("did not name its owner")), "{status:?}");
+        s.task.abort();
+        let down = LinuxNotifier::with(Some("unix:path=/nonexistent/hangar-test-bus".into()), Duration::from_secs(10), Clock::system());
+        let mut status = down.actions_status().await;
+        while status == ActionsStatus::Checking {
+            tokio::task::yield_now().await;
+            status = down.actions_status().await;
+        }
+        assert!(matches!(status, ActionsStatus::Unavailable(w) if w.starts_with("no notification service answered")));
+    }
+
+    /// The draft is shown with its line breaks, as `Notify` actions (key, label), and the service's id and owner come back.
+    #[tokio::test]
+    async fn an_offer_reaches_the_service_with_its_text_and_actions_and_names_the_owner() {
+        let s = serve_full(&["body", "actions", "body-markup"], false, false, Some(OWNER)).await;
+        let n = LinuxNotifier::with(Some(s.address.clone()), Duration::from_secs(10), Clock::system());
+        let shown = n.show_offer(&offer()).await.expect("shown");
+        assert_eq!(shown, Shown { id: 42, owner: OWNER.into() });
+        let got = s.received.lock().expect("ok").clone();
+        assert_eq!(got.len(), 1);
+        let (app, replaces, _, summary, body, actions, hints, timeout) = got[0].clone();
+        assert_eq!((app.as_str(), replaces, summary.as_str(), hints, timeout), ("Hangar", 0, "Hangar: approval needed", 0, -1));
+        // Line breaks kept, a control character dropped, markup escaped (this server renders it).
+        assert_eq!(body, "vote proposes: Reply\n┃ +1 &lt;b&gt;ok&lt;/b&gt; &amp; more");
+        assert_eq!(actions, ["a.tok1", "Approve", "r.tok2", "Reject", "open", "Open"]);
+        // A server without actions is not asked.
+        let plain = serve_full(&["body"], false, false, Some(OWNER)).await;
+        let n = LinuxNotifier::with(Some(plain.address.clone()), Duration::from_secs(10), Clock::system());
+        assert!(n.show_offer(&offer()).await.expect_err("no buttons").contains("no buttons"));
+        assert!(plain.received.lock().expect("ok").is_empty());
+        // Nor one that names no owner.
+        let ownerless = serve_full(&["body", "actions"], false, false, None).await;
+        let n = LinuxNotifier::with(Some(ownerless.address.clone()), Duration::from_secs(10), Clock::system());
+        assert!(n.show_offer(&offer()).await.is_err());
+        // Nor without a bus.
+        assert!(LinuxNotifier::with(None, Duration::from_secs(1), Clock::system()).show_offer(&offer()).await.is_err());
+        s.task.abort();
+        plain.task.abort();
+        ownerless.task.abort();
+    }
+
+    /// Only a signal from the bus name that owns the service counts. Every other sender is dropped:
+    /// the genuine one sent after the forged ones is the first thing that comes out.
+    #[tokio::test]
+    async fn only_a_signal_from_the_name_that_owns_the_service_is_passed_on() {
+        let s = serve_full(&["body", "actions"], false, false, Some(OWNER)).await;
+        let n = LinuxNotifier::with(Some(s.address.clone()), Duration::from_secs(10), Clock::system());
+        let mut events = n.events();
+        n.send("t", "b").await.expect("the session is open, and listening");
+
+        // From another unique name (an app on the same bus), and from a name that looks like the service's.
+        s.action(":1.66", 42, "a.forged").await;
+        s.action("", 42, "a.forged-no-sender").await;
+        s.action(":1.990", 42, "a.forged-prefix").await;
+        s.signal(":1.66", "NotificationClosed", &(42u32, 2u32)).await;
+        // Something the service sent that is not a signal Hangar uses, and one with the wrong body.
+        s.signal(OWNER, "ActivationToken", &(42u32, "x".to_string())).await;
+        s.signal(OWNER, "ActionInvoked", &(1u32, 2u32)).await;
+        s.signal(OWNER, "NotificationClosed", &("x".to_string(),)).await;
+        // The service itself.
+        s.action(OWNER, 42, "a.real").await;
+        s.signal(OWNER, "NotificationClosed", &(42u32, 2u32)).await;
+        assert_eq!(next(&mut events).await, DesktopEvent::Action { id: 42, key: "a.real".into(), owner: OWNER.into() });
+        assert_eq!(next(&mut events).await, DesktopEvent::Closed { id: 42, reason: 2, owner: OWNER.into() });
+        assert!(events.try_recv().is_err(), "nothing else got through");
+        s.task.abort();
+    }
+
+    /// The owner is asked each time: a service that has gone, or whose name another process took, is not believed.
+    #[tokio::test]
+    async fn a_signal_is_checked_against_who_owns_the_name_now() {
+        let s = serve_full(&["body", "actions"], false, false, None).await;
+        let n = LinuxNotifier::with(Some(s.address.clone()), Duration::from_secs(10), Clock::system());
+        let mut events = n.events();
+        // A session whose service names no owner (it went away after the capabilities were read) is still
+        // listening, but the bus says nobody owns the name: nothing counts.
+        let session = n.session().await.expect("session");
+        s.action(OWNER, 42, "a.real").await;
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(events.try_recv().is_err());
+        drop(session);
+        s.task.abort();
+    }
+
+    #[tokio::test]
+    async fn close_notification_asks_the_service_and_open_runs_the_opener_with_only_the_link() {
+        let s = serve_full(&["body", "actions"], false, false, Some(OWNER)).await;
+        let n = LinuxNotifier::with(Some(s.address.clone()), Duration::from_secs(10), Clock::system());
+        n.close_notification(42).await;
+        assert_eq!(*s.closed.lock().expect("ok"), vec![42]);
+        // Without a bus nothing is attempted.
+        LinuxNotifier::with(None, Duration::from_secs(1), Clock::system()).close_notification(1).await;
+        s.task.abort();
+        // The opener gets one argument, the link; a missing program is a logged failure, never a panic.
+        crate::notify::open_url(std::path::Path::new("true"), "http://127.0.0.1:7878/#/inbox/d1").expect("ran");
+        assert!(crate::notify::open_url(std::path::Path::new("/nonexistent/xdg-open"), "x").is_err());
+        let mut n = LinuxNotifier::with(None, Duration::from_secs(1), Clock::system());
+        Arc::get_mut(&mut n.inner).expect("sole").opener = "true".into();
+        n.open_link("http://127.0.0.1:7878/#/inbox/d1");
+        Arc::get_mut(&mut n.inner).expect("sole").opener = "/nonexistent/xdg-open".into();
+        n.open_link("http://127.0.0.1:7878/#/inbox/d1");
+    }
+
+    /// A session that is replaced stops its listener: signals do not come out twice.
+    #[tokio::test]
+    async fn the_listener_ends_with_its_session() {
+        let s = serve_full(&["body", "actions"], false, false, Some(OWNER)).await;
+        let n = LinuxNotifier::with(Some(s.address.clone()), Duration::from_secs(10), Clock::system());
+        let session = n.session().await.expect("session");
+        let task = session._watch.0.abort_handle();
+        assert!(!task.is_finished());
+        *n.inner.session.lock().await = None;
+        drop(session);
+        for _ in 0..10_000 {
+            if task.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(task.is_finished());
+        s.task.abort();
     }
 }

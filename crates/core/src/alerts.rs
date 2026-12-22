@@ -359,13 +359,22 @@ pub fn outward_with(a: &Alert, base: &str, held: usize) -> String {
 }
 
 str_enum! {
-    /// Where an alert can be sent, besides this Mac.
+    /// Where an alert can be sent, besides this Mac, and (as `Desktop`, never a target of alerts)
+    /// where an offer of a draft was made: on the desktop notification itself (#72).
     #[derive(PartialOrd, Ord)]
     pub enum ChannelKind {
         Slack => "slack",
         Teams => "teams",
         Telegram => "telegram",
         Webhook => "webhook",
+        Desktop => "desktop",
+    }
+}
+
+impl ChannelKind {
+    /// The channels an owner sets up and alerts are sent to: every kind but [`ChannelKind::Desktop`].
+    pub fn targets() -> impl Iterator<Item = ChannelKind> {
+        Self::ALL.iter().copied().filter(|k| *k != ChannelKind::Desktop)
     }
 }
 
@@ -886,6 +895,10 @@ pub struct Settings {
     /// Hours this Mac is left alone (#50).
     #[serde(default)]
     pub macos_quiet: Quiet,
+    /// Decide a waiting draft from the desktop notification itself (#72), opt in. Linux only, and only
+    /// where the notification server offers buttons; on macOS it stays off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub macos_decide: bool,
     /// The one digest's time of day (`HH:MM`, local), for every channel and this Mac (#50): low
     /// alerts wait for it, and it replaces each daily channel's own time. None: 09:00 for low
     /// alerts, and each daily channel keeps its own.

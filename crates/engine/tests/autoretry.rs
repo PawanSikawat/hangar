@@ -33,7 +33,7 @@ fn write(root: &Path, rel: &str, text: &str) {
 }
 
 fn build(root: &Path, store: Store, exec: &ScriptedExecutor, clock: &Clock, sent: &Arc<Mutex<Vec<(String, String)>>>) -> Engine {
-    let notifier = RecordingNotifier { sent: Arc::clone(sent), ..Default::default() };
+    let notifier = RecordingNotifier::sharing(Arc::clone(sent));
     let e = Engine::builder(root)
         .store(store)
         .executors(Executors::default().with("claude", Arc::new(exec.clone())).with("command", Arc::new(exec.clone())))

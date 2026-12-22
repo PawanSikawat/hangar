@@ -363,6 +363,21 @@ impl Store {
         .await
     }
 
+    /// The open offer a channel gave `message_ref` (a notification's id on the desktop, #72), if any. A
+    /// signal names a notification only by that id, so this is how it finds what it is about.
+    pub async fn open_offer_by_ref(&self, channel: ChannelKind, message_ref: &str) -> Result<Option<Offer>> {
+        let r = message_ref.to_string();
+        self.call(move |c| {
+            Ok(c.query_row(
+                &format!("SELECT {COLUMNS} FROM remote_offers WHERE channel = ?1 AND message_ref = ?2 AND state = 'open' ORDER BY created_at DESC LIMIT 1"),
+                params![channel.as_str(), r],
+                offer,
+            )
+            .optional()?)
+        })
+        .await
+    }
+
     /// Where a draft was decided, when a chat offer says it was decided in one.
     pub async fn decided_via(&self, draft_id: &str) -> Result<Option<Via>> {
         let id = draft_id.to_string();
