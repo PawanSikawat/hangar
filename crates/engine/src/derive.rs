@@ -269,7 +269,7 @@ impl<S: crate::Scope> Engine<S> {
             let (agent, exec) = tool_of(&reg, d);
             let sh = spec_hash(d, agent, &exec);
             if by_owner {
-                self.inner.derived.approve(id, &d.name, &sh)?;
+                self.inner.derived.approve(id, &d.name, &sh, self.now())?;
             } else if self.inner.derived.approved(id, &d.name)?.as_deref() != Some(sh.as_str()) {
                 continue;
             }
@@ -302,7 +302,7 @@ impl<S: crate::Scope> Engine<S> {
                     Ok((text, cost)) => {
                         // A tool that reports no dollars (Codex, Antigravity) still counts a fixed
                         // estimate against the pack's month, so its cap waits too (#40 Y2-F03).
-                        self.inner.derived.spent(id, &period, cost.unwrap_or(FIRST_GUESS_USD))?;
+                        self.inner.derived.spent(id, &period, cost.unwrap_or(FIRST_GUESS_USD), self.now())?;
                         report.cost_usd += cost.unwrap_or(0.0);
                         // Compare-and-set: only if the document is still what was read.
                         let now = self.inner.kindex.document_nodes(id, key)?;
@@ -334,7 +334,7 @@ impl<S: crate::Scope> Engine<S> {
                     }
                     Err(e) => {
                         // The last good text (if any) and its inputs stay; the error is noted.
-                        self.inner.derived.fail(id, &d.name, key, &e)?;
+                        self.inner.derived.fail(id, &d.name, key, &e, self.now())?;
                         report.failed += 1;
                     }
                 }

@@ -156,10 +156,10 @@ impl DerivedStore {
         })
     }
 
-    /// Note a failed attempt on a value, keeping its last good text.
-    pub fn fail(&self, pack: &str, name: &str, key: &str, error: &str) -> Result<()> {
+    /// Note a failed attempt on a value at `now`, keeping its last good text. The time comes from
+    /// the caller's clock, the one its retry wait is measured on.
+    pub fn fail(&self, pack: &str, name: &str, key: &str, error: &str, now: DateTime<Utc>) -> Result<()> {
         self.with(|c| {
-            let now = Utc::now();
             let n = c.execute(
                 "UPDATE kn_derived SET error = ?4, error_at = ?5 WHERE pack = ?1 AND name = ?2 AND key = ?3",
                 params![pack, name, key, error, now],
@@ -219,12 +219,12 @@ impl DerivedStore {
         })
     }
 
-    /// Record what one derive call cost, in the month `period` (`YYYY-MM`).
-    pub fn spent(&self, pack: &str, period: &str, cost_usd: f64) -> Result<()> {
+    /// Record what one derive call cost, in the month `period` (`YYYY-MM`), at `at`.
+    pub fn spent(&self, pack: &str, period: &str, cost_usd: f64, at: DateTime<Utc>) -> Result<()> {
         self.with(|c| {
             c.execute(
                 "INSERT INTO kn_derive_calls (pack, period, cost_usd, at) VALUES (?1, ?2, ?3, ?4)",
-                params![pack, period, cost_usd, Utc::now()],
+                params![pack, period, cost_usd, at],
             )?;
             Ok(())
         })
@@ -249,12 +249,13 @@ impl DerivedStore {
         })
     }
 
-    pub fn approve(&self, pack: &str, name: &str, spec_hash: &str) -> Result<()> {
+    /// Note the owner started a derivation with `spec_hash`, at `at`.
+    pub fn approve(&self, pack: &str, name: &str, spec_hash: &str, at: DateTime<Utc>) -> Result<()> {
         self.with(|c| {
             c.execute(
                 "INSERT INTO kn_derive_approved (pack, name, spec_hash, at) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(pack, name) DO UPDATE SET spec_hash = excluded.spec_hash, at = excluded.at",
-                params![pack, name, spec_hash, Utc::now()],
+                params![pack, name, spec_hash, at],
             )?;
             Ok(())
         })
@@ -344,20 +345,20 @@ mod tests {
         let t = tempfile::tempdir().expect("tempdir");
         let s = DerivedStore::open(&t.path().join("state/derived.db")).expect("open");
         s.put(&value("0/a.md", "A says x.")).expect("put");
-        s.fail("p", "summary", "0/a.md", "the tool failed").expect("fail");
+        s.fail("p", "summary", "0/a.md", "the tool failed", Utc::now()).expect("fail");
         let a = s.get("p", "summary", "0/a.md").expect("get").expect("there");
         assert_eq!((a.text.as_str(), a.error.as_deref()), ("A says x.", Some("the tool failed")), "the last good text stays");
-        s.fail("p", "summary", "0/b.md", "no answer").expect("fail new");
+        s.fail("p", "summary", "0/b.md", "no answer", Utc::now()).expect("fail new");
         assert_eq!(s.values("p", "summary").expect("values").len(), 2);
         assert_eq!(s.of_document("p", "0/a.md").expect("doc").len(), 1);
         assert_eq!(s.remove("p", "summary", &["0/b.md".into()]).expect("removed"), 1);
-        s.spent("p", "2026-12", 0.25).expect("spent");
-        s.spent("p", "2026-12", 0.5).expect("spent");
-        s.spent("p", "2026-11", 9.0).expect("spent");
+        s.spent("p", "2026-12", 0.25, Utc::now()).expect("spent");
+        s.spent("p", "2026-12", 0.5, Utc::now()).expect("spent");
+        s.spent("p", "2026-11", 9.0, Utc::now()).expect("spent");
         assert!((s.month("p", "2026-12").expect("month") - 0.75).abs() < 1e-9);
         assert_eq!(s.approved("p", "summary").expect("approved"), None);
-        s.approve("p", "summary", "spec1").expect("approve");
-        s.approve("p", "summary", "spec2").expect("approve");
+        s.approve("p", "summary", "spec1", Utc::now()).expect("approve");
+        s.approve("p", "summary", "spec2", Utc::now()).expect("approve");
         assert_eq!(s.approved("p", "summary").expect("approved").as_deref(), Some("spec2"));
         s.put(&Derived { pack: "q".into(), ..value("0/q.md", "Q.") }).expect("other pack");
         let dest = t.path().join("snap.db");
