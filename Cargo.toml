@@ -57,3 +57,4 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "v7"] }
 which = "8"
+zbus = { version = "6.8", default-features = false, features = ["tokio"] }

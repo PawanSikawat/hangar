@@ -496,9 +496,10 @@ async fn knowledge_checks(k: &hangar_core::registry::Knowledge, store: &Store, n
 
 /// App-wide checks: disk space (`free_gb`, measured by the engine) and
 /// definition problems (the engine adds the default AI tool's readiness).
-pub async fn app(reg: &Registry, free_gb: Option<f64>) -> HealthReport {
+pub async fn app(reg: &Registry, free_gb: Option<f64>, desktop: &crate::notify::DesktopStatus) -> HealthReport {
     let mut checks = Vec::new();
     checks.push(disk_check(reg.settings.min_free_disk_gb, free_gb));
+    checks.extend(desktop_check(desktop));
     let passed: Vec<&str> = reg.settings.pass_env.iter().map(String::as_str).filter(|v| hangar_core::secrets::looks_secret(v)).collect();
     if !passed.is_empty() {
         checks.push(result(
@@ -537,6 +538,28 @@ pub async fn app(reg: &Registry, free_gb: Option<f64>) -> HealthReport {
         )
     });
     HealthReport::new("app", checks)
+}
+
+/// Whether alerts can show as desktop notifications (#51). `None` when this home does not use
+/// them (`notifications: false`, or a notifier that shows nothing). A warning, never a failure:
+/// alerts still reach every chat channel, so nothing is lost.
+pub fn desktop_check(status: &crate::notify::DesktopStatus) -> Option<CheckResult> {
+    use crate::notify::DesktopStatus;
+    let label = "Desktop notifications";
+    Some(match status {
+        DesktopStatus::Off => return None,
+        DesktopStatus::Available => {
+            result("notifications".into(), "settings", label, CheckStatus::Pass, "alerts show as desktop notifications", None)
+        }
+        DesktopStatus::Unavailable(why) => result(
+            "notifications".into(),
+            "settings",
+            label,
+            CheckStatus::Warn,
+            why.clone(),
+            Some("Route alerts to Slack, Telegram or another chat on the Alerts page".into()),
+        ),
+    })
 }
 
 /// What happens to a proxy variable that holds a user name or password: AI tools get it

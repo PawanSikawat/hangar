@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bus::Bus;
 use crate::executor::Executors;
-use crate::notify::{MacNotifier, Notifier, RecordingNotifier};
+use crate::notify::{Notifier, RecordingNotifier};
 
 /// What a shadow run (#48) executes from, kept in memory for the run's length.
 #[derive(Debug, Clone)]
@@ -475,7 +475,7 @@ impl EngineBuilder {
         };
         let notifier: Arc<dyn Notifier> = match self.notifier {
             Some(n) => n,
-            None if registry.settings.notifications => Arc::new(MacNotifier),
+            None if registry.settings.notifications => crate::notify::platform_notifier(),
             None => Arc::new(RecordingNotifier::default()),
         };
         let slot_count = registry.settings.max_concurrent_runs.max(1);
@@ -864,7 +864,7 @@ impl<S: crate::Scope> Engine<S> {
     /// The app's report; `ask_tool` false leaves out the default AI tool's row, which starts the
     /// tool to read its version (a tool that hangs there stalls the caller).
     pub(crate) async fn app_health_with(&self, reg: &Registry, ask_tool: bool) -> HealthReport {
-        let report = crate::health::app(reg, self.free_disk(true).await).await;
+        let report = crate::health::app(reg, self.free_disk(true).await, &self.inner.notifier.desktop_status().await).await;
         let agent = reg.settings.default_agent;
         let blockers = if ask_tool { self.agent_ready(agent).await } else { vec![] };
         let check = match blockers.first() {

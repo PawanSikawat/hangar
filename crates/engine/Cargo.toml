@@ -30,6 +30,12 @@ webpki-roots.workspace = true
 tracing.workspace = true
 which.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { workspace = true, features = ["p2p", "service"] }
+
 [dev-dependencies]
 hangar-store = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

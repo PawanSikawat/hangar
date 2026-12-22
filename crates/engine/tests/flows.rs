@@ -2480,7 +2480,7 @@ async fn a_stop_leaves_no_run_working_in_live_and_secrets_are_warned_about() {
     let report = e.automation_health("vote").await;
     let secret = report.checks.iter().find(|c| c.id == "secret:~/.config/gh").expect("warned");
     assert_eq!(secret.status, CheckStatus::Warn);
-    let app = hangar_engine::health::app(&e.registry(), None).await;
+    let app = hangar_engine::health::app(&e.registry(), None, &hangar_engine::notify::DesktopStatus::Off).await;
     let pass = app.checks.iter().find(|c| c.id == "pass-env").expect("warned");
     assert!(pass.detail.contains("MY_API_TOKEN") && !pass.detail.contains("LANGUAGE"), "{}", pass.detail);
 }
