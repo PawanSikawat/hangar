@@ -639,8 +639,14 @@ impl<S: crate::Scope> Engine<S> {
     /// goes only while nothing has stopped it (the durable stop, read first and
     /// failing closed), inside its contract, while what produces the drafts is
     /// what the record was made under, and after its undo window.
-    pub(crate) async fn autopilot_gate(&self, reg: &Registry, d: &Draft, own_print: Option<&str>, own_note: Option<&str>) -> Gate {
-        let Some(spec) = reg.automations.get(&d.automation_id).and_then(|a| a.spec.autopilot.get(&d.action)) else { return Gate::Plain };
+    pub(crate) async fn autopilot_gate(
+        &self,
+        reg: &crate::engine::CurrentPolicy,
+        d: &Draft,
+        own_print: Option<&str>,
+        own_note: Option<&str>,
+    ) -> Gate {
+        let Some(spec) = reg.automation_spec(&d.automation_id).and_then(|a| a.autopilot.get(&d.action)) else { return Gate::Plain };
         // The owner's doubt comes first, and an unreadable record of it is doubt too.
         match self.inner.store.autopilot_stop(&d.automation_id, &d.action).await {
             Ok(None) => {}
@@ -650,7 +656,7 @@ impl<S: crate::Scope> Engine<S> {
             }
             Err(_) => return Gate::Waits("Waiting for you: Hangar could not check whether autopilot was stopped.".into()),
         }
-        if reg.actions.get(&d.action).is_some_and(|a| a.never_auto) {
+        if reg.action(&d.action).is_some_and(|a| a.never_auto) {
             return Gate::Waits("Waiting for you: its action says never_auto: true.".into());
         }
         let broken = spec.outside(
@@ -715,11 +721,12 @@ impl<S: crate::Scope> Engine<S> {
         if self.automation_held(&d.automation_id).await {
             return Some(crate::hold::HELD_OUTCOME.to_string());
         }
-        let reg = self.registry();
+        // The owner's definitions as they are now: an autopilot switched off, or an action set to approve or
+        // never, since the run ended stops the send (#64).
+        let reg = self.policy_now();
         let on = reg
-            .automations
-            .get(&d.automation_id)
-            .is_some_and(|a| a.spec.autopilot.contains_key(&d.action) && a.spec.permissions.policy_for(&d.action) == Policy::Auto);
+            .automation_spec(&d.automation_id)
+            .is_some_and(|s| s.autopilot.contains_key(&d.action) && s.permissions.policy_for(&d.action) == Policy::Auto);
         if !on {
             return Some("Waiting for you: its autopilot is not on any more.".into());
         }

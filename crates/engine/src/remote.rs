@@ -222,10 +222,10 @@ impl<S: crate::Scope> Engine<S> {
     /// Why `d` is never offered in a chat, or `None` when it may be. Failing
     /// to read the hold fails closed.
     pub async fn remote_refusal(&self, d: &Draft) -> Option<Refusal> {
-        let reg = self.registry();
-        let action = reg.actions.get(&d.action);
+        let reg = self.policy_now();
+        let action = reg.action(&d.action);
         let connector = action.and_then(|a| match &a.kind {
-            ActionKind::Agent { connector, .. } => reg.connectors.get(connector),
+            ActionKind::Agent { connector, .. } => reg.connector(connector),
             _ => None,
         });
         if let Some(r) = remote::action_refusal(action, connector) {
@@ -392,8 +392,8 @@ impl<S: crate::Scope> Engine<S> {
             }
             return Ok(false);
         }
-        let reg = self.registry();
-        let name = reg.actions.get(&d.action).map_or(d.action.as_str(), |a| a.name.as_str()).to_string();
+        let reg = self.policy_now();
+        let name = reg.action(&d.action).map_or(d.action.as_str(), |a| a.name.as_str()).to_string();
         let base = self.alert_base();
         let limit = if channel == ChannelKind::Slack { remote::SLACK_LIMIT } else { remote::TELEGRAM_LIMIT };
         let m = remote::message(&d, &name, &base, limit);
@@ -633,8 +633,7 @@ impl Engine {
         let origin = Origin { via, expect: Some(offer.text_hash.clone()) };
         let decided = match verb {
             Verb::Approve => {
-                let draft_only =
-                    matches!(self.registry().actions.get(&d.action).map(|a| &a.kind), Some(ActionKind::Agent { send: None, .. }));
+                let draft_only = matches!(self.policy_now().action(&d.action).map(|a| &a.kind), Some(ActionKind::Agent { send: None, .. }));
                 let mode = if draft_only { Deliver::Draft } else { Deliver::Send };
                 self.decide_draft_via(&id, DraftEdit::default(), mode, origin).await
             }

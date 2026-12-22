@@ -60,6 +60,71 @@ pub trait Scope: Clone + Send + Sync + 'static {
     fn owner_files(&self) -> OwnerFiles;
     /// The one way a scope hands follow-up work to the live engine (see [`LiveWork`]).
     fn live_work(&self, inner: &Arc<Inner>) -> LiveWork;
+    /// The owner's current permissions, whatever the scope (see [`OwnerPolicy`]).
+    fn owner_policy(&self) -> OwnerPolicy;
+}
+
+/// What may leave, and how, as the owner has it now (#64). A run *executes* from the snapshot taken when
+/// it starts executing (prompt, skills, knowledge, executor, confinement, grants). But every decision about
+/// what may leave or how it is sent is the owner's current definitions, read at the moment of the decision:
+/// a draft's policy, an action's contract, recipients and target, the action's kind and connector at send
+/// time, whether a chat may be offered it, the shadow threshold. An action set to approve or never, a contract
+/// tightened, or an action or connector removed while a run was going must hold for that run's drafts too.
+///
+/// This is the one way run-scoped code reads them. A run's scope holds no live registry, so it cannot
+/// read them from its snapshot, and the helpers that decide (`contract_violations`, `unexpected_recipients`,
+/// `unexpected_target`, `autopilot_gate`) take a [`CurrentPolicy`], which only this handle makes: handing
+/// them the snapshot does not compile. `CurrentPolicy` shows policies, actions, contracts, connectors and the
+/// automation's own spec for permissions, autopilot and shadow, and nothing a run is executed from.
+#[derive(Clone, Debug)]
+pub struct OwnerPolicy {
+    live: Live,
+}
+
+impl OwnerPolicy {
+    /// The owner's definitions as they are at this call.
+    pub(crate) fn now(&self) -> CurrentPolicy {
+        CurrentPolicy { reg: self.live.registry() }
+    }
+}
+
+/// The owner's permissions at one moment (see [`OwnerPolicy`]): read at the decision, never kept.
+#[derive(Debug)]
+pub struct CurrentPolicy {
+    reg: Arc<Registry>,
+}
+
+impl CurrentPolicy {
+    /// A policy over a registry loaded for a test.
+    #[cfg(test)]
+    pub(crate) fn of(reg: Registry) -> Self {
+        Self { reg: Arc::new(reg) }
+    }
+
+    /// An action as defined now, with its contract and kind.
+    pub(crate) fn action(&self, name: &str) -> Option<&hangar_core::spec::ActionSpec> {
+        self.reg.actions.get(name)
+    }
+
+    /// Whether the action is still defined.
+    pub(crate) fn has_action(&self, name: &str) -> bool {
+        self.reg.actions.contains_key(name)
+    }
+
+    /// A connector as defined now.
+    pub(crate) fn connector(&self, name: &str) -> Option<&hangar_core::spec::ConnectorSpec> {
+        self.reg.connectors.get(name)
+    }
+
+    /// An automation's own spec as it is now: its permissions, autopilots and shadow mode.
+    pub(crate) fn automation_spec(&self, id: &str) -> Option<&hangar_core::spec::AutomationSpec> {
+        self.reg.automations.get(id).map(|a| &a.spec)
+    }
+
+    /// An automation's per-action permissions as they are now (none when it no longer exists).
+    pub(crate) fn permissions_of(&self, id: &str) -> hangar_core::spec::automation::PermissionsSpec {
+        self.automation_spec(id).map(|s| s.permissions.clone()).unwrap_or_default()
+    }
 }
 
 /// Work a run hands to the live engine to do on its own, after the run (#64). A run's end can start
@@ -135,6 +200,10 @@ impl Scope for Live {
 
     fn live_work(&self, inner: &Arc<Inner>) -> LiveWork {
         LiveWork { live: self.clone(), inner: Arc::clone(inner) }
+    }
+
+    fn owner_policy(&self) -> OwnerPolicy {
+        OwnerPolicy { live: self.clone() }
     }
 }
 
@@ -498,6 +567,12 @@ impl Engine {
 }
 
 impl<S: crate::Scope> Engine<S> {
+    /// The owner's current permissions, read now (see [`OwnerPolicy`]): what every decision about what may
+    /// leave reads, from a run's scope as from the live engine.
+    pub(crate) fn policy_now(&self) -> CurrentPolicy {
+        self.scope.owner_policy().now()
+    }
+
     /// The definitions this handle works from (#64): as last loaded for the live engine; for a run's
     /// handle, the snapshot the run started with, never the live ones.
     pub fn registry(&self) -> Arc<Registry> {
@@ -932,6 +1007,7 @@ impl Engine {
                 self.scope.currency(),
                 self.scope.owner_files(),
                 self.scope.live_work(&self.inner),
+                self.scope.owner_policy(),
             ),
         }
     }

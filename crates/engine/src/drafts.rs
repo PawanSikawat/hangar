@@ -59,9 +59,9 @@ pub(crate) fn same_message(d: &Draft) -> Option<(String, String, String)> {
 
 /// What `d` breaks of its action's contract: empty when the action has none,
 /// is unknown, or the draft passes.
-pub(crate) fn contract_violations(reg: &hangar_core::Registry, d: &Draft) -> Vec<String> {
+pub(crate) fn contract_violations(reg: &crate::engine::CurrentPolicy, d: &Draft) -> Vec<String> {
     let mut out = hidden_text(d);
-    let Some(c) = reg.actions.get(&d.action).and_then(|a| a.contract.as_ref()) else { return out };
+    let Some(c) = reg.action(&d.action).and_then(|a| a.contract.as_ref()) else { return out };
     let named: Vec<String> = d.delivery.iter().flat_map(|x| x.to.iter().chain(&x.cc)).cloned().collect();
     out.extend(c.violations(&hangar_core::contract::DraftText {
         automation: &d.automation_id,
@@ -273,12 +273,12 @@ impl<S: crate::Scope> Engine<S> {
         if edit.body.as_deref().is_some_and(|b| b.trim().is_empty()) {
             return Err(EngineError::Invalid("the body cannot be empty".into()));
         }
-        let reg = self.registry();
+        let reg = self.policy_now();
         let current = self.inner.store.get_draft(id).await?;
         if origin.expect.as_deref().is_some_and(|h| h != hangar_core::remote::text_hash(&current)) {
             return Err(EngineError::Conflict("the draft changed after it was shown; open it in Hangar".into()));
         }
-        let kind = reg.actions.get(&current.action).map(|a| a.kind.clone());
+        let kind = reg.action(&current.action).map(|a| a.kind.clone());
         let undo = match (&kind, mode) {
             (Some(ActionKind::Agent { send: None, .. }), Deliver::Send) => {
                 return Err(EngineError::Invalid(format!("{} can only create drafts; use Create draft", current.action)));
@@ -735,7 +735,8 @@ impl<S: crate::Scope> Engine<S> {
     /// `by_owner`: the owner approved it (an automation's id is never taken
     /// for the owner).
     pub(crate) async fn carry_out(&self, mut d: Draft, actor: &str, by_owner: bool, mode: Deliver) -> Draft {
-        let reg = self.registry();
+        // The owner's definitions as they are now, never the run's snapshot (#64).
+        let reg = self.policy_now();
         // The last check before anything runs: the contract may have been
         // tightened since the draft was proposed or approved.
         let broken = contract_violations(&reg, &d);
@@ -767,13 +768,18 @@ impl<S: crate::Scope> Engine<S> {
                 return self.wait_for_owner(d, actor, SEARCHED_AUTO).await;
             }
         }
-        let outcome: std::result::Result<Delivered, Failure> = match reg.actions.get(&d.action).map(|a| (a.name.as_str(), &a.kind)) {
+        let outcome: std::result::Result<Delivered, Failure> = match reg.action(&d.action).map(|a| (a.name.as_str(), &a.kind)) {
             _ if !broken.is_empty() => Err(Failure { message: contract_outcome(&broken), nothing_sent: true }),
             _ if misdirected.is_some() => {
                 Err(Failure { message: format!("Refused: {}. Nothing was sent.", misdirected.unwrap_or_default()), nothing_sent: true })
             }
             None => Err(Failure { message: format!("`{}` is no longer an action in actions.yaml", d.action), nothing_sent: true }),
             Some((_, ActionKind::Manual)) => Ok(String::from("Marked as carried out by hand.").into()),
+            // An outbox whose connector is gone sends nothing: the send is never run under a connector the owner removed.
+            Some((_, ActionKind::Agent { connector, .. })) if reg.connector(connector).is_none() => Err(Failure {
+                message: format!("Refused: connector `{connector}` is no longer defined. Nothing was sent."),
+                nothing_sent: true,
+            }),
             Some((name, ActionKind::Agent { connector, send, draft, find, verify, html, instructions, destination, .. })) => {
                 let a = AgentAction {
                     name,
@@ -800,7 +806,7 @@ impl<S: crate::Scope> Engine<S> {
                 let failed = |message: String| Failure { message, nothing_sent: false };
                 let argv: std::result::Result<Vec<String>, String> = command.iter().map(|a| render_arg(a, &values)).collect();
                 match argv.and_then(|argv| {
-                    process::Spec::from_argv(&argv, reg.layout.root(), Duration::from_secs(timeout_secs.unwrap_or(ACTION_TIMEOUT_SECS)))
+                    process::Spec::from_argv(&argv, self.layout().root(), Duration::from_secs(timeout_secs.unwrap_or(ACTION_TIMEOUT_SECS)))
                 }) {
                     Err(e) => Err(Failure { message: format!("{e}. Nothing was run."), nothing_sent: true }),
                     Ok(mut spec) => {
@@ -943,9 +949,9 @@ pub const SEARCHED_AUTO: &str = "Waiting for you: its policy is auto, but it nam
 /// Whether delivering `d` would give the run the action's `find` tools to
 /// pick the message itself: an agent action with such tools, and a draft
 /// that names neither a message or thread nor the people it goes to.
-fn searches_for_message(reg: &hangar_core::Registry, d: &Draft) -> bool {
+fn searches_for_message(reg: &crate::engine::CurrentPolicy, d: &Draft) -> bool {
     let names = d.delivery.as_ref().is_some_and(|x| x.pinned() || !x.to.is_empty());
-    !names && matches!(reg.actions.get(&d.action).map(|a| &a.kind), Some(ActionKind::Agent { find, .. }) if !find.is_empty())
+    !names && matches!(reg.action(&d.action).map(|a| &a.kind), Some(ActionKind::Agent { find, .. }) if !find.is_empty())
 }
 
 /// Whether an undo window's timer claimed its draft. A store error is logged

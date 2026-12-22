@@ -88,7 +88,7 @@ pub mod workspace;
 mod quiet_tests;
 
 pub use context::RunContext;
-pub use engine::{Engine, EngineBuilder, Live, LiveFeed, LiveWork, OwnerFiles, Scope};
+pub use engine::{Engine, EngineBuilder, Live, LiveFeed, LiveWork, OwnerFiles, OwnerPolicy, Scope};
 pub use error::EngineError;
 
 pub type Result<T> = std::result::Result<T, EngineError>;

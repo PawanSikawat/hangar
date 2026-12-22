@@ -54,7 +54,7 @@ use hangar_core::model::{Run, RunKind};
 use hangar_core::registry::Registry;
 use hangar_core::spec::automation::ExecutorSpec;
 
-use crate::engine::{Currency, Inner, LiveWork, OwnerFiles};
+use crate::engine::{Currency, Inner, LiveWork, OwnerFiles, OwnerPolicy};
 use crate::runner::run_with;
 
 /// The engine as a run's code sees it (#64): everything the engine owns, and no live registry.
@@ -83,19 +83,28 @@ pub struct RunContext {
     owner_files: OwnerFiles,
     /// The one door to follow-up work on the live engine (see [`LiveWork`]).
     live_work: LiveWork,
+    /// The owner's current permissions (see [`OwnerPolicy`]).
+    owner_policy: OwnerPolicy,
     /// `None` when the automation is not in the snapshot (deleted while the run waited).
     resolved: Option<Resolved>,
 }
 
 impl RunContext {
-    pub(crate) fn new(reg: Arc<Registry>, run: &Run, current: Currency, owner_files: OwnerFiles, live_work: LiveWork) -> Self {
+    pub(crate) fn new(
+        reg: Arc<Registry>,
+        run: &Run,
+        current: Currency,
+        owner_files: OwnerFiles,
+        live_work: LiveWork,
+        owner_policy: OwnerPolicy,
+    ) -> Self {
         let resolved = reg.resolve(&run.automation_id).map(|r| {
             let declared = reg.settings.complete(&r.executor);
             let exec = reg.settings.complete(&run_with(&r.executor, run.agent, run.model.clone()));
             let overridden = exec.agent() != declared.agent() || exec.model() != declared.model();
             Resolved { exec, overridden }
         });
-        Self { run_id: run.id.clone(), kind: run.kind, reg, current, owner_files, live_work, resolved }
+        Self { run_id: run.id.clone(), kind: run.kind, reg, current, owner_files, live_work, owner_policy, resolved }
     }
 
     /// The run this is for.
@@ -149,5 +158,9 @@ impl crate::Scope for RunContext {
 
     fn live_work(&self, _: &Arc<Inner>) -> LiveWork {
         self.live_work.clone()
+    }
+
+    fn owner_policy(&self) -> OwnerPolicy {
+        self.owner_policy.clone()
     }
 }

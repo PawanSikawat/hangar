@@ -96,8 +96,8 @@ pub const HELD_OUTCOME: &str = "Held for you: its policy is auto, but this autom
 /// Addresses an `auto` agent draft goes to that its action does not name:
 /// neither the contract's `to` nor the action's `instructions`. Nobody saw
 /// where an auto draft goes, so only the owner's own words count.
-pub(crate) fn unexpected_recipients(reg: &hangar_core::Registry, d: &Draft) -> Vec<String> {
-    let Some(action) = reg.actions.get(&d.action) else { return vec![] };
+pub(crate) fn unexpected_recipients(reg: &crate::engine::CurrentPolicy, d: &Draft) -> Vec<String> {
+    let Some(action) = reg.action(&d.action) else { return vec![] };
     let ActionKind::Agent { instructions, .. } = &action.kind else { return vec![] };
     let contract_to: &[String] = action.contract.as_ref().map_or(&[], |c| &c.to);
     let named = hangar_core::names::addresses_in(instructions);
@@ -135,8 +135,8 @@ pub(crate) fn goes_to_drafted_target(a: &hangar_core::spec::action::ActionSpec) 
 /// steer a comment or post to another issue or channel; one that stays inside
 /// what started the run does not trip. A run with no event (a manual run: the
 /// owner chose its inputs) has nothing to compare with.
-pub(crate) fn unexpected_target(reg: &hangar_core::Registry, run: &Run, d: &Draft) -> Option<String> {
-    let action = reg.actions.get(&d.action)?;
+pub(crate) fn unexpected_target(reg: &crate::engine::CurrentPolicy, run: &Run, d: &Draft) -> Option<String> {
+    let action = reg.action(&d.action)?;
     let target = d.target.as_deref()?.trim();
     if target.is_empty() || !goes_to_drafted_target(action) {
         return None;
@@ -704,6 +704,7 @@ mod tests {
         .expect("connectors");
         let reg = hangar_core::Registry::load(t.path());
         assert!(reg.problems.is_empty(), "{:?}", reg.problems);
+        let reg = crate::engine::CurrentPolicy::of(reg);
         let draft = |action: &str, target: &str, to: &[&str]| Draft {
             id: "d".into(),
             run_id: "r".into(),
@@ -809,6 +810,7 @@ mod target_tests {
         .expect("actions");
         let reg = hangar_core::Registry::load(t.path());
         assert!(reg.problems.is_empty(), "{:?}", reg.problems);
+        let reg = crate::engine::CurrentPolicy::of(reg);
         let event = json!({ "url": "https://github.com/a/b/issues/7", "number": 7, "labels": ["bug"] });
         let started = run(Some(event), json!(null));
         let other = "https://github.com/other/repo/issues/1";

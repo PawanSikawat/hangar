@@ -459,16 +459,11 @@ impl Engine {
         self.inner.active.lock().map(|a| a.contains_key(run_id)).unwrap_or(false)
     }
 
-    /// Run a queued run, from its own scope (#64): everything from here on reads the registry the
-    /// run was given, never the live one.
+    /// Run a queued run. It waits (the verification hold, a slot) on the live engine, holding no snapshot;
+    /// only once it has its slot and is Running is its scope made (below), and from then on everything it
+    /// executes from is that scope's snapshot.
     async fn execute(&self, run_id: &str, cancel: CancellationToken, retry_of: Option<String>) {
         let Ok(waiting) = self.inner.store.get_run(run_id).await else { return };
-        self.scope_of(&waiting).execute_run(waiting, cancel, retry_of).await;
-    }
-}
-
-impl RunEngine {
-    async fn execute_run(&self, waiting: Run, cancel: CancellationToken, retry_of: Option<String>) {
         let run_id = waiting.id.clone();
         let run_id = run_id.as_str();
         // A tool whose version has not passed Verify safety yet is being checked by Hangar (#42):
@@ -480,10 +475,10 @@ impl RunEngine {
                 let mut run = waiting;
                 run.status = RunStatus::Cancelled;
                 run.error = Some("Cancelled before it started.".into());
-                return self.finish(run, None).await;
+                return self.scope_of(&run).finish(run, None).await;
             }
             crate::autoverify::Held::Blocked { why, row } => {
-                return self.block_unverified(waiting, why, row).await;
+                return self.scope_of(&waiting).block_unverified(waiting, why, row).await;
             }
         }
         let slots = std::sync::Arc::clone(&self.inner.slots);
@@ -494,7 +489,7 @@ impl RunEngine {
         // The slot it works in (`live/slot-<n>`), held until its folder has
         // left `live/`: a later run is denied every slot but its own.
         let Ok(mut run) = self.inner.store.get_run(run_id).await else { return };
-        let Some(permit) = permit else { return self.cancelled_before_start(run).await };
+        let Some(permit) = permit else { return self.scope_of(&run).cancelled_before_start(run).await };
         // Held across processes too (#40 Y4-F01): a foreground `hangar run` beside `serve` never
         // shares a slot, so every run is denied the other runs' folders. None free is a refusal.
         // Waiting for a slot another process still holds for a moment is cancelled like any wait.
@@ -502,11 +497,11 @@ impl RunEngine {
             t = crate::engine::RunSlot::take(permit, &self.inner.free_slots, &self.inner.layout) => Some(t),
             () = cancel.cancelled() => None,
         };
-        let Some(taken) = taken else { return self.cancelled_before_start(run).await };
+        let Some(taken) = taken else { return self.scope_of(&run).cancelled_before_start(run).await };
         // A cancel that arrived as the wait gave up is a cancel, not a refusal.
         let gave_up_cancelled = matches!(taken, Err(crate::engine::SlotError::Held)) && cancel.is_cancelled();
         if gave_up_cancelled {
-            return self.cancelled_before_start(run).await;
+            return self.scope_of(&run).cancelled_before_start(run).await;
         }
         let slot = match taken {
             Ok(slot) => slot,
@@ -515,11 +510,12 @@ impl RunEngine {
                     "All {} run slot(s) of this home are in use, some by another Hangar process on it (`hangar serve` or a foreground `hangar run`).",
                     self.inner.slot_count
                 );
-                return self.block_before_start(run, why, "Retry the run when another one has finished.", None).await;
+                return self.scope_of(&run).block_before_start(run, why, "Retry the run when another one has finished.", None).await;
             }
             Err(crate::engine::SlotError::Io(e)) => {
                 let why = format!("Hangar could not lock a run slot ({e}), so the run did not start.");
                 return self
+                    .scope_of(&run)
                     .block_before_start(
                         run,
                         why,
@@ -531,7 +527,7 @@ impl RunEngine {
         };
         // Queued before the disk filled (#19): it does not start now.
         if let Some(why) = self.disk_refusal().await {
-            return self.block_before_start(run, why, "Free disk space, then Retry the run.", Some(slot)).await;
+            return self.scope_of(&run).block_before_start(run, why, "Free disk space, then Retry the run.", Some(slot)).await;
         }
         run.status = RunStatus::Running;
         run.started_at = Some(Utc::now());
@@ -543,17 +539,27 @@ impl RunEngine {
                 "Hangar could not record that this run started ({e}), so it did not run. If the disk is full, free some space, then Retry."
             ));
             if !run.is_eval() {
-                self.attach_failure_item(&run, run.error.as_deref().unwrap_or_default()).await;
+                self.scope_of(&run).attach_failure_item(&run, run.error.as_deref().unwrap_or_default()).await;
                 self.alert(
                     Alert::new(AlertKind::RunFailed, Rules::normal()).of(&run.automation_id).at(format!("runs/{}", run.id)),
                     &format!("Failed: {}", run.title),
                     run.error.as_deref().unwrap_or(""),
                 );
             }
-            return self.finish(run, Some(slot)).await;
+            return self.scope_of(&run).finish(run, Some(slot)).await;
         }
         self.audit("hangar", "run.started", format!("run:{run_id}"), json!({})).await;
 
+        // The run's scope is made here and nowhere earlier (#64): after the verification hold and the slot, with
+        // the run Running, so what it executes from is what the owner's definitions say at the moment it starts,
+        // not at the moment it was queued. A grant revoked, or an automation edited, while it waited applies.
+        self.scope_of(&run).execute_started(run, cancel, retry_of, slot).await;
+    }
+}
+
+impl RunEngine {
+    /// A run that has its slot and is Running, executing from this scope's snapshot (see `execute`).
+    async fn execute_started(&self, mut run: Run, cancel: CancellationToken, retry_of: Option<String>, slot: crate::engine::RunSlot) {
         let run_reg = self.registry();
         let report = self.automation_health_in(&run_reg, &run.automation_id).await;
         let declared = run_reg.automations.get(&run.automation_id).map(|a| run_reg.executor_of(&a.spec));
@@ -1144,8 +1150,11 @@ impl RunEngine {
             unsaved.push(format!("{n_items} action item{} ({e})", if n_items == 1 { "" } else { "s" }));
         }
 
-        let reg = self.registry();
-        let permissions = reg.automations.get(&run.automation_id).map(|a| a.spec.permissions.clone()).unwrap_or_default();
+        // What may leave is classified from the owner's definitions as they are now, not from the snapshot the
+        // run executed from (#64): an action switched to approve or never, a tightened contract or a removed
+        // action while the run went on holds this run's drafts too.
+        let reg = self.policy_now();
+        let permissions = reg.permissions_of(&run.automation_id);
         let mut classified: Vec<(Draft, Policy, Vec<String>, bool)> = Vec::new();
         // Undo windows of earned autopilots (#44), by draft id.
         let mut windows: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
@@ -1154,7 +1163,7 @@ impl RunEngine {
             over.push(format!("it proposed {proposed_drafts} drafts; only the first {} were kept", hangar_core::model::MAX_DRAFTS_PER_RUN));
         }
         for p in result.drafts.into_iter().take(hangar_core::model::MAX_DRAFTS_PER_RUN) {
-            let known = reg.actions.contains_key(&p.action);
+            let known = reg.has_action(&p.action);
             let policy = if known { permissions.policy_for(&p.action) } else { Policy::Never };
             let mut d = Draft {
                 id: new_id(),
@@ -1179,7 +1188,7 @@ impl RunEngine {
             // Where an agent action's message goes: named by the run, checked
             // by Hangar before it can be sent (`resolve.rs`).
             let mut refusal: Option<String> = None;
-            let find = match reg.actions.get(&p.action).map(|a| &a.kind) {
+            let find = match reg.action(&p.action).map(|a| &a.kind) {
                 Some(hangar_core::spec::action::ActionKind::Agent { find, .. }) => Some(!find.is_empty()),
                 _ => None,
             };
@@ -1303,9 +1312,9 @@ impl RunEngine {
             } else if auto && shadow {
                 d.shadow = true;
             }
-            if let Err(e) = self.inner.store.save_draft_for(d.clone(), reg.actions.get(&d.action).map(|a| a.fingerprint())).await {
+            if let Err(e) = self.inner.store.save_draft_for(d.clone(), reg.action(&d.action).map(|a| a.fingerprint())).await {
                 tracing::warn!("could not save a draft: {e}");
-                let name = if reg.actions.contains_key(&d.action) { format!("`{}`", d.action) } else { "an unknown action".into() };
+                let name = if reg.has_action(&d.action) { format!("`{}`", d.action) } else { "an unknown action".into() };
                 unsaved.push(format!("a draft for {name} ({e})"));
                 continue;
             }
@@ -1324,10 +1333,8 @@ impl RunEngine {
                 go
             };
             // An outbox that can only draft sends nothing, so it has no window.
-            let draft_only = matches!(
-                reg.actions.get(&d.action).map(|a| &a.kind),
-                Some(hangar_core::spec::action::ActionKind::Agent { send: None, .. })
-            );
+            let draft_only =
+                matches!(reg.action(&d.action).map(|a| &a.kind), Some(hangar_core::spec::action::ActionKind::Agent { send: None, .. }));
             let window = windows.get(&d.id).copied().filter(|_| go && !draft_only);
             let next = if window.is_some() { DraftStatus::Sending } else { DraftStatus::Approved };
             let approved =

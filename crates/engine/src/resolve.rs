@@ -154,10 +154,10 @@ impl<S: crate::Scope> Engine<S> {
             t.unchecked = Some(why);
             Checked::Unchecked(t)
         };
-        let reg = self.registry();
-        let Some(action) = reg.actions.get(&d.action) else { return unchecked(t, "its action is no longer in actions.yaml".into()) };
+        let reg = self.policy_now();
+        let Some(action) = reg.action(&d.action) else { return unchecked(t, "its action is no longer in actions.yaml".into()) };
         let ActionKind::Agent { connector, verify, .. } = &action.kind else { return Checked::Fine(t) };
-        let via = reg.connectors.get(connector).map_or(connector.as_str(), |c| c.name.as_str()).to_string();
+        let via = reg.connector(connector).map_or(connector.as_str(), |c| c.name.as_str()).to_string();
         let contract_to = action.contract.as_ref().map(|c| c.to.clone()).unwrap_or_default();
         let Some(verify) = verify.clone() else {
             return unchecked(t, "the action has no `verify` tool to read a message by its id".into());
@@ -184,12 +184,12 @@ impl<S: crate::Scope> Engine<S> {
             grants: self.confined(grants),
             schema: json!({ "type": "object", "required": ["summary"], "additionalProperties": false, "properties": { "summary": { "type": "string" } } }),
             timeout: Duration::from_secs(120),
-            spec: reg.settings.complete(&ExecutorSpec::Claude {
+            spec: self.registry().settings.complete(&ExecutorSpec::Claude {
                 model: Some("haiku".into()),
                 effort: Some("low".into()),
                 max_budget_usd: Some(0.2),
             }),
-            binary: reg.settings.binary(Agent::Claude),
+            binary: self.registry().settings.binary(Agent::Claude),
             env: Default::default(),
             no_tools: false,
             approver: None,

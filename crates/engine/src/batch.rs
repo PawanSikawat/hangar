@@ -103,10 +103,10 @@ impl<S: crate::Scope> Engine<S> {
     /// Why `d` must stay alone, or `None` when it may be in a batch. The one
     /// function behind both the Inbox's groups and the batch route; anything it
     /// cannot read counts against the draft.
-    pub(crate) async fn batch_alone(&self, reg: &hangar_core::Registry, d: &Draft, known: &Known) -> Option<Alone> {
-        let action = reg.actions.get(&d.action);
+    pub(crate) async fn batch_alone(&self, reg: &crate::engine::CurrentPolicy, d: &Draft, known: &Known) -> Option<Alone> {
+        let action = reg.action(&d.action);
         let connector = action.and_then(|a| match &a.kind {
-            ActionKind::Agent { connector, .. } => reg.connectors.get(connector),
+            ActionKind::Agent { connector, .. } => reg.connector(connector),
             _ => None,
         });
         let run = self.inner.store.get_run(&d.run_id).await.ok();
@@ -147,7 +147,7 @@ impl<S: crate::Scope> Engine<S> {
     /// automation and action that may all be decided together, at least
     /// [`MIN_GROUP`] of them. Computed on every call; nothing is stored.
     pub async fn draft_groups(&self) -> Result<Vec<Group>> {
-        let reg = self.registry();
+        let reg = self.policy_now();
         let pending = self
             .inner
             .store
@@ -189,7 +189,7 @@ impl Engine {
         if let Some(dup) = shown.iter().find(|s| !seen.insert(s.id.as_str())) {
             return Err(EngineError::Invalid(format!("draft {} is named twice", dup.id)));
         }
-        let reg = self.registry();
+        let reg = self.policy_now();
         let known = self.known_recipients().await?;
         let mut out = BatchResult::default();
         // Read every draft first: all must be one automation's one action, and what is read now is

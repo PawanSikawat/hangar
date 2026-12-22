@@ -391,8 +391,8 @@ impl<S: crate::Scope> Engine<S> {
             return Err(Failure::nothing_sent(format!("Claude Code delivers this action and is not ready: {}", b.detail)));
         }
         let executor = self.inner.executors.get("claude").ok_or_else(|| Failure::nothing_sent("no Claude Code executor".into()))?;
-        let reg = self.registry();
-        let connector = reg.connectors.get(a.connector).map_or(a.connector, |c| c.name.as_str()).to_string();
+        let reg = self.policy_now();
+        let connector = reg.connector(a.connector).map_or(a.connector, |c| c.name.as_str()).to_string();
         // One folder per attempt: a retry after Back to Inbox must not count
         // the earlier attempt's call as a second one.
         let dir = self.layout().root().join("state/deliveries").join(&d.id).join(hangar_core::model::new_id());
@@ -414,8 +414,7 @@ impl<S: crate::Scope> Engine<S> {
         let html = a.html.map(|field| crate::approver::HtmlBody { field: field.to_string(), value: crate::approver::render_html(&d.body) });
         // Addresses the person saw, narrowed to the action's contract.
         let seen = format!("{}\n{}", d.target.as_deref().unwrap_or_default(), a.instructions);
-        let contract_to: Vec<String> =
-            reg.actions.get(&d.action).and_then(|x| x.contract.as_ref()).map(|c| c.to.clone()).unwrap_or_default();
+        let contract_to: Vec<String> = reg.action(&d.action).and_then(|x| x.contract.as_ref()).map(|c| c.to.clone()).unwrap_or_default();
         let recipients: Vec<String> = hangar_core::names::addresses_in(&seen)
             .into_iter()
             .filter(|r| contract_to.is_empty() || contract_to.iter().any(|p| hangar_core::names::address_matches(r, p)))
@@ -485,8 +484,8 @@ impl<S: crate::Scope> Engine<S> {
             schema: json!({ "type": "object", "required": ["delivered", "reference", "error"], "additionalProperties": false,
                 "properties": { "delivered": { "type": "boolean" }, "reference": { "type": "string" }, "error": { "type": "string" } } }),
             timeout: Duration::from_secs(300),
-            spec: reg.settings.complete(&ExecutorSpec::Claude { model: Some("haiku".into()), effort: Some("low".into()), max_budget_usd: Some(0.5) }),
-            binary: reg.settings.binary(Agent::Claude),
+            spec: self.registry().settings.complete(&ExecutorSpec::Claude { model: Some("haiku".into()), effort: Some("low".into()), max_budget_usd: Some(0.5) }),
+            binary: self.registry().settings.binary(Agent::Claude),
             env: Default::default(),
             no_tools: false,
             approver: Some(crate::executor::Approver { program, expect, log: approvals.clone() }),

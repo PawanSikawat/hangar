@@ -889,7 +889,7 @@ impl<S: crate::Scope> Engine<S> {
     /// Shadow mode: how far an automation is (confirmed runs, of how many),
     /// when it has `shadow:`.
     pub async fn shadow_progress(&self, automation_id: &str) -> Option<(usize, usize)> {
-        let n = self.registry().automations.get(automation_id)?.spec.shadow? as usize;
+        let n = self.policy_now().automation_spec(automation_id)?.shadow? as usize;
         let done = self.inner.store.shadow_confirmed(automation_id).await.unwrap_or(0);
         Some((done.min(n), n))
     }
