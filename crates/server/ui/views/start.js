@@ -7,7 +7,6 @@ import { html, v, head, card, btn, pill, check, alert, code, lnk, steps, ring, c
 import { layout, load, toast } from "../page.js";
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
-import { record } from "../friction.js";
 import { navigate } from "../router.js";
 
 const TONE = { ready: "ok", unchecked: "ok", blocked: "bad", skipped: "bad", signed_out: "warn", missing: "" };
@@ -25,7 +24,7 @@ function toolRow(t, proposed) {
     missing: "not installed",
   }[t.state] || t.reason || t.state;
   const right = t.id === proposed ? pill(t.default ? "stays the default" : "will be the default", "ok")
-    : t.state === "blocked" || t.state === "skipped" ? pill("passed over", "bad")
+    : t.t.state === "blocked" ? pill("passed over", "bad")
     : t.state === "signed_out" ? pill("not signed in", "warn") : "";
   return found(TONE[t.state] ?? "", t.name, why, right, t.id !== proposed);
 }
@@ -48,9 +47,9 @@ function startersCard(list) {
   });
 }
 
-function findBody(d, skipped) {
+function findBody(d) {
   const tool = d.tools.find((t) => t.id === d.proposed);
-  const lost = skipped.map((k) => alert(`${d.tools.find((t) => t.id === k.tool)?.name || k.tool} was passed over.`, html`${k.reason}. Nothing was written and nothing was tried. Fix it on the ${lnk("AI tools", "#/agents")} page, or use the next tool found.`, "bad"));
+  const lost = d.tools.filter((t) => t.earlier).map((t) => alert(`${t.name} was passed over.`, html`${t.earlier}. Nothing was written and nothing was tried. Fix it on the ${lnk("AI tools", "#/agents")} page, or use the next tool found.`, "bad"));
   if (!tool) {
     return html`${lost}${alert("No AI tool is signed in on this machine.", "Hangar can try itself without one, offline, on a demo home.", "warn")}
       ${foundCard(d)}
@@ -110,7 +109,7 @@ export async function renderStart(host) {
     const cur = ORDER[sv.step] ?? 0;
     const bar = steps([["Find", cur > 0 ? "done" : "cur", 1], ["Check", cur > 1 ? "done" : cur === 1 ? "cur" : "", 2], ["Try", cur > 2 ? "done" : cur === 2 ? "cur" : "", 3], ["Switch on", cur === 3 ? "cur" : "", 4]]);
     const resume = sv.interrupted ? alert(`Setup stopped at ${sv.step === "write" ? "writing the starters" : sv.step}.`, "Hangar restarted before it finished. Pick up from there.", "warn", btn("Continue", { kind: "primary", cls: "sm", icon: "play", data: { resume: 1 } })) : "";
-    const body = active ? progressBody(sv) : findBody(det, sv.skipped);
+    const body = active ? progressBody(sv) : findBody(det);
     detail.innerHTML = v(html`<div class="setup">${head("Set up Hangar", ["about two minutes", "nothing is switched on or sent"], LEDE)}${bar}${resume}${body}</div>`);
     wire();
   };
@@ -142,8 +141,8 @@ export async function renderStart(host) {
   return {
     teardown() {
       stop();
-      // Left without confirming anything: where setup was abandoned (ids only).
-      if (!confirmed && !dismissed && last && last.state === "new") record("setup.abandoned", { element: "find" });
+      // Left before confirming: the server records where, once per attempt (ids only).
+      if (!confirmed && !dismissed && last && !last.running && last.state !== "done") post("/setup/abandon").catch(() => {});
     },
   };
 }

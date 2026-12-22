@@ -174,6 +174,10 @@ async fn setup_is_found_confirmed_followed_and_switched_on_over_http() {
     let (status, left) = api.send("POST", "/api/setup/dismiss", None).await;
     assert_eq!((status, left["state"].clone()), (StatusCode::OK, json!("dismissed")));
 
+    // Leaving the page afterwards records nothing more: the attempt is over.
+    let (status, again) = api.send("POST", "/api/setup/abandon", None).await;
+    assert_eq!((status, again["state"].clone()), (StatusCode::OK, json!("dismissed")));
+
     // Every setup call needs the session and the guard header like any other.
     let anon =
         Request::builder().method("POST").uri("/api/setup/detect").header("host", "127.0.0.1:7878").body(Body::empty()).expect("request");

@@ -45,6 +45,11 @@ pub async fn dismiss(State(e): State<Engine>) -> ApiResult<SetupView> {
     Ok(Json(e.setup_dismiss().await?))
 }
 
+/// The page was left before setup was confirmed: recorded once per attempt.
+pub async fn abandon(State(e): State<Engine>) -> Json<SetupView> {
+    Json(e.setup_abandon().await)
+}
+
 /// Switch a starter of this setup on.
 pub async fn switch_on(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Value> {
     e.setup_switch_on(&id).await?;

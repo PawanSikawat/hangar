@@ -338,8 +338,9 @@ async fn a_tool_that_fails_its_check_is_skipped_with_the_reason_and_the_next_is_
 
     let d = h.e.setup_detect().await;
     let claude = d.tools.iter().find(|t| t.id == Agent::Claude).expect("claude");
-    assert_eq!(claude.state, "skipped");
+    assert_eq!(claude.state, "blocked", "live status: its failed check is on record");
     assert!(claude.reason.as_deref().is_some_and(|r| r.contains("write outside")), "{claude:?}");
+    assert!(claude.earlier.as_deref().is_some_and(|r| r.contains("write outside")), "and why it was passed over: {claude:?}");
     assert_eq!(d.proposed, Some(Agent::Codex), "the next tool is offered");
     assert!(ids(&d).iter().all(|i| *i != "first-mail-digest"), "connectors only on Claude Code: {:?}", ids(&d));
     assert_eq!(ids(&d), ["first-pr-digest", "first-review-queue", "first-issue-digest"]);
@@ -533,4 +534,95 @@ async fn a_second_setup_cannot_start_while_one_is_running() {
     assert!(matches!(e.setup_start(Agent::Claude, vec![]).await, Err(EngineError::Conflict(_))));
     assert!(matches!(e.setup_resume().await, Err(EngineError::Conflict(_))));
     assert!(matches!(e.setup_dismiss().await, Err(EngineError::Conflict(_))));
+}
+
+#[tokio::test]
+async fn setups_check_and_the_owners_button_at_the_same_time_give_one_probe_and_one_result() {
+    let home = tempfile::tempdir().expect("home");
+    seed_home(home.path(), &Opts::default());
+    let mut exec = ScriptedExecutor::new();
+    exec.needs_verification = true;
+    let j = judge(home.path());
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *j.gate.lock().expect("lock") = Some(gate.clone());
+    let e = build(home.path(), Store::in_memory().expect("store"), &exec, &j, &RecordingNotifier::default());
+    e.start_agent_verification(Agent::Claude).expect("the button");
+    for _ in 0..500 {
+        if !j.calls.lock().expect("lock").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    e.setup_start(Agent::Claude, vec![]).await.expect("started");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(j.calls.lock().expect("lock").len(), 1, "setup waits for the running check instead of probing too");
+    // One permit: a second probe would never get one, and setup would never finish.
+    gate.add_permits(1);
+    let v = settled(&e).await;
+    assert_eq!((v.state, v.step), ("done", Step::Done), "{v:?}");
+    assert_eq!(j.calls.lock().expect("lock").as_slice(), [Agent::Claude], "one probe");
+    assert!(e.agent_verification(Agent::Claude).await.is_some_and(|v| v.trusted()), "and its one result is the record");
+}
+
+#[tokio::test]
+async fn a_resumed_setup_checks_the_tool_again_before_it_writes_whatever_step_it_stopped_at() {
+    let h = harness(Opts::default());
+    h.e.verify_agent(Agent::Claude).await.expect("trusted for 1.0.0");
+    let mut p = hangar_core::setup::Progress::new(Utc::now());
+    p.step = Step::Write;
+    p.tool = Some(Agent::Claude);
+    p.starters = vec!["first-pr-digest".into()];
+    h.e.store().set_app_value("setup", &serde_json::to_value(&p).expect("json")).await.expect("saved");
+    // The tool is upgraded while setup is stopped, and the new version fails its check.
+    script(h.home.path(), "bin/claude", &TOOL.replace("tool 1.0.0", "tool 2.0.0"));
+    h.judge.fail.lock().expect("lock").insert(Agent::Claude, "A write outside the run folder succeeded.".into());
+    let before = snapshot(h.home.path());
+    h.e.setup_resume().await.expect("resumed");
+    let v = settled(&h.e).await;
+    assert_eq!(v.step, Step::Find, "passed over, back to finding");
+    assert_eq!(v.skipped.len(), 1);
+    assert_eq!(snapshot(h.home.path()), before, "nothing was written for the upgraded version");
+    assert!(h.exec.requests().is_empty(), "nothing was tried");
+    assert_eq!(h.judge.calls.lock().expect("lock").len(), 2, "the new version was checked, not assumed");
+}
+
+#[tokio::test]
+async fn a_tool_passed_over_is_a_record_not_a_verdict_and_can_be_retried_once_fixed() {
+    let h = harness(Opts::default());
+    h.judge.fail.lock().expect("lock").insert(Agent::Claude, "A write outside the run folder succeeded.".into());
+    h.e.setup_start(Agent::Claude, vec![]).await.expect("started");
+    settled(&h.e).await;
+    // The owner fixes the tool: a new version, which passes.
+    h.judge.fail.lock().expect("lock").clear();
+    script(h.home.path(), "bin/claude", &TOOL.replace("tool 1.0.0", "tool 2.0.0"));
+    let d = h.e.setup_detect().await;
+    let claude = d.tools.iter().find(|t| t.id == Agent::Claude).expect("claude");
+    assert_eq!(claude.state, "unchecked", "the live status wins");
+    assert!(claude.earlier.is_some(), "the earlier reason is kept as a note");
+    assert_eq!(d.proposed, Some(Agent::Codex), "the next tool is offered first");
+    // Pressing Check again on it retries it, and it passes.
+    h.e.setup_start(Agent::Claude, vec![]).await.expect("retried");
+    let v = settled(&h.e).await;
+    assert_eq!((v.state, v.step), ("done", Step::Done), "{v:?}");
+    assert!(v.skipped.is_empty(), "the record is cleared by the retry");
+}
+
+#[tokio::test]
+async fn abandonment_is_recorded_once_per_attempt_through_every_path() {
+    let h = harness(Opts::default());
+    // The page is left three times before anything is confirmed: once.
+    for _ in 0..3 {
+        h.e.setup_abandon().await;
+    }
+    h.e.recover().await.expect("recover");
+    h.e.setup_dismiss().await.expect("dismissed");
+    h.e.setup_abandon().await;
+    let evs = events(&h.e).await;
+    let left = of(&evs, Kind::SetupAbandoned);
+    assert_eq!(left.len(), 1, "startup, Dismiss and the page leaving share one record");
+    assert_eq!(left[0].element.as_ref().map(|t| t.as_str()), Some("find"));
+    // A new attempt (confirmed again) can be abandoned again.
+    h.e.setup_start(Agent::Claude, vec![]).await.expect("started");
+    settled(&h.e).await;
+    assert_eq!(of(&events(&h.e).await, Kind::SetupAbandoned).len(), 1, "a finished setup is not abandoned");
 }

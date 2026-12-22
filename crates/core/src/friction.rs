@@ -144,7 +144,6 @@ impl Kind {
                 | Kind::DecisionPage
                 | Kind::NewOpened
                 | Kind::NewAbandoned
-                | Kind::SetupAbandoned
                 | Kind::FixOpened
                 | Kind::FixCancelled
                 | Kind::QuestionResolved
@@ -1396,7 +1395,7 @@ mod tests {
         assert_eq!(t.n, 3);
         assert_eq!(t.parts, [("check".to_string(), 2), ("other".to_string(), 1)]);
         assert!(!Kind::SetupStep.from_page() && !Kind::SetupFirstGoodTry.from_page(), "only Hangar records these");
-        assert!(Kind::SetupAbandoned.from_page(), "the page says it left before confirming anything");
+        assert!(!Kind::SetupAbandoned.from_page(), "the page asks the server, which records it once per attempt");
     }
 
     #[test]

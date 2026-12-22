@@ -102,6 +102,9 @@ pub struct TrialView {
     /// Why it failed, was empty, or did not run. The draft can still be saved paused.
     pub why: Option<String>,
     pub cost_usd: Option<f64>,
+    /// Not tried because another try held the gate (#47 waits and tries again; it is not a result).
+    #[serde(default)]
+    pub busy: bool,
 }
 
 impl TrialView {
@@ -300,7 +303,7 @@ impl Engine {
     /// the drop guard and the purge.
     pub(crate) async fn shadow_trial_of(&self, def: ShadowDef) -> TrialView {
         let Ok(gate) = Arc::clone(&self.inner.trial_gate).try_lock_owned() else {
-            return TrialView::not_run(def.busy);
+            return TrialView { busy: true, ..TrialView::not_run(def.busy) };
         };
         let stop = CancellationToken::new();
         let owned_by_request = stop.clone().drop_guard();
@@ -390,6 +393,7 @@ impl Engine {
             empty,
             why,
             cost_usd: run.cost_usd,
+            busy: false,
         }
     }
 

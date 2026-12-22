@@ -54,10 +54,13 @@ pub struct SetupMem {
 pub struct ToolFinding {
     pub id: Agent,
     pub name: &'static str,
-    /// `ready` (checked), `unchecked` (found and signed in; its check runs when setup is confirmed),
-    /// `blocked` (its check failed), `skipped` (passed over in this setup), `signed_out` or `missing`.
+    /// What the tool is now, read live: `ready` (checked), `unchecked` (found and signed in; its check
+    /// runs when setup is confirmed), `blocked` (its check failed), `signed_out` or `missing`.
     pub state: &'static str,
     pub reason: Option<String>,
+    /// Why setup passed it over earlier, if it did. A record, not a verdict: the live `state` decides, so
+    /// a tool the owner fixed is usable again, and pressing Check again retries it.
+    pub earlier: Option<String>,
     pub version: Option<String>,
     pub default: bool,
 }
@@ -132,27 +135,36 @@ fn shorten(s: &str) -> String {
 }
 
 fn finding(s: &AgentStatus, skipped: &[Skipped]) -> ToolFinding {
-    let (state, reason) = match skipped.iter().find(|k| k.tool == s.id) {
-        Some(k) => ("skipped", Some(k.reason.clone())),
-        None => match s.status {
-            "ready" => ("ready", None),
-            "unverified" => ("unchecked", None),
-            "blocked" => ("blocked", s.problem.clone()),
-            "signed_out" => ("signed_out", s.problem.clone()),
-            _ => ("missing", s.problem.clone()),
-        },
+    let (state, reason) = match s.status {
+        "ready" => ("ready", None),
+        "unverified" => ("unchecked", None),
+        "blocked" => ("blocked", s.problem.clone()),
+        "signed_out" => ("signed_out", s.problem.clone()),
+        _ => ("missing", s.problem.clone()),
     };
-    ToolFinding { id: s.id, name: s.name, state, reason, version: s.info.version.clone(), default: s.default }
+    let earlier = skipped.iter().find(|k| k.tool == s.id).map(|k| k.reason.clone());
+    ToolFinding { id: s.id, name: s.name, state, reason, earlier, version: s.info.version.clone(), default: s.default }
 }
 
-/// A tool setup may use: found, signed in, and not failed or passed over.
+/// A tool setup may use: found, signed in, and not failed its check.
 fn usable(t: &ToolFinding) -> bool {
     matches!(t.state, "ready" | "unchecked")
 }
 
-/// The order tools are offered in: checked ones first, then the default, then Claude Code, Codex, Antigravity.
+/// The order tools are offered in: usable ones first, those passed over earlier after the others (so the
+/// next tool is offered, and the earlier one can still be retried), checked ones first, then the default,
+/// then Claude Code, Codex, Antigravity.
 fn offer_order(tools: &mut [ToolFinding]) {
-    tools.sort_by_key(|t| (!usable(t), t.state != "ready", !t.default, Agent::ALL.iter().position(|a| *a == t.id)));
+    tools.sort_by_key(|t| (!usable(t), t.earlier.is_some(), t.state != "ready", !t.default, Agent::ALL.iter().position(|a| *a == t.id)));
+}
+
+/// How long a try waits for another to end, and how often it looks again.
+fn busy_wait() -> Duration {
+    if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(10 * 60) }
+}
+
+fn busy_poll() -> Duration {
+    if cfg!(test) { Duration::from_millis(40) } else { Duration::from_secs(1) }
 }
 
 /// Releases `running` when setup's task ends, however it ends.
@@ -375,22 +387,41 @@ impl Engine {
             return Err(EngineError::Conflict("setup is running: wait for it to finish".into()));
         }
         let mut p = self.setup_progress().await.unwrap_or_else(|| Progress::new(Utc::now()));
-        if p.step != Step::Done && !p.dismissed {
-            self.friction_step_of(Kind::SetupAbandoned, None, Some(p.step.as_str()));
-        }
+        self.setup_tell_abandoned(&mut p);
         p.dismissed = true;
-        p.told_abandoned = true;
         self.setup_save(&p).await;
         Ok(self.setup_view().await)
+    }
+
+    /// The one place abandonment is recorded: at most once per setup attempt (until the owner confirms
+    /// again), whichever path says so: the startup note, Dismiss, or the page being left. A finished
+    /// setup is never abandoned.
+    fn setup_tell_abandoned(&self, p: &mut Progress) -> bool {
+        if p.told_abandoned || p.step == Step::Done {
+            return false;
+        }
+        self.friction_step_of(Kind::SetupAbandoned, None, Some(p.step.as_str()));
+        p.told_abandoned = true;
+        true
+    }
+
+    /// The page was left before setup was confirmed or finished. Recorded once per attempt: a home with
+    /// no setup yet gets a progress record at `find`, so the next visits do not record it again.
+    pub async fn setup_abandon(&self) -> SetupView {
+        if !self.inner.setup.lock().is_ok_and(|m| m.running) {
+            let mut p = self.setup_progress().await.unwrap_or_else(|| Progress::new(Utc::now()));
+            if !p.dismissed && self.setup_tell_abandoned(&mut p) {
+                self.setup_save(&p).await;
+            }
+        }
+        self.setup_view().await
     }
 
     /// At startup: a setup that was left unfinished is told to the friction log, once, at the step where
     /// it stopped.
     pub(crate) async fn setup_note_abandoned(&self) {
         let Some(mut p) = self.setup_progress().await else { return };
-        if p.open() && !p.told_abandoned {
-            self.friction_step_of(Kind::SetupAbandoned, None, Some(p.step.as_str()));
-            p.told_abandoned = true;
+        if p.open() && self.setup_tell_abandoned(&mut p) {
             self.setup_save(&p).await;
         }
     }
@@ -426,6 +457,7 @@ impl Engine {
         if let Some(bad) = starters.iter().find(|s| !offers.iter().any(|o| o.id == s.as_str())) {
             return Err(EngineError::Invalid(format!("`{bad}` is not offered for {}", t.name)));
         }
+        p.skipped.retain(|k| k.tool != tool);
         p.tool = Some(tool);
         p.starters = starters;
         p.tried.clear();
@@ -465,10 +497,12 @@ impl Engine {
         let Some(tool) = p.tool else { return };
         if p.step <= Step::Check {
             self.setup_step(&mut p, Step::Check).await;
-            if let Err(why) = self.setup_trust(tool).await {
-                self.setup_skip(&mut p, tool, &why).await;
-                return;
-            }
+        }
+        // On every drive, whatever step it resumes at: the tool may have been upgraded since it passed
+        // (a resumed setup must not write or try on a version that has not).
+        if let Err(why) = self.setup_trust(tool).await {
+            self.setup_skip(&mut p, tool, &why).await;
+            return;
         }
         if p.step <= Step::Write {
             self.setup_step(&mut p, Step::Write).await;
@@ -478,11 +512,21 @@ impl Engine {
             }
         }
         self.setup_step(&mut p, Step::Try).await;
+        let mut left_busy = false;
         for id in p.starters.clone() {
             if p.tried.get(&id).is_some_and(|t| t.good) {
                 continue;
             }
             let (tried, view) = self.setup_try(&id).await;
+            if view.busy {
+                // Another try held the gate for the whole wait: not a result. It stays untried, so a
+                // resume tries it again, and setup does not reach Done.
+                left_busy = true;
+                if let Ok(mut m) = self.inner.setup.lock() {
+                    m.notes.insert(id.clone(), "another try was still running: press Continue to try it again".into());
+                }
+                continue;
+            }
             if tried.good {
                 self.setup_first_good_try(&p).await;
             }
@@ -491,6 +535,10 @@ impl Engine {
             }
             p.tried.insert(id, tried);
             self.setup_save(&p).await;
+        }
+        if left_busy {
+            self.setup_save(&p).await;
+            return;
         }
         p.finished_at = Some(Utc::now());
         self.setup_step(&mut p, Step::Done).await;
@@ -571,7 +619,15 @@ impl Engine {
     /// Try one written starter in shadow (#48's mechanism). **No try runs on an untrusted tool**: the tool
     /// that would run it must pass `agent_ready` before any run exists.
     async fn setup_try(&self, id: &str) -> (Tried, TrialView) {
-        let view = self.setup_try_view(id).await;
+        // One try at a time: while another holds the gate this one waits (bounded), it is not "not tried".
+        let deadline = std::time::Instant::now() + busy_wait();
+        let view = loop {
+            let v = self.setup_try_view(id).await;
+            if !v.busy || std::time::Instant::now() >= deadline {
+                break v;
+            }
+            tokio::time::sleep(busy_poll()).await;
+        };
         let good = view.ran && view.status == Some(RunStatus::Succeeded) && !view.empty && !view.injection;
         (Tried { ran: view.ran, good, drafts: view.drafts.len() }, view)
     }
@@ -730,10 +786,95 @@ mod tests {
 
     #[test]
     fn tools_are_offered_checked_first_then_the_default() {
-        let t = |id, state, default| ToolFinding { id, name: "x", state, reason: None, version: None, default };
+        let t = |id, state, default| ToolFinding { id, name: "x", state, reason: None, earlier: None, version: None, default };
         let mut tools = vec![t(Agent::Claude, "blocked", true), t(Agent::Codex, "unchecked", false), t(Agent::Antigravity, "ready", false)];
         offer_order(&mut tools);
         assert_eq!(tools.iter().map(|t| t.id).collect::<Vec<_>>(), [Agent::Antigravity, Agent::Codex, Agent::Claude]);
         assert_eq!(shorten(&"x".repeat(1000)).len(), MAX_REASON);
+    }
+
+    #[test]
+    fn a_tool_passed_over_earlier_is_offered_after_the_others_but_stays_usable() {
+        let t = |id, state, default, earlier: Option<&str>| ToolFinding {
+            id,
+            name: "x",
+            state,
+            reason: None,
+            earlier: earlier.map(String::from),
+            version: None,
+            default,
+        };
+        let mut tools =
+            vec![t(Agent::Claude, "unchecked", true, Some("its check could not run")), t(Agent::Codex, "unchecked", false, None)];
+        offer_order(&mut tools);
+        assert_eq!(tools[0].id, Agent::Codex, "the next tool first");
+        assert!(usable(&tools[1]), "the one passed over can still be retried");
+    }
+
+    fn saved_progress(step: Step) -> Progress {
+        let mut p = Progress::new(Utc::now());
+        p.step = step;
+        p.tool = Some(Agent::Claude);
+        p.starters = vec!["first-pr-digest".into()];
+        p
+    }
+
+    #[tokio::test]
+    async fn a_try_waits_for_another_that_holds_the_gate_and_then_runs() {
+        let (_home, e, exec) = home_with_a_written_starter(true).await;
+        exec.push_json(serde_json::json!({ "summary": "Looked.", "drafts": [{ "action": "note-to-self", "body": "A note." }] }));
+        let gate = e.inner.trial_gate.clone().lock_owned().await;
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            drop(gate);
+        });
+        let (tried, view) = e.setup_try("first-pr-digest").await;
+        release.await.expect("released");
+        assert!(!view.busy && view.ran && tried.good, "waited, then tried: {view:?}");
+    }
+
+    #[tokio::test]
+    async fn a_try_that_never_gets_the_gate_is_not_a_result_and_setup_does_not_finish() {
+        let (_home, e, exec) = home_with_a_written_starter(true).await;
+        let gate = e.inner.trial_gate.clone().lock_owned().await;
+        let running = e.setup_claim().expect("claimed");
+        e.setup_drive(saved_progress(Step::Try), running).await;
+        let p = e.setup_progress().await.expect("saved");
+        assert_eq!(p.step, Step::Try, "not Done");
+        assert!(p.tried.is_empty() && p.finished_at.is_none(), "nothing recorded as tried");
+        let v = e.setup_view().await;
+        assert!(v.interrupted && v.starters[0].note.as_deref().is_some_and(|n| n.contains("press Continue")), "{v:?}");
+        assert!(exec.requests().is_empty());
+        // Once the gate is free, Continue tries it.
+        drop(gate);
+        exec.push_json(serde_json::json!({ "summary": "Looked.", "drafts": [{ "action": "note-to-self", "body": "A note." }] }));
+        e.setup_resume().await.expect("resumed");
+        for _ in 0..500 {
+            if !e.setup_view().await.running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let v = e.setup_view().await;
+        assert_eq!((v.state, v.step), ("done", Step::Done), "{v:?}");
+        assert!(v.starters[0].tried.as_ref().is_some_and(|t| t.good));
+    }
+
+    #[tokio::test]
+    async fn abandonment_is_told_once_per_attempt_whatever_path_says_so() {
+        let (_home, e, _exec) = home_with_a_written_starter(true).await;
+        e.setup_abandon().await;
+        e.setup_abandon().await;
+        let mut p = e.setup_progress().await.expect("a record at find");
+        assert!(p.told_abandoned && p.step == Step::Find && !p.dismissed);
+        e.setup_note_abandoned().await;
+        e.setup_dismiss().await.expect("dismissed");
+        e.setup_abandon().await;
+        e.friction_flush().await;
+        let evs = e.inner.store.friction_since(Utc::now() - chrono::Duration::days(1)).await.expect("log");
+        assert_eq!(evs.iter().filter(|x| x.kind == Kind::SetupAbandoned).count(), 1, "once, through every path");
+        // A finished setup is never abandoned.
+        p = saved_progress(Step::Done);
+        assert!(!e.setup_tell_abandoned(&mut p));
     }
 }

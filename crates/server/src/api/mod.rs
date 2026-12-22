@@ -50,6 +50,7 @@ pub fn routes() -> Router<Engine> {
         .route("/setup/start", post(setup::start))
         .route("/setup/resume", post(setup::resume))
         .route("/setup/dismiss", post(setup::dismiss))
+        .route("/setup/abandon", post(setup::abandon))
         .route("/setup/starters/{id}/on", post(setup::switch_on))
         // automations
         .route("/agents", get(agents::list))
