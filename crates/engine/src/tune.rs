@@ -18,7 +18,7 @@
 //! cases (`hangar_core::tune::judge_too_early`). Nothing an event, a run or an
 //! outsider writes is evidence.
 
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 
@@ -378,7 +378,7 @@ impl Engine {
         .await;
         self.friction_suggestion(hangar_core::friction::Kind::SuggestionOffered, &s.facet);
         self.alert(
-            Alert::new(AlertKind::Learning).of(automation_id).at(format!("inbox/{}", s.id)),
+            Alert::new(AlertKind::Learning, Rules::learning_suggestion(&s.id)).of(automation_id).at(format!("inbox/{}", s.id)),
             &format!("Run {} less often?", a.spec.name),
             &format!(
                 "Its last {} scheduled runs, on {} days, found nothing. Hangar suggests {} instead of {}.",
@@ -512,7 +512,7 @@ impl Engine {
         .await;
         self.friction_suggestion(hangar_core::friction::Kind::SuggestionOffered, &s.facet);
         self.alert(
-            Alert::new(AlertKind::Learning).of(automation_id).at(format!("inbox/{}", s.id)),
+            Alert::new(AlertKind::Learning, Rules::learning_suggestion(&s.id)).of(automation_id).at(format!("inbox/{}", s.id)),
             &format!("Remind later about {} cases?", a.spec.name),
             &format!("You said its reminder came too early on {} cases. Hangar suggests after {to} days instead of {from}.", cases.len()),
         );

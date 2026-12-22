@@ -6,7 +6,7 @@
 //! routing follow-ups is in [`crate::triggers`]; this module owns the rest.
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::enums::{CaseCloser, CaseStatus, ItemStatus, Owner, Priority, TriageState};
 use hangar_core::model::{ActionItem, Case, CaseClosed, Triage, new_id};
 use hangar_core::spec::automation::LifecycleSpec;
@@ -322,7 +322,7 @@ impl Engine {
             if self.inner.store.save_items(vec![item.clone()]).await.is_ok() {
                 made += 1;
                 self.alert(
-                    Alert::new(AlertKind::Deadline).at("items").due_in((deadline.at - now).num_minutes()),
+                    Alert::new(AlertKind::Deadline, Rules::deadline(deadline.at)).at("items"),
                     &format!("{DEADLINE_PREFIX} in {left}: {what}"),
                     &format!("{title}: {}", open.join("; ")),
                 );

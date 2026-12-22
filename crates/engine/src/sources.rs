@@ -4,7 +4,7 @@
 //! A shorter blip is only shown on the automation's page.
 
 use chrono::Utc;
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::enums::{ItemStatus, Owner, Priority};
 use hangar_core::model::{ActionItem, Triage, new_id};
 use hangar_store::ItemFilter;
@@ -66,7 +66,7 @@ impl Engine {
         }
         self.audit("hangar", "trigger.failing", format!("automation:{id}"), json!({ "since": since })).await;
         self.alert(
-            Alert::new(AlertKind::Source).of(id).at(format!("automations/{id}")),
+            Alert::new(AlertKind::Source, Rules::normal()).of(id).at(format!("automations/{id}")),
             &format!("{ITEM}{name}"),
             &format!("No events since {}. Its last attempt: {said}", since.format("%H:%M UTC")),
         );

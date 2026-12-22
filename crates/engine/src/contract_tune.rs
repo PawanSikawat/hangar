@@ -9,7 +9,7 @@
 //! changes one key inside the action's `contract:` in `actions.yaml`, as raw
 //! text, so `{{profile.*}}` references stay as written.
 
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{Duration, Utc};
@@ -327,7 +327,7 @@ impl Engine {
                 _ => format!("it would have refused {} drafts you refused", c.caught.len()),
             };
             self.alert(
-                Alert::new(AlertKind::Learning).at(format!("inbox/{}", s.id)),
+                Alert::new(AlertKind::Learning, Rules::learning_suggestion(&s.id)).at(format!("inbox/{}", s.id)),
                 &format!("Tighten {name}?"),
                 &format!("{}: {why}.", c.words),
             );

@@ -361,8 +361,8 @@ impl Engine {
                 core::Settings::default()
             }
         };
-        let urgency = core::urgency(&a);
         let now = Utc::now();
+        let urgency = core::urgency(&a, now);
         let shown = !settings.macos_muted.contains(&a.kind);
         let mac_route = self.route_for(urgency, &settings.macos_when, &settings.macos_quiet, now);
         // A daily Mac (#31) shows a non-critical alert in its summary instead; quiet hours and low
@@ -389,7 +389,7 @@ impl Engine {
             // A row the owner snoozed is left alone, but a critical alert about it still goes unless
             // they said otherwise: snoozing changes what the list shows and what is routine, never
             // what is urgent.
-            let silenced = e.alert_silenced(&a, urgency).await;
+            let silenced = e.alert_silenced(&a).await;
             if silenced {
                 tracing::debug!("an alert about a snoozed row was recorded and not sent");
             } else if defer {
@@ -417,6 +417,7 @@ impl Engine {
                 link: a.link.clone(),
                 text: core::outward(&a, &e.alert_base()),
                 sent_to: to,
+                rules: a.rules.clone(),
             };
             let id = row.id.clone();
             if mac {
@@ -510,7 +511,7 @@ impl Engine {
             let _gate = self.inner.alert_gate.lock().await;
             let since = Utc::now() - chrono::Duration::hours(1);
             let used = store.capped_since(channel, a.kind, since).await.unwrap_or(0);
-            if core::urgency(a) != core::Urgency::Critical && used >= core::PER_KIND_HOUR {
+            if core::urgency(a, Utc::now()) != core::Urgency::Critical && used >= core::PER_KIND_HOUR {
                 d.state = "suppressed".into();
                 let _ = store.add_delivery(d).await;
                 return;
@@ -652,7 +653,8 @@ impl Engine {
             if st.retry.is_some_and(|r| r > now_utc) {
                 continue;
             }
-            // Nothing is sent inside the channel's quiet hours; it all waits, in the database.
+            self.promote_critical(ch, c, now_utc).await;
+            // Nothing else is sent inside the channel's quiet hours; it all waits, in the database.
             if crate::quiet::quiet_end(&c.quiet, now_utc).is_some() {
                 continue;
             }
@@ -680,7 +682,7 @@ impl Engine {
             for r in &rows {
                 let row = store.get_alert(&r.alert_id).await.ok().flatten();
                 if let Some(row) = &row
-                    && !self.alert_still_applies(row).await
+                    && !self.held_applies(row).await
                 {
                     continue;
                 }
@@ -761,50 +763,61 @@ impl Engine {
         sent
     }
 
-    /// Whether a held alert is still worth saying when it is released (#50). Decided in this one place, by an
-    /// exhaustive `match` on the kind (no catch-all arm, so a new kind forces a decision here): only a kind
-    /// that announces a waiting item may be dropped, and only when that item is no longer waiting.
-    /// - `Approval`: its draft is no longer pending, or is snoozed.
-    /// - `Learning`: its suggestion or proposal is no longer pending (or the suggestion is snoozed).
-    ///
-    /// Every other kind always applies. A delivery that failed, a hold, a disk, a budget are things that
-    /// happened: they are never dropped because something changed since. And any read that fails means
-    /// "applies": for an alert, failing toward saying it is the safe direction.
-    pub(crate) async fn alert_still_applies(&self, row: &AlertRow) -> bool {
+    /// The alert a stored row was: its kind, its subject and the rules it declared.
+    fn alert_of(row: &AlertRow) -> Alert {
+        Alert {
+            kind: row.kind,
+            automation: row.automation.clone(),
+            link: row.link.clone(),
+            count: None,
+            usd: None,
+            rules: row.rules.clone(),
+        }
+    }
+
+    /// Whether a held alert has stopped mattering, by the `lapses` rule it declared when it was raised. Release
+    /// only reads this; it does not know what any kind of alert is about. A read that fails means it still matters.
+    pub(crate) async fn lapsed(&self, rules: &core::Rules) -> bool {
         let store = &self.inner.store;
-        let item = row.link.as_deref().and_then(|l| l.strip_prefix("inbox/"));
-        match row.kind {
-            AlertKind::Approval => match item {
-                Some(id) => match store.get_draft(id).await {
-                    Ok(d) => d.status == hangar_core::enums::DraftStatus::Pending && !self.is_snoozed("draft", id).await,
-                    Err(_) => true,
-                },
-                None => true,
-            },
-            AlertKind::Learning => match item {
-                Some(id) => {
-                    if let Ok(s) = store.get_suggestion(id).await {
-                        s.status == hangar_core::tune::SuggestionStatus::Pending && !self.is_snoozed("suggestion", id).await
-                    } else if let Ok(p) = store.get_proposal(id).await {
-                        p.status == hangar_core::analyse::ProposalStatus::Pending
-                    } else {
-                        true
-                    }
-                }
-                None => true,
-            },
-            AlertKind::RunFailed
-            | AlertKind::RunBlocked
-            | AlertKind::Held
-            | AlertKind::Budget
-            | AlertKind::Disk
-            | AlertKind::Source
-            | AlertKind::Delivery
-            | AlertKind::Deadline
-            | AlertKind::Limits
-            | AlertKind::Evals
-            | AlertKind::Knowledge
-            | AlertKind::System => true,
+        match &rules.lapses {
+            core::Lapse::Never => false,
+            core::Lapse::DraftLeavesPending(id) => {
+                store.get_draft(id).await.is_ok_and(|d| d.status != hangar_core::enums::DraftStatus::Pending)
+            }
+            core::Lapse::SuggestionDecided(id) => {
+                store.get_suggestion(id).await.is_ok_and(|s| s.status != hangar_core::tune::SuggestionStatus::Pending)
+            }
+            core::Lapse::ProposalDecided(id) => store.get_proposal(id).await.is_ok_and(|p| {
+                !matches!(p.status, hangar_core::analyse::ProposalStatus::Pending | hangar_core::analyse::ProposalStatus::Snoozed)
+            }),
+        }
+    }
+
+    /// Whether a held alert is still to be said when it is released (#50): it has not lapsed, and a snooze of its item
+    /// does not hold it back. Both are read from what the alert declared.
+    pub(crate) async fn held_applies(&self, row: &AlertRow) -> bool {
+        !self.lapsed(&row.rules).await && !self.alert_silenced(&Self::alert_of(row)).await
+    }
+
+    /// An alert that became critical while it was held goes out as critical (#50): its urgency rule is read now, and
+    /// when it says critical and the route for this target is "now" (quiet hours let critical through), it is sent at
+    /// once, on its own, and its held record is settled. Run before the quiet-hours check, so it also breaks through
+    /// hours that have not ended.
+    async fn promote_critical(&self, ch: ChannelKind, c: &Channel, now: chrono::DateTime<Utc>) {
+        let store = &self.inner.store;
+        for (delivery, alert_id) in store.held_alerts(ch).await.unwrap_or_default() {
+            let Some(row) = store.get_alert(&alert_id).await.ok().flatten() else { continue };
+            let alert = Self::alert_of(&row);
+            if core::urgency(&alert, now) != core::Urgency::Critical
+                || self.route_for(core::Urgency::Critical, &c.when, &c.quiet, now) != core::Route::Now
+                || !self.held_applies(&row).await
+            {
+                continue;
+            }
+            // The send is recorded (pending) before it is made, then the held record is settled: a stop between the
+            // two sends it a second time, never not at all.
+            self.deliver_new(&alert_id, &alert, ch, &c.secret).await;
+            let _ = store.update_delivery(&delivery, "promoted", 0, 0, None).await;
         }
     }
 
@@ -815,12 +828,32 @@ impl Engine {
         self.offer_remote(draft, channel, at).await.unwrap_or(false)
     }
 
+    /// This Mac's side of [`Self::promote_critical`]: a held alert whose urgency rule now says critical is shown at once,
+    /// on its own, unless this Mac's quiet hours opted out of critical alerts.
+    async fn promote_mac_critical(&self, settings: &core::Settings, now: chrono::DateTime<Utc>) {
+        let store = &self.inner.store;
+        if self.route_for(core::Urgency::Critical, &settings.macos_when, &settings.macos_quiet, now) != core::Route::Now {
+            return;
+        }
+        for tag in ["macos (summary)", "macos (low)", "macos (quiet)"] {
+            for row in store.mac_held_tag(tag).await.unwrap_or_default() {
+                if core::urgency(&Self::alert_of(&row), now) != core::Urgency::Critical || !self.held_applies(&row).await {
+                    continue;
+                }
+                // Shown first, released after: a stop between shows it again, never loses it.
+                self.inner.notifier.notify(row.kind.label(), &row.text);
+                let _ = store.mac_release(vec![row.id.clone()], Utc::now()).await;
+            }
+        }
+    }
+
     /// The alerts held for this Mac that are due now, by id: its summary's (#31), the digest's low ones and what
     /// its quiet hours held, each checked against what is true now.
     async fn read_mac_held(&self, settings: &core::Settings, now: chrono::DateTime<chrono::Local>) -> MacHeld {
         let store = &self.inner.store;
         let now_utc = now.with_timezone(&Utc);
         let mut mac = MacHeld::default();
+        self.promote_mac_critical(settings, now_utc).await;
         if crate::quiet::quiet_end(&settings.macos_quiet, now_utc).is_some() {
             return mac;
         }
@@ -840,7 +873,7 @@ impl Engine {
                 continue;
             }
             for row in store.mac_held_tag(tag).await.unwrap_or_default() {
-                let (read, applies) = (row.id.clone(), self.alert_still_applies(&row).await);
+                let (read, applies) = (row.id.clone(), self.held_applies(&row).await);
                 let bucket = match into {
                     0 => &mut mac.summary,
                     1 => &mut mac.low,
@@ -964,7 +997,7 @@ impl Engine {
                 let _ = self.inner.store.update_delivery(&d.id, "dropped", d.attempts, d.code, None).await;
                 continue;
             };
-            let a = Alert { kind: row.kind, automation: row.automation, link: row.link, count: None, usd: None, minutes_left: None };
+            let a = Alert { kind: row.kind, automation: row.automation, link: row.link, count: None, usd: None, rules: row.rules };
             let secret = ch.secret.clone();
             self.attempt(Delivery { attempts: 0, ..d }, &a, &secret, 0).await;
             n += 1;

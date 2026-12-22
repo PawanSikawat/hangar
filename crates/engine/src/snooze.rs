@@ -16,7 +16,7 @@
 use std::collections::HashSet;
 
 use chrono::{DateTime, Datelike as _, Duration, Local, TimeZone, Utc};
-use hangar_core::alerts::{Alert, Kind as AlertKind, Urgency};
+use hangar_core::alerts::{Alert, Urgency};
 use hangar_core::enums::DraftStatus;
 use hangar_core::friction::Kind as FrictionKind;
 use hangar_core::needs::Need;
@@ -304,7 +304,12 @@ impl Engine {
         let store = &self.inner.store;
         let needs = self.needs_all().await;
         let mut rows = self.snoozed_with(Some(&needs)).await;
-        rows.extend(store.ended_snoozes(now).await.unwrap_or_default());
+        // The ones that ended are listed with their note only while they were hiding what is still waiting.
+        for r in store.ended_snoozes(now).await.unwrap_or_default() {
+            if self.snooze_valid(&r, &needs).await {
+                rows.push(r);
+            }
+        }
         let mut out = Vec::new();
         for r in rows {
             let id = r.key.split_once(':').map(|(_, i)| i.to_string()).unwrap_or_default();
@@ -337,14 +342,26 @@ impl Engine {
         out
     }
 
-    /// Note the snoozes that ended, once each: the row is back in its list (it was never taken out of
-    /// the data, only left out of the list while `until` was ahead), the page is told, and the friction
-    /// log counts it (counts and ids, never text). Returns how many.
+    /// Note the snoozes that ended, once each: the row is back in its list (it was never taken out of the data, only left
+    /// out of the list while `until` was ahead), the page is told, and the friction log counts it (counts and ids, never
+    /// text). Only a snooze that was actually hiding its item when it ended is "back": one whose need had meanwhile
+    /// escalated or begun a new episode (a different cause), or whose item was decided, was not hiding anything, and is
+    /// removed quietly. Returns how many came back.
     pub async fn return_snoozes(&self, now: DateTime<Utc>) -> usize {
         let store = &self.inner.store;
+        let ended: Vec<SnoozeRow> =
+            store.ended_snoozes(now).await.unwrap_or_default().into_iter().filter(|s| s.returned_at.is_none()).collect();
+        if ended.is_empty() {
+            return 0;
+        }
+        let needs = if ended.iter().any(|s| s.kind == "need") { self.needs_all().await } else { Vec::new() };
         let mut n = 0;
-        for s in store.ended_snoozes(now).await.unwrap_or_default() {
-            if s.returned_at.is_none() && store.mark_snooze_returned(&s.key, now).await.unwrap_or(false) {
+        for s in ended {
+            if !self.snooze_valid(&s, &needs).await {
+                let _ = store.clear_snooze(&s.key).await;
+                continue;
+            }
+            if store.mark_snooze_returned(&s.key, now).await.unwrap_or(false) {
                 n += 1;
                 self.friction(FrictionKind::SnoozeReturned, |e| {
                     e.element = crate::friction::tag(&s.kind);
@@ -362,40 +379,21 @@ impl Engine {
         self.inner.snoozing.store(any, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Whether an alert about a snoozed row is left unsent: the row is snoozed, and the alert is not
-    /// critical or the owner said to silence critical ones too. Critical alerts are never silenced
-    /// by default: a snooze is about what the list shows, not about what is urgent.
-    pub(crate) async fn alert_silenced(&self, a: &Alert, urgency: Urgency) -> bool {
+    /// Whether an alert about a snoozed item is held back, by what the alert declared (`Rules::about`,
+    /// `snooze_may_silence`): the item it is about is snoozed (and, for a hold, on the same cause), and either the alert
+    /// is not critical and may be held back, or it is critical and the owner's snooze said to silence those too.
+    /// A critical alert is never held back by default: a snooze is about what the list shows, not about what is urgent.
+    pub(crate) async fn alert_silenced(&self, a: &Alert) -> bool {
         if !self.inner.snoozing.load(std::sync::atomic::Ordering::SeqCst) {
             return false;
         }
-        // The items an alert is about, and for a hold the cause it is about (its run): a snooze set on an earlier
-        // hold never covers a new one.
-        let mut keys: Vec<(String, Option<String>)> = Vec::new();
-        if let Some(id) = a.link.as_deref().and_then(|l| l.strip_prefix("inbox/")) {
-            keys.push((key("draft", id), None));
-            keys.push((key("suggestion", id), None));
-        }
-        match (a.kind, a.automation.as_deref()) {
-            (AlertKind::Held, Some(auto)) => {
-                keys.push((
-                    key("need", &format!("held:{auto}")),
-                    a.link.as_deref().and_then(|l| l.strip_prefix("runs/")).map(str::to_string),
-                ));
-            }
-            (AlertKind::Disk, _) => keys.push((key("need", "disk"), None)),
-            _ => {}
-        }
+        let Some(about) = &a.rules.about else { return false };
         let running = self.snoozed_with(None).await;
-        for (k, cause) in keys {
-            if let Some(s) = running.iter().find(|s| s.key == k) {
-                if cause.as_ref().is_some_and(|c| !s.cause.starts_with(&format!("{c}|"))) {
-                    continue;
-                }
-                return urgency != Urgency::Critical || s.silence_critical;
-            }
+        let Some(s) = running.iter().find(|s| s.key == about.key) else { return false };
+        if about.cause.as_ref().is_some_and(|c| !s.cause.starts_with(&format!("{c}|"))) {
+            return false;
         }
-        false
+        if hangar_core::alerts::urgency(a, Utc::now()) == Urgency::Critical { s.silence_critical } else { a.rules.snooze_may_silence }
     }
 }
 

@@ -554,6 +554,9 @@ const MIGRATIONS: &[&str] = &[
         returned_at      TEXT
     );
     ALTER TABLE alert_deliveries ADD COLUMN held_as TEXT;
+    -- What an alert declared about itself when it was raised: its urgency rule, when it lapses, whether a snooze
+    -- may hold it back (JSON). Older alerts have none, and are read as always delivered.
+    ALTER TABLE alerts ADD COLUMN rules TEXT;
     UPDATE alert_deliveries SET held_as = 'digest' WHERE state IN ('digest', 'digesting');
     "#,
     // 39: what a snooze was set on, and which alerts held for this Mac were shown (#50 review). A snooze

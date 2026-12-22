@@ -114,6 +114,26 @@ impl Store {
         .await
     }
 
+    /// The registry was (re)loaded, and that load is the authority on which definitions exist: the episodes under
+    /// `prefix` whose key is not in `keep` (and does not start with `except`) are over, and so are their snoozes.
+    /// Synchronous, because the load is: the episode ends at the moment the load is written, not after it.
+    pub fn end_episodes_outside(&self, prefix: &str, keep: &[String], except: &str) -> Result<usize> {
+        let conn = self.conn.lock().map_err(|_| crate::StoreError::Task("connection lock poisoned".into()))?;
+        let mut q = conn.prepare("SELECT key FROM episodes WHERE key LIKE ?1")?;
+        let like = format!("{prefix}%");
+        let gone: Vec<String> = q
+            .query_map(params![like], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|k| !keep.contains(k) && (except.is_empty() || !k.starts_with(except)))
+            .collect();
+        for k in &gone {
+            conn.execute("DELETE FROM episodes WHERE key = ?1", params![k])?;
+            conn.execute("DELETE FROM snoozes WHERE key = ?1", params![format!("need:{k}")])?;
+        }
+        Ok(gone.len())
+    }
+
     /// Note that an ended snooze was seen to have returned. Compare-and-set: true only for the
     /// caller that noted it, so a count is never taken twice. Old notes are dropped.
     pub async fn mark_snooze_returned(&self, key: &str, at: DateTime<Utc>) -> Result<bool> {
@@ -187,6 +207,23 @@ mod tests {
         assert!(s.active_snooze("need:disk", Utc::now()).await.expect("row").is_none(), "its snooze went with it");
         let t1 = Utc::now();
         assert_eq!(s.episode_since("disk", t1).await.expect("new"), t1, "the next one is a new one");
+    }
+
+    #[tokio::test]
+    async fn a_load_ends_the_episodes_of_what_is_no_longer_there() {
+        let s = Store::in_memory().expect("store");
+        let t = Utc::now();
+        for k in ["problem:a", "problem:b", "health:vote", "health:gone", "health:app", "health:unreadable-holds", "disk"] {
+            s.episode_since(k, t).await.expect("episode");
+        }
+        s.set_snooze(snooze("need:problem:a", Utc::now() + Duration::hours(1))).await.expect("snooze");
+        assert_eq!(s.end_episodes_outside("problem:", &["problem:b".to_string()], "").expect("problems"), 1);
+        let keep = ["health:app".to_string(), "health:vote".to_string()];
+        assert_eq!(s.end_episodes_outside("health:", &keep, "health:unreadable-").expect("health"), 1, "only the deleted automation's");
+        assert!(s.active_snooze("need:problem:a", Utc::now()).await.expect("row").is_none());
+        // What is left is still the same episode: reading it again does not start a new one.
+        assert_eq!(s.episode_since("problem:b", Utc::now()).await.expect("kept"), t);
+        assert_eq!(s.episode_since("disk", Utc::now()).await.expect("untouched"), t);
     }
 
     #[tokio::test]

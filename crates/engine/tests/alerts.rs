@@ -110,6 +110,8 @@ async fn a_failed_run_reaches_slack_in_hangars_own_words_and_the_mac_with_its_de
     }
     assert_eq!(rows[0].sent_to, ["slack"], "notifications are off in this home: not shown as sent to this Mac");
     assert!(!rows[0].text.contains("abc123"));
+    // A failed run declared itself normal and always delivered (#50).
+    assert_eq!(rows[0].rules, hangar_core::alerts::Rules::normal());
     let v = h.e.alerts_view().await;
     let slack = v.channels.iter().find(|c| c.channel == ChannelKind::Slack).expect("slack");
     assert_eq!((slack.configured, slack.masked.as_deref(), slack.status.last_code), (true, Some("hooks.slack.com/…/•••••"), Some(200)));
@@ -232,6 +234,7 @@ async fn alerts_a_stopped_hangar_left_waiting_are_sent_at_startup() {
         link: Some("health".into()),
         text: "Free disk space is low.".into(),
         sent_to: vec!["slack".into()],
+        rules: hangar_core::alerts::Rules::normal(),
     };
     h.e.store().save_alert(row).await.expect("alert");
     let d = |id: &str, ch: ChannelKind| hangar_store::Delivery {
@@ -267,6 +270,7 @@ async fn deliveries_wait_while_the_alert_settings_cannot_be_read() {
             link: None,
             text: "A run failed.".into(),
             sent_to: vec!["slack".into()],
+            rules: hangar_core::alerts::Rules::normal(),
         })
         .await
         .expect("alert");
@@ -401,6 +405,9 @@ async fn critical_kinds_are_never_held_back_and_a_revoked_webhook_is_not_retried
     until(|| !h.sender.requests().is_empty()).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(h.sender.requests().len(), 1, "sent past the cap, and a 404 is not retried");
+    // The hold declared what it is (#50): critical, about its own need and the run that tripped it.
+    let stored = h.e.store().list_alerts(Some(Kind::Held), None, 5).await.expect("alerts");
+    assert_eq!(stored[0].rules, hangar_core::alerts::Rules::critical().about_need("held:vote", Some(&r.id)));
 }
 
 #[tokio::test]

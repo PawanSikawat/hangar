@@ -7,7 +7,7 @@
 //! nothing is written to a disk that is nearly full. A run already going
 //! is #18's.
 
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -133,7 +133,7 @@ impl Engine {
         };
         checks.retain(|c| c.id != "disk");
         checks.insert(0, check.clone());
-        self.cache_health(&hangar_core::model::HealthReport::new("app", checks));
+        self.cache_health(&hangar_core::model::HealthReport::new("app", checks)).await;
         let level = check.status;
         let due = self.inner.disk_alarm.lock().map(|mut last| {
             let worse = |s: CheckStatus| matches!((s, level), (CheckStatus::Warn, CheckStatus::Fail));
@@ -158,7 +158,7 @@ impl Engine {
         }
         if due && self.inner.watch_disk {
             self.alert(
-                Alert::new(AlertKind::Disk).at("health"),
+                Alert::new(AlertKind::Disk, Rules::critical().about_need("disk", None)).at("health"),
                 "Disk space low",
                 &format!("{} on the disk that holds the Hangar home. Free some disk space.", check.detail),
             );

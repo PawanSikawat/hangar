@@ -7,7 +7,7 @@
 //! `automation.yaml`, Change / Keep as is / Undo); a program no run used is
 //! only noted. No model is involved, and it only ever lowers.
 
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use std::collections::BTreeMap;
 
 use chrono::{Duration, Local, Utc};
@@ -231,7 +231,7 @@ impl Engine {
             )
             .await;
             self.alert(
-                Alert::new(AlertKind::Learning).of(automation_id).at(format!("inbox/{}", s.id)),
+                Alert::new(AlertKind::Learning, Rules::learning_suggestion(&s.id)).of(automation_id).at(format!("inbox/{}", s.id)),
                 &format!("Lower {connector} for {automation_id}?"),
                 &format!("Its last {runs} runs on {days} days used {connector} at {to} at most. Hangar suggests {to} instead of {from}."),
             );
@@ -298,7 +298,7 @@ impl Engine {
             if refused > 0 && !told {
                 let c = connector_of(s).unwrap_or_default();
                 self.audit("hangar", "grant.needed", format!("suggestion:{}", s.id), json!({ "run": run.id, "connector": c })).await;
-                self.alert(Alert::new(AlertKind::Learning).of(&run.automation_id).at(format!("runs/{}", run.id)), 
+                self.alert(Alert::new(AlertKind::Learning, Rules::low()).of(&run.automation_id).at(format!("runs/{}", run.id)), 
                     &format!("{} was refused {c} at {}", run.automation_id, s.from),
                     &format!("A run tried a tool you took away when you lowered {c} to {}. Undo it from the automation's Learning card if it needs it.", s.to),
                 );

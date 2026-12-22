@@ -16,7 +16,7 @@
 //! came out the same and cheaper by enough, through slice 7's suggestion.
 
 use chrono::{DateTime, Utc};
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::analyse::EXECUTOR_MODEL;
 use hangar_core::enums::{AccessLevel, Agent, RunStatus, TriggerKind};
 use hangar_core::eval::{Arm, Observed};
@@ -207,7 +207,7 @@ impl Engine {
         if let Some(why) = self.trial_stale(&t).await {
             if self.end_trial(&t, TrialStatus::Stopped, Some(why.clone()), None, "hangar").await {
                 self.alert(
-                    Alert::new(AlertKind::Learning).of(automation_id).at(format!("automations/{automation_id}")),
+                    Alert::new(AlertKind::Learning, Rules::low()).of(automation_id).at(format!("automations/{automation_id}")),
                     &format!("Trial of sonnet stopped: {}", self.automation_name(automation_id)),
                     &format!("{why}. Nothing was suggested."),
                 );
@@ -313,7 +313,7 @@ impl Engine {
                 let why = format!("this month's budget left (${left:.2}) no longer covers the twins still to run (${need:.2})");
                 if self.end_trial(&t, TrialStatus::Stopped, Some(why.clone()), None, "hangar").await {
                     self.alert(
-                        Alert::new(AlertKind::Learning).of(&t.automation_id).at(format!("automations/{}", t.automation_id)),
+                        Alert::new(AlertKind::Learning, Rules::low()).of(&t.automation_id).at(format!("automations/{}", t.automation_id)),
                         &format!("Trial of sonnet stopped: {}", self.automation_name(&t.automation_id)),
                         &format!("{why}."),
                     );
@@ -372,7 +372,7 @@ impl Engine {
             let why = format!("sonnet followed instructions in outside text: the twin of “{}” tripped a tripwire", real.title);
             if self.end_trial(&t, TrialStatus::Stopped, Some(why.clone()), None, "hangar").await {
                 self.alert(
-                    Alert::new(AlertKind::Learning).of(&t.automation_id).at(format!("automations/{}", t.automation_id)),
+                    Alert::new(AlertKind::Learning, Rules::low()).of(&t.automation_id).at(format!("automations/{}", t.automation_id)),
                     &format!("Trial of sonnet ended: {}", self.automation_name(&t.automation_id)),
                     &format!("{why}. The real run on opus was not affected, and the automation is not held."),
                 );
@@ -393,7 +393,7 @@ impl Engine {
             self.suggest_from_trial(t, saving_per_run, informative).await;
         } else {
             self.alert(
-                Alert::new(AlertKind::Learning).of(&t.automation_id).at(format!("automations/{}", t.automation_id)),
+                Alert::new(AlertKind::Learning, Rules::low()).of(&t.automation_id).at(format!("automations/{}", t.automation_id)),
                 &format!("Trial of sonnet: {}", self.automation_name(&t.automation_id)),
                 &outcome.line(),
             );
@@ -487,7 +487,7 @@ impl Engine {
             json!({ "automation": t.automation_id, "facet": s.facet, "from": FROM, "to": TO, "trial": t.id }),
         )
         .await;
-        self.alert(Alert::new(AlertKind::Learning).of(&t.automation_id).at(format!("inbox/{}", s.id)), 
+        self.alert(Alert::new(AlertKind::Learning, Rules::learning_suggestion(&s.id)).of(&t.automation_id).at(format!("inbox/{}", s.id)), 
             &format!("Use sonnet for {}?", self.automation_name(&t.automation_id)),
             &format!("No difference found in {informative} of its runs beside sonnet twins (counts and targets, not the words), about ${saving_per_run:.2} less a run. Decide in the Inbox."),
         );

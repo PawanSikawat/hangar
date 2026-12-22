@@ -392,6 +392,7 @@ impl Engine {
         if let Ok(mut h) = self.inner.health.write() {
             h.clear();
         }
+        self.end_gone_episodes(&fresh);
         self.inner.bus.publish("registry", None);
         self.refresh_health_in_background();
         self.describe_in_background();
@@ -492,16 +493,54 @@ impl Engine {
         }
     }
 
+    /// A load is the authority on which definitions exist and which do not load (#50): the episodes of a problem that is
+    /// no longer there and of an automation that was deleted are over, and their snoozes with them. What a load says
+    /// nothing about (a check that has not run since the cache was emptied) is left alone.
+    fn end_gone_episodes(&self, reg: &Registry) {
+        let fix_keys: Vec<String> = reg.problems.iter().map(hangar_core::deffix::problem_key).collect();
+        let problems = hangar_core::needs::problem_keys(&fix_keys);
+        let mut healthy: Vec<String> = reg.automations.keys().map(|id| format!("health:{id}")).collect();
+        healthy.push("health:app".into());
+        let store = &self.inner.store;
+        let _ = store.end_episodes_outside("problem:", &problems, "");
+        let _ = store.end_episodes_outside("health:", &healthy, "health:unreadable-");
+    }
+
     /// The cached health report for a subject, if one was computed.
     pub fn cached_health(&self, subject: &str) -> Option<HealthReport> {
         self.inner.health.read().ok().and_then(|h| h.get(subject).cloned())
     }
 
-    pub(crate) fn cache_health(&self, report: &HealthReport) {
+    /// Write a health report into the cache. A report is the authority on whether a check fails, so it is also where an
+    /// episode of failing ends (#50): a report that passes ends the need's episode, and its snooze with it, at the moment
+    /// it is written (never at a read, which may not happen between a pass and the next failure).
+    pub(crate) async fn cache_health(&self, report: &HealthReport) {
         if let Ok(mut h) = self.inner.health.write() {
             h.insert(report.subject.clone(), report.clone());
         }
+        self.end_passed_episodes(report).await;
         self.inner.bus.publish("health", Some(&report.subject));
+    }
+
+    /// The episodes a fresh report says are over.
+    async fn end_passed_episodes(&self, report: &HealthReport) {
+        use hangar_core::enums::CheckStatus;
+        let store = &self.inner.store;
+        let fails = |keep: &dyn Fn(&hangar_core::model::CheckResult) -> bool| {
+            report.checks.iter().any(|c| c.status == CheckStatus::Fail && keep(c))
+        };
+        if report.subject == "app" {
+            if !fails(&|c| c.id != "disk") {
+                let _ = store.end_episode("health:app").await;
+            }
+            if report.checks.iter().any(|c| c.id == "disk" && c.status == CheckStatus::Pass) {
+                let _ = store.end_episode("disk").await;
+            }
+        } else if let Some(id) = report.subject.strip_prefix("automation:")
+            && !fails(&|c| c.category != "definition")
+        {
+            let _ = store.end_episode(&format!("health:{id}")).await;
+        }
     }
 
     /// Compute (and cache) one automation's health.
@@ -513,7 +552,7 @@ impl Engine {
     /// reports are cached.
     pub(crate) async fn automation_health_in(&self, reg: &Arc<Registry>, id: &str) -> HealthReport {
         let report = self.full_automation_health(reg, id).await;
-        self.cache_if_current(reg, &report);
+        self.cache_if_current(reg, &report).await;
         report
     }
 
@@ -532,9 +571,9 @@ impl Engine {
     /// Cache a report only while the definitions it was computed from are
     /// still the loaded ones: a check started before a reload must never
     /// overwrite what the reload's own checks found (#28).
-    fn cache_if_current(&self, reg: &Arc<Registry>, report: &HealthReport) {
+    async fn cache_if_current(&self, reg: &Arc<Registry>, report: &HealthReport) {
         if Arc::ptr_eq(reg, &self.registry()) {
-            self.cache_health(report);
+            self.cache_health(report).await;
         }
     }
 
@@ -577,7 +616,7 @@ impl Engine {
         let autos = futures::future::join_all(ids.iter().map(|id| self.full_automation_health(&reg, id))).await;
         reports.extend(autos);
         for r in &reports {
-            self.cache_if_current(&reg, r);
+            self.cache_if_current(&reg, r).await;
         }
         reports
     }

@@ -56,7 +56,12 @@ impl Engine {
              detail: String,
              href: String| Need { kind, key, critical, automation, subject, title, detail, href, since: None, question: None };
 
-        let held = or_unreadable(&mut out, "holds", self.store().held_automations().await);
+        let held_read = self.store().held_automations().await;
+        // A source read that works is the authority that it is readable: its "could not read" episode is over.
+        if held_read.is_ok() {
+            let _ = self.store().end_episode("health:unreadable-holds").await;
+        }
+        let held = or_unreadable(&mut out, "holds", held_read);
         for (id, run) in held.into_iter().filter(|(id, _)| reg.automations.contains_key(id)) {
             let signals = match self.store().get_run(&run).await {
                 Ok(r) => self.run_trip(&r).await.ok().flatten().map(|t| t.signals.len()),
@@ -107,8 +112,6 @@ impl Engine {
             let fails: Vec<&CheckResult> =
                 report.checks.iter().filter(|c| c.status == CheckStatus::Fail && c.category != "definition").collect();
             if fails.is_empty() {
-                // A report that passes is the evidence the episode is over (an absent report is not).
-                let _ = self.inner.store.end_episode(&format!("health:{id}")).await;
                 continue;
             }
             let with_remedy = fails.iter().filter(|c| c.remedy.is_some()).count();
@@ -134,17 +137,14 @@ impl Engine {
         out.extend(self.autopilot_notes().await);
 
         if let Some(app) = self.cached_health("app") {
-            let needs = app_needs(&app);
-            let disk_passes = app.checks.iter().any(|c| c.id == "disk" && c.status == CheckStatus::Pass);
-            for (key, over) in [("health:app", !needs.iter().any(|n| n.key == "health:app")), ("disk", disk_passes)] {
-                if over {
-                    let _ = self.inner.store.end_episode(key).await;
-                }
-            }
-            out.extend(needs);
+            out.extend(app_needs(&app));
         }
 
-        for (channel, st) in or_unreadable(&mut out, "alert channels", self.store().failing_channels().await) {
+        let channels_read = self.store().failing_channels().await;
+        if channels_read.is_ok() {
+            let _ = self.store().end_episode("health:unreadable-alert-channels").await;
+        }
+        for (channel, st) in or_unreadable(&mut out, "alert channels", channels_read) {
             let got = match st.last_code {
                 Some(code) if code > 0 => format!("HTTP {code}"),
                 _ => "no answer".into(),

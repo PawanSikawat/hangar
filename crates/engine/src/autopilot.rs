@@ -26,7 +26,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::analyse::SignalKind;
 use hangar_core::autopilot::{self as core, AutopilotSpec, Step};
 use hangar_core::contract::DraftText;
@@ -483,7 +483,7 @@ impl Engine {
         self.friction_suggestion(FrictionKind::SuggestionOffered, &facet);
         let name = self.registry().actions.get(action).map_or_else(|| action.to_string(), |a| a.name.clone());
         self.alert(
-            Alert::new(AlertKind::Learning).of(automation_id).at(format!("inbox/{}", s.id)),
+            Alert::new(AlertKind::Learning, Rules::learning_suggestion(&s.id)).of(automation_id).at(format!("inbox/{}", s.id)),
             &format!("Let {name} drafts from {} send on their own?", self.automation_name(automation_id)),
             &format!("You approved the last {} unchanged, over {} days.", offer.count, offer.days),
         );
@@ -854,7 +854,7 @@ impl Engine {
             e.action = hangar_core::friction::Tag::new(action).ok();
         });
         self.alert(
-            Alert::new(AlertKind::Learning).of(automation_id).at(format!("automations/{automation_id}")),
+            Alert::new(AlertKind::Learning, Rules::low()).of(automation_id).at(format!("automations/{automation_id}")),
             &format!("Autopilot switched back to approval: {action}"),
             &format!("{why}. {action} drafts from {} wait for you again.", self.automation_name(automation_id)),
         );
@@ -877,7 +877,7 @@ impl Engine {
         )
         .await;
         self.alert(
-            Alert::new(AlertKind::System).of(automation_id).at(format!("automations/{automation_id}")),
+            Alert::new(AlertKind::System, Rules::critical()).of(automation_id).at(format!("automations/{automation_id}")),
             "An autopilot could not be switched back",
             &format!("{why}. Nothing goes on its own meanwhile, but Hangar could not change {rel}: {error}. Set the action to `approve` there by hand."),
         );
@@ -921,7 +921,7 @@ impl Engine {
         )
         .await;
         self.alert(
-            Alert::new(AlertKind::Delivery).of(&d.automation_id).at(format!("inbox/{}", d.id)),
+            Alert::new(AlertKind::Delivery, Rules::normal()).of(&d.automation_id).at(format!("inbox/{}", d.id)),
             &format!(
                 "Autopilot sends in {}: {}",
                 AutopilotSpec { undo_secs: secs, contract: Default::default(), replies: false }.window_words(),

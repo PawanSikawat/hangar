@@ -11,7 +11,7 @@
 //! Every terminal run gets its closure derived from its action items. Failed and
 //! blocked runs get a required item, so they stay open until someone looks.
 
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -270,7 +270,7 @@ impl Engine {
         if !run.is_eval() {
             self.attach_failure_item(&run, run.error.as_deref().unwrap_or_default()).await;
             self.alert(
-                Alert::new(AlertKind::RunFailed).of(&run.automation_id).at(format!("runs/{}", run.id)),
+                Alert::new(AlertKind::RunFailed, Rules::normal()).of(&run.automation_id).at(format!("runs/{}", run.id)),
                 &format!("Failed: {}", run.title),
                 run.error.as_deref().unwrap_or(""),
             );
@@ -506,7 +506,7 @@ impl Engine {
             if !run.is_eval() {
                 self.attach_failure_item(&run, run.error.as_deref().unwrap_or_default()).await;
                 self.alert(
-                    Alert::new(AlertKind::RunFailed).of(&run.automation_id).at(format!("runs/{}", run.id)),
+                    Alert::new(AlertKind::RunFailed, Rules::normal()).of(&run.automation_id).at(format!("runs/{}", run.id)),
                     &format!("Failed: {}", run.title),
                     run.error.as_deref().unwrap_or(""),
                 );
@@ -553,7 +553,7 @@ impl Engine {
                     tracing::warn!("could not save items: {e}");
                 }
                 self.alert(
-                    Alert::new(AlertKind::RunBlocked).of(&run.automation_id).at(format!("runs/{}", run.id)),
+                    Alert::new(AlertKind::RunBlocked, Rules::normal()).of(&run.automation_id).at(format!("runs/{}", run.id)),
                     &format!("Blocked: {}", run.title),
                     "Preflight checks failed; see the run for fixes.",
                 );
@@ -654,7 +654,7 @@ impl Engine {
         if run.status == RunStatus::Failed && !run.is_eval() {
             self.attach_failure_item(&run, run.error.as_deref().unwrap_or("unknown error")).await;
             self.alert(
-                Alert::new(AlertKind::RunFailed).of(&run.automation_id).at(format!("runs/{}", run.id)),
+                Alert::new(AlertKind::RunFailed, Rules::normal()).of(&run.automation_id).at(format!("runs/{}", run.id)),
                 &format!("Failed: {}", run.title),
                 run.error.as_deref().unwrap_or(""),
             );
@@ -693,7 +693,7 @@ impl Engine {
                 tracing::warn!("could not save an item: {e}");
             }
             self.alert(
-                Alert::new(AlertKind::RunBlocked).of(&run.automation_id).at(format!("runs/{}", run.id)),
+                Alert::new(AlertKind::RunBlocked, Rules::normal()).of(&run.automation_id).at(format!("runs/{}", run.id)),
                 &format!("Blocked: {}", run.title),
                 run.error.as_deref().unwrap_or(""),
             );
@@ -716,7 +716,7 @@ impl Engine {
                 tracing::warn!("could not save an item: {e}");
             }
             self.alert(
-                Alert::new(AlertKind::RunBlocked).of(&run.automation_id).at(format!("runs/{}", run.id)),
+                Alert::new(AlertKind::RunBlocked, Rules::normal()).of(&run.automation_id).at(format!("runs/{}", run.id)),
                 &format!("Blocked: {}", run.title),
                 run.error.as_deref().unwrap_or(""),
             );
@@ -1323,7 +1323,7 @@ impl Engine {
                         self.spawn_resolve(&d.id);
                     }
                     self.alert(
-                        Alert::new(AlertKind::Approval).of(&run.automation_id).at(format!("inbox/{}", d.id)),
+                        Alert::new(AlertKind::Approval, Rules::approval(&d.id)).of(&run.automation_id).at(format!("inbox/{}", d.id)),
                         &format!("Approval needed: {}", run.title),
                         &format!("{} draft for `{}`", d.subject.as_deref().unwrap_or("A"), d.action),
                     )
@@ -1365,7 +1365,7 @@ impl Engine {
             due
         });
         if due.unwrap_or(true) {
-            self.alert(Alert::new(AlertKind::System).at("health"), "Hangar could not save its records", body);
+            self.alert(Alert::new(AlertKind::System, Rules::critical()).at("health"), "Hangar could not save its records", body);
         }
     }
 

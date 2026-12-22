@@ -15,7 +15,7 @@
 //!   installed, its current version passed verification, and (Antigravity) the
 //!   user's own settings cannot widen the run.
 
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -1269,7 +1269,11 @@ impl Engine {
             let outcome = engine.verify_slotted(agent, Starter::Owner, slot).await;
             if let Err(e) = outcome {
                 tracing::warn!("verifying {agent} failed: {e}");
-                engine.alert(Alert::new(AlertKind::System).at("agents"), &format!("Could not verify {}", agent.name()), &e.to_string());
+                engine.alert(
+                    Alert::new(AlertKind::System, Rules::critical()).at("agents"),
+                    &format!("Could not verify {}", agent.name()),
+                    &e.to_string(),
+                );
             }
             engine.refresh_health_in_background();
         });

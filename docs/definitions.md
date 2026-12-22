@@ -1222,12 +1222,25 @@ Everything Hangar tells you is one **alert**, of a fixed kind: `approval`, `run_
 
 Hangar judges how urgent each alert is, once, for every way of telling you (this Mac, each channel, the digest). The settings live on the Alerts page (kept in `state/alerts.json`, not in `hangar.yaml`).
 
-- **Urgency** is decided by Hangar, never per channel:
-  - **Critical:** a held automation (`held`), low disk (`disk`), Hangar itself (`system`), and a draft whose deadline passes within the hour (`deadline`). Sent at once, even in quiet hours.
-  - **Normal:** a new draft (`approval`), a failed or blocked run, budget, an event source, an approved action that failed, failed evals, and a deadline further off. Sent at once outside quiet hours.
-  - **Low:** `limits`, `knowledge` and `learning` (suggestions and proposals). Only in the one digest, once you set its time; until you do, they are routed like normal alerts so nothing waits for a digest that does not exist.
+- **Every alert declares its own rules when Hangar raises it**, and Hangar's cleanup only reads them (never a per-kind guess afterwards, so a new kind of alert cannot be added without choosing):
+  - **urgency**: critical, normal or low, or a time rule (a deadline is normal until it is within the hour, then critical, also while it waits held);
+  - **when it lapses**: never (always delivered), or when its draft leaves pending, or when its suggestion or proposal is decided. A read that fails means it still applies;
+  - **whether a snooze may hold it back**: a critical alert never is, unless your snooze said to silence critical ones.
+
+  | Alert | Urgency | Lapses when | A snooze may hold it back |
+  |---|---|---|---|
+  | `held` (a hold), `disk`, `system` | critical | never | no (unless you said so in the snooze) |
+  | `deadline` | normal, critical within the hour | never | yes (no once critical) |
+  | `approval` (a draft waits) | normal | its draft is no longer pending | yes |
+  | `run_failed`, `run_blocked`, `budget`, `source`, `delivery` (an approved action failed), `evals` | normal | never | yes |
+  | `learning` about a suggestion | low | the suggestion is decided | yes |
+  | `learning` about a proposal | low | the proposal is decided | yes |
+  | `learning` (other), `limits`, `knowledge` | low | never | yes |
+  | an alert stored before this (no rules) | normal | never | no |
+
+  Critical alerts are sent at once, even in quiet hours; normal ones at once outside them; low ones only in the one digest, once you set its time (until you do they are routed like normal alerts, so nothing waits for a digest that does not exist).
 - **Quiet hours**, per channel and for this Mac: a start and an end (`22:00` to `07:00`), and the days a window starts on. They are read on your clock exactly like a schedule, so a daylight-saving change neither loses a window nor repeats it. What would interrupt you inside them is held in the database, and goes out as **one message** when they end, with counts and a link, also when Hangar was stopped through the end of the hours (it goes at the next start). Critical alerts break through unless you turn that off for that channel; that is an explicit setting.
-- **One digest** (the time on the Alerts page): the same counts for every channel and this Mac, never a draft's text. The counts are exactly the alerts that pass claimed and still apply: a held alert about a draft decided, expired or snoozed meanwhile, or a hold lifted meanwhile, is dropped when it would be released, never counted. Low alerts wait for it, and it replaces each daily channel's own time. It never goes inside quiet hours; it waits for them to end.
+- **One digest** (the time on the Alerts page): the same counts for every channel and this Mac, never a draft's text. The counts are exactly the alerts that pass claimed and still apply by the rules they declared: a held draft alert whose draft was decided meanwhile, or that you snoozed, is dropped when it would be released, never counted; an alert that became critical while held goes out as critical on its own. Low alerts wait for it, and it replaces each daily channel's own time. It never goes inside quiet hours; it waits for them to end.
 - **Chat buttons keep working.** A held draft's Approve and Reject buttons are never sent in a folded message, and none is minted during quiet hours. When the hours end, a draft that still waits is offered in a chat that can carry the decision as a fresh offer, once; the folded message leaves it out. A draft never has two live buttons.
 - **Snooze** (Inbox, **Snooze…** or `z` on an open draft, suggestion or need): the row leaves the list until a time you pick (in 1 or 3 hours, tomorrow at 09:00, Monday at 09:00, or a moment), then comes back with a note. It is stored with the time it ends, so it returns even if Hangar was stopped meanwhile.
   - It changes only what the list shows and what notifies. It never decides a draft, lifts a hold, or changes a gate or a policy: a held automation stays held and blocked while its row is snoozed.

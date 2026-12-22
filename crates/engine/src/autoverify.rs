@@ -22,7 +22,7 @@ use std::fmt::Debug;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::enums::{Agent, CheckStatus};
 use hangar_core::model::Run;
 use serde_json::json;
@@ -262,7 +262,7 @@ impl Engine {
         let first = self.auto_state(|s| s.told.insert(agent, version.to_string()).as_deref() != Some(version)).unwrap_or(false);
         if first {
             self.alert(
-                Alert::new(AlertKind::System).at("agents"),
+                Alert::new(AlertKind::System, Rules::critical()).at("agents"),
                 &format!("{} {version} did not pass its safety check", agent.name()),
                 &hangar_core::needs::one_line(why, 200),
             );

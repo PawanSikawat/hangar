@@ -11,7 +11,7 @@
 //! or retries: a check a restart interrupted leaves the proposal waiting.
 
 use chrono::Utc;
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::analyse::{self as core, BY_HANGAR, Outcome, Proposal, ProposalStatus, Risk};
 use hangar_core::eval::EvalResult;
 use serde::Serialize;
@@ -92,7 +92,7 @@ impl Engine {
         if !self.auto_on(&automation) || core::facet(&p.facet).map(|f| f.risk) != Some(Risk::Low) {
             if tell {
                 self.alert(
-                    Alert::new(AlertKind::Learning).of(&automation).at(format!("inbox/{}", p.id)),
+                    Alert::new(AlertKind::Learning, Rules::learning_proposal(&p.id)).of(&automation).at(format!("inbox/{}", p.id)),
                     &format!("Proposed change: {name}"),
                     &p.rule,
                 );
@@ -101,14 +101,14 @@ impl Engine {
         }
         match self.auto_start(p, &automation).await {
             Ok(()) => self.alert(
-                Alert::new(AlertKind::Learning).of(&automation).at(format!("inbox/{}", p.id)),
+                Alert::new(AlertKind::Learning, Rules::learning_proposal(&p.id)).of(&automation).at(format!("inbox/{}", p.id)),
                 &format!("Checking a proposed rule: {name}"),
                 &format!("Hangar applies it if every eval passes with it (analyse: auto: low). {}", p.rule),
             ),
             Err(why) => {
                 self.audit(BY_HANGAR, "proposal.auto_skipped", format!("proposal:{}", p.id), json!({ "why": why })).await;
                 self.alert(
-                    Alert::new(AlertKind::Learning).of(&automation).at(format!("inbox/{}", p.id)),
+                    Alert::new(AlertKind::Learning, Rules::learning_proposal(&p.id)).of(&automation).at(format!("inbox/{}", p.id)),
                     &format!("Proposed change: {name}"),
                     &format!("Hangar did not check it itself: {why}. {}", p.rule),
                 );
@@ -159,14 +159,14 @@ impl Engine {
         match self.inner.store.get_proposal(f.proposal_id).await {
             Ok(p) if p.status == ProposalStatus::Pending => {
                 self.alert(
-                    Alert::new(AlertKind::Learning).of(f.automation_id).at(format!("automations/{}", f.automation_id)),
+                    Alert::new(AlertKind::Learning, Rules::low()).of(f.automation_id).at(format!("automations/{}", f.automation_id)),
                     &format!("A proposed rule waits for you: {name}"),
                     &format!("Hangar did not apply it: {why}."),
                 );
             }
             Ok(p) if p.applied_by.as_deref() == Some(BY_HANGAR) => {
                 self.alert(
-                    Alert::new(AlertKind::Learning).of(f.automation_id).at(format!("automations/{}", f.automation_id)),
+                    Alert::new(AlertKind::Learning, Rules::low()).of(f.automation_id).at(format!("automations/{}", f.automation_id)),
                     &format!("Hangar could not apply a learned rule: {name}"),
                     &format!("Nothing was written: {why}."),
                 );
@@ -213,7 +213,7 @@ impl Engine {
         }
         self.write_accepted(f.proposal_id, f.automation_id, BY_HANGAR, Some(f.set_id)).await.map_err(|e| e.to_string())?;
         self.alert(
-            Alert::new(AlertKind::Learning).of(f.automation_id).at(format!("automations/{}", f.automation_id)),
+            Alert::new(AlertKind::Learning, Rules::low()).of(f.automation_id).at(format!("automations/{}", f.automation_id)),
             &format!("Applied a learned rule: {}", self.automation_name(f.automation_id)),
             &format!("Its {} evals all pass with it (analyse: auto: low). Revert it from the Learning card. {}", f.results.len(), f.rule),
         );

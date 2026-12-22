@@ -59,6 +59,9 @@ async fn propose(e: &Engine, exec: &ScriptedExecutor, extra: Value) -> Draft {
 async fn a_snoozed_draft_leaves_the_list_and_nothing_about_it_changes() {
     let (_home, e, exec) = engine();
     let d = propose(&e, &exec, json!({})).await;
+    // The alert for a new draft declared that it lapses when this draft leaves pending, and may be held back by a snooze.
+    let stored = e.store().list_alerts(Some(hangar_core::alerts::Kind::Approval), None, 5).await.expect("alerts");
+    assert_eq!(stored.first().map(|a| a.rules.clone()), Some(hangar_core::alerts::Rules::approval(&d.id)));
     let out = e.snooze("draft", &d.id, SnoozeFor::Preset("tomorrow".into()), false).await.expect("snoozed");
     assert!(out.clamped.is_none() && out.until > Utc::now());
     let pending = e.store().list_drafts(DraftFilter { statuses: vec![DraftStatus::Pending], ..Default::default() }).await.expect("drafts");

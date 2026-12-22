@@ -4,7 +4,7 @@
 //! [`MAX_ROWS`] alerts.
 
 use chrono::{DateTime, Duration, Utc};
-use hangar_core::alerts::{ChannelKind, Kind};
+use hangar_core::alerts::{ChannelKind, Kind, Rules};
 use rusqlite::{OptionalExtension, Row, params};
 use serde::Serialize;
 
@@ -26,6 +26,8 @@ pub struct AlertRow {
     pub text: String,
     /// The channels it went to (`macos` included).
     pub sent_to: Vec<String>,
+    /// What it declared about itself when it was raised (#50); [`Rules::legacy`] for one stored without.
+    pub rules: Rules,
 }
 
 /// One delivery of an alert to a channel.
@@ -84,6 +86,7 @@ fn alert_from(r: &Row<'_>) -> rusqlite::Result<AlertRow> {
         link: r.get("link")?,
         text: r.get("text")?,
         sent_to: to.split(',').filter(|s| !s.is_empty()).map(String::from).collect(),
+        rules: Rules::from_json(r.get::<_, Option<String>>("rules")?.as_deref()),
     })
 }
 
@@ -108,8 +111,8 @@ impl Store {
         self.call(move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute(
-                "INSERT INTO alerts (id, at, kind, automation, link, text, sent_to) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![a.id, a.at, a.kind.as_str(), a.automation, a.link, a.text, a.sent_to.join(",")],
+                "INSERT INTO alerts (id, at, kind, automation, link, text, sent_to, rules) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![a.id, a.at, a.kind.as_str(), a.automation, a.link, a.text, a.sent_to.join(","), a.rules.to_json()],
             )?;
             tx.execute("DELETE FROM alerts WHERE at < ?1", params![Utc::now() - Duration::days(KEEP_DAYS)])?;
             // Finished deliveries go with them; waiting ones stay until sent or dropped.
@@ -384,6 +387,18 @@ impl Store {
         .await
     }
 
+    /// Every delivery held for `channel` (a summary, the digest or quiet hours) as (delivery id, alert id), oldest first.
+    pub async fn held_alerts(&self, channel: ChannelKind) -> Result<Vec<(String, String)>> {
+        self.call(move |c| {
+            let mut q = c.prepare(
+                "SELECT id, alert_id FROM alert_deliveries WHERE channel = ?1 AND state IN ('digest', 'low', 'quiet') ORDER BY at",
+            )?;
+            let rows = q.query_map(params![channel.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
     /// Channels with alerts held by quiet hours.
     pub async fn channels_quiet(&self) -> Result<Vec<ChannelKind>> {
         self.call(move |c| {
@@ -515,6 +530,20 @@ impl Store {
         .await
     }
 
+    /// These held alerts were shown on their own at `at` (one that became critical while it waited): released by id,
+    /// without touching the summary's day or its time.
+    pub async fn mac_release(&self, ids: Vec<String>, at: DateTime<Utc>) -> Result<()> {
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for id in &ids {
+                tx.execute("UPDATE alerts SET released_at = ?2 WHERE id = ?1 AND released_at IS NULL", params![id, at])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
     /// These held alerts (`ids`, exactly the ones that were shown) were shown at `at`: recorded only after
     /// they were, so a stop in between shows them again, once (at least once, never lost). `marker`
     /// (`MAC_CHANNEL`, `MAC_LOW`, `MAC_QUIET`) keeps the day and the time of the last one; `today` is
@@ -594,6 +623,7 @@ mod tests {
             link: None,
             text: "t".into(),
             sent_to: vec!["macos".into()],
+            rules: Rules::normal(),
         }
     }
 
@@ -611,6 +641,30 @@ mod tests {
         assert_eq!(s.list_alerts(None, Some("y".into()), 10).await.expect("auto")[0].id, "b");
         assert_eq!(s.get_alert("a").await.expect("get").map(|a| a.kind), Some(Kind::RunFailed));
         assert_eq!(s.get_alert("nope").await.expect("none"), None);
+    }
+
+    #[tokio::test]
+    async fn an_alert_keeps_the_rules_it_declared_and_an_old_one_reads_as_always_delivered() {
+        let s = Store::in_memory().expect("store");
+        let now = Utc::now();
+        let mut a = alert("a", Kind::Approval, Some("x"), now);
+        a.rules = Rules::approval("d1");
+        s.save_alert(a.clone()).await.expect("save");
+        assert_eq!(s.get_alert("a").await.expect("get").map(|r| r.rules), Some(Rules::approval("d1")));
+        // Rows written before there were rules, or with text that is not rules, are the legacy ones.
+        s.call(|c| {
+            c.execute("INSERT INTO alerts (id, at, kind, text, sent_to) VALUES ('old', ?1, 'approval', 't', '')", params![Utc::now()])?;
+            c.execute(
+                "INSERT INTO alerts (id, at, kind, text, sent_to, rules) VALUES ('bad', ?1, 'approval', 't', '', 'nope')",
+                params![Utc::now()],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("raw rows");
+        for id in ["old", "bad"] {
+            assert_eq!(s.get_alert(id).await.expect("get").map(|r| r.rules), Some(Rules::legacy()), "{id}");
+        }
     }
 
     #[tokio::test]

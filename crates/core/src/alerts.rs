@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::str_enum;
@@ -69,27 +70,6 @@ impl Urgency {
 pub const CRITICAL_MINUTES: u32 = 60;
 
 impl Kind {
-    /// What the kind is worth on its own; a deadline alert is raised to critical by [`urgency`]
-    /// when its deadline is within the hour.
-    pub fn urgency(self) -> Urgency {
-        match self {
-            Kind::Held | Kind::Disk | Kind::System => Urgency::Critical,
-            Kind::Approval
-            | Kind::RunFailed
-            | Kind::RunBlocked
-            | Kind::Budget
-            | Kind::Source
-            | Kind::Delivery
-            | Kind::Deadline
-            | Kind::Evals => Urgency::Normal,
-            Kind::Limits | Kind::Knowledge | Kind::Learning => Urgency::Low,
-        }
-    }
-
-    pub fn severity(self) -> Severity {
-        self.urgency().severity()
-    }
-
     /// In words, for the page.
     pub fn label(self) -> &'static str {
         match self {
@@ -111,7 +91,132 @@ impl Kind {
     }
 }
 
-/// One alert: typed fields only.
+/// When a held alert stops mattering (#50). Declared by the code that raises the alert, because only it knows
+/// what the alert is about; release only reads it. A read that fails means "still matters".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "when", content = "id", rename_all = "snake_case")]
+pub enum Lapse {
+    /// Always delivered: something happened, and it stays true (a failed delivery, a hold, a disk).
+    Never,
+    /// A draft waits: it stops mattering once the draft is no longer pending.
+    DraftLeavesPending(String),
+    /// A suggestion waits: it stops mattering once it is decided.
+    SuggestionDecided(String),
+    /// A proposed change waits: it stops mattering once it is decided.
+    ProposalDecided(String),
+}
+
+/// How urgent an alert is, as a rule, not a frozen answer: a held alert can become critical while it waits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "rule", rename_all = "snake_case")]
+pub enum UrgencyRule {
+    /// The same whenever it is asked.
+    Fixed { level: Urgency },
+    /// Normal until `at` is within `minutes`, critical from then on (a draft's deadline).
+    CriticalWithin { at: DateTime<Utc>, minutes: u32 },
+}
+
+impl UrgencyRule {
+    /// The urgency at `now`.
+    pub fn at(&self, now: DateTime<Utc>) -> Urgency {
+        match self {
+            UrgencyRule::Fixed { level } => *level,
+            UrgencyRule::CriticalWithin { at, minutes } if *at - now <= chrono::Duration::minutes(i64::from(*minutes)) => Urgency::Critical,
+            UrgencyRule::CriticalWithin { .. } => Urgency::Normal,
+        }
+    }
+}
+
+/// The item an alert is about, as a snooze names it (`draft:<id>`, `suggestion:<id>`, `need:<key>`), and for a need
+/// the cause (a hold's run) a snooze must have been set on to cover it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct About {
+    pub key: String,
+    pub cause: Option<String>,
+}
+
+/// What an alert declares about itself when it is raised (#50), kept with it. Hangar's cleanup, the digest and
+/// the release of what quiet hours held only read these: nothing decides them centrally afterwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rules {
+    pub urgency: UrgencyRule,
+    pub lapses: Lapse,
+    /// The item it is about, when it is about one (a draft, a suggestion, a need): what a snooze is looked up by.
+    #[serde(default)]
+    pub about: Option<About>,
+    /// Whether a snooze of the item it is about may hold it back. A critical alert is held back only when the
+    /// owner's snooze said so (`silence_critical`), whatever this says.
+    pub snooze_may_silence: bool,
+}
+
+impl Rules {
+    /// What an alert stored before these rules existed (or without them) is: normal, never lapses, never held
+    /// back by a snooze. It is always delivered.
+    pub fn legacy() -> Rules {
+        Rules { urgency: UrgencyRule::Fixed { level: Urgency::Normal }, lapses: Lapse::Never, snooze_may_silence: false, about: None }
+    }
+
+    /// Critical, always delivered, never held back by a snooze (a hold, low disk, Hangar itself).
+    pub fn critical() -> Rules {
+        Rules { urgency: UrgencyRule::Fixed { level: Urgency::Critical }, lapses: Lapse::Never, snooze_may_silence: false, about: None }
+    }
+
+    /// Normal, always delivered; a snooze of its item may hold it back.
+    pub fn normal() -> Rules {
+        Rules { urgency: UrgencyRule::Fixed { level: Urgency::Normal }, lapses: Lapse::Never, snooze_may_silence: true, about: None }
+    }
+
+    /// Low (digest only), always delivered when it comes to it.
+    pub fn low() -> Rules {
+        Rules { urgency: UrgencyRule::Fixed { level: Urgency::Low }, lapses: Lapse::Never, snooze_may_silence: true, about: None }
+    }
+
+    /// A draft waits: normal, and it lapses once the draft is no longer pending.
+    pub fn approval(draft_id: &str) -> Rules {
+        Rules {
+            lapses: Lapse::DraftLeavesPending(draft_id.to_string()),
+            about: Some(About { key: format!("draft:{draft_id}"), cause: None }),
+            ..Rules::normal()
+        }
+    }
+
+    /// A suggestion waits: low, and it lapses once it is decided.
+    pub fn learning_suggestion(id: &str) -> Rules {
+        Rules {
+            lapses: Lapse::SuggestionDecided(id.to_string()),
+            about: Some(About { key: format!("suggestion:{id}"), cause: None }),
+            ..Rules::low()
+        }
+    }
+
+    /// A proposed change waits: low, and it lapses once it is decided.
+    pub fn learning_proposal(id: &str) -> Rules {
+        Rules { lapses: Lapse::ProposalDecided(id.to_string()), ..Rules::low() }
+    }
+
+    /// A deadline at `at`: normal, critical once it is within [`CRITICAL_MINUTES`].
+    pub fn deadline(at: DateTime<Utc>) -> Rules {
+        Rules { urgency: UrgencyRule::CriticalWithin { at, minutes: CRITICAL_MINUTES }, ..Rules::normal() }
+    }
+
+    /// It is about the need `key` (`held:<automation>`, `disk`), set on `cause` (a hold's run) when it has one.
+    pub fn about_need(mut self, key: &str, cause: Option<&str>) -> Rules {
+        self.about = Some(About { key: format!("need:{key}"), cause: cause.map(str::to_string) });
+        self
+    }
+
+    /// As kept in the database.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// As read from the database; text that is missing or not rules is [`Rules::legacy`].
+    pub fn from_json(text: Option<&str>) -> Rules {
+        text.and_then(|t| serde_json::from_str(t).ok()).unwrap_or_else(Rules::legacy)
+    }
+}
+
+/// One alert: typed fields only, and the rules it declares.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Alert {
     pub kind: Kind,
@@ -121,17 +226,13 @@ pub struct Alert {
     pub link: Option<String>,
     pub count: Option<u32>,
     pub usd: Option<f64>,
-    /// A deadline alert: minutes until it passes. Within [`CRITICAL_MINUTES`] it is critical.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub minutes_left: Option<u32>,
+    #[serde(default = "Rules::legacy")]
+    pub rules: Rules,
 }
 
-/// The one urgency function (#50): what this alert is worth interrupting for. Nothing else decides it.
-pub fn urgency(a: &Alert) -> Urgency {
-    match (a.kind, a.minutes_left) {
-        (Kind::Deadline, Some(m)) if m <= CRITICAL_MINUTES => Urgency::Critical,
-        (kind, _) => kind.urgency(),
-    }
+/// The one urgency function (#50): what this alert is worth interrupting for at `now`, by the rule it declared.
+pub fn urgency(a: &Alert, now: DateTime<Utc>) -> Urgency {
+    a.rules.urgency.at(now)
 }
 
 /// Where one alert goes for one target (this Mac or a channel).
@@ -165,14 +266,10 @@ pub fn route(urgency: Urgency, when: &When, quiet: bool, through: bool, digest: 
 }
 
 impl Alert {
-    pub fn new(kind: Kind) -> Self {
-        Alert { kind, automation: None, link: None, count: None, usd: None, minutes_left: None }
-    }
-
-    /// A deadline alert: it passes in `minutes`.
-    pub fn due_in(mut self, minutes: i64) -> Self {
-        self.minutes_left = Some(u32::try_from(minutes.max(0)).unwrap_or(u32::MAX));
-        self
+    /// The one way to make an alert: its kind and the rules it declares, chosen by the code that knows what it is
+    /// about. There is no default, so a new alert cannot be raised without choosing.
+    pub fn new(kind: Kind, rules: Rules) -> Self {
+        Alert { kind, automation: None, link: None, count: None, usd: None, rules }
     }
 
     pub fn of(mut self, automation: &str) -> Self {
@@ -364,20 +461,20 @@ impl Secret {
 
     /// The message Test sends: fixed words, and a link to the Alerts page.
     pub fn test_request(&self, base: &str, at: &str) -> (String, String) {
-        let a = Alert::new(Kind::System).at("alerts");
+        let a = Alert::new(Kind::System, Rules::normal()).at("alerts");
         let text = format!("A test from Hangar: alerts reach this channel. Open: {}/#/alerts", base.trim_end_matches('/'));
         self.build(&a, text, Heading::Test, None, base, at)
     }
 
     /// A daily summary (#31): its text (`digest_text`) and, for a webhook, the counts.
     pub fn digest_request(&self, counts: &[DigestCount], since: Option<&str>, base: &str, at: &str) -> (String, String) {
-        let a = Alert::new(Kind::System).at("alerts");
+        let a = Alert::new(Kind::System, Rules::normal()).at("alerts");
         self.build(&a, digest_text(counts, since, base), Heading::Summary, Some(counts), base, at)
     }
 
     /// What quiet hours held, folded into one message (#50): its text (`quiet_text`) and counts.
     pub fn quiet_request(&self, counts: &[DigestCount], base: &str, at: &str) -> (String, String) {
-        let a = Alert::new(Kind::System).at("alerts");
+        let a = Alert::new(Kind::System, Rules::normal()).at("alerts");
         self.build(&a, quiet_text(counts, base), Heading::Quiet, Some(counts), base, at)
     }
 
@@ -405,7 +502,7 @@ impl Secret {
                 url.clone(),
                 serde_json::json!({
                     "kind": a.kind,
-                    "severity": urgency(a).severity(),
+                    "severity": urgency(a, Utc::now()).severity(),
                     "automation": a.automation.as_deref().and_then(plain_id),
                     "text": text,
                     "link": a.link.as_deref().and_then(plain_link).map(|l| format!("{}/#/{l}", base.trim_end_matches('/'))),
@@ -447,7 +544,7 @@ fn teams_card(a: &Alert, heading: Heading, text: &str) -> serde_json::Value {
         Heading::Quiet => ("Held during quiet hours", true),
     };
     let heading = title;
-    let color = match urgency(a).severity() {
+    let color = match urgency(a, Utc::now()).severity() {
         _ if plain => "Default",
         Severity::Critical => "Attention",
         Severity::Warn => "Warning",
@@ -792,43 +889,69 @@ mod tests {
 
     #[test]
     fn outward_text_is_hangars_own_words() {
-        let a = Alert::new(Kind::RunFailed).of("pr-review").at("runs/0193");
+        let a = Alert::new(Kind::RunFailed, Rules::normal()).of("pr-review").at("runs/0193");
         assert_eq!(outward(&a, BASE), "pr-review: a run failed. Open: http://127.0.0.1:7878/#/runs/0193");
-        assert_eq!(outward(&Alert::new(Kind::Disk), BASE), "Free disk space is low.");
-        assert_eq!(outward(&Alert::new(Kind::Budget).usd(120.0), BASE), "This month's spend is $120.00, at or near a cap.");
-        assert_eq!(outward(&Alert::new(Kind::Evals).of("x").count(2), BASE), "x: 2 evals failed.");
+        assert_eq!(outward(&Alert::new(Kind::Disk, Rules::critical()), BASE), "Free disk space is low.");
+        assert_eq!(
+            outward(&Alert::new(Kind::Budget, Rules::normal()).usd(120.0), BASE),
+            "This month's spend is $120.00, at or near a cap."
+        );
+        assert_eq!(outward(&Alert::new(Kind::Evals, Rules::normal()).of("x").count(2), BASE), "x: 2 evals failed.");
         // An id or link Hangar would not write is left out, never sent.
-        let planted = Alert::new(Kind::Held).of("<@channel> click https://evil.example").at("runs/x?<script>");
+        let planted = Alert::new(Kind::Held, Rules::critical()).of("<@channel> click https://evil.example").at("runs/x?<script>");
         let t = outward(&planted, BASE);
         assert_eq!(t, "A run showed signs of prompt injection; the automation is held.");
         for k in Kind::ALL {
-            let t = outward(&Alert::new(*k).of("a").usd(1.0).count(1), BASE);
+            let t = outward(&Alert::new(*k, Rules::normal()).of("a").usd(1.0).count(1), BASE);
             assert!(!t.is_empty() && !t.contains('<') && !t.contains('@'), "{k}: {t}");
             assert!(!k.label().is_empty());
         }
     }
 
-    /// #50: every alert kind has exactly one class, and the table is the one the issue states.
+    /// #50: an alert declares its own rules, and they are only read afterwards.
     #[test]
-    fn every_kind_has_an_urgency() {
-        for k in Kind::ALL {
-            let u = urgency(&Alert::new(*k));
-            assert_eq!(u, k.urgency(), "{k}");
-            assert_eq!(k.severity(), u.severity(), "{k}: severity is derived from urgency");
-        }
-        let class = |u: Urgency| Kind::ALL.iter().copied().filter(|k| k.urgency() == u).collect::<Vec<_>>();
-        assert_eq!(class(Urgency::Critical), [Kind::Held, Kind::Disk, Kind::System]);
+    fn an_alert_carries_the_rules_it_declared() {
+        let now = Utc::now();
+        let level = |r: Rules| urgency(&Alert::new(Kind::System, r), now);
         assert_eq!(
-            class(Urgency::Normal),
-            [Kind::Approval, Kind::RunFailed, Kind::RunBlocked, Kind::Budget, Kind::Source, Kind::Delivery, Kind::Deadline, Kind::Evals]
+            (level(Rules::critical()), level(Rules::normal()), level(Rules::low())),
+            (Urgency::Critical, Urgency::Normal, Urgency::Low)
         );
-        assert_eq!(class(Urgency::Low), [Kind::Limits, Kind::Knowledge, Kind::Learning]);
-        // A deadline within the hour is critical; further away it is normal.
-        assert_eq!(urgency(&Alert::new(Kind::Deadline).due_in(60)), Urgency::Critical);
-        assert_eq!(urgency(&Alert::new(Kind::Deadline).due_in(61)), Urgency::Normal);
-        assert_eq!(urgency(&Alert::new(Kind::Deadline)), Urgency::Normal, "no time given: not assumed near");
-        assert_eq!(urgency(&Alert::new(Kind::Learning).due_in(1)), Urgency::Low, "only a deadline is raised by time");
-        assert_eq!(Alert::new(Kind::Deadline).due_in(-5).minutes_left, Some(0));
+        assert_eq!(
+            (Urgency::Critical.severity(), Urgency::Normal.severity(), Urgency::Low.severity()),
+            (Severity::Critical, Severity::Warn, Severity::Info)
+        );
+        // The constructors say what each is: critical is never held back by a snooze unless the owner says so; the rest may be.
+        assert!(!Rules::critical().snooze_may_silence && Rules::normal().snooze_may_silence && Rules::low().snooze_may_silence);
+        assert_eq!(Rules::approval("d1").lapses, Lapse::DraftLeavesPending("d1".into()));
+        assert_eq!(Rules::learning_suggestion("s1").lapses, Lapse::SuggestionDecided("s1".into()));
+        assert_eq!(Rules::learning_proposal("p1").lapses, Lapse::ProposalDecided("p1".into()));
+        assert_eq!(Rules::normal().lapses, Lapse::Never);
+        // A time rule is a rule, not an answer: the same alert is normal and later critical.
+        let at = now + chrono::Duration::minutes(90);
+        let d = Alert::new(Kind::Deadline, Rules::deadline(at));
+        assert_eq!(urgency(&d, now), Urgency::Normal);
+        assert_eq!(urgency(&d, at - chrono::Duration::minutes(60)), Urgency::Critical, "within the hour, inclusive");
+        assert_eq!(urgency(&d, at - chrono::Duration::minutes(61)), Urgency::Normal);
+        assert_eq!(urgency(&d, at + chrono::Duration::minutes(5)), Urgency::Critical, "and after it");
+    }
+
+    #[test]
+    fn rules_are_kept_as_text_and_a_row_without_them_is_always_delivered() {
+        let at = Utc::now();
+        for r in
+            [Rules::critical(), Rules::normal(), Rules::low(), Rules::approval("d"), Rules::learning_proposal("p"), Rules::deadline(at)]
+        {
+            assert_eq!(Rules::from_json(Some(&r.to_json())), r);
+        }
+        let legacy = Rules::legacy();
+        assert_eq!((legacy.urgency.at(at), legacy.lapses.clone(), legacy.snooze_may_silence), (Urgency::Normal, Lapse::Never, false));
+        for missing in [None, Some(""), Some("not json"), Some("{\"urgency\":1}")] {
+            assert_eq!(Rules::from_json(missing), legacy, "{missing:?}");
+        }
+        // An alert read without rules (older stored alerts) is the same.
+        let old: Alert = serde_json::from_str(r#"{"kind":"approval","automation":null,"link":null,"count":null,"usd":null}"#).expect("old");
+        assert_eq!(old.rules, legacy);
     }
 
     #[test]
@@ -877,9 +1000,6 @@ mod tests {
 
     #[test]
     fn severities() {
-        assert_eq!(Kind::Held.severity(), Severity::Critical);
-        assert_eq!(Kind::RunFailed.severity(), Severity::Warn);
-        assert_eq!(Kind::Learning.severity(), Severity::Info);
         assert!(!default_kinds().contains(&Kind::Learning));
         assert_eq!(default_kinds().len(), Kind::ALL.len() - 1);
     }
@@ -911,7 +1031,7 @@ mod tests {
         );
         assert!(Secret::Telegram { token: "12:short".into(), chat: "1".into() }.validate().is_err());
 
-        let a = Alert::new(Kind::Held).of("pr-review").at("runs/r1");
+        let a = Alert::new(Kind::Held, Rules::critical()).of("pr-review").at("runs/r1");
         let (url, body) = slack.request(&a, BASE, "2026-12-19T10:00:00Z", 0);
         assert_eq!(url, "https://hooks.slack.com/services/T0/B0/xyz");
         let v: serde_json::Value = serde_json::from_str(&body).expect("json");
@@ -967,7 +1087,7 @@ mod tests {
         }
         assert_eq!(Secret::Teams { url: "nope".into() }.masked(), "teams/…/•••••");
 
-        let a = Alert::new(Kind::Held).of("pr_review").at("runs/r1");
+        let a = Alert::new(Kind::Held, Rules::critical()).of("pr_review").at("runs/r1");
         let (url, body) = teams.request(&a, BASE, "2026-12-19T10:00:00Z", 2);
         assert_eq!(url, LOGIC);
         let v: serde_json::Value = serde_json::from_str(&body).expect("json");
@@ -983,10 +1103,10 @@ mod tests {
             "pr_review: a run showed signs of prompt injection; the automation is held. Open: http://127.0.0.1:7878/#/runs/r1 (2 more of this kind were not sent this hour; see Hangar.)"
         );
         let color = |k| {
-            let (_, b) = teams.request(&Alert::new(k), BASE, "t", 0);
+            let (_, b) = teams.request(&Alert::new(Kind::RunFailed, k), BASE, "t", 0);
             serde_json::from_str::<serde_json::Value>(&b).expect("json")["attachments"][0]["content"]["body"][0]["color"].clone()
         };
-        assert_eq!((color(Kind::RunFailed), color(Kind::Learning)), (serde_json::json!("Warning"), serde_json::json!("Default")));
+        assert_eq!((color(Rules::normal()), color(Rules::low())), (serde_json::json!("Warning"), serde_json::json!("Default")));
 
         let (_, body) = teams.test_request(BASE, "t");
         let v: serde_json::Value = serde_json::from_str(&body).expect("json");

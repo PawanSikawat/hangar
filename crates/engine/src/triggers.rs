@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Timelike as _, Utc};
 use futures::FutureExt as _;
-use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::enums::{CaseCloser, CaseStatus, CatchUp, EventOutcome, TriggerKind};
 use hangar_core::model::{Case, EventRecord, Run, new_id};
 use hangar_core::spec::automation::{EventSourceSpec, FirstPoll, OnUpdate, TriggerSpec};
@@ -364,7 +364,7 @@ impl Engine {
             resolved_at: None,
         };
         let _ = self.inner.store.save_items(vec![item]).await;
-        self.alert(Alert::new(AlertKind::System).of(id).at(format!("automations/{id}")), &title, &detail);
+        self.alert(Alert::new(AlertKind::System, Rules::critical()).of(id).at(format!("automations/{id}")), &title, &detail);
         self.inner.bus.publish("item", None);
     }
 
