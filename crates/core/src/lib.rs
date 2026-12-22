@@ -55,6 +55,7 @@ pub mod remote;
 pub mod result;
 pub mod scope;
 pub mod secrets;
+pub mod setup;
 pub mod skip_edit;
 pub mod slug;
 pub mod spec;

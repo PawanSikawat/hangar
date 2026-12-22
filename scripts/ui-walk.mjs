@@ -33,7 +33,18 @@ const base = `http://127.0.0.1:${port}`;
 // Never walk someone else's Hangar: the port must be free before we start ours.
 const taken = await fetch(`${base}/api/meta`).then(() => true, () => false);
 if (taken) throw new Error(`port ${port} is already serving something (a demo you started?); pass --port <free port>`);
-const server = spawn(bin, ["test", "--dir", home, "--listen", `127.0.0.1:${port}`, "--no-open"], { stdio: ["ignore", "inherit", "inherit"] });
+// A fake `gh` first on the PATH (#47): the first-run page finds a signed-in CLI for the code host, and
+// the starters' fixed read-only commands run it, so the walk never touches a real login.
+const ghDir = join(dirname(home), "fake-gh");
+mkdirSync(ghDir, { recursive: true });
+writeFileSync(join(ghDir, "gh"), `#!/bin/sh
+case "$1" in
+  auth) exit 0;;
+  search) echo '[{"title":"Split the storage backends","url":"https://example.org/lumen/pull/405","repository":{"nameWithOwner":"example/lumen"},"updatedAt":"2026-12-10T09:00:00Z","isDraft":false}]';;
+esac
+`);
+chmodSync(join(ghDir, "gh"), 0o755);
+const server = spawn(bin, ["test", "--dir", home, "--listen", `127.0.0.1:${port}`, "--no-open"], { stdio: ["ignore", "inherit", "inherit"], env: { ...process.env, PATH: `${ghDir}:${process.env.PATH}` } });
 process.on("exit", () => server.kill());
 let up = false;
 for (let i = 0; i < 300 && !up; i++) { try { await fetch(`${base}/api/meta`); up = true; } catch { await sleep(100); } }
@@ -2320,6 +2331,34 @@ await step("inbox-autopilot-window", async () => {
     writeFileSync(f, original);
     await api("POST", "/reload");
   }
+});
+
+// First-run setup (#47), on the demo's fake tools and the fake gh: finding proposes and writes nothing,
+// one confirmation checks, writes paused starters and tries them in shadow, and a starter is switched on
+// only by its own button. Claude Code is the proposed tool.
+const startersOnDisk = () => readdirSync(join(home, "automations")).filter((n) => n.startsWith("first-"));
+await step("start-found", async () => {
+  await go("#/start");
+  await expect(() => b.eval("document.body.textContent.includes('Found on this machine') && !!document.querySelector('[data-go=\"claude\"]')"), "the proposal, with one confirmation");
+  await expect(() => b.eval("document.body.textContent.includes('Use Claude Code and set up 3 starters') && document.body.textContent.includes('Gmail') && document.body.textContent.includes('GitHub CLI')"), "tools, gh and a connector found");
+  if (startersOnDisk().length) throw new Error("finding wrote a starter");
+  await shoot("start-default");
+});
+await step("start-done", async () => {
+  await b.click("[data-go]");
+  await expect(() => b.eval("document.querySelectorAll('.shadow-draft').length >= 3 && document.body.textContent.includes('first draft ready')"), "each starter's first shadow draft is shown");
+  await expect(async () => startersOnDisk().length === 3, `three starters written: ${startersOnDisk()}`);
+  const view = await api("GET", "/setup");
+  if (view.starters.some((s) => s.on)) throw new Error("a starter was switched on by setup");
+  if ((await api("GET", "/drafts?limit=100")).some((d) => d.automation_id?.startsWith("first-"))) throw new Error("a starter's try left a draft");
+  await shoot("start-done");
+});
+await step("start-switched-on", async () => {
+  await b.click('[data-on="first-pr-digest"]');
+  await expect(() => b.eval("!!document.querySelector('[data-trial=\"first-pr-digest\"] .pill.ok') && document.body.textContent.includes('switched on')"), "only that starter is on");
+  const view = await api("GET", "/setup");
+  if (view.starters.filter((s) => s.on).map((s) => s.id).join() !== "first-pr-digest") throw new Error("exactly one starter should be on");
+  await shoot("start-switched-on");
 });
 
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,

@@ -70,6 +70,7 @@ pub mod remote;
 pub mod resolve;
 pub mod runner;
 pub mod scope;
+pub mod setup;
 pub mod sources;
 pub mod steps;
 pub mod triage;

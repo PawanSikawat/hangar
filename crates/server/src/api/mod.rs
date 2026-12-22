@@ -10,6 +10,7 @@ mod library;
 mod profile;
 mod proposals;
 mod runs;
+mod setup;
 mod suggestions;
 mod system;
 
@@ -43,6 +44,13 @@ pub fn routes() -> Router<Engine> {
         .route("/friction/events", post(friction::events))
         .route("/friction/export", post(friction::export))
         .route("/friction/setting", put(friction::set_setting))
+        // first-run setup (#47)
+        .route("/setup", get(setup::view))
+        .route("/setup/detect", post(setup::detect))
+        .route("/setup/start", post(setup::start))
+        .route("/setup/resume", post(setup::resume))
+        .route("/setup/dismiss", post(setup::dismiss))
+        .route("/setup/starters/{id}/on", post(setup::switch_on))
         // automations
         .route("/agents", get(agents::list))
         .route("/agents/default", put(agents::set_default))

@@ -134,6 +134,10 @@ Fix… (#14 slice 16, `engine/src/fix.rs`) repairs a definition that does not lo
 - writes with `create_dir` and `create_new`, and reloads;
 - undoes only what it made if anything stops loading.
 
+## First-run setup (#47)
+
+`Engine::setup_detect` (`engine/src/setup.rs`) finds and proposes, and writes nothing. `Engine::setup_start` is the one confirmation: Verify safety on the chosen tool, then (only if trusted) the default tool and the fixed starters of `hangar_core::setup`, written paused through `write_paused` (the writer Describe it's Save uses), each checked by `verify_starter` and its health, then tried through `shadow_trial_of`, the shared shadow try also used by an example's draft (#48). A try needs `agent_ready` for the tool that would run it before any run exists. Progress (`Progress`) is an `app_state` value, so setup resumes after a restart; what a try drafted stays in memory.
+
 ## A new automation from an example (#48)
 
 `Engine::describe_from_example` (`engine/src/example.rs`) is Describe it with an example:

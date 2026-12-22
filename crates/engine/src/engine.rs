@@ -50,6 +50,8 @@ pub(crate) struct Inner {
     /// Held for the length of one shadow run of a draft made from an example (#48), by the task
     /// that owns the run, until the run has ended.
     pub trial_gate: Arc<tokio::sync::Mutex<()>>,
+    /// First-run setup (#47): whether it is going, and what its tries showed (memory only).
+    pub setup: Mutex<crate::setup::SetupMem>,
     /// Shadow runs (#48), by run id: the private registry snapshot the run executes from (the live
     /// registry plus its unsaved draft, which nothing else ever sees) and the example it was given,
     /// which is never written to the run's row.
@@ -302,6 +304,7 @@ impl EngineBuilder {
                 stopping: std::sync::atomic::AtomicBool::new(false),
                 described: Mutex::new(Vec::new()),
                 trial_gate: Arc::new(tokio::sync::Mutex::new(())),
+                setup: Mutex::new(Default::default()),
                 shadow: Mutex::new(HashMap::new()),
                 active: Mutex::new(HashMap::new()),
                 slots,
@@ -680,6 +683,8 @@ impl Engine {
         if swept > 0 {
             tracing::info!("cleared what {swept} shadow run(s) of an example left");
         }
+        // A setup left unfinished is told to the friction log, once, at the step where it stopped (#47).
+        self.setup_note_abandoned().await;
         // Workspaces a stop left in `live/` move into their runs' records.
         // Each walks its files (`settle` looks for links), so off the workers.
         let mut set_aside = Vec::new();

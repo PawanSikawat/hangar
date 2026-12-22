@@ -99,6 +99,12 @@ str_enum! {
         FixCancelled => "fix.cancelled",
         FixHandEdit => "fix.hand_edit",
         SetupFirstGoodRun => "setup.first_good_run",
+        /// A step of first-run setup was reached (#47); `element` is the step.
+        SetupStep => "setup.step",
+        /// The first starter tried in shadow produced something to look at (#47); `duration_ms` since the home was made.
+        SetupFirstGoodTry => "setup.first_good_try",
+        /// First-run setup was left unfinished (#47); `element` is the step where it stopped.
+        SetupAbandoned => "setup.abandoned",
         SuggestionOffered => "suggestion.offered",
         SuggestionAccepted => "suggestion.accepted",
         SuggestionRejected => "suggestion.rejected",
@@ -138,6 +144,7 @@ impl Kind {
                 | Kind::DecisionPage
                 | Kind::NewOpened
                 | Kind::NewAbandoned
+                | Kind::SetupAbandoned
                 | Kind::FixOpened
                 | Kind::FixCancelled
                 | Kind::QuestionResolved
@@ -756,6 +763,19 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
             first_good.add(e.at, d);
         }
     }
+    let mut first_try = Samples::default();
+    for e in of_kind(Kind::SetupFirstGoodTry) {
+        if let Some(d) = e.duration_ms {
+            first_try.add(e.at, d);
+        }
+    }
+    let mut abandoned =
+        tally("setup.abandoned", "Setup and creation", "First-run setup left unfinished", count_of(Kind::SetupAbandoned), None);
+    let mut left_at: BTreeMap<String, usize> = BTreeMap::new();
+    for e in of_kind(Kind::SetupAbandoned) {
+        *left_at.entry(e.element.as_ref().map(|t| t.as_str().to_string()).unwrap_or_else(|| "other".into())).or_default() += 1;
+    }
+    abandoned.parts = left_at.into_iter().collect();
 
     // Questions with a recommendation (#46): the time to answer, by whether the recommendation was
     // taken, so a before and after (the weekly trend) and with and without one can be read.
@@ -816,6 +836,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         m(&new_enabled, "setup.new_saved_to_enabled", "Setup and creation", "New… saved to enabled", Unit::Ms),
         m(&fix_time, "setup.fix_to_applied", "Setup and creation", "Fix… to applied", Unit::Ms),
         m(&first_good, "setup.init_to_first_good_run", "Setup and creation", "Setup to the first good run", Unit::Ms),
+        m(&first_try, "setup.init_to_first_good_try", "Setup and creation", "Setup to the first starter's shadow draft", Unit::Ms),
     ];
 
     let mut measures = measures;
@@ -937,6 +958,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         tally("setup.new_first_run", "Setup and creation", "New… first run", count_of(Kind::NewFirstRun), Some(count_of(Kind::NewOpened))),
         tally("setup.new_enabled", "Setup and creation", "New… enabled", count_of(Kind::NewEnabled), Some(count_of(Kind::NewOpened))),
         tally("setup.new_abandoned", "Setup and creation", "New… given up", count_of(Kind::NewAbandoned), Some(count_of(Kind::NewOpened))),
+        abandoned,
         tally("setup.fix_opened", "Setup and creation", "Fix… opened", count_of(Kind::FixOpened), None),
         tally("setup.fix_applied", "Setup and creation", "Fix… applied", count_of(Kind::FixApplied), Some(count_of(Kind::FixOpened))),
         tally("setup.hand_edits", "Setup and creation", "Problems that needed a hand edit", count_of(Kind::FixHandEdit), None),
@@ -1356,6 +1378,25 @@ mod tests {
         assert_eq!(measure(&s, "setup.fix_to_applied").p50, Some(5 * 60_000));
         assert_eq!(measure(&s, "setup.init_to_first_good_run").p50, Some(60_000));
         assert_eq!(tally_of(&s, "setup.new_saved").of, Some(1));
+    }
+
+    #[test]
+    fn first_run_setup_is_measured_by_its_first_shadow_draft_and_where_it_was_left() {
+        let mut first = ev(Kind::SetupFirstGoodTry, 1);
+        first.duration_ms = Some(90_000);
+        let mut left = ev(Kind::SetupAbandoned, 2);
+        left.element = Some(tag("check"));
+        let mut left_again = ev(Kind::SetupAbandoned, 3);
+        left_again.element = Some(tag("check"));
+        let mut other = ev(Kind::SetupAbandoned, 4);
+        other.element = None;
+        let s = summarise(&[ev(Kind::SetupStep, 0), first, left, left_again, other], at(5));
+        assert_eq!(measure(&s, "setup.init_to_first_good_try").p50, Some(90_000));
+        let t = tally_of(&s, "setup.abandoned");
+        assert_eq!(t.n, 3);
+        assert_eq!(t.parts, [("check".to_string(), 2), ("other".to_string(), 1)]);
+        assert!(!Kind::SetupStep.from_page() && !Kind::SetupFirstGoodTry.from_page(), "only Hangar records these");
+        assert!(Kind::SetupAbandoned.from_page(), "the page says it left before confirming anything");
     }
 
     #[test]

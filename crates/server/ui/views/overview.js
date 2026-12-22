@@ -78,10 +78,12 @@ export async function renderOverview(host) {
       api("/costs?months=3"),
       api("/automations"),
     ]);
+    const setup = await api("/setup").catch(() => null);
     const home = meta.home.replace(/^\/Users\/[^/]+/, "~");
     const greeting = o.inbox || o.items_required ? "Some things need you." : "Nothing urgent.";
     detail.innerHTML = v(html`
       ${head("Overview", [greeting])}
+      ${setup?.offer ? alert("Set up Hangar in about two minutes.", "Hangar finds your AI tool and GitHub login, checks them, and tries a few starters on your real data before anything is switched on.", "", btn("Set up", { cls: "sm", icon: "play", href: "#/start" })) : ""}
       ${!o.automations ? alert("Welcome to Hangar.", html`Your home is <span class="mono">${home}</span>. Add a folder under <span class="mono">automations/</span> with an <span class="mono">automation.yaml</span>, or run <span class="mono">hangar init</span> for two examples.`, "", btn("Open Settings", { cls: "sm", icon: "settings", href: "#/settings" })) : ""}
       ${o.problems ? alert(`${o.problems} problem(s) in your definitions.`, html`${lnk("See them on the Health page", "#/health")}`, "warn") : ""}
       <div class="tiles">

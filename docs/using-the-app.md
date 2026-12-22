@@ -8,6 +8,7 @@ The pages of Hangar's web app and their keys. Starting it: [Getting started](get
 | Inbox | Everything waiting on you: held automations, broken definitions, failing checks or alert channels, low disk (each with its fix), then suggestions and drafts. Edit a draft, then `a` approve or `r` reject |
 | Action items | Tabs for mine / agent / waiting / all open / resolved. `d` done, `s` next status, `1` `2` `3` priority, `x` drop (with a reason), `b` blocked, `t` re-triage, `e` edit, `o` open the source |
 | Runs | Every run with its summary, findings, items, drafts, prompt and live transcript; retry or cancel |
+| First run (`#/start`) | Find your AI tools, `gh` and connectors (proposals only), confirm once, watch the tool's safety check, then see each starter's first shadow draft before switching it on. Offered on the first visit and again for a setup left half-done; the Overview links it while it is offered |
 | Automations | Everything one automation links and may do, why it does or does not run, its health, runs and active cases; `r` run, `h` check health. **New…** drafts one from a sentence, or from an example (paste a message, or name a GitHub pull request or issue): Hangar writes the file with safe defaults, tries it once on the example with nothing sent, and saves it paused with the example as its first eval |
 | Library | Tabs for Skills, Knowledge, Guidelines (who uses what; refresh knowledge), Actions (each automation's policy per action) and Connectors (what each access level grants) |
 | Health | Every check, with its fix |

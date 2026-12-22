@@ -295,13 +295,6 @@ impl Engine {
         if let Some(p) = self.composed_problem(&draft.text, &ticked, item) {
             return Err(EngineError::Invalid(format!("not saved: {p}")));
         }
-        // Paused before it exists, with no tick owed, so nothing fires it.
-        // What the id's state was is put back if the save does not happen.
-        let before_state = self.store().trigger_state(&draft.id).await?;
-        let mut st = before_state.clone();
-        st.paused = true;
-        st.last_fired_at = Some(Utc::now());
-        self.store().set_trigger_state(&draft.id, st).await?;
         // From an example (#48): its first eval is written with the definition, in the owner's home only.
         let eval = kept
             .example
@@ -309,10 +302,7 @@ impl Engine {
             .map(|x| hangar_core::example::eval_text(&x.intent, &x.text, x.shadow_drafts))
             .transpose()
             .map_err(|e| EngineError::Invalid(format!("not saved: {e}")))?;
-        if let Err(e) = self.write_described(&draft, eval.as_deref()).await {
-            let _ = self.store().set_trigger_state(&draft.id, before_state).await;
-            return Err(e);
-        }
+        self.write_paused(&draft, eval.as_deref()).await?;
         // Used once: a second Save of the same draft is refused.
         self.inner.described.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|k| k.id != draft_id);
         self.audit(
@@ -331,6 +321,23 @@ impl Engine {
 }
 
 impl Engine {
+    /// Write a composed automation paused, in a new folder: the one atomic way a new definition is
+    /// written, by Describe it and by first-run setup (#47). Paused before it exists, with no tick
+    /// owed, so nothing fires it; what the id's state was is put back if the write does not happen.
+    /// The caller holds the edit lock.
+    pub(crate) async fn write_paused(&self, draft: &Draft, eval: Option<&str>) -> Result<()> {
+        let before_state = self.store().trigger_state(&draft.id).await?;
+        let mut st = before_state.clone();
+        st.paused = true;
+        st.last_fired_at = Some(Utc::now());
+        self.store().set_trigger_state(&draft.id, st).await?;
+        if let Err(e) = self.write_described(draft, eval).await {
+            let _ = self.store().set_trigger_state(&draft.id, before_state).await;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Write a composed automation into a new folder and reload; undo only
     /// what was made if it, or anything that loaded before, does not load.
     async fn write_described(&self, draft: &Draft, eval: Option<&str>) -> Result<()> {

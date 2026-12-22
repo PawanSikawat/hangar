@@ -36,3 +36,8 @@ digest-note:
   name: Digest note
   description: The weekly digest, posted by you in the team channel.
   type: manual
+
+note-to-self:
+  name: Note to self
+  description: A note you keep; approving it marks it done.
+  type: manual
