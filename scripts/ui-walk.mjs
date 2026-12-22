@@ -805,16 +805,16 @@ await step("runs-question-refused", async () => {
     }
     await go(`#/runs/${last}`);
     await expect(() => b.eval("!!document.querySelector('#refused-card .q.has-rec [data-q=grant]') && document.querySelector('#refused-card .q-why').textContent.includes('refused in 3 of its last 3 runs')"), "the grant is recommended, with the count from the store");
-    await expect(() => b.eval("document.querySelector('#refused-card .q-effect').textContent.startsWith('widens') || document.querySelector('#refused-card .q-effect').textContent.includes('Widens: adds make to make-check')"), "its effect says it widens first");
+    await expect(() => b.eval("document.querySelector('#refused-card .q-effect').textContent.startsWith('widens') || document.querySelector('#refused-card .q-effect').textContent.includes('Widens: adds jq to make-check')"), "its effect says it widens first");
     await expect(() => b.eval("document.activeElement?.dataset?.q === 'grant'"), "the recommended button is focused");
     await shoot("runs-question-refused");
     await b.key("Enter");
-    await b.until("document.querySelector('.dialog')?.textContent.includes('Add make to make-check?')");
-    await expect(() => b.eval("document.querySelector('.dialog .code').textContent.includes('+   tools: [git, make]')"), "the change is shown first, as before");
+    await b.until("document.querySelector('.dialog')?.textContent.includes('Add jq to make-check?')");
+    await expect(() => b.eval("document.querySelector('.dialog .code').textContent.includes('+   tools: [git, jq]')"), "the change is shown first, as before");
     await shoot("runs-question-refused-confirm");
     await b.key("Escape");
     // Enter must not also leave a held key's repeat behind: the file is untouched until the dialog is confirmed.
-    await expect(async () => !readFileSync(file, "utf8").includes("make]"), "nothing written yet");
+    await expect(async () => !readFileSync(file, "utf8").includes("jq]"), "nothing written yet");
   } finally {
     rmSync(dirname(file), { recursive: true, force: true });
     await api("POST", "/reload");

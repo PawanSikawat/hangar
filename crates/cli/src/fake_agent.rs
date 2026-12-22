@@ -23,7 +23,7 @@
 //! | `[MERGED]` | the pull request was merged |
 //! | `Re: [PR` | a follow-up with an item for the agent |
 //! | `[PR #` | an approval drafted |
-//! | `Refusal check` | one `make build` refused every time, nothing else (the walk's repeated refusal, #46) |
+//! | `Refusal check` | one `jq . build.json` refused every time, nothing else (the walk's repeated refusal, #46) |
 //! | `Docs link check` | reads the docs, one command refused, a broken link found (the demo's Antigravity automation, #35) |
 //! | `# Derive \`…\`` (a derived value, #15) | one short note about the document |
 //! | `# Fix a Hangar definition` (#14 slice 16) | the lines back, an odd indent moved one space left |
@@ -458,15 +458,15 @@ fn scenario(full: &str) -> Answer {
     if prompt.contains("Refusal check") {
         let mut a = answer(
             vec![
-                Say("I'll build it."),
-                Tool("Bash", json!({ "command": "make build" })),
-                Output("permission check failed for \"make build\"", true),
+                Say("I'll read the build file."),
+                Tool("Bash", json!({ "command": "jq . build.json" })),
+                Output("permission check failed for \"jq . build.json\"", true),
             ],
             empty_result("Nothing built: the build command was refused."),
             0.0,
             2,
         );
-        a.denials = vec![("Bash", "make build")];
+        a.denials = vec![("Bash", "jq . build.json")];
         return a;
     }
     if prompt.contains("Docs link check") {
@@ -1282,7 +1282,7 @@ mod tests {
     #[test]
     fn the_refusal_check_is_refused_the_same_command_every_time() {
         let a = scenario("# Refusal check\n\nTry the build.");
-        assert_eq!(a.denials, [("Bash", "make build")]);
+        assert_eq!(a.denials, [("Bash", "jq . build.json")]);
         assert_eq!(a.output["outcome"], "ok");
     }
 
