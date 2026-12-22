@@ -65,6 +65,15 @@ pub enum DesktopEvent {
     Closed { id: u32, reason: u32, owner: String },
 }
 
+impl DesktopEvent {
+    /// The notification it is about.
+    pub fn id(&self) -> u32 {
+        match self {
+            DesktopEvent::Action { id, .. } | DesktopEvent::Closed { id, .. } => *id,
+        }
+    }
+}
+
 /// Something that can tell the owner about an event.
 #[async_trait]
 pub trait Notifier: Send + Sync + Debug {

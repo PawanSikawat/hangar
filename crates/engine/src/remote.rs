@@ -329,11 +329,10 @@ impl<S: crate::Scope> Engine<S> {
             .map(|o| o.channel)
             .collect();
         let decided_via = store.decided_via(&d.id).await.ok().flatten();
-        let inbox_only = if d.status == DraftStatus::Pending && !self.interactive_channels().is_empty() {
-            self.remote_refusal(d).await.map(|r| r.reason().to_string())
-        } else {
-            None
-        };
+        // Buttons are offered somewhere: a chat is set up for them, or the desktop notification carries them (#72).
+        let buttons = !self.interactive_channels().is_empty() || self.alert_settings().is_ok_and(|s| s.macos_decide);
+        let inbox_only =
+            if d.status == DraftStatus::Pending && buttons { self.remote_refusal(d).await.map(|r| r.reason().to_string()) } else { None };
         RemoteDraftView { inbox_only, decided_via, offered_on }
     }
 

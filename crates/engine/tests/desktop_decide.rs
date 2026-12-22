@@ -330,6 +330,8 @@ async fn the_same_exclusions_as_chat_keep_buttons_off_and_the_plain_notification
     on(&h).await;
     let secret = propose(&h, "secret", "Re: a", "text").await;
     assert_eq!(h.e.remote_refusal(&secret).await, Some(remote::Refusal::NeverRemote));
+    // The Inbox says why, though no chat is set up: the desktop carries buttons.
+    assert!(h.e.remote_view(&secret).await.inbox_only.is_some_and(|w| w.contains("never_remote")));
     let purge = propose(&h, "purge", "Delete", "text").await;
     assert_eq!(h.e.remote_refusal(&purge).await, Some(remote::Refusal::Destructive));
     until(|| told(&h).len() == 2).await;
@@ -505,6 +507,47 @@ async fn open_opens_the_inbox_and_decides_nothing_and_a_dismissed_notification_k
     assert!(told(&h).is_empty(), "nothing is open for that id any more");
 }
 
+/// A notification id means something only to the service that issued it: after the name changed hands, the
+/// old offer is retired and the draft offered again to the new service, and nothing is closed on the new one
+/// under an id it never issued.
+#[tokio::test]
+async fn an_offer_made_to_another_service_is_retired_and_its_id_is_never_closed_on_the_new_one() {
+    let h = harness().await;
+    on(&h).await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| offers(&h) == 1).await;
+    let (old_id, old) = offer(&h, 0);
+    h.notifier.set_status(ActionsStatus::Available { owner: ":1.77".into() });
+    h.e.offer_checked(&d.id).await;
+    assert_eq!(offers(&h), 2, "offered again, to the service that owns the name now");
+    assert!(h.notifier.closed.lock().expect("closed").is_empty(), "nothing closed under an id the new service never issued");
+    let offers_of = h.e.store().offers_for(&d.id).await.expect("offers");
+    assert_eq!(offers_of.iter().filter(|o| o.state == "open").count(), 1);
+    // A press the old service reports is ignored, and so is the old notification's id at the new one.
+    press(&h, old_id, &key_of(&old, "Approve").expect("approve"), SERVICE);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+    // Decided in the Inbox: the new notification is closed, on the service that has it.
+    h.e.approve_draft(&d.id, Default::default()).await.expect("approved");
+    until(|| h.notifier.closed.lock().expect("closed").contains(&offer(&h, 1).0)).await;
+}
+
+/// A server that closes a notification right after its button was pressed (the usual sequence) must not
+/// close the offer before the press has used its token: what is reported about one notification is handled in order.
+#[tokio::test]
+async fn a_dismissal_that_follows_a_press_does_not_take_the_press_away() {
+    let h = harness().await;
+    on(&h).await;
+    for n in 0..5 {
+        let d = propose(&h, "reply", &format!("Re: {n}"), "text").await;
+        until(|| offers(&h) == n + 1).await;
+        let (id, shown) = offer(&h, n);
+        press(&h, id, &key_of(&shown, "Approve").expect("approve"), SERVICE);
+        h.notifier.emit(DesktopEvent::Closed { id, reason: 2, owner: SERVICE.into() });
+        status_is(&h.e, &d.id, DraftStatus::Sent).await;
+    }
+}
+
 async fn until_offers_closed(h: &H, draft: &str) {
     for _ in 0..3000 {
         if offered(&h.e, draft).await == 0 {
@@ -548,14 +591,15 @@ async fn a_delivery_checked_later_is_offered_then_once_and_a_second_look_adds_no
 async fn presses_while_busy_are_told_to_wait() {
     let h = harness().await;
     on(&h).await;
-    propose(&h, "reply", "Re: x", "text").await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| offers(&h) == 1).await;
     let (id, shown) = offer(&h, 0);
     let approve = key_of(&shown, "Approve").expect("approve");
-    // Far more presses at once than there are slots: each is answered, none is lost silently.
+    // Far more presses at once than there are slots: the ones past the slots are told to wait, the first decides.
     for _ in 0..40 {
         press(&h, id, &approve, SERVICE);
     }
-    until(|| told(&h).len() >= 40).await;
-    assert!(told(&h).iter().any(|t| t.contains("Hangar is busy")) || told(&h).iter().any(|t| t.contains("Approved")));
+    told_has(&h, "Hangar is busy").await;
+    told_has(&h, "Hangar: decided: Approved.").await;
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Sent, "decided once");
 }

@@ -99,9 +99,11 @@ impl<S: crate::Scope> Engine<S> {
         Ok(())
     }
 
-    /// Take an offer's notification away.
+    /// Take an offer's notification away, if the service that has it is the one that owns the name now: a notification
+    /// id means something only to the service that issued it, and another one's must not be closed by it.
     pub(crate) async fn close_desktop(&self, offer: &Offer) {
-        if let Ok(id) = offer.message_ref.parse::<u32>() {
+        let ActionsStatus::Available { owner } = self.inner.notifier.actions_status().await else { return };
+        if let (Ok(id), true) = (offer.message_ref.parse::<u32>(), desktop_config(&owner) == offer.config) {
             self.inner.notifier.close_notification(id).await;
         }
     }
@@ -255,19 +257,31 @@ impl Engine {
         tokio::spawn(async move {
             // A look at the service opens its session, and with it the listener.
             let _ = e.inner.notifier.actions_status().await;
+            // What is reported about one notification is handled in the order it came, each after the one
+            // before: a server that closes a notification right after its button was pressed must not close
+            // the offer before the press has used its token.
+            let mut chain: std::collections::HashMap<u32, tokio::task::JoinHandle<()>> = std::collections::HashMap::new();
             loop {
                 match events.recv().await {
                     Ok(event) => {
-                        let permit = e.inner.chat_state.press_slots.clone().try_acquire_owned();
-                        let e = e.clone();
-                        tokio::spawn(async move {
+                        let previous = chain.remove(&event.id());
+                        chain.retain(|_, h| !h.is_finished());
+                        // A press takes one of the slots (a flood of them is told to wait); a close needs none.
+                        let permit = matches!(event, DesktopEvent::Action { .. })
+                            .then(|| e.inner.chat_state.press_slots.clone().try_acquire_owned());
+                        let (id, e) = (event.id(), e.clone());
+                        let handle = tokio::spawn(async move {
+                            if let Some(previous) = previous {
+                                let _ = previous.await;
+                            }
                             match permit {
-                                Ok(_held) => e.desktop_event(event).await,
-                                Err(_) => {
+                                Some(Err(_)) => {
                                     e.inner.notifier.notify("Hangar is busy", "Another press is being handled; try again in a moment.")
                                 }
+                                _ => e.desktop_event(event).await,
                             }
                         });
+                        chain.insert(id, handle);
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
