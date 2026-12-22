@@ -649,6 +649,28 @@ const MIGRATIONS: &[&str] = &[
     -- The number an alert's sentence was made from, so a send that resumes after a restart says the same.
     ALTER TABLE alerts ADD COLUMN count INTEGER;
     "#,
+    // 44: away mode (#71). What happens once on a return is the database's (AGENTS.md, rule 8): one folded "you are
+    // back" message per target and period (`away_back`: `due` when the return is recorded, for the channels set up
+    // then; `sending` while a pass has it; `sent`; put back to `due` when the post fails or a start finds it cut
+    // off), and one record of each return (`away_returns`: how many rows waited, and when they were cleared). Counts
+    // and times only, never text. The period itself is state (`state/away.json`), not a row, so it can be read
+    // without waiting on the database, as the alert settings are.
+    r#"
+    CREATE TABLE away_back (
+        episode    TEXT NOT NULL,
+        target     TEXT NOT NULL,
+        state      TEXT NOT NULL CHECK (state IN ('due', 'sending', 'sent')),
+        at         TEXT NOT NULL,
+        PRIMARY KEY (episode, target)
+    );
+    CREATE TABLE away_returns (
+        episode     TEXT PRIMARY KEY,
+        returned_at TEXT NOT NULL,
+        waiting     INTEGER NOT NULL,
+        away_ms     INTEGER NOT NULL,
+        cleared_at  TEXT
+    );
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
