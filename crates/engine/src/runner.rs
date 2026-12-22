@@ -145,6 +145,10 @@ impl Engine {
         let reg = shadow.as_ref().map_or_else(|| self.registry(), |s| Arc::clone(&s.reg));
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         self.refuse_if_held(automation_id).await?;
+        // One run of an automation at a time, across processes too (#73): a retry another Hangar is running is not overlapped.
+        if kind == RunKind::Real && req.context.auto_retry.is_none() {
+            self.refuse_beside_a_retry_elsewhere(automation_id).await?;
+        }
         // Over a monthly cap (#5): refused before any run exists, told once a month.
         if let Some(r) = self.over_budget_in(&reg, Some(automation_id)).await.ok().flatten() {
             // A trial's twin only stops its trial: no Inbox item for it (#14 slice 15).

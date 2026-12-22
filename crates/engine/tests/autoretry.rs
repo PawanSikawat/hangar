@@ -580,3 +580,171 @@ async fn a_failed_run_saved_without_its_place_in_the_chain_is_still_settled_from
     // Its failure was announced at the time (it failed for another reason) and again now that the plan fell through.
     assert_eq!(h.alerts().len(), 2);
 }
+
+/// Review of #73, finding 9: an attempt that fails before the link to its run is written still finds the row that
+/// was dropped for it, by its place in the chain.
+#[tokio::test]
+async fn an_attempt_that_fails_before_it_is_linked_still_finds_its_dropped_row() {
+    let h = harness(JOB, "");
+    h.exec.push(rate_limited());
+    let first = h.start().await;
+    // The retry was claimed and given way to, and its run is not linked yet.
+    assert!(h.e.store().claim_auto_retry(&first.id, h.clock.now()).await.expect("claim"));
+    assert!(h.e.store().drop_auto_retry(&first.id, "started", "gave way", h.clock.now()).await.expect("dropped"));
+    h.exec.push(rate_limited());
+    let auto = hangar_core::model::AutoRetry { root: first.id.clone(), attempt: 1, of: 2, cause: None, not_retried: None };
+    let req = StartRun {
+        trigger: TriggerKind::Retry,
+        actor: "hangar".into(),
+        retry_of: Some(first.id.clone()),
+        context: hangar_core::model::RunContext { auto_retry: Some(auto), ..Default::default() },
+        ..StartRun::manual(Map::new())
+    };
+    let run = h.settle(&h.e.start_run("job", req).await.expect("starts").id).await;
+    assert!(h.e.store().auto_retry_at(&first.id, 2).await.expect("row").is_none(), "no further retry after the chain was given way to");
+    assert_eq!(run.context.auto_retry.and_then(|a| a.not_retried).as_deref(), Some("gave way"));
+    assert!(h.alerts().is_empty(), "announced when it was given way to, not again: {:?}", h.alerts());
+}
+
+/// Finding 4: only a run that is not there is gone. A store that cannot be read leaves the retry pending, and a
+/// failure that cannot be read is not dropped with its row.
+#[tokio::test]
+async fn a_store_that_cannot_be_read_never_drops_a_retry_or_loses_a_failure() {
+    let h = harness(JOB, "");
+    h.exec.push(rate_limited());
+    let first = h.start().await;
+    h.e.store().hide_tables(&["runs"], true).await.expect("hidden");
+    h.after(300).await;
+    h.e.store().hide_tables(&["runs"], false).await.expect("back");
+    assert_eq!(h.row_after(&first.id).await.state, "pending", "not taken for a run that is gone");
+    assert!(h.alerts().is_empty());
+    h.after(1).await;
+    assert_eq!(h.runs().await.len(), 2, "and it starts once the store reads again");
+
+    // The same for giving a retry up: a failed run that cannot be read keeps its row, so its failure is announced later.
+    let h = harness(JOB, "");
+    h.exec.push(rate_limited());
+    let first = h.start().await;
+    h.e.store().break_run(&first.id).await.expect("unreadable");
+    let next = h.e.start_run("job", StartRun::manual(Map::new())).await.expect("starts");
+    h.settle(&next.id).await;
+    assert_eq!(h.row_after(&first.id).await.state, "pending", "not dropped with its failure unannounced");
+    assert!(h.alerts().is_empty());
+
+    // A run that is really gone is dropped without a word.
+    let h = harness(JOB, "");
+    h.exec.push(rate_limited());
+    let first = h.start().await;
+    h.e.store().hide_tables(&["runs"], true).await.expect("hidden");
+    h.e.store().hide_tables(&["runs"], false).await.expect("back");
+    let gone = hangar_store::AutoRetryRow {
+        run_id: "never-existed".into(),
+        automation_id: "job".into(),
+        root_id: "never-existed".into(),
+        attempt: 1,
+        cause: "network".into(),
+        due_at: h.clock.now() + chrono::Duration::seconds(10),
+        state: "pending".into(),
+        why: None,
+        new_run_id: None,
+        created_at: h.clock.now(),
+        settled_at: None,
+    };
+    assert!(h.e.store().plan_auto_retry(gone).await.expect("plan"));
+    h.after(10).await;
+    let row = h.row_after("never-existed").await;
+    assert!(row.state == "dropped" && row.why.as_deref() == Some("the failed run is gone"), "{row:?}");
+    assert_eq!(h.alerts().len(), 0, "{:?}: nothing to announce for a run that is not there", first.id);
+}
+
+/// Finding 5: a retry another Hangar process is running is not overlapped by a new run here.
+#[tokio::test]
+async fn a_new_run_is_refused_beside_a_retry_another_process_is_running() {
+    let hold = ScriptedExecutor::holding();
+    let h = harness_with(hold.clone(), JOB, "");
+    hold.push(rate_limited());
+    hold.release();
+    h.start().await;
+    h.clock.advance(Duration::from_secs(300));
+    h.e.tick().await;
+    for _ in 0..500 {
+        if hold.requests().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Another process on the same home and database (a foreground `hangar run`): it does not run the retry, so it cannot stop it.
+    let other = ScriptedExecutor::new();
+    let sent = Arc::new(Mutex::new(vec![]));
+    let b = build(h.home.path(), h.e.store().clone(), &other, &h.clock, &sent);
+    let refused = b.start_run("job", StartRun::manual(Map::new())).await;
+    assert!(matches!(&refused, Err(hangar_engine::EngineError::Conflict(m)) if m.contains("another Hangar process")), "{refused:?}");
+    assert!(other.requests().is_empty());
+    // The retry finishes, and the way is clear.
+    let retry_id = h.runs().await[1].id.clone();
+    hold.release();
+    h.settle(&retry_id).await;
+    assert!(b.start_run("job", StartRun::manual(Map::new())).await.is_ok());
+}
+
+/// Finding 6: a claim whose run was made but never linked is linked, not announced as "Hangar stopped".
+#[tokio::test]
+async fn a_claim_whose_run_was_made_is_linked_and_one_that_was_not_is_announced() {
+    let h = harness(JOB, "");
+    h.exec.push(rate_limited());
+    let first = h.start().await;
+    assert!(h.e.store().claim_auto_retry(&first.id, h.clock.now()).await.expect("claim"));
+    let auto = hangar_core::model::AutoRetry { root: first.id.clone(), attempt: 1, of: 2, cause: None, not_retried: None };
+    let req = StartRun {
+        trigger: TriggerKind::Retry,
+        actor: "hangar".into(),
+        retry_of: Some(first.id.clone()),
+        context: hangar_core::model::RunContext { auto_retry: Some(auto), ..Default::default() },
+        ..StartRun::manual(Map::new())
+    };
+    let made = h.e.start_run("job", req).await.expect("starts");
+    h.settle(&made.id).await;
+    h.after(301).await;
+    let row = h.row_after(&first.id).await;
+    assert_eq!((row.state.as_str(), row.new_run_id.as_deref()), ("started", Some(made.id.as_str())), "linked");
+    assert!(h.alerts().is_empty(), "{:?}", h.alerts());
+
+    // A store that cannot be read says nothing wrongly; with no run made, the loss is announced once it can be.
+    let h = harness(JOB, "");
+    h.exec.push(rate_limited());
+    let first = h.start().await;
+    assert!(h.e.store().claim_auto_retry(&first.id, h.clock.now()).await.expect("claim"));
+    h.e.store().hide_tables(&["runs"], true).await.expect("hidden");
+    h.after(301).await;
+    h.e.store().hide_tables(&["runs"], false).await.expect("back");
+    assert_eq!(h.row_after(&first.id).await.state, "started");
+    assert!(h.alerts().is_empty());
+    h.after(1).await;
+    let row = h.row_after(&first.id).await;
+    assert!(row.state == "dropped" && row.why.as_deref().is_some_and(|w| w.contains("stopped before")), "{row:?}");
+    assert_eq!(h.alerts().len(), 1);
+}
+
+/// Finding 7: a program the owner wrote may have acted, so it is never retried on its own, and a switch to one
+/// while a retry waits cancels it.
+#[tokio::test]
+async fn a_command_executor_is_never_retried_on_its_own() {
+    let h = harness("name: Job\nexecutor: { type: command, command: [sh, ./run.sh] }\n", "");
+    h.exec.push(rate_limited());
+    let run = h.start().await;
+    assert!(h.e.store().auto_retry_after(&run.id).await.expect("row").is_none());
+    let alerts = h.alerts();
+    assert!(alerts.len() == 1 && alerts[0].1.contains("runs a program you wrote"), "{alerts:?}");
+
+    // Switched to a command executor while a retry waits: judged again when it is due.
+    let h = harness(JOB, "");
+    h.exec.push(rate_limited());
+    let first = h.start().await;
+    write(h.home.path(), "automations/job/automation.yaml", "name: Job\nexecutor: { type: command, command: [sh, ./run.sh] }\n");
+    h.e.reload();
+    h.after(300).await;
+    assert_eq!(h.runs().await.len(), 1);
+    let row = h.row_after(&first.id).await;
+    assert!(row.state == "dropped" && row.why.as_deref().is_some_and(|w| w.contains("may now act")), "{row:?}");
+    assert_eq!(h.alerts().len(), 1);
+}

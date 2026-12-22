@@ -44,6 +44,8 @@ pub(crate) enum Acts {
     Hosts,
     /// A connector granted more than read.
     ConnectorWrites(String),
+    /// The executor is a program the owner wrote, which may have acted before it failed (#73).
+    Command,
 }
 
 impl Acts {
@@ -58,6 +60,7 @@ impl Acts {
             Acts::ConnectorWrites(c) => {
                 format!("its {c} connector may write, which a twin cannot do: the pair would differ for that alone")
             }
+            Acts::Command => "a twin would run the program you wrote again on real input".into(),
         }
     }
 
@@ -70,6 +73,7 @@ impl Acts {
             Acts::WritesFolders => "it may have acted: it may write granted folders".into(),
             Acts::Hosts => "it may have acted: it may reach granted hosts".into(),
             Acts::ConnectorWrites(c) => format!("it may have acted: its {c} connector may write"),
+            Acts::Command => "it may have acted: it runs a program you wrote, not an AI tool".into(),
         }
     }
 }
@@ -141,14 +145,24 @@ impl<S: crate::Scope> Engine<S> {
         if !matches!(&g.network, crate::confinement::Network::Hosts(h) if h.is_empty()) {
             return Some(Acts::Hosts);
         }
-        caps.connectors.iter().find(|(_, l)| **l > AccessLevel::Read).map(|(c, _)| Acts::ConnectorWrites(c.to_string()))
+        if let Some((c, _)) = caps.connectors.iter().find(|(_, l)| **l > AccessLevel::Read) {
+            return Some(Acts::ConnectorWrites(c.to_string()));
+        }
+        // Last, so a twin's answer is what it was: a program the owner wrote is not an AI tool's run, and it may have
+        // acted before it failed (#73). Only a retry refuses it; see `trial_eligible`.
+        reg.executor_of(&r.automation.spec).agent().is_none().then_some(Acts::Command)
     }
 
     /// Whether an automation can act through drafts alone, so a twin of its
     /// run can repeat nothing in the world; `Err(why)` otherwise. Decided
     /// from what a run would really be granted.
     pub(crate) fn trial_eligible(&self, automation_id: &str) -> std::result::Result<(), String> {
-        self.acts_beyond_drafts(automation_id).map_or(Ok(()), |a| Err(a.for_twin()))
+        // A command executor never reaches a trial (only a Claude Code automation on a model does), and is not what a
+        // twin judges: the twin rule is unchanged by `Acts::Command`, which only a retry refuses (#73).
+        match self.acts_beyond_drafts(automation_id) {
+            None | Some(Acts::Command) => Ok(()),
+            Some(a) => Err(a.for_twin()),
+        }
     }
 
     /// The trial offer for a candidate automation with too few evals, or why
@@ -684,6 +698,22 @@ mod tests {
         assert!(e.trial_stale(&t2).await.is_some());
         let now = Trial { print: e.trial_print("note").await.expect("print"), ..t };
         assert!(e.trial_stale(&now).await.is_some_and(|w| w.contains("granted programs (jq)")));
+    }
+
+    /// #73: a program the owner wrote is refused by a retry, and the twin rule is what it was.
+    #[tokio::test]
+    async fn a_command_executor_is_refused_by_a_retry_and_judged_by_the_twin_as_before() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let command = "name: Note\nexecutor: { type: command, command: [sh, ./run.sh] }\n";
+        let e = engine(home.path(), command);
+        assert_eq!(e.acts_beyond_drafts("note"), Some(Acts::Command));
+        assert_eq!(e.trial_eligible("note"), Ok(()), "unchanged: a twin never judged the executor");
+        // Another reason still comes first, for both.
+        let home = tempfile::tempdir().expect("tempdir");
+        let e = engine(home.path(), &format!("{command}capabilities: {{ tools: [jq] }}\n"));
+        assert_eq!(e.acts_beyond_drafts("note"), Some(Acts::Programs(vec!["jq".into()])));
+        assert!(e.trial_eligible("note").is_err());
+        assert!(Acts::Command.for_twin().contains("program you wrote") && Acts::Command.for_retry().contains("program you wrote"));
     }
 
     #[tokio::test]

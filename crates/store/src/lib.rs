@@ -180,6 +180,18 @@ impl Store {
         .await
     }
 
+    /// Tests only: make one run's row unreadable (its stored context is not valid), so reading it fails with an
+    /// error that is not "not found" while every other run still reads and writes.
+    #[cfg(feature = "test-support")]
+    pub async fn break_run(&self, run_id: &str) -> Result<()> {
+        let run_id = run_id.to_string();
+        self.call(move |c| {
+            c.execute("UPDATE runs SET context = '{' WHERE id = ?1", rusqlite::params![run_id])?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Tests only: make every read of these tables fail ("no such table"), as an unreadable source
     /// would, by renaming them aside (`hide = true`), or put them back (`false`).
     #[cfg(feature = "test-support")]

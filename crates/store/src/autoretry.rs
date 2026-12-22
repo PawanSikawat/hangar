@@ -149,6 +149,16 @@ impl Store {
         self.call(move |c| Ok(c.query_row("SELECT * FROM auto_retries WHERE run_id = ?1", params![run_id], from_row).optional()?)).await
     }
 
+    /// The retry at a place in a chain: how an attempt finds its own row even before its run is linked to it.
+    pub async fn auto_retry_at(&self, root_id: &str, attempt: u8) -> Result<Option<AutoRetryRow>> {
+        let root_id = root_id.to_string();
+        self.call(move |c| {
+            Ok(c.query_row("SELECT * FROM auto_retries WHERE root_id = ?1 AND attempt = ?2", params![root_id, attempt], from_row)
+                .optional()?)
+        })
+        .await
+    }
+
     /// The retry that became this run.
     pub async fn auto_retry_that_started(&self, new_run_id: &str) -> Result<Option<AutoRetryRow>> {
         let new_run_id = new_run_id.to_string();
@@ -227,6 +237,8 @@ mod tests {
             [(1, DROPPED, Some("gave way")), (2, DROPPED, Some("held"))]
         );
         assert_eq!(s.auto_retry_after("r2").await.expect("after").map(|r| r.attempt), Some(2));
+        assert_eq!(s.auto_retry_at("r1", 2).await.expect("at").map(|r| r.run_id), Some("r2".into()));
+        assert!(s.auto_retry_at("r1", 3).await.expect("none").is_none());
         assert!(s.auto_retry_after("nope").await.expect("none").is_none());
     }
 

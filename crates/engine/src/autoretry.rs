@@ -28,7 +28,7 @@ use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::enums::{RunStatus, TriggerKind};
 use hangar_core::friction::Kind as FrictionKind;
 use hangar_core::model::{AutoRetry, Passing, Run, RunContext, RunKind};
-use hangar_store::{AutoRetryRow, RETRY_DROPPED, RETRY_PENDING, RETRY_STARTED, RunFilter};
+use hangar_store::{AutoRetryRow, RETRY_DROPPED, RETRY_PENDING, RETRY_STARTED, RunFilter, StoreError};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -157,7 +157,9 @@ impl RunEngine {
         };
         // A retry that was given way to the automation's next run: its chain was announced then.
         if attempt > 0 {
-            if let Ok(Some(row)) = self.inner.store.auto_retry_that_started(&run.id).await {
+            // By its place in the chain, not by the link to this run: a run that failed before the link was written
+            // still finds the row that was dropped for it.
+            if let Ok(Some(row)) = self.inner.store.auto_retry_at(&root, attempt).await {
                 if row.state == RETRY_DROPPED {
                     run.context.auto_retry = Some(AutoRetry { root, attempt, of, cause: passing, not_retried: row.why });
                     return true;
@@ -263,7 +265,19 @@ impl Engine {
         let now = self.now();
         // A claimed retry that never became a run: Hangar stopped between the two.
         for row in self.inner.store.lost_auto_retries(now - LOST_AFTER).await.unwrap_or_default() {
-            self.give_up(&row, RETRY_STARTED, "Hangar stopped before it could start", true).await;
+            // The run may have been made and only its link lost: find it before saying nothing started.
+            match self.run_of_attempt(&row).await {
+                Ok(Some(run)) => {
+                    if let Err(e) = self.inner.store.set_auto_retry_run(&row.run_id, &run.id).await {
+                        tracing::warn!("could not link the retry of {} to {}: {e}", row.run_id, run.id);
+                    }
+                }
+                Ok(None) => {
+                    self.give_up(&row, RETRY_STARTED, "Hangar stopped before it could start", true).await;
+                }
+                // Not told wrongly for a store that could not be read: the next tick looks again.
+                Err(e) => tracing::warn!("could not look for the run of a retry of {}: {e}", row.run_id),
+            }
         }
         for row in self.inner.store.due_auto_retries(now).await.unwrap_or_default() {
             let one = self.start_auto_retry(row, now);
@@ -275,9 +289,17 @@ impl Engine {
 
     /// One due retry: start it, wait for it, or give it up with the reason.
     async fn start_auto_retry(&self, row: AutoRetryRow, now: chrono::DateTime<Utc>) {
-        let Ok(old) = self.inner.store.get_run(&row.run_id).await else {
-            self.give_up(&row, RETRY_PENDING, "the failed run is gone", false).await;
-            return;
+        let old = match self.inner.store.get_run(&row.run_id).await {
+            Ok(old) => old,
+            // Only a run that is not there is gone; a store that could not be read leaves the row for the next tick.
+            Err(StoreError::NotFound(_)) => {
+                self.give_up(&row, RETRY_PENDING, "the failed run is gone", false).await;
+                return;
+            }
+            Err(e) => {
+                tracing::warn!("could not read {} for its retry: {e}", row.run_id);
+                return;
+            }
         };
         let reg = self.registry();
         let state = self.inner.store.trigger_state(&row.automation_id).await.ok();
@@ -342,7 +364,10 @@ impl Engine {
         };
         match self.start_run(&row.automation_id, req).await {
             Ok(run) => {
-                let _ = self.inner.store.set_auto_retry_run(&row.run_id, &run.id).await;
+                // A link that cannot be written is found again by the sweep for claims with no run.
+                if let Err(e) = self.inner.store.set_auto_retry_run(&row.run_id, &run.id).await {
+                    tracing::warn!("could not link the retry of {} to {}: {e}", row.run_id, run.id);
+                }
                 // The automation's next run began while this one was being made: it gave way, and so does this.
                 let given_way =
                     self.inner.store.auto_retry_after(&row.run_id).await.ok().flatten().is_some_and(|r| r.state == RETRY_DROPPED);
@@ -360,9 +385,18 @@ impl Engine {
     /// Give a retry up, saying why. When `announce`, the failed run's usual failure (item and alert)
     /// is raised now, since nothing retries it any more. True when this call took the row.
     async fn give_up(&self, row: &AutoRetryRow, from: &str, why: &str, announce: bool) -> bool {
+        // The failed run is read first: a failure that cannot be announced must not be dropped with its row.
+        let old = match self.inner.store.get_run(&row.run_id).await {
+            Ok(old) => Some(old),
+            Err(StoreError::NotFound(_)) => None,
+            Err(e) => {
+                tracing::warn!("could not read {} to give up its retry: {e}", row.run_id);
+                return false;
+            }
+        };
         let took = self.inner.store.drop_auto_retry(&row.run_id, from, why, self.now()).await.unwrap_or(false);
         if took {
-            if let Ok(mut old) = self.inner.store.get_run(&row.run_id).await {
+            if let Some(mut old) = old {
                 // A run saved before Hangar stopped may lack its place in the chain: the row knows it.
                 let of = u8::try_from(self.registry().settings.auto_retry_waits_secs.len()).unwrap_or(u8::MAX);
                 let mut a = old.context.auto_retry.clone().unwrap_or_else(|| AutoRetry {
@@ -405,6 +439,27 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// The run made for a retry, found by its place in the chain (its own context says it), when the link to it was lost.
+    async fn run_of_attempt(&self, row: &AutoRetryRow) -> Result<Option<Run>> {
+        let recent = RunFilter { automation_id: Some(row.automation_id.clone()), limit: Some(200), ..Default::default() };
+        let runs = self.inner.store.list_runs(recent).await?;
+        Ok(runs.into_iter().find(|r| r.context.auto_retry.as_ref().is_some_and(|a| a.root == row.root_id && a.attempt == row.attempt)))
+    }
+
+    /// A retry of this automation running in another Hangar process (a foreground `hangar run`, or the server when
+    /// this is the foreground) cannot be stopped from here, so a new run is refused instead of overlapping it (#73).
+    pub(crate) async fn refuse_beside_a_retry_elsewhere(&self, automation_id: &str) -> Result<()> {
+        for row in self.inner.store.auto_retries_in(automation_id, RETRY_STARTED).await? {
+            let Some(id) = row.new_run_id.filter(|id| !self.is_active(id)) else { continue };
+            if !self.inner.store.get_run(&id).await?.status.is_terminal() {
+                return Err(crate::EngineError::Conflict(format!(
+                    "a retry of {automation_id} is running in another Hangar process; stop it there or wait for it"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// What the run page shows about automatic retries of `run`; `None` when they have nothing to do with it.
