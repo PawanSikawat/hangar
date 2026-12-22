@@ -4,7 +4,7 @@ Installing Hangar, trying it offline, starting your own home, the command line, 
 
 ## Install
 
-One command installs the release binary for your Mac (Apple silicon or Intel) or Linux x86_64 into `~/.local/bin`:
+One command installs the release binary for your Mac (Apple silicon or Intel) or Linux (x86_64 or ARM64, such as a Raspberry Pi 4 or 5 on a 64-bit system) into `~/.local/bin`:
 
 ```sh
 curl -fsSL https://github.com/PawanSikawat/hangar/releases/latest/download/install.sh | sh
@@ -13,6 +13,8 @@ curl -fsSL https://github.com/PawanSikawat/hangar/releases/latest/download/insta
 To read the script first: `curl -fsSLO https://github.com/PawanSikawat/hangar/releases/latest/download/install.sh`, then `sh install.sh`. It needs the [GitHub CLI](https://cli.github.com) installed (not signed in) to check the binary's attestation.
 
 `install.sh` picks the binary for your machine, checks its SHA-256 and where it was built (the release's attestation must say this exact file came from this repository's release workflow, for that release's tag), and installs it (`HANGAR_VERSION=v0.2.0` for a specific release, `HANGAR_INSTALL_DIR` for another folder). The check needs the GitHub CLI installed (a version with `gh attestation verify --source-ref`), not signed in. Without the GitHub CLI `install.sh` refuses unless you set `HANGAR_ALLOW_UNVERIFIED=1`, which checks the SHA-256 only; with it, a failed check always refuses.
+
+32-bit ARM (`armv7`, `armhf`) has no release binary: `install.sh` says so and points here. An AI tool that has no Linux ARM64 build shows on the AI tools page as not installed, with the reason, not as a failure; Verify safety runs on ARM like anywhere else, so a tool whose sandbox does not hold there is blocked.
 
 From source: `cargo install --git https://github.com/PawanSikawat/hangar hangar`, or `cargo build --release` in a clone.
 

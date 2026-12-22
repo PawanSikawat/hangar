@@ -1,7 +1,7 @@
 # Every push to main and every pull request: format, lints, tests, a RustSec
 # advisory audit, install.sh's checks, a walk through every screen of the
 # real app against the offline demo (`hangar test`), and the release's smoke
-# test on the release's own Linux runner. A release waits for this
+# test on the release's own Linux runners (x86_64 and ARM64). A release waits for this
 # to pass on its commit.
 name: CI
 
@@ -194,10 +194,16 @@ jobs:
           retention-days: 14
 
   release-smoke:
-    name: Release smoke test (Ubuntu 22.04)
+    name: Release smoke test (${{ matrix.os }})
     # The release builds Linux binaries on ubuntu-22.04 (glibc 2.35) and runs this there; its
     # procps `kill` differs from ubuntu-latest's, and once took the release's runner down.
-    runs-on: ubuntu-22.04
+    # The same on GitHub's ARM runner (#52), so ARM breakage (a dependency, a path, a tool's
+    # sandbox) shows on every push and not first at a release. One cold build each, no cache.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

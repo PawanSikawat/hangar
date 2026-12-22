@@ -608,6 +608,12 @@ tail. It shows edits in the middle, nothing more.
   offline against its bundle, pinned to the workflow and the release's tag,
   refusing without the GitHub CLI unless told otherwise. Checked end to end on
   v0.1.0, the first public release (2026-12-21).
+- A Linux ARM64 release build (#52): built and smoke-tested natively on
+  `ubuntu-22.04-arm` (same glibc as x86_64), installed by `install.sh` like the
+  other targets, smoke-tested on every push too. Confinement is each AI tool's
+  own sandbox, checked on the machine by Verify safety, so nothing in Hangar's
+  own code is CPU-specific. Not yet proven on a real ARM run or release; 32-bit
+  ARM is not built (`install.sh` refuses it).
 - Antigravity passed Verify safety on a real machine (1.5.25, 2026-12-18,
   #11). It is still blocked while your own Antigravity `settings.json` allows
   `command(…)` rules, which it merges into every run and which run outside its

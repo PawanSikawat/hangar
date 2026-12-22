@@ -10,7 +10,7 @@ Every push to `main` and every pull request runs `.github/workflows/ci.yml`:
 - **Install script**: `shellcheck`, then `scripts/install-test.sh` under the runner's `/bin/sh` (dash): `install.sh` against stand-in `gh` and `curl`, covering the verified, refused, signed-out, no-`gh`, pinned, changed, bundle-less and symlinked cases.
 - **UI walkthrough**: a release build, then `scripts/ui-walk.mjs` against `hangar test` in headless Chrome. The screenshots are kept as the `ui-walk-screens` artifact for two weeks.
 - **End-to-end scenarios**: `scripts/scenarios.mjs` on the same build (the real-mail scenario is skipped; it needs `HANGAR_SCENARIO_MAIL`).
-- **Release smoke test**: a release build on `ubuntu-22.04`, the runner the release builds Linux binaries on, then `hangar --version` and `hangar test --no-serve` (10 minutes at most), exactly as the release does.
+- **Release smoke test**: a release build on `ubuntu-22.04` and on `ubuntu-22.04-arm`, the runners the release builds its Linux binaries on, then `hangar --version` and `hangar test --no-serve` (10 minutes at most), exactly as the release does.
 
 **Locally (optional):** `sh scripts/ci-local.sh [BASE]` runs every job above on the committed HEAD (the release smoke test as `hangar test --no-serve` on this machine, not on Ubuntu 22.04) (uncommitted changes are refused), with coverage against `BASE` (default `origin/main`, so every unpushed commit counts). It runs every job even after one fails, prints each job's result by its CI name, and exits non-zero if any failed; logs are in `$TMPDIR/hangar-ci-local/`. Use it when you want every job before pushing, or when GitHub Actions cannot run. On macOS without rustup's `llvm-tools`, set `LLVM_COV` and `LLVM_PROFDATA`.
 
@@ -24,21 +24,28 @@ Every push to `main` and every pull request runs `.github/workflows/ci.yml`:
    git push origin v0.2.0
    ```
 
-3. `.github/workflows/release.yml` requires the tagged commit to be on `main` (an ancestor of `origin/main`, so a tag on a pull-request branch fails) and waits until the CI run of the push to `main` for that commit has passed (a green pull-request run does not count; push or merge the commit to `main` first), checks the tag against the version, builds the binaries, runs `hangar --version` and `hangar test --no-serve` on the native ones (CI's `release-smoke` job runs the same on the release's Linux runner for every commit), and publishes a GitHub release with notes generated from the merged changes:
+3. `.github/workflows/release.yml` requires the tagged commit to be on `main` (an ancestor of `origin/main`, so a tag on a pull-request branch fails) and waits until the CI run of the push to `main` for that commit has passed (a green pull-request run does not count; push or merge the commit to `main` first), checks the tag against the version, builds the binaries, runs `hangar --version` and `hangar test --no-serve` on the native ones (CI's `release-smoke` job runs the same on the release's two Linux runners for every commit), and publishes a GitHub release with notes generated from the merged changes:
 
    | Asset | For |
    |---|---|
    | `hangar-aarch64-apple-darwin.tar.gz` | macOS, Apple silicon |
    | `hangar-x86_64-apple-darwin.tar.gz` | macOS, Intel |
    | `hangar-x86_64-unknown-linux-gnu.tar.gz` | Linux x86_64 (glibc 2.35+) |
+   | `hangar-aarch64-unknown-linux-gnu.tar.gz` | Linux ARM64 (glibc 2.35+), built and smoke-tested natively on `ubuntu-22.04-arm` (#52) |
    | `*.sha256` | the checksum of each archive |
    | `*.tar.gz.sigstore.json` | each archive's build attestation (provenance) |
    | `install.sh` | picks the right archive, checks it, installs it |
    | `install.sh.sigstore.json` | the script's own attestation |
 
+   `install.sh` pins no checksum of its own: it downloads the archive's `.sha256` and attestation from the same release, so a new target's checksum exists as soon as a release builds it (v0.1.0's three archives are the only pinned ones). On a release made before a target existed, `install.sh` says that release has no build for the machine and installs nothing; 32-bit ARM is refused with a pointer to building from source.
+
    Asset names carry no version, so `releases/latest/download/<asset>` always points at the newest release.
 
 4. A private repository cannot release: GitHub attests builds only for public repositories, and the `version` job stops with that reason rather than publish an unattested release.
+
+## Trying the release workflow without releasing
+
+Actions > Release > Run workflow (`workflow_dispatch`, any branch) builds and smoke-tests every target, ARM64 included, and keeps the archives as the run's artifacts for download. It needs no tag and skips the `tested` wait. It cannot publish: the jobs that attest or create a release (`attest`, `attest-installer`, `publish`) run only for a tag push (`github.event_name == 'push'`), and the build job holds `contents: read` only. The workflow file must be on the default branch for the button to appear; before that, `gh workflow run release.yml --ref <branch>` works once it is.
 
 ## Provenance (#12)
 

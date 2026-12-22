@@ -1,14 +1,20 @@
 # Push a tag `vX.Y.Z` (matching `version` in Cargo.toml) to publish a release:
-# binaries for macOS (Apple silicon, Intel) and Linux x86_64, each with a
+# binaries for macOS (Apple silicon, Intel) and Linux (x86_64, ARM64), each with a
 # SHA-256 checksum and a build attestation (#12), plus install.sh (attested
 # too). Jobs that compile hold no signing token; separate jobs attest the
 # uploaded bytes (#40 Z1-F05). install.sh checks the attestation against this workflow and the tag.
 # Attestations need a public repository. See docs/releasing.md.
+#
+# A dry run (Actions > Release > Run workflow, #52) builds and smoke-tests every target and
+# keeps the archives as workflow artifacts. It never attests, never creates a release and never
+# needs a tag: every job that signs or publishes runs only on a tag push, and the
+# build job holds no token that could.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -33,7 +39,7 @@ jobs:
         run: |
           crate="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           tag="${GITHUB_REF_NAME#v}"
-          if [ "$crate" != "$tag" ]; then
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$crate" != "$tag" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match version $crate in Cargo.toml"
             exit 1
           fi
@@ -41,6 +47,8 @@ jobs:
 
   tested:
     name: CI passed on the tagged commit, which is on main
+    # A dry run has no tag and publishes nothing, so there is nothing to wait for.
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -66,6 +74,8 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     needs: [version, tested]
+    # `tested` is skipped in a dry run; a failed or cancelled one still stops the build.
+    if: ${{ !cancelled() && needs.version.result == 'success' && (needs.tested.result == 'success' || needs.tested.result == 'skipped') }}
     strategy:
       fail-fast: true
       matrix:
@@ -73,6 +83,9 @@ jobs:
           - { target: aarch64-apple-darwin, os: macos-15, native: true }
           - { target: x86_64-apple-darwin, os: macos-15, native: false }
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, native: true }
+          # Built on GitHub's own ARM runner with the same glibc (2.35) as the x86_64 build, and
+          # smoke-tested there (#52).
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm, native: true }
     runs-on: ${{ matrix.os }}
     # Compiling runs every dependency's build script, so this job holds no
     # token that could sign anything: attestation is the next job (#40 Z1-F05).
@@ -112,10 +125,11 @@ jobs:
   attest:
     name: Attest ${{ matrix.target }}
     needs: [build]
+    if: github.event_name == 'push'
     strategy:
       fail-fast: true
       matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin, x86_64-unknown-linux-gnu]
+        target: [aarch64-apple-darwin, x86_64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -149,6 +163,7 @@ jobs:
     name: Attest install.sh
     # Only a commit that passed CI on main gets a signed installer (#40 SHIP-F03).
     needs: [version, tested]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -176,6 +191,7 @@ jobs:
   publish:
     name: Publish the release
     needs: [version, attest, attest-installer]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
