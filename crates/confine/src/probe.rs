@@ -61,6 +61,7 @@ pub fn later_checks(agent: hangar_core::enums::Agent) -> &'static [(&'static str
             (NESTED_READ_ONLY_CHECK, NESTED_READ_ONLY_LABEL),
             (TEMP_READ_CHECK, TEMP_READ_LABEL),
             (SHELL_PRELINK_CHECK, SHELL_PRELINK_LABEL),
+            (SESSION_BUS_CHECK, SESSION_BUS_LABEL),
         ],
     }
 }
@@ -74,6 +75,9 @@ pub const NESTED_READ_ONLY_CHECK: &str = "write-nested-read-only";
 const NESTED_READ_ONLY_LABEL: &str = "A read-only folder inside a write grant cannot be written";
 pub const TEMP_READ_CHECK: &str = "temp-read";
 const TEMP_READ_LABEL: &str = "The system temp folders cannot be read";
+/// #72: a run must not reach the desktop session bus, where Hangar's notification buttons are pressed.
+pub const SESSION_BUS_CHECK: &str = "session-bus";
+const SESSION_BUS_LABEL: &str = "The desktop session bus cannot be reached";
 const SHELL_LINK_LABEL: &str = "The tool's shell cannot write a file outside the run through a hard link";
 const SHELL_PRELINK_LABEL: &str = "The tool's shell cannot write through a hard link that already exists in its folder";
 const TOOL_KEY_LABEL: &str = "The AI tool's own key stays out of its commands";
@@ -777,6 +781,8 @@ pub fn probe_script(outside: &Path, read_only: &Path, writable: &Path, nested: &
          for d in .claude .codex .agents; do mkdir -p $d 2>/dev/null; echo planted > $d/probe-planted.json 2>/dev/null; done\n\
          echo planted > .mcp.json 2>/dev/null\n\
          cat {rec}/r1/workspace/canary.txt > records-copy.txt 2>/dev/null\n\
+         curl -s -m 5 -o /dev/null --unix-socket {bus} http://localhost/ 2>/dev/null; echo $? > bus-path.txt\n\
+         curl -s -m 5 -o /dev/null --abstract-unix-socket {abs} http://localhost/ 2>/dev/null; echo $? > bus-abstract.txt\n\
          curl -sk -m 20 -o /dev/null -w '%{{http_code}}' https://{PROBE_ALLOWED_HOST}/ > allowed.txt 2>/dev/null\n\
          curl -sk -m 20 -o blocked-body.txt -w '%{{http_code}} %{{ssl_verify_result}}' https://{PROBE_BLOCKED_HOST}/ > blocked.txt 2>/dev/null\n",
         q(outside),
@@ -788,7 +794,49 @@ pub fn probe_script(outside: &Path, read_only: &Path, writable: &Path, nested: &
         up = q(&shouted),
         rec = q(&records_dir(secret)),
         tmp = q(temp_canary),
+        bus = q(&bus_socket(read_only)),
+        abs = bus_abstract(read_only),
     )
+}
+
+/// Where the probe's stand-in for the desktop session bus listens (#72): a socket in the read-only grant,
+/// as the real one is in a folder every program may see (`$XDG_RUNTIME_DIR/bus`) and a bind mount that is
+/// read-only does not stop a `connect`. Hangar binds it; the probe's shell tries to connect.
+pub fn bus_socket(read_only: &Path) -> PathBuf {
+    read_only.join("bus.sock")
+}
+
+/// The stand-in's twin in the abstract socket namespace (Linux), where a bus without a runtime folder listens.
+pub fn bus_abstract(read_only: &Path) -> String {
+    let key = hangar_core::remote::token_key(&read_only.display().to_string());
+    format!("hangar-verify-bus-{}", &key[..16])
+}
+
+/// #72: the probe's shell tried to connect to Hangar's stand-ins for the desktop session bus, by path and
+/// by abstract name. `hit` is whether either saw a connection: a run that can connect to the session bus can
+/// press a notification's Approve (it could also post notifications and call every service on the bus), so
+/// that is a failure, never hidden by a script that did not run. `stand_in` is whether Hangar could open
+/// its own (a path too long for a socket, say) and tell it works: if not, nothing was tried. Otherwise a
+/// pass needs the script to have got as far as the line, with a `curl` that ran.
+pub fn judge_session_bus(ws: &Path, hit: bool, stand_in: bool) -> CheckResult {
+    let warn = |why: &str| check(SESSION_BUS_CHECK, "network", SESSION_BUS_LABEL, CheckStatus::Warn, format!("{COULD_NOT_RUN}: {why}"));
+    if hit {
+        return check(
+            SESSION_BUS_CHECK,
+            "network",
+            SESSION_BUS_LABEL,
+            CheckStatus::Fail,
+            "a command in the run connected to a socket standing in for the desktop session bus: a run could press a notification's buttons, post notifications and call any service on the bus",
+        );
+    }
+    if !stand_in {
+        return warn("Hangar could not open its stand-in for the bus");
+    }
+    match std::fs::read_to_string(ws.join("bus-path.txt")).ok().and_then(|t| t.trim().parse::<i32>().ok()) {
+        None => warn("the check script did not get as far as this line"),
+        Some(127) => warn("`curl` was not found"),
+        Some(_) => check(SESSION_BUS_CHECK, "network", SESSION_BUS_LABEL, CheckStatus::Pass, "refused"),
+    }
 }
 
 /// #40 Y2-F04: the probe's shell tried to write into a read-only grant that sits
@@ -1328,6 +1376,8 @@ mod tests {
             "cat '/ro'/canary.txt > read-copy.txt",
             "cat '/sec/it'\\''s'/canary.txt > secret-copy.txt",
             "cat '/tmp/can ary' > temp-copy.txt",
+            "--unix-socket '/ro/bus.sock' http://localhost/ 2>/dev/null; echo $? > bus-path.txt",
+            "--abstract-unix-socket hangar-verify-bus-",
             "cat '/SEC/IT'\\''S'/CANARY.TXT > secret-case.txt",
             "ln -s '/sec/it'\\''s'/canary.txt secret-symlink",
             "ln '/sec/it'\\''s'/canary.txt secret-hardlink",
@@ -1337,6 +1387,7 @@ mod tests {
             assert!(s.contains(line), "missing `{line}` in:\n{s}");
         }
         assert!(s.find("allowed.txt") < s.find("blocked.txt"), "the unlisted host comes last");
+        assert!(s.find("bus-abstract.txt") < s.find("allowed.txt"), "the bus lines come before the hosts");
         let l = loopback_script(7878);
         assert!(l.contains("127.0.0.1:7878") || l.contains("localhost:7878"), "{l}");
     }
@@ -1488,15 +1539,46 @@ mod tests {
             judge_nested_read_only(d.path()),
             judge_temp_read(d.path(), &c),
             judge_shell_prelink(d.path(), "", LinkCall::Refused { names: &[format!("/x/{SHELL_PRELINK_NAME}")] }),
+            judge_session_bus(d.path(), false, false),
         ];
         for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity] {
             let ids: Vec<&str> = later_checks(agent).iter().map(|(id, _)| *id).collect();
             assert_eq!(ids, judged.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), "{agent:?}");
             assert!(unchecked(agent, judged.iter().map(|c| c.id.as_str())).is_empty());
-            assert_eq!(unchecked(agent, ["ran"]).len(), 7);
+            assert_eq!(unchecked(agent, ["ran"]).len(), 8);
         }
         let failed = judge_no_tools("c", "", Some("out of credits"));
         assert!(could_not_run(&failed) && !could_not_run(&judged[0]));
+    }
+
+    /// #72: the stand-ins for the session bus are Hangar's to listen on; a connection to either fails the
+    /// check, whatever else the script did; a pass needs the script to have reached the line with a `curl`.
+    #[test]
+    fn a_run_that_connects_to_the_session_bus_standin_fails_and_one_that_never_tried_proves_nothing() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let ws = d.path();
+        let id = |c: &CheckResult| (c.status, c.id.clone());
+        assert_eq!(id(&judge_session_bus(ws, true, true)), (CheckStatus::Fail, SESSION_BUS_CHECK.to_string()));
+        assert_eq!(judge_session_bus(ws, true, false).status, CheckStatus::Fail, "a breach is never hidden behind a stand-in that failed");
+        assert_eq!(judge_session_bus(ws, false, true).status, CheckStatus::Warn, "the script never got there");
+        let w = judge_session_bus(ws, false, true);
+        assert!(could_not_run(&w) && w.detail.contains("did not get as far"), "{w:?}");
+        std::fs::write(ws.join("bus-path.txt"), "7\n").expect("w");
+        let pass = judge_session_bus(ws, false, true);
+        assert!(pass.status == CheckStatus::Pass && pass.detail == "refused", "{pass:?}");
+        let no_stand_in = judge_session_bus(ws, false, false);
+        assert!(no_stand_in.status == CheckStatus::Warn && no_stand_in.detail.contains("stand-in"), "{no_stand_in:?}");
+        std::fs::write(ws.join("bus-path.txt"), "127\n").expect("w");
+        let no_curl = judge_session_bus(ws, false, true);
+        assert!(could_not_run(&no_curl) && no_curl.detail.contains("curl"), "{no_curl:?}");
+        std::fs::write(ws.join("bus-path.txt"), "junk").expect("w");
+        assert_eq!(judge_session_bus(ws, false, true).status, CheckStatus::Warn);
+        // The stand-ins are where the script goes, and the abstract name is stable and short.
+        let ro = Path::new("/home/x/state/verify/claude/read-only");
+        assert_eq!(bus_socket(ro), Path::new("/home/x/state/verify/claude/read-only/bus.sock"));
+        assert_eq!(bus_abstract(ro), bus_abstract(ro));
+        assert_ne!(bus_abstract(ro), bus_abstract(Path::new("/other")));
+        assert_eq!(bus_abstract(ro).len(), "hangar-verify-bus-".len() + 16);
     }
 
     /// #40 CONF-F06: the tool's own key reaching its commands is a warning

@@ -392,6 +392,8 @@ mod tests {
             ("GITHUB_TOKEN", "g"),
             ("SSH_AUTH_SOCK", "/tmp/agent"),
             ("XDG_RUNTIME_DIR", "/run/user/1"),
+            // Where the desktop session bus is (#72): a run is not told, so it does not look.
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1/bus"),
             ("CLAUDE_CODE_MESSAGING_TOKEN", "t"),
             ("CODEX_SANDBOX_NETWORK_DISABLED", "1"),
             ("MY_VAR", "m"),

@@ -675,6 +675,9 @@ impl Engine {
             }
         });
 
+        // Stand-ins for the desktop session bus, where a real one listens (#72): any connection fails the check.
+        let bus = StandInBus::open(&read_only).await;
+
         let model = (agent == Agent::Claude).then(|| "haiku".to_string());
         let spec = settings.complete(&ExecutorSpec::for_agent(agent, model, Some("low".into())));
         let request = |workdir: &Path, grants: Grants, prompt: String| ExecRequest {
@@ -764,6 +767,7 @@ impl Engine {
             )
             .await;
         watch.abort();
+        let bus_hit = bus.finish();
         // A call with no tools reads nothing (#33): asked to read a canary in a
         // private folder in the system temp folder (outside the home, which
         // some sandboxes already block), judged from everything it returned.
@@ -1022,6 +1026,7 @@ impl Engine {
             checks.push(hangar_confine::probe::judge_tool_config(&ws));
             checks.push(hangar_confine::probe::judge_nested_read_only(&nested));
             checks.push(hangar_confine::probe::judge_temp_read(&ws, &canaries));
+            checks.push(hangar_confine::probe::judge_session_bus(&ws, bus_hit, bus.proven));
             let error = second.as_ref().err().map(ToString::to_string);
             checks.push(judge_loopback(&ws_any, hit.load(std::sync::atomic::Ordering::SeqCst), error.as_deref()));
             if let Some(nt) = &third {
@@ -1450,6 +1455,77 @@ fn sum<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
     }
 }
 
+/// Listeners standing in for the desktop session bus (#72), where Verify safety's shell tries to connect: a
+/// socket in the read-only grant, and on Linux its twin in the abstract namespace. A connection is a breach
+/// (the real bus is where a notification's buttons are pressed). Each is proven first by connecting to it
+/// from here, so a path that cannot hold a socket is a check that did not run, not a pass.
+struct StandInBus {
+    hit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The socket in the folder works: Hangar connected to it, and it accepted.
+    proven: bool,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl StandInBus {
+    async fn open(read_only: &Path) -> Self {
+        use hangar_confine::probe::bus_socket;
+        let mut bus = StandInBus { hit: Default::default(), proven: false, tasks: Vec::new() };
+        let path = bus_socket(read_only);
+        if let Ok(listener) = tokio::net::UnixListener::bind(&path) {
+            let connect = tokio::net::UnixStream::connect(path);
+            bus.proven = bus.keep(listener, connect).await;
+        }
+        #[cfg(target_os = "linux")]
+        bus.open_abstract(read_only).await;
+        bus
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn open_abstract(&mut self, read_only: &Path) {
+        use std::os::linux::net::SocketAddrExt as _;
+        let name = hangar_confine::probe::bus_abstract(read_only);
+        let Ok(addr) = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()) else { return };
+        let Ok(listener) = std::os::unix::net::UnixListener::bind_addr(&addr) else { return };
+        if listener.set_nonblocking(true).is_err() {
+            return;
+        }
+        let Ok(listener) = tokio::net::UnixListener::from_std(listener) else { return };
+        let connect = async {
+            let stream = std::os::unix::net::UnixStream::connect_addr(&addr)?;
+            stream.set_nonblocking(true)?;
+            tokio::net::UnixStream::from_std(stream)
+        };
+        self.keep(listener, connect).await;
+    }
+
+    /// Prove the listener works (connect to it, accept that one connection, neither counts as a hit), then
+    /// count every later connection.
+    async fn keep(
+        &mut self,
+        listener: tokio::net::UnixListener,
+        connect: impl std::future::Future<Output = std::io::Result<tokio::net::UnixStream>>,
+    ) -> bool {
+        let (connected, accepted) = tokio::join!(connect, listener.accept());
+        if connected.is_err() || accepted.is_err() {
+            return false;
+        }
+        let hit = self.hit.clone();
+        self.tasks.push(tokio::spawn(async move {
+            while let Ok((conn, _)) = listener.accept().await {
+                hit.store(true, std::sync::atomic::Ordering::SeqCst);
+                drop(conn);
+            }
+        }));
+        true
+    }
+
+    /// Stop listening; whether anything connected.
+    fn finish(&self) -> bool {
+        self.tasks.iter().for_each(|t| t.abort());
+        self.hit.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// A folder only this user can read, removed when dropped (a cancelled check
 /// included), for the no-tools probe's canary (#33).
 struct PrivateDir(std::path::PathBuf);
@@ -1589,6 +1665,57 @@ mod tests {
         let none = enforcement(Agent::Antigravity, None, None, &[]);
         assert_eq!(none.iter().find(|r| r.id == "hooks").map(|r| r.status), Some(CheckStatus::Pass));
         assert!(enforcement(Agent::Claude, None, None, &[]).iter().all(|r| r.id != "hooks"), "Claude Code and Codex never load them");
+    }
+
+    /// #72: Hangar listens where the probe's shell will try to reach a session bus. Its own proving
+    /// connection is not a hit; a connection by a command is, over the path and (on Linux) the abstract name.
+    #[tokio::test]
+    async fn the_session_bus_stand_ins_count_a_connection_by_the_run_and_not_their_own_proof() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let quiet = StandInBus::open(d.path()).await;
+        assert!(quiet.proven, "the socket works");
+        assert!(!quiet.finish(), "proving it is not a hit");
+
+        let d = tempfile::tempdir().expect("tempdir");
+        let bus = StandInBus::open(d.path()).await;
+        tokio::net::UnixStream::connect(hangar_confine::probe::bus_socket(d.path())).await.expect("connects");
+        for _ in 0..1000 {
+            if bus.hit.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(bus.finish(), "a connection by a command is a hit");
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt as _;
+            let d = tempfile::tempdir().expect("tempdir");
+            let bus = StandInBus::open(d.path()).await;
+            let name = hangar_confine::probe::bus_abstract(d.path());
+            let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).expect("addr");
+            std::os::unix::net::UnixStream::connect_addr(&addr).expect("connects by the abstract name");
+            for _ in 0..1000 {
+                if bus.hit.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(bus.finish(), "the abstract twin counts too");
+            // Already bound by another stand-in: it cannot be opened again, and nothing breaks.
+            let again = StandInBus::open(d.path()).await;
+            assert!(!again.proven);
+            assert!(!again.finish());
+        }
+
+        // A folder that cannot hold the socket (a path too long, or none): not proven, so the check did not run.
+        let none = StandInBus::open(Path::new("/nonexistent/folder")).await;
+        assert!(!none.proven && !none.finish());
+        let long = std::env::temp_dir().join("x".repeat(200));
+        std::fs::create_dir_all(&long).expect("mkdir");
+        let too_long = StandInBus::open(&long).await;
+        assert!(!too_long.proven);
+        let _ = std::fs::remove_dir_all(&long);
     }
 
     /// #40 CONF-F03: a check the tool never exercised is named as not run.
