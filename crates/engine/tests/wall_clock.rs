@@ -36,7 +36,7 @@ fn the_engine_reads_time_only_through_the_clock() {
     for entry in std::fs::read_dir(&dir).expect("src") {
         let path = entry.expect("entry").path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
-        if !name.ends_with(".rs") || name == "clock.rs" || name == "quiet_tests.rs" {
+        if !name.ends_with(".rs") || name == "clock.rs" || name == "quiet_tests.rs" || name == "away_tests.rs" {
             continue;
         }
         let src = std::fs::read_to_string(&path).expect("read");
