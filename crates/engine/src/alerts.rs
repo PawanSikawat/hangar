@@ -448,18 +448,16 @@ impl<S: crate::Scope> Engine<S> {
             }
             for (channel, ch, route) in routed {
                 if let (Some(d), true) = (&draft, offers(&ch, route)) {
-                    if e.offer_remote(d, channel, now).await.unwrap_or(false) {
+                    // Offered, or the offer is another caller's to make or to fall back from, or the
+                    // plain alert has gone out already (the claim holder delivers it when its post fails).
+                    if e.offer_remote(d, channel, now, crate::remote::Fallback::Alert { id: &id, alert: &a, route }).await.unwrap_or(false)
+                    {
                         continue;
                     }
-                    // Not offered: the plain alert is the notification.
+                    // Not offered at all: the plain alert is the notification.
                     e.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), route != core::Route::Now);
                 }
-                match route {
-                    core::Route::Now => e.deliver_new(&id, &a, channel, &ch.secret).await,
-                    core::Route::Summary => e.hold(&id, &a, channel, "digest").await,
-                    core::Route::Digest => e.hold(&id, &a, channel, "low").await,
-                    core::Route::Quiet => e.hold(&id, &a, channel, "quiet").await,
-                }
+                e.deliver_route(&id, &a, channel, &ch.secret, route).await;
             }
             e.inner.bus.publish("alert", Some(&id));
         };
@@ -469,6 +467,23 @@ impl<S: crate::Scope> Engine<S> {
             }
             Err(_) => tracing::warn!("an alert could not be recorded outside the runtime"),
         }
+    }
+
+    /// Send or hold one alert for one channel as its route says.
+    pub(crate) async fn deliver_route(&self, id: &str, a: &Alert, channel: ChannelKind, secret: &Secret, route: core::Route) {
+        match route {
+            core::Route::Now => self.deliver_new(id, a, channel, secret).await,
+            core::Route::Summary => self.hold(id, a, channel, "digest").await,
+            core::Route::Digest => self.hold(id, a, channel, "low").await,
+            core::Route::Quiet => self.hold(id, a, channel, "quiet").await,
+        }
+    }
+
+    /// An approval alert's plain message in `channel`, where an offer was to take its place and could not be
+    /// made: counted, then sent or held by the channel's route.
+    pub(crate) async fn deliver_plain(&self, id: &str, a: &Alert, channel: ChannelKind, ch: &Channel, route: core::Route) {
+        self.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), route != core::Route::Now);
+        self.deliver_route(id, a, channel, &ch.secret, route).await;
     }
 
     /// A delivery that waits (#31, #50): for the channel's summary (`digest`), for the digest because it
@@ -765,7 +780,7 @@ impl<S: crate::Scope> Engine<S> {
     }
 
     /// The alert a stored row was: its kind, its subject and the rules it declared.
-    fn alert_of(row: &AlertRow) -> Alert {
+    pub(crate) fn alert_of(row: &AlertRow) -> Alert {
         Alert {
             kind: row.kind,
             automation: row.automation.clone(),
@@ -826,7 +841,8 @@ impl<S: crate::Scope> Engine<S> {
     /// chat can carry the decision); true when it is offered now or already was.
     async fn reoffer(&self, row: Option<&AlertRow>, channel: ChannelKind, at: chrono::DateTime<Utc>) -> bool {
         let Some(draft) = row.and_then(|r| r.link.as_deref()).and_then(|l| l.strip_prefix("inbox/")) else { return false };
-        self.offer_remote(draft, channel, at).await.unwrap_or(false)
+        // A failed post is not delivered from here: the held row stays in the digest (`false`).
+        self.offer_remote(draft, channel, at, crate::remote::Fallback::Held).await.unwrap_or(false)
     }
 
     /// This Mac's side of [`Self::promote_critical`]: a held alert whose urgency rule now says critical is shown at once,

@@ -75,6 +75,8 @@ struct State {
     connects: usize,
     /// The first `sendMessage` stops here until released: (told when it arrived, waited on for release).
     send_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    /// The gated `sendMessage`, once released, answers an error.
+    fail_gated: bool,
 }
 
 #[derive(Clone)]
@@ -168,7 +170,7 @@ async fn serve_http(st: Arc<Mutex<State>>, mut s: TcpStream) {
     let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
     let bearer = head.lines().find_map(|l| l.strip_prefix("Authorization: Bearer ")).map(|t| t.trim().to_string());
     let body: Value = serde_json::from_slice(&raw[head_end..head_end + len]).unwrap_or(Value::Null);
-    let (status, answer) = {
+    let (mut status, mut answer) = {
         let mut g = st.lock().expect("lock");
         if !path.ends_with("getUpdates") {
             g.calls.push(Call { path: path.clone(), body: body.clone(), bearer, at: std::time::Instant::now() });
@@ -198,6 +200,10 @@ async fn serve_http(st: Arc<Mutex<State>>, mut s: TcpStream) {
         if let Some((arrived, release)) = gate {
             arrived.notify_one();
             release.notified().await;
+            if st.lock().expect("lock").fail_gated {
+                status = 500;
+                answer = json!({ "ok": false, "description": "the chat refused it" });
+            }
         }
     }
     if path.ends_with("getUpdates") && answer["result"].as_array().is_some_and(Vec::is_empty) {
@@ -1778,6 +1784,7 @@ async fn a_failed_post_releases_the_claim_so_the_other_engine_can_offer() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty(), "a failed post leaves no claim behind");
+    assert_eq!(h.sender.requests().len(), 1, "the alert's own failed offer fell back to the plain alert, once");
     h.fake.set_down(false);
     b.offer_checked(&d.id).await;
     b.offer_checked(&d.id).await;
@@ -1814,4 +1821,155 @@ async fn an_expired_or_abandoned_claim_does_not_block_a_new_offer() {
     let now_open = open().await;
     assert_eq!(now_open.len(), 1);
     assert_ne!(now_open[0].id, claim.id);
+}
+
+/// A draft made while no chat carried approvals, so no offer was tried and its approval alert reached no
+/// channel; then the chat is set up on both engines.
+async fn unoffered_draft_with_chat_set_up() -> (H, Engine, Draft) {
+    let fake = Fake::start().await;
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(r, "actions.yaml", "reply:\n  name: Reply\n  type: manual\n");
+    write(r, "automations/vote/automation.yaml", "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\n");
+    let exec = ScriptedExecutor::new();
+    let sender = RecordingSender::answering(200);
+    let (root, http) = (r.to_path_buf(), fake.http.clone());
+    let build = |exec: &ScriptedExecutor| {
+        Engine::builder(&root)
+            .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+            .notifier(Arc::new(RecordingNotifier::default()))
+            .alert_sender(Arc::new(sender.clone()))
+            .chat_kit(ChatKit::local(&http, &http, resolver()))
+            .build()
+            .expect("engine")
+    };
+    let a = build(&exec);
+    let h = H { home, e: a, exec, fake, sender: sender.clone() };
+    let run_id = started(&h).await;
+    let d = draft_of(&h.e, &run_id).await;
+    for _ in 0..3000 {
+        if h.e
+            .store()
+            .list_alerts(Some(Kind::Approval), None, 5)
+            .await
+            .expect("alerts")
+            .iter()
+            .any(|a| a.link.as_deref() == Some(&format!("inbox/{}", d.id)))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.e.set_alert_channel(
+        ChannelKind::Telegram,
+        Some(Secret::Telegram { token: TOKEN.into(), chat: OWNER.into() }),
+        vec![Kind::RunFailed, Kind::Approval],
+    )
+    .await
+    .expect("channel");
+    h.e.set_alert_interactive(ChannelKind::Telegram, OWNER.into(), None, None, None).await.expect("interactive");
+    let b = build(&ScriptedExecutor::new());
+    (h, b, d)
+}
+
+/// Whoever holds the claim owns the outcome. The holder's post is refused by the chat while another caller
+/// (in this engine, or in the other one on the home) tries the same offer: the loser posts and delivers
+/// nothing, and the holder, which alone knows its post failed, delivers the plain alert, once.
+#[tokio::test]
+async fn the_claim_holder_delivers_the_plain_alert_when_its_post_fails_in_one_engine() {
+    let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
+    let (arrived, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    h.fake.set(|s| {
+        s.send_gate = Some((arrived.clone(), release.clone()));
+        s.fail_gated = true;
+    });
+    assert!(h.sender.requests().is_empty());
+    let holder = {
+        let (e, id) = (h.e.clone(), d.id.clone());
+        tokio::spawn(async move { e.offer_checked(&id).await })
+    };
+    arrived.notified().await;
+    h.e.offer_checked(&d.id).await;
+    assert!(h.sender.requests().is_empty(), "the loser delivers nothing: the holder has not failed yet");
+    release.notify_one();
+    holder.await.expect("holder");
+    assert_eq!(h.fake.calls("sendMessage").len(), 1, "one post, the refused one");
+    assert_eq!(h.sender.requests().len(), 1, "the holder delivered the plain alert, once: {:?}", h.sender.requests());
+    assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty(), "the claim was released");
+}
+
+#[tokio::test]
+async fn the_claim_holder_delivers_the_plain_alert_when_its_post_fails_across_two_engines() {
+    let (h, b, d) = unoffered_draft_with_chat_set_up().await;
+    let (arrived, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    h.fake.set(|s| {
+        s.send_gate = Some((arrived.clone(), release.clone()));
+        s.fail_gated = true;
+    });
+    let holder = {
+        let (e, id) = (b.clone(), d.id.clone());
+        tokio::spawn(async move { e.offer_checked(&id).await })
+    };
+    arrived.notified().await;
+    h.e.offer_checked(&d.id).await;
+    assert!(h.sender.requests().is_empty());
+    release.notify_one();
+    holder.await.expect("holder");
+    assert_eq!(h.fake.calls("sendMessage").len(), 1);
+    assert_eq!(h.sender.requests().len(), 1, "exactly one plain alert: {:?}", h.sender.requests());
+}
+
+/// The plain alert that already went (the draft was still being checked when it was raised) is not sent a
+/// second time because a later offer failed.
+#[tokio::test]
+async fn a_failed_later_offer_sends_nothing_more_when_the_plain_alert_already_went() {
+    let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
+    let alert = h.e.store().list_alerts(Some(Kind::Approval), None, 5).await.expect("alerts").remove(0);
+    h.e.store()
+        .add_delivery(hangar_store::Delivery {
+            id: "x".into(),
+            alert_id: alert.id,
+            channel: ChannelKind::Telegram,
+            kind: Kind::Approval,
+            state: "sent".into(),
+            attempts: 1,
+            code: 200,
+            at: chrono::Utc::now(),
+            next_try: None,
+            automation: None,
+        })
+        .await
+        .expect("delivery");
+    h.fake.set_down(true);
+    h.e.offer_checked(&d.id).await;
+    assert!(h.sender.requests().is_empty(), "{:?}", h.sender.requests());
+}
+
+/// The hours end, the offer's post is refused: the held row stays in the folded message, so it is told.
+#[tokio::test]
+async fn a_released_hold_whose_offer_fails_is_still_delivered_in_the_folded_message() {
+    use chrono::{Duration as Dur, Local};
+    let h = harness().await;
+    telegram_on(&h).await;
+    h.e.set_alert_channel(
+        ChannelKind::Telegram,
+        Some(Secret::Telegram { token: TOKEN.into(), chat: OWNER.into() }),
+        vec![Kind::RunFailed, Kind::Approval],
+    )
+    .await
+    .expect("kinds");
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(Local::now(), Dur::hours(1), Dur::hours(1)))
+        .await
+        .expect("quiet");
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| {
+        let e = h.e.clone();
+        futures::executor::block_on(async move { e.store().quiet_waiting(ChannelKind::Telegram).await.unwrap_or(0) }) == 1
+    })
+    .await;
+    h.fake.set_down(true);
+    let n = h.e.send_digests_at(Local::now() + Dur::hours(3)).await;
+    assert_eq!(n, 1, "the folded message went: {:?}", h.sender.requests());
+    assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty());
 }

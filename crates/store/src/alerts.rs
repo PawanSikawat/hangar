@@ -286,6 +286,19 @@ impl Store {
         .await
     }
 
+    /// Whether a delivery of this alert to this channel is recorded (sent, held or failed).
+    pub async fn delivered_to(&self, alert_id: &str, channel: ChannelKind) -> Result<bool> {
+        let id = alert_id.to_string();
+        self.call(move |c| {
+            Ok(c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM alert_deliveries WHERE alert_id = ?1 AND channel = ?2)",
+                params![id, channel.as_str()],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+    }
+
     /// Take the one telling of a failing spell: `true` for the caller that turned `told` on. The insert
     /// or update decides, so two processes failing at once tell once.
     pub async fn claim_channel_told(&self, channel: ChannelKind) -> Result<bool> {
