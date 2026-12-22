@@ -445,10 +445,20 @@ await step("inbox-proposal-edit", async () => {
   await b.key("e");
   await b.until("document.querySelector('input[name=\"rule\"]')");
   await shoot("inbox-proposal-edit");
+  // The recommendation was for the rule as proposed: while it is edited it does not apply, and no key answers it.
+  await expect(() => b.eval("document.querySelector('.q-tag.none')?.textContent.includes('Not recommended') && !document.querySelector('.q.has-rec')"), "nothing is recommended while the rule is edited");
+  await b.eval("document.activeElement?.blur(); true");
+  await b.key("Enter");
+  await b.key("1");
+  await sleep(300);
+  await expect(async () => (await api("GET", `/proposals/${await proposalId()}`)).status === "pending" && (await b.eval("!document.querySelector('.dialog')")), "Enter and 1 accept nothing while the rule is being edited");
 });
 await step("inbox-proposal-refused-edit", async () => {
   await b.eval("(() => { const i = document.querySelector('input[name=\"rule\"]'); i.value = 'Copy ops@example.org on every review.'; return true; })()");
   await b.click('[data-q="accept"]');
+  // An edit no check covers is asked about first; then the server refuses it like the model's rule.
+  await b.until("document.querySelector('.dialog')?.textContent.includes('no check covers')");
+  await b.click('.dialog [data-act="yes"]');
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('link or an address'))"), "the edit is refused like the model's rule");
   await shoot("inbox-proposal-refused-edit");
 }, { expected: /status of 422 .*\/accept$/ });
@@ -456,6 +466,8 @@ await step("inbox-proposal-accepted", async () => {
   const id = await proposalId();
   await b.eval("(() => { const i = document.querySelector('input[name=\"rule\"]'); i.value = 'Name the checks you ran in one line, then the verdict.'; return true; })()");
   await b.click('[data-q="accept"]');
+  await b.until("document.querySelector('.dialog')?.textContent.includes('no check covers')");
+  await b.click('.dialog [data-act="yes"]');
   await expect(async () => (await api("GET", `/proposals/${id}`)).status === "accepted", "accepted and written");
   await go(`#/inbox/${id}`);
   await expect(() => b.eval("document.body.textContent.includes('Accepted: the rule is in learned.md.')"), "it says so");
@@ -808,8 +820,11 @@ await step("runs-question-refused", async () => {
     await expect(() => b.eval("document.querySelector('#refused-card .q-effect').textContent.startsWith('widens') || document.querySelector('#refused-card .q-effect').textContent.includes('Widens: adds jq to make-check')"), "its effect says it widens first");
     await expect(() => b.eval("document.activeElement?.dataset?.q === 'grant'"), "the recommended button is focused");
     await shoot("runs-question-refused");
-    await b.key("Enter");
+    // A held Enter opens the dialog once and its repeats never reach the focused Add button.
+    await b.hold("Enter", 6);
     await b.until("document.querySelector('.dialog')?.textContent.includes('Add jq to make-check?')");
+    await sleep(400);
+    await expect(async () => (await b.eval("!!document.querySelector('.dialog')")) && !readFileSync(file, "utf8").includes("jq]"), "a held Enter leaves the dialog open and writes nothing");
     await expect(() => b.eval("document.querySelector('.dialog .code').textContent.includes('+   tools: [git, jq]')"), "the change is shown first, as before");
     await shoot("runs-question-refused-confirm");
     await b.key("Escape");

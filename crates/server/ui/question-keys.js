@@ -7,11 +7,18 @@
 //  - Neither acts while the owner is typing, while a dialog is open, with a modifier held, when a
 //    list row other than the open one is highlighted (that Enter opens the row first), or when focus
 //    is on something else (a link or another button keeps its own Enter).
-//  - A held key (`repeat`) never decides: it is swallowed, so one press is one decision.
+//  - A held key (`repeat`) never decides: it is swallowed, so one press is one decision. That holds
+//    with a dialog open too: a held Enter that opened a confirmation must not auto-repeat into its
+//    focused button (`enterGate` below keeps any dialog from taking the Enter that opened it).
 
 /** The choice a key means, `{ swallow: true }` for a repeat to ignore, or null (not ours). */
 export function keyAction(ev, { recommended = null, ids = [], target = "none", typing = false, dialog = false, rowHighlighted = false } = {}) {
-  if (ev.metaKey || ev.ctrlKey || ev.altKey || typing || dialog) return null;
+  if (ev.metaKey || ev.ctrlKey || ev.altKey) return null;
+  const n = /^[1-9]$/.test(ev.key) ? Number(ev.key) : 0;
+  // A repeat of a deciding key is never let through to what has focus (a dialog's confirm button included),
+  // unless the owner is typing in a field.
+  if (ev.repeat && !typing && (ev.key === "Enter" || (n && n <= ids.length))) return { swallow: true };
+  if (typing || dialog) return null;
   if (ev.key === "Enter") {
     // Another control's own Enter (a link, a field); a highlighted row's Enter opens that row.
     if (target === "other" || rowHighlighted) return null;
@@ -20,7 +27,6 @@ export function keyAction(ev, { recommended = null, ids = [], target = "none", t
     if (!recommended) return null;
     return ev.repeat ? { swallow: true } : { choice: recommended };
   }
-  const n = /^[1-9]$/.test(ev.key) ? Number(ev.key) : 0;
   if (!n || n > ids.length || target === "other") return null;
   return ev.repeat ? { swallow: true } : { choice: ids[n - 1] };
 }
@@ -69,5 +75,23 @@ export function session(record, clock) {
       record("question.left", fields(cur, { flag: false }));
       cur = null;
     },
+  };
+}
+
+/**
+ * Keeps a dialog from taking the Enter that opened it, or a held one. Wire `down`/`up` to every keydown and
+ * keyup (capture) and `lost` to the window losing focus; call `opened()` as each dialog opens and ask
+ * `allows(ev)` of each keydown it would get. An Enter is allowed once it is a fresh press: not a repeat, and
+ * not the one still held when the dialog opened.
+ */
+export function enterGate() {
+  let held = false;
+  let stale = false;
+  return {
+    down(ev) { if (ev.key === "Enter") held = true; },
+    up(ev) { if (ev.key === "Enter") { held = false; stale = false; } },
+    lost() { held = false; stale = false; },
+    opened() { stale = held; },
+    allows(ev) { return ev.key !== "Enter" || !(ev.repeat || stale); },
   };
 }

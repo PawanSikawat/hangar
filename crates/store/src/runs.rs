@@ -1,6 +1,6 @@
 //! Runs.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use hangar_core::enums::{Closure, RunStatus};
 use hangar_core::model::Run;
 use rusqlite::types::Value as Sql;
@@ -26,6 +26,8 @@ pub struct RunFilter {
     pub with_deadline: bool,
     /// No limit at all: a check that must see every matching run (#40 Y3-F03).
     pub uncapped: bool,
+    /// Only runs created at or before this moment: a window that ends at a given run (#46).
+    pub created_until: Option<DateTime<Utc>>,
 }
 
 /// Ids bound in one `IN (…)` lookup.
@@ -199,6 +201,11 @@ impl Store {
             }
             if f.with_deadline {
                 sql.push_str(" AND deadline IS NOT NULL");
+            }
+            if let Some(until) = f.created_until {
+                sql.push_str(" AND created_at <= ?");
+                // Bound the way `created_at` was stored, so the two compare as the same text.
+                args.push(Sql::Text(until.format("%F %T%.f%:z").to_string()));
             }
             sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
             args.push(Sql::Integer(if f.uncapped { -1 } else { f.limit.unwrap_or(200).min(5000) as i64 }));

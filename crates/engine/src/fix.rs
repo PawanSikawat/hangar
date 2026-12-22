@@ -252,7 +252,11 @@ impl Engine {
     /// Every definition problem (or those of one `kind:id`), each with its
     /// key and Hangar's own fix in words.
     pub fn problem_views(&self, of: Option<(&str, &str)>) -> Vec<ProblemView> {
-        let reg = self.registry();
+        self.problem_views_in(&self.registry(), of)
+    }
+
+    /// The same, from one registry snapshot the caller already holds, so two lists built from it agree.
+    pub fn problem_views_in(&self, reg: &hangar_core::Registry, of: Option<(&str, &str)>) -> Vec<ProblemView> {
         reg.problems
             .iter()
             .filter(|p| of.is_none_or(|(k, id)| p.kind == Some(k) && p.id.as_deref() == Some(id)))

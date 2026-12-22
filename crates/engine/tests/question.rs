@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use hangar_core::alerts::{ChannelKind, Kind, Secret};
-use hangar_core::enums::{CheckStatus, RunStatus};
+use hangar_core::enums::RunStatus;
 use hangar_core::eval::{EvalResult, EvalSet, Observed, SetStatus, Verdict};
 use hangar_core::model::{Case, Run, new_id};
 use hangar_core::needs::NeedKind;
@@ -65,6 +65,11 @@ fn q(n: &hangar_core::needs::Need) -> &Question {
 
 /// A run whose transcript has its AI tool refused on a network host.
 async fn refused_run(h: &H, host: &str) -> Run {
+    refused_run_of(h, host, None).await
+}
+
+/// The same, started for one event (a run's event never changes once it is recorded).
+async fn refused_run_of(h: &H, host: &str, event: Option<serde_json::Value>) -> Run {
     let line = json!({ "type": "user", "message": { "content": [{
         "type": "tool_result", "is_error": true,
         "content": format!("curl: (56) CONNECT tunnel failed\n<sandbox_violations>\ndeny network-outbound {host}:443 (user denied)")
@@ -72,7 +77,7 @@ async fn refused_run(h: &H, host: &str) -> Run {
     .to_string();
     h.exec.push_transcript(vec![line]);
     h.exec.push_json(json!({ "summary": "s", "findings": [] }));
-    let r = h.e.start_run("ci", StartRun::manual(Map::new())).await.expect("starts");
+    let r = h.e.start_run("ci", StartRun { event, ..StartRun::manual(Map::new()) }).await.expect("starts");
     for _ in 0..400 {
         let x = h.e.store().get_run(&r.id).await.expect("run");
         if x.status.is_terminal() && !h.e.is_active(&r.id) {
@@ -190,8 +195,10 @@ async fn a_refused_grant_is_recommended_only_for_a_repeat_and_never_under_a_hold
     );
     let fifth = refused_run(&h, "api.example.org").await;
     assert_eq!(grant_question(&h, &fifth).await.reason.as_deref(), Some("refused in 4 of its last 5 runs"), "the count follows the store");
-    // Held: the grant is still offered, with its effect, and nothing is recommended.
-    h.e.store().trip("ci", &third.id).await.expect("trip");
+    // Held by another run: this run is clean, only the automation is held, and that alone is enough.
+    h.e.store().trip("ci", "some-other-run").await.expect("trip");
+    let ctx = h.e.question_ctx(Some("ci"), Some(&third)).await;
+    assert_eq!((ctx.held, ctx.tripwire), (true, false), "held, and the run itself did not trip");
     let held = grant_question(&h, &third).await;
     assert_eq!((held.recommended, held.reason.clone()), (None, None));
     assert!(held.choices.iter().any(|c| c.id == "grant" && c.widens));
@@ -262,16 +269,25 @@ async fn an_interpreter_or_an_odd_name_is_never_recommended() {
 }
 
 #[tokio::test]
-async fn a_blocked_run_recommends_retry_when_its_checks_pass_and_its_checks_when_they_fail() {
+async fn a_blocked_run_is_answered_only_by_checks_run_after_the_block_and_only_for_its_own_cause() {
     let h = harness();
     let mut run = refused_run(&h, "api.example.org").await;
     run.status = RunStatus::Blocked;
-    // The run's own start already checked its automation: those checks pass.
-    let report = h.e.automation_health("ci").await;
-    assert!(report.status != CheckStatus::Fail, "{report:?}");
+    run.error = Some("Preflight checks failed: GitHub login (not logged in)".into());
+    // The checks ran before the run was blocked: they say nothing about whether it is over.
+    h.e.automation_health("ci").await;
+    run.finished_at = Some(Utc::now() + chrono::Duration::minutes(5));
+    let old = h.e.run_question(&run, None).await.expect("asks");
+    assert_eq!((old.recommended, old.reason.as_deref()), (Some("recheck"), Some("its checks were last run before it was blocked")));
+    // Checks run after it passed: retry.
+    run.finished_at = Some(Utc::now() - chrono::Duration::minutes(5));
     let q1 = h.e.run_question(&run, None).await.expect("asks");
-    assert_eq!((q1.recommended, q1.reason.as_deref()), (Some("retry"), Some("its checks pass now")));
-    // A failing check.
+    assert_eq!((q1.recommended, q1.reason.as_deref()), (Some("retry"), Some("its checks pass now, checked after it was blocked")));
+    // Another cause (a tool's safety check, no free slot): its checks say nothing about it.
+    let mut other = run.clone();
+    other.error = Some("Waiting for Verify safety timed out".into());
+    assert_eq!(h.e.run_question(&other, None).await.expect("asks").recommended, None);
+    // A failing check, found after the block.
     write(
         h.home.path(),
         "automations/ci/automation.yaml",
@@ -281,9 +297,9 @@ async fn a_blocked_run_recommends_retry_when_its_checks_pass_and_its_checks_when
     h.e.automation_health("ci").await;
     let q2 = h.e.run_question(&run, None).await.expect("asks");
     assert_eq!((q2.recommended, q2.reason.as_deref()), (Some("checks"), Some("2 checks still fail")));
-    // Held: a retry is refused, so nothing is recommended.
+    // Held: a retry is refused, so it is given no report to retry on.
     h.e.store().trip("ci", "x").await.expect("trip");
-    assert_eq!(h.e.run_question(&run, None).await.expect("asks").recommended, None);
+    assert_eq!(h.e.run_question(&run, None).await.expect("asks").recommended, Some("recheck"));
     // A run that is not blocked asks nothing.
     run.status = RunStatus::Succeeded;
     h.e.store().release_trip("ci", None).await.expect("release");
@@ -314,7 +330,7 @@ async fn a_proposed_rule_is_recommended_from_its_check_and_nothing_without_one()
     };
     e.store().save_proposal(p.clone()).await.expect("saved");
     assert_eq!(e.proposal_question(&p).await.expect("asks").recommended, None, "not checked yet");
-    let set = |id: &str, verdict: Verdict, status: SetStatus, rule: &str| EvalSet {
+    let set = |id: &str, verdict: Option<Verdict>, status: SetStatus, rule: &str| EvalSet {
         id: id.into(),
         automation_id: "ci".into(),
         status,
@@ -329,7 +345,7 @@ async fn a_proposed_rule_is_recommended_from_its_check_and_nothing_without_one()
             observed: Observed::default(),
             problem: None,
             control: None,
-            verdict: Some(verdict),
+            verdict,
             repeat: None,
         }],
         cost_usd: None,
@@ -346,17 +362,22 @@ async fn a_proposed_rule_is_recommended_from_its_check_and_nothing_without_one()
         assert!(e.store().start_eval_set(s).await.expect("started"));
         assert!(e.store().update_eval_set(&id, SetStatus::Done, results, None, None).await.expect("finished"));
     };
-    finish(set("s-same", Verdict::Same, SetStatus::Done, "Keep it short")).await;
+    // A check in which no eval judged anything (none ran to the end) is no evidence the rule is safe.
+    finish(set("s-none", None, SetStatus::Done, "Keep it short")).await;
+    assert_eq!(e.proposal_question(&p).await.expect("asks").recommended, None, "an eval that never judged it");
+    let mut later = set("s-same", Some(Verdict::Same), SetStatus::Done, "Keep it short");
+    later.started_at += chrono::Duration::seconds(2);
+    finish(later).await;
     let q = e.proposal_question(&p).await.expect("asks");
     assert_eq!(q.recommended, Some("accept"));
-    assert_eq!(q.reason.as_deref(), Some("from 3 of your decisions, low risk, and every eval passes with it"));
+    assert_eq!(q.reason.as_deref(), Some("from 3 of your decisions, low risk; 1 eval judged it and none breaks"));
     // A check of a different wording is not this rule's check.
     let mut edited = p.clone();
     edited.rule = "Keep it very short".into();
     assert_eq!(e.proposal_question(&edited).await.expect("asks").recommended, None);
     // A newer check that finds a break recommends rejecting.
-    let mut newer = set("s-breaks", Verdict::Breaks, SetStatus::Done, "Keep it short");
-    newer.started_at += chrono::Duration::seconds(5);
+    let mut newer = set("s-breaks", Some(Verdict::Breaks), SetStatus::Done, "Keep it short");
+    newer.started_at += chrono::Duration::seconds(10);
     finish(newer).await;
     let q = e.proposal_question(&p).await.expect("asks");
     assert_eq!((q.recommended, q.reason.as_deref()), (Some("reject"), Some("with it, 1 eval fail")));
@@ -364,4 +385,94 @@ async fn a_proposed_rule_is_recommended_from_its_check_and_nothing_without_one()
     let mut decided = p.clone();
     decided.status = hangar_core::analyse::ProposalStatus::Accepted;
     assert!(e.proposal_question(&decided).await.is_none());
+}
+
+async fn set_run(h: &H, id: &str, edit: impl FnOnce(&mut Run)) {
+    let mut r = h.e.store().get_run(id).await.expect("run");
+    edit(&mut r);
+    h.e.store().save_run(r).await.expect("saved");
+}
+
+#[tokio::test]
+async fn a_refusal_repeated_by_runs_that_do_not_count_builds_no_recommendation() {
+    let h = harness();
+    let host = "api.example.org";
+    let first = refused_run(&h, host).await;
+    // The same event twice: the second is a re-run of the first, however many times it was refused.
+    let again = refused_run_of(&h, host, Some(json!({ "id": "event-1" }))).await;
+    let current = refused_run_of(&h, host, Some(json!({ "id": "event-1" }))).await;
+    // The first tripped: it is no sign of what the job needs.
+    h.e.store()
+        .audit(hangar_core::model::AuditEntry::new("hangar", "run.tripped", format!("run:{}", first.id), json!({ "signals": [] })))
+        .await
+        .expect("audited");
+    let q = grant_question(&h, &current).await;
+    assert_eq!((q.recommended, q.reason), (None, None), "a tripped run and a repeat of one event count for nothing");
+    assert!(q.choices.iter().any(|c| c.id == "grant" && c.widens), "the grant is still offered");
+    // A run of a different event does count.
+    let other = refused_run_of(&h, host, Some(json!({ "id": "event-2" }))).await;
+    assert_eq!(grant_question(&h, &other).await.reason.as_deref(), Some("refused in 2 of its last 2 runs"), "event-1 once, and this one");
+    // Reporting an injection takes a run out of the count too (both runs of event-1 here).
+    for id in [&again.id, &current.id] {
+        set_run(&h, id, |r| r.findings = serde_json::from_value(json!([{ "title": "x", "injection": true }])).expect("findings")).await;
+    }
+    assert_eq!(grant_question(&h, &other).await.recommended, None, "its only predecessors reported an injection or tripped");
+    for id in [&again.id, &current.id] {
+        set_run(&h, id, |r| r.findings = vec![]).await;
+    }
+    assert_eq!(grant_question(&h, &other).await.recommended, Some("grant"));
+    // A flagged case takes its runs out as well.
+    let case = Case {
+        id: "c-flagged".into(),
+        automation_id: "ci".into(),
+        key: "k".into(),
+        title: "t".into(),
+        url: None,
+        status: hangar_core::enums::CaseStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        closed: None,
+        deadline: None,
+        flag: None,
+    };
+    h.e.store().save_case(case.clone()).await.expect("case");
+    for id in [&again.id, &current.id] {
+        set_run(&h, id, |r| r.case_id = Some(case.id.clone())).await;
+    }
+    h.e.store().set_case_flag(&case.id, Some("possible injection".into())).await.expect("flag");
+    assert_eq!(grant_question(&h, &other).await.recommended, None, "its predecessors are on a flagged case");
+}
+
+#[tokio::test]
+async fn the_history_of_a_refusal_ends_at_the_run_asked_about() {
+    let h = harness();
+    let mut runs = Vec::new();
+    for _ in 0..7 {
+        runs.push(refused_run(&h, "api.example.org").await);
+    }
+    // The second run of seven: only the first came before it. A window of the newest runs would miss it.
+    let q = grant_question(&h, &runs[1]).await;
+    assert_eq!((q.recommended, q.reason.as_deref()), (Some("grant"), Some("refused in 2 of its last 2 runs")));
+    // The last: the four before it, however many came earlier still.
+    assert_eq!(grant_question(&h, &runs[6]).await.reason.as_deref(), Some("refused in 5 of its last 5 runs"));
+}
+
+#[tokio::test]
+async fn each_problem_row_is_asked_with_its_own_problem_not_a_neighbours() {
+    let h = harness();
+    let r = h.home.path();
+    // One with a fix of Hangar's own (an unquoted colon), one it cannot fix by itself.
+    write(r, "automations/quote/automation.yaml", "name: Quote\ndescription: Summarise each PR: title and author\n");
+    write(r, "automations/broken/automation.yaml", "name: [");
+    assert!(h.e.reload_if_changed());
+    let views = h.e.problem_views(None);
+    assert!(views.iter().any(|v| v.fix.is_some()) && views.iter().any(|v| v.fix.is_none()), "{views:#?}");
+    let needs = h.e.needs().await;
+    let rows: Vec<_> = needs.iter().filter(|n| n.kind == NeedKind::Problem).collect();
+    assert_eq!(rows.len(), views.len());
+    for n in rows {
+        let view = views.iter().find(|v| Some(&v.key) == n.subject.as_ref()).expect("its view");
+        let q = n.question.as_ref().expect("a question");
+        assert_eq!(q.recommended == Some("fix"), view.fix.is_some(), "{}: {q:?} against {view:?}", n.title);
+    }
 }

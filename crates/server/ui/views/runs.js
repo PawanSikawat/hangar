@@ -221,7 +221,7 @@ function tripCard(r) {
 }
 
 const HOLD_HANDLERS = { review: null, release: null };
-const BLOCKED_HANDLERS = { retry: null, checks: null };
+const BLOCKED_HANDLERS = { retry: null, checks: null, recheck: null };
 
 /** The run detail, shared by the runs page and deep links. */
 function renderRun(el, r, { back, keepTranscript = null }) {
@@ -310,7 +310,20 @@ function renderRun(el, r, { back, keepTranscript = null }) {
       },
     }, { id: `${r.id}:held` });
   } else if (r.question?.kind === "blocked") {
-    bindQuestion(el.querySelector('.q[data-q-kind="blocked"]'), r.question, { retry, checks: () => { location.hash = `#/automations/${r.automation_id}`; return undefined; } }, { id: `${r.id}:blocked` });
+    bindQuestion(el.querySelector('.q[data-q-kind="blocked"]'), r.question, {
+      retry,
+      checks: () => { location.hash = `#/automations/${r.automation_id}`; return undefined; },
+      // The same check the automation's page runs; the run is read again so the question follows the new report.
+      recheck: async () => {
+        try {
+          await post(`/automations/${r.automation_id}/health`);
+          toast("Checked again", "ok");
+          const fresh = await api(`/runs/${r.id}`);
+          renderRun(el, fresh, { back, keepTranscript: el.querySelector("#tx") });
+          return undefined;
+        } catch (e) { toast(e.message, "bad"); return false; }
+      },
+    }, { id: `${r.id}:blocked` });
   }
   // The overview reads the transcript, so it arrives after the page.
   if (active || r.status === "queued") return;

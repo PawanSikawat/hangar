@@ -623,7 +623,8 @@ impl Engine {
                 ..Default::default()
             })
             .await
-            .is_ok_and(|a| a.iter().any(|e| e.action == "run.tripped"))
+            // A record that cannot be read counts as tripped: it fails closed.
+            .map_or(true, |a| a.iter().any(|e| e.action == "run.tripped"))
     }
 
     /// The owner looked at a run that tripped or was flagged and found it is

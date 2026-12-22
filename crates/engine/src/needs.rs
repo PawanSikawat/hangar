@@ -68,21 +68,27 @@ impl Engine {
         }
 
         let fix_keys: Vec<String> = reg.problems.iter().map(hangar_core::deffix::problem_key).collect();
-        let views = self.problem_views(None);
-        for (((p, key), url_key), view) in reg.problems.iter().zip(fix_keys.iter().cloned()).zip(core::problem_keys(&fix_keys)).zip(&views)
-        {
+        // Built from the one snapshot above and looked up by the problem's key, never by position.
+        let views: std::collections::HashMap<String, crate::fix::ProblemView> =
+            self.problem_views_in(&reg, None).into_iter().map(|v| (v.key.clone(), v)).collect();
+        for ((p, key), url_key) in reg.problems.iter().zip(fix_keys.iter().cloned()).zip(core::problem_keys(&fix_keys)) {
             let automation = (p.kind == Some("automation")).then(|| p.id.clone()).flatten();
             let mut n = row(
                 NeedKind::Problem,
                 url_key,
                 false,
                 automation,
-                Some(key),
+                Some(key.clone()),
                 format!("{} does not load", core::one_line(&p.file, 120)),
                 core::one_line(&p.message, 160),
                 "#/health".into(),
             );
-            n.question = Some(ask(&Facts::Problem { fixable: view.fixable, hangar_fix: view.fix.clone() }, Ctx::default()));
+            let facts = match views.get(&key) {
+                Some(view) => Facts::Problem { fixable: view.fixable, hangar_fix: view.fix.clone() },
+                // A problem the snapshot does not know: nothing to base a recommendation on.
+                None => Facts::Problem { fixable: false, hangar_fix: None },
+            };
+            n.question = Some(ask(&facts, Ctx::default()));
             out.push(n);
         }
 

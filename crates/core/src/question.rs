@@ -157,6 +157,24 @@ pub enum Risk {
     Security,
 }
 
+/// Why a run was blocked, as far as an automation's checks can answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockCause {
+    /// Its own checks failed before it started.
+    Preflight,
+    /// Anything else (a tool's safety check, no free slot, a nearly full disk): its checks say nothing about it.
+    Other,
+}
+
+/// An automation's cached checks, as far as they answer a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checks {
+    /// They were run after the run was blocked.
+    pub newer: bool,
+    /// How many fail.
+    pub failing: usize,
+}
+
 /// What each question kind is computed from. Every number comes from the store.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Facts {
@@ -206,11 +224,11 @@ pub enum Facts {
         runs_checked: usize,
         risky: bool,
     },
-    /// `passing`: whether the automation's cached checks pass now (`None`: not known); `failing`: those that fail.
+    /// A run blocked before it started. `checks`: the automation's cached health report, if there is one.
     Blocked {
         automation: String,
-        passing: Option<bool>,
-        failing: usize,
+        cause: BlockCause,
+        checks: Option<Checks>,
     },
     /// `basis`: the count the suggestion rests on (runs, cases, evals, approved drafts); `days` it spans.
     Suggestion {
@@ -221,12 +239,13 @@ pub enum Facts {
         from: String,
         to: String,
     },
-    /// `breaks`: evals that fail with the rule (`None`: not checked yet).
+    /// `breaks`: evals that fail with the rule (`None`: not checked yet); `judged`: evals that really ran and judged it.
     Proposal {
         automation: String,
         risk: Risk,
         evidence: usize,
         breaks: Option<usize>,
+        judged: usize,
     },
 }
 
@@ -358,22 +377,32 @@ pub fn ask(facts: &Facts, ctx: Ctx) -> Question {
             }
             q.recommend("grant", format!("refused in {runs_with} of its last {}", plural(*runs_checked, "run", "runs")), ctx)
         }
-        Facts::Blocked { automation, passing, failing } => {
+        Facts::Blocked { automation, cause, checks } => {
             let q = Question::new(
                 QuestionKind::Blocked,
                 vec![
                     choice("retry", "Retry", format!("Starts {automation} again with the same input.")),
                     choice("checks", "Open its checks", "Shows the checks that blocked it; nothing changes."),
+                    choice("recheck", "Check again", format!("Runs {automation}'s checks now; nothing else changes.")),
                 ],
             );
-            match passing {
-                Some(true) => q.recommend("retry", "its checks pass now".into(), ctx),
-                Some(false) if *failing > 0 => q.recommend("checks", format!("{} still fail", plural(*failing, "check", "checks")), ctx),
-                _ => q,
+            if *cause != BlockCause::Preflight {
+                return q;
+            }
+            match checks {
+                // Only checks run after the block can say whether it is over.
+                Some(Checks { newer: true, failing: 0 }) => {
+                    q.recommend("retry", "its checks pass now, checked after it was blocked".into(), ctx)
+                }
+                Some(Checks { newer: true, failing }) => {
+                    q.recommend("checks", format!("{} still fail", plural(*failing, "check", "checks")), ctx)
+                }
+                Some(Checks { newer: false, .. }) => q.recommend("recheck", "its checks were last run before it was blocked".into(), ctx),
+                None => q.recommend("recheck", "no check of it is on record".into(), ctx),
             }
         }
         Facts::Suggestion { setting, name, basis, days, from, to } => suggestion(*setting, name, *basis, *days, from, to, ctx),
-        Facts::Proposal { automation, risk, evidence, breaks } => {
+        Facts::Proposal { automation, risk, evidence, breaks, judged } => {
             let accept = format!("Adds one line to {automation}'s own learned.md; nothing else changes.");
             let accept = if *risk == Risk::Security {
                 widening("accept", "Accept", accept.to_lowercase())
@@ -390,9 +419,12 @@ pub fn ask(facts: &Facts, ctx: Ctx) -> Question {
             );
             match (breaks, risk, evidence) {
                 (Some(n), _, _) if *n > 0 => q.recommend("reject", format!("with it, {} fail", plural(*n, "eval", "evals")), ctx),
-                (Some(0), Risk::Low, n) if *n > 0 => {
-                    q.recommend("accept", format!("from {} of your decisions, low risk, and every eval passes with it", n), ctx)
-                }
+                // An eval that never ran or judged nothing is no evidence that the rule is safe.
+                (Some(0), Risk::Low, n) if *n > 0 && *judged > 0 => q.recommend(
+                    "accept",
+                    format!("from {n} of your decisions, low risk; {} judged it and none breaks", plural(*judged, "eval", "evals")),
+                    ctx,
+                ),
                 _ => q,
             }
         }
@@ -491,9 +523,19 @@ mod tests {
             (QuestionKind::Verify, Facts::Verify { tool: "claude".into(), missing: 2 }),
             (QuestionKind::VerifyFailed, Facts::VerifyFailed { tool: "claude".into(), version: "2.0.1".into() }),
             (QuestionKind::Refused, refused(3, false)),
-            (QuestionKind::Blocked, Facts::Blocked { automation: "pr-digest".into(), passing: Some(true), failing: 0 }),
+            (
+                QuestionKind::Blocked,
+                Facts::Blocked {
+                    automation: "pr-digest".into(),
+                    cause: BlockCause::Preflight,
+                    checks: Some(Checks { newer: true, failing: 0 }),
+                },
+            ),
             (QuestionKind::Suggestion, autopilot()),
-            (QuestionKind::Proposal, Facts::Proposal { automation: "pr-digest".into(), risk: Risk::Low, evidence: 4, breaks: Some(0) }),
+            (
+                QuestionKind::Proposal,
+                Facts::Proposal { automation: "pr-digest".into(), risk: Risk::Low, evidence: 4, breaks: Some(0), judged: 3 },
+            ),
         ]
     }
 
@@ -516,7 +558,7 @@ mod tests {
         // Every widening choice of every kind, in every context.
         let mut widening_seen = vec![];
         let mut facts: Vec<Facts> = every_kind().into_iter().map(|(_, f)| f).collect();
-        facts.push(Facts::Proposal { automation: "a".into(), risk: Risk::Security, evidence: 4, breaks: Some(0) });
+        facts.push(Facts::Proposal { automation: "a".into(), risk: Risk::Security, evidence: 4, breaks: Some(0), judged: 3 });
         facts.push(refused(4, false));
         for f in &facts {
             for ctx in [CALM, HELD, TRIPPED, Ctx { held: true, tripwire: true }] {
@@ -547,10 +589,17 @@ mod tests {
         assert_eq!(ask(&program, TRIPPED).reason, None, "no recommendation means no reason");
         assert_eq!(ask(&autopilot(), HELD).recommended, None);
         assert_eq!(ask(&autopilot(), TRIPPED).recommended, None);
-        let sec = Facts::Proposal { automation: "a".into(), risk: Risk::Security, evidence: 4, breaks: Some(0) };
+        let sec = Facts::Proposal { automation: "a".into(), risk: Risk::Security, evidence: 4, breaks: Some(0), judged: 3 };
         assert_eq!(ask(&sec, CALM).recommended, None, "only a low-risk rule is recommended");
         // Non-widening questions keep their recommendation under a hold.
-        assert_eq!(ask(&Facts::Blocked { automation: "a".into(), passing: Some(true), failing: 0 }, HELD).recommended, Some("retry"));
+        assert_eq!(
+            ask(
+                &Facts::Blocked { automation: "a".into(), cause: BlockCause::Preflight, checks: Some(Checks { newer: true, failing: 0 }) },
+                HELD
+            )
+            .recommended,
+            Some("retry")
+        );
     }
 
     #[test]
@@ -584,13 +633,14 @@ mod tests {
         none(refused(1, false));
         none(refused(3, true));
         none(Facts::Refused { automation: "a".into(), grant: Grant::Host, value: "h".into(), runs_with: 9, runs_checked: 5, risky: false });
-        none(Facts::Blocked { automation: "a".into(), passing: None, failing: 0 });
-        none(Facts::Blocked { automation: "a".into(), passing: Some(false), failing: 0 });
+        none(Facts::Blocked { automation: "a".into(), cause: BlockCause::Other, checks: Some(Checks { newer: true, failing: 0 }) });
+        none(Facts::Blocked { automation: "a".into(), cause: BlockCause::Other, checks: None });
+        none(Facts::Proposal { automation: "a".into(), risk: Risk::Low, evidence: 3, breaks: Some(0), judged: 0 });
         none(Facts::Suggestion { setting: Setting::Other, name: "a".into(), basis: 9, days: 1, from: "x".into(), to: "y".into() });
         none(Facts::Suggestion { setting: Setting::Schedule, name: "a".into(), basis: 0, days: 0, from: "x".into(), to: "y".into() });
-        none(Facts::Proposal { automation: "a".into(), risk: Risk::Low, evidence: 3, breaks: None });
-        none(Facts::Proposal { automation: "a".into(), risk: Risk::Medium, evidence: 3, breaks: Some(0) });
-        none(Facts::Proposal { automation: "a".into(), risk: Risk::Low, evidence: 0, breaks: Some(0) });
+        none(Facts::Proposal { automation: "a".into(), risk: Risk::Low, evidence: 3, breaks: None, judged: 0 });
+        none(Facts::Proposal { automation: "a".into(), risk: Risk::Medium, evidence: 3, breaks: Some(0), judged: 3 });
+        none(Facts::Proposal { automation: "a".into(), risk: Risk::Low, evidence: 0, breaks: Some(0), judged: 3 });
         // A recommendation for a choice that is not offered is dropped, not invented.
         let q = Question::new(QuestionKind::Disk, vec![]).recommend("open", "x".into(), CALM);
         assert_eq!(q.recommended_choice(), None);
@@ -628,9 +678,26 @@ mod tests {
         assert_eq!(reason(Facts::Channel { channel: "Slack".into(), code: Some(0) }), "its last send got no answer");
         assert_eq!(reason(Facts::Channel { channel: "Slack".into(), code: Some(503) }), "its last send got HTTP 503");
         assert_eq!(reason(Facts::Verify { tool: "t".into(), missing: 1 }), "1 safety check not run yet");
-        assert_eq!(reason(Facts::Blocked { automation: "a".into(), passing: Some(false), failing: 2 }), "2 checks still fail");
+        let blocked = |checks| reason(Facts::Blocked { automation: "a".into(), cause: BlockCause::Preflight, checks });
+        assert_eq!(blocked(Some(Checks { newer: true, failing: 2 })), "2 checks still fail");
+        assert_eq!(blocked(Some(Checks { newer: true, failing: 0 })), "its checks pass now, checked after it was blocked");
+        assert_eq!(blocked(Some(Checks { newer: false, failing: 0 })), "its checks were last run before it was blocked");
+        assert_eq!(blocked(None), "no check of it is on record");
         assert_eq!(
-            reason(Facts::Proposal { automation: "a".into(), risk: Risk::Medium, evidence: 3, breaks: Some(2) }),
+            ask(
+                &Facts::Blocked { automation: "a".into(), cause: BlockCause::Preflight, checks: Some(Checks { newer: false, failing: 0 }) },
+                CALM
+            )
+            .recommended,
+            Some("recheck"),
+            "an old report is never a reason to retry"
+        );
+        assert_eq!(
+            reason(Facts::Proposal { automation: "a".into(), risk: Risk::Low, evidence: 3, breaks: Some(0), judged: 2 }),
+            "from 3 of your decisions, low risk; 2 evals judged it and none breaks"
+        );
+        assert_eq!(
+            reason(Facts::Proposal { automation: "a".into(), risk: Risk::Medium, evidence: 3, breaks: Some(2), judged: 3 }),
             "with it, 2 evals fail"
         );
         assert_eq!(reason(Facts::Disk { free: Some("12.0 GB free\n".into()) }), "the check reads 12.0 GB free");

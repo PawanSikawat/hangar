@@ -284,7 +284,7 @@ export async function renderInbox(host, params) {
         pending && !editing ? btn("Edit", { icon: "edit", data: { pedit: "1" }, kbd: "e" }) : "",
         { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(`Add a rule to ${x.automation_name}'s guidelines`, [lnk(x.automation_id, `#/automations/${x.automation_id}`), `from ${x.evidence.length} of your decisions`, html`proposed ${ago(x.created_at, " ago")}`])}
-      ${pending ? questionOf(x.question, proposalHandlers(x)) : ""}
+      ${pending ? questionOf(x.question, proposalHandlers(x), editing ? { suspended: "You are editing the rule: the recommendation was for the rule as proposed, and Enter does nothing." } : {}) : ""}
       ${x.status === "accepted" && x.applied_by === "hangar" ? alert("Applied by Hangar: every eval passed with it.", html`<span class="mono">analyse: { auto: low }</span>. The automation's next runs read it. Revert it from ${lnk("the automation's Learning card", `#/automations/${x.automation_id}`)} if it does not help.`, "ok") : ""}
       ${x.status === "accepted" && x.applied_by !== "hangar" ? alert("Accepted: the rule is in learned.md.", html`The automation's next runs read it. Revert it from ${lnk("the automation's Learning card", `#/automations/${x.automation_id}`)} if it does not help.`, "ok") : ""}
       ${["stale", "failed"].includes(x.status) ? alert("Nothing was written.", x.reason || "", "warn") : ""}
@@ -310,7 +310,8 @@ export async function renderInbox(host, params) {
       }
     }).catch(() => {});
     if (!pending) return;
-    bindQuestion(detail, x.question, proposalHandlers(x), { id: x.id });
+    // A question applies only to the state it was computed for: while the rule is edited no key answers it.
+    bindQuestion(detail, x.question, proposalHandlers(x), { id: x.id, primary: !editing });
     detail.querySelector("[data-pedit]")?.addEventListener("click", () => { renderProposal(x, { editing: true }); detail.querySelector('input[name="rule"]')?.focus(); });
   }
 
@@ -549,6 +550,12 @@ export async function renderInbox(host, params) {
     const breaks = set && set.rule === (rule ?? x.rule) ? set.results.filter((r) => r.verdict === "breaks").map((r) => r.name) : [];
     if (breaks.length) {
       const ok = await dialog("Accept a rule that breaks an eval?", html`<div>With this rule, <b>${breaks.join(", ")}</b> ${breaks.length === 1 ? "fails; it passes" : "fail; they pass"} without it. Accept writes the line to learned.md anyway; you can revert it from the Learning card.</div>`,
+        html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Accept anyway", { kind: "primary", data: { act: "yes" } })}`, { icon: "alert" });
+      if (ok?.act !== "yes") return false;
+    }
+    // An edit that no check covers is not what the recommendation, or any eval, was about: ask before writing it.
+    if (rule != null && rule !== x.rule && set?.rule !== rule) {
+      const ok = await dialog("Accept a rule that no check covers?", html`<div>You changed the rule after it was proposed, and no check of the evals covers your wording. Accept writes it to learned.md as it is; you can revert it from the Learning card.</div>`,
         html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Accept anyway", { kind: "primary", data: { act: "yes" } })}`, { icon: "alert" });
       if (ok?.act !== "yes") return false;
     }

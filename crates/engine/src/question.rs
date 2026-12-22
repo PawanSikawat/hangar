@@ -3,12 +3,12 @@
 //! judged in (held, tripwire). What to recommend is decided in
 //! `hangar_core::question::ask` alone; nothing here, and no page, repeats it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use hangar_core::analyse::{self, Proposal, ProposalStatus};
 use hangar_core::model::Run;
 use hangar_core::outside::{HostName, ProgramName};
-use hangar_core::question::{Ctx, Facts, Grant, Question, Risk, Setting, ask};
+use hangar_core::question::{BlockCause, Checks, Ctx, Facts, Grant, Question, Risk, Setting, ask};
 use hangar_core::tune::SuggestionStatus;
 use hangar_store::RunFilter;
 
@@ -19,19 +19,34 @@ use crate::{Engine, health::INTERPRETERS};
 
 /// How many earlier runs of an automation a refusal is counted over.
 const EARLIER_RUNS: usize = 4;
+/// How far back to look for them: runs that do not count (tripped, flagged, a repeat of one input) are skipped over.
+const SCAN_RUNS: usize = 60;
 
 impl Engine {
-    /// The context a recommendation is judged in. A state Hangar cannot read counts as held: it fails closed.
-    pub(crate) async fn question_ctx(&self, automation: Option<&str>, run: Option<&Run>) -> Ctx {
+    /// The context a recommendation is judged in. `held` is the automation's hold; `tripwire` is about the
+    /// run itself: it tripped, its case is flagged or it reported an injection. A state Hangar cannot read
+    /// counts as held and as tripped: it fails closed.
+    pub async fn question_ctx(&self, automation: Option<&str>, run: Option<&Run>) -> Ctx {
         let held = match automation {
             Some(a) => self.inner.store.trigger_state(a).await.map_or(true, |s| s.tripped_by.is_some()),
             None => false,
         };
         let tripwire = match run {
-            Some(r) => self.held(r).await || self.tripped(&r.id).await,
+            Some(r) => self.suspect(r).await,
             None => false,
         };
         Ctx { held, tripwire }
+    }
+
+    /// Whether the run itself shows signs of steering: it tripped, its case is flagged, or it reported an injection.
+    async fn suspect(&self, run: &Run) -> bool {
+        if run.findings.iter().any(|f| f.injection == Some(true)) || self.tripped(&run.id).await {
+            return true;
+        }
+        match &run.case_id {
+            Some(c) => self.inner.store.get_case(c).await.map_or(true, |c| c.flag.is_some()),
+            None => false,
+        }
     }
 
     /// Questions for a run's refused groups that a one-click grant answers: the grant, or leaving it.
@@ -62,19 +77,32 @@ impl Engine {
         }
     }
 
-    /// The causes of refusal in the automation's runs before this one, newest first.
+    /// The causes of refusal in the automation's runs up to this one, newest first, counting a run only when
+    /// it can be taken as evidence: it did not trip, was not flagged and reported no injection, is no eval
+    /// or trial, and is a different input from every other run counted (a re-run or a retry of one event or
+    /// case is the same input). A hostile message repeated in several runs cannot build the signal.
     async fn earlier_causes(&self, run: &Run) -> Vec<BTreeSet<Cause>> {
-        let filter = RunFilter { automation_id: Some(run.automation_id.clone()), limit: Some(EARLIER_RUNS + 1), ..Default::default() };
+        let filter = RunFilter {
+            automation_id: Some(run.automation_id.clone()),
+            created_until: Some(run.created_at),
+            limit: Some(SCAN_RUNS),
+            ..Default::default()
+        };
         let runs = self.inner.store.list_runs(filter).await.unwrap_or_default();
-        let granted = crate::overview_run::granted_programs(&self.registry(), &run.automation_id);
-        runs.into_iter()
-            .filter(|r| r.id != run.id && r.created_at <= run.created_at)
-            .take(EARLIER_RUNS)
-            .map(|r| {
-                let transcript = std::fs::read_to_string(self.inner.layout.run_dir(&r.id).join("transcript.jsonl")).unwrap_or_default();
-                crate::overview_run::scan(&transcript, &granted).3.into_keys().collect()
-            })
-            .collect()
+        let granted = crate::overview_run::granted_programs(&self.registry_of(&run.id), &run.automation_id);
+        let mut inputs: HashSet<String> = HashSet::from([input_of(run)]);
+        let mut out = Vec::new();
+        for r in runs {
+            if out.len() == EARLIER_RUNS {
+                break;
+            }
+            if r.id == run.id || r.is_eval() || self.suspect(&r).await || !inputs.insert(input_of(&r)) {
+                continue;
+            }
+            let transcript = std::fs::read_to_string(self.inner.layout.run_dir(&r.id).join("transcript.jsonl")).unwrap_or_default();
+            out.push(crate::overview_run::scan(&transcript, &granted).3.into_keys().collect());
+        }
+        out
     }
 
     /// The question on a run's page: the hold waiting for a look, else a run blocked before it started.
@@ -90,11 +118,19 @@ impl Engine {
             return None;
         }
         let ctx = self.question_ctx(Some(&run.automation_id), Some(run)).await;
-        // A held automation refuses a retry: nothing is recommended for it here.
-        let report = self.cached_health(&format!("automation:{}", run.automation_id)).filter(|_| !ctx.held);
-        let failing = report.as_ref().map_or(0, |r| r.checks.iter().filter(|c| c.status == hangar_core::enums::CheckStatus::Fail).count());
-        let passing = report.map(|_| failing == 0);
-        Some(ask(&Facts::Blocked { automation: run.automation_id.clone(), passing, failing }, ctx))
+        // Only a block by the automation's own checks is answered by them; a held automation refuses a retry, so
+        // it is given no report to retry on.
+        let cause = if run.error.as_deref().is_some_and(|e| e.starts_with("Preflight checks failed:")) {
+            BlockCause::Preflight
+        } else {
+            BlockCause::Other
+        };
+        let blocked_at = run.finished_at.unwrap_or(run.created_at);
+        let checks = self.cached_health(&format!("automation:{}", run.automation_id)).filter(|_| !ctx.held).map(|r| Checks {
+            newer: r.checked_at > blocked_at,
+            failing: r.checks.iter().filter(|c| c.status == hangar_core::enums::CheckStatus::Fail).count(),
+        });
+        Some(ask(&Facts::Blocked { automation: run.automation_id.clone(), cause, checks }, ctx))
     }
 
     /// The question a pending suggested setting asks. `None` once it is decided.
@@ -143,20 +179,40 @@ impl Engine {
             return None;
         }
         let automation = p.element.strip_prefix("automation:").unwrap_or(&p.element).to_string();
-        let breaks = match self.inner.store.proposal_eval_sets(&p.id).await {
+        // The latest finished check of exactly this rule: how many evals judged it, and how many it breaks.
+        let check = match self.inner.store.proposal_eval_sets(&p.id).await {
             Ok(sets) => sets
                 .into_iter()
                 .next()
-                .filter(|s| s.status == hangar_core::eval::SetStatus::Done && s.rule.as_deref() == Some(p.rule.as_str()))
-                .map(|s| s.results.iter().filter(|r| r.verdict == Some(hangar_core::eval::Verdict::Breaks)).count()),
+                .filter(|s| s.status == hangar_core::eval::SetStatus::Done && s.rule.as_deref() == Some(p.rule.as_str())),
             Err(_) => None,
         };
+        let breaks = check.as_ref().map(|s| s.results.iter().filter(|r| r.verdict == Some(hangar_core::eval::Verdict::Breaks)).count());
+        let judged = check.as_ref().map_or(0, |s| s.results.iter().filter(|r| r.verdict.is_some()).count());
         let risk = match p.risk {
             analyse::Risk::Low => Risk::Low,
             analyse::Risk::Medium => Risk::Medium,
             analyse::Risk::Security => Risk::Security,
         };
         let ctx = self.question_ctx(Some(&automation), None).await;
-        Some(ask(&Facts::Proposal { automation, risk, evidence: p.evidence.len(), breaks }, ctx))
+        Some(ask(&Facts::Proposal { automation, risk, evidence: p.evidence.len(), breaks, judged }, ctx))
+    }
+}
+
+/// What counts as one input for a refusal's history: the case, else the event, else the run it re-runs, else
+/// the inputs it was given, else the run itself. Re-runs and retries of one input share a key.
+fn input_of(run: &Run) -> String {
+    if let Some(c) = &run.case_id {
+        return format!("case:{c}");
+    }
+    if let Some(id) = run.event.as_ref().and_then(|e| e.get("id")).and_then(|v| v.as_str()) {
+        return format!("event:{id}");
+    }
+    if let Some(of) = &run.context.rerun_of {
+        return format!("run:{of}");
+    }
+    match &run.inputs {
+        serde_json::Value::Object(m) if !m.is_empty() => format!("inputs:{}", run.inputs),
+        _ => format!("run:{}", run.id),
     }
 }

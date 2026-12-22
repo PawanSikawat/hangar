@@ -4,6 +4,7 @@
 import { navigate } from "./router.js";
 import { html, raw, v, ic, alert, btn, esc } from "./components.js";
 import { copyText, fmtAge, formatTs } from "./utils.js";
+import { enterGate } from "./question-keys.js";
 
 // ---- shape ----------------------------------------------------------------------
 // The body is one of two shapes: `split` (list + detail) or `canvas` (one
@@ -187,14 +188,25 @@ const overlayHost = () => document.querySelector(".main");
  *  `{ act, values }` — the clicked control's `data-act` and the dialog's named
  *  fields (by `name`, else `id`) — or `null` on Esc / scrim click. `onOpen(el)`
  *  wires fields. A control with `data-keep` handles its own click. */
+// Enter held down when a dialog opens (the press that opened it) or repeating must never reach the dialog's
+// focused button: a held Enter would confirm what it was only meant to show (#46).
+const gate = enterGate();
+document.addEventListener("keydown", (e) => gate.down(e), true);
+document.addEventListener("keyup", (e) => gate.up(e), true);
+window.addEventListener("blur", () => gate.lost());
+
 export function dialog(title, body, actions, { icon: i = "", wide = false, onOpen = null } = {}) {
+  gate.opened();
   return new Promise((resolve) => {
     const wrap = document.createElement("div");
     wrap.className = "scrim";
     wrap.innerHTML = v(html`<div class="dialog${wide ? " wide" : ""}" role="dialog" aria-modal="true" aria-label="${title}"><div class="dh">${i ? ic(i) : ""}${title}</div><div class="db">${body}</div><div class="actions">${actions}</div></div>`);
     const values = () => Object.fromEntries([...wrap.querySelectorAll("input, select, textarea")].filter((el) => el.name || el.id).map((el) => [el.name || el.id, el.type === "checkbox" ? el.checked : el.value]));
     const done = (val) => { const out = val == null ? null : { act: val, values: values() }; wrap.remove(); document.removeEventListener("keydown", onKey, true); resolve(out); };
-    const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(null); } };
+    const onKey = (e) => {
+      if (e.key === "Escape") { e.stopPropagation(); done(null); }
+      else if (!gate.allows(e)) { e.preventDefault(); e.stopPropagation(); }
+    };
     wrap.addEventListener("click", (e) => {
       if (e.target === wrap) return done(null);
       const b = e.target.closest("[data-act]");

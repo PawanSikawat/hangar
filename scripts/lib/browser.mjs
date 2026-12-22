@@ -92,6 +92,15 @@ export async function launch({ width = 1440, height = 1000, chrome = CHROME } = 
       if (!ok) throw new Error(`nothing to click: ${selector}${text ? ` containing "${text}"` : ""}`);
       await b.settle();
     },
+    /** Hold a key down: one press, then `repeats` auto-repeats, then release (what a held key sends). */
+    async hold(k, repeats = 5, modifiers = 0) {
+      const d = KEYS[k] || { key: k, code: `Key${k.toUpperCase()}`, text: k };
+      const ev = (type, extra = {}) => send("Input.dispatchKeyEvent", { type, modifiers, ...d, windowsVirtualKeyCode: d.keyCode, ...extra });
+      await ev("keyDown");
+      for (let i = 0; i < repeats; i++) await ev("keyDown", { autoRepeat: true });
+      await ev("keyUp");
+      await b.settle();
+    },
     /** Press a key (a single character or a name in KEYS), with optional modifiers (4 = meta). */
     async key(k, modifiers = 0) {
       const d = KEYS[k] || { key: k, code: `Key${k.toUpperCase()}`, text: k };
