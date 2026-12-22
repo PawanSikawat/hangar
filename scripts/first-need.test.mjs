@@ -78,3 +78,24 @@ test("hiding the tab before the moment is up cancels the wait", () => {
   r.tick(60_000);
   assert.deepEqual(r.trusted, []);
 });
+
+test("a page that redraws more often than the wait still earns trust for an unchanged need", () => {
+  const r = rig();
+  // A live event every 800 ms redraws the same first need: the wait must not start over each time.
+  r.tracker.drawn("a|x");
+  r.tick(800);
+  assert.equal(r.tracker.drawn("a|x"), false);
+  r.tick(800);
+  assert.deepEqual(r.trusted, ["a|x"], "1.6 s after the first sight");
+  assert.equal(r.tracker.drawn("a|x"), true);
+});
+
+test("a draw that finishes after the page was left starts nothing", () => {
+  const r = rig();
+  r.tracker.drawn("a|x");
+  r.tracker.leave();
+  assert.equal(r.tracker.drawn("b|y"), false);
+  assert.equal(r.timers.size, 0, "no timer nothing would cancel");
+  r.tick(60_000);
+  assert.deepEqual(r.trusted, []);
+});

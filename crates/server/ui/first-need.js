@@ -18,6 +18,7 @@ export function firstNeed({ visible, setTimer, clearTimer, onTrust, trustMs = TR
   let id = null;
   let trusted = false;
   let timer = null;
+  let disposed = false;
   const stop = () => {
     if (timer !== null) clearTimer(timer);
     timer = null;
@@ -35,11 +36,17 @@ export function firstNeed({ visible, setTimer, clearTimer, onTrust, trustMs = TR
   };
   return {
     drawn(next) {
+      // A draw still in flight when the page was left must not start anything (nothing would cancel it).
+      if (disposed) return false;
       if (next !== id) {
         id = next;
         trusted = false;
+        arm();
+      } else if (timer === null && !trusted) {
+        // The same need drawn again: the wait it already has keeps running, so a page that redraws every
+        // second still earns trust. Only a wait that never started (hidden page) starts now.
+        arm();
       }
-      arm();
       return trusted;
     },
     visibility() {
@@ -49,6 +56,7 @@ export function firstNeed({ visible, setTimer, clearTimer, onTrust, trustMs = TR
     },
     leave() {
       stop();
+      disposed = true;
       id = null;
       trusted = false;
     },

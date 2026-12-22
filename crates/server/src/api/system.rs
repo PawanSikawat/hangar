@@ -48,12 +48,17 @@ pub async fn today(
     // does not vanish when another refresh finds it seen.
     // What the page says about "since" comes from the browser's own stored last-seen, never from the query.
     let stored = crate::guard::token_in(&headers).and_then(|t| hangar_engine::authority::last_seen(e.layout().root(), &t));
-    Json(e.today_since(q.since.or(stored), stored.is_some()).await)
+    // A page that passes its starting point back says whether it was a stored last-seen: the stored one moves
+    // mid-visit (once the page counts as seen), the starting point and its wording do not.
+    let known = if q.since.is_some() { q.known.unwrap_or(false) } else { stored.is_some() };
+    Json(e.today_since(q.since.or(stored), known).await)
 }
 
 #[derive(Deserialize)]
 pub struct TodayQuery {
     since: Option<chrono::DateTime<chrono::Utc>>,
+    /// With `since`: whether it was this browser's stored last-seen (the wording), as the first draw said.
+    known: Option<bool>,
 }
 
 #[derive(Deserialize)]

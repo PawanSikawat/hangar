@@ -447,26 +447,38 @@ async fn news_is_found_by_when_it_happened_not_by_when_it_was_created() {
 }
 
 #[tokio::test]
-async fn a_capped_source_always_says_at_least_in_a_short_list_and_in_counts() {
+async fn a_capped_source_is_counted_as_at_least_and_never_dropped() {
     let (_h, e) = home();
     let since = now() - Duration::hours(5);
-    // 200 deliveries by hand: none is news about the autopilot, but the read hit its cap.
     for i in 0..hangar_engine::today::SINCE_QUERY {
+        put(&e, draft("on its own", DraftStatus::Sent, Policy::Auto, Some(now() - Duration::minutes(i as i64 + 1)))).await;
+    }
+    let t = today(&e, Some(since)).await;
+    assert!(t.news.lines.is_empty(), "a screen's worth and more: counts, not a list");
+    let counts: Vec<_> = t.news.counts.iter().map(|c| (c.kind, c.n, c.at_least)).collect();
+    assert_eq!(counts, [("auto_sent", hangar_engine::today::SINCE_QUERY, true)]);
+    assert_eq!(t.news.capped.len(), 1, "and named as capped: more on its page");
+}
+
+#[tokio::test]
+async fn hand_approved_and_shadow_drafts_never_fill_the_cap_that_news_needs() {
+    let (_h, e) = home();
+    let since = now() - Duration::hours(5);
+    let mut real = draft("Sent on its own", DraftStatus::Sent, Policy::Auto, Some(now() - Duration::hours(4)));
+    real.created_at = now() - Duration::days(1);
+    put(&e, real).await;
+    // More than a query's worth, all decided more recently than the one real piece of news.
+    for i in 0..(hangar_engine::today::SINCE_QUERY + 5) {
         put(&e, draft("by hand", DraftStatus::Sent, Policy::Approve, Some(now() - Duration::minutes(i as i64 + 1)))).await;
     }
-    e.store().save_run(run("One run", now() - Duration::hours(1), RunStatus::Succeeded)).await.expect("run");
-    let t = today(&e, Some(since)).await;
-    assert_eq!(titles(&t.news.lines), ["run:One run"], "a list of one");
-    let capped: Vec<_> = t.news.capped.iter().map(|c| (c.kind, c.n, c.at_least)).collect();
-    assert_eq!(capped, [("auto_sent", 0, true)], "but not complete: at least, with where to look");
-    // Past a screen, the same source is still counted although it matched nothing.
-    for i in 0..(SINCE_MAX_LINES + 1) {
-        e.store().save_run(run(&format!("run {i}"), now() - Duration::minutes(i as i64 + 1), RunStatus::Succeeded)).await.expect("run");
+    for i in 0..10 {
+        let mut shadow = draft("shadow", DraftStatus::Sent, Policy::Auto, Some(now() - Duration::minutes(i + 1)));
+        shadow.shadow = true;
+        put(&e, shadow).await;
     }
     let t = today(&e, Some(since)).await;
-    assert!(t.news.lines.is_empty());
-    let counts: Vec<_> = t.news.counts.iter().map(|c| (c.kind, c.at_least)).collect();
-    assert_eq!(counts, [("run", false), ("auto_sent", true)], "a capped source is never dropped");
+    assert_eq!(titles(&t.news.lines), ["auto_sent:Sent on its own"], "{:?}", t.news);
+    assert!(t.news.capped.is_empty(), "the cap applies to news only");
 }
 
 // ---- Marked seen only when everything shown was read ----

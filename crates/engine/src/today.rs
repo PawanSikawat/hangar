@@ -207,6 +207,8 @@ impl Engine {
                 .list_drafts(DraftFilter {
                     statuses: vec![DraftStatus::Sent, DraftStatus::Drafted],
                     decided_after: Some(since),
+                    policy: Some(Policy::Auto),
+                    shadow: Some(false),
                     limit: Some(SINCE_QUERY),
                     ..Default::default()
                 })

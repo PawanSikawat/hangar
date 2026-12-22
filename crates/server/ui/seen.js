@@ -18,6 +18,7 @@ export function seenTracker({ send, visible, now, setTimer, clearTimer, afterMs 
   let sent = null; // the draw already reported
   let since = null; // when the draw became visible, or null while it is hidden
   let timer = null;
+  let disposed = false;
   const stop = () => {
     if (timer !== null) clearTimer(timer);
     timer = null;
@@ -43,6 +44,7 @@ export function seenTracker({ send, visible, now, setTimer, clearTimer, afterMs 
   };
   return {
     drawn(at) {
+      if (disposed) return;
       shown = at;
       since = null; // a new draw is looked at from now, however long the page was open
       arm();
@@ -56,6 +58,7 @@ export function seenTracker({ send, visible, now, setTimer, clearTimer, afterMs 
     },
     leave() {
       stop();
+      disposed = true;
       if (visible() && since !== null && now() - since >= leaveMs) report();
       shown = null;
       since = null;

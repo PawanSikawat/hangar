@@ -97,3 +97,12 @@ test("nothing is sent before anything was drawn", () => {
   r.tick(60_000);
   assert.deepEqual(r.sent, []);
 });
+
+test("a draw that finishes after the page was left reports nothing", () => {
+  const r = rig();
+  r.tracker.leave();
+  r.tracker.drawn("t1");
+  r.tick(60_000);
+  assert.deepEqual(r.sent, []);
+  assert.equal(r.timers.size, 0);
+});

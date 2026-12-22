@@ -64,6 +64,8 @@ export async function renderOverview(host) {
   // Where "since" starts for this visit: the first draw's, kept across refreshes so news does not vanish
   // from under the owner once it counts as seen.
   let since = null;
+  let known = null; // whether the first draw's starting point was this browser's stored last-seen
+  let disposed = false;
   const seen = seenTracker({
     send: (through) => post("/today/seen", { through }).catch(() => {}),
     visible: () => document.visibilityState === "visible",
@@ -87,14 +89,19 @@ export async function renderOverview(host) {
   const draw = async () => {
     const [o, today, runs, meta, ledger, automations] = await Promise.all([
       api("/overview"),
-      api(since ? `/today?since=${encodeURIComponent(since)}` : "/today"),
+      api(since ? `/today?since=${encodeURIComponent(since)}&known=${known ? 1 : 0}` : "/today"),
       api("/runs?limit=8"),
       api("/meta"),
       api("/costs?months=3"),
       api("/automations"),
     ]);
     const setup = await api("/setup").catch(() => null);
-    since = since || today.since;
+    // The page left while this was loading: nothing is drawn, bound or timed.
+    if (disposed) return;
+    if (!since) {
+      since = today.since;
+      known = today.since_known;
+    }
     const home = meta.home.replace(/^\/Users\/[^/]+/, "~");
     detail.innerHTML = v(html`
       ${head("Today", [today.quiet ? "Nothing needs you." : "Some things need you."])}
@@ -129,6 +136,7 @@ export async function renderOverview(host) {
   const visibility = () => { seen.visibility(); trust.visibility(); };
   document.addEventListener("visibilitychange", visibility);
   return () => {
+    disposed = true;
     document.removeEventListener("visibilitychange", visibility);
     seen.leave();
     trust.leave();

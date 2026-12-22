@@ -2289,8 +2289,11 @@ async fn today_is_per_session_and_moves_forward_only_when_the_page_says_it_looke
     let first = call("GET", "/api/today", a.token.clone(), None).await.1;
     assert_eq!((first["since_known"].clone(), first["since"].clone()), (json!(true), through.clone()));
     // A page keeps its own starting point across refreshes.
-    let kept = call("GET", "/api/today?since=2026-01-02T03:04:05Z", a.token.clone(), None).await.1;
+    let kept = call("GET", "/api/today?since=2026-01-02T03:04:05Z&known=true", a.token.clone(), None).await.1;
     assert_eq!((kept["since"].clone(), kept["since_known"].clone()), (json!("2026-01-02T03:04:05Z"), json!(true)));
+    // A first-ever visit keeps saying so, although its session got a stored last-seen mid-visit.
+    let first_look = call("GET", "/api/today?since=2026-01-02T03:04:05Z&known=false", a.token.clone(), None).await.1;
+    assert_eq!(first_look["since_known"], false, "the stored last-seen moved; the page's starting point did not");
     // Another browser is not affected by it.
     assert_eq!(call("GET", "/api/today", second.clone(), None).await.1["since_known"], false);
     // Keeping a starting point across refreshes does not change what a first look says about itself.

@@ -18,6 +18,10 @@ pub struct DraftFilter {
     pub uncapped: bool,
     /// Only drafts decided after this moment, newest decision first (#49: what went out since).
     pub decided_after: Option<chrono::DateTime<chrono::Utc>>,
+    /// Only drafts with this policy (#49: what went out on its own).
+    pub policy: Option<hangar_core::enums::Policy>,
+    /// Only drafts that are, or are not, shadow drafts.
+    pub shadow: Option<bool>,
 }
 
 /// One action's drafts for one automation (#23): see
@@ -260,6 +264,14 @@ impl Store {
             if let Some(r) = f.run_id {
                 sql.push_str(" AND run_id = ?");
                 args.push(Sql::Text(r));
+            }
+            if let Some(p) = f.policy {
+                sql.push_str(" AND policy = ?");
+                args.push(Sql::Text(p.as_str().into()));
+            }
+            if let Some(s) = f.shadow {
+                sql.push_str(" AND shadow = ?");
+                args.push(Sql::Integer(i64::from(s)));
             }
             let order = if let Some(t) = f.decided_after {
                 sql.push_str(" AND decided_at IS NOT NULL AND julianday(decided_at) > julianday(?)");
