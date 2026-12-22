@@ -235,6 +235,7 @@ impl Store {
     /// kill their tokens. Returns the offers that were open, to edit their
     /// messages.
     pub async fn close_offers(&self, draft_id: &str, via: Via) -> Result<Vec<Offer>> {
+        let now = self.now();
         let id = draft_id.to_string();
         self.call(move |c| {
             let tx = c.transaction()?;
@@ -248,7 +249,7 @@ impl Store {
             )?;
             tx.execute(
                 "UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id IN (SELECT id FROM remote_offers WHERE draft_id = ?2)",
-                params![Utc::now(), id],
+                params![now, id],
             )?;
             tx.commit()?;
             Ok(open)
@@ -260,11 +261,12 @@ impl Store {
     /// false when it was already closed (decided by a press, or closed by another path), so a caller that
     /// edits the message afterwards does not overwrite what that path wrote.
     pub async fn finish_offer(&self, id: &str) -> Result<bool> {
+        let now = self.now();
         let id = id.to_string();
         self.call(move |c| {
             let tx = c.transaction()?;
             let closed = tx.execute("UPDATE remote_offers SET state = 'closed' WHERE id = ?1 AND state = 'open'", [&id])? == 1;
-            tx.execute("UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id = ?2", params![Utc::now(), id])?;
+            tx.execute("UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id = ?2", params![now, id])?;
             tx.commit()?;
             Ok(closed)
         })
@@ -275,6 +277,7 @@ impl Store {
     /// message yet is left alone: it has nothing to edit, and its notification is finished by its holder or,
     /// if that died, by [`Store::take_abandoned_claims`], never lost here.
     pub async fn close_channel_offers(&self, channel: ChannelKind) -> Result<Vec<Offer>> {
+        let now = self.now();
         self.call(move |c| {
             let tx = c.transaction()?;
             let open = {
@@ -284,7 +287,7 @@ impl Store {
             };
             for o in &open {
                 tx.execute("UPDATE remote_offers SET state = 'closed' WHERE id = ?1", [&o.id])?;
-                tx.execute("UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id = ?2", params![Utc::now(), o.id])?;
+                tx.execute("UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id = ?2", params![now, o.id])?;
             }
             tx.commit()?;
             Ok(open)

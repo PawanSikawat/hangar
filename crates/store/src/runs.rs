@@ -231,7 +231,8 @@ impl Store {
     /// Mark runs that were queued or running when the app stopped as failed.
     /// Returns them so the engine can attach "investigate" items.
     pub async fn fail_interrupted_runs(&self) -> Result<Vec<Run>> {
-        self.call(|c| {
+        let now = self.now();
+        self.call(move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let mut out = Vec::new();
             {
@@ -240,7 +241,7 @@ impl Store {
                 for mut run in runs {
                     run.status = RunStatus::Failed;
                     run.error = Some("Hangar stopped while this run was in progress.".into());
-                    run.finished_at = Some(Utc::now());
+                    run.finished_at = Some(now);
                     save(&tx, &run)?;
                     out.push(run);
                 }

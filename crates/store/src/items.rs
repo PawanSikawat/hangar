@@ -151,13 +151,14 @@ impl Store {
     /// Record (or, with `None`, clear) where the owner changed what triage
     /// set on one field of an item (#14 slice 8).
     pub async fn set_triage_correction(&self, item_id: &str, field: &str, value: Option<(String, String)>) -> Result<()> {
+        let now = self.now();
         let (id, field) = (item_id.to_string(), field.to_string());
         self.call(move |c| {
             match value {
                 Some((claude, yours)) => c.execute(
                     "INSERT INTO triage_corrections (item_id, field, claude, yours, at) VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT(item_id, field) DO UPDATE SET yours = excluded.yours, at = excluded.at",
-                    params![id, field, claude, yours, chrono::Utc::now()],
+                    params![id, field, claude, yours, now],
                 )?,
                 None => c.execute("DELETE FROM triage_corrections WHERE item_id = ?1 AND field = ?2", params![id, field])?,
             };

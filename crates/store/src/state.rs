@@ -236,12 +236,11 @@ impl Store {
 
     /// Record an event as seen. Returns true the first time only.
     pub async fn mark_event_seen(&self, automation_id: &str, event_id: &str) -> Result<bool> {
+        let now = self.now();
         let (a, e) = (automation_id.to_string(), event_id.to_string());
         self.call(move |c| {
-            let n = c.execute(
-                "INSERT OR IGNORE INTO seen_events (automation_id, event_id, seen_at) VALUES (?1, ?2, ?3)",
-                params![a, e, Utc::now()],
-            )?;
+            let n =
+                c.execute("INSERT OR IGNORE INTO seen_events (automation_id, event_id, seen_at) VALUES (?1, ?2, ?3)", params![a, e, now])?;
             Ok(n == 1)
         })
         .await

@@ -122,11 +122,12 @@ impl Store {
 
     /// Move an offer from `from` to `to` (compare-and-set); `false` when it was not in `from`.
     pub async fn transition_skip_offer(&self, id: &str, from: SkipStatus, to: SkipStatus, reason: Option<String>) -> Result<bool> {
+        let now = self.now();
         let id = id.to_string();
         self.call(move |c| {
             let n = c.execute(
                 "UPDATE skip_offers SET status = ?3, reason = COALESCE(?4, reason), decided_at = ?5 WHERE id = ?1 AND status = ?2",
-                params![id, from.as_str(), to.as_str(), reason, Utc::now()],
+                params![id, from.as_str(), to.as_str(), reason, now],
             )?;
             Ok(n == 1)
         })

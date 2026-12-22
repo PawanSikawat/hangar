@@ -172,11 +172,12 @@ impl Store {
     /// Atomically move a draft from `from` to `to`. Returns false when it was not
     /// in `from` (someone else decided first), so a draft is never acted on twice.
     pub async fn transition_draft(&self, id: &str, from: DraftStatus, to: DraftStatus) -> Result<bool> {
+        let now = self.now();
         let id = id.to_string();
         self.call(move |c| {
             let n = c.execute(
                 "UPDATE drafts SET status = ?1, decided_at = COALESCE(decided_at, ?2) WHERE id = ?3 AND status = ?4",
-                params![to.as_str(), chrono::Utc::now(), id, from.as_str()],
+                params![to.as_str(), now, id, from.as_str()],
             )?;
             Ok(n == 1)
         })
@@ -187,11 +188,12 @@ impl Store {
     /// only while it is still waiting out that window (`send_at`). An Undo
     /// and a new approval start another window, which this one never claims.
     pub async fn claim_send(&self, id: &str, send_at: chrono::DateTime<chrono::Utc>) -> Result<bool> {
+        let now = self.now();
         let id = id.to_string();
         self.call(move |c| {
             let n = c.execute(
                 "UPDATE drafts SET status = ?1, decided_at = COALESCE(decided_at, ?2) WHERE id = ?3 AND status = ?4 AND send_at = ?5",
-                params![DraftStatus::Approved.as_str(), chrono::Utc::now(), id, DraftStatus::Sending.as_str(), send_at],
+                params![DraftStatus::Approved.as_str(), now, id, DraftStatus::Sending.as_str(), send_at],
             )?;
             Ok(n == 1)
         })

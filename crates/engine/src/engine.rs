@@ -234,7 +234,7 @@ pub struct Inner {
     pub(crate) notifier: Arc<dyn Notifier>,
     /// What sends alerts to channels (#26): `curl`, or a recorder in tests.
     pub(crate) alert_sender: Arc<dyn crate::alerts::AlertSender>,
-    /// Retries without waiting (an injected sender, in tests).
+    /// Retries without waiting (an injected sender on the system clock, in tests).
     pub(crate) fast_alerts: bool,
     /// The Telegram and Slack connections that let a draft be decided in a chat (#43).
     pub(crate) chat: crate::chat::ChatKit,
@@ -482,7 +482,10 @@ impl EngineBuilder {
         let slots = Arc::new(Semaphore::new(slot_count));
         let free_slots = Arc::new(Mutex::new((0..slot_count).collect()));
         let resolver = self.resolver.unwrap_or_else(crate::kremote::system_resolver);
-        let fast_alerts = self.alert_sender.is_some();
+        // A test's sender on the system clock retries without waiting; on a manual clock the
+        // waits are real ones that the test advances.
+        let clock = self.clock.clone().unwrap_or_default();
+        let fast_alerts = self.alert_sender.is_some() && !clock.is_manual();
         let curl = || crate::alerts::CurlSender {
             scratch: layout.root().join(hangar_core::layout::STATE_DIR).join("scratch").join("alerts"),
             resolve: resolver.clone(),
@@ -493,7 +496,11 @@ impl EngineBuilder {
             None => Arc::new(curl()),
         };
         let chat = self.chat.unwrap_or_else(|| crate::chat::ChatKit::real(curl(), resolver.clone()));
-        let clock = self.clock.unwrap_or_default();
+        // The store stamps the times it sets itself from the same clock.
+        let store = store.with_clock({
+            let clock = clock.clone();
+            move || clock.now()
+        });
         let engine = Engine {
             scope: Live { registry: Arc::new(RwLock::new(Arc::new(registry))) },
             inner: Arc::new(Inner {

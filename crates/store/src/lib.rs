@@ -33,6 +33,8 @@ mod tune;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use chrono::{DateTime, Utc};
+
 use rusqlite::Connection;
 
 pub use alerts::{AlertRow, ChannelStatus, Delivery, DigestOutcome, DigestState, HeldRow, MAC as MAC_CHANNEL, MAC_LOW, MAC_QUIET};
@@ -96,9 +98,33 @@ pub(crate) fn empty_log(c: &Connection) {
 #[derive(Clone, Debug)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    /// Where the store reads "now" for the times it stamps itself (the engine's clock, #66).
+    now: NowFn,
+}
+
+/// A source of "now".
+#[derive(Clone)]
+struct NowFn(Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>);
+
+impl std::fmt::Debug for NowFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NowFn")
+    }
 }
 
 impl Store {
+    /// The same database, stamping the times it sets itself from `now` instead of the system
+    /// clock: the engine's clock, so a test that moves time moves the stored times too (#66).
+    pub fn with_clock(mut self, now: impl Fn() -> DateTime<Utc> + Send + Sync + 'static) -> Store {
+        self.now = NowFn(Arc::new(now));
+        self
+    }
+
+    /// Now, as this store reads it.
+    pub(crate) fn now(&self) -> DateTime<Utc> {
+        (self.now.0)()
+    }
+
     /// Open (creating if needed) the database at `path` and bring its schema up to date.
     pub fn open(path: &Path) -> Result<Store> {
         if let Some(dir) = path.parent() {
@@ -126,7 +152,7 @@ impl Store {
         schema::migrate(&mut conn)?;
         // Entries written before the chain existed are chained once (#10).
         audit::chain_unhashed(&mut conn)?;
-        Ok(Store { conn: Arc::new(Mutex::new(conn)) })
+        Ok(Store { conn: Arc::new(Mutex::new(conn)), now: NowFn(Arc::new(Utc::now)) })
     }
 
     /// Tests only: make every insert or update of these tables fail with

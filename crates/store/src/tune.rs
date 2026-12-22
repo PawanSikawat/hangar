@@ -114,9 +114,10 @@ impl Store {
         to: SuggestionStatus,
         reason: Option<String>,
     ) -> Result<bool> {
+        let now = self.now();
         let id = id.to_string();
         self.call(move |c| {
-            let decided = (to != SuggestionStatus::Pending).then(Utc::now);
+            let decided = (to != SuggestionStatus::Pending).then_some(now);
             let n = c.execute(
                 "UPDATE suggestions SET status = ?3, reason = CASE WHEN ?4 IS NOT NULL THEN ?4 WHEN ?3 = 'pending' THEN reason ELSE NULL END, decided_at = ?5 WHERE id = ?1 AND status = ?2",
                 params![id, from.as_str(), to.as_str(), reason, decided],

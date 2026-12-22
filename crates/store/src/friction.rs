@@ -83,7 +83,8 @@ impl Store {
 
     /// Remove events older than the retention window. Returns how many went.
     pub async fn prune_friction(&self) -> Result<usize> {
-        let before = stamp(Utc::now() - Duration::days(RETENTION_DAYS));
+        let now = self.now();
+        let before = stamp(now - Duration::days(RETENTION_DAYS));
         self.call(move |c| Ok(c.execute("DELETE FROM friction WHERE at < ?1", params![before])?)).await
     }
 

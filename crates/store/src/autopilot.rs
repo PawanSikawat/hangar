@@ -13,11 +13,12 @@ impl Store {
     /// Record that the autopilot of `action` in `automation_id` is stopped. The
     /// first stop stays (its reason and draft are the ones that mattered).
     pub async fn stop_autopilot(&self, automation_id: &str, action: &str, why: &str, draft_id: &str) -> Result<()> {
+        let now = self.now();
         let (a, x, w, d) = (automation_id.to_string(), action.to_string(), why.to_string(), draft_id.to_string());
         self.call(move |c| {
             c.execute(
                 "INSERT OR IGNORE INTO autopilot_stops (automation_id, action, at, why, draft_id) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![a, x, Utc::now(), w, d],
+                params![a, x, now, w, d],
             )?;
             Ok(())
         })

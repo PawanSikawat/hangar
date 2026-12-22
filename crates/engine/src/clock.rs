@@ -193,6 +193,26 @@ impl Clock {
         }
     }
 
+    /// Wait until at most `n` timers are asleep on this manual clock (the ones that were due have
+    /// woken), then give the tasks that just woke
+    /// their turn on a current-thread runtime, so what each did after its timer is done (a store
+    /// call it made is queued before whatever the test reads next).
+    pub async fn settle_timers(&self, n: usize) {
+        if let Kind::Manual(m) = &*self.0 {
+            loop {
+                let mut w = std::pin::pin!(m.waiting.notified());
+                w.as_mut().enable();
+                if self.timers_waiting() <= n {
+                    break;
+                }
+                w.await;
+            }
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
     /// Wait, in real time, until `n` timers are asleep on this manual clock: the moment after
     /// which an [`advance`](Clock::advance) is certain to reach them. Returns at once on the
     /// system clock.
@@ -225,6 +245,8 @@ impl Drop for Asleep<'_> {
     fn drop(&mut self) {
         let mut s = self.0.sleepers.lock().unwrap_or_else(PoisonError::into_inner);
         *s = s.saturating_sub(1);
+        drop(s);
+        self.0.waiting.notify_waiters();
     }
 }
 
@@ -273,7 +295,9 @@ mod tests {
         c.advance(Duration::from_secs(1));
         task.await.expect("joined");
         assert!(done.load(Ordering::SeqCst));
+        c.settle_timers(0).await;
         assert_eq!(c.timers_waiting(), 0);
+        Clock::system().settle_timers(0).await;
     }
 
     #[tokio::test]

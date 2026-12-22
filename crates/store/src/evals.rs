@@ -61,9 +61,10 @@ impl Store {
         cost_usd: Option<f64>,
         error: Option<String>,
     ) -> Result<bool> {
+        let now = self.now();
         let id = id.to_string();
         self.call(move |c| {
-            let finished: Option<DateTime<Utc>> = (status != SetStatus::Running).then(Utc::now);
+            let finished: Option<DateTime<Utc>> = (status != SetStatus::Running).then_some(now);
             let n = c.execute(
                 "UPDATE eval_sets SET status = ?2, results = ?3, cost_usd = ?4, error = ?5, finished_at = ?6 WHERE id = ?1 AND status = 'running'",
                 params![id, status.as_str(), serde_json::to_string(&results).unwrap_or_else(|_| "[]".into()), cost_usd, error, finished],
@@ -149,11 +150,12 @@ impl Store {
     /// Make a finished set the baseline; `false` if it is still running or
     /// was interrupted.
     pub async fn accept_eval_set(&self, id: &str) -> Result<bool> {
+        let now = self.now();
         let id = id.to_string();
         self.call(move |c| {
             let n = c.execute(
                 "UPDATE eval_sets SET accepted_at = ?2 WHERE id = ?1 AND status IN ('done', 'stopped') AND proposal IS NULL AND candidate_model IS NULL",
-                params![id, Utc::now()],
+                params![id, now],
             )?;
             Ok(n == 1)
         })
@@ -162,10 +164,11 @@ impl Store {
 
     /// At startup: sets left running by a stop are interrupted.
     pub async fn interrupt_eval_sets(&self) -> Result<usize> {
-        self.call(|c| {
+        let now = self.now();
+        self.call(move |c| {
             Ok(c.execute(
                 "UPDATE eval_sets SET status = 'interrupted', finished_at = ?1, error = 'Hangar stopped while it ran.' WHERE status = 'running'",
-                [Utc::now()],
+                [now],
             )?)
         })
         .await

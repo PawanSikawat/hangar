@@ -78,11 +78,12 @@ impl Store {
     /// End a running trial (`done` with an outcome, or `stopped` with why);
     /// `false` when it was no longer running.
     pub async fn end_trial(&self, id: &str, status: TrialStatus, reason: Option<String>, outcome: Option<TrialOutcome>) -> Result<bool> {
+        let now = self.now();
         let id = id.to_string();
         self.call(move |c| {
             let n = c.execute(
                 "UPDATE model_trials SET status = ?2, reason = ?3, outcome = ?4, finished_at = ?5 WHERE id = ?1 AND status = 'running'",
-                params![id, status.as_str(), reason, outcome.as_ref().map(to_json), Utc::now()],
+                params![id, status.as_str(), reason, outcome.as_ref().map(to_json), now],
             )?;
             Ok(n == 1)
         })

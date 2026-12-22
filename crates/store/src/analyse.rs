@@ -212,11 +212,12 @@ impl Store {
         snooze_until: Option<DateTime<Utc>>,
         by_owner: bool,
     ) -> Result<bool> {
+        let now = self.now();
         let id = id.to_string();
         self.call(move |c| {
             let n = c.execute(
                 "UPDATE proposals SET status = ?3, reason_by_owner = CASE WHEN ?4 IS NULL THEN 0 ELSE ?7 END, reason = coalesce(?4, reason), decided_at = ?5, snooze_until = ?6 WHERE id = ?1 AND status = ?2",
-                params![id, from.as_str(), to.as_str(), reason, Utc::now(), snooze_until, by_owner],
+                params![id, from.as_str(), to.as_str(), reason, now, snooze_until, by_owner],
             )?;
             Ok(n == 1)
         })
@@ -226,9 +227,9 @@ impl Store {
     /// Mark a proposal accepted now (it was `applying`), atomically, with
     /// who applied it when not the owner.
     pub async fn mark_accepted(&self, id: &str, by: Option<&str>) -> Result<bool> {
+        let now = self.now();
         let (id, by) = (id.to_string(), by.map(str::to_string));
         self.call(move |c| {
-            let now = Utc::now();
             Ok(c.execute(
                 "UPDATE proposals SET status = 'accepted', decided_at = ?2, accepted_at = ?2, applied_by = coalesce(?3, applied_by) WHERE id = ?1 AND status = 'applying'",
                 params![id, now, by],
@@ -241,11 +242,12 @@ impl Store {
     /// (Hangar's own accept after a check: the rule checked, never an edit),
     /// marked as Hangar's so a restart mid-write keeps who applied it.
     pub async fn start_applying_checked(&self, id: &str, rule: &str) -> Result<bool> {
+        let now = self.now();
         let (id, rule) = (id.to_string(), rule.to_string());
         self.call(move |c| {
             Ok(c.execute(
                 "UPDATE proposals SET status = 'applying', decided_at = ?3, applied_by = 'hangar' WHERE id = ?1 AND status = 'pending' AND rule = ?2",
-                params![id, rule, Utc::now()],
+                params![id, rule, now],
             )? == 1)
         })
         .await

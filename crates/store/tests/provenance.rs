@@ -121,3 +121,20 @@ async fn a_suggestions_notes_are_never_the_owners_reasons_and_do_not_travel() {
     assert_eq!(s.get_suggestion("fail").await.expect("get").reason, None, "the old text did not travel");
     assert_eq!(reason_of(&s, "trigger.fail").await, None);
 }
+
+/// #66: the times a store stamps itself come from the clock it was given, so a test that moves
+/// the engine's clock moves them too.
+#[tokio::test]
+async fn a_store_stamps_its_times_from_the_clock_it_is_given() {
+    let at = Utc::now() + Duration::days(400);
+    let s = Store::in_memory().expect("store").with_clock(move || at);
+    s.add_suggestion(suggestion("clocked")).await.expect("add");
+    assert!(s.transition_suggestion("clocked", SuggestionStatus::Pending, SuggestionStatus::Dismissed, None).await.expect("moved"));
+    assert_eq!(s.get_suggestion("clocked").await.expect("get").decided_at, Some(at), "stamped by the given clock");
+    let plain = Store::in_memory().expect("store");
+    plain.add_suggestion(suggestion("plain")).await.expect("add");
+    plain.transition_suggestion("plain", SuggestionStatus::Pending, SuggestionStatus::Dismissed, None).await.expect("moved");
+    let decided = plain.get_suggestion("plain").await.expect("get").decided_at.expect("stamped");
+    assert!(decided < at, "the system clock, without one");
+    assert!(format!("{s:?}").contains("NowFn"));
+}

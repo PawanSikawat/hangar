@@ -108,17 +108,18 @@ fn delivery_from(r: &Row<'_>) -> rusqlite::Result<Delivery> {
 impl Store {
     /// Keep an alert, and prune old ones (by age, then by count).
     pub async fn save_alert(&self, a: AlertRow) -> Result<()> {
+        let now = self.now();
         self.call(move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute(
                 "INSERT INTO alerts (id, at, kind, automation, link, text, sent_to, rules) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![a.id, a.at, a.kind.as_str(), a.automation, a.link, a.text, a.sent_to.join(","), a.rules.to_json()],
             )?;
-            tx.execute("DELETE FROM alerts WHERE at < ?1", params![Utc::now() - Duration::days(KEEP_DAYS)])?;
+            tx.execute("DELETE FROM alerts WHERE at < ?1", params![now - Duration::days(KEEP_DAYS)])?;
             // Finished deliveries go with them; waiting ones stay until sent or dropped.
             tx.execute(
                 "DELETE FROM alert_deliveries WHERE at < ?1 AND state NOT IN ('pending', 'digest', 'low', 'quiet', 'digesting')",
-                params![Utc::now() - Duration::days(KEEP_DAYS)],
+                params![now - Duration::days(KEEP_DAYS)],
             )?;
             tx.execute(
                 "DELETE FROM alerts WHERE id IN (SELECT id FROM alerts ORDER BY at DESC LIMIT -1 OFFSET ?1)",
