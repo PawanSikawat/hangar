@@ -11,7 +11,8 @@ use serde::Serialize;
 use crate::{Result, Store};
 
 /// Returned snoozes are kept this long, so the row can say it came back.
-const KEEP_RETURNED_DAYS: i64 = 7;
+/// How long a returned snooze is kept (for its note), and how long an expired one that is still not seen is.
+pub const KEEP_RETURNED_DAYS: i64 = 7;
 
 /// One snooze.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -90,6 +91,23 @@ impl Store {
             Ok(q.query_map(params![now], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await
+    }
+
+    /// A source read cleanly and says these needs are over: the snoozes under `prefix` that `alive` does not vouch for are
+    /// deleted. Synchronous, like the registry load, and used only where the source's own read is the proof.
+    pub fn end_snoozes_outside(&self, prefix: &str, alive: &dyn Fn(&str) -> bool) -> Result<usize> {
+        let conn = self.conn.lock().map_err(|_| crate::StoreError::Task("connection lock poisoned".into()))?;
+        let mut q = conn.prepare("SELECT key FROM snoozes WHERE key LIKE ?1")?;
+        let gone: Vec<String> = q
+            .query_map(params![format!("{prefix}%")], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|k| !alive(k))
+            .collect();
+        for k in &gone {
+            conn.execute("DELETE FROM snoozes WHERE key = ?1", params![k])?;
+        }
+        Ok(gone.len())
     }
 
     /// When the episode `key` (a need's) began: now, if none is recorded. Reading it never ends one.

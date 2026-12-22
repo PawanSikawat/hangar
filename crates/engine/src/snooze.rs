@@ -386,8 +386,14 @@ impl Engine {
                     let _ = store.clear_snooze(&s.key).await;
                     continue;
                 }
-                // Not seen (the cache is cold): kept, and reported once the need is seen again.
-                Cover::Absent => continue,
+                // Not seen (the cache is cold): kept, and reported once the need is seen again, but not forever: one
+                // that has stayed absent as long as a returned note is kept is over.
+                Cover::Absent => {
+                    if now - s.until > Duration::days(hangar_store::KEEP_RETURNED_DAYS) {
+                        let _ = store.clear_snooze(&s.key).await;
+                    }
+                    continue;
+                }
             }
             if store.mark_snooze_returned(&s.key, now).await.unwrap_or(false) {
                 n += 1;

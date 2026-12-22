@@ -1024,3 +1024,87 @@ async fn an_alert_that_became_critical_goes_out_during_a_digests_backoff() {
     assert!(text(&h.sender.requests()[0].body).contains("eadline is near"), "{:?}", h.sender.requests());
     assert_eq!(h.e.store().quiet_waiting(ChannelKind::Slack).await.expect("held"), 1, "the digest itself still waits for its backoff");
 }
+
+// ---- #50 review 5 ----
+
+/// A health report asked for while the file does not load (the GET behind the automation's page) is a stand-in: it
+/// never ends the episode of a definition that is only mid-edit.
+#[tokio::test]
+async fn the_health_of_a_definition_that_does_not_load_never_ends_its_episode() {
+    use hangar_core::enums::CheckStatus;
+    use hangar_core::model::{CheckResult, HealthReport};
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    let failing = HealthReport::new(
+        "automation:vote",
+        vec![CheckResult {
+            id: "jq".into(),
+            category: "program".into(),
+            label: "Program jq".into(),
+            status: CheckStatus::Fail,
+            detail: "x".into(),
+            remedy: None,
+        }],
+    );
+    h.e.cache_health(&failing).await;
+    let since = h.e.needs_all().await.into_iter().find(|n| n.key == "health:vote").and_then(|n| n.since).expect("an episode");
+    h.e.snooze("need", "health:vote", SnoozeFor::Preset("3h".into()), false).await.expect("snoozed");
+    std::fs::write(dir.path().join("automations/vote/automation.yaml"), "name: Vote\nlifecycle: [single\n").expect("half written");
+    h.e.reload();
+    // The page asks for its health: the answer has only the definition's failure rows, and says it is partial.
+    let report = h.e.automation_health("vote").await;
+    assert!(report.partial && report.checks.iter().all(|c| c.category == "definition"), "{report:?}");
+    assert!(h.e.store().active_snooze("need:health:vote", Utc::now()).await.expect("row").is_some(), "the snooze stays");
+    assert_eq!(h.e.store().episode_since("health:vote", Utc::now()).await.expect("episode"), since, "and the episode");
+}
+
+/// An expired snooze whose need stays absent is not kept for ever: it goes after the same period a returned note does,
+/// and what is still within it stays.
+#[tokio::test]
+async fn an_expired_snooze_that_stays_absent_is_removed_after_the_keep_period() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    let row = |key: &str, ago: Dur| hangar_store::SnoozeRow {
+        key: key.into(),
+        kind: "need".into(),
+        until: Utc::now() - ago,
+        silence_critical: false,
+        created_at: Utc::now() - ago - Dur::hours(3),
+        cause: "x".into(),
+        returned_at: None,
+    };
+    h.e.store().set_snooze(row("need:health:old", Dur::days(8))).await.expect("old");
+    h.e.store().set_snooze(row("need:health:recent", Dur::days(1))).await.expect("recent");
+    assert_eq!(h.e.return_snoozes(Utc::now()).await, 0);
+    let left: Vec<String> = h.e.store().ended_snoozes(Utc::now()).await.expect("rows").into_iter().map(|s| s.key).collect();
+    assert_eq!(left, ["need:health:recent"], "the one past the keep period is gone, the other is kept");
+}
+
+/// A source that reads clear ends its needs: a hold that is no longer one, a channel that works. A later identical
+/// failure is a new need, not a snooze coming back late.
+#[tokio::test]
+async fn a_source_that_reads_clear_ends_its_needs_and_their_snoozes() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    slack(&h, vec![Kind::RunFailed]).await;
+    let since = Utc::now() - Dur::hours(2);
+    let status =
+        |failing: bool| hangar_store::ChannelStatus { last_code: Some(404), failing_since: failing.then_some(since), ..Default::default() };
+    h.e.store().set_channel_status(ChannelKind::Slack, status(true)).await.expect("failing");
+    assert!(h.e.needs().await.iter().any(|n| n.key == "channel:slack"));
+    h.e.snooze("need", "channel:slack", SnoozeFor::Preset("3h".into()), false).await.expect("snoozed");
+    // The channel works again: the read says so, and the snooze is over with the failure.
+    h.e.store().set_channel_status(ChannelKind::Slack, status(false)).await.expect("works");
+    h.e.needs_all().await;
+    assert!(h.e.store().active_snooze("need:channel:slack", Utc::now()).await.expect("row").is_none());
+    // It fails again, with the very same `since`: a new need, shown, and nothing comes back late.
+    h.e.store().set_channel_status(ChannelKind::Slack, status(true)).await.expect("failing again");
+    assert!(h.e.needs().await.iter().any(|n| n.key == "channel:slack"), "never pre-snoozed");
+    assert_eq!(h.e.return_snoozes(Utc::now() + Dur::hours(4)).await, 0);
+    // A hold: lifted, and the read says so.
+    h.e.store().trip("vote", "r1").await.expect("held");
+    h.e.snooze("need", "held:vote", SnoozeFor::Preset("1h".into()), false).await.expect("snoozed");
+    h.e.store().release_trip("vote", None).await.expect("released");
+    h.e.needs_all().await;
+    assert!(h.e.store().active_snooze("need:held:vote", Utc::now()).await.expect("row").is_none());
+}

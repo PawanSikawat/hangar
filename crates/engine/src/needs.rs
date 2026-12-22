@@ -58,8 +58,10 @@ impl Engine {
 
         let held_read = self.store().held_automations().await;
         // A source read that works is the authority that it is readable: its "could not read" episode is over.
-        if held_read.is_ok() {
+        if let Ok(held) = &held_read {
             let _ = self.store().end_episode("health:unreadable-holds").await;
+            // The holds read cleanly: a snooze of a hold that is no longer one is over (a new hold is a new cause).
+            let _ = self.store().end_snoozes_outside("need:held:", &|k| held.iter().any(|(id, _)| k == format!("need:held:{id}")));
         }
         let held = or_unreadable(&mut out, "holds", held_read);
         for (id, run) in held.into_iter().filter(|(id, _)| reg.automations.contains_key(id)) {
@@ -141,8 +143,12 @@ impl Engine {
         }
 
         let channels_read = self.store().failing_channels().await;
-        if channels_read.is_ok() {
+        if let Ok(failing) = &channels_read {
             let _ = self.store().end_episode("health:unreadable-alert-channels").await;
+            // Read cleanly: a channel that is not failing works, so the need (and its snooze) is over.
+            let alive = |k: &str| failing.iter().any(|(c, _)| k.ends_with(&format!("channel:{c}")));
+            let _ = self.store().end_snoozes_outside("need:channel:", &alive);
+            let _ = self.store().end_episodes_outside("channel:", &|k| failing.iter().any(|(c, _)| k == format!("channel:{c}")), "");
         }
         for (channel, st) in or_unreadable(&mut out, "alert channels", channels_read) {
             let got = match st.last_code {

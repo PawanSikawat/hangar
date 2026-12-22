@@ -200,7 +200,9 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str) -> HealthReport
         } else {
             checks
         };
-        return HealthReport::new(subject, checks);
+        // A definition that does not load (half-written, mid-edit) is still its definition: this stand-in, built without
+        // the automation, is never proof that a check passes.
+        return HealthReport { partial: true, ..HealthReport::new(subject, checks) };
     };
     let a = r.automation;
     let spec = &a.spec;
