@@ -228,6 +228,17 @@ impl Store {
         .await
     }
 
+    /// Replace only a run's context (#73: a finished run's note on why it was not retried), leaving
+    /// everything else of the row as it is.
+    pub async fn set_run_context(&self, run_id: &str, context: hangar_core::model::RunContext) -> Result<()> {
+        let run_id = run_id.to_string();
+        self.call(move |c| {
+            c.execute("UPDATE runs SET context = ?2 WHERE id = ?1", rusqlite::params![run_id, to_json(&context)])?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Mark runs that were queued or running when the app stopped as failed.
     /// Returns them so the engine can attach "investigate" items.
     pub async fn fail_interrupted_runs(&self) -> Result<Vec<Run>> {

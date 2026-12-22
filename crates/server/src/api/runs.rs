@@ -84,6 +84,8 @@ pub struct RunDetail {
     over_soft: Vec<hangar_engine::limits::OverSoft>,
     /// The fingerprint of what the page shows about the run (#62): Not an attack and Retry name it.
     seen: String,
+    /// Automatic retries (#73): its place in the chain, the attempts, the retry that waits, why none follows.
+    auto_retry: Option<hangar_engine::autoretry::AutoRetryView>,
 }
 
 pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<RunDetail> {
@@ -104,8 +106,10 @@ pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResul
         vec![]
     };
     let seen = e.seen_of(hangar_engine::seen::Subject::Run(&id)).await?;
+    let auto_retry = e.auto_retry_view(&run).await?;
     Ok(Json(RunDetail {
         seen,
+        auto_retry,
         active: e.is_active(&id),
         waiting_for: e.run_waiting_for(&id),
         run,

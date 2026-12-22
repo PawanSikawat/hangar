@@ -33,6 +33,47 @@ use crate::modelcheck::{FROM, TO};
 use crate::runner::StartRun;
 use crate::{Engine, EngineError, Result};
 
+/// What an automation could do beyond drafts (`Engine::acts_beyond_drafts`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Acts {
+    NotLoaded(String),
+    /// Granted programs beyond the baseline.
+    Programs(Vec<String>),
+    HangarTools,
+    WritesFolders,
+    Hosts,
+    /// A connector granted more than read.
+    ConnectorWrites(String),
+}
+
+impl Acts {
+    /// Why a twin of a run is refused (the Learning card's words).
+    pub(crate) fn for_twin(&self) -> String {
+        match self {
+            Acts::NotLoaded(id) => format!("{id} does not load"),
+            Acts::Programs(p) => format!("a twin would run its granted programs ({}) again on real input", p.join(", ")),
+            Acts::HangarTools => "a twin would call its Hangar-run tools again on real input".into(),
+            Acts::WritesFolders => "a twin could write its granted folders again".into(),
+            Acts::Hosts => "a twin could reach its granted hosts again".into(),
+            Acts::ConnectorWrites(c) => {
+                format!("its {c} connector may write, which a twin cannot do: the pair would differ for that alone")
+            }
+        }
+    }
+
+    /// Why a failed run is not retried on its own (#73): it may have acted before it failed.
+    pub(crate) fn for_retry(&self) -> String {
+        match self {
+            Acts::NotLoaded(id) => format!("{id} does not load"),
+            Acts::Programs(p) => format!("it may have acted: it may run granted programs ({})", p.join(", ")),
+            Acts::HangarTools => "it may have acted: it calls Hangar-run tools".into(),
+            Acts::WritesFolders => "it may have acted: it may write granted folders".into(),
+            Acts::Hosts => "it may have acted: it may reach granted hosts".into(),
+            Acts::ConnectorWrites(c) => format!("it may have acted: its {c} connector may write"),
+        }
+    }
+}
+
 /// What the Learning card offers.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct TrialOffer {
@@ -78,32 +119,36 @@ pub struct TrialView {
 }
 
 impl<S: crate::Scope> Engine<S> {
+    /// What an automation could do beyond making drafts, from what a run would really be granted;
+    /// `None` when it acts through drafts alone. The one rule both a trial's twin and an automatic
+    /// retry (#73) ask: a second run of it repeats nothing in the world.
+    pub(crate) fn acts_beyond_drafts(&self, automation_id: &str) -> Option<Acts> {
+        let reg = self.registry();
+        let Some(r) = reg.resolve(automation_id) else { return Some(Acts::NotLoaded(automation_id.to_string())) };
+        let caps = &r.automation.spec.capabilities;
+        let g = crate::confinement::grants(&r, &reg.settings.baseline_tools);
+        let base = hangar_core::spec::settings::BASELINE_TOOLS;
+        let extra: Vec<String> = g.programs.iter().map(|p| p.name.as_str()).filter(|n| !base.contains(n)).map(String::from).collect();
+        if !extra.is_empty() {
+            return Some(Acts::Programs(extra));
+        }
+        if caps.tools.iter().any(|t| t.hangar().is_some()) {
+            return Some(Acts::HangarTools);
+        }
+        if g.writable().next().is_some() {
+            return Some(Acts::WritesFolders);
+        }
+        if !matches!(&g.network, crate::confinement::Network::Hosts(h) if h.is_empty()) {
+            return Some(Acts::Hosts);
+        }
+        caps.connectors.iter().find(|(_, l)| **l > AccessLevel::Read).map(|(c, _)| Acts::ConnectorWrites(c.to_string()))
+    }
+
     /// Whether an automation can act through drafts alone, so a twin of its
     /// run can repeat nothing in the world; `Err(why)` otherwise. Decided
     /// from what a run would really be granted.
     pub(crate) fn trial_eligible(&self, automation_id: &str) -> std::result::Result<(), String> {
-        let reg = self.registry();
-        let r = reg.resolve(automation_id).ok_or_else(|| format!("{automation_id} does not load"))?;
-        let caps = &r.automation.spec.capabilities;
-        let g = crate::confinement::grants(&r, &reg.settings.baseline_tools);
-        let base = hangar_core::spec::settings::BASELINE_TOOLS;
-        let extra: Vec<&str> = g.programs.iter().map(|p| p.name.as_str()).filter(|n| !base.contains(n)).collect();
-        if !extra.is_empty() {
-            return Err(format!("a twin would run its granted programs ({}) again on real input", extra.join(", ")));
-        }
-        if caps.tools.iter().any(|t| t.hangar().is_some()) {
-            return Err("a twin would call its Hangar-run tools again on real input".into());
-        }
-        if g.writable().next().is_some() {
-            return Err("a twin could write its granted folders again".into());
-        }
-        if !matches!(&g.network, crate::confinement::Network::Hosts(h) if h.is_empty()) {
-            return Err("a twin could reach its granted hosts again".into());
-        }
-        if let Some((c, _)) = caps.connectors.iter().find(|(_, l)| **l > AccessLevel::Read) {
-            return Err(format!("its {c} connector may write, which a twin cannot do: the pair would differ for that alone"));
-        }
-        Ok(())
+        self.acts_beyond_drafts(automation_id).map_or(Ok(()), |a| Err(a.for_twin()))
     }
 
     /// The trial offer for a candidate automation with too few evals, or why

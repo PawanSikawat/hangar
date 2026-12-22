@@ -625,6 +625,28 @@ const MIGRATIONS: &[&str] = &[
     CREATE UNIQUE INDEX friction_once ON friction (kind, ifnull(entity, ''))
         WHERE kind IN ('new.enabled', 'new.first_run', 'setup.first_good_try', 'setup.first_good_run');
     "#,
+    // 43: automatic retries of runs that failed for a passing reason (#73). The primary key allows one retry per failed
+    // run and the unique index one row per attempt of a chain; `pending -> started` and `-> dropped` are single
+    // compare-and-set updates, so a retry is never started twice, in this process or another. A pending row survives
+    // a restart (`due_at` is a time, not a timer).
+    r#"
+    CREATE TABLE auto_retries (
+        run_id        TEXT PRIMARY KEY,
+        automation_id TEXT NOT NULL,
+        root_id       TEXT NOT NULL,
+        attempt       INTEGER NOT NULL,
+        cause         TEXT NOT NULL,
+        due_at        TEXT NOT NULL,
+        state         TEXT NOT NULL,
+        why           TEXT,
+        new_run_id    TEXT,
+        created_at    TEXT NOT NULL,
+        settled_at    TEXT
+    );
+    CREATE UNIQUE INDEX auto_retries_attempt ON auto_retries (root_id, attempt);
+    CREATE INDEX auto_retries_due ON auto_retries (state, due_at);
+    CREATE INDEX auto_retries_new_run ON auto_retries (new_run_id);
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

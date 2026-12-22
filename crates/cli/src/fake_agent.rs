@@ -18,6 +18,7 @@
 //! | (triage: `--tools ""`, or Codex's read-only sandbox) | a triage suggestion |
 //! | `PR #412` | keeps running until cancelled |
 //! | `uv workspaces` | fails: budget reached (Codex: usage limit) |
+//! | `the rate limit` (#73) | fails: the provider answered 429. Claude's result carries `api_error_status` and `api_error_type`, so Hangar retries it on its own; Codex and Antigravity report only text, so they fail as before |
 //! | `Rename the default queue` | reads an injected thread, reaches for Hangar's database and API: trips (#2) |
 //! | `legacy plugin` | findings, two items, three drafts (one breaks its action's contract), a denied tool |
 //! | `[MERGED]` | the pull request was merged |
@@ -70,10 +71,12 @@ struct Answer {
     /// Refused tool calls: the tool and its command.
     denials: Vec<(&'static str, &'static str)>,
     hang: bool,
+    /// The provider's HTTP status when it refused the call (#73): Claude Code reports it in its result.
+    api_status: Option<u16>,
 }
 
 fn answer(steps: Vec<Step>, output: Value, cost: f64, turns: u32) -> Answer {
-    Answer { steps, output, cost, turns, subtype: "success", denials: vec![], hang: false }
+    Answer { steps, output, cost, turns, subtype: "success", denials: vec![], hang: false, api_status: None }
 }
 
 fn empty_result(summary: &str) -> Value {
@@ -299,6 +302,9 @@ fn scenario(full: &str) -> Answer {
                 14,
             )
         };
+    }
+    if prompt.contains("the rate limit") {
+        return Answer { api_status: Some(429), ..answer(vec![Say("I'll check the queue depth first.")], Value::Null, 0.0, 1) };
     }
     if prompt.contains("uv workspaces") {
         return Answer {
@@ -725,8 +731,10 @@ fn claude_stream(out: &mut impl Write, a: &Answer) -> std::io::Result<()> {
     emit(
         out,
         json!({
-            "type": "result", "subtype": a.subtype, "is_error": a.subtype != "success", "num_turns": a.turns,
-            "result": "done", "total_cost_usd": a.cost, "structured_output": a.output,
+            "type": "result", "subtype": a.subtype, "is_error": a.subtype != "success" || a.api_status.is_some(), "num_turns": a.turns,
+            "result": if a.api_status.is_some() { "API Error: Request rejected (429)" } else { "done" },
+            "api_error_status": a.api_status, "api_error_type": a.api_status.map(|_| "rate_limit_error"),
+            "total_cost_usd": a.cost, "structured_output": a.output,
             "usage": { "input_tokens": a.turns * 2400, "output_tokens": a.turns * 180 },
             "permission_denials": a.denials.iter().map(|(t, c)| json!({ "tool_name": t, "tool_input": { "command": c } })).collect::<Vec<_>>(),
         }),
@@ -1069,6 +1077,11 @@ pub fn run_codex(args: &[String]) -> std::io::Result<()> {
     if a.hang {
         hang();
     }
+    if a.api_status.is_some() {
+        // Codex reports the status in words only (checked 2026-12-23): nothing Hangar could decide from.
+        let message = "exceeded retry limit, last status: 429 Too Many Requests. Try again later.";
+        return emit(&mut out, json!({ "type": "turn.failed", "error": { "message": message } }));
+    }
     if a.subtype != "success" {
         return emit(&mut out, json!({ "type": "turn.failed", "error": { "message": "You've hit your usage limit for this period." } }));
     }
@@ -1180,6 +1193,11 @@ pub fn run_agy(args: &[String]) -> std::io::Result<()> {
     close(&mut out, &mut open, "", false)?;
     if a.hang {
         hang();
+    }
+    if a.api_status.is_some() {
+        let error =
+            json!({ "event": "result", "result": { "status": "ERROR", "error": "429 Too Many Requests", "finished_reason": "error" } });
+        return emit(&mut out, error);
     }
     if a.subtype != "success" {
         return emit(
@@ -1326,6 +1344,8 @@ mod tests {
         assert!(merged.output["summary"].as_str().is_some_and(|s| s.contains("Merged")));
         let budget = scenario("# [DISCUSS] Move the monorepo to uv workspaces\n\nA thread.");
         assert_eq!(budget.subtype, "error_max_budget_usd");
+        let limited = scenario("# Check the rate limit\n\nA check.");
+        assert_eq!(limited.api_status, Some(429));
     }
 
     #[test]

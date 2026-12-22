@@ -82,6 +82,14 @@ str_enum! {
         DecisionInput => "decision.input",
         DecisionPage => "decision.page",
         RunWaiting => "run.waiting",
+        /// A failed-run alert was raised (#73): `count` is how many automatic retries came before it
+        /// (0: none was made), `element` the cause that passes on its own when it had one.
+        FailedRunAlert => "alert.run_failed",
+        /// A run that failed for a passing reason was scheduled for an automatic retry (#73): `element`
+        /// is the cause, `count` the retry's number.
+        RunAutoRetry => "run.auto_retry",
+        /// An automatic retry succeeded, so a failed-run alert was never raised (#73): `count` is the retry's number.
+        RunAutoRecovered => "run.auto_recovered",
         HoldReleased => "hold.released",
         VerifyStarted => "verify.started",
         NotificationSent => "notification.sent",
@@ -689,6 +697,16 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         }
     }
     let notes_per_day = if channels.is_empty() { Samples::default() } else { per_day_samples(&all_days) };
+    // Failed-run alerts per week (#73): one sample per week, a quiet one as 0, from the log's first
+    // week to this one, so the weekly trend reads as the count itself, before and after.
+    let weeks_ago = |at: DateTime<Utc>| usize::try_from((now - at).num_days().max(0)).unwrap_or(0) / 7;
+    let mut failed_per_week = Samples::default();
+    if let Some(oldest) = events.iter().map(|e| weeks_ago(e.at)).max() {
+        for ago in 0..=oldest.min(TREND_WEEKS - 1) {
+            let n = of_kind(Kind::FailedRunAlert).filter(|e| weeks_ago(e.at) == ago).count();
+            failed_per_week.add(now - Duration::days(7 * i64::try_from(ago).unwrap_or(0)), n as u64);
+        }
+    }
     let notes_by_channel: Vec<Measure> = channels
         .iter()
         .map(|(name, c)| {
@@ -851,6 +869,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         m(&held, "wait.held", "Waiting on you", "Held by something only you can do", Unit::Ms),
         m(&verify_wait, "wait.verify", "Waiting on Hangar", "Held while Hangar checks a tool (nothing for you to do)", Unit::Ms),
         m(&notes_per_day, "notify.per_day", "Interruptions", "Notifications per day", Unit::Count),
+        m(&failed_per_week, "notify.failed_per_week", "Interruptions", "Failed-run alerts per week", Unit::Count),
         m(&notif_to_action, "notify.to_action", "Interruptions", "Notification to action", Unit::Ms),
         m(to_action_telegram, "notify.to_action_telegram", "Interruptions", "Notification to action, in Telegram", Unit::Ms),
         m(to_action_slack, "notify.to_action_slack", "Interruptions", "Notification to action, in Slack", Unit::Ms),
@@ -940,6 +959,21 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         Tally { parts: notify_parts.1, ..tally("notify.seen", "Interruptions", "Seen after they were sent", seen_n, Some(with_entity)) },
         Tally { parts: notify_parts.2, ..tally("notify.acted", "Interruptions", "Acted on", acted_n, Some(with_entity)) },
         Tally { parts: notify_parts.3, ..tally("notify.ignored", "Interruptions", "Ignored", with_entity - seen_n, Some(with_entity)) },
+        tally(
+            "notify.failed_after_retries",
+            "Interruptions",
+            "Failed-run alerts that came after automatic retries",
+            of_kind(Kind::FailedRunAlert).filter(|e| e.count.unwrap_or(0) > 0).count(),
+            Some(count_of(Kind::FailedRunAlert)),
+        ),
+        tally("retry.planned", "Interruptions", "Failed runs retried automatically", count_of(Kind::RunAutoRetry), None),
+        tally(
+            "retry.recovered",
+            "Interruptions",
+            "Automatic retries that succeeded (no failed-run alert)",
+            count_of(Kind::RunAutoRecovered),
+            Some(count_of(Kind::RunAutoRetry)),
+        ),
         tally("notify.held", "Interruptions", "Held for a summary or quiet hours", count_of(Kind::NotificationHeld), None),
         tally(
             "notify.folded",
@@ -1315,6 +1349,30 @@ mod tests {
         assert_eq!(w[TREND_WEEKS - 1], Some(2));
         assert_eq!(w[TREND_WEEKS - 3], Some(9));
         assert_eq!(w[0], None);
+    }
+
+    /// #73: failed-run alerts per week, before and after automatic retries, and what the retries saved.
+    #[test]
+    fn failed_run_alerts_are_counted_per_week_and_automatic_retries_are_tallied() {
+        let now = at(24 * 20);
+        let alert = |h: i64, retries: u32| {
+            let mut e = ev(Kind::FailedRunAlert, h);
+            e.count = Some(retries);
+            e
+        };
+        // Three alerts in the oldest week with data, none in the next, one after retries in the latest.
+        let mut evs = vec![alert(0, 0), alert(24, 0), alert(48, 0), alert(24 * 19, 2)];
+        evs.extend([ev(Kind::RunAutoRetry, 24 * 15), ev(Kind::RunAutoRetry, 24 * 16), ev(Kind::RunAutoRecovered, 24 * 16)]);
+        let s = summarise(&evs, now);
+        let w = &measure(&s, "notify.failed_per_week").weekly;
+        assert_eq!((w[TREND_WEEKS - 1], w[TREND_WEEKS - 2], w[TREND_WEEKS - 3]), (Some(1), Some(0), Some(3)), "{w:?}");
+        assert_eq!(w[0], None, "weeks before the log began have no sample");
+        let t = tally_of(&s, "notify.failed_after_retries");
+        assert_eq!((t.n, t.of), (1, Some(4)));
+        assert_eq!(tally_of(&s, "retry.planned").n, 2);
+        let r = tally_of(&s, "retry.recovered");
+        assert_eq!((r.n, r.of), (1, Some(2)));
+        assert_eq!(measure(&summarise(&[], now), "notify.failed_per_week").n, 0);
     }
 
     #[test]

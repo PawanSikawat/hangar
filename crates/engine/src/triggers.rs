@@ -284,6 +284,9 @@ impl Engine {
                 tracing::error!(automation = %a.id, "an automation's scheduling panicked; the rest still run");
             }
         }
+        // Runs that failed for a passing reason and are due another try (#73): after the schedules, so a
+        // run due on a schedule this tick starts first and a retry gives way to it.
+        self.tick_auto_retries().await;
         for k in reg.knowledge.values() {
             let Some(cron) = &k.spec.refresh else { continue };
             let Ok(schedule) = parse_cron(cron) else { continue };

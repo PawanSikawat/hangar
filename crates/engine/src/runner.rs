@@ -240,6 +240,11 @@ impl Engine {
         )
         .await;
         self.inner.bus.publish("run", Some(&run.id));
+        // One run of an automation at a time (#73): a pending automatic retry gives way to this run, and a
+        // running one is stopped. A retry itself never does.
+        if kind == RunKind::Real && req.context.auto_retry.is_none() {
+            self.auto_retry_give_way(automation_id, req.retry_of.as_deref()).await;
+        }
 
         let token = CancellationToken::new();
         if let Ok(mut active) = self.inner.active.lock() {
@@ -646,6 +651,9 @@ impl RunEngine {
         signals.extend(Self::config_tripwires(config_before).await);
         // And links that lead out of them, which a file tool may follow (#40 Y5-F01).
         signals.extend(Self::link_tripwires(links_before).await);
+        let clear = signals.is_empty();
+        // A cause that passes on its own, from the executor's error kind (#73), never from text.
+        let mut passing = None;
         match invoked {
             Ok((out, dir)) => self.ingest(&mut run, out, &dir, signals).await,
             Err(ExecError::Cancelled) => {
@@ -669,18 +677,20 @@ impl RunEngine {
                     }
                     _ => None,
                 };
+                passing = match &e {
+                    ExecError::Temporary { cause, .. } => Some(*cause),
+                    ExecError::TimedOut => self.timeout_before_any_call(&run),
+                    _ => None,
+                };
                 self.trip(&run, &signals).await;
             }
         }
-        if run.status == RunStatus::Failed && !run.is_eval() {
-            self.attach_failure_item(&run, run.error.as_deref().unwrap_or("unknown error")).await;
-            self.alert(
-                Alert::new(AlertKind::RunFailed, Rules::normal()).of(&run.automation_id).at(format!("runs/{}", run.id)),
-                &format!("Failed: {}", run.title),
-                run.error.as_deref().unwrap_or(""),
-            );
+        // Only the last attempt is announced: one that will be retried raises no item and no alert (#73).
+        if run.status == RunStatus::Failed && !run.is_eval() && !self.plan_auto_retry(&mut run, passing, clear).await {
+            self.announce_failure(&run).await;
         }
         if run.status == RunStatus::Succeeded {
+            self.friction_recovered(&run);
             if let Some(old) = retry_of {
                 self.resolve_engine_items(&old).await;
             }
@@ -1410,7 +1420,7 @@ impl<S: crate::Scope> Engine<S> {
     }
 }
 
-impl RunEngine {
+impl<S: crate::Scope> Engine<S> {
     /// A required "investigate" item for a failed run.
     pub(crate) async fn attach_failure_item(&self, run: &Run, error: &str) {
         let item = ActionItem {
@@ -1426,7 +1436,9 @@ impl RunEngine {
             tracing::warn!("could not save an item: {e}");
         }
     }
+}
 
+impl RunEngine {
     /// Close the engine-created items of a run that a retry has now fixed.
     async fn resolve_engine_items(&self, run_id: &str) {
         let items = self

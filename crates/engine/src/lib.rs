@@ -22,6 +22,7 @@ pub mod answers;
 pub mod authority;
 pub mod auto;
 pub mod autopilot;
+pub mod autoretry;
 pub mod autoverify;
 pub mod batch;
 pub mod budget;

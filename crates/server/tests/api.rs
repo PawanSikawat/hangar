@@ -2721,6 +2721,55 @@ async fn a_run_retried_or_released_after_it_changed_decides_nothing() {
 }
 
 #[tokio::test]
+async fn a_run_that_will_be_retried_says_so_on_its_page_and_in_the_list() {
+    // #73: the run's detail carries its place in the chain, the retry that waits and its cause.
+    let a = app();
+    // `vote` reads a URL (a granted host), so a failure of it may have acted: it is never retried on its own.
+    write(a._home.path(), "automations/lone/automation.yaml", "name: Lone\n");
+    a.engine.reload();
+    a.exec.push(Err(hangar_engine::executor::ExecError::Temporary {
+        message: "Claude stopped: API Error: 529".into(),
+        cause: hangar_core::model::Passing::Unavailable,
+    }));
+    let (s, run) = a.send("POST", "/api/automations/lone/runs", Some(json!({ "inputs": {} }))).await;
+    assert_eq!(s, StatusCode::OK, "{run}");
+    let id = run["id"].as_str().expect("id").to_string();
+    let mut detail = Value::Null;
+    for _ in 0..3000 {
+        detail = a.get(&format!("/api/runs/{id}")).await;
+        if detail["status"] == "failed" && detail["active"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(detail["status"], "failed", "{detail}");
+    let retry = &detail["auto_retry"];
+    assert_eq!(
+        (retry["attempt"].clone(), retry["max"].clone(), retry["cause"].clone()),
+        (json!(0), json!(2), json!("unavailable")),
+        "{retry}"
+    );
+    assert_eq!(retry["next"]["attempt"], 1, "{retry}");
+    assert!(retry["next"]["due_at"].is_string() && retry["why_not"].is_null());
+    assert_eq!(retry["attempts"].as_array().map(Vec::len), Some(1));
+    assert_eq!(detail["items"], json!([]), "no failure item while a retry is coming");
+    // The list shows the place in the chain from the run's own record.
+    let list = a.get("/api/runs?automation=lone").await;
+    assert_eq!(list[0]["context"]["auto_retry"]["attempt"], 0);
+    // A run with nothing to do with retries has no such block.
+    a.exec.push_json(json!({ "summary": "s" }));
+    let (_, other) = a.send("POST", "/api/automations/lone/runs", Some(json!({ "inputs": {} }))).await;
+    let oid = other["id"].as_str().expect("id").to_string();
+    for _ in 0..3000 {
+        if a.get(&format!("/api/runs/{oid}")).await["status"] == "succeeded" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(a.get(&format!("/api/runs/{oid}")).await["auto_retry"].is_null());
+}
+
+#[tokio::test]
 async fn a_grant_is_written_only_as_the_exact_change_that_was_shown() {
     let a = app();
     write(a._home.path(), "automations/plain/automation.yaml", "name: Plain\ncapabilities:\n  tools: [git]\n");

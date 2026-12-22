@@ -11,6 +11,7 @@ mod analyse;
 mod answers;
 mod audit;
 mod autopilot;
+mod autoretry;
 mod cases;
 mod codec;
 mod derived;
@@ -39,6 +40,7 @@ use rusqlite::Connection;
 
 pub use alerts::{AlertRow, ChannelStatus, Delivery, DigestOutcome, DigestState, HeldRow, MAC as MAC_CHANNEL, MAC_LOW, MAC_QUIET};
 pub use audit::{AuditFilter, ChainCheck};
+pub use autoretry::{AutoRetryRow, DROPPED as RETRY_DROPPED, PENDING as RETRY_PENDING, STARTED as RETRY_STARTED};
 pub use cases::CaseFilter;
 pub use derived::{Derived, DerivedStore};
 pub use descriptions::DescRecord;
