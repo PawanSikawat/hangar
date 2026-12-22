@@ -412,13 +412,16 @@ impl<S: crate::Scope> Engine<S> {
         // message being built; a claim not posted yet is not one, so a caller that meets it goes on to
         // the claim itself, which is what decides.
         let chat = self.chat_target(&ch);
+        let config = self.chat_config(&ch);
         let now = Utc::now();
-        if store
-            .offers_for(draft_id)
-            .await?
-            .iter()
-            .any(|o| o.channel == channel && o.state == "open" && o.chat == chat && o.expires_at > now && !o.message_ref.is_empty())
-        {
+        if store.offers_for(draft_id).await?.iter().any(|o| {
+            o.channel == channel
+                && o.state == "open"
+                && o.chat == chat
+                && o.config == config
+                && o.expires_at > now
+                && !o.message_ref.is_empty()
+        }) {
             return Ok(Offered::Handled);
         }
         if let Some(why) = self.remote_refusal(&d).await {
@@ -528,6 +531,18 @@ impl<S: crate::Scope> Engine<S> {
         }
     }
 
+    /// A fingerprint of the bot and chat a channel is set up with, kept on each offer made under it: a changed
+    /// bot with the same chat makes the old offers' buttons unanswerable, and they must not pass for live. A
+    /// hash, never the token.
+    fn chat_config(&self, ch: &Channel) -> String {
+        let identity = match (&ch.secret, &ch.interactive) {
+            (Secret::Telegram { token, chat }, _) => format!("telegram|{token}|{chat}"),
+            (_, Some(Interactive::Slack { bot_token, channel, .. })) => format!("slack|{bot_token}|{channel}"),
+            _ => String::new(),
+        };
+        remote::token_key(&identity)
+    }
+
     /// The chat or channel an offer goes to.
     fn chat_target(&self, ch: &Channel) -> String {
         match (&ch.secret, &ch.interactive) {
@@ -555,7 +570,8 @@ impl<S: crate::Scope> Engine<S> {
     ) -> std::result::Result<Option<String>, String> {
         let now = Utc::now();
         // An offer that can no longer be answered would hold the claim: close it first, saying so.
-        let stale = self.inner.store.retire_stale_offers(draft_id, channel, &chat, now).await.map_err(|e| e.to_string())?;
+        let config = self.chat_config(ch);
+        let stale = self.inner.store.retire_stale_offers(draft_id, channel, &chat, &config, now).await.map_err(|e| e.to_string())?;
         for o in &stale {
             let _ = self.chat_edit(ch, o, "Hangar: these buttons expired. Open Hangar to decide.").await;
         }
@@ -571,6 +587,7 @@ impl<S: crate::Scope> Engine<S> {
             expires_at: now + chrono::Duration::hours(remote::TOKEN_HOURS),
             state: "open".into(),
             decided_via: None,
+            config,
         };
         let tokens = vec![(remote::token_key(&approve), Verb::Approve), (remote::token_key(&reject), Verb::Reject)];
         if !self.inner.store.add_offer(offer.clone(), tokens).await.map_err(|e| e.to_string())? {
@@ -1327,6 +1344,7 @@ mod tests {
             expires_at: now + chrono::Duration::hours(24),
             state: "open".into(),
             decided_via: None,
+            config: "c".into(),
         };
         e.store().add_offer(offer, vec![]).await.expect("offer");
         e.store().close_offers(&d.id, Via::Telegram).await.expect("decided in Telegram");
@@ -1372,6 +1390,7 @@ mod tests {
             expires_at: now + chrono::Duration::hours(24),
             state: "open".into(),
             decided_via: None,
+            config: "c".into(),
         };
         e.store().add_offer(late, vec![]).await.expect("offer");
         e.close_if_decided_meanwhile(&d.id).await;

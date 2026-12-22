@@ -603,6 +603,9 @@ const MIGRATIONS: &[&str] = &[
     // duplicates keeps the earliest of each and loses nothing else: later open offers are closed and their
     // tokens used up (the message stays in the chat and says so when pressed), later friction rows are deleted.
     r#"
+    -- Which configuration of the channel an offer was made under (a fingerprint of the bot and chat, never a
+    -- token). Offers that were made before it was recorded are `unknown`, which never matches a real one.
+    ALTER TABLE remote_offers ADD COLUMN config TEXT NOT NULL DEFAULT 'unknown';
     UPDATE remote_tokens SET used_at = COALESCE(used_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
      WHERE offer_id IN (
         SELECT o.id FROM remote_offers o WHERE o.state = 'open' AND EXISTS (
@@ -835,6 +838,7 @@ mod tests {
             ["done", "done", "early", "early", "other", "other"]
         );
         assert_eq!(q("SELECT CAST(count(*) AS TEXT) FROM remote_tokens"), ["10"], "no token was lost");
+        assert_eq!(q("SELECT DISTINCT config FROM remote_offers"), ["unknown"], "old offers match no real configuration");
         // And the rules now hold.
         assert!(
             c.execute("INSERT INTO friction (session, kind, entity, mono_ms, at) VALUES ('s', 'new.enabled', 'a', 0, 'x')", []).is_err()

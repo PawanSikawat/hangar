@@ -834,6 +834,7 @@ fn offer(id: &str, draft: &str, channel: hangar_core::alerts::ChannelKind, hours
         expires_at: now + chrono::Duration::hours(hours),
         state: "open".into(),
         decided_via: None,
+        config: "c".into(),
     }
 }
 
@@ -976,21 +977,24 @@ async fn stale_offers_are_retired_so_a_fresh_claim_can_be_made() {
     s.add_offer(unposted, vec![("tu".into(), Verb::Approve)]).await.expect("claim");
     let chat = offer("u1", "d1", ChannelKind::Telegram, 24).chat;
     // Young and in the same chat: kept, a process may be posting it.
-    assert!(s.retire_stale_offers("d1", ChannelKind::Telegram, &chat, now).await.expect("retire").is_empty());
+    assert!(s.retire_stale_offers("d1", ChannelKind::Telegram, &chat, "c", now).await.expect("retire").is_empty());
     // Another chat (the bot changed), too old to be still posting, or past its expiry: retired, tokens dead.
     let later = now + chrono::Duration::minutes(hangar_store::CLAIM_GRACE_MINUTES + 1);
-    assert_eq!(s.retire_stale_offers("d1", ChannelKind::Telegram, "other chat", now).await.expect("chat").len(), 1);
+    assert_eq!(s.retire_stale_offers("d1", ChannelKind::Telegram, "other chat", "c", now).await.expect("chat").len(), 1);
     assert_eq!(s.use_token("tu", Utc::now()).await.expect("dead"), TokenUse::Used);
     let mut posted = offer("u2", "d2", ChannelKind::Telegram, 24);
     posted.message_ref = String::new();
     s.add_offer(posted, vec![]).await.expect("claim");
-    assert!(s.retire_stale_offers("d2", ChannelKind::Telegram, &chat, later).await.expect("not retired").is_empty(), "the sweep owns it");
+    assert!(
+        s.retire_stale_offers("d2", ChannelKind::Telegram, &chat, "c", later).await.expect("not retired").is_empty(),
+        "the sweep owns it"
+    );
     assert!(s.take_abandoned_claims(now).await.expect("young").is_empty(), "young: its holder may be posting");
     assert_eq!(s.take_abandoned_claims(later).await.expect("abandoned").len(), 1);
     assert!(s.take_abandoned_claims(later).await.expect("again").is_empty(), "taken once: the compare-and-set");
     s.add_offer(offer("u3", "d3", ChannelKind::Telegram, 24), vec![]).await.expect("claim");
     assert_eq!(
-        s.retire_stale_offers("d3", ChannelKind::Telegram, &chat, now + chrono::Duration::hours(25)).await.expect("expired").len(),
+        s.retire_stale_offers("d3", ChannelKind::Telegram, &chat, "c", now + chrono::Duration::hours(25)).await.expect("expired").len(),
         1
     );
     assert!(s.add_offer(offer("u4", "d3", ChannelKind::Telegram, 24), vec![]).await.expect("claim again"));

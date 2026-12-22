@@ -27,6 +27,9 @@ pub struct Offer {
     pub message_ref: String,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    /// A fingerprint of the bot and chat the offer was made under (`unknown` for an offer from before it was
+    /// kept). An offer made under another configuration than the channel has now is not this channel's.
+    pub config: String,
     /// `open`, or `closed` once a decision (or the expiry) closed it.
     pub state: String,
     /// Where the draft was decided, once it was.
@@ -49,7 +52,7 @@ pub enum TokenUse {
 /// How long an offer may stay claimed without a message before it is taken to be abandoned.
 pub const CLAIM_GRACE_MINUTES: i64 = 5;
 
-const COLUMNS: &str = "id, draft_id, channel, text_hash, chat, message_ref, created_at, expires_at, state, decided_via";
+const COLUMNS: &str = "id, draft_id, channel, text_hash, chat, message_ref, created_at, expires_at, state, decided_via, config";
 
 fn offer(r: &Row<'_>) -> rusqlite::Result<Offer> {
     let channel: String = r.get("channel")?;
@@ -63,6 +66,7 @@ fn offer(r: &Row<'_>) -> rusqlite::Result<Offer> {
         created_at: r.get("created_at")?,
         expires_at: r.get("expires_at")?,
         state: r.get("state")?,
+        config: r.get("config")?,
         decided_via: r.get::<_, Option<String>>("decided_via")?.and_then(|s| s.parse().ok()),
     })
 }
@@ -77,7 +81,9 @@ impl Store {
         self.call(move |c| {
             let tx = c.transaction()?;
             let inserted = tx.execute(
-                &format!("INSERT INTO remote_offers ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT DO NOTHING"),
+                &format!(
+                    "INSERT INTO remote_offers ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT DO NOTHING"
+                ),
                 params![
                     o.id,
                     o.draft_id,
@@ -88,7 +94,8 @@ impl Store {
                     o.created_at,
                     o.expires_at,
                     o.state,
-                    o.decided_via.map(Via::as_str)
+                    o.decided_via.map(Via::as_str),
+                    o.config
                 ],
             )?;
             if inserted == 0 {
@@ -107,11 +114,19 @@ impl Store {
     }
 
     /// Close the open offers of `draft_id` in `channel` that can no longer be answered, so a fresh claim can
-    /// be made: past their expiry or made for another chat than `chat`. Their tokens die. Returns them, to
+    /// be made: past their expiry, made for another chat than `chat` or under another configuration of the
+    /// channel than `config` (a changed bot with the same chat). Their tokens die. Returns them, to
     /// edit their messages. A claim whose holder died before it posted is not retired here: it is taken
     /// over, and its notification delivered, by [`Store::take_abandoned_claims`].
-    pub async fn retire_stale_offers(&self, draft_id: &str, channel: ChannelKind, chat: &str, now: DateTime<Utc>) -> Result<Vec<Offer>> {
-        let (id, chat) = (draft_id.to_string(), chat.to_string());
+    pub async fn retire_stale_offers(
+        &self,
+        draft_id: &str,
+        channel: ChannelKind,
+        chat: &str,
+        config: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Offer>> {
+        let (id, chat, config) = (draft_id.to_string(), chat.to_string(), config.to_string());
         self.call(move |c| {
             let tx = c.transaction()?;
             let open = {
@@ -119,7 +134,7 @@ impl Store {
                     tx.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE draft_id = ?1 AND channel = ?2 AND state = 'open'"))?;
                 q.query_map(params![id, channel.as_str()], offer)?.collect::<rusqlite::Result<Vec<_>>>()?
             };
-            let stale: Vec<Offer> = open.into_iter().filter(|o| o.expires_at <= now || o.chat != chat).collect();
+            let stale: Vec<Offer> = open.into_iter().filter(|o| o.expires_at <= now || o.chat != chat || o.config != config).collect();
             for o in &stale {
                 tx.execute("UPDATE remote_offers SET state = 'closed' WHERE id = ?1", [&o.id])?;
                 tx.execute("UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id = ?2", params![now, o.id])?;

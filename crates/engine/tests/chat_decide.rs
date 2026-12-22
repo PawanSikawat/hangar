@@ -1848,6 +1848,7 @@ fn dead_holders_claim(draft_id: &str) -> hangar_store::Offer {
         expires_at: long_ago + chrono::Duration::hours(24),
         state: "open".into(),
         decided_via: None,
+        config: "c".into(),
     }
 }
 
@@ -1856,9 +1857,14 @@ fn dead_holders_claim(draft_id: &str) -> hangar_store::Offer {
 #[tokio::test]
 async fn a_holder_that_died_after_claiming_is_finished_by_the_sweep_exactly_once() {
     let (h, b, d) = unoffered_draft_with_chat_set_up().await;
-    h.e.store().add_offer(dead_holders_claim(&d.id), vec![]).await.expect("claimed");
+    // The claim is made under this channel's configuration: one real offer shows what that is.
     b.offer_checked(&d.id).await;
-    assert!(h.fake.calls("sendMessage").is_empty(), "the claim is held: nothing posted");
+    let real = h.e.store().offers_for(&d.id).await.expect("offers").remove(0);
+    h.e.store().drop_offer(&real.id).await.expect("released");
+    let posted = h.fake.calls("sendMessage").len();
+    h.e.store().add_offer(hangar_store::Offer { config: real.config, ..dead_holders_claim(&d.id) }, vec![]).await.expect("claimed");
+    b.offer_checked(&d.id).await;
+    assert_eq!(h.fake.calls("sendMessage").len(), posted, "the claim is held: nothing posted");
     assert!(h.sender.requests().is_empty(), "and nothing delivered: that is the sweep's");
     // Two sweepers at once (two processes): one wins the claim.
     tokio::join!(h.e.remote_upkeep(), b.remote_upkeep());
@@ -2126,11 +2132,50 @@ async fn a_dead_claim_whose_alert_was_never_recorded_tells_this_mac() {
 async fn a_decided_draft_is_neither_swept_nor_offered() {
     let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
     h.e.store().add_offer(dead_holders_claim(&d.id), vec![]).await.expect("claimed");
-    h.e.reject_draft(&d.id, None).await.expect("rejected");
+    // Decided in the store directly: a decision through the engine would close the claim first, and the
+    // sweep's own check of the draft would never be reached.
+    let mut decided = h.e.store().get_draft(&d.id).await.expect("draft");
+    decided.status = hangar_core::enums::DraftStatus::Rejected;
+    h.e.store().save_draft(decided).await.expect("rejected");
     h.e.remote_upkeep().await;
     assert!(h.sender.requests().is_empty(), "{:?}", h.sender.requests());
     assert_eq!(told_this_mac(&h), 0);
     assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers")[0].state, "closed");
     h.e.offer_checked(&d.id).await;
     assert!(h.fake.calls("sendMessage").is_empty());
+}
+
+/// The bot is changed (the same chat) while an offer is being posted: the post goes through the old bot and
+/// fills in its message, but its buttons cannot be answered by the new one. It must not pass for the live
+/// offer: the next offer makes a fresh one instead of reporting the draft as offered.
+#[tokio::test]
+async fn a_bot_changed_while_an_offer_is_in_flight_does_not_leave_a_live_looking_offer() {
+    let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
+    let (arrived, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    h.fake.set(|s| s.send_gate = Some((arrived.clone(), release.clone())));
+    let holder = {
+        let (e, id) = (h.e.clone(), d.id.clone());
+        tokio::spawn(async move { e.offer_checked(&id).await })
+    };
+    arrived.notified().await;
+    let new_token = TOKEN.replace("AAEabc", "AAEzzz");
+    assert_ne!(new_token, TOKEN);
+    h.e.set_alert_channel(
+        ChannelKind::Telegram,
+        Some(Secret::Telegram { token: new_token, chat: OWNER.into() }),
+        vec![Kind::RunFailed, Kind::Approval],
+    )
+    .await
+    .expect("a new bot, the same chat");
+    release.notify_one();
+    holder.await.expect("holder");
+    assert_eq!(h.fake.calls("sendMessage").len(), 1);
+    // The old bot's message is posted and open, but it is not this channel's.
+    h.e.offer_checked(&d.id).await;
+    assert_eq!(h.fake.calls("sendMessage").len(), 2, "a fresh offer was made under the new bot");
+    let open: Vec<_> = h.e.store().offers_for(&d.id).await.expect("offers").into_iter().filter(|o| o.state == "open").collect();
+    assert_eq!(open.len(), 1, "the old one was retired");
+    // And now that one is live: another offer is the shortcut.
+    h.e.offer_checked(&d.id).await;
+    assert_eq!(h.fake.calls("sendMessage").len(), 2);
 }
