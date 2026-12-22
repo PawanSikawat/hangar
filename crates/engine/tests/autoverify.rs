@@ -662,12 +662,14 @@ async fn a_recheck_that_fails_replaces_the_could_not_run_text_on_the_row() {
 #[tokio::test]
 async fn the_owners_check_asks_for_the_version_again_and_never_records_unknown() {
     let d = tempfile::tempdir().expect("tempdir");
-    // The first answer is nothing readable; every later one is a version.
-    write(d.path(), "tool", "#!/bin/sh\nif [ -e \"$0.seen\" ]; then echo tool 3.1.4; else touch \"$0.seen\"; echo nothing; fi\n");
+    // The tool answers nothing readable until the test says otherwise (a file it reads, not a count of
+    // its starts: a start that fails, as a just-written script can on Linux, must not shift the answers).
+    write(d.path(), "tool", "#!/bin/sh\nif [ -e \"$0.ready\" ]; then echo tool 3.1.4; else echo nothing; fi\n");
     use std::os::unix::fs::PermissionsExt;
     let tool = d.path().join("tool");
     std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     assert_eq!(version(&tool).await, None, "the first look fails and is remembered");
+    write(d.path(), "tool.ready", "");
     assert_eq!(version(&tool).await, None, "and is not repeated at once");
     assert_eq!(hangar_engine::agents::version_fresh(&tool).await.as_deref(), Some("3.1.4"), "the owner's check asks again");
 
