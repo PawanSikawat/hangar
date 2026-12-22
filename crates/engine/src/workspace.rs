@@ -263,13 +263,14 @@ impl Stage {
         Self { left: cap, base: base.to_path_buf(), files: Vec::new() }
     }
 
-    /// Record a file at `rel` (relative to the copy's root) as holding `hash`.
-    fn record(&mut self, rel: &Path, hash: String) {
-        self.files.push(FileEntry { path: self.base.join(rel).display().to_string(), hash });
+    /// Record a file at `rel` (relative to the copy's root) as holding `hash`, with its permission bits
+    /// (they decide what a run can execute, and the copy keeps them).
+    fn record(&mut self, rel: &Path, hash: String, mode: u32) {
+        self.files.push(FileEntry { path: self.base.join(rel).display().to_string(), hash, mode });
     }
 
     /// Read `from` to its end, writing it to `to` when there is somewhere to write, and record what it held.
-    fn put(&mut self, rel: &Path, from: &mut impl std::io::Read, mut to: Option<&mut std::fs::File>) -> std::io::Result<()> {
+    fn put(&mut self, rel: &Path, from: &mut impl std::io::Read, mut to: Option<&mut std::fs::File>, mode: u32) -> std::io::Result<()> {
         use sha2::Digest as _;
         let mut hash = sha2::Sha256::new();
         let mut buf = [0u8; 64 * 1024];
@@ -283,7 +284,7 @@ impl Stage {
                 std::io::Write::write_all(out, &buf[..n])?;
             }
         }
-        self.record(rel, hash.finalize().iter().map(|b| format!("{b:02x}")).collect());
+        self.record(rel, hash.finalize().iter().map(|b| format!("{b:02x}")).collect(), mode);
         Ok(())
     }
 
@@ -294,6 +295,12 @@ impl Stage {
             .ok_or_else(|| std::io::Error::other("it is larger than `max_workspace_gb` allows; remove files from it or raise the cap"))?;
         Ok(())
     }
+}
+
+/// A file's permission bits, as recorded in a manifest.
+pub(crate) fn mode_of(meta: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    meta.permissions().mode() & 0o777
 }
 
 /// The paths among a run's read denials (the folders a copied link may not lead into).
@@ -376,11 +383,11 @@ fn copy_confined(root: &Path, dir: &Dir, rel: &Path, dst: &Path, st: &mut Stage)
                 match hangar_confine::links::copy_note(root, &root.join(rel), &text) {
                     Some(note) => {
                         std::io::Write::write_all(&mut create_new(&to)?, note.as_bytes())?;
-                        st.record(&at, hash_hex(note.as_bytes()));
+                        st.record(&at, hash_hex(note.as_bytes()), 0);
                     }
                     None => {
                         std::os::unix::fs::symlink(&text, &to)?;
-                        st.record(&at, hash_hex(format!("link {text:?}").as_bytes()));
+                        st.record(&at, hash_hex(format!("link {text:?}").as_bytes()), 0);
                     }
                 }
             }
@@ -402,7 +409,7 @@ fn copy_confined(root: &Path, dir: &Dir, rel: &Path, dst: &Path, st: &mut Stage)
                 let meta = from.metadata()?;
                 st.take(meta.len())?;
                 let mut out = create_new(&to)?;
-                st.put(&at, &mut from, Some(&mut out))?;
+                st.put(&at, &mut from, Some(&mut out), mode_of(&meta))?;
                 out.set_permissions(meta.permissions())?;
             }
             Kind::Other => {}
@@ -454,7 +461,7 @@ fn stage_tree(
             if let Some(text) = text {
                 // A missing value is a definition problem that blocks the run before this.
                 let filled = profile.fill(&text, None).unwrap_or(text);
-                st.record(&at, hash_hex(filled.as_bytes()));
+                st.record(&at, hash_hex(filled.as_bytes()), mode_of(&meta));
                 if let Some(to) = &to {
                     std::fs::write(to, filled)?;
                     std::fs::set_permissions(to, meta.permissions())?;
@@ -462,7 +469,7 @@ fn stage_tree(
             } else {
                 let mut from = std::fs::File::open(entry.path())?;
                 let mut out = to.as_deref().map(std::fs::File::create).transpose()?;
-                st.put(&at, &mut from, out.as_mut())?;
+                st.put(&at, &mut from, out.as_mut(), mode_of(&meta))?;
                 if let Some(out) = &out {
                     out.set_permissions(meta.permissions())?;
                 }
@@ -916,6 +923,14 @@ mod tests {
         let after = stage_skills(&reg.resolve("a").expect("resolves"), &reg.profile, &[], None).expect("lists");
         let changed: Vec<&str> = files.iter().zip(&after).filter(|(a, b)| a != b).map(|(a, _)| a.path.as_str()).collect();
         assert_eq!(changed, [".claude/skills/verify/.config.json"]);
+        // The mode is part of the entry: the copy keeps it, and it decides what a run can execute.
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(home.join("skills/verify/scripts/check.sh"), fs::Permissions::from_mode(0o755)).expect("chmod");
+        let modes = stage_skills(&reg.resolve("a").expect("resolves"), &reg.profile, &[], None).expect("lists");
+        let script = |l: &[FileEntry]| l.iter().find(|f| f.path.ends_with("check.sh")).map(|f| (f.hash.clone(), f.mode)).expect("listed");
+        assert_eq!(script(&modes).0, script(&files).0, "the same content");
+        assert_eq!(script(&modes).1, 0o755);
+        assert_ne!(script(&files).1, 0o755);
     }
 
     #[test]

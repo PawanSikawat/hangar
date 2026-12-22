@@ -178,7 +178,9 @@ impl<S: crate::Scope> Engine<S> {
             Some(a) => self.detect_agent(a, false).await.version,
             None => None,
         };
-        Ok(manifest.print(&version))
+        manifest.print(&version).ok_or_else(|| {
+            EngineError::Invalid(format!("what it may read is too large to list: {}", manifest.unsettled.unwrap_or_default()))
+        })
     }
 
     /// The owner's decisions on an action's drafts from one automation, newest

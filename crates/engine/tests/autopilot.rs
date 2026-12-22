@@ -1290,10 +1290,104 @@ async fn a_runs_print_is_the_hash_of_the_manifest_recorded_in_its_records() {
     assert_eq!(stored.context.print, Some(h.e.autopilot_print("digest").await.expect("print")));
     // A file it was given changes it; a file it was not given does not.
     let before = h.e.autopilot_print("digest").await.expect("print");
-    write(h.home.path(), "automations/digest/helper.txt", "x");
+    write(h.home.path(), "automations/other/helper.txt", "x");
     write(h.home.path(), "automations/other/automation.yaml", "name: Renamed\npermissions: { default: approve }\n");
     h.e.reload();
     assert_eq!(before, h.e.autopilot_print("digest").await.expect("print"), "nothing it was given changed");
+}
+
+/// A named edit to the home.
+type Change<'a> = (&'a str, Box<dyn Fn() + 'a>);
+
+/// The print of a run now, after `change` has been done to the home and the registry reloaded.
+async fn print_after(h: &H, change: impl FnOnce()) -> String {
+    change();
+    h.e.reload();
+    h.e.autopilot_print("digest").await.expect("print")
+}
+
+#[tokio::test]
+async fn what_a_run_may_read_in_place_is_in_its_manifest_and_what_it_may_not_change_is_not() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let shared = tempfile::tempdir().expect("tempdir");
+    let (ro, rw) = (shared.path().join("ro"), shared.path().join("rw"));
+    let pack = shared.path().join("pack");
+    for d in [&ro, &rw, &pack] {
+        std::fs::create_dir_all(d).expect("mkdir");
+    }
+    std::fs::write(ro.join("ref.txt"), "one").expect("write");
+    std::fs::write(rw.join("out.txt"), "one").expect("write");
+    std::fs::write(pack.join("doc.md"), "one").expect("write");
+    let file = format!(
+        "name: PR digest\npermissions: {{ default: approve }}\nexecutor: {{ type: command, command: [sh, ./run.sh] }}\nknowledge: [repo]\nskills: [triage]\ncapabilities:\n  paths: {{ \"{}\": read, \"{}\": write }}\nrunbook: runbook.md\n",
+        ro.display(),
+        rw.display()
+    );
+    let h = harness_raw(&file);
+    let home = h.home.path();
+    write(home, "knowledge/repo/knowledge.yaml", &format!("name: Repo\nsources: [{{ type: dir, path: \"{}\" }}]\n", pack.display()));
+    write(home, "automations/digest/run.sh", "echo one\n");
+    write(home, "automations/digest/runbook.md", "Follow checklist.md\n");
+    write(home, "automations/digest/checklist.md", "one\n");
+    write(home, "skills/triage/SKILL.md", "---\nname: Triage\ndescription: x\n---\nsteps\n");
+    write(home, "skills/triage/check.sh", "echo one\n");
+    h.e.reload();
+    assert!(h.e.registry().problems.is_empty(), "{:#?}", h.e.registry().problems);
+    let base = h.e.autopilot_print("digest").await.expect("print");
+    // Each of these is something the run can read, or runs: the print follows it.
+    let changes: Vec<Change> = vec![
+        ("the program a command executor runs", Box::new(|| write(home, "automations/digest/run.sh", "echo two\n"))),
+        ("a file in its automation's folder", Box::new(|| write(home, "automations/digest/checklist.md", "two\n"))),
+        ("a new file in its automation's folder", Box::new(|| write(home, "automations/digest/more.txt", "two\n"))),
+        ("a file in a folder knowledge pack", Box::new(|| std::fs::write(pack.join("doc.md"), "two").expect("write"))),
+        ("a file in a read-only path grant", Box::new(|| std::fs::write(ro.join("ref.txt"), "two").expect("write"))),
+        (
+            "the executable bit of a program the run runs",
+            Box::new(|| {
+                std::fs::set_permissions(home.join("automations/digest/run.sh"), std::fs::Permissions::from_mode(0o755)).expect("chmod")
+            }),
+        ),
+        (
+            "the executable bit of a staged skill script",
+            Box::new(|| {
+                std::fs::set_permissions(home.join("skills/triage/check.sh"), std::fs::Permissions::from_mode(0o755)).expect("chmod")
+            }),
+        ),
+    ];
+    // Applied one after the other, so each must move the print from the one before.
+    let mut last = base.clone();
+    for (what, change) in changes {
+        let now = print_after(&h, change).await;
+        assert_ne!(last, now, "{what} changes the print");
+        last = now;
+    }
+    // None of these is something the run is given to read: the print stays.
+    let settled = last;
+    let unchanged: Vec<Change> = vec![
+        ("the automation's evals", Box::new(|| write(home, "automations/digest/evals/e1.yaml", "name: e1\n"))),
+        ("editor junk in its folder", Box::new(|| write(home, "automations/digest/.DS_Store", "x"))),
+        ("a swap file beside the program", Box::new(|| write(home, "automations/digest/run.sh.swp", "x"))),
+        ("junk in a pack", Box::new(|| std::fs::write(pack.join(".DS_Store"), "x").expect("write"))),
+        (
+            "a writable grant's contents (the run changes them itself)",
+            Box::new(|| std::fs::write(rw.join("out.txt"), "two").expect("write")),
+        ),
+        ("another automation's files", Box::new(|| write(home, "automations/other/notes.txt", "x"))),
+        (
+            "an autopilot's own blocks in the automation file",
+            Box::new(|| {
+                let f = std::fs::read_to_string(home.join("automations/digest/automation.yaml")).expect("read");
+                write(
+                    home,
+                    "automations/digest/automation.yaml",
+                    &f.replace("permissions: { default: approve }", "permissions: { default: approve, note: auto }"),
+                );
+            }),
+        ),
+    ];
+    for (what, change) in unchanged {
+        assert_eq!(settled, print_after(&h, change).await, "{what} does not change the print");
+    }
 }
 
 #[tokio::test]
@@ -1358,7 +1452,6 @@ async fn an_edit_elsewhere_in_the_home_keeps_a_runs_print_and_an_edit_to_a_file_
     write(h.home.path(), "automations/other/automation.yaml", "name: Other, renamed\npermissions: { default: approve }\n");
     write(h.home.path(), "automations/other/notes.txt", "x");
     write(h.home.path(), "skills/unlinked/SKILL.md", "---\nname: U\ndescription: x\n---\nsteps\n");
-    write(h.home.path(), "automations/digest/helper-notes.txt", "never copied to the run");
     // Editor junk and Hangar's own temporaries in the skill's folder are not copied either.
     write(h.home.path(), "skills/triage/.DS_Store", "x");
     write(h.home.path(), "skills/triage/check.sh.swp", "x");

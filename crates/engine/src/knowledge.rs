@@ -112,11 +112,12 @@ fn folder_hash(dir: &Path) -> Option<String> {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             let path = e.path();
+            // Editor and OS junk (and `.git`) is no part of what the pack holds.
+            if hangar_core::registry::is_junk(&e.file_name()) {
+                continue;
+            }
             let Ok(meta) = e.metadata() else { continue };
             if meta.is_dir() {
-                if path.file_name().is_some_and(|n| n == ".git") {
-                    continue;
-                }
                 stack.push(path);
             } else {
                 let rel = path.strip_prefix(dir).map(|r| r.display().to_string()).unwrap_or_default();

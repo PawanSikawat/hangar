@@ -634,11 +634,12 @@ impl RunEngine {
         };
         let version = version.await.ok();
         run.context.print = match (&manifest, version, why_overridden) {
-            (Some(m), Some(v), None) => Some(m.print(&v)),
+            (Some(m), Some(v), None) => m.print(&v),
             _ => None,
         };
+        let unsettled = manifest.as_ref().and_then(|m| m.unsettled.as_deref());
         run.context.print_note =
-            run.context.print.is_none().then(|| why_overridden.unwrap_or("its inputs could not be settled").to_string());
+            run.context.print.is_none().then(|| why_overridden.or(unsettled).unwrap_or("its inputs could not be settled").to_string());
         // Signs of injection are read from what the run did, however it ended (#2),
         // and AI-tool config that appeared where it may write (#37).
         let mut signals = self.transcript_tripwires(&run);
