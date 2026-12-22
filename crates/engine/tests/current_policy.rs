@@ -219,6 +219,11 @@ async fn a_removed_connectors_verify_tool_is_never_granted_to_a_check_run() {
     assert!(why.contains("no longer defined"), "the check says why it was not run: {why}");
 }
 
+async fn audit_actions(h: &H, draft_id: &str) -> Vec<String> {
+    let filter = hangar_store::AuditFilter { subject: Some(format!("draft:{draft_id}")), ..Default::default() };
+    h.engine.store().list_audit(filter).await.expect("audit").into_iter().map(|e| e.action).collect()
+}
+
 /// Two automatic drafts of one slow action: the owner changes the action's policy while the first is
 /// being carried out, and the second must not go out under the old one (#64).
 async fn second_of_two_slow_drafts(after: &str) -> (H, std::path::PathBuf, std::path::PathBuf, Vec<hangar_core::model::Draft>) {
@@ -252,6 +257,8 @@ async fn an_automatic_draft_after_the_first_waits_when_its_action_is_switched_to
     assert_eq!(second.status, DraftStatus::Pending, "{:?}", second.outcome);
     assert!(second.outcome.as_deref().is_some_and(|o| o.contains("set to approve now")), "{:?}", second.outcome);
     assert!(one.exists() && !two.exists(), "the first, already under way, was sent; the second was not");
+    let audited = audit_actions(&_h, &second.id).await;
+    assert!(audited.contains(&"draft.waiting".to_string()), "{audited:?}");
 }
 
 #[tokio::test]
@@ -261,6 +268,8 @@ async fn an_automatic_draft_after_the_first_is_refused_when_its_action_is_switch
     assert_eq!(second.status, DraftStatus::Rejected, "{:?}", second.outcome);
     assert!(second.outcome.as_deref().is_some_and(|o| o.contains("set to never now")), "{:?}", second.outcome);
     assert!(one.exists() && !two.exists(), "the first, already under way, was sent; the second was not");
+    let audited = audit_actions(&_h, &second.id).await;
+    assert!(audited.contains(&"draft.refused".to_string()), "{audited:?}");
 }
 
 #[tokio::test]
@@ -292,6 +301,70 @@ async fn a_run_executes_from_the_definitions_at_the_moment_it_starts_not_when_it
     assert!(!req.grants.writable().any(|p| p.starts_with(granted.path())), "a grant revoked while it waited is not in effect");
     h.exec.release();
     settle(&h.engine, &second.id).await;
+}
+
+/// An automatic reply whose delivery names a message to check, with the check run held at the tool. While it
+/// is held the owner changes the definitions (`change`); then it is released. The decision to send must read the
+/// definitions as they are after the check, not before it (#64: one decision, one read, taken after the check).
+async fn auto_reply_changed_during_its_check(automation: &str, change: impl FnOnce(&H)) -> (H, hangar_core::model::Draft) {
+    let h = harness(AGENT, automation, gmail);
+    h.exec.push_json(json!({ "summary": "Done.", "outcome": "findings", "drafts": [
+        { "action": "reply", "body": "ok", "delivery": { "message_id": "m1", "to": ["dev@example.org"] } }
+    ] }));
+    h.exec.push_json(json!({ "summary": "done" }));
+    let run = h.engine.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    until("the run to reach the tool", || h.exec.requests().len() == 1).await;
+    h.exec.release();
+    until("the delivery check to reach the tool", || h.exec.requests().len() == 2).await;
+    change(&h);
+    h.engine.reload();
+    h.exec.release();
+    settle(&h.engine, &run.id).await;
+    let d = drafts(&h).await;
+    assert_eq!(d.len(), 1);
+    assert_eq!(h.exec.requests().len(), 2, "nothing was sent: no delivery run followed the check");
+    let draft = d[0].clone();
+    (h, draft)
+}
+
+#[tokio::test]
+async fn a_policy_switched_to_approve_while_the_delivery_is_checked_makes_the_send_wait_for_the_owner() {
+    let auto = "name: Vote\npermissions: { default: approve, reply: auto }\n";
+    let (h, d) = auto_reply_changed_during_its_check(auto, |h| {
+        write(h.home.path(), "automations/vote/automation.yaml", "name: Vote\npermissions: { default: approve }\n");
+    })
+    .await;
+    assert_eq!(d.status, DraftStatus::Pending);
+    assert_eq!(d.outcome.as_deref(), Some(hangar_engine::drafts::POLICY_CHANGED_APPROVE), "the new policy decided, not the check's result");
+    assert!(audit_actions(&h, &d.id).await.contains(&"draft.waiting".to_string()));
+}
+
+#[tokio::test]
+async fn a_policy_switched_to_never_while_the_delivery_is_checked_refuses_the_send() {
+    let auto = "name: Vote\npermissions: { default: approve, reply: auto }\n";
+    let (h, d) = auto_reply_changed_during_its_check(auto, |h| {
+        write(h.home.path(), "automations/vote/automation.yaml", "name: Vote\npermissions: { default: approve, reply: never }\n");
+    })
+    .await;
+    assert_eq!(d.status, DraftStatus::Rejected);
+    assert_eq!(d.outcome.as_deref(), Some(hangar_engine::drafts::POLICY_CHANGED_NEVER));
+    assert!(audit_actions(&h, &d.id).await.contains(&"draft.refused".to_string()));
+}
+
+#[tokio::test]
+async fn a_contract_tightened_while_the_delivery_is_checked_blocks_the_send() {
+    let auto = "name: Vote\npermissions: { default: approve, reply: auto }\n";
+    let (_h, d) = auto_reply_changed_during_its_check(auto, |h| {
+        write(h.home.path(), "actions.yaml", &format!("{AGENT}  contract: {{ max_chars: 1 }}\n"));
+    })
+    .await;
+    assert_ne!(d.status, DraftStatus::Sent);
+    let outcome = d.outcome.as_deref().unwrap_or_default();
+    assert!(
+        outcome.contains("contract") || outcome.contains("characters") || outcome.contains("Refused"),
+        "the tightened contract decided: {outcome}"
+    );
+    assert!(!outcome.contains("could not check the message"), "not the check's result: {outcome}");
 }
 
 #[test]
