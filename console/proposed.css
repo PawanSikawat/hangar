@@ -47,3 +47,19 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .q.compact { padding: 8px 12px; margin: 6px 0 0; gap: 6px; }
 .q.compact .q-btns { justify-content: flex-start; }
 
+/* #47 First run */
+.setup { display: grid; gap: 12px; max-width: 860px; }
+/* What was found, one row each: a ring, what and why, and the state at the right. */
+.setup-row { display: grid; grid-template-columns: 20px 1fr auto; gap: 4px 12px; align-items: center; padding: 10px 16px; border-top: 1px solid var(--line-soft); }
+.setup-row:first-child, .setup-try:first-child .setup-row { border-top: 0; }
+.setup-row .what { display: grid; gap: 2px; min-width: 0; }
+.setup-row .why, .setup-pick .why { color: var(--muted); font-size: var(--fs-sm); }
+.setup-row.off { opacity: .65; }
+/* A starter to tick, with what it does under its name. */
+.setup-pick { display: grid; gap: 2px; }
+.setup-pick .why { padding-left: 26px; }
+/* The one confirmation, and what it does, in one line. */
+.setup-go { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 4px 0 24px; }
+.setup-try { border-top: 1px solid var(--line-soft); }
+.setup-try:first-child { border-top: 0; }
+.setup-on { display: flex; gap: 8px; align-items: center; }
