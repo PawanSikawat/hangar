@@ -370,7 +370,10 @@ impl Engine {
     /// cost and size, nothing the model wrote from the example.
     pub(crate) async fn purge_shadow_run(&self, run_id: &str) {
         self.forget_shadow(run_id);
-        self.purge_shadow_files(run_id).await;
+        // A failure is logged: the startup sweep is the backstop.
+        if let Err(e) = self.purge_shadow_files(run_id).await {
+            tracing::warn!("shadow run {run_id}'s folders are still there: {e}");
+        }
         if let Ok(mut run) = self.inner.store.get_run(run_id).await {
             clear_text(&mut run);
             if let Err(e) = self.inner.store.save_run(run).await {
@@ -383,10 +386,12 @@ impl Engine {
     /// workspace) and its working folder, if it never moved. A run may have made a folder of its
     /// workspace unreadable: the owner's access is given back (never through a link) and removal is
     /// tried again, as for an old workspace (`disk.rs`). A failure is logged, never silent.
-    pub(crate) async fn purge_shadow_files(&self, run_id: &str) {
+    pub(crate) async fn purge_shadow_files(&self, run_id: &str) -> std::io::Result<()> {
+        // Whatever the run left running goes first: it could write into the folders again.
+        self.stop_survivors(run_id, None).await?;
         let dirs = [self.layout().run_dir(run_id), self.layout().live_dir(run_id)];
-        let id = run_id.to_string();
-        let removed = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
+            let mut first: Option<std::io::Error> = None;
             for d in dirs {
                 if !d.exists() && d.symlink_metadata().is_err() {
                     continue;
@@ -394,14 +399,13 @@ impl Engine {
                 let gone = std::fs::remove_dir_all(&d)
                     .or_else(|_| hangar_confine::tree::unlock_tree(&d).and_then(|()| std::fs::remove_dir_all(&d)));
                 if let Err(e) = gone {
-                    tracing::warn!("could not remove shadow run {id}'s folder {}: {e}", d.display());
+                    first.get_or_insert(std::io::Error::new(e.kind(), format!("could not remove {}: {e}", d.display())));
                 }
             }
+            first.map_or(Ok(()), Err)
         })
-        .await;
-        if let Err(e) = removed {
-            tracing::warn!("could not remove shadow run {run_id}'s folders: {e}");
-        }
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
     }
 
     /// What a stop in the middle of a try left (a crash, a kill): the folders of every shadow run and
@@ -413,7 +417,9 @@ impl Engine {
             if !is_shadow(&run) {
                 continue;
             }
-            self.purge_shadow_files(&run.id).await;
+            if let Err(e) = self.purge_shadow_files(&run.id).await {
+                tracing::warn!("shadow run {}'s folders are still there: {e}", run.id);
+            }
             clear_text(&mut run);
             if let Err(e) = self.inner.store.save_run(run).await {
                 tracing::warn!("could not clear a shadow run's row: {e}");
@@ -563,7 +569,7 @@ mod tests {
         write_file(&locked.join("example.txt"), "SECRET-EXAMPLE");
         write_file(&home.path().join("runs/r1/prompt.md"), "SECRET-EXAMPLE");
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("lock");
-        e.purge_shadow_files("r1").await;
+        e.purge_shadow_files("r1").await.expect("purged");
         assert!(!home.path().join("runs/r1").exists(), "removed after the owner's access was given back");
     }
 
@@ -684,5 +690,23 @@ mod tests {
         let has = |dirs: Vec<std::path::PathBuf>| dirs.iter().any(|d| d == folder.path() || *d == real);
         assert!(has(configs.into_iter().map(|(d, _)| d).collect()), "the tool-config baseline covers the draft's folder");
         assert!(has(links.dirs.into_iter().map(|(d, _)| d).collect()), "so does the links baseline");
+    }
+
+    #[tokio::test]
+    async fn a_purge_that_fails_is_an_error_the_late_settle_retries_until_nothing_is_left() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().expect("home");
+        let e = engine_in(home.path());
+        let run = shadow_row("r7");
+        write_file(&home.path().join("runs/r7/prompt.md"), "SECRET-EXAMPLE");
+        // The parent cannot be written to: the folder cannot be removed, which no unlocking of the
+        // folder itself changes.
+        let runs = home.path().join("runs");
+        std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o555)).expect("lock");
+        assert!(e.settle_late(&run).await.is_err(), "not settled: the loop keeps trying");
+        assert!(home.path().join("runs/r7").exists(), "the folder itself is still there");
+        std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o755)).expect("unlock");
+        e.settle_late(&run).await.expect("settled at the next try");
+        assert!(!home.path().join("runs/r7").exists());
     }
 }

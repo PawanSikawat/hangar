@@ -1416,8 +1416,8 @@ impl Engine {
     /// into `runs/`: they are removed, so a late settle cannot re-create what its try purged (#48).
     pub(crate) async fn settle_late(&self, run: &Run) -> std::io::Result<()> {
         if crate::example::is_shadow(run) {
-            self.purge_shadow_files(&run.id).await;
-            return Ok(());
+            // Survivors are stopped first and a failure is an error, so the retry loop goes on.
+            return self.purge_shadow_files(&run.id).await;
         }
         self.settle_blocking(run).await.map(|_| ())
     }
