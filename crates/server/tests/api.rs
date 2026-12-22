@@ -1810,8 +1810,9 @@ async fn the_friction_log_is_written_in_batches_summarised_exported_and_deleted(
 
     let view = a.get("/api/friction").await;
     assert_eq!((view["enabled"].clone(), view["events"].as_u64(), view["retention_days"].as_i64()), (json!(true), Some(2), Some(180)));
-    // 16 fixed measures, wait.verify, three New… step times, and (#43) notification-to-action in Telegram and in Slack.
-    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(22));
+    // 16 fixed measures, wait.verify, three New… step times, (#43) notification-to-action in Telegram and in Slack,
+    // and (#45) seen-to-decided and inputs per draft, one at a time and in a batch.
+    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(26));
     let dead = view["summary"]["tallies"].as_array().and_then(|t| t.iter().find(|x| x["key"] == "nav.dead_ends")).cloned();
     assert_eq!(dead.map(|d| (d["n"].as_u64(), d["of"].as_u64())), Some((Some(1), Some(0))), "a page left, none entered: a count, no rate");
 
