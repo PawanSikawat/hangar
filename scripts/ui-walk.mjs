@@ -168,6 +168,16 @@ await step("overview-today", async () => {
   await expect(() => b.eval("[...document.querySelectorAll('.today .tl-line')].every((l) => l.matches('[data-kind=unreadable],[data-kind=summary]') || l.querySelector('a.tl-go, [data-q]'))"), "every line has its one action");
   await shoot("overview-today");
 });
+// Enter on Today acts on the first need only once the owner has had it in front of them for a moment (never on one
+// a live redraw just put first); then it presses the recommended answer, here Review: it opens the held run.
+await step("overview-enter", async () => {
+  await go("#/overview");
+  await sleep(2200);
+  await expect(() => b.eval("!!document.querySelector('.today .tl-line[data-kind=need] .q.has-rec [data-q]')"), "the first need's recommended answer is on screen");
+  await b.key("Enter");
+  await expect(() => b.eval("location.hash.startsWith('#/runs/')"), "Enter pressed the recommended answer (Review opens the held run)");
+  await go("#/overview");
+});
 // Marked seen only after the page was looked at: a few seconds on screen, then it says so (per session).
 await step("overview-seen", async () => {
   await go("#/overview");

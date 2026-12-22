@@ -46,9 +46,9 @@ pub async fn today(
 ) -> Json<hangar_engine::today::Today> {
     // `since` is the page keeping its own starting point across refreshes, so news it already shows
     // does not vanish when another refresh finds it seen.
-    let last =
-        q.since.or_else(|| crate::guard::token_in(&headers).and_then(|t| hangar_engine::authority::last_seen(e.layout().root(), &t)));
-    Json(e.today(last).await)
+    // What the page says about "since" comes from the browser's own stored last-seen, never from the query.
+    let stored = crate::guard::token_in(&headers).and_then(|t| hangar_engine::authority::last_seen(e.layout().root(), &t));
+    Json(e.today_since(q.since.or(stored), stored.is_some()).await)
 }
 
 #[derive(Deserialize)]
@@ -65,11 +65,8 @@ pub struct SeenBody {
 /// The owner has looked at Today up to `through` (the page says so after it was visible for a while,
 /// never on a background refresh). Per session; only moves forward.
 pub async fn seen(State(e): State<Engine>, headers: axum::http::HeaderMap, Json(b): Json<SeenBody>) -> ApiResult<Value> {
-    let at = crate::guard::token_in(&headers).and_then(|t| hangar_engine::authority::mark_seen(e.layout().root(), &t, b.through));
-    match at {
-        Some(at) => Ok(Json(json!({ "last_seen": at }))),
-        None => Err(crate::error::ApiError::bad_request("no session to note it on")),
-    }
+    let token = crate::guard::token_in(&headers).unwrap_or_default();
+    Ok(Json(json!({ "last_seen": e.mark_today_seen(&token, b.through).await? })))
 }
 
 /// What waits on the owner besides drafts and suggestions (#28), critical first.

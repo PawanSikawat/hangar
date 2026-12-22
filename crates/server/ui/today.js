@@ -58,8 +58,10 @@ export function newsCard(t) {
     ? html`<div class="tl-line" data-kind="summary"><span class="tl-ring"></span><span class="tl-what"><span class="tl-title">${n.total} things happened: too many to list</span><span class="tl-sub">Counts by kind, each with its page.</span></span><span class="tl-when"></span><span class="tl-go"></span></div>
       ${n.counts.map((c) => html`<div class="tl-line" data-kind="count"><span class="tl-ring"></span><span class="tl-what"><span class="tl-title">${c.at_least ? "at least " : ""}${c.n} ${c.label}</span></span><span class="tl-when"></span><a class="tl-go" href="${c.href}">Open</a></div>`)}`
     : "";
-  const empty = !n.lines.length && !n.counts.length && !n.unreadable.length ? html`<div class="empty-line">Nothing ran, went out or closed on its own ${t.since_known ? "since you were last here" : "in the last day"}.</div>` : "";
-  return card({ icon: "runs", title: "Since you were last here", aside, body: html`<div class="tl">${n.unreadable.map(unreadable)}${n.lines.map((l) => line(l))}${counted}${empty}</div>` });
+  // A source that hit its query's cap is "at least", in both modes, with where to see the rest.
+  const capped = n.counts.length ? "" : n.capped.map((c) => html`<div class="tl-line" data-kind="capped"><span class="tl-ring">${ring("warn")}</span><span class="tl-what"><span class="tl-title">at least ${c.n} ${c.label}</span><span class="tl-sub">only the newest are listed here; the rest are on their page</span></span><span class="tl-when"></span><a class="tl-go" href="${c.href}">Open</a></div>`);
+  const empty = !n.lines.length && !n.counts.length && !n.capped.length && !n.unreadable.length ? html`<div class="empty-line">Nothing ran, went out or closed on its own ${t.since_known ? "since you were last here" : "in the last day"}.</div>` : "";
+  return card({ icon: "runs", title: "Since you were last here", aside, body: html`<div class="tl">${n.unreadable.map(unreadable)}${n.lines.map((l) => line(l))}${capped}${counted}${empty}</div>` });
 }
 
 /** What comes next: scheduled runs, what is due, what is about to go stale. */

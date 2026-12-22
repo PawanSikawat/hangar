@@ -407,3 +407,95 @@ async fn times_and_today_follow_the_zone_the_schedules_fire_in() {
     let t = e.today_in(&east, now(), Some(now() - Duration::hours(3))).await;
     assert_eq!(t.news.lines[0].when.as_deref(), Some("today 15:30"));
 }
+
+// ---- "Since" is never missing news because of a cap, and never looks complete when it is not ----
+
+#[tokio::test]
+async fn news_is_found_by_when_it_happened_not_by_when_it_was_created() {
+    let (_h, e) = home();
+    let since = now() - Duration::hours(5);
+    // Behind more than a query's worth of newer-created records that all happened before `since`.
+    for i in 0..(hangar_engine::today::SINCE_QUERY + 5) {
+        e.store().save_run(run("older news", since - Duration::minutes(i as i64 + 1), RunStatus::Succeeded)).await.expect("run");
+    }
+    let mut long = run("Long run", now() - Duration::hours(1), RunStatus::Succeeded);
+    long.created_at = now() - Duration::days(10);
+    long.started_at = Some(long.created_at);
+    e.store().save_run(long).await.expect("run");
+    for i in 0..(hangar_engine::today::SINCE_QUERY + 5) {
+        let mut d = draft("older", DraftStatus::Sent, Policy::Auto, Some(since - Duration::minutes(i as i64 + 1)));
+        d.created_at = now() - Duration::hours(2);
+        put(&e, d).await;
+    }
+    let mut old = draft("Decided just now", DraftStatus::Sent, Policy::Auto, Some(now() - Duration::hours(1)));
+    old.created_at = now() - Duration::days(9);
+    put(&e, old).await;
+    for i in 0..(hangar_engine::today::SINCE_QUERY + 5) {
+        let mut c = case(&format!("c{i}"), "older case", now() - Duration::minutes(i as i64));
+        c.status = CaseStatus::Closed;
+        c.closed =
+            Some(CaseClosed { at: since - Duration::minutes(i as i64 + 1), by: CaseCloser::Event, reason: "done".into(), run_id: None });
+        e.store().save_case(c).await.expect("case");
+    }
+    let mut late = case("c-late", "Closed just now", now() - Duration::days(20));
+    late.status = CaseStatus::Closed;
+    late.closed = Some(CaseClosed { at: now() - Duration::hours(2), by: CaseCloser::Me, reason: "done".into(), run_id: None });
+    e.store().save_case(late).await.expect("case");
+    let t = today(&e, Some(since)).await;
+    assert_eq!(titles(&t.news.lines), ["run:Long run", "auto_sent:Decided just now", "case_closed:Closed just now"], "{:?}", t.news);
+    assert!(t.news.capped.is_empty(), "nothing hit a cap: the query only matches news");
+}
+
+#[tokio::test]
+async fn a_capped_source_always_says_at_least_in_a_short_list_and_in_counts() {
+    let (_h, e) = home();
+    let since = now() - Duration::hours(5);
+    // 200 deliveries by hand: none is news about the autopilot, but the read hit its cap.
+    for i in 0..hangar_engine::today::SINCE_QUERY {
+        put(&e, draft("by hand", DraftStatus::Sent, Policy::Approve, Some(now() - Duration::minutes(i as i64 + 1)))).await;
+    }
+    e.store().save_run(run("One run", now() - Duration::hours(1), RunStatus::Succeeded)).await.expect("run");
+    let t = today(&e, Some(since)).await;
+    assert_eq!(titles(&t.news.lines), ["run:One run"], "a list of one");
+    let capped: Vec<_> = t.news.capped.iter().map(|c| (c.kind, c.n, c.at_least)).collect();
+    assert_eq!(capped, [("auto_sent", 0, true)], "but not complete: at least, with where to look");
+    // Past a screen, the same source is still counted although it matched nothing.
+    for i in 0..(SINCE_MAX_LINES + 1) {
+        e.store().save_run(run(&format!("run {i}"), now() - Duration::minutes(i as i64 + 1), RunStatus::Succeeded)).await.expect("run");
+    }
+    let t = today(&e, Some(since)).await;
+    assert!(t.news.lines.is_empty());
+    let counts: Vec<_> = t.news.counts.iter().map(|c| (c.kind, c.at_least)).collect();
+    assert_eq!(counts, [("run", false), ("auto_sent", true)], "a capped source is never dropped");
+}
+
+// ---- Marked seen only when everything shown was read ----
+
+#[tokio::test]
+async fn an_unreadable_since_source_means_last_seen_does_not_move() {
+    let (h, e) = home();
+    let token =
+        hangar_engine::authority::claim(h.path(), &hangar_engine::authority::new_code(h.path()).expect("code"), "Safari").expect("session");
+    let through = Utc::now() - Duration::minutes(1);
+    for table in ["runs", "drafts", "cases"] {
+        e.store().hide_tables(&[table], true).await.expect("hide");
+        let refused = e.mark_today_seen(&token, through).await;
+        assert!(refused.is_err(), "{table}: refused while it cannot be read");
+        assert_eq!(hangar_engine::authority::last_seen(h.path(), &token), None, "{table}: last-seen did not move");
+        e.store().hide_tables(&[table], false).await.expect("show");
+    }
+    assert_eq!(e.mark_today_seen(&token, through).await.expect("everything readable"), through);
+    assert_eq!(hangar_engine::authority::last_seen(h.path(), &token), Some(through));
+    // A source Today shows outside "since" does not stop it.
+    e.store().hide_tables(&["action_items"], true).await.expect("hide");
+    assert!(e.mark_today_seen(&token, Utc::now()).await.is_ok());
+}
+
+#[tokio::test]
+async fn the_wording_follows_the_stored_last_seen_not_the_starting_point_asked_for() {
+    let (_h, e) = home();
+    let first = e.today_from(&utc(), now(), Some(now() - Duration::hours(3)), false).await;
+    assert!(!first.since_known, "a first look keeps its wording when its starting point is passed back");
+    assert_eq!(first.since, now() - Duration::hours(3));
+    assert!(e.today_from(&utc(), now(), Some(now() - Duration::hours(3)), true).await.since_known);
+}

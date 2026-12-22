@@ -84,6 +84,8 @@ pub struct SinceSection {
     pub lines: Vec<Line>,
     /// Counts per kind, instead of lines, once there are more than [`SINCE_MAX_LINES`].
     pub counts: Vec<Count>,
+    /// The sources whose query hit its cap, in both modes: what is shown is then "at least", never "all".
+    pub capped: Vec<Count>,
     pub total: usize,
     pub unreadable: Vec<String>,
 }
@@ -141,17 +143,44 @@ impl Engine {
         self.today_in(&chrono::Local, Utc::now(), last_seen).await
     }
 
+    /// Today counted from `since` (a page keeping its starting point across refreshes); `known` is whether the
+    /// browser's own session has a stored last-seen, which alone decides how the page words it (#49).
+    pub async fn today_since(&self, since: Option<DateTime<Utc>>, known: bool) -> Today {
+        self.today_from(&chrono::Local, Utc::now(), since, known).await
+    }
+
     /// [`Engine::today`] in `tz` as of `now`. The zone is the one schedules fire in (`triggers::next_fire_in`),
     /// and it decides what "today" is for a due date and how a time is written.
     pub async fn today_in<Z: TimeZone>(&self, tz: &Z, now: DateTime<Utc>, last_seen: Option<DateTime<Utc>>) -> Today
     where
         Z::Offset: std::fmt::Display,
     {
-        let src = self.today_sources().await;
-        build(&src, tz, now, last_seen)
+        self.today_from(tz, now, last_seen, last_seen.is_some()).await
     }
 
-    async fn today_sources(&self) -> Sources {
+    /// [`Engine::today_in`] counted from `since` (none: the default window), saying `known` for the wording.
+    pub async fn today_from<Z: TimeZone>(&self, tz: &Z, now: DateTime<Utc>, since: Option<DateTime<Utc>>, known: bool) -> Today
+    where
+        Z::Offset: std::fmt::Display,
+    {
+        let since = since.unwrap_or(now - Duration::hours(FIRST_VISIT_HOURS)).min(now);
+        let src = self.today_sources(since).await;
+        build(&src, tz, now, since, known)
+    }
+
+    /// The owner has looked at Today up to `through` in the browser holding `token` (#49). Refused when a "since"
+    /// source cannot be read now: what the page showed may then have been missing news, and marking it seen would
+    /// lose that news for good. The page does not send it in that case either; this is the guard that holds.
+    pub async fn mark_today_seen(&self, token: &str, through: DateTime<Utc>) -> Result<DateTime<Utc>> {
+        let now = self.today_since(None, false).await;
+        if let Some(why) = now.news.unreadable.first() {
+            return Err(crate::EngineError::Conflict(format!("not marked as seen: {why}")));
+        }
+        crate::authority::mark_seen(self.layout().root(), token, through)
+            .ok_or_else(|| crate::EngineError::Invalid("no session to note it on".into()))
+    }
+
+    async fn today_sources(&self, since: DateTime<Utc>) -> Sources {
         let reg = self.registry();
         let store = self.store();
         let waiting = DraftFilter {
@@ -177,6 +206,7 @@ impl Engine {
             drafts_done: e2s(store
                 .list_drafts(DraftFilter {
                     statuses: vec![DraftStatus::Sent, DraftStatus::Drafted],
+                    decided_after: Some(since),
                     limit: Some(SINCE_QUERY),
                     ..Default::default()
                 })
@@ -193,9 +223,17 @@ impl Engine {
                 .map(|v| v.len())
                 .map_err(Into::into)),
             items: e2s(store.list_items(ItemFilter { limit: Some(QUERY_MAX), ..ItemFilter::unresolved() }).await.map_err(Into::into)),
-            runs: e2s(store.list_runs(RunFilter { limit: Some(SINCE_QUERY), ..Default::default() }).await.map_err(Into::into)),
+            runs: e2s(store
+                .list_runs(RunFilter { finished_after: Some(since), limit: Some(SINCE_QUERY), ..Default::default() })
+                .await
+                .map_err(Into::into)),
             closed_cases: e2s(store
-                .list_cases(CaseFilter { status: Some(CaseStatus::Closed), limit: Some(SINCE_QUERY), ..Default::default() })
+                .list_cases(CaseFilter {
+                    status: Some(CaseStatus::Closed),
+                    closed_after: Some(since),
+                    limit: Some(SINCE_QUERY),
+                    ..Default::default()
+                })
                 .await
                 .map_err(Into::into)),
             active_cases: e2s(store
@@ -216,12 +254,10 @@ impl Engine {
 }
 
 /// Today from what was read. Pure: the clock and the zone are arguments.
-pub fn build<Z: TimeZone>(src: &Sources, tz: &Z, now: DateTime<Utc>, last_seen: Option<DateTime<Utc>>) -> Today
+pub fn build<Z: TimeZone>(src: &Sources, tz: &Z, now: DateTime<Utc>, since: DateTime<Utc>, since_known: bool) -> Today
 where
     Z::Offset: std::fmt::Display,
 {
-    let since_known = last_seen.is_some();
-    let since = last_seen.unwrap_or(now - Duration::hours(FIRST_VISIT_HOURS)).min(now);
     let today: NaiveDate = now.with_timezone(tz).date_naive();
     let phrase = |t: DateTime<Utc>| when_text(&t.with_timezone(tz), &now.with_timezone(tz));
     let past = |t: DateTime<Utc>| hangar_core::why::since_text(&t.with_timezone(tz), &now.with_timezone(tz));
@@ -388,10 +424,13 @@ where
     found.sort_by_key(|a| std::cmp::Reverse(a.0));
     news.total = found.len();
     if found.len() > SINCE_MAX_LINES {
-        news.counts = counts.into_iter().filter(|c| c.n > 0).collect();
+        // A source that hit its cap stays, whatever it matched: it is "at least", never nothing.
+        news.counts = counts.iter().filter(|c| c.n > 0 || c.at_least).cloned().collect();
     } else {
         news.lines = found.into_iter().map(|(_, l)| l).collect();
     }
+
+    news.capped = counts.into_iter().filter(|c| c.at_least).collect();
 
     // ---- Next: scheduled runs, what is due, what is about to go stale ----
     let mut next_s = NextSection::default();

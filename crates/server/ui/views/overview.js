@@ -10,6 +10,7 @@ import { questionOf } from "../question.js";
 import { bindQuestion } from "../question-bind.js";
 import { needHandlers } from "../need-handlers.js";
 import { seenTracker } from "../seen.js";
+import { firstNeed } from "../first-need.js";
 
 const tile = (label, value, href, sub = "", tone = "") =>
   html`<a class="tile" href="${href}"><small>${label}</small><b class="${tone}">${value}</b><span>${sub}</span></a>`;
@@ -70,6 +71,19 @@ export async function renderOverview(host) {
     setTimer: (fn, ms) => setTimeout(fn, ms),
     clearTimer: (id) => clearTimeout(id),
   });
+  // Enter acts only on a need the owner has had in front of them, unchanged, for a moment: a live redraw that
+  // puts another need first must not let Enter press an answer nobody saw (first-need.js).
+  let first = null; // the first need as last drawn
+  const bindFirst = () => {
+    const row = detail.querySelector('.tl-line[data-kind="need"]');
+    if (row && first) bindQuestion(row, first.question, needHandlers(first, draw), { id: first.key, primary: true });
+  };
+  const trust = firstNeed({
+    visible: () => document.visibilityState === "visible",
+    setTimer: (fn, ms) => setTimeout(fn, ms),
+    clearTimer: (id) => clearTimeout(id),
+    onTrust: () => bindFirst(),
+  });
   const draw = async () => {
     const [o, today, runs, meta, ledger, automations] = await Promise.all([
       api("/overview"),
@@ -99,21 +113,25 @@ export async function renderOverview(host) {
       ${card({ icon: "bot", title: "Automations", body: html`<div class="pad">${o.automations} automation(s)${o.automations_unhealthy ? html` · <span class="bad">${o.automations_unhealthy} failing health checks</span>` : ""} · ${lnk("open", "#/automations")}</div>` })}`);
     // A need's question is answered with the Inbox's own handlers; Enter acts on the first one.
     const needs = today.now.lines.filter((l) => l.kind === "need" && l.need);
+    first = needs[0]?.need || null;
+    const trusted = trust.drawn(first ? `${first.key}|${first.question?.recommended ?? ""}` : null);
     detail.querySelectorAll('.tl-line[data-kind="need"]').forEach((row, i) => {
       const n = needs[i]?.need;
-      if (n) bindQuestion(row, n.question, needHandlers(n, draw), { id: n.key, primary: i === 0 });
+      if (n) bindQuestion(row, n.question, needHandlers(n, draw), { id: n.key, primary: i === 0 && trusted });
     });
     detail.querySelectorAll("[data-retry]").forEach((b) => { b.onclick = () => draw(); });
     // Counts as looked at only when the page is on screen, never because it refreshed in the background.
-    seen.drawn(today.generated_at);
+    // Never when a "since" source could not be read: what was shown may be missing news (the server refuses too).
+    seen.drawn(today.news.unreadable.length ? null : today.generated_at);
   };
   await load(detail, draw, { skel: skelCards(3), what: "today" });
   const off = onChange(["run", "item", "draft", "health", "registry", "trigger", "spend", "proposal", "suggestion", "alert", "automation", "case"], draw, 800);
-  const visibility = () => seen.visibility();
+  const visibility = () => { seen.visibility(); trust.visibility(); };
   document.addEventListener("visibilitychange", visibility);
   return () => {
     document.removeEventListener("visibilitychange", visibility);
     seen.leave();
+    trust.leave();
     if (typeof off === "function") off();
   };
 }

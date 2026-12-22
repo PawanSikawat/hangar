@@ -2293,6 +2293,9 @@ async fn today_is_per_session_and_moves_forward_only_when_the_page_says_it_looke
     assert_eq!((kept["since"].clone(), kept["since_known"].clone()), (json!("2026-01-02T03:04:05Z"), json!(true)));
     // Another browser is not affected by it.
     assert_eq!(call("GET", "/api/today", second.clone(), None).await.1["since_known"], false);
+    // Keeping a starting point across refreshes does not change what a first look says about itself.
+    let again = call("GET", "/api/today?since=2026-01-02T03:04:05Z", second.clone(), None).await.1;
+    assert_eq!((again["since_known"].clone(), again["since"].clone()), (json!(false), json!("2026-01-02T03:04:05Z")));
     // It only moves forward, and never past now.
     let old = json!("2020-01-01T00:00:00Z");
     call("POST", "/api/today/seen", a.token.clone(), Some(json!({ "through": old }))).await;
