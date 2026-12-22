@@ -207,7 +207,9 @@ mod tests {
             if release {
                 build.arg("--release");
             }
-            if let Some(target) = exe.ancestors().find(|d| d.file_name().is_some_and(|n| n == "debug" || n == "release")).and_then(Path::parent) {
+            if let Some(target) =
+                exe.ancestors().find(|d| d.file_name().is_some_and(|n| n == "debug" || n == "release")).and_then(Path::parent)
+            {
                 build.arg("--target-dir").arg(target);
             }
             assert!(build.status().is_ok_and(|s| s.success()), "building hangar-stand-in-cli");

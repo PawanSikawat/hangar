@@ -15,7 +15,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("core/src/exposed.rs", 13, "parses the first line of a script to find its interpreter: the shebang text is the input"),
     ("cli/tests/run.rs", 3, "the script is an automation's own `run.sh` step, and the test is what the owner's terminal sees of it"),
     ("cli/tests/eval.rs", 1, "an automation's own `run.sh` step that a stop must kill"),
-    ("cli/tests/init_setup.rs", 1, "a wrapper that records it was started and runs the `hangar` binary as the tool (to be moved to the stand-in)"),
+    (
+        "cli/tests/init_setup.rs",
+        1,
+        "a wrapper that records it was started and runs the `hangar` binary as the tool (to be moved to the stand-in)",
+    ),
     ("cli/tests/open.rs", 2, "stand-ins for the platform's browser opener, not an AI tool"),
     ("engine/tests/remote.rs", 2, "stand-ins for `curl` and `gh`, not an AI tool"),
     ("engine/tests/flows.rs", 6, "an automation's own `poll.sh` trigger script is the thing run"),
