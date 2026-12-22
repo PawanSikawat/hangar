@@ -450,8 +450,8 @@ impl<S: crate::Scope> Engine<S> {
                 if let (Some(d), true) = (&draft, offers(&ch, route)) {
                     // Offered, or the offer is another caller's to make or to fall back from, or the
                     // plain alert has gone out already (the claim holder delivers it when its post fails).
-                    if e.offer_remote(d, channel, now, crate::remote::Fallback::Alert { id: &id, alert: &a, route }).await.unwrap_or(false)
-                    {
+                    let found = e.offer_remote(d, channel, now, crate::remote::Fallback::Alert { id: &id, alert: &a, route }).await;
+                    if matches!(found, Ok(crate::remote::Offered::Handled | crate::remote::Offered::Lost)) {
                         continue;
                     }
                     // Not offered at all: the plain alert is the notification.
@@ -482,6 +482,11 @@ impl<S: crate::Scope> Engine<S> {
     /// An approval alert's plain message in `channel`, where an offer was to take its place and could not be
     /// made: counted, then sent or held by the channel's route.
     pub(crate) async fn deliver_plain(&self, id: &str, a: &Alert, channel: ChannelKind, ch: &Channel, route: core::Route) {
+        // Already delivered to this channel (a later offer failed after the alert path sent the plain one, or two
+        // failing posts met): once is enough. Held rows do not count; they are folded, and may be left out.
+        if self.inner.store.delivered_to(id, channel).await.unwrap_or(false) {
+            return;
+        }
         self.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), route != core::Route::Now);
         self.deliver_route(id, a, channel, &ch.secret, route).await;
     }
@@ -842,7 +847,8 @@ impl<S: crate::Scope> Engine<S> {
     async fn reoffer(&self, row: Option<&AlertRow>, channel: ChannelKind, at: chrono::DateTime<Utc>) -> bool {
         let Some(draft) = row.and_then(|r| r.link.as_deref()).and_then(|l| l.strip_prefix("inbox/")) else { return false };
         // A failed post is not delivered from here: the held row stays in the digest (`false`).
-        self.offer_remote(draft, channel, at, crate::remote::Fallback::Held).await.unwrap_or(false)
+        // Lost: another caller holds the claim and answers for it, but this row is not its to settle, so it stays.
+        matches!(self.offer_remote(draft, channel, at, crate::remote::Fallback::Held).await, Ok(crate::remote::Offered::Handled))
     }
 
     /// This Mac's side of [`Self::promote_critical`]: a held alert whose urgency rule now says critical is shown at once,

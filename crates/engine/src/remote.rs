@@ -23,6 +23,15 @@
 //! - **Nothing is decided by a timeout or a lost connection.** A connection that
 //!   fails is retried with backoff; the Inbox keeps working.
 //!
+//! - **One notification per draft and channel, and a lost one is worse than an extra one.** The offer
+//!   (a message with buttons) and the plain alert are two forms of one notification. The caller whose
+//!   insert takes the offer's claim (a unique index, #63) owns finishing it: it posts, or, when the post
+//!   fails, delivers the plain alert itself ([`Fallback`]). A caller that loses the claim delivers and
+//!   settles nothing it did not claim. A claim whose holder died before posting is taken over by
+//!   [`Engine::remote_upkeep`] (at start-up and on every tick) and delivered as a plain alert. Where two
+//!   "once" rules cannot be made one row, the leftover interleavings are settled the same way: an extra
+//!   notification is acceptable, a lost one is not.
+//!
 //! Connections are outbound only (`chat.rs`): Telegram `getUpdates` long
 //! polling and Slack Socket Mode.
 
@@ -123,6 +132,18 @@ pub struct RemoteDraftView {
     pub decided_via: Option<Via>,
     /// The chats it is offered in right now.
     pub offered_on: Vec<ChannelKind>,
+}
+
+/// What [`Engine::offer_remote`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Offered {
+    /// The notification is taken care of: offered now or already, or the plain alert was delivered here.
+    Handled,
+    /// Nothing was claimed: the draft must not be, or cannot be, offered there. The caller falls back.
+    Not,
+    /// Another caller holds the claim and answers for it. The caller delivers and drops nothing: a held
+    /// row it is releasing stays where it is.
+    Lost,
 }
 
 /// What a caller of [`Engine::offer_remote`] does when it holds the claim and its post fails.
@@ -351,12 +372,9 @@ impl<S: crate::Scope> Engine<S> {
 
     // ---- offering --------------------------------------------------------------------
 
-    /// Offer a waiting draft in `channel`. `Ok(true)`: the draft's notification there is taken care of: it
-    /// is offered now, or already was, or another caller holds the claim and answers for it, or this caller
-    /// held the claim, its post failed and the plain alert was delivered here (`fallback`). `Ok(false)`: it
-    /// must not be, or cannot be, offered and nothing was claimed, so the caller falls back to a plain alert.
+    /// Offer a waiting draft in `channel`: see [`Offered`].
     ///
-    /// Whoever holds the claim owns the outcome: a caller that loses the claim returns `Ok(true)` and
+    /// Whoever holds the claim owns the outcome: a caller that loses the claim returns [`Offered::Lost`] and
     /// delivers nothing, so the holder, the only one that knows its post failed, is the one that falls back.
     /// One function does claim, post and fallback, so no caller can discard the failure.
     pub(crate) async fn offer_remote(
@@ -365,9 +383,9 @@ impl<S: crate::Scope> Engine<S> {
         channel: ChannelKind,
         at: chrono::DateTime<Utc>,
         fallback: Fallback<'_>,
-    ) -> Result<bool> {
+    ) -> Result<Offered> {
         let Some(ch) = self.alert_settings()?.channels.get(&channel).cloned().filter(|c| c.interactive.is_some()) else {
-            return Ok(false);
+            return Ok(Offered::Not);
         };
         // The alert and the delivery check each offer a draft, whichever comes first, and may run at the
         // same moment, in this process or another one on this home. The decision is the database's: the
@@ -377,17 +395,17 @@ impl<S: crate::Scope> Engine<S> {
         let store = &self.inner.store;
         let d = store.get_draft(draft_id).await?;
         if d.status != DraftStatus::Pending {
-            return Ok(false);
+            return Ok(Offered::Not);
         }
         // A snoozed draft (#50) is not offered: the owner put it away, and a button minted now would be a second
         // way to decide what they asked not to be asked about.
         if self.is_snoozed("draft", draft_id).await {
-            return Ok(false);
+            return Ok(Offered::Not);
         }
         // Quiet hours (#50): no button is minted now. A draft held for them is offered fresh, once,
         // when they end (`release`), so folding or delaying a notification never resends a button.
         if self.route_for(hangar_core::alerts::Urgency::Normal, &ch.when, &ch.quiet, at) == hangar_core::alerts::Route::Quiet {
-            return Ok(false);
+            return Ok(Offered::Not);
         }
         // Already offered there, by a message that was posted and can still be answered: in the chat
         // and through the bot as set up now, and not past its expiry. Only a shortcut that spares the
@@ -401,7 +419,7 @@ impl<S: crate::Scope> Engine<S> {
             .iter()
             .any(|o| o.channel == channel && o.state == "open" && o.chat == chat && o.expires_at > now && !o.message_ref.is_empty())
         {
-            return Ok(true);
+            return Ok(Offered::Handled);
         }
         if let Some(why) = self.remote_refusal(&d).await {
             // A draft still being checked is offered once it has been: not worth a row.
@@ -409,7 +427,7 @@ impl<S: crate::Scope> Engine<S> {
                 self.audit("hangar", "remote.not_offered", format!("draft:{draft_id}"), json!({ "channel": channel, "why": why.reason() }))
                     .await;
             }
-            return Ok(false);
+            return Ok(Offered::Not);
         }
         let reg = self.policy_now();
         let name = reg.action(&d.action).map_or(d.action.as_str(), |a| a.name.as_str()).to_string();
@@ -421,7 +439,7 @@ impl<S: crate::Scope> Engine<S> {
         let result = self.post_offer(&ch, channel, &d.id, self.draft_seen(&d).await, chat, &m, m.truncated, &link).await;
         match result {
             // Another caller holds the claim (it posts, or its own failure falls back to the alert).
-            Ok(None) => Ok(true),
+            Ok(None) => Ok(Offered::Lost),
             Ok(Some(_)) => {
                 self.close_if_decided_meanwhile(draft_id).await;
                 self.friction_notification(channel.as_str(), AlertKind::Approval.as_str(), Some(&format!("inbox/{}", d.id)), false);
@@ -432,20 +450,20 @@ impl<S: crate::Scope> Engine<S> {
                     json!({ "channel": channel, "truncated": m.truncated }),
                 )
                 .await;
-                Ok(true)
+                Ok(Offered::Handled)
             }
             Err(e) => {
                 tracing::warn!("could not offer a draft in {channel}: {e}");
                 // The claim, if this call held it, is released: the notification is this call's to deliver.
                 match fallback {
-                    Fallback::Held => Ok(false),
+                    Fallback::Held => Ok(Offered::Not),
                     Fallback::Alert { id, alert, route } => {
                         self.deliver_plain(id, alert, channel, &ch, route).await;
-                        Ok(true)
+                        Ok(Offered::Handled)
                     }
                     Fallback::Lookup => {
                         self.deliver_plain_for(&d, channel, &ch, at).await;
-                        Ok(true)
+                        Ok(Offered::Handled)
                     }
                 }
             }
@@ -455,15 +473,10 @@ impl<S: crate::Scope> Engine<S> {
     /// The plain alert of a waiting draft, for a caller that has no alert in hand: the approval alert raised
     /// for it is read back and delivered to this channel as its route says. With none recorded yet the alert
     /// path has not got to this channel, and it makes (or falls back from) its own offer.
-    async fn deliver_plain_for(&self, d: &Draft, channel: ChannelKind, ch: &Channel, at: chrono::DateTime<Utc>) {
+    pub(crate) async fn deliver_plain_for(&self, d: &Draft, channel: ChannelKind, ch: &Channel, at: chrono::DateTime<Utc>) {
         let link = format!("inbox/{}", d.id);
         let rows = self.inner.store.list_alerts(Some(AlertKind::Approval), Some(d.automation_id.clone()), 200).await.unwrap_or_default();
         let Some(row) = rows.into_iter().find(|r| r.link.as_deref() == Some(link.as_str())) else { return };
-        // Already delivered there (the alert path found the draft unchecked and sent the plain alert): this
-        // later offer is only a bonus, and its failure owes nothing.
-        if self.inner.store.delivered_to(&row.id, channel).await.unwrap_or(true) {
-            return;
-        }
         let alert = Self::alert_of(&row);
         let route = self.route_for(hangar_core::alerts::urgency(&alert, at), &ch.when, &ch.quiet, at);
         self.deliver_plain(&row.id, &alert, channel, ch, route).await;
@@ -788,7 +801,21 @@ impl<S: crate::Scope> Engine<S> {
                 }
             }
         }
+        self.sweep_abandoned_claims(now).await;
         let _ = self.inner.store.prune_offers(now - chrono::Duration::days(KEEP_OFFERS_DAYS)).await;
+    }
+
+    /// Finish the notifications of offers whose holder died between claiming and posting: the claim is taken
+    /// over by a compare-and-set (one sweeper wins, in whichever process), and a draft still waiting gets
+    /// its plain alert, unless one already went there.
+    pub(crate) async fn sweep_abandoned_claims(&self, now: chrono::DateTime<Utc>) {
+        for o in self.inner.store.take_abandoned_claims(now).await.unwrap_or_default() {
+            let Some(ch) = self.interactive_channels().into_iter().find(|(k, _)| *k == o.channel).map(|(_, c)| c) else { continue };
+            let Ok(d) = self.inner.store.get_draft(&o.draft_id).await else { continue };
+            if d.status == DraftStatus::Pending {
+                self.deliver_plain_for(&d, o.channel, &ch, now).await;
+            }
+        }
     }
 
     pub(crate) fn spawn_remote_upkeep(&self) {

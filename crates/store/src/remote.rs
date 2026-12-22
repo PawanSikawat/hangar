@@ -107,9 +107,9 @@ impl Store {
     }
 
     /// Close the open offers of `draft_id` in `channel` that can no longer be answered, so a fresh claim can
-    /// be made: past their expiry, made for another chat than `chat`, or claimed (`message_ref` still empty)
-    /// longer than [`CLAIM_GRACE_MINUTES`] ago by a process that died before it posted. Their tokens die.
-    /// Returns them, to edit their messages.
+    /// be made: past their expiry or made for another chat than `chat`. Their tokens die. Returns them, to
+    /// edit their messages. A claim whose holder died before it posted is not retired here: it is taken
+    /// over, and its notification delivered, by [`Store::take_abandoned_claims`].
     pub async fn retire_stale_offers(&self, draft_id: &str, channel: ChannelKind, chat: &str, now: DateTime<Utc>) -> Result<Vec<Offer>> {
         let (id, chat) = (draft_id.to_string(), chat.to_string());
         self.call(move |c| {
@@ -119,17 +119,40 @@ impl Store {
                     tx.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE draft_id = ?1 AND channel = ?2 AND state = 'open'"))?;
                 q.query_map(params![id, channel.as_str()], offer)?.collect::<rusqlite::Result<Vec<_>>>()?
             };
-            let grace = chrono::Duration::minutes(CLAIM_GRACE_MINUTES);
-            let stale: Vec<Offer> = open
-                .into_iter()
-                .filter(|o| o.expires_at <= now || o.chat != chat || (o.message_ref.is_empty() && o.created_at + grace <= now))
-                .collect();
+            let stale: Vec<Offer> = open.into_iter().filter(|o| o.expires_at <= now || o.chat != chat).collect();
             for o in &stale {
                 tx.execute("UPDATE remote_offers SET state = 'closed' WHERE id = ?1", [&o.id])?;
                 tx.execute("UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id = ?2", params![now, o.id])?;
             }
             tx.commit()?;
             Ok(stale)
+        })
+        .await
+    }
+
+    /// Take over the claims whose holder died (or is stuck) between claiming and posting: open offers with
+    /// no message for longer than [`CLAIM_GRACE_MINUTES`]. Each is closed by a compare-and-set on its state
+    /// and message, so only one sweeper, in whatever process, gets it; the ones this call closed are
+    /// returned, and finishing their notification is the caller's. Their tokens die.
+    pub async fn take_abandoned_claims(&self, now: DateTime<Utc>) -> Result<Vec<Offer>> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            let open = {
+                let mut q = tx.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE state = 'open' AND message_ref = ''"))?;
+                q.query_map([], offer)?.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let grace = chrono::Duration::minutes(CLAIM_GRACE_MINUTES);
+            let mut taken = vec![];
+            for o in open.into_iter().filter(|o| o.created_at + grace <= now) {
+                let won =
+                    tx.execute("UPDATE remote_offers SET state = 'closed' WHERE id = ?1 AND state = 'open' AND message_ref = ''", [&o.id])?;
+                if won == 1 {
+                    tx.execute("UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id = ?2", params![now, o.id])?;
+                    taken.push(o);
+                }
+            }
+            tx.commit()?;
+            Ok(taken)
         })
         .await
     }

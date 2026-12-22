@@ -981,7 +981,10 @@ async fn stale_offers_are_retired_so_a_fresh_claim_can_be_made() {
     let mut posted = offer("u2", "d2", ChannelKind::Telegram, 24);
     posted.message_ref = String::new();
     s.add_offer(posted, vec![]).await.expect("claim");
-    assert_eq!(s.retire_stale_offers("d2", ChannelKind::Telegram, &chat, later).await.expect("abandoned").len(), 1);
+    assert!(s.retire_stale_offers("d2", ChannelKind::Telegram, &chat, later).await.expect("not retired").is_empty(), "the sweep owns it");
+    assert!(s.take_abandoned_claims(now).await.expect("young").is_empty(), "young: its holder may be posting");
+    assert_eq!(s.take_abandoned_claims(later).await.expect("abandoned").len(), 1);
+    assert!(s.take_abandoned_claims(later).await.expect("again").is_empty(), "taken once: the compare-and-set");
     s.add_offer(offer("u3", "d3", ChannelKind::Telegram, 24), vec![]).await.expect("claim");
     assert_eq!(
         s.retire_stale_offers("d3", ChannelKind::Telegram, &chat, now + chrono::Duration::hours(25)).await.expect("expired").len(),

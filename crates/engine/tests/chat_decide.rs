@@ -1814,13 +1814,110 @@ async fn an_expired_or_abandoned_claim_does_not_block_a_new_offer() {
     h.e.store().set_offer_message(&claim.id, "").await.expect("unposted");
     b.offer_checked(&d.id).await;
     assert_eq!(sends(), 2);
-    // Old enough, it was abandoned: the next offer retires it and posts.
+    // Old enough, it was abandoned: another offer loses to it (nothing is lost, the sweep delivers), the sweep
+    // takes it over and sends the plain alert, once, and then the draft can be offered again.
     h.e.store().age_offers(1).await.expect("aged");
+    b.offer_checked(&d.id).await;
+    assert_eq!(sends(), 2, "an abandoned claim still holds until it is swept");
+    let plain = h.sender.requests().len();
+    h.e.remote_upkeep().await;
+    assert_eq!(h.sender.requests().len(), plain + 1, "the sweep delivered the plain alert");
+    h.e.remote_upkeep().await;
+    assert_eq!(h.sender.requests().len(), plain + 1, "and only once");
     b.offer_checked(&d.id).await;
     until(|| sends() == 3).await;
     let now_open = open().await;
     assert_eq!(now_open.len(), 1);
     assert_ne!(now_open[0].id, claim.id);
+}
+
+fn dead_holders_claim(draft_id: &str) -> hangar_store::Offer {
+    let long_ago = chrono::Utc::now() - chrono::Duration::minutes(10);
+    hangar_store::Offer {
+        id: "dead".into(),
+        draft_id: draft_id.to_string(),
+        channel: ChannelKind::Telegram,
+        text_hash: "h".into(),
+        chat: OWNER.into(),
+        message_ref: String::new(),
+        created_at: long_ago,
+        expires_at: long_ago + chrono::Duration::hours(24),
+        state: "open".into(),
+        decided_via: None,
+    }
+}
+
+/// The holder died after it claimed and before it posted: the others lose to its claim and deliver nothing,
+/// and the sweep (start-up and every tick) takes the claim over and delivers the plain alert, once.
+#[tokio::test]
+async fn a_holder_that_died_after_claiming_is_finished_by_the_sweep_exactly_once() {
+    let (h, b, d) = unoffered_draft_with_chat_set_up().await;
+    h.e.store().add_offer(dead_holders_claim(&d.id), vec![]).await.expect("claimed");
+    b.offer_checked(&d.id).await;
+    assert!(h.fake.calls("sendMessage").is_empty(), "the claim is held: nothing posted");
+    assert!(h.sender.requests().is_empty(), "and nothing delivered: that is the sweep's");
+    // Two sweepers at once (two processes): one wins the claim.
+    tokio::join!(h.e.remote_upkeep(), b.remote_upkeep());
+    assert_eq!(h.sender.requests().len(), 1, "the plain alert went, once: {:?}", h.sender.requests());
+    h.e.remote_upkeep().await;
+    assert_eq!(h.sender.requests().len(), 1);
+}
+
+/// Two failing posts in a row (either engine) give one plain alert, not two.
+#[tokio::test]
+async fn two_failing_posts_give_one_plain_alert() {
+    let (h, b, d) = unoffered_draft_with_chat_set_up().await;
+    h.fake.set_down(true);
+    b.offer_checked(&d.id).await;
+    h.e.offer_checked(&d.id).await;
+    assert_eq!(h.fake.calls("sendMessage").len(), 2, "both tried");
+    assert_eq!(h.sender.requests().len(), 1, "{:?}", h.sender.requests());
+}
+
+/// A held row released while the delivery check holds the claim: the release keeps its row in the folded
+/// message (it is not its to drop), so the draft is told even though the check's post then fails. Nothing is lost.
+#[tokio::test]
+async fn a_hold_released_against_a_failing_delivery_check_loses_nothing() {
+    use chrono::{Duration as Dur, Local};
+    let h = harness().await;
+    telegram_on(&h).await;
+    h.e.set_alert_channel(
+        ChannelKind::Telegram,
+        Some(Secret::Telegram { token: TOKEN.into(), chat: OWNER.into() }),
+        vec![Kind::RunFailed, Kind::Approval],
+    )
+    .await
+    .expect("kinds");
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(Local::now(), Dur::hours(1), Dur::hours(1)))
+        .await
+        .expect("quiet");
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| {
+        let e = h.e.clone();
+        futures::executor::block_on(async move { e.store().quiet_waiting(ChannelKind::Telegram).await.unwrap_or(0) }) == 1
+    })
+    .await;
+    // The window is lifted for the check (its offer is made), while the alert's row is still held.
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), Default::default()).await.expect("lifted");
+    let (arrived, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    h.fake.set(|s| {
+        s.send_gate = Some((arrived.clone(), release.clone()));
+        s.fail_gated = true;
+    });
+    let holder = {
+        let (e, id) = (h.e.clone(), d.id.clone());
+        tokio::spawn(async move { e.offer_checked(&id).await })
+    };
+    arrived.notified().await;
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(Local::now(), Dur::hours(1), Dur::hours(1)))
+        .await
+        .expect("window back");
+    let n = h.e.send_digests_at(Local::now() + Dur::hours(3)).await;
+    assert_eq!(n, 1, "the release lost the claim and kept its row: the folded message carries it");
+    release.notify_one();
+    holder.await.expect("holder");
+    let sent = h.sender.requests();
+    assert!(!sent.is_empty() && sent[0].body.contains("A draft waits"), "the draft was told, in the folded message at least: {sent:?}");
 }
 
 /// A draft made while no chat carried approvals, so no offer was tried and its approval alert reached no

@@ -286,12 +286,15 @@ impl Store {
         .await
     }
 
-    /// Whether a delivery of this alert to this channel is recorded (sent, held or failed).
+    /// Whether this alert has been delivered to this channel: a delivery that is sent, being retried or
+    /// promoted. A row still held for a summary, the digest or quiet hours is not (the folded message that
+    /// will carry it may leave it out), nor is one that was dropped.
     pub async fn delivered_to(&self, alert_id: &str, channel: ChannelKind) -> Result<bool> {
         let id = alert_id.to_string();
         self.call(move |c| {
             Ok(c.query_row(
-                "SELECT EXISTS (SELECT 1 FROM alert_deliveries WHERE alert_id = ?1 AND channel = ?2)",
+                "SELECT EXISTS (SELECT 1 FROM alert_deliveries WHERE alert_id = ?1 AND channel = ?2
+                   AND state NOT IN ('digest', 'low', 'quiet', 'digesting', 'dropped'))",
                 params![id, channel.as_str()],
                 |r| r.get(0),
             )?)
