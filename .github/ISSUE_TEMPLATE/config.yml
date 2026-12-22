@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security hole privately
+    url: https://github.com/PawanSikawat/hangar/security/advisories/new
+    about: Please do not open a public issue for a vulnerability; see SECURITY.md.
+  - name: Getting started
+    url: https://github.com/PawanSikawat/hangar/blob/main/docs/getting-started.md
+    about: Installing Hangar and making the first automation.

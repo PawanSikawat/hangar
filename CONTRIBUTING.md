@@ -18,6 +18,8 @@ node scripts/readme-shots.mjs                                                 # 
 - CI runs all of the above on every push; tagging `vX.Y.Z` publishes a release ([docs/releasing.md](docs/releasing.md)).
 - In debug builds the UI is served from `crates/server/ui/` on every request: edit, refresh, no rebuild. UI changes start with mockups on the `designs` branch ([docs/design.md](docs/design.md)).
 
+New here? Issues labelled [`good first issue`](https://github.com/PawanSikawat/hangar/labels/good%20first%20issue) are small, self-contained and meant as a way in; say on the issue that you are taking one.
+
 Contributions are dual licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), as the README says.
 
 Security holes: report them privately, as [SECURITY.md](SECURITY.md) says, not in an issue.

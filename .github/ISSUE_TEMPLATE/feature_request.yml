@@ -1,0 +1,26 @@
+name: Feature request
+description: Suggest something Hangar should do, or do differently.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you are trying to do and what gets in the way today. A real case helps more than a solution.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you would like
+      description: How you picture it working. Rough is fine.
+  - type: textarea
+    id: safety
+    attributes:
+      label: Anything it would let Hangar do on its own
+      description: Hangar never sends or changes anything outside your machine without your approval. If this idea touches that (sending, granting access, running without asking), say how you would keep you in control.
+  - type: textarea
+    id: else
+    attributes:
+      label: Anything else
+      description: Alternatives you considered, links, screenshots.

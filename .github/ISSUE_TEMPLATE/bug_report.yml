@@ -1,0 +1,61 @@
+name: Bug report
+description: Something in Hangar does not work as described.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. A security hole goes through [private reporting](https://github.com/PawanSikawat/hangar/security/advisories/new) instead, as [SECURITY.md](https://github.com/PawanSikawat/hangar/blob/main/SECURITY.md) says, not here.
+        Leave out anything private: tokens, email text, names of people or projects you work on.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest set of steps that shows it, ideally from a fresh home (`HANGAR_HOME=/tmp/hangar-try hangar init`).
+      placeholder: |
+        1. hangar init
+        2. …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Hangar version
+      description: The output of `hangar --version`, or the commit you built.
+      placeholder: hangar 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - macOS, Apple silicon
+        - macOS, Intel
+        - Linux x86_64
+        - Other (say which below)
+    validations:
+      required: true
+  - type: dropdown
+    id: tool
+    attributes:
+      label: AI tool involved
+      multiple: true
+      options:
+        - Claude Code
+        - Codex
+        - Antigravity
+        - None or not sure
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output or logs
+      description: Error messages, `hangar check` output or the server log, with anything private removed.
+      render: text
