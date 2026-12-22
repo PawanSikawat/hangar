@@ -7,7 +7,9 @@
 
 **Let AI agents do recurring work unattended, and still trust what they do.**
 
-Hangar is a local-first control plane for agentic automations, running on your Mac. It schedules and follows runs of the AI tools you already use (Claude Code, Codex, Antigravity). It confines each run to exactly what its definition allows, holds every outward action for your decision, and gets better from how you decide.
+Website: https://pawansikawat.github.io/hangar/
+
+Hangar is a local-first control plane for agentic automations, running on your Mac or Linux machine. It schedules and follows runs of the AI tools you already use (Claude Code, Codex, Antigravity). It confines each run to exactly what its definition allows, holds every outward action for your decision, and gets better from how you decide.
 
 Scheduled agents are now built into the coding tools themselves. Hangar is the layer around them for work that reads untrusted input and touches the outside world: mailing lists, pull requests, inboxes, shared docs.
 
