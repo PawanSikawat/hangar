@@ -317,7 +317,13 @@ impl Engine {
         .await;
         self.inner.bus.publish("registry", None);
         let how = if kept.example.is_some() { hangar_core::friction::How::FromExample } else { hangar_core::friction::How::FromSentence };
-        self.friction_step_how(hangar_core::friction::Kind::NewSaved, Some(&draft.id), Some(draft_id), how);
+        // Awaited: the first run and the first switch-on look for this row, and must find it.
+        self.friction_now(hangar_core::friction::Kind::NewSaved, |e| {
+            e.entity = crate::friction::tag(&draft.id);
+            e.element = crate::friction::tag(draft_id);
+            e.how = Some(how);
+        })
+        .await;
         Ok(draft.id)
     }
 }

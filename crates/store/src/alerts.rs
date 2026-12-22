@@ -286,6 +286,19 @@ impl Store {
         .await
     }
 
+    /// Take the one telling of a failing spell: `true` for the caller that turned `told` on. The insert
+    /// or update decides, so two processes failing at once tell once.
+    pub async fn claim_channel_told(&self, channel: ChannelKind) -> Result<bool> {
+        self.call(move |c| {
+            let n = c.execute(
+                "INSERT INTO alert_channels (channel, told) VALUES (?1, 1) ON CONFLICT(channel) DO UPDATE SET told = 1 WHERE told = 0",
+                params![channel.as_str()],
+            )?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
     /// Forget a removed channel's status and its waiting deliveries.
     pub async fn forget_channel(&self, channel: ChannelKind) -> Result<()> {
         self.call(move |c| {

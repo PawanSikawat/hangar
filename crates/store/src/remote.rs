@@ -46,6 +46,9 @@ pub enum TokenUse {
     Unknown,
 }
 
+/// How long an offer may stay claimed without a message before it is taken to be abandoned.
+pub const CLAIM_GRACE_MINUTES: i64 = 5;
+
 const COLUMNS: &str = "id, draft_id, channel, text_hash, chat, message_ref, created_at, expires_at, state, decided_via";
 
 fn offer(r: &Row<'_>) -> rusqlite::Result<Offer> {
@@ -65,12 +68,16 @@ fn offer(r: &Row<'_>) -> rusqlite::Result<Offer> {
 }
 
 impl Store {
-    /// Record an offer and the two tokens (as their hashes) its buttons carry.
-    pub async fn add_offer(&self, o: Offer, tokens: Vec<(String, Verb)>) -> Result<()> {
+    /// Claim the one open offer of this draft in this channel and record the two tokens (as their hashes)
+    /// its buttons carry. The unique index `remote_offers_open` decides, not a read: the insert is
+    /// `ON CONFLICT DO NOTHING`, and `Ok(false)` means another offer (of this process or another one on
+    /// this home) holds the claim, so the caller must not post. An offer that was posted is kept; one
+    /// that could not be posted is released with [`Store::drop_offer`].
+    pub async fn add_offer(&self, o: Offer, tokens: Vec<(String, Verb)>) -> Result<bool> {
         self.call(move |c| {
             let tx = c.transaction()?;
-            tx.execute(
-                &format!("INSERT INTO remote_offers ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"),
+            let inserted = tx.execute(
+                &format!("INSERT INTO remote_offers ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT DO NOTHING"),
                 params![
                     o.id,
                     o.draft_id,
@@ -84,6 +91,9 @@ impl Store {
                     o.decided_via.map(Via::as_str)
                 ],
             )?;
+            if inserted == 0 {
+                return Ok(false);
+            }
             for (hash, verb) in tokens {
                 tx.execute(
                     "INSERT INTO remote_tokens (token_hash, offer_id, verb) VALUES (?1, ?2, ?3)",
@@ -91,7 +101,35 @@ impl Store {
                 )?;
             }
             tx.commit()?;
-            Ok(())
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Close the open offers of `draft_id` in `channel` that can no longer be answered, so a fresh claim can
+    /// be made: past their expiry, made for another chat than `chat`, or claimed (`message_ref` still empty)
+    /// longer than [`CLAIM_GRACE_MINUTES`] ago by a process that died before it posted. Their tokens die.
+    /// Returns them, to edit their messages.
+    pub async fn retire_stale_offers(&self, draft_id: &str, channel: ChannelKind, chat: &str, now: DateTime<Utc>) -> Result<Vec<Offer>> {
+        let (id, chat) = (draft_id.to_string(), chat.to_string());
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            let open = {
+                let mut q =
+                    tx.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE draft_id = ?1 AND channel = ?2 AND state = 'open'"))?;
+                q.query_map(params![id, channel.as_str()], offer)?.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let grace = chrono::Duration::minutes(CLAIM_GRACE_MINUTES);
+            let stale: Vec<Offer> = open
+                .into_iter()
+                .filter(|o| o.expires_at <= now || o.chat != chat || (o.message_ref.is_empty() && o.created_at + grace <= now))
+                .collect();
+            for o in &stale {
+                tx.execute("UPDATE remote_offers SET state = 'closed' WHERE id = ?1", [&o.id])?;
+                tx.execute("UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id = ?2", params![now, o.id])?;
+            }
+            tx.commit()?;
+            Ok(stale)
         })
         .await
     }

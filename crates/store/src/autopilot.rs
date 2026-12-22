@@ -42,17 +42,21 @@ impl Store {
     pub async fn note_autopilot_error(&self, automation_id: &str, action: &str, error: &str) -> Result<bool> {
         let (a, x, e) = (automation_id.to_string(), action.to_string(), error.to_string());
         self.call(move |c| {
-            let last: Option<Option<String>> = c
-                .query_row("SELECT reported FROM autopilot_stops WHERE automation_id = ?1 AND action = ?2", params![a, x], |r| r.get(0))
-                .optional()?;
-            match last {
-                Some(Some(prev)) if prev == e => Ok(false),
-                Some(_) => {
-                    c.execute("UPDATE autopilot_stops SET reported = ?3 WHERE automation_id = ?1 AND action = ?2", params![a, x, e])?;
-                    Ok(true)
-                }
-                None => Ok(true),
+            // One statement decides: only the writer that changes `reported` has news.
+            let changed = c.execute(
+                "UPDATE autopilot_stops SET reported = ?3 WHERE automation_id = ?1 AND action = ?2 AND reported IS NOT ?3",
+                params![a, x, e],
+            )?;
+            if changed > 0 {
+                return Ok(true);
             }
+            // Nothing changed: the same error was told, or there is no stop to remember it on (then it is news).
+            let stop: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM autopilot_stops WHERE automation_id = ?1 AND action = ?2)",
+                params![a, x],
+                |r| r.get(0),
+            )?;
+            Ok(!stop)
         })
         .await
     }

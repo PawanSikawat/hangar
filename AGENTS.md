@@ -48,6 +48,7 @@ The 2026-12-16 review found that every serious hole was a guarantee assumed inst
 5. **Never run or load anything an agent can write** (a clone's git config, a workspace's `.claude/`, `.codex/` or `.agents/`, a shared temp folder).
 6. **Decisions are compare-and-set.** Never read-modify-write a status.
 7. **`crates/confine` is reviewed line by line.** It holds everything that confines a run (`hangar-confine`: grants, executors, processes, the approver, Hangar-run tools, Verify safety's probe) and depends on `hangar-core` only, never the store. A change there needs a probe line in Verify safety or a test for each guarantee it makes, and an independent high-effort code review before it is committed (`/code-review high` in Claude Code).
+8. **"Once" is the database's, never a process's.** Every "exactly once" rule (one open offer per draft and channel, one one-time friction step per entity, one stop per autopilot) is a unique index plus an idempotent insert (`ON CONFLICT DO NOTHING`), and the code acts on whether its own insert took the row, never on an earlier read or an in-memory set or lock (#63): two processes on one home share no memory. A claim made before an outward post is released when the post fails.
 
 ## Code quality standard
 

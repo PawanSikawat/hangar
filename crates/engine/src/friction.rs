@@ -268,18 +268,29 @@ impl<S: crate::Scope> Engine<S> {
         });
     }
 
-    /// Record `kind` for `id` once ever: the first claim in this process wins, and one already in
-    /// the log (an earlier process) stops it too.
-    pub(crate) async fn friction_step_once(&self, kind: Kind, id: &str) {
-        // A claim is spent only when the step is recorded: with the log off nothing is, and the
-        // step must still count once it is on (#41 review FPRIV-F01).
-        // The claim comes last, so a log that is off, or a look that failed, spends nothing.
-        if !self.friction_on() || self.inner.store.has_friction(kind, id).await.unwrap_or(true) {
-            return;
+    /// Record one event and wait for the write, for a step that something else is decided on. `true`
+    /// when this call added the row: with the log off, a failed write, or a one-time step that is in the
+    /// log already (the unique index `friction_once`, #63) it is `false`.
+    pub(crate) async fn friction_now(&self, kind: Kind, fill: impl FnOnce(&mut Event)) -> bool {
+        if !self.friction_on() {
+            return false;
         }
-        if self.inner.friction_once.lock().is_ok_and(|mut s| s.insert((kind, id.to_string()))) {
-            self.friction_step(kind, Some(id));
+        let mut e = Event::new(&self.inner.friction_session, kind, Utc::now());
+        e.mono_ms = self.inner.friction_clock.elapsed().as_millis() as u64;
+        fill(&mut e);
+        match self.inner.store.add_friction(vec![e]).await {
+            Ok(n) => n == 1,
+            Err(err) => {
+                tracing::debug!("a friction event was dropped: {err}");
+                false
+            }
         }
+    }
+
+    /// Record `kind` for `id` once ever, on this home: the database decides (a unique index on the
+    /// one-time kinds), so a second process or a second call at the same moment records nothing.
+    pub(crate) async fn friction_step_once(&self, kind: Kind, id: &str) -> bool {
+        self.friction_now(kind, |e| e.entity = tag(id)).await
     }
 
     /// After a run ends: the first run of an automation made with New…, and the first good run of this home.
@@ -287,13 +298,13 @@ impl<S: crate::Scope> Engine<S> {
         if !self.friction_on() || run.is_eval() {
             return;
         }
-        // Events are written in batches: what this question reads may still be queued.
-        self.friction_flush().await;
         let store = &self.inner.store;
         let id = run.automation_id.as_str();
+        // `new.saved` is written before its save returns, so there is nothing queued to wait for.
         if store.has_friction(Kind::NewSaved, id).await.unwrap_or(false) {
             self.friction_step_once(Kind::NewFirstRun, id).await;
         }
+        // The look is only to spare the run count on every run; the insert below is what decides.
         if run.status == hangar_core::enums::RunStatus::Succeeded
             && store.first_friction(Kind::SetupFirstGoodRun).await.is_ok_and(|f| f.is_none())
         {
@@ -310,7 +321,7 @@ impl<S: crate::Scope> Engine<S> {
             if good == 1 {
                 let born = std::fs::metadata(self.layout().root()).and_then(|m| m.created()).ok().map(DateTime::<Utc>::from);
                 if let Some(born) = born {
-                    self.friction(Kind::SetupFirstGoodRun, |e| e.duration_ms = Some(ms(Utc::now() - born)));
+                    self.friction_now(Kind::SetupFirstGoodRun, |e| e.duration_ms = Some(ms(Utc::now() - born))).await;
                 }
             }
         }

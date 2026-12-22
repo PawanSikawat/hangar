@@ -675,20 +675,14 @@ impl<S: crate::Scope> Engine<S> {
     /// The first good shadow try of this home: the time since the home was made (what `hangar init`
     /// does), once ever.
     async fn setup_first_good_try(&self, p: &Progress) {
-        // Events are written in batches, and two tries can end together: wait for what is queued, read,
-        // then claim the step in this process so it is recorded once.
-        let first = self.friction_on() && {
-            self.friction_flush().await;
-            self.inner.store.first_friction(Kind::SetupFirstGoodTry).await.is_ok_and(|f| f.is_none())
-                && self.inner.friction_once.lock().is_ok_and(|mut s| s.insert((Kind::SetupFirstGoodTry, String::new())))
-        };
-        if !first {
+        // The database decides "once": the insert records the step only if no process has.
+        if !self.friction_on() {
             return;
         }
         let born =
             std::fs::metadata(self.layout().root()).and_then(|m| m.created()).ok().map(DateTime::<Utc>::from).unwrap_or(p.started_at);
         let since = (Utc::now() - born).num_milliseconds().max(0) as u64;
-        self.friction(Kind::SetupFirstGoodTry, |e| e.duration_ms = Some(since));
+        self.friction_now(Kind::SetupFirstGoodTry, |e| e.duration_ms = Some(since)).await;
     }
 
     /// Switch a starter on: the owner's, after seeing its first draft. The same switch as the

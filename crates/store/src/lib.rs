@@ -44,7 +44,7 @@ pub use drafts::{ActionCount, DraftFilter};
 pub use items::{ItemFilter, TriageCorrection};
 pub use kgap::{GapMark, GapRow};
 pub use kindex::{Changed, DocChange, DocStat, Entry, Fetch, HITS_PER_DOC, Hit, KnowledgeIndex, Node, PackIndex};
-pub use remote::{Offer, TokenUse};
+pub use remote::{CLAIM_GRACE_MINUTES, Offer, TokenUse};
 pub use runs::RunFilter;
 pub use snooze::{KEEP_RETURNED_DAYS, SnoozeRow};
 pub use spend::{Cap, SpendRow, Totals};

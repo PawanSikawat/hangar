@@ -73,6 +73,8 @@ struct State {
     acks: Vec<Value>,
     ws_tx: Option<mpsc::UnboundedSender<String>>,
     connects: usize,
+    /// The first `sendMessage` stops here until released: (told when it arrived, waited on for release).
+    send_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
 #[derive(Clone)]
@@ -191,6 +193,13 @@ async fn serve_http(st: Arc<Mutex<State>>, mut s: TcpStream) {
             (200, json!({ "ok": true }))
         }
     };
+    if path.ends_with("sendMessage") {
+        let gate = st.lock().expect("lock").send_gate.take();
+        if let Some((arrived, release)) = gate {
+            arrived.notify_one();
+            release.notified().await;
+        }
+    }
     if path.ends_with("getUpdates") && answer["result"].as_array().is_some_and(Vec::is_empty) {
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
@@ -1674,4 +1683,135 @@ async fn a_snoozed_draft_is_not_offered_until_it_is_brought_back() {
     offers_posted(&h.e, &d.id, 1).await;
     h.e.offer_checked(&d.id).await;
     assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers").len(), 1);
+}
+
+// ---- two engines on one home (#63) -------------------------------------------------------
+
+/// Two engines on ONE home: the same database file, as `hangar run` beside `hangar serve` would be. Each
+/// has its own memory, so nothing in a process can decide for the other.
+async fn two_engines() -> (H, Engine) {
+    let fake = Fake::start().await;
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(r, "actions.yaml", "reply:\n  name: Reply\n  type: manual\n");
+    write(r, "automations/vote/automation.yaml", "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\n");
+    let exec = ScriptedExecutor::new();
+    let sender = RecordingSender::answering(200);
+    let build = |exec: &ScriptedExecutor| {
+        Engine::builder(r)
+            .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+            .notifier(Arc::new(RecordingNotifier::default()))
+            .alert_sender(Arc::new(sender.clone()))
+            .chat_kit(ChatKit::local(&fake.http, &fake.http, resolver()))
+            .build()
+            .expect("engine")
+    };
+    let a = build(&exec);
+    a.set_alert_channel(ChannelKind::Telegram, Some(Secret::Telegram { token: TOKEN.into(), chat: OWNER.into() }), vec![Kind::RunFailed])
+        .await
+        .expect("channel");
+    a.set_alert_interactive(ChannelKind::Telegram, OWNER.into(), None, None, None).await.expect("interactive");
+    // The second one starts after the channel is set up, as a second process would.
+    let b = build(&ScriptedExecutor::new());
+    let sender2 = sender.clone();
+    (H { home, e: a, exec, fake, sender: sender2 }, b)
+}
+
+fn one_draft() -> Value {
+    json!({ "summary": "s", "drafts": [{ "action": "reply", "subject": "Re: x", "body": "+1", "rationale": "r" }] })
+}
+
+async fn started(h: &H) -> String {
+    h.exec.push_json(one_draft());
+    h.e.start_run("vote", StartRun::manual(json!({ "rc": "1" }).as_object().cloned().unwrap_or_default())).await.expect("starts").id
+}
+
+async fn draft_of(e: &Engine, run_id: &str) -> Draft {
+    for _ in 0..3000 {
+        if let Some(d) =
+            e.store().list_drafts(DraftFilter { run_id: Some(run_id.to_string()), ..Default::default() }).await.expect("drafts").pop()
+        {
+            return d;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no draft");
+}
+
+/// The first engine claims the offer and is held inside its post; the second asks to offer the same draft
+/// in the middle of it and must not post at all. Nothing sleeps: the stand-in says when the post arrived.
+#[tokio::test]
+async fn two_engines_on_one_home_racing_the_same_offer_post_it_once() {
+    let (h, b) = two_engines().await;
+    let (arrived, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    h.fake.set(|s| s.send_gate = Some((arrived.clone(), release.clone())));
+    let run_id = started(&h).await;
+    // The first post is on the wire, held there: its offer row is claimed.
+    arrived.notified().await;
+    let d = draft_of(&h.e, &run_id).await;
+    b.offer_checked(&d.id).await;
+    assert_eq!(h.fake.calls("sendMessage").len(), 1, "the second engine lost the claim and posted nothing");
+    release.notify_one();
+    offers_posted(&h.e, &d.id, 1).await;
+    // Both engines now see it as offered, and neither posts again.
+    b.offer_checked(&d.id).await;
+    h.e.offer_checked(&d.id).await;
+    assert_eq!(h.fake.calls("sendMessage").len(), 1);
+    assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers").iter().filter(|o| o.state == "open").count(), 1);
+    drop(h.sender);
+}
+
+/// A post that fails gives the claim back: the other engine's next try posts, and once.
+#[tokio::test]
+async fn a_failed_post_releases_the_claim_so_the_other_engine_can_offer() {
+    let (h, b) = two_engines().await;
+    h.fake.set_down(true);
+    let run_id = started(&h).await;
+    let d = draft_of(&h.e, &run_id).await;
+    until(|| !h.fake.calls("sendMessage").is_empty()).await;
+    // The failed post is released (the drop follows the failed answer).
+    for _ in 0..3000 {
+        if h.e.store().offers_for(&d.id).await.expect("offers").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty(), "a failed post leaves no claim behind");
+    h.fake.set_down(false);
+    b.offer_checked(&d.id).await;
+    b.offer_checked(&d.id).await;
+    offers_posted(&b, &d.id, 1).await;
+    assert_eq!(h.fake.calls("sendMessage").len(), 2, "the failed try and the one that worked");
+}
+
+/// An offer past its expiry that nobody swept yet, and one claimed by a process that died before it posted,
+/// do not hold the claim for ever: the next offer retires them and takes it.
+#[tokio::test]
+async fn an_expired_or_abandoned_claim_does_not_block_a_new_offer() {
+    let (h, b) = two_engines().await;
+    let run_id = started(&h).await;
+    let d = draft_of(&h.e, &run_id).await;
+    offers_posted(&h.e, &d.id, 1).await;
+    let sends = || h.fake.calls("sendMessage").len();
+    assert_eq!(sends(), 1);
+    // Expired, not swept: still open in the table.
+    h.e.store().age_offers(25).await.expect("aged");
+    b.offer_checked(&d.id).await;
+    until(|| sends() == 2).await;
+    let open =
+        || async { h.e.store().offers_for(&d.id).await.expect("offers").into_iter().filter(|o| o.state == "open").collect::<Vec<_>>() };
+    assert_eq!(open().await.len(), 1, "the expired one was retired");
+    // A claim with no message that is still young holds: its process may be posting.
+    let claim = open().await.remove(0);
+    h.e.store().set_offer_message(&claim.id, "").await.expect("unposted");
+    b.offer_checked(&d.id).await;
+    assert_eq!(sends(), 2);
+    // Old enough, it was abandoned: the next offer retires it and posts.
+    h.e.store().age_offers(1).await.expect("aged");
+    b.offer_checked(&d.id).await;
+    until(|| sends() == 3).await;
+    let now_open = open().await;
+    assert_eq!(now_open.len(), 1);
+    assert_ne!(now_open[0].id, claim.id);
 }

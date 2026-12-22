@@ -143,9 +143,6 @@ pub(crate) struct ChatState {
     /// applied, so the last edit sent is always the latest state of the draft.
     pub edit_seq: std::sync::atomic::AtomicU64,
     pub edit_locks: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<Option<u64>>>>>,
-    /// One at a time per draft through the check "is it offered already?" and the post, so the alert and
-    /// the delivery check, which both offer a draft, can never both find no offer and both post one.
-    pub offer_locks: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     /// A service's own "try again in N seconds" (Telegram's `retry_after`), honoured by the next wait.
     pub retry_after: Mutex<Option<Duration>>,
     /// Per refused presser: when its last refusal was audited and how many were left out since.
@@ -163,7 +160,6 @@ impl Default for ChatState {
             press_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(PRESS_SLOTS)),
             edit_seq: std::sync::atomic::AtomicU64::new(0),
             edit_locks: Mutex::new(HashMap::new()),
-            offer_locks: Mutex::new(HashMap::new()),
             retry_after: Mutex::new(None),
             refusals: Mutex::new(HashMap::new()),
             status: Mutex::new(HashMap::new()),
@@ -353,10 +349,10 @@ impl<S: crate::Scope> Engine<S> {
             return Ok(false);
         };
         // The alert and the delivery check each offer a draft, whichever comes first, and may run at the
-        // same moment: this is the one place that decides, one at a time per draft, against the stored
-        // offers, so a draft is offered once and, if a post fails, the next caller tries again.
-        let Some(gate) = lock_for(&self.inner.chat_state.offer_locks, draft_id) else { return Ok(false) };
-        let _one_at_a_time = gate.lock().await;
+        // same moment, in this process or another one on this home. The decision is the database's: the
+        // offer row is claimed (a unique index, `post_offer`) before anything is posted, and only the
+        // caller whose insert took the claim posts. If its post fails the claim is released, so the next
+        // caller tries again.
         let store = &self.inner.store;
         let d = store.get_draft(draft_id).await?;
         if d.status != DraftStatus::Pending {
@@ -372,15 +368,17 @@ impl<S: crate::Scope> Engine<S> {
         if self.route_for(hangar_core::alerts::Urgency::Normal, &ch.when, &ch.quiet, at) == hangar_core::alerts::Route::Quiet {
             return Ok(false);
         }
-        // Already offered there, by a message that can still be answered: in the chat
-        // and through the bot as set up now, and not past its expiry.
+        // Already offered there, by a message that was posted and can still be answered: in the chat
+        // and through the bot as set up now, and not past its expiry. Only a shortcut that spares the
+        // message being built; a claim not posted yet is not one, so a caller that meets it goes on to
+        // the claim itself, which is what decides.
         let chat = self.chat_target(&ch);
         let now = Utc::now();
         if store
             .offers_for(draft_id)
             .await?
             .iter()
-            .any(|o| o.channel == channel && o.state == "open" && o.chat == chat && o.expires_at > now)
+            .any(|o| o.channel == channel && o.state == "open" && o.chat == chat && o.expires_at > now && !o.message_ref.is_empty())
         {
             return Ok(true);
         }
@@ -401,7 +399,9 @@ impl<S: crate::Scope> Engine<S> {
         let chat = self.chat_target(&ch);
         let result = self.post_offer(&ch, channel, &d.id, self.draft_seen(&d).await, chat, &m, m.truncated, &link).await;
         match result {
-            Ok(_) => {
+            // Another caller holds the claim (it posts, or its own failure falls back to the alert).
+            Ok(None) => Ok(true),
+            Ok(Some(_)) => {
                 self.close_if_decided_meanwhile(draft_id).await;
                 self.friction_notification(channel.as_str(), AlertKind::Approval.as_str(), Some(&format!("inbox/{}", d.id)), false);
                 self.audit(
@@ -472,8 +472,10 @@ impl<S: crate::Scope> Engine<S> {
         }
     }
 
-    /// Record an offer and its two tokens, post it, and keep the message's
-    /// reference. A post that fails leaves no offer behind.
+    /// Claim the one open offer of this draft in this channel (a unique index; `Ok(None)` when another
+    /// caller holds it, and nothing is posted), post it, and keep the message's reference. A post that
+    /// fails releases the claim, so another try can be made; a process that dies between the two leaves
+    /// a claim without a message, which is retired after `CLAIM_GRACE_MINUTES`.
     #[allow(clippy::too_many_arguments)]
     async fn post_offer(
         &self,
@@ -485,8 +487,13 @@ impl<S: crate::Scope> Engine<S> {
         m: &remote::Message,
         no_approve: bool,
         link: &str,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<Option<String>, String> {
         let now = Utc::now();
+        // An offer that can no longer be answered would hold the claim: close it first, saying so.
+        let stale = self.inner.store.retire_stale_offers(draft_id, channel, &chat, now).await.map_err(|e| e.to_string())?;
+        for o in &stale {
+            let _ = self.chat_edit(ch, o, "Hangar: these buttons expired. Open Hangar to decide.").await;
+        }
         let (approve, reject) = (remote::new_token(), remote::new_token());
         let offer = Offer {
             id: hangar_core::model::new_id(),
@@ -501,13 +508,15 @@ impl<S: crate::Scope> Engine<S> {
             decided_via: None,
         };
         let tokens = vec![(remote::token_key(&approve), Verb::Approve), (remote::token_key(&reject), Verb::Reject)];
-        self.inner.store.add_offer(offer.clone(), tokens).await.map_err(|e| e.to_string())?;
+        if !self.inner.store.add_offer(offer.clone(), tokens).await.map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
         let a = remote::callback_data(Verb::Approve, &approve);
         let r = remote::callback_data(Verb::Reject, &reject);
         match self.chat_send(ch, m, (!no_approve).then_some(a.as_str()), &r, link).await {
             Ok(reference) => {
                 let _ = self.inner.store.set_offer_message(&offer.id, &reference).await;
-                Ok(reference)
+                Ok(Some(reference))
             }
             Err(e) => {
                 let _ = self.inner.store.drop_offer(&offer.id).await;

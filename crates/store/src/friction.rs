@@ -45,16 +45,18 @@ const COLUMNS: &str = "session, kind, element, entity, automation, action, how, 
 
 impl Store {
     /// Append `events`, then keep the log within its age and size limits. Returns how many were added.
+    /// A one-time step (`friction_once`, a unique index) that is recorded already is not added again,
+    /// and is not counted: the caller learns from the count whether it was the one that recorded it.
     pub async fn add_friction(&self, events: Vec<Event>) -> Result<usize> {
         self.call(move |c| {
             let tx = c.transaction()?;
             let mut n = 0;
             {
                 let mut st = tx.prepare(&format!(
-                    "INSERT INTO friction ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+                    "INSERT INTO friction ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) ON CONFLICT DO NOTHING"
                 ))?;
                 for e in &events {
-                    st.execute(params![
+                    n += st.execute(params![
                         e.session.as_str(),
                         e.kind.as_str(),
                         e.element.as_ref().map(Tag::as_str),
@@ -69,7 +71,6 @@ impl Store {
                         i64::try_from(e.mono_ms).unwrap_or(i64::MAX),
                         stamp(e.at),
                     ])?;
-                    n += 1;
                 }
             }
             // Past the cap the oldest go first (by position: the log is append-only).
@@ -212,5 +213,33 @@ mod tests {
         assert_eq!(s.friction_since(Utc::now() - Duration::days(400)).await.expect("read").len(), 1, "the bad row is skipped");
         assert_eq!(s.delete_friction().await.expect("delete"), 2);
         assert_eq!(s.friction_extent().await.expect("extent"), (0, None));
+    }
+}
+
+#[cfg(test)]
+mod once_tests {
+    use super::*;
+
+    fn ev(kind: Kind, entity: Option<&str>) -> Event {
+        let mut e = Event::new(&Tag::new("s").expect("tag"), kind, Utc::now());
+        e.entity = entity.and_then(|t| Tag::new(t).ok());
+        e
+    }
+
+    /// The one-time kinds are unique per entity (and once per home when they have none), whatever else
+    /// is in the same batch; every other kind is a log that keeps repeats.
+    #[tokio::test]
+    async fn a_one_time_step_is_recorded_once_and_the_insert_says_whether_it_was_this_one() {
+        let s = Store::in_memory().expect("store");
+        assert_eq!(s.add_friction(vec![ev(Kind::NewEnabled, Some("a"))]).await.expect("first"), 1);
+        assert_eq!(s.add_friction(vec![ev(Kind::NewEnabled, Some("a"))]).await.expect("again"), 0, "already recorded");
+        assert_eq!(s.add_friction(vec![ev(Kind::NewEnabled, Some("b")), ev(Kind::NewFirstRun, Some("a"))]).await.expect("others"), 2);
+        assert_eq!(s.add_friction(vec![ev(Kind::SetupFirstGoodTry, None)]).await.expect("home"), 1);
+        assert_eq!(s.add_friction(vec![ev(Kind::SetupFirstGoodTry, None), ev(Kind::SetupFirstGoodRun, None)]).await.expect("mixed"), 1);
+        assert_eq!(
+            s.add_friction(vec![ev(Kind::Click, Some("a")), ev(Kind::Click, Some("a"))]).await.expect("clicks"),
+            2,
+            "a log keeps repeats"
+        );
     }
 }

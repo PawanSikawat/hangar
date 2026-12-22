@@ -355,3 +355,34 @@ async fn a_once_ever_step_already_in_the_log_is_not_recorded_again() {
     h.e.set_paused("vote", false).await.expect("resumed");
     assert_eq!(of(&events(&h.e).await, Kind::NewEnabled).len(), 1, "the earlier one only");
 }
+
+/// Two engines on one home (the same database file, as `hangar run` beside `hangar serve` would be) switching
+/// the same New... automation on at the same moment: the step is recorded once, because the database says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_engines_on_one_home_racing_a_once_ever_step_record_it_once() {
+    let home = tempfile::tempdir().expect("tempdir");
+    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: sh\nmin_free_disk_gb: 0\n");
+    write(home.path(), "automations/vote/automation.yaml", "name: Vote\npermissions: { default: approve }\n");
+    let build = || Engine::builder(home.path()).notifier(Arc::new(RecordingNotifier::default())).build().expect("engine");
+    let (a, b) = (build(), build());
+    let mut saved = Event::new(&hangar_core::friction::Tag::fresh("engine"), Kind::NewSaved, Utc::now());
+    saved.entity = hangar_core::friction::Tag::new("vote").ok();
+    a.store().add_friction(vec![saved]).await.expect("saved");
+    let gate = Arc::new(tokio::sync::Barrier::new(8));
+    let tasks: Vec<_> = (0..8)
+        .map(|i| {
+            let (e, gate) = (if i % 2 == 0 { a.clone() } else { b.clone() }, gate.clone());
+            tokio::spawn(async move {
+                gate.wait().await;
+                e.set_paused("vote", false).await.expect("resumed");
+            })
+        })
+        .collect();
+    for t in tasks {
+        t.await.expect("task");
+    }
+    assert_eq!(of(&events(&a).await, Kind::NewEnabled).len(), 1, "one row, however many engines and toggles met");
+    // A later toggle, from either engine, adds nothing.
+    b.set_paused("vote", false).await.expect("again");
+    assert_eq!(of(&events(&b).await, Kind::NewEnabled).len(), 1);
+}

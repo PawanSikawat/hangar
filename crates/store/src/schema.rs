@@ -597,6 +597,31 @@ const MIGRATIONS: &[&str] = &[
         ELSE 'eval'
     END;
     "#,
+    // 42: the database decides "once" (#63). A unique index and an idempotent insert replace the in-process
+    // claim sets and locks: one open chat offer per draft and channel, and one row of each one-time friction step
+    // per entity (the setup steps have no entity: they are once per home). A home that already holds
+    // duplicates keeps the earliest of each and loses nothing else: later open offers are closed and their
+    // tokens used up (the message stays in the chat and says so when pressed), later friction rows are deleted.
+    r#"
+    UPDATE remote_tokens SET used_at = COALESCE(used_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+     WHERE offer_id IN (
+        SELECT o.id FROM remote_offers o WHERE o.state = 'open' AND EXISTS (
+            SELECT 1 FROM remote_offers k WHERE k.state = 'open' AND k.draft_id = o.draft_id AND k.channel = o.channel
+               AND (k.created_at < o.created_at OR (k.created_at = o.created_at AND k.rowid < o.rowid))));
+    UPDATE remote_offers SET state = 'closed'
+     WHERE state = 'open' AND EXISTS (
+        SELECT 1 FROM remote_offers k WHERE k.state = 'open' AND k.draft_id = remote_offers.draft_id AND k.channel = remote_offers.channel
+           AND (k.created_at < remote_offers.created_at OR (k.created_at = remote_offers.created_at AND k.rowid < remote_offers.rowid)));
+    CREATE UNIQUE INDEX remote_offers_open ON remote_offers (draft_id, channel) WHERE state = 'open';
+    DELETE FROM friction
+     WHERE kind IN ('new.enabled', 'new.first_run', 'setup.first_good_try', 'setup.first_good_run')
+       AND id NOT IN (
+        SELECT min(id) FROM friction
+         WHERE kind IN ('new.enabled', 'new.first_run', 'setup.first_good_try', 'setup.first_good_run')
+         GROUP BY kind, ifnull(entity, ''));
+    CREATE UNIQUE INDEX friction_once ON friction (kind, ifnull(entity, ''))
+        WHERE kind IN ('new.enabled', 'new.first_run', 'setup.first_good_try', 'setup.first_good_run');
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -750,6 +775,78 @@ mod tests {
         assert_eq!(
             q("SELECT claude || '>' || yours FROM triage_corrections ORDER BY item_id"),
             ["agent>me", "me>agent", "required>optional"]
+        );
+    }
+
+    /// A home from before #63 may hold what the new unique indexes forbid. The migration keeps the earliest of
+    /// each and does not fail.
+    #[test]
+    fn homes_with_duplicate_once_rows_keep_the_earliest_and_migrate() {
+        let mut c = Connection::open_in_memory().expect("open");
+        for sql in &MIGRATIONS[..41] {
+            c.execute_batch(sql).expect("older schema");
+        }
+        c.pragma_update(None, "user_version", 41).expect("version");
+        let fr = |id: i64, kind: &str, entity: Option<&str>| {
+            c.execute(
+                "INSERT INTO friction (id, session, kind, entity, mono_ms, at) VALUES (?1, 's', ?2, ?3, 0, '2026-12-01T10:00:00.000Z')",
+                rusqlite::params![id, kind, entity],
+            )
+            .expect("friction");
+        };
+        fr(1, "new.enabled", Some("a"));
+        fr(2, "new.enabled", Some("a"));
+        fr(3, "new.enabled", Some("b"));
+        fr(4, "setup.first_good_try", None);
+        fr(5, "setup.first_good_try", None);
+        fr(6, "setup.first_good_run", None);
+        fr(7, "click", Some("a"));
+        fr(8, "click", Some("a"));
+        let offer = |id: &str, draft: &str, channel: &str, created: &str, state: &str| {
+            c.execute(
+                "INSERT INTO remote_offers (id, draft_id, channel, text_hash, chat, message_ref, created_at, expires_at, state)
+                 VALUES (?1, ?2, ?3, 'h', 'c', '1', ?4, '2999-01-01T00:00:00Z', ?5)",
+                rusqlite::params![id, draft, channel, created, state],
+            )
+            .expect("offer");
+            for verb in ["approve", "reject"] {
+                c.execute(
+                    "INSERT INTO remote_tokens (token_hash, offer_id, verb) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![format!("{id}{verb}"), id, verb],
+                )
+                .expect("token");
+            }
+        };
+        offer("late", "d1", "telegram", "2026-12-01T10:05:00Z", "open");
+        offer("early", "d1", "telegram", "2026-12-01T10:00:00Z", "open");
+        offer("tied", "d1", "telegram", "2026-12-01T10:00:00Z", "open");
+        offer("other", "d1", "slack", "2026-12-01T10:07:00Z", "open");
+        offer("done", "d1", "telegram", "2026-12-01T09:00:00Z", "closed");
+        migrate(&mut c).expect("migrates");
+        migrate(&mut c).expect("again");
+        let q = |sql: &str| -> Vec<String> {
+            c.prepare(sql).expect("prepare").query_map([], |r| r.get(0)).expect("query").collect::<rusqlite::Result<_>>().expect("rows")
+        };
+        assert_eq!(q("SELECT CAST(id AS TEXT) FROM friction ORDER BY id"), ["1", "3", "4", "6", "7", "8"]);
+        assert_eq!(q("SELECT id FROM remote_offers WHERE state = 'open' ORDER BY id"), ["early", "other"]);
+        assert_eq!(q("SELECT id FROM remote_offers WHERE state = 'closed' ORDER BY id"), ["done", "late", "tied"]);
+        assert_eq!(
+            q("SELECT offer_id FROM remote_tokens WHERE used_at IS NULL ORDER BY token_hash"),
+            ["done", "done", "early", "early", "other", "other"]
+        );
+        assert_eq!(q("SELECT CAST(count(*) AS TEXT) FROM remote_tokens"), ["10"], "no token was lost");
+        // And the rules now hold.
+        assert!(
+            c.execute("INSERT INTO friction (session, kind, entity, mono_ms, at) VALUES ('s', 'new.enabled', 'a', 0, 'x')", []).is_err()
+        );
+        assert!(c.execute("INSERT INTO friction (session, kind, mono_ms, at) VALUES ('s', 'setup.first_good_try', 0, 'x')", []).is_err());
+        assert!(
+            c.execute(
+                "INSERT INTO remote_offers (id, draft_id, channel, text_hash, chat, message_ref, created_at, expires_at, state)
+                 VALUES ('n', 'd1', 'telegram', 'h', 'c', '', 'x', 'y', 'open')",
+                []
+            )
+            .is_err()
         );
     }
 

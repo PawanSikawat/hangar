@@ -937,3 +937,72 @@ async fn lists_decide_by_a_runs_kind_not_by_its_set() {
     let by_set = s.list_runs(RunFilter { eval_set: Some("plain-set".into()), ..Default::default() }).await.expect("by set");
     assert_eq!(ids(by_set), [shadow.id.clone()], "a set is still looked up by its name");
 }
+
+#[tokio::test]
+async fn one_open_offer_per_draft_and_channel_is_a_claim_the_insert_takes_or_loses() {
+    use hangar_core::alerts::ChannelKind;
+    use hangar_core::remote::Verb;
+    use hangar_store::TokenUse;
+    let s = Store::in_memory().expect("store");
+    let tokens = |t: &str| vec![(t.to_string(), Verb::Approve)];
+    assert!(s.add_offer(offer("c1", "d1", ChannelKind::Telegram, 24), tokens("t1")).await.expect("claim"));
+    assert!(
+        !s.add_offer(offer("c2", "d1", ChannelKind::Telegram, 24), tokens("t2")).await.expect("lost"),
+        "the draft is claimed in this channel"
+    );
+    assert_eq!(s.use_token("t2", Utc::now()).await.expect("no token for a lost claim"), TokenUse::Unknown);
+    assert!(s.add_offer(offer("c3", "d1", ChannelKind::Slack, 24), tokens("t3")).await.expect("another channel"));
+    assert!(s.add_offer(offer("c4", "d2", ChannelKind::Telegram, 24), tokens("t4")).await.expect("another draft"));
+    // Released (a failed post), the claim can be taken again.
+    s.drop_offer("c1").await.expect("released");
+    assert!(s.add_offer(offer("c5", "d1", ChannelKind::Telegram, 24), tokens("t5")).await.expect("retaken"));
+    // A decision closes it, and a closed offer holds nothing.
+    s.close_offers("d1", hangar_core::remote::Via::Inbox).await.expect("closed");
+    assert!(s.add_offer(offer("c6", "d1", ChannelKind::Telegram, 24), tokens("t6")).await.expect("after a decision"));
+}
+
+#[tokio::test]
+async fn stale_offers_are_retired_so_a_fresh_claim_can_be_made() {
+    use hangar_core::alerts::ChannelKind;
+    use hangar_core::remote::Verb;
+    use hangar_store::TokenUse;
+    let s = Store::in_memory().expect("store");
+    let now = Utc::now();
+    let mut unposted = offer("u1", "d1", ChannelKind::Telegram, 24);
+    unposted.message_ref = String::new();
+    s.add_offer(unposted, vec![("tu".into(), Verb::Approve)]).await.expect("claim");
+    let chat = offer("u1", "d1", ChannelKind::Telegram, 24).chat;
+    // Young and in the same chat: kept, a process may be posting it.
+    assert!(s.retire_stale_offers("d1", ChannelKind::Telegram, &chat, now).await.expect("retire").is_empty());
+    // Another chat (the bot changed), too old to be still posting, or past its expiry: retired, tokens dead.
+    let later = now + chrono::Duration::minutes(hangar_store::CLAIM_GRACE_MINUTES + 1);
+    assert_eq!(s.retire_stale_offers("d1", ChannelKind::Telegram, "other chat", now).await.expect("chat").len(), 1);
+    assert_eq!(s.use_token("tu", Utc::now()).await.expect("dead"), TokenUse::Used);
+    let mut posted = offer("u2", "d2", ChannelKind::Telegram, 24);
+    posted.message_ref = String::new();
+    s.add_offer(posted, vec![]).await.expect("claim");
+    assert_eq!(s.retire_stale_offers("d2", ChannelKind::Telegram, &chat, later).await.expect("abandoned").len(), 1);
+    s.add_offer(offer("u3", "d3", ChannelKind::Telegram, 24), vec![]).await.expect("claim");
+    assert_eq!(
+        s.retire_stale_offers("d3", ChannelKind::Telegram, &chat, now + chrono::Duration::hours(25)).await.expect("expired").len(),
+        1
+    );
+    assert!(s.add_offer(offer("u4", "d3", ChannelKind::Telegram, 24), vec![]).await.expect("claim again"));
+}
+
+#[tokio::test]
+async fn one_telling_per_failing_spell_and_one_report_per_error_go_to_whoever_changes_the_row() {
+    use hangar_core::alerts::ChannelKind;
+    let s = Store::in_memory().expect("store");
+    assert!(s.claim_channel_told(ChannelKind::Telegram).await.expect("first"));
+    assert!(!s.claim_channel_told(ChannelKind::Telegram).await.expect("second"));
+    s.set_channel_status(ChannelKind::Telegram, Default::default()).await.expect("recovered");
+    assert!(s.claim_channel_told(ChannelKind::Telegram).await.expect("a new spell"));
+
+    // A switch-back error is news once per distinct error; with no stop recorded it is always news.
+    assert!(s.note_autopilot_error("vote", "reply", "disk full").await.expect("no stop"));
+    s.stop_autopilot("vote", "reply", "undone", "d1").await.expect("stop");
+    assert!(s.note_autopilot_error("vote", "reply", "disk full").await.expect("first report"));
+    assert!(!s.note_autopilot_error("vote", "reply", "disk full").await.expect("same error"));
+    assert!(s.note_autopilot_error("vote", "reply", "read-only").await.expect("different error"));
+}

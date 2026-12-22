@@ -583,8 +583,7 @@ impl<S: crate::Scope> Engine<S> {
             st.told = false;
         } else {
             st.failing_since = st.failing_since.or(Some(Utc::now()));
-            if !st.told {
-                st.told = true;
+            if self.inner.store.claim_channel_told(channel).await.unwrap_or(false) {
                 // Never an alert to itself: this Mac only, once per failing spell.
                 self.inner.notifier.notify(
                     &format!("Alerts to {} are failing", channel),
@@ -594,6 +593,7 @@ impl<S: crate::Scope> Engine<S> {
                     ),
                 );
             }
+            st.told = true;
         }
         let _ = self.inner.store.set_channel_status(channel, st).await;
         self.inner.bus.publish("alert", None);

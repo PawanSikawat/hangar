@@ -338,9 +338,6 @@ pub struct Inner {
     pub(crate) friction_session: hangar_core::friction::Tag,
     pub(crate) friction_clock: std::time::Instant,
     pub(crate) friction_pending: std::sync::atomic::AtomicUsize,
-    /// One-time steps (`new.enabled`, `new.first_run`) this process has claimed: events are written
-    /// in the background, so the store alone cannot tell a second toggle a moment later.
-    pub(crate) friction_once: std::sync::Mutex<std::collections::HashSet<(hangar_core::friction::Kind, String)>>,
 }
 
 /// Configures an [`Engine`].
@@ -549,7 +546,6 @@ impl EngineBuilder {
                 friction_session: hangar_core::friction::Tag::fresh("engine"),
                 friction_clock: std::time::Instant::now(),
                 friction_pending: std::sync::atomic::AtomicUsize::new(0),
-                friction_once: std::sync::Mutex::new(std::collections::HashSet::new()),
             }),
         };
         Ok(engine)

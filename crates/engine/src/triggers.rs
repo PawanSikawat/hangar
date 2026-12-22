@@ -659,10 +659,6 @@ impl<S: crate::Scope> Engine<S> {
         }
         self.inner.store.set_paused(id, paused).await?;
         self.audit("me", if paused { "trigger.paused" } else { "trigger.resumed" }, format!("automation:{id}"), json!({})).await;
-        // Friction events are written in batches: the save's own `new.saved` may still be queued.
-        if !paused && self.friction_on() {
-            self.friction_flush().await;
-        }
         if !paused && self.inner.store.has_friction(hangar_core::friction::Kind::NewSaved, id).await.unwrap_or(false) {
             // The first time a New… automation is switched on.
             self.friction_step_once(hangar_core::friction::Kind::NewEnabled, id).await;
