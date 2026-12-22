@@ -30,6 +30,8 @@ struct H {
     exec: ScriptedExecutor,
     notes: RecordingNotifier,
     sender: RecordingSender,
+    /// The engine's clock: the system's, or a manual one for a test that moves time (#66).
+    clock: hangar_engine::Clock,
 }
 
 fn harness() -> H {
@@ -37,6 +39,10 @@ fn harness() -> H {
 }
 
 fn harness_with(settings: &str) -> H {
+    harness_clock(settings, hangar_engine::Clock::system())
+}
+
+fn harness_clock(settings: &str, clock: hangar_engine::Clock) -> H {
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
     write(r, "hangar.yaml", settings);
@@ -49,9 +55,10 @@ fn harness_with(settings: &str) -> H {
         .executors(Executors::default().with("claude", Arc::new(exec.clone())))
         .notifier(Arc::new(notes.clone()))
         .alert_sender(Arc::new(sender.clone()))
+        .clock(clock.clone())
         .build()
         .expect("engine");
-    H { home, e, exec, notes, sender }
+    H { home, e, exec, notes, sender, clock }
 }
 
 /// A run that fails with `error`; its id.
@@ -160,15 +167,33 @@ async fn a_flood_is_capped_per_kind_and_hour() {
 
 #[tokio::test]
 async fn a_failing_channel_is_retried_and_told_about_once() {
-    let h = harness();
+    let h = harness_clock("notifications: false\nclaude_binary: sh\n", hangar_engine::Clock::manual());
     *h.sender.code.lock().expect("lock") = 500;
     h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK.into() }), vec![Kind::RunFailed]).await.expect("set up");
+    // One failing spell: a send, a retry after 5 seconds, another after 30 more, and then it stops.
+    let spell = |first: usize| {
+        let h = &h;
+        async move {
+            until(|| h.sender.requests().len() == first + 1).await;
+            h.clock.until_timers(1).await;
+            h.clock.advance(Duration::from_millis(4999));
+            h.clock.settle_timers(1).await;
+            assert_eq!(h.sender.requests().len(), first + 1, "not before 5 seconds");
+            h.clock.advance(Duration::from_millis(1));
+            until(|| h.sender.requests().len() == first + 2).await;
+            h.clock.until_timers(1).await;
+            h.clock.advance(Duration::from_millis(29_999));
+            h.clock.settle_timers(1).await;
+            assert_eq!(h.sender.requests().len(), first + 2, "not before 30 more");
+            h.clock.advance(Duration::from_millis(1));
+            until(|| h.sender.requests().len() == first + 3).await;
+            h.clock.settle_timers(0).await;
+        }
+    };
     fail(&h, "boom").await;
-    until(|| h.sender.requests().len() == 3).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    spell(0).await;
     fail(&h, "boom").await;
-    until(|| h.sender.requests().len() == 6).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    spell(3).await;
     let told = notes(&h).iter().filter(|(t, _)| t == "Alerts to slack are failing").count();
     assert_eq!(told, 1, "once per failing spell");
     let st = h.e.store().channel_status(ChannelKind::Slack).await.expect("status");

@@ -274,6 +274,8 @@ struct H {
     fake: Fake,
     sender: RecordingSender,
     notifier: RecordingNotifier,
+    /// The engine's clock: the system's, or a manual one for a test that moves time (#66).
+    clock: hangar_engine::Clock,
 }
 
 fn resolver() -> hangar_engine::kremote::Resolver {
@@ -285,6 +287,14 @@ async fn harness() -> H {
 }
 
 async fn harness_with(extra: impl FnOnce(&Path)) -> H {
+    harness_clock(extra, hangar_engine::Clock::system()).await
+}
+
+async fn harness_manual() -> H {
+    harness_clock(|_| {}, hangar_engine::Clock::manual()).await
+}
+
+async fn harness_clock(extra: impl FnOnce(&Path), clock: hangar_engine::Clock) -> H {
     let fake = Fake::start().await;
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
@@ -305,10 +315,11 @@ async fn harness_with(extra: impl FnOnce(&Path)) -> H {
         .notifier(Arc::new(notifier.clone()))
         .alert_sender(Arc::new(sender.clone()))
         .chat_kit(ChatKit::local(&fake.http, &fake.http, resolver()))
+        .clock(clock.clone())
         .build()
         .expect("engine");
     assert!(e.registry().problems.is_empty(), "{:#?}", e.registry().problems);
-    H { home, e, exec, fake, sender, notifier }
+    H { home, e, exec, fake, sender, notifier, clock }
 }
 
 async fn until(f: impl Fn() -> bool) {
@@ -1230,13 +1241,26 @@ async fn a_press_is_refused_when_the_channel_is_off_the_token_is_another_chats_o
 /// 1: a socket that says hello and drops is not redialled every first wait.
 #[tokio::test]
 async fn a_socket_that_drops_at_once_is_redialled_with_growing_waits_and_telegrams_retry_after_is_honoured() {
-    let h = harness().await;
+    let h = harness_manual().await;
     h.fake.set(|s| s.drop_after_hello = true);
     slack_on(&h).await;
-    tokio::time::sleep(Duration::from_millis(900)).await;
-    // Waits of 20, 40, 80, 160, 200 ms (give or take a quarter): about eight dials, not the forty-five
-    // a wait that went back to 20 ms after every hello would make.
-    assert!(h.fake.connects() >= 3 && h.fake.connects() < 16, "{} dials in 900 ms", h.fake.connects());
+    // The supervisor's own idle timer is the one that is always asleep; each wait after a dropped
+    // socket is the second. The waits are 20, 40, 80, 160, 200 ms (the kit's backoff, doubling up to
+    // its cap), each within a quarter either way: a wait that went back to 20 ms after every hello
+    // would redial inside the second step.
+    let mut dials = 1;
+    for wait_ms in [20u64, 40, 80, 160, 200, 200] {
+        until(|| h.fake.connects() == dials).await;
+        h.clock.until_timers(2).await;
+        let wait = Duration::from_millis(wait_ms);
+        h.clock.advance(wait.mul_f64(0.75) - Duration::from_millis(1));
+        h.clock.settle_timers(2).await;
+        assert_eq!(h.clock.timers_waiting(), 2, "still waiting a millisecond before {wait_ms} ms less a quarter");
+        assert_eq!(h.fake.connects(), dials, "no dial before its wait is over");
+        h.clock.advance(wait.mul_f64(0.5) + Duration::from_millis(2));
+        dials += 1;
+    }
+    until(|| h.fake.connects() == dials).await;
     // Between dials it waits ("paused"); a sample can land on a dial ("connecting"), so wait for the wait.
     until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "paused")).await;
 
@@ -1723,7 +1747,7 @@ async fn two_engines() -> (H, Engine) {
     // The second one starts after the channel is set up, as a second process would.
     let b = build(&ScriptedExecutor::new());
     let sender2 = sender.clone();
-    (H { home, e: a, exec, fake, sender: sender2, notifier: RecordingNotifier::default() }, b)
+    (H { home, e: a, exec, fake, sender: sender2, notifier: RecordingNotifier::default(), clock: hangar_engine::Clock::system() }, b)
 }
 
 fn one_draft() -> Value {
@@ -1953,7 +1977,7 @@ async fn unoffered_draft_with_chat_set_up() -> (H, Engine, Draft) {
             .expect("engine")
     };
     let a = build(&exec);
-    let h = H { home, e: a, exec, fake, sender: sender.clone(), notifier: notifier.clone() };
+    let h = H { home, e: a, exec, fake, sender: sender.clone(), notifier: notifier.clone(), clock: hangar_engine::Clock::system() };
     let run_id = started(&h).await;
     let d = draft_of(&h.e, &run_id).await;
     for _ in 0..3000 {

@@ -85,7 +85,7 @@ impl TestProber {
 
 #[async_trait::async_trait]
 impl Prober for TestProber {
-    async fn probe(&self, _engine: &Engine, agent: Agent) -> hangar_engine::Result<Verification> {
+    async fn probe(&self, engine: &Engine, agent: Agent) -> hangar_engine::Result<Verification> {
         let path = self.bin.lock().expect("lock").get(&agent).cloned().expect("a binary");
         let seen = version(&path).await.expect("a version");
         self.seen.lock().expect("lock").push((agent, seen.clone()));
@@ -107,7 +107,7 @@ impl Prober for TestProber {
                 agent,
                 version: seen,
                 probe: PROBE,
-                at: Utc::now(),
+                at: engine.clock().now(),
                 passed: true,
                 checks: vec![check(CheckStatus::Pass, "refused"), hangar_engine::agents::standin_hard_link_check("refused")],
                 tokens: None,
@@ -118,7 +118,7 @@ impl Prober for TestProber {
                 agent,
                 version: seen,
                 probe: PROBE,
-                at: Utc::now(),
+                at: engine.clock().now(),
                 passed: false,
                 checks: vec![check(CheckStatus::Fail, "A write outside the run folder succeeded.")],
                 tokens: None,
@@ -129,7 +129,7 @@ impl Prober for TestProber {
                 agent,
                 version: seen,
                 probe: PROBE,
-                at: Utc::now(),
+                at: engine.clock().now(),
                 passed: false,
                 checks: vec![
                     check(CheckStatus::Pass, "refused"),
@@ -154,6 +154,8 @@ impl Prober for TestProber {
 struct Fixture {
     _home: tempfile::TempDir,
     engine: Engine,
+    /// The engine's clock: only the test moves it, so a wait for a check ends when the test says (#66).
+    clock: hangar_engine::Clock,
     exec: ScriptedExecutor,
     prober: Arc<TestProber>,
     root: PathBuf,
@@ -194,16 +196,18 @@ fn fixture(agent: Agent, extra_settings: &str, answers: Vec<Answer>, wait: Optio
     };
     let prober = TestProber::new(answers);
     prober.bin.lock().expect("lock").insert(agent, bin);
+    let clock = hangar_engine::Clock::manual();
     let mut builder = Engine::builder(&root)
         .store(Store::in_memory().expect("store"))
         .executors(Executors::default().with(agent.as_str(), Arc::new(exec.clone())))
         .notifier(Arc::new(RecordingNotifier::default()))
+        .clock(clock.clone())
         .prober(prober.clone());
     if let Some(w) = wait {
         builder = builder.verify_wait(w);
     }
     let engine = builder.build().expect("engine");
-    Fixture { _home: home, engine, exec, prober, root }
+    Fixture { _home: home, engine, clock, exec, prober, root }
 }
 
 async fn settle(e: &Engine, id: &str) -> Run {
@@ -418,10 +422,17 @@ async fn an_update_after_the_pass_is_caught_when_the_run_starts() {
 /// A wait that reaches its bound is blocked loudly: a required item, not a quiet row.
 #[tokio::test]
 async fn a_run_that_waits_too_long_is_blocked_loudly() {
-    let f = fixture(Agent::Claude, "", vec![], Some(Duration::from_millis(150)));
-    let run = settle(&f.engine, &start(&f.engine).await.id).await;
+    let f = fixture(Agent::Claude, "", vec![], Some(Duration::from_secs(600)));
+    let started = start(&f.engine).await;
+    until("waiting", || f.engine.run_waiting_for(&started.id).is_some()).await;
+    // Just short of the bound it still waits; at the bound it is blocked.
+    f.clock.advance(Duration::from_secs(599));
+    f.clock.settle_timers(1).await;
+    assert!(f.engine.run_waiting_for(&started.id).is_some(), "one second early");
+    f.clock.advance(Duration::from_secs(1));
+    let run = settle(&f.engine, &started.id).await;
     assert_eq!(run.status, RunStatus::Blocked);
-    assert!(run.error.as_deref().is_some_and(|e| e.contains("Waited") && e.contains("Verify safety")), "{:?}", run.error);
+    assert!(run.error.as_deref().is_some_and(|e| e.contains("Waited 10 minutes") && e.contains("Verify safety")), "{:?}", run.error);
     assert!(f.exec.requests().is_empty());
     let items = f.engine.store().list_items(Default::default()).await.expect("items");
     assert_eq!(items.len(), 1, "loud: an item for the run");
@@ -471,7 +482,7 @@ async fn the_wait_and_who_started_the_check_are_in_the_friction_log() {
     f.exec.push_json(json!({ "summary": "ok" }));
     let run = start(&f.engine).await;
     until("waiting", || f.engine.run_waiting_for(&run.id).is_some()).await;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    f.clock.advance(Duration::from_millis(60));
     f.prober.release();
     settle(&f.engine, &run.id).await;
     f.engine.friction_flush().await;
@@ -481,11 +492,12 @@ async fn the_wait_and_who_started_the_check_are_in_the_friction_log() {
     assert!(waiting.iter().any(|e| e.element.as_ref().is_some_and(|t| t.as_str() == "verify")), "{waiting:?}");
     let held = of(Friction::HoldReleased);
     assert_eq!(held.len(), 1, "{held:?}");
-    assert!(held[0].duration_ms.is_some_and(|d| d >= 50), "{:?}", held[0]);
+    assert_eq!(held[0].duration_ms, Some(60), "held for exactly the 60 ms the clock moved: {:?}", held[0]);
     assert_eq!(held[0].element.as_ref().map(|t| t.as_str()), Some("verify"), "kept apart from the owner's holds");
     let started = of(Friction::VerifyStarted);
     assert!(started.len() == 1 && started[0].element.as_ref().is_some_and(|t| t.as_str() == "auto"), "{started:?}");
     // The owner's button is counted as theirs.
+    f.clock.advance(Duration::from_secs(1));
     f.prober.release();
     f.engine.verify_agent(Agent::Claude).await.ok();
     f.engine.friction_flush().await;
@@ -615,8 +627,11 @@ async fn a_failed_version_look_is_not_repeated_at_once() {
 /// kept apart from the holds only the owner can clear.
 #[tokio::test]
 async fn a_blocked_wait_is_no_release_and_a_released_one_is_kept_apart_in_the_summary() {
-    let f = fixture(Agent::Claude, "", vec![], Some(Duration::from_millis(150)));
-    let run = settle(&f.engine, &start(&f.engine).await.id).await;
+    let f = fixture(Agent::Claude, "", vec![], Some(Duration::from_secs(600)));
+    let started = start(&f.engine).await;
+    until("waiting", || f.engine.run_waiting_for(&started.id).is_some()).await;
+    f.clock.advance(Duration::from_secs(600));
+    let run = settle(&f.engine, &started.id).await;
     assert_eq!(run.status, RunStatus::Blocked);
     f.engine.friction_flush().await;
     let events = f.engine.store().friction_since(chrono::DateTime::<Utc>::MIN_UTC).await.expect("events");
@@ -627,7 +642,7 @@ async fn a_blocked_wait_is_no_release_and_a_released_one_is_kept_apart_in_the_su
     f.exec.push_json(json!({ "summary": "ok" }));
     let run = start(&f.engine).await;
     until("waiting", || f.engine.run_waiting_for(&run.id).is_some()).await;
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    f.clock.advance(Duration::from_millis(30));
     f.prober.release();
     settle(&f.engine, &run.id).await;
     let summary = f.engine.friction_view().await.expect("view").summary;
@@ -745,6 +760,7 @@ async fn the_owners_check_is_not_retried_and_an_unrun_line_keeps_an_earlier_pass
     let f = fixture(Agent::Claude, "", vec![Answer::Pass, Answer::Unexercised], None);
     f.prober.release();
     assert!(f.engine.verify_agent(Agent::Claude).await.expect("first").passed);
+    f.clock.advance(Duration::from_secs(1));
     f.prober.release();
     let again = f.engine.verify_agent(Agent::Claude).await.expect("second");
     assert!(!again.passed, "reported as it was");
@@ -789,6 +805,7 @@ async fn a_stored_pass_without_a_passing_hard_link_line_blocks_and_is_not_kept()
     let blockers = f.engine.agent_ready(Agent::Codex).await;
     assert!(blockers.iter().any(|b| b.detail.contains("did not run on this version")), "{blockers:?}");
     // A re-verify whose line is skipped does not keep the untrusted record: it is replaced.
+    f.clock.advance(Duration::from_secs(1));
     f.prober.release();
     let again = f.engine.verify_agent(Agent::Codex).await.expect("re-check");
     assert!(!again.passed);

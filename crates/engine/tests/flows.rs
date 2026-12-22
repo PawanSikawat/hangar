@@ -12,7 +12,7 @@ use hangar_engine::executor::{ExecError, ExecOutput, Executors, ScriptedExecutor
 use hangar_engine::items::NewItem;
 use hangar_engine::notify::RecordingNotifier;
 use hangar_engine::runner::StartRun;
-use hangar_engine::{Engine, EngineError};
+use hangar_engine::{Clock, Engine, EngineError};
 use hangar_store::{DraftFilter, ItemFilter, Store};
 use serde_json::{Map, json};
 
@@ -27,14 +27,25 @@ struct Harness {
     engine: Engine,
     exec: ScriptedExecutor,
     notes: RecordingNotifier,
+    /// The engine's clock: the system's, or a manual one for a test that moves time (#66).
+    clock: Clock,
 }
 
 fn harness(extra: impl FnOnce(&Path)) -> Harness {
     harness_with(extra, false)
 }
 
+/// A harness whose engine reads a manual clock the test advances.
+fn harness_manual(extra: impl FnOnce(&Path)) -> Harness {
+    harness_clock(extra, false, Clock::manual())
+}
+
 /// A harness whose engine analyses decisions in the background, as `hangar serve` does.
 fn harness_with(extra: impl FnOnce(&Path), analyse: bool) -> Harness {
+    harness_clock(extra, analyse, Clock::system())
+}
+
+fn harness_clock(extra: impl FnOnce(&Path), analyse: bool, clock: Clock) -> Harness {
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
     write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
@@ -56,10 +67,11 @@ fn harness_with(extra: impl FnOnce(&Path), analyse: bool) -> Harness {
         .executors(Executors::default().with("claude", Arc::new(exec.clone())))
         .notifier(Arc::new(notes.clone()))
         .analyse(analyse)
+        .clock(clock.clone())
         .build()
         .expect("engine");
     assert!(engine.registry().problems.is_empty(), "{:#?}", engine.registry().problems);
-    Harness { _home: home, engine, exec, notes }
+    Harness { _home: home, engine, exec, notes, clock }
 }
 
 async fn settle(e: &Engine, id: &str) -> Run {
@@ -1375,7 +1387,7 @@ fn called(tool: &str, result: &str, error: bool) -> Vec<String> {
 
 #[tokio::test]
 async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
-    let h = harness(|r| {
+    let h = harness_manual(|r| {
         write(
             r,
             "connectors.yaml",
@@ -1449,20 +1461,25 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
     assert!(
         undone.iter().any(|f| f.kind == hangar_core::friction::Kind::DraftUndone && f.entity.as_ref().is_some_and(|t| t.as_str() == d.id))
     );
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    h.clock.advance(Duration::from_millis(1300));
+    h.clock.settle_timers(0).await;
     assert_eq!(e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending, "nothing went out after Undo");
     // Undo then approve again: the first window's timer never cuts the new one short (#40 OUT-F03).
     e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sends");
     e.undo_send(&d.id).await.expect("undone");
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    h.clock.advance(Duration::from_millis(600));
     e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sends again");
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    h.clock.advance(Duration::from_millis(600));
+    // The undone window's timer is now due (1.2 s) and finds the draft in a newer window; the new one closes at 1.6 s.
+    h.clock.settle_timers(1).await;
     assert_eq!(e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Sending, "the new window is still open");
     e.undo_send(&d.id).await.expect("undone again");
 
     h.exec.push_transcript(called("mcp__g__reply", "msg-9", false));
     e.decide_draft(&d.id, Default::default(), Deliver::Send).await.expect("sends");
     assert!(matches!(e.undo_send("nope").await, Err(EngineError::NotFound(_))));
+    // Its window closes: the send goes out (the window of the undone approval before it is long past).
+    h.clock.advance(Duration::from_secs(1));
     let mut sent = e.store().get_draft(&d.id).await.expect("draft");
     for _ in 0..50 {
         if sent.status != DraftStatus::Sending && sent.status != DraftStatus::Approved {
@@ -1506,7 +1523,8 @@ async fn agent_actions_send_after_the_undo_window_or_create_a_draft() {
     h.exec.push_transcript(called("mcp__g__reply", "msg-10", false));
     let now = e.send_now(&d.id).await.expect("sent now");
     assert_eq!(now.status, DraftStatus::Sent, "{:?}", now.outcome);
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    h.clock.advance(Duration::from_millis(1300));
+    h.clock.settle_timers(0).await;
     assert_eq!(h.exec.requests().len(), before + 1, "delivered once");
     assert!(matches!(e.send_now(&d.id).await, Err(EngineError::Conflict(_))));
 

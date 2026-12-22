@@ -29,6 +29,8 @@ fn home(notifications: bool) -> tempfile::TempDir {
 
 struct H {
     e: Engine,
+    /// The engine's clock: quiet hours, digests and snoozes read the time the test sets (#66).
+    clock: crate::Clock,
     notes: RecordingNotifier,
     sender: RecordingSender,
 }
@@ -37,13 +39,15 @@ struct H {
 fn engine(home: &Path, db: &Path) -> H {
     let notes = RecordingNotifier::default();
     let sender = RecordingSender::answering(200);
+    let clock = crate::Clock::manual();
     let e = Engine::builder(home)
         .store(Store::open(db).expect("store"))
         .notifier(Arc::new(notes.clone()))
         .alert_sender(Arc::new(sender.clone()))
+        .clock(clock.clone())
         .build()
         .expect("engine");
-    H { e, notes, sender }
+    H { e, clock, notes, sender }
 }
 
 async fn until<F: std::future::Future<Output = bool>>(mut f: impl FnMut() -> F) {
@@ -111,7 +115,7 @@ async fn save_run(h: &H, deadline: Option<chrono::DateTime<Utc>>) {
         "id": "r", "automation_id": "vote", "case_id": null, "trigger": "manual", "title": "Vote", "status": "succeeded",
         "closure": "closed", "summary": null, "error": null, "inputs": {}, "event": null, "findings": [], "cost_usd": null, "kind": "real",
         "deadline": deadline.map(|at| serde_json::json!({ "at": at, "what": "the vote closes" })),
-        "created_at": Utc::now(), "started_at": null, "finished_at": null,
+        "created_at": h.clock.now(), "started_at": null, "finished_at": null,
     }))
     .expect("a run");
     h.e.store().save_run(run).await.expect("run");
@@ -125,8 +129,8 @@ async fn raise_at(h: &H, kind: Kind, link: &str) {
     tokio::time::sleep(Duration::from_millis(30)).await;
 }
 
-fn quiet_now() -> Quiet {
-    window_around(Local::now(), Dur::hours(1), Dur::hours(1))
+fn quiet_now(h: &H) -> Quiet {
+    window_around(h.clock.local(), Dur::hours(1), Dur::hours(1))
 }
 
 fn text(body: &str) -> String {
@@ -139,7 +143,7 @@ async fn quiet_hours_hold_in_the_database_then_deliver_folded_even_after_a_resta
     let db = dir.path().join("test.db");
     let h = engine(dir.path(), &db);
     slack(&h, vec![Kind::RunFailed, Kind::Budget]).await;
-    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now()).await.expect("quiet");
+    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now(&h)).await.expect("quiet");
     raise(&h, Kind::RunFailed).await;
     raise(&h, Kind::RunFailed).await;
     raise(&h, Kind::Budget).await;
@@ -150,24 +154,24 @@ async fn quiet_hours_hold_in_the_database_then_deliver_folded_even_after_a_resta
     let rows = h.e.store().list_alerts(None, None, 10).await.expect("alerts");
     assert!(rows.iter().all(|r| r.sent_to == ["slack (quiet)"]), "{rows:?}");
     // Still inside the window: still nothing, however many passes.
-    assert_eq!(h.e.send_digests_at(Local::now() + Dur::minutes(10)).await, 0);
+    assert_eq!(h.e.send_digests_at(h.clock.local() + Dur::minutes(10)).await, 0);
     drop(h);
 
     // Hangar was stopped through the end of the hours: the first pass after the start delivers, folded.
     let h = engine(dir.path(), &db);
     assert_eq!(h.e.store().quiet_waiting(ChannelKind::Slack).await.expect("kept"), 3, "held in the database, not in memory");
-    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(3)).await, 1);
+    assert_eq!(h.e.send_digests_at(h.clock.local() + Dur::hours(3)).await, 1);
     let reqs = h.sender.requests();
     assert_eq!(reqs.len(), 1, "one message for everything held");
     assert_eq!(
         text(&reqs[0].body),
         "Hangar, held during quiet hours: A run failed: 2 (vote 2); Budget: 1 (vote 1). Open: http://127.0.0.1:7878/#/alerts"
     );
-    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(4)).await, 0, "once");
+    assert_eq!(h.e.send_digests_at(h.clock.local() + Dur::hours(4)).await, 0, "once");
     assert_eq!(h.e.store().quiet_waiting(ChannelKind::Slack).await.expect("none"), 0);
     // The record of what happened: held three, folded three into one message.
     h.e.friction_flush().await;
-    let events = h.e.store().friction_since(Utc::now() - Dur::days(1)).await.expect("friction");
+    let events = h.e.store().friction_since(h.clock.now() - Dur::days(1)).await.expect("friction");
     let n = |k| events.iter().filter(|f| f.kind == k).count();
     assert_eq!(n(hangar_core::friction::Kind::NotificationHeld), 3, "each held notification was counted, and the count is in the database");
     let folded: Vec<_> = events.iter().filter(|f| f.kind == hangar_core::friction::Kind::NotificationFolded).collect();
@@ -180,10 +184,10 @@ async fn held_and_folded_are_counted_by_the_process_that_held_them() {
     let dir = home(false);
     let h = engine(dir.path(), &dir.path().join("t.db"));
     slack(&h, vec![Kind::RunFailed]).await;
-    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now()).await.expect("quiet");
+    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now(&h)).await.expect("quiet");
     raise(&h, Kind::RunFailed).await;
     h.e.friction_flush().await;
-    let events = h.e.store().friction_since(Utc::now() - Dur::days(1)).await.expect("friction");
+    let events = h.e.store().friction_since(h.clock.now() - Dur::days(1)).await.expect("friction");
     let held: Vec<_> = events.iter().filter(|f| f.kind == hangar_core::friction::Kind::NotificationHeld).collect();
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].element.as_ref().map(|t| t.as_str()), Some("slack.run_failed"), "ids only, no text");
@@ -196,7 +200,7 @@ async fn critical_alerts_break_quiet_hours_unless_the_channel_opted_out() {
     let h = engine(dir.path(), &dir.path().join("t.db"));
     slack(&h, vec![Kind::Held, Kind::RunFailed]).await;
     h.e.store().trip("vote", "r1").await.expect("held");
-    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now()).await.expect("quiet");
+    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now(&h)).await.expect("quiet");
     // By default: critical goes at once, normal is held.
     raise(&h, Kind::Held).await;
     raise(&h, Kind::RunFailed).await;
@@ -204,12 +208,12 @@ async fn critical_alerts_break_quiet_hours_unless_the_channel_opted_out() {
     assert!(text(&h.sender.requests()[0].body).contains("signs of prompt injection"));
     assert_eq!(h.e.store().quiet_waiting(ChannelKind::Slack).await.expect("held"), 1);
     // The explicit opt-out: critical waits too.
-    h.e.set_alert_quiet(Some(ChannelKind::Slack), Quiet { critical_through: false, ..quiet_now() }).await.expect("opt out");
+    h.e.set_alert_quiet(Some(ChannelKind::Slack), Quiet { critical_through: false, ..quiet_now(&h) }).await.expect("opt out");
     raise(&h, Kind::Held).await;
     assert_eq!(h.sender.requests().len(), 1, "held with the rest");
     assert_eq!(h.e.store().quiet_waiting(ChannelKind::Slack).await.expect("held"), 2);
     // The hours end: the critical one that was held (the owner's opt-out) goes out as critical, on its own.
-    h.e.send_digests_at(Local::now() + Dur::hours(3)).await;
+    h.e.send_digests_at(h.clock.local() + Dur::hours(3)).await;
     until(|| async { h.sender.requests().len() >= 3 }).await;
     assert!(text(&h.sender.requests()[1].body).contains("signs of prompt injection"), "{:?}", h.sender.requests()[1]);
 }
@@ -220,8 +224,8 @@ async fn quiet_hours_are_set_and_checked_per_target() {
     let h = engine(dir.path(), &dir.path().join("t.db"));
     let bad = Quiet { days: vec![1], start: "late".into(), ..Quiet::default() };
     assert!(h.e.set_alert_quiet(None, bad).await.is_err());
-    assert!(h.e.set_alert_quiet(Some(ChannelKind::Teams), quiet_now()).await.is_err(), "a channel that is not set up");
-    h.e.set_alert_quiet(None, quiet_now()).await.expect("this Mac");
+    assert!(h.e.set_alert_quiet(Some(ChannelKind::Teams), quiet_now(&h)).await.is_err(), "a channel that is not set up");
+    h.e.set_alert_quiet(None, quiet_now(&h)).await.expect("this Mac");
     assert!(h.e.alerts_view().await.macos_quiet.is_on());
     h.e.set_alert_quiet(None, Quiet::default()).await.expect("off again");
     assert!(!h.e.alerts_view().await.macos_quiet.is_on());
@@ -237,21 +241,21 @@ async fn this_mac_holds_in_quiet_hours_and_shows_one_note_after_a_restart() {
     let dir = home(true);
     let db = dir.path().join("t.db");
     let h = engine(dir.path(), &db);
-    h.e.set_alert_quiet(None, quiet_now()).await.expect("quiet");
+    h.e.set_alert_quiet(None, quiet_now(&h)).await.expect("quiet");
     raise(&h, Kind::RunFailed).await;
     raise(&h, Kind::RunFailed).await;
     raise(&h, Kind::Disk).await;
     let titles: Vec<String> = h.notes.sent.lock().expect("lock").iter().map(|(t, _)| t.clone()).collect();
     assert_eq!(titles, ["Title"], "only the critical one was shown: {titles:?}");
     assert_eq!(h.e.alerts_view().await.macos_quiet_waiting, 2);
-    assert_eq!(h.e.send_digests_at(Local::now() + Dur::minutes(5)).await, 0);
+    assert_eq!(h.e.send_digests_at(h.clock.local() + Dur::minutes(5)).await, 0);
     drop(h);
     let h = engine(dir.path(), &db);
-    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(3)).await, 1);
+    assert_eq!(h.e.send_digests_at(h.clock.local() + Dur::hours(3)).await, 1);
     let sent = h.notes.sent.lock().expect("lock").clone();
     assert_eq!(sent[0].0, "Hangar: 2 alerts held during quiet hours");
     assert!(sent[0].1.starts_with("Hangar, held during quiet hours: A run failed: 2 (vote 2)"), "{}", sent[0].1);
-    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(4)).await, 0, "once");
+    assert_eq!(h.e.send_digests_at(h.clock.local() + Dur::hours(4)).await, 0, "once");
 }
 
 #[tokio::test]
@@ -281,7 +285,7 @@ async fn low_alerts_wait_for_the_one_digest_which_every_channel_gets_alike() {
     h.sender.sent.lock().expect("lock").clear();
     let at = |hh, mm| {
         use chrono::TimeZone;
-        Local.from_local_datetime(&Local::now().date_naive().and_hms_opt(hh, mm, 0).expect("t")).single().expect("local")
+        Local.from_local_datetime(&h.clock.local().date_naive().and_hms_opt(hh, mm, 0).expect("t")).single().expect("local")
     };
     assert_eq!(h.e.send_digests_at(at(8, 59)).await, 0, "before the digest");
     assert_eq!(h.e.send_digests_at(at(9, 1)).await, 3, "slack, telegram and this Mac");
@@ -305,7 +309,7 @@ async fn a_snooze_hides_a_need_by_the_clock_and_comes_back_after_a_restart_with_
     // A hold is snoozed at most four hours, whatever is asked, and says so.
     let out = h.e.snooze("need", "held:vote", SnoozeFor::Preset("monday".into()), false).await.expect("snoozed");
     assert!(out.clamped.is_some(), "{out:?}");
-    assert!(out.until <= Utc::now() + Dur::hours(4) + Dur::seconds(5) && out.until > Utc::now() + Dur::hours(3));
+    assert!(out.until <= h.clock.now() + Dur::hours(4) + Dur::seconds(5) && out.until > h.clock.now() + Dur::hours(3));
     assert!(keys().await.is_empty(), "left out of the list");
     assert_eq!(h.e.needs_all().await.len(), 1, "the need itself is untouched");
     assert!(h.e.is_snoozed("need", "held:vote").await);
@@ -320,9 +324,9 @@ async fn a_snooze_hides_a_need_by_the_clock_and_comes_back_after_a_restart_with_
         .set_snooze(hangar_store::SnoozeRow {
             key: "need:held:vote".into(),
             kind: "need".into(),
-            until: Utc::now() - Dur::minutes(1),
+            until: h.clock.now() - Dur::minutes(1),
             silence_critical: false,
-            created_at: Utc::now() - Dur::hours(4),
+            created_at: h.clock.now() - Dur::hours(4),
             cause: "r1||true|".into(),
             returned_at: None,
         })
@@ -333,10 +337,10 @@ async fn a_snooze_hides_a_need_by_the_clock_and_comes_back_after_a_restart_with_
     assert_eq!(h.e.needs().await.len(), 1, "back after the restart");
     let rows = h.e.snoozed_rows().await;
     assert_eq!((rows.len(), rows[0].returned), (1, true), "with its note");
-    assert_eq!(h.e.return_snoozes(Utc::now()).await, 1);
-    assert_eq!(h.e.return_snoozes(Utc::now()).await, 0, "noted once");
+    assert_eq!(h.e.return_snoozes(h.clock.now()).await, 1);
+    assert_eq!(h.e.return_snoozes(h.clock.now()).await, 0, "noted once");
     h.e.friction_flush().await;
-    let events = h.e.store().friction_since(Utc::now() - Dur::days(1)).await.expect("friction");
+    let events = h.e.store().friction_since(h.clock.now() - Dur::days(1)).await.expect("friction");
     assert_eq!(events.iter().filter(|f| f.kind == hangar_core::friction::Kind::SnoozeReturned).count(), 1);
     // Bringing it back early, and snoozing what is not there.
     h.e.snooze("need", "held:vote", SnoozeFor::Preset("1h".into()), false).await.expect("again");
@@ -347,9 +351,9 @@ async fn a_snooze_hides_a_need_by_the_clock_and_comes_back_after_a_restart_with_
     assert!(h.e.snooze("need", "nothing", SnoozeFor::Preset("1h".into()), false).await.is_err());
     assert!(h.e.snooze("run", "x", SnoozeFor::Preset("1h".into()), false).await.is_err());
     assert!(h.e.snooze("need", "held:vote", SnoozeFor::Preset("soon".into()), false).await.is_err());
-    assert!(h.e.snooze("need", "held:vote", SnoozeFor::Until(Utc::now() - Dur::hours(1)), false).await.is_err());
+    assert!(h.e.snooze("need", "held:vote", SnoozeFor::Until(h.clock.now() - Dur::hours(1)), false).await.is_err());
     h.e.friction_flush().await;
-    let events = h.e.store().friction_since(Utc::now() - Dur::days(1)).await.expect("friction");
+    let events = h.e.store().friction_since(h.clock.now() - Dur::days(1)).await.expect("friction");
     assert_eq!(events.iter().filter(|f| f.kind == hangar_core::friction::Kind::SnoozeSet).count(), 2, "counts only, no text");
 }
 
@@ -424,7 +428,7 @@ async fn a_decided_draft_is_never_covered_by_its_old_snooze() {
     assert!(h.e.store().transition_draft("d1", DraftStatus::Pending, DraftStatus::Sending).await.expect("sending"));
     assert_eq!(listed(&h).await, 1, "back in the list: it is not the state it was snoozed in");
     assert!(!h.e.is_snoozed("draft", "d1").await);
-    assert!(h.e.store().active_snooze("draft:d1", Utc::now()).await.expect("row").is_none(), "the snooze is gone");
+    assert!(h.e.store().active_snooze("draft:d1", h.clock.now()).await.expect("row").is_none(), "the snooze is gone");
     assert_eq!(h.e.overview().await.expect("overview").waiting_drafts, 1, "counted again");
     // Then it fails: the failure is news, whatever was once snoozed.
     assert!(h.e.store().transition_draft("d1", DraftStatus::Sending, DraftStatus::Failed).await.expect("failed"));
@@ -471,7 +475,7 @@ async fn held_alerts_that_no_longer_apply_are_dropped_when_quiet_hours_end() {
         h.e.store().save_draft(draft(id, DraftStatus::Pending)).await.expect("draft");
     }
     h.e.store().trip("vote", "r1").await.expect("held");
-    h.e.set_alert_quiet(Some(ChannelKind::Slack), Quiet { critical_through: false, ..quiet_now() }).await.expect("quiet");
+    h.e.set_alert_quiet(Some(ChannelKind::Slack), Quiet { critical_through: false, ..quiet_now(&h) }).await.expect("quiet");
     for (kind, link) in [
         (Kind::Approval, "inbox/gone"),
         (Kind::Approval, "inbox/snoozed"),
@@ -486,7 +490,7 @@ async fn held_alerts_that_no_longer_apply_are_dropped_when_quiet_hours_end() {
     assert!(h.e.store().transition_draft("gone", DraftStatus::Pending, DraftStatus::Rejected).await.expect("rejected"));
     h.e.snooze("draft", "snoozed", SnoozeFor::Preset("3h".into()), false).await.expect("snoozed");
     h.e.store().release_trip("vote", None).await.expect("released");
-    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(3)).await, 1);
+    assert_eq!(h.e.send_digests_at(h.clock.local() + Dur::hours(3)).await, 1);
     // The hold (critical, held by the opt-out) goes out as critical on its own; the rest are folded without what lapsed.
     assert!(text(&h.sender.requests()[0].body).contains("signs of prompt injection"), "{:?}", h.sender.requests());
     let words = text(&h.sender.requests()[1].body);
@@ -511,11 +515,11 @@ async fn a_digest_counts_what_quiet_hours_held_that_it_claimed() {
     )
     .await
     .expect("daily");
-    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now()).await.expect("quiet");
+    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now(&h)).await.expect("quiet");
     raise(&h, Kind::RunFailed).await; // held by quiet hours
     h.e.set_alert_quiet(Some(ChannelKind::Slack), Quiet::default()).await.expect("no quiet");
     raise(&h, Kind::Budget).await; // held for the daily summary
-    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(3)).await, 1);
+    assert_eq!(h.e.send_digests_at(h.clock.local() + Dur::hours(3)).await, 1);
     let words = text(&h.sender.requests()[0].body);
     assert!(words.contains("A run failed: 1") && words.contains("Budget: 1"), "both claimed, both counted: {words}");
 }
@@ -528,7 +532,10 @@ async fn this_macs_digest_never_recounts_what_it_already_showed() {
     let h = engine(dir.path(), &dir.path().join("t.db"));
     h.e.set_alert_when(None, hangar_core::alerts::When::Daily("09:00".into())).await.expect("daily");
     let at = |days: i64| {
-        Local.from_local_datetime(&(Local::now().date_naive() + Dur::days(days)).and_hms_opt(9, 5, 0).expect("t")).single().expect("local")
+        Local
+            .from_local_datetime(&(h.clock.local().date_naive() + Dur::days(days)).and_hms_opt(9, 5, 0).expect("t"))
+            .single()
+            .expect("local")
     };
     raise(&h, Kind::RunFailed).await;
     assert_eq!(h.e.send_digests_at(at(0)).await, 1);
@@ -548,18 +555,18 @@ async fn a_stop_between_the_send_and_the_settling_loses_nothing_and_repeats_it_o
     let db = dir.path().join("t.db");
     let h = engine(dir.path(), &db);
     slack(&h, vec![Kind::RunFailed]).await;
-    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now()).await.expect("quiet");
+    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now(&h)).await.expect("quiet");
     raise(&h, Kind::RunFailed).await;
     // A pass claimed the row and sent, and Hangar died before settling it.
     let rows = h.e.store().claim_held(ChannelKind::Slack, "nod:crashed", &["quiet"], None).await.expect("claim");
     assert_eq!(rows.len(), 1);
     drop(h);
     let h = engine(dir.path(), &db);
-    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(3)).await, 0, "claimed rows are not sent by a second pass");
+    assert_eq!(h.e.send_digests_at(h.clock.local() + Dur::hours(3)).await, 0, "claimed rows are not sent by a second pass");
     h.e.resume_alerts().await;
     assert_eq!(h.e.store().quiet_waiting(ChannelKind::Slack).await.expect("back"), 1, "put back at the start");
-    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(3)).await, 1, "sent again");
-    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(4)).await, 0, "and settled this time");
+    assert_eq!(h.e.send_digests_at(h.clock.local() + Dur::hours(3)).await, 1, "sent again");
+    assert_eq!(h.e.send_digests_at(h.clock.local() + Dur::hours(4)).await, 0, "and settled this time");
 }
 
 // ---- #50 review 2: what a held alert may be dropped for, and what ends a need's snooze ----
@@ -573,11 +580,11 @@ async fn a_held_delivery_alert_about_a_decided_draft_is_delivered_and_so_is_one_
     slack(&h, vec![Kind::Delivery, Kind::Approval]).await;
     save_run(&h, None).await;
     h.e.store().save_draft(draft("failed", DraftStatus::Failed)).await.expect("draft");
-    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now()).await.expect("quiet");
+    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now(&h)).await.expect("quiet");
     raise_at(&h, Kind::Delivery, "inbox/failed").await;
     // An approval whose draft cannot be read at all (not there): said, never dropped for a read that failed.
     raise_at(&h, Kind::Approval, "inbox/missing").await;
-    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(3)).await, 1);
+    assert_eq!(h.e.send_digests_at(h.clock.local() + Dur::hours(3)).await, 1);
     let words = text(&h.sender.requests()[0].body);
     assert!(words.contains("An approved action failed: 1") && words.contains("A draft waits: 1"), "{words}");
 }
@@ -593,7 +600,7 @@ async fn release_reads_only_the_rules_the_alert_declared() {
     h.e.store().save_draft(draft("waits", DraftStatus::Pending)).await.expect("draft");
     let row = |kind: Kind, rules: Rules| hangar_store::AlertRow {
         id: "a".into(),
-        at: Utc::now(),
+        at: h.clock.now(),
         kind,
         automation: Some("vote".into()),
         link: Some("inbox/done".into()),
@@ -630,7 +637,7 @@ async fn an_old_row_with_no_rules_is_delivered_when_quiet_hours_end() {
     h.e.store()
         .save_alert(hangar_store::AlertRow {
             id: "old".into(),
-            at: Utc::now(),
+            at: h.clock.now(),
             kind: Kind::Approval,
             automation: Some("vote".into()),
             link: Some("inbox/done".into()),
@@ -649,13 +656,13 @@ async fn an_old_row_with_no_rules_is_delivered_when_quiet_hours_end() {
             state: "quiet".into(),
             attempts: 0,
             code: 0,
-            at: Utc::now(),
+            at: h.clock.now(),
             next_try: None,
             automation: Some("vote".into()),
         })
         .await
         .expect("held");
-    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(1)).await, 1);
+    assert_eq!(h.e.send_digests_at(h.clock.local() + Dur::hours(1)).await, 1);
     assert!(text(&h.sender.requests()[0].body).contains("A draft waits: 1"), "{:?}", h.sender.requests());
 }
 
@@ -666,24 +673,24 @@ async fn an_alert_that_became_critical_while_held_goes_out_as_critical() {
     let dir = home(false);
     let h = engine(dir.path(), &dir.path().join("t.db"));
     slack(&h, vec![Kind::Deadline]).await;
-    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now()).await.expect("quiet");
+    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now(&h)).await.expect("quiet");
     // A deadline 90 minutes away is normal: held by quiet hours.
-    let at = Utc::now() + Dur::minutes(90);
+    let at = h.clock.now() + Dur::minutes(90);
     h.e.alert(Alert::new(Kind::Deadline, Rules::deadline(at)).at("items"), "Deadline", "soon");
     until(|| async { h.e.store().quiet_waiting(ChannelKind::Slack).await.unwrap_or(0) == 1 }).await;
     assert!(h.sender.requests().is_empty());
-    assert_eq!(h.e.send_digests_at(Local::now() + Dur::minutes(10)).await, 0, "still normal, still in quiet hours: held");
+    assert_eq!(h.e.send_digests_at(h.clock.local() + Dur::minutes(10)).await, 0, "still normal, still in quiet hours: held");
     assert_eq!(h.e.store().quiet_waiting(ChannelKind::Slack).await.expect("held"), 1);
     // Half an hour before it passes it is critical: out at once, on its own, though the hours have not ended.
-    h.e.send_digests_at(Local::now() + Dur::minutes(40)).await;
+    h.e.send_digests_at(h.clock.local() + Dur::minutes(40)).await;
     until(|| async { h.sender.requests().len() == 1 }).await;
     assert!(text(&h.sender.requests()[0].body).contains("eadline is near"), "{:?}", h.sender.requests());
     assert_eq!(h.e.store().quiet_waiting(ChannelKind::Slack).await.expect("settled"), 0);
     // A channel that opted out of critical breaks through nothing.
-    h.e.set_alert_quiet(Some(ChannelKind::Slack), Quiet { critical_through: false, ..quiet_now() }).await.expect("opt out");
-    h.e.alert(Alert::new(Kind::Deadline, Rules::deadline(Utc::now() + Dur::minutes(30))).at("items"), "Deadline", "now");
+    h.e.set_alert_quiet(Some(ChannelKind::Slack), Quiet { critical_through: false, ..quiet_now(&h) }).await.expect("opt out");
+    h.e.alert(Alert::new(Kind::Deadline, Rules::deadline(h.clock.now() + Dur::minutes(30))).at("items"), "Deadline", "now");
     until(|| async { h.e.store().quiet_waiting(ChannelKind::Slack).await.unwrap_or(0) == 1 }).await;
-    h.e.send_digests_at(Local::now() + Dur::minutes(5)).await;
+    h.e.send_digests_at(h.clock.local() + Dur::minutes(5)).await;
     assert_eq!(h.sender.requests().len(), 1, "held with the rest: the opt-out is the owner's");
 }
 
@@ -692,12 +699,12 @@ async fn an_alert_that_became_critical_while_held_goes_out_as_critical() {
 async fn this_mac_shows_an_alert_that_became_critical_while_held() {
     let dir = home(true);
     let h = engine(dir.path(), &dir.path().join("t.db"));
-    h.e.set_alert_quiet(None, quiet_now()).await.expect("quiet");
-    let at = Utc::now() + Dur::minutes(90);
+    h.e.set_alert_quiet(None, quiet_now(&h)).await.expect("quiet");
+    let at = h.clock.now() + Dur::minutes(90);
     h.e.alert(Alert::new(Kind::Deadline, Rules::deadline(at)).at("items"), "Deadline", "soon");
     until(|| async { h.e.alerts_view().await.macos_quiet_waiting == 1 }).await;
     assert!(h.notes.sent.lock().expect("lock").is_empty());
-    h.e.send_digests_at(Local::now() + Dur::minutes(40)).await;
+    h.e.send_digests_at(h.clock.local() + Dur::minutes(40)).await;
     let sent = h.notes.sent.lock().expect("lock").clone();
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0].0, "A deadline nears");
@@ -781,7 +788,7 @@ async fn a_reload_keeps_a_need_snoozed() {
     h.e.reload();
     assert!(h.e.needs_all().await.iter().all(|n| n.key != "disk"), "not there until it is checked again");
     assert!(!h.e.snoozed_with(Some(&[])).await.iter().any(|s| s.key == "need:disk"), "not covering what is not there");
-    assert!(h.e.store().active_snooze("need:disk", Utc::now()).await.expect("row").is_some(), "but kept");
+    assert!(h.e.store().active_snooze("need:disk", h.clock.now()).await.expect("row").is_some(), "but kept");
     h.e.check_disk().await;
     assert!(h.e.needs_all().await.iter().any(|n| n.key == "disk"));
     assert!(!h.e.needs().await.iter().any(|n| n.key == "disk"), "snoozed still: the same episode");
@@ -804,7 +811,7 @@ async fn a_new_or_worse_episode_is_not_covered_by_the_old_snooze() {
     assert!(out.clamped.is_some() && !h.e.needs().await.iter().any(|n| n.key == "disk"));
     // The check passes: the episode is over, and so is its snooze. The next low is a new episode.
     disk_at(&h, dir.path(), "pass").await;
-    assert!(h.e.store().active_snooze("need:disk", Utc::now()).await.expect("row").is_none());
+    assert!(h.e.store().active_snooze("need:disk", h.clock.now()).await.expect("row").is_none());
     disk_at(&h, dir.path(), "fail").await;
     assert!(h.e.needs().await.iter().any(|n| n.key == "disk"), "never pre-snoozed");
 }
@@ -828,7 +835,7 @@ async fn a_problem_fixed_and_then_recurring_is_not_covered_by_the_old_snooze() {
     // Fixed: the load is the authority, and ends the episode and its snooze when it is written.
     std::fs::write(&file, "name: Typo\nlifecycle: single\n").expect("fixed");
     h.e.reload();
-    assert!(h.e.store().active_snooze(&format!("need:{key}"), Utc::now()).await.expect("row").is_none(), "its snooze went with it");
+    assert!(h.e.store().active_snooze(&format!("need:{key}"), h.clock.now()).await.expect("row").is_none(), "its snooze went with it");
     // It breaks again, the same way (the same key): not covered.
     std::fs::write(&file, broken).expect("broken again");
     h.e.reload();
@@ -872,18 +879,18 @@ async fn a_fail_then_pass_then_fail_with_no_read_in_between_is_not_covered() {
 async fn episodes_end_with_what_they_were_about_and_reads_never_end_them() {
     let dir = home(false);
     let h = engine(dir.path(), &dir.path().join("t.db"));
-    let t0 = Utc::now() - Dur::hours(2);
+    let t0 = h.clock.now() - Dur::hours(2);
     for k in ["health:ghost", "health:unreadable-holds", "problem:gone"] {
         h.e.store().episode_since(k, t0).await.expect("episode");
     }
     // A read that works ends the unreadable source's own episode, and nothing else.
     h.e.needs_all().await;
-    assert_ne!(h.e.store().episode_since("health:unreadable-holds", Utc::now()).await.expect("fresh"), t0, "it was readable");
-    assert_eq!(h.e.store().episode_since("health:ghost", Utc::now()).await.expect("kept"), t0, "a read does not end the rest");
+    assert_ne!(h.e.store().episode_since("health:unreadable-holds", h.clock.now()).await.expect("fresh"), t0, "it was readable");
+    assert_eq!(h.e.store().episode_since("health:ghost", h.clock.now()).await.expect("kept"), t0, "a read does not end the rest");
     // The load says which automations and problems exist.
     h.e.reload();
-    assert_ne!(h.e.store().episode_since("health:ghost", Utc::now()).await.expect("fresh"), t0, "no such automation");
-    assert_ne!(h.e.store().episode_since("problem:gone", Utc::now()).await.expect("fresh"), t0, "no such problem");
+    assert_ne!(h.e.store().episode_since("health:ghost", h.clock.now()).await.expect("fresh"), t0, "no such automation");
+    assert_ne!(h.e.store().episode_since("problem:gone", h.clock.now()).await.expect("fresh"), t0, "no such problem");
 }
 
 /// SZ-F03: a snooze that expires after its need escalated was hiding nothing, so it did not "come back".
@@ -895,15 +902,15 @@ async fn an_expired_snooze_whose_need_had_escalated_is_not_reported_back() {
     h.e.snooze("need", "disk", SnoozeFor::Preset("3h".into()), false).await.expect("snoozed at Warn");
     // It gets worse (a new cause, shown meanwhile), and the snooze then reaches its end.
     disk_at(&h, dir.path(), "fail").await;
-    let mut row = h.e.store().active_snoozes(Utc::now()).await.expect("rows").remove(0);
-    row.until = Utc::now() - Dur::minutes(1);
+    let mut row = h.e.store().active_snoozes(h.clock.now()).await.expect("rows").remove(0);
+    row.until = h.clock.now() - Dur::minutes(1);
     h.e.store().set_snooze(row).await.expect("expired");
     assert!(h.e.snoozed_rows().await.is_empty(), "not listed with a note");
-    assert_eq!(h.e.return_snoozes(Utc::now()).await, 0, "and not counted as back");
+    assert_eq!(h.e.return_snoozes(h.clock.now()).await, 0, "and not counted as back");
     h.e.friction_flush().await;
-    let events = h.e.store().friction_since(Utc::now() - Dur::days(1)).await.expect("friction");
+    let events = h.e.store().friction_since(h.clock.now() - Dur::days(1)).await.expect("friction");
     assert_eq!(events.iter().filter(|f| f.kind == hangar_core::friction::Kind::SnoozeReturned).count(), 0);
-    assert!(h.e.store().ended_snoozes(Utc::now()).await.expect("rows").is_empty(), "removed quietly");
+    assert!(h.e.store().ended_snoozes(h.clock.now()).await.expect("rows").is_empty(), "removed quietly");
 }
 
 // ---- #50 review 4: only proof of an end ends an episode ----
@@ -935,8 +942,8 @@ async fn a_definition_that_fails_to_load_mid_edit_keeps_its_health_snooze() {
     std::fs::write(&file, "name: Vote\nlifecycle: [single\n").expect("half written");
     h.e.reload();
     assert!(!h.e.registry().automations.contains_key("vote"), "it does not load");
-    assert!(h.e.store().active_snooze("need:health:vote", Utc::now()).await.expect("row").is_some(), "its snooze is kept");
-    assert_eq!(h.e.store().episode_since("health:vote", Utc::now()).await.expect("episode"), since, "and its episode");
+    assert!(h.e.store().active_snooze("need:health:vote", h.clock.now()).await.expect("row").is_some(), "its snooze is kept");
+    assert_eq!(h.e.store().episode_since("health:vote", h.clock.now()).await.expect("episode"), since, "and its episode");
     // The edit is finished, and the same failure is still hidden: the same episode.
     std::fs::write(&file, "name: Vote\nlifecycle: single\n").expect("fixed");
     h.e.reload();
@@ -945,7 +952,9 @@ async fn a_definition_that_fails_to_load_mid_edit_keeps_its_health_snooze() {
     // Deleted for good (no definition, no folder): now it is over.
     std::fs::remove_dir_all(dir.path().join("automations/vote")).expect("deleted");
     h.e.reload();
-    assert_ne!(h.e.store().episode_since("health:vote", Utc::now()).await.expect("fresh"), since, "nothing of it is left");
+    // A new episode starts when it is next read, later than the one that ended.
+    h.clock.advance(Duration::from_secs(1));
+    assert_ne!(h.e.store().episode_since("health:vote", h.clock.now()).await.expect("fresh"), since, "nothing of it is left");
 }
 
 /// EP-F02: a report made without the default tool's row (the cache was cold) is a stand-in, never proof that the app's
@@ -970,12 +979,12 @@ async fn a_partial_report_never_ends_the_apps_health_episode() {
     // A cold-cache report, passing: not proof.
     let partial = HealthReport { partial: true, ..HealthReport::new("app", vec![check(CheckStatus::Pass)]) };
     h.e.cache_health(&partial).await;
-    assert!(h.e.store().active_snooze("need:health:app", Utc::now()).await.expect("row").is_some(), "the snooze stays");
+    assert!(h.e.store().active_snooze("need:health:app", h.clock.now()).await.expect("row").is_some(), "the snooze stays");
     // The report made without the default tool's row (what `check_disk` builds while the cache is cold) says so.
     assert!(h.e.app_health_with(&h.e.registry(), false).await.partial, "a stand-in says so");
     // The complete one that passes is proof.
     h.e.cache_health(&HealthReport::new("app", vec![check(CheckStatus::Pass)])).await;
-    assert!(h.e.store().active_snooze("need:health:app", Utc::now()).await.expect("row").is_none());
+    assert!(h.e.store().active_snooze("need:health:app", h.clock.now()).await.expect("row").is_none());
 }
 
 /// EP-F03: a snooze that expires while the health cache is cold is neither deleted nor lost: it is reported back once,
@@ -986,20 +995,20 @@ async fn an_expiry_during_a_cold_cache_still_reports_back_once() {
     let h = engine(dir.path(), &dir.path().join("t.db"));
     disk_at(&h, dir.path(), "warn").await;
     h.e.snooze("need", "disk", SnoozeFor::Preset("3h".into()), false).await.expect("snoozed");
-    let mut row = h.e.store().active_snoozes(Utc::now()).await.expect("rows").remove(0);
-    row.until = Utc::now() - Dur::minutes(1);
+    let mut row = h.e.store().active_snoozes(h.clock.now()).await.expect("rows").remove(0);
+    row.until = h.clock.now() - Dur::minutes(1);
     h.e.store().set_snooze(row).await.expect("expired");
     // A definition was saved: the cache is empty, and the need is not in what a read sees.
     h.e.reload();
     assert!(h.e.needs_all().await.iter().all(|n| n.key != "disk"));
-    assert_eq!(h.e.return_snoozes(Utc::now()).await, 0, "nothing to say yet");
-    assert!(h.e.store().ended_snoozes(Utc::now()).await.expect("rows").iter().any(|s| s.key == "need:disk"), "and nothing lost");
+    assert_eq!(h.e.return_snoozes(h.clock.now()).await, 0, "nothing to say yet");
+    assert!(h.e.store().ended_snoozes(h.clock.now()).await.expect("rows").iter().any(|s| s.key == "need:disk"), "and nothing lost");
     // The check runs again: the need is back, the same one, and it is reported back, once.
     h.e.check_disk().await;
-    assert_eq!(h.e.return_snoozes(Utc::now()).await, 1);
-    assert_eq!(h.e.return_snoozes(Utc::now()).await, 0, "once");
+    assert_eq!(h.e.return_snoozes(h.clock.now()).await, 1);
+    assert_eq!(h.e.return_snoozes(h.clock.now()).await, 0, "once");
     h.e.friction_flush().await;
-    let events = h.e.store().friction_since(Utc::now() - Dur::days(1)).await.expect("friction");
+    let events = h.e.store().friction_since(h.clock.now() - Dur::days(1)).await.expect("friction");
     assert_eq!(events.iter().filter(|f| f.kind == hangar_core::friction::Kind::SnoozeReturned).count(), 1);
 }
 
@@ -1009,17 +1018,23 @@ async fn an_alert_that_became_critical_goes_out_during_a_digests_backoff() {
     let dir = home(false);
     let h = engine(dir.path(), &dir.path().join("t.db"));
     slack(&h, vec![Kind::Deadline, Kind::RunFailed]).await;
-    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now()).await.expect("quiet");
+    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now(&h)).await.expect("quiet");
     raise(&h, Kind::RunFailed).await;
     // A summary that failed to send: the channel is in its backoff for two hours.
     h.e.store().claim_held(ChannelKind::Slack, "nod:failed", &["quiet"], None).await.expect("claim");
     h.e.store()
-        .finish_batch(ChannelKind::Slack, "nod:failed", hangar_store::DigestOutcome::Retry(Utc::now() + Dur::hours(2)), Utc::now(), false)
+        .finish_batch(
+            ChannelKind::Slack,
+            "nod:failed",
+            hangar_store::DigestOutcome::Retry(h.clock.now() + Dur::hours(2)),
+            h.clock.now(),
+            false,
+        )
         .await
         .expect("retry");
-    h.e.alert(Alert::new(Kind::Deadline, Rules::deadline(Utc::now() + Dur::minutes(90))).at("items"), "Deadline", "soon");
+    h.e.alert(Alert::new(Kind::Deadline, Rules::deadline(h.clock.now() + Dur::minutes(90))).at("items"), "Deadline", "soon");
     until(|| async { h.e.store().quiet_waiting(ChannelKind::Slack).await.unwrap_or(0) == 2 }).await;
-    h.e.send_digests_at(Local::now() + Dur::minutes(40)).await;
+    h.e.send_digests_at(h.clock.local() + Dur::minutes(40)).await;
     until(|| async { h.sender.requests().len() == 1 }).await;
     assert!(text(&h.sender.requests()[0].body).contains("eadline is near"), "{:?}", h.sender.requests());
     assert_eq!(h.e.store().quiet_waiting(ChannelKind::Slack).await.expect("held"), 1, "the digest itself still waits for its backoff");
@@ -1054,8 +1069,8 @@ async fn the_health_of_a_definition_that_does_not_load_never_ends_its_episode() 
     // The page asks for its health: the answer has only the definition's failure rows, and says it is partial.
     let report = h.e.automation_health("vote").await;
     assert!(report.partial && report.checks.iter().all(|c| c.category == "definition"), "{report:?}");
-    assert!(h.e.store().active_snooze("need:health:vote", Utc::now()).await.expect("row").is_some(), "the snooze stays");
-    assert_eq!(h.e.store().episode_since("health:vote", Utc::now()).await.expect("episode"), since, "and the episode");
+    assert!(h.e.store().active_snooze("need:health:vote", h.clock.now()).await.expect("row").is_some(), "the snooze stays");
+    assert_eq!(h.e.store().episode_since("health:vote", h.clock.now()).await.expect("episode"), since, "and the episode");
 }
 
 /// An expired snooze whose need stays absent is not kept for ever: it goes after the same period a returned note does,
@@ -1067,16 +1082,16 @@ async fn an_expired_snooze_that_stays_absent_is_removed_after_the_keep_period() 
     let row = |key: &str, ago: Dur| hangar_store::SnoozeRow {
         key: key.into(),
         kind: "need".into(),
-        until: Utc::now() - ago,
+        until: h.clock.now() - ago,
         silence_critical: false,
-        created_at: Utc::now() - ago - Dur::hours(3),
+        created_at: h.clock.now() - ago - Dur::hours(3),
         cause: "x".into(),
         returned_at: None,
     };
     h.e.store().set_snooze(row("need:health:old", Dur::days(8))).await.expect("old");
     h.e.store().set_snooze(row("need:health:recent", Dur::days(1))).await.expect("recent");
-    assert_eq!(h.e.return_snoozes(Utc::now()).await, 0);
-    let left: Vec<String> = h.e.store().ended_snoozes(Utc::now()).await.expect("rows").into_iter().map(|s| s.key).collect();
+    assert_eq!(h.e.return_snoozes(h.clock.now()).await, 0);
+    let left: Vec<String> = h.e.store().ended_snoozes(h.clock.now()).await.expect("rows").into_iter().map(|s| s.key).collect();
     assert_eq!(left, ["need:health:recent"], "the one past the keep period is gone, the other is kept");
 }
 
@@ -1087,7 +1102,7 @@ async fn a_source_that_reads_clear_ends_its_needs_and_their_snoozes() {
     let dir = home(false);
     let h = engine(dir.path(), &dir.path().join("t.db"));
     slack(&h, vec![Kind::RunFailed]).await;
-    let since = Utc::now() - Dur::hours(2);
+    let since = h.clock.now() - Dur::hours(2);
     let status =
         |failing: bool| hangar_store::ChannelStatus { last_code: Some(404), failing_since: failing.then_some(since), ..Default::default() };
     h.e.store().set_channel_status(ChannelKind::Slack, status(true)).await.expect("failing");
@@ -1096,15 +1111,15 @@ async fn a_source_that_reads_clear_ends_its_needs_and_their_snoozes() {
     // The channel works again: the read says so, and the snooze is over with the failure.
     h.e.store().set_channel_status(ChannelKind::Slack, status(false)).await.expect("works");
     h.e.needs_all().await;
-    assert!(h.e.store().active_snooze("need:channel:slack", Utc::now()).await.expect("row").is_none());
+    assert!(h.e.store().active_snooze("need:channel:slack", h.clock.now()).await.expect("row").is_none());
     // It fails again, with the very same `since`: a new need, shown, and nothing comes back late.
     h.e.store().set_channel_status(ChannelKind::Slack, status(true)).await.expect("failing again");
     assert!(h.e.needs().await.iter().any(|n| n.key == "channel:slack"), "never pre-snoozed");
-    assert_eq!(h.e.return_snoozes(Utc::now() + Dur::hours(4)).await, 0);
+    assert_eq!(h.e.return_snoozes(h.clock.now() + Dur::hours(4)).await, 0);
     // A hold: lifted, and the read says so.
     h.e.store().trip("vote", "r1").await.expect("held");
     h.e.snooze("need", "held:vote", SnoozeFor::Preset("1h".into()), false).await.expect("snoozed");
     h.e.store().release_trip("vote", None).await.expect("released");
     h.e.needs_all().await;
-    assert!(h.e.store().active_snooze("need:held:vote", Utc::now()).await.expect("row").is_none());
+    assert!(h.e.store().active_snooze("need:held:vote", h.clock.now()).await.expect("row").is_none());
 }

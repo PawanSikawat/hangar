@@ -18,7 +18,7 @@ use hangar_engine::executor::{Executors, ScriptedExecutor};
 use hangar_engine::notify::RecordingNotifier;
 use hangar_engine::runner::StartRun;
 use hangar_engine::tune::SuggestionView;
-use hangar_engine::{Engine, EngineError};
+use hangar_engine::{Clock, Engine, EngineError};
 use hangar_store::Store;
 use serde_json::{Map, json};
 
@@ -53,6 +53,8 @@ struct H {
     home: tempfile::TempDir,
     e: Engine,
     exec: ScriptedExecutor,
+    /// The engine's clock, which only the test moves: an undo window ends when the test says so (#66).
+    clock: Clock,
 }
 
 fn harness_with(file: &str) -> H {
@@ -70,13 +72,15 @@ fn harness_raw(file: &str) -> H {
     write(r, "automations/digest/automation.yaml", file);
     write(r, "automations/other/automation.yaml", FILE);
     let exec = ScriptedExecutor::new();
+    let clock = Clock::manual();
     let e = Engine::builder(r)
         .store(Store::in_memory().expect("store"))
         .executors(Executors::default().with("claude", Arc::new(exec.clone())))
         .notifier(Arc::new(RecordingNotifier::default()))
+        .clock(clock.clone())
         .build()
         .expect("engine");
-    H { home, e, exec }
+    H { home, e, exec, clock }
 }
 
 fn harness() -> H {
@@ -278,23 +282,19 @@ async fn enter_window(h: &H, body: &str) -> (Draft, String) {
 }
 
 /// `enter_window`, then the run let finish. The engine re-checks the run's own print when the window closes,
-/// so a test that waits for the send needs the run done by then; on a loaded machine a run can take seconds,
-/// which is why these tests use a window of `WINDOW_SECS` and not one second. A run that outlasts it stops the
-/// test with a clear message instead of failing somewhere after.
+/// so a test that waits for the send needs the run done by then. The window is on the test's clock, which
+/// stands still until the test advances it, so a slow machine cannot close it early.
 async fn propose_in_window(h: &H, body: &str) -> Draft {
     let (d, run) = enter_window(h, body).await;
     wait_for("the run to finish", || async { h.e.store().get_run(&run).await.expect("run").status.is_terminal() && !h.e.is_active(&run) })
         .await;
     let closes = d.send_at.expect("its window");
-    assert!(
-        now() + chrono::Duration::milliseconds(500) < closes,
-        "the run outlasted the {WINDOW_SECS} s undo window: the machine is too loaded"
-    );
+    assert!(h.clock.now() < closes, "the window is open until the test advances the clock");
     d
 }
 
-/// An undo window long enough for a whole run to finish inside it on a loaded machine.
-const WINDOW_SECS: u32 = 8;
+/// The undo window the tests write by hand.
+const WINDOW_SECS: u64 = 8;
 
 async fn wait_for<F: std::future::Future<Output = bool>>(what: &str, mut f: impl FnMut() -> F) {
     for _ in 0..3000 {
@@ -564,8 +564,9 @@ async fn an_autopilot_draft_inside_its_contract_waits_out_the_undo_window_then_g
     h.e.reload();
     let d = propose_in_window(&h, "Digest ready: https://github.com/example/lumen/pull/8").await;
     assert_eq!((d.status, d.policy), (DraftStatus::Sending, Policy::Auto), "it is in its undo window, not sent");
-    assert!(d.send_at.is_some_and(|at| at > now()));
+    assert!(d.send_at.is_some_and(|at| at > h.clock.now()));
     let id = d.id.clone();
+    h.clock.advance(Duration::from_secs(WINDOW_SECS));
     wait_for("the send", || async { h.e.store().get_draft(&id).await.expect("draft").status == DraftStatus::Sent }).await;
     let audit = h.e.store().list_audit(Default::default()).await.expect("audit");
     assert!(audit.iter().any(|a| a.action == "draft.sent" && a.actor == "digest"), "sent as the automation, not as the owner");
@@ -690,14 +691,16 @@ async fn an_automation_held_during_the_window_does_not_send_and_waits_for_the_ow
     assert_eq!(d.status, DraftStatus::Sending);
     h.e.store().trip("digest", "r").await.expect("trip");
     let id = d.id.clone();
-    // Held, it does not go early either: until the window is nearly over it is still counting down. The status
-    // is read first and the clock after, so a read that is still inside the window must have seen `sending`.
+    // Held, it does not go early either: until its window is over it is still counting down.
     let closes = d.send_at.expect("its window");
-    tokio::time::sleep(((closes - chrono::Duration::milliseconds(300)) - now()).to_std().unwrap_or_default()).await;
-    let status = h.e.store().get_draft(&id).await.expect("draft").status;
-    if now() < closes {
-        assert_eq!(status, DraftStatus::Sending, "nothing happens to it before its window closes");
-    }
+    h.clock.advance((closes - h.clock.now() - chrono::Duration::milliseconds(1)).to_std().expect("positive"));
+    h.clock.settle_timers(1).await;
+    assert_eq!(
+        h.e.store().get_draft(&id).await.expect("draft").status,
+        DraftStatus::Sending,
+        "nothing happens to it before its window closes"
+    );
+    h.clock.advance(Duration::from_millis(1));
     wait_for("it to go back", || async { h.e.store().get_draft(&id).await.expect("draft").status == DraftStatus::Pending }).await;
     let back = h.e.store().get_draft(&id).await.expect("draft");
     assert_eq!(back.outcome.as_deref(), Some(hangar_engine::hold::HELD_OUTCOME));
@@ -814,6 +817,7 @@ async fn an_autopilot_written_by_hand_sends_after_its_window_and_shows_what_it_s
     let d = propose_in_window(&h, "Digest https://github.com/example/lumen/pull/9").await;
     assert_eq!(d.status, DraftStatus::Sending);
     let id = d.id.clone();
+    h.clock.advance(Duration::from_secs(WINDOW_SECS));
     wait_for("the send", || async { h.e.store().get_draft(&id).await.expect("draft").status == DraftStatus::Sent }).await;
     let on = h.e.autopilots().await.expect("on");
     assert_eq!((on.len(), on[0].since, on[0].action.as_str()), (1, None, "note"), "written by hand: no date");
@@ -824,6 +828,7 @@ async fn an_autopilot_written_by_hand_sends_after_its_window_and_shows_what_it_s
     h.e.reload();
     let d = propose_in_window(&h, "Digest https://github.com/example/lumen/pull/9").await;
     let id = d.id.clone();
+    h.clock.advance(Duration::from_secs(WINDOW_SECS));
     wait_for("the send", || async { h.e.store().get_draft(&id).await.expect("draft").status == DraftStatus::Sent }).await;
     let view = h.e.suggestion(&v.suggestion.id).await.expect("view");
     assert_eq!(view.autopilot.and_then(|a| a.since), Some((1, 0)));
@@ -915,6 +920,7 @@ async fn a_draft_in_its_window_does_not_go_when_the_autopilot_was_narrowed_or_re
         write(h.home.path(), "automations/digest/automation.yaml", &text);
         h.e.reload();
         let id = d.id.clone();
+        h.clock.advance(Duration::from_secs(WINDOW_SECS));
         wait_for("it to wait for the owner", || async { h.e.store().get_draft(&id).await.expect("draft").status == DraftStatus::Pending })
             .await;
         assert_ne!(h.e.store().get_draft(&id).await.expect("draft").status, DraftStatus::Sent, "{name}");

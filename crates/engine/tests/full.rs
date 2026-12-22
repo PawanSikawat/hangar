@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use hangar_core::enums::*;
 use hangar_core::model::Run;
-use hangar_engine::Engine;
 use hangar_engine::executor::{Executors, ScriptedExecutor};
 use hangar_engine::notify::RecordingNotifier;
 use hangar_engine::runner::StartRun;
+use hangar_engine::{Clock, Engine};
 use hangar_store::{DraftFilter, ItemFilter, Store};
 use serde_json::{Map, json};
 
@@ -27,6 +27,8 @@ struct H {
     e: Engine,
     exec: ScriptedExecutor,
     notes: RecordingNotifier,
+    /// The engine's clock, which only the test moves: a late save retries when the test says (#66).
+    clock: Clock,
 }
 
 /// One run at a time; each call takes `delay`.
@@ -61,15 +63,17 @@ fn harness_on(exec: ScriptedExecutor, settings: &str) -> H {
     );
     write(r, "automations/vote/automation.yaml", "name: Vote\npermissions: { default: approve, log: auto }\n");
     let notes = RecordingNotifier::default();
+    let clock = Clock::manual();
     let e = Engine::builder(r)
         .store(Store::in_memory().expect("store"))
         .executors(Executors::default().with("claude", Arc::new(exec.clone())))
         .notifier(Arc::new(notes.clone()))
+        .clock(clock.clone())
         .watch_disk(true)
         .build()
         .expect("engine");
     assert!(e.registry().problems.is_empty(), "{:#?}", e.registry().problems);
-    H { home, e, exec, notes }
+    H { home, e, exec, notes, clock }
 }
 
 /// Waits for a condition, polling every 10 ms, for up to a minute: a loaded CI runner is slow, never wrong.
@@ -165,11 +169,18 @@ async fn runs_that_end_on_a_full_disk_are_saved_once_hangar_can_write_again() {
         "{:?}",
         h.notes.sent.lock().expect("sent")
     );
-    // Still full at the first retry; then room again: each is saved as it
-    // ended, and its end is audited.
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // Still full at the first retry (one second after it first failed); then room again: each is
+    // saved at the next retry (two seconds later), as it ended, and its end is audited.
+    h.clock.until_timers(2).await;
+    h.clock.advance(Duration::from_secs(1));
+    h.clock.settle_timers(2).await;
     assert_eq!(stored(&h.e, &first.id).await.status, RunStatus::Running);
     h.e.store().fail_writes(&["runs", "action_items"], false).await.expect("room again");
+    // The waits double: the second retry is two seconds after the first, not before.
+    h.clock.advance(Duration::from_millis(1999));
+    h.clock.settle_timers(2).await;
+    assert_eq!(stored(&h.e, &first.id).await.status, RunStatus::Running, "not saved before its retry");
+    h.clock.advance(Duration::from_millis(1));
     until("both runs to be saved", async || {
         stored(&h.e, &first.id).await.status.is_terminal() && stored(&h.e, &second.id).await.status.is_terminal()
     })
@@ -205,7 +216,12 @@ async fn a_late_save_never_overwrites_a_status_settled_meanwhile() {
     settled.status = RunStatus::Failed;
     settled.error = Some("Interrupted: Hangar stopped while this run was in progress.".into());
     h.e.store().save_run(settled.clone()).await.expect("settle");
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // The first retry (one second) and the second (two more) both find the run settled.
+    h.clock.until_timers(1).await;
+    h.clock.advance(Duration::from_secs(1));
+    h.clock.settle_timers(1).await;
+    h.clock.advance(Duration::from_secs(2));
+    h.clock.settle_timers(1).await;
     assert_eq!(stored(&h.e, &run.id).await, settled, "the late save left the settled run alone");
 }
 
@@ -236,6 +252,9 @@ async fn a_workspace_that_could_not_be_moved_is_moved_once_hangar_can_write() {
     assert!(live.exists() && !records.join("workspace").exists(), "its workspace could not move");
     assert!(h.notes.sent.lock().expect("sent").iter().any(|(t, _)| t == "Hangar could not save its records"));
     mode(0o700);
+    // The workspace is moved at the next retry, one second after the move failed.
+    h.clock.until_timers(1).await;
+    h.clock.advance(Duration::from_secs(1));
     until("the workspace to move", async || !live.exists() && records.join("workspace").exists()).await;
 }
 
