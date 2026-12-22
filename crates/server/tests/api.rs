@@ -1932,9 +1932,9 @@ async fn the_friction_log_is_written_in_batches_summarised_exported_and_deleted(
     assert_eq!((view["enabled"].clone(), view["events"].as_u64(), view["retention_days"].as_i64()), (json!(true), Some(2), Some(180)));
     // 16 fixed measures, wait.verify, three New… step times, (#43) notification-to-action in Telegram and in Slack,
     // (#45) seen-to-decided and inputs per draft, one at a time and in a batch, (#46) four question times,
-    // (#47) setup to the first starter's shadow draft, (#49) the time to the first action in a sitting and
-    // (#73) failed-run alerts per week.
-    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(33));
+    // (#47) setup to the first starter's shadow draft, (#49) the time to the first action in a sitting,
+    // (#73) failed-run alerts per week and (#71) the time to clear what waited after being away.
+    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(34));
     let dead = view["summary"]["tallies"].as_array().and_then(|t| t.iter().find(|x| x["key"] == "nav.dead_ends")).cloned();
     assert_eq!(dead.map(|d| (d["n"].as_u64(), d["of"].as_u64())), Some((Some(1), Some(0))), "a page left, none entered: a count, no rate");
 
@@ -2885,4 +2885,48 @@ async fn a_draft_whose_contract_or_case_changed_after_it_was_drawn_is_refused() 
     // Seen flagged, it is the owner's decision to make (the Inbox shows the warning).
     let flagged = drawn_draft(&a, &d.id).await;
     assert_eq!(a.send_seen("POST", &approve, Some(json!({})), Some(&flagged)).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn away_mode_is_switched_on_changed_and_ended_through_the_api() {
+    let a = app();
+    // Nothing yet: not on, no period.
+    let (s, v) = a.send("GET", "/api/away", None).await;
+    assert_eq!((s, v["on"].as_bool(), v["away"].is_null()), (StatusCode::OK, Some(false), true));
+    // A time that is not ahead, or past the limit, or a field that does not exist, is refused and changes nothing.
+    let past = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    assert_eq!(a.send("PUT", "/api/away", Some(json!({ "until": past }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let far = (chrono::Utc::now() + chrono::Duration::days(200)).to_rfc3339();
+    assert_eq!(a.send("PUT", "/api/away", Some(json!({ "until": far }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let soon = (chrono::Utc::now() + chrono::Duration::days(2)).to_rfc3339();
+    assert!(a.send("PUT", "/api/away", Some(json!({ "until": soon, "surprise": 1 }))).await.0.is_client_error());
+    assert_eq!(a.send("DELETE", "/api/away", None).await.0, StatusCode::CONFLICT, "not away");
+    // On: critical alerts break through unless said otherwise; the overview (the banner) and Today say so.
+    let (s, v) = a.send("PUT", "/api/away", Some(json!({ "until": soon }))).await;
+    assert_eq!((s, v["on"].as_bool(), v["away"]["critical_through"].as_bool()), (StatusCode::OK, Some(true), Some(true)), "{v}");
+    let (_, o) = a.send("GET", "/api/overview", None).await;
+    assert_eq!(o["away"]["critical_through"].as_bool(), Some(true));
+    let (_, t) = a.send("GET", "/api/today", None).await;
+    assert_eq!(t["away"]["state"].as_str(), Some("on"));
+    // Changed while on: the same period, critical alerts now wait too.
+    let (_, first) = a.send("GET", "/api/away", None).await;
+    let episode = first["away"]["episode"].clone();
+    // A form drawn with nothing running, or from another period, is refused and changes nothing (compare-and-set).
+    assert_eq!(a.send("PUT", "/api/away", Some(json!({ "until": soon, "critical_through": false }))).await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        a.send("PUT", "/api/away", Some(json!({ "until": soon, "critical_through": false, "episode": "someone-elses" }))).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(a.send("DELETE", "/api/away?episode=someone-elses", None).await.0, StatusCode::CONFLICT);
+    assert_eq!(a.send("GET", "/api/away", None).await.1["away"]["critical_through"].as_bool(), Some(true), "nothing changed");
+    let (s, v) = a.send("PUT", "/api/away", Some(json!({ "until": soon, "critical_through": false, "episode": episode }))).await;
+    assert_eq!(
+        (s, v["away"]["critical_through"].as_bool(), v["away"]["episode"] == first["away"]["episode"]),
+        (StatusCode::OK, Some(false), true)
+    );
+    // Back now: ended, and it is Today's return list.
+    let (s, v) = a.send("DELETE", &format!("/api/away?episode={}", episode.as_str().unwrap_or_default()), None).await;
+    assert_eq!((s, v["on"].as_bool(), v["over_at"].is_string()), (StatusCode::OK, Some(false), true), "{v}");
+    let (_, o) = a.send("GET", "/api/overview", None).await;
+    assert!(o["away"].is_null());
 }

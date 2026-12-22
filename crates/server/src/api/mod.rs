@@ -3,6 +3,7 @@
 mod agents;
 mod alerts;
 mod automations;
+mod away;
 mod drafts;
 mod friction;
 mod items;
@@ -25,6 +26,7 @@ pub fn routes() -> Router<Engine> {
         .route("/overview", get(system::overview))
         .route("/needs", get(system::needs))
         .route("/needs/{key}/answer", post(system::answer_need))
+        .route("/away", get(away::get).put(away::set).delete(away::end))
         .route("/today", get(system::today))
         .route("/today/seen", post(system::seen))
         .route("/events", get(system::events))
