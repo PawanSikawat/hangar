@@ -14,6 +14,8 @@ pub enum DesktopStatus {
     Off,
     /// Alerts show as desktop notifications.
     Available,
+    /// Not known yet: the service is being asked, in the background.
+    Checking,
     /// They cannot: why (no session bus, no notification service). Alerts still reach chats.
     Unavailable(String),
 }

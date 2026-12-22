@@ -547,7 +547,8 @@ pub fn desktop_check(status: &crate::notify::DesktopStatus) -> Option<CheckResul
     use crate::notify::DesktopStatus;
     let label = "Desktop notifications";
     Some(match status {
-        DesktopStatus::Off => return None,
+        // Not known yet: no row rather than a guess; the next look has the answer.
+        DesktopStatus::Off | DesktopStatus::Checking => return None,
         DesktopStatus::Available => {
             result("notifications".into(), "settings", label, CheckStatus::Pass, "alerts show as desktop notifications", None)
         }

@@ -51,3 +51,9 @@ async fn health_says_why_there_is_no_desktop_and_points_at_chats() {
 async fn a_home_without_desktop_notifications_has_no_row() {
     assert!(row(DesktopStatus::Off).await.is_none());
 }
+
+/// While the service is still being asked, Health shows no row rather than a guess, and does not wait.
+#[tokio::test]
+async fn a_status_still_being_checked_has_no_row_yet() {
+    assert!(row(DesktopStatus::Checking).await.is_none());
+}
