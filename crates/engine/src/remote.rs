@@ -144,9 +144,23 @@ pub(crate) enum Offered {
     /// Another caller holds the claim and answers for it. The caller delivers and drops nothing: a held
     /// row it is releasing stays where it is.
     Lost,
+    /// The channel was set up differently while the post was made (a new bot): the message was retired with
+    /// the credentials it was posted with, and the offer is made again under the new ones.
+    Changed,
+}
+
+/// What [`Engine::post_offer`] did.
+enum Posted {
+    /// Posted, and its message reference kept.
+    Sent,
+    /// Another caller holds the claim: nothing was posted.
+    Lost,
+    /// Posted, but the channel was set up differently meanwhile: retired, to be offered again.
+    Changed,
 }
 
 /// What a caller of [`Engine::offer_remote`] does when it holds the claim and its post fails.
+#[derive(Clone, Copy)]
 pub(crate) enum Fallback<'a> {
     /// The approval alert being raised: its plain message is delivered here, by its route.
     Alert { id: &'a str, alert: &'a hangar_core::alerts::Alert, route: hangar_core::alerts::Route },
@@ -281,7 +295,19 @@ impl<S: crate::Scope> Engine<S> {
     pub async fn remote_view(&self, d: &Draft) -> RemoteDraftView {
         let store = &self.inner.store;
         let offers = store.offers_for(&d.id).await.unwrap_or_default();
-        let offered_on = offers.iter().filter(|o| o.state == "open").map(|o| o.channel).collect();
+        // Only offers whose buttons can still be answered: not those of a changed bot, another chat or past their expiry.
+        let now = Utc::now();
+        let settings = self.alert_settings().ok();
+        let offered_on = offers
+            .iter()
+            .filter(|o| {
+                settings
+                    .as_ref()
+                    .and_then(|s| s.channels.get(&o.channel))
+                    .is_some_and(|ch| o.is_live(o.channel, &self.chat_target(ch), &self.chat_config(ch), now))
+            })
+            .map(|o| o.channel)
+            .collect();
         let decided_via = store.decided_via(&d.id).await.ok().flatten();
         let inbox_only = if d.status == DraftStatus::Pending && !self.interactive_channels().is_empty() {
             self.remote_refusal(d).await.map(|r| r.reason().to_string())
@@ -384,6 +410,24 @@ impl<S: crate::Scope> Engine<S> {
         at: chrono::DateTime<Utc>,
         fallback: Fallback<'_>,
     ) -> Result<Offered> {
+        // A bot swapped while the post was made retires that message and makes the offer again, under the new bot;
+        // twice at most, then the caller falls back.
+        for _ in 0..2 {
+            match self.offer_remote_once(draft_id, channel, at, fallback).await? {
+                Offered::Changed => continue,
+                found => return Ok(found),
+            }
+        }
+        Ok(Offered::Not)
+    }
+
+    async fn offer_remote_once(
+        &self,
+        draft_id: &str,
+        channel: ChannelKind,
+        at: chrono::DateTime<Utc>,
+        fallback: Fallback<'_>,
+    ) -> Result<Offered> {
         let Some(ch) = self.alert_settings()?.channels.get(&channel).cloned().filter(|c| c.interactive.is_some()) else {
             return Ok(Offered::Not);
         };
@@ -414,14 +458,7 @@ impl<S: crate::Scope> Engine<S> {
         let chat = self.chat_target(&ch);
         let config = self.chat_config(&ch);
         let now = Utc::now();
-        if store.offers_for(draft_id).await?.iter().any(|o| {
-            o.channel == channel
-                && o.state == "open"
-                && o.chat == chat
-                && o.config == config
-                && o.expires_at > now
-                && !o.message_ref.is_empty()
-        }) {
+        if store.offers_for(draft_id).await?.iter().any(|o| o.is_live(channel, &chat, &config, now) && !o.message_ref.is_empty()) {
             return Ok(Offered::Handled);
         }
         if let Some(why) = self.remote_refusal(&d).await {
@@ -442,8 +479,9 @@ impl<S: crate::Scope> Engine<S> {
         let result = self.post_offer(&ch, channel, &d.id, self.draft_seen(&d).await, chat, &m, m.truncated, &link).await;
         match result {
             // Another caller holds the claim (it posts, or its own failure falls back to the alert).
-            Ok(None) => Ok(Offered::Lost),
-            Ok(Some(_)) => {
+            Ok(Posted::Lost) => Ok(Offered::Lost),
+            Ok(Posted::Changed) => Ok(Offered::Changed),
+            Ok(Posted::Sent) => {
                 self.close_if_decided_meanwhile(draft_id).await;
                 self.friction_notification(channel.as_str(), AlertKind::Approval.as_str(), Some(&format!("inbox/{}", d.id)), false);
                 self.audit(
@@ -503,7 +541,16 @@ impl<S: crate::Scope> Engine<S> {
     /// with the credentials they were posted with.
     pub(crate) async fn retire_offers(&self, channel: ChannelKind, was: &Channel) {
         for o in self.inner.store.close_channel_offers(channel).await.unwrap_or_default() {
-            let _ = self.chat_edit(was, &o, "Hangar: this channel changed, so these buttons no longer work. Open Hangar to decide.").await;
+            self.edit_or_warn(was, channel, &o, "Hangar: this channel changed, so these buttons no longer work. Open Hangar to decide.")
+                .await;
+        }
+    }
+
+    /// Edit a chat message, saying why in the log (never with a token) where it cannot be: a message can be
+    /// edited only by the bot that posted it.
+    async fn edit_or_warn(&self, ch: &Channel, channel: ChannelKind, o: &Offer, text: &str) {
+        if let Err(e) = self.chat_edit(ch, o, text).await {
+            tracing::warn!("could not edit an offer's message in {channel}: {e}");
         }
     }
 
@@ -567,13 +614,13 @@ impl<S: crate::Scope> Engine<S> {
         m: &remote::Message,
         no_approve: bool,
         link: &str,
-    ) -> std::result::Result<Option<String>, String> {
+    ) -> std::result::Result<Posted, String> {
         let now = Utc::now();
         // An offer that can no longer be answered would hold the claim: close it first, saying so.
         let config = self.chat_config(ch);
         let stale = self.inner.store.retire_stale_offers(draft_id, channel, &chat, &config, now).await.map_err(|e| e.to_string())?;
         for o in &stale {
-            let _ = self.chat_edit(ch, o, "Hangar: these buttons expired. Open Hangar to decide.").await;
+            self.edit_or_warn(ch, channel, o, "Hangar: these buttons expired. Open Hangar to decide.").await;
         }
         let (approve, reject) = (remote::new_token(), remote::new_token());
         let offer = Offer {
@@ -591,14 +638,30 @@ impl<S: crate::Scope> Engine<S> {
         };
         let tokens = vec![(remote::token_key(&approve), Verb::Approve), (remote::token_key(&reject), Verb::Reject)];
         if !self.inner.store.add_offer(offer.clone(), tokens).await.map_err(|e| e.to_string())? {
-            return Ok(None);
+            return Ok(Posted::Lost);
         }
         let a = remote::callback_data(Verb::Approve, &approve);
         let r = remote::callback_data(Verb::Reject, &reject);
         match self.chat_send(ch, m, (!no_approve).then_some(a.as_str()), &r, link).await {
             Ok(reference) => {
                 let _ = self.inner.store.set_offer_message(&offer.id, &reference).await;
-                Ok(Some(reference))
+                // The channel may have been set up differently while this was posted (a new bot, the same chat): the
+                // message went out through the bot this call holds, and only that bot can still edit it. Retire it
+                // here, with those credentials, and hand back so a fresh offer is made under the new ones.
+                let now_config = self.alert_settings().ok().and_then(|s| s.channels.get(&channel).map(|c| self.chat_config(c)));
+                if now_config.as_deref() != Some(offer.config.as_str()) {
+                    let posted = Offer { message_ref: reference, ..offer.clone() };
+                    self.edit_or_warn(
+                        ch,
+                        channel,
+                        &posted,
+                        "Hangar: this channel changed, so these buttons no longer work. Open Hangar to decide.",
+                    )
+                    .await;
+                    let _ = self.inner.store.finish_offer(&offer.id).await;
+                    return Ok(Posted::Changed);
+                }
+                Ok(Posted::Sent)
             }
             Err(e) => {
                 let _ = self.inner.store.drop_offer(&offer.id).await;

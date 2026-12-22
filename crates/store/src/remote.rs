@@ -36,6 +36,15 @@ pub struct Offer {
     pub decided_via: Option<Via>,
 }
 
+impl Offer {
+    /// Whether the offer's buttons can still be answered in `channel` as it is set up now: open, in this chat,
+    /// made under this configuration of the bot (`config`), and not past its expiry. The one definition the
+    /// offer shortcut, the retirement of stale offers and the Inbox's "offered in" all use.
+    pub fn is_live(&self, channel: ChannelKind, chat: &str, config: &str, now: DateTime<Utc>) -> bool {
+        self.channel == channel && self.state == "open" && self.chat == chat && self.config == config && self.expires_at > now
+    }
+}
+
 /// What pressing a token found.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenUse {
@@ -134,7 +143,7 @@ impl Store {
                     tx.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE draft_id = ?1 AND channel = ?2 AND state = 'open'"))?;
                 q.query_map(params![id, channel.as_str()], offer)?.collect::<rusqlite::Result<Vec<_>>>()?
             };
-            let stale: Vec<Offer> = open.into_iter().filter(|o| o.expires_at <= now || o.chat != chat || o.config != config).collect();
+            let stale: Vec<Offer> = open.into_iter().filter(|o| !o.is_live(channel, &chat, &config, now)).collect();
             for o in &stale {
                 tx.execute("UPDATE remote_offers SET state = 'closed' WHERE id = ?1", [&o.id])?;
                 tx.execute("UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id = ?2", params![now, o.id])?;

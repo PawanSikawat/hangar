@@ -2162,20 +2162,40 @@ async fn a_bot_changed_while_an_offer_is_in_flight_does_not_leave_a_live_looking
     assert_ne!(new_token, TOKEN);
     h.e.set_alert_channel(
         ChannelKind::Telegram,
-        Some(Secret::Telegram { token: new_token, chat: OWNER.into() }),
+        Some(Secret::Telegram { token: new_token.clone(), chat: OWNER.into() }),
         vec![Kind::RunFailed, Kind::Approval],
     )
     .await
     .expect("a new bot, the same chat");
     release.notify_one();
     holder.await.expect("holder");
-    assert_eq!(h.fake.calls("sendMessage").len(), 1);
-    // The old bot's message is posted and open, but it is not this channel's.
-    h.e.offer_checked(&d.id).await;
-    assert_eq!(h.fake.calls("sendMessage").len(), 2, "a fresh offer was made under the new bot");
+    // The holder retired its own message with the bot it posted with, and offered again under the new one.
+    let sends = h.fake.calls("sendMessage");
+    assert_eq!(sends.len(), 2, "the old bot's post and the fresh one");
+    assert!(sends[0].path.contains(TOKEN), "the first went through the old bot: {}", sends[0].path);
+    assert!(sends[1].path.contains(&new_token) && !sends[1].path.contains(TOKEN), "the fresh one through the new: {}", sends[1].path);
+    let edits = h.fake.calls("editMessageText");
+    assert_eq!(edits.len(), 1);
+    assert!(edits[0].path.contains(TOKEN), "the old message was edited through the old bot, the only one that can: {}", edits[0].path);
+    assert!(edits[0].body["text"].as_str().unwrap_or_default().contains("channel changed"));
     let open: Vec<_> = h.e.store().offers_for(&d.id).await.expect("offers").into_iter().filter(|o| o.state == "open").collect();
-    assert_eq!(open.len(), 1, "the old one was retired");
-    // And now that one is live: another offer is the shortcut.
+    assert_eq!(open.len(), 1, "one live offer, the fresh one");
+    // And it is the shortcut now.
     h.e.offer_checked(&d.id).await;
     assert_eq!(h.fake.calls("sendMessage").len(), 2);
+}
+
+/// The Inbox says "offered in" only for buttons that can be answered: not an offer under another bot, nor one
+/// past its expiry.
+#[tokio::test]
+async fn the_inbox_lists_only_live_offers_as_offered() {
+    let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
+    let view = || async { h.e.remote_view(&h.e.store().get_draft(&d.id).await.expect("draft")).await.offered_on };
+    h.e.store().add_offer(dead_holders_claim(&d.id), vec![]).await.expect("an offer of another configuration");
+    assert!(view().await.is_empty(), "made under a bot this channel is not set up with");
+    h.e.store().drop_offer("dead").await.expect("released");
+    h.e.offer_checked(&d.id).await;
+    assert_eq!(view().await, [ChannelKind::Telegram]);
+    h.e.store().age_offers(25).await.expect("aged");
+    assert!(view().await.is_empty(), "past its expiry, not yet swept");
 }
