@@ -25,6 +25,7 @@
 //!   destination: [channel_id]   # no address: the target is this field's exact value
 //!   never_remote: true          # optional: never offered in Telegram or Slack (#43)
 //!   never_auto: true            # optional: never offered as an autopilot (#44)
+//!   review_alone: true          # optional: never decided in a batch (#45)
 //!   contract:                   # optional, on any kind: see `crate::contract`
 //!     to: [dev@example.org]
 //!     links: [github.com]
@@ -61,6 +62,10 @@ pub struct ActionSpec {
     /// the owner's own decision and is not touched.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub never_auto: bool,
+    /// Never decided as part of a batch (#45): every draft for this action is
+    /// opened and decided on its own page, whatever else is waiting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_alone: bool,
     /// What Hangar may suggest for it (#14 slice 13).
     #[serde(default, skip_serializing_if = "crate::analyse::AnalyseSpec::is_empty")]
     pub analyse: crate::analyse::AnalyseSpec,

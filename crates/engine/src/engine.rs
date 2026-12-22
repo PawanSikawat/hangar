@@ -40,6 +40,11 @@ pub(crate) struct Inner {
     pub alert_gate: tokio::sync::Mutex<()>,
     /// Drafts from Describe it (#32), kept for Save.
     pub described: Mutex<Vec<crate::compose::KeptDraft>>,
+    /// Each action as last loaded (its definition as JSON) and since when it has been that: a draft proposed
+    /// before it changed was checked against another contract, so it is decided on its own (#45). Kept in
+    /// memory; a change made while Hangar was stopped is not seen here, and the contract is checked again at
+    /// every decision anyway.
+    pub action_stamps: Mutex<HashMap<String, (String, chrono::DateTime<chrono::Utc>)>>,
     /// A pass of daily summaries (#31) is going: `tick` starts at most one.
     pub digesting: std::sync::atomic::AtomicBool,
     /// Set once Hangar is stopping (`stop_all_runs`): no run starts after it.
@@ -271,7 +276,7 @@ impl EngineBuilder {
             None => Arc::new(curl()),
         };
         let chat = self.chat.unwrap_or_else(|| crate::chat::ChatKit::real(curl(), resolver.clone()));
-        Ok(Engine {
+        let engine = Engine {
             inner: Arc::new(Inner {
                 layout,
                 registry: RwLock::new(Arc::new(registry)),
@@ -284,6 +289,7 @@ impl EngineBuilder {
                 chat,
                 chat_state: Default::default(),
                 alert_gate: tokio::sync::Mutex::new(()),
+                action_stamps: Mutex::new(HashMap::new()),
                 digesting: std::sync::atomic::AtomicBool::new(false),
                 stopping: std::sync::atomic::AtomicBool::new(false),
                 described: Mutex::new(Vec::new()),
@@ -330,7 +336,10 @@ impl EngineBuilder {
                 friction_pending: std::sync::atomic::AtomicUsize::new(0),
                 friction_once: std::sync::Mutex::new(std::collections::HashSet::new()),
             }),
-        })
+        };
+        // What is loaded now is the baseline: nothing has changed yet.
+        engine.stamp_actions(&engine.registry(), chrono::DateTime::<chrono::Utc>::MIN_UTC);
+        Ok(engine)
     }
 }
 
@@ -365,6 +374,7 @@ impl Engine {
         if let Ok(mut r) = self.inner.registry.write() {
             *r = Arc::clone(&fresh);
         }
+        self.stamp_actions(&fresh, chrono::Utc::now());
         if let Ok(mut h) = self.inner.health.write() {
             h.clear();
         }
@@ -373,6 +383,26 @@ impl Engine {
         self.describe_in_background();
         self.evals_in_background();
         fresh
+    }
+
+    /// Note which actions differ from the last load, and since when (see `Inner::action_stamps`).
+    pub(crate) fn stamp_actions(&self, reg: &Registry, now: chrono::DateTime<chrono::Utc>) {
+        let Ok(mut stamps) = self.inner.action_stamps.lock() else { return };
+        stamps.retain(|id, _| reg.actions.contains_key(id));
+        for (id, spec) in &reg.actions {
+            let json = serde_json::to_string(spec).unwrap_or_default();
+            match stamps.get(id) {
+                Some((old, _)) if *old == json => {}
+                _ => {
+                    stamps.insert(id.clone(), (json, now));
+                }
+            }
+        }
+    }
+
+    /// When `action` last changed since this Hangar started, or `None` when it has not (or is unknown).
+    pub(crate) fn action_changed_at(&self, action: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.inner.action_stamps.lock().ok()?.get(action).map(|(_, at)| *at)
     }
 
     /// `evals: on_change` (#3): without holding up the caller, run the evals

@@ -31,11 +31,16 @@ struct App {
 }
 
 fn app() -> App {
+    app_with("reply:\n  name: Reply\n  type: manual\n")
+}
+
+/// The app with this `actions.yaml`.
+fn app_with(actions: &str) -> App {
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
     // Codex and Antigravity point nowhere, so tests never start the real tools.
     write(r, "hangar.yaml", "claude_binary: sh\nagents:\n  codex: { binary: no-codex-here }\n  antigravity: { binary: no-agy-here }\n");
-    write(r, "actions.yaml", "reply:\n  name: Reply\n  type: manual\n");
+    write(r, "actions.yaml", &actions.replace("HOME", &r.display().to_string()));
     write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels: { read: [mcp__gmail__search] }\n");
     write(r, "skills/verify/SKILL.md", "---\nname: Verify\ndescription: Check signatures.\n---\nSteps.");
     write(r, "guidelines/voice.md", "# Voice\n\nNo filler.");
@@ -1951,4 +1956,126 @@ async fn an_earned_autopilot_is_offered_accepted_and_switched_back_through_the_a
     let needs = a.get("/api/needs").await;
     assert!(needs.as_array().is_some_and(|n| n.iter().any(|n| n["kind"] == "autopilot")), "{needs}");
     assert_eq!(a.get(&format!("/api/suggestions/{id}")).await["status"].as_str(), Some("undone"));
+}
+
+// ---- deciding similar drafts as one batch (#45) ----------------------------------------------
+
+/// A pending `log` draft for `vote`, written to the store directly.
+async fn pending_log(a: &App, body: &str) -> hangar_core::model::Draft {
+    use hangar_core::enums::{Closure, DraftStatus, Policy, RunStatus, TriggerKind};
+    let now = chrono::Utc::now();
+    let run = hangar_core::model::Run {
+        id: hangar_core::model::new_id(),
+        automation_id: "vote".into(),
+        case_id: None,
+        trigger: TriggerKind::Manual,
+        title: "Digest".into(),
+        status: RunStatus::Succeeded,
+        closure: Closure::Closed,
+        summary: None,
+        error: None,
+        inputs: json!({}),
+        event: None,
+        findings: vec![],
+        cost_usd: None,
+        agent: None,
+        model: None,
+        tokens: None,
+        steps: vec![],
+        deadline: None,
+        context: Default::default(),
+        created_at: now,
+        started_at: Some(now),
+        finished_at: Some(now),
+        eval: None,
+        stop: None,
+    };
+    a.engine.store().save_run(run.clone()).await.expect("run");
+    let d = hangar_core::model::Draft {
+        id: hangar_core::model::new_id(),
+        run_id: run.id,
+        automation_id: "vote".into(),
+        action: "log".into(),
+        target: Some("example/lumen#7".into()),
+        subject: Some("Digest".into()),
+        body: body.into(),
+        rationale: None,
+        policy: Policy::Approve,
+        status: if body == "earlier" { DraftStatus::Sent } else { DraftStatus::Pending },
+        outcome: None,
+        created_at: now,
+        decided_at: None,
+        send_at: None,
+        nothing_sent: false,
+        changed: vec![],
+        delivery: None,
+        shadow: false,
+    };
+    a.engine.store().save_draft(d.clone()).await.expect("draft");
+    d
+}
+
+#[tokio::test]
+async fn similar_drafts_are_listed_as_groups_and_decided_through_one_route_that_names_what_was_shown() {
+    let a = app_with("log:\n  name: Log\n  type: command\n  command: [sh, -c, 'cat >> HOME/out.log && echo logged']\n  stdin: body\n");
+    pending_log(&a, "earlier").await;
+    let (one, two, three) = (pending_log(&a, "first").await, pending_log(&a, "second").await, pending_log(&a, "third").await);
+    // The groups: each draft whole, with the hash of exactly that text.
+    let groups = a.get("/api/drafts/groups").await;
+    assert_eq!(groups.as_array().map(Vec::len), Some(1), "{groups}");
+    assert_eq!((groups[0]["key"].as_str(), groups[0]["action_name"].as_str()), (Some("group:vote:log"), Some("Log")));
+    let members = groups[0]["drafts"].as_array().expect("drafts").clone();
+    assert_eq!(members.len(), 3);
+    assert!(members.iter().all(|d| d["text_hash"].as_str().is_some_and(|h| h.len() == 64) && d["body"].is_string()));
+    let hash_of = |id: &str| members.iter().find(|d| d["id"] == id).map(|d| d["text_hash"].clone()).expect("member");
+    // The single list carries the same hash.
+    let listed = a.get("/api/drafts?status=pending").await;
+    assert_eq!(
+        listed.as_array().and_then(|l| l.iter().find(|d| d["id"] == json!(one.id)).map(|d| d["text_hash"].clone())),
+        Some(hash_of(&one.id))
+    );
+
+    // The second changes after it was shown: it is reported, not sent.
+    let mut changed = a.engine.store().get_draft(&two.id).await.expect("draft");
+    changed.body = "second, rewritten".into();
+    a.engine.store().update_draft(changed, hangar_core::enums::DraftStatus::Pending).await.expect("changed");
+    let body = json!({ "verb": "approve", "drafts": [
+        { "id": one.id, "text_hash": hash_of(&one.id) },
+        { "id": two.id, "text_hash": hash_of(&two.id) },
+        { "id": three.id, "text_hash": hash_of(&three.id) },
+    ] });
+    let (s, out) = a.send("POST", "/api/drafts/batch", Some(body.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert_eq!(
+        out["decided"].as_array().map(|d| d.iter().map(|d| d["status"].clone()).collect::<Vec<_>>()),
+        Some(vec![json!("sent"), json!("sent")]),
+        "{out}"
+    );
+    assert_eq!(out["skipped"][0]["id"], json!(two.id));
+    assert!(out["skipped"][0]["why"].as_str().is_some_and(|w| w.contains("changed after it was shown")), "{out}");
+    assert_eq!(std::fs::read_to_string(a._home.path().join("out.log")).expect("log"), "firstthird");
+    // Sent again, nothing goes twice.
+    let (_, again) = a.send("POST", "/api/drafts/batch", Some(body)).await;
+    assert_eq!(again["decided"].as_array().map(Vec::len), Some(0), "{again}");
+    assert_eq!(std::fs::read_to_string(a._home.path().join("out.log")).expect("log"), "firstthird");
+
+    // A bad request decides nothing: no drafts, an unknown verb or field.
+    for bad in [
+        json!({ "verb": "approve", "drafts": [] }),
+        json!({ "verb": "send", "drafts": [] }),
+        json!({ "verb": "reject", "drafts": [], "extra": 1 }),
+    ] {
+        let (s, _) = a.send("POST", "/api/drafts/batch", Some(bad)).await;
+        assert!(s.is_client_error(), "{s}");
+    }
+    // Rejecting the rest, with a reason.
+    let (s, out) = a
+        .send(
+            "POST",
+            "/api/drafts/batch",
+            Some(json!({ "verb": "reject", "reason": "later", "drafts": [{ "id": two.id, "text_hash": "wrong" }] })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(out["decided"].as_array().map(Vec::len), Some(0), "a hash that is not the text decides nothing: {out}");
 }

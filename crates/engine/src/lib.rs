@@ -23,6 +23,7 @@ pub mod authority;
 pub mod auto;
 pub mod autopilot;
 pub mod autoverify;
+pub mod batch;
 pub mod budget;
 pub mod bus;
 pub mod cap_tune;

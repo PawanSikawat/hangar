@@ -161,6 +161,8 @@ pub fn routes() -> Router<Engine> {
         .route("/eval-sets/{set}/accept", post(automations::accept_evals))
         .route("/automations/{id}/learn", post(proposals::learn))
         .route("/drafts", get(drafts::list))
+        .route("/drafts/groups", get(drafts::groups))
+        .route("/drafts/batch", post(drafts::batch))
         .route("/drafts/{id}/approve", post(drafts::approve))
         .route("/drafts/{id}/reject", post(drafts::reject))
         .route("/drafts/{id}/undo", post(drafts::undo))

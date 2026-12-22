@@ -590,6 +590,7 @@ list-reply:
   undo_secs: 60                        # default 60, at most 3600; 0 sends at once
   never_remote: true                   # optional: never offered in Telegram or Slack; decided in the Inbox only (#43)
   never_auto: true                     # optional: never offered as an autopilot, and an autopilot entry for it never sends (#44)
+  review_alone: true                   # optional: never decided in a batch; every draft is opened and decided on its own (#45)
   contract:                            # optional, on any kind: limits Hangar checks on every draft
     to: [dev@example.org]              # recipients: an address, or *@domain
     links: [github.com, "*.example.org"]   # hosts links may point to; [] = no links

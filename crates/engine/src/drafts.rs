@@ -32,6 +32,22 @@ pub struct DraftEdit {
     pub target: Option<String>,
 }
 
+/// What drafts decided in one batch share (#45).
+pub(crate) struct Together {
+    /// How many drafts the owner decided at once: the friction log's batch size.
+    pub size: u32,
+    /// When every draft's undo window ends.
+    pub window_end: chrono::DateTime<Utc>,
+}
+
+/// An audit payload that also says the decision was part of a batch.
+fn with_batch(mut payload: serde_json::Value, together: Option<&Together>) -> serde_json::Value {
+    if let (Some(t), Some(o)) = (together, payload.as_object_mut()) {
+        o.insert("batch".into(), json!(t.size));
+    }
+    payload
+}
+
 /// What makes two drafts the same message: one automation, one action, and
 /// the message it replies to (or one target, or one subject). `None` when
 /// there is none of them.
@@ -241,6 +257,20 @@ impl Engine {
     /// owner was shown: the hash is compared before the draft is claimed and
     /// again once it is (a draft that changed in between is put back).
     pub async fn decide_draft_via(&self, id: &str, edit: DraftEdit, mode: Deliver, origin: Origin) -> Result<Draft> {
+        self.decide_draft_in(id, edit, mode, origin, None).await
+    }
+
+    /// The one approve path: the Inbox, a chat and a batch (#45) all end here.
+    /// `together`: this decision is one of a batch, whose drafts share one undo
+    /// window and are marked as decided together in the friction log.
+    pub(crate) async fn decide_draft_in(
+        &self,
+        id: &str,
+        edit: DraftEdit,
+        mode: Deliver,
+        origin: Origin,
+        together: Option<&Together>,
+    ) -> Result<Draft> {
         if edit.body.as_deref().is_some_and(|b| b.trim().is_empty()) {
             return Err(EngineError::Invalid("the body cannot be empty".into()));
         }
@@ -327,7 +357,7 @@ impl Engine {
         }
         // The owner's decision is evidence for what the automation should learn (#4).
         self.record_decision(&current, Some(&edited), None).await;
-        self.friction_decided(&current, &edited, origin.via);
+        self.friction_decided(&current, &edited, origin.via, together.map(|t| t.size));
         let mut d = self.inner.store.get_draft(id).await?;
         if let Some(b) = edit.body {
             d.body = b;
@@ -339,7 +369,8 @@ impl Engine {
             d.target = Some(t).filter(|t| !t.trim().is_empty());
         }
         if undo > 0 {
-            let at = Utc::now() + chrono::Duration::seconds(undo as i64);
+            // A batch's drafts end their window at the same moment.
+            let at = together.map_or_else(|| Utc::now() + chrono::Duration::seconds(undo as i64), |t| t.window_end);
             d.send_at = Some(at);
             d.status = next;
             if !self.inner.store.update_draft(d.clone(), next).await? {
@@ -349,12 +380,16 @@ impl Engine {
                 "me",
                 "draft.sending",
                 format!("draft:{id}"),
-                json!({ "action": d.action, "send_at": at, "target": d.target, "subject": d.subject, "body": d.body, "channel": origin.via }),
+                with_batch(
+                    json!({ "action": d.action, "send_at": at, "target": d.target, "subject": d.subject, "body": d.body, "channel": origin.via }),
+                    together,
+                ),
             )
             .await;
             self.inner.bus.publish("draft", Some(id));
             self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Approve, origin.via, &d)).await;
-            self.send_after_undo_window(id.to_string(), at, Duration::from_secs(undo), origin.via, None);
+            let wait = if together.is_some() { (at - Utc::now()).to_std().unwrap_or_default() } else { Duration::from_secs(undo) };
+            self.send_after_undo_window(id.to_string(), at, wait, origin.via, None);
             // Your decision, as saved, is evidence about the contract too (#14 slice 10).
             let _ = self.suggest_contract(&d.action).await;
             return Ok(d);
@@ -367,7 +402,10 @@ impl Engine {
             "me",
             "draft.approved",
             format!("draft:{id}"),
-            json!({ "action": d.action, "mode": mode, "target": d.target, "subject": d.subject, "body": d.body, "channel": origin.via }),
+            with_batch(
+                json!({ "action": d.action, "mode": mode, "target": d.target, "subject": d.subject, "body": d.body, "channel": origin.via }),
+                together,
+            ),
         )
         .await;
         self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Approve, origin.via, &d)).await;
@@ -629,6 +667,17 @@ impl Engine {
     /// [`Self::reject_draft`] for a decision made in `origin.via` (#43); with
     /// `origin.expect` the draft must still be the text that was shown.
     pub async fn reject_draft_via(&self, id: &str, reason: Option<String>, origin: Origin) -> Result<Draft> {
+        self.reject_draft_in(id, reason, origin, None).await
+    }
+
+    /// The one reject path, shared with a batch (#45).
+    pub(crate) async fn reject_draft_in(
+        &self,
+        id: &str,
+        reason: Option<String>,
+        origin: Origin,
+        together: Option<&Together>,
+    ) -> Result<Draft> {
         if let Some(h) = &origin.expect
             && *h != hangar_core::remote::text_hash(&self.inner.store.get_draft(id).await?)
         {
@@ -646,7 +695,7 @@ impl Engine {
         d.outcome = reason.filter(|r| !r.trim().is_empty()).map(|r| format!("Rejected: {r}"));
         self.inner.store.update_draft(d.clone(), DraftStatus::Rejected).await?;
         self.record_decision(&d, None, d.outcome.as_deref()).await;
-        self.friction_rejected(&d, origin.via);
+        self.friction_rejected(&d, origin.via, together.map(|t| t.size));
         let _ = self.suggest_contract(&d.action).await;
         self.audit("me", "draft.rejected", format!("draft:{id}"), json!({ "reason": d.outcome, "channel": origin.via })).await;
         // The first rejection of an autopilot's draft switches it back (#44).

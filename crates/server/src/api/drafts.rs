@@ -36,6 +36,8 @@ pub struct DraftView {
     /// Agent actions: it has tools to search mail for the thread.
     can_search: bool,
     undo_secs: Option<u64>,
+    /// The hash of exactly this text ([`hangar_core::remote::text_hash`]): what a batch names (#45).
+    text_hash: String,
     /// The action's contract, each rule against the draft's current text.
     contract: Vec<hangar_core::contract::RuleCheck>,
     /// Hangar refused it (its contract, or where it goes): it never waited
@@ -57,56 +59,106 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiRe
             ..Default::default()
         })
         .await?;
-    let reg = e.registry();
     let mut out = Vec::with_capacity(drafts.len());
     for d in drafts {
-        let run = e.store().get_run(&d.run_id).await.ok();
-        let flagged = match run.as_ref().and_then(|r| r.case_id.as_deref()) {
-            Some(c) => e.store().get_case(c).await.is_ok_and(|c| c.flag.is_some()),
-            None => false,
-        };
-        let run_title = run.map(|r| r.title);
-        let action = reg.actions.get(&d.action);
-        let (via, can_send, can_draft, can_search, undo_secs) = match action.map(|a| &a.kind) {
-            Some(ActionKind::Agent { connector, send, draft, find, undo_secs, .. }) => (
-                Some(reg.connectors.get(connector).map_or_else(|| connector.clone(), |c| c.name.clone())),
-                send.is_some(),
-                draft.is_some(),
-                !find.is_empty(),
-                Some(*undo_secs),
-            ),
-            _ => (None, true, false, false, None),
-        };
-        let named: Vec<String> = d.delivery.iter().flat_map(|x| x.to.iter().chain(&x.cc)).cloned().collect();
-        let contract = action
-            .and_then(|a| a.contract.as_ref())
-            .map(|c| {
-                c.evaluate(&hangar_core::contract::DraftText {
-                    automation: &d.automation_id,
-                    target: d.target.as_deref(),
-                    subject: d.subject.as_deref(),
-                    body: &d.body,
-                    recipients: &named,
-                })
+        out.push(view(&e, d).await);
+    }
+    Ok(Json(out))
+}
+
+/// One draft as the Inbox shows it.
+async fn view(e: &Engine, d: Draft) -> DraftView {
+    let reg = e.registry();
+    let run = e.store().get_run(&d.run_id).await.ok();
+    let flagged = match run.as_ref().and_then(|r| r.case_id.as_deref()) {
+        Some(c) => e.store().get_case(c).await.is_ok_and(|c| c.flag.is_some()),
+        None => false,
+    };
+    let run_title = run.map(|r| r.title);
+    let action = reg.actions.get(&d.action);
+    let (via, can_send, can_draft, can_search, undo_secs) = match action.map(|a| &a.kind) {
+        Some(ActionKind::Agent { connector, send, draft, find, undo_secs, .. }) => (
+            Some(reg.connectors.get(connector).map_or_else(|| connector.clone(), |c| c.name.clone())),
+            send.is_some(),
+            draft.is_some(),
+            !find.is_empty(),
+            Some(*undo_secs),
+        ),
+        _ => (None, true, false, false, None),
+    };
+    let named: Vec<String> = d.delivery.iter().flat_map(|x| x.to.iter().chain(&x.cc)).cloned().collect();
+    let contract = action
+        .and_then(|a| a.contract.as_ref())
+        .map(|c| {
+            c.evaluate(&hangar_core::contract::DraftText {
+                automation: &d.automation_id,
+                target: d.target.as_deref(),
+                subject: d.subject.as_deref(),
+                body: &d.body,
+                recipients: &named,
             })
-            .unwrap_or_default();
-        out.push(DraftView {
-            remote: e.remote_view(&d).await,
-            contract,
-            refused: hangar_engine::drafts::refused_by_hangar(d.outcome.as_deref()),
-            flagged,
-            run_title,
-            action_name: action.map(|a| a.name.clone()),
-            action_kind: action.map(|a| crate::views::action_kind(&a.kind)),
-            via,
-            can_send,
-            can_draft,
-            can_search,
-            undo_secs,
-            draft: d,
+        })
+        .unwrap_or_default();
+    DraftView {
+        remote: e.remote_view(&d).await,
+        contract,
+        refused: hangar_engine::drafts::refused_by_hangar(d.outcome.as_deref()),
+        flagged,
+        run_title,
+        action_name: action.map(|a| a.name.clone()),
+        action_kind: action.map(|a| crate::views::action_kind(&a.kind)),
+        via,
+        can_send,
+        can_draft,
+        can_search,
+        undo_secs,
+        text_hash: hangar_core::remote::text_hash(&d),
+        draft: d,
+    }
+}
+
+/// A group of drafts the Inbox shows as one row (#45).
+#[derive(Serialize)]
+pub struct GroupView {
+    key: String,
+    automation_id: String,
+    action: String,
+    action_name: Option<String>,
+    /// Each draft whole, with the hash of exactly the text in it.
+    drafts: Vec<DraftView>,
+}
+
+/// The drafts that may be decided together, computed now: nothing is stored.
+pub async fn groups(State(e): State<Engine>) -> ApiResult<Vec<GroupView>> {
+    let mut out = vec![];
+    for g in e.draft_groups().await? {
+        let mut drafts = Vec::with_capacity(g.drafts.len());
+        for (d, _) in g.drafts {
+            drafts.push(view(&e, d).await);
+        }
+        out.push(GroupView {
+            action_name: e.registry().actions.get(&g.action).map(|a| a.name.clone()),
+            key: g.key,
+            automation_id: g.automation_id,
+            action: g.action,
+            drafts,
         });
     }
     Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchBody {
+    verb: hangar_engine::batch::Verb,
+    /// The drafts exactly as shown: each id with the hash of its text.
+    drafts: Vec<hangar_engine::batch::Shown>,
+    reason: Option<String>,
+}
+
+/// Decide the drafts shown, one by one through the same gate as a single decision.
+pub async fn batch(State(e): State<Engine>, Json(b): Json<BatchBody>) -> ApiResult<hangar_engine::batch::BatchResult> {
+    Ok(Json(e.decide_batch(b.verb, b.drafts, b.reason).await?))
 }
 
 #[derive(Deserialize, Default)]

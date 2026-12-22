@@ -135,23 +135,32 @@ impl Engine {
     }
 
     /// The owner decided a draft: `current` as it was proposed, `edited` as approved (the same text is an approval as is).
-    pub(crate) fn friction_decided(&self, current: &Draft, edited: &Draft, via: hangar_core::remote::Via) {
+    /// `batch`: how many drafts the owner decided together (#45), or `None` for one on its own.
+    pub(crate) fn friction_decided(&self, current: &Draft, edited: &Draft, via: hangar_core::remote::Via, batch: Option<u32>) {
         let changed = current.body != edited.body || current.subject != edited.subject || current.target != edited.target;
         let (how, bucket) = if changed {
             (friction::How::Edit, Some(friction::edit_bucket(&current.body, &edited.body)))
         } else {
             (friction::How::Approve, None)
         };
-        self.friction_decision(current, how, bucket, via);
+        self.friction_decision(current, how, bucket, via, batch);
     }
 
     /// The owner rejected a draft.
-    pub(crate) fn friction_rejected(&self, d: &Draft, via: hangar_core::remote::Via) {
-        self.friction_decision(d, friction::How::Reject, None, via);
+    pub(crate) fn friction_rejected(&self, d: &Draft, via: hangar_core::remote::Via, batch: Option<u32>) {
+        self.friction_decision(d, friction::How::Reject, None, via, batch);
     }
 
     /// `via`: where it was decided (`inbox`, `telegram`, `slack`), kept as the event's element (#43).
-    fn friction_decision(&self, d: &Draft, how: friction::How, bucket: Option<friction::Bucket>, via: hangar_core::remote::Via) {
+    /// A decision made in a batch (#45) carries `flag: true` and the batch's size as `count`.
+    fn friction_decision(
+        &self,
+        d: &Draft,
+        how: friction::How,
+        bucket: Option<friction::Bucket>,
+        via: hangar_core::remote::Via,
+        batch: Option<u32>,
+    ) {
         self.friction(Kind::DraftDecided, |e| {
             e.element = tag(via.as_str());
             e.entity = tag(&d.id);
@@ -159,6 +168,8 @@ impl Engine {
             e.action = tag(&d.action);
             e.how = Some(how);
             e.bucket = bucket;
+            e.flag = batch.map(|_| true);
+            e.count = batch;
             // Spans restarts, so it is the difference of two saved times.
             e.duration_ms = Some(ms(Utc::now() - d.created_at));
         });

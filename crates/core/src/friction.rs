@@ -523,10 +523,18 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
             ready_to_decided.add(e.at, d);
         }
     }
+    // Decided in a batch (#45): the engine marks each such decision `flag`; the page's per-draft
+    // input event for it carries the batch's time and keys shared out, so the two kinds compare.
+    let grouped: std::collections::HashSet<&str> =
+        decisions.iter().filter(|e| e.flag == Some(true)).filter_map(|e| e.entity.as_ref().map(Tag::as_str)).collect();
+    let (mut grouped_time, mut single_time, mut grouped_inputs, mut single_inputs) =
+        (Samples::default(), Samples::default(), Samples::default(), Samples::default());
     let mut kind_durations: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
     for e in of_kind(Kind::DecisionInput) {
+        let in_batch = e.entity.as_ref().is_some_and(|id| grouped.contains(id.as_str()));
         if let Some(d) = e.duration_ms {
             seen_to_decided.add(e.at, d);
+            if in_batch { &mut grouped_time } else { &mut single_time }.add(e.at, d);
             let action = e.entity.as_ref().and_then(|id| drafts.get(id.as_str())).and_then(|(_, a)| *a);
             if let Some(a) = action {
                 kind_durations.entry(a).or_default().push(d);
@@ -534,6 +542,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         }
         if let Some(c) = e.count {
             inputs.add(e.at, u64::from(c));
+            if in_batch { &mut grouped_inputs } else { &mut single_inputs }.add(e.at, u64::from(c));
         }
     }
     for e in of_kind(Kind::DecisionPage) {
@@ -740,6 +749,10 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         m(&seen_to_decided, "decide.seen_to_decided", "Decisions", "Seen to decided", Unit::Ms),
         m(&page, "decide.page_time", "Decisions", "Time on the page before deciding", Unit::Ms),
         m(&inputs, "decide.inputs", "Decisions", "Clicks and keys per decision", Unit::Count),
+        m(&single_time, "decide.single_seen_to_decided", "Decisions", "Seen to decided, one at a time", Unit::Ms),
+        m(&grouped_time, "decide.grouped_seen_to_decided", "Decisions", "Seen to decided, per draft in a batch", Unit::Ms),
+        m(&single_inputs, "decide.single_inputs", "Decisions", "Clicks and keys per draft, one at a time", Unit::Count),
+        m(&grouped_inputs, "decide.grouped_inputs", "Decisions", "Clicks and keys per draft in a batch", Unit::Count),
         m(&per_sitting, "decide.per_sitting", "Decisions", "Decisions per sitting", Unit::Count),
         m(&inbox_len, "wait.inbox_length", "Waiting on you", "Inbox length", Unit::Count),
         m(&inbox_oldest, "wait.inbox_oldest", "Waiting on you", "Oldest row in the Inbox", Unit::Ms),
@@ -800,6 +813,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         tally("decide.approved", "Decisions", "Approved as drafted", by_how(How::Approve), Some(decisions.len())),
         tally("decide.edited", "Decisions", "Edited then decided", by_how(How::Edit), Some(decisions.len())),
         tally("decide.rejected", "Decisions", "Rejected", by_how(How::Reject), Some(decisions.len())),
+        tally("decide.batched", "Decisions", "Decided in a batch", grouped.len(), Some(decisions.len())),
         sizes,
         by_channel,
         tally("decide.undone", "Decisions", "Sends undone in the window", count_of(Kind::DraftUndone), Some(sent)),
@@ -1079,6 +1093,24 @@ mod tests {
         assert_eq!((row.n, row.approved, row.edited, row.rejected), (2, 0, 1, 1));
         assert_eq!(s.automations.len(), 6, "one row per automation and action");
         assert_eq!(measure(&s, "decide.ready_to_decided").n, 7);
+    }
+
+    #[test]
+    fn decisions_in_a_batch_are_measured_apart_from_those_decided_one_at_a_time() {
+        let mut evs = vec![];
+        for (id, batch, ms, keys) in
+            [("s1", false, 20_000u64, 3u32), ("s2", false, 30_000, 5), ("g1", true, 4_000, 1), ("g2", true, 6_000, 1)]
+        {
+            let mut d = decided(id, 3, How::Approve, 10, "reply");
+            d.flag = Some(batch);
+            evs.extend([d, input(id, 3, ms, keys)]);
+        }
+        let s = summarise(&evs, at(5));
+        assert_eq!(measure(&s, "decide.grouped_seen_to_decided").p50, Some(4_000), "the lower middle of 4 s and 6 s");
+        assert_eq!(measure(&s, "decide.single_seen_to_decided").p50, Some(20_000));
+        assert_eq!((measure(&s, "decide.grouped_inputs").p90, measure(&s, "decide.single_inputs").p90), (Some(1), Some(5)));
+        assert_eq!(measure(&s, "decide.inputs").n, 4, "the overall measure still counts every decision");
+        assert_eq!((tally_of(&s, "decide.batched").n, tally_of(&s, "decide.batched").of), (2, Some(4)));
     }
 
     #[test]
