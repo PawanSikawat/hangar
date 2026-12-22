@@ -690,7 +690,7 @@ impl Engine {
             }
         };
         let (offer, verb) = match used {
-            TokenUse::Consumed(o, v) => (o, v),
+            TokenUse::Consumed(o, v) => (*o, v),
             TokenUse::Used => {
                 return self.refuse_press(&p, "used", "Already decided: this button was used or the draft was decided elsewhere.").await;
             }

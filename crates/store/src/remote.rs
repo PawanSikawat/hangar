@@ -40,7 +40,7 @@ pub struct Offer {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenUse {
     /// First use, in time: the offer and what the button decides.
-    Consumed(Offer, Verb),
+    Consumed(Box<Offer>, Verb),
     /// Used before (or its offer was closed by a decision elsewhere).
     Used,
     /// Past its expiry.
@@ -217,7 +217,7 @@ impl Store {
             let Ok(verb) = verb.parse::<Verb>() else { return Ok(TokenUse::Unknown) };
             tx.execute("UPDATE remote_tokens SET used_at = ?1 WHERE offer_id = ?2 AND used_at IS NULL", params![now, offer_id])?;
             tx.commit()?;
-            Ok(TokenUse::Consumed(o, verb))
+            Ok(TokenUse::Consumed(Box::new(o), verb))
         })
         .await
     }
