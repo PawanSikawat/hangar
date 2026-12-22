@@ -27,6 +27,8 @@ case "$(uname -s)/$(uname -m)" in
   Darwin/arm64)  target=aarch64-apple-darwin ;;
   Darwin/x86_64) target=x86_64-apple-darwin ;;
   Linux/x86_64)  target=x86_64-unknown-linux-gnu ;;
+  Linux/aarch64 | Linux/arm64) target=aarch64-unknown-linux-gnu ;;
+  Linux/armv[0-9]* | Linux/armhf) fail "32-bit ARM ($(uname -m)) is not supported: Hangar publishes no release binary for it; build from source: cargo install --git https://github.com/$REPO hangar" ;;
   *) fail "no release binary for $(uname -s) $(uname -m); build from source: cargo install --git https://github.com/$REPO hangar" ;;
 esac
 asset="hangar-$target.tar.gz"
@@ -72,10 +74,13 @@ case "$tag" in
 esac
 
 if [ "$signed_in" = 1 ]; then
-  gh release download "$tag" -R "$REPO" -p "$asset" -p "$asset.sha256" -p "$bundle" -D "$tmp"
+  gh release download "$tag" -R "$REPO" -p "$asset" -p "$asset.sha256" -p "$bundle" -D "$tmp" \
+    || fail "could not download $asset from release $tag: that release may not include a build for $target; nothing was installed"
+  [ -s "$tmp/$asset" ] && [ -s "$tmp/$asset.sha256" ] \
+    || fail "release $tag has no $asset (or its checksum): it was published without a build for $target; try a newer release, or build from source: cargo install --git https://github.com/$REPO hangar. Nothing was installed"
 else
   url="https://github.com/$REPO/releases/download/$tag"
-  get "$url/$asset" -o "$tmp/$asset" || fail "download failed; for a private repository, install and sign in to the GitHub CLI (gh auth login) first"
+  get "$url/$asset" -o "$tmp/$asset" || fail "could not download $asset from release $tag: that release may not include a build for $target; for a private repository, install and sign in to the GitHub CLI (gh auth login) first; or build from source: cargo install --git https://github.com/$REPO hangar"
   get "$url/$asset.sha256" -o "$tmp/$asset.sha256" || fail "could not download the checksum"
   # The bundle is needed only to check it, which needs gh.
   if [ "$have_gh" = 1 ]; then

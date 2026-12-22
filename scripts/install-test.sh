@@ -26,6 +26,16 @@ if command -v shasum >/dev/null 2>&1; then sum="shasum -a 256"; else sum="sha256
 echo '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}' > "$rel/$T.sigstore.json"
 cp "$rel/$T" "$work/good.tar.gz"
 
+# The same for Linux ARM64, in a release of its own (and one without it, as a release made before
+# that build existed).
+L=hangar-aarch64-unknown-linux-gnu.tar.gz
+rel_arm="$work/release-arm"
+mkdir -p "$rel_arm/hangar-aarch64-unknown-linux-gnu" "$work/release-old"
+printf '#!/bin/sh\necho "hangar 9.9.9 arm"\n' > "$rel_arm/hangar-aarch64-unknown-linux-gnu/hangar"
+chmod +x "$rel_arm/hangar-aarch64-unknown-linux-gnu/hangar"
+(cd "$rel_arm" && tar -czf "$L" hangar-aarch64-unknown-linux-gnu && $sum "$L" > "$L.sha256")
+echo '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}' > "$rel_arm/$L.sigstore.json"
+
 # ---- the PATH: the real tools install.sh uses, plus stand-ins ----
 tools="$work/tools"
 mkdir -p "$tools"
@@ -34,7 +44,8 @@ for t in sh mktemp rm mkdir install tar gzip cat cp grep shasum sha256sum perl; 
   [ -n "$p" ] && ln -s "$p" "$tools/$t"
 done
 # shellcheck disable=SC2016 # the stand-in's own "$1", expanded when it runs
-printf '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n' > "$tools/uname"
+# The machine is Apple silicon unless STUB_OS / STUB_ARCH say otherwise.
+printf '#!/bin/sh\ncase "$1" in -s) echo "${STUB_OS:-Darwin}" ;; -m) echo "${STUB_ARCH:-arm64}" ;; esac\n' > "$tools/uname"
 
 # curl: answers /releases/latest with the tag in STUB_LATEST (as GitHub's
 # redirect does), serves the release folder for any tag, records each URL.
@@ -168,6 +179,40 @@ run moved-spelling 0 gh=1 HANGAR_VERSION=v0.1.00
 ok "only v0.1.0 itself is the old one" "logged '--repo PawanSikawat/hangar' && ! logged 'pecsorabs'"
 run moved-own-repo 0 gh=1 HANGAR_VERSION=v0.1.0 HANGAR_REPO=someone/hangar
 ok "a repository named by HANGAR_REPO is checked under its own name, unpinned" "logged '--repo someone/hangar' && ! logged 'pecsorabs' && installed"
+
+# Linux on ARM (#52): aarch64 and arm64 are the same machine; 32-bit ARM has no build.
+for arch in aarch64 arm64; do
+  run "linux-$arch" 0 gh=1 STUB_GH_AUTHED=1 RELEASE="$rel_arm" STUB_OS=Linux STUB_ARCH=$arch
+  ok "$arch installs the aarch64 Linux build" "installed && says 'Installed hangar 9.9.9 arm'"
+  ok "downloads that archive, its checksum and bundle" "logged 'release download v1.2.3 -R PawanSikawat/hangar -p $L -p $L.sha256 -p $L.sigstore.json'"
+  ok "verifies its provenance like the others" "logged 'attestation verify $L --repo PawanSikawat/hangar --bundle $L.sigstore.json' && logged '--source-ref refs/tags/v1.2.3'"
+done
+run linux-arm-unverified 0 RELEASE="$rel_arm" STUB_OS=Linux STUB_ARCH=aarch64 HANGAR_ALLOW_UNVERIFIED=1
+ok "without gh the checksum is still checked, from the release's file" "installed && logged 'curl https://github.com/PawanSikawat/hangar/releases/download/v1.2.3/$L.sha256'"
+# A release made before the ARM build: said plainly, nothing installed, never unverified.
+for authed in 0 1; do
+  run "linux-arm-old-release-$authed" 1 gh=1 STUB_GH_AUTHED=$authed RELEASE="$work/release-old" STUB_OS=Linux STUB_ARCH=aarch64
+  ok "nothing installed" "! installed"
+  ok "says the release has no build for this machine" "says 'aarch64-unknown-linux-gnu'"
+done
+run linux-arm-old-release-unverified 1 RELEASE="$work/release-old" STUB_OS=Linux STUB_ARCH=aarch64 HANGAR_ALLOW_UNVERIFIED=1
+ok "nothing installed, and why" "! installed && says 'may not include a build for aarch64-unknown-linux-gnu'"
+run linux-arm-v0-1-0 1 gh=1 RELEASE="$work/release-old" STUB_OS=Linux STUB_ARCH=aarch64 HANGAR_VERSION=v0.1.0
+ok "v0.1.0 has no ARM build: refused" "! installed && says 'build from source'"
+for arch in armv7l armv6l armv8l armhf; do
+  run "linux-$arch" 1 gh=1 STUB_OS=Linux STUB_ARCH=$arch
+  ok "$arch is refused, pointing to a source build" "! installed && says '32-bit ARM' && says 'build from source: cargo install'"
+  # shellcheck disable=SC2016 # expanded by ok's eval
+  ok "downloads nothing" '[ ! -s "$case_dir/log" ]'
+done
+run linux-other 1 gh=1 STUB_OS=Linux STUB_ARCH=riscv64
+ok "another CPU still has no binary" "! installed && says 'no release binary for Linux riscv64'"
+# A changed ARM archive fails its checksum.
+cp "$rel_arm/$L" "$work/good-arm.tar.gz"
+printf x >> "$rel_arm/$L"
+run linux-arm-tampered 1 gh=1 RELEASE="$rel_arm" STUB_OS=Linux STUB_ARCH=aarch64
+ok "a changed ARM archive fails its checksum" "! installed && says 'checksum mismatch'"
+cp "$work/good-arm.tar.gz" "$rel_arm/$L"
 
 run odd-tag 1 gh=1 'STUB_LATEST=v1;rm'
 ok "nothing installed" "! installed"
