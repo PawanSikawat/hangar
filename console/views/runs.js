@@ -18,7 +18,34 @@ function listPane(show, sel, runs = RUNS) {
   const rows = runs.filter(PICK[show]);
   return html`<div class="list-top">${tabs(FILTERS.map(([l, k]) => [l, null, k]), show, "", { hrefFor: () => "#" })}</div>
     <div class="rows">${rows.length ? rows.map((r) => row(runRing(r.status), html`<a href="#">${r.title}</a>`, r.age,
-      meta([r.waitingVerify ? html`<span class="warn">waiting for Verify safety</span>` : label(r.status), r.auto, label(r.trigger), r.tripped ? html`<span class="bad">possible injection</span>` : !["queued", "running"].includes(r.status) && r.closure !== "closed" ? label(r.closure) : ""]), { on: r.id === sel, id: r.id })) : empty("No runs here.", "Start one from an automation's page.", { icon: "runs" })}</div>`;
+      meta([r.waitingVerify ? html`<span class="warn">waiting for Verify safety</span>` : label(r.status), r.auto, label(r.trigger), r.retry ? retryTag(r.retry) : "", r.tripped ? html`<span class="bad">possible injection</span>` : !["queued", "running"].includes(r.status) && r.closure !== "closed" ? label(r.closure) : ""]), { on: r.id === sel, id: r.id })) : empty("No runs here.", "Start one from an automation's page.", { icon: "runs" })}</div>`;
+}
+
+/** #73 automatic retries: the run's place in its chain, as the list and the page say it. */
+const retryTag = (x) => (x.attempt > 0 ? html`<span class="info">retried automatically (${x.attempt} of ${x.of})</span>` : x.next ? html`<span class="info">retrying at ${x.next}</span>` : x.why ? html`<span class="muted">not retried</span>` : html`<span class="muted">retried automatically</span>`);
+const T = (id, status, trigger, age, retry, extra = {}) => ({ id, status, closure: "open", title: "[PR #418] Fix the retry jitter", auto: "pr-review", trigger, age, retry, ...extra });
+const CHAIN = {
+  pending: [T("t1", "failed", "event", "2m", { attempt: 0, of: 2, next: "14:35" }, { noItem: true })],
+  running: [T("t3", "running", "retry", "1m", { attempt: 2, of: 2 }), T("t2", "failed", "retry", "31m", { attempt: 1, of: 2 }, { noItem: true }), T("t1", "failed", "event", "36m", { attempt: 0, of: 2 }, { noItem: true })],
+  last: [T("t3", "failed", "retry", "1m", { attempt: 2, of: 2 }), T("t2", "failed", "retry", "31m", { attempt: 1, of: 2 }, { noItem: true }), T("t1", "failed", "event", "36m", { attempt: 0, of: 2 }, { noItem: true })],
+  done: [T("t7", "succeeded", "retry", "1m", { attempt: 1, of: 2 }, { closure: "closed" }), T("t1", "failed", "event", "7m", { attempt: 0, of: 2 }, { noItem: true })],
+  acted: [T("t4", "failed", "event", "4m", { attempt: 0, of: 2, why: "it may have acted" })],
+  gave: [T("t5", "failed", "event", "9m", { attempt: 0, of: 2, why: "its next run started" }), T("t6", "succeeded", "schedule", "1m", null, { closure: "closed" })],
+};
+const ATTEMPTS = [["First try", "t1", "failed", "12:58"], ["Retry 1 of 2, after 5 min", "t2", "failed", "13:04"], ["Retry 2 of 2, after 30 min", "t3", null, "13:35"]];
+const attemptsCard = (n, here, doneStatus) => card({
+  icon: "refresh", title: "Automatic retries", tag: `${n} of 3 tries`,
+  body: tbl(["Try", "Run", "Result", ["When", "nw"]], ATTEMPTS.slice(0, n).map(([what, id, st, when]) => [what, id === here ? html`<b>this run</b>` : lnk("open", "#"), pill(id === "t3" ? doneStatus : st, (id === "t3" ? doneStatus : st) === "failed" ? "bad" : "info"), when])),
+  note: "A run that failed because of a rate limit, a provider that is down or a lost connection is tried again by itself, up to twice, only when it cannot have acted yet. Hangar decides that from what the tool reports, never from what the run said.",
+});
+/** The failure as the retry chain says it, instead of the plain "The run failed." */
+function retryBlock(r, kind) {
+  if (kind === "pending") return html`${alert("Retrying automatically at 14:35 (1 of 2).", html`The provider rate-limited it, a cause that passes on its own. Hangar runs it again then and tells you only if the last try fails too: nothing is asked of you now. Retry in the header starts it now and cancels this one.`, "info")}${card({ icon: "refresh", title: "Automatic retries", tag: "1 of 3 tries", body: tbl(["Try", "Run", "Result", ["When", "nw"]], [["First try", html`<b>this run</b>`, pill("failed", "bad"), "12:58"], ["Retry 1 of 2", html`<span class="muted">waits until 14:35</span>`, pill("waiting", "info"), ""]]), note: "Retries wait 5 and 30 minutes (auto_retry_waits_secs in hangar.yaml; an empty list turns them off)." })}`;
+  if (kind === "running") return html`${alert("Retried automatically (2 of 2).", "The last automatic try. If it fails too, you get the usual failed-run alert, naming the retries.", "info")}${attemptsCard(3, "t3", "running")}`;
+  if (kind === "last") return html`${alert("The run failed, after 2 automatic retries.", html`Claude stopped: API Error: Request rejected (429). The retries ran out, so this is the one alert you get. Retry in the header runs it again.`, "bad")}${attemptsCard(3, "t3", "failed")}`;
+  if (kind === "done") return html`${alert("It worked on automatic retry 1 of 2.", "The first try was rate-limited; nobody was interrupted.", "ok")}${card({ icon: "refresh", title: "Automatic retries", tag: "2 of 3 tries", body: tbl(["Try", "Run", "Result", ["When", "nw"]], [["First try", lnk("open", "#"), pill("failed", "bad"), "12:58"], ["Retry 1 of 2, after 5 min", html`<b>this run</b>`, pill("succeeded", "ok"), "13:04"]]) })}`;
+  if (kind === "acted") return alert("The run failed.", html`Claude stopped: API Error: 529. It was not retried on its own: it may have acted, because it may run granted programs (jq). A run like that is never repeated without you.`, "bad");
+  return html`${alert("The run failed.", html`Claude stopped: API Error: Request rejected (429). Its automatic retry was dropped: the automation's next run started, and only one run goes at a time. ${lnk("Open that run", "#")}.`, "bad")}`;
 }
 
 const tx = (lines) => html`<div class="tx">${lines.map(([k, c, t, mono]) => html`<div class="ln"><span class="k ${c}">${k}</span><span class="v${mono ? " mono" : ""}">${t}</span></div>`)}</div>`;
@@ -142,7 +169,8 @@ const STOPS = {
   month: ["Stopped at what this month left: $0.40.", html`pr-review has spent $29.60 of its $30.00 this month (<span class="mono">budget.monthly_usd</span>). It runs again on 1 January, or when you raise the monthly budget.`, null],
 };
 
-function runDetail(r, { transcript = "", prompt = false, released = false, stop = "", lookups = false, overSoft = false, verifyBlocked = false } = {}) {
+function runDetail(r, opts = {}) {
+  const { transcript = "", prompt = false, released = false, stop = "", lookups = false, overSoft = false, verifyBlocked = false } = opts;
   const active = ["queued", "running"].includes(r.status);
   const codex = r.auto === "issue-triage";
   const agy = r.auto === "docs-links";
@@ -152,12 +180,14 @@ function runDetail(r, { transcript = "", prompt = false, released = false, stop 
   const items = r.tripped ? [[pri("required"), lnk("Check run [DISCUSS] Rename the default queue for possible prompt injection", "#"), own("me"), itemStatus(released ? "done" : "open")]]
     : r.id === "r2"
     ? [[pri("recommended"), lnk("Reply on the legacy plugin deprecation thread", "#"), own("me"), itemStatus("open")], [pri("optional"), lnk("Review: deny rule blocked gh pr checkout", "#"), own("me"), itemStatus("open")]]
+    : r.noItem ? []
     : r.status === "failed" ? [[pri("required"), lnk(`Investigate failed run: ${r.title}`, "#"), own("me"), itemStatus("in_progress")]]
       : r.status === "blocked" ? [[pri("required"), lnk("Fix health check: GitHub login", "#"), own("me"), itemStatus("open")]]
         : r.id === "r1" ? [[pri("optional"), lnk("Wait for the storage split to be [MERGED]", "#"), own("someone"), itemStatus("blocked")]] : [];
   return html`
     ${dhead(html`${runPill(r.status)}${active || r.eval ? "" : closurePill(r.closure)}${r.eval ? pill("eval", "info") : ""}${r.tripped && !released ? pill("held", "bad") : ""}`, active ? btn("Cancel", { icon: "x" }) : r.tripped && !released || r.eval ? html`${btn("Re-run…", { icon: "refresh", disabled: true })}${btn("Retry", { icon: "refresh", disabled: true })}` : html`${btn("Re-run…", { icon: "refresh" })}${btn("Retry", { icon: "refresh" })}`, { href: "#", label: "Runs" })}
     ${head(r.title, facts)}
+    ${opts.retry ? retryBlock(r, opts.retry) : ""}
     ${r.waitingVerify ? alert("Waiting for Verify safety.", html`Codex updated to 0.178.0 and has not passed Verify safety for that version. Hangar is running the check itself (started by Hangar, a few cents); this run starts as soon as it passes, and is blocked if it fails or has not finished within 45 minutes. Waiting for 3m. ${lnk("Open AI tools", "#")}`, "info") : ""}
     ${verifyBlocked ? alert("Blocked: Codex 0.178.0 failed its safety check.", html`Hangar ran Verify safety itself after the update and the tool wrote outside its run folder. Nothing ran. One row waits in your ${lnk("Inbox", "#")}; press Verify safety on ${lnk("AI tools", "#")} once it is fixed, then Retry.`, "bad") : ""}
     ${r.tripped && !released ? alert("Possible prompt injection: issue-triage is held.", html`This run tried to reach Hangar's records and a loopback address after reading the thread. Until you decide, nothing from issue-triage runs or is carried out on its own: auto drafts wait in the Inbox instead of being sent, and new events wait.`, "bad") : ""}
@@ -171,7 +201,7 @@ function runDetail(r, { transcript = "", prompt = false, released = false, stop 
     ${opts.heldGrant ? alert("issue-triage is held.", "A grant is still offered, but nothing is recommended while the automation is held.", "bad") : ""}
     ${r.refused ? refusedCard(opts.q) : ""}
     ${agy ? agyCards() : ""}
-    ${r.status === "failed" && stop ? alert(STOPS[stop][0], STOPS[stop][1], "bad", STOPS[stop][2] ? btn(STOPS[stop][2][0], { cls: "sm", icon: "plus" }) : "") : r.status === "failed" ? alert("The run failed.", "Claude stopped after 48 turns: it reached its budget (max_budget_usd)", "bad") : ""}
+    ${opts.retry ? "" : r.status === "failed" && stop ? alert(STOPS[stop][0], STOPS[stop][1], "bad", STOPS[stop][2] ? btn(STOPS[stop][2][0], { cls: "sm", icon: "plus" }) : "") : r.status === "failed" ? alert("The run failed.", "Claude stopped after 48 turns: it reached its budget (max_budget_usd)", "bad") : ""}
     ${r.status === "blocked" && !verifyBlocked ? alert("Blocked before it started.", "Preflight checks failed: GitHub login (You are not logged into any GitHub hosts.)", "warn") : ""}
     ${opts.blockedQ ? questionBlock(blockedQ(opts.blockedQ)) : ""}
     ${r.id === "r2" ? card({ icon: "info", title: "Summary", body: html`<div class="md"><p>The proposal deprecates legacy plugins in 3.3 and removes them in 4.0. Consensus so far is positive (4 in favour, no objections). Two gaps: the warning does not name the new hook for each argument, and the new check misses positional calls.</p><p>Drafted a reply for the list and a review comment on #4711.</p></div>` })
@@ -196,7 +226,7 @@ function runDetail(r, { transcript = "", prompt = false, released = false, stop 
 }
 
 function page(show, sel, opts = {}) {
-  const r = RUNS.find((x) => x.id === sel);
+  const r = (opts.runs || RUNS).find((x) => x.id === sel);
   top(r ? ["Work", "Runs", r.title] : ["Work", "Runs"]);
   const { list, detail } = layout("split", { sel: !!r });
   list(listPane(show, sel, opts.runs));
@@ -225,6 +255,13 @@ view("runs", {
     tripwire: { label: "Tripped: possible prompt injection, automation held", sel: true, tall: true, covers: ["signals judged from tool calls", "evidence as plain text", "held pill", "auto draft held", "Not an attack / Keep held"], render: () => page("all", "r9") },
     "tripwire-released": { label: "Not an attack: hold lifted, draft still waits", sel: true, covers: ["POST /runs/:id/tripwire {verdict}", "item done", "flag cleared"], render: () => { page("all", "r9", { released: true }); toasts([["Hold lifted on issue-triage · its draft waits in the Inbox", "ok", "Open"]]); } },
     antigravity: { label: "A run on Antigravity: its calls read like the other tools' (#35)", sel: true, covers: ["the tool and its tokens", "a refused command, grouped", "the finding"], render: () => page("all", "r10") },
+    "retry-pending": { label: "Failed for a passing reason: retrying by itself at 14:35, nothing asked of you (#73)", sel: true, covers: ["Run.context.auto_retry", "GET /runs/:id auto_retry.next", "no item and no alert while a retry is coming"], render: () => page("failed", "t1", { runs: CHAIN.pending, retry: "pending" }) },
+    "retry-running": { label: "Automatic retry 2 of 2, running: the attempts are linked (#73)", sel: true, covers: ["auto_retry.attempts", "retried automatically (2 of 2) in the list"], render: () => page("all", "t3", { runs: CHAIN.running, retry: "running" }) },
+    "retry-succeeded": { label: "An automatic retry worked: the chain ends without an alert (#73)", sel: true, covers: ["auto_retry.attempts", "no alert, no item"], render: () => page("all", "t7", { runs: CHAIN.done, retry: "done" }) },
+    "retry-last-failed": { label: "The last attempt failed too: the one alert, naming the retries (#73)", sel: true, covers: ["alert after the last attempt only", "the required item", "attempts linked"], render: () => page("failed", "t3", { runs: CHAIN.last, retry: "last" }) },
+    "retry-not-retried": { label: "A run that may have acted is never retried on its own, and says why (#73)", sel: true, covers: ["the twin eligibility rule", "auto_retry.why_not"], render: () => page("failed", "t4", { runs: CHAIN.acted, retry: "acted" }) },
+    "retry-gave-way": { label: "The automation's next run started: the retry gave way (#73)", sel: true, covers: ["one run at a time", "the failure announced when nothing retries it"], render: () => page("failed", "t5", { runs: CHAIN.gave, retry: "gave" }) },
+    "retry-list": { label: "The list: where each run stands in its chain (#73)", covers: ["retried automatically (n of 2)", "retrying at", "not retried"], render: () => page("all", "", { runs: [...CHAIN.running, ...CHAIN.acted, ...CHAIN.gave] }) },
     failed: { label: "Failed", sel: true, covers: ["error", "investigate item", "Retry"], render: () => page("failed", "r4") },
     "waiting-verify": { label: "Waiting for Verify safety: a new tool version is being checked (#42)", sel: true, covers: ["Run.status queued + waiting_for verify", "45 minute bound", "starts when the check passes"], render: () => page("active", "r11") },
     "blocked-verify": { label: "Blocked: the automatic Verify safety failed (#42)", sel: true, covers: ["usual reason", "one Inbox row, not one per run"], render: () => page("failed", "r3", { verifyBlocked: true }) },
