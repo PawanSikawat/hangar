@@ -53,8 +53,12 @@ let writes = 0;
 const idleCallbacks = [];
 /** Whether a change (any request that is not a read) is still waiting for its answer. */
 export const writesOutstanding = () => writes > 0;
-/** Run `fn` once no change is outstanding (now, if none is). */
-export function afterWrites(fn) { if (writes === 0) fn(); else idleCallbacks.push(fn); }
+/** Run `fn` once no change is outstanding (now, if none is). Returns what cancels it, for a view that is left meanwhile. */
+export function afterWrites(fn) {
+  if (writes === 0) { fn(); return () => {}; }
+  idleCallbacks.push(fn);
+  return () => { const i = idleCallbacks.indexOf(fn); if (i >= 0) idleCallbacks.splice(i, 1); };
+}
 
 async function request(path, { method = "GET", body, seen }) {
   const headers = {};

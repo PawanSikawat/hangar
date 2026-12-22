@@ -1137,9 +1137,16 @@ export async function renderInbox(host, params) {
   // While any decision is outstanding the page's own update (the server's event for that very decision can arrive before
   // its answer) waits: it runs once the answer is in, so a press that succeeds is never reported as a change.
   let deferred = false;
+  let mounted = true;
+  let cancelDeferred = () => {};
+  let deferredTimer = null;
   const stop = onChange(["draft", "proposal", "eval", "suggestion", "health", "registry", "alert", "automation", "snooze"], async () => {
+    if (!mounted) return undefined;
     if (!writesOutstanding()) return live();
-    if (!deferred) { deferred = true; afterWrites(() => setTimeout(() => { deferred = false; live(); }, 0)); }
+    if (!deferred) {
+      deferred = true;
+      cancelDeferred = afterWrites(() => { deferredTimer = setTimeout(() => { deferred = false; if (mounted) live(); }, 0); });
+    }
     return undefined;
   });
   return {
@@ -1149,6 +1156,12 @@ export async function renderInbox(host, params) {
       await refresh();
       await showDetail();
     },
-    teardown() { stop(); stopChanged(); stopKeys(); clearInterval(countdown); },
+    teardown() {
+      // Nothing queued may run on whatever page the owner went to next.
+      mounted = false;
+      cancelDeferred();
+      clearTimeout(deferredTimer);
+      stop(); stopChanged(); stopKeys(); clearInterval(countdown);
+    },
   };
 }
