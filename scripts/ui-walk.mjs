@@ -1549,6 +1549,38 @@ await step("agents-not-installed", async () => {
     await api("POST", "/reload");
   }
 });
+// A tool built for another CPU (#52): not installed, with the reason, on its card and on the first-run page. The demo's
+// Antigravity is pointed at a little ELF file for the other CPU for one screen each, then put back.
+const foreignCpu = join(home, "foreign-agy");
+const withForeignAgy = async (fn) => {
+  const conf = join(home, "hangar.yaml");
+  const before = readFileSync(conf, "utf8");
+  const other = process.arch === "arm64" ? 62 : 183;
+  const elf = Buffer.alloc(64);
+  elf.write("\x7fELF", 0, "latin1");
+  elf[4] = 2;
+  elf[5] = 1;
+  elf.writeUInt16LE(other, 18);
+  writeFileSync(foreignCpu, elf);
+  chmodSync(foreignCpu, 0o755);
+  try {
+    writeFileSync(conf, before.replace(/(antigravity: \{ binary: "?)([^ }"]+)/, `$1${foreignCpu}`));
+    await api("POST", "/reload");
+    await expect(async () => (await api("GET", "/agents?fresh=true")).find((a) => a.id === "antigravity")?.problem?.includes("cannot run on this machine"), "Antigravity reads as unable to run here");
+    await fn();
+  } finally {
+    writeFileSync(conf, before);
+    rmSync(foreignCpu, { force: true });
+    await api("POST", "/reload");
+  }
+};
+await step("agents-foreign-cpu", () => withForeignAgy(async () => {
+  await go("#/agents");
+  await expect(() => b.eval("document.body.textContent.includes('Antigravity is not installed.') && document.body.textContent.includes('cannot run on this machine') && document.body.textContent.includes('Install the build for this machine')"), "the card says why it cannot run");
+  if (await b.eval("document.body.textContent.includes('`antigravity`')")) throw new Error("the reason keeps its code quotes");
+  await b.eval("[...document.querySelectorAll('#view .card')].find((c) => c.textContent.includes('cannot run on this machine')).scrollIntoView({ block: 'center' })");
+  await shoot("agents-foreign-cpu");
+}));
 // Newer safety checks a tool has not run (#39): the demo's Antigravity record
 // predates them. Named on its card and in the Inbox; nothing is blocked.
 const agyState = (await api("GET", "/agents?fresh=true")).find((a) => a.id === "antigravity");
@@ -1986,6 +2018,16 @@ await step("alerts-default", async () => {
   await b.until("document.getElementById('alert-history')", 8000);
   await expect(() => b.eval("document.getElementById('alert-history').textContent.includes('a run failed') && !!document.getElementById('channel-slack')"), "the history in Hangar's words, and the channels");
   await shoot("alerts-default");
+});
+// The desktop target is named by the platform the server runs on (#51): "This Mac" on macOS, "This computer" elsewhere.
+const onMac = process.platform === "darwin";
+await step("alerts-desktop-words", async () => {
+  await go("#/alerts");
+  await b.until("document.getElementById('channel-macos')", 8000);
+  const [lower, card, other] = onMac ? ["this Mac", "macOS notifications", "this computer"] : ["this computer", "Desktop notifications", "this Mac"];
+  const words = JSON.stringify({ lower, upper: lower[0].toUpperCase() + lower.slice(1), card, other });
+  await expect(() => b.eval(`(() => { const w = ${words}; const t = document.body.textContent; const c = document.getElementById('channel-macos').textContent; return c.includes(w.card) && t.includes('What leaves ' + w.lower) && !t.toLowerCase().includes(w.other); })()`), "the desktop target is named for this platform");
+  await shoot(onMac ? "alerts-default-desktop" : "alerts-linux-desktop");
 });
 await step("alerts-setup-webhook", async () => {
   await b.click('[data-setup="webhook"]');
@@ -2503,6 +2545,12 @@ await step("inbox-autopilot-window", async () => {
 // one confirmation checks, writes paused starters and tries them in shadow, and a starter is switched on
 // only by its own button. Claude Code is the proposed tool.
 const startersOnDisk = () => readdirSync(join(home, "automations")).filter((n) => n.startsWith("first-"));
+await step("start-foreign-cpu", () => withForeignAgy(async () => {
+  await go("#/start");
+  await b.until("document.body.textContent.includes('Found on this machine') && !!document.querySelector('[data-go=\"claude\"]')", 90000);
+  await expect(() => b.eval("[...document.querySelectorAll('.setup-row')].some((r) => r.textContent.includes('Antigravity') && r.textContent.includes('cannot run on this machine'))"), "the first-run page says why too");
+  await shoot("start-foreign-cpu");
+}));
 await step("start-found", async () => {
   await go("#/start");
   // Finding starts each tool's own status command: on a slow machine that takes a while.

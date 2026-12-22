@@ -1032,6 +1032,8 @@ async fn only_a_page_opened_with_hangar_open_reads_or_acts() {
     assert!(anon_meta["version"].is_string() && anon_meta.get("home").is_none() && anon_meta.get("settings").is_none(), "{anon_meta}");
     let meta = call("GET", "/api/meta", Some(&a.token), None, None).await.1;
     assert!(meta["home"].is_string() && meta["settings"]["listen"].is_string(), "{meta}");
+    assert_eq!(meta["os"], std::env::consts::OS, "the UI names the desktop target by it");
+    assert!(anon_meta.get("os").is_none(), "{anon_meta}");
     assert_eq!(call("GET", "/api/session", None, None, None).await.1["authed"], false);
     assert_eq!(call("GET", "/api/session", Some(&a.token), None, None).await.1["authed"], true);
     // A changing request from another origin (another local port) is refused even with a token.

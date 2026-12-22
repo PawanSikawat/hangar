@@ -12,6 +12,7 @@ import { keyGuard } from "../key-guard.js";
 import { html, v, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, skelDetail, pill, lnk, label, meta, runRing, alert, ticks, checkRing, tbl } from "../components.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, heldWhileEditing, hasEdits } from "../page.js";
 import { onChange } from "../live.js";
+import { desktopWords } from "../desktop.js";
 import { setCrumbs } from "../shell.js";
 import { needHandlers } from "../need-handlers.js";
 import { copyText } from "../utils.js";
@@ -116,6 +117,8 @@ const NEED_KEY = /^(held|problem|health|channel|verify|autopilot):|^disk$/;
 const day = (iso) => (iso ? new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short" }) : "");
 
 export async function renderInbox(host, params) {
+  // What the desktop target is called here (#51): by the platform the server runs on.
+  const desktop = desktopWords((await api("/meta").catch(() => null))?.os);
   const { list, detail, select: selectPane } = layout(host, "split");
   let p = params;
   let drafts = [];
@@ -202,7 +205,7 @@ export async function renderInbox(host, params) {
       health: n.subject === "app"
         ? "Hangar itself is affected until these pass. They run again on a reload, or now with Check again."
         : "Its runs are blocked before they start until these pass. Checks run again after each run, on a reload, or now with Check again.",
-      channel: "A test that gets through clears this. Alerts still go to this Mac.",
+      channel: `A test that gets through clears this. Alerts still go to ${desktop.lower}.`,
       autopilot: "It is offered again by itself once the record is long enough again: you do not need to do anything.",
       disk: "Free some space on the disk that holds your Hangar home. Runs start again once there is enough.",
       verify: "Press Verify safety on its card: one short check run. This leaves once a check has run them.",

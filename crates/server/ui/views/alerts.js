@@ -7,7 +7,11 @@ import { api, post, put, del } from "../api.js";
 import { html, v, head, card, tbl, tabs, empty, skelDetail, lnk, btn, pill, alert, field, input, check, select, checkPill } from "../components.js";
 import { layout, load, hashFor, ago, dialog, toast } from "../page.js";
 import { onChange } from "../live.js";
+import { desktopWords, sentWord } from "../desktop.js";
 import { DAYS, quietText, quietBody, heldText } from "../quiet.js";
+
+// The desktop target is stored as `macos`; what it is called depends on the platform (#51), set on every draw from `os` in /meta.
+let W = desktopWords("macos");
 
 const NAMES = { slack: "Slack", teams: "Microsoft Teams", telegram: "Telegram", webhook: "Webhook" };
 const BLURB = {
@@ -59,7 +63,7 @@ function channelCard(c) {
   const signIn = c.channel === "teams" && [401, 403].includes(st.last_code)
     ? " This workflow asks for sign-in: in Teams, set who can trigger it to Anyone." : "";
   const last = failing
-    ? html`<span class="bad">Sends fail since ${ago(st.failing_since, " ago")}: ${st.last_code ? `HTTP ${st.last_code}` : "no answer"}. You were told once on this Mac.${signIn}</span>`
+    ? html`<span class="bad">Sends fail since ${ago(st.failing_since, " ago")}: ${st.last_code ? `HTTP ${st.last_code}` : "no answer"}. You were told once on ${W.lower}.${signIn}</span>`
     : st.last_sent ? `Last sent ${ago(st.last_sent, " ago")}.` : c.configured ? "Nothing sent yet." : "";
   const note = c.configured && c.channel === "teams" && !failing ? html` <span class="muted">${ACCEPTED}</span>` : "";
   const actions = c.configured
@@ -72,9 +76,9 @@ function channelCard(c) {
 function macCard(view) {
   const muted = view.macos_muted;
   const body = view.notifications
-    ? html`${timingText(view.macos_when, view.macos_waiting)} · ${muted.length ? html`every kind but ${muted.join(", ")}` : "every kind"} <span class="muted">· on this Mac only, with the full detail</span>`
+    ? html`${timingText(view.macos_when, view.macos_waiting)} · ${muted.length ? html`every kind but ${muted.join(", ")}` : "every kind"} <span class="muted">· on ${W.lower} only, with the full detail</span>`
     : html`<span class="muted">Off (<span class="mono">notifications: false</span> in hangar.yaml). Alerts are still kept here and sent to channels.</span>`;
-  return card({ icon: "bell", title: "macOS notifications", aside: checkPill(view.notifications ? "pass" : "skip"), id: "channel-macos",
+  return card({ icon: "bell", title: W.card, aside: checkPill(view.notifications ? "pass" : "skip"), id: "channel-macos",
     body: html`<div class="pad stack"><div>${body}</div><div class="tune-btns">${btn("Kinds and timing…", { cls: "sm", data: { mutes: "1" } })}</div></div>` });
 }
 
@@ -90,11 +94,11 @@ function urgencyCard(view) {
   return card({ icon: "bell", title: "What interrupts you", aside: "decided by Hangar, the same for every channel", id: "urgency",
     body: html`<div class="pad stack">
       ${tbl(["Urgency", "What happens", "Which alerts"], URGENCY.map(([u, tone, what, which]) => [html`<span class="${tone}">${u}</span>`, what, html`<span class="muted">${which}</span>`]))}
-      <div class="grid two">${field("One digest at", html`<input type="time" name="digest" value="${view.digest_at || ""}" aria-label="One digest at" data-digest>`, { help: "Local time, for every channel and this Mac: counts and a link, never a draft's text. Low alerts wait for it; a channel on a daily summary uses it too. Empty: no digest." })}<div class="quiet-line"><span><b>Digest</b> ${view.digest_at ? `at ${view.digest_at}` : "not set: low alerts go at once"}</span>${waiting ? html`<span>${waiting} waiting for a summary</span>` : ""}</div></div></div>` });
+      <div class="grid two">${field("One digest at", html`<input type="time" name="digest" value="${view.digest_at || ""}" aria-label="One digest at" data-digest>`, { help: `Local time, for every channel and ${W.lower}: counts and a link, never a draft's text. Low alerts wait for it; a channel on a daily summary uses it too. Empty: no digest.` })}<div class="quiet-line"><span><b>Digest</b> ${view.digest_at ? `at ${view.digest_at}` : "not set: low alerts go at once"}</span>${waiting ? html`<span>${waiting} waiting for a summary</span>` : ""}</div></div></div>` });
 }
 
 function quietCard(view) {
-  const rows = [["This Mac", "macos", view.macos_quiet, view.macos_quiet_waiting], ...view.channels.filter((c) => c.configured).map((c) => [NAMES[c.channel], c.channel, c.quiet, c.quiet_waiting])];
+  const rows = [[W.name, "macos", view.macos_quiet, view.macos_quiet_waiting], ...view.channels.filter((c) => c.configured).map((c) => [NAMES[c.channel], c.channel, c.quiet, c.quiet_waiting])];
   return card({ icon: "bell", title: "Quiet hours", aside: "per channel and day, in your time zone", id: "quiet",
     body: html`<div class="pad stack">
       ${tbl(["Where", "Quiet", "Critical alerts", "Held now", ""], rows.map(([name, target, q, held]) => [
@@ -112,7 +116,7 @@ async function editQuiet(target, view, refresh) {
     ${field("On the nights that start on", html`<div class="quiet-days">${DAYS.map((d, i) => check(d, on.includes(i), { name: `day${i}` }))}</div>`, { help: "Untick every day to turn quiet hours off." })}
     <div class="quiet-opt">${check("Let critical alerts break through (recommended)", q.critical_through, { name: "critical_through" })}<div class="snz-note">A held automation, low disk and a draft whose deadline passes within the hour are sent at once, whatever the hour. Turn this off and they wait for the morning here; Hangar still shows them in the Inbox.</div></div>
     <div class="muted">Read on your clock like a schedule: across a daylight-saving change the window still ends at its wall-clock time.</div></div>`;
-  const r = await dialog(`Quiet hours: ${target === "macos" ? "this Mac" : NAMES[target]}`, body, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Save", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "bell", wide: true });
+  const r = await dialog(`Quiet hours: ${target === "macos" ? W.lower : NAMES[target]}`, body, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Save", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "bell", wide: true });
   if (!r || r.act !== "yes") return;
   const req = quietBody(r.values);
   if (req.error) { toast(`Not saved: ${req.error}`, "bad"); return; }
@@ -164,7 +168,7 @@ async function approveFromChat(ch, view, refresh) {
   const body = html`<div class="stack">
     ${field(slack ? "Your Slack member id" : "Your Telegram user id", input("", { name: "owner", ph: slack ? "U02ABCD8Q" : "5123456789" }), { help: OWNER_HELP[ch] })}
     ${slack ? html`${field("Bot token", input("", { name: "bot_token", ph: "xoxb-…" }), { help: `Posts the message and updates it (chat:write). Kept in Hangar's private state, shown masked.${on ? " Leave empty to keep the stored one." : ""}` })}${field("App-level token", input("", { name: "app_token", ph: "xapp-…" }), { help: `Opens Socket Mode (connections:write), an outbound WebSocket. Kept in Hangar's private state, shown masked.${on ? " Leave empty to keep the stored one." : ""}` })}${field("Channel id", input("", { name: "channel", ph: "D02ABCD8Q" }), { help: "Where offers are posted: a direct message with the app is best." })}`
-      : html`<div class="muted">Hangar asks Telegram for updates (long polling) with the bot you already set up: no public address, nothing listens on this Mac but the app. Use a chat with only you in it: the chat id above must be your own.</div>`}
+      : html`<div class="muted">Hangar asks Telegram for updates (long polling) with the bot you already set up: no public address, nothing listens on ${W.lower} but the app. Use a chat with only you in it: the chat id above must be your own.</div>`}
     <div><b>What you will see in ${NAMES[ch]}</b></div><div class="mono ev-diff">${PREVIEW.map((l) => html`<div>${l || html`&nbsp;`}</div>`)}</div>
     <div class="muted">Each button works once, for 24 hours, for exactly the text shown. Approve goes through the same gate as the Inbox: if the draft changed, was decided elsewhere or the button was used, Hangar refuses and says so. An approval waits out the same undo window; Undo is in the Inbox. A draft too long to read in the chat can only be rejected there. Turning this on sends "A draft waits" to this channel as an offer instead of a plain alert.</div>
     <div class="muted"><b>Never offered in chat:</b> drafts from a held automation or a case flagged for possible injection, drafts over their action's contract, actions marked <span class="mono">never_remote: true</span> in <span class="mono">actions.yaml</span>, and actions that use a connector's <span class="mono">destructive</span> tools. They wait in the Inbox.</div></div>`;
@@ -202,12 +206,12 @@ async function editKinds(ch, view, refresh) {
 
 async function editMutes(view, refresh) {
   const on = view.kinds.map(([k]) => k).filter((k) => !view.macos_muted.includes(k));
-  const r = await dialog("Kinds and timing on this Mac", html`<div class="stack">${timingFields(view.macos_when)}<div><b>Kinds to show</b></div>${kindChecks(view, on)}</div>`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Save", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "bell", wide: true });
+  const r = await dialog(`Kinds and timing on ${W.lower}`, html`<div class="stack">${timingFields(view.macos_when)}<div><b>Kinds to show</b></div>${kindChecks(view, on)}</div>`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Save", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "bell", wide: true });
   if (!r || r.act !== "yes") return;
   const keep = chosen(r.values, view);
   try {
     await put("/alerts/macos", { muted: view.kinds.map(([k]) => k).filter((k) => !keep.includes(k)), when: whenOf(r.values) });
-    toast("This Mac's kinds saved", "ok");
+    toast(`${W.name}'s kinds saved`, "ok");
     refresh();
   } catch (e) { toast(`Not saved: ${e.message}`, "bad"); }
 }
@@ -219,8 +223,9 @@ export async function renderAlerts(host, params) {
     const both = await load(detail, () => Promise.all([api("/alerts/settings"), api(`/alerts?${new URLSearchParams(kind ? { kind } : {})}`)]), { skel: skelDetail(3), what: "alerts" });
     if (!both) return;
     const [view, rows] = both;
+    W = desktopWords((await api("/meta").catch(() => null))?.os);
     detail.innerHTML = v(html`
-      ${head("Alerts", ["kept 90 days", "the text sent out is Hangar's own"], "Everything Hangar tells you, and where it goes. What leaves this Mac names the automation, what happened and a link back here; never a run's title, text or errors.")}
+      ${head("Alerts", ["kept 90 days", "the text sent out is Hangar's own"], `Everything Hangar tells you, and where it goes. What leaves ${W.lower} names the automation, what happened and a link back here; never a run's title, text or errors.`)}
       ${view.problem ? alert("Alert settings cannot be read.", `${view.problem}. Channels get nothing until state/alerts.json is fixed or removed; Hangar does not write over it.`, "bad") : ""}
       ${urgencyCard(view)}
       ${quietCard(view)}
@@ -228,8 +233,8 @@ export async function renderAlerts(host, params) {
       ${tabs(FILTERS.map(([l, k]) => [l, null, k]), kind, "", { hrefFor: (k) => hashFor("#/alerts", { kind: k }) })}
       ${rows.length ? card({ icon: "bell", title: "History", id: "alert-history", body: tbl([["When", "nw"], "Kind", "Automation", "Sent", "To"], rows.map((a) => [
         ago(a.at, " ago"), html`<span class="mono">${a.kind}</span>`, a.automation ? lnk(a.automation, `#/automations/${a.automation}`) : html`<span class="muted">—</span>`,
-        a.link ? lnk(a.text, `#/${a.link}`) : a.text, a.sent_to.join(", ") || html`<span class="muted">nowhere</span>`,
-      ])), note: "The links in an alert open this app, so they work on this Mac only." }) : empty("No alerts yet.", "When Hangar has something to tell you, it is kept here, and sent to the channels you set up.", { icon: "bell" })}`);
+        a.link ? lnk(a.text, `#/${a.link}`) : a.text, a.sent_to.map((x) => sentWord(x, W)).join(", ") || html`<span class="muted">nowhere</span>`,
+      ])), note: `The links in an alert open this app, so they work on ${W.lower} only.` }) : empty("No alerts yet.", "When Hangar has something to tell you, it is kept here, and sent to the channels you set up.", { icon: "bell" })}`);
     detail.querySelectorAll("[data-setup]").forEach((b) => (b.onclick = () => setUp(b.dataset.setup, view, draw)));
     detail.querySelectorAll("[data-chat]").forEach((b) => (b.onclick = () => approveFromChat(b.dataset.chat, view, draw)));
     detail.querySelectorAll("[data-offer]").forEach((b) => (b.onclick = async () => {

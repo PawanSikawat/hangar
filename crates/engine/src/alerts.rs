@@ -317,7 +317,9 @@ impl<S: crate::Scope> Engine<S> {
     pub fn alert_settings(&self) -> Result<core::Settings> {
         match std::fs::read_to_string(self.alerts_path()) {
             Ok(t) => serde_json::from_str(&t).map_err(|e| {
-                EngineError::Invalid(format!("state/{FILE} cannot be read ({e}); alerts go to this Mac only until it is fixed or removed"))
+                EngineError::Invalid(format!(
+                    "state/{FILE} cannot be read ({e}); alerts show as desktop notifications only until it is fixed or removed"
+                ))
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(core::Settings::default()),
             Err(e) => Err(EngineError::Io(format!("state/{FILE}: {e}"))),

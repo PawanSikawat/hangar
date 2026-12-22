@@ -29,6 +29,8 @@ pub async fn meta(State(e): State<Engine>, req: axum::extract::Request) -> Json<
     let reg = e.registry();
     Json(json!({
         "version": version,
+        // What the desktop notification target is called in the UI: "This Mac" on macOS, "This computer" elsewhere (#51).
+        "os": std::env::consts::OS,
         "home": e.layout().root().display().to_string(),
         "settings": reg.settings,
     }))
