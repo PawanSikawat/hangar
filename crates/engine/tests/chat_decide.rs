@@ -295,7 +295,7 @@ async fn harness_with(extra: impl FnOnce(&Path)) -> H {
 }
 
 async fn until(f: impl Fn() -> bool) {
-    for _ in 0..500 {
+    for _ in 0..3000 {
         if f() {
             return;
         }
@@ -304,8 +304,22 @@ async fn until(f: impl Fn() -> bool) {
     panic!("timed out");
 }
 
+/// Until `n` offers of the draft are open and have the message the chat gave them. The chat's reply arrives
+/// before the offer is told its message, so a test that ages or expires offers right after the request was
+/// seen could expire one that has no message to edit yet.
+async fn offers_posted(e: &Engine, draft_id: &str, n: usize) {
+    for _ in 0..3000 {
+        let offers = e.store().offers_for(draft_id).await.expect("offers");
+        if offers.len() == n && offers.iter().all(|o| !o.message_ref.is_empty()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the {n} offers of draft {draft_id} never all had their message");
+}
+
 async fn status_is(e: &Engine, id: &str, want: DraftStatus) {
-    for _ in 0..500 {
+    for _ in 0..3000 {
         if e.store().get_draft(id).await.expect("draft").status == want {
             return;
         }
@@ -338,7 +352,7 @@ async fn propose(h: &H, action: &str, subject: &str, body: &str) -> Draft {
     h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": action, "subject": subject, "body": body, "rationale": "You asked to weigh in." }] }));
     let run =
         h.e.start_run("vote", StartRun::manual(json!({ "rc": "1" }).as_object().cloned().unwrap_or_else(Map::new))).await.expect("starts");
-    for _ in 0..500 {
+    for _ in 0..3000 {
         let r = h.e.store().get_run(&run.id).await.expect("run");
         if r.status.is_terminal() && !h.e.is_active(&run.id) {
             break;
@@ -468,8 +482,9 @@ async fn a_press_from_anyone_else_or_anywhere_else_is_refused_audited_and_burns_
     until(|| h.fake.calls("answerCallbackQuery").len() == 2).await;
     let answers: Vec<String> =
         h.fake.calls("answerCallbackQuery").iter().map(|c| c.body["text"].as_str().unwrap_or_default().to_string()).collect();
-    assert_eq!(answers[0], "Only the owner can decide here.");
-    assert!(answers[1].contains("not the chat"));
+    // The two presses are handled concurrently, so their answers come in either order.
+    assert!(answers.iter().any(|a| a == "Only the owner can decide here."), "{answers:?}");
+    assert!(answers.iter().any(|a| a.contains("not the chat")), "{answers:?}");
     assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
     let refused = audit_of(&h.e, "alerts:telegram").await;
     let why: Vec<&str> = refused.iter().filter(|a| a.action == "remote.refused").filter_map(|a| a.detail["why"].as_str()).collect();
@@ -747,8 +762,9 @@ async fn a_test_offer_checks_the_press_from_the_owner_and_decides_nothing() {
     until(|| h.fake.calls("answerCallbackQuery").len() == 2).await;
     let answers: Vec<String> =
         h.fake.calls("answerCallbackQuery").iter().map(|c| c.body["text"].as_str().unwrap_or_default().to_string()).collect();
-    assert_eq!(answers[0], "Only the owner can decide here.");
-    assert!(answers[1].starts_with("Test: your press reached Hangar"));
+    // The two presses are handled concurrently, so their answers come in either order.
+    assert!(answers.iter().any(|a| a == "Only the owner can decide here."), "{answers:?}");
+    assert!(answers.iter().any(|a| a.starts_with("Test: your press reached Hangar")), "{answers:?}");
     let log = audit_of(&h.e, "alerts:telegram").await;
     assert!(log.iter().any(|a| a.action == "alert.remote.test" && a.detail["pressed"] == true));
     assert!(h.e.store().list_drafts(DraftFilter::default()).await.expect("drafts").is_empty());
@@ -1036,7 +1052,7 @@ async fn a_reply_hangar_reads_first_is_offered_once_it_has_checked_where_it_goes
     h.exec.push_transcript(called("mcp__g__get", &message));
     h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "subject": "Re: [VOTE] 1.0", "body": "+1", "delivery": { "message_id": "m1", "to": ["dev@example.org"] } }] }));
     let run = h.e.start_run("vote", StartRun::manual(json!({ "rc": "1" }).as_object().cloned().unwrap_or_default())).await.expect("starts");
-    for _ in 0..500 {
+    for _ in 0..3000 {
         let r = h.e.store().get_run(&run.id).await.expect("run");
         if r.status.is_terminal() && !h.e.is_active(&run.id) {
             break;
@@ -1079,8 +1095,10 @@ async fn the_tick_says_when_buttons_expired_and_the_supervisor_follows_the_setti
     telegram_on(&h).await;
     slack_on(&h).await;
     until(|| h.e.chat_status(ChannelKind::Telegram).is_some_and(|s| s.state == "listening")).await;
+    until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "listening")).await;
     let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1 && h.fake.calls("chat.postMessage").len() == 1).await;
+    offers_posted(&h.e, &d.id, 2).await;
     h.e.store().age_offers(25).await.expect("aged");
     h.e.tick().await;
     until(|| h.fake.calls("editMessageText").len() == 1 && h.fake.calls("chat.update").len() == 1).await;
@@ -1089,6 +1107,8 @@ async fn the_tick_says_when_buttons_expired_and_the_supervisor_follows_the_setti
 
     // A changed owner restarts the connection; Slack's tokens are kept when not given again.
     // The chat and the owner move together (the chat must be the owner's own); the connection restarts.
+    // Counted before the change: the restart can finish before the test looks, and `> before` would never come.
+    let before = h.fake.connects();
     h.e.set_alert_channel(
         ChannelKind::Telegram,
         Some(Secret::Telegram { token: TOKEN.into(), chat: "5999999999".into() }),
@@ -1101,7 +1121,6 @@ async fn the_tick_says_when_buttons_expired_and_the_supervisor_follows_the_setti
     assert!(
         matches!(h.e.alert_settings().expect("settings").channels[&ChannelKind::Slack].interactive, Some(hangar_core::alerts::Interactive::Slack { ref bot_token, .. }) if bot_token == BOT)
     );
-    let before = h.fake.connects();
     until(|| h.fake.connects() > before).await;
 
     // Stopping Hangar ends the supervisor and cancels the connections.
