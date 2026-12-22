@@ -910,10 +910,13 @@ export async function renderInbox(host, params) {
     const body = request(snapshot, batch.out, batch.stale, verb, reason);
     if (!body.drafts.length || batch.vanished || batch.result || !deciding.begin()) return;
     const key = batch.key;
+    // The batch this decision was made in: the owner may open another one while the request is out,
+    // and its answer belongs to this one only.
+    const mine = batch;
     try {
       const res = await post("/drafts/batch", body);
       noteBatch(res.decided.map((d) => d.id));
-      batch.result = keepResult(batch.result, { ...res, snapshot, key }, key);
+      if (batch === mine) batch.result = keepResult(batch.result, { ...res, snapshot, key }, key);
       const said = `${res.decided.length} ${verb === "approve" ? "approved" : "rejected"}${res.skipped.length ? `, ${res.skipped.length} skipped` : ""}`;
       toast(said, res.skipped.length ? "info" : "ok");
     } catch (e) {
