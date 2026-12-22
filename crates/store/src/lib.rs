@@ -150,6 +150,22 @@ impl Store {
         .await
     }
 
+    /// Tests only: make every read of these tables fail ("no such table"), as an unreadable source
+    /// would, by renaming them aside (`hide = true`), or put them back (`false`).
+    #[cfg(feature = "test-support")]
+    pub async fn hide_tables(&self, tables: &[&str], hide: bool) -> Result<()> {
+        let tables: Vec<String> = tables.iter().map(|t| t.to_string()).collect();
+        self.call(move |c| {
+            for t in &tables {
+                let sql =
+                    if hide { format!("ALTER TABLE {t} RENAME TO {t}_hidden") } else { format!("ALTER TABLE {t}_hidden RENAME TO {t}") };
+                c.execute_batch(&sql)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Run `f` with the connection on the blocking pool.
     pub(crate) async fn call<T, F>(&self, f: F) -> Result<T>
     where

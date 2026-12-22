@@ -1,10 +1,15 @@
-// Overview: what needs me now, what is running, and what is unhealthy.
+// Today (#49): what needs me now, what happened since I was last here, what comes next; then the numbers:
+// what is running and what is unhealthy. The route is still #/overview.
 
-import { api } from "../api.js";
-import { html, v, head, card, tbl, empty, skelCards, lnk, pri, runPill, label, alert, btn } from "../components.js";
+import { api, post } from "../api.js";
+import { html, v, head, card, tbl, empty, skelCards, lnk, runPill, label, alert, btn } from "../components.js";
 import { layout, load, ago } from "../page.js";
 import { onChange } from "../live.js";
-import { fmtDue } from "../utils.js";
+import { todayBlock } from "../today.js";
+import { questionOf } from "../question.js";
+import { bindQuestion } from "../question-bind.js";
+import { needHandlers } from "../need-handlers.js";
+import { seenTracker } from "../seen.js";
 
 const tile = (label, value, href, sub = "", tone = "") =>
   html`<a class="tile" href="${href}"><small>${label}</small><b class="${tone}">${value}</b><span>${sub}</span></a>`;
@@ -53,54 +58,62 @@ function waitingParts(o) {
   return [n(o.waiting_critical, "critical", "critical"), n(o.waiting_drafts, "draft", "drafts"), n(o.waiting_suggestions, "suggestion", "suggestions"), n(o.waiting_needs - o.waiting_critical, "problem", "problems")].filter(Boolean).join(" · ");
 }
 
-/** The Inbox at a glance (#28): what else needs you first, then drafts. */
-function waitingCard(o, needs, drafts) {
-  const shown = [
-    ...needs.map((n) => ({ cells: [html`<span class="${n.critical ? "bad" : "warn"}">${n.title}</span>`, n.automation || html`<span class="muted">—</span>`], href: `#/inbox/${n.key}` })),
-    ...drafts.map((d) => ({ cells: [d.subject || d.action_name || d.action, d.automation_id], href: `#/inbox/${d.id}` })),
-  ].slice(0, 6);
-  const more = o.inbox - shown.length;
-  return card({ icon: "inbox", title: "Waiting on you", right: lnk("open the inbox", "#/inbox"),
-    body: shown.length ? html`${tbl(["What", "Automation"], shown)}${more > 0 ? html`<div class="pad muted">and ${more} more in the inbox</div>` : ""}`
-      : o.inbox ? html`<div class="pad muted">${o.inbox} in the inbox · ${lnk("open it", "#/inbox")}</div>` : html`<div class="empty-line">Nothing waits on you.</div>` });
-}
-
 export async function renderOverview(host) {
   const { detail } = layout(host, "canvas");
+  // Where "since" starts for this visit: the first draw's, kept across refreshes so news does not vanish
+  // from under the owner once it counts as seen.
+  let since = null;
+  const seen = seenTracker({
+    send: (through) => post("/today/seen", { through }).catch(() => {}),
+    visible: () => document.visibilityState === "visible",
+    now: () => Date.now(),
+    setTimer: (fn, ms) => setTimeout(fn, ms),
+    clearTimer: (id) => clearTimeout(id),
+  });
   const draw = async () => {
-    const [o, needs, drafts, mine, runs, meta, ledger, automations] = await Promise.all([
+    const [o, today, runs, meta, ledger, automations] = await Promise.all([
       api("/overview"),
-      api("/needs"),
-      api("/drafts?status=pending&limit=5"),
-      api("/items?owner=me&status=open,in_progress,blocked&limit=8"),
+      api(since ? `/today?since=${encodeURIComponent(since)}` : "/today"),
       api("/runs?limit=8"),
       api("/meta"),
       api("/costs?months=3"),
       api("/automations"),
     ]);
     const setup = await api("/setup").catch(() => null);
+    since = since || today.since;
     const home = meta.home.replace(/^\/Users\/[^/]+/, "~");
-    const greeting = o.inbox || o.items_required ? "Some things need you." : "Nothing urgent.";
     detail.innerHTML = v(html`
-      ${head("Overview", [greeting])}
+      ${head("Today", [today.quiet ? "Nothing needs you." : "Some things need you."])}
       ${setup?.offer ? alert("Set up Hangar in about two minutes.", "Hangar finds your AI tool and GitHub login, checks them, and tries a few starters on your real data before anything is switched on.", "", btn("Set up", { cls: "sm", icon: "play", href: "#/start" })) : ""}
       ${!o.automations ? alert("Welcome to Hangar.", html`Your home is <span class="mono">${home}</span>. Add a folder under <span class="mono">automations/</span> with an <span class="mono">automation.yaml</span>, or run <span class="mono">hangar init</span> for two examples.`, "", btn("Open Settings", { cls: "sm", icon: "settings", href: "#/settings" })) : ""}
       ${o.problems ? alert(`${o.problems} problem(s) in your definitions.`, html`${lnk("See them on the Health page", "#/health")}`, "warn") : ""}
+      ${todayBlock(today, { question: (n) => questionOf(n.question, needHandlers(n), { compact: true }) })}
       <div class="tiles">
         ${tile("Waiting on you", o.inbox, "#/inbox", waitingParts(o), o.waiting_critical ? "bad" : o.inbox ? "warn" : "")}
         ${tile("My action items", o.items_mine, "#/items?tab=mine", `${o.items_required} required · ${o.items_overdue} overdue`, o.items_overdue ? "bad" : "")}
         ${tile("Waiting on others", o.items_waiting, "#/items?tab=waiting", "owned by someone or blocked")}
         ${tile("Runs needing attention", o.runs_open, "#/runs?show=open", `${o.runs_active} running now`, o.runs_open ? "warn" : "")}
       </div>
-      <div class="pair">
-        ${waitingCard(o, needs, drafts)}
-        ${card({ icon: "todo", title: "My next items", right: lnk("all", "#/items?tab=mine"), body: mine.length ? tbl([["Priority", "nw"], "Item", ["Due", "nw"]], mine.map((i) => ({ cells: [pri(i.priority), i.title, i.due ? html`<span class="${fmtDue(i.due).includes("late") ? "bad" : ""}">${fmtDue(i.due)}</span>` : ""], href: `#/items/${i.id}` }))) : html`<div class="empty-line">Nothing on your plate.</div>` })}
-      </div>
       ${o.automations ? spendCard(ledger, automations) : ""}
       ${card({ icon: "runs", title: "Recent runs", right: lnk("all", "#/runs"), body: runs.length ? tbl(["Status", "Run", "Automation", "Trigger", ["Started", "nw"]], runs.map((r) => ({ cells: [runPill(r.status), r.title, r.automation_id, label(r.trigger), ago(r.created_at, " ago")], href: `#/runs/${r.id}` }))) : empty("No runs yet.", "Open an automation and press Run.", { icon: "runs" }) })}
       ${card({ icon: "bot", title: "Automations", body: html`<div class="pad">${o.automations} automation(s)${o.automations_unhealthy ? html` · <span class="bad">${o.automations_unhealthy} failing health checks</span>` : ""} · ${lnk("open", "#/automations")}</div>` })}`);
+    // A need's question is answered with the Inbox's own handlers; Enter acts on the first one.
+    const needs = today.now.lines.filter((l) => l.kind === "need" && l.need);
+    detail.querySelectorAll('.tl-line[data-kind="need"]').forEach((row, i) => {
+      const n = needs[i]?.need;
+      if (n) bindQuestion(row, n.question, needHandlers(n, draw), { id: n.key, primary: i === 0 });
+    });
+    detail.querySelectorAll("[data-retry]").forEach((b) => { b.onclick = () => draw(); });
+    // Counts as looked at only when the page is on screen, never because it refreshed in the background.
+    seen.drawn(today.generated_at);
   };
-  await load(detail, draw, { skel: skelCards(3), what: "the overview" });
-  return onChange(["run", "item", "draft", "health", "registry", "trigger", "spend", "proposal", "suggestion", "alert", "automation"], draw, 800);
+  await load(detail, draw, { skel: skelCards(3), what: "today" });
+  const off = onChange(["run", "item", "draft", "health", "registry", "trigger", "spend", "proposal", "suggestion", "alert", "automation", "case"], draw, 800);
+  const visibility = () => seen.visibility();
+  document.addEventListener("visibilitychange", visibility);
+  return () => {
+    document.removeEventListener("visibilitychange", visibility);
+    seen.leave();
+    if (typeof off === "function") off();
+  };
 }
-

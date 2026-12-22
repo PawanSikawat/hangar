@@ -38,6 +38,40 @@ pub async fn overview(State(e): State<Engine>) -> ApiResult<Overview> {
     Ok(Json(e.overview().await?))
 }
 
+/// Today (#49): now, since this browser last looked, next. Reads only; marking it seen is [`seen`].
+pub async fn today(
+    State(e): State<Engine>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<TodayQuery>,
+) -> Json<hangar_engine::today::Today> {
+    // `since` is the page keeping its own starting point across refreshes, so news it already shows
+    // does not vanish when another refresh finds it seen.
+    let last =
+        q.since.or_else(|| crate::guard::token_in(&headers).and_then(|t| hangar_engine::authority::last_seen(e.layout().root(), &t)));
+    Json(e.today(last).await)
+}
+
+#[derive(Deserialize)]
+pub struct TodayQuery {
+    since: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Deserialize)]
+pub struct SeenBody {
+    /// The `generated_at` of the Today the owner was looking at: news that arrived after is not marked.
+    through: chrono::DateTime<chrono::Utc>,
+}
+
+/// The owner has looked at Today up to `through` (the page says so after it was visible for a while,
+/// never on a background refresh). Per session; only moves forward.
+pub async fn seen(State(e): State<Engine>, headers: axum::http::HeaderMap, Json(b): Json<SeenBody>) -> ApiResult<Value> {
+    let at = crate::guard::token_in(&headers).and_then(|t| hangar_engine::authority::mark_seen(e.layout().root(), &t, b.through));
+    match at {
+        Some(at) => Ok(Json(json!({ "last_seen": at }))),
+        None => Err(crate::error::ApiError::bad_request("no session to note it on")),
+    }
+}
+
 /// What waits on the owner besides drafts and suggestions (#28), critical first.
 pub async fn needs(State(e): State<Engine>) -> ApiResult<Vec<hangar_core::needs::Need>> {
     Ok(Json(e.needs().await))

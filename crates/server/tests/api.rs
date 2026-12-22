@@ -1880,8 +1880,8 @@ async fn the_friction_log_is_written_in_batches_summarised_exported_and_deleted(
     assert_eq!((view["enabled"].clone(), view["events"].as_u64(), view["retention_days"].as_i64()), (json!(true), Some(2), Some(180)));
     // 16 fixed measures, wait.verify, three New… step times, (#43) notification-to-action in Telegram and in Slack,
     // (#45) seen-to-decided and inputs per draft, one at a time and in a batch, (#46) four question times,
-    // and (#47) setup to the first starter's shadow draft.
-    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(31));
+    // (#47) setup to the first starter's shadow draft, and (#49) the time to the first action in a sitting.
+    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(32));
     let dead = view["summary"]["tallies"].as_array().and_then(|t| t.iter().find(|x| x["key"] == "nav.dead_ends")).cloned();
     assert_eq!(dead.map(|d| (d["n"].as_u64(), d["of"].as_u64())), Some((Some(1), Some(0))), "a page left, none entered: a count, no rate");
 
@@ -2246,4 +2246,64 @@ capabilities:
     let tally = |k: &str| view["summary"]["tallies"].as_array().and_then(|t| t.iter().find(|x| x["key"] == k)).cloned().expect("tally");
     assert_eq!((tally("question.taken")["n"].as_u64(), tally("question.taken")["of"].as_u64()), (Some(1), Some(1)));
     assert_eq!((tally("question.left")["n"].as_u64(), tally("question.left")["of"].as_u64()), (Some(1), Some(2)));
+}
+
+/// Today (#49): what the page shows, and that "since" is per session and moves only when told.
+#[tokio::test]
+async fn today_is_per_session_and_moves_forward_only_when_the_page_says_it_looked() {
+    let a = app();
+    let call = |method: &'static str, uri: &'static str, token: String, body: Option<Value>| {
+        let mut b = Request::builder().method(method).uri(uri).header("host", "127.0.0.1:7878").header("x-hangar-token", token);
+        if method != "GET" {
+            b = b.header("x-hangar", "1");
+        }
+        let req = match body {
+            Some(v) => b.header("content-type", "application/json").body(Body::from(v.to_string())),
+            None => b.body(Body::empty()),
+        }
+        .expect("request");
+        let router = a.router.clone();
+        async move {
+            let res = router.oneshot(req).await.expect("response");
+            let status = res.status();
+            let bytes = res.into_body().collect().await.expect("body").to_bytes();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+        }
+    };
+    let second = {
+        let code = hangar_engine::authority::new_code(a._home.path()).expect("code");
+        hangar_engine::authority::claim(a._home.path(), &code, "Firefox").expect("session")
+    };
+    let (s, t) = call("GET", "/api/today", a.token.clone(), None).await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    for k in ["generated_at", "since", "since_known", "now", "news", "next", "quiet"] {
+        assert!(t.get(k).is_some(), "{k} in {t}");
+    }
+    assert_eq!(t["since_known"], false, "a browser that has not looked");
+    // Reading it again (a background refresh) moves nothing.
+    assert_eq!(call("GET", "/api/today", a.token.clone(), None).await.1["since_known"], false);
+    // The page says it looked, through the time it was computed.
+    let through = t["generated_at"].clone();
+    let (s, v) = call("POST", "/api/today/seen", a.token.clone(), Some(json!({ "through": through }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let first = call("GET", "/api/today", a.token.clone(), None).await.1;
+    assert_eq!((first["since_known"].clone(), first["since"].clone()), (json!(true), through.clone()));
+    // A page keeps its own starting point across refreshes.
+    let kept = call("GET", "/api/today?since=2026-01-02T03:04:05Z", a.token.clone(), None).await.1;
+    assert_eq!((kept["since"].clone(), kept["since_known"].clone()), (json!("2026-01-02T03:04:05Z"), json!(true)));
+    // Another browser is not affected by it.
+    assert_eq!(call("GET", "/api/today", second.clone(), None).await.1["since_known"], false);
+    // It only moves forward, and never past now.
+    let old = json!("2020-01-01T00:00:00Z");
+    call("POST", "/api/today/seen", a.token.clone(), Some(json!({ "through": old }))).await;
+    assert_eq!(call("GET", "/api/today", a.token.clone(), None).await.1["since"], through, "never back");
+    call("POST", "/api/today/seen", second.clone(), Some(json!({ "through": "2999-01-01T00:00:00Z" }))).await;
+    let s2 = call("GET", "/api/today", second.clone(), None).await.1;
+    assert!(s2["since"].as_str().is_some_and(|t| t < "2100"), "clamped to now: {s2}");
+    // A token that is no session cannot note anything; a bad body is refused.
+    assert_eq!(call("POST", "/api/today/seen", "0".repeat(64), Some(json!({ "through": through }))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        call("POST", "/api/today/seen", a.token.clone(), Some(json!({ "through": "yesterday" }))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
 }

@@ -332,7 +332,7 @@ The audit log is hash-chained (`crates/store/src/audit.rs`): each row stores SHA
 
 | Area | Routes |
 |---|---|
-| App | `GET meta`, `GET overview`, `GET needs`, `GET events`, `GET/POST health`, `GET audit`, `POST reload`, `POST pause` |
+| App | `GET meta`, `GET overview`, `GET needs`, `GET today` (`?since=` keeps a page's starting point), `POST today/seen`, `GET events`, `GET/POST health`, `GET audit`, `POST reload`, `POST pause` |
 | Automations | `GET automations`, `GET automations/{id}`, `POST automations/{id}/runs`, `POST …/health`, `POST …/pause`, `POST …/poll` |
 | Library | `GET skills[/{id}]`, `GET guidelines[/{id}]` (`?automation=` for local ones), `GET knowledge[/{id}]`, `POST knowledge/{id}/refresh`, `GET connectors`, `GET actions` |
 | Runs | `GET runs`, `GET runs/{id}`, `GET runs/{id}/transcript?from=`, `GET runs/{id}/prompt`, `POST runs/{id}/cancel`, `POST runs/{id}/retry`, `GET cases[/{id}]` |

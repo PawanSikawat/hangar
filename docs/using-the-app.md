@@ -4,7 +4,7 @@ The pages of Hangar's web app and their keys. Starting it: [Getting started](get
 
 | Page | For |
 |---|---|
-| Overview | What needs you now: what waits on you, your items, runs needing attention |
+| Overview (Today) | One timeline: **Now** (the Inbox's top rows, each with its recommended answer and one key), **Since you were last here** (runs that ended, drafts sent on their own, cases closed) and **Next** (scheduled runs in the next day, items and deadlines due, cases about to go stale), then the counts, spend and recent runs. "Nothing needs you. Next run: pr-digest at today 09:00." appears only when everything was read and nothing waits; a part that cannot be read says so on its own line (**Try again**) and never shows as quiet. After many lines, Since turns into counts per kind with a link to each page. "Since" is per browser: it moves only once you have looked at the page for a few seconds (or left it after a moment), never because it refreshed in the background |
 | Inbox | Everything waiting on you: held automations, broken definitions, failing checks or alert channels, low disk (each with its fix), then suggestions and drafts. Edit a draft, then `a` approve or `r` reject |
 | Action items | Tabs for mine / agent / waiting / all open / resolved. `d` done, `s` next status, `1` `2` `3` priority, `x` drop (with a reason), `b` blocked, `t` re-triage, `e` edit, `o` open the source |
 | Runs | Every run with its summary, findings, items, drafts, prompt and live transcript; retry or cancel |

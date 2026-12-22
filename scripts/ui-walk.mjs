@@ -157,6 +157,26 @@ await step("overview-default", async () => {
   await expect(() => b.eval("document.body.textContent.includes('Spend this month') && document.body.textContent.includes('of $300.00')"), "the spend card, against the home's cap");
   await shoot("overview-default");
 });
+// Today (#49): now, since you were last here, next. The demo has a held run, drafts and a schedule.
+await step("overview-today", async () => {
+  await go("#/overview");
+  await expect(() => b.eval("[...document.querySelectorAll('.today .card .h b')].map((e) => e.textContent).join('|') === 'Now|Since you were last here|Next'"), "the three sections, in order");
+  const t = await api("GET", "/today");
+  await expect(() => b.eval(`document.querySelectorAll('.today .tl-line[data-kind="need"]').length === ${t.now.lines.filter((l) => l.kind === "need").length}`), "Now lists the Inbox's own rows");
+  await expect(() => b.eval("!document.querySelector('.today .tl-line[data-kind=\"need\"]') || !!document.querySelector('.today .tl-line[data-kind=\"need\"] .q.has-rec [data-q]')"), "a need carries its recommended answer, from the same question block");
+  await expect(() => b.eval("!!document.querySelector('.today .tl-line[data-kind=\"schedule\"]')"), "Next names a scheduled run");
+  await expect(() => b.eval("[...document.querySelectorAll('.today .tl-line')].every((l) => l.matches('[data-kind=unreadable],[data-kind=summary]') || l.querySelector('a.tl-go, [data-q]'))"), "every line has its one action");
+  await shoot("overview-today");
+});
+// Marked seen only after the page was looked at: a few seconds on screen, then it says so (per session).
+await step("overview-seen", async () => {
+  await go("#/overview");
+  await sleep(5200);
+  await go("#/runs");
+  await go("#/overview");
+  await expect(() => b.eval("document.querySelector('.today .card:nth-of-type(2) .h .muted')?.textContent.includes('since you were last here, ')"), "this browser's last visit is known now");
+  await shoot("overview-seen");
+});
 // (Early in the walk, then undone so the home is as it was.)
 // Earned autopilot (#44): the digest's week notes were approved ten times
 // without a change, so Hangar offers to send them on their own. Change writes

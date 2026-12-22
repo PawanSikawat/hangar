@@ -456,6 +456,20 @@ fn ms_between(from: DateTime<Utc>, to: DateTime<Utc>) -> u64 {
     (to - from).num_milliseconds().max(0) as u64
 }
 
+/// Whether an event is the owner acting on something (deciding, answering, fixing, releasing), not looking.
+fn is_action(k: Kind) -> bool {
+    matches!(
+        k,
+        Kind::DecisionInput
+            | Kind::DraftDecided
+            | Kind::QuestionResolved
+            | Kind::FixApplied
+            | Kind::HoldReleased
+            | Kind::SuggestionAccepted
+            | Kind::SuggestionRejected
+    )
+}
+
 /// Sittings: a session's events in time order, split where the gap exceeds [`SITTING_GAP_SECS`].
 /// Returns, per sitting, its events' indexes.
 fn sittings(events: &[Event]) -> Vec<Vec<usize>> {
@@ -568,8 +582,13 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
     }
 
     let sits = sittings(events);
-    let (mut per_sitting, mut pages_per_sitting) = (Samples::default(), Samples::default());
+    let (mut per_sitting, mut pages_per_sitting, mut first_action) = (Samples::default(), Samples::default(), Samples::default());
     for s in &sits {
+        // From the sitting's first event to the first thing the owner did about something (#49).
+        let start = events[*s.first().unwrap_or(&0)].at;
+        if let Some(&i) = s.iter().find(|&&i| is_action(events[i].kind)) {
+            first_action.add(events[i].at, ms_between(start, events[i].at));
+        }
         let at = events[*s.last().unwrap_or(&0)].at;
         let decisions = s.iter().filter(|&&i| events[i].kind == Kind::DecisionInput).count();
         let views = s.iter().filter(|&&i| events[i].kind == Kind::ViewEnter).count();
@@ -828,6 +847,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         m(to_action_telegram, "notify.to_action_telegram", "Interruptions", "Notification to action, in Telegram", Unit::Ms),
         m(to_action_slack, "notify.to_action_slack", "Interruptions", "Notification to action, in Slack", Unit::Ms),
         m(&pages_per_sitting, "nav.pages_per_sitting", "Navigation", "Pages per sitting", Unit::Count),
+        m(&first_action, "nav.time_to_first_action", "Navigation", "Time to the first action in a sitting", Unit::Ms),
         m(&search_time, "nav.time_to_find", "Navigation", "Time to find with Go to… (⌘K)", Unit::Ms),
         m(&new_drafted, "setup.new_opened_to_drafted", "Setup and creation", "New… opened to drafted", Unit::Ms),
         m(&new_saved, "setup.new_drafted_to_saved", "Setup and creation", "New… drafted to saved", Unit::Ms),
@@ -1593,5 +1613,20 @@ mod tests {
         assert_eq!((row.auto_sent, row.n), (2, 0));
         assert_eq!((tally_of(&s, "trust.auto_sent").n, tally_of(&s, "trust.autopilot_reverted").n), (2, 1));
         assert_eq!(tally_of(&s, "trust.autopilot_reverted").of, Some(1));
+    }
+    #[test]
+    fn time_to_the_first_action_runs_from_the_sittings_start_to_its_first_decision() {
+        let mut look = ev(Kind::ViewEnter, 0);
+        look.at = at(0);
+        let mut act = ev(Kind::QuestionResolved, 0);
+        act.at = at(0) + Duration::seconds(12);
+        let mut act2 = ev(Kind::DraftDecided, 0);
+        act2.at = at(0) + Duration::seconds(40);
+        // A second sitting, ten hours later, in which the owner only looks: no sample.
+        let mut only_looking = ev(Kind::ViewEnter, 10);
+        only_looking.at = at(10);
+        let s = summarise(&[look, act2, act, only_looking], at(11));
+        let m = measure(&s, "nav.time_to_first_action");
+        assert_eq!((m.n, m.p50), (1, Some(12_000)), "the first action, not the second; a sitting without one adds nothing");
     }
 }

@@ -11,7 +11,7 @@ import { html, v, row, tabs, dhead, head, card, kv, grid, btn, input, empty, ske
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, heldWhileEditing, hasEdits } from "../page.js";
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
-import { fixProblem } from "../fix.js";
+import { needHandlers } from "../need-handlers.js";
 import { copyText } from "../utils.js";
 import { noteBatch } from "../friction.js";
 import { questionOf } from "../question.js";
@@ -199,28 +199,8 @@ export async function renderInbox(host, params) {
       verify: "Press Verify safety on its card: one short check run. This leaves once a check has run them.",
       verify_failed: "Hangar checks a tool's new version by itself, once. Until a check passes its runs are blocked, without a row each. Re-check runs it again now; this leaves when one passes.",
     }[n.kind];
-    // The same handlers the row's buttons had: each choice the question offers is one of these. Releasing a hold
-    // is not here: the owner decides that on the run, after looking.
-    const go = () => { location.hash = n.href; };
-    const again = async (what, ok, bad, path) => {
-      try { await post(path); toast(ok, what); } catch (e) { toast(bad(e), "bad"); }
-      await refresh();
-      await showDetail();
-    };
-    const handlers = {
-      open: go,
-      review: go,
-      fix: async () => {
-        const view = (await api("/definitions/problems")).find((x) => x.key === n.subject);
-        if (!view) { toast("This problem is gone or changed; the list will update.", "info"); await refresh(); return false; }
-        if (!view.fixable) { location.hash = n.href; return undefined; }
-        await fixProblem(view, async () => { await refresh(); await showDetail(); });
-        return undefined;
-      },
-      recheck: () => again("ok", "Checked again", (e) => e.message, n.subject === "app" ? "/health" : `/automations/${n.subject}/health`),
-      reverify: () => again("info", "Checking… this takes a minute or two", (e) => e.message, `/agents/${n.subject}/verify`),
-      test: () => again("ok", "The test got through", (e) => `Test failed: ${e.message}`, `/alerts/channels/${n.subject}/test`),
-    };
+    // The same handlers wherever a need is asked (the Today page's Now uses them too).
+    const handlers = needHandlers(n, async () => { await refresh(); await showDetail(); });
     detail.innerHTML = v(html`
       ${dhead(html`${pill(kind, n.critical ? "bad" : "warn")}<span class="muted">waiting on you${n.since ? html` since ${ago(n.since, " ago")}` : ""} · leaves when fixed</span>`, "", { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(n.title, [n.automation ? lnk(n.automation, `#/automations/${n.automation}`) : "Hangar"])}

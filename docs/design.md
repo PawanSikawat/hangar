@@ -73,7 +73,17 @@ Mocked as `question-*` on the inbox, runs, health and automations pages; walked 
 
 It never shows a program's output or an event's text.
 
-**Overview** (`views/overview.js`): the "Waiting on you" tile (what it is made of) and card (needs first, then drafts), my next items, spend, recent runs.
+**Today** (`views/overview.js`, drawn by `ui/today.js`, #49): the page's three sections come from one engine call (`GET /today`), and the page decides nothing.
+
+- **Now** is the Inbox's own rows: needs with their question block (#46, compact) answered by the same handlers as the Inbox (`ui/need-handlers.js`), then waiting drafts, a line for pending suggestions and overdue items of mine. At most 8 lines, then "and N more in the Inbox". Enter acts on the first one.
+- **Since you were last here**: runs that ended, drafts that went out on their own (policy `auto`), cases closed, newest first. Past 20 lines it is counts per kind with a link to each page ("at least" when a query hit its cap of 200). A browser that has never looked gets the last day.
+- **Next**: scheduled runs in the next 24 hours (not paused, in the zone schedules fire in), deadlines in 48 hours, items of mine due within 3 days, cases that go stale (`lifecycle.stale_after_days`) within 3 days; at most 12 lines.
+- **Every line has one action**: a link to the page that already exists, or a need's question. No new route decides anything.
+- **Never silence**: each source is read on its own. One that cannot be read is a line ("couldn't read cases: ...", with Try again) in each section it feeds. The quiet state is only said when every source was read and nothing waits, and names the next run.
+- **Marked seen** (`ui/seen.js`): last-seen advances only when the page was visible for 4 seconds with a draw on screen, or on leaving after 1.5 seconds visible. A background refresh, a hidden tab or a page left at once never counts; the page keeps its own starting point across refreshes so news does not vanish while it is open. Last-seen is stored per browser session (`state/authority`), so one browser never hides another's news.
+- Text from runs, cases and items is one plain line of at most 160 characters, escaped by `html`.
+
+The tiles, spend, recent runs and automations stay below it.
 
 **Alerts** (`views/alerts.js`): this Mac and each channel as a card (configured or not, at once or daily with what waits, last sent or failing, Test, Kinds and timing…, Remove), then the history in Hangar's own words. A secret is typed once in the Set up dialog and only ever shown masked. Telegram and Slack cards also say whether approving from the chat is on (**Approve from chat…**: your account id, for Slack the two tokens and the channel, what the message will look like, what is never offered; **Send a test offer**), with its connection (listening, or paused with why and when it retries) and the last press (#43). The Inbox says when a draft was decided from Telegram or Slack ("Approved from Telegram", the Decision card's "from"), and why a draft is Inbox only ("Inbox only: …") when a chat is set up.
 
