@@ -59,7 +59,7 @@ impl<S: crate::Scope> Engine<S> {
         if self.skipped(automation_id, AUTOMATION_STEPS.id) {
             return Ok(vec![]);
         }
-        let since = Utc::now() - Duration::days(WINDOW_DAYS);
+        let since = self.now() - Duration::days(WINDOW_DAYS);
         let suspect = self.inner.store.suspect_runs(since).await?;
         let flagged = self.inner.store.flagged_case_ids(Some(automation_id)).await?;
         // Never evidence: runs a tripwire tripped or flagged (re-runs of one
@@ -219,7 +219,7 @@ impl Engine {
             risk: Risk::Low,
             status: ProposalStatus::Pending,
             reason: None,
-            created_at: Utc::now(),
+            created_at: self.now(),
             decided_at: None,
             snooze_until: None,
             accepted_at: None,

@@ -16,7 +16,6 @@
 use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use std::time::Duration;
 
-use chrono::Utc;
 use hangar_core::spec::automation::ExecutorSpec;
 use hangar_core::spec::knowledge::Derivation;
 use hangar_store::Derived;
@@ -180,7 +179,7 @@ impl<S: crate::Scope> Engine<S> {
             _ => None,
         };
         let targets = if blocked.is_none() { self.derive_targets(id, spec.max_values)? } else { vec![] };
-        let month = self.inner.derived.month(id, &crate::budget::period_now())?;
+        let month = self.inner.derived.month(id, &self.inner.clock.period())?;
         let mut derivations = Vec::new();
         for d in &spec.each {
             let (agent, exec) = tool_of(&reg, d);
@@ -264,7 +263,7 @@ impl<S: crate::Scope> Engine<S> {
         let reg = self.registry();
         let mut report = DeriveReport::default();
         let targets = self.derive_targets(id, spec.max_values)?;
-        let period = crate::budget::period_now();
+        let period = self.inner.clock.period();
         let mut stopped = false;
         for d in &spec.each {
             let (agent, exec) = tool_of(&reg, d);
@@ -285,7 +284,7 @@ impl<S: crate::Scope> Engine<S> {
                 if old.as_ref().is_some_and(|v| !v.text.is_empty() && v.inputs_hash == want) {
                     continue;
                 }
-                if old.as_ref().is_some_and(|v| v.error.is_some() && v.error_at.is_some_and(|t| Utc::now() - t < RETRY_AFTER)) {
+                if old.as_ref().is_some_and(|v| v.error.is_some() && v.error_at.is_some_and(|t| self.now() - t < RETRY_AFTER)) {
                     report.failed += 1;
                     continue;
                 }
@@ -318,7 +317,7 @@ impl<S: crate::Scope> Engine<S> {
                             inputs_hash: want,
                             text,
                             generation,
-                            made_at: Utc::now(),
+                            made_at: self.now(),
                             cost_usd: cost,
                             error: None,
                             error_at: None,

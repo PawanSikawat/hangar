@@ -56,7 +56,7 @@ impl<S: crate::Scope> Engine<S> {
         };
         let store = self.store();
         let state = store.trigger_state(id).await?;
-        let now = Utc::now();
+        let now = self.now();
         let mut next = None;
         let trigger = match &a.spec.trigger {
             TriggerSpec::Manual => Trigger::Manual,

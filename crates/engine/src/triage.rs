@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Duration, Utc};
+use chrono::Duration;
 use hangar_core::enums::TriageState;
 use hangar_core::tag_edit::line_diff;
 use hangar_core::triage::{RULES_FILE, check_rules, rules_version};
@@ -70,7 +70,7 @@ impl<S: crate::Scope> Engine<S> {
         let reg = self.registry();
         let agent = reg.settings.default_agent;
         let model = reg.settings.triage_model.clone().map_or_else(|| agent.name().to_string(), |m| format!("{} · {m}", agent.name()));
-        let since = Utc::now() - Duration::days(WINDOW_DAYS);
+        let since = self.now() - Duration::days(WINDOW_DAYS);
         let items = self.inner.store.list_items(hangar_store::ItemFilter::default()).await?;
         let triaged: Vec<_> = items
             .iter()

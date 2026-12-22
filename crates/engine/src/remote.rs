@@ -191,7 +191,7 @@ pub(crate) struct ChatState {
     /// A service's own "try again in N seconds" (Telegram's `retry_after`), honoured by the next wait.
     pub retry_after: Mutex<Option<Duration>>,
     /// Per refused presser: when its last refusal was audited and how many were left out since.
-    pub refusals: Mutex<HashMap<String, (std::time::Instant, u32)>>,
+    pub refusals: Mutex<HashMap<String, (crate::Mono, u32)>>,
     pub status: Mutex<HashMap<ChannelKind, ListenerStatus>>,
     /// Running listeners: a fingerprint of what they were started with.
     pub running: Mutex<HashMap<ChannelKind, (String, CancellationToken)>>,
@@ -296,7 +296,7 @@ impl<S: crate::Scope> Engine<S> {
         let store = &self.inner.store;
         let offers = store.offers_for(&d.id).await.unwrap_or_default();
         // Only offers whose buttons can still be answered: not those of a changed bot, another chat or past their expiry.
-        let now = Utc::now();
+        let now = self.now();
         let settings = self.alert_settings().ok();
         let offered_on = offers
             .iter()
@@ -457,7 +457,7 @@ impl<S: crate::Scope> Engine<S> {
         // the claim itself, which is what decides.
         let chat = self.chat_target(&ch);
         let config = self.chat_config(&ch);
-        let now = Utc::now();
+        let now = self.now();
         if store.offers_for(draft_id).await?.iter().any(|o| o.is_live(channel, &chat, &config, now) && !o.message_ref.is_empty()) {
             return Ok(Offered::Handled);
         }
@@ -573,7 +573,7 @@ impl<S: crate::Scope> Engine<S> {
     pub async fn offer_checked(&self, draft_id: &str) {
         for (channel, ch) in self.interactive_channels() {
             if ch.kinds.contains(&AlertKind::Approval) {
-                let _ = self.offer_remote(draft_id, channel, Utc::now(), Fallback::Lookup).await;
+                let _ = self.offer_remote(draft_id, channel, self.now(), Fallback::Lookup).await;
             }
         }
     }
@@ -615,7 +615,7 @@ impl<S: crate::Scope> Engine<S> {
         no_approve: bool,
         link: &str,
     ) -> std::result::Result<Posted, String> {
-        let now = Utc::now();
+        let now = self.now();
         // An offer that can no longer be answered would hold the claim: close it first, saying so.
         let config = self.chat_config(ch);
         let stale = self.inner.store.retire_stale_offers(draft_id, channel, &chat, &config, now).await.map_err(|e| e.to_string())?;
@@ -679,7 +679,7 @@ impl<S: crate::Scope> Engine<S> {
     /// the first one, and then (after a minute) one that says how many were
     /// left out, so a stranger pressing in a loop cannot fill the log.
     /// Returns how many were left out before it.
-    pub fn refusal_to_audit(&self, key: &str, now: std::time::Instant) -> Option<u32> {
+    pub fn refusal_to_audit(&self, key: &str, now: crate::Mono) -> Option<u32> {
         let mut t = self.inner.chat_state.refusals.lock().ok()?;
         if t.len() >= REFUSAL_TABLE && !t.contains_key(key) {
             t.clear();
@@ -689,7 +689,7 @@ impl<S: crate::Scope> Engine<S> {
                 t.insert(key.to_string(), (now, 0));
                 Some(0)
             }
-            Some((at, left_out)) if now.duration_since(*at) >= REFUSAL_WINDOW => {
+            Some((at, left_out)) if now.since(*at) >= REFUSAL_WINDOW => {
                 let n = *left_out;
                 *at = now;
                 *left_out = 0;
@@ -707,7 +707,7 @@ impl<S: crate::Scope> Engine<S> {
         // own refusals (a used button, an expired one) each say something about a draft.
         let key = format!("{}:{why}:{}", p.channel, plain(&p.from));
         let coalesced = matches!(why, "not_owner" | "off");
-        let now = std::time::Instant::now();
+        let now = self.inner.clock.mono();
         if let Some(left_out) = if coalesced { self.refusal_to_audit(&key, now) } else { Some(0) } {
             let mut detail = json!({ "channel": p.channel, "why": why, "from": plain(&p.from) });
             if left_out > 0 {
@@ -743,12 +743,12 @@ impl Engine {
         if let Ok(mut s) = self.inner.chat_state.status.lock()
             && let Some(st) = s.get_mut(&p.channel)
         {
-            st.last_press = Some(Utc::now());
+            st.last_press = Some(self.now());
         }
         let Some((_, token)) = remote::parse_callback(&p.data) else {
             return self.refuse_press(&p, "bad_button", "Hangar does not know this button.").await;
         };
-        let used = match self.inner.store.use_token(&remote::token_key(token), Utc::now()).await {
+        let used = match self.inner.store.use_token(&remote::token_key(token), self.now()).await {
             Ok(u) => u,
             Err(e) => {
                 tracing::warn!("a button could not be checked: {e}");
@@ -799,7 +799,8 @@ impl Engine {
         match decided {
             Ok(done) => {
                 // `decide`/`reject` closed every open message, this one included.
-                let text = if verb == Verb::Approve { format!("Approved.{}", approved_note(&done)) } else { "Rejected.".to_string() };
+                let text =
+                    if verb == Verb::Approve { format!("Approved.{}", approved_note(&done, self.now())) } else { "Rejected.".to_string() };
                 Outcome { ok: true, text }
             }
             Err(EngineError::Conflict(m)) | Err(EngineError::Invalid(m)) => {
@@ -876,7 +877,7 @@ impl<S: crate::Scope> Engine<S> {
     /// Expired buttons say so (nothing is decided by the expiry), and old
     /// offers are forgotten. Run from the scheduler's tick.
     pub async fn remote_upkeep(&self) {
-        let now = Utc::now();
+        let now = self.now();
         if let Ok(expired) = self.inner.store.expire_offers(now).await
             && !expired.is_empty()
             && let Ok(settings) = self.alert_settings()
@@ -1052,7 +1053,7 @@ impl<S: crate::Scope> Engine<S> {
             let keep = s.get(&channel).and_then(|o| o.last_press);
             let since = match s.get(&channel) {
                 Some(o) if o.state == state => o.since,
-                _ => Utc::now(),
+                _ => self.now(),
             };
             s.insert(channel, ListenerStatus { state, since, error, retry_secs: retry.map(|d| d.as_secs()), last_press: keep });
             drop(s);
@@ -1074,7 +1075,7 @@ impl Engine {
                 e.chat_reconcile();
                 tokio::select! {
                     _ = e.inner.chat_state.wake.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = e.inner.clock.sleep(Duration::from_secs(5)) => {}
                 }
             }
             e.chat_reconcile_stop();
@@ -1129,7 +1130,7 @@ impl Engine {
         let mut offset = 0i64;
         loop {
             self.set_status(channel, "connecting", None, None);
-            let started = std::time::Instant::now();
+            let started = self.inner.clock.mono();
             let session = async {
                 match (&ch.secret, &ch.interactive) {
                     (Secret::Telegram { token, .. }, Some(Interactive::Telegram { .. })) => {
@@ -1147,14 +1148,14 @@ impl Engine {
                 break;
             }
             // Working again only once a connection has stayed up for a while.
-            let stable = started.elapsed() >= kit.stable_after;
+            let stable = self.inner.clock.mono().since(started) >= kit.stable_after;
             let why = result.err().unwrap_or_else(|| "the connection ended".to_string());
             let told = self.inner.chat_state.retry_after.lock().ok().and_then(|mut r| r.take());
             let pause = jittered(wait).max(told.unwrap_or_default());
             self.set_status(channel, "paused", Some(why), Some(pause));
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(pause) => {}
+                _ = self.inner.clock.sleep(pause) => {}
             }
             wait = next_wait(wait, kit.backoff_first, kit.backoff_max, stable);
         }
@@ -1272,10 +1273,10 @@ impl Engine {
 }
 
 /// What an approval means for the sender, in a few words: the undo window.
-fn approved_note(d: &Draft) -> String {
+fn approved_note(d: &Draft, now: chrono::DateTime<Utc>) -> String {
     match (d.status, d.send_at) {
         (DraftStatus::Sending, Some(at)) => {
-            let secs = (at - Utc::now()).num_seconds().max(0);
+            let secs = (at - now).num_seconds().max(0);
             format!(" It goes out in {secs} s unless you undo it in Hangar.")
         }
         _ => String::new(),
@@ -1297,10 +1298,10 @@ fn lock_for<T: Default>(
     Some(m.entry(key.to_string()).or_default().clone())
 }
 
-pub(crate) fn decided_sentence(verb: Verb, via: Via, d: &Draft) -> String {
+pub(crate) fn decided_sentence(verb: Verb, via: Via, d: &Draft, now: chrono::DateTime<Utc>) -> String {
     let subject = cut(d.subject.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&d.action), 80);
     match verb {
-        Verb::Approve => format!("{subject}: approved in {}.{}", via.label(), approved_note(d)),
+        Verb::Approve => format!("{subject}: approved in {}.{}", via.label(), approved_note(d, now)),
         Verb::Reject => format!("{subject}: rejected in {}.", via.label()),
     }
 }

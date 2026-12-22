@@ -361,7 +361,7 @@ impl<S: crate::Scope> Engine<S> {
                 core::Settings::default()
             }
         };
-        let now = Utc::now();
+        let now = self.now();
         let urgency = core::urgency(&a, now);
         let shown = !settings.macos_muted.contains(&a.kind);
         let mac_route = self.route_for(urgency, &settings.macos_when, &settings.macos_quiet, now);
@@ -411,7 +411,7 @@ impl<S: crate::Scope> Engine<S> {
             }));
             let row = AlertRow {
                 id: new_id(),
-                at: Utc::now(),
+                at: e.now(),
                 kind: a.kind,
                 automation: a.automation.clone(),
                 link: a.link.clone(),
@@ -503,7 +503,7 @@ impl<S: crate::Scope> Engine<S> {
             state: state.into(),
             attempts: 0,
             code: 0,
-            at: Utc::now(),
+            at: self.now(),
             next_try: None,
             automation: a.automation.clone(),
         };
@@ -523,15 +523,15 @@ impl<S: crate::Scope> Engine<S> {
             state: "pending".into(),
             attempts: 0,
             code: 0,
-            at: Utc::now(),
+            at: self.now(),
             next_try: None,
             automation: a.automation.clone(),
         };
         {
             let _gate = self.inner.alert_gate.lock().await;
-            let since = Utc::now() - chrono::Duration::hours(1);
+            let since = self.now() - chrono::Duration::hours(1);
             let used = store.capped_since(channel, a.kind, since).await.unwrap_or(0);
-            if core::urgency(a, Utc::now()) != core::Urgency::Critical && used >= core::PER_KIND_HOUR {
+            if core::urgency(a, self.now()) != core::Urgency::Critical && used >= core::PER_KIND_HOUR {
                 d.state = "suppressed".into();
                 let _ = store.add_delivery(d).await;
                 return;
@@ -546,7 +546,7 @@ impl<S: crate::Scope> Engine<S> {
     /// status. `held`: the alerts of this kind the cap held back, told here
     /// and marked told only once this one is sent.
     async fn attempt(&self, mut d: Delivery, a: &Alert, secret: &Secret, held: usize) {
-        let (url, body) = secret.request(a, &self.alert_base(), &Utc::now().to_rfc3339(), held);
+        let (url, body) = secret.request(a, &self.alert_base(), &self.now().to_rfc3339(), held);
         let req = SendRequest { host: secret.host(), url, body };
         let mut code = 0u16;
         let mut gone = false;
@@ -567,7 +567,7 @@ impl<S: crate::Scope> Engine<S> {
             }
             if d.attempts < ATTEMPTS {
                 let wait = BACKOFF[(d.attempts as usize - 1).min(BACKOFF.len() - 1)];
-                tokio::time::sleep(Duration::from_millis(if self.inner.fast_alerts { 1 } else { wait * 1000 })).await;
+                self.retry_pause(wait).await;
             }
         }
         // A 2xx means the channel accepted it. A Teams workflow answers 202
@@ -598,11 +598,11 @@ impl<S: crate::Scope> Engine<S> {
         let mut st = self.inner.store.channel_status(channel).await.unwrap_or_default();
         st.last_code = Some(u32::from(code));
         if ok {
-            st.last_sent = Some(Utc::now());
+            st.last_sent = Some(self.now());
             st.failing_since = None;
             st.told = false;
         } else {
-            st.failing_since = st.failing_since.or(Some(Utc::now()));
+            st.failing_since = st.failing_since.or(Some(self.now()));
             if self.inner.store.claim_channel_told(channel).await.unwrap_or(false) {
                 // Never an alert to itself: this Mac only, once per failing spell.
                 self.inner.notifier.notify(
@@ -630,7 +630,7 @@ impl<S: crate::Scope> Engine<S> {
             }
             if attempt < ATTEMPTS {
                 let wait = BACKOFF[(attempt as usize - 1).min(BACKOFF.len() - 1)];
-                tokio::time::sleep(Duration::from_millis(if self.inner.fast_alerts { 1 } else { wait * 1000 })).await;
+                self.retry_pause(wait).await;
             }
         }
         code
@@ -751,9 +751,9 @@ impl<S: crate::Scope> Engine<S> {
             if !nothing {
                 let since = cl.st.at.map(|t| hangar_core::why::since_text(&t.with_timezone(&chrono::Local), &now));
                 let (url, body) = if digest {
-                    cl.c.secret.digest_request(&counts, since.as_deref(), &base, &Utc::now().to_rfc3339())
+                    cl.c.secret.digest_request(&counts, since.as_deref(), &base, &self.now().to_rfc3339())
                 } else {
-                    cl.c.secret.quiet_request(&counts, &base, &Utc::now().to_rfc3339())
+                    cl.c.secret.quiet_request(&counts, &base, &self.now().to_rfc3339())
                 };
                 code = self.send_retrying(SendRequest { host: cl.c.secret.host(), url, body }).await;
             }
@@ -767,7 +767,7 @@ impl<S: crate::Scope> Engine<S> {
             } else {
                 hangar_store::DigestOutcome::Retry(now_utc + wait)
             };
-            let _ = store.finish_batch(cl.ch, &cl.batch, outcome, Utc::now(), digest).await;
+            let _ = store.finish_batch(cl.ch, &cl.batch, outcome, self.now(), digest).await;
             if !nothing {
                 self.note_channel(cl.ch, code).await;
                 if ok {
@@ -865,7 +865,7 @@ impl<S: crate::Scope> Engine<S> {
                 }
                 // Shown first, released after: a stop between shows it again, never loses it.
                 self.inner.notifier.notify(row.kind.label(), &row.text);
-                let _ = store.mac_release(vec![row.id.clone()], Utc::now()).await;
+                let _ = store.mac_release(vec![row.id.clone()], self.now()).await;
             }
         }
     }
@@ -918,7 +918,7 @@ impl<S: crate::Scope> Engine<S> {
     async fn show_mac_digests(&self, now: chrono::DateTime<chrono::Local>, mac: &MacHeld, counts: &[(AlertKind, Option<String>)]) -> usize {
         let store = &self.inner.store;
         let base = self.alert_base();
-        let at = Utc::now();
+        let at = self.now();
         let mut sent = 0;
         let n = mac.summary.1.len() + mac.low.1.len();
         if n > 0 {
@@ -959,6 +959,17 @@ impl<S: crate::Scope> Engine<S> {
     }
 }
 
+impl<S: crate::Scope> Engine<S> {
+    /// The pause before sending an alert again after `secs` seconds; none when the sender is a test's.
+    async fn retry_pause(&self, secs: u64) {
+        if self.inner.fast_alerts {
+            tokio::task::yield_now().await;
+        } else {
+            self.inner.clock.sleep(Duration::from_secs(secs)).await;
+        }
+    }
+}
+
 impl Engine {
     /// From `tick`: the day's summaries, at most one pass at a time, never
     /// holding up the scheduler.
@@ -976,8 +987,8 @@ impl Engine {
         let done = Done(self.clone());
         if let Ok(h) = tokio::runtime::Handle::try_current() {
             h.spawn(async move {
-                done.0.send_digests_at(chrono::Local::now()).await;
-                done.0.return_snoozes(Utc::now()).await;
+                done.0.send_digests_at(done.0.clock().local()).await;
+                done.0.return_snoozes(done.0.now()).await;
                 drop(done);
             });
         }
@@ -1168,14 +1179,14 @@ impl<S: crate::Scope> Engine<S> {
     pub async fn test_alert_channel(&self, channel: ChannelKind) -> Result<u16> {
         let s = self.alert_settings()?;
         let c = s.channels.get(&channel).ok_or_else(|| EngineError::NotFound(format!("{channel} is not set up")))?;
-        let (url, body) = c.secret.test_request(&self.alert_base(), &Utc::now().to_rfc3339());
+        let (url, body) = c.secret.test_request(&self.alert_base(), &self.now().to_rfc3339());
         let code = self.inner.alert_sender.send(SendRequest { host: c.secret.host(), url, body }).await.unwrap_or(0);
         self.audit("me", "alert.channel.test", format!("alerts:{channel}"), json!({ "code": code })).await;
         if (200..300).contains(&code) {
             // A test that got through is the channel's last send: it is no longer failing.
             let mut st = self.inner.store.channel_status(channel).await.unwrap_or_default();
             st.last_code = Some(u32::from(code));
-            st.last_sent = Some(Utc::now());
+            st.last_sent = Some(self.now());
             st.failing_since = None;
             st.told = false;
             let _ = self.inner.store.set_channel_status(channel, st).await;

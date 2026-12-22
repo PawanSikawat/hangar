@@ -219,7 +219,7 @@ impl Engine {
             kind,
             eval,
             stop: None,
-            created_at: Utc::now(),
+            created_at: self.now(),
             started_at: None,
             finished_at: None,
         };
@@ -309,7 +309,7 @@ impl RunEngine {
     async fn record_knowledge(&self, run: &mut Run) {
         let reg = self.registry();
         let Some(r) = reg.resolve(&run.automation_id) else { return };
-        let now = Utc::now();
+        let now = self.now();
         let mut refs = Vec::new();
         for k in &r.knowledge {
             // A pack it looks up is indexed before it starts, the first time (#15).
@@ -530,7 +530,7 @@ impl Engine {
             return self.scope_of(&run).block_before_start(run, why, "Free disk space, then Retry the run.", Some(slot)).await;
         }
         run.status = RunStatus::Running;
-        run.started_at = Some(Utc::now());
+        run.started_at = Some(self.now());
         if let Err(e) = self.save_run(&run).await {
             // Not left `queued`: it ends failed, saved once Hangar can write (#18).
             run.status = RunStatus::Failed;
@@ -589,7 +589,7 @@ impl RunEngine {
                 .iter()
                 .map(|c| ActionItem {
                     detail: c.detail.clone(),
-                    ..engine_item(&run, format!("Fix health check: {}", c.label), c.remedy.clone())
+                    ..engine_item(self.now(), &run, format!("Fix health check: {}", c.label), c.remedy.clone())
                 })
                 .collect();
             // An eval run leaves nothing behind but its result (#3).
@@ -705,6 +705,7 @@ impl RunEngine {
             let item = ActionItem {
                 detail: run.error.clone().unwrap_or_default(),
                 ..engine_item(
+                    self.now(),
                     &run,
                     format!("Run blocked: {}", first_line(&run.title)),
                     Some("Open AI tools: press Verify safety, then Retry the run".into()),
@@ -731,7 +732,7 @@ impl RunEngine {
         if !run.is_eval() {
             let item = ActionItem {
                 detail: run.error.clone().unwrap_or_default(),
-                ..engine_item(&run, format!("Run blocked: {}", first_line(&run.title)), Some(how.into()))
+                ..engine_item(self.now(), &run, format!("Run blocked: {}", first_line(&run.title)), Some(how.into()))
             };
             if let Err(e) = self.inner.store.save_item(item).await {
                 tracing::warn!("could not save an item: {e}");
@@ -962,7 +963,7 @@ impl RunEngine {
         let engine = self.clone();
         let bus = self.inner.bus.clone();
         let id = run_id.to_string();
-        let mut last_nudge = std::time::Instant::now() - Duration::from_secs(10);
+        let mut last_nudge: Option<crate::Mono> = None;
         if out.is_none() {
             engine.note_transcript_lost(&id);
         }
@@ -971,9 +972,10 @@ impl RunEngine {
                 tracing::warn!("run {id}: a transcript line could not be written: {e}");
                 engine.note_transcript_lost(&id);
             }
-            if last_nudge.elapsed() > Duration::from_millis(500) {
+            let mono = engine.inner.clock.mono();
+            if last_nudge.is_none_or(|at| mono.since(at) > Duration::from_millis(500)) {
                 bus.publish("transcript", Some(&id));
-                last_nudge = std::time::Instant::now();
+                last_nudge = Some(mono);
             }
         })
     }
@@ -1067,7 +1069,7 @@ impl RunEngine {
         }
         let verdict = result.case.clone();
 
-        let now = Utc::now();
+        let now = self.now();
         // Over its caps, a run is cut down and its `auto` drafts wait (#40 X2-F03).
         let mut over: Vec<String> = Vec::new();
         let cut = |s: String, over: &mut Vec<String>| {
@@ -1119,6 +1121,7 @@ impl RunEngine {
             tools.sort();
             tools.dedup();
             let mut i = engine_item(
+                self.now(),
                 run,
                 format!("Review tools the agent was denied: {}", tools.join(", ")),
                 Some("If the automation needs them, add them to its `capabilities`.".into()),
@@ -1268,7 +1271,7 @@ impl RunEngine {
         over.sort();
         over.dedup();
         if !over.is_empty() {
-            let item = engine_item(
+            let item = engine_item(self.now(),
                 run,
                 format!("This run went over its limits: {}", over.join("; ")),
                 Some("What was over the limit was dropped or refused, and this run's `auto` drafts wait for you. Check what steered the run, then retry it.".into()),
@@ -1387,9 +1390,9 @@ impl RunEngine {
     /// ten minutes (a full disk fails every write at once).
     fn alarm_records(&self, body: &str) {
         let due = self.inner.records_alarm.lock().map(|mut last| {
-            let due = last.is_none_or(|at| at.elapsed() >= RECORDS_ALARM_EVERY);
+            let due = last.is_none_or(|at| self.inner.clock.mono().since(at) >= RECORDS_ALARM_EVERY);
             if due {
-                *last = Some(std::time::Instant::now());
+                *last = Some(self.inner.clock.mono());
             }
             due
         });
@@ -1413,6 +1416,7 @@ impl RunEngine {
         let item = ActionItem {
             detail: error.to_string(),
             ..engine_item(
+                self.now(),
                 run,
                 format!("{FAILURE_ITEM}{}", first_line(&run.title)),
                 Some("Open the run's transcript, fix the cause, then retry the run.".into()),
@@ -1518,7 +1522,12 @@ impl<S: crate::Scope> Engine<S> {
             if !run.is_eval() && !listed.iter().any(|i| i.title == title) {
                 let item = ActionItem {
                     detail,
-                    ..engine_item(run, title, Some("Check what the run started in the background; it ran outside the run's limits.".into()))
+                    ..engine_item(
+                        self.now(),
+                        run,
+                        title,
+                        Some("Check what the run started in the background; it ran outside the run's limits.".into()),
+                    )
                 };
                 if let Err(e) = self.inner.store.save_item(item).await {
                     tracing::warn!("could not save an item: {e}");
@@ -1558,6 +1567,7 @@ impl RunEngine {
         let item = ActionItem {
             detail,
             ..engine_item(
+                self.now(),
                 run,
                 format!("Workspace cut down: {}", first_line(&run.title)),
                 Some("Check what the run wrote; raise `max_workspace_gb` in hangar.yaml if it needs more room.".into()),
@@ -1591,6 +1601,7 @@ impl RunEngine {
         let item = ActionItem {
             detail,
             ..engine_item(
+                self.now(),
                 run,
                 format!("Workspace changed while it was settled: {}", first_line(&run.title)),
                 Some("Open the run and look at what it left; a link in it may lead outside it.".into()),
@@ -1652,6 +1663,7 @@ impl RunEngine {
         let item = ActionItem {
             detail,
             ..engine_item(
+                self.now(),
                 run,
                 format!("Config set aside in the workspace: {}", first_line(&run.title)),
                 Some("Open the run and look at what it read; delete the renamed entries once you have checked them.".into()),
@@ -1667,7 +1679,7 @@ impl RunEngine {
     /// once (a folder whose move is retried stays denied to the slot's next
     /// run, `confinement::denials`).
     async fn finish(&self, mut run: Run, slot: Option<crate::engine::RunSlot>) {
-        run.finished_at = Some(Utc::now());
+        run.finished_at = Some(self.now());
         // A run that ended before its transcript was scanned leaves no mark behind.
         if let Ok(mut lost) = self.inner.transcript_lost.lock() {
             lost.remove(&run.id);
@@ -1777,9 +1789,9 @@ impl RunEngine {
         let engine = self.clone();
         tokio::spawn(async move {
             let mut wait = SAVE_RETRY_FIRST;
-            let deadline = std::time::Instant::now() + SAVE_RETRY_FOR;
-            while std::time::Instant::now() < deadline {
-                tokio::time::sleep(wait).await;
+            let deadline = engine.inner.clock.mono() + SAVE_RETRY_FOR;
+            while engine.inner.clock.mono() < deadline {
+                engine.inner.clock.sleep(wait).await;
                 wait = (wait * 2).min(SAVE_RETRY_MAX);
                 settled = settled || engine.settle_late(&run).await.is_ok();
                 if !saved {
@@ -1850,8 +1862,7 @@ fn refuse_eval(run: &Run) -> Result<()> {
 }
 
 /// An item the engine itself creates for a run.
-pub(crate) fn engine_item(run: &Run, title: String, how: Option<String>) -> ActionItem {
-    let now = Utc::now();
+pub(crate) fn engine_item(now: chrono::DateTime<Utc>, run: &Run, title: String, how: Option<String>) -> ActionItem {
     ActionItem {
         id: new_id(),
         run_id: Some(run.id.clone()),

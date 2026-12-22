@@ -93,8 +93,8 @@ impl<S: crate::Scope> Engine<S> {
         if !self.friction_on() {
             return;
         }
-        let mut e = Event::new(&self.inner.friction_session, kind, Utc::now());
-        e.mono_ms = self.inner.friction_clock.elapsed().as_millis() as u64;
+        let mut e = Event::new(&self.inner.friction_session, kind, self.now());
+        e.mono_ms = self.inner.clock.mono().since(self.inner.friction_clock).as_millis() as u64;
         fill(&mut e);
         if self.inner.friction_pending.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING {
             self.inner.friction_pending.fetch_sub(1, Ordering::SeqCst);
@@ -179,7 +179,7 @@ impl<S: crate::Scope> Engine<S> {
             e.flag = batch.map(|_| true);
             e.count = batch;
             // Spans restarts, so it is the difference of two saved times.
-            e.duration_ms = Some(ms(Utc::now() - d.created_at));
+            e.duration_ms = Some(ms(self.now() - d.created_at));
         });
     }
 
@@ -275,8 +275,8 @@ impl<S: crate::Scope> Engine<S> {
         if !self.friction_on() {
             return false;
         }
-        let mut e = Event::new(&self.inner.friction_session, kind, Utc::now());
-        e.mono_ms = self.inner.friction_clock.elapsed().as_millis() as u64;
+        let mut e = Event::new(&self.inner.friction_session, kind, self.now());
+        e.mono_ms = self.inner.clock.mono().since(self.inner.friction_clock).as_millis() as u64;
         fill(&mut e);
         match self.inner.store.add_friction(vec![e]).await {
             Ok(n) => n == 1,
@@ -321,7 +321,7 @@ impl<S: crate::Scope> Engine<S> {
             if good == 1 {
                 let born = std::fs::metadata(self.layout().root()).and_then(|m| m.created()).ok().map(DateTime::<Utc>::from);
                 if let Some(born) = born {
-                    self.friction_now(Kind::SetupFirstGoodRun, |e| e.duration_ms = Some(ms(Utc::now() - born))).await;
+                    self.friction_now(Kind::SetupFirstGoodRun, |e| e.duration_ms = Some(ms(self.now() - born))).await;
                 }
             }
         }
@@ -349,7 +349,7 @@ impl<S: crate::Scope> Engine<S> {
             .and_then(|d| d.iter().map(|d| d.created_at).min());
         self.friction(Kind::InboxSample, |e| {
             e.count = Some(overview.inbox.min(u32::MAX as usize) as u32);
-            e.duration_ms = Some(oldest.map(|o| ms(Utc::now() - o)).unwrap_or(0));
+            e.duration_ms = Some(oldest.map(|o| ms(self.now() - o)).unwrap_or(0));
         });
     }
 
@@ -361,7 +361,7 @@ impl<S: crate::Scope> Engine<S> {
         if !self.friction_on() {
             return 0;
         }
-        let at = Utc::now();
+        let at = self.now();
         let events: Vec<Event> = batch.into_iter().take(MAX_BATCH).filter_map(|i| i.into_event(&session, at)).collect();
         if events.is_empty() {
             return 0;
@@ -378,7 +378,7 @@ impl<S: crate::Scope> Engine<S> {
     /// The numbers: the log's extent and the summaries over the retention window.
     pub async fn friction_view(&self) -> Result<FrictionView> {
         self.friction_flush().await;
-        let now = Utc::now();
+        let now = self.now();
         let events = self.inner.store.friction_since(now - chrono::Duration::days(RETENTION_DAYS)).await?;
         let (count, since) = self.inner.store.friction_extent().await?;
         Ok(FrictionView {
@@ -408,7 +408,7 @@ impl<S: crate::Scope> Engine<S> {
                 let dir = self.layout().root().join("exports");
                 hangar_store::private_dir(&dir).map_err(|e| EngineError::Io(format!("exports/: {e}")))?;
                 // Milliseconds and a few random digits: two exports in one moment never meet.
-                let stamp = Utc::now().format("%Y%m%d-%H%M%S%.3f").to_string().replace('.', "");
+                let stamp = self.now().format("%Y%m%d-%H%M%S%.3f").to_string().replace('.', "");
                 dir.join(format!("friction-{stamp}-{}.{}", &hangar_core::model::new_id()[20..24], format.extension()))
             }
         };

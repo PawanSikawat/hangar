@@ -255,7 +255,7 @@ impl<S: crate::Scope> Engine<S> {
         // Every cause has an identity of its own (#50): the episode it began in. A hold's is its run; the rest
         // get the time the need was first seen waiting, kept until the check that knows says it is over.
         for n in out.iter_mut().filter(|n| n.kind != NeedKind::Held && n.since.is_none()) {
-            n.since = self.inner.store.episode_since(&n.key, chrono::Utc::now()).await.ok();
+            n.since = self.inner.store.episode_since(&n.key, self.now()).await.ok();
         }
         core::sort(&mut out);
         out

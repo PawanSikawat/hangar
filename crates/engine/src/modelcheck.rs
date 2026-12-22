@@ -290,7 +290,7 @@ impl Engine {
             results: vec![],
             cost_usd: None,
             error: None,
-            started_at: Utc::now(),
+            started_at: self.now(),
             finished_at: None,
             accepted_at: None,
             proposal: None,
@@ -479,7 +479,7 @@ impl<S: crate::Scope> Engine<S> {
         let before: Vec<_> = decisions.iter().filter(|(_, w)| *w < at).collect();
         let before = rate(&before[before.len().saturating_sub(an::MEASURE_WINDOW)..]);
         let after = rate(&decisions.iter().filter(|(_, w)| *w >= at).take(an::MEASURE_WINDOW).collect::<Vec<_>>());
-        let outcome = an::judge(before, after, Utc::now() - at > chrono::Duration::days(an::MEASURE_DAYS));
+        let outcome = an::judge(before, after, self.now() - at > chrono::Duration::days(an::MEASURE_DAYS));
         let f = hangar_store::RunFilter { automation_id: Some(s.automation_id.clone()), limit: Some(500), ..Default::default() };
         let runs = self.inner.store.list_runs(f).await.ok()?;
         let month = at - chrono::Duration::days(30);
@@ -532,7 +532,7 @@ impl<S: crate::Scope> Engine<S> {
             cost_usd: Some(saving_per_run),
             status: SuggestionStatus::Pending,
             reason: None,
-            created_at: Utc::now(),
+            created_at: self.now(),
             decided_at: None,
         };
         if !self.inner.store.add_suggestion(s.clone()).await.unwrap_or(false) {

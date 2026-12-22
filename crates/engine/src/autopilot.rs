@@ -212,7 +212,7 @@ impl<S: crate::Scope> Engine<S> {
     /// decision first (by when the owner decided, not when the draft was made:
     /// an older draft rejected today ends the record today).
     async fn autopilot_steps(&self, automation_id: &str, action: &str) -> Result<Vec<Step>> {
-        let since = Utc::now() - Duration::days(core::WINDOW_DAYS);
+        let since = self.now() - Duration::days(core::WINDOW_DAYS);
         let drafts: Vec<Draft> =
             self.inner.store.action_drafts(action, since).await?.into_iter().filter(|d| d.automation_id == automation_id).collect();
         let runs = self.inner.store.runs_by_ids(drafts.iter().map(|d| d.run_id.clone()).collect()).await?;
@@ -381,7 +381,7 @@ impl<S: crate::Scope> Engine<S> {
             cost_usd: None,
             status: SuggestionStatus::Pending,
             reason: None,
-            created_at: Utc::now(),
+            created_at: self.now(),
             decided_at: None,
         };
         if !self.inner.store.add_suggestion(s.clone()).await? {
@@ -857,7 +857,7 @@ impl Engine {
 impl<S: crate::Scope> Engine<S> {
     /// A draft of an autopilot starts its undo window instead of going at once.
     pub(crate) async fn begin_auto_window(&self, d: Draft, secs: u64) {
-        let at = d.send_at.unwrap_or_else(|| Utc::now() + Duration::seconds(secs as i64));
+        let at = d.send_at.unwrap_or_else(|| self.now() + Duration::seconds(secs as i64));
         let mut d = d;
         d.send_at = Some(at);
         d.status = DraftStatus::Sending;
@@ -928,7 +928,7 @@ impl<S: crate::Scope> Engine<S> {
         use hangar_core::needs::{Need, NeedKind, one_line};
         let filter = hangar_store::AuditFilter { action_prefix: Some("autopilot.reverted".into()), limit: Some(100), ..Default::default() };
         let Ok(entries) = self.inner.store.list_audit(filter).await else { return vec![] };
-        let since = Utc::now() - Duration::days(NOTE_DAYS);
+        let since = self.now() - Duration::days(NOTE_DAYS);
         let reg = self.registry();
         let mut seen = HashSet::new();
         let mut notes = Vec::new();

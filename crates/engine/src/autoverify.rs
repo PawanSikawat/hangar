@@ -19,9 +19,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use chrono::Utc;
 use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::enums::{Agent, CheckStatus};
 use hangar_core::model::Run;
@@ -56,7 +55,7 @@ pub struct AutoState {
     /// The version whose failure was already told.
     told: HashMap<Agent, String>,
     /// Runs waiting for a tool's check, and since when.
-    waiting: HashMap<String, (Agent, Instant)>,
+    waiting: HashMap<String, (Agent, crate::Mono)>,
     /// A look at the tools' versions is going (one at a time).
     noticing: bool,
 }
@@ -223,7 +222,7 @@ impl Engine {
                 let woken = self.inner.verify_changed.notified();
                 tokio::pin!(woken);
                 woken.as_mut().enable();
-                tokio::select! { () = woken => {}, () = tokio::time::sleep(LOOK_EVERY) => {} }
+                tokio::select! { () = woken => {}, () = self.inner.clock.sleep(LOOK_EVERY) => {} }
                 continue;
             };
             self.auto_state(|s| {
@@ -302,7 +301,7 @@ impl<S: crate::Scope> Engine<S> {
     /// go on to take a slot (and be judged by the preflight), or must be blocked or cancelled.
     pub(crate) async fn hold_for_verification(&self, run: &Run, cancel: &CancellationToken) -> Held {
         let Some(agent) = run.agent else { return Held::Go };
-        let (started, mut waiting) = (Instant::now(), false);
+        let (started, mut waiting) = (self.inner.clock.mono(), false);
         let held = loop {
             let woken = self.inner.verify_changed.notified();
             tokio::pin!(woken);
@@ -318,7 +317,7 @@ impl<S: crate::Scope> Engine<S> {
                         self.audit("hangar", "run.waiting_verify", format!("run:{}", run.id), json!({ "agent": agent })).await;
                         self.friction_run_waiting(run, "verify");
                     }
-                    let left = self.inner.verify_wait.saturating_sub(started.elapsed());
+                    let left = self.inner.verify_wait.saturating_sub(self.inner.clock.mono().since(started));
                     if left.is_zero() {
                         break Held::Blocked {
                             why: format!(
@@ -332,14 +331,14 @@ impl<S: crate::Scope> Engine<S> {
                     tokio::select! {
                         () = woken => {}
                         () = cancel.cancelled() => break Held::Cancelled,
-                        () = tokio::time::sleep(left.min(LOOK_EVERY)) => {}
+                        () = self.inner.clock.sleep(left.min(LOOK_EVERY)) => {}
                     }
                 }
             }
         };
         if waiting {
             self.auto_state(|s| s.waiting.remove(&run.id));
-            let held_for = chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
+            let held_for = chrono::Duration::from_std(self.inner.clock.mono().since(started)).unwrap_or_default();
             // Only a real release counts, and apart from the holds only the owner can clear.
             if matches!(held, Held::Go) {
                 self.friction_hold_released(run, held_for, Some("verify"));
@@ -348,7 +347,7 @@ impl<S: crate::Scope> Engine<S> {
                 "hangar",
                 "run.released_verify",
                 format!("run:{}", run.id),
-                json!({ "agent": agent, "waited_ms": started.elapsed().as_millis() as u64, "at": Utc::now() }),
+                json!({ "agent": agent, "waited_ms": self.inner.clock.mono().since(started).as_millis() as u64, "at": self.now() }),
             )
             .await;
             self.inner.bus.publish("run", Some(&run.id));

@@ -30,6 +30,7 @@ pub mod cap_tune;
 pub mod cases;
 pub mod catalog;
 pub mod chat;
+pub mod clock;
 pub mod compose;
 mod context;
 pub mod contract_tune;
@@ -89,6 +90,7 @@ pub mod workspace;
 #[cfg(test)]
 mod quiet_tests;
 
+pub use clock::{Clock, Elapsed, Mono};
 pub use context::RunContext;
 pub use engine::{Engine, EngineBuilder, Live, LiveFeed, LiveWork, OwnerFiles, OwnerPolicy, Scope};
 pub use error::EngineError;

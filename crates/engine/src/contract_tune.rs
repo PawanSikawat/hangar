@@ -168,7 +168,7 @@ pub(crate) struct Evidence {
 impl<S: crate::Scope> Engine<S> {
     /// The owner's decisions on an action's drafts, as evidence.
     pub(crate) async fn contract_evidence(&self, action: &str) -> Result<Evidence> {
-        let since = Utc::now() - Duration::days(core::WINDOW_DAYS);
+        let since = self.now() - Duration::days(core::WINDOW_DAYS);
         let drafts: Vec<Draft> = self.inner.store.action_drafts(action, since).await?;
         let suspect = self.inner.store.suspect_runs(since).await?;
         let flagged: HashSet<String> = self.inner.store.flagged_case_ids(None).await?;
@@ -308,7 +308,7 @@ impl<S: crate::Scope> Engine<S> {
                 cost_usd: None,
                 status: SuggestionStatus::Pending,
                 reason: None,
-                created_at: Utc::now(),
+                created_at: self.now(),
                 decided_at: None,
             };
             if !self.inner.store.add_suggestion(s.clone()).await? {

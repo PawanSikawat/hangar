@@ -89,10 +89,10 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     assert_eq!(proposals[0].file, "automations/pr-review/guidelines/learned.md");
     assert_eq!(proposals[0].evidence.len(), 3);
     // Every AI-tool call is in the spend ledger (#5): runs and Hangar's own calls.
-    let spent = store.spend_totals(&hangar_engine::budget::period_now(), None).await.expect("ledger");
+    let spent = store.spend_totals(&hangar_engine::Clock::system().period(), None).await.expect("ledger");
     assert!(spent.usd > 0.0 && spent.calls >= 7, "{spent:?}");
     let by_kind: Vec<String> =
-        store.spend_by(&hangar_engine::budget::period_now(), "kind").await.expect("kinds").into_iter().map(|(k, _)| k).collect();
+        store.spend_by(&hangar_engine::Clock::system().period(), "kind").await.expect("kinds").into_iter().map(|(k, _)| k).collect();
     assert!(by_kind.contains(&"run".to_string()) && by_kind.contains(&"analyse".to_string()), "{by_kind:?}");
 
     let cases = store.list_cases(CaseFilter::default()).await.expect("cases");

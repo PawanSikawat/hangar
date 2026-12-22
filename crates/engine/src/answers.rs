@@ -127,7 +127,7 @@ impl<S: crate::Scope> Engine<S> {
 
     /// What Hangar offered and what you answered, and your rules.
     pub async fn answers_view(&self) -> Result<AnswersView> {
-        let mut ds = self.inner.store.answers(Utc::now() - Duration::days(core::TALLY_DAYS)).await?;
+        let mut ds = self.inner.store.answers(self.now() - Duration::days(core::TALLY_DAYS)).await?;
         ds.retain(|d| self.element_exists(&d.element));
         ds.sort_by_key(|d| std::cmp::Reverse(d.at));
         let reasons = ds
@@ -215,7 +215,7 @@ impl<S: crate::Scope> Engine<S> {
                 found.push((PROPOSALS, upto));
             }
         }
-        let ds = self.inner.store.answers(Utc::now() - Duration::days(core::TALLY_DAYS)).await?;
+        let ds = self.inner.store.answers(self.now() - Duration::days(core::TALLY_DAYS)).await?;
         for family in STREAK_FAMILIES {
             let fits = if element.starts_with("action:") { *family == "action.contract" } else { *family != "action.contract" };
             if fits && let Some(upto) = streak(&ds, element, family, last(family)) {
@@ -235,7 +235,7 @@ impl<S: crate::Scope> Engine<S> {
                 status: SkipStatus::Pending,
                 upto,
                 reason: None,
-                created_at: Utc::now(),
+                created_at: self.now(),
                 decided_at: None,
             };
             if self.inner.store.save_skip_offer(o.clone()).await? {
@@ -253,7 +253,7 @@ impl<S: crate::Scope> Engine<S> {
     /// The offers on `element`: pending ones, and applied ones (with Undo).
     pub async fn skip_offers(&self, element: &str) -> Result<Vec<OfferView>> {
         self.refresh_skip_offers(element).await?;
-        let ds = self.inner.store.answers(Utc::now() - Duration::days(core::TALLY_DAYS)).await?;
+        let ds = self.inner.store.answers(self.now() - Duration::days(core::TALLY_DAYS)).await?;
         let offers = self.inner.store.skip_offers(Some(element)).await?;
         Ok(offers
             .into_iter()

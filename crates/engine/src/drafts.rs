@@ -205,7 +205,7 @@ impl<S: crate::Scope> Engine<S> {
             }
             let mut d = old.clone();
             d.status = DraftStatus::Superseded;
-            d.decided_at = Some(Utc::now());
+            d.decided_at = Some(self.now());
             d.outcome = Some(format!("Replaced by a newer draft ({}) from run {}.", newer.id, newer.run_id));
             let _ = self.inner.store.update_draft(d, DraftStatus::Superseded).await;
             self.audit("hangar", "draft.superseded", format!("draft:{}", old.id), json!({ "by": newer.id })).await;
@@ -362,7 +362,7 @@ impl<S: crate::Scope> Engine<S> {
             d.target = Some(t).filter(|t| !t.trim().is_empty());
         }
         if undo > 0 {
-            let at = Utc::now() + chrono::Duration::seconds(undo as i64);
+            let at = self.now() + chrono::Duration::seconds(undo as i64);
             d.send_at = Some(at);
             d.status = next;
             if !self.inner.store.update_draft(d.clone(), next).await? {
@@ -379,7 +379,12 @@ impl<S: crate::Scope> Engine<S> {
             )
             .await;
             self.inner.bus.publish("draft", Some(id));
-            self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Approve, origin.via, &d)).await;
+            self.close_remote(
+                id,
+                origin.via,
+                crate::remote::decided_sentence(hangar_core::remote::Verb::Approve, origin.via, &d, self.now()),
+            )
+            .await;
             self.send_after_undo_window(id.to_string(), at, Duration::from_secs(undo), origin.via, None);
             // Your decision, as saved, is evidence about the contract too (#14 slice 10).
             let _ = self.suggest_contract(&d.action).await;
@@ -399,7 +404,8 @@ impl<S: crate::Scope> Engine<S> {
             ),
         )
         .await;
-        self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Approve, origin.via, &d)).await;
+        self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Approve, origin.via, &d, self.now()))
+            .await;
         let done = self.carry_out(d, "me", true, mode).await;
         // Your decision, as saved, is evidence about the contract too (#14 slice 10).
         let _ = self.suggest_contract(&done.action).await;
@@ -419,7 +425,7 @@ impl<S: crate::Scope> Engine<S> {
         auto: Option<String>,
     ) {
         self.scope.live_work(&self.inner).spawn(|engine| async move {
-            tokio::time::sleep(wait).await;
+            engine.inner.clock.sleep(wait).await;
             // Claimed atomically, and only for this window: an Undo that won
             // the race left it `pending`, and an Undo then a new approval
             // started another window this timer must not cut short.
@@ -523,7 +529,7 @@ impl<S: crate::Scope> Engine<S> {
         let mut d = self.inner.store.get_draft(id).await?;
         let failure = d.outcome.replace("Sent by hand.".into());
         d.nothing_sent = false;
-        d.decided_at = Some(Utc::now());
+        d.decided_at = Some(self.now());
         self.inner.store.update_draft(d.clone(), DraftStatus::Sent).await?;
         self.close_failure_items(&d, ItemStatus::Done, "Sent by hand.").await;
         self.audit("me", "draft.sent", format!("draft:{id}"), json!({ "by_hand": true, "failure": failure, "body": d.body })).await;
@@ -705,7 +711,8 @@ impl Engine {
         // The first rejection of an autopilot's draft switches it back (#44).
         self.autopilot_doubt(&d, "rejected").await;
         self.inner.bus.publish("draft", Some(id));
-        self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Reject, origin.via, &d)).await;
+        self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Reject, origin.via, &d, self.now()))
+            .await;
         Ok(d)
     }
 }
@@ -752,7 +759,7 @@ impl<S: crate::Scope> Engine<S> {
             return d;
         }
         d.status = DraftStatus::Rejected;
-        d.decided_at = Some(Utc::now());
+        d.decided_at = Some(self.now());
         d.outcome = Some(why.to_string());
         let _ = self.inner.store.update_draft(d.clone(), DraftStatus::Rejected).await;
         self.audit(actor, "draft.refused", format!("draft:{}", d.id), json!({ "why": why })).await;
@@ -911,7 +918,7 @@ impl<S: crate::Scope> Engine<S> {
 
     /// Sent, but not exactly as approved: say so loudly, with what changed.
     async fn follow_up_changed_text(&self, d: &Draft) {
-        let now = Utc::now();
+        let now = self.now();
         let case_id = self.inner.store.get_run(&d.run_id).await.ok().and_then(|r| r.case_id);
         let changes = d.changed.iter().map(|c| format!("- {}\n+ {}", c.approved, c.sent)).collect::<Vec<_>>().join("\n");
         let what = d.subject.clone().unwrap_or_else(|| d.action.clone());
@@ -948,7 +955,7 @@ impl<S: crate::Scope> Engine<S> {
     }
 
     async fn follow_up_failed_action(&self, d: &Draft, msg: &str, how: &str) {
-        let now = Utc::now();
+        let now = self.now();
         let case_id = self.inner.store.get_run(&d.run_id).await.ok().and_then(|r| r.case_id);
         let item = ActionItem {
             id: new_id(),

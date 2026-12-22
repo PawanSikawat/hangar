@@ -10,7 +10,7 @@
 use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use std::collections::BTreeMap;
 
-use chrono::{Duration, Local, Utc};
+use chrono::{Duration, Local};
 use hangar_core::cap_tune::{self as core, Counted, Finding, Usage};
 use hangar_core::enums::{AccessLevel, RunStatus};
 use hangar_core::model::{Run, new_id};
@@ -112,7 +112,7 @@ impl<S: crate::Scope> Engine<S> {
     /// The counted runs of an automation, or `None` when nothing may be
     /// judged now (a run failed, or the latest evals did not all pass).
     async fn counted_runs(&self, automation_id: &str) -> Result<Option<Vec<Counted>>> {
-        let since = Utc::now() - Duration::days(core::WINDOW_DAYS);
+        let since = self.now() - Duration::days(core::WINDOW_DAYS);
         let ys = self.inner.store.run_yields(automation_id, since).await?;
         if ys.iter().any(|y| matches!(y.run.status, RunStatus::Failed | RunStatus::Blocked)) {
             return Ok(None);
@@ -217,7 +217,7 @@ impl<S: crate::Scope> Engine<S> {
                 cost_usd: None,
                 status: SuggestionStatus::Pending,
                 reason: None,
-                created_at: Utc::now(),
+                created_at: self.now(),
                 decided_at: None,
             };
             if !self.inner.store.add_suggestion(s.clone()).await? {

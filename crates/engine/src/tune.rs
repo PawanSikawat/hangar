@@ -73,7 +73,7 @@ pub fn judge(yields: &[RunYield], tripped: &HashSet<String>, day: impl Fn(DateTi
         runs: counted.iter().map(|y| y.run.id.clone()).collect(),
         days: u32::try_from(days.len()).unwrap_or(u32::MAX),
         cost_usd: cost.map(|c| (c * 100.0).round() / 100.0),
-        oldest: counted.iter().map(|y| y.run.created_at).min().unwrap_or_else(Utc::now),
+        oldest: counted.iter().map(|y| y.run.created_at).min().unwrap_or_default(),
     })
 }
 
@@ -276,8 +276,7 @@ fn words(facet: &str, value: &str) -> String {
 }
 
 /// Runs a day on a cron over the next week, in local time.
-fn per_day(cron: &str) -> f64 {
-    let now = Utc::now();
+fn per_day(cron: &str, now: DateTime<Utc>) -> f64 {
     let Ok(s) = hangar_core::spec::parse_cron(cron) else { return 0.0 };
     let end = now + Duration::days(7);
     let n = s.after(&now.with_timezone(&Local)).take_while(|t| t.with_timezone(&Utc) <= end).take(7 * 24 * 60).count();
@@ -342,7 +341,7 @@ impl<S: crate::Scope> Engine<S> {
         if past.iter().any(|s| s.facet == TRIGGER_SCHEDULE.id && (open(s) || refused(s))) {
             return Ok(None);
         }
-        let now = Utc::now();
+        let now = self.now();
         let since = now - Duration::days(core::WINDOW_DAYS);
         let yields = self.inner.store.scheduled_yields(automation_id, since).await?;
         let tripped = self.inner.store.tripped_since(since).await?;
@@ -420,7 +419,7 @@ impl<S: crate::Scope> Engine<S> {
             case_id: case_id.clone(),
             automation_id: automation_id.clone(),
             after_days,
-            at: Utc::now(),
+            at: self.now(),
         };
         let reason = format!("{} reminded after {after_days} days", crate::cases::TOO_EARLY_REASON);
         if !self.inner.store.record_too_early(row, reason).await? {
@@ -449,7 +448,7 @@ impl<S: crate::Scope> Engine<S> {
         let reg = self.registry();
         let Some(Some(LifecycleSpec::Case(l))) = reg.automations.get(automation_id).map(|a| &a.spec.lifecycle) else { return Ok(0) };
         let Some(days) = l.stale_after_days else { return Ok(0) };
-        let rows = self.inner.store.too_early(automation_id, Utc::now() - Duration::days(core::TOO_EARLY_WINDOW_DAYS)).await?;
+        let rows = self.inner.store.too_early(automation_id, self.now() - Duration::days(core::TOO_EARLY_WINDOW_DAYS)).await?;
         let cases: HashSet<&str> = rows.iter().filter(|r| r.after_days == days).map(|r| r.case_id.as_str()).collect();
         Ok(cases.len())
     }
@@ -479,7 +478,7 @@ impl<S: crate::Scope> Engine<S> {
         if past.iter().any(|s| s.facet == LIFECYCLE_STALE.id && (open(s) || refused(s))) {
             return Ok(None);
         }
-        let now = Utc::now();
+        let now = self.now();
         let since = now - Duration::days(core::TOO_EARLY_WINDOW_DAYS);
         let rows = self.inner.store.too_early(automation_id, since).await?;
         let flagged = self.flagged_cases(automation_id).await?;
@@ -630,7 +629,7 @@ impl<S: crate::Scope> Engine<S> {
             file: a.map(|a| self.layout().relative(&a.dir.join(layout::AUTOMATION_FILE))).unwrap_or_default(),
             from_words: words(&s.facet, &s.from),
             to_words: words(&s.facet, &s.to),
-            per_day: if s.facet == TRIGGER_SCHEDULE.id { [per_day(&s.from), per_day(&s.to)] } else { [0.0, 0.0] },
+            per_day: if s.facet == TRIGGER_SCHEDULE.id { [per_day(&s.from, self.now()), per_day(&s.to, self.now())] } else { [0.0, 0.0] },
             measure,
             contract: None,
             autopilot: None,

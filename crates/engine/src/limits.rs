@@ -13,7 +13,7 @@
 use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use std::collections::HashSet;
 
-use chrono::{Duration, Utc};
+use chrono::Duration;
 use hangar_core::enums::RunStatus;
 use hangar_core::layout;
 use hangar_core::limits::{self, Judgement, Kind, Measure};
@@ -82,7 +82,7 @@ fn reports(reg: &Registry, spec: &AutomationSpec, kind: Kind) -> bool {
 }
 
 /// The automation's measured runs, newest first, at most [`limits::WINDOW`].
-async fn measured(store: &Store, reg: &Registry, id: &str) -> Result<Vec<Run>> {
+async fn measured(store: &Store, reg: &Registry, id: &str, now: chrono::DateTime<chrono::Utc>) -> Result<Vec<Run>> {
     let Some(a) = reg.automations.get(id) else { return Ok(vec![]) };
     let agent = reg.executor_of(&a.spec).agent();
     let runs = store
@@ -93,7 +93,7 @@ async fn measured(store: &Store, reg: &Registry, id: &str) -> Result<Vec<Run>> {
             ..Default::default()
         })
         .await?;
-    let since = runs.last().map_or_else(Utc::now, |r| r.created_at) - Duration::seconds(1);
+    let since = runs.last().map_or(now, |r| r.created_at) - Duration::seconds(1);
     let suspect = store.suspect_runs(since).await?;
     let flagged = store.flagged_case_ids(Some(id)).await?;
     Ok(runs
@@ -115,12 +115,12 @@ async fn measured(store: &Store, reg: &Registry, id: &str) -> Result<Vec<Run>> {
 }
 
 /// Every soft limit the automation sets, judged on its measured runs.
-pub(crate) async fn states(store: &Store, reg: &Registry, id: &str) -> Result<Vec<LimitState>> {
+pub(crate) async fn states(store: &Store, reg: &Registry, id: &str, now: chrono::DateTime<chrono::Utc>) -> Result<Vec<LimitState>> {
     let Some(a) = reg.automations.get(id) else { return Ok(vec![]) };
     if a.spec.limits.is_none() {
         return Ok(vec![]);
     }
-    let runs = measured(store, reg, id).await?;
+    let runs = measured(store, reg, id, now).await?;
     let mut out = Vec::new();
     for kind in Kind::ALL {
         let Some(soft) = a.spec.soft_limit(kind) else { continue };
@@ -147,8 +147,8 @@ pub(crate) async fn states(store: &Store, reg: &Registry, id: &str) -> Result<Ve
 
 /// Health's checks for an automation's soft limits: warnings only, never a
 /// failure (a soft limit must never stop runs).
-pub async fn checks(store: &Store, reg: &Registry, id: &str) -> Vec<CheckResult> {
-    let Ok(states) = states(store, reg, id).await else { return vec![] };
+pub async fn checks(store: &Store, reg: &Registry, id: &str, now: chrono::DateTime<chrono::Utc>) -> Vec<CheckResult> {
+    let Ok(states) = states(store, reg, id, now).await else { return vec![] };
     states
         .iter()
         .map(|s| {
@@ -245,7 +245,7 @@ impl<S: crate::Scope> Engine<S> {
         if !reg.automations.contains_key(id) {
             return Err(EngineError::NotFound(format!("automation {id}")));
         }
-        states(&self.inner.store, &reg, id).await
+        states(&self.inner.store, &reg, id, self.now()).await
     }
 
     /// After a run ends (#25): tell the owner once when a soft limit is now
@@ -261,7 +261,7 @@ impl<S: crate::Scope> Engine<S> {
     /// when a warning clears, suggest a new soft limit where one fits.
     pub async fn check_limits(&self, id: &str) {
         let reg = self.registry();
-        let Ok(states) = states(&self.inner.store, &reg, id).await else { return };
+        let Ok(states) = states(&self.inner.store, &reg, id, self.now()).await else { return };
         let name = reg.automations.get(id).map(|a| a.spec.name.clone()).unwrap_or_else(|| id.to_string());
         let subject = format!("automation:{id}");
         for kind in Kind::ALL {
@@ -327,9 +327,9 @@ impl<S: crate::Scope> Engine<S> {
         if crate::definitions::read_lf(&path, &rel).and_then(|t| rewrite(s.kind, &t, &from, &to, &rel)).is_err() {
             return Ok(None);
         }
-        let runs = measured(&self.inner.store, &reg, id).await?;
+        let runs = measured(&self.inner.store, &reg, id, self.now()).await?;
         let over: Vec<&Run> = runs.iter().filter(|r| measure_of(s.kind, r).is_some_and(|v| v > s.soft)).collect();
-        let now = Utc::now();
+        let now = self.now();
         let x = Suggestion {
             id: new_id(),
             automation_id: id.to_string(),

@@ -77,7 +77,7 @@ impl<S: crate::Scope> Engine<S> {
         let store = self.store();
         let reg = self.registry();
         let items = store.list_items(ItemFilter { limit: Some(5000), ..ItemFilter::unresolved() }).await?;
-        let today = chrono::Local::now().date_naive();
+        let today = self.inner.clock.today();
         // Drafts that need a decision: pending, sending (Undo is still open),
         // and deliveries that failed without sending anything.
         let away = self.snoozed_keys().await;

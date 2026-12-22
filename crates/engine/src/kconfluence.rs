@@ -137,9 +137,10 @@ impl<S: crate::Scope> Engine<S> {
 
     async fn fetch_page(&self, src: &ConfluenceSource<'_>, failed: Failed) -> Fetched {
         let (i, id) = (src.i, src.page);
-        let now = Utc::now();
+        let now = self.now();
         if let Some(until) = failed.held(id, now) {
             let mut x = fetch(
+                self.now(),
                 i,
                 "failed",
                 format!("it could not be read; read again after {}, or click Reindex", until.format("%Y-%m-%d %H:%M UTC")),
@@ -154,12 +155,13 @@ impl<S: crate::Scope> Engine<S> {
                 let title = p.title.as_str().to_string();
                 let (doc, changed) = self.page_doc(src, id, p);
                 let detail = if changed { "read: its text changed" } else { "read to compare: its text is the same" };
-                let mut x = fetch(i, if changed { "changed" } else { "unchanged" }, format!("{detail}{}", cost(spent)), None);
+                let mut x = fetch(self.now(), i, if changed { "changed" } else { "unchanged" }, format!("{detail}{}", cost(spent)), None);
                 x.title = Some(title).filter(|t| !t.is_empty());
                 Fetched::Docs { docs: vec![doc], complete: true, fetch: x }
             }
             Read::Gone => {
                 let x = fetch(
+                    self.now(),
                     i,
                     "removed",
                     format!(
@@ -175,7 +177,7 @@ impl<S: crate::Scope> Engine<S> {
                 if e.fixed() {
                     held.hold(id, now + HOLD_FAILED);
                 }
-                let mut x = fetch(i, "failed", format!("{}; the last version is kept{}", e.text(), cost(spent)), held.text());
+                let mut x = fetch(self.now(), i, "failed", format!("{}; the last version is kept{}", e.text(), cost(spent)), held.text());
                 x.title = src.prev_fetch.and_then(|f| f.title.clone());
                 Fetched::Keep(x)
             }
@@ -226,12 +228,12 @@ impl<S: crate::Scope> Engine<S> {
 
     async fn fetch_tree(&self, src: &ConfluenceSource<'_>, failed: Failed) -> Fetched {
         let (i, owner) = (src.i, src.owner);
-        let now = Utc::now();
+        let now = self.now();
         let (listing, mut spent) = self.list_tree(src).await;
         let listing = match listing {
             Ok(l) => l,
             Err(e) => {
-                let mut x = fetch(i, "failed", format!("{e}; the last index is kept{}", cost(spent)), failed.text());
+                let mut x = fetch(self.now(), i, "failed", format!("{e}; the last index is kept{}", cost(spent)), failed.text());
                 x.title = src.prev_fetch.and_then(|f| f.title.clone());
                 return Fetched::Keep(x);
             }
@@ -281,7 +283,7 @@ impl<S: crate::Scope> Engine<S> {
         for id in &listing.unversioned {
             keep_old(&mut docs, id);
         }
-        let started = std::time::Instant::now();
+        let started = self.inner.clock.mono();
         let mut n = 0;
         for p in &listing.pages {
             let key = format!("{i}/{}", p.id);
@@ -296,7 +298,7 @@ impl<S: crate::Scope> Engine<S> {
                 keep_old(&mut docs, &p.id);
                 continue;
             }
-            if n >= hangar_core::kdrive::MAX_READS || started.elapsed() > READ_TIME {
+            if n >= hangar_core::kdrive::MAX_READS || self.inner.clock.mono().since(started) > READ_TIME {
                 later += 1;
                 keep_old(&mut docs, &p.id);
                 continue;
@@ -365,7 +367,7 @@ impl<S: crate::Scope> Engine<S> {
         } else {
             ("unchanged", parts.join(" · "))
         };
-        let mut x = fetch(i, status, format!("{detail}{}", cost(spent)), next_failed.text());
+        let mut x = fetch(self.now(), i, status, format!("{detail}{}", cost(spent)), next_failed.text());
         x.title = title;
         Fetched::Docs { docs, complete: !incomplete && !hold, fetch: x }
     }

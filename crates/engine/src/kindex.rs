@@ -210,6 +210,7 @@ fn index_blocking(
     denied: &[PathBuf],
     remote: Vec<crate::kremote::Fetched>,
     approve: Option<String>,
+    now: chrono::DateTime<Utc>,
 ) -> Result<IndexReport> {
     let sig = signature(k);
     let prev = ix.pack(&k.id)?;
@@ -235,7 +236,7 @@ fn index_blocking(
         let row = PackIndex {
             pack: k.id.clone(),
             refused: Some(why.clone()),
-            indexed_at: Some(Utc::now()),
+            indexed_at: Some(now),
             sources: row.sources,
             generation,
             ..Default::default()
@@ -249,7 +250,7 @@ fn index_blocking(
         Ok(f) => f,
         Err(e) => {
             row.error = Some(e.clone());
-            row.indexed_at = Some(Utc::now());
+            row.indexed_at = Some(now);
             ix.set_pack(&row)?;
             return Ok(IndexReport { generation: row.generation, error: Some(e), ..Default::default() });
         }
@@ -359,7 +360,7 @@ fn index_blocking(
         row.generation = next;
     }
     row.label = label;
-    row.indexed_at = Some(Utc::now());
+    row.indexed_at = Some(now);
     row.docs = docs;
     row.nodes = nodes;
     row.skipped_n = skipped.len() as i64;
@@ -468,9 +469,9 @@ impl<S: crate::Scope> Engine<S> {
         let real_home = hangar_core::paths::real(&home);
         denied.extend(["state", "runs", "live"].iter().map(|d| real_home.join(d)));
         let label = crate::knowledge::version(&k).await;
-        let (ix, dv) = (self.inner.kindex.clone(), self.inner.derived.clone());
+        let (ix, dv, now) = (self.inner.kindex.clone(), self.inner.derived.clone(), self.now());
         let (fetched, approve) = if refused.is_some() { (vec![], None) } else { self.fetch_remote(&k, owner, remote).await };
-        let res = tokio::task::spawn_blocking(move || index_blocking(&ix, &dv, &k, label, refused, &denied, fetched, approve))
+        let res = tokio::task::spawn_blocking(move || index_blocking(&ix, &dv, &k, label, refused, &denied, fetched, approve, now))
             .await
             .map_err(|e| EngineError::Io(e.to_string()))
             .and_then(|r| r);
@@ -529,6 +530,7 @@ impl<S: crate::Scope> Engine<S> {
         let prev_fetch = |i: usize| row.as_ref().filter(|_| same).and_then(|r| r.fetches.iter().find(|f| f.source == i).cloned());
         let old = if same { self.inner.kindex.docs(&k.id).unwrap_or_default() } else { Default::default() };
         let settings = reg.settings.clone();
+        let now = self.now();
         let mut out = Vec::new();
         for (i, s) in k.spec.sources.iter().enumerate().filter(|(_, s)| s.remote()) {
             if !(owner || approved) {
@@ -556,21 +558,27 @@ impl<S: crate::Scope> Engine<S> {
             let f = match s {
                 SourceSpec::Url { url } => {
                     let prev = old.get(&format!("{i}/{url}"));
-                    fetch_url(i, url, prev, &settings.curl_binary, self.scratch_dir("fetch"), self.inner.resolver.clone()).await
+                    fetch_url(self.now(), i, url, prev, &settings.curl_binary, self.scratch_dir("fetch"), self.inner.resolver.clone()).await
                 }
                 SourceSpec::Github { repo, path, git_ref } => {
                     let mine: std::collections::HashMap<String, DocStat> =
                         old.iter().filter(|(key, _)| key.starts_with(&format!("{i}/"))).map(|(a, b)| (a.clone(), b.clone())).collect();
                     let version = prev_fetch(i).and_then(|f| f.version);
-                    fetch_github(i, repo, path, git_ref, &mine, version.as_deref(), &settings.gh_binary).await
+                    fetch_github(self.now(), i, repo, path, git_ref, &mine, version.as_deref(), &settings.gh_binary).await
                 }
                 SourceSpec::Gdoc { file: id, .. } | SourceSpec::Gdrive { folder: id, .. } => {
                     let Some((_, tools)) = drive.iter().find(|(j, _)| *j == i) else {
-                        out.push(Fetched::Keep(crate::kremote::fetch(i, "skipped", "its connector does not list the Drive tools", None)));
+                        out.push(Fetched::Keep(crate::kremote::fetch(
+                            self.now(),
+                            i,
+                            "skipped",
+                            "its connector does not list the Drive tools",
+                            None,
+                        )));
                         continue;
                     };
                     // Each fetch costs a model call: at most hourly, unless the owner asks.
-                    if let Some(last) = prev_fetch(i).filter(|f| !owner && crate::kdrive::too_soon(Some(f))) {
+                    if let Some(last) = prev_fetch(i).filter(|f| !owner && crate::kdrive::too_soon(Some(f), now)) {
                         out.push(Fetched::Keep(last));
                         continue;
                     }
@@ -585,6 +593,7 @@ impl<S: crate::Scope> Engine<S> {
                 SourceSpec::Confluence { site, page, tree, .. } => {
                     let Some((_, tools)) = confluence.iter().find(|(j, _)| *j == i) else {
                         out.push(Fetched::Keep(crate::kremote::fetch(
+                            self.now(),
                             i,
                             "skipped",
                             "its connector does not list the Confluence tools",
@@ -593,7 +602,7 @@ impl<S: crate::Scope> Engine<S> {
                         continue;
                     };
                     // Each fetch costs model calls: at most hourly, unless the owner asks.
-                    if let Some(last) = prev_fetch(i).filter(|f| !owner && crate::kdrive::too_soon(Some(f))) {
+                    if let Some(last) = prev_fetch(i).filter(|f| !owner && crate::kdrive::too_soon(Some(f), now)) {
                         out.push(Fetched::Keep(last));
                         continue;
                     }
@@ -896,7 +905,7 @@ pub fn call(spec: &LookupSpec, ix: &KnowledgeIndex, name: &str, args: &serde_jso
     let derived = spec.derived.as_deref().and_then(|p| hangar_store::DerivedStore::open_read_only(p).ok());
     let s = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
     let mut entry = Lookup {
-        at: Utc::now(),
+        at: chrono::Utc::now(),
         tool: name.into(),
         pack: s("pack"),
         key: s("key"),
@@ -1159,7 +1168,7 @@ fn note_miss(spec: &LookupSpec, ix: &KnowledgeIndex, query: &str, wanted: &[Stri
     if packs.is_empty() {
         return;
     }
-    let miss = hangar_core::kgap::Miss { at: Utc::now(), terms: hangar_core::kgap::miss_terms(query), packs };
+    let miss = hangar_core::kgap::Miss { at: chrono::Utc::now(), terms: hangar_core::kgap::miss_terms(query), packs };
     use std::io::Write as _;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{}", serde_json::to_string(&miss).unwrap_or_default());

@@ -178,7 +178,7 @@ fn program_check(id: String, category: &str, label: String, program: &str, base:
 }
 
 /// Every check for one automation.
-pub async fn automation(reg: &Registry, store: &Store, id: &str) -> HealthReport {
+pub async fn automation(reg: &Registry, store: &Store, id: &str, now: chrono::DateTime<Utc>) -> HealthReport {
     let subject = format!("automation:{id}");
     let Some(r) = reg.resolve(id) else {
         let checks = reg
@@ -267,7 +267,7 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str) -> HealthReport
     checks.push(scope_check(&spec.permissions, reg));
     checks.extend(target_scope_check(&spec.permissions, reg));
     // Soft limits passed again and again (#25): warnings only.
-    checks.extend(crate::limits::checks(store, reg, id).await);
+    checks.extend(crate::limits::checks(store, reg, id, now).await);
     checks.push(match &spec.lifecycle {
         None => result(
             "lifecycle".into(),
@@ -429,7 +429,7 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str) -> HealthReport
     checks.extend(connector_results);
 
     for k in &r.knowledge {
-        checks.extend(knowledge_checks(k, store).await);
+        checks.extend(knowledge_checks(k, store, now).await);
     }
 
     let custom = join_all(spec.health.iter().enumerate().map(|(i, c)| command_check(format!("custom:{i}"), "custom", c, &a.dir))).await;
@@ -438,7 +438,7 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str) -> HealthReport
     HealthReport::new(subject, checks)
 }
 
-async fn knowledge_checks(k: &hangar_core::registry::Knowledge, store: &Store) -> Vec<CheckResult> {
+async fn knowledge_checks(k: &hangar_core::registry::Knowledge, store: &Store, now: chrono::DateTime<Utc>) -> Vec<CheckResult> {
     let mut out = Vec::new();
     for s in &k.spec.sources {
         if let Some(p) = s.path() {
@@ -467,8 +467,8 @@ async fn knowledge_checks(k: &hangar_core::registry::Knowledge, store: &Store) -
             format!("last refresh failed: {}", state.error.unwrap_or_default()),
             Some("Refresh it from the Knowledge page".into()),
         ),
-        (Some(max), Some(at)) if Utc::now() - at > chrono::Duration::hours(max as i64) => {
-            let hours = (Utc::now() - at).num_hours();
+        (Some(max), Some(at)) if now - at > chrono::Duration::hours(max as i64) => {
+            let hours = (now - at).num_hours();
             result(
                 id,
                 "knowledge",
@@ -746,7 +746,7 @@ mod tests {
         let reg = Registry::load(t.path());
         assert!(reg.problems.is_empty(), "{:#?}", reg.problems);
         let store = Store::in_memory().expect("store");
-        let report = automation(&reg, &store, "a").await;
+        let report = automation(&reg, &store, "a", chrono::Utc::now()).await;
         let status = |id: &str| report.checks.iter().find(|c| c.id == id).map(|c| c.status);
         assert_eq!(status("executor"), Some(CheckStatus::Pass));
         assert_eq!(status("tool:sh"), Some(CheckStatus::Pass));
@@ -776,7 +776,7 @@ mod tests {
         fs::create_dir_all(t.path().join("automations/x")).expect("mkdir");
         fs::write(t.path().join("automations/x/automation.yaml"), "name: [").expect("write");
         let reg = Registry::load(t.path());
-        let report = automation(&reg, &Store::in_memory().expect("store"), "x").await;
+        let report = automation(&reg, &Store::in_memory().expect("store"), "x", chrono::Utc::now()).await;
         assert_eq!(report.status, CheckStatus::Fail);
         assert!(report.checks[0].remedy.as_deref().is_some_and(|r| r.contains("automation.yaml")));
     }

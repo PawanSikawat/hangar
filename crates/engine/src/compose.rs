@@ -6,9 +6,8 @@
 //! owner ticks the actions, and Hangar writes the YAML.
 
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use chrono::Utc;
 use hangar_core::compose::{self as core, Answer, Catalog, Draft};
 use hangar_core::enums::{AccessLevel, Agent};
 use hangar_core::spec::automation::ExecutorSpec;
@@ -32,7 +31,7 @@ const KEPT: usize = 8;
 #[derive(Debug, Clone)]
 pub struct KeptDraft {
     pub(crate) id: String,
-    at: Instant,
+    at: crate::Mono,
     answer: Answer,
     shown: String,
     /// A draft made from an example (#48): what Save also writes, and what a redraft starts from.
@@ -138,11 +137,12 @@ impl<S: crate::Scope> Engine<S> {
     pub(crate) fn keep_draft(&self, a: &Asked, example: Option<crate::example::KeptExample>) -> String {
         let id = hangar_core::model::new_id();
         let mut kept = self.inner.described.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        kept.retain(|k| k.at.elapsed() < KEEP);
+        let mono = self.inner.clock.mono();
+        kept.retain(|k| mono.since(k.at) < KEEP);
         if kept.len() >= KEPT {
             kept.remove(0);
         }
-        kept.push(KeptDraft { id: id.clone(), at: Instant::now(), answer: a.answer.clone(), shown: shown(&a.draft), example });
+        kept.push(KeptDraft { id: id.clone(), at: mono, answer: a.answer.clone(), shown: shown(&a.draft), example });
         id
     }
 
@@ -277,7 +277,8 @@ impl Engine {
         let _one = self.inner.edits.lock().await;
         let kept = {
             let mut kept = self.inner.described.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            kept.retain(|k| k.at.elapsed() < KEEP);
+            let mono = self.inner.clock.mono();
+            kept.retain(|k| mono.since(k.at) < KEEP);
             kept.iter().find(|k| k.id == draft_id).cloned()
         }
         .ok_or_else(|| EngineError::Conflict("this draft is no longer kept (30 minutes, or Hangar restarted): draft it again".into()))?;
@@ -336,7 +337,7 @@ impl Engine {
         let before_state = self.store().trigger_state(&draft.id).await?;
         let mut st = before_state.clone();
         st.paused = true;
-        st.last_fired_at = Some(Utc::now());
+        st.last_fired_at = Some(self.now());
         self.store().set_trigger_state(&draft.id, st).await?;
         if let Err(e) = self.write_described(draft, eval).await {
             let _ = self.store().set_trigger_state(&draft.id, before_state).await;

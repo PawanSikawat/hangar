@@ -179,7 +179,7 @@ impl<S: crate::Scope> Engine<S> {
     /// Snooze a row until `when`, cut at its limit. `silence_critical` is the owner's explicit word that
     /// critical alerts about it may be silenced too; without it they still go.
     pub async fn snooze(&self, kind: &str, id: &str, when: SnoozeFor, silence_critical: bool) -> Result<SnoozeOutcome> {
-        let now = Utc::now();
+        let now = self.now();
         let asked = match when {
             SnoozeFor::Preset(p) => until_in(&Local, now, &p)
                 .ok_or_else(|| EngineError::Invalid(format!("`{p}` is not a snooze: use 1h, 3h, tomorrow or monday")))?,
@@ -271,7 +271,7 @@ impl<S: crate::Scope> Engine<S> {
     /// The snoozes running now that still cover what they were set on. One that no longer does is removed.
     /// `needs`: the current needs when the caller has them (it avoids reading them twice).
     pub(crate) async fn snoozed_with(&self, needs: Option<&[Need]>) -> Vec<SnoozeRow> {
-        let rows = self.inner.store.active_snoozes(Utc::now()).await.unwrap_or_default();
+        let rows = self.inner.store.active_snoozes(self.now()).await.unwrap_or_default();
         if rows.is_empty() {
             return rows;
         }
@@ -322,7 +322,7 @@ impl<S: crate::Scope> Engine<S> {
 
     /// The snoozed rows with their titles: the ones away, and the ones back (with their note).
     pub async fn snoozed_rows(&self) -> Vec<SnoozedRow> {
-        let now = Utc::now();
+        let now = self.now();
         let store = &self.inner.store;
         let needs = self.needs_all().await;
         let mut rows = self.snoozed_with(Some(&needs)).await;
@@ -409,7 +409,7 @@ impl<S: crate::Scope> Engine<S> {
 
     /// At start: whether anything is snoozed, so alerts know to look.
     pub(crate) async fn load_snoozing(&self) {
-        let any = !self.inner.store.active_snoozes(Utc::now()).await.unwrap_or_default().is_empty();
+        let any = !self.inner.store.active_snoozes(self.now()).await.unwrap_or_default().is_empty();
         self.inner.snoozing.store(any, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -427,7 +427,7 @@ impl<S: crate::Scope> Engine<S> {
         if about.cause.as_ref().is_some_and(|c| !s.cause.starts_with(&format!("{c}|"))) {
             return false;
         }
-        if hangar_core::alerts::urgency(a, Utc::now()) == Urgency::Critical { s.silence_critical } else { a.rules.snooze_may_silence }
+        if hangar_core::alerts::urgency(a, self.now()) == Urgency::Critical { s.silence_critical } else { a.rules.snooze_may_silence }
     }
 }
 

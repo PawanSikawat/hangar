@@ -213,7 +213,7 @@ impl Engine {
                     tracing::error!("the scheduler's tick panicked; it keeps going");
                 }
                 let secs = engine.registry().settings.tick_secs;
-                tokio::time::sleep(Duration::from_secs(secs)).await;
+                engine.inner.clock.sleep(Duration::from_secs(secs)).await;
             }
         })
     }
@@ -231,9 +231,9 @@ impl Engine {
         // A tool that updated is checked by Hangar (#42); only `--version`, until one changed.
         self.notice_versions_in_background();
         let stale_due = self.inner.stale_checked.lock().map(|mut t| {
-            let due = t.is_none_or(|at| at.elapsed() >= STALE_EVERY);
+            let due = t.is_none_or(|at| self.inner.clock.mono().since(at) >= STALE_EVERY);
             if due {
-                *t = Some(std::time::Instant::now());
+                *t = Some(self.inner.clock.mono());
             }
             due
         });
@@ -252,7 +252,7 @@ impl Engine {
             return;
         }
         let reg = self.registry();
-        let now = Utc::now();
+        let now = self.now();
         for a in reg.automations.values().filter(|a| a.spec.enabled) {
             let state = self.inner.store.trigger_state(&a.id).await.unwrap_or_default();
             // Paused by the owner, or held after possible prompt injection:
@@ -342,7 +342,7 @@ impl<S: crate::Scope> Engine<S> {
             return;
         }
         let detail = format!("The run due on {id}'s schedule was not created: {e}");
-        let now = Utc::now();
+        let now = self.now();
         let item = hangar_core::model::ActionItem {
             id: new_id(),
             run_id: None,
@@ -404,7 +404,7 @@ impl Engine {
         if let Some(t) = state.last_polled_at {
             spec.env.insert("HANGAR_LAST_POLLED_AT".into(), t.to_rfc3339());
         }
-        let started = Utc::now();
+        let started = self.now();
         let out = process::run(spec, None).await;
         let interval = source.interval_secs();
         // Only what a poll owns is written (a pause set meanwhile stands, #22).
@@ -489,7 +489,7 @@ impl<S: crate::Scope> Engine<S> {
         let rec = EventRecord {
             automation_id: id.to_string(),
             event_id: field(event, "id").unwrap_or_default(),
-            seen_at: Utc::now(),
+            seen_at: self.now(),
             outcome,
             title: field(event, "title"),
             case_id,
@@ -512,7 +512,7 @@ impl Engine {
         };
         let key = field(&event, "case").or_else(|| field(&event, "id")).unwrap_or_default();
         let existing = self.inner.store.find_case(id, &key).await?;
-        let now = Utc::now();
+        let now = self.now();
 
         let close = a.spec.close_rules();
         if !force && !close.is_empty() && matches(&event, close) {
@@ -611,7 +611,7 @@ impl<S: crate::Scope> Engine<S> {
         // by every tick, nor write back a state read before it (#40 X1-F04).
         let _busy = crate::kindex::Busy::claim(&self.inner.refreshing, id)
             .map_err(|_| EngineError::Conflict(format!("{id} is already being refreshed")))?;
-        let now = Utc::now();
+        let now = self.now();
         let mut state = self.inner.store.knowledge_state(id).await?;
         state.last_attempt_at = Some(now);
         let res = knowledge::refresh(k, &self.writable_paths()).await;

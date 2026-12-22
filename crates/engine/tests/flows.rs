@@ -3152,7 +3152,7 @@ async fn every_call_is_in_the_ledger_and_a_monthly_cap_stops_new_runs_once_reach
         write(r, "automations/vote/automation.yaml", "name: Vote\ninputs: [{ name: rc, required: true }]\nbudget: { monthly_usd: 3 }\n");
     });
     let e = &h.engine;
-    let period = hangar_engine::budget::period_now();
+    let period = hangar_engine::Clock::system().period();
     let costs = |cost: f64| ExecOutput {
         structured: Some(json!({ "summary": "s" })),
         cost_usd: Some(cost),
@@ -3216,7 +3216,7 @@ async fn a_capped_background_call_is_skipped_and_a_stop_mid_call_counts_its_rese
         write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\nbudget: { monthly_usd: 1 }\n");
     });
     let e = &h.engine;
-    let period = hangar_engine::budget::period_now();
+    let period = hangar_engine::Clock::system().period();
     h.exec.push(Ok(ExecOutput { structured: Some(json!({ "summary": "s" })), cost_usd: Some(1.0), ..ExecOutput::default() }));
     let first = settle(e, &e.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
     // Evidence enough for an analysis, which the home's cap now stops.
@@ -3294,7 +3294,7 @@ async fn a_call_without_its_own_cap_reserves_nothing_but_still_cannot_pass_the_m
     // No cost seen (killed before its result): it counts at what it reserved, which is nothing.
     h.exec.push(Err(ExecError::Failed("killed".into())));
     settle(e, &e.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
-    let t = e.store().spend_totals(&hangar_engine::budget::period_now(), None).await.expect("t");
+    let t = e.store().spend_totals(&hangar_engine::Clock::system().period(), None).await.expect("t");
     assert_eq!((t.usd, t.unknown), (0.0, 1), "what the month leaves is a ceiling, not a cost");
     assert_eq!(h.exec.requests().pop().expect("run").spec.max_budget_usd(), Some(10.0), "but the run is told it");
 }
@@ -3444,7 +3444,7 @@ async fn the_scheduler_skips_an_automation_over_its_budget_and_says_so_once() {
     let spent = hangar_store::SpendRow {
         id: "s".into(),
         at: chrono::Utc::now(),
-        period: hangar_engine::budget::period_now(),
+        period: hangar_engine::Clock::system().period(),
         kind: "run".into(),
         automation_id: Some("daily".into()),
         run_id: None,

@@ -17,7 +17,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hangar_core::deffix::{self, FileKind};
 use hangar_core::layout;
@@ -53,7 +53,7 @@ pub(crate) struct Kept {
     text: String,
     /// The tool that suggested it.
     tool: String,
-    at: Instant,
+    at: crate::Mono,
 }
 
 /// What Fix… shows.
@@ -389,18 +389,12 @@ impl Engine {
         let hash = sha(&text);
         {
             let mut kept = self.inner.fixes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            kept.retain(|k| k.at.elapsed() < KEEP && k.key != key);
+            let mono = self.inner.clock.mono();
+            kept.retain(|k| mono.since(k.at) < KEEP && k.key != key);
             if kept.len() >= MAX_KEPT {
                 kept.remove(0);
             }
-            kept.push(Kept {
-                id: id.clone(),
-                key: key.to_string(),
-                hash: hash.clone(),
-                text: new_text,
-                tool: ask.tool.clone(),
-                at: Instant::now(),
-            });
+            kept.push(Kept { id: id.clone(), key: key.to_string(), hash: hash.clone(), text: new_text, tool: ask.tool.clone(), at: mono });
         }
         Ok(FixView {
             file: file.to_string(),
@@ -506,7 +500,8 @@ impl Engine {
         let (new_text, source, what) = match fix_id {
             Some(id) => {
                 let mut kept = self.inner.fixes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                kept.retain(|k| k.at.elapsed() < KEEP);
+                let mono = self.inner.clock.mono();
+                kept.retain(|k| mono.since(k.at) < KEEP);
                 let k = kept.iter().find(|k| k.id == id && k.key == key && k.hash == hash).cloned().ok_or_else(|| {
                     EngineError::Conflict("this suggestion is no longer kept (30 minutes, or Hangar restarted): ask again".into())
                 })?;

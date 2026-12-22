@@ -17,7 +17,6 @@
 
 use std::time::Duration;
 
-use chrono::Utc;
 use hangar_core::enums::{Agent, DraftStatus};
 use hangar_core::model::{DeliveryTarget, Draft, ResolvedMessage};
 use hangar_core::names::address_matches;
@@ -125,7 +124,7 @@ impl<S: crate::Scope> Engine<S> {
             && let Ok(mut r) = self.inner.store.get_draft(id).await
         {
             r.outcome = Some(format!("Refused: {why}. Nothing was sent."));
-            r.decided_at = Some(Utc::now());
+            r.decided_at = Some(self.now());
             let _ = self.inner.store.update_draft(r, DraftStatus::Rejected).await;
         }
         if let Err(e) = self.inner.store.set_delivery(id, &target).await {

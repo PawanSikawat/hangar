@@ -266,7 +266,7 @@ impl Engine {
             let hash = current_hash(rec.as_ref(), &text, fm);
             let written = written_description(&text, fm).is_some();
             let recently_failed = rec.as_ref().is_some_and(|r| {
-                r.error.is_some() && r.content_hash == hash && r.attempted_at.is_some_and(|a| Utc::now() - a < RETRY_AFTER)
+                r.error.is_some() && r.content_hash == hash && r.attempted_at.is_some_and(|a| self.now() - a < RETRY_AFTER)
             });
             let needed = match (&rec, written) {
                 (None, true) => {
@@ -274,7 +274,7 @@ impl Engine {
                         subject: key.clone(),
                         source: DescSource::Yours,
                         content_hash: hash,
-                        written_at: Utc::now(),
+                        written_at: self.now(),
                         error: None,
                         attempted_at: None,
                     };
@@ -380,9 +380,9 @@ impl Engine {
                             subject: key.clone(),
                             source: DescSource::Generated,
                             content_hash: content_hash(&now, fm),
-                            written_at: Utc::now(),
+                            written_at: self.now(),
                             error: None,
-                            attempted_at: Some(Utc::now()),
+                            attempted_at: Some(self.now()),
                         };
                         let _ = self.inner.store.save_description(rec).await;
                         self.audit("hangar", "definition.described", t.key(), json!({ "file": rel, "by": agent })).await;
@@ -412,9 +412,9 @@ impl<S: crate::Scope> Engine<S> {
             subject: key.to_string(),
             source: prev.as_ref().map_or(DescSource::Generated, |p| p.source),
             content_hash: content_hash(text, fm),
-            written_at: prev.as_ref().map_or_else(Utc::now, |p| p.written_at),
+            written_at: prev.as_ref().map_or_else(|| self.now(), |p| p.written_at),
             error: Some(why.to_string()),
-            attempted_at: Some(Utc::now()),
+            attempted_at: Some(self.now()),
         };
         let _ = self.inner.store.save_description(rec).await;
     }
@@ -431,7 +431,7 @@ impl<S: crate::Scope> Engine<S> {
             subject: t.key(),
             source: DescSource::Yours,
             content_hash: content_hash(&text, fm),
-            written_at: Utc::now(),
+            written_at: self.now(),
             error: None,
             attempted_at: None,
         };

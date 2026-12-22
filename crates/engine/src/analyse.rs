@@ -180,7 +180,7 @@ impl<S: crate::Scope> Engine<S> {
             before,
             after,
             detail,
-            at: Utc::now(),
+            at: self.now(),
             used_by: None,
         };
         if self.inner.store.add_signal(s).await.is_err() {
@@ -222,7 +222,7 @@ impl<S: crate::Scope> Engine<S> {
     pub async fn learning(&self, automation_id: &str) -> Result<Learning> {
         self.stale_skipped_proposals().await;
         let el = element(automation_id);
-        let since = Utc::now() - chrono::Duration::days(30);
+        let since = self.now() - chrono::Duration::days(30);
         let signals = self.inner.store.signals(&el, since).await?;
         let count = |k: SignalKind| signals.iter().filter(|s| s.kind == k).count();
         let (as_written, edited, rejected) =
@@ -257,7 +257,7 @@ impl<S: crate::Scope> Engine<S> {
     /// Each proposal with its measure (accepted ones only).
     pub(crate) async fn measured(&self, el: &str, proposals: &[Proposal]) -> Result<Vec<LearnedRule>> {
         let decisions = self.inner.store.decisions(el).await?;
-        let now = Utc::now();
+        let now = self.now();
         let mut out = Vec::with_capacity(proposals.len());
         for p in proposals {
             let measure = (p.status == ProposalStatus::Accepted)
@@ -385,7 +385,7 @@ impl Engine {
         let proposals = self.inner.store.proposals(Some(el), &[]).await?;
         let waiting =
             proposals.iter().any(|p| matches!(p.status, ProposalStatus::Pending | ProposalStatus::Snoozed | ProposalStatus::Applying));
-        let recent = proposals.first().is_some_and(|p| Utc::now() - p.created_at < chrono::Duration::hours(24));
+        let recent = proposals.first().is_some_and(|p| self.now() - p.created_at < chrono::Duration::hours(24));
         let paused = rejected_in_a_row(&proposals) >= MAX_REJECTED_IN_A_ROW;
         let held = self.inner.store.trigger_state(automation_id).await?.tripped_by.is_some();
         // One rule is measured at a time, so its effect is not mixed with the next one's.
@@ -430,7 +430,7 @@ impl Engine {
             risk: GUIDELINE_TEXT.risk,
             status: ProposalStatus::Pending,
             reason: None,
-            created_at: Utc::now(),
+            created_at: self.now(),
             decided_at: None,
             snooze_until: None,
             accepted_at: None,
@@ -651,7 +651,7 @@ impl<S: crate::Scope> Engine<S> {
             before: Some(p.rule.clone()),
             after: None,
             detail: reason.unwrap_or_default(),
-            at: Utc::now(),
+            at: self.now(),
             used_by: None,
         };
         self.inner.store.add_signal(s).await?;
@@ -663,7 +663,7 @@ impl<S: crate::Scope> Engine<S> {
 
     /// Put a proposal off for a week.
     pub async fn snooze_proposal(&self, id: &str) -> Result<Proposal> {
-        let until = Utc::now() + chrono::Duration::days(SNOOZE_DAYS);
+        let until = self.now() + chrono::Duration::days(SNOOZE_DAYS);
         if !self.inner.store.transition_proposal(id, ProposalStatus::Pending, ProposalStatus::Snoozed, None, Some(until)).await? {
             let p = self.inner.store.get_proposal(id).await?;
             return Err(EngineError::Conflict(format!("the proposal is already {}", p.status)));
@@ -676,7 +676,7 @@ impl<S: crate::Scope> Engine<S> {
     pub async fn wake_snoozed(&self) -> usize {
         let snoozed = self.inner.store.proposals(None, &[ProposalStatus::Snoozed]).await.unwrap_or_default();
         let mut n = 0;
-        for p in snoozed.into_iter().filter(|p| p.snooze_until.is_none_or(|t| t <= Utc::now())) {
+        for p in snoozed.into_iter().filter(|p| p.snooze_until.is_none_or(|t| t <= self.now())) {
             if self
                 .inner
                 .store

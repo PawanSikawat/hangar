@@ -1435,7 +1435,7 @@ async fn a_strangers_refused_presses_are_audited_once_then_counted() {
         .count();
     assert_eq!(rows, 1, "30 refusals, one row");
     // After the window, the next one says how many were left out; another presser has its own row.
-    let t0 = std::time::Instant::now();
+    let t0 = h.e.clock().mono();
     assert_eq!(h.e.refusal_to_audit("k", t0), Some(0));
     assert_eq!(h.e.refusal_to_audit("k", t0), None);
     assert_eq!(h.e.refusal_to_audit("k", t0 + Duration::from_secs(10)), None);

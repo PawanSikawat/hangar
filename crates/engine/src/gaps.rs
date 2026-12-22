@@ -114,7 +114,7 @@ impl<S: crate::Scope> Engine<S> {
         if rows.is_empty() {
             return;
         }
-        if let Err(e) = self.inner.store.record_gaps(&run.automation_id, rows, Utc::now()).await {
+        if let Err(e) = self.inner.store.record_gaps(&run.automation_id, rows, self.now()).await {
             tracing::warn!("could not keep the knowledge gaps of run {}: {e}", run.id);
         }
     }
@@ -213,7 +213,7 @@ impl<S: crate::Scope> Engine<S> {
     /// The window, and the runs and cases that are never evidence: runs a
     /// tripwire tripped or flagged, and flagged cases.
     async fn left_out(&self, automation_id: &str) -> Result<(DateTime<Utc>, HashSet<String>, HashSet<String>)> {
-        let since = Utc::now() - Duration::days(kgap::KEEP_DAYS);
+        let since = self.now() - Duration::days(kgap::KEEP_DAYS);
         Ok((since, self.inner.store.suspect_runs(since).await?, self.flagged_cases(automation_id).await?))
     }
 
@@ -234,7 +234,7 @@ impl<S: crate::Scope> Engine<S> {
             .filter(|k| k.spec.access.lookup() && self.knowledge_generation(&k.id).is_some())
             .map(|k| (k.id.as_str(), k.spec.served_trust() != Trust::Low))
             .collect();
-        let now = Utc::now();
+        let now = self.now();
         for g in &view.gaps {
             let packs: Vec<String> = g.packs.iter().filter(|p| current.contains_key(p.as_str())).cloned().collect();
             let query = g.terms.as_ref().and_then(|t| hangar_core::kindex::fts_query(&t.join(" ")));
@@ -271,7 +271,7 @@ impl<S: crate::Scope> Engine<S> {
         let (since, suspect, flagged) = self.left_out(automation_id).await?;
         // Counted and written in one transaction: a miss recorded meanwhile refuses it.
         let seen = if g.cases == cases {
-            self.inner.store.dismiss_gap_if(automation_id, key, cases, since, suspect, flagged, Utc::now()).await?
+            self.inner.store.dismiss_gap_if(automation_id, key, cases, since, suspect, flagged, self.now()).await?
         } else {
             Err(g.cases)
         };

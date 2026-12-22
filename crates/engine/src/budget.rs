@@ -13,7 +13,7 @@ use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::registry::Registry;
 use std::sync::{Arc, Mutex};
 
-use chrono::{Datelike, Local, Utc};
+use chrono::Datelike;
 use hangar_core::model::new_id;
 use hangar_core::spec::automation::ExecutorSpec;
 use hangar_store::{Cap, SpendRow};
@@ -64,14 +64,8 @@ impl Kind {
 #[derive(Debug, Clone, Copy)]
 pub struct Meter<'a>(pub Kind, pub Option<&'a str>, pub Option<&'a str>);
 
-/// The ledger period of now: `YYYY-MM` in local time.
-pub fn period_now() -> String {
-    Local::now().format("%Y-%m").to_string()
-}
-
 /// The first day of next month, in words.
-fn next_month() -> String {
-    let now = Local::now().date_naive();
+fn next_month(now: chrono::NaiveDate) -> String {
     let (y, m) = if now.month() == 12 { (now.year() + 1, 1) } else { (now.year(), now.month() + 1) };
     chrono::NaiveDate::from_ymd_opt(y, m, 1).map_or_else(|| "next month".into(), |d| d.format("%-d %B").to_string())
 }
@@ -179,7 +173,7 @@ impl<S: crate::Scope> Engine<S> {
             message: format!(
                 "Budget reached: {scope} spent ${spent:.2} of ${:.2} this month. Raise `budget.monthly_usd` in {file}, or wait until {}.",
                 cap.monthly_usd,
-                next_month()
+                next_month(self.inner.clock.today())
             ),
         }
     }
@@ -187,7 +181,7 @@ impl<S: crate::Scope> Engine<S> {
     /// What is left this month under the tightest cap that applies (the
     /// automation's and the home's), or `None` without a cap.
     pub(crate) async fn month_left(&self, automation_id: Option<&str>) -> Result<Option<f64>> {
-        let period = period_now();
+        let period = self.inner.clock.period();
         let mut left: Option<f64> = None;
         for cap in self.caps(automation_id) {
             let spent = self.inner.store.spend_totals(&period, cap.automation_id.as_deref()).await?.usd;
@@ -210,7 +204,7 @@ impl<S: crate::Scope> Engine<S> {
 
     /// [`Self::over_budget_read`] against `reg`.
     pub(crate) async fn over_budget_in(&self, reg: &Registry, automation_id: Option<&str>) -> Result<Option<Reached>> {
-        let period = period_now();
+        let period = self.inner.clock.period();
         for cap in Self::caps_in(reg, automation_id) {
             let spent = self.inner.store.spend_totals(&period, cap.automation_id.as_deref()).await?.usd;
             if spent >= cap.monthly_usd {
@@ -223,12 +217,12 @@ impl<S: crate::Scope> Engine<S> {
     /// Tell the owner, once per scope per month, that a cap stopped something:
     /// one required item and one notification.
     pub(crate) async fn budget_reached(&self, r: &Reached) {
-        let subject = format!("budget:{}:{}", r.automation_id.as_deref().unwrap_or("home"), period_now());
+        let subject = format!("budget:{}:{}", r.automation_id.as_deref().unwrap_or("home"), self.inner.clock.period());
         if self.marked(&subject, "budget.reached").await {
             return;
         }
         self.audit("hangar", "budget.reached", subject, json!({ "spent": r.spent, "cap": r.cap })).await;
-        let now = Utc::now();
+        let now = self.now();
         let item = hangar_core::model::ActionItem {
             id: new_id(),
             run_id: None,
@@ -275,7 +269,7 @@ impl<S: crate::Scope> Engine<S> {
         cancel: CancellationToken,
         mut sink: LineSink,
     ) -> std::result::Result<ExecOutput, ExecError> {
-        let period = period_now();
+        let period = self.inner.clock.period();
         // This handle's registry: a run's own snapshot from a run's handle, the live one for a call that is no run's.
         let run_reg = self.registry();
         let caps = Self::caps_in(&run_reg, automation_id);
@@ -314,7 +308,7 @@ impl<S: crate::Scope> Engine<S> {
         }
         let row = SpendRow {
             id: new_id(),
-            at: Utc::now(),
+            at: self.now(),
             period: period.clone(),
             kind: kind.as_str().into(),
             automation_id: automation_id.map(String::from),
@@ -405,8 +399,8 @@ impl<S: crate::Scope> Engine<S> {
             None => "a command: no AI-tool spend".into(),
         };
         Ok(AutomationSpend {
-            period: period_now(),
-            spent: self.inner.store.spend_totals(&period_now(), Some(automation_id)).await?,
+            period: self.inner.clock.period(),
+            spent: self.inner.store.spend_totals(&self.inner.clock.period(), Some(automation_id)).await?,
             monthly_usd: a.spec.budget.as_ref().map(|b| b.monthly_usd),
             home_monthly_usd: reg.settings.budget.monthly_usd,
             per_run_usd: per_run,
@@ -416,7 +410,7 @@ impl<S: crate::Scope> Engine<S> {
 
     /// The spend ledger: this month and the ones before, with breakdowns.
     pub async fn ledger(&self, months: usize) -> Result<Ledger> {
-        let now = Local::now().date_naive();
+        let now = self.inner.clock.today();
         let mut out = Vec::new();
         for back in 0..months.clamp(1, 12) {
             let total_months = now.year() * 12 + now.month0() as i32 - back as i32;
@@ -462,7 +456,9 @@ mod tests {
         assert!(
             Kind::Run.capped() && Kind::Analyse.capped() && !Kind::Verify.capped() && !Kind::Deliver.capped() && !Kind::Resolve.capped()
         );
-        assert_eq!(period_now().len(), 7);
-        assert!(!next_month().is_empty());
+        let clock = crate::Clock::system();
+        assert_eq!(clock.period().len(), 7);
+        assert_eq!(next_month(chrono::NaiveDate::from_ymd_opt(2026, 12, 5).expect("date")), "1 January");
+        assert_eq!(next_month(chrono::NaiveDate::from_ymd_opt(2026, 3, 31).expect("date")), "1 April");
     }
 }

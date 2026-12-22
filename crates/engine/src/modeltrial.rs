@@ -149,7 +149,7 @@ impl<S: crate::Scope> Engine<S> {
             return Err(EngineError::Conflict("it has evals enough: check sonnet with them instead".into()));
         }
         self.trial_offer(automation_id).await?.map_err(EngineError::Conflict)?;
-        let now = Utc::now();
+        let now = self.now();
         let t = Trial {
             id: new_id(),
             automation_id: automation_id.to_string(),
@@ -226,7 +226,7 @@ impl<S: crate::Scope> Engine<S> {
 
     /// Why a running trial can no longer say anything, if it cannot.
     async fn trial_stale(&self, t: &Trial) -> Option<String> {
-        if Utc::now() > t.ends_at {
+        if self.now() > t.ends_at {
             return Some(format!("{TRIAL_DAYS} days passed"));
         }
         if self.skipped(&t.automation_id, EXECUTOR_MODEL.id) {
@@ -264,7 +264,7 @@ impl<S: crate::Scope> Engine<S> {
         if c.rerun_of.is_some() || c.note.is_some() || c.max_budget_usd.is_some() || c.candidate_rule.is_some() {
             return Some("a re-run, or a run with a note or its own cap");
         }
-        if run.finished_at.is_some_and(|f| Utc::now() - f > chrono::Duration::minutes(TRIAL_FRESH_MINUTES)) {
+        if run.finished_at.is_some_and(|f| self.now() - f > chrono::Duration::minutes(TRIAL_FRESH_MINUTES)) {
             return Some("it ended too long ago");
         }
         if self.tripped(&run.id).await {
@@ -325,7 +325,7 @@ impl<S: crate::Scope> Engine<S> {
                 return;
             }
         }
-        if !self.inner.store.claim_pair(&t.id, &run.id, Utc::now()).await.unwrap_or(false) {
+        if !self.inner.store.claim_pair(&t.id, &run.id, self.now()).await.unwrap_or(false) {
             return;
         }
         let run = run.clone();
@@ -486,7 +486,7 @@ impl<S: crate::Scope> Engine<S> {
             cost_usd: Some(saving_per_run),
             status: SuggestionStatus::Pending,
             reason: None,
-            created_at: Utc::now(),
+            created_at: self.now(),
             decided_at: None,
         };
         if !self.inner.store.add_suggestion(s.clone()).await.unwrap_or(false) {

@@ -9,7 +9,7 @@
 
 use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hangar_core::enums::CheckStatus;
 
@@ -25,12 +25,13 @@ impl<S: crate::Scope> Engine<S> {
     /// Free GB on the home's disk (`None`: it could not be measured), from a
     /// measurement under ten seconds old unless `fresh`.
     pub(crate) async fn free_disk(&self, fresh: bool) -> Option<f64> {
-        let cached = self.inner.disk.lock().ok().and_then(|c| *c).filter(|(at, _)| !fresh && at.elapsed() < DISK_CACHE);
+        let cached =
+            self.inner.disk.lock().ok().and_then(|c| *c).filter(|(at, _)| !fresh && self.inner.clock.mono().since(*at) < DISK_CACHE);
         if let Some((_, free)) = cached {
             return free;
         }
         let free = crate::health::free_disk_gb(self.layout().root()).await;
-        let _ = self.inner.disk.lock().map(|mut c| *c = Some((Instant::now(), free)));
+        let _ = self.inner.disk.lock().map(|mut c| *c = Some((self.inner.clock.mono(), free)));
         free
     }
 
@@ -86,8 +87,7 @@ impl Engine {
             return 0;
         }
         // A value past the calendar keeps everything (validation bounds it too).
-        let Some(cutoff) =
-            i64::try_from(days).ok().and_then(chrono::Duration::try_days).and_then(|d| chrono::Utc::now().checked_sub_signed(d))
+        let Some(cutoff) = i64::try_from(days).ok().and_then(chrono::Duration::try_days).and_then(|d| self.now().checked_sub_signed(d))
         else {
             return 0;
         };
@@ -142,11 +142,11 @@ impl Engine {
             let due = match *last {
                 _ if !matches!(level, CheckStatus::Warn | CheckStatus::Fail) => false,
                 None => true,
-                Some((at, was)) => worse(was) || at.elapsed() >= DISK_ALARM_EVERY,
+                Some((at, was)) => worse(was) || self.inner.clock.mono().since(at) >= DISK_ALARM_EVERY,
             };
             // Room again: the next low is news (and a new episode, so never pre-snoozed: see `snooze`).
             *last = if due {
-                Some((Instant::now(), level))
+                Some((self.inner.clock.mono(), level))
             } else if matches!(level, CheckStatus::Pass) {
                 None
             } else {

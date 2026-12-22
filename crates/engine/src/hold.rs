@@ -542,6 +542,7 @@ impl RunEngine {
             let _ = self.inner.store.set_case_flag(case_id, Some(FLAG.into())).await.inspect_err(|e| tracing::warn!("could not flag: {e}"));
         }
         let mut item = crate::runner::engine_item(
+            self.now(),
             run,
             format!("Check run {} for possible prompt injection", crate::runner::first_line(&run.title)),
             Some(if trips {
@@ -674,7 +675,7 @@ impl<S: crate::Scope> Engine<S> {
         let next = others.iter().find_map(|i| i.run_id.clone()).filter(|r| r != run_id);
         if state.tripped_by.is_some() {
             self.inner.store.release_trip(&run.automation_id, next.clone()).await?;
-            self.friction_hold_released(&run, chrono::Utc::now() - run.finished_at.unwrap_or(run.created_at), None);
+            self.friction_hold_released(&run, self.now() - run.finished_at.unwrap_or(run.created_at), None);
         }
         self.audit("me", "run.not_an_attack", format!("run:{run_id}"), json!({ "still_held_for": next })).await;
         self.refresh_closure(run_id).await;

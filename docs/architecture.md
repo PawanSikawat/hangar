@@ -7,7 +7,7 @@
 | `hangar-core` | Definition specs and validation, the registry loader and link resolution, runtime record types, closure rules, the executor result contract | — |
 | `hangar-confine` | Everything that confines a run, small enough to review line by line (#6): the tool-neutral grants and denials, each AI tool's executor, child processes, the delivery approver, Hangar-run tools and their MCP loop, Verify safety's probe | core |
 | `hangar-store` | Runtime records in SQLite: runs, cases, action items, drafts, the audit log, trigger and knowledge state; the knowledge index | core |
-| `hangar-engine` | Behaviour: runs, prompts, health checks, the scheduler, drafts and actions, items and triage, the change bus. It re-exports `hangar-confine`'s modules under its old paths (`hangar_engine::executor`, …) | core, confine, store |
+| `hangar-engine` | Behaviour: runs, prompts, health checks, the scheduler, drafts and actions, items and triage, the change bus. Time is read only through its `Clock`, which tests replace with one they advance. It re-exports `hangar-confine`'s modules under its old paths (`hangar_engine::executor`, …) | core, confine, store |
 | `hangar-server` | The HTTP API, server-sent events, the embedded web UI, the localhost guard | core, store, engine |
 | `hangar` (cli) | `serve`, `init`, `check`, `run`, `test` (the offline demo, with built-in fake `claude`, `codex` and `agy`), `docs` and `skills` (reference text and authoring skills built into the binary); the starter and demo homes | all |
 

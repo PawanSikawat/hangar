@@ -102,7 +102,7 @@ impl<S: crate::Scope> Engine<S> {
     pub async fn action_scope(&self, id: &str) -> Result<ScopeView> {
         let reg = self.registry();
         let a = reg.automations.get(id).ok_or_else(|| EngineError::NotFound(format!("automation {id}")))?;
-        let since = Utc::now() - Duration::days(WINDOW_DAYS);
+        let since = self.now() - Duration::days(WINDOW_DAYS);
         let counts = self.inner.store.automation_action_counts(id, since).await?;
         let count = |action: &str| counts.iter().find(|c| c.action == action);
         let actions: Vec<ScopeAction> = scope::unnamed(&a.spec.permissions, reg.actions.keys())

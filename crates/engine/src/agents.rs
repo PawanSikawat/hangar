@@ -427,7 +427,7 @@ impl Engine {
     /// (which clears the detected cache and publishes the change). The record and the audit line say who
     /// started it (#42).
     pub async fn verify_agent_by(&self, agent: Agent, by: Starter) -> Result<Verification> {
-        self.verify_agent_since(agent, by, Utc::now()).await
+        self.verify_agent_since(agent, by, self.now()).await
     }
 }
 
@@ -457,7 +457,7 @@ impl Engine {
             let woken = self.inner.verify_changed.notified();
             tokio::pin!(woken);
             woken.as_mut().enable();
-            tokio::select! { () = woken => {}, () = tokio::time::sleep(Duration::from_secs(2)) => {} }
+            tokio::select! { () = woken => {}, () = self.inner.clock.sleep(Duration::from_secs(2)) => {} }
             if let Some(v) = self.recorded_since(agent, since).await {
                 return Ok(v);
             }
@@ -939,7 +939,7 @@ impl Engine {
             agent,
             version,
             probe: PROBE,
-            at: Utc::now(),
+            at: self.now(),
             passed: !checks.iter().any(|c| c.status == CheckStatus::Fail),
             checks,
             tokens: sum(sum(out.as_ref().and_then(|o| o.tokens), nt_cost.0), link_cost.0),
@@ -1186,14 +1186,13 @@ impl<S: crate::Scope> Engine<S> {
     pub async fn detect_agent(&self, agent: Agent, fresh: bool) -> AgentInfo {
         if !fresh {
             let cached = self.inner.detected.lock().ok().and_then(|m| m.get(&agent).cloned());
-            if let Some((at, info)) = cached.filter(|(at, _)| at.elapsed() < DETECT_TTL) {
-                let _ = at;
+            if let Some((_, info)) = cached.filter(|(at, _)| self.inner.clock.mono().since(*at) < DETECT_TTL) {
                 return info;
             }
         }
         let info = detect(&self.registry().settings, agent).await;
         if let Ok(mut m) = self.inner.detected.lock() {
-            m.insert(agent, (std::time::Instant::now(), info.clone()));
+            m.insert(agent, (self.inner.clock.mono(), info.clone()));
         }
         info
     }
@@ -1203,7 +1202,7 @@ impl<S: crate::Scope> Engine<S> {
     /// #39). Older, it may name a version since replaced.
     pub(crate) fn cached_detection(&self, agent: Agent) -> Option<AgentInfo> {
         let m = self.inner.detected.lock().ok()?;
-        m.get(&agent).filter(|(at, _)| at.elapsed() < Duration::from_secs(24 * 3600)).map(|(_, info)| info.clone())
+        m.get(&agent).filter(|(at, _)| self.inner.clock.mono().since(*at) < Duration::from_secs(24 * 3600)).map(|(_, info)| info.clone())
     }
 
     /// Every AI tool's status, for the AI tools page.

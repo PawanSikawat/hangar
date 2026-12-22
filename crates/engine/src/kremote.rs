@@ -15,7 +15,6 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use chrono::Utc;
 use hangar_core::kindex::{self as core, MAX_FILE};
 use hangar_core::spec::knowledge::SourceSpec;
 use hangar_store::{DocStat, Fetch};
@@ -60,8 +59,14 @@ impl Fetched {
     }
 }
 
-pub(crate) fn fetch(source: usize, status: &str, detail: impl Into<String>, version: Option<String>) -> Fetch {
-    Fetch { source, status: status.into(), at: Some(Utc::now()), detail: detail.into(), version, title: None }
+pub(crate) fn fetch(
+    now: chrono::DateTime<chrono::Utc>,
+    source: usize,
+    status: &str,
+    detail: impl Into<String>,
+    version: Option<String>,
+) -> Fetch {
+    Fetch { source, status: status.into(), at: Some(now), detail: detail.into(), version, title: None }
 }
 
 /// A command's error for the owner: its last line, without control characters.
@@ -119,11 +124,19 @@ pub fn system_resolver() -> Resolver {
 }
 
 /// Fetch a `url` source. `prev`: its document's last version (text hash).
-pub async fn fetch_url(i: usize, url: &str, prev: Option<&DocStat>, curl: &str, scratch: PathBuf, resolve: Resolver) -> Fetched {
-    let fail = |d: String| Fetched::Keep(fetch(i, "failed", d, None));
+pub async fn fetch_url(
+    now: chrono::DateTime<chrono::Utc>,
+    i: usize,
+    url: &str,
+    prev: Option<&DocStat>,
+    curl: &str,
+    scratch: PathBuf,
+    resolve: Resolver,
+) -> Fetched {
+    let fail = |d: String| Fetched::Keep(fetch(now, i, "failed", d, None));
     let host = match core::knowledge_url(url) {
         Ok(h) => h,
-        Err(why) => return Fetched::Keep(fetch(i, "skipped", why, None)),
+        Err(why) => return Fetched::Keep(fetch(now, i, "skipped", why, None)),
     };
     let h = host.clone();
     let addrs: Vec<std::net::IpAddr> =
@@ -228,7 +241,7 @@ pub async fn fetch_url(i: usize, url: &str, prev: Option<&DocStat>, curl: &str, 
         return fail(format!("the server answered {code}"));
     }
     if let Some(why) = core::unreadable(&out.stdout) {
-        return Fetched::Keep(fetch(i, "skipped", format!("the page is {why}"), None));
+        return Fetched::Keep(fetch(now, i, "skipped", format!("the page is {why}"), None));
     }
     let body = String::from_utf8_lossy(&out.stdout);
     let lower_url = url.to_ascii_lowercase();
@@ -237,7 +250,7 @@ pub async fn fetch_url(i: usize, url: &str, prev: Option<&DocStat>, curl: &str, 
     } else if ctype.starts_with("text/") || ctype.is_empty() {
         (body.into_owned(), lower_url.split(['?', '#']).next().is_some_and(core::is_markdown))
     } else {
-        return Fetched::Keep(fetch(i, "skipped", format!("not a text page ({ctype})"), None));
+        return Fetched::Keep(fetch(now, i, "skipped", format!("not a text page ({ctype})"), None));
     };
     let text = core::normalize(&text);
     let version = core::hash(&text);
@@ -247,7 +260,7 @@ pub async fn fetch_url(i: usize, url: &str, prev: Option<&DocStat>, curl: &str, 
     let code = if markdown || ctype.contains("html") { None } else { hangar_core::ksplit::lang_of(&lower_url) };
     let doc = RemoteDoc { key, version: version.clone(), text: (!same).then_some(text), markdown, code };
     let status = if same { "unchanged" } else { "changed" };
-    Fetched::Docs { docs: vec![doc], complete: true, fetch: fetch(i, status, format!("{} bytes", out.stdout.len()), Some(version)) }
+    Fetched::Docs { docs: vec![doc], complete: true, fetch: fetch(now, i, status, format!("{} bytes", out.stdout.len()), Some(version)) }
 }
 
 /// A `gh api` GET of one of three fixed shapes, from a cleared environment.
@@ -311,7 +324,9 @@ fn json(bytes: &[u8]) -> Result<Value, String> {
 
 /// Fetch a `github` source. `prev`: this source's documents as last seen
 /// (their `hash` is the blob SHA); `prev_version`: its folder's tree SHA.
+#[allow(clippy::too_many_arguments)] // the clock reading is one more input, not a reason to invent a struct
 pub async fn fetch_github(
+    now: chrono::DateTime<chrono::Utc>,
     i: usize,
     repo: &str,
     path: &str,
@@ -320,9 +335,9 @@ pub async fn fetch_github(
     prev_version: Option<&str>,
     gh_binary: &str,
 ) -> Fetched {
-    let fail = |d: String| Fetched::Keep(fetch(i, "failed", d, prev_version.map(str::to_string)));
+    let fail = |d: String| Fetched::Keep(fetch(now, i, "failed", d, prev_version.map(str::to_string)));
     let (Ok((owner, name)), Ok(segs), Ok(())) = (core::gh_repo(repo), core::gh_path(path), core::gh_ref(git_ref)) else {
-        return Fetched::Keep(fetch(i, "skipped", "the repository, path or ref is not valid", None));
+        return Fetched::Keep(fetch(now, i, "skipped", "the repository, path or ref is not valid", None));
     };
     let Some(program) = process::locate(std::path::Path::new(gh_binary)) else { return fail(format!("`{gh_binary}` was not found")) };
     let base = format!("repos/{owner}/{name}");
@@ -353,7 +368,7 @@ pub async fn fetch_github(
         }
     }
     if prev_version == Some(tree.as_str()) {
-        return Fetched::Keep(fetch(i, "unchanged", format!("{git_ref} at {}", &commit[..7]), Some(tree)));
+        return Fetched::Keep(fetch(now, i, "unchanged", format!("{git_ref} at {}", &commit[..7]), Some(tree)));
     }
     let listing = match gh(&program, &format!("{base}/git/trees/{tree}?recursive=1"), false).await.and_then(|b| json(&b)) {
         Ok(v) => v,
@@ -405,7 +420,7 @@ pub async fn fetch_github(
             Ok(v) => v,
             Err(e) => {
                 // A rate limit or an outage: what is fetched stays, nothing is removed.
-                return Fetched::Docs { docs, complete: false, fetch: fetch(i, "failed", e, prev_version.map(str::to_string)) };
+                return Fetched::Docs { docs, complete: false, fetch: fetch(now, i, "failed", e, prev_version.map(str::to_string)) };
             }
         };
         let Some(bytes) = blob["content"].as_str().and_then(core::base64_decode) else { continue };
@@ -430,7 +445,7 @@ pub async fn fetch_github(
         format!("{} of the changed files fetched; the rest next time (at most {MAX_BLOBS} a refresh)", fetched)
     };
     let status = if fetched > 0 || removed > 0 { "changed" } else { "unchanged" };
-    Fetched::Docs { docs, complete, fetch: fetch(i, status, detail, complete.then_some(tree)) }
+    Fetched::Docs { docs, complete, fetch: fetch(now, i, status, detail, complete.then_some(tree)) }
 }
 
 #[cfg(test)]
@@ -457,7 +472,7 @@ mod tests {
     #[tokio::test]
     async fn a_github_source_with_bad_fields_is_never_fetched() {
         let none = std::collections::HashMap::new();
-        let f = fetch_github(0, "a/b c", "", "main", &none, None, "/no/such/gh").await;
+        let f = fetch_github(chrono::Utc::now(), 0, "a/b c", "", "main", &none, None, "/no/such/gh").await;
         assert!(matches!(f, Fetched::Keep(ref x) if x.status == "skipped"), "{f:?}");
     }
 }

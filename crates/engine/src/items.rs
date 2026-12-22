@@ -81,7 +81,7 @@ impl<S: crate::Scope> Engine<S> {
             }
             None => (None, None),
         };
-        let now = Utc::now();
+        let now = self.now();
         let item = ActionItem {
             id: new_id(),
             run_id: n.run_id,
@@ -150,7 +150,7 @@ impl<S: crate::Scope> Engine<S> {
 
     /// Read, patch and save in one transaction: the item after and before.
     async fn patch_item_cas(&self, id: &str, patch: &ItemPatch) -> Result<(ActionItem, ActionItem)> {
-        let (patch, now) = (patch.clone(), Utc::now());
+        let (patch, now) = (patch.clone(), self.now());
         // Tags the owner types are checked here, at the boundary (#40 Y4-F08).
         let wanted = patch.tags.clone();
         let decides = patch.priority.is_some() || patch.owner.is_some() || patch.title.is_some();
@@ -176,7 +176,7 @@ impl<S: crate::Scope> Engine<S> {
     pub async fn patch_item_by_owner(&self, id: &str, patch: ItemPatch) -> Result<ActionItem> {
         let (item, before) = self.patch_item_seen(id, patch).await?;
         if (before.priority, before.owner) != (item.priority, item.owner) {
-            for (field, c) in hangar_core::triage::corrections(&before, (item.priority, item.owner), Utc::now()) {
+            for (field, c) in hangar_core::triage::corrections(&before, (item.priority, item.owner), self.now()) {
                 let value = c.map(|c| (c.claude, c.yours));
                 if let Err(e) = self.inner.store.set_triage_correction(id, field, value).await {
                     tracing::warn!("could not record a triage correction of {id}: {e}");
@@ -210,7 +210,7 @@ impl<S: crate::Scope> Engine<S> {
     /// stale copy (rule 6). The item after, or `None` when it was already
     /// decided or is gone.
     pub(crate) async fn close_item_if_open(&self, id: &str, status: ItemStatus, drop_reason: Option<String>) -> Option<ActionItem> {
-        let now = Utc::now();
+        let now = self.now();
         let closed = self
             .inner
             .store
@@ -232,7 +232,7 @@ impl<S: crate::Scope> Engine<S> {
 
     /// Ask the AI tool to triage an item again.
     pub async fn retriage_item(&self, id: &str) -> Result<ActionItem> {
-        let now = Utc::now();
+        let now = self.now();
         // Only the triage changes, in one transaction, so a decision made
         // meanwhile stands.
         let (item, _) = self
@@ -296,7 +296,7 @@ impl<S: crate::Scope> Engine<S> {
             run_id: format!("triage-{id}"),
             workdir: dir.clone(),
             run_dir: dir,
-            prompt: prompt::triage_prompt(&item, context.as_deref(), Utc::now().date_naive()),
+            prompt: prompt::triage_prompt(&item, context.as_deref(), self.now().date_naive()),
             system_prompt: system,
             grants: self.confined(Grants::default()),
             schema: triage_schema(),
@@ -329,11 +329,11 @@ impl<S: crate::Scope> Engine<S> {
         });
         // Read again and save in one transaction: the owner may have edited
         // the item while the AI tool was thinking, and their edit is never lost.
-        let now = Utc::now();
+        let now = self.now();
         self.save_triage(id, move |item| {
             match suggestion {
                 Ok(s) => {
-                    apply_suggestion(item, s);
+                    apply_suggestion(item, s, now);
                     item.triage.rules = version;
                 }
                 Err(e) => item.triage = Triage { state: TriageState::Failed, error: Some(e), ..Triage::default() },
@@ -345,7 +345,7 @@ impl<S: crate::Scope> Engine<S> {
 
     /// Mark a triage failed, with why (the owner sees it on the item).
     async fn triage_failed(&self, id: &str, why: String) {
-        let now = Utc::now();
+        let now = self.now();
         self.save_triage(id, move |item| {
             item.triage = Triage { state: TriageState::Failed, error: Some(why), ..Triage::default() };
             item.updated_at = now;
@@ -384,7 +384,7 @@ impl<S: crate::Scope> Engine<S> {
         };
         let mut settled = 0;
         for id in ids {
-            let now = Utc::now();
+            let now = self.now();
             self.save_triage(&id, move |item| {
                 if item.triage.state == TriageState::Pending {
                     item.triage = Triage {
@@ -411,7 +411,7 @@ impl<S: crate::Scope> Engine<S> {
 }
 
 /// Fill an item from the AI tool's suggestion without overwriting what the owner set.
-fn apply_suggestion(item: &mut ActionItem, s: TriageSuggestion) {
+fn apply_suggestion(item: &mut ActionItem, s: TriageSuggestion, now: chrono::DateTime<Utc>) {
     let untouched = item.triage.state == TriageState::Pending;
     if let Some(t) = s.title.filter(|t| !t.trim().is_empty()) {
         if untouched {
@@ -445,7 +445,7 @@ fn apply_suggestion(item: &mut ActionItem, s: TriageSuggestion) {
         set_priority,
         set_owner,
         rules: None,
-        at: Some(Utc::now()),
+        at: Some(now),
     };
 }
 
@@ -545,7 +545,7 @@ mod tests {
     #[test]
     fn a_suggestion_fills_gaps_but_keeps_what_the_owner_wrote() {
         let mut i = item();
-        apply_suggestion(&mut i, suggestion());
+        apply_suggestion(&mut i, suggestion(), chrono::Utc::now());
         assert_eq!(i.title, "Tell Sam the brief is ready");
         assert_eq!(i.priority, Priority::Required);
         assert_eq!(i.tags, ["brief", "launch"]);
@@ -561,7 +561,7 @@ mod tests {
         let mut i = item();
         let mut s = suggestion();
         s.tags = vec!["Hangar".into(), "#tripwire".into(), "ok".into()];
-        apply_suggestion(&mut i, s);
+        apply_suggestion(&mut i, s, chrono::Utc::now());
         assert_eq!(i.tags, ["brief", "ok"]);
     }
 
@@ -570,7 +570,7 @@ mod tests {
         let mut i = item();
         i.triage.state = TriageState::Done;
         i.priority = Priority::Optional;
-        apply_suggestion(&mut i, suggestion());
+        apply_suggestion(&mut i, suggestion(), chrono::Utc::now());
         assert_eq!(i.priority, Priority::Optional);
         assert_eq!(i.title, "tell sam brief ready");
     }

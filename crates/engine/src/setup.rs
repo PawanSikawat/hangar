@@ -387,7 +387,7 @@ impl<S: crate::Scope> Engine<S> {
         if self.inner.setup.lock().is_ok_and(|m| m.running) {
             return Err(EngineError::Conflict("setup is running: wait for it to finish".into()));
         }
-        let mut p = self.setup_progress().await.unwrap_or_else(|| Progress::new(Utc::now()));
+        let mut p = self.setup_progress().await.unwrap_or_else(|| Progress::new(self.now()));
         self.setup_tell_abandoned(&mut p);
         p.dismissed = true;
         self.setup_save(&p).await;
@@ -410,7 +410,7 @@ impl<S: crate::Scope> Engine<S> {
     /// no setup yet gets a progress record at `find`, so the next visits do not record it again.
     pub async fn setup_abandon(&self) -> SetupView {
         if !self.inner.setup.lock().is_ok_and(|m| m.running) {
-            let mut p = self.setup_progress().await.unwrap_or_else(|| Progress::new(Utc::now()));
+            let mut p = self.setup_progress().await.unwrap_or_else(|| Progress::new(self.now()));
             if !p.dismissed && self.setup_tell_abandoned(&mut p) {
                 self.setup_save(&p).await;
             }
@@ -454,7 +454,7 @@ impl Engine {
                 t.reason.clone().unwrap_or_else(|| t.state.replace('_', " "))
             )));
         }
-        let mut p = self.setup_progress().await.filter(Progress::open).unwrap_or_else(|| Progress::new(Utc::now()));
+        let mut p = self.setup_progress().await.filter(Progress::open).unwrap_or_else(|| Progress::new(self.now()));
         let keep: BTreeSet<String> = p.starters.iter().cloned().collect();
         let (_, offers) = self.setup_found(tool, detection.gh == "signed_in", &detection.connectors, &keep);
         if let Some(bad) = starters.iter().find(|s| !offers.iter().any(|o| o.id == s.as_str())) {
@@ -543,7 +543,7 @@ impl Engine {
             self.setup_save(&p).await;
             return;
         }
-        p.finished_at = Some(Utc::now());
+        p.finished_at = Some(self.now());
         self.setup_step(&mut p, Step::Done).await;
     }
 }
@@ -611,7 +611,7 @@ impl Engine {
         self.write_paused(&draft, None).await?;
         self.audit("me", "setup.starter_written", format!("automation:{id}"), json!({})).await;
         self.inner.bus.publish("registry", None);
-        let report = crate::health::automation(&self.registry(), &self.inner.store, id).await;
+        let report = crate::health::automation(&self.registry(), &self.inner.store, id, self.now()).await;
         if report.status == CheckStatus::Fail {
             let why = report.checks.iter().find(|c| c.status == CheckStatus::Fail).map(|c| c.detail.clone()).unwrap_or_default();
             if let Ok(mut m) = self.inner.setup.lock() {
@@ -627,13 +627,13 @@ impl Engine {
     /// that would run it must pass `agent_ready` before any run exists.
     async fn setup_try(&self, id: &str) -> (Tried, TrialView) {
         // One try at a time: while another holds the gate this one waits (bounded), it is not "not tried".
-        let deadline = std::time::Instant::now() + busy_wait();
+        let deadline = self.inner.clock.mono() + busy_wait();
         let view = loop {
             let v = self.setup_try_view(id).await;
-            if !v.busy || std::time::Instant::now() >= deadline {
+            if !v.busy || self.inner.clock.mono() >= deadline {
                 break v;
             }
-            tokio::time::sleep(busy_poll()).await;
+            self.inner.clock.sleep(busy_poll()).await;
         };
         let good = view.ran && view.status == Some(RunStatus::Succeeded) && !view.empty && !view.injection;
         (Tried { ran: view.ran, good, drafts: view.drafts.len() }, view)
@@ -684,7 +684,7 @@ impl<S: crate::Scope> Engine<S> {
         }
         let born =
             std::fs::metadata(self.layout().root()).and_then(|m| m.created()).ok().map(DateTime::<Utc>::from).unwrap_or(p.started_at);
-        let since = (Utc::now() - born).num_milliseconds().max(0) as u64;
+        let since = (self.now() - born).num_milliseconds().max(0) as u64;
         self.friction_now(Kind::SetupFirstGoodTry, |e| e.duration_ms = Some(since)).await;
     }
 

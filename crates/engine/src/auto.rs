@@ -10,7 +10,6 @@
 //! the proposal waits for the owner, with why. Nothing here runs at startup
 //! or retries: a check a restart interrupted leaves the proposal waiting.
 
-use chrono::Utc;
 use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::analyse::{self as core, BY_HANGAR, Outcome, Proposal, ProposalStatus, Risk};
 use hangar_core::eval::EvalResult;
@@ -57,11 +56,11 @@ impl<S: crate::Scope> Engine<S> {
     pub(crate) async fn auto_paused(&self, automation_id: &str) -> crate::Result<Option<String>> {
         let el = crate::analyse::element(automation_id);
         let proposals = self.inner.store.proposals(Some(&el), &[]).await?;
-        let since = Utc::now() - chrono::Duration::days(AUTO_PAUSE_DAYS);
+        let since = self.now() - chrono::Duration::days(AUTO_PAUSE_DAYS);
         if let Some(p) = proposals.iter().find(|p| {
             p.status == ProposalStatus::Reverted && p.applied_by.as_deref() == Some(BY_HANGAR) && p.decided_at.is_some_and(|d| d > since)
         }) {
-            let until = p.decided_at.unwrap_or_else(Utc::now) + chrono::Duration::days(AUTO_PAUSE_DAYS);
+            let until = p.decided_at.unwrap_or_else(|| self.now()) + chrono::Duration::days(AUTO_PAUSE_DAYS);
             return Ok(Some(format!(
                 "you reverted a rule Hangar applied, so it applies nothing itself here until {}",
                 until.format("%-d %b %Y")
@@ -260,6 +259,7 @@ impl<S: crate::Scope> Engine<S> {
 
 #[cfg(test)]
 mod tests {
+    use chrono::Utc;
     use std::path::Path;
     use std::sync::Arc;
 

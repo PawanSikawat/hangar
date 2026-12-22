@@ -230,13 +230,13 @@ impl<S: crate::Scope> Engine<S> {
 
     async fn fetch_gdoc(&self, src: &DriveSource<'_>, id: &str, failed: &Failed) -> Fetched {
         let (pack, i, tools, prev) = (src.pack, src.i, src.tools, src.prev);
-        let fail = |d: String| Fetched::Keep(fetch(i, "failed", d, None));
+        let fail = |d: String| Fetched::Keep(fetch(self.now(), i, "failed", d, None));
         let s = self.pinned_session(pack, vec![Planned { tool: tools.metadata.clone(), input: core::metadata_input(id) }], 0.2).await;
         if !s.unplanned.is_empty() {
             return fail(format!("asked for calls Hangar did not plan ({}): refused before they ran", s.unplanned.join(", ")));
         }
         let gone = |what: &str| {
-            let mut f = fetch(i, "removed", format!("{what}: its text is no longer served"), None);
+            let mut f = fetch(self.now(), i, "removed", format!("{what}: its text is no longer served"), None);
             f.title = None;
             Fetched::Docs { docs: vec![], complete: true, fetch: f }
         };
@@ -256,7 +256,7 @@ impl<S: crate::Scope> Engine<S> {
         let markdown = match core::indexable(&f) {
             Ok(m) => m,
             Err(kind) => {
-                let mut x = fetch(i, "skipped", format!("not a document Hangar indexes ({kind})"), None);
+                let mut x = fetch(self.now(), i, "skipped", format!("not a document Hangar indexes ({kind})"), None);
                 x.title = Some(f.title.as_str().to_string());
                 return Fetched::Docs { docs: vec![], complete: true, fetch: x };
             }
@@ -264,7 +264,8 @@ impl<S: crate::Scope> Engine<S> {
         let key = format!("{i}/{}", f.id);
         let mut spent = s.cost;
         if failed.has(&f) {
-            let mut x = fetch(i, "failed", "it could not be read at this version; read again when it changes, or click Reindex", None);
+            let mut x =
+                fetch(self.now(), i, "failed", "it could not be read at this version; read again when it changes, or click Reindex", None);
             (x.title, x.version) = (Some(f.title.as_str().to_string()), failed.text());
             return Fetched::Keep(x);
         }
@@ -291,14 +292,14 @@ impl<S: crate::Scope> Engine<S> {
                     )
                 }
                 (Err(e), c) => {
-                    let mut x = fetch(i, "failed", format!("{}; the last version is kept{}", e.text(), cost(spent + c)), None);
+                    let mut x = fetch(self.now(), i, "failed", format!("{}; the last version is kept{}", e.text(), cost(spent + c)), None);
                     // Only a failure that would happen again waits for a change; an outage is tried at the next refresh.
                     (x.title, x.version) = (Some(f.title.as_str().to_string()), if e.fixed() { Failed::of(&[&f]).text() } else { None });
                     return Fetched::Keep(x);
                 }
             }
         };
-        let mut x = fetch(i, status, format!("{detail}{}", cost(spent)), None);
+        let mut x = fetch(self.now(), i, status, format!("{detail}{}", cost(spent)), None);
         x.title = Some(f.title.as_str().to_string());
         Fetched::Docs { docs: vec![doc], complete: true, fetch: x }
     }
@@ -321,7 +322,7 @@ impl<S: crate::Scope> Engine<S> {
 
     async fn fetch_folder(&self, src: &DriveSource<'_>, folder: &str, failed: &Failed) -> Fetched {
         let (pack, i, tools, prev, owner) = (src.pack, src.i, src.tools, src.prev, src.owner);
-        let fail = |d: String| Fetched::Keep(fetch(i, "failed", d, None));
+        let fail = |d: String| Fetched::Keep(fetch(self.now(), i, "failed", d, None));
         let plan = vec![
             Planned { tool: tools.metadata.clone(), input: core::metadata_input(folder) },
             Planned { tool: tools.search.clone(), input: core::listing_input(folder) },
@@ -376,7 +377,7 @@ impl<S: crate::Scope> Engine<S> {
         }
         // A document that failed at this version waits for a change (or Reindex), so it never takes a read from the others.
         let (mut read, mut failures, mut first_error, mut later, mut waiting, mut transient) = (0, Vec::new(), None, 0, 0, 0);
-        let started = std::time::Instant::now();
+        let started = self.inner.clock.mono();
         let mut n = 0;
         for (f, key, markdown, before) in to_read {
             // Over the cap, or failed: what was indexed stays as it was.
@@ -391,7 +392,7 @@ impl<S: crate::Scope> Engine<S> {
                 keep(&mut docs);
                 continue;
             }
-            if n >= core::MAX_READS || started.elapsed() > READ_TIME {
+            if n >= core::MAX_READS || self.inner.clock.mono().since(started) > READ_TIME {
                 later += 1;
                 keep(&mut docs);
                 continue;
@@ -455,7 +456,7 @@ impl<S: crate::Scope> Engine<S> {
         } else {
             ("unchanged", parts.join(" · "))
         };
-        let mut x = fetch(i, status, format!("{detail}{}", cost(spent)), Failed::of(&failures).text());
+        let mut x = fetch(self.now(), i, status, format!("{detail}{}", cost(spent)), Failed::of(&failures).text());
         x.title = Some(title.as_str().to_string()).filter(|t| !t.is_empty());
         Fetched::Docs { docs, complete: !more && !hold, fetch: x }
     }
@@ -549,8 +550,8 @@ pub fn tools_signature(tools: &[(usize, Vec<&str>)]) -> String {
 
 /// When a Drive source was fetched within the last hour, a refresh keeps it
 /// (each fetch is a model call).
-pub fn too_soon(prev: Option<&Fetch>) -> bool {
-    prev.and_then(|f| f.at).is_some_and(|at| chrono::Utc::now() - at < chrono::Duration::hours(1))
+pub fn too_soon(prev: Option<&Fetch>, now: chrono::DateTime<chrono::Utc>) -> bool {
+    prev.and_then(|f| f.at).is_some_and(|at| now - at < chrono::Duration::hours(1))
 }
 
 #[cfg(test)]
@@ -611,9 +612,10 @@ mod tests {
         assert_eq!(titled("Runbook", "steps", true), "# Runbook\n\nsteps");
         assert_eq!(titled("Runbook", "# Own\nsteps", true), "# Own\nsteps");
         assert_eq!(titled("Runbook", "steps", false), "steps");
-        assert!(!too_soon(None));
+        let now = chrono::Utc::now();
+        assert!(!too_soon(None, now));
         let at = |mins: i64| Fetch { at: Some(chrono::Utc::now() - chrono::Duration::minutes(mins)), ..Default::default() };
-        assert!(too_soon(Some(&at(10))) && !too_soon(Some(&at(61))));
+        assert!(too_soon(Some(&at(10)), now) && !too_soon(Some(&at(61)), now));
         let t = DriveTools { metadata: "m".into(), search: "s".into(), read: "r".into() };
         assert_eq!(tools_signature(&[(2, t.names().to_vec())]), "2:m,s,r");
     }

@@ -227,6 +227,8 @@ impl Live {
 pub struct Inner {
     pub(crate) layout: Layout,
     pub(crate) store: Store,
+    /// What the engine reads for "now" and for every timer (#66).
+    pub(crate) clock: crate::Clock,
     pub(crate) bus: Bus,
     pub(crate) executors: Executors,
     pub(crate) notifier: Arc<dyn Notifier>,
@@ -285,9 +287,9 @@ pub struct Inner {
     /// Whether runs wait when the disk is nearly full (#19).
     pub(crate) watch_disk: bool,
     /// When the scheduler last looked for stalled cases.
-    pub(crate) stale_checked: Mutex<Option<std::time::Instant>>,
+    pub(crate) stale_checked: Mutex<Option<crate::Mono>>,
     /// When the owner was last told Hangar could not save its records (#18).
-    pub(crate) records_alarm: Mutex<Option<std::time::Instant>>,
+    pub(crate) records_alarm: Mutex<Option<crate::Mono>>,
     /// Held by every edit of a definition file, from reading it to keeping
     /// or undoing the change: two edits never interleave and lose one.
     pub(crate) edits: tokio::sync::Mutex<()>,
@@ -295,9 +297,9 @@ pub struct Inner {
     /// under this, so two decisions cannot both pass on one fingerprint.
     pub(crate) decisions: tokio::sync::Mutex<()>,
     /// Free GB on the home's disk and when it was measured (#19).
-    pub(crate) disk: Mutex<Option<(std::time::Instant, Option<f64>)>>,
+    pub(crate) disk: Mutex<Option<(crate::Mono, Option<f64>)>>,
     /// When the owner was last told the disk is low, and how low (#19).
-    pub(crate) disk_alarm: Mutex<Option<(std::time::Instant, hangar_core::enums::CheckStatus)>>,
+    pub(crate) disk_alarm: Mutex<Option<(crate::Mono, hangar_core::enums::CheckStatus)>>,
     /// Whether the scheduler is waiting for room on the disk (#19).
     pub(crate) disk_waiting: std::sync::atomic::AtomicBool,
     /// AI tools whose safety check is running.
@@ -311,7 +313,7 @@ pub struct Inner {
     /// Stands in for the real probe (tests, #42).
     pub(crate) prober: Option<Arc<dyn crate::autoverify::Prober>>,
     /// What [`crate::agents::detect`] found, and when.
-    pub(crate) detected: Mutex<HashMap<hangar_core::enums::Agent, (std::time::Instant, crate::agents::AgentInfo)>>,
+    pub(crate) detected: Mutex<HashMap<hangar_core::enums::Agent, (crate::Mono, crate::agents::AgentInfo)>>,
     /// The knowledge index (#15), `state/knowledge.db`.
     pub(crate) kindex: hangar_store::KnowledgeIndex,
     /// Packs being indexed right now (one job per pack).
@@ -336,7 +338,7 @@ pub struct Inner {
     pub(crate) entity_maps: Mutex<HashMap<String, Arc<crate::kentity::NameMap>>>,
     /// This process's friction session id, its monotonic clock and the writes waiting (#41).
     pub(crate) friction_session: hangar_core::friction::Tag,
-    pub(crate) friction_clock: std::time::Instant,
+    pub(crate) friction_clock: crate::Mono,
     pub(crate) friction_pending: std::sync::atomic::AtomicUsize,
 }
 
@@ -345,6 +347,7 @@ pub struct Inner {
 pub struct EngineBuilder {
     home: PathBuf,
     store: Option<Store>,
+    clock: Option<crate::Clock>,
     executors: Executors,
     notifier: Option<Arc<dyn Notifier>>,
     alert_sender: Option<Arc<dyn crate::alerts::AlertSender>>,
@@ -387,6 +390,12 @@ impl EngineBuilder {
     /// Use this store instead of the home's `state/hangar.db`.
     pub fn store(mut self, store: Store) -> Self {
         self.store = Some(store);
+        self
+    }
+
+    /// Read time from this clock instead of the system's (tests: a manual clock they advance).
+    pub fn clock(mut self, clock: crate::Clock) -> Self {
+        self.clock = Some(clock);
         self
     }
 
@@ -484,11 +493,13 @@ impl EngineBuilder {
             None => Arc::new(curl()),
         };
         let chat = self.chat.unwrap_or_else(|| crate::chat::ChatKit::real(curl(), resolver.clone()));
+        let clock = self.clock.unwrap_or_default();
         let engine = Engine {
             scope: Live { registry: Arc::new(RwLock::new(Arc::new(registry))) },
             inner: Arc::new(Inner {
                 layout,
                 store,
+                clock: clock.clone(),
                 bus: Bus::default(),
                 executors: self.executors,
                 notifier,
@@ -544,7 +555,7 @@ impl EngineBuilder {
                 rules_told: Mutex::new(None),
                 entity_maps: Mutex::new(HashMap::new()),
                 friction_session: hangar_core::friction::Tag::fresh("engine"),
-                friction_clock: std::time::Instant::now(),
+                friction_clock: clock.mono(),
                 friction_pending: std::sync::atomic::AtomicUsize::new(0),
             }),
         };
@@ -557,6 +568,7 @@ impl Engine {
         EngineBuilder {
             home: home.into(),
             store: None,
+            clock: None,
             executors: Executors::default(),
             notifier: None,
             alert_sender: None,
@@ -795,7 +807,7 @@ impl<S: crate::Scope> Engine<S> {
 
     /// The derived checks plus whether its AI tool can run it right now.
     async fn full_automation_health(&self, reg: &Registry, id: &str) -> HealthReport {
-        let report = crate::health::automation(reg, &self.inner.store, id).await;
+        let report = crate::health::automation(reg, &self.inner.store, id, self.now()).await;
         let Some(r) = reg.resolve(id) else { return report };
         let Some(agent) = r.executor.agent() else { return report };
         let mut checks = report.checks;
@@ -1190,5 +1202,17 @@ pub struct LiveFeed(Engine);
 impl Drop for LiveFeed {
     fn drop(&mut self) {
         self.0.inner.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl<S> Engine<S> {
+    /// The clock this engine reads (#66).
+    pub fn clock(&self) -> &crate::Clock {
+        &self.inner.clock
+    }
+
+    /// Now, on the engine's clock.
+    pub(crate) fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        self.inner.clock.now()
     }
 }

@@ -84,7 +84,7 @@ impl<S: crate::Scope> Engine<S> {
         if c.status == CaseStatus::Closed {
             return already(c);
         }
-        let now = Utc::now();
+        let now = self.now();
         let closed = CaseClosed { at: now, by, reason: reason.to_string(), run_id: run_id.clone() };
         // Compare-and-set: only the one that moves it from active closes it
         // (#40 RUN-F06), whatever a concurrent save did meanwhile.
@@ -104,7 +104,7 @@ impl<S: crate::Scope> Engine<S> {
     /// Reopen a closed case: later events on it are followed again.
     pub async fn reopen_case(&self, id: &str) -> Result<Case> {
         let mut c = self.inner.store.get_case(id).await?;
-        let now = Utc::now();
+        let now = self.now();
         if !self.inner.store.set_case_status(id, CaseStatus::Closed, CaseStatus::Active, None, now).await? {
             return Err(EngineError::Conflict("the case is open".into()));
         }
@@ -134,7 +134,7 @@ impl<S: crate::Scope> Engine<S> {
     /// for each such reminder, so the safety net stays for that case too.
     pub async fn check_stale_cases(&self) -> usize {
         let reg = self.registry();
-        let now = Utc::now();
+        let now = self.now();
         let mut created = 0;
         for a in reg.automations.values() {
             let Some(LifecycleSpec::Case(l)) = &a.spec.lifecycle else { continue };
@@ -206,7 +206,7 @@ impl<S: crate::Scope> Engine<S> {
     /// required item due at the deadline.
     pub async fn check_deadlines(&self) -> usize {
         let reg = self.registry();
-        let now = Utc::now();
+        let now = self.now();
         let mut made = 0;
         // Cases first; then runs that are not on a case.
         let cases = self

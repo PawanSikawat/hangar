@@ -140,13 +140,13 @@ fn e2s<T>(r: Result<T>) -> std::result::Result<T, String> {
 impl<S: crate::Scope> Engine<S> {
     /// Today for a browser whose last-seen is `last_seen`, in the home's time zone.
     pub async fn today(&self, last_seen: Option<DateTime<Utc>>) -> Today {
-        self.today_in(&chrono::Local, Utc::now(), last_seen).await
+        self.today_in(&chrono::Local, self.now(), last_seen).await
     }
 
     /// Today counted from `since` (a page keeping its starting point across refreshes); `known` is whether the
     /// browser's own session has a stored last-seen, which alone decides how the page words it (#49).
     pub async fn today_since(&self, since: Option<DateTime<Utc>>, known: bool) -> Today {
-        self.today_from(&chrono::Local, Utc::now(), since, known).await
+        self.today_from(&chrono::Local, self.now(), since, known).await
     }
 
     /// [`Engine::today`] in `tz` as of `now`. The zone is the one schedules fire in (`triggers::next_fire_in`),
