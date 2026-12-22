@@ -114,7 +114,7 @@ impl Store {
             tx.execute("DELETE FROM alerts WHERE at < ?1", params![Utc::now() - Duration::days(KEEP_DAYS)])?;
             // Finished deliveries go with them; waiting ones stay until sent or dropped.
             tx.execute(
-                "DELETE FROM alert_deliveries WHERE at < ?1 AND state NOT IN ('pending', 'digest', 'digesting')",
+                "DELETE FROM alert_deliveries WHERE at < ?1 AND state NOT IN ('pending', 'digest', 'low', 'quiet', 'digesting')",
                 params![Utc::now() - Duration::days(KEEP_DAYS)],
             )?;
             tx.execute(
@@ -142,8 +142,8 @@ impl Store {
     pub async fn add_delivery(&self, d: Delivery) -> Result<()> {
         self.call(move |c| {
             c.execute(
-                "INSERT INTO alert_deliveries (id, alert_id, channel, kind, state, attempts, code, at, next_try, automation)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO alert_deliveries (id, alert_id, channel, kind, state, attempts, code, at, next_try, automation, held_as)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CASE WHEN ?5 IN ('digest', 'low', 'quiet') THEN ?5 END)",
                 params![d.id, d.alert_id, d.channel.as_str(), d.kind.as_str(), d.state, d.attempts, d.code, d.at, d.next_try, d.automation],
             )?;
             Ok(())
@@ -288,7 +288,7 @@ impl Store {
         self.call(move |c| {
             c.execute("DELETE FROM alert_channels WHERE channel = ?1", params![channel.as_str()])?;
             c.execute(
-                "UPDATE alert_deliveries SET state = 'dropped' WHERE channel = ?1 AND state IN ('pending', 'digest', 'digesting')",
+                "UPDATE alert_deliveries SET state = 'dropped' WHERE channel = ?1 AND state IN ('pending', 'digest', 'low', 'quiet', 'digesting')",
                 params![channel.as_str()],
             )?;
             Ok(())
@@ -302,7 +302,7 @@ impl Store {
     pub async fn digest_waiting(&self, channel: ChannelKind) -> Result<usize> {
         self.call(move |c| {
             let n: i64 = c.query_row(
-                "SELECT count(*) FROM alert_deliveries WHERE channel = ?1 AND state = 'digest'",
+                "SELECT count(*) FROM alert_deliveries WHERE channel = ?1 AND state IN ('digest', 'low')",
                 params![channel.as_str()],
                 |r| r.get(0),
             )?;
@@ -339,17 +339,43 @@ impl Store {
     /// turned daily) move to `digesting` under `batch`, and today is
     /// recorded. Returns each claimed alert's kind and automation.
     pub async fn claim_digest(&self, channel: ChannelKind, batch: &str, today: chrono::NaiveDate) -> Result<Vec<(Kind, Option<String>)>> {
+        let rows = self.claim_held(channel, batch, &["digest", "low", "suppressed"], Some(today)).await?;
+        Ok(rows.into_iter().map(|r| (r.kind, r.automation)).collect())
+    }
+
+    /// Claim a channel's held deliveries in `states` under `batch` (one transaction): `digest`
+    /// and `low` are the summary's, `quiet` is what quiet hours held (#50). `today`, when given, is
+    /// recorded as the day a summary was claimed; quiet hours' release never records one.
+    pub async fn claim_held(
+        &self,
+        channel: ChannelKind,
+        batch: &str,
+        states: &[&str],
+        today: Option<chrono::NaiveDate>,
+    ) -> Result<Vec<HeldRow>> {
         let batch = batch.to_string();
+        let states: Vec<String> = states.iter().map(|s| (*s).to_string()).collect();
         self.call(move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute(
-                "UPDATE alert_deliveries SET state = 'digesting', batch = ?2 WHERE channel = ?1 AND state IN ('digest', 'suppressed')",
-                params![channel.as_str(), batch],
-            )?;
-            mark_day(&tx, channel.as_str(), today)?;
+            for st in &states {
+                tx.execute(
+                    "UPDATE alert_deliveries SET state = 'digesting', batch = ?2 WHERE channel = ?1 AND state = ?3",
+                    params![channel.as_str(), batch, st],
+                )?;
+            }
+            if let Some(today) = today {
+                mark_day(&tx, channel.as_str(), today)?;
+            }
             let rows = {
-                let mut q = tx.prepare("SELECT kind, automation FROM alert_deliveries WHERE batch = ?1 ORDER BY at")?;
-                let rows = q.query_map(params![batch], |r| Ok((parse::<Kind>(r.get(0)?)?, r.get::<_, Option<String>>(1)?)))?;
+                let mut q = tx.prepare("SELECT alert_id, kind, automation, coalesce(held_as, 'digest') FROM alert_deliveries WHERE batch = ?1 AND state = 'digesting' ORDER BY at")?;
+                let rows = q.query_map(params![batch], |r| {
+                    Ok(HeldRow {
+                        alert_id: r.get(0)?,
+                        kind: parse::<Kind>(r.get(1)?)?,
+                        automation: r.get::<_, Option<String>>(2)?,
+                        held_as: r.get(3)?,
+                    })
+                })?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
             tx.commit()?;
@@ -358,29 +384,97 @@ impl Store {
         .await
     }
 
+    /// What waits in any channel's digest or on this Mac's (#50), each alert once whatever number of
+    /// places it waits in: what the one digest counts.
+    pub async fn digest_union(&self) -> Result<Vec<(Kind, Option<String>)>> {
+        self.call(move |c| {
+            let mut q = c.prepare(
+                "SELECT kind, automation FROM (
+                   SELECT alert_id AS id, kind, automation FROM alert_deliveries WHERE state IN ('digest', 'low', 'suppressed', 'digesting')
+                   UNION
+                   SELECT id, kind, automation FROM alerts
+                     WHERE (',' || sent_to || ',') LIKE '%,macos (summary),%' OR (',' || sent_to || ',') LIKE '%,macos (low),%'
+                 ) GROUP BY id ORDER BY kind",
+            )?;
+            let rows = q.query_map([], |r| Ok((parse::<Kind>(r.get(0)?)?, r.get::<_, Option<String>>(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// Channels with alerts held by quiet hours.
+    pub async fn channels_quiet(&self) -> Result<Vec<ChannelKind>> {
+        self.call(move |c| {
+            let mut q = c.prepare("SELECT DISTINCT channel FROM alert_deliveries WHERE state = 'quiet' ORDER BY channel")?;
+            let rows = q.query_map([], |r| parse::<ChannelKind>(r.get(0)?))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// Channels with alerts waiting for the digest because they are low urgency.
+    pub async fn channels_low(&self) -> Result<Vec<ChannelKind>> {
+        self.call(move |c| {
+            let mut q = c.prepare("SELECT DISTINCT channel FROM alert_deliveries WHERE state = 'low' ORDER BY channel")?;
+            let rows = q.query_map([], |r| parse::<ChannelKind>(r.get(0)?))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// How many alerts quiet hours hold for a channel.
+    pub async fn quiet_waiting(&self, channel: ChannelKind) -> Result<usize> {
+        self.call(move |c| {
+            let n: i64 = c.query_row(
+                "SELECT count(*) FROM alert_deliveries WHERE channel = ?1 AND state = 'quiet'",
+                params![channel.as_str()],
+                |r| r.get(0),
+            )?;
+            Ok(usize::try_from(n).unwrap_or(0))
+        })
+        .await
+    }
+
     /// Settle a claimed summary. Only rows still `digesting` under the
     /// batch move (compare-and-set): never alerts that arrived meanwhile,
     /// nor ones a removal dropped meanwhile.
     pub async fn finish_digest(&self, channel: ChannelKind, batch: &str, outcome: DigestOutcome, at: DateTime<Utc>) -> Result<()> {
+        self.finish_batch(channel, batch, outcome, at, true).await
+    }
+
+    /// [`Self::finish_digest`]; `digest` says whether the batch was the day's summary (its time is
+    /// recorded) or what quiet hours held, which leaves the summary's record alone.
+    pub async fn finish_batch(
+        &self,
+        channel: ChannelKind,
+        batch: &str,
+        outcome: DigestOutcome,
+        at: DateTime<Utc>,
+        digest: bool,
+    ) -> Result<()> {
         let batch = batch.to_string();
         self.call(move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             match outcome {
                 DigestOutcome::Sent => {
                     tx.execute("UPDATE alert_deliveries SET state = 'digested' WHERE batch = ?1 AND state = 'digesting'", params![batch])?;
-                    tx.execute(
-                        "UPDATE alert_channels SET digest_at = ?2, digest_retry = NULL WHERE channel = ?1",
-                        params![channel.as_str(), at],
-                    )?;
+                    if digest {
+                        tx.execute(
+                            "UPDATE alert_channels SET digest_at = ?2, digest_retry = NULL WHERE channel = ?1",
+                            params![channel.as_str(), at],
+                        )?;
+                    } else {
+                        tx.execute("UPDATE alert_channels SET digest_retry = NULL WHERE channel = ?1", params![channel.as_str()])?;
+                    }
                 }
                 DigestOutcome::Retry(retry) => {
                     tx.execute(
-                        "UPDATE alert_deliveries SET state = 'digest', batch = NULL WHERE batch = ?1 AND state = 'digesting'",
+                        "UPDATE alert_deliveries SET state = coalesce(held_as, 'digest'), batch = NULL WHERE batch = ?1 AND state = 'digesting'",
                         params![batch],
                     )?;
                     tx.execute(
-                        "UPDATE alert_channels SET digest_on = NULL, digest_retry = ?2 WHERE channel = ?1",
-                        params![channel.as_str(), retry],
+                        "UPDATE alert_channels SET digest_on = CASE WHEN ?3 THEN NULL ELSE digest_on END, digest_retry = ?2 WHERE channel = ?1",
+                        params![channel.as_str(), retry, digest],
                     )?;
                 }
                 // Refused for good (a revoked webhook): these are not sent,
@@ -405,7 +499,8 @@ impl Store {
                  WHERE channel IN (SELECT DISTINCT channel FROM alert_deliveries WHERE state = 'digesting')",
                 [],
             )?;
-            let n = tx.execute("UPDATE alert_deliveries SET state = 'digest', batch = NULL WHERE state = 'digesting'", [])?;
+            let n =
+                tx.execute("UPDATE alert_deliveries SET state = coalesce(held_as, 'digest'), batch = NULL WHERE state = 'digesting'", [])?;
             tx.commit()?;
             Ok(n)
         })
@@ -448,6 +543,50 @@ impl Store {
                 |r| r.get(0),
             )?;
             Ok(n as usize)
+        })
+        .await
+    }
+}
+
+/// One held delivery as claimed: which alert, of what kind, for which automation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeldRow {
+    pub alert_id: String,
+    pub kind: Kind,
+    pub automation: Option<String>,
+    /// What held it: `digest`, `low` or `quiet`.
+    pub held_as: String,
+}
+
+/// This Mac's rows for the alerts held for it as low urgency and by quiet hours (#50): separate records
+/// from its daily summary's, so each is released on its own terms.
+pub const MAC_LOW: &str = "macos-low";
+pub const MAC_QUIET: &str = "macos-quiet";
+
+impl Store {
+    /// The alerts held for this Mac under `tag` (`macos (low)`, `macos (quiet)`), after `since` and up
+    /// to `until`: each as (alert id, kind, automation, link).
+    pub async fn mac_held_tag(&self, tag: &str, since: Option<DateTime<Utc>>, until: DateTime<Utc>) -> Result<Vec<AlertRow>> {
+        let like = format!("%,{tag},%");
+        self.call(move |c| {
+            let mut q = c.prepare(
+                "SELECT * FROM alerts WHERE (',' || sent_to || ',') LIKE ?3 AND (?1 IS NULL OR at > ?1) AND at <= ?2 ORDER BY at",
+            )?;
+            let rows = q.query_map(params![since, until, like], alert_from)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// A Mac release was shown, covering alerts up to `until` (`marker`: `MAC_LOW` or `MAC_QUIET`).
+    pub async fn mac_released(&self, marker: &str, until: DateTime<Utc>, today: chrono::NaiveDate) -> Result<()> {
+        let marker = marker.to_string();
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            mark_day(&tx, &marker, today)?;
+            tx.execute("UPDATE alert_channels SET digest_at = ?2 WHERE channel = ?1", params![marker, until])?;
+            tx.commit()?;
+            Ok(())
         })
         .await
     }

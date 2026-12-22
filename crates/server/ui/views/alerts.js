@@ -7,6 +7,7 @@ import { api, post, put, del } from "../api.js";
 import { html, v, head, card, tbl, tabs, empty, skelDetail, lnk, btn, pill, alert, field, input, check, select, checkPill } from "../components.js";
 import { layout, load, hashFor, ago, dialog, toast } from "../page.js";
 import { onChange } from "../live.js";
+import { DAYS, quietText, quietBody, heldText } from "../quiet.js";
 
 const NAMES = { slack: "Slack", teams: "Microsoft Teams", telegram: "Telegram", webhook: "Webhook" };
 const BLURB = {
@@ -75,6 +76,51 @@ function macCard(view) {
     : html`<span class="muted">Off (<span class="mono">notifications: false</span> in hangar.yaml). Alerts are still kept here and sent to channels.</span>`;
   return card({ icon: "bell", title: "macOS notifications", aside: checkPill(view.notifications ? "pass" : "skip"), id: "channel-macos",
     body: html`<div class="pad stack"><div>${body}</div><div class="tune-btns">${btn("Kinds and timing…", { cls: "sm", data: { mutes: "1" } })}</div></div>` });
+}
+
+// #50: urgency is Hangar's, one table for every channel; the owner chooses hours, and whether critical alerts break through them.
+const URGENCY = [
+  ["Critical", "bad", "sent at once, even in quiet hours", "Possible prompt injection (held) · Disk space · Hangar itself · a draft whose deadline passes within the hour"],
+  ["Normal", "warn", "sent at once; held in quiet hours and delivered folded into one message when they end", "A draft waits · A run failed or was blocked · Budget · An event source fails · An approved action failed · Evals failed · a deadline nearing"],
+  ["Low", "info", "only in the one digest, once you set its time", "A soft limit keeps being passed · Knowledge waits · Suggestions and proposals"],
+];
+
+function urgencyCard(view) {
+  const waiting = view.channels.reduce((n, c) => n + (c.waiting || 0), 0) + (view.macos_waiting || 0);
+  return card({ icon: "bell", title: "What interrupts you", aside: "decided by Hangar, the same for every channel", id: "urgency",
+    body: html`<div class="pad stack">
+      ${tbl(["Urgency", "What happens", "Which alerts"], URGENCY.map(([u, tone, what, which]) => [html`<span class="${tone}">${u}</span>`, what, html`<span class="muted">${which}</span>`]))}
+      <div class="grid two">${field("One digest at", html`<input type="time" name="digest" value="${view.digest_at || ""}" aria-label="One digest at" data-digest>`, { help: "Local time, for every channel and this Mac: counts and a link, never a draft's text. Low alerts wait for it; a channel on a daily summary uses it too. Empty: no digest." })}<div class="quiet-line"><span><b>Digest</b> ${view.digest_at ? `at ${view.digest_at}` : "not set: low alerts go at once"}</span>${waiting ? html`<span>${waiting} waiting for a summary</span>` : ""}</div></div></div>` });
+}
+
+function quietCard(view) {
+  const rows = [["This Mac", "macos", view.macos_quiet, view.macos_quiet_waiting], ...view.channels.filter((c) => c.configured).map((c) => [NAMES[c.channel], c.channel, c.quiet, c.quiet_waiting])];
+  return card({ icon: "bell", title: "Quiet hours", aside: "per channel and day, in your time zone", id: "quiet",
+    body: html`<div class="pad stack">
+      ${tbl(["Where", "Quiet", "Critical alerts", "Held now", ""], rows.map(([name, target, q, held]) => [
+        name, q.days.length ? html`<span class="mono">${quietText(q)}</span>` : html`<span class="muted">off</span>`,
+        q.days.length ? (q.critical_through ? "break through" : html`<span class="warn">held too (you turned this on)</span>`) : "",
+        held ? html`<span class="info">${heldText(held)}</span>` : "—", btn("Edit…", { cls: "sm", data: { quiet: target } })]))}
+      <div class="quiet-line">What is held is kept (it survives a restart) and goes out as one message when the hours end, with counts and a link. A draft that waits in a chat is offered there fresh, once, when they end.</div></div>` });
+}
+
+async function editQuiet(target, view, refresh) {
+  const q = target === "macos" ? view.macos_quiet : view.channels.find((c) => c.channel === target).quiet;
+  const on = q.days.length ? q.days : [0, 1, 2, 3, 4, 5, 6];
+  const body = html`<div class="stack">
+    <div class="quiet-times">${field("Quiet from", html`<input type="time" name="start" value="${q.start}" aria-label="Quiet from">`)}${field("Until", html`<input type="time" name="end" value="${q.end}" aria-label="Until">`, { help: "The next morning when it is earlier than the start." })}</div>
+    ${field("On the nights that start on", html`<div class="quiet-days">${DAYS.map((d, i) => check(d, on.includes(i), { name: `day${i}` }))}</div>`, { help: "Untick every day to turn quiet hours off." })}
+    <div class="quiet-opt">${check("Let critical alerts break through (recommended)", q.critical_through, { name: "critical_through" })}<div class="snz-note">A held automation, low disk and a draft whose deadline passes within the hour are sent at once, whatever the hour. Turn this off and they wait for the morning here; Hangar still shows them in the Inbox.</div></div>
+    <div class="muted">Read on your clock like a schedule: across a daylight-saving change the window still ends at its wall-clock time.</div></div>`;
+  const r = await dialog(`Quiet hours: ${target === "macos" ? "this Mac" : NAMES[target]}`, body, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Save", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "bell", wide: true });
+  if (!r || r.act !== "yes") return;
+  const req = quietBody(r.values);
+  if (req.error) { toast(`Not saved: ${req.error}`, "bad"); return; }
+  try {
+    await put(`/alerts/quiet/${target}`, req);
+    toast(req.days.length ? "Quiet hours saved" : "Quiet hours are off", "ok");
+    refresh();
+  } catch (e) { toast(`Not saved: ${e.message}`, "bad"); }
 }
 
 function kindChecks(view, on) {
@@ -176,6 +222,8 @@ export async function renderAlerts(host, params) {
     detail.innerHTML = v(html`
       ${head("Alerts", ["kept 90 days", "the text sent out is Hangar's own"], "Everything Hangar tells you, and where it goes. What leaves this Mac names the automation, what happened and a link back here; never a run's title, text or errors.")}
       ${view.problem ? alert("Alert settings cannot be read.", `${view.problem}. Channels get nothing until state/alerts.json is fixed or removed; Hangar does not write over it.`, "bad") : ""}
+      ${urgencyCard(view)}
+      ${quietCard(view)}
       <div class="grid two">${macCard(view)}${view.channels.map(channelCard)}</div>
       ${tabs(FILTERS.map(([l, k]) => [l, null, k]), kind, "", { hrefFor: (k) => hashFor("#/alerts", { kind: k }) })}
       ${rows.length ? card({ icon: "bell", title: "History", id: "alert-history", body: tbl([["When", "nw"], "Kind", "Automation", "Sent", "To"], rows.map((a) => [
@@ -188,6 +236,12 @@ export async function renderAlerts(host, params) {
       try { await post(`/alerts/channels/${b.dataset.offer}/interactive/test`); toast(`A test offer is in ${NAMES[b.dataset.offer]}: press Approve there; nothing is decided`, "ok"); } catch (e) { toast(`Test offer failed: ${e.message}`, "bad"); }
       draw();
     }));
+    detail.querySelectorAll("[data-quiet]").forEach((b) => (b.onclick = () => editQuiet(b.dataset.quiet, view, draw)));
+    detail.querySelector("[data-digest]")?.addEventListener("change", async (e) => {
+      const at = e.target.value || null;
+      try { await put("/alerts/digest", { at }); toast(at ? `One digest at ${at}` : "No digest: low alerts go at once", "ok"); } catch (err) { toast(`Not saved: ${err.message}`, "bad"); }
+      draw();
+    });
     detail.querySelectorAll("[data-kinds]").forEach((b) => (b.onclick = () => editKinds(b.dataset.kinds, view, draw)));
     detail.querySelector("[data-mutes]")?.addEventListener("click", () => editMutes(view, draw));
     detail.querySelectorAll("[data-test]").forEach((b) => (b.onclick = async () => {

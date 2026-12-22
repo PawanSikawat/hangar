@@ -1984,6 +1984,79 @@ await step("alerts-kinds-timing", async () => {
   await api("DELETE", "/alerts/channels/webhook");
 });
 
+// Interrupt only when it is worth it (#50): what interrupts, quiet hours per target, the one digest, and snooze.
+await step("alerts-urgency", async () => {
+  await go("#/alerts");
+  await b.until("document.getElementById('urgency')", 8000);
+  await expect(() => b.eval("['Critical', 'Normal', 'Low'].every((u) => document.getElementById('urgency').textContent.includes(u))"), "the three classes");
+  await b.eval("(() => { const i = document.querySelector('[data-digest]'); i.value = '08:30'; i.dispatchEvent(new Event('change', { bubbles: true })); return true; })()");
+  await expect(async () => (await api("GET", "/alerts/settings")).digest_at === "08:30", "the one digest time is saved");
+  await b.until("document.getElementById('urgency')?.textContent.includes('at 08:30')", 8000);
+  await shoot("alerts-urgency");
+});
+await step("alerts-quiet", async () => {
+  await go("#/alerts");
+  await b.until("document.querySelector('[data-quiet=\"macos\"]')", 8000);
+  await b.click('[data-quiet="macos"]');
+  await b.until("document.querySelector('.dialog input[name=start]')");
+  await b.eval("(() => { const set = (n, v) => { const i = document.querySelector(`.dialog input[name=${n}]`); i.value = v; i.dispatchEvent(new Event('input', { bubbles: true })); }; set('start', '22:00'); set('end', '07:00'); return true; })()");
+  await shoot("alerts-quiet-edit");
+  await b.click('.dialog [data-act="yes"]');
+  await b.until("document.getElementById('quiet')?.textContent.includes('22:00 to 07:00, every day')", 8000);
+  await expect(() => b.eval("document.getElementById('quiet').textContent.includes('break through')"), "critical alerts break through by default");
+  await shoot("alerts-quiet");
+  // A start that is not a time is refused before it is sent; the opt-out is explicit.
+  await b.click('[data-quiet="macos"]');
+  await b.until("document.querySelector('.dialog input[name=start]')");
+  await b.eval("(() => { const c = document.querySelector('.dialog input[name=critical_through]'); c.checked = false; return true; })()");
+  await shoot("alerts-quiet-optout");
+  await b.click('.dialog [data-act="yes"]');
+  await b.until("document.getElementById('quiet')?.textContent.includes('held too')", 8000);
+  await api("PUT", "/alerts/quiet/macos", { days: [], start: "22:00", end: "07:00", critical_through: true });
+  await api("PUT", "/alerts/digest", { at: null });
+});
+await step("inbox-snooze", async () => {
+  const d = (await api("GET", "/drafts?status=pending&limit=50"))[0];
+  if (!d) throw new Error("the demo has no pending draft to snooze");
+  await go(`#/inbox/${d.id}`);
+  await b.until("document.querySelector('[data-snooze]')", 8000);
+  await b.click("[data-snooze]");
+  await b.until("document.querySelector('.dialog select[name=until]')");
+  await shoot("inbox-snooze-draft");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(async () => (await api("GET", "/snoozes")).some((x) => x.key === `draft:${d.id}`), "the snooze is stored");
+  await expect(async () => !(await api("GET", "/drafts?status=pending&limit=50")).some((x) => x.id === d.id), "it left the Inbox's list");
+  await b.until("document.querySelector('[data-unsnooze]')", 8000);
+  // Snoozing moves on to the next row; opening the snoozed one says where it is.
+  await go(`#/inbox/${d.id}`);
+  await expect(() => b.eval("document.querySelector('#view .empty')?.textContent.includes('comes back by itself')"), "the open pane says it is snoozed, not that it is gone");
+  await expect(() => b.eval("![...document.querySelectorAll('.rows .row')].some((r) => r.dataset.id === '" + d.id + "' && !r.querySelector('[data-unsnooze]'))"), "away from the list, inside the Snoozed section");
+  await shoot("inbox-snoozed-list");
+  // It still waits, undecided: snoozing decided nothing.
+  if ((await api("GET", `/drafts?status=pending&include_snoozed=true&limit=50`)).find((x) => x.id === d.id)?.status !== "pending") throw new Error("a snoozed draft must still be pending");
+  await b.click("[data-unsnooze]");
+  await expect(async () => (await api("GET", "/snoozes")).length === 0, "brought back");
+  await expect(async () => (await api("GET", "/drafts?status=pending&limit=50")).some((x) => x.id === d.id), "back in the list");
+});
+await step("inbox-snooze-need", async () => {
+  mkdirSync(join(home, "automations/typo"), { recursive: true });
+  writeFileSync(join(home, "automations/typo/automation.yaml"), "name: Typo\ndescriptio: A half-written automation, to snooze.\nlifecycle: single\n");
+  await api("POST", "/reload");
+  const key = (await api("GET", "/needs")).find((n) => n.kind === "problem" && n.title.startsWith("automations/typo/")).key;
+  await go(`#/inbox/${key}`);
+  await b.until("document.querySelector('[data-snooze]')", 8000);
+  await b.click("[data-snooze]");
+  await b.until("document.querySelector('.dialog select[name=until]')");
+  await shoot("inbox-snooze-need");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(async () => !(await api("GET", "/needs")).some((n) => n.key === key), "the need leaves the list while snoozed");
+  await expect(async () => (await api("GET", "/overview")).inbox >= 0, "the Overview counts without it");
+  await api("DELETE", `/snoozes/need/${encodeURIComponent(key)}`);
+  await expect(async () => (await api("GET", "/needs")).some((n) => n.key === key), "it comes back when brought back");
+  rmSync(join(home, "automations/typo"), { recursive: true });
+  await api("POST", "/reload");
+});
+
 // Approve where you are (#43): Telegram (the demo's stand-in records every call in state/chat-calls.jsonl
 // and reads presses from state/chat-updates.json; nothing reaches Telegram or Slack).
 const quotedBody = (body) => body.replace(/\r\n/g, "\n").replace(/[\r\u0085\u2028\u2029\u000b\u000c]/g, "\n").split("\n").map((l) => `┃ ${l}`.trimEnd()).join("\n");

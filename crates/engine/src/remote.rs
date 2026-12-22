@@ -350,7 +350,7 @@ impl Engine {
     /// Offer a waiting draft in `channel`. `Ok(true)`: it is offered there now
     /// (or already was); `Ok(false)`: it must not be, or cannot be, and the
     /// caller falls back to a plain alert.
-    pub(crate) async fn offer_remote(&self, draft_id: &str, channel: ChannelKind) -> Result<bool> {
+    pub(crate) async fn offer_remote(&self, draft_id: &str, channel: ChannelKind, at: chrono::DateTime<Utc>) -> Result<bool> {
         let Some(ch) = self.alert_settings()?.channels.get(&channel).cloned().filter(|c| c.interactive.is_some()) else {
             return Ok(false);
         };
@@ -362,6 +362,11 @@ impl Engine {
         let store = &self.inner.store;
         let d = store.get_draft(draft_id).await?;
         if d.status != DraftStatus::Pending {
+            return Ok(false);
+        }
+        // Quiet hours (#50): no button is minted now. A draft held for them is offered fresh, once,
+        // when they end (`release`), so folding or delaying a notification never resends a button.
+        if self.route_for(hangar_core::alerts::Urgency::Normal, &ch.when, &ch.quiet, at) == hangar_core::alerts::Route::Quiet {
             return Ok(false);
         }
         // Already offered there, by a message that can still be answered: in the chat
@@ -447,10 +452,10 @@ impl Engine {
     /// A draft's delivery has been checked (a reply Hangar reads before it can be
     /// decided): offer it now in every chat set up to carry approvals, unless it
     /// already is. Before that it was not offered, so the plain alert went.
-    pub(crate) async fn offer_checked(&self, draft_id: &str) {
+    pub async fn offer_checked(&self, draft_id: &str) {
         for (channel, ch) in self.interactive_channels() {
             if ch.kinds.contains(&AlertKind::Approval) {
-                let _ = self.offer_remote(draft_id, channel).await;
+                let _ = self.offer_remote(draft_id, channel, Utc::now()).await;
             }
         }
     }

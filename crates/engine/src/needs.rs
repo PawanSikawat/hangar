@@ -32,9 +32,18 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 impl Engine {
-    /// Everything besides drafts and suggestions that waits on the owner,
-    /// critical first. A source that cannot be read is a row that says so.
+    /// Everything besides drafts and suggestions that waits on the owner and is not snoozed (#50),
+    /// critical first: the Inbox's list, and everything built on it (the Overview's Today). A snooze
+    /// leaves a row out only while it runs; the cause is untouched, so a held automation stays blocked.
     pub async fn needs(&self) -> Vec<Need> {
+        let mut all = self.needs_all().await;
+        let keys = self.snoozed_keys().await;
+        all.retain(|n| !keys.contains(&crate::snooze::key("need", &n.key)));
+        all
+    }
+
+    /// Every need, snoozed or not. A source that cannot be read is a row that says so.
+    pub async fn needs_all(&self) -> Vec<Need> {
         let reg = self.registry();
         let mut out = Vec::new();
         let row =

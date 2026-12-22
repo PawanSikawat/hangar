@@ -1589,3 +1589,49 @@ async fn an_undo_while_the_approved_edit_is_still_going_out_ends_with_the_undone
     );
     assert_eq!(h.fake.calls("editMessageText").len(), 2, "and nothing after it");
 }
+
+/// #50: folding or delaying a notification never resends or reuses a one-time button. During quiet hours
+/// no button is minted (neither for the alert nor when a checked reply is offered); when they end the
+/// draft is offered fresh, once, however many passes run, and the folded message carries no button.
+#[tokio::test]
+async fn quiet_hours_mint_no_button_and_their_end_offers_the_draft_fresh_exactly_once() {
+    use chrono::{Duration as Dur, Local};
+    let h = harness().await;
+    telegram_on(&h).await;
+    h.e.set_alert_channel(
+        ChannelKind::Telegram,
+        Some(Secret::Telegram { token: TOKEN.into(), chat: OWNER.into() }),
+        vec![Kind::RunFailed, Kind::Approval],
+    )
+    .await
+    .expect("kinds");
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(Local::now(), Dur::hours(1), Dur::hours(1)))
+        .await
+        .expect("quiet");
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| {
+        let e = h.e.clone();
+        futures::executor::block_on(async move { e.store().quiet_waiting(ChannelKind::Telegram).await.unwrap_or(0) }) == 1
+    })
+    .await;
+    assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty(), "no button during quiet hours");
+    assert!(h.fake.calls("sendMessage").is_empty());
+    // A reply Hangar has now checked is not offered either.
+    h.e.offer_checked(&d.id).await;
+    assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty());
+    // The hours end: the draft is offered fresh, and what was held is not also sent as a plain message.
+    let n = h.e.send_digests_at(Local::now() + Dur::hours(3)).await;
+    assert_eq!(n, 0, "the offer is the notification: nothing folded is sent: {:?}", h.sender.requests());
+    offers_posted(&h.e, &d.id, 1).await;
+    let calls = h.fake.calls("sendMessage");
+    assert_eq!(calls.len(), 1);
+    let first = tg_buttons(&calls[0]);
+    assert!(first.len() >= 2, "approve and reject: one set of buttons");
+    assert!(h.sender.requests().is_empty(), "no plain folded message for a draft that is offered");
+    // Passing again (or the checked offer) mints nothing new: never two live buttons for one draft.
+    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(4)).await, 0);
+    h.e.offer_checked(&d.id).await;
+    assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers").len(), 1);
+    assert_eq!(h.fake.calls("sendMessage").len(), 1);
+    assert_eq!(h.e.store().quiet_waiting(ChannelKind::Telegram).await.expect("none"), 0);
+}

@@ -2313,3 +2313,57 @@ async fn today_is_per_session_and_moves_forward_only_when_the_page_says_it_looke
         StatusCode::UNPROCESSABLE_ENTITY
     );
 }
+
+#[tokio::test]
+async fn quiet_hours_the_digest_and_snoozes_are_set_and_listed_through_the_api() {
+    let a = app();
+    // Quiet hours (#50): this Mac, checked; a channel that is not set up is not found.
+    let q = json!({ "days": [0, 1, 2, 3, 4], "start": "22:00", "end": "07:00", "critical_through": true });
+    let (s, v) = a.send("PUT", "/api/alerts/quiet/macos", Some(q.clone())).await;
+    assert_eq!(
+        (s, v["macos_quiet"]["start"].clone(), v["macos_quiet"]["critical_through"].clone()),
+        (StatusCode::OK, json!("22:00"), json!(true))
+    );
+    let bad = json!({ "days": [9], "start": "22:00", "end": "07:00" });
+    assert_eq!(a.send("PUT", "/api/alerts/quiet/macos", Some(bad)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(a.send("PUT", "/api/alerts/quiet/slack", Some(q)).await.0, StatusCode::NOT_FOUND, "not set up");
+    assert_eq!(a.send("PUT", "/api/alerts/quiet/pager", Some(json!({ "days": [] }))).await.0, StatusCode::NOT_FOUND);
+    // The one digest.
+    let (s, v) = a.send("PUT", "/api/alerts/digest", Some(json!({ "at": "08:30" }))).await;
+    assert_eq!((s, v["digest_at"].clone()), (StatusCode::OK, json!("08:30")));
+    assert_eq!(a.send("PUT", "/api/alerts/digest", Some(json!({ "at": "8" }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // A draft to snooze.
+    a.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "body": "+1" }] }));
+    let (_, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
+    let id = run["id"].as_str().expect("id").to_string();
+    for _ in 0..3000 {
+        let d = a.get(&format!("/api/runs/{id}")).await;
+        if d["status"] == "succeeded" && d["active"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let draft = a.get("/api/drafts?status=pending").await[0]["id"].as_str().expect("draft").to_string();
+    // Snoozing: a preset or a time, not both; only rows that can be snoozed.
+    assert_eq!(a.send("POST", "/api/snoozes", Some(json!({ "kind": "draft", "id": draft }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let both = json!({ "kind": "draft", "id": draft, "preset": "1h", "until": "2999-01-01T00:00:00Z" });
+    assert_eq!(a.send("POST", "/api/snoozes", Some(both)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        a.send("POST", "/api/snoozes", Some(json!({ "kind": "run", "id": draft, "preset": "1h" }))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (s, v) = a.send("POST", "/api/snoozes", Some(json!({ "kind": "draft", "id": draft, "preset": "3h" }))).await;
+    assert_eq!((s, v["key"].clone(), v["clamped"].clone()), (StatusCode::OK, json!(format!("draft:{draft}")), Value::Null), "{v}");
+    assert_eq!(a.get("/api/drafts?status=pending").await, json!([]), "left out of the Inbox's list while it is away");
+    assert_eq!(a.get("/api/drafts?status=pending&include_snoozed=true").await.as_array().map(Vec::len), Some(1));
+    let rows = a.get("/api/snoozes").await;
+    assert_eq!((rows[0]["kind"].clone(), rows[0]["returned"].clone()), (json!("draft"), json!(false)), "{rows}");
+    // Snoozing decides nothing: the draft still waits.
+    assert_eq!(a.get("/api/drafts?status=pending&include_snoozed=true").await[0]["status"], "pending");
+    assert_eq!(a.send("DELETE", &format!("/api/snoozes/draft/{draft}"), None).await.0, StatusCode::OK);
+    assert_eq!(a.send("DELETE", &format!("/api/snoozes/draft/{draft}"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.get("/api/drafts?status=pending").await.as_array().map(Vec::len), Some(1), "back");
+    // A time the owner picked, in the past, is refused.
+    let past = json!({ "kind": "draft", "id": draft, "until": "2000-01-01T00:00:00Z" });
+    assert_eq!(a.send("POST", "/api/snoozes", Some(past)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+}

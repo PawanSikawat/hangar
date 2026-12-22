@@ -322,7 +322,7 @@ impl Engine {
             if self.inner.store.save_items(vec![item.clone()]).await.is_ok() {
                 made += 1;
                 self.alert(
-                    Alert::new(AlertKind::Deadline).at("items"),
+                    Alert::new(AlertKind::Deadline).at("items").due_in((deadline.at - now).num_minutes()),
                     &format!("{DEADLINE_PREFIX} in {left}: {what}"),
                     &format!("{title}: {}", open.join("; ")),
                 );

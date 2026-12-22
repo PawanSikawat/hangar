@@ -18,6 +18,9 @@ use crate::error::ApiResult;
 pub struct DraftQuery {
     status: Option<String>,
     limit: Option<usize>,
+    /// Include drafts the owner snoozed (#50), which the Inbox's list leaves out until they return.
+    #[serde(default)]
+    include_snoozed: bool,
 }
 
 /// A draft with the title of the run that proposed it.
@@ -61,6 +64,7 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiRe
             ..Default::default()
         })
         .await?;
+    let drafts = if q.include_snoozed { drafts } else { e.awake_drafts(drafts).await };
     let mut out = Vec::with_capacity(drafts.len());
     for d in drafts {
         out.push(view(&e, d).await);

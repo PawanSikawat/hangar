@@ -153,6 +153,8 @@ impl Engine {
             .store
             .list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Pending], uncapped: true, ..Default::default() })
             .await?;
+        // A snoozed draft is not in a group while it is away (#50); it still waits, undecided.
+        let pending = self.awake_drafts(pending).await;
         let known = self.known_recipients().await?;
         let mut groups: Vec<Group> = vec![];
         for d in pending {

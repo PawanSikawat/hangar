@@ -1,0 +1,326 @@
+//! Snoozing Inbox rows (#50): "ask me after lunch". A snoozed row leaves the list until its time and
+//! comes back with a note. It changes only what the list shows and what notifies: the row's own
+//! state (a draft still pending, an automation still held) and every gate, decision and policy
+//! are untouched, so a held automation stays blocked while its row is away.
+//!
+//! - **Computed when read.** Whether a row is hidden is `until > now` at the moment of the read
+//!   (`Store::active_snoozes`); there is no timer to lose, so a Hangar stopped through the end of a
+//!   snooze shows the row again at its next start.
+//! - **Never past a deadline.** A held automation, a full disk and a draft with a deadline are snoozed
+//!   for at most their own limit (`limit`), and the answer says so when it cut the request short.
+//! - **Critical alerts still go.** A snooze silences routine alerts about its row; a critical alert
+//!   about it is still sent unless the owner said, in that snooze, to silence those too.
+//! - One mechanism for every kind of row (`draft`, `need`, `suggestion`), reached from the Inbox's
+//!   row actions. Proposals keep their own snooze (a week) in their question.
+
+use std::collections::HashSet;
+
+use chrono::{DateTime, Datelike as _, Duration, Local, TimeZone, Utc};
+use hangar_core::alerts::{Alert, Kind as AlertKind, Urgency};
+use hangar_core::enums::DraftStatus;
+use hangar_core::friction::Kind as FrictionKind;
+use hangar_store::SnoozeRow;
+use serde::Serialize;
+use serde_json::json;
+
+use crate::triggers::instant_of;
+use crate::{Engine, EngineError, Result};
+
+/// A held automation, or a full disk, is snoozed for at most this long at a time: its own deadline.
+pub const HOLD_SNOOZE_MAX: Duration = Duration::hours(4);
+/// The time of day "tomorrow" and "monday" mean, on the owner's wall clock.
+const MORNING: (u32, u32) = (9, 0);
+
+/// The kinds of row that can be snoozed.
+pub const KINDS: [&str; 3] = ["draft", "need", "suggestion"];
+
+/// The key of a row: `draft:<id>`, `need:<key>`, `suggestion:<id>`.
+pub fn key(kind: &str, id: &str) -> String {
+    format!("{kind}:{id}")
+}
+
+/// For how long, or until when.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SnoozeFor {
+    /// `1h`, `3h`, `tomorrow` (09:00 the next day) or `monday` (09:00 the next Monday).
+    Preset(String),
+    /// A moment the owner picked.
+    Until(DateTime<Utc>),
+}
+
+/// What a snooze came to.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SnoozeOutcome {
+    pub key: String,
+    pub until: DateTime<Utc>,
+    /// Set when the time asked for was cut short, with why, in Hangar's words.
+    pub clamped: Option<String>,
+    pub silence_critical: bool,
+}
+
+/// A snoozed row as the Inbox lists it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SnoozedRow {
+    pub key: String,
+    pub kind: String,
+    pub id: String,
+    pub title: String,
+    pub until: DateTime<Utc>,
+    pub silence_critical: bool,
+    /// It was away and is back: the row shows "snoozed until …, back now".
+    pub returned: bool,
+}
+
+/// `when` as an instant in `tz`, after `now`; `None` for a preset that is not one. A wall-clock time
+/// is read as a schedule's is (`triggers::instant_of`), so a daylight-saving change cannot make
+/// "tomorrow 9:00" land an hour off or never.
+pub fn until_in<Z: TimeZone>(tz: &Z, now: DateTime<Utc>, preset: &str) -> Option<DateTime<Utc>> {
+    let hours = |n: i64| Some(now + Duration::hours(n));
+    let morning = |days_ahead: i64| {
+        let day = now.with_timezone(tz).date_naive() + Duration::days(days_ahead);
+        instant_of(tz, day.and_hms_opt(MORNING.0, MORNING.1, 0)?, false).first().copied()
+    };
+    match preset {
+        "1h" => hours(1),
+        "3h" => hours(3),
+        "tomorrow" => morning(1),
+        "monday" => {
+            let today = now.with_timezone(tz).date_naive();
+            morning(7 - i64::from(today.weekday().num_days_from_monday()))
+        }
+        _ => None,
+    }
+}
+
+impl Engine {
+    /// The most a row may be snoozed until, from `now`, with why: a held automation and a full disk
+    /// come back within [`HOLD_SNOOZE_MAX`]; a draft is not snoozed past the deadline of its run or case.
+    /// `None`: no limit. An error when the row is not there to be snoozed.
+    async fn snooze_limit(&self, kind: &str, id: &str, now: DateTime<Utc>) -> Result<Option<(DateTime<Utc>, String)>> {
+        match kind {
+            "draft" => {
+                let d = self.inner.store.get_draft(id).await?;
+                if d.status != DraftStatus::Pending {
+                    return Err(EngineError::Conflict("that draft is not waiting any more".into()));
+                }
+                let run = self.inner.store.get_run(&d.run_id).await.ok();
+                let case = match run.as_ref().and_then(|r| r.case_id.as_deref()) {
+                    Some(c) => self.inner.store.get_case(c).await.ok(),
+                    None => None,
+                };
+                let deadline = case.and_then(|c| c.deadline).or_else(|| run.and_then(|r| r.deadline));
+                match deadline {
+                    Some(dl) if dl.at <= now => {
+                        Err(EngineError::Conflict("its deadline has passed: decide it instead of snoozing it".into()))
+                    }
+                    Some(dl) => Ok(Some((dl.at, "its deadline".into()))),
+                    None => Ok(None),
+                }
+            }
+            "need" => {
+                let needs = self.needs_all().await;
+                let Some(n) = needs.iter().find(|n| n.key == id) else {
+                    return Err(EngineError::NotFound(format!("nothing waits as {id}")));
+                };
+                Ok((n.critical || n.kind == hangar_core::needs::NeedKind::Held).then(|| {
+                    (now + HOLD_SNOOZE_MAX, format!("a hold or a full disk comes back within {} hours", HOLD_SNOOZE_MAX.num_hours()))
+                }))
+            }
+            "suggestion" => {
+                let s = self.inner.store.get_suggestion(id).await?;
+                if s.status != hangar_core::tune::SuggestionStatus::Pending {
+                    return Err(EngineError::Conflict("that suggestion is decided".into()));
+                }
+                Ok(None)
+            }
+            other => Err(EngineError::Invalid(format!("a {other} cannot be snoozed; snooze a draft, a need or a suggestion"))),
+        }
+    }
+
+    /// Snooze a row until `when`, cut at its limit. `silence_critical` is the owner's explicit word that
+    /// critical alerts about it may be silenced too; without it they still go.
+    pub async fn snooze(&self, kind: &str, id: &str, when: SnoozeFor, silence_critical: bool) -> Result<SnoozeOutcome> {
+        let now = Utc::now();
+        let asked = match when {
+            SnoozeFor::Preset(p) => until_in(&Local, now, &p)
+                .ok_or_else(|| EngineError::Invalid(format!("`{p}` is not a snooze: use 1h, 3h, tomorrow or monday")))?,
+            SnoozeFor::Until(t) => t,
+        };
+        if asked <= now {
+            return Err(EngineError::Invalid("a snooze must end in the future".into()));
+        }
+        let limit = self.snooze_limit(kind, id, now).await?;
+        let (until, clamped) = match limit {
+            Some((cap, why)) if cap < asked => (cap, Some(format!("Snoozed only until {why}."))),
+            _ => (asked, None),
+        };
+        let key = key(kind, id);
+        self.inner
+            .store
+            .set_snooze(SnoozeRow { key: key.clone(), kind: kind.into(), until, silence_critical, created_at: now, returned_at: None })
+            .await?;
+        self.inner.snoozing.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.audit(
+            "me",
+            "row.snoozed",
+            key.clone(),
+            json!({ "until": until, "silence_critical": silence_critical, "clamped": clamped.is_some() }),
+        )
+        .await;
+        self.friction(FrictionKind::SnoozeSet, |e| {
+            e.element = crate::friction::tag(kind);
+            e.duration_ms = Some(u64::try_from((until - now).num_milliseconds()).unwrap_or(0));
+        });
+        self.inner.bus.publish("snooze", Some(id));
+        Ok(SnoozeOutcome { key, until, clamped, silence_critical })
+    }
+
+    /// Bring a snoozed row back now.
+    pub async fn unsnooze(&self, kind: &str, id: &str) -> Result<()> {
+        let key = key(kind, id);
+        if !self.inner.store.clear_snooze(&key).await? {
+            return Err(EngineError::NotFound("that row is not snoozed".into()));
+        }
+        self.audit("me", "row.unsnoozed", key, json!({})).await;
+        self.inner.bus.publish("snooze", Some(id));
+        Ok(())
+    }
+
+    /// The keys of the rows snoozed right now: what a list leaves out.
+    pub async fn snoozed_keys(&self) -> HashSet<String> {
+        self.inner.store.active_snoozes(Utc::now()).await.unwrap_or_default().into_iter().map(|s| s.key).collect()
+    }
+
+    /// Whether this row is snoozed right now.
+    pub async fn is_snoozed(&self, kind: &str, id: &str) -> bool {
+        self.inner.store.active_snooze(&key(kind, id), Utc::now()).await.ok().flatten().is_some()
+    }
+
+    /// Pending drafts the owner has not snoozed: the Inbox's list, and anything that counts what waits.
+    pub async fn awake_drafts(&self, mut drafts: Vec<hangar_core::model::Draft>) -> Vec<hangar_core::model::Draft> {
+        let keys = self.snoozed_keys().await;
+        drafts.retain(|d| !keys.contains(&key("draft", &d.id)));
+        drafts
+    }
+
+    /// The snoozed rows with their titles: the ones away, and the ones back (with their note).
+    pub async fn snoozed_rows(&self) -> Vec<SnoozedRow> {
+        let now = Utc::now();
+        let store = &self.inner.store;
+        let mut rows = store.active_snoozes(now).await.unwrap_or_default();
+        rows.extend(store.ended_snoozes(now).await.unwrap_or_default());
+        let needs = if rows.iter().any(|r| r.kind == "need") { self.needs_all().await } else { Vec::new() };
+        let mut out = Vec::new();
+        for r in rows {
+            let id = r.key.split_once(':').map(|(_, i)| i.to_string()).unwrap_or_default();
+            let title = match r.kind.as_str() {
+                "need" => needs.iter().find(|n| n.key == id).map(|n| n.title.clone()),
+                "draft" => store.get_draft(&id).await.ok().filter(|d| d.status == DraftStatus::Pending).map(|d| {
+                    let what = d.subject.clone().filter(|s| !s.trim().is_empty()).unwrap_or(d.action.clone());
+                    format!("{}: {what}", d.automation_id)
+                }),
+                "suggestion" => store
+                    .get_suggestion(&id)
+                    .await
+                    .ok()
+                    .filter(|s| s.status == hangar_core::tune::SuggestionStatus::Pending)
+                    .map(|s| format!("{}: {}", s.automation_id, s.facet)),
+                _ => None,
+            };
+            // A row that is gone (decided, or its cause ended) has nothing to come back to.
+            let Some(title) = title else { continue };
+            out.push(SnoozedRow {
+                key: r.key,
+                kind: r.kind,
+                id,
+                title: hangar_core::needs::one_line(&title, 160),
+                until: r.until,
+                silence_critical: r.silence_critical,
+                returned: r.until <= now,
+            });
+        }
+        out
+    }
+
+    /// Note the snoozes that ended, once each: the row is back in its list (it was never taken out of
+    /// the data, only left out of the list while `until` was ahead), the page is told, and the friction
+    /// log counts it (counts and ids, never text). Returns how many.
+    pub async fn return_snoozes(&self, now: DateTime<Utc>) -> usize {
+        let store = &self.inner.store;
+        let mut n = 0;
+        for s in store.ended_snoozes(now).await.unwrap_or_default() {
+            if s.returned_at.is_none() && store.mark_snooze_returned(&s.key, now).await.unwrap_or(false) {
+                n += 1;
+                self.friction(FrictionKind::SnoozeReturned, |e| {
+                    e.element = crate::friction::tag(&s.kind);
+                    e.duration_ms = Some(u64::try_from((s.until - s.created_at).num_milliseconds()).unwrap_or(0));
+                });
+                self.inner.bus.publish("snooze", s.key.split_once(':').map(|(_, i)| i));
+            }
+        }
+        n
+    }
+
+    /// At start: whether anything is snoozed, so alerts know to look.
+    pub(crate) async fn load_snoozing(&self) {
+        let any = !self.inner.store.active_snoozes(Utc::now()).await.unwrap_or_default().is_empty();
+        self.inner.snoozing.store(any, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether an alert about a snoozed row is left unsent: the row is snoozed, and the alert is not
+    /// critical or the owner said to silence critical ones too. Critical alerts are never silenced
+    /// by default: a snooze is about what the list shows, not about what is urgent.
+    pub(crate) async fn alert_silenced(&self, a: &Alert, urgency: Urgency) -> bool {
+        if !self.inner.snoozing.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        let mut keys = Vec::new();
+        if let Some(id) = a.link.as_deref().and_then(|l| l.strip_prefix("inbox/")) {
+            keys.push(key("draft", id));
+            keys.push(key("suggestion", id));
+        }
+        match (a.kind, a.automation.as_deref()) {
+            (AlertKind::Held, Some(auto)) => keys.push(key("need", &format!("held:{auto}"))),
+            (AlertKind::Disk, _) => keys.push(key("need", "disk")),
+            _ => {}
+        }
+        let now = Utc::now();
+        for k in keys {
+            if let Some(s) = self.inner.store.active_snooze(&k, now).await.ok().flatten() {
+                return urgency != Urgency::Critical || s.silence_critical;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::triggers::tests::NewYork;
+
+    fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).single().expect("valid date")
+    }
+
+    #[test]
+    fn presets_end_where_the_owners_wall_clock_says() {
+        let now = utc(2026, 12, 22, 15, 0); // a Tuesday
+        assert_eq!(until_in(&Utc, now, "1h"), Some(utc(2026, 12, 22, 16, 0)));
+        assert_eq!(until_in(&Utc, now, "3h"), Some(utc(2026, 12, 22, 18, 0)));
+        assert_eq!(until_in(&Utc, now, "tomorrow"), Some(utc(2026, 12, 23, 9, 0)));
+        assert_eq!(until_in(&Utc, now, "monday"), Some(utc(2026, 12, 28, 9, 0)));
+        assert_eq!(until_in(&Utc, utc(2026, 12, 28, 8, 0), "monday"), Some(utc(2027, 1, 4, 9, 0)), "a Monday means the next one");
+        assert_eq!(until_in(&Utc, now, "next year"), None);
+        // "tomorrow 9:00" is 9:00 on the wall clock across a daylight-saving change, as a schedule is.
+        let ny = NewYork;
+        assert_eq!(
+            until_in(&ny, utc(2026, 3, 7, 15, 0), "tomorrow"),
+            Some(utc(2026, 3, 8, 13, 0)),
+            "09:00 EDT the day the clocks went forward"
+        );
+        assert_eq!(until_in(&ny, utc(2026, 3, 6, 15, 0), "tomorrow"), Some(utc(2026, 3, 7, 14, 0)), "09:00 EST the day before");
+        assert_eq!(until_in(&ny, utc(2026, 10, 31, 15, 0), "tomorrow"), Some(utc(2026, 11, 1, 14, 0)), "09:00 EST the day they went back");
+        assert_eq!(key("need", "held:a"), "need:held:a");
+    }
+}

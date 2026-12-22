@@ -156,6 +156,16 @@ A channel's `when` (`now`, or `{daily: "HH:MM"}`) and `macos_when` live in `stat
 - **Startup:** `resume_alerts` puts `digesting` rows back (`reset_digesting`).
 - **This Mac:** its summary counts the alerts kept with `macos (summary)` since the last one.
 
+## Urgency, quiet hours and snooze (#50)
+
+- **One urgency function.** `hangar_core::alerts::urgency(&Alert)` classifies every alert (`Kind::urgency` for the table, raised by `Alert::due_in` for a deadline within the hour). `Severity` (colour, webhook field) is derived from it, and `route(urgency, when, quiet, through, digest)` is the single decision of where an alert goes for one target (`Now`, `Summary`, `Digest`, `Quiet`). Every delivery path (`Engine::alert` for this Mac and each channel, the digest pass, the chat offer) asks them; a test checks every kind has a class.
+- **Nothing is lost.** What waits is a delivery row (`alert_deliveries.state`: `digest`, `low`, `quiet`; `held_as` remembers which, so a claim that is undone puts it back) or, for this Mac, an alert row tagged `macos (summary|low|quiet)` after a marker in `alert_channels`. `Engine::send_digests_at` (from `tick`) claims, sends one folded message and settles; `reset_digesting` at startup undoes a claim that was cut off. Quiet hours release at the first pass after they end, so a Hangar stopped through their end delivers at its next start.
+- **Quiet hours** are read by `quiet::quiet_end_in`, which uses `triggers::instant_of`, the function schedules use, so daylight-saving changes behave the same.
+- **One digest.** The pass reads `Store::digest_union` once and sends every channel the same counts. `Settings::digest_at` overrides each daily channel's time; low alerts go at once until it is set.
+- **Chat buttons.** `offer_remote` refuses to mint a button while the channel's route for a normal alert is `Quiet`; `send_digests_at` calls `reoffer` for a held approval (one live offer per draft, as `offer_remote` already guarantees) and leaves it out of the folded counts.
+- **Snooze** (`snooze.rs`, table `snoozes`, migration 38): hidden is `until > now` at read time (`Engine::needs` leaves snoozed needs out, `awake_drafts` drafts, the suggestions route suggestions, `draft_groups` groups). Nothing a gate reads consults it. `snooze_limit` caps a hold or full disk at `HOLD_SNOOZE_MAX` and a draft at its deadline. `alert_silenced` lets a critical alert through unless the snooze says `silence_critical`.
+- **Friction:** `notification.held` (all three holds), `notification.folded` (`count`), `snooze.set`, `snooze.returned`; counts and ids only.
+
 ## Why it does (not) run (#29)
 
 `hangar_core::why::explain` turns facts into one line, in the order `tick` and `start_run` apply them:

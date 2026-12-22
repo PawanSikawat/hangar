@@ -120,3 +120,66 @@ pub async fn test_interactive(State(e): State<Engine>, Path(ch): Path<String>) -
     e.test_alert_interactive(channel(&ch)?).await?;
     Ok(Json(json!({ "sent": true })))
 }
+
+/// Quiet hours for a channel, or `macos` for this Mac (#50): days, start, end and whether critical
+/// alerts break through. No days turns them off.
+pub async fn set_quiet(
+    State(e): State<Engine>,
+    Path(target): Path<String>,
+    Json(q): Json<hangar_core::alerts::Quiet>,
+) -> ApiResult<AlertsView> {
+    let ch = if target == "macos" { None } else { Some(channel(&target)?) };
+    e.set_alert_quiet(ch, q).await?;
+    Ok(Json(e.alerts_view().await))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DigestBody {
+    /// `HH:MM` local; null goes back to the default.
+    at: Option<String>,
+}
+
+/// The one digest's time (#50).
+pub async fn set_digest(State(e): State<Engine>, Json(b): Json<DigestBody>) -> ApiResult<AlertsView> {
+    e.set_digest_at(b.at).await?;
+    Ok(Json(e.alerts_view().await))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnoozeBody {
+    /// `draft`, `need` or `suggestion`.
+    kind: String,
+    id: String,
+    /// `1h`, `3h`, `tomorrow` or `monday`; or `until`, a moment.
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    until: Option<chrono::DateTime<chrono::Utc>>,
+    /// The owner's explicit word that critical alerts about the row may be silenced too.
+    #[serde(default)]
+    silence_critical: bool,
+}
+
+/// Snooze an Inbox row (#50): it leaves the list until its time.
+pub async fn snooze(State(e): State<Engine>, Json(b): Json<SnoozeBody>) -> ApiResult<hangar_engine::snooze::SnoozeOutcome> {
+    use hangar_engine::snooze::SnoozeFor;
+    let when = match (b.preset, b.until) {
+        (Some(p), None) => SnoozeFor::Preset(p),
+        (None, Some(t)) => SnoozeFor::Until(t),
+        _ => return Err(ApiError::from(hangar_engine::EngineError::Invalid("give a preset or an until, one of them".into()))),
+    };
+    Ok(Json(e.snooze(&b.kind, &b.id, when, b.silence_critical).await?))
+}
+
+/// The snoozed rows, away and back.
+pub async fn snoozed(State(e): State<Engine>) -> ApiResult<Vec<hangar_engine::snooze::SnoozedRow>> {
+    Ok(Json(e.snoozed_rows().await))
+}
+
+/// Bring a snoozed row back now.
+pub async fn unsnooze(State(e): State<Engine>, Path((kind, id)): Path<(String, String)>) -> ApiResult<Value> {
+    e.unsnooze(&kind, &id).await?;
+    Ok(Json(json!({ "ok": true })))
+}

@@ -540,6 +540,22 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE drafts ADD COLUMN action_hash TEXT;
     "#,
+    // 38: interrupting only when it is worth it (#50). Snoozes are rows with the time they end: whether a
+    // row is hidden is computed from `until` when it is read, never from a timer, so a stopped Hangar
+    // loses none. A held delivery remembers what held it (`held_as`: the daily summary, the digest
+    // or quiet hours) so a claim that is undone puts it back where it was.
+    r#"
+    CREATE TABLE snoozes (
+        key              TEXT PRIMARY KEY,
+        kind             TEXT NOT NULL,
+        until            TEXT NOT NULL,
+        silence_critical INTEGER NOT NULL DEFAULT 0,
+        created_at       TEXT NOT NULL,
+        returned_at      TEXT
+    );
+    ALTER TABLE alert_deliveries ADD COLUMN held_as TEXT;
+    UPDATE alert_deliveries SET held_as = 'digest' WHERE state IN ('digest', 'digesting');
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

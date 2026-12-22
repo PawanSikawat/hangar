@@ -31,7 +31,8 @@ str_enum! {
 }
 
 str_enum! {
-    /// How urgent: `critical` alerts are sent before they are recorded.
+    /// How an alert is shown and coloured: `critical` alerts are sent before they are recorded.
+    /// Derived from [`Urgency`], never chosen on its own.
     pub enum Severity {
         Info => "info",
         Warn => "warn",
@@ -39,13 +40,54 @@ str_enum! {
     }
 }
 
-impl Kind {
+str_enum! {
+    /// How much an alert is worth interrupting for (#50). The one answer to "is this worth it":
+    /// every way of telling the owner (this Mac, each channel, the digest) asks [`urgency`].
+    pub enum Urgency {
+        /// A held automation, low disk, a draft whose deadline passes within the hour: sent at once,
+        /// through quiet hours unless the owner says otherwise.
+        Critical => "critical",
+        /// New drafts, failed runs: sent at once outside quiet hours, held for them.
+        Normal => "normal",
+        /// Suggestions and the like: only in the digest.
+        Low => "low",
+    }
+}
+
+impl Urgency {
+    /// The colour and webhook severity that go with it.
     pub fn severity(self) -> Severity {
         match self {
-            Kind::Held | Kind::Disk | Kind::System => Severity::Critical,
-            Kind::RunFailed | Kind::RunBlocked | Kind::Budget | Kind::Source | Kind::Delivery | Kind::Deadline => Severity::Warn,
-            Kind::Approval | Kind::Limits | Kind::Evals | Kind::Knowledge | Kind::Learning => Severity::Info,
+            Urgency::Critical => Severity::Critical,
+            Urgency::Normal => Severity::Warn,
+            Urgency::Low => Severity::Info,
         }
+    }
+}
+
+/// A deadline this close (minutes) makes its alert critical.
+pub const CRITICAL_MINUTES: u32 = 60;
+
+impl Kind {
+    /// What the kind is worth on its own; a deadline alert is raised to critical by [`urgency`]
+    /// when its deadline is within the hour.
+    pub fn urgency(self) -> Urgency {
+        match self {
+            Kind::Held | Kind::Disk | Kind::System => Urgency::Critical,
+            Kind::Approval
+            | Kind::RunFailed
+            | Kind::RunBlocked
+            | Kind::Budget
+            | Kind::Source
+            | Kind::Delivery
+            | Kind::Deadline
+            | Kind::Evals => Urgency::Normal,
+            Kind::Limits | Kind::Knowledge | Kind::Learning => Urgency::Low,
+        }
+    }
+
+    pub fn severity(self) -> Severity {
+        self.urgency().severity()
     }
 
     /// In words, for the page.
@@ -79,11 +121,58 @@ pub struct Alert {
     pub link: Option<String>,
     pub count: Option<u32>,
     pub usd: Option<f64>,
+    /// A deadline alert: minutes until it passes. Within [`CRITICAL_MINUTES`] it is critical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes_left: Option<u32>,
+}
+
+/// The one urgency function (#50): what this alert is worth interrupting for. Nothing else decides it.
+pub fn urgency(a: &Alert) -> Urgency {
+    match (a.kind, a.minutes_left) {
+        (Kind::Deadline, Some(m)) if m <= CRITICAL_MINUTES => Urgency::Critical,
+        (kind, _) => kind.urgency(),
+    }
+}
+
+/// Where one alert goes for one target (this Mac or a channel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// Sent now.
+    Now,
+    /// Waits for the channel's own daily summary (#31).
+    Summary,
+    /// Waits for the one digest (low urgency).
+    Digest,
+    /// Held by quiet hours, delivered folded when they end.
+    Quiet,
+}
+
+/// Where an alert of `urgency` goes for a target that gets alerts `when`, whose quiet hours are
+/// `quiet` now and let critical alerts `through` or not. `digest`: the owner has set the one digest
+/// (`Settings::digest_at`); until they do there is nothing for a low alert to wait for, so it is
+/// routed like a normal one rather than held back unannounced.
+pub fn route(urgency: Urgency, when: &When, quiet: bool, through: bool, digest: bool) -> Route {
+    match urgency {
+        Urgency::Critical if quiet && !through => Route::Quiet,
+        Urgency::Critical => Route::Now,
+        Urgency::Low if digest && matches!(when, When::Daily(_)) => Route::Summary,
+        Urgency::Low if digest => Route::Digest,
+        Urgency::Low => route(Urgency::Normal, when, quiet, through, digest),
+        Urgency::Normal if quiet => Route::Quiet,
+        Urgency::Normal if matches!(when, When::Daily(_)) => Route::Summary,
+        Urgency::Normal => Route::Now,
+    }
 }
 
 impl Alert {
     pub fn new(kind: Kind) -> Self {
-        Alert { kind, automation: None, link: None, count: None, usd: None }
+        Alert { kind, automation: None, link: None, count: None, usd: None, minutes_left: None }
+    }
+
+    /// A deadline alert: it passes in `minutes`.
+    pub fn due_in(mut self, minutes: i64) -> Self {
+        self.minutes_left = Some(u32::try_from(minutes.max(0)).unwrap_or(u32::MAX));
+        self
     }
 
     pub fn of(mut self, automation: &str) -> Self {
@@ -286,6 +375,12 @@ impl Secret {
         self.build(&a, digest_text(counts, since, base), Heading::Summary, Some(counts), base, at)
     }
 
+    /// What quiet hours held, folded into one message (#50): its text (`quiet_text`) and counts.
+    pub fn quiet_request(&self, counts: &[DigestCount], base: &str, at: &str) -> (String, String) {
+        let a = Alert::new(Kind::System).at("alerts");
+        self.build(&a, quiet_text(counts, base), Heading::Quiet, Some(counts), base, at)
+    }
+
     fn build(&self, a: &Alert, text: String, heading: Heading, counts: Option<&[DigestCount]>, base: &str, at: &str) -> (String, String) {
         match self {
             Secret::Slack { url } => (url.clone(), serde_json::json!({ "text": slack_escape(&text) }).to_string()),
@@ -294,10 +389,10 @@ impl Secret {
                 format!("https://api.telegram.org/bot{token}/sendMessage"),
                 serde_json::json!({ "chat_id": chat, "text": text }).to_string(),
             ),
-            Secret::Webhook { url } if heading == Heading::Summary => (
+            Secret::Webhook { url } if matches!(heading, Heading::Summary | Heading::Quiet) => (
                 url.clone(),
                 serde_json::json!({
-                    "kind": "digest",
+                    "kind": if heading == Heading::Quiet { "quiet" } else { "digest" },
                     "severity": "info",
                     "text": text,
                     "counts": counts.unwrap_or_default(),
@@ -310,7 +405,7 @@ impl Secret {
                 url.clone(),
                 serde_json::json!({
                     "kind": a.kind,
-                    "severity": a.kind.severity(),
+                    "severity": urgency(a).severity(),
                     "automation": a.automation.as_deref().and_then(plain_id),
                     "text": text,
                     "link": a.link.as_deref().and_then(plain_link).map(|l| format!("{}/#/{l}", base.trim_end_matches('/'))),
@@ -349,9 +444,10 @@ fn teams_card(a: &Alert, heading: Heading, text: &str) -> serde_json::Value {
         Heading::Kind => (a.kind.label(), false),
         Heading::Test => ("Test", true),
         Heading::Summary => ("Daily summary", true),
+        Heading::Quiet => ("Held during quiet hours", true),
     };
     let heading = title;
-    let color = match a.kind.severity() {
+    let color = match urgency(a).severity() {
         _ if plain => "Default",
         Severity::Critical => "Attention",
         Severity::Warn => "Warning",
@@ -381,6 +477,8 @@ enum Heading {
     Kind,
     Test,
     Summary,
+    /// What quiet hours held (#50).
+    Quiet,
 }
 
 /// When a channel (or this Mac) gets alerts (#31): each at once, or the
@@ -408,11 +506,6 @@ impl When {
             When::Now => None,
             When::Daily(t) => (t.len() == 5).then(|| chrono::NaiveTime::parse_from_str(t, "%H:%M").ok()).flatten(),
         }
-    }
-
-    /// Whether this alert waits for the summary: daily, and not critical.
-    pub fn holds(&self, kind: Kind) -> bool {
-        matches!(self, When::Daily(_)) && kind.severity() != Severity::Critical
     }
 }
 
@@ -450,6 +543,18 @@ const DIGEST_NAMES: usize = 5;
 /// A summary in Hangar's own words: per kind, its label, the count, and the
 /// automations (at most five, then "M more"); a link to the Alerts page.
 pub fn digest_text(counts: &[DigestCount], since: Option<&str>, base: &str) -> String {
+    let head = since.map_or_else(|| "Hangar's daily summary".to_string(), |s| format!("Hangar, since {s}"));
+    folded_text(&head, counts, base)
+}
+
+/// What a message that folds several alerts into one says when quiet hours end (#50): counts and a
+/// link, never the text of a draft or a run.
+pub fn quiet_text(counts: &[DigestCount], base: &str) -> String {
+    folded_text("Hangar, held during quiet hours", counts, base)
+}
+
+/// `head`, then each kind's count, then the link: the shape of every folded message.
+fn folded_text(head: &str, counts: &[DigestCount], base: &str) -> String {
     let mut parts = Vec::new();
     for kind in Kind::ALL {
         let of: Vec<&DigestCount> = counts.iter().filter(|c| c.kind == *kind).collect();
@@ -467,7 +572,6 @@ pub fn digest_text(counts: &[DigestCount], since: Option<&str>, base: &str) -> S
         let who = if who.is_empty() { String::new() } else { format!(" ({})", who.join(", ")) };
         parts.push(format!("{}: {total}{who}", kind.label()));
     }
-    let head = since.map_or_else(|| "Hangar's daily summary".to_string(), |s| format!("Hangar, since {s}"));
     format!("{head}: {}. Open: {}/#/alerts", parts.join("; "), base.trim_end_matches('/'))
 }
 
@@ -562,6 +666,67 @@ impl Interactive {
     }
 }
 
+/// Quiet hours (#50) for one target (this Mac or a channel): a window that starts at `start` on each
+/// of `days` and ends at `end` (the next day when `end` is not later than `start`), on the wall clock
+/// of the owner's time zone, read the way a schedule's is (`triggers::next_fire_in`: a daylight-saving
+/// change neither loses nor repeats it). What would interrupt inside it is held, and delivered folded
+/// into one message when it ends. Critical alerts break through unless `critical_through` is off,
+/// which is an explicit setting of the owner's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quiet {
+    /// The days a window starts on, 0 = Monday to 6 = Sunday. No days: no quiet hours.
+    #[serde(default)]
+    pub days: Vec<u8>,
+    #[serde(default = "Quiet::default_start")]
+    pub start: String,
+    #[serde(default = "Quiet::default_end")]
+    pub end: String,
+    /// Whether critical alerts are sent inside the window. On unless the owner turns it off.
+    #[serde(default = "Quiet::yes")]
+    pub critical_through: bool,
+}
+
+impl Default for Quiet {
+    fn default() -> Self {
+        Quiet { days: Vec::new(), start: Self::default_start(), end: Self::default_end(), critical_through: true }
+    }
+}
+
+impl Quiet {
+    fn default_start() -> String {
+        "22:00".into()
+    }
+    fn default_end() -> String {
+        "07:00".into()
+    }
+    fn yes() -> bool {
+        true
+    }
+
+    /// Whether any window is set.
+    pub fn is_on(&self) -> bool {
+        !self.days.is_empty() && self.times().is_some()
+    }
+
+    /// The window's start and end, when both are times of day and differ.
+    pub fn times(&self) -> Option<(chrono::NaiveTime, chrono::NaiveTime)> {
+        let t = |s: &str| (s.len() == 5).then(|| chrono::NaiveTime::parse_from_str(s, "%H:%M").ok()).flatten();
+        let (a, b) = (t(&self.start)?, t(&self.end)?);
+        (a != b).then_some((a, b))
+    }
+
+    /// Checked when the owner sets it.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.days.iter().any(|d| *d > 6) {
+            return Err("quiet days are 0 (Monday) to 6 (Sunday)".into());
+        }
+        if self.times().is_none() {
+            return Err("quiet hours look like 22:00 to 07:00 (24-hour, local), and start and end differ".into());
+        }
+        Ok(())
+    }
+}
+
 /// One channel: its secret and the kinds routed to it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Channel {
@@ -573,6 +738,9 @@ pub struct Channel {
     /// Deciding drafts from the chat (#43); off unless set up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interactive: Option<Interactive>,
+    /// Hours this channel is left alone (#50).
+    #[serde(default)]
+    pub quiet: Quiet,
 }
 
 /// The owner's alert settings, kept in `state/alerts.json` and written only
@@ -587,6 +755,24 @@ pub struct Settings {
     /// When this Mac shows them (#31).
     #[serde(default)]
     pub macos_when: When,
+    /// Hours this Mac is left alone (#50).
+    #[serde(default)]
+    pub macos_quiet: Quiet,
+    /// The one digest's time of day (`HH:MM`, local), for every channel and this Mac (#50): low
+    /// alerts wait for it, and it replaces each daily channel's own time. None: 09:00 for low
+    /// alerts, and each daily channel keeps its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_at: Option<String>,
+}
+
+/// The digest's time when the owner set none.
+pub const DEFAULT_DIGEST_AT: &str = "09:00";
+
+impl Settings {
+    /// The one digest's time, as set; `None` when it is not (or is not a time).
+    pub fn digest_time(&self) -> Option<chrono::NaiveTime> {
+        self.digest_at.as_deref().and_then(|t| When::Daily(t.to_string()).at())
+    }
 }
 
 /// The kinds a new channel gets unless the owner picks: everything but `learning`.
@@ -620,6 +806,73 @@ mod tests {
             assert!(!t.is_empty() && !t.contains('<') && !t.contains('@'), "{k}: {t}");
             assert!(!k.label().is_empty());
         }
+    }
+
+    /// #50: every alert kind has exactly one class, and the table is the one the issue states.
+    #[test]
+    fn every_kind_has_an_urgency() {
+        for k in Kind::ALL {
+            let u = urgency(&Alert::new(*k));
+            assert_eq!(u, k.urgency(), "{k}");
+            assert_eq!(k.severity(), u.severity(), "{k}: severity is derived from urgency");
+        }
+        let class = |u: Urgency| Kind::ALL.iter().copied().filter(|k| k.urgency() == u).collect::<Vec<_>>();
+        assert_eq!(class(Urgency::Critical), [Kind::Held, Kind::Disk, Kind::System]);
+        assert_eq!(
+            class(Urgency::Normal),
+            [Kind::Approval, Kind::RunFailed, Kind::RunBlocked, Kind::Budget, Kind::Source, Kind::Delivery, Kind::Deadline, Kind::Evals]
+        );
+        assert_eq!(class(Urgency::Low), [Kind::Limits, Kind::Knowledge, Kind::Learning]);
+        // A deadline within the hour is critical; further away it is normal.
+        assert_eq!(urgency(&Alert::new(Kind::Deadline).due_in(60)), Urgency::Critical);
+        assert_eq!(urgency(&Alert::new(Kind::Deadline).due_in(61)), Urgency::Normal);
+        assert_eq!(urgency(&Alert::new(Kind::Deadline)), Urgency::Normal, "no time given: not assumed near");
+        assert_eq!(urgency(&Alert::new(Kind::Learning).due_in(1)), Urgency::Low, "only a deadline is raised by time");
+        assert_eq!(Alert::new(Kind::Deadline).due_in(-5).minutes_left, Some(0));
+    }
+
+    #[test]
+    fn routes_by_urgency_timing_and_quiet_hours() {
+        let (now, daily) = (When::Now, When::Daily("09:00".into()));
+        // Critical breaks through unless the owner turned that off for the target.
+        assert_eq!(route(Urgency::Critical, &now, true, true, true), Route::Now);
+        assert_eq!(route(Urgency::Critical, &daily, true, true, true), Route::Now);
+        assert_eq!(route(Urgency::Critical, &now, true, false, true), Route::Quiet);
+        assert_eq!(route(Urgency::Critical, &now, false, false, true), Route::Now, "outside quiet hours the opt-out changes nothing");
+        // Normal waits for quiet hours to end, and for the summary on a daily target.
+        assert_eq!(route(Urgency::Normal, &now, true, true, true), Route::Quiet);
+        assert_eq!(route(Urgency::Normal, &daily, true, true, true), Route::Quiet);
+        assert_eq!(route(Urgency::Normal, &daily, false, true, true), Route::Summary);
+        // Low is only ever in the digest.
+        assert_eq!(route(Urgency::Low, &now, false, true, true), Route::Digest);
+        assert_eq!(route(Urgency::Low, &now, true, true, true), Route::Digest);
+        assert_eq!(route(Urgency::Low, &daily, false, true, true), Route::Summary);
+        // No digest set: low is routed like normal, so nothing is held for something that never comes.
+        assert_eq!(route(Urgency::Low, &now, false, true, false), Route::Now);
+        assert_eq!(route(Urgency::Low, &now, true, true, false), Route::Quiet);
+        assert_eq!(route(Urgency::Low, &daily, false, true, false), Route::Summary);
+    }
+
+    #[test]
+    fn quiet_hours_are_checked_and_old_settings_have_none() {
+        let q = |days: &[u8], a: &str, b: &str| Quiet { days: days.to_vec(), start: a.into(), end: b.into(), critical_through: true };
+        assert!(!Quiet::default().is_on(), "off until days are set");
+        assert!(q(&[0, 1], "22:00", "07:00").is_on() && q(&[0, 1], "22:00", "07:00").validate().is_ok());
+        for bad in [q(&[7], "22:00", "07:00"), q(&[0], "22:00", "22:00"), q(&[0], "25:00", "07:00"), q(&[0], "9", "07:00")] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        assert!(!q(&[], "22:00", "07:00").is_on());
+        let old: Settings = serde_json::from_str("{}").expect("old");
+        assert_eq!((old.macos_quiet.clone(), old.digest_at.clone()), (Quiet::default(), None));
+        assert!(old.macos_quiet.critical_through, "critical breaks through unless turned off");
+        let mut s = Settings::default();
+        assert_eq!(s.digest_time(), None);
+        s.digest_at = Some("08:30".into());
+        assert_eq!(s.digest_time(), chrono::NaiveTime::from_hms_opt(8, 30, 0));
+        s.digest_at = Some("late".into());
+        assert_eq!(s.digest_time(), None);
+        let text = quiet_text(&digest_counts(&[(Kind::Approval, Some("a".into()))]), BASE);
+        assert_eq!(text, "Hangar, held during quiet hours: A draft waits: 1 (a 1). Open: http://127.0.0.1:7878/#/alerts");
     }
 
     #[test]
@@ -757,9 +1010,10 @@ mod tests {
             assert!(When::Daily(bad.into()).validate().is_err(), "{bad}");
         }
         assert_eq!(When::Daily("09:05".into()).at(), NaiveTime::from_hms_opt(9, 5, 0));
-        assert!(When::Daily("09:00".into()).holds(Kind::RunFailed));
-        assert!(!When::Daily("09:00".into()).holds(Kind::Held), "critical kinds always go at once");
-        assert!(!When::Now.holds(Kind::RunFailed));
+        let daily = When::Daily("09:00".into());
+        assert_eq!(route(Urgency::Normal, &daily, false, true, true), Route::Summary);
+        assert_eq!(route(Urgency::Critical, &daily, false, true, true), Route::Now, "critical kinds always go at once");
+        assert_eq!(route(Urgency::Normal, &When::Now, false, true, true), Route::Now);
 
         let at = NaiveTime::from_hms_opt(9, 0, 0).expect("t");
         let day = NaiveDate::from_ymd_opt(2026, 12, 19).expect("d");
@@ -825,6 +1079,7 @@ mod tests {
                 kinds: vec![Kind::Held],
                 when: When::Daily("09:00".into()),
                 interactive: None,
+                quiet: Quiet::default(),
             },
         );
         s.macos_muted.push(Kind::Learning);

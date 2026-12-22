@@ -74,7 +74,7 @@ pub struct Exported {
     pub events: usize,
 }
 
-fn tag(s: &str) -> Option<Tag> {
+pub(crate) fn tag(s: &str) -> Option<Tag> {
     Tag::new(s).ok()
 }
 
@@ -204,6 +204,15 @@ impl Engine {
             e.element = tag(&format!("{channel}.{alert_kind}"));
             // `inbox/<draft id>` links name the draft the notification is about.
             e.entity = link.and_then(|l| l.strip_prefix("inbox/")).and_then(tag);
+        });
+    }
+
+    /// Held notifications went out as one message (#50): `how` is `digest` or `quiet`, `n` how many were
+    /// folded in. A count and an id, never text.
+    pub(crate) fn friction_folded(&self, channel: &str, how: &str, n: usize) {
+        self.friction(Kind::NotificationFolded, |e| {
+            e.element = tag(&format!("{channel}.{how}"));
+            e.count = Some(u32::try_from(n).unwrap_or(u32::MAX));
         });
     }
 

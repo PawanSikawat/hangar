@@ -85,7 +85,15 @@ str_enum! {
         HoldReleased => "hold.released",
         VerifyStarted => "verify.started",
         NotificationSent => "notification.sent",
+        /// Held for a daily summary, the digest or quiet hours (#50); `element` is `channel.kind`.
         NotificationHeld => "notification.held",
+        /// Several held notifications went out as one message (#50): `element` is `channel.digest` or
+        /// `channel.quiet`, `count` how many were folded in. Counts and ids only, never text.
+        NotificationFolded => "notification.folded",
+        /// A row was snoozed (#50): `element` is the row's kind, `duration_ms` how long for.
+        SnoozeSet => "snooze.set",
+        /// A snoozed row came back (#50): `element` is its kind, `duration_ms` how long it was away.
+        SnoozeReturned => "snooze.returned",
         InboxSample => "inbox.sample",
         NewOpened => "new.opened",
         NewDrafted => "new.drafted",
@@ -932,7 +940,22 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         Tally { parts: notify_parts.1, ..tally("notify.seen", "Interruptions", "Seen after they were sent", seen_n, Some(with_entity)) },
         Tally { parts: notify_parts.2, ..tally("notify.acted", "Interruptions", "Acted on", acted_n, Some(with_entity)) },
         Tally { parts: notify_parts.3, ..tally("notify.ignored", "Interruptions", "Ignored", with_entity - seen_n, Some(with_entity)) },
-        tally("notify.held", "Interruptions", "Held for a daily summary", count_of(Kind::NotificationHeld), None),
+        tally("notify.held", "Interruptions", "Held for a summary or quiet hours", count_of(Kind::NotificationHeld), None),
+        tally(
+            "notify.folded",
+            "Interruptions",
+            "Held notifications folded into one message",
+            of_kind(Kind::NotificationFolded).map(|e| e.count.unwrap_or(0) as usize).sum(),
+            None,
+        ),
+        tally("notify.snoozed", "Interruptions", "Rows snoozed", count_of(Kind::SnoozeSet), None),
+        tally(
+            "notify.snooze_returned",
+            "Interruptions",
+            "Snoozed rows that came back",
+            count_of(Kind::SnoozeReturned),
+            Some(count_of(Kind::SnoozeSet)),
+        ),
         tally("nav.dead_ends", "Navigation", "Pages left without acting (dead ends)", dead_ends, Some(enters)),
         tally("nav.back_forward", "Navigation", "Back and forward", count_of(Kind::NavBack) + count_of(Kind::NavForward), None),
         tally("nav.search_empty", "Navigation", "Go to… with no result", search_empty, Some(searches.len())),
@@ -1315,6 +1338,38 @@ mod tests {
         assert_eq!((tally_of(&s, "notify.seen").n, tally_of(&s, "notify.acted").n, tally_of(&s, "notify.ignored").n), (2, 1, 1));
         assert_eq!(measure(&s, "notify.to_action").p50, Some(2 * 3_600_000));
         assert_eq!(measure(&s, "notify.per_day").p50, Some(3));
+    }
+
+    /// #50: held, folded and snoozed are counted, as counts only; none of them can be posted by the page.
+    #[test]
+    fn held_folded_and_snoozed_notifications_are_counted() {
+        let mut folded = ev(Kind::NotificationFolded, 0);
+        folded.element = Some(tag("slack.quiet"));
+        folded.count = Some(3);
+        let mut other = ev(Kind::NotificationFolded, 1);
+        other.count = None;
+        let mut set = ev(Kind::SnoozeSet, 0);
+        set.element = Some(tag("draft"));
+        set.duration_ms = Some(3_600_000);
+        let evs = vec![
+            ev(Kind::NotificationHeld, 0),
+            ev(Kind::NotificationHeld, 0),
+            folded,
+            other,
+            set.clone(),
+            set,
+            ev(Kind::SnoozeReturned, 2),
+        ];
+        let s = summarise(&evs, at(3));
+        assert_eq!(tally_of(&s, "notify.held").n, 2);
+        assert_eq!(tally_of(&s, "notify.folded").n, 3, "the alerts folded, not the messages");
+        let snoozed = tally_of(&s, "notify.snoozed");
+        assert_eq!(snoozed.n, 2);
+        let back = tally_of(&s, "notify.snooze_returned");
+        assert_eq!((back.n, back.of), (1, Some(2)));
+        for k in [Kind::NotificationFolded, Kind::SnoozeSet, Kind::SnoozeReturned, Kind::NotificationHeld] {
+            assert!(!k.from_page(), "{k}: only Hangar records it");
+        }
     }
 
     #[test]

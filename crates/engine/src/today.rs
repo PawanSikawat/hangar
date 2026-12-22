@@ -188,6 +188,8 @@ impl Engine {
             limit: Some(crate::overview::INBOX_DRAFTS),
             ..Default::default()
         };
+        // What the owner snoozed (#50) is not "now": `needs` already leaves it out, and so do these.
+        let away = self.snoozed_keys().await;
         let schedules = async {
             let paused_all = store.paused_all().await.map_err(|e| e.to_string())?;
             let mut out = Vec::new();
@@ -202,7 +204,10 @@ impl Engine {
         };
         Sources {
             needs: self.needs().await,
-            drafts: e2s(store.list_drafts(waiting).await.map_err(Into::into)),
+            drafts: match store.list_drafts(waiting).await {
+                Ok(v) => Ok(self.awake_drafts(v).await),
+                Err(e) => Err(e.to_string()),
+            },
             drafts_done: e2s(store
                 .list_drafts(DraftFilter {
                     statuses: vec![DraftStatus::Sent, DraftStatus::Drafted],
@@ -222,7 +227,7 @@ impl Engine {
             suggestions: e2s(store
                 .suggestions(None, &[hangar_core::tune::SuggestionStatus::Pending])
                 .await
-                .map(|v| v.len())
+                .map(|v| v.iter().filter(|s| !away.contains(&crate::snooze::key("suggestion", &s.id))).count())
                 .map_err(Into::into)),
             items: e2s(store.list_items(ItemFilter { limit: Some(QUERY_MAX), ..ItemFilter::unresolved() }).await.map_err(Into::into)),
             runs: e2s(store

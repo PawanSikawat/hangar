@@ -57,7 +57,7 @@ pub fn next_fire_in<Z: TimeZone>(tz: &Z, cron: &str, now: DateTime<Utc>) -> Opti
 /// happens twice (clocks went back), the moment the clocks jump when it never
 /// happens (clocks went forward). `None` only for a zone with no valid time
 /// within a day of it.
-fn instant_of<Z: TimeZone>(tz: &Z, naive: NaiveDateTime, both: bool) -> Vec<DateTime<Utc>> {
+pub(crate) fn instant_of<Z: TimeZone>(tz: &Z, naive: NaiveDateTime, both: bool) -> Vec<DateTime<Utc>> {
     use chrono::LocalResult;
     match tz.from_local_datetime(&naive) {
         LocalResult::Single(t) => vec![t.with_timezone(&Utc)],
@@ -671,7 +671,7 @@ impl Engine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn hourly() -> cron::Schedule {
@@ -709,7 +709,7 @@ mod tests {
 
     /// New York in 2026: UTC-5, UTC-4 from 2026-03-08 07:00Z to 2026-11-01 06:00Z.
     #[derive(Clone, Copy, Debug)]
-    struct NewYork;
+    pub(crate) struct NewYork;
 
     impl NewYork {
         fn offset_at(utc: NaiveDateTime) -> chrono::FixedOffset {
