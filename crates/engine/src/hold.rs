@@ -529,7 +529,7 @@ impl Engine {
         if trips {
             let _ = self.inner.store.trip(&run.automation_id, &run.id).await.inspect_err(|e| tracing::warn!("could not hold: {e}"));
             self.hold_sending(&run.automation_id).await;
-            self.friction_run_waiting(&run.id, &run.automation_id, "hold");
+            self.friction_run_waiting(run, "hold");
         }
         if let Some(case_id) = &run.case_id {
             let _ = self.inner.store.set_case_flag(case_id, Some(FLAG.into())).await.inspect_err(|e| tracing::warn!("could not flag: {e}"));
@@ -662,7 +662,7 @@ impl Engine {
         let next = others.iter().find_map(|i| i.run_id.clone()).filter(|r| r != run_id);
         if state.tripped_by.is_some() {
             self.inner.store.release_trip(&run.automation_id, next.clone()).await?;
-            self.friction_hold_released(&run.id, &run.automation_id, chrono::Utc::now() - run.finished_at.unwrap_or(run.created_at), None);
+            self.friction_hold_released(&run, chrono::Utc::now() - run.finished_at.unwrap_or(run.created_at), None);
         }
         self.audit("me", "run.not_an_attack", format!("run:{run_id}"), json!({ "still_held_for": next })).await;
         self.refresh_closure(run_id).await;

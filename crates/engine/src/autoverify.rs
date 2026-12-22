@@ -322,7 +322,7 @@ impl Engine {
                         self.auto_state(|s| s.waiting.insert(run.id.clone(), (agent, started)));
                         self.inner.bus.publish("run", Some(&run.id));
                         self.audit("hangar", "run.waiting_verify", format!("run:{}", run.id), json!({ "agent": agent })).await;
-                        self.friction_run_waiting(&run.id, &run.automation_id, "verify");
+                        self.friction_run_waiting(run, "verify");
                     }
                     let left = self.inner.verify_wait.saturating_sub(started.elapsed());
                     if left.is_zero() {
@@ -348,7 +348,7 @@ impl Engine {
             let held_for = chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
             // Only a real release counts, and apart from the holds only the owner can clear.
             if matches!(held, Held::Go) {
-                self.friction_hold_released(&run.id, &run.automation_id, held_for, Some("verify"));
+                self.friction_hold_released(run, held_for, Some("verify"));
             }
             self.audit(
                 "hangar",

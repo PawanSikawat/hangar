@@ -15,6 +15,13 @@ use crate::bus::Bus;
 use crate::executor::Executors;
 use crate::notify::{MacNotifier, Notifier, RecordingNotifier};
 
+/// What a shadow run (#48) executes from, kept in memory for the run's length.
+#[derive(Debug, Clone)]
+pub(crate) struct ShadowRun {
+    pub reg: Arc<Registry>,
+    pub inputs: serde_json::Map<String, serde_json::Value>,
+}
+
 /// The engine. Cheap to clone; every clone shares the same state.
 #[derive(Clone, Debug)]
 pub struct Engine {
@@ -40,8 +47,13 @@ pub(crate) struct Inner {
     pub alert_gate: tokio::sync::Mutex<()>,
     /// Drafts from Describe it (#32), kept for Save.
     pub described: Mutex<Vec<crate::compose::KeptDraft>>,
-    /// Held for the length of one shadow run of a draft made from an example (#48).
-    pub trial_gate: tokio::sync::Mutex<()>,
+    /// Held for the length of one shadow run of a draft made from an example (#48), by the task
+    /// that owns the run, until the run has ended.
+    pub trial_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Shadow runs (#48), by run id: the private registry snapshot the run executes from (the live
+    /// registry plus its unsaved draft, which nothing else ever sees) and the example it was given,
+    /// which is never written to the run's row.
+    pub shadow: Mutex<HashMap<String, ShadowRun>>,
     /// A pass of daily summaries (#31) is going: `tick` starts at most one.
     pub digesting: std::sync::atomic::AtomicBool,
     /// Set once Hangar is stopping (`stop_all_runs`): no run starts after it.
@@ -289,7 +301,8 @@ impl EngineBuilder {
                 digesting: std::sync::atomic::AtomicBool::new(false),
                 stopping: std::sync::atomic::AtomicBool::new(false),
                 described: Mutex::new(Vec::new()),
-                trial_gate: tokio::sync::Mutex::new(()),
+                trial_gate: Arc::new(tokio::sync::Mutex::new(())),
+                shadow: Mutex::new(HashMap::new()),
                 active: Mutex::new(HashMap::new()),
                 slots,
                 free_slots,
@@ -486,10 +499,27 @@ impl Engine {
 
     /// Compute (and cache) one automation's health.
     pub async fn automation_health(&self, id: &str) -> HealthReport {
-        let reg = self.registry();
-        let report = self.full_automation_health(&reg, id).await;
-        self.cache_if_current(&reg, &report);
+        self.automation_health_in(&self.registry(), id).await
+    }
+
+    /// [`Engine::automation_health`] against `reg`: a run's own snapshot. Only the live registry's
+    /// reports are cached.
+    pub(crate) async fn automation_health_in(&self, reg: &Arc<Registry>, id: &str) -> HealthReport {
+        let report = self.full_automation_health(reg, id).await;
+        self.cache_if_current(reg, &report);
         report
+    }
+
+    /// The registry a run executes from: its own snapshot when it is a shadow run (#48), else the
+    /// live one.
+    pub(crate) fn registry_of(&self, run_id: &str) -> Arc<Registry> {
+        let own = self.inner.shadow.lock().ok().and_then(|s| s.get(run_id).map(|r| Arc::clone(&r.reg)));
+        own.unwrap_or_else(|| self.registry())
+    }
+
+    /// The inputs a shadow run was really given (its row keeps only a placeholder).
+    pub(crate) fn shadow_inputs(&self, run_id: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+        self.inner.shadow.lock().ok().and_then(|s| s.get(run_id).map(|r| r.inputs.clone()))
     }
 
     /// Cache a report only while the definitions it was computed from are

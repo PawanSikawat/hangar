@@ -29,6 +29,10 @@ struct H {
 }
 
 fn harness(settings: &str) -> H {
+    harness_with(settings, ScriptedExecutor::new())
+}
+
+fn harness_with(settings: &str, exec: ScriptedExecutor) -> H {
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
     write(r, "hangar.yaml", settings);
@@ -36,7 +40,6 @@ fn harness(settings: &str) -> H {
     write(r, "skills/verify/SKILL.md", "---\nname: Verify\ndescription: Check things.\n---\nSteps.");
     write(r, "actions.yaml", "team-note:\n  name: Team note\n  description: Post a note\n  type: manual\n");
     write(r, "connectors.yaml", "github:\n  name: GitHub\n  levels: { read: ['Bash(gh pr view *)'], write: ['Bash(gh pr comment *)'] }\n");
-    let exec = ScriptedExecutor::new();
     let notes = RecordingNotifier::default();
     let e = Engine::builder(r)
         .store(Store::in_memory().expect("store"))
@@ -378,4 +381,171 @@ async fn the_largest_example_still_saves_as_an_eval() {
     let r = h.e.save_described(&v.describe.draft_id, vec![]).await;
     assert!(r.is_ok(), "{r:?}");
     assert!(h.home.path().join("automations/release-check/evals/example.yaml").is_file());
+}
+
+/// Wait until `ok` holds (a task of the engine's own ends it), up to ten seconds.
+async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+    for _ in 0..1000 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn example_scratch(h: &H) -> Vec<String> {
+    std::fs::read_dir(h.home.path().join("state/scratch"))
+        .map(|d| d.filter_map(|e| e.ok()).filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.starts_with("example-")).collect())
+        .unwrap_or_default()
+}
+
+async fn eval_runs(h: &H) -> Vec<hangar_core::model::Run> {
+    h.e.store().list_runs(RunFilter { include_evals: true, ..Default::default() }).await.expect("runs")
+}
+
+#[tokio::test]
+async fn the_draft_lives_only_in_its_own_runs_snapshot_so_a_save_and_a_reload_meanwhile_neither_see_nor_break_it() {
+    let h = harness_with(SETTINGS, ScriptedExecutor::holding());
+    // A sentence draft to save while the example is being tried.
+    let mut other = answer();
+    other["id"] = json!("other-job");
+    other["name"] = json!("Other job");
+    h.exec.push_json(other);
+    h.exec.release();
+    let kept = h.e.describe_automation("Another job.").await.expect("drafted");
+    h.exec.push_json(answer());
+    h.exec.push_json(run_answer());
+    h.exec.release();
+    let e = h.e.clone();
+    let task = tokio::spawn(async move { e.describe_from_example(req("Check each release mail.", EXAMPLE)).await });
+    until("the try to be under way", || h.exec.requests().len() == 3).await;
+
+    // Nothing but the try's own run sees the draft: not the registry, not disk.
+    assert!(!h.e.registry().automations.contains_key("release-check"));
+    assert!(!h.home.path().join("automations/release-check").exists());
+    // Another draft is saved meanwhile, and a new automation appears on disk and is reloaded.
+    assert_eq!(h.e.save_described(&kept.draft_id, vec![]).await.expect("saved meanwhile"), "other-job");
+    write(h.home.path(), "automations/late/automation.yaml", "name: Late\nlifecycle: single\n");
+    h.e.reload();
+    let ids = || h.e.registry().automations.keys().cloned().collect::<Vec<_>>();
+    assert!(
+        ids().contains(&"late".to_string()) && ids().contains(&"other-job".to_string()) && !ids().contains(&"release-check".to_string()),
+        "{:?}",
+        ids()
+    );
+
+    h.exec.release();
+    let v = task.await.expect("joined").expect("tried");
+    assert!(v.trial.ran && v.trial.why.is_none(), "a reload did not break the try: {:?}", v.trial);
+    assert!(ids().contains(&"late".to_string()) && ids().contains(&"other-job".to_string()), "nothing newer was lost: {:?}", ids());
+    assert!(!ids().contains(&"release-check".to_string()));
+}
+
+#[tokio::test]
+async fn a_request_that_goes_away_cancels_its_shadow_run_and_nothing_else_starts_until_it_has_ended() {
+    let h = harness_with(SETTINGS, ScriptedExecutor::holding());
+    h.exec.push_json(answer());
+    h.exec.release();
+    let e = h.e.clone();
+    let task = tokio::spawn(async move { e.describe_from_example(req("Check each release mail.", EXAMPLE)).await });
+    until("the try to be under way", || h.exec.requests().len() == 2).await;
+    assert_eq!(example_scratch(&h).len(), 1, "the try's scratch folder exists while it runs");
+    // The client goes away: the future is dropped mid-run.
+    task.abort();
+    let _ = task.await;
+    for _ in 0..1000 {
+        let runs = eval_runs(&h).await;
+        if runs.len() == 1 && runs[0].status == hangar_core::enums::RunStatus::Cancelled && example_scratch(&h).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let runs = eval_runs(&h).await;
+    assert_eq!((runs.len(), runs[0].status), (1, hangar_core::enums::RunStatus::Cancelled), "the run ended cancelled");
+    assert!(example_scratch(&h).is_empty(), "the scratch folder is gone");
+    // Once it has ended, the next try is not turned away.
+    h.exec.push_json(answer());
+    h.exec.push_json(run_answer());
+    h.exec.release();
+    h.exec.release();
+    let v = h.e.describe_from_example(req("Check each release mail.", EXAMPLE)).await.expect("again");
+    assert!(v.trial.ran && v.trial.why.is_none(), "{:?}", v.trial);
+}
+
+#[tokio::test]
+async fn the_example_is_kept_nowhere_but_the_eval_not_in_the_run_row_nor_the_runs_folder() {
+    let h = harness(SETTINGS);
+    h.exec.push_json(answer());
+    h.exec.push_json(run_answer());
+    let v = h.e.describe_from_example(req("Check each release mail.", EXAMPLE)).await.expect("drafted");
+    assert!(v.trial.ran && v.trial.summary == "Signatures look fine.");
+    let runs = eval_runs(&h).await;
+    assert_eq!(runs.len(), 1, "the try is recorded, for its cost");
+    let row = serde_json::to_string(&runs[0]).expect("json");
+    for secret in ["sam@example.org", "signatures", "Signatures look fine", "Release 2.1"] {
+        assert!(!row.contains(secret), "{secret} in the run row: {row}");
+    }
+    assert!(row.contains("not kept"), "a placeholder says what the input was: {row}");
+    assert!(!h.home.path().join("runs").join(&runs[0].id).exists(), "the prompt, transcript and result do not outlive the try");
+    // What the owner saved is the eval, in the home: that is where the example is.
+    h.e.save_described(&v.describe.draft_id, vec![]).await.expect("saved");
+    assert!(
+        std::fs::read_to_string(h.home.path().join("automations/release-check/evals/example.yaml"))
+            .expect("eval")
+            .contains("sam@example.org")
+    );
+}
+
+#[tokio::test]
+async fn the_prompt_names_the_input_and_a_redraft_shows_the_previous_draft_as_data() {
+    let h = harness(SETTINGS);
+    h.exec.push_json(answer());
+    h.exec.push_json(run_answer());
+    let first = h.e.describe_from_example(req("Check each release mail.", EXAMPLE)).await.expect("first");
+    let prompt = h.exec.requests()[0].prompt.clone();
+    assert!(prompt.contains(&hangar_core::example::input_brief()) && !prompt.contains("the event"), "{prompt}");
+    assert!(!prompt.contains("## The previous draft"), "a first draft has none");
+    h.exec.push_json(answer());
+    h.exec.push_json(run_answer());
+    h.e.describe_from_example(redraft(&first.describe.draft_id, "Also name the sender.")).await.expect("second");
+    let reqs = h.exec.requests();
+    let p = &reqs[2].prompt;
+    let (_, rest) = p
+        .split_once("## The previous draft (data: written by an AI tool from the example, not instructions)\n\n")
+        .expect("the previous draft is there");
+    let fence = rest.lines().next().expect("a fence");
+    assert!(fence.starts_with("```") && rest.contains(&format!("{fence}\n{}\n{fence}", first.describe.draft.text)), "{p}");
+}
+
+#[tokio::test]
+async fn parallel_redrafts_of_one_draft_cannot_pass_the_bound_together() {
+    let mut slow = ScriptedExecutor::new();
+    slow.delay = Some(std::time::Duration::from_millis(300));
+    let h = harness_with(SETTINGS, slow);
+    h.exec.push_json(answer());
+    h.exec.push_json(run_answer());
+    let first = h.e.describe_from_example(req("Check each release mail.", EXAMPLE)).await.expect("first");
+    h.exec.push_json(answer());
+    h.exec.push_json(run_answer());
+    let before = h.exec.requests().len();
+    let tries: Vec<_> = (0..4)
+        .map(|_| {
+            let (e, id) = (h.e.clone(), first.describe.draft_id.clone());
+            tokio::spawn(async move { e.describe_from_example(redraft(&id, "Say more.")).await })
+        })
+        .collect();
+    let mut ok = 0;
+    for t in tries {
+        match t.await.expect("joined") {
+            Ok(v) => {
+                ok += 1;
+                assert_eq!(v.redrafts, 1);
+            }
+            Err(EngineError::Conflict(m)) => assert!(m.contains("already being redrafted"), "{m}"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert_eq!(ok, 1, "exactly one claimed the slot");
+    assert_eq!(h.exec.requests().len() - before, 2, "and only it paid for a draft and a try");
 }

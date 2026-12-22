@@ -23,12 +23,14 @@ use hangar_core::compose::Draft;
 use hangar_core::enums::RunStatus;
 use hangar_core::eval::{ObservedDraft, ObservedFinding, ObservedItem};
 use hangar_core::example::{self as core, MAX_REDRAFTS, Origin};
-use hangar_core::registry::{Automation, Registry};
+use hangar_core::registry::Automation;
 use hangar_core::spec::AutomationSpec;
 use hangar_core::spec::automation::TriggerSpec;
 use serde::Serialize;
+use tokio_util::sync::CancellationToken;
 
 use crate::compose::{DescribeView, ExampleParts};
+use crate::engine::ShadowRun;
 use crate::runner::StartRun;
 use crate::{Engine, EngineError, Result};
 
@@ -39,7 +41,13 @@ pub struct KeptExample {
     pub(crate) text: String,
     pub(crate) truncated: bool,
     pub(crate) intent: String,
-    pub(crate) redrafts: u8,
+    /// The file of this draft, shown to the next one as the thing the owner's note is about.
+    pub(crate) draft_text: String,
+    /// Redrafts claimed so far (a failed one counts: it cost something), at most `MAX_REDRAFTS`.
+    pub(crate) attempts: u8,
+    /// A redraft of this draft is in flight: a second one is refused, so parallel requests cannot
+    /// pass the bound together.
+    pub(crate) claimed: bool,
     /// Dollars spent on this example so far (drafts and shadow runs), where the tool reports cost.
     pub(crate) spent_usd: f64,
     /// How many drafts the shadow run proposed, when it succeeded: the first eval's `max_drafts`.
@@ -115,45 +123,45 @@ pub struct ExampleView {
     pub spent_usd: f64,
 }
 
-/// The registry with a draft's automation in it, for the length of one shadow run. Put back on
-/// drop, unless something reloaded the registry meanwhile (then the run simply fails to find it).
-struct Overlay<'a> {
+/// A redraft's claim on its draft, given back when the request ends without a new draft (an error,
+/// or the client going away mid-request): the attempt stays counted, the draft can be redrafted again.
+struct Claim<'a> {
     engine: &'a Engine,
-    before: Arc<Registry>,
-    ours: Arc<Registry>,
+    draft_id: String,
+    armed: bool,
 }
 
-impl<'a> Overlay<'a> {
-    fn install(engine: &'a Engine, automation: Automation) -> Self {
-        let before = engine.registry();
-        let mut reg = (*before).clone();
-        reg.automations.insert(automation.id.clone(), automation);
-        let ours = Arc::new(reg);
-        if let Ok(mut w) = engine.inner.registry.write() {
-            *w = Arc::clone(&ours);
-        }
-        Overlay { engine, before, ours }
-    }
-}
-
-impl Drop for Overlay<'_> {
+impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        if let Ok(mut w) = self.engine.inner.registry.write() {
-            if Arc::ptr_eq(&w, &self.ours) {
-                *w = Arc::clone(&self.before);
+        if self.armed {
+            let mut kept = self.engine.inner.described.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(x) = kept.iter_mut().find(|k| k.id == self.draft_id).and_then(|k| k.example.as_mut()) {
+                x.claimed = false;
             }
         }
     }
 }
 
 impl Engine {
-    /// The example a kept draft was made from, for a redraft.
-    fn kept_example(&self, draft_id: &str) -> Result<KeptExample> {
-        let kept = self.inner.described.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        kept.iter()
-            .find(|k| k.id == draft_id)
-            .and_then(|k| k.example.clone())
-            .ok_or_else(|| EngineError::Conflict("this draft is no longer kept (30 minutes, or Hangar restarted): start again".into()))
+    /// Claim one redraft of a kept draft, before any paid work: counted at once, and only one at a
+    /// time per draft, so parallel requests cannot pass the bound together.
+    fn claim_redraft(&self, draft_id: &str) -> Result<(KeptExample, Claim<'_>)> {
+        let mut kept = self.inner.described.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let x =
+            kept.iter_mut().find(|k| k.id == draft_id).and_then(|k| k.example.as_mut()).ok_or_else(|| {
+                EngineError::Conflict("this draft is no longer kept (30 minutes, or Hangar restarted): start again".into())
+            })?;
+        if x.claimed {
+            return Err(EngineError::Conflict("this draft is already being redrafted: wait for that one".into()));
+        }
+        if x.attempts >= MAX_REDRAFTS {
+            return Err(EngineError::Conflict(format!(
+                "this example was redrafted {MAX_REDRAFTS} times: save the draft paused and edit it, or start again"
+            )));
+        }
+        x.claimed = true;
+        x.attempts += 1;
+        Ok((x.clone(), Claim { engine: self, draft_id: draft_id.to_string(), armed: true }))
     }
 
     /// Read the example: pasted text, or the named pull request or issue through `gh`.
@@ -177,18 +185,13 @@ impl Engine {
     /// Nothing is written to the home.
     pub async fn describe_from_example(&self, req: ExampleRequest) -> Result<ExampleView> {
         let note = req.note.as_deref().map(|n| hangar_core::compose::clean(n, core::MAX_NOTE, true)).filter(|n| !n.is_empty());
-        let (origin, text, truncated, intent, redrafts, spent) = match &req.previous {
+        let (origin, text, truncated, intent, attempts, spent, previous, mut claim) = match &req.previous {
             Some(prev) => {
-                let k = self.kept_example(prev)?;
                 if note.is_none() {
                     return Err(EngineError::Invalid("say what was not quite right, so the next draft can fix it".into()));
                 }
-                if k.redrafts >= MAX_REDRAFTS {
-                    return Err(EngineError::Conflict(format!(
-                        "this example was redrafted {MAX_REDRAFTS} times: save the draft paused and edit it, or start again"
-                    )));
-                }
-                (k.origin, k.text, k.truncated, k.intent, k.redrafts + 1, k.spent_usd)
+                let (k, claim) = self.claim_redraft(prev)?;
+                (k.origin, k.text, k.truncated, k.intent, k.attempts, k.spent_usd, Some(k.draft_text), Some(claim))
             }
             None => {
                 let intent = hangar_core::compose::clean(&req.intent, core::MAX_INTENT, false);
@@ -198,20 +201,35 @@ impl Engine {
                 let input =
                     req.input.as_ref().ok_or_else(|| EngineError::Invalid("paste an example or name a pull request or issue".into()))?;
                 let (origin, text, truncated) = self.read_example(input).await?;
-                (origin, text, truncated, intent, 0, 0.0)
+                (origin, text, truncated, intent, 0, 0.0, None, None)
             }
         };
-        let asked = self.ask_draft(&intent, Some(ExampleParts { text: &text, note: note.as_deref() })).await?;
+        let parts = ExampleParts { text: &text, note: note.as_deref(), previous: previous.as_deref() };
+        let asked = self.ask_draft(&intent, Some(parts)).await?;
         let trial = match &asked.problem {
             Some(p) => TrialView::not_run(format!("the draft does not load, so it was not run: {p}")),
             None => self.shadow_trial(&asked.draft, &text).await,
         };
         let spent = spent + asked.cost_usd.unwrap_or(0.0) + trial.cost_usd.unwrap_or(0.0);
         let shadow_drafts = (trial.ran && trial.status == Some(RunStatus::Succeeded)).then_some(trial.drafts.len());
-        let kept = KeptExample { origin, text: text.clone(), truncated, intent, redrafts, spent_usd: spent, shadow_drafts };
+        let kept = KeptExample {
+            origin,
+            text: text.clone(),
+            truncated,
+            intent,
+            draft_text: asked.draft.text.clone(),
+            attempts,
+            claimed: false,
+            spent_usd: spent,
+            shadow_drafts,
+        };
         let id = self.keep_draft(&asked, Some(kept));
         if let Some(prev) = &req.previous {
+            // The new draft replaces it; its claim ends with it.
             self.inner.described.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|k| &k.id != prev);
+        }
+        if let Some(c) = claim.as_mut() {
+            c.armed = false;
         }
         self.friction_step_how(
             hangar_core::friction::Kind::NewDrafted,
@@ -223,29 +241,44 @@ impl Engine {
             describe: DescribeView { draft_id: id, draft: asked.draft, problem: asked.problem, tool: asked.tool, cost_usd: asked.cost_usd },
             example: ExampleInfo { origin, chars: text.chars().count(), truncated },
             trial,
-            redrafts,
-            redrafts_left: MAX_REDRAFTS - redrafts,
+            redrafts: attempts,
+            redrafts_left: MAX_REDRAFTS - attempts,
             spent_usd: spent,
         })
     }
 
-    /// One shadow run at a time: a second asks the owner to wait.
+    /// One shadow run at a time: a second asks the owner to wait. The run is owned by a task of its
+    /// own, which holds the gate until the run has ended; this request only waits for its answer.
+    /// If the request is dropped (the client went away), `stop` cancels the run, and the task
+    /// cleans up and releases the gate after it has ended: the cost bound and "one at a time" hold.
     async fn shadow_trial(&self, draft: &Draft, text: &str) -> TrialView {
-        let Ok(_gate) = self.inner.trial_gate.try_lock() else {
+        let Ok(gate) = Arc::clone(&self.inner.trial_gate).try_lock_owned() else {
             return TrialView::not_run("another example is being tried: wait for it to finish, then draft again");
         };
-        match self.shadow_run(draft, text).await {
-            Ok(v) => v,
-            Err(e) => TrialView::not_run(e.to_string()),
-        }
+        let stop = CancellationToken::new();
+        let owned_by_request = stop.clone().drop_guard();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (engine, draft, text) = (self.clone(), draft.clone(), text.to_string());
+        tokio::spawn(async move {
+            let view = engine.shadow_task(&draft, &text, &stop).await;
+            // The run has ended and its traces are gone: only now may another try start.
+            drop(gate);
+            let _ = tx.send(view);
+        });
+        let view = rx.await.unwrap_or_else(|_| TrialView::not_run("the try ended unexpectedly"));
+        owned_by_request.disarm();
+        view
     }
 
-    /// Run `draft` once on `text` as an eval run (#3): the run is marked as one before it exists,
-    /// so ingest stops after its status, no draft, item, case or notification is written, and
-    /// connectors are read-only. The draft's automation exists only in the in-memory registry,
-    /// with a manual trigger, for the length of the run.
-    async fn shadow_run(&self, draft: &Draft, text: &str) -> Result<TrialView> {
-        let mut spec: AutomationSpec = hangar_core::compose::verify_with(&draft.text, &[], true).map_err(EngineError::Invalid)?;
+    /// Run `draft` once on `text` as an eval run (#3): the run is marked as one before it exists, so
+    /// ingest stops after its status, no draft, item, case or notification is written, and connectors
+    /// are read-only. The draft's automation exists only in the run's own registry snapshot (the
+    /// live registry plus the draft, with a manual trigger): nothing else ever sees it.
+    async fn shadow_task(&self, draft: &Draft, text: &str, stop: &CancellationToken) -> TrialView {
+        let mut spec: AutomationSpec = match hangar_core::compose::verify_with(&draft.text, &[], true) {
+            Ok(s) => s,
+            Err(e) => return TrialView::not_run(e),
+        };
         spec.trigger = TriggerSpec::Manual;
         let dir = self.scratch_dir("example");
         let automation = Automation {
@@ -256,24 +289,44 @@ impl Engine {
             local_guidelines: Default::default(),
             runbook: None,
         };
-        let overlay = Overlay::install(self, automation);
-        let set_id = format!("example-{}", hangar_core::model::new_id());
-        let outcome = self.run_shadow(&draft.id, &set_id, text).await;
-        drop(overlay);
-        let _ = std::fs::remove_dir_all(&dir);
-        outcome
-    }
-
-    async fn run_shadow(&self, id: &str, set_id: &str, text: &str) -> Result<TrialView> {
-        let (cap, _) = self.eval_cap(&self.registry(), id);
+        let mut reg = (*self.registry()).clone();
+        reg.automations.insert(draft.id.clone(), automation);
+        let snapshot = Arc::new(reg);
+        let (cap, _) = self.eval_cap(&snapshot, &draft.id);
         // Given as the declared input, as a manual run's inputs are: the prompt shows it in a data fence.
         let mut req = StartRun::manual(core::inputs(text));
         req.title = Some("Example".into());
         req.actor = "example".into();
         req.context.max_budget_usd = Some(cap);
-        let run = self.start_run_in(id, req, Some(set_id.to_string())).await?;
-        let run = self.wait_for(&run.id).await?;
-        let o = self.observed(&run);
+        let set_id = format!("example-{}", hangar_core::model::new_id());
+        let shadow = ShadowRun { reg: snapshot, inputs: Default::default() };
+        let view = match self.start_run_with(&draft.id, req, Some(set_id), Some(shadow)).await {
+            Err(e) => TrialView::not_run(e.to_string()),
+            Ok(run) => {
+                let wait = self.wait_for(&run.id);
+                tokio::pin!(wait);
+                let ended = tokio::select! {
+                    r = &mut wait => r,
+                    () = stop.cancelled() => {
+                        let _ = self.cancel_run(&run.id).await;
+                        wait.await
+                    }
+                };
+                let view = match ended {
+                    Ok(run) => self.shadow_view(&run),
+                    Err(e) => TrialView::not_run(e.to_string()),
+                };
+                self.purge_shadow_run(&run.id).await;
+                view
+            }
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        view
+    }
+
+    /// What the finished shadow run did, from what it observed.
+    fn shadow_view(&self, run: &hangar_core::model::Run) -> TrialView {
+        let o = self.observed(run);
         let injection = o.findings.iter().any(|f| f.injection) || !o.tripped.is_empty();
         let failed = run.status != RunStatus::Succeeded;
         let empty = !failed && o.summary.trim().is_empty() && o.findings.is_empty() && o.drafts.is_empty() && o.items.is_empty();
@@ -284,7 +337,7 @@ impl Engine {
         } else {
             None
         };
-        Ok(TrialView {
+        TrialView {
             ran: true,
             status: Some(run.status),
             summary: o.summary,
@@ -296,7 +349,24 @@ impl Engine {
             empty,
             why,
             cost_usd: run.cost_usd,
-        })
+        }
+    }
+
+    /// The example is stored only with the eval Save writes: when the try ends, its run's folder (the
+    /// prompt, the transcript, the observed result) is removed, and the row keeps only its status,
+    /// cost and size, nothing the model wrote from the example.
+    async fn purge_shadow_run(&self, run_id: &str) {
+        self.forget_shadow(run_id);
+        let _ = std::fs::remove_dir_all(self.layout().run_dir(run_id));
+        if let Ok(mut run) = self.inner.store.get_run(run_id).await {
+            run.summary = None;
+            run.error = None;
+            run.findings.clear();
+            run.steps.clear();
+            if let Err(e) = self.inner.store.save_run(run).await {
+                tracing::warn!("could not clear a shadow run's row: {e}");
+            }
+        }
     }
 }
 
@@ -330,5 +400,47 @@ mod tests {
         assert!(!v.trial.ran && v.trial.why.as_deref().is_some_and(|w| w.contains("another example is being tried")), "{:?}", v.trial);
         drop(gate);
         assert_eq!(exec.requests().len(), 1, "only the draft was asked for");
+    }
+
+    #[tokio::test]
+    async fn eval_and_shadow_runs_never_record_that_the_owner_is_waiting() {
+        let home = tempfile::tempdir().expect("home");
+        std::fs::write(home.path().join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+        let e = Engine::builder(home.path()).store(Store::in_memory().expect("store")).build().expect("engine");
+        let run = |eval: Option<&str>| hangar_core::model::Run {
+            id: "run-1".into(),
+            automation_id: "vote".into(),
+            case_id: None,
+            trigger: hangar_core::enums::TriggerKind::Manual,
+            title: "t".into(),
+            status: RunStatus::Blocked,
+            closure: hangar_core::enums::Closure::Open,
+            summary: None,
+            error: None,
+            inputs: serde_json::json!({}),
+            event: None,
+            findings: vec![],
+            cost_usd: None,
+            agent: None,
+            model: None,
+            tokens: None,
+            steps: vec![],
+            deadline: None,
+            context: Default::default(),
+            created_at: chrono::Utc::now(),
+            started_at: None,
+            finished_at: None,
+            eval: eval.map(String::from),
+            stop: None,
+        };
+        e.friction_run_waiting(&run(Some("example-1")), "preflight");
+        e.friction_hold_released(&run(Some("example-1")), chrono::Duration::seconds(5), None);
+        e.friction_flush().await;
+        let since = chrono::Utc::now() - chrono::Duration::days(1);
+        assert!(e.store().friction_since(since).await.expect("log").is_empty(), "nobody waits on an eval run");
+        e.friction_run_waiting(&run(None), "preflight");
+        e.friction_hold_released(&run(None), chrono::Duration::seconds(5), None);
+        e.friction_flush().await;
+        assert_eq!(e.store().friction_since(since).await.expect("log").len(), 2, "a real run still does");
     }
 }

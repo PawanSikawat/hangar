@@ -200,20 +200,28 @@ impl Engine {
     }
 
     /// A run is waiting on something only the owner can do.
-    pub(crate) fn friction_run_waiting(&self, run_id: &str, automation: &str, why: &str) {
+    /// Every friction write about a run goes through here or `friction_hold_released`, which leave
+    /// eval and shadow runs out: nobody is waiting on those (#48).
+    pub(crate) fn friction_run_waiting(&self, run: &hangar_core::model::Run, why: &str) {
+        if run.is_eval() {
+            return;
+        }
         self.friction(Kind::RunWaiting, |e| {
-            e.entity = tag(run_id);
-            e.automation = tag(automation);
+            e.entity = tag(&run.id);
+            e.automation = tag(&run.automation_id);
             e.element = tag(why);
         });
     }
 
     /// A hold ended after `held`: the owner cleared it, or (`why` = `verify`) Hangar's own safety
     /// check finished and released the run, which the summaries keep apart.
-    pub(crate) fn friction_hold_released(&self, run_id: &str, automation: &str, held: chrono::Duration, why: Option<&str>) {
+    pub(crate) fn friction_hold_released(&self, run: &hangar_core::model::Run, held: chrono::Duration, why: Option<&str>) {
+        if run.is_eval() {
+            return;
+        }
         self.friction(Kind::HoldReleased, |e| {
-            e.entity = tag(run_id);
-            e.automation = tag(automation);
+            e.entity = tag(&run.id);
+            e.automation = tag(&run.automation_id);
             e.element = why.and_then(tag);
             e.duration_ms = Some(ms(held));
         });

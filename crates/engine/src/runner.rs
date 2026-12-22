@@ -13,6 +13,7 @@
 
 use hangar_core::alerts::{Alert, Kind as AlertKind};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -108,12 +109,26 @@ impl Engine {
 
     /// Queue a run, as part of eval set `eval` when given (#3): only
     /// `evals.rs` starts eval runs.
-    pub(crate) async fn start_run_in(&self, automation_id: &str, mut req: StartRun, eval: Option<String>) -> Result<Run> {
+    pub(crate) async fn start_run_in(&self, automation_id: &str, req: StartRun, eval: Option<String>) -> Result<Run> {
+        self.start_run_with(automation_id, req, eval, None).await
+    }
+
+    /// [`Engine::start_run_in`] for a shadow run (#48) when `shadow` is given: the run executes from
+    /// that private registry snapshot (the live one plus an unsaved draft) and its row keeps no
+    /// example text, only a placeholder. Only `example.rs` passes one, and only with an eval set.
+    pub(crate) async fn start_run_with(
+        &self,
+        automation_id: &str,
+        mut req: StartRun,
+        eval: Option<String>,
+        shadow: Option<crate::engine::ShadowRun>,
+    ) -> Result<Run> {
+        debug_assert!(shadow.is_none() || eval.is_some(), "a shadow run is always an eval run");
         req.model = crate::definitions::clean_model(req.model.take())?;
         if self.inner.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(EngineError::Conflict("Hangar is stopping; start the run once it is running again".into()));
         }
-        let reg = self.registry();
+        let reg = shadow.as_ref().map_or_else(|| self.registry(), |s| Arc::clone(&s.reg));
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         self.refuse_if_held(automation_id).await?;
         // Over a monthly cap (#5): refused before any run exists, told once a month.
@@ -132,6 +147,28 @@ impl Engine {
             }
         }
         let inputs = resolve_inputs(&a.spec.inputs, req.inputs)?;
+        // A shadow run's row keeps what the inputs were (their size and hash), never the text.
+        let (inputs, shadow) = match shadow {
+            Some(mut s) => {
+                s.inputs = inputs.clone();
+                let kept = inputs
+                    .iter()
+                    .map(|(k, v)| {
+                        let text = v.as_str().map_or_else(|| v.to_string(), String::from);
+                        (
+                            k.clone(),
+                            Value::String(format!(
+                                "(not kept: {} characters, sha256 {})",
+                                text.chars().count(),
+                                &crate::evals::sha256(text.as_bytes())[..12]
+                            )),
+                        )
+                    })
+                    .collect();
+                (kept, Some(s))
+            }
+            None => (inputs, None),
+        };
         let title = req.title.unwrap_or_else(|| default_title(&a.spec.name, &inputs));
         let declared = reg.executor_of(&a.spec);
         if req.agent.is_some() || req.model.is_some() {
@@ -171,7 +208,15 @@ impl Engine {
             started_at: None,
             finished_at: None,
         };
-        self.inner.store.save_run(run.clone()).await?;
+        if let Some(s) = shadow {
+            if let Ok(mut m) = self.inner.shadow.lock() {
+                m.insert(run.id.clone(), s);
+            }
+        }
+        if let Err(e) = self.inner.store.save_run(run.clone()).await {
+            self.forget_shadow(&run.id);
+            return Err(e.into());
+        }
         self.audit(
             &req.actor,
             "run.queued",
@@ -199,8 +244,16 @@ impl Engine {
             if ran.is_err() {
                 engine.fail_panicked_run(&id).await;
             }
+            engine.forget_shadow(&id);
         });
         Ok(run)
+    }
+
+    /// A shadow run's snapshot and example, dropped when it ends (a run that is not one has none).
+    pub(crate) fn forget_shadow(&self, run_id: &str) {
+        if let Ok(mut m) = self.inner.shadow.lock() {
+            m.remove(run_id);
+        }
     }
 
     /// `execute` panicked: a run still queued or running ends failed with a
@@ -228,7 +281,7 @@ impl Engine {
     /// Note which version of each knowledge pack this run reads, and keep the
     /// packs' version history current.
     async fn record_knowledge(&self, run: &mut Run) {
-        let reg = self.registry();
+        let reg = self.registry_of(&run.id);
         let Some(r) = reg.resolve(&run.automation_id) else { return };
         let now = Utc::now();
         let mut refs = Vec::new();
@@ -462,19 +515,20 @@ impl Engine {
         }
         self.audit("hangar", "run.started", format!("run:{run_id}"), json!({})).await;
 
-        let report = self.automation_health(&run.automation_id).await;
-        let declared = self.registry().automations.get(&run.automation_id).map(|a| self.registry().executor_of(&a.spec));
+        let run_reg = self.registry_of(&run.id);
+        let report = self.automation_health_in(&run_reg, &run.automation_id).await;
+        let declared = run_reg.automations.get(&run.automation_id).map(|a| run_reg.executor_of(&a.spec));
         let mut blocking: Vec<_> = report.blocking().cloned().collect();
         if declared.as_ref().and_then(ExecutorSpec::agent) != run.agent {
             // "Run with" another tool: its readiness replaces the automation's own.
             blocking.retain(|c| c.category != "agent");
-            let reg = self.registry();
+            let reg = Arc::clone(&run_reg);
             if let (Some(r), Some(agent)) = (reg.resolve(&run.automation_id), run.agent) {
                 blocking.extend(self.agent_preflight(&r, &ExecutorSpec::for_agent(agent, None, None)).await);
             }
         }
         if !blocking.is_empty() {
-            self.friction_run_waiting(&run.id, &run.automation_id, "preflight");
+            self.friction_run_waiting(&run, "preflight");
             // A failed check Hangar ran itself has one row in the Inbox: runs blocked by it are
             // not each given another (#42).
             let covered = match run.agent {
@@ -516,7 +570,7 @@ impl Engine {
         // an edit elsewhere in the home is no concern of this run. A run that asked for another
         // tool or model, or whose inputs are not settled, keeps no print and says why: its drafts
         // wait for the owner, and nothing else happens.
-        let inputs = RunInputs::new(self.registry(), &run);
+        let inputs = RunInputs::new(Arc::clone(&run_reg), &run);
         let mut why_no_print: Option<&str> = None;
         let paths = match &inputs {
             Ok(i) if i.overridden => {
@@ -584,7 +638,7 @@ impl Engine {
                 // Which of its own limits stopped it, from the error's kind (#14).
                 run.stop = match &e {
                     ExecError::TimedOut => {
-                        let reg = self.registry();
+                        let reg = self.registry_of(&run.id);
                         reg.automations
                             .get(&run.automation_id)
                             .map(|a| hangar_core::model::StopReason::Timeout { limit_secs: a.spec.timeout_secs() })
@@ -650,7 +704,7 @@ impl Engine {
     /// End a run that could not start (no free slot, a nearly full disk) as `blocked`, loudly:
     /// which run was lost, and what to do (#40 RUN-F04).
     async fn block_before_start(&self, mut run: Run, why: String, how: &str, slot: Option<crate::engine::RunSlot>) {
-        self.friction_run_waiting(&run.id, &run.automation_id, "start");
+        self.friction_run_waiting(&run, "start");
         run.status = RunStatus::Blocked;
         run.error = Some(why);
         if !run.is_eval() {
@@ -679,6 +733,15 @@ impl Engine {
         inputs: &RunInputs,
     ) -> std::result::Result<(ExecOutput, RunDir), ExecError> {
         let reg = inputs.reg.clone();
+        // A shadow run (#48) is given the example from memory: its row only has a placeholder.
+        let shadow_run;
+        let run = match self.shadow_inputs(&run.id) {
+            Some(real) => {
+                shadow_run = Run { inputs: Value::Object(real), ..run.clone() };
+                &shadow_run
+            }
+            None => run,
+        };
         let mut r = reg.resolve(&run.automation_id).ok_or_else(|| ExecError::Failed("the automation no longer exists".into()))?;
         // A check of a proposed rule (#14): this run's guidelines are what an
         // accept would leave, in the same place; nothing is written and the
@@ -1044,7 +1107,7 @@ impl Engine {
             unsaved.push(format!("{n_items} action item{} ({e})", if n_items == 1 { "" } else { "s" }));
         }
 
-        let reg = self.registry();
+        let reg = self.registry_of(&run.id);
         let permissions = reg.automations.get(&run.automation_id).map(|a| a.spec.permissions.clone()).unwrap_or_default();
         let mut classified: Vec<(Draft, Policy, Vec<String>, bool)> = Vec::new();
         // Undo windows of earned autopilots (#44), by draft id.
@@ -1225,7 +1288,7 @@ impl Engine {
             };
             // An outbox that can only draft sends nothing, so it has no window.
             let draft_only = matches!(
-                self.registry().actions.get(&d.action).map(|a| &a.kind),
+                reg.actions.get(&d.action).map(|a| &a.kind),
                 Some(hangar_core::spec::action::ActionKind::Agent { send: None, .. })
             );
             let window = windows.get(&d.id).copied().filter(|_| go && !draft_only);
@@ -1352,7 +1415,7 @@ impl Engine {
     async fn settle_blocking(&self, run: &Run) -> std::io::Result<crate::workspace::Trimmed> {
         self.stop_survivors(&run.id, Some(run)).await?;
         let (live, root) = (self.inner.layout.live_dir(&run.id), self.inner.layout.run_dir(&run.id));
-        let cap = if self.tripped(&run.id).await { None } else { self.registry().settings.workspace_cap_bytes() };
+        let cap = if self.tripped(&run.id).await { None } else { self.registry_of(&run.id).settings.workspace_cap_bytes() };
         tokio::task::spawn_blocking(move || RunDir::settle_capped(&live, &root, cap))
             .await
             .unwrap_or_else(|e| Err(std::io::Error::other(e)))
@@ -1594,7 +1657,8 @@ impl Engine {
             self.audit(&run.automation_id, "tool.ran_more", format!("run:{}", run.id), json!({ "calls": more })).await;
         }
         // `lifecycle: single`: each run is its own case, done when the run ends.
-        let single = self.registry().automations.get(&run.automation_id).is_some_and(|a| a.spec.lifecycle == Some(LifecycleSpec::Single));
+        let single =
+            self.registry_of(&run.id).automations.get(&run.automation_id).is_some_and(|a| a.spec.lifecycle == Some(LifecycleSpec::Single));
         // An eval run (a trial's twin carries its real run's case) never closes one.
         if let (true, Some(case_id), true, false) = (single, &run.case_id, run.status.is_terminal(), run.is_eval()) {
             let _ = self
