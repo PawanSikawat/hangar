@@ -905,3 +905,122 @@ async fn an_expired_snooze_whose_need_had_escalated_is_not_reported_back() {
     assert_eq!(events.iter().filter(|f| f.kind == hangar_core::friction::Kind::SnoozeReturned).count(), 0);
     assert!(h.e.store().ended_snoozes(Utc::now()).await.expect("rows").is_empty(), "removed quietly");
 }
+
+// ---- #50 review 4: only proof of an end ends an episode ----
+
+/// EP-F01: an automation whose file does not load (half-written, mid-edit, a checkout in progress) is not a deleted
+/// automation: its episode and its snooze stay. Only when nothing of it is left is it gone.
+#[tokio::test]
+async fn a_definition_that_fails_to_load_mid_edit_keeps_its_health_snooze() {
+    use hangar_core::enums::CheckStatus;
+    use hangar_core::model::{CheckResult, HealthReport};
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    let report = HealthReport::new(
+        "automation:vote",
+        vec![CheckResult {
+            id: "jq".into(),
+            category: "program".into(),
+            label: "Program jq".into(),
+            status: CheckStatus::Fail,
+            detail: "x".into(),
+            remedy: None,
+        }],
+    );
+    h.e.cache_health(&report).await;
+    let since = h.e.needs_all().await.into_iter().find(|n| n.key == "health:vote").and_then(|n| n.since).expect("an episode");
+    h.e.snooze("need", "health:vote", SnoozeFor::Preset("3h".into()), false).await.expect("snoozed");
+    // The file is mid-edit: it does not parse. The automation is still there, its definition is just not loadable.
+    let file = dir.path().join("automations/vote/automation.yaml");
+    std::fs::write(&file, "name: Vote\nlifecycle: [single\n").expect("half written");
+    h.e.reload();
+    assert!(!h.e.registry().automations.contains_key("vote"), "it does not load");
+    assert!(h.e.store().active_snooze("need:health:vote", Utc::now()).await.expect("row").is_some(), "its snooze is kept");
+    assert_eq!(h.e.store().episode_since("health:vote", Utc::now()).await.expect("episode"), since, "and its episode");
+    // The edit is finished, and the same failure is still hidden: the same episode.
+    std::fs::write(&file, "name: Vote\nlifecycle: single\n").expect("fixed");
+    h.e.reload();
+    h.e.cache_health(&report).await;
+    assert!(!h.e.needs().await.iter().any(|n| n.key == "health:vote"), "still snoozed");
+    // Deleted for good (no definition, no folder): now it is over.
+    std::fs::remove_dir_all(dir.path().join("automations/vote")).expect("deleted");
+    h.e.reload();
+    assert_ne!(h.e.store().episode_since("health:vote", Utc::now()).await.expect("fresh"), since, "nothing of it is left");
+}
+
+/// EP-F02: a report made without the default tool's row (the cache was cold) is a stand-in, never proof that the app's
+/// health passes.
+#[tokio::test]
+async fn a_partial_report_never_ends_the_apps_health_episode() {
+    use hangar_core::enums::CheckStatus;
+    use hangar_core::model::{CheckResult, HealthReport};
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    let check = |status| CheckResult {
+        id: "audit".into(),
+        category: "app".into(),
+        label: "Audit log".into(),
+        status,
+        detail: "x".into(),
+        remedy: None,
+    };
+    h.e.cache_health(&HealthReport::new("app", vec![check(CheckStatus::Fail)])).await;
+    assert!(h.e.needs().await.iter().any(|n| n.key == "health:app"));
+    h.e.snooze("need", "health:app", SnoozeFor::Preset("3h".into()), false).await.expect("snoozed");
+    // A cold-cache report, passing: not proof.
+    let partial = HealthReport { partial: true, ..HealthReport::new("app", vec![check(CheckStatus::Pass)]) };
+    h.e.cache_health(&partial).await;
+    assert!(h.e.store().active_snooze("need:health:app", Utc::now()).await.expect("row").is_some(), "the snooze stays");
+    // The report made without the default tool's row (what `check_disk` builds while the cache is cold) says so.
+    assert!(h.e.app_health_with(&h.e.registry(), false).await.partial, "a stand-in says so");
+    // The complete one that passes is proof.
+    h.e.cache_health(&HealthReport::new("app", vec![check(CheckStatus::Pass)])).await;
+    assert!(h.e.store().active_snooze("need:health:app", Utc::now()).await.expect("row").is_none());
+}
+
+/// EP-F03: a snooze that expires while the health cache is cold is neither deleted nor lost: it is reported back once,
+/// when the need is seen again.
+#[tokio::test]
+async fn an_expiry_during_a_cold_cache_still_reports_back_once() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    disk_at(&h, dir.path(), "warn").await;
+    h.e.snooze("need", "disk", SnoozeFor::Preset("3h".into()), false).await.expect("snoozed");
+    let mut row = h.e.store().active_snoozes(Utc::now()).await.expect("rows").remove(0);
+    row.until = Utc::now() - Dur::minutes(1);
+    h.e.store().set_snooze(row).await.expect("expired");
+    // A definition was saved: the cache is empty, and the need is not in what a read sees.
+    h.e.reload();
+    assert!(h.e.needs_all().await.iter().all(|n| n.key != "disk"));
+    assert_eq!(h.e.return_snoozes(Utc::now()).await, 0, "nothing to say yet");
+    assert!(h.e.store().ended_snoozes(Utc::now()).await.expect("rows").iter().any(|s| s.key == "need:disk"), "and nothing lost");
+    // The check runs again: the need is back, the same one, and it is reported back, once.
+    h.e.check_disk().await;
+    assert_eq!(h.e.return_snoozes(Utc::now()).await, 1);
+    assert_eq!(h.e.return_snoozes(Utc::now()).await, 0, "once");
+    h.e.friction_flush().await;
+    let events = h.e.store().friction_since(Utc::now() - Dur::days(1)).await.expect("friction");
+    assert_eq!(events.iter().filter(|f| f.kind == hangar_core::friction::Kind::SnoozeReturned).count(), 1);
+}
+
+/// RUL-F01: a digest's retry backoff holds the digest, not what became critical while it waited.
+#[tokio::test]
+async fn an_alert_that_became_critical_goes_out_during_a_digests_backoff() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    slack(&h, vec![Kind::Deadline, Kind::RunFailed]).await;
+    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now()).await.expect("quiet");
+    raise(&h, Kind::RunFailed).await;
+    // A summary that failed to send: the channel is in its backoff for two hours.
+    h.e.store().claim_held(ChannelKind::Slack, "nod:failed", &["quiet"], None).await.expect("claim");
+    h.e.store()
+        .finish_batch(ChannelKind::Slack, "nod:failed", hangar_store::DigestOutcome::Retry(Utc::now() + Dur::hours(2)), Utc::now(), false)
+        .await
+        .expect("retry");
+    h.e.alert(Alert::new(Kind::Deadline, Rules::deadline(Utc::now() + Dur::minutes(90))).at("items"), "Deadline", "soon");
+    until(|| async { h.e.store().quiet_waiting(ChannelKind::Slack).await.unwrap_or(0) == 2 }).await;
+    h.e.send_digests_at(Local::now() + Dur::minutes(40)).await;
+    until(|| async { h.sender.requests().len() == 1 }).await;
+    assert!(text(&h.sender.requests()[0].body).contains("eadline is near"), "{:?}", h.sender.requests());
+    assert_eq!(h.e.store().quiet_waiting(ChannelKind::Slack).await.expect("held"), 1, "the digest itself still waits for its backoff");
+}

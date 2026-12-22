@@ -499,11 +499,19 @@ impl Engine {
     fn end_gone_episodes(&self, reg: &Registry) {
         let fix_keys: Vec<String> = reg.problems.iter().map(hangar_core::deffix::problem_key).collect();
         let problems = hangar_core::needs::problem_keys(&fix_keys);
-        let mut healthy: Vec<String> = reg.automations.keys().map(|id| format!("health:{id}")).collect();
-        healthy.push("health:app".into());
+        // An automation is gone only when nothing of it is left: not loaded, not named by a problem (a file that
+        // does not load is still its definition, half-written or mid-edit), and no folder on disk.
+        let named: std::collections::HashSet<&str> =
+            reg.problems.iter().filter(|p| p.kind == Some("automation")).filter_map(|p| p.id.as_deref()).collect();
+        let root = self.inner.layout.root().join("automations");
+        let exists = |id: &str| reg.automations.contains_key(id) || named.contains(id) || root.join(id).exists();
         let store = &self.inner.store;
-        let _ = store.end_episodes_outside("problem:", &problems, "");
-        let _ = store.end_episodes_outside("health:", &healthy, "health:unreadable-");
+        let _ = store.end_episodes_outside("problem:", &|k| problems.iter().any(|p| p == k), "");
+        let _ = store.end_episodes_outside(
+            "health:",
+            &|k| k == "health:app" || k.strip_prefix("health:").is_some_and(exists),
+            "health:unreadable-",
+        );
     }
 
     /// The cached health report for a subject, if one was computed.
@@ -525,6 +533,10 @@ impl Engine {
     /// The episodes a fresh report says are over.
     async fn end_passed_episodes(&self, report: &HealthReport) {
         use hangar_core::enums::CheckStatus;
+        // Only a complete report is proof that a check passes (a cold-cache one is a stand-in).
+        if report.partial {
+            return;
+        }
         let store = &self.inner.store;
         let fails = |keep: &dyn Fn(&hangar_core::model::CheckResult) -> bool| {
             report.checks.iter().any(|c| c.status == CheckStatus::Fail && keep(c))
@@ -656,7 +668,8 @@ impl Engine {
         let env: Vec<(String, String)> = hangar_core::secrets::env_vars();
         checks.extend(crate::health::proxy_credentials_check(&env, &reg.settings.pass_env));
         checks.push(crate::health::audit_chain(self.inner.store.verify_audit().await.map_err(|e| e.to_string())));
-        HealthReport::new(report.subject, checks)
+        // Without the default AI tool's real row it is not the whole report.
+        HealthReport { partial: !ask_tool, ..HealthReport::new(report.subject, checks) }
     }
 
     /// Fail runs interrupted by a restart and attach an investigate item to each.

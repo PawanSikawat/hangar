@@ -124,16 +124,16 @@ impl Engine {
         // The rest of the report is kept as it is. With none yet, one without the default AI
         // tool's row is made (that row starts the tool to ask its version, which the tick must
         // not wait for), and the full one follows in the background.
-        let mut checks = match self.cached_health("app") {
-            Some(r) => r.checks,
+        let (mut checks, partial) = match self.cached_health("app") {
+            Some(r) => (r.checks, r.partial),
             None => {
                 self.refresh_health_in_background();
-                self.app_health_with(&self.registry(), false).await.checks
+                (self.app_health_with(&self.registry(), false).await.checks, true)
             }
         };
         checks.retain(|c| c.id != "disk");
         checks.insert(0, check.clone());
-        self.cache_health(&hangar_core::model::HealthReport::new("app", checks)).await;
+        self.cache_health(&hangar_core::model::HealthReport { partial, ..hangar_core::model::HealthReport::new("app", checks) }).await;
         let level = check.status;
         let due = self.inner.disk_alarm.lock().map(|mut last| {
             let worse = |s: CheckStatus| matches!((s, level), (CheckStatus::Warn, CheckStatus::Fail));

@@ -114,10 +114,11 @@ impl Store {
         .await
     }
 
-    /// The registry was (re)loaded, and that load is the authority on which definitions exist: the episodes under
-    /// `prefix` whose key is not in `keep` (and does not start with `except`) are over, and so are their snoozes.
-    /// Synchronous, because the load is: the episode ends at the moment the load is written, not after it.
-    pub fn end_episodes_outside(&self, prefix: &str, keep: &[String], except: &str) -> Result<usize> {
+    /// The registry was (re)loaded: the episodes under `prefix` whose key `alive` does not vouch for (and that do not
+    /// start with `except`) are over, and so are their snoozes. `alive` must say "yes" for anything that might still
+    /// exist: only proof that it is gone ends an episode. Synchronous, because the load is: the episode ends at the
+    /// moment the load is written, not after it.
+    pub fn end_episodes_outside(&self, prefix: &str, alive: &dyn Fn(&str) -> bool, except: &str) -> Result<usize> {
         let conn = self.conn.lock().map_err(|_| crate::StoreError::Task("connection lock poisoned".into()))?;
         let mut q = conn.prepare("SELECT key FROM episodes WHERE key LIKE ?1")?;
         let like = format!("{prefix}%");
@@ -125,7 +126,7 @@ impl Store {
             .query_map(params![like], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
-            .filter(|k| !keep.contains(k) && (except.is_empty() || !k.starts_with(except)))
+            .filter(|k| !alive(k) && (except.is_empty() || !k.starts_with(except)))
             .collect();
         for k in &gone {
             conn.execute("DELETE FROM episodes WHERE key = ?1", params![k])?;
@@ -217,9 +218,9 @@ mod tests {
             s.episode_since(k, t).await.expect("episode");
         }
         s.set_snooze(snooze("need:problem:a", Utc::now() + Duration::hours(1))).await.expect("snooze");
-        assert_eq!(s.end_episodes_outside("problem:", &["problem:b".to_string()], "").expect("problems"), 1);
-        let keep = ["health:app".to_string(), "health:vote".to_string()];
-        assert_eq!(s.end_episodes_outside("health:", &keep, "health:unreadable-").expect("health"), 1, "only the deleted automation's");
+        assert_eq!(s.end_episodes_outside("problem:", &|k| k == "problem:b", "").expect("problems"), 1);
+        let alive = |k: &str| k == "health:app" || k == "health:vote";
+        assert_eq!(s.end_episodes_outside("health:", &alive, "health:unreadable-").expect("health"), 1, "only the deleted automation's");
         assert!(s.active_snooze("need:problem:a", Utc::now()).await.expect("row").is_none());
         // What is left is still the same episode: reading it again does not start a new one.
         assert_eq!(s.episode_since("problem:b", Utc::now()).await.expect("kept"), t);

@@ -650,10 +650,11 @@ impl Engine {
             // A removed channel's waiting alerts were dropped with it.
             let Some(c) = settings.channels.get(&ch) else { continue };
             let st = store.digest_state(ch.as_str()).await.unwrap_or_default();
+            // What became critical while held goes out at once: a digest's backoff is about the digest.
+            self.promote_critical(ch, c, now_utc).await;
             if st.retry.is_some_and(|r| r > now_utc) {
                 continue;
             }
-            self.promote_critical(ch, c, now_utc).await;
             // Nothing else is sent inside the channel's quiet hours; it all waits, in the database.
             if crate::quiet::quiet_end(&c.quiet, now_utc).is_some() {
                 continue;

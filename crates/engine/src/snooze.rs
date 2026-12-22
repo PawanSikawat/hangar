@@ -49,6 +49,19 @@ pub fn need_cause(n: &Need) -> String {
     )
 }
 
+/// How a snooze stands against what is true now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cover {
+    /// It covers its item.
+    Covers,
+    /// The item is there, but is a different cause or a worse one: the snooze was not set on this.
+    Differs,
+    /// The item is not in what was read: not proof that it is over (a cold health cache), so nothing is decided.
+    Absent,
+    /// The item is known to be elsewhere or gone: there is nothing to come back to.
+    Gone,
+}
+
 /// The key of a row: `draft:<id>`, `need:<key>`, `suggestion:<id>`.
 pub fn key(kind: &str, id: &str) -> String {
     format!("{kind}:{id}")
@@ -221,29 +234,38 @@ impl Engine {
         Ok(())
     }
 
-    /// Whether a snooze still covers what it was set on. THE one answer (#50): every list, count, offer,
-    /// notification and digest asks it, through [`Self::snoozed_keys`], [`Self::is_snoozed`] or
-    /// [`Self::alert_silenced`]. A snooze covers an item only while the item is still in the state it was
-    /// snoozed in: a draft that is pending, a suggestion that is pending, a need that is still waiting for
-    /// the same cause. Anything else (decided, failed, sending, gone, a new hold) voids it.
-    async fn snooze_valid(&self, r: &SnoozeRow, needs: &[Need]) -> bool {
+    /// How a snooze stands against what is true now (#50). THE one answer to "does it still cover": every list, count,
+    /// offer, notification and digest asks it, through [`Self::snoozed_keys`], [`Self::is_snoozed`] or
+    /// [`Self::alert_silenced`]. It covers an item only while the item is still in the state it was snoozed in: a draft
+    /// or suggestion that is pending, a need that is waiting for the same cause (the same episode, the same severity).
+    async fn cover(&self, r: &SnoozeRow, needs: &[Need]) -> Cover {
         let id = r.key.split_once(':').map(|(_, i)| i).unwrap_or_default();
+        let known = |pending: bool| if pending { Cover::Covers } else { Cover::Gone };
         match r.kind.as_str() {
             // A read that fails says nothing: only a draft or suggestion known to be elsewhere or gone voids one.
             "draft" => match self.inner.store.get_draft(id).await {
-                Ok(d) => d.status == DraftStatus::Pending,
-                Err(hangar_store::StoreError::NotFound(_)) => false,
-                Err(_) => true,
+                Ok(d) => known(d.status == DraftStatus::Pending),
+                Err(hangar_store::StoreError::NotFound(_)) => Cover::Gone,
+                Err(_) => Cover::Covers,
             },
             "suggestion" => match self.inner.store.get_suggestion(id).await {
-                Ok(s) => s.status == hangar_core::tune::SuggestionStatus::Pending,
-                Err(hangar_store::StoreError::NotFound(_)) => false,
-                Err(_) => true,
+                Ok(s) => known(s.status == hangar_core::tune::SuggestionStatus::Pending),
+                Err(hangar_store::StoreError::NotFound(_)) => Cover::Gone,
+                Err(_) => Cover::Covers,
             },
-            // A need covers by what it is now: the same cause, the same severity. Never by a guess about the past.
-            "need" => needs.iter().any(|n| n.key == id && need_cause(n) == r.cause),
-            _ => false,
+            // A need that is not in the list now is not known to be over: the health cache may be cold. It is
+            // `Absent`, which hides nothing and deletes nothing; only a need that is there with another cause differs.
+            "need" => match needs.iter().find(|n| n.key == id) {
+                Some(n) if need_cause(n) == r.cause => Cover::Covers,
+                Some(_) => Cover::Differs,
+                None => Cover::Absent,
+            },
+            _ => Cover::Gone,
         }
+    }
+
+    async fn snooze_valid(&self, r: &SnoozeRow, needs: &[Need]) -> bool {
+        self.cover(r, needs).await == Cover::Covers
     }
 
     /// The snoozes running now that still cover what they were set on. One that no longer does is removed.
@@ -357,9 +379,15 @@ impl Engine {
         let needs = if ended.iter().any(|s| s.kind == "need") { self.needs_all().await } else { Vec::new() };
         let mut n = 0;
         for s in ended {
-            if !self.snooze_valid(&s, &needs).await {
-                let _ = store.clear_snooze(&s.key).await;
-                continue;
+            match self.cover(&s, &needs).await {
+                Cover::Covers => {}
+                // It was not hiding what is there now, or what it hid is gone: removed quietly.
+                Cover::Differs | Cover::Gone => {
+                    let _ = store.clear_snooze(&s.key).await;
+                    continue;
+                }
+                // Not seen (the cache is cold): kept, and reported once the need is seen again.
+                Cover::Absent => continue,
             }
             if store.mark_snooze_returned(&s.key, now).await.unwrap_or(false) {
                 n += 1;

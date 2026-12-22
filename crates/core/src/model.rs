@@ -560,6 +560,10 @@ pub struct HealthReport {
     pub status: CheckStatus,
     pub checks: Vec<CheckResult>,
     pub checked_at: DateTime<Utc>,
+    /// Made without something the full report has (the app's, without the default AI tool's row, while the cache is
+    /// cold): good enough to show, never proof that a check passes.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 impl HealthReport {
@@ -570,7 +574,7 @@ impl HealthReport {
         } else {
             CheckStatus::Skip
         });
-        Self { subject: subject.into(), status, checks, checked_at: Utc::now() }
+        Self { subject: subject.into(), status, checks, checked_at: Utc::now(), partial: false }
     }
 
     /// Checks that stop a run from starting.
