@@ -2667,6 +2667,7 @@ async fn a_suggestion_decided_after_it_changed_decides_nothing() {
 fn blocked_run(id: &str) -> hangar_core::model::Run {
     let now = chrono::Utc::now();
     hangar_core::model::Run {
+        kind: hangar_core::model::RunKind::Real,
         id: id.into(),
         automation_id: "vote".into(),
         case_id: None,

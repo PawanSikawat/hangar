@@ -50,11 +50,11 @@ impl Subject<'_> {
     }
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Everything the Inbox shows of a draft besides the draft: the one thing the draft's view serializes
     /// and its `seen` hashes.
     pub async fn draft_shown(&self, d: &Draft) -> core::DraftShown {
-        core::DraftShown::of(&self.registry(), d, self.draft_flagged(d).await)
+        self.policy_now().draft_view(d, self.draft_flagged(d).await)
     }
 
     /// Whether the draft's case is flagged for possible prompt injection (#2).

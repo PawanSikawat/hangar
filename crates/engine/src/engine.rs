@@ -121,6 +121,13 @@ impl CurrentPolicy {
         self.reg.automations.get(id).map(|a| &a.spec)
     }
 
+    /// What the Inbox shows of a draft besides the draft itself (#62), from the definitions as they are now: the
+    /// one place a draft's view and its `seen` read the action, its contract and its connector, so both follow
+    /// the owner's current definitions (#64), whatever scope asks.
+    pub(crate) fn draft_view(&self, d: &hangar_core::model::Draft, flagged: bool) -> hangar_core::seen::DraftShown {
+        hangar_core::seen::DraftShown::of(&self.reg, d, flagged)
+    }
+
     /// An automation's per-action permissions as they are now (none when it no longer exists).
     pub(crate) fn permissions_of(&self, id: &str) -> hangar_core::spec::automation::PermissionsSpec {
         self.automation_spec(id).map(|s| s.permissions.clone()).unwrap_or_default()
