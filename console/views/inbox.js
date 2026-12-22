@@ -494,6 +494,76 @@ function detailFor(d0, over = {}) {
     ${card({ title: "Decision", body: grid(3, [kv("Policy", d.ap ? html`auto <span class="muted">· autopilot since 18 Dec</span>` : d.shadow ? html`auto <span class="muted">· shadow: waits for you</span>` : "approve"), kv("Decided", pending ? "—" : `${d.age} ago`, pending ? "" : html`from ${d.chat || (d.ap ? "autopilot" : "the Inbox")}`), kv("Outcome", d.status === "sent" ? (d.changed ? "sent; Gmail changed 1 link" : "copied; sent by hand") : d.status === "failed" ? (agent ? "nothing sent" : "exit 1") : d.status === "rejected" ? (d.refused ? "refused by the contract" : "rejected: already voted on the thread") : d.status === "superseded" ? "superseded by a newer draft" : "—")]) })}`;
 }
 
+
+// ---- #45 Approve similar drafts as one batch --------------------------------------------------
+// A group is computed (the same rule the route asks again at decide time): one automation, one
+// action, every draft inside its contract, none flagged, held, in shadow mode or to someone new.
+// The Inbox shows it as one row; opening it lists every draft whole. j/k move, x takes one out,
+// a approves the rest (each through its own gate, one by one), r rejects them.
+const BATCH = [
+  { id: "b1", subject: "Re: [PR #431] Retry the artifact upload", to: "author@example.org", body: "Thanks for the update.\n\nThe retry now backs off, which is what I asked for. One small thing: the log line on the last attempt says \"retrying\" when it has given up.\n\nApprove otherwise.", why: "You approve short reviews that name one nit." },
+  { id: "b2", subject: "Re: [PR #429] Docs: describe the plugin hooks", to: "author@example.org", cc: "dev@lists.example.org", body: "The hook table reads well.\n\nCould the example show the return value too? A reader will wonder.\n\nApprove after that.", why: "The PR is docs only; your earlier reviews of docs PRs were short." },
+  { id: "b3", subject: "Re: [PR #427] Pin the CI image", to: "author@example.org", body: "Looks good. Pinning by digest is the right call.\n\nApprove.", why: "A one-line change you have approved before." },
+  { id: "b4", subject: "Re: [PR #426] Rename the queue option", to: "author@example.org", body: "The rename is consistent across the docs and the tests.\n\nPlease keep the old name as an alias for one release, so existing configs still load.\n\nApprove with that change.", why: "Renames: you ask for an alias each time." },
+  { id: "b5", subject: "Re: [PR #424] Fix a typo in the retry guide", to: "author@example.org", body: "Thanks, merged on my side.\n\nApprove.", why: "A typo fix." },
+  { id: "b6", subject: "Re: [PR #422] Add a timeout to the health probe", to: "author@example.org", body: "The timeout default of 5 s is fine for local runs.\n\nOn slow disks the probe may time out and report a healthy tool as failing. Could the message say it was a timeout, not a failure?\n\nApprove after that.", why: "Behaviour change with a user-visible message: you comment on wording." },
+];
+
+function groupRow(on, extra = "") {
+  return row(runRing("queued"), html`<a href="#">6 replies from pr-digest</a>`, "1h", meta([html`<span class="info">review together</span>`, "Reply on the dev list", extra]), { on, id: "group:pr-digest:list-reply" });
+}
+
+// The Inbox with the group as one row, and the drafts that must stay alone still on their own.
+function groupList(sel, { flagged = true, alone = true } = {}) {
+  const lone = (id, subject, tags, on) => row(runRing("queued"), html`<a href="#">${subject}</a>`, "9m", meta(tags), { on, id });
+  return html`<div class="list-top">${tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], "pending", "", { hrefFor: () => "#" })}</div>
+    <div class="rows">${groupRow(sel === "g")}${flagged ? lone("d8", "Re: [DISCUSS] Rename the default queue", [html`<span class="bad">flagged case</span>`, "Reply on the dev list", "Lumen discussions"], false) : ""}${alone ? lone("d9", "Re: [PR #433] A first contribution from someone new", [html`<span class="warn">new recipient</span>`, "Reply on the dev list", "Weekly PR digest"], false) : ""}${lone("d2", "Comment on example/lumen#4711", ["Comment on a GitHub PR", "Lumen discussions"], false)}</div>
+    ${sel === "g" ? keys([["j k", "move"], ["x", "take out"], ["a", "approve the rest"], ["r", "reject them"]]) : keys([["j k", "move"], ["a", "approve"], ["r", "reject"]])}`;
+}
+
+// One draft in the batch, whole: where it goes, its full text, why it was proposed.
+function batchItem(d, i, n, { kb = false, out = false, changed = false } = {}) {
+  return card({
+    cls: `batch-item${kb ? " kb" : ""}${out ? " out" : ""}${changed ? " changed" : ""}`,
+    title: html`${i + 1} of ${n} · ${d.subject}`,
+    right: html`${out ? pill(changed ? "changed since: not in this batch" : "taken out", changed ? "warn" : "") : ""}${lnk("Open alone", "#")}${changed ? "" : btn(out ? "Put back" : "Take out", { cls: "sm", icon: out ? "plus" : "x", kbd: "x" })}`,
+    body: html`<div class="to"><span>goes to <b>${d.to}</b>${d.cc ? html`, cc <b>${d.cc}</b>` : ""}</span><span>replies to author@example.org's message of 14 Dec</span><span>action <b>Reply on the dev list</b></span></div><div class="draft-text">${d.body}</div><div class="why">Why: ${d.why}</div>`,
+  });
+}
+
+function groupDetail({ cursor = 0, out = [], changed = [], result = null } = {}) {
+  const taking = BATCH.filter((_, i) => !out.includes(i) && !changed.includes(i)).length;
+  return html`
+    ${dhead(html`${pill("batch", "info")}<span class="muted">6 drafts from pr-digest · every one inside its contract</span>`,
+      result ? "" : html`${btn(`Reject ${taking}`, { icon: "x", kbd: "r" })}${btn(`Approve ${taking}`, { kind: "primary", icon: "send", kbd: "a" })}`,
+      { href: "#", label: "Inbox" })}
+    ${head("6 replies from pr-digest", [lnk("pr-digest", "#"), "Reply on the dev list", html`proposed 1h ago`])}
+    ${!result && changed.length ? alert("This batch changed while you were reading it.", html`1 changed, 1 new draft joined. What you approve is only what is shown below, minus anything changed or taken out. ${btn("Reload", { cls: "sm", icon: "refresh" })}`, "warn") : ""}
+    ${result ? batchResult(result) : alert("Read each one: nothing is sent until you approve.", html`<b>x</b> takes a draft out; it stays in the Inbox, unchanged. Each of the rest still goes through its own checks, one by one, as if you had opened it. A draft that changed since you opened this list is left out and says so; one decided somewhere else is skipped and says so. After approving, each draft has its own full 60 s undo window, and each can be undone on its own.`, "info")}
+    ${result ? "" : html`<div class="batch">${BATCH.map((d, i) => batchItem(d, i, BATCH.length, { kb: i === cursor, out: out.includes(i), changed: changed.includes(i) }))}</div>`}`;
+}
+
+// What a batch came to: what went (and its shared window), and what did not, with why.
+function batchResult({ sending = 4, failed = 0, skipped = [] } = {}) {
+  const rows = BATCH.slice(0, sending + failed).map((d, i) => [
+    html`<a href="#">${d.subject}</a>`,
+    i < sending ? pill("sending", "info") : pill("failed", "bad"),
+    i < sending ? html`<span class="muted">sends in 48 s</span>` : html`<span class="bad">Gmail refused the call; nothing was sent</span>`,
+    i < sending ? btn("Undo", { cls: "sm", icon: "x" }) : "",
+  ]);
+  return html`
+    ${alert(`${sending} are sending, the last in 48 s; ${skipped.length} were skipped${failed ? `, ${failed} failed` : ""}.`, html`Each has its full undo window. Undo puts one back in the Inbox, unchanged, without touching the others. The skipped drafts were not sent; each is still waiting for you.`, skipped.length || failed ? "warn" : "ok")}
+    ${card({ icon: "send", title: "Decided", tag: rows.length, body: tbl(["Draft", "Now", "", ""], rows) })}
+    ${skipped.length ? card({ icon: "alert", title: "Skipped, nothing sent", tag: skipped.length, body: tbl(["Draft", "Why"], skipped.map(([id, why]) => [html`<a href="#">${BATCH[id].subject}</a>`, why])) }) : ""}`;
+}
+
+function groupPage(opts = {}) {
+  top(["Work", "Inbox", "6 replies from pr-digest"]);
+  const { list: L, detail: D } = layout("split", { sel: true });
+  L(groupList("g", opts.list || {}));
+  D(groupDetail(opts));
+}
+
 function pageWith(sel, over) {
   const d = DRAFTS.find((x) => x.id === sel);
   top(["Work", "Inbox", d.subject]);
@@ -565,6 +635,13 @@ view("inbox", {
     "proposal-reject": { label: "Rejecting a proposed change, with a reason", sel: true, covers: ["POST /proposals/:id/reject", "the reason teaches the next one"], render: () => { proposalPage(); dialog("Reject this rule?", html`<div>Your reason is kept and shown to the next analysis, so it does not propose the same again.</div>${input("I like the checks after the verdict", { name: "reason", ph: "Why (optional)" })}`, dialogActions("Reject", { kind: "danger" }), { icon: "x" }); } },
     "proposal-accepted": { label: "Accepted: the rule is written", sel: true, covers: ["learned.md written atomically", "revert from the automation page"], render: () => { proposalPage({ status: "accepted" }); toasts([["Rule added · saved to automations/pr-review/guidelines/learned.md", "ok"]]); } },
     "proposal-refused-edit": { label: "Your edit is refused (an address)", sel: true, covers: ["the same checks as the model's rule"], render: () => { proposalPage({ editing: true }); toasts([["Not accepted: the rule has a link or an address. Nothing was written.", "bad"]]); } },
+    "group-row": { label: "Similar drafts are one row; flagged, new-recipient and other drafts stay on their own (#45)", covers: ["GET /drafts/groups", "one automation, one action", "stay alone: flagged, held, over contract, new recipient, edited contract, shadow, review_alone"], badges: { inbox: 9 }, render: () => { top(["Work", "Inbox"]); const { list: L, detail: D } = layout("split"); L(groupList("")); D(empty("Select a draft", "Its full text, where it goes and why the automation proposed it are shown here.", { icon: "inbox" })); } },
+    "group-review": { tall: true, label: "The group opened: every draft whole, j/k move (#45)", sel: true, covers: ["full text of each draft", "who it goes to", "Approve N (a), Reject N (r)", "nothing sent until a"], badges: { inbox: 9 }, render: () => groupPage({ cursor: 1 }) },
+    "group-taken-out": { tall: true, label: "One taken out with x: Approve 5, it stays in the Inbox (#45)", sel: true, covers: ["x takes one out", "the count in the button", "Put back"], badges: { inbox: 9 }, render: () => groupPage({ cursor: 3, out: [2] }) },
+    "group-changed": { tall: true, label: "The batch went stale while open: the changed draft is left out, Reload reads it again (#45)", sel: true, covers: ["frozen snapshot", "text hash differs", "never approved unseen", "new drafts only after Reload"], badges: { inbox: 9 }, render: () => { groupPage({ cursor: 0, out: [4], changed: [4] });  } },
+    "group-result": { tall: true, label: "Approved: one shared undo window, each draft undone alone (#45)", sel: true, covers: ["POST /drafts/batch", "decided and skipped lists", "send_at", "POST /drafts/:id/undo per draft"], badges: { inbox: 3 }, render: () => groupPage({ result: { sending: 4, skipped: [[4, "it changed after it was shown; open it in Hangar"], [5, "it is already rejected"]] } }) },
+    "group-failed": { tall: true, label: "Partial failure: what went, what failed, what was skipped (#45)", sel: true, covers: ["each draft succeeds or fails alone", "both outcomes listed"], badges: { inbox: 3 }, render: () => groupPage({ result: { sending: 3, failed: 1, skipped: [[4, "it must be decided on its own: it goes to somebody this automation has not sent this action to before"]] } }) },
+    "group-reject": { tall: true, label: "Reject the rest, with one reason (#45)", sel: true, covers: ["POST /drafts/batch verb reject", "one reason for all"], badges: { inbox: 9 }, render: () => { groupPage({ cursor: 1 }); dialog("Reject these 6 drafts?", html`<div>Each is rejected on its own, as shown; the automation is not told, and the rejections are recorded. Your reason is kept with each.</div>${input("", { name: "reason", ph: "Why (optional)" })}`, dialogActions("Reject 6", { kind: "primary" }), { icon: "x" }); } },
     "key-opens-first": { label: "A shortcut on a highlighted row opens it first; it never acts on a draft you cannot see (#40 WEB-F01)", sel: true, covers: ["j/k highlight only", "a/d/r act on the open item", "a second press acts"], render: () => { page("pending", "d2"); toasts([["Opened: Comment on example/lumen#4711 · press a again to approve it", "info"]]); } },
     "edit-kept": { label: "You are editing and a run finishes: the page updates around your text, never over it (#40 WEB-F03)", sel: true, covers: ["live refresh skips the form while it holds edits", "the edit marker", "Send uses the edited text", "redraws after you send or leave"], render: () => { pageWith("d1", { edited: true }); toasts([["Run finished · Weekly PR digest", "info"]]); } },
     manual: { label: "Manual draft (dev-list reply)", sel: true, covers: ["edit subject and body", "Copy & approve (a)", "Reject (r)"], render: () => page("pending", "d1") },
