@@ -32,12 +32,11 @@ pub struct DraftEdit {
     pub target: Option<String>,
 }
 
-/// What drafts decided in one batch share (#45).
+/// What drafts decided in one batch share (#45): only that they were decided together. Each keeps its own
+/// full undo window.
 pub(crate) struct Together {
     /// How many drafts the owner decided at once: the friction log's batch size.
     pub size: u32,
-    /// When every draft's undo window ends.
-    pub window_end: chrono::DateTime<Utc>,
 }
 
 /// An audit payload that also says the decision was part of a batch.
@@ -261,8 +260,8 @@ impl Engine {
     }
 
     /// The one approve path: the Inbox, a chat and a batch (#45) all end here.
-    /// `together`: this decision is one of a batch, whose drafts share one undo
-    /// window and are marked as decided together in the friction log.
+    /// `together`: this decision is one of a batch; the friction log marks it. Its undo
+    /// window is its own, the action's whole length.
     pub(crate) async fn decide_draft_in(
         &self,
         id: &str,
@@ -369,8 +368,7 @@ impl Engine {
             d.target = Some(t).filter(|t| !t.trim().is_empty());
         }
         if undo > 0 {
-            // A batch's drafts end their window at the same moment.
-            let at = together.map_or_else(|| Utc::now() + chrono::Duration::seconds(undo as i64), |t| t.window_end);
+            let at = Utc::now() + chrono::Duration::seconds(undo as i64);
             d.send_at = Some(at);
             d.status = next;
             if !self.inner.store.update_draft(d.clone(), next).await? {
@@ -388,8 +386,7 @@ impl Engine {
             .await;
             self.inner.bus.publish("draft", Some(id));
             self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Approve, origin.via, &d)).await;
-            let wait = if together.is_some() { (at - Utc::now()).to_std().unwrap_or_default() } else { Duration::from_secs(undo) };
-            self.send_after_undo_window(id.to_string(), at, wait, origin.via, None);
+            self.send_after_undo_window(id.to_string(), at, Duration::from_secs(undo), origin.via, None);
             // Your decision, as saved, is evidence about the contract too (#14 slice 10).
             let _ = self.suggest_contract(&d.action).await;
             return Ok(d);

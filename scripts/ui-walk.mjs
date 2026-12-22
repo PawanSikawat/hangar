@@ -295,23 +295,32 @@ await step("inbox-group-reject", async () => {
   if ((await api("GET", "/drafts/groups")).find((x) => x.automation_id === "pr-review")?.drafts.length !== 4) throw new Error("cancelling the dialog rejected something");
 });
 await step("inbox-group-result", async () => {
-  const members = new Set((await api("GET", "/drafts/groups")).find((x) => x.automation_id === "pr-review").drafts.map((d) => d.id));
-  const before = (await api("GET", "/drafts?limit=1000")).filter((d) => members.has(d.id));
+  const members = (await api("GET", "/drafts/groups")).find((x) => x.automation_id === "pr-review").drafts;
+  // Something else decides one of the drafts while the batch is open: the page says so, and what it sends is
+  // still only what it drew (minus that one, which is no longer waiting).
+  const outside = members[members.length - 1];
+  await api("POST", `/drafts/${outside.id}/reject`, {});
+  await expect(() => b.eval("document.body.textContent.includes('changed while you were reading it') && document.querySelectorAll('.batch-item.changed').length === 1"), "the open batch is marked stale, the draft marked");
+  await expect(() => b.eval("document.querySelector('[data-bapprove]')?.textContent.includes('Approve 2')"), "Approve 2: the changed one and the taken-out one are left out");
+  await shoot("inbox-group-stale");
+  const before = (await api("GET", "/drafts?limit=1000")).filter((d) => members.some((x) => x.id === d.id));
   await b.key("a");
-  await expect(() => b.eval("document.body.textContent.includes('3 decided') && document.querySelectorAll('[data-bundo]').length === 3"), "three decided, each with its own Undo");
-  const sending = (await api("GET", "/drafts?limit=1000")).filter((d) => d.status === "sending" && before.some((x) => x.id === d.id));
-  if (sending.length !== 3 || new Set(sending.map((d) => d.send_at)).size !== 1) throw new Error(`three drafts in one window: ${JSON.stringify(sending.map((d) => d.send_at))}`);
-  const kept = before.filter((d) => !sending.some((x) => x.id === d.id));
-  if (kept.length !== 1 || kept[0].status !== "pending") throw new Error("the one taken out still waits");
+  await expect(() => b.eval("document.body.textContent.includes('2 decided') && document.querySelectorAll('[data-bundo]').length === 2"), "two decided, each with its own Undo");
+  const after = (await api("GET", "/drafts?limit=1000")).filter((d) => members.some((x) => x.id === d.id));
+  const sending = after.filter((d) => d.status === "sending");
+  if (sending.length !== 2) throw new Error(`two drafts in a window: ${JSON.stringify(after.map((d) => d.status))}`);
+  const secs = 5;
+  for (const d of sending) if (new Date(d.send_at) - Date.now() < (secs - 3) * 1000 && d.status === "sending") throw new Error("a batched draft has less than its undo window");
+  if (after.find((d) => d.id === outside.id).status !== "rejected") throw new Error("the draft decided elsewhere was touched");
+  if (after.filter((d) => d.status === "pending").length !== 1) throw new Error("the one taken out still waits");
   await shoot("inbox-group-result");
-  // Undo one: it is back in the Inbox on its own; the other two keep their window.
+  // Undo one: it is back in the Inbox on its own; the other keeps its window.
   await b.click("[data-bundo]");
-  await expect(() => b.eval("document.body.textContent.includes('undone: back in the Inbox') && document.querySelectorAll('[data-bundo]').length === 2"), "that one is undone, the others still wait out the window");
-  const after = (await api("GET", "/drafts?limit=1000")).filter((d) => before.some((x) => x.id === d.id));
-  if (after.filter((d) => d.status === "pending").length !== 2) throw new Error("the undone and the taken-out drafts wait");
+  await expect(() => b.eval("document.body.textContent.includes('undone: back in the Inbox') && document.querySelectorAll('[data-bundo]').length === 1"), "that one is undone, the other still waits out its window");
+  if ((await api("GET", "/drafts?limit=1000")).filter((d) => members.some((x) => x.id === d.id) && d.status === "pending").length !== 2) throw new Error("the undone and the taken-out drafts wait");
   // Time and keys per decided draft are in the friction log, for drafts decided together.
   await b.eval("import('/friction.js').then((m) => m.flushFriction()).then(() => true)");
-  await expect(async () => (await api("GET", "/friction")).summary?.measures?.find((m) => m.key === "decide.grouped_inputs")?.n >= 2, "the two grouped decisions that stand (one was undone) measured");
+  await expect(async () => (await api("GET", "/friction")).summary?.measures?.find((m) => m.key === "decide.grouped_inputs")?.n >= 1, "the grouped decision that stands (one was undone) measured");
 });
 await step("cases-flagged", async () => {
   const run = await api("GET", `/runs/${await runId(/Rename the default queue/)}`);

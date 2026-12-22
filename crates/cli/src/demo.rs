@@ -473,7 +473,8 @@ async fn batch_replies(engine: &Engine) -> Result<()> {
             shadow: false,
         };
         engine.store().save_run(run).await?;
-        engine.store().save_draft(draft).await?;
+        let hash = engine.registry().actions.get("list-reply").map(|a| a.fingerprint());
+        engine.store().save_draft_for(draft, hash).await?;
     }
     Ok(())
 }

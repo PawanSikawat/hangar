@@ -1203,7 +1203,7 @@ impl Engine {
             } else if auto && shadow {
                 d.shadow = true;
             }
-            if let Err(e) = self.inner.store.save_draft(d.clone()).await {
+            if let Err(e) = self.inner.store.save_draft_for(d.clone(), reg.actions.get(&d.action).map(|a| a.fingerprint())).await {
                 tracing::warn!("could not save a draft: {e}");
                 let name = if reg.actions.contains_key(&d.action) { format!("`{}`", d.action) } else { "an unknown action".into() };
                 unsaved.push(format!("a draft for {name} ({e})"));

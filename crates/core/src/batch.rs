@@ -9,9 +9,10 @@
 
 use std::collections::HashSet;
 
+use crate::enums::AccessLevel;
 use crate::enums::{DraftStatus, Policy};
 use crate::model::Draft;
-use crate::remote::{Refusal, action_refusal};
+use crate::remote::names_tool;
 use crate::spec::action::{ActionKind, ActionSpec};
 use crate::spec::connector::ConnectorSpec;
 use crate::str_enum;
@@ -80,9 +81,9 @@ pub struct Facts<'a> {
     pub flagged: bool,
     /// It breaks its action's contract (or hides text from the Inbox).
     pub contract_broken: bool,
-    /// Its action's definition changed after the draft was proposed.
+    /// Its action's definition is not the one it had when the draft was proposed (or was not recorded then).
     pub contract_edited: bool,
-    /// Recipients this automation has already sent this action to, from drafts that went out ([`recipients`]).
+    /// Who this automation has already sent this action to, from drafts that went out ([`reaches`]).
     pub known: &'a HashSet<String>,
 }
 
@@ -117,8 +118,7 @@ pub fn alone(f: &Facts) -> Option<Alone> {
     if a.never_auto {
         return Some(Alone::NeverAuto);
     }
-    // `never_remote` is about chats, not batches: only what could make a send irreversible counts here.
-    if matches!(action_refusal(Some(a), f.connector), Some(Refusal::Destructive | Refusal::UnknownConnector)) {
+    if send_is_irreversible(a, f.connector) {
         return Some(Alone::Destructive);
     }
     match &a.kind {
@@ -129,7 +129,7 @@ pub fn alone(f: &Facts) -> Option<Alone> {
     if d.delivery.as_ref().is_some_and(|x| x.checking() || x.unchecked.is_some()) {
         return Some(Alone::Unchecked);
     }
-    let to = recipients(d);
+    let to = reaches(d);
     if to.is_empty() {
         return Some(Alone::NoRecipient);
     }
@@ -139,24 +139,33 @@ pub fn alone(f: &Facts) -> Option<Alone> {
     None
 }
 
-/// Who a draft goes to, normalised: the people the run named and the people on the
-/// message it replies to (as Hangar read it); only when there are none, its target.
-pub fn recipients(d: &Draft) -> Vec<String> {
+/// Who a send reaches, normalised: the people it is addressed to and copied to, as it will go; only
+/// when it is addressed to nobody and replies to no message, its target. This one function says who a
+/// draft reaches for the Inbox, for the new-recipient check and for the set of people already sent to,
+/// so what the owner is shown is what is checked.
+pub fn reaches(d: &Draft) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     if let Some(x) = &d.delivery {
         out.extend(x.to.iter().chain(&x.cc).cloned());
-        if let Some(r) = &x.resolved {
-            out.push(r.sender.clone());
-            out.extend(r.to.iter().chain(&r.cc).cloned());
+        if out.is_empty() && x.message_id.is_none() {
+            out.extend(d.target.iter().cloned());
         }
-    }
-    if out.is_empty() {
+    } else {
         out.extend(d.target.iter().cloned());
     }
     let mut out: Vec<String> = out.iter().map(|s| address(s)).filter(|s| !s.is_empty()).collect();
     out.sort();
     out.dedup();
     out
+}
+
+/// Whether the action's send (or draft) tool is one its connector files as destructive, or its connector is
+/// not known so that cannot be told. Nothing else decides this: no other flag of the action can end it early.
+pub fn send_is_irreversible(action: &ActionSpec, connector: Option<&ConnectorSpec>) -> bool {
+    let ActionKind::Agent { send, draft, .. } = &action.kind else { return false };
+    let Some(c) = connector else { return true };
+    let destructive = c.levels.get(&AccessLevel::Destructive).map(Vec::as_slice).unwrap_or_default();
+    [send, draft].into_iter().flatten().any(|tool| destructive.iter().any(|e| names_tool(e, tool)))
 }
 
 /// `Name <a@b.c>` is `a@b.c`; everything is lower case and trimmed.
@@ -208,17 +217,42 @@ mod tests {
         assert_eq!(address("a > b < c"), "a > b < c");
     }
 
+    fn action(yaml: &str) -> ActionSpec {
+        crate::yaml::from_str(yaml).expect("an action")
+    }
+
+    fn gmail(destructive: &str) -> ConnectorSpec {
+        crate::yaml::from_str(&format!("name: Gmail\nlevels:\n  read: [mcp__g__search]\n  destructive: [{destructive}]\n"))
+            .expect("a connector")
+    }
+
+    /// No other flag of an action can end the check early: `never_remote` once did, before destructive was looked at.
     #[test]
-    fn recipients_come_from_the_delivery_then_the_target() {
+    fn an_irreversible_send_is_found_whatever_else_the_action_says() {
+        let send = |extra: &str| action(&format!("name: A\ntype: agent\nconnector: gmail\nsend: mcp__g__delete\n{extra}"));
+        let destructive = gmail("mcp__g__delete");
+        let harmless = gmail("mcp__g__other");
+        for extra in ["", "never_remote: true\n", "never_auto: true\nnever_remote: true\n", "review_alone: true\n"] {
+            assert!(send_is_irreversible(&send(extra), Some(&destructive)), "destructive: {extra}");
+            assert!(send_is_irreversible(&send(extra), None), "no known connector: {extra}");
+            assert!(!send_is_irreversible(&send(extra), Some(&harmless)), "a harmless one: {extra}");
+        }
+        let draft_only = action("name: A\ntype: agent\nconnector: gmail\ndraft: mcp__g__delete\n");
+        assert!(send_is_irreversible(&draft_only, Some(&destructive)), "a draft tool counts too");
+        assert!(!send_is_irreversible(&action("name: A\ntype: manual\nnever_remote: true\n"), None), "an action with no connector");
+    }
+
+    #[test]
+    fn who_a_send_reaches_is_to_and_cc_then_the_target_of_a_message_to_nobody() {
         let mut d = draft();
-        assert_eq!(recipients(&d), ["example/lumen#7"]);
+        assert_eq!(reaches(&d), ["example/lumen#7"]);
         d.delivery = Some(DeliveryTarget {
             to: vec!["B <b@x.org>".into()],
             cc: vec!["a@x.org".into(), "A@X.org".into()],
             resolved: Some(ResolvedMessage {
                 subject: String::new(),
                 sender: "S <s@x.org>".into(),
-                to: vec!["b@x.org".into()],
+                to: vec!["z@x.org".into()],
                 cc: vec![],
                 date: None,
                 thread_id: None,
@@ -226,10 +260,14 @@ mod tests {
             }),
             ..Default::default()
         });
-        assert_eq!(recipients(&d), ["a@x.org", "b@x.org", "s@x.org"], "sorted, de-duplicated, target ignored once people are named");
+        assert_eq!(reaches(&d), ["a@x.org", "b@x.org"], "to and cc as sent; the message replied to adds nobody");
+        d.delivery = Some(DeliveryTarget { message_id: Some("m".into()), ..Default::default() });
+        assert!(reaches(&d).is_empty(), "a reply addressed to nobody reaches nobody Hangar can name");
+        d.delivery = Some(DeliveryTarget::default());
+        assert_eq!(reaches(&d), ["example/lumen#7"]);
         d.delivery = None;
         d.target = Some("  ".into());
-        assert!(recipients(&d).is_empty());
+        assert!(reaches(&d).is_empty());
         assert_eq!(group_key(&d), "group:a:x");
         assert_eq!(Alone::NewRecipient.to_string(), "new_recipient");
     }

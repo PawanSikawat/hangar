@@ -70,6 +70,14 @@ outbox:
   find: [mcp__g__search]
   draft: mcp__g__draft
   instructions: Draft.
+purge_nr:
+  name: Purge, never remote
+  type: agent
+  connector: gmail
+  find: [mcp__g__search]
+  send: mcp__g__delete
+  never_remote: true
+  instructions: Delete.
 purge:
   name: Purge
   type: agent
@@ -123,6 +131,8 @@ struct P {
     eval: bool,
     decided_days_ago: Option<i64>,
     message: Option<&'static str>,
+    cc: Option<&'static str>,
+    sender: Option<&'static str>,
 }
 
 impl P {
@@ -140,6 +150,8 @@ impl P {
             eval: false,
             decided_days_ago: None,
             message: None,
+            cc: None,
+            sender: None,
         }
     }
 }
@@ -197,14 +209,26 @@ async fn make(h: &H, p: P) -> Draft {
         delivery: None,
         shadow: p.shadow,
     };
-    if p.to.is_some() || p.message.is_some() {
+    if p.to.is_some() || p.message.is_some() || p.cc.is_some() || p.sender.is_some() {
         d.delivery = Some(DeliveryTarget {
             to: p.to.map(|t| vec![t.to_string()]).unwrap_or_default(),
+            cc: p.cc.map(|t| vec![t.to_string()]).unwrap_or_default(),
             message_id: p.message.map(str::to_string),
+            resolved: p.sender.map(|s| hangar_core::model::ResolvedMessage {
+                subject: "A thread".into(),
+                sender: s.into(),
+                to: vec![],
+                cc: vec![],
+                date: None,
+                thread_id: None,
+                url: None,
+            }),
             ..Default::default()
         });
     }
-    h.e.store().save_draft(d.clone()).await.expect("draft");
+    // As the runner saves one: with the digest of the action it was proposed against.
+    let hash = h.e.registry().actions.get(p.action).map(|a| a.fingerprint());
+    h.e.store().save_draft_for(d.clone(), hash).await.expect("draft");
     d
 }
 
@@ -328,7 +352,9 @@ async fn every_draft_that_must_stay_alone_does() {
         stays_alone(&h, one, why).await;
     }
     // By hand, draft-only outbox, destructive send, a reply whose destination is not checked yet.
-    for (action, why) in [("hand", Alone::Manual), ("outbox", Alone::DraftOnly), ("purge", Alone::Destructive)] {
+    for (action, why) in
+        [("hand", Alone::Manual), ("outbox", Alone::DraftOnly), ("purge", Alone::Destructive), ("purge_nr", Alone::Destructive)]
+    {
         known(&h, action, Some("dev@example.org")).await;
         let one = make(&h, P { to: Some("dev@example.org"), target: Some("t".into()), ..P::new(action, "a") }).await;
         make(&h, P { to: Some("dev@example.org"), target: Some("t".into()), ..P::new(action, "b") }).await;
@@ -345,28 +371,73 @@ async fn every_draft_that_must_stay_alone_does() {
 }
 
 #[tokio::test]
-async fn a_definition_changed_after_the_draft_was_proposed_stays_alone() {
+async fn an_action_that_is_not_the_one_a_draft_was_proposed_against_keeps_it_alone_even_across_a_restart() {
     let h = harness();
     known(&h, "log", None).await;
     let a = make(&h, P::new("log", "one")).await;
     make(&h, P::new("log", "two")).await;
     assert_eq!(groups(&h).await.len(), 1);
     // Another action's edit changes nothing for these drafts.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    write(h.home.path(), "actions.yaml", &actions(&h.file).replace("name: Purge", "name: Purge it"));
+    write(
+        h.home.path(),
+        "actions.yaml",
+        &actions(&h.file).replace("name: Purge it", "name: Purge").replace(
+            "name: Purge
+",
+            "name: Purge it
+",
+        ),
+    );
     h.e.reload();
     assert_eq!(groups(&h).await.len(), 1);
-    // This action's contract is tightened: what the drafts were checked against is not what is there now.
+    // This action's contract is tightened while Hangar is stopped: a new engine over the same records and the
+    // edited file has seen no edit happen, and still finds the draft proposed against another action.
     write(h.home.path(), "actions.yaml", &actions(&h.file).replace("max_chars: 120", "max_chars: 100"));
-    h.e.reload();
-    assert!(groups(&h).await.is_empty());
-    let out = h.e.decide_batch(Verb::Approve, vec![shown(&a)], None).await.expect("batch");
+    let fresh = Engine::builder(h.home.path())
+        .store(h.e.store().clone())
+        .executors(Executors::default().with("claude", Arc::new(ScriptedExecutor::new())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .build()
+        .expect("engine");
+    assert!(fresh.draft_groups().await.expect("groups").is_empty());
+    let out = fresh.decide_batch(Verb::Approve, vec![shown(&a)], None).await.expect("batch");
     assert!(out.skipped[0].why.contains(Alone::ContractEdited.reason()), "{out:?}");
-    // A draft proposed after the edit is as good as ever.
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    make(&h, P::new("log", "later")).await;
-    make(&h, P::new("log", "later still")).await;
-    assert_eq!(groups(&h).await.len(), 1);
+    // A draft proposed after the edit is as good as ever; one with no record of its action (from before) is alone.
+    h.e.reload();
+    let later = (make(&h, P::new("log", "later")).await, make(&h, P::new("log", "later still")).await);
+    assert_eq!(groups(&h).await.len(), 1, "the two proposed against the edited action group");
+    let mut bare = later.0.clone();
+    bare.id = new_id();
+    h.e.store().save_draft(bare.clone()).await.expect("saved without a digest");
+    let out = h.e.decide_batch(Verb::Approve, vec![shown(&bare)], None).await.expect("batch");
+    assert!(out.skipped[0].why.contains(Alone::ContractEdited.reason()), "no record of the action: {out:?}");
+}
+
+#[tokio::test]
+async fn who_a_send_reaches_is_one_list_for_the_new_recipient_check_and_for_who_is_known() {
+    let h = harness();
+    // An earlier reply went to dev@, copying cc@, answering a message from rm@.
+    make(
+        &h,
+        P {
+            status: DraftStatus::Sent,
+            to: Some("dev@example.org"),
+            cc: Some("cc@example.org"),
+            sender: Some("RM <rm@example.org>"),
+            ..P::new("reply", "earlier")
+        },
+    )
+    .await;
+    let same = |to: &'static str, cc: Option<&'static str>| P { to: Some(to), cc, ..P::new("reply", "x") };
+    make(&h, same("dev@example.org", Some("cc@example.org"))).await;
+    make(&h, same("cc@example.org", None)).await;
+    assert_eq!(groups(&h).await.len(), 1, "the people it was sent to are known");
+    // The sender of a message it answered was never sent to: not known, however the earlier draft named it.
+    let odd = make(&h, same("rm@example.org", None)).await;
+    stays_alone(&h, odd, Alone::NewRecipient).await;
+    // A copy to someone new is a new recipient.
+    let odd = make(&h, same("dev@example.org", Some("new@example.org"))).await;
+    stays_alone(&h, odd, Alone::NewRecipient).await;
 }
 
 // ---- deciding ------------------------------------------------------------------------------
@@ -542,32 +613,39 @@ async fn a_batch_carries_no_edits_so_it_only_ever_records_approvals_as_written()
     assert_eq!(out.decided.len(), 1);
 }
 
-// ---- undo and the shared window --------------------------------------------------------------
+// ---- undo and the windows ------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_batch_shares_one_undo_window_and_each_draft_can_be_undone_alone() {
+async fn every_batched_draft_gets_its_full_undo_window_and_each_can_be_undone_alone() {
     let h = harness();
     known(&h, "reply", Some("dev@example.org")).await;
     let mut ds = vec![];
-    for i in 0..3 {
+    for i in 0..8 {
         ds.push(make(&h, P { to: Some("dev@example.org"), ..P::new("reply", &format!("reply {i}")) }).await);
     }
+    let start = Utc::now();
     let out = h.e.decide_batch(Verb::Approve, ds.iter().map(shown).collect(), None).await.expect("batch");
     assert!(out.decided.iter().all(|d| d.status == DraftStatus::Sending), "{out:?}");
-    let window = out.send_at.expect("one window");
     let waiting = |h: &H, d: &Draft| {
         let (e, id) = (h.e.clone(), d.id.clone());
         async move { e.store().get_draft(&id).await.expect("draft") }
     };
+    // Never less than a single approval gives (30 s from the claim): each window starts at its own claim, so
+    // a later draft's ends later, never at the moment of the first.
+    let mut ends = vec![];
     for d in &ds {
-        assert_eq!(waiting(&h, d).await.send_at, Some(window), "one end for all three");
+        let end = waiting(&h, d).await.send_at.expect("in a window");
+        assert!(end >= start + chrono::Duration::seconds(30), "no draft has less than the full window");
+        ends.push(end);
     }
-    assert!(window > Utc::now() + chrono::Duration::seconds(20) && window <= Utc::now() + chrono::Duration::seconds(31));
+    assert!(ends.windows(2).all(|w| w[1] > w[0]), "each window starts at its own claim: {ends:?}");
+    assert_eq!(out.send_at, ends.last().copied(), "the result names the last end");
+    let window = ends[2];
 
     // One is undone on its own: exactly as a single draft's undo.
     let undone = h.e.undo_send(&ds[1].id).await.expect("undone");
     assert_eq!((undone.status, undone.send_at, undone.decided_at), (DraftStatus::Pending, None, None));
-    assert_eq!(waiting(&h, &ds[0]).await.status, DraftStatus::Sending, "the others still wait out the same window");
+    assert_eq!(waiting(&h, &ds[0]).await.status, DraftStatus::Sending, "the others still wait out their windows");
     assert_eq!(waiting(&h, &ds[2]).await.send_at, Some(window));
     assert_eq!(audits(&h, "draft.undone").await.len(), 1);
     // The same undo of a draft approved on its own leaves the same trace.

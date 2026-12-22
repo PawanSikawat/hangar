@@ -79,7 +79,7 @@ pub struct Skipped {
 pub struct BatchResult {
     pub decided: Vec<Decided>,
     pub skipped: Vec<Skipped>,
-    /// When the shared undo window ends, for the drafts that wait in one.
+    /// When the last undo window ends, for the drafts that wait in one.
     pub send_at: Option<chrono::DateTime<Utc>>,
 }
 
@@ -95,7 +95,7 @@ impl Engine {
             .await?;
         let mut out: Known = HashMap::new();
         for d in &sent {
-            out.entry((d.automation_id.clone(), d.action.clone())).or_default().extend(batch::recipients(d));
+            out.entry((d.automation_id.clone(), d.action.clone())).or_default().extend(batch::reaches(d));
         }
         Ok(out)
     }
@@ -123,8 +123,12 @@ impl Engine {
                 None => false,
             },
         };
-        // Its action's definition changed after it was proposed: what it was checked against is not what is there now.
-        let edited = self.action_changed_at(&d.action).is_some_and(|at| at > d.created_at);
+        // The action is not the one the draft was proposed against (a draft from before that was kept has no
+        // record, and an unreadable one counts too): what it was checked against is not what is there now.
+        let edited = match (self.inner.store.draft_action_hash(&d.id).await, action) {
+            (Ok(Some(then)), Some(a)) => then != a.fingerprint(),
+            _ => true,
+        };
         let none = HashSet::new();
         let known = known.get(&(d.automation_id.clone(), d.action.clone())).unwrap_or(&none);
         batch::alone(&Facts {
@@ -198,12 +202,9 @@ impl Engine {
                 return Err(EngineError::Invalid("a batch is one automation's one action".into()));
             }
         }
-        // One shared undo window, for the action's own length.
-        let undo = found.first().and_then(|(_, d)| match reg.actions.get(&d.action).map(|a| &a.kind) {
-            Some(ActionKind::Agent { undo_secs, .. }) => Some(*undo_secs),
-            _ => None,
-        });
-        let together = Together { size: shown.len() as u32, window_end: Utc::now() + chrono::Duration::seconds(undo.unwrap_or(0) as i64) };
+        // Each draft's undo window starts at its own claim and is the action's whole length, as for a single
+        // approval: a batch never gives a draft less time to undo than approving it alone would.
+        let together = Together { size: shown.len() as u32 };
         for (s, d) in found {
             // Asked again now, for this id, whatever the page showed.
             if let Some(why) = self.batch_alone(&reg, &d, &known).await {
@@ -218,7 +219,8 @@ impl Engine {
             match done {
                 Ok(done) => {
                     if done.status == DraftStatus::Sending {
-                        out.send_at = done.send_at;
+                        // The latest end: by then every draft that waits in a window has gone or been undone.
+                        out.send_at = out.send_at.max(done.send_at);
                     }
                     out.decided.push(Decided { id: done.id, status: done.status, outcome: done.outcome });
                 }

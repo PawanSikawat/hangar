@@ -38,6 +38,8 @@ pub struct DraftView {
     undo_secs: Option<u64>,
     /// The hash of exactly this text ([`hangar_core::remote::text_hash`]): what a batch names (#45).
     text_hash: String,
+    /// Who it reaches (`hangar_core::batch::reaches`): the one list the Inbox shows and a batch checks.
+    reaches: Vec<String>,
     /// The action's contract, each rule against the draft's current text.
     contract: Vec<hangar_core::contract::RuleCheck>,
     /// Hangar refused it (its contract, or where it goes): it never waited
@@ -113,6 +115,7 @@ async fn view(e: &Engine, d: Draft) -> DraftView {
         can_search,
         undo_secs,
         text_hash: hangar_core::remote::text_hash(&d),
+        reaches: hangar_core::batch::reaches(&d),
         draft: d,
     }
 }
@@ -157,8 +160,13 @@ pub struct BatchBody {
 }
 
 /// Decide the drafts shown, one by one through the same gate as a single decision.
+///
+/// The batch runs in a task of its own that the request only waits for: a browser that goes away
+/// mid-batch cannot stop it halfway, so every draft ends decided or untouched, never claimed and left.
 pub async fn batch(State(e): State<Engine>, Json(b): Json<BatchBody>) -> ApiResult<hangar_engine::batch::BatchResult> {
-    Ok(Json(e.decide_batch(b.verb, b.drafts, b.reason).await?))
+    let task = tokio::spawn(async move { e.decide_batch(b.verb, b.drafts, b.reason).await });
+    let done = task.await.map_err(|e| hangar_engine::EngineError::Io(format!("the batch stopped: {e}")))?;
+    Ok(Json(done?))
 }
 
 #[derive(Deserialize, Default)]

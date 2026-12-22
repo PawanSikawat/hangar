@@ -94,6 +94,27 @@ impl Store {
         .await
     }
 
+    /// [`Self::save_draft`] with the digest of the action the draft was proposed against
+    /// (`ActionSpec::fingerprint`). Written once: a later save never changes it.
+    pub async fn save_draft_for(&self, d: Draft, action_hash: Option<String>) -> Result<()> {
+        let id = d.id.clone();
+        self.save_draft(d).await?;
+        if let Some(h) = action_hash {
+            self.call(move |c| {
+                c.execute("UPDATE drafts SET action_hash = ?2 WHERE id = ?1 AND action_hash IS NULL", params![id, h])?;
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// The digest of the action as it was when the draft was proposed; `None` for a draft from before it was kept.
+    pub async fn draft_action_hash(&self, id: &str) -> Result<Option<String>> {
+        let id = id.to_string();
+        self.call(move |c| Ok(c.query_row("SELECT action_hash FROM drafts WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))?)).await
+    }
+
     /// Record what Hangar read about where a draft goes. The only writer of
     /// `delivery` after the draft is proposed: `update_draft` never touches it.
     pub async fn set_delivery(&self, id: &str, delivery: &hangar_core::model::DeliveryTarget) -> Result<()> {

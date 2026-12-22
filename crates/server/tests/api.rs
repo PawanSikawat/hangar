@@ -2011,7 +2011,8 @@ async fn pending_log(a: &App, body: &str) -> hangar_core::model::Draft {
         delivery: None,
         shadow: false,
     };
-    a.engine.store().save_draft(d.clone()).await.expect("draft");
+    let hash = a.engine.registry().actions.get("log").map(|x| x.fingerprint());
+    a.engine.store().save_draft_for(d.clone(), hash).await.expect("draft");
     d
 }
 
@@ -2027,6 +2028,8 @@ async fn similar_drafts_are_listed_as_groups_and_decided_through_one_route_that_
     let members = groups[0]["drafts"].as_array().expect("drafts").clone();
     assert_eq!(members.len(), 3);
     assert!(members.iter().all(|d| d["text_hash"].as_str().is_some_and(|h| h.len() == 64) && d["body"].is_string()));
+    // Who it reaches is on the draft, from the one function a batch checks (the target, for this action).
+    assert!(members.iter().all(|d| d["reaches"] == json!(["example/lumen#7"])), "{members:?}");
     let hash_of = |id: &str| members.iter().find(|d| d["id"] == id).map(|d| d["text_hash"].clone()).expect("member");
     // The single list carries the same hash.
     let listed = a.get("/api/drafts?status=pending").await;
@@ -2078,4 +2081,47 @@ async fn similar_drafts_are_listed_as_groups_and_decided_through_one_route_that_
         .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(out["decided"].as_array().map(Vec::len), Some(0), "a hash that is not the text decides nothing: {out}");
+}
+
+/// #45: a browser that goes away mid-batch cannot stop the batch halfway.
+#[tokio::test]
+async fn a_batch_whose_request_is_dropped_midway_still_ends_with_every_draft_decided() {
+    let a = app_with(
+        "log:\n  name: Log\n  type: command\n  command: [sh, -c, 'sleep 0.4; cat >> HOME/out.log && echo logged']\n  stdin: body\n",
+    );
+    pending_log(&a, "earlier").await;
+    let mut shown = vec![];
+    for i in 0..4 {
+        let d = pending_log(&a, &format!("draft {i}")).await;
+        shown.push(json!({ "id": d.id, "text_hash": hangar_core::remote::text_hash(&d) }));
+    }
+    // The request is dropped while the second draft is still being carried out.
+    let sent = tokio::time::timeout(
+        Duration::from_millis(600),
+        a.send("POST", "/api/drafts/batch", Some(json!({ "verb": "approve", "drafts": shown }))),
+    )
+    .await;
+    assert!(sent.is_err(), "the request was dropped before the batch was done");
+    for _ in 0..100 {
+        let all = a.engine.store().list_drafts(Default::default()).await.expect("drafts");
+        if all.iter().filter(|d| d.body.starts_with("draft")).all(|d| d.status == hangar_core::enums::DraftStatus::Sent) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let all = a.engine.store().list_drafts(Default::default()).await.expect("drafts");
+    let mine: Vec<_> = all.iter().filter(|d| d.body.starts_with("draft")).collect();
+    assert_eq!(mine.len(), 4);
+    assert!(
+        mine.iter().all(|d| d.status == hangar_core::enums::DraftStatus::Sent),
+        "every draft decided, none left claimed: {:?}",
+        mine.iter().map(|d| d.status).collect::<Vec<_>>()
+    );
+    let audit = a
+        .engine
+        .store()
+        .list_audit(hangar_store::AuditFilter { action_prefix: Some("draft.batch".into()), ..Default::default() })
+        .await
+        .expect("audit");
+    assert_eq!(audit.len(), 1, "the batch finished and said so");
 }

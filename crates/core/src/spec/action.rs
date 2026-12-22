@@ -141,6 +141,14 @@ crate::str_enum! {
 }
 
 impl ActionSpec {
+    /// A digest of the whole definition (kind, tools, contract and every flag): a draft keeps the one its
+    /// action had when it was proposed (#45), so a later edit to the action is seen however Hangar was started.
+    pub fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let json = serde_json::to_string(self).unwrap_or_default();
+        Sha256::digest(json.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     pub fn validate(&self) -> Vec<String> {
         let mut p = Vec::new();
         if self.name.trim().is_empty() {

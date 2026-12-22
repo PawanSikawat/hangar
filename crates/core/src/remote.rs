@@ -122,7 +122,7 @@ fn glob(pattern: &str, text: &str) -> bool {
 /// - a server entry (`mcp__server`) for any of that server's tools;
 /// - a rule with an argument pattern (`Bash(gh pr close *)`) for the tool its
 ///   name part (`Bash`) names.
-fn names_tool(entry: &str, tool: &str) -> bool {
+pub(crate) fn names_tool(entry: &str, tool: &str) -> bool {
     if entry == tool || glob(entry, tool) {
         return true;
     }

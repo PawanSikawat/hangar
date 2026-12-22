@@ -535,6 +535,11 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE proposals ADD COLUMN reason_by_owner INTEGER NOT NULL DEFAULT 0;
     UPDATE proposals SET reason_by_owner = 1 WHERE status = 'rejected' AND reason IS NOT NULL;
     "#,
+    // 37: the digest of the draft's action as it was when the draft was proposed (#45): a batch refuses a
+    // draft whose action is not that any more, however long Hangar was stopped between. Older drafts have none.
+    r#"
+    ALTER TABLE drafts ADD COLUMN action_hash TEXT;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

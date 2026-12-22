@@ -14,6 +14,7 @@ import { setCrumbs } from "../shell.js";
 import { fixProblem } from "../fix.js";
 import { copyText } from "../utils.js";
 import { noteBatch } from "../friction.js";
+import { freeze, staleness, isStale, members, request } from "../batch.js";
 import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, actionOf } from "../suggest.js";
 
 /** The action's contract, each rule ticked against the draft's text (Hangar checks it, not the agent). */
@@ -116,8 +117,8 @@ export async function renderInbox(host, params) {
   let suggestions = [];
   let needs = [];
   let groups = []; // drafts that may be decided together (#45), computed by the server on every refresh
-  // The open batch: what was taken out, the hash of the text each draft had when it was last read, the result.
-  let batch = { key: "", out: new Set(), shown: new Map(), changed: new Set(), cursor: 0, result: null };
+  // The open batch (#45): a frozen snapshot of what is drawn, what was taken out, how the live group differs, the result.
+  let batch = { key: "", snapshot: null, out: new Set(), stale: { added: [], changed: [], gone: [] }, cursor: 0, result: null };
   const showing = () => p.query.get("show") || "pending";
 
   list.innerHTML = v(html`<div class="list-top"></div><div class="rows"></div><div class="keys"></div>`);
@@ -762,37 +763,47 @@ export async function renderInbox(host, params) {
   }
 
   // ---- a batch of similar drafts (#45) ------------------------------------------------------
+  // What is decided is what is on screen: the view draws a frozen snapshot of the group (each draft with the
+  // hash of the text drawn), and a, r and x act on that snapshot only. A live refresh can mark it stale, never
+  // change it; "Reload" is how new or changed drafts get in, and the owner reads them first.
 
   /** A group is open on its list of drafts (not on a result). */
-  const batchOpen = () => !!shown?.group && shown.id === p.id && !batch.result;
-  const batchGroup = () => groups.find((g) => g.key === batch.key);
+  const batchOpen = () => !!shown?.group && shown.id === p.id && !batch.result && !!batch.snapshot;
+  const freshBatch = (key) => ({ key, snapshot: null, out: new Set(), stale: { added: [], changed: [], gone: [] }, cursor: 0, result: null });
 
-  /** Keep the open batch true to the groups the server just computed: a draft whose text changed since
-   *  it was read is taken out until the owner reads it again; one that left the group is forgotten. */
+  /** After each refresh: freeze the group the first time it is seen; afterwards only note how the live group differs. */
   function syncBatch() {
-    if (batch.key !== p.id) batch = { key: p.id, out: new Set(), shown: new Map(), changed: new Set(), cursor: 0, result: null };
+    if (batch.key !== p.id) batch = freshBatch(p.id);
+    const g = groups.find((x) => x.key === batch.key);
+    if (!batch.snapshot) {
+      if (g) batch.snapshot = freeze(g);
+      return;
+    }
+    batch.stale = staleness(batch.snapshot, g);
+  }
+
+  /** Take the live group as the new snapshot: nothing is taken out, and the owner reads what is drawn. */
+  function reloadBatch() {
     const g = groups.find((x) => x.key === batch.key);
     if (!g) return;
-    const ids = new Set(g.drafts.map((d) => d.id));
-    for (const id of [...batch.shown.keys()]) if (!ids.has(id)) { batch.shown.delete(id); batch.out.delete(id); batch.changed.delete(id); }
-    for (const d of g.drafts) {
-      if (!batch.shown.has(d.id)) batch.shown.set(d.id, d.text_hash);
-      else if (batch.shown.get(d.id) !== d.text_hash) { batch.changed.add(d.id); batch.out.add(d.id); }
-    }
-    batch.cursor = Math.min(batch.cursor, Math.max(0, g.drafts.length - 1));
+    batch.snapshot = freeze(g);
+    batch.out = new Set();
+    batch.stale = { added: [], changed: [], gone: [] };
+    batch.cursor = 0;
+    renderGroup(batch.key);
   }
 
   /** The draft's whole text, where it goes and why: everything a decision rests on, in one card. */
   function batchItem(d, i, n) {
-    const out = batch.out.has(d.id);
-    const changed = batch.changed.has(d.id);
-    const x = d.delivery;
-    const goes = x?.to?.length ? x.to.join(", ") : d.target || "";
+    const changed = batch.stale.changed.includes(d.id) || batch.stale.gone.includes(d.id);
+    const out = batch.out.has(d.id) || changed;
+    // The same list a batch checks (`reaches` on the draft): to and cc as they will go.
+    const goes = d.reaches?.length ? d.reaches.join(", ") : "nobody Hangar can name";
     return card({
       cls: `batch-item${i === batch.cursor ? " kb" : ""}${out ? " out" : ""}${changed ? " changed" : ""}`,
       title: html`${i + 1} of ${n} · ${d.subject || d.action_name || d.action}`,
-      right: html`${out ? pill(changed ? "changed: read it again" : "taken out", changed ? "warn" : "") : ""}${lnk("Open alone", `#/inbox/${d.id}`)}${btn(out ? "Put back" : "Take out", { cls: "sm", icon: out ? "plus" : "x", data: { take: String(i) }, kbd: "x" })}`,
-      body: html`<div class="to"><span>to <b>${goes}</b></span>${x?.resolved ? html`<span>replies to ${x.resolved.sender}'s message</span>` : ""}<span>action <b>${d.action_name || d.action}</b></span></div><div class="draft-text">${d.body}</div>${d.rationale ? html`<div class="why">Why: ${d.rationale}</div>` : ""}`,
+      right: html`${out ? pill(changed ? "changed since: not in this batch" : "taken out", changed ? "warn" : "") : ""}${lnk("Open alone", `#/inbox/${d.id}`)}${changed ? "" : btn(out ? "Put back" : "Take out", { cls: "sm", icon: out ? "plus" : "x", data: { take: String(i) }, kbd: "x" })}`,
+      body: html`<div class="to"><span>goes to <b>${goes}</b></span>${d.delivery?.resolved ? html`<span>replies to ${d.delivery.resolved.sender}'s message</span>` : ""}<span>action <b>${d.action_name || d.action}</b></span></div><div class="draft-text">${d.body}</div>${d.rationale ? html`<div class="why">Why: ${d.rationale}</div>` : ""}`,
     });
   }
 
@@ -804,19 +815,19 @@ export async function renderInbox(host, params) {
     const rows = res.decided.map((d) => {
       const now = live(d.id);
       const state = now?.status === "sending" ? pill("sending", "info") : now?.status === "pending" ? pill("undone: back in the Inbox") : d.status === "failed" ? pill("failed", "bad") : d.status === "rejected" ? pill("rejected") : pill(d.status === "sent" ? "sent" : d.status, d.status === "sent" ? "ok" : "info");
-      const what = now?.status === "sending" ? html`<span class="muted">sends in <span class="send-left">${left()}</span> s</span>` : d.status === "failed" ? html`<span class="bad">${d.outcome || "failed"}</span>` : html`<span class="muted">${d.outcome || ""}</span>`;
+      const what = now?.status === "sending" ? html`<span class="muted">sends ${now.send_at ? html`in <span class="send-left" data-at="${now.send_at}">${Math.max(0, Math.round((new Date(now.send_at) - Date.now()) / 1000))}</span> s` : "soon"}</span>` : d.status === "failed" ? html`<span class="bad">${d.outcome || "failed"}</span>` : html`<span class="muted">${d.outcome || ""}</span>`;
       return [html`<a href="${hashFor(`#/inbox/${d.id}`, p.query)}">${title(d.id)}</a>`, state, what, now?.status === "sending" ? btn("Undo", { cls: "sm", icon: "x", data: { bundo: d.id } }) : ""];
     });
     const sending = res.decided.filter((d) => live(d.id)?.status === "sending").length;
     const failed = res.decided.filter((d) => d.status === "failed").length;
-    const headline = `${res.decided.length} decided${sending ? `, ${sending} sending in ${left()} s` : ""}${res.skipped.length ? `, ${res.skipped.length} skipped` : ""}${failed ? `, ${failed} failed` : ""}.`;
-    return html`${alert(headline, sending ? "These share one undo window. Undo puts one back in the Inbox, unchanged, without touching the others." : res.skipped.length ? "The skipped drafts were not sent; each is still waiting for you." : "", res.skipped.length || failed ? "warn" : "ok")}
+    const headline = `${res.decided.length} decided${sending ? `, ${sending} sending, the last in ${left()} s` : ""}${res.skipped.length ? `, ${res.skipped.length} skipped` : ""}${failed ? `, ${failed} failed` : ""}.`;
+    return html`${alert(headline, sending ? "Each has its full undo window. Undo puts one back in the Inbox, unchanged, without touching the others." : res.skipped.length ? "The skipped drafts were not sent; each is still waiting for you." : "", res.skipped.length || failed ? "warn" : "ok")}
       ${res.decided.length ? card({ icon: "send", title: "Decided", tag: res.decided.length, body: tbl(["Draft", "Now", "", ""], rows) }) : ""}
       ${res.skipped.length ? card({ icon: "alert", title: "Skipped, nothing sent", tag: res.skipped.length, body: tbl(["Draft", "Why"], res.skipped.map((s) => [html`<a href="${hashFor(`#/inbox/${s.id}`, p.query)}">${title(s.id)}</a>`, s.why])) }) : ""}`;
   }
 
   function renderGroup(want) {
-    const g = batchGroup() || (batch.result && batch.key === want ? batch.result.snapshot : null);
+    const g = batch.key === want ? batch.snapshot : null;
     if (!g) {
       shown = null;
       setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, "Batch"]);
@@ -828,19 +839,25 @@ export async function renderInbox(host, params) {
     setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, title]);
     clearInterval(countdown);
     const res = batch.result;
-    const taking = g.drafts.filter((d) => !batch.out.has(d.id)).length;
+    const taking = members(g, batch.out, batch.stale).length;
     const top = detail.scrollTop;
     setKeys(!res);
+    const st = batch.stale;
+    const staleNote = !res && isStale(st)
+      ? alert("This batch changed while you were reading it.", html`${[st.added.length ? `${st.added.length} new draft${st.added.length === 1 ? "" : "s"} joined` : "", st.changed.length ? `${st.changed.length} changed` : "", st.gone.length ? `${st.gone.length} left` : ""].filter(Boolean).join(", ")}. What you approve is only what is shown below, minus anything changed or taken out. ${btn("Reload", { cls: "sm", icon: "refresh", data: { breload: "1" } })}`, "warn")
+      : "";
     detail.innerHTML = v(html`
       ${dhead(html`${pill("batch", "info")}<span class="muted">${g.drafts.length} drafts from ${g.automation_id} · every one inside its contract</span>`,
         res ? "" : html`${btn(`Reject ${taking}`, { icon: "x", data: { breject: "1" }, kbd: "r", disabled: !taking })}${btn(`Approve ${taking}`, { kind: "primary", icon: "send", data: { bapprove: "1" }, kbd: "a", disabled: !taking })}`,
         { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(title, [lnk(g.automation_id, `#/automations/${g.automation_id}`), g.action_name || g.action])}
-      ${res ? resultCard(res) : alert("Read each one: nothing is sent until you approve.", html`<b>x</b> takes a draft out; it stays in the Inbox, unchanged. Each of the rest still goes through its own checks, one by one, as if you had opened it. A draft that changed since you read it is taken out until you read it again; one decided somewhere else is skipped and says so. After approving, one undo window covers them, and each can be undone on its own.`, "info")}
+      ${staleNote}
+      ${res ? resultCard(res) : alert("Read each one: nothing is sent until you approve.", html`<b>x</b> takes a draft out; it stays in the Inbox, unchanged. Each of the rest still goes through its own checks, one by one, as if you had opened it. A draft that changed since you opened this list is left out and says so; one decided somewhere else is skipped and says so. After approving, each draft has its own full undo window, and each can be undone on its own.`, "info")}
       ${res ? "" : html`<div class="batch">${g.drafts.map((d, i) => batchItem(d, i, g.drafts.length))}</div>`}`);
     detail.scrollTop = top;
-    detail.querySelector("[data-bapprove]")?.addEventListener("click", () => batchApprove(batchGroup()));
-    detail.querySelector("[data-breject]")?.addEventListener("click", () => batchReject(batchGroup()));
+    detail.querySelector("[data-bapprove]")?.addEventListener("click", () => batchApprove());
+    detail.querySelector("[data-breject]")?.addEventListener("click", () => batchReject());
+    detail.querySelector("[data-breload]")?.addEventListener("click", reloadBatch);
     detail.querySelectorAll("[data-take]").forEach((b) => b.addEventListener("click", () => { batch.cursor = Number(b.dataset.take); takeOut(batch.cursor); }));
     detail.querySelectorAll("[data-bundo]").forEach((b) => b.addEventListener("click", async () => {
       try {
@@ -850,46 +867,42 @@ export async function renderInbox(host, params) {
       await refresh();
       await showDetail();
     }));
-    if (res?.send_at && drafts.some((d) => res.decided.some((x) => x.id === d.id) && d.status === "sending")) {
+    if (res && drafts.some((d) => res.decided.some((x) => x.id === d.id) && d.status === "sending")) {
       countdown = setInterval(() => {
         const els = detail.querySelectorAll(".send-left");
         if (!els.length) { clearInterval(countdown); return; }
-        const n = Math.max(0, Math.round((new Date(res.send_at) - Date.now()) / 1000));
-        els.forEach((el) => (el.textContent = String(n)));
-        if (n <= 0) clearInterval(countdown);
+        els.forEach((el) => (el.textContent = String(Math.max(0, Math.round((new Date(el.dataset.at) - Date.now()) / 1000)))));
       }, 500);
     }
   }
 
   function moveBatch(by) {
-    const g = batchGroup();
+    const g = batch.snapshot;
     if (!g) return;
     batch.cursor = Math.max(0, Math.min(g.drafts.length - 1, batch.cursor + by));
     detail.querySelectorAll(".batch-item").forEach((el, i) => el.classList.toggle("kb", i === batch.cursor));
     detail.querySelectorAll(".batch-item")[batch.cursor]?.scrollIntoView({ block: "nearest" });
   }
 
-  /** Take a draft out of the batch, or put it back (a changed one is put back only as it reads now). */
+  /** Take the draft at `i` of the snapshot out of the batch, or put it back. A changed one cannot be put back: Reload. */
   function takeOut(i) {
-    const g = batchGroup();
-    const d = g?.drafts[i];
-    if (!d) return;
-    if (batch.out.has(d.id)) {
-      batch.out.delete(d.id);
-      if (batch.changed.delete(d.id)) batch.shown.set(d.id, d.text_hash);
-    } else batch.out.add(d.id);
-    renderGroup(g.key);
+    const d = batch.snapshot?.drafts[i];
+    if (!d || batch.stale.changed.includes(d.id) || batch.stale.gone.includes(d.id)) return;
+    if (batch.out.has(d.id)) batch.out.delete(d.id);
+    else batch.out.add(d.id);
+    renderGroup(batch.key);
     detail.querySelectorAll(".batch-item")[batch.cursor]?.scrollIntoView({ block: "nearest" });
   }
 
-  /** Send the drafts as shown: each with the hash of the text on this page. */
-  async function batchDecide(g, verb, reason) {
-    const mine = g.drafts.filter((d) => !batch.out.has(d.id));
-    if (!mine.length) return;
+  /** Decide the drafts as shown: the snapshot minus what was taken out, each with the hash of the text that was drawn. */
+  async function batchDecide(verb, reason) {
+    const snapshot = batch.snapshot;
+    const body = request(snapshot, batch.out, batch.stale, verb, reason);
+    if (!body.drafts.length) return;
     try {
-      const res = await post("/drafts/batch", { verb, reason: reason || null, drafts: mine.map((d) => ({ id: d.id, text_hash: batch.shown.get(d.id) })) });
+      const res = await post("/drafts/batch", body);
       noteBatch(res.decided.map((d) => d.id));
-      batch.result = { ...res, snapshot: g };
+      batch.result = { ...res, snapshot };
       const said = `${res.decided.length} ${verb === "approve" ? "approved" : "rejected"}${res.skipped.length ? `, ${res.skipped.length} skipped` : ""}`;
       toast(said, res.skipped.length ? "info" : "ok");
     } catch (e) {
@@ -899,18 +912,18 @@ export async function renderInbox(host, params) {
     await showDetail();
   }
 
-  function batchApprove(g) {
-    if (!g || shown?.id !== g.key || batch.result) return toast("Open the batch first: the pane shows something else", "info");
-    return batchDecide(g, "approve");
+  function batchApprove() {
+    if (!batchOpen()) return toast("Open the batch first: the pane shows something else", "info");
+    return batchDecide("approve");
   }
 
-  async function batchReject(g) {
-    if (!g || shown?.id !== g.key || batch.result) return toast("Open the batch first: the pane shows something else", "info");
-    const n = g.drafts.filter((d) => !batch.out.has(d.id)).length;
+  async function batchReject() {
+    if (!batchOpen()) return toast("Open the batch first: the pane shows something else", "info");
+    const n = members(batch.snapshot, batch.out, batch.stale).length;
     if (!n) return undefined;
     const r = await dialog(`Reject ${n === 1 ? "this draft" : `these ${n} drafts`}?`, html`<div>Each is rejected on its own, as shown; the automation is not told, and the rejections are recorded. Your reason is kept with each.</div>${input("", { name: "reason", ph: "Why (optional)" })}`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn(`Reject ${n}`, { kind: "primary", data: { act: "yes" } })}`, { icon: "x" });
     if (!r || r.act !== "yes") return undefined;
-    return batchDecide(g, "reject", r.values.reason);
+    return batchDecide("reject", r.values.reason);
   }
 
   async function showDetail() {
@@ -968,7 +981,7 @@ export async function renderInbox(host, params) {
   const isSuggestion = (x) => x && "to_words" in x;
   const decideSetting = async (x, how) => { if (x.status === "pending" && await how(x)) next(x.id); };
   const stopKeys = pageKeys({
-    a: () => { const d = acting("a", "approve"); if (isGroup(d)) { batchApprove(d); return; } if (isSuggestion(d)) { decideSetting(d, changeSetting); return; } if (isProposal(d)) { if (d.status === "pending") accept(d); return; } if (d && d.status === "pending" && d.can_send && !stillChecking(d)) approve(d); },
+    a: () => { const d = acting("a", "approve"); if (isGroup(d)) { batchApprove(); return; } if (isSuggestion(d)) { decideSetting(d, changeSetting); return; } if (isProposal(d)) { if (d.status === "pending") accept(d); return; } if (d && d.status === "pending" && d.can_send && !stillChecking(d)) approve(d); },
     e: () => { const d = acting("e", "edit"); if (isProposal(d) && d.status === "pending") { renderProposal(d, { editing: true }); detail.querySelector('input[name="rule"]')?.focus(); } },
     d: () => { const d = acting("d", "draft"); if (d && d.status === "pending" && d.can_draft && !stillChecking(d)) approve(d, "draft"); },
     u: () => { const d = acting("u", "undo"); if (d && d.status === "sending") undo(d); },
@@ -979,7 +992,7 @@ export async function renderInbox(host, params) {
     k: () => (batchOpen() ? moveBatch(-1) : false),
     x: () => (batchOpen() ? takeOut(batch.cursor) : false),
     h: () => { const d = acting("h", "mark as sent by hand"); if (d && d.status === "failed" && d.nothing_sent) byHand(d); },
-    r: () => { const d = acting("r", "reject"); if (isGroup(d)) { batchReject(d); return; } if (isSuggestion(d)) { decideSetting(d, keepSetting); return; } if (isProposal(d)) { if (d.status === "pending") rejectProposal(d); return; } if (d && d.status === "pending") reject(d); },
+    r: () => { const d = acting("r", "reject"); if (isGroup(d)) { batchReject(); return; } if (isSuggestion(d)) { decideSetting(d, keepSetting); return; } if (isProposal(d)) { if (d.status === "pending") rejectProposal(d); return; } if (d && d.status === "pending") reject(d); },
   });
 
   rowsEl.innerHTML = v(skelRows(4));
@@ -1001,7 +1014,7 @@ export async function renderInbox(host, params) {
   return {
     async update(next) {
       p = next;
-      if (p.id !== batch.key) batch = { key: p.id, out: new Set(), shown: new Map(), changed: new Set(), cursor: 0, result: null };
+      if (p.id !== batch.key) batch = { key: p.id, snapshot: null, out: new Set(), stale: { added: [], changed: [], gone: [] }, cursor: 0, result: null };
       await refresh();
       await showDetail();
     },
