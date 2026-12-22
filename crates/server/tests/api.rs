@@ -2150,9 +2150,18 @@ async fn a_batch_whose_request_is_dropped_midway_still_ends_with_every_draft_dec
     )
     .await;
     assert!(sent.is_err(), "the request was dropped before the batch was done");
+    // The batch writes its audit line after the last draft is sent, so wait for both.
+    let batch_audit = || async {
+        a.engine
+            .store()
+            .list_audit(hangar_store::AuditFilter { action_prefix: Some("draft.batch".into()), ..Default::default() })
+            .await
+            .expect("audit")
+    };
     for _ in 0..100 {
         let all = a.engine.store().list_drafts(Default::default()).await.expect("drafts");
-        if all.iter().filter(|d| d.body.starts_with("draft")).all(|d| d.status == hangar_core::enums::DraftStatus::Sent) {
+        let sent = all.iter().filter(|d| d.body.starts_with("draft")).all(|d| d.status == hangar_core::enums::DraftStatus::Sent);
+        if sent && !batch_audit().await.is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2165,11 +2174,5 @@ async fn a_batch_whose_request_is_dropped_midway_still_ends_with_every_draft_dec
         "every draft decided, none left claimed: {:?}",
         mine.iter().map(|d| d.status).collect::<Vec<_>>()
     );
-    let audit = a
-        .engine
-        .store()
-        .list_audit(hangar_store::AuditFilter { action_prefix: Some("draft.batch".into()), ..Default::default() })
-        .await
-        .expect("audit");
-    assert_eq!(audit.len(), 1, "the batch finished and said so");
+    assert_eq!(batch_audit().await.len(), 1, "the batch finished and said so");
 }
