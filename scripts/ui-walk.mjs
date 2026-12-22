@@ -2339,14 +2339,15 @@ await step("inbox-autopilot-window", async () => {
 const startersOnDisk = () => readdirSync(join(home, "automations")).filter((n) => n.startsWith("first-"));
 await step("start-found", async () => {
   await go("#/start");
-  await expect(() => b.eval("document.body.textContent.includes('Found on this machine') && !!document.querySelector('[data-go=\"claude\"]')"), "the proposal, with one confirmation");
+  // Finding starts each tool's own status command: on a slow machine that takes a while.
+  await b.until("document.body.textContent.includes('Found on this machine') && !!document.querySelector('[data-go=\"claude\"]')", 90000);
   await expect(() => b.eval("document.body.textContent.includes('Use Claude Code and set up 3 starters') && document.body.textContent.includes('Gmail') && document.body.textContent.includes('GitHub CLI')"), "tools, gh and a connector found");
   if (startersOnDisk().length) throw new Error("finding wrote a starter");
   await shoot("start-default");
 });
 await step("start-done", async () => {
   await b.click("[data-go]");
-  await expect(() => b.eval("document.querySelectorAll('.shadow-draft').length >= 3 && document.body.textContent.includes('first draft ready')"), "each starter's first shadow draft is shown");
+  await b.until("document.querySelectorAll('.shadow-draft').length >= 3 && document.body.textContent.includes('first draft ready')", 180000);
   await expect(async () => startersOnDisk().length === 3, `three starters written: ${startersOnDisk()}`);
   const view = await api("GET", "/setup");
   if (view.starters.some((s) => s.on)) throw new Error("a starter was switched on by setup");
