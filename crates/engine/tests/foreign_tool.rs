@@ -54,6 +54,13 @@ async fn a_tool_built_for_another_cpu_is_not_installed_with_the_reason() {
     assert!(problem.contains("cannot run on this machine") && problem.contains("no build for this machine's CPU"), "{problem}");
     assert!(claude.info.path.is_none() && claude.info.unrunnable.is_some());
 
+    // First run (#47) says why too; a tool that is only absent just reads "not installed" on the page.
+    let found = e.setup_detect().await;
+    let tool = |id: Agent| found.tools.iter().find(|t| t.id == id).expect("tool");
+    assert_eq!(tool(Agent::Claude).state, "missing");
+    assert!(tool(Agent::Claude).reason.as_deref().is_some_and(|r| r.contains("cannot run on this machine")), "{:?}", tool(Agent::Claude));
+    assert_eq!((tool(Agent::Codex).state, tool(Agent::Codex).reason.clone()), ("missing", None));
+
     let ready = e.agent_ready(Agent::Claude).await;
     assert!(
         ready.len() == 1 && ready[0].id == "agent:installed" && ready[0].detail.contains("not installed for this machine"),

@@ -21,7 +21,7 @@ function toolRow(t, proposed) {
     ready: `checked${t.version ? ` · version ${t.version}` : ""}`,
     unchecked: `signed in${t.version ? ` · version ${t.version}` : ""} · its safety check runs when you confirm`,
     signed_out: t.reason || "not signed in",
-    missing: "not installed",
+    missing: t.reason ? t.reason.replaceAll("`", "") : "not installed",
   }[t.state] || t.reason || t.state;
   const right = t.id === proposed ? pill(t.default ? "stays the default" : "will be the default", "ok")
     : t.state === "blocked" ? pill("passed over", "bad")

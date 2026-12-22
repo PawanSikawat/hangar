@@ -54,7 +54,7 @@ function agentCard(a) {
     right,
     id: `agent-${a.id}`,
     body: missing
-      ? html`<div class="pad stack">${alert(`${a.name} is not installed.`, html`Install it, then press Check again: ${code(INSTALL[a.id], { lang: "text" })}<span class="muted">Hangar looks for <span class="mono">${a.binary}</span>; set <span class="mono">agents.${a.id}.binary</span> in hangar.yaml if it lives elsewhere.</span>`)}</div>`
+      ? html`<div class="pad stack">${alert(`${a.name} is not installed.`, html`${a.unrunnable ? html`${a.problem.replaceAll("`", "")}. Install the build for this machine, then press Check again: ` : "Install it, then press Check again: "}${code(INSTALL[a.id], { lang: "text" })}<span class="muted">Hangar looks for <span class="mono">${a.binary}</span>; set <span class="mono">agents.${a.id}.binary</span> in hangar.yaml if it lives elsewhere.</span>`)}</div>`
       : html`
         ${signedOut ? html`<div class="pad">${alert("Not signed in.", html`Sign in once in a terminal, then press Check again: <code>${LOGIN[a.id]}</code>`, "warn")}</div>` : ""}
         ${a.unchecked?.length ? html`<div class="pad">${alert(`Verify safety has ${a.unchecked.length} ${a.unchecked.length === 1 ? "check" : "checks"} this version has not run.`, html`Added since it was last verified: ${a.unchecked.join("; ")}. Its runs are not blocked; press Verify safety to run them.`, "warn")}</div>` : ""}

@@ -140,7 +140,8 @@ fn finding(s: &AgentStatus, skipped: &[Skipped]) -> ToolFinding {
         "unverified" => ("unchecked", None),
         "blocked" => ("blocked", s.problem.clone()),
         "signed_out" => ("signed_out", s.problem.clone()),
-        _ => ("missing", s.problem.clone()),
+        // A tool that is just absent is "not installed", said by the page; one built for another CPU says why (#52).
+        _ => ("missing", s.info.unrunnable.as_ref().and(s.problem.clone())),
     };
     let earlier = skipped.iter().find(|k| k.tool == s.id).map(|k| k.reason.clone());
     ToolFinding { id: s.id, name: s.name, state, reason, earlier, version: s.info.version.clone(), default: s.default }
