@@ -4,7 +4,6 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use hangar_core::enums::DraftStatus;
 use hangar_core::model::Draft;
-use hangar_core::spec::action::ActionKind;
 use hangar_engine::Engine;
 use hangar_engine::deliver::Deliver;
 use hangar_engine::drafts::DraftEdit;
@@ -33,28 +32,18 @@ pub struct DraftView {
     #[serde(flatten)]
     draft: Draft,
     run_title: Option<String>,
-    action_name: Option<String>,
-    action_kind: Option<&'static str>,
-    /// Agent actions: the outbox it goes through, whether it can create a
-    /// draft there, and the undo window after Send.
-    via: Option<String>,
-    can_send: bool,
-    can_draft: bool,
-    /// Agent actions: it has tools to search mail for the thread.
-    can_search: bool,
-    undo_secs: Option<u64>,
+    /// What is shown of the draft besides the draft (its contract, flag and how its action is carried out):
+    /// the one struct that is both serialized here and hashed into `seen` (#62).
+    #[serde(flatten)]
+    shown: hangar_core::seen::DraftShown,
     /// The fingerprint of exactly what is shown here ([`hangar_core::seen::draft`], #62): every decision
     /// on this draft (an approval, a rejection, a batch, a chat button) names it and is refused if it changed.
     seen: String,
     /// Who it reaches (`hangar_core::batch::reaches`): the one list the Inbox shows and a batch checks.
     reaches: Vec<String>,
-    /// The action's contract, each rule against the draft's current text.
-    contract: Vec<hangar_core::contract::RuleCheck>,
     /// Hangar refused it (its contract, or where it goes): it never waited
     /// for a decision.
     refused: bool,
-    /// Its case is flagged for possible prompt injection (#2).
-    flagged: bool,
     /// The latest a snooze of this draft may end (#50): its earliest deadline, when it has one and it is ahead.
     snooze_limit: Option<chrono::DateTime<chrono::Utc>>,
     /// Telegram and Slack (#43): why it is Inbox only, where it was decided, where it is offered.
@@ -81,39 +70,17 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiRe
 
 /// One draft as the Inbox shows it.
 async fn view(e: &Engine, d: Draft) -> DraftView {
-    let reg = e.registry();
-    let run = e.store().get_run(&d.run_id).await.ok();
-    let flagged = e.draft_flagged(&d).await;
-    let run_title = run.map(|r| r.title);
-    let action = reg.actions.get(&d.action);
-    let (via, can_send, can_draft, can_search, undo_secs) = match action.map(|a| &a.kind) {
-        Some(ActionKind::Agent { connector, send, draft, find, undo_secs, .. }) => (
-            Some(reg.connectors.get(connector).map_or_else(|| connector.clone(), |c| c.name.clone())),
-            send.is_some(),
-            draft.is_some(),
-            !find.is_empty(),
-            Some(*undo_secs),
-        ),
-        _ => (None, true, false, false, None),
-    };
-    let contract = e.contract_checks(&d);
+    let run_title = e.store().get_run(&d.run_id).await.ok().map(|r| r.title);
+    let shown = e.draft_shown(&d).await;
     let snooze_limit =
         if d.status == DraftStatus::Pending { e.draft_deadline(&d).await.filter(|at| *at > chrono::Utc::now()) } else { None };
     DraftView {
         snooze_limit,
         remote: e.remote_view(&d).await,
-        contract,
         refused: hangar_engine::drafts::refused_by_hangar(d.outcome.as_deref()),
-        flagged,
         run_title,
-        action_name: action.map(|a| a.name.clone()),
-        action_kind: action.map(|a| crate::views::action_kind(&a.kind)),
-        via,
-        can_send,
-        can_draft,
-        can_search,
-        undo_secs,
-        seen: e.draft_seen(&d).await,
+        seen: hangar_core::seen::draft(&d, &shown),
+        shown,
         reaches: hangar_core::batch::reaches(&d),
         draft: d,
     }

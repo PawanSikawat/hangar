@@ -478,18 +478,24 @@ impl Engine {
         if dry_run {
             return Ok((diff, rel));
         }
-        self.edit_definition(
-            &path,
-            |t| {
-                let edited = add_capability(t, key, value).map_err(EngineError::Invalid)?;
-                if seen.is_some_and(|s| s != hangar_core::seen::change(&rel, &line_diff(t, &edited))) {
-                    return Err(EngineError::Conflict(hangar_core::seen::CHANGED.into()));
-                }
-                Ok(edited)
-            },
-            &format!("{key} {value}"),
-        )
-        .await?;
+        let written = self
+            .edit_definition(
+                &path,
+                |t| {
+                    let edited = add_capability(t, key, value).map_err(EngineError::Invalid)?;
+                    if seen.is_some_and(|s| s != hangar_core::seen::change(&rel, &line_diff(t, &edited))) {
+                        return Err(EngineError::Conflict(hangar_core::seen::CHANGED.into()));
+                    }
+                    Ok(edited)
+                },
+                &format!("{key} {value}"),
+            )
+            .await;
+        if matches!(&written, Err(EngineError::Conflict(m)) if m == hangar_core::seen::CHANGED) {
+            // Recorded like every other refusal on what was seen (#62).
+            self.refused(crate::seen::Subject::Change(id), "changed").await;
+        }
+        written?;
         self.audit("me", "definition.granted", format!("automation:{id}"), json!({ "kind": key, "value": value, "file": rel })).await;
         Ok((diff, rel))
     }

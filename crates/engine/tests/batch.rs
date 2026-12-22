@@ -239,7 +239,7 @@ async fn known(h: &H, action: &'static str, to: Option<&'static str>) {
 }
 
 fn shown(h: &H, d: &Draft) -> Shown {
-    Shown { id: d.id.clone(), seen: hangar_core::seen::draft(d, &h.e.contract_checks(d), false) }
+    Shown { id: d.id.clone(), seen: hangar_core::seen::draft(d, &hangar_core::seen::DraftShown::of(&h.e.registry(), d, false)) }
 }
 
 async fn groups(h: &H) -> Vec<(String, Vec<String>)> {
@@ -283,7 +283,11 @@ async fn similar_drafts_group_by_automation_and_action_and_a_lone_one_does_not()
     assert!(out.skipped[0].why.contains(Alone::NewRecipient.reason()), "{}", out.skipped[0].why);
     // The hash a group gives is the hash of exactly that text.
     let g = h.e.draft_groups().await.expect("groups");
-    assert!(g[0].drafts.iter().all(|(d, hash)| *hash == hangar_core::seen::draft(d, &h.e.contract_checks(d), false)));
+    assert!(
+        g[0].drafts
+            .iter()
+            .all(|(d, hash)| *hash == hangar_core::seen::draft(d, &hangar_core::seen::DraftShown::of(&h.e.registry(), d, false)))
+    );
 }
 
 /// One draft that must stay alone next to a clean group: it is out of the group, and a batch that names it skips it, with the reason.

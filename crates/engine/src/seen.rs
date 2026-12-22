@@ -12,7 +12,6 @@
 
 use std::future::Future;
 
-use hangar_core::contract::{DraftText, RuleCheck};
 use hangar_core::enums::DraftStatus;
 use hangar_core::model::Draft;
 use hangar_core::seen as core;
@@ -52,23 +51,10 @@ impl Subject<'_> {
 }
 
 impl Engine {
-    /// The action's contract against the draft's text now: what the Inbox shows beside it.
-    pub fn contract_checks(&self, d: &Draft) -> Vec<RuleCheck> {
-        let reg = self.registry();
-        let named: Vec<String> = d.delivery.iter().flat_map(|x| x.to.iter().chain(&x.cc)).cloned().collect();
-        reg.actions
-            .get(&d.action)
-            .and_then(|a| a.contract.as_ref())
-            .map(|c| {
-                c.evaluate(&DraftText {
-                    automation: &d.automation_id,
-                    target: d.target.as_deref(),
-                    subject: d.subject.as_deref(),
-                    body: &d.body,
-                    recipients: &named,
-                })
-            })
-            .unwrap_or_default()
+    /// Everything the Inbox shows of a draft besides the draft: the one thing the draft's view serializes
+    /// and its `seen` hashes.
+    pub async fn draft_shown(&self, d: &Draft) -> core::DraftShown {
+        core::DraftShown::of(&self.registry(), d, self.draft_flagged(d).await)
     }
 
     /// Whether the draft's case is flagged for possible prompt injection (#2).
@@ -88,7 +74,7 @@ impl Engine {
     /// The draft's `seen` as it would be in `status`: a draft the gate has just claimed is compared
     /// as the state it was claimed from.
     pub async fn draft_seen_as(&self, d: &Draft, status: DraftStatus) -> String {
-        core::draft_as(d, status, &self.contract_checks(d), self.draft_flagged(d).await)
+        core::draft_as(d, status, &self.draft_shown(d).await)
     }
 
     /// The current `seen` of an item. A need that is no longer there has changed.
@@ -147,7 +133,7 @@ impl Engine {
     }
 
     /// Record a refused decision: the audit log and a friction event with no text in it.
-    async fn refused(&self, s: Subject<'_>, why: &str) {
+    pub(crate) async fn refused(&self, s: Subject<'_>, why: &str) {
         let (kind, id) = s.parts();
         self.friction(hangar_core::friction::Kind::ActionRefused, |e| e.element = hangar_core::friction::Tag::new("seen").ok());
         self.audit("me", "decision.refused", format!("{kind}:{id}"), json!({ "why": why })).await;

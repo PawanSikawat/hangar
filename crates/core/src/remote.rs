@@ -480,7 +480,7 @@ mod tests {
         let m = message(&d, "Reply", "http://h", TELEGRAM_LIMIT);
         assert!(m.text.contains("Replies to: [VOTE] 1.0 from RM <rm@example.org>"), "{}", m.text);
         // The thread and what Hangar read are in the hash, and so is the "why".
-        let base = crate::seen::draft(&d, &[], false);
+        let base = crate::seen::draft(&d, &Default::default());
         for edit in [
             |d: &mut Draft| d.delivery.as_mut().expect("d").thread_id = Some("t2".into()),
             |d: &mut Draft| d.delivery.as_mut().expect("d").resolved.as_mut().expect("r").sender = "evil@example.org".into(),
@@ -490,7 +490,7 @@ mod tests {
         ] {
             let mut e = d.clone();
             edit(&mut e);
-            assert_ne!(crate::seen::draft(&e, &[], false), base);
+            assert_ne!(crate::seen::draft(&e, &Default::default()), base);
         }
         // The "why" is one line without links or hidden characters; the subject cannot start a line of its own.
         let mut hostile = draft();

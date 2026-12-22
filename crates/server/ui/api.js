@@ -26,9 +26,10 @@ function keep(t) {
   try { if (t) localStorage.setItem(KEY, t); else localStorage.removeItem(KEY); } catch { /* this page only */ }
 }
 
-let changedHandler = null;
-/** What to do when the server refuses a decision because the item changed since it was drawn (#62): draw it again. */
-export function whenChanged(fn) { changedHandler = fn; }
+const changedHandlers = new Set();
+/** What to do when the server refuses a decision because the item changed since it was drawn (#62): draw it again.
+ *  Returns what undoes it. */
+export function whenChanged(fn) { changedHandlers.add(fn); return () => changedHandlers.delete(fn); }
 
 let lockedHandler = null;
 /** What to do when the server says this page has no session. */
@@ -60,7 +61,7 @@ export async function api(path, { method = "GET", body, seen } = {}) {
   if (!resp.ok) {
     const auth = resp.status === 403 && data?.auth === true;
     if (auth && path !== "/session") { keep(""); lockedHandler?.(); }
-    if (resp.status === 409 && /changed since you looked/.test(data?.error || "")) changedHandler?.();
+    if (resp.status === 409 && /changed since you looked/.test(data?.error || "")) for (const h of [...changedHandlers]) h();
     throw new ApiError(resp.status, (data && data.error) || text || resp.statusText, auth);
   }
   return data;

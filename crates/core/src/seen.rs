@@ -77,18 +77,82 @@ impl Print {
     }
 }
 
+/// Everything the Inbox shows about a draft besides the draft itself, in one struct: the route serializes
+/// exactly this into the draft's view and [`draft`] hashes exactly this, so nothing the page renders from
+/// the action's definition or the case can be left out of the fingerprint (#62).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct DraftShown {
+    /// The action's rules against the text now.
+    pub contract: Vec<RuleCheck>,
+    /// Its case is flagged for possible prompt injection (#2).
+    pub flagged: bool,
+    pub action_name: Option<String>,
+    pub action_kind: Option<&'static str>,
+    /// Agent actions: the outbox it goes through, whether it can send or create a draft there, whether
+    /// it can search mail for the thread, and the undo window after Send.
+    pub via: Option<String>,
+    pub can_send: bool,
+    pub can_draft: bool,
+    pub can_search: bool,
+    pub undo_secs: Option<u64>,
+}
+
+impl DraftShown {
+    /// What the Inbox shows of `d`, from the definitions in `reg` and whether its case is `flagged`.
+    pub fn of(reg: &crate::registry::Registry, d: &Draft, flagged: bool) -> DraftShown {
+        use crate::spec::action::ActionKind;
+        let action = reg.actions.get(&d.action);
+        let named: Vec<String> = d.delivery.iter().flat_map(|x| x.to.iter().chain(&x.cc)).cloned().collect();
+        let contract = action
+            .and_then(|a| a.contract.as_ref())
+            .map(|c| {
+                c.evaluate(&crate::contract::DraftText {
+                    automation: &d.automation_id,
+                    target: d.target.as_deref(),
+                    subject: d.subject.as_deref(),
+                    body: &d.body,
+                    recipients: &named,
+                })
+            })
+            .unwrap_or_default();
+        let (via, can_send, can_draft, can_search, undo_secs) = match action.map(|a| &a.kind) {
+            Some(ActionKind::Agent { connector, send, draft, find, undo_secs, .. }) => (
+                Some(reg.connectors.get(connector).map_or_else(|| connector.clone(), |c| c.name.clone())),
+                send.is_some(),
+                draft.is_some(),
+                !find.is_empty(),
+                Some(*undo_secs),
+            ),
+            _ => (None, true, false, false, None),
+        };
+        let action_kind = action.map(|a| match a.kind {
+            ActionKind::Manual => "manual",
+            ActionKind::Command { .. } => "command",
+            ActionKind::Agent { .. } => "agent",
+        });
+        DraftShown {
+            contract,
+            flagged,
+            action_name: action.map(|a| a.name.clone()),
+            action_kind,
+            via,
+            can_send,
+            can_draft,
+            can_search,
+            undo_secs,
+        }
+    }
+}
+
 /// A draft, as the Inbox and a chat show it: the text (target, subject, body, why), who it goes to and
-/// what Hangar read about the message it replies to, the action's contract against the text now,
-/// whether its case is flagged, and its state. `contract` is the action's rules against the text
-/// ([`crate::contract::Contract::evaluate`]); `flagged` is whether its case is flagged for possible
-/// prompt injection.
-pub fn draft(d: &Draft, contract: &[RuleCheck], flagged: bool) -> String {
-    draft_as(d, d.status, contract, flagged)
+/// what Hangar read about the message it replies to, its state, and everything in [`DraftShown`].
+pub fn draft(d: &Draft, shown: &DraftShown) -> String {
+    draft_as(d, d.status, shown)
 }
 
 /// [`draft`] as it would be in `status`: the gate compares a draft it has just claimed against the
 /// digest of the state it claimed it from.
-pub fn draft_as(d: &Draft, status: crate::enums::DraftStatus, contract: &[RuleCheck], flagged: bool) -> String {
+pub fn draft_as(d: &Draft, status: crate::enums::DraftStatus, shown: &DraftShown) -> String {
     let mut p = Print::new("draft");
     p.text("automation", &d.automation_id)
         .text("action", &d.action)
@@ -98,8 +162,7 @@ pub fn draft_as(d: &Draft, status: crate::enums::DraftStatus, contract: &[RuleCh
         .opt("why", d.rationale.as_deref())
         .text("status", status.as_str())
         .opt("outcome", d.outcome.as_deref())
-        .flag("shadow", d.shadow)
-        .flag("flagged", flagged);
+        .flag("shadow", d.shadow);
     if let Some(x) = &d.delivery {
         p.opt("message", x.message_id.as_deref()).opt("thread", x.thread_id.as_deref()).list("to", &x.to).list("cc", &x.cc);
         p.opt("unchecked", x.unchecked.as_deref());
@@ -108,9 +171,8 @@ pub fn draft_as(d: &Draft, status: crate::enums::DraftStatus, contract: &[RuleCh
             p.text("r.sender", &r.sender).text("r.subject", &r.subject).opt("r.thread", r.thread_id.as_deref());
         }
     }
-    for (i, c) in contract.iter().enumerate() {
-        p.text(&format!("c{i}.rule"), &c.rule).opt(&format!("c{i}.broken"), c.broken.as_deref());
-    }
+    // Every field of what is shown, as the view serializes it.
+    p.text("shown", &serde_json::to_string(shown).unwrap_or_default());
     p.done()
 }
 
@@ -250,6 +312,10 @@ mod tests {
         }
     }
 
+    fn sh(contract: &[RuleCheck], flagged: bool) -> DraftShown {
+        DraftShown { contract: contract.to_vec(), flagged, ..Default::default() }
+    }
+
     fn all_different(hashes: Vec<String>) {
         let n = hashes.len();
         let mut h = hashes;
@@ -262,8 +328,8 @@ mod tests {
     fn a_draft_digest_changes_with_everything_the_inbox_shows() {
         let base = d();
         let check = vec![RuleCheck { rule: "no links".into(), broken: None }];
-        let b = draft(&base, &check, false);
-        assert_eq!(b, draft(&base.clone(), &check, false), "stable");
+        let b = draft(&base, &sh(&check, false));
+        assert_eq!(b, draft(&base.clone(), &sh(&check, false)), "stable");
         assert_eq!(b.len(), 64);
         let edits: Vec<fn(&mut Draft)> = vec![
             |d| d.body.push('!'),
@@ -289,19 +355,36 @@ mod tests {
         for e in edits {
             let mut x = base.clone();
             e(&mut x);
-            hashes.push(draft(&x, &check, false));
+            hashes.push(draft(&x, &sh(&check, false)));
         }
-        hashes.push(draft(&base, &check, true));
-        hashes.push(draft(&base, &[], false));
-        hashes.push(draft(&base, &[RuleCheck { rule: "no links".into(), broken: Some("has one".into()) }], false));
-        hashes.push(draft(&base, &[RuleCheck { rule: "other".into(), broken: None }], false));
+        hashes.push(draft(&base, &sh(&check, true)));
+        // Everything the Inbox shows of how the action is carried out.
+        let shown = |f: fn(&mut DraftShown)| {
+            let mut x = sh(&check, false);
+            f(&mut x);
+            draft(&base, &x)
+        };
+        for h in [
+            shown(|x| x.action_name = Some("Reply".into())),
+            shown(|x| x.action_kind = Some("agent")),
+            shown(|x| x.via = Some("Gmail".into())),
+            shown(|x| x.can_send = true),
+            shown(|x| x.can_draft = true),
+            shown(|x| x.can_search = true),
+            shown(|x| x.undo_secs = Some(30)),
+        ] {
+            hashes.push(h);
+        }
+        hashes.push(draft(&base, &sh(&[], false)));
+        hashes.push(draft(&base, &sh(&[RuleCheck { rule: "no links".into(), broken: Some("has one".into()) }], false)));
+        hashes.push(draft(&base, &sh(&[RuleCheck { rule: "other".into(), broken: None }], false)));
         all_different(hashes);
     }
 
     #[test]
     fn a_draft_digest_ignores_what_the_inbox_does_not_show() {
         let base = d();
-        let b = draft(&base, &[], false);
+        let b = draft(&base, &sh(&[], false));
         let mut x = base.clone();
         x.id = "other-id".into();
         x.run_id = "other-run".into();
@@ -310,12 +393,12 @@ mod tests {
         x.send_at = Some(chrono::Utc::now());
         x.nothing_sent = true;
         x.policy = crate::enums::Policy::Auto;
-        assert_eq!(draft(&x, &[], false), b);
+        assert_eq!(draft(&x, &sh(&[], false)), b);
         // A claimed draft is compared as the state it was claimed from.
         let mut claimed = base.clone();
         claimed.status = DraftStatus::Approved;
-        assert_eq!(draft_as(&claimed, DraftStatus::Pending, &[], false), b);
-        assert_ne!(draft(&claimed, &[], false), b);
+        assert_eq!(draft_as(&claimed, DraftStatus::Pending, &sh(&[], false)), b);
+        assert_ne!(draft(&claimed, &sh(&[], false)), b);
     }
 
     #[test]
@@ -323,11 +406,11 @@ mod tests {
         let (mut a, mut b) = (d(), d());
         (a.subject, a.body) = (Some("ab".into()), "c".into());
         (b.subject, b.body) = (Some("a".into()), "bc".into());
-        assert_ne!(draft(&a, &[], false), draft(&b, &[], false));
+        assert_ne!(draft(&a, &sh(&[], false)), draft(&b, &sh(&[], false)));
         let (mut a, mut b) = (d(), d());
         a.delivery.as_mut().expect("d").to = vec!["a".into(), "b".into()];
         b.delivery.as_mut().expect("d").to = vec!["ab".into()];
-        assert_ne!(draft(&a, &[], false), draft(&b, &[], false));
+        assert_ne!(draft(&a, &sh(&[], false)), draft(&b, &sh(&[], false)));
     }
 
     fn q(recommended: Option<&'static str>, reason: &str) -> Question {

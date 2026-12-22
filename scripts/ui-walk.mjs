@@ -100,7 +100,7 @@ async function approveOpen() {
   await b.key("a");
   for (let i = 0; i < 20; i++) {
     if (await b.eval("!!document.querySelector('[data-sendnow]')")) return;
-    if (await b.eval("document.body.textContent.includes('This changed since you looked')")) {
+    if (await b.eval("document.body.textContent.includes('While you were looking')")) {
       await shoot("inbox-changed-since-you-looked");
       await b.key("a");
       return;
@@ -771,6 +771,8 @@ await step("inbox-sent-changed", async () => {
   await b.eval(`(() => { const i = document.querySelector('input[name="subject"]'); i.value += " (rewritten)"; return true; })()`);
   await checked(d.id);
   await sleep(500); // the list the keys read refreshes on the draft's live event
+  // The check finished under the pane: it was drawn again with what was typed put back (#62), never lost.
+  await expect(() => b.eval(`document.querySelector('textarea[name="body"]')?.value.includes("The PR: https://github.com/example/lumen/pull/4711") && document.querySelector('input[name="subject"]')?.value.endsWith("(rewritten)")`), "the edits are still in the pane");
   await approveOpen();
   await b.until("document.querySelector('[data-sendnow]')", 8000);
   await b.key("n");

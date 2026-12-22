@@ -2732,6 +2732,8 @@ async fn a_grant_is_written_only_as_the_exact_change_that_was_shown() {
     write(a._home.path(), "automations/plain/automation.yaml", "name: Plain\ncapabilities:\n  tools: [git, make]\n");
     a.engine.reload();
     assert_changed(&a.send_seen("POST", uri, Some(apply.clone()), Some(&shown)).await, "grant");
+    let audit = a.get("/api/audit?subject=change:plain").await;
+    assert!(audit.as_array().is_some_and(|l| l.iter().any(|e| e["action"] == "decision.refused")), "a refused grant is audited: {audit}");
     let file = std::fs::read_to_string(a._home.path().join("automations/plain/automation.yaml")).expect("file");
     assert!(!file.contains("jq"), "nothing written: {file}");
     // Shown again, it is written.
@@ -2793,6 +2795,13 @@ async fn a_draft_whose_contract_or_case_changed_after_it_was_drawn_is_refused() 
     write(a._home.path(), "actions.yaml", &with_contract);
     a.engine.reload();
     assert_changed(&a.send_seen("POST", &approve, Some(json!({})), Some(&drawn)).await, "contract");
+    // How the action is carried out is shown too (its name here): a change to it is a change to what was drawn.
+    let drawn = drawn_draft(&a, &d.id).await;
+    write(a._home.path(), "actions.yaml", &with_contract.replace("name: Log", "name: Log it elsewhere"));
+    a.engine.reload();
+    assert_changed(&a.send_seen("POST", &approve, Some(json!({})), Some(&drawn)).await, "action name");
+    let shown = a.get("/api/drafts?status=pending").await;
+    assert_eq!(shown[0]["action_name"], "Log it elsewhere", "the view and the fingerprint read the same definition");
     // Its case is flagged for possible prompt injection after it was drawn.
     let drawn = drawn_draft(&a, &d.id).await;
     let now = chrono::Utc::now();

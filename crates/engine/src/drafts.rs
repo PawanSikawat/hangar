@@ -345,13 +345,7 @@ impl<S: crate::Scope> Engine<S> {
         };
         if let Some(why) = refusal {
             // Put back as it was: pending, undecided.
-            if self.inner.store.transition_draft(id, next, DraftStatus::Pending).await.unwrap_or(false) {
-                let mut back = claimed;
-                back.status = DraftStatus::Pending;
-                back.decided_at = None;
-                back.send_at = None;
-                let _ = self.inner.store.update_draft(back, DraftStatus::Pending).await;
-            }
+            self.unclaim(claimed, next).await;
             return Err(EngineError::Conflict(why));
         }
         // The owner's decision is evidence for what the automation should learn (#4).
@@ -684,12 +678,22 @@ impl Engine {
             return Err(self.seen_refusal(id, "changed").await);
         }
         let before = self.inner.store.get_draft(id).await?;
-        if before.status == DraftStatus::Pending {
-            self.autopilot_stop(&before, "rejected").await?;
-        }
         if !self.inner.store.transition_draft(id, DraftStatus::Pending, DraftStatus::Rejected).await? {
             let d = self.inner.store.get_draft(id).await?;
             return Err(EngineError::Conflict(format!("the draft is already {}", d.status)));
+        }
+        // Compared again now that it is claimed, where nothing can change it: a draft that changed between the
+        // first look and the claim is put back, before anything the rejection does takes effect (#62).
+        let claimed = self.inner.store.get_draft(id).await?;
+        if self.seen_differs(&origin, &claimed, DraftStatus::Pending).await {
+            self.unclaim(claimed, DraftStatus::Rejected).await;
+            return Err(self.seen_refusal(id, "changed").await);
+        }
+        if before.status == DraftStatus::Pending
+            && let Err(e) = self.autopilot_stop(&before, "rejected").await
+        {
+            self.unclaim(claimed, DraftStatus::Rejected).await;
+            return Err(e);
         }
         let mut d = self.inner.store.get_draft(id).await?;
         d.outcome = reason.filter(|r| !r.trim().is_empty()).map(|r| format!("Rejected: {r}"));
@@ -707,6 +711,17 @@ impl Engine {
 }
 
 impl<S: crate::Scope> Engine<S> {
+    /// A draft claimed from pending (now in `from`) goes back: pending and undecided.
+    async fn unclaim(&self, claimed: Draft, from: DraftStatus) {
+        if self.inner.store.transition_draft(&claimed.id, from, DraftStatus::Pending).await.unwrap_or(false) {
+            let mut back = claimed;
+            back.status = DraftStatus::Pending;
+            back.decided_at = None;
+            back.send_at = None;
+            let _ = self.inner.store.update_draft(back, DraftStatus::Pending).await;
+        }
+    }
+
     /// Carry out an approved draft's action and record what happened.
     /// An automatic send whose message Hangar could not check goes back to
     /// the Inbox, where "not checked" is shown, with an approval alert.

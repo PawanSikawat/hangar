@@ -528,7 +528,7 @@ async fn a_changed_draft_an_expired_token_and_a_button_nobody_made_are_refused()
             &d.id,
             Default::default(),
             hangar_engine::deliver::Deliver::Send,
-            hangar_engine::remote::Origin { via: Via::Telegram, expect: Some(hangar_core::seen::draft(&d, &[], false)) },
+            hangar_engine::remote::Origin { via: Via::Telegram, expect: Some(h.e.draft_seen(&d).await) },
         )
         .await;
     assert!(matches!(stale, Err(EngineError::Conflict(m)) if m.contains("changed")), "decided against the old text");
