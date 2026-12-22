@@ -572,6 +572,15 @@ const MIGRATIONS: &[&str] = &[
       WHERE (',' || sent_to || ',') LIKE '%,macos (quiet),%'
         AND at <= coalesce((SELECT digest_at FROM alert_channels WHERE channel = 'macos-quiet'), '0');
     "#,
+    // 40: when a need's cause began (#50 review): a disk that went low, a health check that started failing. A snooze
+    // names the episode it was set in, so a new episode is never pre-snoozed, and reading never has to guess when
+    // one ended: only the event that knows (the check passing) ends it.
+    r#"
+    CREATE TABLE episodes (
+        key   TEXT PRIMARY KEY,
+        since TEXT NOT NULL
+    );
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

@@ -154,7 +154,7 @@ impl Engine {
         });
         let due = due.unwrap_or(false);
         if matches!(level, CheckStatus::Pass) {
-            let _ = self.inner.store.clear_snooze(&crate::snooze::key("need", "disk")).await;
+            let _ = self.inner.store.end_episode("disk").await;
         }
         if due && self.inner.watch_disk {
             self.alert(

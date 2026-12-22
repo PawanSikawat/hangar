@@ -429,7 +429,6 @@ async fn a_new_hold_is_never_pre_snoozed() {
     assert!(!h.e.is_snoozed("need", "held:vote").await);
     raise_at(&h, Kind::Held, "runs/r2").await;
     until(|| async { h.sender.requests().len() == 1 }).await;
-    assert!(h.e.store().active_snooze("need:held:vote", Utc::now()).await.expect("row").is_none());
     // Even before anything read the list: the alert of a different hold is not silenced by the old snooze.
     h.e.store().release_trip("vote", None).await.expect("released");
     h.e.store().trip("vote", "r3").await.expect("held");
@@ -439,8 +438,8 @@ async fn a_new_hold_is_never_pre_snoozed() {
     assert!(!h.e.alert_silenced(&Alert::new(Kind::Held).of("vote").at("runs/r4"), hangar_core::alerts::Urgency::Critical).await);
 }
 
-/// OUT-F02: what a held alert said is checked when it is released, and what no longer applies is left out: a
-/// draft decided or snoozed meanwhile, and a hold that was lifted.
+/// OUT-F02: what a held alert said is checked when it is released, and what no longer applies is left out: an
+/// approval whose draft was decided or snoozed meanwhile. A hold that was lifted still happened, and is said.
 #[tokio::test]
 async fn held_alerts_that_no_longer_apply_are_dropped_when_quiet_hours_end() {
     let dir = home(false);
@@ -470,7 +469,7 @@ async fn held_alerts_that_no_longer_apply_are_dropped_when_quiet_hours_end() {
     let words = text(&h.sender.requests()[0].body);
     assert_eq!(
         words,
-        "Hangar, held during quiet hours: A draft waits: 1 (vote 1); A run failed: 1 (vote 1). Open: http://127.0.0.1:7878/#/alerts"
+        "Hangar, held during quiet hours: A draft waits: 1 (vote 1); A run failed: 1 (vote 1); Possible prompt injection: 1 (vote 1). Open: http://127.0.0.1:7878/#/alerts"
     );
     assert_eq!(h.e.store().quiet_waiting(ChannelKind::Slack).await.expect("none"), 0, "all settled, the dropped ones too");
 }
@@ -538,4 +537,105 @@ async fn a_stop_between_the_send_and_the_settling_loses_nothing_and_repeats_it_o
     assert_eq!(h.e.store().quiet_waiting(ChannelKind::Slack).await.expect("back"), 1, "put back at the start");
     assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(3)).await, 1, "sent again");
     assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(4)).await, 0, "and settled this time");
+}
+
+// ---- #50 review 2: what a held alert may be dropped for, and what ends a need's snooze ----
+
+/// DIG-F01: only a kind that announces a waiting item may be dropped, and only when the item no longer waits. A
+/// delivery that failed is about a decided draft by its nature, and is always said; a failing read says it too.
+#[tokio::test]
+async fn a_held_delivery_alert_about_a_decided_draft_is_delivered_and_so_is_one_whose_item_cannot_be_read() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    slack(&h, vec![Kind::Delivery, Kind::Approval]).await;
+    save_run(&h, None).await;
+    h.e.store().save_draft(draft("failed", DraftStatus::Failed)).await.expect("draft");
+    h.e.set_alert_quiet(Some(ChannelKind::Slack), quiet_now()).await.expect("quiet");
+    raise_at(&h, Kind::Delivery, "inbox/failed").await;
+    // An approval whose draft cannot be read at all (not there): said, never dropped for a read that failed.
+    raise_at(&h, Kind::Approval, "inbox/missing").await;
+    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(3)).await, 1);
+    let words = text(&h.sender.requests()[0].body);
+    assert!(words.contains("An approved action failed: 1") && words.contains("A draft waits: 1"), "{words}");
+}
+
+/// A held alert of every kind but the two that announce a waiting item always applies, whatever has changed since.
+#[tokio::test]
+async fn only_approval_and_learning_alerts_can_stop_applying() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    save_run(&h, None).await;
+    h.e.store().save_draft(draft("done", DraftStatus::Sent)).await.expect("draft");
+    let row = |kind: Kind, link: &str| hangar_store::AlertRow {
+        id: "a".into(),
+        at: Utc::now(),
+        kind,
+        automation: Some("vote".into()),
+        link: Some(link.into()),
+        text: "t".into(),
+        sent_to: vec![],
+    };
+    for k in Kind::ALL {
+        let applies = h.e.alert_still_applies(&row(*k, "inbox/done")).await;
+        assert_eq!(applies, !matches!(k, Kind::Approval), "{k}: only an approval about a draft that was decided stops applying");
+    }
+    // A learning alert about a suggestion no longer pending stops; one about something unreadable does not.
+    assert!(h.e.alert_still_applies(&row(Kind::Learning, "inbox/unknown")).await);
+    assert!(h.e.alert_still_applies(&row(Kind::Approval, "automations/vote")).await, "no item named: applies");
+}
+
+/// The disk at `level` (`pass`, `warn` or `fail`), as the check sees it: the home's own setting is what moves.
+async fn disk_at(h: &H, dir: &std::path::Path, level: &str) {
+    let free = h.e.free_disk(true).await.expect("the disk can be measured here");
+    let min = match level {
+        "pass" => 0,
+        "warn" => (free * 2.0) as u64 + 2,
+        _ => (free * 10.0) as u64 + 10,
+    };
+    std::fs::write(dir.join("hangar.yaml"), format!("notifications: false\nclaude_binary: sh\nmin_free_disk_gb: {min}\n"))
+        .expect("settings");
+    h.e.reload();
+    h.e.check_disk().await;
+}
+
+/// SNZ-F01: reading never ends a snooze. A reload empties the health cache (the disk need is not there until the next
+/// check), and the snooze is still there, and covers the need again when it is back.
+#[tokio::test]
+async fn a_reload_keeps_a_need_snoozed() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    disk_at(&h, dir.path(), "warn").await;
+    assert!(h.e.needs().await.iter().any(|n| n.key == "disk"), "the disk is low");
+    h.e.snooze("need", "disk", SnoozeFor::Preset("3h".into()), false).await.expect("snoozed");
+    assert!(!h.e.needs().await.iter().any(|n| n.key == "disk"));
+    // A definition saved: the cache is empty, so the need is missing from what a read sees.
+    h.e.reload();
+    assert!(h.e.needs_all().await.iter().all(|n| n.key != "disk"), "not there until it is checked again");
+    assert!(!h.e.snoozed_with(Some(&[])).await.iter().any(|s| s.key == "need:disk"), "not covering what is not there");
+    assert!(h.e.store().active_snooze("need:disk", Utc::now()).await.expect("row").is_some(), "but kept");
+    h.e.check_disk().await;
+    assert!(h.e.needs_all().await.iter().any(|n| n.key == "disk"));
+    assert!(!h.e.needs().await.iter().any(|n| n.key == "disk"), "snoozed still: the same episode");
+}
+
+/// A new episode after the check passed is not covered, and neither is a worse one.
+#[tokio::test]
+async fn a_new_or_worse_episode_is_not_covered_by_the_old_snooze() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    disk_at(&h, dir.path(), "warn").await;
+    h.e.snooze("need", "disk", SnoozeFor::Preset("tomorrow".into()), false).await.expect("snoozed at Warn");
+    assert!(!h.e.needs().await.iter().any(|n| n.key == "disk"));
+    // It gets worse: a different cause (and a critical one), so it shows.
+    disk_at(&h, dir.path(), "fail").await;
+    let shown = h.e.needs().await;
+    assert!(shown.iter().any(|n| n.key == "disk" && n.critical), "an escalation is a new cause");
+    // Snoozed at Fail it is capped at four hours, and hidden.
+    let out = h.e.snooze("need", "disk", SnoozeFor::Preset("monday".into()), false).await.expect("snoozed at Fail");
+    assert!(out.clamped.is_some() && !h.e.needs().await.iter().any(|n| n.key == "disk"));
+    // The check passes: the episode is over, and so is its snooze. The next low is a new episode.
+    disk_at(&h, dir.path(), "pass").await;
+    assert!(h.e.store().active_snooze("need:disk", Utc::now()).await.expect("row").is_none());
+    disk_at(&h, dir.path(), "fail").await;
+    assert!(h.e.needs().await.iter().any(|n| n.key == "disk"), "never pre-snoozed");
 }

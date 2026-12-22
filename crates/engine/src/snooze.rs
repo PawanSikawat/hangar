@@ -35,6 +35,20 @@ const MORNING: (u32, u32) = (9, 0);
 /// The kinds of row that can be snoozed.
 pub const KINDS: [&str; 3] = ["draft", "need", "suggestion"];
 
+/// What a need's snooze is set on (#50): its subject (a hold's run), when its episode began, how severe it is
+/// (an escalation is a new cause), and for a health need which checks fail. The same need in the same state has
+/// the same cause on every read; a new episode or a worse one does not.
+pub fn need_cause(n: &Need) -> String {
+    let detail = if n.kind == hangar_core::needs::NeedKind::Health { n.detail.as_str() } else { "" };
+    format!(
+        "{}|{}|{}|{}",
+        n.subject.as_deref().unwrap_or_default(),
+        n.since.map(|t| t.to_rfc3339()).unwrap_or_default(),
+        n.critical,
+        detail
+    )
+}
+
 /// The key of a row: `draft:<id>`, `need:<key>`, `suggestion:<id>`.
 pub fn key(kind: &str, id: &str) -> String {
     format!("{kind}:{id}")
@@ -146,7 +160,7 @@ impl Engine {
         if kind != "need" {
             return String::new();
         }
-        self.needs_all().await.into_iter().find(|n| n.key == id).and_then(|n| n.subject).unwrap_or_default()
+        self.needs_all().await.into_iter().find(|n| n.key == id).map(|n| need_cause(&n)).unwrap_or_default()
     }
 
     /// Snooze a row until `when`, cut at its limit. `silence_critical` is the owner's explicit word that
@@ -215,11 +229,19 @@ impl Engine {
     async fn snooze_valid(&self, r: &SnoozeRow, needs: &[Need]) -> bool {
         let id = r.key.split_once(':').map(|(_, i)| i).unwrap_or_default();
         match r.kind.as_str() {
-            "draft" => self.inner.store.get_draft(id).await.is_ok_and(|d| d.status == DraftStatus::Pending),
-            "suggestion" => {
-                self.inner.store.get_suggestion(id).await.is_ok_and(|s| s.status == hangar_core::tune::SuggestionStatus::Pending)
-            }
-            "need" => needs.iter().any(|n| n.key == id && n.subject.as_deref().unwrap_or_default() == r.cause),
+            // A read that fails says nothing: only a draft or suggestion known to be elsewhere or gone voids one.
+            "draft" => match self.inner.store.get_draft(id).await {
+                Ok(d) => d.status == DraftStatus::Pending,
+                Err(hangar_store::StoreError::NotFound(_)) => false,
+                Err(_) => true,
+            },
+            "suggestion" => match self.inner.store.get_suggestion(id).await {
+                Ok(s) => s.status == hangar_core::tune::SuggestionStatus::Pending,
+                Err(hangar_store::StoreError::NotFound(_)) => false,
+                Err(_) => true,
+            },
+            // A need covers by what it is now: the same cause, the same severity. Never by a guess about the past.
+            "need" => needs.iter().any(|n| n.key == id && need_cause(n) == r.cause),
             _ => false,
         }
     }
@@ -244,7 +266,9 @@ impl Engine {
         for r in rows {
             if self.snooze_valid(&r, needs).await {
                 out.push(r);
-            } else {
+            } else if r.kind != "need" {
+                // A draft or suggestion elsewhere or gone is final. A need that does not match is only not covered:
+                // reading never deletes one (a reload empties the health cache, and the need is back at refill).
                 let _ = self.inner.store.clear_snooze(&r.key).await;
             }
         }
@@ -365,7 +389,7 @@ impl Engine {
         let running = self.snoozed_with(None).await;
         for (k, cause) in keys {
             if let Some(s) = running.iter().find(|s| s.key == k) {
-                if cause.as_ref().is_some_and(|c| *c != s.cause) {
+                if cause.as_ref().is_some_and(|c| !s.cause.starts_with(&format!("{c}|"))) {
                     continue;
                 }
                 return urgency != Urgency::Critical || s.silence_critical;

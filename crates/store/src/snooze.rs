@@ -92,6 +92,28 @@ impl Store {
         .await
     }
 
+    /// When the episode `key` (a need's) began: now, if none is recorded. Reading it never ends one.
+    pub async fn episode_since(&self, key: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
+        let key = key.to_string();
+        self.call(move |c| {
+            c.execute("INSERT OR IGNORE INTO episodes (key, since) VALUES (?1, ?2)", params![key, now])?;
+            Ok(c.query_row("SELECT since FROM episodes WHERE key = ?1", params![key], |r| r.get(0))?)
+        })
+        .await
+    }
+
+    /// The episode `key` is over, because the thing that knows said so (a check passed): it is forgotten, and so is
+    /// any snooze of the need, which was of that episode.
+    pub async fn end_episode(&self, key: &str) -> Result<()> {
+        let key = key.to_string();
+        self.call(move |c| {
+            c.execute("DELETE FROM episodes WHERE key = ?1", params![key])?;
+            c.execute("DELETE FROM snoozes WHERE key = ?1", params![format!("need:{key}")])?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Note that an ended snooze was seen to have returned. Compare-and-set: true only for the
     /// caller that noted it, so a count is never taken twice. Old notes are dropped.
     pub async fn mark_snooze_returned(&self, key: &str, at: DateTime<Utc>) -> Result<bool> {
@@ -152,6 +174,19 @@ mod tests {
         assert!(s.active_snooze("need:held:x", later).await.expect("one").is_some_and(|r| r.returned_at.is_none() && !r.silence_critical));
         assert!(s.clear_snooze("need:held:x").await.expect("cleared"));
         assert!(!s.clear_snooze("need:held:x").await.expect("none"));
+    }
+
+    #[tokio::test]
+    async fn an_episode_begins_once_and_ends_only_when_told() {
+        let s = Store::in_memory().expect("store");
+        let t0 = Utc::now() - Duration::hours(3);
+        assert_eq!(s.episode_since("disk", t0).await.expect("begins"), t0);
+        assert_eq!(s.episode_since("disk", Utc::now()).await.expect("same"), t0, "reading never starts a new one");
+        s.set_snooze(snooze("need:disk", Utc::now() + Duration::hours(1))).await.expect("snooze");
+        s.end_episode("disk").await.expect("over");
+        assert!(s.active_snooze("need:disk", Utc::now()).await.expect("row").is_none(), "its snooze went with it");
+        let t1 = Utc::now();
+        assert_eq!(s.episode_since("disk", t1).await.expect("new"), t1, "the next one is a new one");
     }
 
     #[tokio::test]

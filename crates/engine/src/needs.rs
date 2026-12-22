@@ -107,6 +107,8 @@ impl Engine {
             let fails: Vec<&CheckResult> =
                 report.checks.iter().filter(|c| c.status == CheckStatus::Fail && c.category != "definition").collect();
             if fails.is_empty() {
+                // A report that passes is the evidence the episode is over (an absent report is not).
+                let _ = self.inner.store.end_episode(&format!("health:{id}")).await;
                 continue;
             }
             let with_remedy = fails.iter().filter(|c| c.remedy.is_some()).count();
@@ -132,7 +134,14 @@ impl Engine {
         out.extend(self.autopilot_notes().await);
 
         if let Some(app) = self.cached_health("app") {
-            out.extend(app_needs(&app));
+            let needs = app_needs(&app);
+            let disk_passes = app.checks.iter().any(|c| c.id == "disk" && c.status == CheckStatus::Pass);
+            for (key, over) in [("health:app", !needs.iter().any(|n| n.key == "health:app")), ("disk", disk_passes)] {
+                if over {
+                    let _ = self.inner.store.end_episode(key).await;
+                }
+            }
+            out.extend(needs);
         }
 
         for (channel, st) in or_unreadable(&mut out, "alert channels", self.store().failing_channels().await) {
@@ -237,6 +246,11 @@ impl Engine {
             out.push(n);
         }
 
+        // Every cause has an identity of its own (#50): the episode it began in. A hold's is its run; the rest
+        // get the time the need was first seen waiting, kept until the check that knows says it is over.
+        for n in out.iter_mut().filter(|n| n.kind != NeedKind::Held && n.since.is_none()) {
+            n.since = self.inner.store.episode_since(&n.key, chrono::Utc::now()).await.ok();
+        }
         core::sort(&mut out);
         out
     }

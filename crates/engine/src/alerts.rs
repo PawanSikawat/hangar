@@ -761,29 +761,50 @@ impl Engine {
         sent
     }
 
-    /// Whether what an alert said is still so (#50): a draft or suggestion that still waits and is not
-    /// snoozed, a hold that still holds, a disk that is still low. A held alert that no longer applies is
-    /// dropped when it would be released, not counted. Anything else stays true.
+    /// Whether a held alert is still worth saying when it is released (#50). Decided in this one place, by an
+    /// exhaustive `match` on the kind (no catch-all arm, so a new kind forces a decision here): only a kind
+    /// that announces a waiting item may be dropped, and only when that item is no longer waiting.
+    /// - `Approval`: its draft is no longer pending, or is snoozed.
+    /// - `Learning`: its suggestion or proposal is no longer pending (or the suggestion is snoozed).
+    ///
+    /// Every other kind always applies. A delivery that failed, a hold, a disk, a budget are things that
+    /// happened: they are never dropped because something changed since. And any read that fails means
+    /// "applies": for an alert, failing toward saying it is the safe direction.
     pub(crate) async fn alert_still_applies(&self, row: &AlertRow) -> bool {
         let store = &self.inner.store;
-        if let Some(id) = row.link.as_deref().and_then(|l| l.strip_prefix("inbox/")) {
-            if let Ok(d) = store.get_draft(id).await {
-                return d.status == hangar_core::enums::DraftStatus::Pending && !self.is_snoozed("draft", id).await;
-            }
-            if let Ok(s) = store.get_suggestion(id).await {
-                return s.status == hangar_core::tune::SuggestionStatus::Pending && !self.is_snoozed("suggestion", id).await;
-            }
-            if let Ok(p) = store.get_proposal(id).await {
-                return p.status == hangar_core::analyse::ProposalStatus::Pending;
-            }
-            return false;
-        }
-        match (row.kind, row.link.as_deref().and_then(|l| l.strip_prefix("runs/")), row.automation.as_deref()) {
-            (AlertKind::Held, Some(run), Some(auto)) => {
-                store.held_automations().await.map_or(true, |h| h.iter().any(|(a, r)| a == auto && r == run))
-            }
-            (AlertKind::Disk, _, _) => self.needs_all().await.iter().any(|n| n.key == "disk"),
-            _ => true,
+        let item = row.link.as_deref().and_then(|l| l.strip_prefix("inbox/"));
+        match row.kind {
+            AlertKind::Approval => match item {
+                Some(id) => match store.get_draft(id).await {
+                    Ok(d) => d.status == hangar_core::enums::DraftStatus::Pending && !self.is_snoozed("draft", id).await,
+                    Err(_) => true,
+                },
+                None => true,
+            },
+            AlertKind::Learning => match item {
+                Some(id) => {
+                    if let Ok(s) = store.get_suggestion(id).await {
+                        s.status == hangar_core::tune::SuggestionStatus::Pending && !self.is_snoozed("suggestion", id).await
+                    } else if let Ok(p) = store.get_proposal(id).await {
+                        p.status == hangar_core::analyse::ProposalStatus::Pending
+                    } else {
+                        true
+                    }
+                }
+                None => true,
+            },
+            AlertKind::RunFailed
+            | AlertKind::RunBlocked
+            | AlertKind::Held
+            | AlertKind::Budget
+            | AlertKind::Disk
+            | AlertKind::Source
+            | AlertKind::Delivery
+            | AlertKind::Deadline
+            | AlertKind::Limits
+            | AlertKind::Evals
+            | AlertKind::Knowledge
+            | AlertKind::System => true,
         }
     }
 
