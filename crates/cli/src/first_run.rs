@@ -196,14 +196,14 @@ mod tests {
     fn stand_in_binary() -> PathBuf {
         static BUILT: std::sync::Once = std::sync::Once::new();
         let exe = std::env::current_exe().expect("test executable");
-        let find = || exe.ancestors().skip(1).map(|dir| dir.join("hangar-stand-in-cli")).find(|p| p.is_file());
+        let find = || exe.ancestors().skip(1).map(|dir| dir.join("hangar-stand-in")).find(|p| p.is_file());
         BUILT.call_once(|| {
             if find().is_some() {
                 return;
             }
             let release = exe.ancestors().any(|d| d.file_name().is_some_and(|n| n == "release"));
             let mut build = std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-            build.args(["build", "--quiet", "-p", "hangar", "--bin", "hangar-stand-in-cli"]).current_dir(env!("CARGO_MANIFEST_DIR"));
+            build.args(["build", "--quiet", "-p", "hangar-engine", "--bin", "hangar-stand-in"]).current_dir(env!("CARGO_MANIFEST_DIR"));
             if release {
                 build.arg("--release");
             }
@@ -212,9 +212,9 @@ mod tests {
             {
                 build.arg("--target-dir").arg(target);
             }
-            assert!(build.status().is_ok_and(|s| s.success()), "building hangar-stand-in-cli");
+            assert!(build.status().is_ok_and(|s| s.success()), "building hangar-stand-in");
         });
-        find().expect("hangar-stand-in-cli is built")
+        find().expect("hangar-stand-in is built")
     }
 
     /// A stand-in tool at `root/rel` that answers `says`. Copied and touched by child processes,

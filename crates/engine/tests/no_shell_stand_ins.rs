@@ -1,17 +1,17 @@
 //! No test writes a shell script to stand in for an AI tool (#66). Such a script behaves one way
 //! on macOS and another on Linux (`/bin/sh` is bash on one and dash on the other), and the
-//! stand-in binary (`src/bin/hangar-stand-in.rs`) does not. This scans every test source in the
-//! workspace for a written script (a `#!/` line) and fails on any not listed below with its
-//! reason. A listed count that no longer matches fails too, so the list cannot go stale.
-//!
-//! The demo's shell wrapper in `crates/cli/src/demo.rs` is shipped code, not a test, so it is
-//! outside this scan: only a test module (after `#[cfg(test)]`) and files under `tests/` count.
+//! stand-in binary (`src/bin/hangar-stand-in.rs`) does not. This scans every `.rs` file under
+//! `crates/`, whole, for a written script (a `#!/` line) and fails on any not listed below with
+//! its reason. A listed count that no longer matches fails too, so the list cannot go stale.
+//! Shipped code that writes a script is listed too (the demo's wrapper, the confinement probe).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// (file relative to `crates/`, how many lines, why a script is the thing under test)
 const ALLOWED: &[(&str, usize, &str)] = &[
+    ("cli/src/demo.rs", 1, "shipped, not a test: the offline demo's own wrapper around the demo tool"),
+    ("confine/src/probe.rs", 2, "shipped, not a test: scripts the safety check runs inside the confinement it probes"),
     ("core/src/exposed.rs", 13, "parses the first line of a script to find its interpreter: the shebang text is the input"),
     ("cli/tests/run.rs", 3, "the script is an automation's own `run.sh` step, and the test is what the owner's terminal sees of it"),
     ("cli/tests/eval.rs", 1, "an automation's own `run.sh` step that a stop must kill"),
@@ -31,14 +31,6 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("engine/src/knowledge.rs", 1, "a git hook a clone plants, which a refresh must not run"),
 ];
 
-/// The lines of a test source that write a script: everything in a `tests/` file, and what
-/// follows the first `#[cfg(test)]` in a `src/` file.
-fn scripts(path: &Path, src: &str) -> usize {
-    let in_tests_dir = path.components().any(|c| c.as_os_str() == "tests");
-    let body = if in_tests_dir { src } else { src.split_once("#[cfg(test)]").map_or("", |(_, tests)| tests) };
-    body.lines().filter(|l| l.contains("#!/")).count()
-}
-
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("dir") {
         let path = entry.expect("entry").path();
@@ -57,12 +49,15 @@ fn no_test_writes_a_shell_script_as_a_stand_in() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("crates");
     let mut files = Vec::new();
     sources(crates, &mut files);
-    let me = Path::new(file!()).file_name().expect("this file");
     let mut found: BTreeMap<String, usize> = BTreeMap::new();
-    for path in files.iter().filter(|p| p.file_name() != Some(me)) {
-        let n = scripts(path, &std::fs::read_to_string(path).expect("read"));
+    for path in &files {
+        let rel = path.strip_prefix(crates).expect("under crates").to_string_lossy().replace('\\', "/");
+        if rel == "engine/tests/no_shell_stand_ins.rs" {
+            continue; // this file names the marker it looks for
+        }
+        let n = std::fs::read_to_string(path).expect("read").lines().filter(|l| l.contains("#!/")).count();
         if n > 0 {
-            found.insert(path.strip_prefix(crates).expect("under crates").to_string_lossy().replace('\\', "/"), n);
+            found.insert(rel, n);
         }
     }
     let mut want: BTreeMap<String, usize> = BTreeMap::new();
