@@ -134,6 +134,16 @@ Fix… (#14 slice 16, `engine/src/fix.rs`) repairs a definition that does not lo
 - writes with `create_dir` and `create_new`, and reloads;
 - undoes only what it made if anything stops loading.
 
+## A new automation from an example (#48)
+
+`Engine::describe_from_example` (`engine/src/example.rs`) is Describe it with an example:
+- **One path for the drafts.** `Engine::ask_draft` is the call Describe it also makes, so `compose_with` and `verify_with` (nothing sent, read-only, paused, capped) apply to both. A draft from an example also declares one input, `example`.
+- **The example is outside text.** It reaches the drafting prompt only inside a data fence (and the owner's "Not quite" note likewise), and the run as the value of that input, which `prompt::task_prompt` shows as a fenced data block (every text input is). Pasted text is cleaned and cut by `core::example::clean_example`; a GitHub address is parsed by a strict grammar (`parse_github_url`) and read with one fixed `gh api` GET (`kremote::fetch_gh_item`), the owner's own `gh` login; without it the owner is told so. There is no email capture in Hangar yet, so forwarding is not offered.
+- **The shadow run is an eval run (#3).** The draft's automation exists only in the in-memory registry (`Overlay`), with a manual trigger, for the length of one run, and the run is started as an eval (`start_run_in(.., Some(set))`): ingest stops after the status, so no draft, item, case or notification is written and nothing can be sent. What it would have proposed (`Observed.drafts`) is shown as shadow drafts. One at a time (`trial_gate`). A failed or empty run says why (`TrialView.why`); Save still works.
+- **Redrafts** (`previous` and a note) use the kept example and intent, at most `MAX_REDRAFTS` (3); each draft and run shows its cost, with the running total.
+- **Save** (`save_described`) also writes `evals/example.yaml` in the existing eval format: the example as `inputs.example`, the intent as the description, `max_drafts` as the first run proposed. Nothing else keeps the text: the audit row and the friction log hold counts and ids.
+- **The friction funnel** records the same `new.*` steps with `how` set to `from_sentence` or `from_example`; the page counts them side by side.
+
 ## Daily alert summaries (#31)
 
 A channel's `when` (`now`, or `{daily: "HH:MM"}`) and `macos_when` live in `state/alerts.json`. An alert a daily channel takes (not critical) is saved as a `digest` delivery, carrying its automation. `Engine::send_digests_at(now)` runs from the start of `tick`, at most one pass at a time.
@@ -322,6 +332,7 @@ The audit log is hash-chained (`crates/store/src/audit.rs`): each row stores SHA
 | Automations | `GET automations`, `GET automations/{id}`, `POST automations/{id}/runs`, `POST …/health`, `POST …/pause`, `POST …/poll` |
 | Library | `GET skills[/{id}]`, `GET guidelines[/{id}]` (`?automation=` for local ones), `GET knowledge[/{id}]`, `POST knowledge/{id}/refresh`, `GET connectors`, `GET actions` |
 | Runs | `GET runs`, `GET runs/{id}`, `GET runs/{id}/transcript?from=`, `GET runs/{id}/prompt`, `POST runs/{id}/cancel`, `POST runs/{id}/retry`, `GET cases[/{id}]` |
+| New automation from an example (#48) | `POST automations/describe/example` (then `describe/save`) |
 | Items | `GET/POST items`, `GET items/tags`, `POST items/capture`, `POST items/bulk`, `GET/PATCH/DELETE items/{id}`, `POST items/{id}/triage` |
 | Profile | `GET/POST profile`, `PUT/DELETE profile/{key}` |
 | Friction | `GET friction`, `DELETE friction`, `POST friction/events` (a tab's batch), `POST friction/export` (`format`), `PUT friction/setting` (`on`) |

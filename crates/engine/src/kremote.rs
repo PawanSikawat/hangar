@@ -285,6 +285,26 @@ async fn gh(program: &std::path::Path, endpoint: &str, accept_sha: bool) -> Resu
     Ok(out.stdout)
 }
 
+/// One pull request or issue as text, read with the same fixed `gh api` GET (#48): the endpoint
+/// is built from a parsed address (an owner, a repository, a number), never from text. Errors say
+/// what to do, and say so plainly when GitHub access is not set up.
+pub async fn fetch_gh_item(item: &hangar_core::example::GhItem, gh_binary: &str) -> Result<String, String> {
+    let setup = "GitHub access is not set up: install the GitHub CLI (`gh`) and run `gh auth login`, or paste the text instead";
+    let Some(program) = process::locate(std::path::Path::new(gh_binary)) else {
+        return Err(format!("{setup} (`{gh_binary}` was not found)"));
+    };
+    let kind = if item.pull { "pulls" } else { "issues" };
+    let endpoint = format!("repos/{}/{}/{kind}/{}", item.owner, item.repo, item.number);
+    match gh(&program, &endpoint, false).await {
+        Ok(bytes) => Ok(hangar_core::example::item_text(&json(&bytes)?)),
+        Err(e) if e.contains("auth login") || e.contains("GH_TOKEN") || e.contains("HTTP 401") => Err(format!("{setup}: {e}")),
+        Err(e) if e.contains("HTTP 404") => {
+            Err("GitHub says there is no such pull request or issue, or your `gh` login cannot see it".into())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn json(bytes: &[u8]) -> Result<Value, String> {
     serde_json::from_slice(bytes).map_err(|e| format!("GitHub's answer is not JSON: {e}"))
 }

@@ -138,6 +138,44 @@ pub async fn describe(State(e): State<Engine>, Json(b): Json<DescribeBody>) -> A
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct DescribeExampleBody {
+    /// Pasted text.
+    #[serde(default)]
+    text: Option<String>,
+    /// A GitHub pull request or issue address.
+    #[serde(default)]
+    url: Option<String>,
+    /// One sentence: what to do with items like the example.
+    #[serde(default)]
+    intent: String,
+    /// "Not quite": what to fix, with `previous`.
+    #[serde(default)]
+    note: Option<String>,
+    /// The kept draft being redrafted.
+    #[serde(default)]
+    previous: Option<String>,
+    #[serde(default)]
+    flow: Option<String>,
+}
+
+/// A new automation from an example (#48): a draft, and a shadow run of it on the example. Nothing
+/// is written, and the run can send nothing.
+pub async fn describe_example(
+    State(e): State<Engine>,
+    Json(b): Json<DescribeExampleBody>,
+) -> ApiResult<hangar_engine::example::ExampleView> {
+    use hangar_engine::example::{ExampleInput, ExampleRequest};
+    let input = match (b.text, b.url) {
+        (Some(t), None) => Some(ExampleInput::Text(t)),
+        (None, Some(u)) => Some(ExampleInput::Github(u)),
+        (None, None) => None,
+        (Some(_), Some(_)) => return Err(hangar_engine::EngineError::Invalid("give pasted text or an address, not both".into()).into()),
+    };
+    Ok(Json(e.describe_from_example(ExampleRequest { input, intent: b.intent, note: b.note, previous: b.previous, flow: b.flow }).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SaveDescribedBody {
     draft_id: String,
     #[serde(default)]

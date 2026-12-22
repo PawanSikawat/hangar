@@ -115,7 +115,7 @@ pub struct Draft {
 }
 
 /// Hidden and format characters (Cf and similar): never kept in text.
-fn hidden(c: char) -> bool {
+pub(crate) fn hidden(c: char) -> bool {
     matches!(c as u32,
         0x00AD | 0x034F | 0x061C | 0x115F..=0x1160 | 0x17B4..=0x17B5 | 0x180B..=0x180F
         | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F
@@ -190,6 +190,12 @@ fn once(ids: &[String]) -> Vec<String> {
 /// The file Hangar writes for `a`, with only `ticked` actions (each at
 /// `approve`), and what it left out.
 pub fn compose(a: &Answer, cat: &Catalog, ticked: &[String]) -> Draft {
+    compose_with(a, cat, ticked, false)
+}
+
+/// [`compose`], and when `item` (a draft from an example, #48) the file declares the one input the
+/// example is passed in (`example`), so the same defaults hold and the eval is a valid one.
+pub fn compose_with(a: &Answer, cat: &Catalog, ticked: &[String], item: bool) -> Draft {
     use serde_norway::{Mapping, Value};
     let mut dropped = Vec::new();
     let named = |s: &str| clean(s, 60, false);
@@ -223,6 +229,12 @@ pub fn compose(a: &Answer, cat: &Catalog, ticked: &[String]) -> Draft {
         AnswerTrigger::Manual => put(&mut trigger, "type", Value::String("manual".into())),
     }
     put(&mut m, "trigger", Value::Mapping(trigger));
+    if item {
+        let mut input = Mapping::new();
+        put(&mut input, "name", Value::String(crate::example::INPUT_NAME.into()));
+        put(&mut input, "description", Value::String(crate::example::INPUT_DESCRIPTION.into()));
+        put(&mut m, "inputs", Value::Sequence(vec![Value::Mapping(input)]));
+    }
     put(&mut m, "timeout_secs", Value::Number(TIMEOUT_SECS.into()));
     let mut budget = Mapping::new();
     put(&mut budget, "monthly_usd", Value::Number(MONTHLY_USD.into()));
@@ -318,6 +330,12 @@ pub fn compose(a: &Answer, cat: &Catalog, ticked: &[String]) -> Draft {
 /// Read a composed file back and refuse anything wider than the defaults:
 /// the drift guard, so a field compose never meant to write fails here.
 pub fn verify(text: &str, ticked: &[String]) -> Result<AutomationSpec, String> {
+    verify_with(text, ticked, false)
+}
+
+/// [`verify`] for a draft that `item` (from an example, #48) declares exactly one input, the one the
+/// example arrives in, optional and without a default.
+pub fn verify_with(text: &str, ticked: &[String], item: bool) -> Result<AutomationSpec, String> {
     let spec: AutomationSpec = serde_norway::from_str(text).map_err(|e| format!("it does not read back: {e}"))?;
     let caps = &spec.capabilities;
     let checks = [
@@ -338,7 +356,16 @@ pub fn verify(text: &str, ticked: &[String]) -> Result<AutomationSpec, String> {
                 && spec.analyse == crate::analyse::AnalyseSpec::default(),
             "shadow, reminders, evals or analyse settings",
         ),
-        (spec.executor.is_none() && spec.runbook.is_none() && spec.inputs.is_empty(), "an executor, runbook or inputs"),
+        (
+            spec.executor.is_none()
+                && spec.runbook.is_none()
+                && match (item, spec.inputs.as_slice()) {
+                    (false, inputs) => inputs.is_empty(),
+                    (true, [i]) => i.name == crate::example::INPUT_NAME && !i.required && i.default.is_none(),
+                    (true, _) => false,
+                },
+            "an executor, runbook or inputs",
+        ),
         (spec.on_finding.is_empty() && spec.health.is_empty() && spec.limits.is_none(), "finding rules, checks or limits"),
         (spec.lifecycle == Some(LifecycleSpec::Single), "a lifecycle other than single"),
         (spec.timeout_secs == Some(TIMEOUT_SECS) && spec.budget.as_ref().is_some_and(|b| b.monthly_usd == MONTHLY_USD), "no bounds"),
@@ -403,6 +430,23 @@ mod tests {
             asked: Asked { programs: vec!["curl".into()], hosts: vec!["api.example.org".into()], writes: vec!["~/".into()] },
             summary: "s".into(),
         }
+    }
+
+    #[test]
+    fn a_draft_from_an_example_declares_one_input_and_nothing_wider() {
+        let d = compose_with(&hostile(), &catalog(), &[], true);
+        let spec = verify_with(&d.text, &[], true).expect("the same defaults hold, plus the one input");
+        assert_eq!((spec.inputs.len(), spec.inputs[0].name.as_str(), spec.inputs[0].required), (1, "example", false));
+        assert_eq!(spec.permissions.default, crate::enums::Policy::Never);
+        // The plain check refuses the input; the example check refuses anything but that input.
+        assert!(verify(&d.text, &[]).is_err_and(|e| e.contains("inputs")));
+        assert!(verify_with(&compose(&hostile(), &catalog(), &[]).text, &[], true).is_err(), "an item draft needs its input");
+        let wider = d.text.replace("name: example", "name: other");
+        assert!(verify_with(&wider, &[], true).is_err());
+        let required = d.text.replace("name: example", "name: example\n  required: true");
+        assert!(verify_with(&required, &[], true).is_err());
+        let two = d.text.replace("inputs:\n", "inputs:\n- name: extra\n");
+        assert!(verify_with(&two, &[], true).is_err());
     }
 
     #[test]

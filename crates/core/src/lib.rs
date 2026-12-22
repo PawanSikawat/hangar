@@ -28,6 +28,7 @@ pub mod deffix;
 pub mod endings;
 pub mod enums;
 pub mod eval;
+pub mod example;
 pub mod exposed;
 pub mod friction;
 pub mod hangar_tool;

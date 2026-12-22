@@ -154,11 +154,14 @@ impl Kind {
 }
 
 str_enum! {
-    /// How a draft was decided.
+    /// How a draft was decided; on a New… step (drafted, saved), which way the automation was
+    /// made (#48): from a sentence or from an example.
     pub enum How {
         Approve => "approve",
         Edit => "edit",
         Reject => "reject",
+        FromSentence => "from_sentence",
+        FromExample => "from_example",
     }
 }
 
@@ -735,6 +738,11 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
     };
     let new_first_run = after_saved(Kind::NewFirstRun);
     let new_enabled = after_saved(Kind::NewEnabled);
+    // The same funnel by path (#48): an automation saved from an example, and what came after it.
+    let from_example = |k: Kind| of_kind(k).filter(|e| e.how == Some(How::FromExample)).count();
+    let example_saved: std::collections::HashSet<&str> =
+        of_kind(Kind::NewSaved).filter(|e| e.how == Some(How::FromExample)).filter_map(|e| e.entity.as_ref().map(Tag::as_str)).collect();
+    let example_after = |k: Kind| of_kind(k).filter(|e| e.entity.as_ref().is_some_and(|i| example_saved.contains(i.as_str()))).count();
     let mut first_good = Samples::default();
     for e in of_kind(Kind::SetupFirstGoodRun) {
         if let Some(d) = e.duration_ms {
@@ -843,6 +851,36 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         tally("setup.new_opened", "Setup and creation", "New… opened", count_of(Kind::NewOpened), None),
         tally("setup.new_drafted", "Setup and creation", "New… drafted", drafted_flows, Some(count_of(Kind::NewOpened))),
         tally("setup.new_saved", "Setup and creation", "New… saved", count_of(Kind::NewSaved), Some(count_of(Kind::NewOpened))),
+        tally(
+            "setup.new_drafted_sentence",
+            "Setup and creation",
+            "New… drafted from a sentence",
+            count_of(Kind::NewDrafted) - from_example(Kind::NewDrafted),
+            None,
+        ),
+        tally("setup.new_drafted_example", "Setup and creation", "New… drafted from an example", from_example(Kind::NewDrafted), None),
+        tally(
+            "setup.new_saved_sentence",
+            "Setup and creation",
+            "New… saved from a sentence",
+            count_of(Kind::NewSaved) - from_example(Kind::NewSaved),
+            None,
+        ),
+        tally("setup.new_saved_example", "Setup and creation", "New… saved from an example", from_example(Kind::NewSaved), None),
+        tally(
+            "setup.new_first_run_example",
+            "Setup and creation",
+            "New… from an example, first run",
+            example_after(Kind::NewFirstRun),
+            Some(from_example(Kind::NewSaved)),
+        ),
+        tally(
+            "setup.new_enabled_example",
+            "Setup and creation",
+            "New… from an example, enabled",
+            example_after(Kind::NewEnabled),
+            Some(from_example(Kind::NewSaved)),
+        ),
         tally("setup.new_first_run", "Setup and creation", "New… first run", count_of(Kind::NewFirstRun), Some(count_of(Kind::NewOpened))),
         tally("setup.new_enabled", "Setup and creation", "New… enabled", count_of(Kind::NewEnabled), Some(count_of(Kind::NewOpened))),
         tally("setup.new_abandoned", "Setup and creation", "New… given up", count_of(Kind::NewAbandoned), Some(count_of(Kind::NewOpened))),
@@ -889,7 +927,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
             Some(How::Approve) => g.1 += 1,
             Some(How::Edit) => g.2 += 1,
             Some(How::Reject) => g.3 += 1,
-            None => {}
+            _ => {}
         }
     }
     for e in of_kind(Kind::DraftAutoSent) {
@@ -1329,6 +1367,36 @@ mod tests {
         assert_eq!(measure(&s, "setup.new_to_first_run").n, 0);
         let drafted = tally_of(&s, "setup.new_drafted");
         assert_eq!((drafted.n, drafted.of), (2, Some(2)), "drafted once per flow, a redraft included");
+    }
+
+    #[test]
+    fn the_new_funnel_says_which_path_made_the_automation() {
+        // #48: the same step names, with `how` saying from a sentence or from an example; a step with no `how`
+        // (an older log) counts as a sentence.
+        let step = |kind, entity: &str, how: Option<How>| {
+            let mut e = ev(kind, 0);
+            e.entity = Some(tag(entity));
+            e.how = how;
+            e
+        };
+        let evs = [
+            step(Kind::NewDrafted, "d1", Some(How::FromSentence)),
+            step(Kind::NewDrafted, "d2", Some(How::FromExample)),
+            step(Kind::NewDrafted, "d3", Some(How::FromExample)),
+            step(Kind::NewDrafted, "d4", None),
+            step(Kind::NewSaved, "auto-s", Some(How::FromSentence)),
+            step(Kind::NewSaved, "auto-e", Some(How::FromExample)),
+            step(Kind::NewFirstRun, "auto-e", None),
+            step(Kind::NewFirstRun, "auto-s", None),
+            step(Kind::NewEnabled, "auto-s", None),
+        ];
+        let s = summarise(&evs, at(1));
+        let n = |key: &str| (tally_of(&s, key).n, tally_of(&s, key).of);
+        assert_eq!(n("setup.new_drafted_sentence"), (2, None));
+        assert_eq!(n("setup.new_drafted_example"), (2, None));
+        assert_eq!((n("setup.new_saved_sentence"), n("setup.new_saved_example")), ((1, None), (1, None)));
+        assert_eq!(n("setup.new_first_run_example"), (1, Some(1)), "only the example's automation counts");
+        assert_eq!(n("setup.new_enabled_example"), (0, Some(1)), "nothing enabled from an example yet");
     }
 
     #[test]

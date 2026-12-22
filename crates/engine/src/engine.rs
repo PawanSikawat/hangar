@@ -40,6 +40,8 @@ pub(crate) struct Inner {
     pub alert_gate: tokio::sync::Mutex<()>,
     /// Drafts from Describe it (#32), kept for Save.
     pub described: Mutex<Vec<crate::compose::KeptDraft>>,
+    /// Held for the length of one shadow run of a draft made from an example (#48).
+    pub trial_gate: tokio::sync::Mutex<()>,
     /// A pass of daily summaries (#31) is going: `tick` starts at most one.
     pub digesting: std::sync::atomic::AtomicBool,
     /// Set once Hangar is stopping (`stop_all_runs`): no run starts after it.
@@ -287,6 +289,7 @@ impl EngineBuilder {
                 digesting: std::sync::atomic::AtomicBool::new(false),
                 stopping: std::sync::atomic::AtomicBool::new(false),
                 described: Mutex::new(Vec::new()),
+                trial_gate: tokio::sync::Mutex::new(()),
                 active: Mutex::new(HashMap::new()),
                 slots,
                 free_slots,

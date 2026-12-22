@@ -41,6 +41,7 @@ pub mod drafts;
 mod engine;
 pub mod error;
 pub mod evals;
+pub mod example;
 pub mod fix;
 pub mod friction;
 pub mod gaps;

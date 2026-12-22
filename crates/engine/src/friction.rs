@@ -233,6 +233,16 @@ impl Engine {
         });
     }
 
+    /// [`Engine::friction_step_of`] saying which way the automation is being made (#48): the step names
+    /// stay the same, `how` is the path.
+    pub(crate) fn friction_step_how(&self, kind: Kind, entity: Option<&str>, element: Option<&str>, how: friction::How) {
+        self.friction(kind, |e| {
+            e.entity = entity.and_then(tag);
+            e.element = element.and_then(tag);
+            e.how = Some(how);
+        });
+    }
+
     /// Record `kind` for `id` once ever: the first claim in this process wins, and one already in
     /// the log (an earlier process) stops it too.
     pub(crate) async fn friction_step_once(&self, kind: Kind, id: &str) {

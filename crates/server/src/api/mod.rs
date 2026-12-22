@@ -51,6 +51,7 @@ pub fn routes() -> Router<Engine> {
         .route("/automations", get(automations::list))
         .route("/automations/describe", post(automations::describe))
         .route("/automations/describe/save", post(automations::save_described))
+        .route("/automations/describe/example", post(automations::describe_example))
         .route("/automations/{id}", get(automations::detail))
         .route("/automations/{id}/runs", post(automations::start))
         .route("/automations/{id}/health", post(automations::health))

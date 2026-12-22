@@ -431,7 +431,7 @@ Asked for by the owner (2026-12-21): Hangar must be as intuitive as possible, an
 - **Batch approvals (#45, done):** similar drafts (one automation, one action, all inside their contract, none flagged, held, in shadow mode or to a new recipient) listed as one Inbox row, read whole, decided with `a` or `r` after `x` takes some out; each goes through the per-draft gate with the hash of the text shown, a changed or decided one is skipped and reported, each batched draft keeps its full undo window and counts in the autopilot streak draft by draft. `review_alone: true` keeps an action out. Time and keys per batched draft are measured apart in the friction log (#41).
 - **Recommended answers (#46):** every question shows the recommended choice, why, and its effect; Enter accepts.
 - **A two-minute first run (#47):** find tools and logins, check them, and try starters in shadow before switching them on.
-- **From an example (#48):** a new automation from a real case, which becomes its first eval.
+- **From an example (#48, done):** a new automation from a pasted message or a GitHub pull request or issue (read with the owner's own `gh`), drafted with Describe it's safe defaults, tried once on the example in shadow (nothing sent), redrafted with "Not quite" (at most 3 times), saved paused with the example as its first eval. Not yet: an email forwarded to Hangar (there is no mail capture), and several examples at once.
 - **Today (#49):** one view of now, since you were last here, and next.
 - **Interrupt wisely (#50):** urgency, quiet hours, snooze and one digest.
 
