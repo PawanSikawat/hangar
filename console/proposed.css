@@ -19,3 +19,13 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .batch-item.out .draft-text { text-decoration: line-through; text-decoration-color: var(--line-strong); }
 .batch-item.changed { box-shadow: 0 0 0 1px var(--warn); opacity: 1; }
 
+/* #48 A new automation from an example */
+/* The two ways to start, one switch the width of the dialog. */
+.seg.wide { display: flex; }
+.seg.wide span { flex: 1; text-align: center; }
+/* The try: its steps, summary and shadow drafts. */
+.trial { display: grid; gap: 10px; }
+.trial .hd { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
+/* A draft the run would have proposed: dashed, because it is not saved and never sent. */
+.shadow-draft { display: grid; gap: 4px; padding: 8px 12px; border: 1px dashed var(--line-strong); border-radius: var(--r-sm); background: var(--panel); }
+.shadow-draft .tag-line { color: var(--muted); font-size: var(--fs-sm); }
