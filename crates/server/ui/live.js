@@ -39,6 +39,11 @@ function lead() {
   source.onerror = () => { setConnected(false); channel?.postMessage({ connected: false }); };
 }
 
+/** Every view refetches, as after a lost connection: what was drawn is no longer what is there (#62). */
+export function resync() {
+  emit({ kind: "*", id: null });
+}
+
 export function startLive() {
   if (started) return;
   started = true;

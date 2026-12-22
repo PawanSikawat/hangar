@@ -8,8 +8,8 @@ import { route, startRouter } from "./router.js";
 import { installGlobalBehaviours } from "./page.js";
 import { installPalette } from "./palette.js";
 import { installShell, syncShell, refreshBadges, libraryHash } from "./shell.js";
-import { startLive, onChange } from "./live.js";
-import { api, signIn, whenLocked } from "./api.js";
+import { startLive, onChange, resync } from "./live.js";
+import { api, signIn, whenLocked, whenChanged } from "./api.js";
 import { startFriction } from "./friction.js";
 import { renderLocked } from "./views/locked.js";
 import { renderOverview } from "./views/overview.js";
@@ -67,6 +67,7 @@ const lock = (opts) => { locked = true; document.getElementById("subnav").hidden
 // Signed out while open (Sign out everywhere, a session that expired): every
 // later call is refused, so the page says how to get back in.
 whenLocked(() => lock());
+whenChanged(resync);
 // Signed in from another tab of this address: this one follows.
 window.addEventListener("storage", (e) => { if (locked && e.key === "hangar.token" && e.newValue) location.reload(); });
 if (session.authed) {

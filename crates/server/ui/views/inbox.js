@@ -552,9 +552,28 @@ export async function renderInbox(host, params) {
       next(x.id);
       return true;
     } catch (e) {
+      if (isChanged(e)) return drawAgain(`/proposals`, x, (fresh) => {
+        renderProposal(fresh, { editing: rule != null && rule !== x.rule });
+        const f = detail.querySelector('input[name="rule"]');
+        if (f && rule != null) f.value = rule;
+      });
       toast(`Not accepted: ${e.message}`, "bad");
       return false;
     }
+  }
+
+  /** Whether the server refused a decision because what was drawn is no longer what is there (#62). */
+  const isChanged = (e) => e?.status === 409 && /changed since you looked/.test(e.message || "");
+
+  /** The item changed under the pane while the owner was working on it: the pane is not redrawn while it is being
+   *  edited, so draw the item as it is now and put what the owner typed back. Nothing was decided; they look, then decide. */
+  async function drawAgain(listPath, was, redraw) {
+    const fresh = (await api(listPath).catch(() => [])).find((y) => y.id === was.id);
+    await refresh();
+    if (!fresh) { toast("It changed or is gone: the list is up to date", "info"); await showDetail(); return false; }
+    redraw(fresh);
+    toast("This changed since you looked. Nothing was decided; your edit is kept: read it again, then decide.", "info");
+    return false;
   }
 
   async function rejectProposal(x) {
@@ -617,6 +636,16 @@ export async function renderInbox(host, params) {
       else toast(d.action_kind === "manual" ? "Approved; the text is on your clipboard" : res.outcome || "Sent");
       next(d.id);
     } catch (e) {
+      if (isChanged(e)) {
+        await drawAgain("/drafts?limit=1000", d, (fresh) => {
+          renderDetail(fresh);
+          for (const [sel, value] of [['textarea[name="body"]', body], ['input[name="subject"]', subject], ['input[name="target"]', target]]) {
+            const f = detail.querySelector(sel);
+            if (f && value != null && f.value !== value) { f.value = value; f.dispatchEvent(new Event("input", { bubbles: true })); }
+          }
+        });
+        return;
+      }
       toast(e.message, "bad");
     }
   }
@@ -1074,8 +1103,35 @@ export async function renderInbox(host, params) {
     const tag = detail.querySelector(".edited-tag");
     if (tag) tag.hidden = !hasEdits(detail);
   });
+  /** What the owner typed in the pane, and where they are typing. */
+  const typedIn = () => ({
+    values: [...detail.querySelectorAll("input[name], textarea[name]")].map((f) => [f.name, f.value]),
+    at: document.activeElement?.name && detail.contains(document.activeElement) ? [document.activeElement.name, document.activeElement.selectionStart, document.activeElement.selectionEnd] : null,
+  });
+  const putBack = ({ values, at }) => {
+    for (const [name, value] of values) {
+      const f = detail.querySelector(`[name="${CSS.escape(name)}"]`);
+      if (f && f.value !== value) { f.value = value; f.dispatchEvent(new Event("input", { bubbles: true })); }
+    }
+    const f = at && detail.querySelector(`[name="${CSS.escape(at[0])}"]`);
+    if (f) { f.focus(); try { f.setSelectionRange(at[1], at[2]); } catch { /* not a text field */ } }
+  };
+  /** A pane being edited is not redrawn from the stored text (#40 WEB-F03), so what it shows can fall behind the item,
+   *  and a decision names what was drawn (#62). When the item changed under it, draw it as it is now and put what the
+   *  owner typed back, so the next decision is on what they see. */
+  function rebaseEdited() {
+    if (!shown || shown.group || !hasEdits(detail)) return false;
+    const live = isProposal(shown) ? proposals.find((x) => x.id === shown.id) : drafts.find((x) => x.id === shown.id);
+    if (!live || live.seen === shown.seen) return false;
+    const typed = typedIn();
+    if (isProposal(live)) renderProposal(live, { editing: !!detail.querySelector('input[name="rule"]') });
+    else renderDetail(live);
+    putBack(typed);
+    return true;
+  }
   const stop = onChange(["draft", "proposal", "eval", "suggestion", "health", "registry", "alert", "automation", "snooze"], async () => {
     await refresh();
+    if (rebaseEdited()) return;
     await refreshDetail(showDetail);
   });
   return {

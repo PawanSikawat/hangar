@@ -91,6 +91,24 @@ async function checked(draftId) {
   throw new Error(`the message draft ${draftId} answers was never checked`);
 }
 
+/**
+ * `a` on the open draft. When the draft changed under the pane meanwhile (its delivery check finished while the
+ * text was being edited), the server refuses it as changed since it was looked at, the page keeps the edit and
+ * says so, and the owner reads it again and presses `a` once more (#62).
+ */
+async function approveOpen() {
+  await b.key("a");
+  for (let i = 0; i < 20; i++) {
+    if (await b.eval("!!document.querySelector('[data-sendnow]')")) return;
+    if (await b.eval("document.body.textContent.includes('This changed since you looked')")) {
+      await shoot("inbox-changed-since-you-looked");
+      await b.key("a");
+      return;
+    }
+    await sleep(100);
+  }
+}
+
 /** Fail the step unless `check()` turns true within a few seconds. */
 async function expect(check, what) {
   for (let i = 0; i < 40; i++) { if (await check()) return; await sleep(100); }
@@ -380,6 +398,18 @@ await step("inbox-group-result", async () => {
   // Time and keys per decided draft are in the friction log, for drafts decided together.
   await b.eval("import('/friction.js').then((m) => m.flushFriction()).then(() => true)");
   await expect(async () => (await api("GET", "/friction")).summary?.measures?.find((m) => m.key === "decide.grouped_inputs")?.n >= 1, "the grouped decision that stands (one was undone) measured");
+});
+await step("inbox-decision-names-what-was-seen", async () => {
+  // Every decision names what the page drew (#62): the pages above sent it, and the server refuses one that
+  // names a draft as it no longer is, or names nothing, and decides nothing.
+  const d = (await api("GET", "/drafts?status=pending&limit=1000")).find((x) => x.automation_id === "pr-review");
+  if (!d || !/^[0-9a-f]{64}$/.test(d.seen)) throw new Error(`a pending draft carries its seen: ${JSON.stringify(d?.seen)}`);
+  const send = (seen) => fetch(`${base}/api/drafts/${d.id}/reject`, { method: "POST", headers: { "content-type": "application/json", "x-hangar": "1", "x-hangar-token": token, ...(seen ? { "x-hangar-seen": seen } : {}) }, body: "{}" });
+  const stale = await send("0".repeat(64));
+  if (stale.status !== 409 || !(await stale.text()).includes("changed since you looked")) throw new Error(`a stale seen is refused as changed: ${stale.status}`);
+  const none = await send(null);
+  if (none.status !== 422) throw new Error(`no seen is refused: ${none.status}`);
+  if ((await api("GET", "/drafts?status=pending&limit=1000")).find((x) => x.id === d.id)?.status !== "pending") throw new Error("a refused decision decided something");
 });
 await step("cases-flagged", async () => {
   const run = await api("GET", `/runs/${await runId(/Rename the default queue/)}`);
@@ -718,7 +748,7 @@ await step("inbox-sent-by-hand", async () => {
   await b.eval(`(() => { const i = document.querySelector('input[name="subject"]'); i.value += " (refused)"; return true; })()`);
   await checked(d.id);
   await sleep(500); // the list the keys read refreshes on the draft's live event
-  await b.key("a");
+  await approveOpen();
   await b.until("document.querySelector('[data-sendnow]')", 8000);
   await b.key("n");
   await b.until("document.querySelector('[data-byhand]')", 15000);
@@ -741,7 +771,7 @@ await step("inbox-sent-changed", async () => {
   await b.eval(`(() => { const i = document.querySelector('input[name="subject"]'); i.value += " (rewritten)"; return true; })()`);
   await checked(d.id);
   await sleep(500); // the list the keys read refreshes on the draft's live event
-  await b.key("a");
+  await approveOpen();
   await b.until("document.querySelector('[data-sendnow]')", 8000);
   await b.key("n");
   await expect(() => b.eval("document.body.textContent.includes('Sending now') && !document.querySelector('[data-undo]')"), "Send now stops the countdown and shows Sending…");
