@@ -2736,7 +2736,7 @@ await step("overview-away-change", async () => {
   await b.click('.dialog [data-act="yes"]');
   await b.until("document.querySelector('.toast.warn')?.textContent.includes('changed elsewhere')", 8000);
   await expect(async () => (await api("GET", "/away")).on === false, "the stale change did not switch it back on");
-});
+}, { expected: /409|Conflict/ });
 
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,
 // and blocks it from then on.
