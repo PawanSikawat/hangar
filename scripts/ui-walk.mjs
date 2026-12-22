@@ -2576,6 +2576,74 @@ await step("start-switched-on", async () => {
   await shoot("start-switched-on");
 });
 
+// Automatic retries (#73): the fake Claude answers "the rate limit" with a 429 in its result line, which Hangar
+// retries on its own (the fake Codex and Antigravity report only words, so they fail as before). The waits are
+// shortened for the walk; the page's states are named like the mockups' `retry-*`.
+const retryConf = join(home, "hangar.yaml");
+const retryBefore = readFileSync(retryConf, "utf8");
+const waitUntil = async (pred, what, tries = 200) => { for (let i = 0; i < tries; i++) { if (await pred()) return; await sleep(200); } throw new Error(`timed out: ${what}`); };
+const setWaits = async (waits) => { writeFileSync(retryConf, `${retryBefore}auto_retry_waits_secs: ${waits}\n`); await api("POST", "/reload"); };
+const rateRuns = async () => (await api("GET", "/runs?automation=rate-check&limit=20")).sort((a, b2) => a.created_at.localeCompare(b2.created_at));
+const chainEnded = async () => { const rs = await rateRuns(); return rs.length > 0 && rs.every((r) => !["queued", "running"].includes(r.status)) && !(await api("GET", "/runs?automation=rate-check&limit=20")).some((r) => r.retrying_at); };
+let retryFirst = null;
+await step("runs-retry-pending", async () => {
+  await setWaits("[10, 3]");
+  mkdirSync(join(home, "automations/rate-check"), { recursive: true });
+  writeFileSync(join(home, "automations/rate-check/automation.yaml"), "name: Check the rate limit\nlifecycle: single\n");
+  await api("POST", "/reload");
+  retryFirst = await settleRun((await api("POST", "/automations/rate-check/runs", { inputs: {} })).id);
+  await go(`#/runs/${retryFirst.id}?show=failed`);
+  await expect(() => b.eval("document.body.textContent.includes('Retrying automatically at') && document.body.textContent.includes('(1 of 2)') && !!document.querySelector('#retries-card')"), "the pending retry, with its time");
+  if ((await api("GET", `/runs/${retryFirst.id}`)).items.length) throw new Error("no action item while a retry is coming");
+  await shoot("runs-retry-pending");
+});
+await step("runs-retry-last-failed", async () => {
+  // 10 s, then 3 s: the third attempt is the last, and the only one that tells you.
+  await waitUntil(async () => (await rateRuns()).length === 3 && (await chainEnded()), "three attempts");
+  const last = (await rateRuns()).find((r) => r.context?.auto_retry?.attempt === 2);
+  await go(`#/runs/${last.id}?show=failed`);
+  await expect(() => b.eval("document.body.textContent.includes('after 2 automatic retries') && document.querySelectorAll('#retries-card tbody tr').length === 3"), "the last attempt, with its three tries linked");
+  const items = (await api("GET", `/runs/${last.id}`)).items.filter((i) => i.title.startsWith("Investigate failed run"));
+  if (items.length !== 1) throw new Error(`the last attempt has the one failure item: ${items.length}`);
+  const first = await api("GET", `/runs/${retryFirst.id}`);
+  if (first.items.length) throw new Error("an attempt that was retried left no item");
+  await shoot("runs-retry-last-failed");
+});
+await step("runs-retry-list", async () => {
+  await go("#/runs?automation=rate-check");
+  await expect(() => b.eval("document.querySelector('#view .rows').textContent.includes('retried automatically (2 of 2)') && document.querySelector('#view .rows').textContent.includes('retried automatically (1 of 2)')"), "each attempt says where it stands");
+  await shoot("runs-retry-list");
+});
+await step("runs-retry-not-retried", async () => {
+  // A run that may have acted (it may run `git`) is never retried on its own, and says why.
+  mkdirSync(join(home, "automations/rate-acted"), { recursive: true });
+  writeFileSync(join(home, "automations/rate-acted/automation.yaml"), "name: Check the rate limit with git\ncapabilities: { tools: [git] }\nlifecycle: single\n");
+  await api("POST", "/reload");
+  const run = await settleRun((await api("POST", "/automations/rate-acted/runs", { inputs: {} })).id);
+  await go(`#/runs/${run.id}?show=failed`);
+  await expect(() => b.eval("document.body.textContent.includes('not retried on its own') && document.body.textContent.includes('it may have acted') && !document.querySelector('#retries-card')"), "not retried, and why");
+  await shoot("runs-retry-not-retried");
+});
+await step("runs-retry-gave-way", async () => {
+  // The automation's next run starts while a retry waits: only one runs, and the failure is announced.
+  await setWaits("[30, 30]");
+  const first = await settleRun((await api("POST", "/automations/rate-check/runs", { inputs: {} })).id);
+  const second = await settleRun((await api("POST", "/automations/rate-check/runs", { inputs: {} })).id);
+  await go(`#/runs/${first.id}?show=failed`);
+  await expect(() => b.eval("document.body.textContent.includes('only one run goes at a time')"), "the retry gave way");
+  if ((await api("GET", `/runs/${first.id}`)).items.length !== 1) throw new Error("the failure is announced once nothing retries it");
+  await shoot("runs-retry-gave-way");
+  // Leave nothing waiting: the second run's own retry is taken over by the owner's Retry, with retries off.
+  await setWaits("[]");
+  const mine = await api("POST", `/runs/${second.id}/retry`);
+  await settleRun(mine.id);
+  await waitUntil(async () => !(await rateRuns()).some((r) => ["queued", "running"].includes(r.status)), "nothing running");
+  writeFileSync(retryConf, retryBefore);
+  rmSync(join(home, "automations/rate-check"), { recursive: true });
+  rmSync(join(home, "automations/rate-acted"), { recursive: true });
+  await api("POST", "/reload");
+});
+
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,
 // and blocks it from then on.
 await step("agents-verify-failed", async () => {

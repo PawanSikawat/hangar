@@ -964,6 +964,37 @@ await scenario(9, "Crash in the undo window: nothing is sent, the draft comes ba
   } finally { await s.kill(); }
 });
 
+await scenario(31, "Automatic retries: a 429 is retried by itself across a restart, never twice, and only the last attempt tells you", async () => {
+  const dir = fresh("s31");
+  let s = await new Server(["test", "--dir", dir, "--listen", `127.0.0.1:${PORT + 3}`, "--no-open"], PORT + 3).start();
+  mkdirSync(join(dir, "automations/rate-check"), { recursive: true });
+  writeFileSync(join(dir, "automations/rate-check/automation.yaml"), "name: Check the rate limit\nlifecycle: single\n");
+  appendFileSync(join(dir, "hangar.yaml"), "auto_retry_waits_secs: [6, 3]\n");
+  await s.api("POST", "/reload");
+  const start = await s.api("POST", "/automations/rate-check/runs", { inputs: {} });
+  const first = await runDone(s, start.json.id);
+  check(first.status === "failed", "the fake Claude's 429 fails the first attempt", first.status);
+  const detail = await s.get(`/runs/${first.id}`);
+  check(!!detail.auto_retry?.next && detail.auto_retry.cause === "rate_limited", "a retry is pending, for a rate limit", JSON.stringify(detail.auto_retry));
+  check(detail.items.length === 0, "no action item while a retry is coming", detail.items.length);
+  const alerts0 = (await s.get("/alerts?kind=run_failed&automation=rate-check")).length;
+  check(alerts0 === 0, "no alert yet", alerts0);
+  // A crash and a restart: the pending retry is in the database, so it still happens.
+  await s.kill("SIGKILL");
+  s = await new Server(["--home", dir, "serve", "--listen", `127.0.0.1:${PORT + 3}`], PORT + 3).start();
+  try {
+    const all = await s.until(async () => { const r = (await s.get("/runs?automation=rate-check&limit=20")); return r.length >= 3 && r.every((x) => !["queued", "running"].includes(x.status)) && r; }, 60000, "the two retries to finish");
+    await sleep(8000); // longer than any wait: nothing more may start
+    const runs = await s.get("/runs?automation=rate-check&limit=20");
+    check(runs.length === 3, "exactly three attempts, never a fourth or a repeat", runs.length);
+    check(all.filter((r) => r.trigger === "retry").length === 2, "two of them are retries", JSON.stringify(all.map((r) => r.trigger)));
+    const alerts = await s.get("/alerts?kind=run_failed&automation=rate-check");
+    check(alerts.length === 1 && /after 2 automatic retries/.test(alerts[0].text), "one alert, naming the retries", JSON.stringify(alerts.map((a) => a.text)));
+    const items = (await s.get("/items?limit=500")).filter((i) => /Investigate failed run: Check the rate limit/.test(i.title));
+    check(items.length === 1, "one failure item, on the last attempt", items.length);
+  } finally { await s.kill(); }
+});
+
 await scenario(10, "Real end to end: Claude Code + Gmail + Hangar's approver + read-back (to HANGAR_SCENARIO_MAIL)", async () => {
   // Outside any temp folder: Claude Code lets every run write to temp folders, so a home there fails Verify safety (as it should).
   const home = join(homedir(), `.hangar-scenario-${process.pid}`);
