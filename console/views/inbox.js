@@ -1,4 +1,4 @@
-import { view, layout, top, html, raw, alert, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, pill, lnk, meta, runRing, keys, dialog, dialogActions, toasts, checkRing, tbl } from "../mock.js";
+import { view, layout, top, html, raw, alert, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, pill, lnk, meta, runRing, keys, dialog, dialogActions, toasts, checkRing, tbl, sect, field, select, check } from "../mock.js";
 import { DRAFTS, RUNS, CONTRACT } from "../data.js";
 import { questionBlock } from "../question.js";
 import { tuneConfirm } from "./automations.js";
@@ -600,9 +600,41 @@ function page(show, sel, opts = {}) {
   D(d ? detailFor(d) : empty(opts.empty ? "Nothing to decide." : "Select a draft", opts.empty ? "When an automation proposes an email or a comment, it waits here until you approve or reject it." : "Its full text, where it goes and why the automation proposed it are shown here.", { icon: "inbox" }));
 }
 
+// #50: snooze. A row action beside the row's own button (key z), never a second way to decide: it only
+// leaves the row out of the list until its time. `held` rows say what stays true meanwhile.
+const SNOOZE_OPTS = [["1h", "In 1 hour"], ["3h", "In 3 hours"], ["tomorrow", "Tomorrow at 09:00"], ["monday", "Monday at 09:00"], ["pick", "At a time I pick…"]];
+function snoozeDialog({ held = false, critical = false, deadline = "", picked = "3h" } = {}) {
+  const body = html`<div class="snz">
+    ${field("Bring it back", select(SNOOZE_OPTS, picked, { name: "until" }), { help: "Your local time. It comes back even if Hangar is stopped meanwhile." })}
+    ${held ? alert("A held automation is snoozed for at most 4 hours.", "It stays held and blocked while it is away: nothing it triggers runs, and its auto drafts still wait for you.", "warn") : ""}
+    ${deadline ? alert(`Not past ${deadline}.`, "The draft's deadline is when it returns at the latest.", "warn") : ""}
+    ${critical ? html`<div class="quiet-opt">${check("Also silence critical alerts about this row", false, { name: "silence_critical" })}<div class="snz-note">Off unless you tick it: a critical alert about a snoozed row is still sent, so snoozing never hides what is urgent.</div></div>` : ""}
+    <div class="snz-note">Snoozing changes only what this list shows and what notifies. It never decides, approves or lifts a hold.</div></div>`;
+  dialog("Snooze this row", body, dialogActions("Snooze", { icon: "clock" }), { icon: "clock" });
+}
+// The list's own section: what is away (soonest first) and what came back, with the note.
+function snoozedFold() {
+  const away = (title, until, sub, on) => row(checkRing("warn"), html`<a href="#">${title}</a>`, until, meta([html`<span class="info">snoozed</span>`, sub]), { on: false, id: "sz" });
+  const back = row(runRing("queued"), html`<a href="#">pr-review: Reply on the dev list</a>`, "now", meta([html`<span class="snz-back">snoozed until 13:00, back now</span>`, "pr-review"]), { on: false, id: "sb" });
+  return html`${sect("Snoozed", 3, { id: "snoozed" })}<div class="sect-rows">${back}${away("issue-triage is held: a run showed signs of prompt injection", "until 15:10", "still held and blocked")}${away("Codex: 2 safety checks not run yet", "until tomorrow 09:00", "")}</div>`;
+}
+function snoozePage(sel, detail, extra = "") {
+  top(["Work", "Inbox", "Snooze"]);
+  const { list: L, detail: Dt } = layout("split", { sel: !!sel });
+  L(html`${list("pending", sel, { needs: true })}${snoozedFold()}`);
+  Dt(detail);
+  if (extra) extra();
+}
+
 view("inbox", {
   label: "Inbox", icon: "inbox", summary: "Outward actions automations proposed. Nothing leaves without passing through here.",
   states: {
+    "snooze-draft": { label: "Snooze a draft: presets, a picked time; it only leaves the list (#50)", sel: true, covers: ["POST /snoozes {kind: draft}", "key z", "never changes the draft or a decision"], render: () => { page("pending", "d1"); snoozeDialog(); } },
+    "snooze-held": { label: "Snooze a held automation: at most 4 hours, still blocked, critical alerts still sent (#50)", sel: true, covers: ["clamped to 4 h", "stays blocked", "silence_critical off unless ticked"], render: () => { top(["Work", "Inbox", NEEDS[0].title]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", NEEDS[0].key, { needs: true })); D(needDetail(NEEDS[0])); snoozeDialog({ held: true, critical: true, picked: "tomorrow" }); } },
+    "snooze-deadline": { label: "A draft with a deadline: not snoozed past it (#50)", sel: true, covers: ["limit = the run's or case's deadline"], render: () => { page("pending", "d1"); snoozeDialog({ deadline: "Wed 23 Dec 09:00", picked: "monday" }); } },
+    "snooze-clamped": { label: "Snoozed, but shorter than asked: Hangar says so (#50)", covers: ["SnoozeOutcome.clamped"], render: () => { page("pending", ""); toasts([["Snoozed until 14:10 · a hold comes back within 4 hours; it is still held and blocked", "ok"]]); } },
+    "snoozed-list": { label: "Snoozed: what is away, and what came back with its note (#50)", sel: true, covers: ["GET /snoozes", "computed at read time", "back after a restart", "Bring all back"], render: () => snoozePage("", empty("Select something", "Drafts, suggestions, and anything else that needs you: each with the one button that deals with it.", { icon: "inbox" })) },
+    "snooze-back": { label: "A row that came back: the note says when it was away (#50)", sel: true, covers: ["returned: true", "snooze.returned counted, no text"], render: () => { top(["Work", "Inbox", "pr-review: Reply on the dev list"]); const { list: L, detail: D } = layout("split", { sel: true }); L(html`${list("pending", "d1")}${snoozedFold()}`); D(html`${alert("Snoozed until 13:00, back now.", "Nothing about the draft changed while it was away.", "info")}${detailFor(DRAFTS.find((x) => x.id === "d1"))}`); } },
     needs: { label: "Everything waiting on you, by urgency (#28)", covers: ["GET /needs", "held first", "health checks, definitions, alert channels, disk", "one count"], badges: { inbox: 9 }, render: () => { top(["Work", "Inbox"]); const { list: L, detail: D } = layout("split"); L(list("pending", "", { needs: true })); D(empty("Select something", "Drafts, suggestions, and anything else that needs you: each with the one button that deals with it.", { icon: "inbox" })); } },
     "question-suggestion": { label: "A suggested setting: the recommendation, its reason and its effect; Enter changes (#46)", sel: true, covers: ["Question kind suggestion", "reason quotes 12 runs, 6 days", "Change… opens the exact line first", "1 changes, 2 keeps"], render: () => suggestionPage() },
     "question-autopilot": { label: "An earned autopilot widens what runs may do: it says so first, with the Widens mark (#46)", sel: true, tall: true, covers: ["widens: true", "never recommended under a hold or tripwire (then it goes stale)"], render: () => { top(["Work", "Inbox", "Earned autopilot"]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", AP.id, { ap: "offer", sug: false })); D(html`${head("Let team-note drafts from pr-digest send on their own?", [lnk("pr-digest", "#"), "you approved the last 10 unchanged", "over 12 days"])}${questionBlock(AUTOPILOT_Q)}`); } },

@@ -63,3 +63,18 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .setup-try { border-top: 1px solid var(--line-soft); }
 .setup-try:first-child { border-top: 0; }
 .setup-on { display: flex; gap: 8px; align-items: center; }
+
+/* #50 Interrupt only when it is worth it */
+/* Snooze: the choices in the dialog, and what Hangar says it cannot do. */
+.snz { display: grid; gap: 12px; }
+.snz-note { color: var(--muted); font-size: var(--fs-sm); }
+/* A row that was away and is back: said in words beside its age, never a new colour. */
+.snz-back { color: var(--info); }
+/* Quiet hours: the days a window starts on, one tick each. */
+.quiet-days { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.quiet-times { display: grid; grid-template-columns: repeat(2, minmax(0, 12rem)); gap: 12px; }
+/* "Quiet until 07:00 · 3 held" under a channel, and the digest line on the page. */
+.quiet-line { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; color: var(--muted); font-size: var(--fs-sm); }
+.quiet-line b { color: var(--text-2); font-weight: 600; }
+/* The one explicit opt-out: critical alerts stay silent in quiet hours. */
+.quiet-opt { padding: 8px 12px; border: 1px solid var(--warn); border-radius: var(--r-sm); }

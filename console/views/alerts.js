@@ -62,6 +62,48 @@ function timing() {
   dialog("Kinds and timing for Telegram", body, dialogActions("Save", { icon: "check" }), { icon: "bell", wide: true });
 }
 
+// #50: urgency, quiet hours per channel and day, one digest. The class of each kind is fixed by Hangar
+// (one function); the owner chooses hours, and whether critical alerts break through them.
+const URGENCY = [
+  ["Critical", "bad", "sent at once, even in quiet hours", "Possible prompt injection (held) · Disk space · Hangar itself · a draft whose deadline passes within the hour"],
+  ["Normal", "warn", "sent at once; held in quiet hours and delivered folded into one message when they end", "A draft waits · A run failed or was blocked · Budget · An event source fails · An approved action failed · Evals failed · a deadline nearing"],
+  ["Low", "info", "only in the one digest", "A soft limit keeps being passed · Knowledge waits · Suggestions and proposals"],
+];
+const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+function urgencyCard({ digest = "09:00", held = 0 } = {}) {
+  return card({ icon: "bell", title: "What interrupts you", aside: html`<span class="muted">decided by Hangar, the same for every channel</span>`, body: html`<div class="pad stack">
+    ${tbl(["Urgency", "What happens", "Which alerts"], URGENCY.map(([u, tone, what, which]) => [html`<span class="${tone}">${u}</span>`, what, html`<span class="muted">${which}</span>`]))}
+    <div class="grid two">${field("One digest at", input(digest, { name: "digest", type: "time" }), { help: "Local time, for every channel and this Mac: counts and a link, never a draft's text. Low alerts wait for it; a channel on a daily summary uses it too." })}<div class="quiet-line"><span><b>Next digest</b> tomorrow at ${digest}</span>${held ? html`<span>${held} alerts waiting for it</span>` : ""}</div></div></div>` });
+}
+function quietCard({ held = 3, now = true } = {}) {
+  return card({ icon: "bell", title: "Quiet hours", aside: html`<span class="muted">per channel and day, in your time zone</span>`, body: html`<div class="pad stack">
+    ${tbl(["Where", "Quiet", "Critical alerts", "Held now"], [
+      ["This Mac", html`<span class="mono">22:00 to 07:00</span>, every day`, "break through", now ? html`<span class="info">${held} held, until 07:00</span>` : "—"],
+      ["Slack", html`<span class="mono">12:00 to 13:00</span>, Mon to Fri`, "break through", "—"],
+      ["Telegram", html`<span class="mono">20:00 to 08:00</span>, every day`, html`<span class="warn">held too (you turned this on)</span>`, now ? html`<span class="info">2 held, until 08:00</span>` : "—"],
+    ])}
+    <div class="tune-btns">${btn("Edit quiet hours…", { cls: "sm" })}</div>
+    <div class="quiet-line">What is held is kept (it survives a restart) and goes out as one message when the hours end, with counts and a link. A draft that waits in a chat is offered there fresh, once, when they end.</div></div>` });
+}
+function quietDialog({ bad = false, optout = false } = {}) {
+  const body = html`<div class="stack">
+    ${field("Where", select([["macos", "This Mac"], ["slack", "Slack"], ["telegram", "Telegram"]], "telegram", { name: "target" }))}
+    <div class="quiet-times">${field("Quiet from", input(bad ? "25:00" : "20:00", { name: "start", type: "time" }), { err: bad ? "A time looks like 20:00." : "" })}${field("Until", input("08:00", { name: "end", type: "time" }), { help: "The next morning when it is earlier than the start." })}</div>
+    ${field("On the nights that start on", html`<div class="quiet-days">${DAYS.map((d, i) => check(d, i < 7))}</div>`)}
+    <div class="quiet-opt">${check("Let critical alerts break through (recommended)", !optout, { name: "critical_through" })}${optout ? html`<div class="snz-note"><b>Off:</b> a held automation, low disk or a draft about to miss its deadline will wait for the morning here. Hangar still shows them on this Mac and in the Inbox.</div>` : html`<div class="snz-note">A held automation, low disk and a draft whose deadline passes within the hour are sent at once, whatever the hour.</div>`}</div>
+    <div class="muted">Read on your clock like a schedule: across a daylight-saving change the window still ends at its wall-clock time.</div></div>`;
+  dialog("Quiet hours", body, dialogActions("Save", { icon: "check" }), { icon: "bell", wide: true });
+}
+function quietPage({ held = 3 } = {}) {
+  top(["Govern", "Alerts"]);
+  const { detail } = layout("canvas");
+  detail(html`
+    ${head("Alerts", ["kept 90 days", "the text sent out is Hangar's own"], "Everything Hangar tells you, and where it goes. What leaves this Mac names the automation, what happened and a link back here; never a run's title, text or errors.")}
+    ${urgencyCard({ held: 4 })}
+    ${quietCard({ held })}
+    ${channels({ daily: true })}`);
+}
+
 function setup(kind = "slack") {
   if (kind === "teams") {
     const body = html`<div class="stack">${field("Workflow URL", input("", { ph: "https://….logic.azure.com:443/workflows/…" }), { help: "In a Teams channel: Workflows → “Post to a channel when a webhook request is received”, then copy its URL. Kept in Hangar's private state and shown masked from now on." })}
@@ -100,6 +142,12 @@ function interactive(kind = "telegram", { bad = false, testing = false } = {}) {
 view("alerts", {
   label: "Alerts", icon: "bell", summary: "Every alert Hangar raised, and the channels it goes to.", shape: "canvas",
   states: {
+    urgency: { label: "What interrupts you: critical, normal, low; one digest (#50)", covers: ["PUT /alerts/digest", "one urgency function", "digest at, counts and links only"], render: () => { top(["Govern", "Alerts"]); const { detail } = layout("canvas"); detail(html`${head("Alerts", ["kept 90 days"], "Everything Hangar tells you, and where it goes.")}${urgencyCard()}${channels()}`); } },
+    quiet: { label: "Quiet hours per channel and day, with what is held now (#50)", covers: ["GET /alerts/settings quiet", "quiet_waiting", "held survives a restart"], render: () => quietPage() },
+    "quiet-edit": { label: "Edit quiet hours: window, days, critical break-through (#50)", covers: ["PUT /alerts/quiet/:target", "wall clock, DST as schedules"], render: () => { quietPage(); quietDialog(); } },
+    "quiet-optout": { label: "Critical alerts held too: an explicit opt-out per channel (#50)", covers: ["critical_through: false", "says what waits"], render: () => { quietPage(); quietDialog({ optout: true }); } },
+    "quiet-invalid": { label: "Quiet hours refused: not a time (#50)", covers: ["422 from PUT /alerts/quiet/:target"], render: () => { quietPage(); quietDialog({ bad: true }); toasts([["Not saved: quiet hours look like 22:00 to 07:00 (24-hour, local), and start and end differ", "bad"]]); } },
+    "quiet-empty": { label: "Quiet hours with nothing held (#50)", covers: ["held now: none"], render: () => quietPage({ held: 0 }) },
     default: { label: "History and channels", covers: ["GET /alerts", "typed alerts", "per-channel status"], render: () => page() },
     "filter-held": { label: "Filtered by kind", covers: ["?kind=held"], render: () => page({ kind: "held" }) },
     "setup-slack": { label: "Set up Slack: the webhook, its kinds, what it will see", covers: ["POST /alerts/channels/slack", "secret masked", "learning off by default"], render: () => { page({ slack: false }); setup("slack"); } },
