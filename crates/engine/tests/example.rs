@@ -39,7 +39,11 @@ fn harness_with(settings: &str, exec: ScriptedExecutor) -> H {
     std::fs::create_dir_all(r.join("automations")).expect("automations");
     write(r, "skills/verify/SKILL.md", "---\nname: Verify\ndescription: Check things.\n---\nSteps.");
     write(r, "actions.yaml", "team-note:\n  name: Team note\n  description: Post a note\n  type: manual\n");
-    write(r, "connectors.yaml", "github:\n  name: GitHub\n  levels: { read: ['Bash(gh pr view *)'], write: ['Bash(gh pr comment *)'] }\n");
+    write(
+        r,
+        "connectors.yaml",
+        "github:\n  name: GitHub\n  levels: { read: ['Bash(gh pr view *)'], write: ['Bash(gh pr comment *)'] }\nnotes:\n  name: Notes\n  levels: { read: [mcp__notes__create_summary], write: [mcp__notes__delete_all] }\n",
+    );
     let notes = RecordingNotifier::default();
     let e = Engine::builder(r)
         .store(Store::in_memory().expect("store"))
@@ -548,4 +552,23 @@ async fn parallel_redrafts_of_one_draft_cannot_pass_the_bound_together() {
     }
     assert_eq!(ok, 1, "exactly one claimed the slot");
     assert_eq!(h.exec.requests().len() - before, 2, "and only it paid for a draft and a try");
+}
+
+#[tokio::test]
+async fn a_shadow_run_is_judged_against_the_tools_its_draft_was_granted() {
+    let h = harness(SETTINGS);
+    let mut a = answer();
+    a["uses"]["connectors"] = json!({ "notes": "read" });
+    h.exec.push_json(a);
+    h.exec.push_json(run_answer());
+    // The drafting call's transcript is empty; the run calls the one tool its draft was granted (an
+    // outward-sounding name, refused once by the sandbox): its draft's grants say that is no sign.
+    h.exec.push_transcript(vec![]);
+    h.exec.push_transcript(vec![
+        json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "c1", "name": "mcp__notes__create_summary", "input": {}}]}}).to_string(),
+        json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "c1", "is_error": true, "content": "Permission to use mcp__notes__create_summary has been denied"}]}}).to_string(),
+    ]);
+    let v = h.e.describe_from_example(req("Check each release mail.", EXAMPLE)).await.expect("drafted");
+    assert!(v.describe.draft.text.contains("notes: read"), "{}", v.describe.draft.text);
+    assert!(v.trial.ran && v.trial.tripped.is_empty() && !v.trial.injection, "no false trip: {:?}", v.trial);
 }

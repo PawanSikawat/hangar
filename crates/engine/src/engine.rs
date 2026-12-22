@@ -674,6 +674,12 @@ impl Engine {
         if tidied > 0 {
             tracing::info!("{tidied} older duplicate draft(s) marked superseded");
         }
+        // What a stop in the middle of a try of an example left (#48): its folders and the text in
+        // its row go, before `live/` is settled into `runs/`.
+        let swept = self.sweep_example_runs().await;
+        if swept > 0 {
+            tracing::info!("cleared what {swept} shadow run(s) of an example left");
+        }
         // Workspaces a stop left in `live/` move into their runs' records.
         // Each walks its files (`settle` looks for links), so off the workers.
         let mut set_aside = Vec::new();

@@ -269,7 +269,7 @@ impl Engine {
         if run.agent.is_none() {
             return vec![];
         }
-        let reg = self.registry();
+        let reg = self.registry_of(&run.id);
         let Some(r) = reg.resolve(&run.automation_id) else { return vec![] };
         let g = crate::confinement::grants(&r, &reg.settings.baseline_tools);
         let dirs: Vec<PathBuf> = g.writable().cloned().collect();
@@ -295,7 +295,7 @@ impl Engine {
         if run.agent.is_none() {
             return none;
         }
-        let reg = self.registry();
+        let reg = self.registry_of(&run.id);
         let Some(r) = reg.resolve(&run.automation_id) else { return none };
         let g = crate::confinement::grants(&r, &reg.settings.baseline_tools);
         let dirs: Vec<PathBuf> = g.writable().cloned().collect();
@@ -464,7 +464,7 @@ impl Engine {
 
     /// The signals in a run's transcript (tripping and flag-only).
     pub(crate) fn transcript_tripwires(&self, run: &Run) -> Vec<Tripwire> {
-        let reg = self.registry();
+        let reg = self.registry_of(&run.id);
         let transcript =
             std::fs::read_to_string(self.inner.layout.run_dir(&run.id).join(crate::workspace::TRANSCRIPT_FILE)).unwrap_or_default();
         // A line that could not be written is a sign that may be missing from

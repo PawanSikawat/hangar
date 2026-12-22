@@ -142,6 +142,19 @@ impl Drop for Claim<'_> {
     }
 }
 
+/// A run of the shadow try of an example (#48): an eval run of an `example-` set.
+pub(crate) fn is_shadow(run: &hangar_core::model::Run) -> bool {
+    run.eval.as_deref().is_some_and(|e| e.starts_with(core::SHADOW_SET_PREFIX))
+}
+
+/// What a shadow run's row keeps: its status and cost, nothing the model wrote from the example.
+fn clear_text(run: &mut hangar_core::model::Run) {
+    run.summary = None;
+    run.error = None;
+    run.findings.clear();
+    run.steps.clear();
+}
+
 impl Engine {
     /// Claim one redraft of a kept draft, before any paid work: counted at once, and only one at a
     /// time per draft, so parallel requests cannot pass the bound together.
@@ -298,7 +311,7 @@ impl Engine {
         req.title = Some("Example".into());
         req.actor = "example".into();
         req.context.max_budget_usd = Some(cap);
-        let set_id = format!("example-{}", hangar_core::model::new_id());
+        let set_id = format!("{}{}", core::SHADOW_SET_PREFIX, hangar_core::model::new_id());
         let shadow = ShadowRun { reg: snapshot, inputs: Default::default() };
         let view = match self.start_run_with(&draft.id, req, Some(set_id), Some(shadow)).await {
             Err(e) => TrialView::not_run(e.to_string()),
@@ -355,18 +368,59 @@ impl Engine {
     /// The example is stored only with the eval Save writes: when the try ends, its run's folder (the
     /// prompt, the transcript, the observed result) is removed, and the row keeps only its status,
     /// cost and size, nothing the model wrote from the example.
-    async fn purge_shadow_run(&self, run_id: &str) {
+    pub(crate) async fn purge_shadow_run(&self, run_id: &str) {
         self.forget_shadow(run_id);
-        let _ = std::fs::remove_dir_all(self.layout().run_dir(run_id));
+        self.purge_shadow_files(run_id).await;
         if let Ok(mut run) = self.inner.store.get_run(run_id).await {
-            run.summary = None;
-            run.error = None;
-            run.findings.clear();
-            run.steps.clear();
+            clear_text(&mut run);
             if let Err(e) = self.inner.store.save_run(run).await {
                 tracing::warn!("could not clear a shadow run's row: {e}");
             }
         }
+    }
+
+    /// Remove a shadow run's folders: its record (`runs/<id>`: prompt, transcript, result,
+    /// workspace) and its working folder, if it never moved. A run may have made a folder of its
+    /// workspace unreadable: the owner's access is given back (never through a link) and removal is
+    /// tried again, as for an old workspace (`disk.rs`). A failure is logged, never silent.
+    pub(crate) async fn purge_shadow_files(&self, run_id: &str) {
+        let dirs = [self.layout().run_dir(run_id), self.layout().live_dir(run_id)];
+        let id = run_id.to_string();
+        let removed = tokio::task::spawn_blocking(move || {
+            for d in dirs {
+                if !d.exists() && d.symlink_metadata().is_err() {
+                    continue;
+                }
+                let gone = std::fs::remove_dir_all(&d)
+                    .or_else(|_| hangar_confine::tree::unlock_tree(&d).and_then(|()| std::fs::remove_dir_all(&d)));
+                if let Err(e) = gone {
+                    tracing::warn!("could not remove shadow run {id}'s folder {}: {e}", d.display());
+                }
+            }
+        })
+        .await;
+        if let Err(e) = removed {
+            tracing::warn!("could not remove shadow run {run_id}'s folders: {e}");
+        }
+    }
+
+    /// What a stop in the middle of a try left (a crash, a kill): the folders of every shadow run and
+    /// the text its row may hold. Run at startup, before anything settles `live/`.
+    pub(crate) async fn sweep_example_runs(&self) -> usize {
+        let filter = hangar_store::RunFilter { include_evals: true, uncapped: true, ..Default::default() };
+        let mut swept = 0;
+        for mut run in self.inner.store.list_runs(filter).await.unwrap_or_default() {
+            if !is_shadow(&run) {
+                continue;
+            }
+            self.purge_shadow_files(&run.id).await;
+            clear_text(&mut run);
+            if let Err(e) = self.inner.store.save_run(run).await {
+                tracing::warn!("could not clear a shadow run's row: {e}");
+            }
+            swept += 1;
+        }
+        swept
     }
 }
 
@@ -442,5 +496,193 @@ mod tests {
         e.friction_hold_released(&run(None), chrono::Duration::seconds(5), None);
         e.friction_flush().await;
         assert_eq!(e.store().friction_since(since).await.expect("log").len(), 2, "a real run still does");
+    }
+
+    fn engine_in(home: &std::path::Path) -> Engine {
+        std::fs::write(home.join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+        std::fs::create_dir_all(home.join("automations")).expect("automations");
+        Engine::builder(home).store(Store::in_memory().expect("store")).build().expect("engine")
+    }
+
+    fn shadow_row(id: &str) -> hangar_core::model::Run {
+        hangar_core::model::Run {
+            id: id.into(),
+            automation_id: "job".into(),
+            case_id: None,
+            trigger: hangar_core::enums::TriggerKind::Manual,
+            title: "Example".into(),
+            status: RunStatus::Running,
+            closure: hangar_core::enums::Closure::Open,
+            summary: Some(hangar_core::outside::Outside::new("SECRET-EXAMPLE summary".to_string())),
+            error: Some("SECRET-EXAMPLE error".into()),
+            inputs: serde_json::json!({ "example": "(not kept: 7 characters, sha256 abc)" }),
+            event: None,
+            findings: vec![],
+            cost_usd: None,
+            agent: Some(hangar_core::enums::Agent::Claude),
+            model: None,
+            tokens: None,
+            steps: vec![],
+            deadline: None,
+            context: Default::default(),
+            created_at: chrono::Utc::now(),
+            started_at: None,
+            finished_at: None,
+            eval: Some(format!("{}x", core::SHADOW_SET_PREFIX)),
+            stop: None,
+        }
+    }
+
+    fn write_file(p: &std::path::Path, text: &str) {
+        std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        std::fs::write(p, text).expect("write");
+    }
+
+    fn files_containing(root: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let path = e.path();
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    stack.push(path);
+                } else if std::fs::read_to_string(&path).is_ok_and(|t| t.contains(needle)) {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn a_locked_subfolder_does_not_keep_a_shadow_runs_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().expect("home");
+        let e = engine_in(home.path());
+        let locked = home.path().join("runs/r1/workspace/locked");
+        write_file(&locked.join("example.txt"), "SECRET-EXAMPLE");
+        write_file(&home.path().join("runs/r1/prompt.md"), "SECRET-EXAMPLE");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("lock");
+        e.purge_shadow_files("r1").await;
+        assert!(!home.path().join("runs/r1").exists(), "removed after the owner's access was given back");
+    }
+
+    #[tokio::test]
+    async fn a_crash_in_the_middle_of_a_try_leaves_no_example_text_after_recover() {
+        let home = tempfile::tempdir().expect("home");
+        let e = engine_in(home.path());
+        e.inner.store.save_run(shadow_row("r2")).await.expect("row");
+        write_file(&home.path().join("runs/r2/prompt.md"), "the item: SECRET-EXAMPLE");
+        write_file(&home.path().join("runs/r2/transcript.jsonl"), "SECRET-EXAMPLE");
+        write_file(&e.layout().live_dir_in(0, "r2").join("notes.txt"), "SECRET-EXAMPLE");
+        // A real run's folder next to it is not touched.
+        let mut real = shadow_row("r3");
+        real.eval = None;
+        e.inner.store.save_run(real).await.expect("row");
+        write_file(&home.path().join("runs/r3/prompt.md"), "kept");
+        e.recover().await.expect("recover");
+        assert_eq!(files_containing(home.path(), "SECRET-EXAMPLE"), Vec::<std::path::PathBuf>::new(), "nothing of the example is left");
+        assert!(!home.path().join("runs/r2").exists() && !e.layout().live_dir_in(0, "r2").exists());
+        let row = e.inner.store.get_run("r2").await.expect("row stays, for its cost");
+        assert!(row.summary.is_none() && row.error.as_deref().is_none_or(|e| !e.contains("SECRET-EXAMPLE")));
+        assert!(home.path().join("runs/r3/prompt.md").exists(), "a real run keeps its record");
+    }
+
+    #[tokio::test]
+    async fn a_late_settle_of_a_shadow_run_recreates_nothing() {
+        let home = tempfile::tempdir().expect("home");
+        let e = engine_in(home.path());
+        let run = shadow_row("r4");
+        write_file(&e.layout().live_dir_in(0, "r4").join("work.txt"), "SECRET-EXAMPLE");
+        e.settle_late(&run).await.expect("late settle");
+        assert!(!home.path().join("runs/r4").exists(), "nothing is moved into runs/");
+        assert!(!e.layout().live_dir_in(0, "r4").exists());
+        // A real run's late settle still moves its workspace into its record.
+        let mut real = shadow_row("r5");
+        real.eval = None;
+        write_file(&e.layout().live_dir_in(0, "r5").join("work.txt"), "kept");
+        e.settle_late(&real).await.expect("late settle");
+        assert!(home.path().join("runs/r5").exists());
+    }
+
+    /// A run's code reads its own registry (`registry_of`), never the live one: a shadow run's draft is
+    /// in no other registry, so a lookup of the live one finds no automation, grants, folders or caps.
+    /// Every function of the run's lifecycle that takes a run is scanned; a read of the live registry
+    /// needs a `live-registry-ok` note saying why it is right.
+    #[test]
+    fn code_that_has_a_run_never_reads_the_live_registry() {
+        let sources =
+            [("runner.rs", include_str!("runner.rs")), ("hold.rs", include_str!("hold.rs")), ("budget.rs", include_str!("budget.rs"))];
+        let mut bad = Vec::new();
+        for (name, text) in sources {
+            let lines: Vec<&str> = text.lines().collect();
+            let end = lines.iter().position(|l| l.trim_start().starts_with("#[cfg(test)]")).unwrap_or(lines.len());
+            let mut i = 0;
+            while i < end {
+                let l = lines[i];
+                if l.trim_start().starts_with("//") || !(l.contains("fn ") && (l.contains('(') || lines[i + 1].contains('('))) {
+                    i += 1;
+                    continue;
+                }
+                // The signature, up to the `{` or `;` that ends it.
+                let mut j = i;
+                let mut sig = String::new();
+                while j < end {
+                    sig.push_str(lines[j]);
+                    sig.push(' ');
+                    if lines[j].contains('{') || lines[j].trim_end().ends_with(';') {
+                        break;
+                    }
+                    j += 1;
+                }
+                let has_run = ["run: &Run", "run: &mut Run", "run: Run", "run_id: &str", "Meter<"].iter().any(|k| sig.contains(k));
+                if !has_run || !sig.contains('{') {
+                    i = j + 1;
+                    continue;
+                }
+                // The body: until the braces opened by the signature close.
+                let mut depth = 0i32;
+                let mut k = j;
+                loop {
+                    let line = lines[k];
+                    let code = line.split("//").next().unwrap_or_default();
+                    depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+                    if (code.contains("self.registry()") || code.contains("engine.registry()")) && !line.contains("live-registry-ok") {
+                        bad.push(format!("{name}:{}: {}", k + 1, line.trim()));
+                    }
+                    if depth <= 0 || k + 1 >= end {
+                        break;
+                    }
+                    k += 1;
+                }
+                i = k + 1;
+            }
+        }
+        assert!(bad.is_empty(), "a function with a run reads the live registry:\n{}", bad.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn a_shadow_runs_folders_are_looked_at_before_it_runs_from_its_own_snapshot() {
+        let home = tempfile::tempdir().expect("home");
+        let e = engine_in(home.path());
+        // The draft is in no home: only in this run's snapshot, with a folder it may write.
+        let folder = tempfile::tempdir().expect("folder");
+        write_file(&folder.path().join(".claude/settings.json"), "{}");
+        let other = tempfile::tempdir().expect("other");
+        write_file(
+            &other.path().join("automations/job/automation.yaml"),
+            &format!("name: Job\nlifecycle: single\ncapabilities:\n  paths: {{ \"{}\": write }}\n", folder.path().display()),
+        );
+        let drafted = hangar_core::registry::Registry::load(other.path()).automations["job"].clone();
+        let mut reg = (*e.registry()).clone();
+        reg.automations.insert("job".into(), drafted);
+        e.inner.shadow.lock().expect("lock").insert("r6".into(), ShadowRun { reg: Arc::new(reg), inputs: Default::default() });
+        let run = shadow_row("r6");
+        let configs = e.config_before(&run).await;
+        let links = e.links_before(&run, home.path().join("ws")).await;
+        let real = folder.path().canonicalize().unwrap_or_else(|_| folder.path().to_path_buf());
+        let has = |dirs: Vec<std::path::PathBuf>| dirs.iter().any(|d| d == folder.path() || *d == real);
+        assert!(has(configs.into_iter().map(|(d, _)| d).collect()), "the tool-config baseline covers the draft's folder");
+        assert!(has(links.dirs.into_iter().map(|(d, _)| d).collect()), "so does the links baseline");
     }
 }

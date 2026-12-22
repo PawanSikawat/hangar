@@ -132,7 +132,7 @@ impl Engine {
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         self.refuse_if_held(automation_id).await?;
         // Over a monthly cap (#5): refused before any run exists, told once a month.
-        if let Some(r) = self.over_budget(Some(automation_id)).await {
+        if let Some(r) = self.over_budget_in(&reg, Some(automation_id)).await.ok().flatten() {
             // A trial's twin only stops its trial: no Inbox item for it (#14 slice 15).
             if !eval.as_deref().is_some_and(|e| e.starts_with(hangar_core::trial::TRIAL_PREFIX)) {
                 self.budget_reached(&r).await;
@@ -315,7 +315,7 @@ impl Engine {
         if max_budget_usd.is_some_and(|b| b <= 0.0 || !b.is_finite()) {
             return Err(EngineError::Invalid("the cost cap must be a positive number of dollars".into()));
         }
-        let reg = self.registry();
+        let reg = self.registry(); // live-registry-ok: a re-run is a new real run of a saved automation (an eval run is refused above)
         let a =
             reg.automations.get(&old.automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {}", old.automation_id)))?;
         // A re-run's cap never goes above the automation's own or the home's per-run cap.
@@ -1412,6 +1412,16 @@ impl Engine {
     /// (#40 Y5-F05), except a run that tripped, whose files are the evidence
     /// the owner looks at. Anything of the run still running is stopped first, and the
     /// workspace is not touched while any remains (#40 Z3-F01).
+    /// A late settle (a retry after the first one failed). A shadow run's folders are never moved
+    /// into `runs/`: they are removed, so a late settle cannot re-create what its try purged (#48).
+    pub(crate) async fn settle_late(&self, run: &Run) -> std::io::Result<()> {
+        if crate::example::is_shadow(run) {
+            self.purge_shadow_files(&run.id).await;
+            return Ok(());
+        }
+        self.settle_blocking(run).await.map(|_| ())
+    }
+
     async fn settle_blocking(&self, run: &Run) -> std::io::Result<crate::workspace::Trimmed> {
         self.stop_survivors(&run.id, Some(run)).await?;
         let (live, root) = (self.inner.layout.live_dir(&run.id), self.inner.layout.run_dir(&run.id));
@@ -1705,7 +1715,14 @@ impl Engine {
     /// `live/`. Keep trying with backoff and tell the owner once. A stored
     /// status that is already final (a restart's recovery, the owner's
     /// cancel) is never overwritten (#18).
-    fn finish_later(&self, run: Run, unsaved: Option<EngineError>, mut settled: bool, settle_error: Option<String>) {
+    fn finish_later(&self, mut run: Run, unsaved: Option<EngineError>, mut settled: bool, settle_error: Option<String>) {
+        // A shadow run (#48) is saved late without anything the model wrote from the example.
+        if crate::example::is_shadow(&run) {
+            run.summary = None;
+            run.error = None;
+            run.findings.clear();
+            run.steps.clear();
+        }
         let why = match &unsaved {
             Some(e) => format!("could not record that run {} ended: {e}", run.id),
             None => format!("could not move run {}'s workspace into its records", run.id),
@@ -1728,7 +1745,7 @@ impl Engine {
             while std::time::Instant::now() < deadline {
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(SAVE_RETRY_MAX);
-                settled = settled || engine.settle_blocking(&run).await.is_ok();
+                settled = settled || engine.settle_late(&run).await.is_ok();
                 if !saved {
                     match engine.inner.store.save_run_if_open(run.clone()).await {
                         Ok(true) => {

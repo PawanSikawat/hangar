@@ -483,9 +483,11 @@ async function working(steps) {
   const w = dialog("New automation", html`<div class="stack"><div class="trial">${steps.map(([st, text, sub]) => html`<div class="hd">${pill(st, st === "done" ? "ok" : st === "working" ? "info" : "")} ${text} <span class="muted">· ${sub}</span></div>`)}${skelCards(1)}</div></div>`, SAY_CANCEL, { icon: "plus", wide: true });
   // Closing it is pressing its Cancel, so the dialog ends as any other does (it unhooks its Escape
   // listener); only a press by the owner counts as cancelling.
+  // The dialog just appended is this one's own element: other dialogs are never pressed for it.
+  const mine = [...document.querySelectorAll(".scrim")].at(-1);
   let ours = false, cancelled = false;
   w.then(() => { if (!ours) cancelled = true; });
-  return { cancelled: () => cancelled, close: () => { ours = true; document.querySelector('.scrim [data-act="no"]')?.click(); } };
+  return { cancelled: () => cancelled, close: () => { ours = true; mine?.querySelector('[data-act="no"]')?.click(); } };
 }
 
 function trialView(t) {

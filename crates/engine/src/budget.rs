@@ -10,6 +10,7 @@
 //! by a cap; Verify safety and approved deliveries are only counted.
 
 use hangar_core::alerts::{Alert, Kind as AlertKind};
+use hangar_core::registry::Registry;
 use std::sync::{Arc, Mutex};
 
 use chrono::{Datelike, Local, Utc};
@@ -142,7 +143,12 @@ pub struct Month {
 impl Engine {
     /// The caps for a call: the home's, and the automation's own.
     fn caps(&self, automation_id: Option<&str>) -> Vec<Cap> {
-        let reg = self.registry();
+        Self::caps_in(&self.registry(), automation_id)
+    }
+
+    /// [`Engine::caps`] from `reg`: a run's own snapshot, when it has one (a shadow run's draft is
+    /// in no other registry).
+    fn caps_in(reg: &Registry, automation_id: Option<&str>) -> Vec<Cap> {
         let mut caps = Vec::new();
         if let Some(m) = reg.settings.budget.monthly_usd {
             caps.push(Cap { automation_id: None, monthly_usd: m });
@@ -199,8 +205,13 @@ impl Engine {
     /// [`Self::over_budget`], with a ledger that cannot be read said rather
     /// than taken for "no cap reached" (#29's line shows it).
     pub async fn over_budget_read(&self, automation_id: Option<&str>) -> Result<Option<Reached>> {
+        self.over_budget_in(&self.registry(), automation_id).await
+    }
+
+    /// [`Self::over_budget_read`] against `reg`.
+    pub(crate) async fn over_budget_in(&self, reg: &Registry, automation_id: Option<&str>) -> Result<Option<Reached>> {
         let period = period_now();
-        for cap in self.caps(automation_id) {
+        for cap in Self::caps_in(reg, automation_id) {
             let spent = self.inner.store.spend_totals(&period, cap.automation_id.as_deref()).await?.usd;
             if spent >= cap.monthly_usd {
                 return Ok(Some(self.reached(&cap, spent)));
@@ -265,7 +276,9 @@ impl Engine {
         mut sink: LineSink,
     ) -> std::result::Result<ExecOutput, ExecError> {
         let period = period_now();
-        let caps = self.caps(automation_id);
+        // A run's own registry (a shadow run's), else the live one.
+        let run_reg = run_id.map_or_else(|| self.registry(), |id| self.registry_of(id)); // live-registry-ok: a call that is no run's
+        let caps = Self::caps_in(&run_reg, automation_id);
         // A Claude run's own cap: the tighter of its own, the home's per-run
         // default, and what the month leaves (never more than the caps allow).
         // It reserves only its own bound: what the month leaves is a ceiling,
@@ -280,7 +293,7 @@ impl Engine {
         };
         if let ExecutorSpec::Claude { max_budget_usd, .. } = &mut req.spec {
             let spec_cap = *max_budget_usd;
-            let per_run = if kind == Kind::Run { self.registry().settings.budget.per_run_usd } else { None };
+            let per_run = if kind == Kind::Run { run_reg.settings.budget.per_run_usd } else { None };
             let own = [*max_budget_usd, per_run].into_iter().flatten().reduce(f64::min);
             let left = if kind.capped() { self.inner.store.remaining(&period, caps.clone()).await.ok().flatten() } else { None };
             *max_budget_usd = [own, left].into_iter().flatten().reduce(f64::min);

@@ -20,6 +20,9 @@ pub const MAX_INTENT: usize = 300;
 pub const MAX_NOTE: usize = 500;
 /// How many times one example may be redrafted.
 pub const MAX_REDRAFTS: u8 = 3;
+/// The eval set every shadow run of an example carries: `example-<id>`. Startup finds what a crash
+/// left of one by it.
+pub const SHADOW_SET_PREFIX: &str = "example-";
 /// The eval's file name (`automations/<id>/evals/example.yaml`).
 pub const EVAL_NAME: &str = "example";
 /// The input every automation drafted from an example declares: the item it works on.
