@@ -3719,6 +3719,10 @@ async fn a_run_that_panics_ends_failed_and_is_no_longer_active() {
     assert!(!h.engine.is_active(&run.id), "the claim ends with the task");
     let items = h.engine.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..ItemFilter::unresolved() }).await.expect("items");
     assert_eq!(items.len(), 1, "the owner is told: {items:?}");
+    // And the alert is counted, as every failed-run alert is (#73): the friction measure does not undercount.
+    let per_week =
+        h.engine.friction_view().await.expect("friction").summary.measures.into_iter().find(|m| m.key == "notify.failed_per_week");
+    assert_eq!(per_week.and_then(|m| m.weekly.last().copied().flatten()), Some(1), "a panicked run's alert is counted");
     // The next run is not held up by the one that panicked.
     let next = h.engine.start_run("vote", StartRun::manual(inputs("2"))).await.expect("starts");
     assert_eq!(settle(&h.engine, &next.id).await.status, RunStatus::Succeeded);

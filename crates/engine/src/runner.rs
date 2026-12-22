@@ -299,12 +299,7 @@ impl RunEngine {
         run.status = RunStatus::Failed;
         run.error = Some("Hangar hit an internal error while running this. Retry the run; if it happens again, report it.".into());
         if !run.is_eval() {
-            self.attach_failure_item(&run, run.error.as_deref().unwrap_or_default()).await;
-            self.alert(
-                Alert::new(AlertKind::RunFailed, Rules::normal()).of(&run.automation_id).at(format!("runs/{}", run.id)),
-                &format!("Failed: {}", run.title),
-                run.error.as_deref().unwrap_or(""),
-            );
+            self.announce_failure(&run).await;
         }
         self.finish(run, None).await;
     }
@@ -544,12 +539,7 @@ impl Engine {
                 "Hangar could not record that this run started ({e}), so it did not run. If the disk is full, free some space, then Retry."
             ));
             if !run.is_eval() {
-                self.scope_of(&run).attach_failure_item(&run, run.error.as_deref().unwrap_or_default()).await;
-                self.alert(
-                    Alert::new(AlertKind::RunFailed, Rules::normal()).of(&run.automation_id).at(format!("runs/{}", run.id)),
-                    &format!("Failed: {}", run.title),
-                    run.error.as_deref().unwrap_or(""),
-                );
+                self.announce_failure(&run).await;
             }
             return self.scope_of(&run).finish(run, Some(slot)).await;
         }
