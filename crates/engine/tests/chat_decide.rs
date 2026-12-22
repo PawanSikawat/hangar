@@ -378,6 +378,16 @@ fn tg_press(h: &H, n: i64, from: &str, chat: &str, data: &str) {
     }));
 }
 
+/// The text Hangar answered the press with that Telegram called `callback_query_id` (`tg_press` numbers them `cq<n>`).
+fn answer_to(h: &H, callback_query_id: &str) -> String {
+    h.fake
+        .calls("answerCallbackQuery")
+        .iter()
+        .find(|c| c.body["callback_query_id"] == callback_query_id)
+        .map(|c| c.body["text"].as_str().unwrap_or_default().to_string())
+        .unwrap_or_else(|| panic!("no answer to {callback_query_id}"))
+}
+
 async fn audit_of(e: &Engine, subject: &str) -> Vec<hangar_core::model::AuditEntry> {
     e.store().list_audit(AuditFilter { subject: Some(subject.to_string()), ..Default::default() }).await.expect("audit")
 }
@@ -480,11 +490,9 @@ async fn a_press_from_anyone_else_or_anywhere_else_is_refused_audited_and_burns_
     tg_press(&h, 1, "999", OWNER, &approve); // someone else, in the owner's chat (a group, a forward)
     tg_press(&h, 2, OWNER, "999", &approve); // the owner, in another chat
     until(|| h.fake.calls("answerCallbackQuery").len() == 2).await;
-    let answers: Vec<String> =
-        h.fake.calls("answerCallbackQuery").iter().map(|c| c.body["text"].as_str().unwrap_or_default().to_string()).collect();
-    // The two presses are handled concurrently, so their answers come in either order.
-    assert!(answers.iter().any(|a| a == "Only the owner can decide here."), "{answers:?}");
-    assert!(answers.iter().any(|a| a.contains("not the chat")), "{answers:?}");
+    // The two presses are handled concurrently, so the answers come in either order: each is matched to its press.
+    assert_eq!(answer_to(&h, "cq1"), "Only the owner can decide here.");
+    assert!(answer_to(&h, "cq2").contains("not the chat"), "{}", answer_to(&h, "cq2"));
     assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
     let refused = audit_of(&h.e, "alerts:telegram").await;
     let why: Vec<&str> = refused.iter().filter(|a| a.action == "remote.refused").filter_map(|a| a.detail["why"].as_str()).collect();
@@ -760,11 +768,9 @@ async fn a_test_offer_checks_the_press_from_the_owner_and_decides_nothing() {
     tg_press(&h, 1, "999", OWNER, &tg_buttons(&sent)[0].1);
     tg_press(&h, 2, OWNER, OWNER, &tg_buttons(&sent)[0].1);
     until(|| h.fake.calls("answerCallbackQuery").len() == 2).await;
-    let answers: Vec<String> =
-        h.fake.calls("answerCallbackQuery").iter().map(|c| c.body["text"].as_str().unwrap_or_default().to_string()).collect();
-    // The two presses are handled concurrently, so their answers come in either order.
-    assert!(answers.iter().any(|a| a == "Only the owner can decide here."), "{answers:?}");
-    assert!(answers.iter().any(|a| a.starts_with("Test: your press reached Hangar")), "{answers:?}");
+    // The two presses are handled concurrently, so the answers come in either order: each is matched to its press.
+    assert_eq!(answer_to(&h, "cq1"), "Only the owner can decide here.");
+    assert!(answer_to(&h, "cq2").starts_with("Test: your press reached Hangar"), "{}", answer_to(&h, "cq2"));
     let log = audit_of(&h.e, "alerts:telegram").await;
     assert!(log.iter().any(|a| a.action == "alert.remote.test" && a.detail["pressed"] == true));
     assert!(h.e.store().list_drafts(DraftFilter::default()).await.expect("drafts").is_empty());

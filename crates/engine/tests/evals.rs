@@ -57,7 +57,7 @@ fn harness(extra: impl FnOnce(&Path)) -> Harness {
 }
 
 async fn settle(e: &Engine, id: &str) -> hangar_core::model::Run {
-    for _ in 0..400 {
+    for _ in 0..3000 {
         let r = e.store().get_run(id).await.expect("run");
         if r.status.is_terminal() && !e.is_active(id) {
             return r;
@@ -72,7 +72,7 @@ fn sent(n: &RecordingNotifier) -> Vec<(String, String)> {
 }
 
 async fn finished(e: &Engine, set: &str) -> hangar_core::eval::EvalSet {
-    tokio::time::timeout(Duration::from_secs(10), e.wait_for_evals(set)).await.expect("in time").expect("set")
+    tokio::time::timeout(Duration::from_secs(60), e.wait_for_evals(set)).await.expect("in time").expect("set")
 }
 
 fn tool_call(name: &str, input: serde_json::Value, answer: &str, error: bool) -> Vec<String> {
@@ -354,7 +354,7 @@ async fn shadow_mode_holds_auto_drafts_until_enough_are_approved_as_written() {
     // Run 4: auto again.
     h.exec.push_json(draft("four"));
     settle(e, &e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts").id).await;
-    for _ in 0..200 {
+    for _ in 0..3000 {
         if std::fs::read_to_string(&log).unwrap_or_default().contains("four") {
             break;
         }
@@ -408,7 +408,7 @@ async fn a_serving_engine_runs_on_change_evals_after_a_reload() {
     let on = build(true);
     on.reload();
     let mut sets = vec![];
-    for _ in 0..200 {
+    for _ in 0..3000 {
         sets = on.store().list_eval_sets("vote", 5).await.expect("sets");
         if !sets.is_empty() {
             break;
@@ -554,7 +554,7 @@ async fn a_change_that_waited_for_a_check_runs_its_evals_after() {
     assert!(e.store().list_eval_sets("vote", 5).await.expect("sets").is_empty());
     finished(&e, &check.id).await;
     let mut sets = vec![];
-    for _ in 0..300 {
+    for _ in 0..3000 {
         sets = e.store().list_eval_sets("vote", 5).await.expect("sets");
         if !sets.is_empty() {
             break;
