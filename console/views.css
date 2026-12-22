@@ -256,3 +256,23 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 /* A row among several (an automation's Learning card): the same block, tighter. */
 .q.compact { padding: 8px 12px; margin: 6px 0 0; gap: 6px; }
 .q.compact .q-btns { justify-content: flex-start; }
+
+/* #49 Today: now, since you were last here, next */
+.today { display: grid; gap: var(--gap); }
+.tl { display: grid; }
+/* One line: ring, what and where from, when, and the one action at the end. */
+.tl-line { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto auto; gap: 2px 12px; align-items: center; padding: 10px 16px; border-top: 1px solid var(--line-soft); }
+.tl-line:first-child { border-top: 0; }
+.tl-what { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.tl-sub, .tl-when, .tl-more { color: var(--muted); font-size: var(--fs-sm); }
+.tl-when { white-space: nowrap; text-align: right; }
+.tl-go { white-space: nowrap; }
+/* A need's own question (#46) under its line, as wide as the line. */
+.tl-line > .q { grid-column: 2 / -1; margin: 6px 0 0; }
+.tl-more { padding: 8px 16px; border-top: 1px solid var(--line-soft); }
+/* Nothing needs you: one calm line, not an empty box. */
+.tl-quiet { display: flex; gap: 12px; align-items: center; padding: 16px; }
+@media (max-width: 700px) {
+  .tl-line { grid-template-columns: 20px minmax(0, 1fr); }
+  .tl-when, .tl-go { grid-column: 2; text-align: left; }
+}

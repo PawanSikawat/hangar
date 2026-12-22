@@ -1,5 +1,7 @@
-import { view, layout, top, html, head, card, tbl, empty, lnk, pri, runPill, alert, skelCards, btn, ic } from "../mock.js";
-import { DRAFTS, ITEMS, RUNS } from "../data.js";
+import { view, layout, top, html, head, card, tbl, empty, lnk, runPill, alert, skelCards, btn, ic } from "../mock.js";
+import { RUNS } from "../data.js";
+import { questionBlock } from "../question.js";
+import { todayBlock } from "../today.js";
 
 const tile = (label, value, sub = "", tone = "") => html`<a class="tile" href="#"><small>${label}</small><b class="${tone}">${value}</b><span>${sub}</span></a>`;
 
@@ -25,51 +27,93 @@ function spendCard(state = "ok") {
   });
 }
 
-function overview({ calm = false, problems = 0, first = false, spend = "ok" } = {}) {
-  top(["Work", "Overview"]);
+// ---- Today (#49): what the engine's GET /today says, in each state ----
+const ch = (id, label, effect, widens = false) => ({ id, label, effect, widens });
+const HELD_Q = { kind: "held", recommended: "review", reason: "the run showed 2 signs of prompt injection", choices: [ch("review", "Review", "Opens the run that tripped; issue-triage stays held until you decide.")] };
+const PROBLEM_Q = { kind: "problem", recommended: "fix", reason: "Hangar has a fix: quote the value on line 9", choices: [ch("open", "Open Health", "Shows the problem with the rest of the checks; nothing changes."), ch("fix", "Fix…", "Shows the exact change first and writes nothing until you agree.")] };
+const HEALTH_Q = { kind: "health", recommended: "open", reason: "1 of 1 failing check names a remedy", choices: [ch("recheck", "Check again", "Runs its checks now; nothing is changed."), ch("open", "Open its checks", "Shows each failing check and its remedy.")] };
+
+const L = (kind, title, o = {}) => ({ kind, title, detail: "", automation: null, when: null, href: "#", need: null, ...o });
+const need = (key, kind, title, automation, q, critical = false, detail = "") => L("need", title, { automation, href: `#/inbox/${key}`, when: "today 07:02", need: { key, kind, critical, title, detail, question: q } });
+
+const NOW = [
+  need("held:issue-triage", "held", "issue-triage is held: a run showed signs of prompt injection", "issue-triage", HELD_Q, true),
+  need("health:pr-review", "health", "pr-review: 1 health check fails", "pr-review", HEALTH_Q),
+  need("problem:3f9a", "problem", "ci-watch/automation.yaml does not load", "ci-watch", PROBLEM_Q),
+  L("draft", "Re: deprecating the legacy plugin layer", { detail: "reply draft waiting", automation: "pr-review", when: "yesterday 17:40" }),
+  L("draft", "Weekly digest for the platform channel", { detail: "post draft waiting", automation: "pr-digest", when: "yesterday 09:00" }),
+  L("suggestions", "2 suggested change(s) to review", { detail: "rules and settings Hangar proposes" }),
+  L("item", "File the quarterly report", { detail: "overdue since 2026-12-19", automation: "pr-digest" }),
+];
+const NEWS = [
+  L("run", "Weekly digest", { detail: "succeeded", automation: "pr-digest", when: "today 09:00" }),
+  L("run", "CI watch: 2 failures on main", { detail: "failed", automation: "ci-watch", when: "today 08:30" }),
+  L("auto_sent", "Release note for 3.2", { detail: "post sent on its own", automation: "pr-digest", when: "today 07:15" }),
+  L("case_closed", "Vote on the 3.2.1 candidate", { detail: "closed by event", automation: "release-vote", when: "yesterday 22:10" }),
+  L("run", "<img src=x onerror=alert(1)> a title with markup", { detail: "succeeded", automation: "issue-triage", when: "yesterday 18:00" }),
+];
+const NEXT = [
+  L("schedule", "ci-watch", { detail: "scheduled run", automation: "ci-watch", when: "today 09:30" }),
+  L("schedule", "pr-digest", { detail: "scheduled run", automation: "pr-digest", when: "tomorrow 09:00" }),
+  L("deadline", "Vote on the 3.3.0 candidate", { detail: "deadline: the vote closes", automation: "release-vote", when: "tomorrow 12:00" }),
+  L("due", "Reply to the maintainers' question", { detail: "due tomorrow", automation: "pr-review", when: "tomorrow" }),
+  L("stale", "Discussion: queue docs rewrite", { detail: "untouched, about to go stale", automation: "release-vote", when: "in 2 days" }),
+];
+
+const counts = [{ kind: "run", label: "runs ended", n: 143, at_least: false, href: "#/runs" }, { kind: "auto_sent", label: "drafts sent on their own", n: 31, at_least: false, href: "#/inbox?show=decided" }, { kind: "case_closed", label: "cases closed", n: 12, at_least: true, href: "#/runs" }];
+
+const TODAY = (o = {}) => ({
+  generated_at: "2026-12-22T08:41:00Z", since: "2026-12-21T17:40:00Z", since_when: "yesterday 17:40", since_known: true,
+  now: { lines: NOW.slice(0, 7), more: 0, unreadable: [] },
+  news: { lines: NEWS, counts: [], capped: [], total: NEWS.length, unreadable: [] },
+  next: { lines: NEXT, more: 0, unreadable: [] },
+  quiet: null, ...o,
+});
+const QUIET_NEWS = [NEWS[0], NEWS[3]];
+const cant = (what) => `couldn't read ${what}: database is locked`;
+const q = (n) => questionBlock(n.question, null, { compact: true });
+
+function overview({ calm = false, problems = 0, first = false, spend = "ok", today = TODAY() } = {}) {
+  top(["Work", "Today"]);
   const { detail } = layout("canvas");
-  const drafts = calm || first ? [] : DRAFTS.filter((d) => d.status === "pending");
-  const mine = calm || first ? [] : ITEMS.filter((i) => i.owner === "me" && !["done", "dropped"].includes(i.status));
   const runs = first ? [] : calm ? RUNS.filter((r) => r.status === "succeeded" && r.closure === "closed") : RUNS.slice(0, 6);
   detail(html`
-    ${head("Overview", [calm || first ? "Nothing urgent." : "Some things need you."])}
+    ${head("Today", [today.quiet ? "Nothing needs you." : first ? "Nothing urgent." : "Some things need you."])}
     ${problems ? alert(`${problems} problems in your definitions.`, lnk("See them on the Health page", "#"), "warn") : ""}
     ${first ? alert("Welcome to Hangar.", html`Your home is <span class="mono">~/Hangar</span>. Add a folder under <span class="mono">automations/</span> with an <span class="mono">automation.yaml</span>, or run <span class="mono">hangar init</span> for two examples.`, "", btn("Open Settings", { cls: "sm", icon: "settings" })) : ""}
+    ${todayBlock(today, { question: q })}
     <div class="tiles">
       ${tile("Waiting on you", calm || first ? 0 : 9, calm || first ? "nothing in the inbox" : "1 held · 3 drafts · 2 suggestions · 3 problems", calm || first ? "" : "bad")}
-      ${tile("My action items", mine.length, calm || first ? "0 required · 0 overdue" : "3 required · 1 overdue", calm || first ? "" : "bad")}
+      ${tile("My action items", calm || first ? 0 : 5, calm || first ? "0 required · 0 overdue" : "3 required · 1 overdue", calm || first ? "" : "bad")}
       ${tile("Waiting on others", calm || first ? 0 : 1, "owned by someone or blocked")}
       ${tile("Runs needing attention", calm || first ? 0 : 4, calm || first ? "0 running now" : "1 running now", calm || first ? "" : "warn")}
-    </div>
-    <div class="pair">
-      ${card({ icon: "inbox", title: "Waiting on you", right: lnk("open the inbox", "#"), body: calm || first ? html`<div class="empty-line">Nothing waits on you.</div>` : html`${tbl(["What", "Automation"], [
-        [html`<span class="bad">Held:</span> a run showed signs of prompt injection`, "issue-triage"],
-        [html`<span class="warn">1 health check fails:</span> Program jq`, "pr-review"],
-        [html`<span class="warn">Does not load:</span> unknown field <span class="mono">schedul</span>`, "ci-watch"],
-        [html`<span class="warn">Alerts to Slack are failing</span>`, html`<span class="muted">—</span>`],
-        ...drafts.slice(0, 2).map((d) => [d.subject, d.auto]),
-      ])}<div class="pad muted">and ${Math.max(0, drafts.length - 2)} more drafts · 2 suggestions</div>` })}
-      ${card({ icon: "todo", title: "My next items", right: lnk("all", "#"), body: mine.length ? tbl([["Priority", "nw"], "Item", ["Due", "nw"]], mine.slice(0, 6).map((i) => [pri(i.priority), i.title, i.due ? html`<span class="${i.due.includes("late") ? "bad" : ""}">${i.due}</span>` : ""])) : html`<div class="empty-line">Nothing on your plate.</div>` })}
     </div>
     ${first ? "" : spendCard(spend)}
     ${card({ icon: "runs", title: "Recent runs", right: lnk("all", "#"), body: runs.length ? tbl(["Status", "Run", "Automation", "Trigger", ["Started", "nw"]], runs.map((r) => [runPill(r.status), r.title, r.auto, r.trigger.replace("_", " "), `${r.age} ago`])) : html`<div class="empty-line">No runs yet.</div>` })}
     ${card({ icon: "bot", title: "Automations", body: first ? html`<div class="pad">No automations yet · ${lnk("how to add one", "#")}</div>` : html`<div class="pad">4 automations · <span class="bad">1 failing health checks</span> · ${lnk("see them", "#")}</div>` })}`);
 }
 
+const calmToday = () => TODAY({ now: { lines: [], more: 0, unreadable: [] }, news: { lines: QUIET_NEWS, counts: [], capped: [], total: 2, unreadable: [] }, next: { lines: NEXT.slice(0, 2), more: 0, unreadable: [] }, quiet: "Nothing needs you. Next run: ci-watch at today 09:30." });
+
 view("overview", {
-  label: "Overview", icon: "home", shape: "canvas", summary: "What needs me now, what is running, what is unhealthy.",
+  label: "Today", icon: "home", shape: "canvas", summary: "Now, since you were last here, next (#49); then the numbers.",
   states: {
-    default: { label: "Things need you", covers: ["GET /overview", "waiting on you (#28): one count with the sidebar", "my items", "recent runs"], badges: { inbox: 9 }, render: () => overview() },
-    calm: { label: "Nothing urgent", badges: { inbox: 0, items: 0, runs: 0, health: 0 }, render: () => overview({ calm: true }) },
+    default: { label: "Things need you: now, since, next", covers: ["GET /today", "Now: the Inbox's rows with their question and recommendation (#46)", "Since: runs ended, drafts sent on their own, cases closed", "Next: schedules, deadlines, due, going stale", "one action per line"], tall: true, badges: { inbox: 9 }, render: () => overview() },
+    calm: { label: "Nothing needs you (the quiet state)", covers: ["only when every source was read", "names the next run"], badges: { inbox: 0, items: 0, runs: 0, health: 0 }, render: () => overview({ calm: true, today: calmToday() }) },
+    "first-visit": { label: "A browser that has not looked yet: the last day", covers: ["per-session last-seen", "no last-seen: 24 hours"], tall: true, render: () => overview({ today: TODAY({ since_known: false, since_when: "yesterday 08:41" }) }) },
+    "capped": { label: "A source hit its cap while the list is short: at least, with where to see the rest", covers: ["never looks complete when it is not"], tall: true, render: () => overview({ today: TODAY({ news: { lines: NEWS.slice(0, 2), counts: [], capped: [{ kind: "run", label: "runs ended", n: 200, at_least: true, href: "#/runs" }], total: 2, unreadable: [] } }) }) },
+    "long-absence": { label: "A long absence: counts by kind, each with its page", covers: ["more than 20 lines is a summary", "a capped query says at least"], tall: true, render: () => overview({ today: TODAY({ since_when: "3 weeks ago", news: { lines: [], counts, capped: counts.filter((c) => c.at_least), total: 186, unreadable: [] } }) }) },
+    "unreadable": { label: "A source cannot be read: its own line, never silence", covers: ["couldn't read cases", "the other sections still show"], tall: true, render: () => overview({ today: TODAY({ news: { lines: [NEWS[0], NEWS[1]], counts: [], capped: [], total: 2, unreadable: [cant("cases")] }, next: { lines: NEXT.slice(0, 3), more: 0, unreadable: [cant("cases")] } }) }) },
+    "not-quiet": { label: "Nothing waits, but a source is unreadable: not the quiet state", covers: ["quiet only when every source was read"], tall: true, render: () => overview({ today: TODAY({ now: { lines: [], more: 0, unreadable: [cant("drafts")] }, news: { lines: QUIET_NEWS, counts: [], capped: [], total: 2, unreadable: [] }, next: { lines: NEXT.slice(0, 2), more: 0, unreadable: [] } }) }) },
     problems: { label: "Definition problems", covers: ["problems alert"], render: () => overview({ problems: 2 }) },
     "spend-near": { label: "Spend at 80% of the home's cap", covers: ["GET /costs", "notified once"], tall: true, render: () => overview({ spend: "near" }) },
     "spend-reached": { label: "The home's budget is reached", covers: ["what waits and what still runs", "where to raise it"], tall: true, render: () => overview({ spend: "reached" }) },
-    paused: { label: "Everything paused", paused: true, covers: ["paused banner", "Resume"], render: () => overview() },
-    first: { label: "First run, empty home", badges: { inbox: 0, items: 0, runs: 0, automations: 0, health: 0 }, render: () => overview({ first: true }) },
-    loading: { label: "Loading", render: () => { top(["Work", "Overview"]); layout("canvas").detail(skelCards(3)); } },
+    paused: { label: "Everything paused", paused: true, covers: ["paused banner", "Resume"], render: () => overview({ today: TODAY({ next: { lines: [], more: 0, unreadable: [] } }) }) },
+    first: { label: "First run, empty home", badges: { inbox: 0, items: 0, runs: 0, automations: 0, health: 0 }, render: () => overview({ first: true, today: TODAY({ now: { lines: [], more: 0, unreadable: [] }, news: { lines: [], counts: [], capped: [], total: 0, unreadable: [] }, next: { lines: [], more: 0, unreadable: [] }, quiet: "Nothing needs you." }) }) },
+    loading: { label: "Loading", render: () => { top(["Work", "Today"]); layout("canvas").detail(skelCards(3)); } },
     error: {
       label: "Server unreachable", offline: true, covers: ["load failure", "Retry", "reconnecting"],
-      render: () => { top(["Work", "Overview"]); layout("canvas").detail(alert("Couldn’t load the overview.", "Failed to fetch. Is hangar serve still running?", "bad", btn("Retry", { icon: "refresh", cls: "sm" }))); },
+      render: () => { top(["Work", "Today"]); layout("canvas").detail(alert("Couldn’t load today.", "Failed to fetch. Is hangar serve still running?", "bad", btn("Retry", { icon: "refresh", cls: "sm" }))); },
     },
   },
 });
