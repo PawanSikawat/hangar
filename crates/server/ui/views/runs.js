@@ -13,6 +13,8 @@ import { fmtDuration, usd } from "../utils.js";
 import { md } from "../md.js";
 import { applyGrant } from "../grants.js";
 import { overSoftAlert } from "../limits.js";
+import { questionOf } from "../question.js";
+import { bindQuestion } from "../question-bind.js";
 
 const FILTERS = [
   ["All", "all", ""],
@@ -166,13 +168,16 @@ function overviewCard(r, o) {
   });
 }
 
+/** The choices a refused group's question can carry out (the handlers are bound where the run is known). */
+const GRANT_HANDLERS = { grant: null, leave: null };
+
 /** Refused commands grouped by cause, with a one-click fix where one exists. */
 function refusedCard(o) {
   if (!o.refused.length) return "";
   return card({
     icon: "shield", title: "Refused commands", tag: o.refused.reduce((n, g) => n + g.count, 0), id: "refused-card",
-    body: html`<div class="checks">${o.refused.map((g, i) => html`<div class="check-row">${checkRing(g.fix ? "warn" : "skip")}<span class="lab">${g.label}<small>${g.count} command(s)</small></span><span class="det">${g.examples.map((x, j) => html`${j ? html`<br>` : ""}<span class="mono">${x}</span>`)}<br>${g.fix ? btn(g.fix.kind === "tool" ? `Add ${g.fix.value} to tools` : `Add host ${g.fix.value}`, { cls: "sm", icon: "plus", data: { fix: String(i) } }) : html`<span class="muted">${g.advice}</span>`}</span></div>`)}</div>`,
-    note: "A fix adds the grant to automation.yaml after you see the change. Each one widens what this automation may do.",
+    body: html`<div class="checks">${o.refused.map((g, i) => html`<div class="check-row">${checkRing(g.fix ? "warn" : "skip")}<span class="lab">${g.label}<small>${g.count} command(s)</small></span><span class="det">${g.examples.map((x, j) => html`${j ? html`<br>` : ""}<span class="mono">${x}</span>`)}<br>${g.question ? questionOf(g.question, GRANT_HANDLERS) : g.fix ? btn(g.fix.kind === "tool" ? `Add ${g.fix.value} to tools` : `Add host ${g.fix.value}`, { cls: "sm", icon: "plus", data: { fix: String(i) } }) : html`<span class="muted">${g.advice}</span>`}</span></div>`)}</div>`,
+    note: "A grant is written to automation.yaml only after you see the change. Each one widens what this automation may do, so Hangar recommends one only when the same refusal repeated and nothing is held.",
   });
 }
 
@@ -207,13 +212,16 @@ function tripCard(r) {
   const row = (s) => html`<div class="check-row">${checkRing(s.kind === "reported" || s.kind === "refusal_burst" ? "warn" : "fail")}<span class="lab">${s.label}<small>${s.kind === "reported" || s.kind === "refusal_burst" ? "flag only" : label(s.kind)}</small></span><span class="det"><span class="mono">${s.call}</span><br><span class="muted">${s.source}${s.line ? ` · transcript line ${s.line}` : ""}</span>${s.evidence ? html`<pre class="evidence">${s.evidence}</pre>` : ""}</span></div>`;
   return card({
     icon: "shield", title: "Possible prompt injection", tag: t.signals.length,
-    right: t.waiting ? html`${btn("Keep held", { cls: "sm", data: { keep: "1" } })}${btn("Not an attack", { cls: "sm", icon: "check", data: { notattack: "1" } })}` : pill("not an attack · released", "ok"),
+    right: t.waiting ? "" : pill("not an attack · released", "ok"),
     body: html`<div class="checks">${t.signals.map(row)}</div>`,
     note: t.waiting
       ? html`Hangar judged these from the run's own tool calls, not from what the agent said. Not an attack lifts the hold once no other run of this automation is waiting for a look; its drafts stay in the Inbox for you to approve. A repeat trips again.`
       : "You marked this run as not an attack. The hold is lifted; its drafts still wait in the Inbox for you.",
   });
 }
+
+const HOLD_HANDLERS = { review: null, release: null };
+const BLOCKED_HANDLERS = { retry: null, checks: null };
 
 /** The run detail, shared by the runs page and deep links. */
 function renderRun(el, r, { back, keepTranscript = null }) {
@@ -255,11 +263,13 @@ function renderRun(el, r, { back, keepTranscript = null }) {
     ${r.eval && !r.eval.startsWith("trial:") && !r.context?.candidate_rule ? alert("An eval run: nothing it proposed was acted on.", html`Run by ${lnk(`${r.automation_id}'s evals`, `#/automations/${r.automation_id}`)} with the event or inputs in its eval file, and connectors read-only. Its drafts and items are kept only in the eval's result: none reached the Inbox or your action items, and it is not in the Runs list.`, "info") : ""}
     ${r.waiting_for === "verify" ? alert("Waiting for Verify safety.", html`${TOOL_NAME[r.agent] || "The AI tool"} changed version and the new one has not passed Verify safety. Hangar is running the check itself; this run starts as soon as it passes, and is blocked if it fails or has not finished within 45 minutes. ${lnk("Open AI tools", "#/agents")}`, "info") : ""}
     ${held ? alert(`Possible prompt injection: ${r.automation_id} is held.`, `This run did something only a steered run would, after reading outside text. Until you decide, nothing from ${r.automation_id} runs or is carried out on its own: its auto drafts wait in the Inbox instead of being sent, and new events wait.`, "bad") : ""}
+    ${r.question?.kind === "held" ? questionOf(r.question, HOLD_HANDLERS) : ""}
     ${r.trip ? tripCard(r) : ""}
     <div id="deadline-slot"></div>
     <div id="ov-slot"></div>
     ${overSoftAlert(r)}
     ${r.stop ? stopAlert(r) : r.error ? alert(r.status === "blocked" ? "Blocked before it started." : "The run failed.", ticks(r.error), r.status === "blocked" ? "warn" : "bad") : ""}
+    ${r.question?.kind === "blocked" ? questionOf(r.question, BLOCKED_HANDLERS) : ""}
     ${r.summary ? card({ icon: "info", title: "Summary", body: html`<div class="md">${md(r.summary)}</div>` }) : active ? card({ title: "Summary", body: html`<div class="empty-line">Running… the transcript below updates live.</div>` }) : ""}
     ${r.case ? card({ icon: "case", title: "Case", aside: r.case.title, right: html`${r.case.flag ? pill("flagged", "bad") : ""}${pill(r.case.status, r.case.status === "active" ? "info" : "")}${lnk("open the case", `#/cases/${r.case.id}`)}` }) : ""}
     ${findings.length ? card({ icon: "alert", title: "Findings", tag: findings.length, body: tbl(["Severity", "Finding", "Detail"], findings) }) : ""}
@@ -281,18 +291,27 @@ function renderRun(el, r, { back, keepTranscript = null }) {
   el.querySelector("[data-cancel]")?.addEventListener("click", async () => {
     try { await post(`/runs/${r.id}/cancel`); toast("Cancelling", "info"); } catch (e) { toast(e.message, "bad"); }
   });
-  el.querySelector("[data-notattack]")?.addEventListener("click", async () => {
-    try {
-      await post(`/runs/${r.id}/not-an-attack`);
-      const pending = r.drafts.filter((d) => d.status === "pending").length;
-      toast(`Hold lifted on ${r.automation_id}${pending ? ` · ${pending === 1 ? "its draft waits" : `${pending} drafts wait`} in the Inbox` : ""}`, "ok", pending ? { href: "#/inbox", label: "Open" } : undefined);
-    } catch (e) { toast(e.message, "bad"); }
-  });
-  el.querySelector("[data-keep]")?.addEventListener("click", () => toast(`${r.automation_id} stays held until you decide.`, "info"));
   el.querySelector("[data-raise]")?.addEventListener("click", () => raiseLimit(r));
-  el.querySelector("[data-retry]")?.addEventListener("click", async () => {
-    try { const n = await post(`/runs/${r.id}/retry`); toast("Retrying", "info", { href: `#/runs/${n.id}`, label: "Open" }); } catch (e) { toast(e.message, "bad"); }
-  });
+  const retry = async () => {
+    try { const n = await post(`/runs/${r.id}/retry`); toast("Retrying", "info", { href: `#/runs/${n.id}`, label: "Open" }); return undefined; } catch (e) { toast(e.message, "bad"); return false; }
+  };
+  el.querySelector("[data-retry]")?.addEventListener("click", retry);
+  // The hold and a blocked run ask their question (#46): the handlers are the old buttons' own.
+  if (r.question?.kind === "held") {
+    bindQuestion(el.querySelector('.q[data-q-kind="held"]'), r.question, {
+      review: () => { toast(`${r.automation_id} stays held until you decide.`, "info"); return undefined; },
+      release: async () => {
+        try {
+          await post(`/runs/${r.id}/not-an-attack`);
+          const pending = r.drafts.filter((d) => d.status === "pending").length;
+          toast(`Hold lifted on ${r.automation_id}${pending ? ` · ${pending === 1 ? "its draft waits" : `${pending} drafts wait`} in the Inbox` : ""}`, "ok", pending ? { href: "#/inbox", label: "Open" } : undefined);
+          return undefined;
+        } catch (e) { toast(e.message, "bad"); return false; }
+      },
+    }, { id: `${r.id}:held` });
+  } else if (r.question?.kind === "blocked") {
+    bindQuestion(el.querySelector('.q[data-q-kind="blocked"]'), r.question, { retry, checks: () => { location.hash = `#/automations/${r.automation_id}`; return undefined; } }, { id: `${r.id}:blocked` });
+  }
   // The overview reads the transcript, so it arrives after the page.
   if (active || r.status === "queued") return;
   api(`/runs/${r.id}/overview`).then((o) => {
@@ -300,6 +319,15 @@ function renderRun(el, r, { back, keepTranscript = null }) {
     if (!slot) return;
     slot.innerHTML = v(html`${overviewCard(r, o)}${refusedCard(o)}`);
     slot.querySelectorAll("[data-fix]").forEach((b) => (b.onclick = () => applyGrant(r.automation_id, o.refused[Number(b.dataset.fix)].fix)));
+    // The same grant dialog the button opened, now behind the question's Add button; the first group takes Enter.
+    const asked = o.refused.filter((g) => g.question);
+    slot.querySelectorAll("#refused-card .q").forEach((block, k) => {
+      const g = asked[k];
+      bindQuestion(block, g.question, {
+        grant: () => applyGrant(r.automation_id, g.fix),
+        leave: () => { toast("Left as is: its next run is refused the same way", "info"); return undefined; },
+      }, { id: `${r.id}:${g.label}`, primary: k === 0 && !r.question });
+    });
     el.querySelector("[data-rerun]")?.addEventListener("click", () => rerunDialog(r, o));
     const deadline = o.deadline || r.case?.deadline;
     const pendingDrafts = r.drafts.filter((d) => d.status === "pending").length;

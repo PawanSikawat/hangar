@@ -5,6 +5,8 @@
 import { post } from "./api.js";
 import { html, btn, diff } from "./components.js";
 import { dialog, toast } from "./page.js";
+import { questionOf } from "./question.js";
+import { bindQuestion } from "./question-bind.js";
 
 /** #14 slice 6: a later case reminder, rather than a slower schedule. */
 export const isReminder = (x) => x.facet === "lifecycle.stale_after_days";
@@ -70,4 +72,20 @@ export async function undoSetting(x) {
     toast(isAutopilot(x) ? `Undone: ${x.name}'s ${x.autopilot.action_name} drafts wait for you again` : isLimit(x) ? `Undone: ${x.name}'s soft ${limitWord(x)} limit is ${x.from_words} again` : isGrant(x) ? `Undone: ${x.name} has ${x.from_words} again` : isContract(x) ? `Undone: ${x.name}'s contract no longer says ${x.to_words}` : isReminder(x) ? `Undone: ${x.name} reminds ${x.from_words} again` : isModel(x) ? `Undone: ${x.name} uses ${x.from} again` : `Undone: ${x.name} runs ${x.from_words} again`, "ok");
     return true;
   } catch (e) { toast(`Not undone: ${e.message}`, "bad"); return false; }
+}
+
+/** A pending suggestion's question, as a row among several (an automation's or an action's Learning card). */
+export const settingQuestion = (x) => html`<div data-sug="${x.id}">${questionOf(x.question, { change: null, keep: null }, { compact: true })}</div>`;
+
+/** Wire every `settingQuestion` in `root`: Change… and Keep as is, the dialogs they always opened. The row's
+ *  Enter is left alone (a card holds several), so only clicks and the question's own buttons answer. */
+export function bindSettings(root, byId, redraw) {
+  root.querySelectorAll("[data-sug]").forEach((w) => {
+    const x = byId(w.dataset.sug);
+    if (!x?.question) return;
+    bindQuestion(w.querySelector(".q"), x.question, {
+      change: async () => { if (await changeSetting(x)) { redraw(); return undefined; } return false; },
+      keep: async () => { if (await keepSetting(x)) { redraw(); return undefined; } return false; },
+    }, { id: x.id, primary: false });
+  });
 }

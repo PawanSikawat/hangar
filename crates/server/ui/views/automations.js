@@ -15,7 +15,7 @@ import { showHistory } from "../history.js";
 import { showScope } from "../scope.js";
 import { showLimits } from "../limits.js";
 import { showWhy } from "../why.js";
-import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isGrant, isLimit, isAutopilot } from "../suggest.js";
+import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isGrant, isLimit, isAutopilot, settingQuestion, bindSettings } from "../suggest.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, setQuery } from "../page.js";
 import { put } from "../api.js";
 import { onChange } from "../live.js";
@@ -255,7 +255,7 @@ function settingsCard(l) {
       const why = rem ? `you said Too early on ${x.days} cases` : mod ? `no difference found in ${x.runs} ${x.evidence?.[0]?.startsWith("trial:") ? "pairs beside its runs" : "of its evals"} · about $${(x.cost_usd || 0).toFixed(2)} less a run` : `${x.runs} scheduled runs on ${x.days} days found nothing${x.cost_usd != null ? ` · $${x.cost_usd.toFixed(2)}` : ""}`;
       const lines = rem ? [["-", `stale_after_days: ${x.from}`], ["+", `stale_after_days: ${x.to}`]] : mod ? [["-", `model: ${x.from}`], ["+", `model: ${x.to}`]] : [["-", `cron: '${x.from}'`], ["+", `cron: '${x.to}'`]];
       return [pill("suggested", "info"), html`${lnk(what, `#/inbox/${x.id}`)}<div class="sub2">${why} · ${when}</div>${diff(lines)}`,
-        html`<div class="tune-btns">${btn("Keep as is", { cls: "sm", data: { keep: x.id } })}${btn("Change…", { cls: "sm", kind: "primary", data: { change: x.id } })}</div>`];
+        settingQuestion(x)];
     }
     const sub = {
       applied: rem ? `applied ${when}` : mod ? modelSince(x, when) : x.measure ? html`${pill("since", x.measure.found ? "ok" : "")} ${x.measure.runs} run${x.measure.runs === 1 ? "" : "s"}, ${x.measure.found} found something · applied ${when}` : `applied ${when}`,
@@ -308,7 +308,7 @@ function grantsCard(sugs, notes) {
       const when = ago(x.decided_at || x.created_at, " ago");
       if (x.status === "pending") {
         return [pill("suggested", "info"), html`${lnk(what, `#/inbox/${x.id}`)}<div class="sub2">its last ${x.runs} runs on ${x.days} days used it at ${x.to} at most · ${when}</div>${diff([["-", x.from_words], ["+", x.to_words]])}`,
-          html`<div class="tune-btns">${btn("Keep as is", { cls: "sm", data: { keep: x.id } })}${btn("Change…", { cls: "sm", kind: "primary", data: { change: x.id } })}</div>`];
+          settingQuestion(x)];
       }
       const m = x.grant_measure;
       const sub = x.status === "applied" ? html`${m ? (m[1] ? html`<span class="warn">since: ${m[1]} of ${m[0]} runs tried a tool it took away and were refused</span>` : `since: ${m[0]} runs, none needed more`) : ""} · applied ${when}` : `${x.status === "dismissed" ? "kept as is" : "undone"} ${when}: not suggested again`;
@@ -824,9 +824,10 @@ export async function renderAutomations(host, params) {
           try { await post(`/automations/${a.id}/model/trial/stop`); toast("Trial stopped", "info"); showDetail(); } catch (e) { toast(e.message, "bad"); }
         });
         const byId = (id) => l.suggestions.find((x) => x.id === id);
-        for (const [attr, act] of [["change", changeSetting], ["keep", keepSetting], ["undo", undoSetting]]) {
+        for (const [attr, act] of [["undo", undoSetting]]) {
           learnSlot.querySelectorAll(`[data-${attr}]`).forEach((b) => (b.onclick = async () => { if (await act(byId(b.dataset[attr]))) showDetail(); }));
         }
+        bindSettings(learnSlot, byId, () => showDetail());
         learnSlot.querySelector("[data-learn]")?.addEventListener("click", async () => {
           try {
             const p = await post(`/automations/${a.id}/learn`);

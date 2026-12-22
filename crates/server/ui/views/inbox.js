@@ -14,6 +14,8 @@ import { setCrumbs } from "../shell.js";
 import { fixProblem } from "../fix.js";
 import { copyText } from "../utils.js";
 import { noteBatch } from "../friction.js";
+import { questionOf } from "../question.js";
+import { bindQuestion } from "../question-bind.js";
 import { freeze, staleness, isStale, members, request, reload, inFlight, keepResult } from "../batch.js";
 import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, actionOf } from "../suggest.js";
 
@@ -185,17 +187,6 @@ export async function renderInbox(host, params) {
   function renderNeed(n) {
     setCrumbs(["Work", "Inbox", n.title]);
     const kind = NEED_LABEL[n.kind];
-    const open = (text, icon = "right") => btn(text, { kind: "primary", icon, data: { open: n.href } });
-    const buttons = {
-      held: open("Open the run", "runs"),
-      problem: html`${btn("Open Health", { data: { open: n.href } })}${btn("Fix…", { kind: "primary", icon: "edit", data: { fix: "1" } })}`,
-      health: html`${btn("Check again", { icon: "refresh", data: { recheck: "1" } })}${open(n.subject === "app" ? "Open Health" : "Open its checks", "pulse")}`,
-      channel: html`${btn("Open Alerts", { data: { open: n.href } })}${btn("Test again", { kind: "primary", icon: "send", data: { test: "1" } })}`,
-      disk: open("Open Health", "pulse"),
-      autopilot: open("See why", "right"),
-      verify: open("Open AI tools", "runs"),
-      verify_failed: html`${btn("Re-check", { icon: "refresh", data: { reverify: "1" } })}${open("Open AI tools", "runs")}`,
-    }[n.kind];
     const why = {
       held: "Review what it did. If it was not an attack, say so on the run: the hold ends and its drafts can go out again.",
       problem: "It does not run until the file loads. Fix… shows the exact change first, and writes nothing until you agree.",
@@ -208,35 +199,34 @@ export async function renderInbox(host, params) {
       verify: "Press Verify safety on its card: one short check run. This leaves once a check has run them.",
       verify_failed: "Hangar checks a tool's new version by itself, once. Until a check passes its runs are blocked, without a row each. Re-check runs it again now; this leaves when one passes.",
     }[n.kind];
+    // The same handlers the row's buttons had: each choice the question offers is one of these. Releasing a hold
+    // is not here: the owner decides that on the run, after looking.
+    const go = () => { location.hash = n.href; };
+    const again = async (what, ok, bad, path) => {
+      try { await post(path); toast(ok, what); } catch (e) { toast(bad(e), "bad"); }
+      await refresh();
+      await showDetail();
+    };
+    const handlers = {
+      open: go,
+      review: go,
+      fix: async () => {
+        const view = (await api("/definitions/problems")).find((x) => x.key === n.subject);
+        if (!view) { toast("This problem is gone or changed; the list will update.", "info"); await refresh(); return false; }
+        if (!view.fixable) { location.hash = n.href; return undefined; }
+        await fixProblem(view, async () => { await refresh(); await showDetail(); });
+        return undefined;
+      },
+      recheck: () => again("ok", "Checked again", (e) => e.message, n.subject === "app" ? "/health" : `/automations/${n.subject}/health`),
+      reverify: () => again("info", "Checking… this takes a minute or two", (e) => e.message, `/agents/${n.subject}/verify`),
+      test: () => again("ok", "The test got through", (e) => `Test failed: ${e.message}`, `/alerts/channels/${n.subject}/test`),
+    };
     detail.innerHTML = v(html`
-      ${dhead(html`${pill(kind, n.critical ? "bad" : "warn")}<span class="muted">waiting on you${n.since ? html` since ${ago(n.since, " ago")}` : ""} · leaves when fixed</span>`, buttons, { href: hashFor("#/inbox", p.query), label: "Inbox" })}
+      ${dhead(html`${pill(kind, n.critical ? "bad" : "warn")}<span class="muted">waiting on you${n.since ? html` since ${ago(n.since, " ago")}` : ""} · leaves when fixed</span>`, "", { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(n.title, [n.automation ? lnk(n.automation, `#/automations/${n.automation}`) : "Hangar"])}
+      ${questionOf(n.question, handlers)}
       ${alert(n.detail, why, n.critical ? "bad" : "warn")}`);
-    detail.querySelectorAll("[data-open]").forEach((b) => (b.onclick = () => (location.hash = b.dataset.open)));
-    detail.querySelector("[data-fix]")?.addEventListener("click", async () => {
-      const view = (await api("/definitions/problems")).find((x) => x.key === n.subject);
-      if (!view) { toast("This problem is gone or changed; the list will update.", "info"); await refresh(); return; }
-      if (!view.fixable) { location.hash = n.href; return; }
-      await fixProblem(view, async () => { await refresh(); await showDetail(); });
-    });
-    detail.querySelector("[data-recheck]")?.addEventListener("click", async () => {
-      try {
-        await post(n.subject === "app" ? "/health" : `/automations/${n.subject}/health`);
-        toast("Checked again", "ok");
-      } catch (e) { toast(e.message, "bad"); }
-      await refresh();
-      await showDetail();
-    });
-    detail.querySelector("[data-reverify]")?.addEventListener("click", async () => {
-      try { await post(`/agents/${n.subject}/verify`); toast("Checking… this takes a minute or two", "info"); } catch (e) { toast(e.message, "bad"); }
-      await refresh();
-      await showDetail();
-    });
-    detail.querySelector("[data-test]")?.addEventListener("click", async () => {
-      try { await post(`/alerts/channels/${n.subject}/test`); toast("The test got through", "ok"); } catch (e) { toast(`Test failed: ${e.message}`, "bad"); }
-      await refresh();
-      await showDetail();
-    });
+    bindQuestion(detail, n.question, handlers, { id: n.key });
   }
 
   const VERDICT = { same: ["same", ""], breaks: ["breaks", "bad"], fixes: ["fixes", "ok"], flaky: ["flaky", "muted"] };
@@ -277,6 +267,13 @@ export async function renderInbox(host, params) {
     });
   }
 
+  /** Accept, Reject and Snooze: the handlers a proposal's buttons always had. They return false when nothing was decided. */
+  const proposalHandlers = (x) => ({
+    accept: () => accept(x),
+    reject: () => rejectProposal(x),
+    snooze: () => snooze(x),
+  });
+
   /** A proposed change: one rule for an automation's own learned.md (#4). */
   function renderProposal(x, { editing = false } = {}) {
     shown = x;
@@ -284,9 +281,10 @@ export async function renderInbox(host, params) {
     const pending = x.status === "pending";
     detail.innerHTML = v(html`
       ${dhead(html`${pill(pending ? "proposed change" : label(x.status), pending ? "info" : x.status === "accepted" ? "ok" : "")}<span class="muted">learned from your decisions · ${x.risk} risk</span>`,
-        pending ? html`${btn("Reject", { icon: "x", data: { preject: "1" }, kbd: "r" })}${btn("Snooze a week", { icon: "clock", data: { snooze: "1" } })}${editing ? "" : btn("Edit", { icon: "edit", data: { pedit: "1" }, kbd: "e" })}${btn("Accept", { kind: "primary", icon: "check", data: { accept: "1" }, kbd: "a" })}` : "",
+        pending && !editing ? btn("Edit", { icon: "edit", data: { pedit: "1" }, kbd: "e" }) : "",
         { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(`Add a rule to ${x.automation_name}'s guidelines`, [lnk(x.automation_id, `#/automations/${x.automation_id}`), `from ${x.evidence.length} of your decisions`, html`proposed ${ago(x.created_at, " ago")}`])}
+      ${pending ? questionOf(x.question, proposalHandlers(x)) : ""}
       ${x.status === "accepted" && x.applied_by === "hangar" ? alert("Applied by Hangar: every eval passed with it.", html`<span class="mono">analyse: { auto: low }</span>. The automation's next runs read it. Revert it from ${lnk("the automation's Learning card", `#/automations/${x.automation_id}`)} if it does not help.`, "ok") : ""}
       ${x.status === "accepted" && x.applied_by !== "hangar" ? alert("Accepted: the rule is in learned.md.", html`The automation's next runs read it. Revert it from ${lnk("the automation's Learning card", `#/automations/${x.automation_id}`)} if it does not help.`, "ok") : ""}
       ${["stale", "failed"].includes(x.status) ? alert("Nothing was written.", x.reason || "", "warn") : ""}
@@ -312,9 +310,7 @@ export async function renderInbox(host, params) {
       }
     }).catch(() => {});
     if (!pending) return;
-    detail.querySelector("[data-accept]").onclick = () => accept(x);
-    detail.querySelector("[data-preject]").onclick = () => rejectProposal(x);
-    detail.querySelector("[data-snooze]").onclick = () => snooze(x);
+    bindQuestion(detail, x.question, proposalHandlers(x), { id: x.id });
     detail.querySelector("[data-pedit]")?.addEventListener("click", () => { renderProposal(x, { editing: true }); detail.querySelector('input[name="rule"]')?.focus(); });
   }
 
@@ -328,9 +324,10 @@ export async function renderInbox(host, params) {
     const runs = x.evidence_runs || [];
     detail.innerHTML = v(html`
       ${dhead(html`${pill(pending ? "suggested setting" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : "")}<span class="muted">from its own runs · low risk</span>`,
-        pending ? html`${btn("Keep as is", { icon: "x", data: { keep: "1" }, kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", data: { change: "1" }, kbd: "a" })}` : "",
+        "",
         { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(title, [lnk(x.automation_id, `#/automations/${x.automation_id}`), `${x.runs} measured runs over it`, html`suggested ${ago(x.created_at, " ago")}`])}
+      ${pending ? questionOf(x.question, settingHandlers(x)) : ""}
       ${x.status === "applied" ? alert(`Changed: its soft ${kind} limit is now ${x.to_words}.`, html`Undo it from ${lnk("the automation's Limits card", `#/automations/${x.automation_id}`)} while the file still says ${x.to_words}.`, "ok") : ""}
       ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
       ${x.status === "dismissed" ? alert("Kept as is.", `Hangar will not suggest ${x.to_words} for ${x.name} again.`) : ""}
@@ -342,8 +339,7 @@ export async function renderInbox(host, params) {
       ${card({ icon: "runs", title: "Runs over it", tag: runs.length,
         body: runs.length ? tbl(["Run", "Cost", "Started"], runs.map((r) => [lnk(r.title, `#/runs/${r.id}`), r.cost_usd == null ? "—" : `$${r.cost_usd.toFixed(2)}`, ago(r.created_at, " ago")])) : html`<div class="empty-line">Those runs are no longer kept.</div>` })}`);
     if (!pending) return;
-    detail.querySelector("[data-change]").onclick = async () => { if (await changeSetting(x)) next(x.id); };
-    detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };
+    bindSetting(x);
   }
 
   /** A suggested setting (#14 slice 6): a later case reminder, from the owner's own Too early clicks. */
@@ -354,9 +350,10 @@ export async function renderInbox(host, params) {
     const cases = x.evidence_cases || [];
     detail.innerHTML = v(html`
       ${dhead(html`${pill(pending ? "suggested setting" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : "")}<span class="muted">from your own clicks · low risk</span>`,
-        pending ? html`${btn("Keep as is", { icon: "x", data: { keep: "1" }, kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", data: { change: "1" }, kbd: "a" })}` : "",
+        "",
         { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(`Remind later about ${x.name} cases`, [lnk(x.automation_id, `#/automations/${x.automation_id}`), `you said Too early on ${x.days} cases`, html`suggested ${ago(x.created_at, " ago")}`])}
+      ${pending ? questionOf(x.question, settingHandlers(x)) : ""}
       ${x.status === "applied" ? alert(`Changed: cases are now reminded ${x.to_words}.`, html`Undo it from ${lnk("the automation's Learning card", `#/automations/${x.automation_id}`)} while the file still says ${x.to}.`, "ok") : ""}
       ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
       ${x.status === "dismissed" ? alert("Kept as is.", `Hangar will not suggest ${x.to_words} for ${x.name} again.`) : ""}
@@ -369,8 +366,7 @@ export async function renderInbox(host, params) {
         body: cases.length ? tbl(["Case", "Reminded", "You said Too early"], cases.map((c) => [c.title, `after ${c.after_days} days`, ago(c.at, " ago")])) : html`<div class="empty-line">Those cases are no longer kept.</div>`,
         note: `Counted: the last 90 days, reminders made at ${x.from} days, one per case. Cases flagged by a tripwire never count.` })}`);
     if (!pending) return;
-    detail.querySelector("[data-change]").onclick = async () => { if (await changeSetting(x)) next(x.id); };
-    detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };
+    bindSetting(x);
   }
 
   /** A narrower grant (#14 slice 11): a connector level its runs never used. */
@@ -381,9 +377,10 @@ export async function renderInbox(host, params) {
     const pending = x.status === "pending";
     detail.innerHTML = v(html`
       ${dhead(html`${pill(pending ? "narrower grant" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : "")}<span class="muted">from its own runs · security · only lowers</span>`,
-        pending ? html`${btn("Keep as is", { icon: "x", data: { keep: "1" }, kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", data: { change: "1" }, kbd: "a" })}` : "",
+        "",
         { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(`Lower ${conn} for ${x.name}`, [lnk(x.automation_id, `#/automations/${x.automation_id}`), `its last ${x.runs} runs on ${x.days} days used ${x.to} at most`, html`suggested ${ago(x.created_at, " ago")}`])}
+      ${pending ? questionOf(x.question, settingHandlers(x)) : ""}
       ${x.status === "applied" ? alert(`Changed: ${x.to_words}.`, html`Undo it from ${lnk("the automation's Learning card", `#/automations/${x.automation_id}`)} while the file still says ${x.to}.`, "ok") : ""}
       ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
       ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${x.file}</span>`,
@@ -392,8 +389,7 @@ export async function renderInbox(host, params) {
       ${alert("Why:", `Its last ${x.runs} succeeded runs, on ${x.days} days, called ${conn}'s tools at ${x.to} at most, and at least one of them found or proposed something. Its steps, runbook and skills do not name a tool above ${x.to}.`)}
       ${alert("Expected:", `Runs get only ${x.to}'s tools. A run that reaches for one it no longer has is refused, and you are told; an outward one also holds the automation as a possible prompt injection. Rare paths its runs have not taken yet are the risk: Undo stays on its Learning card.`, "warn")}`);
     if (!pending) return;
-    detail.querySelector("[data-change]").onclick = async () => { if (await changeSetting(x)) next(x.id); };
-    detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };
+    bindSetting(x);
   }
 
   /** A tighter contract (#14 slice 10): one rule, from the owner's own decisions on its drafts. */
@@ -409,9 +405,10 @@ export async function renderInbox(host, params) {
       : `${x.runs} times, in different runs, you refused a draft of this action that the rule would have refused too. Every draft it kept in the last 90 days passes it. A rejection is not always about this rule: look at each one below.`;
     detail.innerHTML = v(html`
       ${dhead(html`${pill(pending ? "tighter contract" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : "")}<span class="muted">from your own decisions · security · only tightens</span>`,
-        pending ? html`${btn("Keep as is", { icon: "x", data: { keep: "1" }, kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", data: { change: "1" }, kbd: "a" })}` : "",
+        "",
         { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(`Tighten ${x.name}: ${x.to_words}`, [lnk(actionOf(x), "#/actions"), x.runs ? `would have caught ${x.runs} of your refusals` : `from ${c.kept} drafts it kept`, `passes all ${c.kept} drafts it kept (${c.approved} you approved)`, html`suggested ${ago(x.created_at, " ago")}`])}
+      ${pending ? questionOf(x.question, settingHandlers(x)) : ""}
       ${x.status === "applied" ? alert(`Changed: its contract now says ${x.to_words}.`, html`Undo it from ${lnk("Actions", "#/actions")} while the contract still says it.`, "ok") : ""}
       ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
       ${x.status === "dismissed" ? alert("Kept as is.", `Hangar will not suggest ${x.to_words} for ${x.name} again.`) : ""}
@@ -427,8 +424,7 @@ export async function renderInbox(host, params) {
         body: tbl(["Draft", "You", ""], c.caught.map((d) => [lnk(d.subject, `#/inbox/${d.draft_id}`), d.how === "removed" ? "you removed the line" : "you rejected it", ago(d.at, " ago")])),
         note: "Counted: the last 90 days, your own decisions only. Drafts from flagged cases, runs that tripped and evals never count." }) : ""}`);
     if (!pending) return;
-    detail.querySelector("[data-change]").onclick = async () => { if (await changeSetting(x)) next(x.id); };
-    detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };
+    bindSetting(x);
   }
 
   /** Earned autopilot (#44): let one action's drafts go on their own, from the owner's unchanged approvals. */
@@ -440,9 +436,10 @@ export async function renderInbox(host, params) {
     const reverted = !!a.reverted;
     detail.innerHTML = v(html`
       ${dhead(html`${pill(pending ? "suggested setting" : reverted ? "switched back" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : reverted ? "warn" : "")}<span class="muted">from your own decisions · you decide</span>`,
-        pending ? html`${btn("Keep as is", { icon: "x", data: { keep: "1" }, kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", data: { change: "1" }, kbd: "a" })}` : x.status === "applied" ? btn("Undo", { icon: "refresh", data: { undo: "1" } }) : "",
+        x.status === "applied" ? btn("Undo", { icon: "refresh", data: { undo: "1" } }) : "",
         { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(`Let ${a.action_name} drafts from ${x.name} send on their own?`, [lnk(x.automation_id, `#/automations/${x.automation_id}`), `you approved the last ${a.count} unchanged`, `over ${a.days} days`, `last on ${day(a.last)}`, html`suggested ${ago(x.created_at, " ago")}`])}
+      ${pending ? questionOf(x.question, settingHandlers(x)) : ""}
       ${x.status === "applied" ? alert(`On since ${day(x.decided_at)}.`, a.since ? `${a.since[0]} sent on their own so far, ${a.since[1]} waiting for you. The first draft you reject or undo switches it back.` : "No draft has gone on its own yet.", "ok") : ""}
       ${reverted ? alert("Switched back to approval.", x.reason.replace("Switched back to approve: ", "").replace(/^./, (c) => c.toUpperCase()) + " It is offered again after more drafts you approve unchanged.", "warn") : ""}
       ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
@@ -457,8 +454,7 @@ export async function renderInbox(host, params) {
       ${card({ icon: "shield", title: "Guard rails", tag: 4, body: html`<div class="pad"><ul class="ap-rails"><li>The first draft you reject or undo switches it back to approval.</li><li>A draft outside the contract waits for you as today.</li><li>A change to the model, a skill or a guideline starts the count again.</li></ul></div>` })}`);
     if (x.status === "applied") detail.querySelector("[data-undo]").onclick = async () => { if (await undoSetting(x)) { await refresh(); await showDetail(); } };
     if (!pending) return;
-    detail.querySelector("[data-change]").onclick = async () => { if (await changeSetting(x)) next(x.id); };
-    detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };
+    bindSetting(x);
   }
 
   /** A suggested setting (#14 slice 7): a cheaper model, from a check of the automation's evals. */
@@ -473,9 +469,10 @@ export async function renderInbox(host, params) {
     const arm = (a) => (a ? html`${a.passed ? html`<span class="ok">passed</span>` : html`<span class="bad">failed</span>`}${a.cost_usd != null ? ` · $${a.cost_usd.toFixed(2)}` : ""}<div class="sub2">${a.resolved || ""}</div>` : html`<span class="muted">not run</span>`);
     detail.innerHTML = v(html`
       ${dhead(html`${pill(pending ? "suggested setting" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : "")}<span class="muted">${trial ? "from twins beside its runs" : "from its evals"} · medium risk</span>`,
-        pending ? html`${btn("Keep as is", { icon: "x", data: { keep: "1" }, kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", data: { change: "1" }, kbd: "a" })}` : "",
+        "",
         { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(`Use ${x.to} for ${x.name}`, [lnk(x.automation_id, `#/automations/${x.automation_id}`), trial ? `no difference found in ${x.runs} pairs` : `no difference found in ${x.runs} checks`, html`${trial ? "tried" : "checked"} ${ago(x.created_at, " ago")}, at your request`])}
+      ${pending ? questionOf(x.question, settingHandlers(x)) : ""}
       ${x.status === "applied" ? alert(`Changed: it now uses ${x.to}.`, html`Undo it from ${lnk("the automation's Learning card", `#/automations/${x.automation_id}`)} while the file still says ${x.to}.`, "ok") : ""}
       ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
       ${x.status === "dismissed" ? alert("Kept as is.", `Hangar will not offer ${x.to} for ${x.name} again.`) : ""}
@@ -491,9 +488,15 @@ export async function renderInbox(host, params) {
       ${card({ icon: "flask", title: "The evals", tag: evals.length, body: evals.length ? tbl(["Eval", x.from, x.to], evals.map((e) => [html`<b>${e.name}</b><div class="sub2">${e.checks.slice(0, 3).join(" · ")}</div>`, arm(e.control), arm(e.candidate)])) : html`<div class="empty-line">The check is no longer kept.</div>`,
         note: "Hangar's own checks decide, never what a run says. An eval that fails on the current model too, or a run stopped by a limit, is not evidence." })}`}`);
     if (!pending) return;
-    detail.querySelector("[data-change]").onclick = async () => { if (await changeSetting(x)) next(x.id); };
-    detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };
+    bindSetting(x);
   }
+
+  /** Change… and Keep as is, the handlers a suggested setting's buttons always had; false when nothing was decided. */
+  const settingHandlers = (x) => ({
+    change: async () => { if (await changeSetting(x)) { next(x.id); return undefined; } return false; },
+    keep: async () => { if (await keepSetting(x)) { next(x.id); return undefined; } return false; },
+  });
+  const bindSetting = (x) => bindQuestion(detail, x.question, settingHandlers(x), { id: x.id });
 
   /** A suggested setting (#14 slice 5): a slower schedule, from the automation's own runs. */
   function renderSuggestion(x) {
@@ -509,9 +512,10 @@ export async function renderInbox(host, params) {
     const runs = x.evidence_runs || [];
     detail.innerHTML = v(html`
       ${dhead(html`${pill(pending ? "suggested setting" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : "")}<span class="muted">from its runs · medium risk</span>`,
-        pending ? html`${btn("Keep as is", { icon: "x", data: { keep: "1" }, kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", data: { change: "1" }, kbd: "a" })}` : "",
+        "",
         { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(`Run ${x.name} less often`, [lnk(x.automation_id, `#/automations/${x.automation_id}`), `from ${x.runs} scheduled runs on ${x.days} days`, html`suggested ${ago(x.created_at, " ago")}`])}
+      ${pending ? questionOf(x.question, settingHandlers(x)) : ""}
       ${x.status === "applied" ? alert(`Changed: it now runs ${x.to_words}.`, html`Undo it from ${lnk("the automation's Learning card", `#/automations/${x.automation_id}`)} while the file still says ${x.to_words}.`, "ok") : ""}
       ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
       ${x.status === "dismissed" ? alert("Kept as is.", `Hangar will not suggest ${x.to_words} for ${x.automation_id} again.`) : ""}
@@ -524,8 +528,7 @@ export async function renderInbox(host, params) {
         body: runs.length ? tbl(["When", "Run", "Found", "Cost"], [...runs.map((r) => [ago(r.created_at), lnk(r.title, `#/runs/${r.id}`), html`<span class="muted">nothing</span>`, r.cost_usd != null ? `$${r.cost_usd.toFixed(2)}` : html`<span class="muted">not reported</span>`]), ...(x.runs > runs.length ? [["", html`<span class="muted">and ${x.runs - runs.length} more</span>`, "", ""]] : [])]) : html`<div class="empty-line">Those runs are no longer kept.</div>`,
         note: "Counted: runs the schedule started in the last 14 days. Never evals or re-runs; any failed, blocked or tripped run means no suggestion." })}`);
     if (!pending) return;
-    detail.querySelector("[data-change]").onclick = async () => { if (await changeSetting(x)) next(x.id); };
-    detail.querySelector("[data-keep]").onclick = async () => { if (await keepSetting(x)) next(x.id); };
+    bindSetting(x);
   }
 
   async function startCheck(x, c) {
@@ -540,33 +543,37 @@ export async function renderInbox(host, params) {
   }
 
   async function accept(x) {
-    if (shown?.id !== x.id) return toast("Open it first: the pane shows another item", "info");
+    if (shown?.id !== x.id) { toast("Open it first: the pane shows another item", "info"); return false; }
     const rule = detail.querySelector('input[name="rule"]')?.value;
     const set = x.check?.latest;
     const breaks = set && set.rule === (rule ?? x.rule) ? set.results.filter((r) => r.verdict === "breaks").map((r) => r.name) : [];
     if (breaks.length) {
       const ok = await dialog("Accept a rule that breaks an eval?", html`<div>With this rule, <b>${breaks.join(", ")}</b> ${breaks.length === 1 ? "fails; it passes" : "fail; they pass"} without it. Accept writes the line to learned.md anyway; you can revert it from the Learning card.</div>`,
         html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Accept anyway", { kind: "primary", data: { act: "yes" } })}`, { icon: "alert" });
-      if (ok?.act !== "yes") return;
+      if (ok?.act !== "yes") return false;
     }
     try {
       const res = await post(`/proposals/${x.id}/accept`, rule != null ? { rule } : {});
       toast(`Rule added · saved to ${res.file}`, "ok");
       next(x.id);
+      return true;
     } catch (e) {
       toast(`Not accepted: ${e.message}`, "bad");
+      return false;
     }
   }
 
   async function rejectProposal(x) {
     const r = await dialog("Reject this rule?", html`<div>Your reason is kept and shown to the next analysis, so it does not propose the same again.</div>${input("", { name: "reason", ph: "Why (optional)" })}`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Reject", { kind: "primary", data: { act: "yes" } })}`, { icon: "x" });
-    if (!r || r.act !== "yes") return;
+    if (!r || r.act !== "yes") return false;
     try {
       await post(`/proposals/${x.id}/reject`, { reason: r.values.reason || null });
       toast("Rejected; the reason is kept for the next proposal");
       next(x.id);
+      return true;
     } catch (e) {
       toast(e.message, "bad");
+      return false;
     }
   }
 
@@ -575,8 +582,10 @@ export async function renderInbox(host, params) {
       await post(`/proposals/${x.id}/snooze`);
       toast("Snoozed for a week", "info");
       next(x.id);
+      return true;
     } catch (e) {
       toast(e.message, "bad");
+      return false;
     }
   }
 

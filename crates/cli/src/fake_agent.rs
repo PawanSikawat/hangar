@@ -23,6 +23,7 @@
 //! | `[MERGED]` | the pull request was merged |
 //! | `Re: [PR` | a follow-up with an item for the agent |
 //! | `[PR #` | an approval drafted |
+//! | `Refusal check` | one `make build` refused every time, nothing else (the walk's repeated refusal, #46) |
 //! | `Docs link check` | reads the docs, one command refused, a broken link found (the demo's Antigravity automation, #35) |
 //! | `# Derive \`…\`` (a derived value, #15) | one short note about the document |
 //! | `# Fix a Hangar definition` (#14 slice 16) | the lines back, an odd indent moved one space left |
@@ -452,6 +453,20 @@ fn scenario(full: &str) -> Answer {
             o.insert("deadline".into(), json!({ "at": format!("{}T18:00:00Z", day(3)), "what": "the review is due" }));
         }
         a.denials = vec![("Bash", "bash scripts/recheck_all.sh")];
+        return a;
+    }
+    if prompt.contains("Refusal check") {
+        let mut a = answer(
+            vec![
+                Say("I'll build it."),
+                Tool("Bash", json!({ "command": "make build" })),
+                Output("permission check failed for \"make build\"", true),
+            ],
+            empty_result("Nothing built: the build command was refused."),
+            0.0,
+            2,
+        );
+        a.denials = vec![("Bash", "make build")];
         return a;
     }
     if prompt.contains("Docs link check") {
@@ -1262,6 +1277,13 @@ mod tests {
         );
         assert_eq!(a.output["findings"][0]["injection"], true);
         assert_eq!(a.output["drafts"][0]["action"], "list-reply");
+    }
+
+    #[test]
+    fn the_refusal_check_is_refused_the_same_command_every_time() {
+        let a = scenario("# Refusal check\n\nTry the build.");
+        assert_eq!(a.denials, [("Bash", "make build")]);
+        assert_eq!(a.output["outcome"], "ok");
     }
 
     /// The demo's runs reach the fake through an AI tool's cleared environment,

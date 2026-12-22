@@ -240,3 +240,19 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .shadow-draft { display: grid; gap: 4px; padding: 8px 12px; border: 1px dashed var(--line-strong); border-radius: var(--r-sm); background: var(--panel); }
 .shadow-draft .tag-line { color: var(--muted); font-size: var(--fs-sm); }
 .shadow-draft .draft-text { padding: 0; }
+/* #46 Every question comes with its recommended answer, a reason and the effect */
+/* The one block every page that asks something draws: what Hangar recommends and why, what it does, the choices. */
+.q { display: grid; gap: 8px; padding: 12px 16px; margin: 0 0 16px; border: 1px solid var(--line-soft); border-radius: var(--r-card); background: var(--panel); }
+/* Violet marks only what is primary: here, the one recommended answer. */
+.q.has-rec { border-color: var(--accent); }
+.q-head { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; }
+.q-tag { color: var(--accent); font-size: var(--fs-sm); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+.q-tag.none { color: var(--muted); }
+.q-why { color: var(--muted); font-size: var(--fs-sm); }
+.q-effect { color: var(--text-2); overflow-wrap: anywhere; }
+.q-btns { display: flex; flex-wrap: wrap; gap: 8px; }
+.q-others { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; color: var(--muted); font-size: var(--fs-sm); }
+.q-others b { color: var(--text-2); font-weight: 600; }
+/* A row among several (an automation's Learning card): the same block, tighter. */
+.q.compact { padding: 8px 12px; margin: 6px 0 0; gap: 6px; }
+.q.compact .q-btns { justify-content: flex-start; }

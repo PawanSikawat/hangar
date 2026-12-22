@@ -18,7 +18,7 @@ import { onChange } from "../live.js";
 import { setCrumbs, libCrumbs } from "../shell.js";
 import { md } from "../md.js";
 import { descLine } from "../describe.js";
-import { changeSetting, keepSetting, undoSetting, isContract } from "../suggest.js";
+import { changeSetting, keepSetting, undoSetting, isContract, settingQuestion, bindSettings } from "../suggest.js";
 import { loadOffers, offersBlock, wireOffers } from "../skipoffer.js";
 import { showHistory } from "../history.js";
 
@@ -412,16 +412,17 @@ export async function renderActions(host) {
       const sub = x.status === "pending" ? `${x.runs ? `would have caught ${x.runs} of your refusals · ` : ""}passes all ${c.kept ?? x.days} drafts it kept · ${ago(x.created_at)} ago`
         : x.status === "applied" ? `since: ${c.since ? `${c.since[0]} drafts, ${c.since[1]} refused by this rule` : "no drafts yet"} · applied ${ago(x.decided_at)} ago`
           : `kept as is ${ago(x.decided_at)} ago: not suggested again until its evidence or contract changes`;
-      const act = x.status === "pending" ? html`<div class="tune-btns">${btn("Keep as is", { cls: "sm", data: { keep: x.id } })}${btn("Change…", { cls: "sm", kind: "primary", data: { change: x.id } })}</div>`
+      const act = x.status === "pending" ? settingQuestion(x)
         : x.status === "applied" ? btn("Undo", { cls: "sm", icon: "refresh", data: { undo: x.id } }) : "";
       return [status, html`${x.status === "pending" ? lnk(`${x.name}: ${x.to_words}`, `#/inbox/${x.id}`) : `${x.name}: ${x.to_words}`}<div class="sub2">${sub}</div>`, act];
     });
     slot.innerHTML = v(card({ icon: "sparkle", title: "Learning", aside: "tighter contracts, from your decisions", id: "contract-card", body: html`${offersBlock(offers)}${rows.length ? tbl(["Status", "Contract", ""], rows) : ""}`,
       note: html`When you reject or edit out what a contract rule would have refused, in at least two runs, and the rule passes every draft the action kept in 90 days (sent on their own too), Hangar suggests it. It only ever tightens, and only one key inside <span class="mono">contract:</span> changes, when you click Change.` }));
     const byId = (id) => all.find((x) => x.id === id);
-    for (const [attr, act] of [["change", changeSetting], ["keep", keepSetting], ["undo", undoSetting]]) {
+    for (const [attr, act] of [["undo", undoSetting]]) {
       slot.querySelectorAll(`[data-${attr}]`).forEach((b) => (b.onclick = async () => { if (await act(byId(b.dataset[attr]))) draw(); }));
     }
+    bindSettings(slot, byId, () => draw());
     wireOffers(slot, offers, () => draw());
   };
   await draw();

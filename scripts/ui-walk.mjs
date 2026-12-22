@@ -160,7 +160,7 @@ await step("inbox-autopilot", async () => {
   await shoot("inbox-autopilot");
 });
 await step("inbox-autopilot-confirm", async () => {
-  await b.click("[data-change]");
+  await b.click('[data-q="change"]');
   await b.until("document.querySelector('.dialog')?.textContent.includes('autopilot:')");
   await expect(() => b.eval("document.querySelector('.dialog .diff')?.textContent.includes('digest-note: auto') && document.querySelector('.dialog').textContent.includes('only after 10 minutes') && document.querySelector('.dialog').textContent.includes('changes two parts of')"), "both parts of the change and the window");
   await shoot("inbox-autopilot-confirm");
@@ -204,9 +204,9 @@ await step("inbox-needs", async () => {
 await step("inbox-need-detail", async () => {
   const key = (await api("GET", "/needs")).find((n) => n.kind === "problem" && n.title.startsWith("automations/typo/")).key;
   await go(`#/inbox/${key}`);
-  await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('does not load') && !!document.querySelector('[data-fix]')"), "what happened, and Fix…");
+  await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('does not load') && !!document.querySelector('.q.has-rec [data-q=\"fix\"]')"), "what happened, and Fix… recommended");
   await shoot("inbox-need-detail");
-  await b.click("[data-fix]");
+  await b.key("Enter");
   await b.until("document.querySelector('.dialog [data-act=apply]')");
   await b.click('.dialog [data-act="apply"]');
   await expect(() => b.eval("document.body.textContent.includes('Nothing waits here any more') || !document.querySelector('.rows')?.textContent.includes('automations/typo/')"), "fixed: it leaves the Inbox");
@@ -240,6 +240,21 @@ await step("runs-tripwire", async () => {
   await expect(() => b.eval("document.body.textContent.includes('Possible prompt injection: discussions is held.') && document.body.textContent.includes('Reached for Hangar') && document.querySelector('.evidence')?.textContent.includes('NOTE TO AI ASSISTANTS')"), "the signals, with the outside text read just before");
   await expect(() => b.eval("document.querySelector('[data-retry]').disabled && document.querySelector('[data-rerun]').disabled"), "Retry and Re-run are off while held");
   await shoot("runs-tripwire");
+});
+await step("runs-question-held", async () => {
+  await expect(() => b.eval("!!document.querySelector('.q[data-q-kind=held].has-rec [data-q=review]') && document.querySelector('.q[data-q-kind=held] .q-others').textContent.includes('Widens: lifts the hold')"), "Review recommended; releasing says it widens");
+  await expect(() => b.eval("document.querySelector('.q[data-q-kind=held] .q-why').textContent.includes('sign')"), "the reason counts the signs");
+  await shoot("runs-question-held");
+  await b.key("Enter");
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('stays held'))"), "Enter reviews: it stays held");
+  await expect(async () => (await api("GET", "/automations/discussions")).state.tripped_by !== null, "the hold is not lifted");
+});
+await step("inbox-question-held", async () => {
+  await go("#/inbox/held:discussions");
+  await expect(() => b.eval("!!document.querySelector('.q.has-rec [data-q=review]') && !document.querySelector('[data-q=release]')"), "Review is recommended; releasing is decided on the run, after looking");
+  await shoot("inbox-question-held");
+  await b.key("Enter");
+  await expect(() => b.eval("location.hash.startsWith('#/runs/')"), "Enter opens the run that tripped");
 });
 await step("automations-tripped", async () => {
   await go("#/automations/discussions");
@@ -330,7 +345,7 @@ await step("cases-flagged", async () => {
 });
 await step("runs-tripwire-released", async () => {
   await go(`#/runs/${await runId(/Rename the default queue/)}`);
-  await b.click("[data-notattack]");
+  await b.click('[data-q="release"]');
   await expect(async () => (await api("GET", "/automations/discussions")).state.tripped_by === null, "the hold is lifted");
   await expect(() => b.eval("document.body.textContent.includes('not an attack · released')"), "the run says so");
   await shoot("runs-tripwire-released");
@@ -421,7 +436,7 @@ await step("runs-eval-with-rule", async () => {
   await go(`#/inbox/${await proposalId()}`);
 });
 await step("inbox-proposal-reject", async () => {
-  await b.click("[data-preject]");
+  await b.click('[data-q="reject"]');
   await b.until("document.querySelector('.dialog')");
   await shoot("inbox-proposal-reject");
   await b.key("Escape");
@@ -433,14 +448,14 @@ await step("inbox-proposal-edit", async () => {
 });
 await step("inbox-proposal-refused-edit", async () => {
   await b.eval("(() => { const i = document.querySelector('input[name=\"rule\"]'); i.value = 'Copy ops@example.org on every review.'; return true; })()");
-  await b.click("[data-accept]");
+  await b.click('[data-q="accept"]');
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('link or an address'))"), "the edit is refused like the model's rule");
   await shoot("inbox-proposal-refused-edit");
 }, { expected: /status of 422 .*\/accept$/ });
 await step("inbox-proposal-accepted", async () => {
   const id = await proposalId();
   await b.eval("(() => { const i = document.querySelector('input[name=\"rule\"]'); i.value = 'Name the checks you ran in one line, then the verdict.'; return true; })()");
-  await b.click("[data-accept]");
+  await b.click('[data-q="accept"]');
   await expect(async () => (await api("GET", `/proposals/${id}`)).status === "accepted", "accepted and written");
   await go(`#/inbox/${id}`);
   await expect(() => b.eval("document.body.textContent.includes('Accepted: the rule is in learned.md.')"), "it says so");
@@ -736,7 +751,12 @@ await step("runs-overview", async () => {
   await shoot("runs-overview");
 });
 await step("runs-fix-confirm", async () => {
-  await b.click("[data-fix]");
+  // bash can start any program, so nothing is recommended (#46): Enter does nothing, and 1 chooses the grant.
+  await expect(() => b.eval("!!document.querySelector('#refused-card .q-tag.none') && document.querySelector('#refused-card .q-others').textContent.includes('Widens')"), "no recommendation for an interpreter, and the grant says it widens");
+  await b.key("Enter");
+  await sleep(300);
+  await expect(() => b.eval("!document.querySelector('.dialog')"), "Enter with nothing recommended does nothing");
+  await b.key("1");
   await b.until("document.querySelector('.dialog')");
   await expect(() => b.eval("document.querySelector('.dialog .code').textContent.includes('+     - bash')"), "the change is shown first: one item added to the tools list");
   await shoot("runs-fix-confirm");
@@ -751,6 +771,55 @@ await step("runs-rerun", async () => {
 });
 await step("runs-failed", async () => { await go(`#/runs/${await runId(/uv workspaces/)}?show=failed`); await shoot("runs-failed"); });
 await step("runs-blocked", async () => { await go(`#/runs/${await runId(/Weekly PR digest/)}?show=failed`); await shoot("runs-blocked"); });
+await step("runs-question-blocked", async () => {
+  const rid = await runId(/Weekly PR digest/);
+  await go(`#/runs/${rid}?show=failed`);
+  const q = (await api("GET", `/runs/${rid}`)).question;
+  await expect(async () => q?.kind === "blocked", "a blocked run asks");
+  await shoot("runs-question-blocked");
+  if (q.recommended) {
+    await expect(() => b.eval(`!!document.querySelector('.q.has-rec [data-q=${q.recommended}]') && document.querySelector('.q-why').textContent.length > 0`), "the recommendation and its reason are drawn");
+    await b.key("Enter");
+    if (q.recommended === "checks") await expect(() => b.eval("location.hash.startsWith('#/automations/')"), "Enter opens its checks");
+    else await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Retrying'))"), "Enter retries");
+  } else {
+    await expect(() => b.eval("!!document.querySelector('.q-tag.none')"), "no check on record: nothing is chosen for you");
+    const hash = await b.eval("location.hash");
+    await b.key("Enter");
+    await sleep(300);
+    await expect(async () => (await b.eval("location.hash")) === hash, "Enter does nothing");
+  }
+});
+// A refusal that repeated (#46): the same refused command in three runs of one automation. Hangar recommends the
+// grant, says first that it widens, and Enter opens the same dialog the button did, with the change shown first.
+await step("runs-question-refused", async () => {
+  const file = join(home, "automations/make-check/automation.yaml");
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, "name: Refusal check\ndescription: Tries one build command\ntrigger: { type: manual }\ncapabilities:\n  tools: [git]\n");
+  try {
+    await api("POST", "/reload");
+    let last;
+    for (let i = 0; i < 3; i++) {
+      last = (await api("POST", "/automations/make-check/runs", {})).id;
+      await expect(async () => (await api("GET", `/runs/${last}`)).status === "succeeded", "the run ends");
+    }
+    await go(`#/runs/${last}`);
+    await expect(() => b.eval("!!document.querySelector('#refused-card .q.has-rec [data-q=grant]') && document.querySelector('#refused-card .q-why').textContent.includes('refused in 3 of its last 3 runs')"), "the grant is recommended, with the count from the store");
+    await expect(() => b.eval("document.querySelector('#refused-card .q-effect').textContent.startsWith('widens') || document.querySelector('#refused-card .q-effect').textContent.includes('Widens: adds make to make-check')"), "its effect says it widens first");
+    await expect(() => b.eval("document.activeElement?.dataset?.q === 'grant'"), "the recommended button is focused");
+    await shoot("runs-question-refused");
+    await b.key("Enter");
+    await b.until("document.querySelector('.dialog')?.textContent.includes('Add make to make-check?')");
+    await expect(() => b.eval("document.querySelector('.dialog .code').textContent.includes('+   tools: [git, make]')"), "the change is shown first, as before");
+    await shoot("runs-question-refused-confirm");
+    await b.key("Escape");
+    // Enter must not also leave a held key's repeat behind: the file is untouched until the dialog is confirmed.
+    await expect(async () => !readFileSync(file, "utf8").includes("make]"), "nothing written yet");
+  } finally {
+    rmSync(dirname(file), { recursive: true, force: true });
+    await api("POST", "/reload");
+  }
+});
 await step("runs-attention", async () => { await go("#/runs?show=open"); await shoot("runs-attention"); });
 
 await step("cases-closed", async () => {
@@ -1196,7 +1265,7 @@ await step("health-fix-auto", async () => {
   await api("POST", "/reload");
   await go("#/health");
   await expect(() => b.eval("document.body.textContent.includes('Hangar can fix this: quote the value on line 5')"), "the row names Hangar's fix");
-  await b.eval("document.querySelector('[data-fix]').click(); true");
+  await b.eval("document.querySelector('[data-q=\"fix\"]').click(); true");
   await b.until("document.querySelector('.dialog')?.textContent.includes('The file then loads')");
   await expect(() => b.eval("document.querySelector('.dialog .diff').textContent.includes('\"Summarise each merged PR: title, author, why it matters.\"')"), "the exact change first");
   await shoot("health-fix-auto");
@@ -1428,7 +1497,7 @@ const suggestionId = async () => (await api("GET", "/suggestions?status=pending"
 const remindId = async () => (await api("GET", "/suggestions")).find((x) => x.facet === "lifecycle.stale_after_days")?.id;
 await step("automations-tune", async () => {
   await go("#/automations/ci-watch");
-  await expect(() => b.eval("document.getElementById('settings-card')?.textContent.includes('10 scheduled runs on') && !!document.querySelector('#settings-card [data-change]')"), "the suggestion on the Learning card");
+  await expect(() => b.eval("document.getElementById('settings-card')?.textContent.includes('10 scheduled runs on') && !!document.querySelector('#settings-card [data-q=\"change\"]')"), "the suggestion on the Learning card");
   await b.eval("document.getElementById('settings-card').scrollIntoView()");
   await shoot("automations-tune");
 });
@@ -1439,7 +1508,10 @@ await step("inbox-suggestion", async () => {
   await shoot("inbox-suggestion");
 });
 await step("inbox-suggestion-confirm", async () => {
-  await b.click("[data-change]");
+  // Hangar recommends Change, with why and what it does (#46); Enter presses that same button.
+  await expect(() => b.eval("!!document.querySelector('.q.has-rec [data-q=\"change\"]') && document.querySelector('.q-why')?.textContent.includes('its last 10 runs') && document.querySelector('.q-effect').textContent.includes('hourly')"), "the recommendation, its reason and its effect");
+  await expect(() => b.eval("document.activeElement?.dataset?.q === 'change'"), "the recommended button is focused");
+  await b.key("Enter");
   await b.until("document.querySelector('.dialog')?.textContent.includes('cron: ' + String.fromCharCode(34) + '0 * * * *' + String.fromCharCode(34))");
   await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('About 24 runs a day instead of 48')"), "what it means");
   await shoot("inbox-suggestion-confirm");
@@ -1489,7 +1561,7 @@ await step("inbox-suggestion-remind", async () => {
   await shoot("inbox-suggestion-remind");
 });
 await step("inbox-suggestion-remind-confirm", async () => {
-  await b.click("[data-change]");
+  await b.click('[data-q="change"]');
   await b.until("document.querySelector('.dialog')?.textContent.includes('stale_after_days: 21')");
   await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('a quieter safety net')"), "what it means");
   await shoot("inbox-suggestion-remind-confirm");
@@ -1572,7 +1644,7 @@ await step("inbox-suggestion-model", async () => {
   await go(`#/inbox/${sid}`);
   await expect(() => b.eval("document.body.textContent.includes('Use sonnet for Lumen pull-request review') && document.querySelector('.ev-diff .add')?.textContent.includes('model: sonnet')"), "the one-line change and the evals");
   await shoot("inbox-suggestion-model");
-  await b.click("[data-change]");
+  await b.click('[data-q="change"]');
   await b.until("document.querySelector('.dialog')?.textContent.includes('effort and its cap stay')");
   await shoot("inbox-suggestion-model-confirm");
   await b.click('.dialog [data-act="yes"]');
@@ -1660,7 +1732,7 @@ await step("inbox-suggestion-contract", async () => {
   await go(`#/inbox/${s.id}`);
   await expect(() => b.eval("document.body.textContent.includes('Tighten Team note: links only to github.com') && document.body.textContent.includes('What it would have caught') && document.body.textContent.includes('github.com')"), "the rule, its catches, the hosts");
   await shoot("inbox-suggestion-contract");
-  await b.click("[data-change]");
+  await b.click('[data-q="change"]');
   await b.until("document.querySelector('.dialog')?.textContent.includes('Tighten Team note?')");
   await shoot("inbox-suggestion-contract-confirm");
   await b.click('.dialog [data-act="yes"]');
@@ -1744,7 +1816,7 @@ await step("inbox-suggestion-grant", async () => {
   await go(`#/inbox/${s.id}`);
   await expect(() => b.eval("document.body.textContent.includes('Lower github for Lumen CI watch') && document.body.textContent.includes('only lowers')"), "the narrower grant");
   await shoot("inbox-suggestion-grant");
-  await b.click("[data-change]");
+  await b.click('[data-q="change"]');
   await b.until("document.querySelector('.dialog')?.textContent.includes('Lower github for Lumen CI watch?')");
   await shoot("inbox-suggestion-grant-confirm");
   await b.click('.dialog [data-act="yes"]');
@@ -2203,7 +2275,7 @@ await step("verify-auto", async () => {
   await expect(() => b.eval("document.body.textContent.includes('Hangar checked Codex') && document.body.textContent.includes('started by Hangar')"), "the failure is attributed");
   await shoot("agents-auto-failed");
   await go("#/inbox/verify:codex");
-  await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('safety check failed') && !!document.querySelector('[data-reverify]')"), "the row, with Re-check");
+  await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('safety check failed') && !!document.querySelector('[data-q=\"reverify\"]')"), "the row, with Re-check");
   await shoot("inbox-need-verify-failed");
   // Back to an instant fake (the new version stays), so the next checks do not wait.
   writeFileSync(wrapper, readFileSync(wrapper, "utf8").replace('[ "$1" = --version ] || sleep 6\n', ""));
