@@ -444,7 +444,7 @@ Asked for by the owner (2026-12-21): Hangar must be as intuitive as possible, an
 
 Asked for by the owner (2026-12-23): ten more ways for Hangar to need the owner less, each measured by the friction log (#41) and never weakening the primary goal.
 
-- **Away mode (#71):** one switch keeps Hangar working and stops it asking, with one list on return.
+- **Away mode (#71, done):** one switch ("Away until …", Settings and Today, one click to end) keeps Hangar working and stops it asking: normal and low alerts are held by the same rule as quiet hours, critical ones break through unless turned off for the period, stale-case reminders wait, nothing is decided. On return Today tells one list (sent, ended, then what waits by deadline) and each channel gets one folded message, claimed in the database so a restart never repeats it. Friction log: rows waiting on return and the time to clear them. Not done: an away period that starts later (it always starts now) and per-channel away settings (it is one switch for everything).
 - **Decide from the desktop notification (#72):** Approve and Reject on the notification, with the chat buttons' one-time, exact-text check.
 - **Retry passing failures on their own (#73):** a rate limit or an outage is retried before the owner hears of it, only for runs that cannot have acted.
 - **Fix all safe (#74):** every narrowing, model-free fix on Health in one confirm.
