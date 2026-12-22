@@ -1784,6 +1784,8 @@ async fn a_failed_post_releases_the_claim_so_the_other_engine_can_offer() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty(), "a failed post leaves no claim behind");
+    // The fallback follows the release; wait for it rather than assume it has happened.
+    until(|| !h.sender.requests().is_empty()).await;
     assert_eq!(h.sender.requests().len(), 1, "the alert's own failed offer fell back to the plain alert, once");
     h.fake.set_down(false);
     b.offer_checked(&d.id).await;
