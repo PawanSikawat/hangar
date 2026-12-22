@@ -70,8 +70,9 @@ struct Resolved {
 
 /// What one run executes from: the registry snapshot taken as its scope was made, the executor
 /// resolved from it (the automation's own, or "Run with" another tool or model) and the run's kind.
-/// Both the call to the tool and the print an autopilot's record is judged by (#44) are derived from
-/// this one value, so the print can never describe anything but what the run executed.
+/// The call to the tool and the definitions in the run's manifest, whose hash is the print an autopilot's
+/// record is judged by (#44, #65), are both taken from this one value, so the print can never describe
+/// anything but what the run executed.
 #[derive(Clone)]
 pub struct RunContext {
     run_id: String,
@@ -115,11 +116,6 @@ impl RunContext {
     /// The run's kind, as it was created.
     pub fn kind(&self) -> RunKind {
         self.kind
-    }
-
-    /// The registry the run executes from.
-    pub(crate) fn reg(&self) -> &Arc<Registry> {
-        &self.reg
     }
 
     /// The executor the run resolved to, or why it has none.

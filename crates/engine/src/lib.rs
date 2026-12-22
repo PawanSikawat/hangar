@@ -58,6 +58,7 @@ pub mod klinks;
 pub mod knowledge;
 pub mod kremote;
 pub mod limits;
+pub mod manifest;
 pub mod modelcheck;
 pub mod modeltrial;
 pub mod needs;

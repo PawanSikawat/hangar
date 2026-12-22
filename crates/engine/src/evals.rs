@@ -92,13 +92,6 @@ pub fn eval_files(reg: &Registry, automation_id: &str) -> Vec<EvalFile> {
 /// block (#14 slice 13) therefore never marks evals changed, and a file
 /// without one hashes exactly as before.
 fn hash_without_analyse(h: &mut impl sha2::Digest, path: &Path, per_entry: bool) {
-    hash_without_analyse_ex(h, path, per_entry, &[]);
-}
-
-/// [`hash_without_analyse`], also leaving out these top-level keys (an
-/// automation's `permissions:` and `autopilot:`, which accepting an autopilot
-/// writes, so they cannot be part of what its record is judged by).
-pub(crate) fn hash_without_analyse_ex(h: &mut impl sha2::Digest, path: &Path, per_entry: bool, extra: &[&str]) {
     let Ok(text) = std::fs::read_to_string(path) else { return hash_path(h, path, None, None) };
     let indent = |l: &str| l.len() - l.trim_start().len();
     let mut kept: Vec<&str> = Vec::new();
@@ -112,8 +105,7 @@ pub(crate) fn hash_without_analyse_ex(h: &mut impl sha2::Digest, path: &Path, pe
         }
         let starts = if per_entry { indent(line) > 0 } else { indent(line) == 0 };
         // `limits:` (#25) only moves a warning: nothing a run does changes.
-        let extra_key = !per_entry && extra.iter().any(|k| line.starts_with(&format!("{k}:")));
-        if starts && (line.trim_start().starts_with("analyse:") || (!per_entry && line.starts_with("limits:")) || extra_key) {
+        if starts && (line.trim_start().starts_with("analyse:") || (!per_entry && line.starts_with("limits:"))) {
             inside = Some(indent(line));
             continue;
         }
@@ -121,7 +113,7 @@ pub(crate) fn hash_without_analyse_ex(h: &mut impl sha2::Digest, path: &Path, pe
     }
     let kept = kept.concat();
     if kept.len() == text.len() {
-        return hash_path_ex(h, path, None, None, &[]);
+        return hash_path(h, path, None, None);
     }
     h.update(format!("file {} {}\n", path.display(), kept.len()));
     h.update(kept.as_bytes());
@@ -131,16 +123,11 @@ pub(crate) fn hash_without_analyse_ex(h: &mut impl sha2::Digest, path: &Path, pe
 /// path left out; `special`: the automation's own file, hashed in its place
 /// by [`hash_without_analyse`]).
 pub(crate) fn hash_path(h: &mut impl sha2::Digest, path: &Path, skip: Option<&Path>, special: Option<&Path>) {
-    hash_path_ex(h, path, skip, special, &[]);
-}
-
-/// [`hash_path`] with `extra` top-level keys of the special file left out.
-pub(crate) fn hash_path_ex(h: &mut impl sha2::Digest, path: &Path, skip: Option<&Path>, special: Option<&Path>, extra: &[&str]) {
     if skip.is_some_and(|s| path == s) {
         return;
     }
     if special.is_some_and(|s| path == s) {
-        return hash_without_analyse_ex(h, path, false, extra);
+        return hash_without_analyse(h, path, false);
     }
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         h.update(format!("missing {}\n", path.display()));
@@ -152,7 +139,7 @@ pub(crate) fn hash_path_ex(h: &mut impl sha2::Digest, path: &Path, skip: Option<
             .unwrap_or_default();
         kids.sort();
         for k in kids {
-            hash_path_ex(h, &k, skip, special, extra);
+            hash_path(h, &k, skip, special);
         }
     } else if meta.is_file() {
         h.update(format!("file {} {}\n", path.display(), meta.len()));

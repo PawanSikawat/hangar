@@ -602,8 +602,8 @@ pub const ATOMIC_TMP_SUFFIX: &str = ".hangar-tmp";
 /// OS and editor noise that is no input of anything: `.DS_Store`, `._*` (AppleDouble), `Thumbs.db`,
 /// editor swap and backup files (`*.swp`, `*.swo`, `*.swx`, `*~`, `.#*` locks), Hangar's own atomic-write
 /// temporaries (`*.hangar-tmp`) and `.git`. This is the
-/// one filter for "what the run sees": the copy of a skill into a run's workspace, the autopilot's
-/// print (its hash and its freshness stamp), the eval fingerprints and [`fingerprint`] (the reload
+/// one filter for "what the run sees": the copy of a skill into a run's workspace (and so the manifest
+/// the autopilot's print is the hash of, #65), the eval fingerprints and [`fingerprint`] (the reload
 /// trigger) all skip exactly these, so they can never disagree. A real hidden file (a skill's
 /// `.config.json`) is not junk: the run reads it, so a change to it counts everywhere.
 /// (Which *definition* files exist is another rule, `ignored_as_definition`, below.)

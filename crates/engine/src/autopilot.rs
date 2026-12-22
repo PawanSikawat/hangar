@@ -8,8 +8,8 @@
 //! count, never an eval, a shadow run, a re-run, an automatic send or a draft
 //! of a run that tripped or of a flagged case; an edit, a rejection, an undo,
 //! a changed text or a change of what produced the drafts (the model, a
-//! linked skill or guideline, `learned.md`: [`Engine::autopilot_print`], kept
-//! on each run) ends the record. It is never made for a destructive,
+//! linked skill or guideline, `learned.md`: [`Engine::autopilot_print`], the hash
+//! of the manifest of what the run was given, kept on each run) ends the record. It is never made for a destructive,
 //! `never_auto`, `never_remote` or unknown-connector action, nor while the
 //! automation is held.
 //!
@@ -96,72 +96,6 @@ pub(crate) fn switch_off(action: &str, text: &str, rel: &str) -> Result<String> 
     }
 }
 
-/// What a print is made of, as paths: read by the hash and by the freshness check alike.
-#[derive(Debug, Clone)]
-pub struct PrintInputs {
-    dir: std::path::PathBuf,
-    own: std::path::PathBuf,
-    evals: std::path::PathBuf,
-    docs: Vec<std::path::PathBuf>,
-    root_files: Vec<std::path::PathBuf>,
-    actions: std::path::PathBuf,
-    knowledge: Vec<(String, std::path::PathBuf)>,
-}
-
-/// What the inputs' files looked like: a fingerprint of (path, size, modification time) and the
-/// newest modification time among them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Stamp {
-    pub fingerprint: u64,
-    pub newest: Option<std::time::SystemTime>,
-}
-
-impl PrintInputs {
-    /// The files behind the inputs (the evals folder is no input), looked at now.
-    pub fn stamp(&self) -> Stamp {
-        use std::hash::{Hash as _, Hasher as _};
-        let mut files: Vec<(std::path::PathBuf, u64, Option<std::time::SystemTime>)> = Vec::new();
-        let mut stack: Vec<std::path::PathBuf> = std::iter::once(&self.dir)
-            .chain(&self.docs)
-            .chain(&self.root_files)
-            .chain(std::iter::once(&self.actions))
-            .chain(self.knowledge.iter().map(|(_, p)| p))
-            .cloned()
-            .collect();
-        while let Some(p) = stack.pop() {
-            if p == self.evals {
-                continue;
-            }
-            let Ok(meta) = std::fs::symlink_metadata(&p) else {
-                files.push((p, 0, None));
-                continue;
-            };
-            if meta.is_dir() {
-                stack.extend(
-                    std::fs::read_dir(&p)
-                        .map(|d| {
-                            d.flatten().filter(|e| !hangar_core::registry::is_junk(&e.file_name())).map(|e| e.path()).collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default(),
-                );
-            } else {
-                files.push((p, meta.len(), meta.modified().ok()));
-            }
-        }
-        files.sort();
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        files.hash(&mut h);
-        Stamp { fingerprint: h.finish(), newest: files.iter().filter_map(|f| f.2).max() }
-    }
-}
-
-/// The print: the parts of what shapes a draft, and the tool's installed version.
-pub(crate) fn combine_print(parts: &str, version: &Option<String>) -> String {
-    use sha2::Digest as _;
-    let h = sha2::Sha256::digest(format!("{parts}|{version:?}").as_bytes());
-    h.iter().take(16).map(|b| format!("{b:02x}")).collect()
-}
-
 /// The outcome a draft in an autopilot's undo window carries.
 pub const AUTO_NOTE: &str = "Autopilot: it sends once its undo window is over.";
 
@@ -232,84 +166,19 @@ fn recipients(d: &Draft) -> Vec<String> {
 }
 
 impl<S: crate::Scope> Engine<S> {
-    /// What produces an automation's drafts, as one print kept on every run: the
-    /// inputs of `eval_fingerprint` (Hangar's version, the automation's own files
-    /// but for the blocks an autopilot writes itself, the skills and guidelines
-    /// it links, `hangar.yaml`, `connectors.yaml`, `actions.yaml`, the knowledge
-    /// versions, the profile values it uses, the AI tool, model and its version)
-    /// and `learned.md`. A draft counts toward an offer, and an autopilot keeps
-    /// sending, only under the print it was earned on.
+    /// What produces an automation's drafts, as one print kept on every run: the hash of the manifest
+    /// of what a run is given (#65: the files copied into its workspace, the definitions it executes
+    /// from, the AI tool, model and its installed version), see [`crate::manifest`]. This is what a
+    /// run started now would be given, computed by the same staging that prepares a run's workspace.
+    /// A draft counts toward an offer, and an autopilot keeps sending, only under the print it was
+    /// earned on.
     pub async fn autopilot_print(&self, automation_id: &str) -> Result<String> {
-        self.autopilot_print_in(&self.registry(), automation_id).await
-    }
-
-    /// [`Self::autopilot_print`] for a given registry snapshot (the one a run is started with).
-    pub(crate) async fn autopilot_print_in(&self, reg: &Registry, automation_id: &str) -> Result<String> {
-        let (parts, agent) = self.autopilot_print_parts(reg, automation_id).await?;
-        let version = match agent {
+        let manifest = self.current_manifest(automation_id).await?;
+        let version = match manifest.tool {
             Some(a) => self.detect_agent(a, false).await.version,
             None => None,
         };
-        Ok(combine_print(&parts, &version))
-    }
-
-    /// The files and folders the print is made of, and so the ones whose change makes a run's
-    /// snapshot stale: the one list both the hash and the freshness check read.
-    pub fn print_inputs(&self, reg: &Registry, automation_id: &str) -> Result<PrintInputs> {
-        let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
-        let r = reg.resolve(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
-        let root = self.layout().root();
-        let docs = r
-            .skills
-            .iter()
-            .chain(&r.guidelines)
-            .map(|d| {
-                let dir = d.path.file_name().is_some_and(|f| f == "SKILL.md").then(|| d.path.parent()).flatten();
-                dir.unwrap_or(&d.path).to_path_buf()
-            })
-            .collect();
-        Ok(PrintInputs {
-            dir: a.dir.clone(),
-            own: a.dir.join(hangar_core::layout::AUTOMATION_FILE),
-            evals: a.dir.join(hangar_core::eval::EVALS_DIR),
-            docs,
-            root_files: ["hangar.yaml", "connectors.yaml", hangar_core::profile::PROFILE_FILE].iter().map(|f| root.join(f)).collect(),
-            actions: root.join("actions.yaml"),
-            knowledge: r.knowledge.iter().map(|k| (k.id.clone(), k.dir.join("knowledge.yaml"))).collect(),
-        })
-    }
-
-    /// Everything of the print but the AI tool's installed version (which asking for starts the
-    /// tool), and the tool it names. A run takes these at its start without waiting for the tool.
-    pub(crate) async fn autopilot_print_parts(
-        &self,
-        reg: &Registry,
-        automation_id: &str,
-    ) -> Result<(String, Option<hangar_core::enums::Agent>)> {
-        use sha2::Digest as _;
-        let inputs = self.print_inputs(reg, automation_id)?;
-        let r = reg.resolve(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
-        let mut h = sha2::Sha256::new();
-        h.update(format!("hangar {}\n", env!("CARGO_PKG_VERSION")));
-        crate::evals::hash_path_ex(&mut h, &inputs.dir, Some(&inputs.evals), Some(&inputs.own), &["permissions", "autopilot", "shadow"]);
-        for d in &inputs.docs {
-            crate::evals::hash_path(&mut h, d, None, None);
-        }
-        for f in inputs.root_files.iter().filter(|f| !f.ends_with(hangar_core::profile::PROFILE_FILE)) {
-            crate::evals::hash_path(&mut h, f, None, None);
-        }
-        crate::evals::hash_without_analyse_ex(&mut h, &inputs.actions, true, &[]);
-        for (k, (id, yaml)) in r.knowledge.iter().zip(&inputs.knowledge) {
-            h.update(format!("knowledge {id} {:?}\n", crate::knowledge::version(k).await));
-            crate::evals::hash_path(&mut h, yaml, None, None);
-        }
-        for key in reg.profile_keys_for(automation_id) {
-            h.update(format!("profile {key}={}\n", reg.profile.values.get(key).map_or("", |v| v.value.as_str())));
-        }
-        let spec = reg.settings.complete(&r.executor);
-        h.update(format!("tool {:?} {:?} {:?}\n", spec.agent(), spec.model(), spec.effort()));
-        h.update(format!("learned {}\n", self.learned_hash(automation_id)));
-        Ok((h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect(), spec.agent()))
+        Ok(manifest.print(&version))
     }
 
     /// The owner's decisions on an action's drafts from one automation, newest

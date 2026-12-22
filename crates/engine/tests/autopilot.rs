@@ -1117,7 +1117,7 @@ async fn a_draft_whose_own_run_was_made_under_another_print_does_not_go() {
 }
 
 #[tokio::test]
-async fn an_edit_during_a_run_leaves_it_without_a_print() {
+async fn an_edit_during_a_run_leaves_its_print_as_the_manifest_it_was_given() {
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
     write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
@@ -1130,6 +1130,7 @@ async fn an_edit_during_a_run_leaves_it_without_a_print() {
         .notifier(Arc::new(RecordingNotifier::default()))
         .build()
         .expect("engine");
+    let given = e.autopilot_print("digest").await.expect("print");
     exec.push_json(json!({ "summary": "s" }));
     let run = e.start_run("digest", StartRun::manual(Map::new())).await.expect("starts");
     for _ in 0..1000 {
@@ -1138,15 +1139,19 @@ async fn an_edit_during_a_run_leaves_it_without_a_print() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    // Let the start hash settle, then change what shapes drafts while the tool is still working.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Change what shapes drafts while the tool is still working: the run keeps what it was given.
     write(r, "automations/digest/automation.yaml", "name: PR digest\npermissions: { default: approve }\nsteps: [{ title: Read more }]\n");
     e.reload();
     exec.release();
     for _ in 0..1000 {
         let x = e.store().get_run(&run.id).await.expect("run");
         if x.status.is_terminal() && !e.is_active(&run.id) {
-            assert_eq!(x.context.print, None, "inputs changed mid-run: no print");
+            assert_eq!(
+                x.context.print.as_deref(),
+                Some(given.as_str()),
+                "the print is of what it was given, not of what the files say now"
+            );
+            assert_ne!(given, e.autopilot_print("digest").await.expect("print"), "a run started now would be given something else");
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1256,6 +1261,42 @@ async fn print_of_run(h: &H, start: StartRun) -> Option<String> {
 }
 
 #[tokio::test]
+async fn a_runs_print_is_the_hash_of_the_manifest_recorded_in_its_records() {
+    let file = "name: PR digest\npermissions: { default: approve }\nskills: [triage]\n";
+    let h = harness_raw(file);
+    write(h.home.path(), "skills/triage/SKILL.md", "---\nname: Triage\ndescription: x\n---\nsteps\n");
+    write(h.home.path(), "skills/triage/check.sh", "echo one\n");
+    write(h.home.path(), "skills/triage/.DS_Store", "junk");
+    h.e.reload();
+    h.exec.push_json(json!({ "summary": "s" }));
+    let run = h.e.start_run("digest", StartRun::manual(Map::new())).await.expect("starts");
+    for _ in 0..1000 {
+        if h.e.store().get_run(&run.id).await.expect("run").status.is_terminal() && !h.e.is_active(&run.id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stored = h.e.store().get_run(&run.id).await.expect("run");
+    // The manifest is in the run's records, written as its workspace was prepared.
+    let text =
+        std::fs::read_to_string(h.home.path().join("runs").join(&run.id).join(hangar_engine::manifest::MANIFEST_FILE)).expect("recorded");
+    let m: serde_json::Value = serde_json::from_str(&text).expect("json");
+    let paths: Vec<&str> = m["files"].as_array().expect("files").iter().filter_map(|f| f["path"].as_str()).collect();
+    assert_eq!(paths, [".claude/skills/triage/SKILL.md", ".claude/skills/triage/check.sh"], "what it was given, without junk");
+    for k in ["automation", "runbook", "actions", "connectors", "settings", "executor"] {
+        assert!(m["definitions"].get(k).is_some(), "{k} is in the manifest: {text}");
+    }
+    // The print is its hash, and the one a record is judged by is computed the same way.
+    assert_eq!(stored.context.print, Some(h.e.autopilot_print("digest").await.expect("print")));
+    // A file it was given changes it; a file it was not given does not.
+    let before = h.e.autopilot_print("digest").await.expect("print");
+    write(h.home.path(), "automations/digest/helper.txt", "x");
+    write(h.home.path(), "automations/other/automation.yaml", "name: Renamed\npermissions: { default: approve }\n");
+    h.e.reload();
+    assert_eq!(before, h.e.autopilot_print("digest").await.expect("print"), "nothing it was given changed");
+}
+
+#[tokio::test]
 async fn a_run_with_another_model_than_declared_gets_no_print() {
     let h = harness_with("name: PR digest\npermissions: { default: approve }\nexecutor: { type: claude, model: sonnet }\n");
     assert!(print_of_run(&h, StartRun::manual(Map::new())).await.is_some(), "as declared: a print");
@@ -1265,16 +1306,18 @@ async fn a_run_with_another_model_than_declared_gets_no_print() {
 }
 
 #[tokio::test]
-async fn definitions_edited_on_disk_before_the_registry_reloads_leave_the_run_without_a_print() {
+async fn definitions_edited_on_disk_before_the_registry_reloads_are_not_in_the_runs_manifest() {
     let h = harness();
-    assert!(print_of_run(&h, StartRun::manual(Map::new())).await.is_some());
+    let first = print_of_run(&h, StartRun::manual(Map::new())).await.expect("a print");
     // An edit the registry has not loaded yet (no reload between the write and the start).
     std::fs::write(
         h.home.path().join("automations/digest/automation.yaml"),
         "name: PR digest\npermissions: { default: approve }\nsteps: [{ title: New }]\n",
     )
     .expect("edit");
-    assert_eq!(print_of_run(&h, StartRun::manual(Map::new())).await, None, "the run ran the snapshot, not the file");
+    assert_eq!(print_of_run(&h, StartRun::manual(Map::new())).await, Some(first.clone()), "the run executed the snapshot, not the file");
+    h.e.reload();
+    assert_ne!(first, h.e.autopilot_print("digest").await.expect("print"), "once loaded, the edit is what a run is given");
 }
 
 #[tokio::test]
@@ -1303,21 +1346,29 @@ async fn a_trial_with_another_model_waits_and_leaves_the_autopilot_on() {
 }
 
 #[tokio::test]
-async fn an_edit_elsewhere_in_the_home_keeps_a_runs_print_and_an_edit_to_its_own_skill_drops_it() {
+async fn an_edit_elsewhere_in_the_home_keeps_a_runs_print_and_an_edit_to_a_file_it_is_given_changes_it() {
     let file = "name: PR digest\npermissions: { default: approve }\nskills: [triage]\n";
     let h = harness_raw(file);
     write(h.home.path(), "skills/triage/SKILL.md", "---\nname: Triage\ndescription: x\n---\nsteps\n");
+    write(h.home.path(), "skills/triage/check.sh", "echo one\n");
     h.e.reload();
     assert!(h.e.registry().problems.is_empty(), "{:#?}", h.e.registry().problems);
-    assert!(print_of_run(&h, StartRun::manual(Map::new())).await.is_some());
-    // Another automation, a global file nothing links, and the root settings: not this run's inputs...
-    std::fs::write(h.home.path().join("automations/other/automation.yaml"), "name: Other, renamed\npermissions: { default: approve }\n")
-        .expect("edit");
-    std::fs::write(h.home.path().join("automations/other/notes.txt"), "x").expect("edit");
-    assert!(print_of_run(&h, StartRun::manual(Map::new())).await.is_some(), "an unrelated edit does not drop the print");
-    // ...its own skill is, even before the registry reloads.
-    std::fs::write(h.home.path().join("skills/triage/SKILL.md"), "---\nname: Triage\ndescription: x\n---\nother steps\n").expect("edit");
-    assert_eq!(print_of_run(&h, StartRun::manual(Map::new())).await, None, "the run ran the old skill");
+    let first = print_of_run(&h, StartRun::manual(Map::new())).await.expect("a print");
+    // Another automation and its files, a skill nothing links, a folder of the home: not what this run is given.
+    write(h.home.path(), "automations/other/automation.yaml", "name: Other, renamed\npermissions: { default: approve }\n");
+    write(h.home.path(), "automations/other/notes.txt", "x");
+    write(h.home.path(), "skills/unlinked/SKILL.md", "---\nname: U\ndescription: x\n---\nsteps\n");
+    write(h.home.path(), "automations/digest/helper-notes.txt", "never copied to the run");
+    // Editor junk and Hangar's own temporaries in the skill's folder are not copied either.
+    write(h.home.path(), "skills/triage/.DS_Store", "x");
+    write(h.home.path(), "skills/triage/check.sh.swp", "x");
+    write(h.home.path(), "skills/triage/.check.sh.01abc.hangar-tmp", "x");
+    assert_eq!(print_of_run(&h, StartRun::manual(Map::new())).await, Some(first.clone()), "an unrelated edit does not change the print");
+    // A file of the skill, before the registry reloads, is what the run is then given: the print follows.
+    write(h.home.path(), "skills/triage/check.sh", "echo two\n");
+    let second = print_of_run(&h, StartRun::manual(Map::new())).await.expect("a print");
+    assert_ne!(first, second, "a file the run is given changed");
+    assert_eq!(second, h.e.autopilot_print("digest").await.expect("print"), "the print a record is judged by is the run's own");
 }
 
 #[tokio::test]
@@ -1360,23 +1411,20 @@ async fn a_hidden_file_a_skill_reads_is_an_input_everywhere_and_a_change_to_it_s
 }
 
 #[tokio::test]
-async fn hangars_own_atomic_write_temporaries_change_neither_the_print_the_stamp_nor_the_reload() {
+async fn hangars_own_atomic_write_temporaries_change_neither_the_print_nor_the_reload() {
     let h = harness();
     let print = h.e.autopilot_print("digest").await.expect("print");
-    let reg = h.e.registry();
-    let stamp = h.e.print_inputs(&reg, "digest").expect("inputs").stamp();
-    let fingerprint = reg.fingerprint;
+    let fingerprint = h.e.registry().fingerprint;
     // One left behind by a kill, one inside a folder the print reads, and the suffix the writers use.
     let name = format!(".automation.yaml.{}{}", "01abc", hangar_core::registry::ATOMIC_TMP_SUFFIX);
     std::fs::write(h.home.path().join("automations/digest").join(&name), "half written").expect("temp");
     std::fs::write(h.home.path().join(".x.hangar-tmp"), "x").expect("temp");
     assert!(!h.e.reload_if_changed(), "no reload for a temporary");
     assert_eq!(print, h.e.autopilot_print("digest").await.expect("print"));
-    assert_eq!(stamp, h.e.print_inputs(&h.e.registry(), "digest").expect("inputs").stamp(), "the stamp ignores it");
     assert_eq!(fingerprint, hangar_core::registry::fingerprint(h.home.path()));
     // And one gone again by the end of a run changes nothing either.
     std::fs::remove_file(h.home.path().join("automations/digest").join(&name)).expect("gone");
-    assert_eq!(stamp, h.e.print_inputs(&h.e.registry(), "digest").expect("inputs").stamp());
+    assert_eq!(print, h.e.autopilot_print("digest").await.expect("print"));
 }
 
 /// #46: the offer's question widens (drafts then go out on their own), quotes the record in the store,

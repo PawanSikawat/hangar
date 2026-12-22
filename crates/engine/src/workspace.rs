@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use hangar_confine::tree::{Dir, Kind};
 use hangar_core::registry::Resolved;
 
+use crate::manifest::{FileEntry, hash_hex};
+
 /// The skills Hangar copied into a run's workspace, one id per line, in the run's records.
 pub const LINKED_SKILLS_FILE: &str = "linked-skills.txt";
 /// Where a run's linked skills are, relative to its workspace: Claude Code loads them from
@@ -56,6 +58,7 @@ impl RunDir {
     /// agent reads a skill from this copy, so its `SKILL.md` and top-level
     /// `*.md` get the owner's profile values filled in (#17); scripts and
     /// other files are copied as they are (they may use `{{` of their own).
+    /// Returns every file put in the workspace: the files of the run's manifest (#65).
     pub fn prepare(
         &self,
         r: &Resolved<'_>,
@@ -63,35 +66,18 @@ impl RunDir {
         prompt: &str,
         system_prompt: &str,
         secrets: &[PathBuf],
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<Vec<FileEntry>> {
         let skills = self.workspace().join(SKILLS_DIR);
         hangar_store::private_dir(&self.root)?;
         std::fs::create_dir_all(&skills)?;
-        for skill in &r.skills {
-            if let Some(src) = skill.path.parent() {
-                let dst = skills.join(&skill.id);
-                copy_dir(src, &dst, secrets, Links::Follow, None)?;
-                for e in std::fs::read_dir(&dst)?.flatten() {
-                    let p = e.path();
-                    if p.is_file() && p.extension().is_some_and(|x| x == "md") {
-                        let text = std::fs::read_to_string(&p)?;
-                        // A missing value is a definition problem that blocks the run before this.
-                        if let Ok(filled) = profile.fill(&text, None) {
-                            if filled != text {
-                                std::fs::write(&p, filled)?;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let files = stage_skills(r, profile, secrets, Some(&skills))?;
         // Which skills Hangar put there, in the run's records (which the run cannot write): at
         // settle, any other skill under `.claude/skills` is one the run planted (#40 Y5-F04).
         let names: Vec<&str> = r.skills.iter().map(|s| s.id.as_str()).collect();
         std::fs::write(self.root.join(LINKED_SKILLS_FILE), names.join("\n"))?;
         std::fs::write(self.root.join(PROMPT_FILE), prompt)?;
         std::fs::write(self.root.join(SYSTEM_PROMPT_FILE), system_prompt)?;
-        Ok(())
+        Ok(files)
     }
 
     /// Move a finished run's folder from `live/` into its records, and turn
@@ -261,12 +247,48 @@ fn cut(root: &Dir, mut files: Vec<(PathBuf, u64)>, before: u64, cap: u64, mut re
     Trimmed { before, removed, refused, quarantine: Default::default() }
 }
 
-/// How much a copy may still write, so a tree past the cap fails loudly instead of filling the disk.
-struct Budget(Option<u64>);
+/// One copy into a workspace (#65): how much it may still write, so a tree past the cap fails loudly
+/// instead of filling the disk, and the list of every file it put there. This and the two functions
+/// below ([`stage_skills`], [`copy_dir`]) are the only ways a file gets into a run's workspace, and each
+/// records a file as it handles it, so the run's manifest of files cannot differ from what it was given.
+struct Stage {
+    left: Option<u64>,
+    /// Where the copy's root is in the workspace, for the paths it records.
+    base: PathBuf,
+    files: Vec<FileEntry>,
+}
 
-impl Budget {
+impl Stage {
+    fn new(cap: Option<u64>, base: &Path) -> Self {
+        Self { left: cap, base: base.to_path_buf(), files: Vec::new() }
+    }
+
+    /// Record a file at `rel` (relative to the copy's root) as holding `hash`.
+    fn record(&mut self, rel: &Path, hash: String) {
+        self.files.push(FileEntry { path: self.base.join(rel).display().to_string(), hash });
+    }
+
+    /// Read `from` to its end, writing it to `to` when there is somewhere to write, and record what it held.
+    fn put(&mut self, rel: &Path, from: &mut impl std::io::Read, mut to: Option<&mut std::fs::File>) -> std::io::Result<()> {
+        use sha2::Digest as _;
+        let mut hash = sha2::Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = from.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+            if let Some(out) = to.as_deref_mut() {
+                std::io::Write::write_all(out, &buf[..n])?;
+            }
+        }
+        self.record(rel, hash.finalize().iter().map(|b| format!("{b:02x}")).collect());
+        Ok(())
+    }
+
     fn take(&mut self, n: u64) -> std::io::Result<()> {
-        let Some(left) = &mut self.0 else { return Ok(()) };
+        let Some(left) = &mut self.left else { return Ok(()) };
         *left = left
             .checked_sub(n)
             .ok_or_else(|| std::io::Error::other("it is larger than `max_workspace_gb` allows; remove files from it or raise the cap"))?;
@@ -274,35 +296,54 @@ impl Budget {
     }
 }
 
-/// How a copy treats a symlink it meets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Links {
-    /// Follow it (the owner's own skills): a folder already being copied is
-    /// skipped, so a loop ends, and one whose real path is inside a secret
-    /// path is skipped.
-    Follow,
-    /// Never follow it: recreate it as a link. For a tree an agent wrote (a
-    /// run's workspace, copied for a re-run), where following a link would
-    /// copy, with Hangar's own rights, files the run itself could not read
-    /// (#40 X2-F01).
-    Keep,
+/// The paths among a run's read denials (the folders a copied link may not lead into).
+pub(crate) fn secret_paths(denials: &[hangar_confine::confinement::DenyRead]) -> Vec<PathBuf> {
+    denials
+        .iter()
+        .filter_map(|d| match d {
+            hangar_confine::confinement::DenyRead::Path(p) => Some(p.clone()),
+            hangar_confine::confinement::DenyRead::Pattern(_) => None,
+        })
+        .collect()
 }
 
-/// Copy a directory tree: folders, regular files and (as `links` says)
-/// symlinks. Pipes, sockets and devices are skipped: opening one can block
-/// the copy for good (#40 X2-F06).
-///
-/// A tree an agent wrote ([`Links::Keep`]) is read through open folders and never through a
-/// path that could lead elsewhere by the time it is used (#40 Z3-F01): a process of the earlier
-/// run that is still alive may swap a folder for a link while it is copied.
-pub(crate) fn copy_dir(src: &Path, dst: &Path, secrets: &[PathBuf], links: Links, cap: Option<u64>) -> std::io::Result<()> {
-    match links {
-        Links::Keep => {
-            let real = std::fs::canonicalize(src)?;
-            copy_confined(&real, &Dir::open_root(src)?, Path::new(""), dst, &mut Budget(cap))
+/// Put every linked skill in `dst` (the workspace's skills folder), or, with no `dst`, only list what
+/// would be put there: the same walk either way, so a run's files and the files "a run would be given
+/// now" are one computation (#65). Links are followed (the owner's own skills): a folder already being
+/// copied is skipped, so a loop ends, and one whose real path is inside a secret path is skipped. Junk
+/// (`registry::is_junk`) is neither copied nor listed. A skill's `SKILL.md` and top-level `*.md` have the
+/// owner's profile values filled in (#17), and what is listed is the filled text. Returns each file's
+/// path in the workspace and the hash of what it holds, in path order.
+pub fn stage_skills(
+    r: &Resolved<'_>,
+    profile: &hangar_core::profile::Profile,
+    secrets: &[PathBuf],
+    dst: Option<&Path>,
+) -> std::io::Result<Vec<FileEntry>> {
+    let mut st = Stage::new(None, Path::new(SKILLS_DIR));
+    for skill in &r.skills {
+        if let Some(src) = skill.path.parent() {
+            let to = dst.map(|d| d.join(&skill.id));
+            stage_tree(src, to.as_deref(), Path::new(&skill.id), &mut Vec::new(), secrets, profile, &mut st)?;
         }
-        Links::Follow => copy_tree(src, dst, &mut Vec::new(), secrets, &mut Budget(cap)),
     }
+    st.files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(st.files)
+}
+
+/// Copy a tree an agent wrote (an earlier run's workspace, for a re-run) into `dst`, never following a
+/// link, and return the files with their paths under `base`. Pipes, sockets and devices are skipped:
+/// opening one can block the copy for good (#40 X2-F06).
+///
+/// It is read through open folders and never through a path that could lead elsewhere by the time it is
+/// used (#40 Z3-F01): a process of the earlier run that is still alive may swap a folder for a link
+/// while it is copied.
+pub(crate) fn copy_dir(src: &Path, dst: &Path, base: &Path, cap: Option<u64>) -> std::io::Result<Vec<FileEntry>> {
+    let real = std::fs::canonicalize(src)?;
+    let mut st = Stage::new(cap, base);
+    copy_confined(&real, &Dir::open_root(src)?, Path::new(""), dst, &mut st)?;
+    st.files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(st.files)
 }
 
 /// Say that a re-run's copy left out one entry of the earlier workspace.
@@ -315,16 +356,17 @@ fn create_new(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new().write(true).create_new(true).open(path)
 }
 
-/// The part of [`copy_dir`] for a tree an agent wrote: `dir` is the open folder at `rel` inside the
-/// real folder `root`. Folders are opened without following a link (one swapped for a link is an
-/// error), files are read from the open folder (only regular ones, opening never waits), a link that
-/// leads out of the tree becomes a note, one that stays inside is recreated. An entry that cannot be
-/// read as it was listed (swapped for a link, made unreadable, gone) is skipped with a warning, so
-/// what a run left cannot stop its own re-run; writing the copy and the size cap still fail it.
-fn copy_confined(root: &Path, dir: &Dir, rel: &Path, dst: &Path, budget: &mut Budget) -> std::io::Result<()> {
+/// The part of [`copy_dir`]: `dir` is the open folder at `rel` inside the real folder `root`. Folders
+/// are opened without following a link (one swapped for a link is an error), files are read from the
+/// open folder (only regular ones, opening never waits), a link that leads out of the tree becomes a
+/// note, one that stays inside is recreated. An entry that cannot be read as it was listed (swapped for
+/// a link, made unreadable, gone) is skipped with a warning, so what a run left cannot stop its own
+/// re-run; writing the copy and the size cap still fail it.
+fn copy_confined(root: &Path, dir: &Dir, rel: &Path, dst: &Path, st: &mut Stage) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in dir.entries()? {
         let to = dst.join(&entry.name);
+        let at = rel.join(&entry.name);
         match entry.kind {
             Kind::Symlink => {
                 let Ok(text) = dir.read_link(&entry.name) else {
@@ -332,12 +374,18 @@ fn copy_confined(root: &Path, dir: &Dir, rel: &Path, dst: &Path, budget: &mut Bu
                     continue;
                 };
                 match hangar_confine::links::copy_note(root, &root.join(rel), &text) {
-                    Some(note) => std::io::Write::write_all(&mut create_new(&to)?, note.as_bytes())?,
-                    None => std::os::unix::fs::symlink(&text, &to)?,
+                    Some(note) => {
+                        std::io::Write::write_all(&mut create_new(&to)?, note.as_bytes())?;
+                        st.record(&at, hash_hex(note.as_bytes()));
+                    }
+                    None => {
+                        std::os::unix::fs::symlink(&text, &to)?;
+                        st.record(&at, hash_hex(format!("link {text:?}").as_bytes()));
+                    }
                 }
             }
             Kind::Dir => match dir.sub(&entry.name) {
-                Ok(inner) => copy_confined(root, &inner, &rel.join(&entry.name), &to, budget)?,
+                Ok(inner) => copy_confined(root, &inner, &at, &to, st)?,
                 // Gone since the listing: nothing to copy.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => skipped(rel, &entry.name),
@@ -352,9 +400,9 @@ fn copy_confined(root: &Path, dir: &Dir, rel: &Path, dst: &Path, budget: &mut Bu
                     }
                 };
                 let meta = from.metadata()?;
-                budget.take(meta.len())?;
+                st.take(meta.len())?;
                 let mut out = create_new(&to)?;
-                std::io::copy(&mut from, &mut out)?;
+                st.put(&at, &mut from, Some(&mut out))?;
                 out.set_permissions(meta.permissions())?;
             }
             Kind::Other => {}
@@ -363,20 +411,30 @@ fn copy_confined(root: &Path, dir: &Dir, rel: &Path, dst: &Path, budget: &mut Bu
     Ok(())
 }
 
-fn copy_tree(src: &Path, dst: &Path, open: &mut Vec<std::path::PathBuf>, secrets: &[PathBuf], budget: &mut Budget) -> std::io::Result<()> {
+/// The part of [`stage_skills`] for one folder, `rel` being its path under the skills folder.
+fn stage_tree(
+    src: &Path,
+    dst: Option<&Path>,
+    rel: &Path,
+    open: &mut Vec<PathBuf>,
+    secrets: &[PathBuf],
+    profile: &hangar_core::profile::Profile,
+    st: &mut Stage,
+) -> std::io::Result<()> {
     let real = std::fs::canonicalize(src)?;
     if open.contains(&real) {
         return Ok(());
     }
     open.push(real);
-    std::fs::create_dir_all(dst)?;
+    if let Some(d) = dst {
+        std::fs::create_dir_all(d)?;
+    }
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
-        // What the print hashes is what a run sees: junk is neither copied nor hashed.
+        // What the print hashes is what a run sees: junk is neither copied nor listed.
         if hangar_core::registry::is_junk(&entry.file_name()) {
             continue;
         }
-        let to = dst.join(entry.file_name());
         if entry.file_type()?.is_symlink() {
             let target = std::fs::canonicalize(entry.path()).unwrap_or_else(|_| entry.path());
             if secrets.iter().any(|s| hangar_core::paths::within(&target, s)) {
@@ -385,11 +443,30 @@ fn copy_tree(src: &Path, dst: &Path, open: &mut Vec<std::path::PathBuf>, secrets
         }
         // What the entry is, through a followed link.
         let Ok(meta) = std::fs::metadata(entry.path()) else { continue };
+        let at = rel.join(entry.file_name());
+        let to = dst.map(|d| d.join(entry.file_name()));
         if meta.is_dir() {
-            copy_tree(&entry.path(), &to, open, secrets, budget)?;
+            stage_tree(&entry.path(), to.as_deref(), &at, open, secrets, profile, st)?;
         } else if meta.is_file() {
-            budget.take(meta.len())?;
-            std::fs::copy(entry.path(), to)?;
+            st.take(meta.len())?;
+            let top_markdown = rel.components().count() == 1 && entry.path().extension().is_some_and(|x| x == "md");
+            let text = if top_markdown { std::fs::read_to_string(entry.path()).ok() } else { None };
+            if let Some(text) = text {
+                // A missing value is a definition problem that blocks the run before this.
+                let filled = profile.fill(&text, None).unwrap_or(text);
+                st.record(&at, hash_hex(filled.as_bytes()));
+                if let Some(to) = &to {
+                    std::fs::write(to, filled)?;
+                    std::fs::set_permissions(to, meta.permissions())?;
+                }
+            } else {
+                let mut from = std::fs::File::open(entry.path())?;
+                let mut out = to.as_deref().map(std::fs::File::create).transpose()?;
+                st.put(&at, &mut from, out.as_mut())?;
+                if let Some(out) = &out {
+                    out.set_permissions(meta.permissions())?;
+                }
+            }
         }
     }
     open.pop();
@@ -516,9 +593,9 @@ mod tests {
 
         // A copy that would pass the cap stops with a reason; the same tree under it copies.
         let dst = t.path().join("copy");
-        let err = copy_dir(&live, &dst, &[], Links::Keep, Some(100)).expect_err("past the cap");
+        let err = copy_dir(&live, &dst, Path::new(""), Some(100)).expect_err("past the cap");
         assert!(err.to_string().contains("max_workspace_gb"), "{err}");
-        copy_dir(&live, &t.path().join("copy2"), &[], Links::Keep, Some(1_000)).expect("under the cap");
+        copy_dir(&live, &t.path().join("copy2"), Path::new(""), Some(1_000)).expect("under the cap");
 
         // Settling with a cap moves what is left and says what went.
         fs::write(live.join("again.bin"), vec![0u8; 700]).expect("write");
@@ -673,7 +750,7 @@ mod tests {
         let (stop, racer) = swap_folder_for_link(&ws, "hot", &owners);
         for round in 0..30 {
             let dst = t.path().join(format!("copy{round}"));
-            let _ = copy_dir(&ws, &dst, &[], Links::Keep, None);
+            let _ = copy_dir(&ws, &dst, Path::new(""), None);
             for i in 0..300 {
                 if let Ok(text) = fs::read_to_string(dst.join(format!("hot/d{i:03}/f"))) {
                     assert_eq!(text, "the run's", "copy{round} read through a link");
@@ -698,24 +775,24 @@ mod tests {
         // The workspace itself replaced by a link: refused.
         let alias = t.path().join("alias");
         std::os::unix::fs::symlink(&ws, &alias).expect("link");
-        assert!(copy_dir(&alias, &t.path().join("c0"), &[], Links::Keep, None).is_err());
+        assert!(copy_dir(&alias, &t.path().join("c0"), Path::new(""), None).is_err());
         // Permissions are kept, and a link in the copy's way is not written through.
         let dst = t.path().join("c1");
-        copy_dir(&ws, &dst, &[], Links::Keep, None).expect("copies");
+        copy_dir(&ws, &dst, Path::new(""), None).expect("copies");
         assert_eq!(fs::metadata(dst.join("sub/run.sh")).expect("m").permissions().mode() & 0o777, 0o755);
         let dst2 = t.path().join("c2");
         fs::create_dir_all(dst2.join("sub")).expect("mkdir");
         fs::write(owners.join("f"), "owner's").expect("w");
         std::os::unix::fs::symlink(owners.join("f"), dst2.join("sub/run.sh")).expect("link");
-        assert!(copy_dir(&ws, &dst2, &[], Links::Keep, None).is_err(), "a name that exists is refused");
+        assert!(copy_dir(&ws, &dst2, Path::new(""), None).is_err(), "a name that exists is refused");
         assert_eq!(fs::read_to_string(owners.join("f")).expect("r"), "owner's");
         // A folder or file that cannot be opened is left out of the copy, with a warning, and the
         // rest is copied: what a run left cannot stop its own re-run (not as root, #40 Z3-F01 review).
         fs::set_permissions(ws.join("sub/run.sh"), fs::Permissions::from_mode(0o000)).expect("chmod");
-        let unreadable_file = copy_dir(&ws, &t.path().join("c3"), &[], Links::Keep, None);
+        let unreadable_file = copy_dir(&ws, &t.path().join("c3"), Path::new(""), None);
         fs::set_permissions(ws.join("sub/run.sh"), fs::Permissions::from_mode(0o755)).expect("chmod");
         fs::set_permissions(ws.join("sub"), fs::Permissions::from_mode(0o000)).expect("chmod");
-        let unreadable_dir = copy_dir(&ws, &t.path().join("c4"), &[], Links::Keep, None);
+        let unreadable_dir = copy_dir(&ws, &t.path().join("c4"), Path::new(""), None);
         fs::set_permissions(ws.join("sub"), fs::Permissions::from_mode(0o755)).expect("chmod");
         assert!(unreadable_file.is_ok() && unreadable_dir.is_ok(), "{unreadable_file:?} {unreadable_dir:?}");
         if fs::read_dir(ws.join("sub")).is_ok() && fs::File::open(ws.join("sub/run.sh")).is_ok() {
@@ -749,7 +826,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("file-link")).expect("link");
         std::os::unix::fs::symlink(outside.join("dir"), ws.join("dir-link")).expect("link");
         assert!(std::process::Command::new("mkfifo").arg(ws.join("pipe")).status().expect("mkfifo").success());
-        copy_dir(&ws, &dst, &[], Links::Keep, None).expect("copies");
+        copy_dir(&ws, &dst, Path::new(""), None).expect("copies");
         assert_eq!(std::fs::read_to_string(dst.join("sub/notes.md")).expect("r"), "the run's");
         // Links that lead out of the tree are notes, never live links again
         // (#40 Y5-F01); nothing behind them was copied.
@@ -760,14 +837,9 @@ mod tests {
         }
         std::os::unix::fs::symlink("sub", ws.join("inner-link")).expect("link");
         let inner = d.path().join("inner-copy");
-        copy_dir(&ws, &inner, &[], Links::Keep, None).expect("copies");
+        copy_dir(&ws, &inner, Path::new(""), None).expect("copies");
         assert!(std::fs::symlink_metadata(inner.join("inner-link")).expect("there").file_type().is_symlink(), "a link inside stays a link");
         assert!(!dst.join("pipe").exists(), "a pipe is skipped, not opened");
-        // The owner's own skills still follow their links.
-        let skills = d.path().join("skills-copy");
-        copy_dir(&ws, &skills, &[], Links::Follow, None).expect("copies");
-        assert_eq!(std::fs::read_to_string(skills.join("file-link")).expect("r"), "not the run's");
-        assert!(!std::fs::symlink_metadata(skills.join("dir-link")).expect("there").file_type().is_symlink());
     }
 
     #[test]
@@ -792,5 +864,72 @@ mod tests {
         for junk in [".DS_Store", "._SKILL.md", "SKILL.md.swp", "SKILL.md~", ".#SKILL.md", "Thumbs.db", ".git"] {
             assert!(!skill.join(junk).exists(), "{junk} is junk and is not copied");
         }
+    }
+    /// Every file under `dir`, relative, sorted.
+    fn listing(dir: &Path) -> Vec<String> {
+        fn walk(dir: &Path, rel: &Path, out: &mut Vec<String>) {
+            for e in fs::read_dir(dir).expect("read").flatten() {
+                let at = rel.join(e.file_name());
+                if e.file_type().expect("type").is_dir() {
+                    walk(&e.path(), &at, out);
+                } else {
+                    out.push(at.display().to_string());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, Path::new(""), &mut out);
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn the_manifest_of_files_is_what_was_copied_and_nothing_else() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let home = t.path().join("home");
+        fs::create_dir_all(home.join("skills/verify/scripts")).expect("mkdir");
+        fs::write(home.join("skills/verify/SKILL.md"), "# Verify\n\nSign as {{profile.name}}.").expect("write");
+        fs::write(home.join("skills/verify/.config.json"), "{}").expect("write");
+        fs::write(home.join("skills/verify/scripts/check.sh"), "echo hi").expect("write");
+        fs::write(home.join("skills/verify/.DS_Store"), "junk").expect("junk");
+        fs::write(home.join("profile.yaml"), "name: Sam Example\n").expect("write");
+        fs::create_dir_all(home.join("automations/a")).expect("mkdir");
+        fs::write(home.join("automations/a/automation.yaml"), "name: A\nskills: [verify]").expect("write");
+        fs::write(home.join("automations/a/notes.txt"), "never copied").expect("write");
+        let reg = Registry::load(&home);
+        let r = reg.resolve("a").expect("resolves");
+        let rd = RunDir::new(t.path().join("runs/r1"));
+        let files = rd.prepare(&r, &reg.profile, "task", "system", &[]).expect("prepares");
+        // The manifest lists every file of the workspace, once, and no other.
+        let given: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(given, listing(&rd.workspace()), "the manifest and the workspace are the same list");
+        assert!(given.iter().all(|p| !p.contains("notes.txt") && !p.contains(".DS_Store")), "{given:?}");
+        // What it holds is what was written, with the owner's value filled in.
+        let hash = |rel: &str| files.iter().find(|f| f.path == rel).map(|f| f.hash.clone()).expect("listed");
+        assert_eq!(hash(".claude/skills/verify/SKILL.md"), hash_hex(b"# Verify\n\nSign as Sam Example."));
+        assert_eq!(hash(".claude/skills/verify/scripts/check.sh"), hash_hex(b"echo hi"));
+        // With nowhere to write, the same walk gives the same list.
+        assert_eq!(stage_skills(&r, &reg.profile, &[], None).expect("lists"), files);
+        // A change to a file it is given changes its entry; junk changes nothing.
+        fs::write(home.join("skills/verify/.config.json"), "{\"a\":1}").expect("edit");
+        fs::write(home.join("skills/verify/Thumbs.db"), "junk").expect("junk");
+        let after = stage_skills(&reg.resolve("a").expect("resolves"), &reg.profile, &[], None).expect("lists");
+        let changed: Vec<&str> = files.iter().zip(&after).filter(|(a, b)| a != b).map(|(a, _)| a.path.as_str()).collect();
+        assert_eq!(changed, [".claude/skills/verify/.config.json"]);
+    }
+
+    #[test]
+    fn a_copy_of_an_earlier_workspace_is_listed_under_its_place() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let ws = t.path().join("ws");
+        fs::create_dir_all(ws.join("sub")).expect("mkdir");
+        fs::write(ws.join("a.txt"), "a").expect("write");
+        fs::write(ws.join("sub/b.txt"), "b").expect("write");
+        std::os::unix::fs::symlink("a.txt", ws.join("link")).expect("link");
+        let files = copy_dir(&ws, &t.path().join("copy"), Path::new("previous"), None).expect("copies");
+        let given: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(given, ["previous/a.txt", "previous/link", "previous/sub/b.txt"]);
+        assert_eq!(files[0].hash, hash_hex(b"a"));
+        assert_eq!(listing(&t.path().join("copy")).len(), 3, "one entry for each");
     }
 }

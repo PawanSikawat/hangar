@@ -609,35 +609,14 @@ impl RunEngine {
         self.record_knowledge(&mut run).await;
         let config_before = self.config_before(&run).await;
         let links_before = self.links_before(&run, self.inner.layout.live_dir_in(slot.index(), &run.id)).await;
-        // What produces its drafts, for an autopilot's record (#44): hashed from the very registry
-        // snapshot the tool is started with, before it starts, and again when it ends. The files
-        // the print is made of must be as the snapshot loaded them, at the start and at the end;
-        // an edit elsewhere in the home is no concern of this run. A run that asked for another
-        // tool or model, or whose inputs are not settled, keeps no print and says why: its drafts
-        // wait for the owner, and nothing else happens.
-        let inputs = self.scope.executor().map(|_| &self.scope);
-        let mut why_no_print: Option<&str> = None;
-        let paths = match &inputs {
-            Ok(i) if i.overridden() => {
-                why_no_print = Some("it was made with another model or tool than the autopilot was earned with");
-                None
-            }
-            Ok(i) => self.print_inputs(i.reg(), &run.automation_id).ok(),
-            Err(_) => None,
-        };
-        let fresh = |stamp: &crate::autopilot::Stamp, loaded: std::time::SystemTime| stamp.newest.is_none_or(|t| t <= loaded);
-        let stamp0 = paths.as_ref().map(|p| p.stamp());
-        let started = match (&inputs, &stamp0) {
-            (Ok(i), Some(st)) if fresh(st, i.reg().loaded_at) => self.autopilot_print_parts(i.reg(), &run.automation_id).await.ok(),
-            (Ok(_), Some(_)) => {
-                why_no_print = Some("the files it runs from had changed before it started");
-                None
-            }
-            _ => None,
-        };
+        // What produces its drafts, for an autopilot's record (#44, #65): the hash of the manifest of what
+        // this run was given, recorded when its workspace was prepared, from this scope's snapshot. A run
+        // that asked for another tool or model keeps no print and says why: its drafts wait for the owner.
         // The tool's version is asked for beside the run, never before it.
+        let why_overridden = self.scope.overridden().then_some("it was made with another model or tool than the autopilot was earned with");
         let version = {
-            let (engine, agent) = (self.clone(), started.as_ref().and_then(|(_, a)| *a));
+            let agent = run_reg.resolve(&run.automation_id).and_then(|r| crate::manifest::declared_agent(&run_reg, &r));
+            let engine = self.clone();
             tokio::spawn(async move {
                 match agent {
                     Some(a) => engine.detect_agent(a, false).await.version,
@@ -645,25 +624,21 @@ impl RunEngine {
                 }
             })
         };
-        let invoked = match &inputs {
+        let invoked = match self.scope.executor() {
             Ok(_) => self.invoke(&run, cancel, slot.index()).await,
             Err(e) => Err(ExecError::Failed(e.to_string())),
         };
-        let ended = match (&inputs, &paths) {
-            (Ok(i), Some(p)) if started.is_some() && Some(p.stamp()) == stamp0 => {
-                self.autopilot_print_parts(i.reg(), &run.automation_id).await.ok()
-            }
+        let (invoked, manifest) = match invoked {
+            Ok((out, dir, manifest)) => (Ok((out, dir)), Some(manifest)),
+            Err(e) => (Err(e), None),
+        };
+        let version = version.await.ok();
+        run.context.print = match (&manifest, version, why_overridden) {
+            (Some(m), Some(v), None) => Some(m.print(&v)),
             _ => None,
         };
-        run.context.print = match (started, ended, version.await) {
-            (Some((a, _)), Some((b, _)), Ok(v)) if a == b => Some(crate::autopilot::combine_print(&a, &v)),
-            (Some(_), _, _) => {
-                why_no_print = Some("the inputs it ran from changed while it ran");
-                None
-            }
-            _ => None,
-        };
-        run.context.print_note = run.context.print.is_none().then(|| why_no_print.unwrap_or("its inputs could not be settled").to_string());
+        run.context.print_note =
+            run.context.print.is_none().then(|| why_overridden.unwrap_or("its inputs could not be settled").to_string());
         // Signs of injection are read from what the run did, however it ended (#2),
         // and AI-tool config that appeared where it may write (#37).
         let mut signals = self.transcript_tripwires(&run);
@@ -770,7 +745,12 @@ impl RunEngine {
     }
 
     /// Build the request and call the executor.
-    async fn invoke(&self, run: &Run, cancel: CancellationToken, slot: usize) -> std::result::Result<(ExecOutput, RunDir), ExecError> {
+    async fn invoke(
+        &self,
+        run: &Run,
+        cancel: CancellationToken,
+        slot: usize,
+    ) -> std::result::Result<(ExecOutput, RunDir, crate::manifest::Manifest), ExecError> {
         let reg = self.registry();
         // A shadow run (#48) is given the example from memory: its row only has a placeholder.
         let shadow_run;
@@ -852,13 +832,7 @@ impl RunEngine {
         let workdir = dir.workspace();
         let denials =
             crate::confinement::denials(self.inner.layout.root(), &reg.settings, &r.automation.spec.capabilities.secrets, Some(&live));
-        let secrets: Vec<std::path::PathBuf> = denials
-            .iter()
-            .filter_map(|d| match d {
-                crate::confinement::DenyRead::Path(p) => Some(p.clone()),
-                crate::confinement::DenyRead::Pattern(_) => None,
-            })
-            .collect();
+        let secrets = crate::workspace::secret_paths(&denials);
         let system = prompt::system_prompt(&r, &actions, exec_spec.agent());
         let mut task = prompt::task_prompt(&r, run, case.as_ref(), &history, &workdir);
         let previous = match &run.context.rerun_of {
@@ -868,7 +842,8 @@ impl RunEngine {
         if let Some(prev) = &previous {
             task.push_str(&prompt::rerun_section(prev, &run.context.focus, &workdir.join("previous")));
         }
-        dir.prepare(&r, &reg.profile, &task, &system, &secrets)
+        let mut files = dir
+            .prepare(&r, &reg.profile, &task, &system, &secrets)
             .map_err(|e| ExecError::Spawn(format!("cannot prepare the run directory: {e}")))?;
         if let Some(prev) = &previous {
             // A re-run gets a copy of what the run it continues left behind
@@ -876,14 +851,14 @@ impl RunEngine {
             let earlier = self.inner.layout.run_dir(&prev.id).join(crate::workspace::WORKSPACE_DIR);
             // Never from a run that tripped: a planted file would carry over.
             if earlier.exists() && !self.tripped(&prev.id).await {
-                crate::workspace::copy_dir(
+                let copied = crate::workspace::copy_dir(
                     &earlier,
                     &workdir.join("previous"),
-                    &secrets,
-                    crate::workspace::Links::Keep,
+                    std::path::Path::new("previous"),
                     reg.settings.workspace_cap_bytes(),
                 )
                 .map_err(|e| ExecError::Spawn(format!("cannot copy the earlier run's workspace: {e}")))?;
+                files.extend(copied);
             }
         }
 
@@ -919,6 +894,12 @@ impl RunEngine {
         for k in ["TMPDIR", "TMP", "TEMP"] {
             env.insert(k.into(), tmp.display().to_string());
         }
+        // The manifest of what this run is given (#65), recorded now that its workspace is prepared and
+        // kept in its records, which the run cannot write.
+        let manifest = self.manifest_of(&reg, &r, files).await;
+        let text = serde_json::to_string_pretty(&manifest).unwrap_or_default();
+        std::fs::write(dir.root.join(crate::manifest::MANIFEST_FILE), text)
+            .map_err(|e| ExecError::Spawn(format!("cannot write the run's manifest: {e}")))?;
         let req = ExecRequest {
             run_id: run.id.clone(),
             workdir,
@@ -960,7 +941,7 @@ impl RunEngine {
         let out = self
             .metered(crate::budget::Meter(crate::budget::Kind::Run, Some(&run.automation_id), Some(&run.id)), &executor, req, cancel, sink)
             .await?;
-        Ok((out, dir))
+        Ok((out, dir, manifest))
     }
 
     /// Append each transcript line to the run's file and nudge live views. A
