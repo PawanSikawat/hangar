@@ -1082,6 +1082,52 @@ async fn a_reply_hangar_reads_first_is_offered_once_it_has_checked_where_it_goes
     );
 }
 
+/// The alert and the delivery check both offer a draft, and the check can run again at the same moment (a
+/// restart resumes it while a run's own is still going): however many run at once, the draft is offered once.
+#[tokio::test]
+async fn checks_and_alerts_running_at_the_same_moment_offer_a_draft_once() {
+    let h = harness_with(|r| {
+        write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search, mcp__g__get]\n    write: [mcp__g__reply]\n");
+        write(
+            r,
+            "actions.yaml",
+            "reply:\n  name: Reply\n  type: agent\n  connector: gmail\n  find: [mcp__g__search]\n  send: mcp__g__reply\n  verify: mcp__g__get\n  undo_secs: 60\n",
+        );
+    })
+    .await;
+    telegram_on(&h).await;
+    let message = json!({ "id": "m1", "threadId": "t1", "subject": "[VOTE] 1.0", "sender": "RM <rm@example.org>", "toRecipients": ["dev@example.org"], "viewUrl": "https://mail.example.org/m1" }).to_string();
+    const CHECKS: usize = 8;
+    h.exec.push_transcript(vec![]);
+    for _ in 0..=CHECKS {
+        h.exec.push_transcript(called("mcp__g__get", &message));
+    }
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "subject": "Re: [VOTE] 1.0", "body": "+1", "delivery": { "message_id": "m1", "to": ["dev@example.org"] } }] }));
+    let run = h.e.start_run("vote", StartRun::manual(json!({ "rc": "1" }).as_object().cloned().unwrap_or_default())).await.expect("starts");
+    // As soon as the draft is saved, run more checks of it beside the run's own.
+    let id = loop {
+        if let Some(d) =
+            h.e.store().list_drafts(DraftFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("drafts").first()
+        {
+            break d.id.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    };
+    let checks: Vec<_> = (0..CHECKS)
+        .map(|_| {
+            let (e, id) = (h.e.clone(), id.clone());
+            tokio::spawn(async move { e.resolve_delivery(&id).await })
+        })
+        .collect();
+    for c in checks {
+        c.await.expect("check");
+    }
+    until(|| !h.fake.calls("sendMessage").is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(h.fake.calls("sendMessage").len(), 1, "one offer, however many checks and alerts met");
+    assert_eq!(h.e.store().offers_for(&id).await.expect("offers").iter().filter(|o| o.state == "open").count(), 1);
+}
+
 #[tokio::test]
 async fn a_newer_draft_for_the_same_reply_closes_the_older_ones_message() {
     let h = harness().await;

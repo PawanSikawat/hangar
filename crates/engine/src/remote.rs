@@ -143,6 +143,9 @@ pub(crate) struct ChatState {
     /// applied, so the last edit sent is always the latest state of the draft.
     pub edit_seq: std::sync::atomic::AtomicU64,
     pub edit_locks: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<Option<u64>>>>>,
+    /// One at a time per draft through the check "is it offered already?" and the post, so the alert and
+    /// the delivery check, which both offer a draft, can never both find no offer and both post one.
+    pub offer_locks: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     /// A service's own "try again in N seconds" (Telegram's `retry_after`), honoured by the next wait.
     pub retry_after: Mutex<Option<Duration>>,
     /// Per refused presser: when its last refusal was audited and how many were left out since.
@@ -160,6 +163,7 @@ impl Default for ChatState {
             press_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(PRESS_SLOTS)),
             edit_seq: std::sync::atomic::AtomicU64::new(0),
             edit_locks: Mutex::new(HashMap::new()),
+            offer_locks: Mutex::new(HashMap::new()),
             retry_after: Mutex::new(None),
             refusals: Mutex::new(HashMap::new()),
             status: Mutex::new(HashMap::new()),
@@ -350,6 +354,17 @@ impl Engine {
         let Some(ch) = self.alert_settings()?.channels.get(&channel).cloned().filter(|c| c.interactive.is_some()) else {
             return Ok(false);
         };
+        // The alert and the delivery check each offer a draft, whichever comes first, and may run at the
+        // same moment: this is the one place that decides, one at a time per draft, against the stored
+        // offers, so a draft is offered once and, if a post fails, the next caller tries again.
+        let gate = {
+            let Ok(mut m) = self.inner.chat_state.offer_locks.lock() else { return Ok(false) };
+            if m.len() > 1024 {
+                m.retain(|_, l| std::sync::Arc::strong_count(l) > 1);
+            }
+            m.entry(draft_id.to_string()).or_default().clone()
+        };
+        let _one_at_a_time = gate.lock().await;
         let store = &self.inner.store;
         let d = store.get_draft(draft_id).await?;
         if d.status != DraftStatus::Pending {
