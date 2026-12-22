@@ -11,6 +11,13 @@ publish.workspace = true
 name = "hangar"
 path = "src/main.rs"
 
+# The stand-in for an AI tool (the engine's source, #66), built here so the unit tests in
+# `first_run.rs` can copy it: a unit test is not given `CARGO_BIN_EXE_*`, so it looks the binary
+# up next to the test executable. Tests only.
+[[bin]]
+name = "hangar-stand-in-cli"
+path = "../engine/src/bin/hangar-stand-in.rs"
+
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true

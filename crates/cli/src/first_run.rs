@@ -135,7 +135,6 @@ pub async fn run(engine: &Engine, input: &mut dyn BufRead, out: &mut dyn Write, 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
@@ -149,7 +148,15 @@ mod tests {
 
     use super::*;
 
-    const TOOL: &str = "case \"$1 $2\" in\n  \"--version \"*) echo \"tool 1.0.0\";;\n  \"auth status\") echo '{\"loggedIn\":true}';;\n  \"login status\") echo 'Logged in';;\n  \"debug models\") echo '{\"models\":[]}';;\nesac";
+    /// What a signed-in tool answers to each of the four looks the starters' checks take.
+    fn tool_says() -> serde_json::Value {
+        serde_json::json!({ "rules": [
+            { "args": "--version", "say": "tool 1.0.0\n" },
+            { "args": "auth status", "say": "{\"loggedIn\":true}\n" },
+            { "args": "login status", "say": "Logged in\n" },
+            { "args": "debug models", "say": "{\"models\":[]}\n" },
+        ] })
+    }
 
     #[derive(Debug, Default)]
     struct Judge(Mutex<HashMap<Agent, bool>>, PathBuf);
@@ -183,21 +190,56 @@ mod tests {
         }
     }
 
-    fn script(root: &Path, rel: &str, body: &str) -> String {
-        let p = root.join(rel);
-        std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).expect("write");
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        p.display().to_string()
+    /// The stand-in for an AI tool, found beside the test executable's target directory. A unit
+    /// test is not given `CARGO_BIN_EXE_*`, and `cargo test --lib` does not build the package's
+    /// other binaries, so a missing one is built once here.
+    fn stand_in_binary() -> PathBuf {
+        static BUILT: std::sync::Once = std::sync::Once::new();
+        let exe = std::env::current_exe().expect("test executable");
+        let find = || exe.ancestors().skip(1).map(|dir| dir.join("hangar-stand-in-cli")).find(|p| p.is_file());
+        BUILT.call_once(|| {
+            if find().is_some() {
+                return;
+            }
+            let release = exe.ancestors().any(|d| d.file_name().is_some_and(|n| n == "release"));
+            let mut build = std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+            build.args(["build", "--quiet", "-p", "hangar", "--bin", "hangar-stand-in-cli"]).current_dir(env!("CARGO_MANIFEST_DIR"));
+            if release {
+                build.arg("--release");
+            }
+            if let Some(target) = exe.ancestors().find(|d| d.file_name().is_some_and(|n| n == "debug" || n == "release")).and_then(Path::parent) {
+                build.arg("--target-dir").arg(target);
+            }
+            assert!(build.status().is_ok_and(|s| s.success()), "building hangar-stand-in-cli");
+        });
+        find().expect("hangar-stand-in-cli is built")
+    }
+
+    /// A stand-in tool at `root/rel` that answers `says`. Copied and touched by child processes,
+    /// never opened for writing here: Linux refuses to start a program any process holds open
+    /// for writing, and a write handle opened here leaks into a child another test thread forks.
+    /// (`crates/engine/tests/common/mod.rs` has the same helper for integration tests.)
+    fn stand_in(root: &Path, rel: &str, says: &serde_json::Value) -> String {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        let source = stand_in_binary();
+        for (cmd, args) in [("cp", vec![source.as_path(), path.as_path()]), ("touch", vec![path.as_path()])] {
+            let ok = std::process::Command::new(cmd).args(args).status().is_ok_and(|s| s.success());
+            assert!(ok, "{cmd} the stand-in to {}", path.display());
+        }
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(".says");
+        std::fs::write(sidecar, says.to_string()).expect("write what it says");
+        path.display().to_string()
     }
 
     /// A home with a signed-in `gh`, stand-in tools (`claude` unless `no_claude`, and `codex`), and a judge.
     fn engine(claude_passes: bool, no_claude: bool, no_codex: bool) -> (tempfile::TempDir, Engine, ScriptedExecutor) {
         let home = tempfile::tempdir().expect("home");
         let r = home.path();
-        let claude = if no_claude { "/no/claude".to_string() } else { script(r, "bin/claude", TOOL) };
-        let codex = if no_codex { "/no/codex".to_string() } else { script(r, "bin/codex", TOOL) };
-        let gh = script(r, "bin/gh", "exit 0");
+        let claude = if no_claude { "/no/claude".to_string() } else { stand_in(r, "bin/claude", &tool_says()) };
+        let codex = if no_codex { "/no/codex".to_string() } else { stand_in(r, "bin/codex", &tool_says()) };
+        let gh = stand_in(r, "bin/gh", &serde_json::json!({}));
         std::fs::write(
             r.join("hangar.yaml"),
             format!("notifications: false\nmin_free_disk_gb: 0\ngh_binary: '{gh}'\nagents:\n  claude: {{ binary: '{claude}' }}\n  codex: {{ binary: '{codex}' }}\n  antigravity: {{ binary: '/no/agy' }}\n"),

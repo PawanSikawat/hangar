@@ -700,7 +700,7 @@ impl<S: crate::Scope> Engine<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use hangar_core::model::CheckResult;
@@ -710,14 +710,53 @@ mod tests {
     use crate::agents::{PROBE, Starter, Verification, version};
     use crate::executor::{Executors, ScriptedExecutor};
 
+    /// The stand-in for an AI tool, found beside the test executable's target directory. A unit
+    /// test is not given `CARGO_BIN_EXE_*`, and `cargo test --lib` does not build the package's
+    /// other binaries, so a missing one is built once here.
+    fn stand_in_binary() -> PathBuf {
+        static BUILT: std::sync::Once = std::sync::Once::new();
+        let exe = std::env::current_exe().expect("test executable");
+        let find = || exe.ancestors().skip(1).map(|dir| dir.join("hangar-stand-in")).find(|p| p.is_file());
+        BUILT.call_once(|| {
+            if find().is_some() {
+                return;
+            }
+            let release = exe.ancestors().any(|d| d.file_name().is_some_and(|n| n == "release"));
+            let mut build = std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+            build.args(["build", "--quiet", "-p", "hangar-engine", "--bin", "hangar-stand-in"]).current_dir(env!("CARGO_MANIFEST_DIR"));
+            if release {
+                build.arg("--release");
+            }
+            if let Some(target) = exe.ancestors().find(|d| d.file_name().is_some_and(|n| n == "debug" || n == "release")).and_then(Path::parent) {
+                build.arg("--target-dir").arg(target);
+            }
+            assert!(build.status().is_ok_and(|s| s.success()), "building hangar-stand-in");
+        });
+        find().expect("hangar-stand-in is built")
+    }
+
+    /// A stand-in tool at `path` that says `tool 1.0.0`. Copied and touched by child processes,
+    /// never opened for writing here: Linux refuses to start a program any process holds open
+    /// for writing, and a write handle opened here leaks into a child another test thread forks.
+    /// (`tests/common/mod.rs` has the same helper for integration tests.)
+    fn stand_in(path: &Path) {
+        let source = stand_in_binary();
+        for (cmd, args) in [("cp", vec![source.as_path(), path]), ("touch", vec![path])] {
+            let ok = std::process::Command::new(cmd).args(args).status().is_ok_and(|s| s.success());
+            assert!(ok, "{cmd} the stand-in to {}", path.display());
+        }
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(".says");
+        std::fs::write(sidecar, r#"{"default":"tool 1.0.0\n"}"#).expect("write what it says");
+    }
+
     /// A home with a stand-in `claude`, the starter written, and a recorded safety check.
     async fn home_with_a_written_starter(passed: bool) -> (tempfile::TempDir, Engine, ScriptedExecutor) {
         let home = tempfile::tempdir().expect("home");
         let r = home.path();
         std::fs::create_dir_all(r.join("bin")).expect("bin");
         let bin = r.join("bin/claude");
-        std::fs::write(&bin, "#!/bin/sh\necho tool 1.0.0\n").expect("tool");
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        stand_in(&bin);
         std::fs::write(
             r.join("hangar.yaml"),
             format!("notifications: false\nmin_free_disk_gb: 0\nagents:\n  claude: {{ binary: '{}' }}\n", bin.display()),
