@@ -1342,6 +1342,11 @@ async fn what_a_run_may_read_in_place_is_in_its_manifest_and_what_it_may_not_cha
         ("a file in a folder knowledge pack", Box::new(|| std::fs::write(pack.join("doc.md"), "two").expect("write"))),
         ("a file in a read-only path grant", Box::new(|| std::fs::write(ro.join("ref.txt"), "two").expect("write"))),
         (
+            "an editor's backup file in a read grant, which a run may read",
+            Box::new(|| std::fs::write(ro.join("rules~"), "two").expect("write")),
+        ),
+        ("a swap file beside the program, which a run may read", Box::new(|| write(home, "automations/digest/run.sh.swp", "x"))),
+        (
             "the executable bit of a program the run runs",
             Box::new(|| {
                 std::fs::set_permissions(home.join("automations/digest/run.sh"), std::fs::Permissions::from_mode(0o755)).expect("chmod")
@@ -1366,7 +1371,11 @@ async fn what_a_run_may_read_in_place_is_in_its_manifest_and_what_it_may_not_cha
     let unchanged: Vec<Change> = vec![
         ("the automation's evals", Box::new(|| write(home, "automations/digest/evals/e1.yaml", "name: e1\n"))),
         ("editor junk in its folder", Box::new(|| write(home, "automations/digest/.DS_Store", "x"))),
-        ("a swap file beside the program", Box::new(|| write(home, "automations/digest/run.sh.swp", "x"))),
+        ("Finder's .DS_Store in a read grant", Box::new(|| std::fs::write(ro.join(".DS_Store"), "x").expect("write"))),
+        (
+            "Hangar's own atomic-write temporary in its folder",
+            Box::new(|| write(home, "automations/digest/.automation.yaml.01abc.hangar-tmp", "x")),
+        ),
         ("junk in a pack", Box::new(|| std::fs::write(pack.join(".DS_Store"), "x").expect("write"))),
         (
             "a writable grant's contents (the run changes them itself)",
@@ -1451,12 +1460,70 @@ async fn what_cannot_be_fingerprinted_stops_an_earned_autopilot_with_that_reason
     let outcome = d.outcome.clone().unwrap_or_default();
     assert!(outcome.contains("cannot be resolved"), "the reason is the true one: {outcome}");
     assert!(!outcome.contains("what produces the drafts changed"), "{outcome}");
-    assert!(matches!(h.e.autopilot_print_now("digest").await.expect("now"), hangar_engine::autopilot::PrintNow::Unsettled(_)));
+    assert!(matches!(h.e.autopilot_print_now("digest").await.expect("now"), hangar_engine::autopilot::PrintNow::Unsettled { .. }));
     assert!(h.e.autopilot_print("digest").await.is_err(), "no print is made of it");
     // Switched back to approve, and the note on the suggestion says the true reason.
     assert_eq!(h.e.registry().automations["digest"].spec.permissions.policy_for("note"), Policy::Approve);
     let undone = h.e.store().suggestions(Some("digest"), &[SuggestionStatus::Undone]).await.expect("suggestions");
     assert!(undone.iter().any(|x| x.reason.as_deref().is_some_and(|r| r.contains("cannot be resolved"))), "{undone:?}");
+}
+
+/// The walk hook is one for the whole process, so the tests that set it take turns.
+static HOOK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// An autopilot earned on an automation that may read `dir`, and the file in it a hook changes while it is read.
+async fn earned_with_a_busy_folder() -> (H, std::path::PathBuf, tempfile::TempDir) {
+    let shared = tempfile::tempdir().expect("tempdir");
+    let busy = shared.path().join("busy.txt");
+    std::fs::write(&busy, "0").expect("write");
+    let file = format!(
+        "name: PR digest\npermissions: {{ default: approve }}\ncapabilities:\n  paths: {{ \"{}\": read }}\n",
+        shared.path().display()
+    );
+    let h = harness_with(&file);
+    on(&h).await;
+    (h, busy, shared)
+}
+
+/// Make `file` change as it is read, `times` times (the hook is removed after).
+fn change_while_read(file: &std::path::Path, times: usize) {
+    let (file, left) = (file.to_path_buf(), std::sync::Arc::new(std::sync::Mutex::new(times)));
+    hangar_engine::manifest::set_walk_hook(Some(std::sync::Arc::new(move |p: &std::path::Path| {
+        let mut left = left.lock().expect("lock");
+        if p == file && *left > 0 {
+            *left -= 1;
+            // The same content, written again: only its times move.
+            let text = std::fs::read_to_string(p).unwrap_or_default();
+            std::fs::write(p, text).expect("write");
+        }
+    })));
+}
+
+#[tokio::test]
+async fn a_file_that_changes_while_it_is_read_once_does_not_cost_the_autopilot_anything() {
+    let _turn = HOOK_LOCK.lock().await;
+    let (h, busy, _shared) = earned_with_a_busy_folder().await;
+    change_while_read(&std::fs::canonicalize(&busy).expect("real"), 1);
+    let d = propose(&h, "Digest ready").await;
+    hangar_engine::manifest::set_walk_hook(None);
+    assert_eq!(d.status, DraftStatus::Sending, "the walk was tried again and settled: {:?}", d.outcome);
+    assert!(h.e.store().autopilot_stop("digest", "note").await.expect("read").is_none());
+}
+
+#[tokio::test]
+async fn a_file_that_keeps_changing_holds_the_draft_and_leaves_the_autopilot_on() {
+    let _turn = HOOK_LOCK.lock().await;
+    let (h, busy, _shared) = earned_with_a_busy_folder().await;
+    change_while_read(&std::fs::canonicalize(&busy).expect("real"), 1000);
+    let d = propose(&h, "Digest ready").await;
+    hangar_engine::manifest::set_walk_hook(None);
+    assert_eq!(d.status, DraftStatus::Pending, "this draft waits for the owner: {:?} {:?}", d.outcome, d.policy);
+    let outcome = d.outcome.clone().unwrap_or_default();
+    assert!(outcome.contains("changed while it was read"), "{outcome}");
+    // The autopilot itself is untouched: still auto, no stop, the suggestion still applied.
+    assert_eq!(h.e.registry().automations["digest"].spec.permissions.policy_for("note"), Policy::Auto);
+    assert!(h.e.store().autopilot_stop("digest", "note").await.expect("read").is_none());
+    assert!(h.e.store().suggestions(Some("digest"), &[SuggestionStatus::Undone]).await.expect("suggestions").is_empty());
 }
 
 #[tokio::test]
@@ -1537,9 +1604,9 @@ async fn an_edit_elsewhere_in_the_home_keeps_a_runs_print_and_an_edit_to_a_file_
 async fn a_hidden_file_written_after_load_does_not_stop_the_autopilot_sending() {
     let h = harness();
     on(&h).await;
-    // Finder rewriting .DS_Store, an editor's swap file: no definition changed, nothing reloads.
+    // Finder rewriting .DS_Store, Hangar's own atomic-write temporary: no definition changed, nothing reloads.
     std::fs::write(h.home.path().join("automations/digest/.DS_Store"), "x").expect("hidden file");
-    std::fs::write(h.home.path().join("automations/digest/.automation.yaml.swp"), "x").expect("swap file");
+    std::fs::write(h.home.path().join("automations/digest/.automation.yaml.01abc.hangar-tmp"), "x").expect("temporary");
     let d = propose(&h, "Digest ready").await;
     assert_eq!(d.status, DraftStatus::Sending, "it keeps its print and goes into its undo window: {:?}", d.outcome);
 }

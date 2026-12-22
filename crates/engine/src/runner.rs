@@ -637,7 +637,7 @@ impl RunEngine {
             (Some(m), Some(v), None) => m.print(&v),
             _ => None,
         };
-        let unsettled = manifest.as_ref().and_then(|m| m.unsettled.as_deref());
+        let unsettled = manifest.as_ref().and_then(|m| m.unsettled.as_ref()).map(|u| u.why.as_str());
         run.context.print_note =
             run.context.print.is_none().then(|| why_overridden.or(unsettled).unwrap_or("its inputs could not be settled").to_string());
         // Signs of injection are read from what the run did, however it ended (#2),

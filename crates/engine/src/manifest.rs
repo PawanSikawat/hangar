@@ -12,19 +12,24 @@
 //!   handed to every run), each folder the run is granted to read (a `paths:` grant, a knowledge pack
 //!   with folder access) and any program file a command executor names. It is listed by
 //!   [`reach_plan`] from the same [`Grants`] the confinement is built from, so a new grant enters the
-//!   manifest by being a grant. Each file is its path, hash and mode, with the same exclusions as the
-//!   staged files (junk, Hangar's temporaries) and the automation's `evals/` and own file (the latter
-//!   is in the definitions, without the blocks an autopilot writes). A folder the run may write is
+//!   manifest by being a grant. Each file is its path, hash and mode. Left out are the automation's
+//!   `evals/` and own file (the latter is in the definitions, without the blocks an autopilot writes),
+//!   Hangar's own atomic-write temporaries in the automation's folder (renamed within a moment) and
+//!   Finder's `.DS_Store` (rewritten by looking at a folder, opaque metadata no run acts on). An
+//!   editor's backup or swap file is not left out: a run may read it. A folder the run may write is
 //!   no input (the run itself changes it), so only its grant is in the manifest, in the definitions.
 //!   Links are followed as the run follows them, every file is hashed whole, a repository is listed by
 //!   its `HEAD`, `packed-refs`, `config`, `refs/`, `hooks/` and `info/` (not its objects), also through a
-//!   worktree's or submodule's `gitdir:` pointer and `commondir`. Nothing is excluded but junk:
-//!   bytecode Python runs is an input, so every run is told `PYTHONDONTWRITEBYTECODE=1` and writes none.
+//!   worktree's or submodule's `gitdir:` pointer and `commondir`. Bytecode Python runs is an input, so every run is told `PYTHONDONTWRITEBYTECODE=1` and writes none.
 //!   **It fails closed:** whatever cannot be fingerprinted in full (too many files or bytes, an unreadable
 //!   or vanished entry, a name that is not text, a special file, a link that cannot be resolved or that
 //!   loops) leaves the manifest `unsettled`, with the reason, and there is then no print; only a root that
-//!   is not there is recorded as missing. The walk runs off the async runtime and remembers the hash of a
-//!   file by its device, inode, size, modification and change time;
+//!   is not there is recorded as missing. What may be so only for a moment (a file that changed while it
+//!   was read, an entry that vanished between listing and reading) is `transient`: the walk is tried
+//!   again a few times, and if it stays, the draft waits for the owner and the autopilot is left on;
+//!   everything else stops it. The walk runs off the async runtime and remembers the hash of a file by
+//!   its device, inode, size, modification and change time, except for a file changed in the last two
+//!   seconds, which is read afresh (as git does for its index);
 //! - **the definitions** the run executes from, read from the same registry snapshot as the run (the
 //!   automation's own file without the blocks an autopilot writes itself, its runbook, its guidelines, the
 //!   actions, connectors and settings, the knowledge it links, the profile values it uses, the AI tool and
@@ -71,7 +76,7 @@ pub struct Manifest {
     /// What it may read in place, see [`reach_plan`].
     pub reach: Vec<FileEntry>,
     /// Why the reach could not be listed (too large to list), so no print can be made of it.
-    pub unsettled: Option<String>,
+    pub unsettled: Option<Unsettled>,
     /// The definitions the run executes from, by name, each as a hash.
     pub definitions: BTreeMap<String, String>,
 }
@@ -111,10 +116,29 @@ impl Manifest {
 const REACH_FILES: usize = 50_000;
 /// The most bytes of content a reach may hash (every file is hashed whole, never by size alone).
 const REACH_BYTES: u64 = 512 * 1024 * 1024;
+/// A file modified or changed within this many seconds is hashed afresh, never cached.
+const RACY_SECS: i64 = 2;
 /// The most files whose hash is remembered between walks.
 const CACHE_ENTRIES: usize = 200_000;
 
-type R = std::result::Result<(), String>;
+/// Why a reach could not be fingerprinted in full. `transient` is for what a moment later may not
+/// be so (a file that changed while it was read, an entry that vanished between listing and reading):
+/// it is retried, and when it stays it holds a draft without stopping an autopilot. Anything else is
+/// stable (too large, a special file, a link or gitdir that cannot be resolved, a name that is not
+/// text, something unreadable).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Unsettled {
+    pub why: String,
+    pub transient: bool,
+}
+
+impl From<String> for Unsettled {
+    fn from(why: String) -> Self {
+        Unsettled { why, transient: false }
+    }
+}
+
+type R = std::result::Result<(), Unsettled>;
 
 /// What a reach is made of, owned so that the walk can run off the async runtime: the roots (a label
 /// and a real path each), the paths left out and the limits.
@@ -122,6 +146,8 @@ type R = std::result::Result<(), String>;
 pub struct ReachPlan {
     roots: Vec<(String, PathBuf)>,
     skip: Vec<PathBuf>,
+    /// The automation's folder: Hangar's own atomic-write temporaries are only ever there.
+    tmp_in: PathBuf,
     files: usize,
     bytes: u64,
 }
@@ -154,6 +180,7 @@ pub fn reach_plan(r: &Resolved<'_>, grants: &Grants) -> ReachPlan {
     ReachPlan {
         roots,
         skip: vec![dir.join(hangar_core::eval::EVALS_DIR), dir.join(hangar_core::layout::AUTOMATION_FILE)],
+        tmp_in: dir,
         files: REACH_FILES,
         bytes: REACH_BYTES,
     }
@@ -161,14 +188,50 @@ pub fn reach_plan(r: &Resolved<'_>, grants: &Grants) -> ReachPlan {
 
 /// The reach of a plan, off the async runtime (a walk may read a great many files). It fails closed:
 /// `Err` carries why something could not be fingerprinted in full.
-pub async fn run_reach(plan: ReachPlan) -> std::result::Result<Vec<FileEntry>, String> {
-    tokio::task::spawn_blocking(move || walk_plan(&plan))
-        .await
-        .unwrap_or_else(|_| Err("what this automation can read could not be listed".into()))
+pub async fn run_reach(plan: ReachPlan) -> std::result::Result<Vec<FileEntry>, Unsettled> {
+    let mut attempt = 0;
+    loop {
+        let p = plan.clone();
+        match tokio::task::spawn_blocking(move || walk_plan(&p)).await {
+            Ok(Err(u)) if u.transient && attempt < RETRIES => {
+                attempt += 1;
+                tokio::time::sleep(RETRY_AFTER).await;
+            }
+            Ok(done) => return done,
+            Err(_) => return Err("what this automation can read could not be listed".to_string().into()),
+        }
+    }
 }
 
-fn walk_plan(plan: &ReachPlan) -> std::result::Result<Vec<FileEntry>, String> {
-    let mut w = Walker { out: Vec::new(), files: plan.files, bytes_left: plan.bytes, skip: plan.skip.clone(), hashed: 0 };
+/// How often, and how soon after, a walk that met something changing is tried again.
+const RETRIES: u32 = 3;
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// A hook called as a file of a reach is about to be read, for tests that change a file at that moment.
+pub type WalkHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+
+fn walk_hook() -> &'static std::sync::Mutex<Option<WalkHook>> {
+    static HOOK: std::sync::OnceLock<std::sync::Mutex<Option<WalkHook>>> = std::sync::OnceLock::new();
+    HOOK.get_or_init(Default::default)
+}
+
+/// Install (or remove) the hook of [`WalkHook`]. For tests only.
+#[doc(hidden)]
+pub fn set_walk_hook(hook: Option<WalkHook>) {
+    if let Ok(mut h) = walk_hook().lock() {
+        *h = hook;
+    }
+}
+
+fn walk_plan(plan: &ReachPlan) -> std::result::Result<Vec<FileEntry>, Unsettled> {
+    let mut w = Walker {
+        out: Vec::new(),
+        files: plan.files,
+        bytes_left: plan.bytes,
+        skip: plan.skip.clone(),
+        tmp_in: Some(plan.tmp_in.clone()),
+        hashed: 0,
+    };
     for (label, root) in &plan.roots {
         w.root(label, root)?;
     }
@@ -191,8 +254,24 @@ fn hash_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, 
     CACHE.get_or_init(Default::default)
 }
 
-fn unread(shown: &str, e: &std::io::Error) -> String {
-    format!("{shown} could not be read ({e})")
+/// Put a hash in the cache, which holds at most `cap`: when it is full, half of it (in the map's
+/// arbitrary order) goes, not all of it.
+fn remember(c: &mut std::collections::HashMap<PathBuf, (FileKey, String)>, cap: usize, path: &Path, key: FileKey, hash: &str) {
+    if c.len() >= cap {
+        let drop: Vec<PathBuf> = c.keys().take(cap / 2).cloned().collect();
+        for k in drop {
+            c.remove(&k);
+        }
+    }
+    c.insert(path.to_path_buf(), (key, hash.to_string()));
+}
+
+fn unread(shown: &str, e: &std::io::Error) -> Unsettled {
+    Unsettled { why: format!("{shown} could not be read ({e})"), transient: e.kind() == std::io::ErrorKind::NotFound }
+}
+
+fn text_ends_with(name: &std::ffi::OsStr, suffix: &str) -> bool {
+    name.to_str().is_some_and(|n| n.ends_with(suffix))
 }
 
 /// The walk of a reach: every entry, in name order, with what it holds. Each thing is fingerprinted in
@@ -204,6 +283,9 @@ struct Walker {
     bytes_left: u64,
     /// Paths left out: the automation's `evals/` and its own file.
     skip: Vec<PathBuf>,
+    /// Where Hangar's own atomic-write temporaries (`*.hangar-tmp`) may be: they are written and renamed
+    /// within a moment, so they are no input. Anywhere else such a name is a file like any other.
+    tmp_in: Option<PathBuf>,
     /// Files actually read (not found in the cache).
     #[cfg_attr(not(test), allow(dead_code))]
     hashed: usize,
@@ -213,7 +295,7 @@ impl Walker {
     fn entry(&mut self, shown: &str, hash: String, mode: u32) -> R {
         self.out.push(FileEntry { path: shown.to_string(), hash, mode });
         if self.out.len() > self.files {
-            return Err(format!("what this automation can read is too large to fingerprint (more than {} files)", self.files));
+            return Err(format!("what this automation can read is too large to fingerprint (more than {} files)", self.files).into());
         }
         Ok(())
     }
@@ -237,9 +319,9 @@ impl Walker {
             return self.walk_real(shown, here, canon, &meta, stack);
         }
         let text = std::fs::read_link(here).map_err(|e| unread(shown, &e))?;
-        let Ok(target) = std::fs::canonicalize(here) else { return Err(format!("{shown} is a link that cannot be resolved")) };
+        let Ok(target) = std::fs::canonicalize(here) else { return Err(format!("{shown} is a link that cannot be resolved").into()) };
         if stack.contains(&target) {
-            return Err(format!("{shown} is a link that loops"));
+            return Err(format!("{shown} is a link that loops").into());
         }
         self.entry(shown, hash_hex(format!("link {text:?}").as_bytes()), 0)?;
         let meta = std::fs::metadata(&target).map_err(|e| unread(shown, &e))?;
@@ -251,7 +333,7 @@ impl Walker {
             return self.hash_file(shown, here, meta);
         }
         if !meta.is_dir() {
-            return Err(format!("{shown} is neither a file nor a folder"));
+            return Err(format!("{shown} is neither a file nor a folder").into());
         }
         stack.push(canon.to_path_buf());
         let mut names = Vec::new();
@@ -265,10 +347,15 @@ impl Walker {
                 continue;
             }
             let git = name == ".git";
-            if !git && hangar_core::registry::is_junk(&name) {
+            // Only `.DS_Store` (Finder rewrites it by looking at a folder; it is opaque metadata no run
+            // acts on) and Hangar's own temporaries are left out. Every other name, an editor's backup
+            // or swap file included, is something a run may read, so it is in the reach.
+            let atomic_tmp = text_ends_with(&name, hangar_core::registry::ATOMIC_TMP_SUFFIX)
+                && self.tmp_in.as_ref().is_some_and(|d| child.starts_with(d));
+            if name == ".DS_Store" || atomic_tmp {
                 continue;
             }
-            let Some(text) = name.to_str() else { return Err(format!("{shown} holds a name that is not valid text ({name:?})")) };
+            let Some(text) = name.to_str() else { return Err(format!("{shown} holds a name that is not valid text ({name:?})").into()) };
             let (child_shown, child_canon) = (format!("{shown}/{text}"), canon.join(&name));
             if git {
                 self.git(&child_shown, &child, &child_canon, stack)?;
@@ -288,7 +375,7 @@ impl Walker {
     fn git(&mut self, shown: &str, here: &Path, canon: &Path, stack: &mut Vec<PathBuf>) -> R {
         let meta = std::fs::symlink_metadata(here).map_err(|e| unread(shown, &e))?;
         let target = if meta.file_type().is_symlink() {
-            let Ok(target) = std::fs::canonicalize(here) else { return Err(format!("{shown} is a link that cannot be resolved")) };
+            let Ok(target) = std::fs::canonicalize(here) else { return Err(format!("{shown} is a link that cannot be resolved").into()) };
             self.entry(shown, hash_hex(format!("link {target:?}").as_bytes()), 0)?;
             target
         } else {
@@ -300,12 +387,12 @@ impl Walker {
             return self.gitdir(shown, &target, &canon, 0, stack);
         }
         if !meta.is_file() {
-            return Err(format!("{shown} is neither a file nor a folder"));
+            return Err(format!("{shown} is neither a file nor a folder").into());
         }
         let text = std::fs::read_to_string(&target).map_err(|e| unread(shown, &e))?;
         self.entry(shown, hash_hex(text.as_bytes()), crate::workspace::mode_of(&meta))?;
         let pointed = text.trim().strip_prefix("gitdir:").map(str::trim).filter(|t| !t.is_empty());
-        let Some(pointed) = pointed else { return Err(format!("{shown} is not a gitdir pointer that can be read")) };
+        let Some(pointed) = pointed else { return Err(format!("{shown} is not a gitdir pointer that can be read").into()) };
         let base = target.parent().unwrap_or(Path::new("/"));
         let gitdir = std::fs::canonicalize(hangar_core::paths::resolve(pointed, base))
             .map_err(|_| format!("{shown} points at a folder that cannot be resolved"))?;
@@ -349,12 +436,23 @@ impl Walker {
             "what this automation can read is too large to fingerprint (more bytes of files than a print covers)".to_string()
         })?;
         let key = file_key(meta);
-        let cached = hash_cache().lock().ok().and_then(|c| c.get(here).filter(|(k, _)| *k == key).map(|(_, h)| h.clone()));
+        // As git does for its index: a file changed within the last seconds may change again within the
+        // same tick of the clock, so it is neither served from the cache nor put in it.
+        let recent = {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            key.3.max(key.5) + RACY_SECS > now
+        };
+        let cached = (!recent)
+            .then(|| hash_cache().lock().ok().and_then(|c| c.get(here).filter(|(k, _)| *k == key).map(|(_, h)| h.clone())))
+            .flatten();
         if let Some(hash) = cached {
             return self.entry(shown, hash, crate::workspace::mode_of(meta));
         }
         let mut file = std::fs::File::open(here).map_err(|e| unread(shown, &e))?;
         let before = file.metadata().map_err(|e| unread(shown, &e))?;
+        if let Some(hook) = walk_hook().lock().ok().and_then(|h| h.clone()) {
+            hook(here);
+        }
         let mut hash = sha2::Sha256::new();
         let mut buf = [0u8; 64 * 1024];
         loop {
@@ -365,15 +463,12 @@ impl Walker {
         }
         let after = file.metadata().map_err(|e| unread(shown, &e))?;
         if file_key(&before) != key || file_key(&after) != key {
-            return Err(format!("{shown} changed while it was read"));
+            return Err(Unsettled { why: format!("{shown} changed while it was read"), transient: true });
         }
         self.hashed += 1;
         let hash: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        if let Ok(mut c) = hash_cache().lock() {
-            if c.len() >= CACHE_ENTRIES {
-                c.clear();
-            }
-            c.insert(here.to_path_buf(), (key, hash.clone()));
+        if !recent && let Ok(mut c) = hash_cache().lock() {
+            remember(&mut c, CACHE_ENTRIES, here, key, &hash);
         }
         self.entry(shown, hash, crate::workspace::mode_of(meta))
     }
@@ -416,7 +511,7 @@ impl<S: crate::Scope> Engine<S> {
         let plan = reach_plan(r, &crate::confinement::grants(r, &reg.settings.baseline_tools));
         let (reach, unsettled) = match run_reach(plan).await {
             Ok(reach) => (reach, None),
-            Err(why) => (Vec::new(), Some(why)),
+            Err(u) => (Vec::new(), Some(u)),
         };
         Manifest { hangar: env!("CARGO_PKG_VERSION").to_string(), tool: spec.agent(), files, reach, unsettled, definitions: defs }
     }
@@ -438,13 +533,13 @@ mod tests {
     use super::*;
 
     fn walker(files: usize, bytes: u64) -> Walker {
-        Walker { out: Vec::new(), files, bytes_left: bytes, skip: Vec::new(), hashed: 0 }
+        Walker { out: Vec::new(), files, bytes_left: bytes, skip: Vec::new(), tmp_in: None, hashed: 0 }
     }
 
     /// Walk `root` and return the entries as (path, hash).
     fn list(root: &Path, w: &mut Walker) -> std::result::Result<Vec<(String, String)>, String> {
         let root = hangar_core::paths::real(root);
-        w.walk("r", &root, &root, &mut Vec::new())?;
+        w.walk("r", &root, &root, &mut Vec::new()).map_err(|u| u.why)?;
         Ok(w.out.iter().map(|f| (f.path.clone(), f.hash.clone())).collect())
     }
 
@@ -457,19 +552,43 @@ mod tests {
     }
 
     #[test]
-    fn a_tree_is_listed_without_junk_and_a_missing_root_is_named_but_nothing_else_is_skipped() {
+    fn a_tree_is_listed_whole_but_for_ds_store_and_a_missing_root_is_named() {
         let t = tempfile::tempdir().expect("tempdir");
         let root = t.path();
         for d in ["sub", "__pycache__", "node_modules/.cache"] {
             std::fs::create_dir_all(root.join(d)).expect("mkdir");
         }
-        for f in ["a.txt", "sub/b.txt", ".DS_Store", "__pycache__/x.pyc", "node_modules/.cache/c"] {
+        for f in [
+            "a.txt",
+            "sub/b.txt",
+            ".DS_Store",
+            "sub/.DS_Store",
+            "__pycache__/x.pyc",
+            "node_modules/.cache/c",
+            "rules~",
+            ".a.swp",
+            "._a.txt",
+            "Thumbs.db",
+        ] {
             std::fs::write(root.join(f), f).expect("write");
         }
         let l = ok(root);
-        // Bytecode Python runs and tool caches are inputs: only junk is left out.
-        assert_eq!(paths(&l), ["r/__pycache__/x.pyc", "r/a.txt", "r/node_modules/.cache/c", "r/sub/b.txt"]);
-        assert_eq!(l[1].1, hash_hex(b"a.txt"));
+        // Bytecode Python runs, tool caches and an editor's backup files are inputs: only Finder's
+        // `.DS_Store` (opaque metadata no run acts on) is left out.
+        assert_eq!(
+            paths(&l),
+            [
+                "r/._a.txt",
+                "r/.a.swp",
+                "r/Thumbs.db",
+                "r/__pycache__/x.pyc",
+                "r/a.txt",
+                "r/node_modules/.cache/c",
+                "r/rules~",
+                "r/sub/b.txt"
+            ]
+        );
+        assert_eq!(l[4].1, hash_hex(b"a.txt"));
         let mut w = walker(10, 1 << 20);
         w.root("gone", &root.join("nothing")).expect("a root that is not there");
         assert_eq!((w.out[0].path.as_str(), w.out[0].hash.as_str()), ("gone", "missing"));
@@ -530,8 +649,8 @@ mod tests {
         let t = tempfile::tempdir().expect("tempdir");
         let mut w = walker(10, 1 << 20);
         let gone = t.path().join("gone");
-        let why = w.walk("r/gone", &gone, &gone, &mut Vec::new()).expect_err("vanished");
-        assert!(why.contains("could not be read"), "{why}");
+        let u = w.walk("r/gone", &gone, &gone, &mut Vec::new()).expect_err("vanished");
+        assert!(u.why.contains("could not be read") && u.transient, "{u:?}");
     }
 
     #[test]
@@ -683,6 +802,13 @@ mod tests {
         let t = tempfile::tempdir().expect("tempdir");
         std::fs::write(t.path().join("a.txt"), "aaaa").expect("write");
         std::fs::write(t.path().join("b.txt"), "bbbb").expect("write");
+        // A file changed within the last seconds is hashed afresh and never cached (as git does for its index).
+        let mut racy = walker(100, 1 << 20);
+        list(t.path(), &mut racy).expect("walks");
+        let mut racy_again = walker(100, 1 << 20);
+        list(t.path(), &mut racy_again).expect("walks");
+        assert_eq!(racy_again.hashed, 2, "too new to be served from the cache");
+        std::thread::sleep(std::time::Duration::from_millis(3100));
         let mut first = walker(100, 1 << 20);
         let before = list(t.path(), &mut first).expect("walks");
         assert_eq!(first.hashed, 2);
@@ -700,13 +826,42 @@ mod tests {
     }
 
     #[test]
+    fn hangars_own_temporaries_are_left_out_only_in_the_automations_folder() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let (own, other) = (t.path().join("own"), t.path().join("other"));
+        for d in [&own, &other] {
+            std::fs::create_dir_all(d).expect("mkdir");
+            std::fs::write(d.join(".x.01abc.hangar-tmp"), "t").expect("write");
+            std::fs::write(d.join("keep.txt"), "k").expect("write");
+        }
+        let mut w = walker(100, 1 << 20);
+        w.tmp_in = Some(hangar_core::paths::real(&own));
+        let (a, b) = (hangar_core::paths::real(&own), hangar_core::paths::real(&other));
+        w.walk("own", &a, &a, &mut Vec::new()).expect("walks");
+        w.walk("other", &b, &b, &mut Vec::new()).expect("walks");
+        let seen: Vec<&str> = w.out.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(seen, ["own/keep.txt", "other/.x.01abc.hangar-tmp", "other/keep.txt"]);
+    }
+
+    #[test]
+    fn the_hash_cache_stays_bounded_and_keeps_half_when_full() {
+        let mut c = std::collections::HashMap::new();
+        let key: FileKey = (0, 0, 0, 0, 0, 0, 0);
+        for n in 0..10 {
+            remember(&mut c, 4, Path::new(&format!("/f{n}")), key, "h");
+            assert!(c.len() <= 4, "{}", c.len());
+        }
+        assert!(c.len() >= 2, "it is not emptied");
+    }
+
+    #[test]
     fn an_unsettled_manifest_has_no_print() {
         let m = Manifest {
             hangar: "x".into(),
             tool: None,
             files: vec![],
             reach: vec![],
-            unsettled: Some("too large".into()),
+            unsettled: Some(Unsettled { why: "too large".into(), transient: false }),
             definitions: BTreeMap::new(),
         };
         assert_eq!(m.print(&None), None);

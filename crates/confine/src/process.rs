@@ -97,6 +97,12 @@ pub struct Spec {
     pub timeout: Duration,
 }
 
+/// Set in the environment of every process Hangar starts (both spawn sites below), after the spec's own:
+/// Python then never writes bytecode (`__pycache__`) into a folder a run reads in place, where it would
+/// change what the run is given (#65). A program of the owner's that wants it back can still set
+/// `sys.dont_write_bytecode` itself; the run's manifest would then show it.
+pub const NO_BYTECODE: (&str, &str) = ("PYTHONDONTWRITEBYTECODE", "1");
+
 impl Spec {
     /// A spec from `[program, args…]`. A program containing `/` is resolved
     /// against `base` (so `./poll.sh` means "in the automation folder").
@@ -326,6 +332,7 @@ pub async fn run_streaming(
     }
     cmd.args(&spec.args)
         .envs(&spec.env)
+        .env(NO_BYTECODE.0, NO_BYTECODE.1)
         .stdin(if spec.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -467,6 +474,7 @@ pub async fn run_capped(spec: Spec, max: usize) -> std::io::Result<Captured> {
     }
     cmd.args(&spec.args)
         .envs(&spec.env)
+        .env(NO_BYTECODE.0, NO_BYTECODE.1)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -852,5 +860,35 @@ mod tests {
         assert!(!capped.timed_out && !capped.exceeded, "{capped:?}");
         assert_eq!(capped.stdout, b"hi\n");
         assert!(t.elapsed() < Duration::from_secs(6), "capped run returned after {:?}", t.elapsed());
+    }
+    /// Every process Hangar starts is told never to write Python bytecode (#65): the spawn sites set it
+    /// after the spec's own environment, so not even a spec that says otherwise starts without it.
+    #[tokio::test]
+    async fn every_process_is_told_never_to_write_bytecode() {
+        let show = "echo \"[$PYTHONDONTWRITEBYTECODE]\"";
+        assert_eq!(run(sh(show, 5000), None).await.expect("runs").stdout, "[1]\n");
+        let mut with_env = sh(show, 5000);
+        with_env.env.insert("PYTHONDONTWRITEBYTECODE".into(), "".into());
+        assert_eq!(run(with_env, None).await.expect("runs").stdout, "[1]\n", "after the spec's own environment");
+        let mut cleared = sh(show, 5000);
+        cleared.clear_env = Some(vec![("PATH".into(), std::env::var("PATH").unwrap_or_default())]);
+        assert_eq!(run(cleared, None).await.expect("runs").stdout, "[1]\n", "an AI tool's or a Hangar-run tool's cleared environment too");
+        let capped = run_capped(sh(show, 5000), 100).await.expect("runs");
+        assert_eq!(capped.stdout, b"[1]\n", "the capped runner (fetches, tools) as well");
+    }
+
+    #[tokio::test]
+    async fn a_poll_that_imports_a_sibling_module_leaves_no_pycache() {
+        if std::process::Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("sibling.py"), "X = 1\n").expect("write");
+        std::fs::write(dir.path().join("poll.py"), "import sibling\nprint(sibling.X)\n").expect("write");
+        let argv = ["python3".to_string(), "poll.py".to_string()];
+        let spec = Spec::from_argv(&argv, dir.path(), Duration::from_secs(10)).expect("spec");
+        let out = run(spec, None).await.expect("runs");
+        assert_eq!(out.stdout, "1\n", "{out:?}");
+        assert!(!dir.path().join("__pycache__").exists(), "it wrote bytecode beside what it reads");
     }
 }

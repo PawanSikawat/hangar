@@ -154,8 +154,13 @@ pub struct OnNote {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrintNow {
     Print(String),
-    /// What it may read cannot be fingerprinted in full; the reason, as a sentence.
-    Unsettled(String),
+    /// What it may read cannot be fingerprinted in full; the reason, as a sentence, and whether it
+    /// may be only for a moment (something changed while it was read): that holds a draft and never
+    /// stops an autopilot.
+    Unsettled {
+        why: String,
+        transient: bool,
+    },
 }
 
 /// What the runner does with an `auto` draft.
@@ -183,7 +188,7 @@ impl<S: crate::Scope> Engine<S> {
     pub async fn autopilot_print(&self, automation_id: &str) -> Result<String> {
         match self.autopilot_print_now(automation_id).await? {
             PrintNow::Print(p) => Ok(p),
-            PrintNow::Unsettled(why) => Err(EngineError::Invalid(why)),
+            PrintNow::Unsettled { why, .. } => Err(EngineError::Invalid(why)),
         }
     }
 
@@ -191,14 +196,16 @@ impl<S: crate::Scope> Engine<S> {
     /// fingerprinted in full), so that whatever stops an autopilot for it can say the true reason.
     pub async fn autopilot_print_now(&self, automation_id: &str) -> Result<PrintNow> {
         let manifest = self.current_manifest(automation_id).await?;
-        if let Some(why) = manifest.unsettled.clone() {
-            return Ok(PrintNow::Unsettled(why));
+        if let Some(u) = manifest.unsettled.clone() {
+            return Ok(PrintNow::Unsettled { why: u.why, transient: u.transient });
         }
         let version = match manifest.tool {
             Some(a) => self.detect_agent(a, false).await.version,
             None => None,
         };
-        Ok(manifest.print(&version).map_or_else(|| PrintNow::Unsettled("its inputs could not be settled".into()), PrintNow::Print))
+        Ok(manifest
+            .print(&version)
+            .map_or_else(|| PrintNow::Unsettled { why: "its inputs could not be settled".into(), transient: false }, PrintNow::Print))
     }
 
     /// The owner's decisions on an action's drafts from one automation, newest
@@ -325,7 +332,7 @@ impl<S: crate::Scope> Engine<S> {
         };
         let print = match now {
             PrintNow::Print(p) => p,
-            PrintNow::Unsettled(why) => return Ok(Err(why)),
+            PrintNow::Unsettled { why, .. } => return Ok(Err(why)),
         };
         let after = reg.automations.get(automation_id).map_or(core::DEFAULT_AFTER, |a| a.spec.analyse.autopilot_after());
         let streak = core::streak(self.autopilot_steps(automation_id, action).await?, &print);
@@ -454,7 +461,7 @@ impl<S: crate::Scope> Engine<S> {
         let (print, steps) = match (self.autopilot_print_now(&s.automation_id).await, self.autopilot_steps(&s.automation_id, action).await)
         {
             (Ok(PrintNow::Print(p)), Ok(st)) => (p, st),
-            (Ok(PrintNow::Unsettled(why)), _) => return Some(why),
+            (Ok(PrintNow::Unsettled { why, transient }), _) => return (!transient).then_some(why),
             _ => return Some("it could not be checked again".into()),
         };
         let streak = core::streak(steps, &print);
@@ -599,7 +606,12 @@ impl<S: crate::Scope> Engine<S> {
                 };
                 let (now, unsettled) = match self.autopilot_print_now(&d.automation_id).await {
                     Ok(PrintNow::Print(p)) => (Some(p), None),
-                    Ok(PrintNow::Unsettled(why)) => (None, Some(why)),
+                    // Something changing while it was read, still after a few tries: this draft waits for
+                    // the owner and the autopilot is left as it is. A busy folder cannot throw it away.
+                    Ok(PrintNow::Unsettled { why, transient: true }) => {
+                        return Gate::Waits(format!("Waiting for you: {why}; the autopilot is left on."));
+                    }
+                    Ok(PrintNow::Unsettled { why, .. }) => (None, Some(why)),
                     Err(_) => (None, None),
                 };
                 // What produces the drafts changed since the record was made: the earned autopilot
