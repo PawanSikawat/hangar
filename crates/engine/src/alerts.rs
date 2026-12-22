@@ -41,6 +41,8 @@ struct Claim {
     st: hangar_store::DigestState,
     batch: String,
     rows: Vec<hangar_store::HeldRow>,
+    /// The period whose "you are back" message this claim carries (#71): it is the one message of this pass.
+    back: Option<String>,
 }
 
 /// What this Mac has held that is due: each bucket is (every id read, the rows that still apply).
@@ -336,8 +338,8 @@ impl<S: crate::Scope> Engine<S> {
         format!("http://{}", self.registry().settings.listen)
     }
 
-    /// Where an alert of `urgency` goes for a target at `now`: its timing, its quiet hours and whether
-    /// critical alerts break through them. The one place that asks [`core::route`].
+    /// Where an alert of `urgency` goes for a target at `now`: its timing, whether it is held (its quiet hours or
+    /// away mode, `hold_for`) and whether critical alerts break through. The one place that asks [`core::route`].
     pub(crate) fn route_for(
         &self,
         urgency: core::Urgency,
@@ -346,7 +348,8 @@ impl<S: crate::Scope> Engine<S> {
         now: chrono::DateTime<Utc>,
     ) -> core::Route {
         let digest = self.alert_settings().is_ok_and(|s| s.digest_at.is_some());
-        core::route(urgency, when, crate::quiet::quiet_end(quiet, now).is_some(), quiet.critical_through, digest)
+        let hold = self.hold_for(quiet, now);
+        core::route(urgency, when, hold.held, hold.through, digest)
     }
 
     /// Raise an alert: this Mac's notification (unless muted or off) with the
@@ -663,6 +666,12 @@ impl<S: crate::Scope> Engine<S> {
         channels.extend(store.channels_low().await.unwrap_or_default());
         channels.extend(store.channels_quiet().await.unwrap_or_default());
         let base = self.alert_base();
+        self.away_upkeep(now_utc).await;
+        // After being away every channel has one message to say the owner is back, also with nothing held.
+        channels.extend(
+            self.back_due(now_utc).await.iter().filter_map(|t| t.parse::<ChannelKind>().ok()).filter(|k| settings.channels.contains_key(k)),
+        );
+        let mut waiting: Option<usize> = None;
 
         // Phase 1: claim. Each channel's due rows move to `digesting` under a batch, durably, before anything is
         // sent. Every row is checked against what is true now: a draft decided, expired or snoozed meanwhile, a
@@ -678,10 +687,13 @@ impl<S: crate::Scope> Engine<S> {
             if st.retry.is_some_and(|r| r > now_utc) {
                 continue;
             }
-            // Nothing else is sent inside the channel's quiet hours; it all waits, in the database.
-            if crate::quiet::quiet_end(&c.quiet, now_utc).is_some() {
+            // Nothing else is sent while the channel is held (its quiet hours or away mode); it all waits, in the
+            // database.
+            if self.hold_for(&c.quiet, now_utc).held {
                 continue;
             }
+            // The one message that says the owner is back (#71), claimed in the database before anything is sent.
+            let back = self.claim_back(ch.as_str(), now_utc).await;
             let at = digest_at(c.when.at());
             // `claim_day`: the digest is due, so its day is recorded; a channel at once with only
             // old summary rows waiting gets them without using up the day.
@@ -699,7 +711,7 @@ impl<S: crate::Scope> Engine<S> {
                 let _gate = self.inner.alert_gate.lock().await;
                 store.claim_held(ch, &batch, &states, claim_day.then(|| now.date_naive())).await.unwrap_or_default()
             };
-            if rows.is_empty() {
+            if rows.is_empty() && back.is_none() {
                 continue; // nothing that day: nothing is sent
             }
             let mut keep = Vec::with_capacity(rows.len());
@@ -717,7 +729,7 @@ impl<S: crate::Scope> Engine<S> {
                 }
                 keep.push(r.clone());
             }
-            claims.push(Claim { ch, c: c.clone(), st, batch, rows: keep });
+            claims.push(Claim { ch, c: c.clone(), st, batch, rows: keep, back });
         }
 
         // The Mac's rows are read once, by id, under the same checks.
@@ -749,11 +761,17 @@ impl<S: crate::Scope> Engine<S> {
             let rows: Vec<(AlertKind, Option<String>)> =
                 if digest { all.values().cloned().collect() } else { cl.rows.iter().map(|r| (r.kind, r.automation.clone())).collect() };
             let counts = core::digest_counts(&rows);
-            let nothing = cl.rows.is_empty();
+            let nothing = cl.rows.is_empty() && cl.back.is_none();
             let mut code = 200;
             if !nothing {
                 let since = cl.st.at.map(|t| hangar_core::why::since_text(&t.with_timezone(&chrono::Local), &now));
-                let (url, body) = if digest {
+                let (url, body) = if cl.back.is_some() {
+                    let waiting = match waiting {
+                        Some(n) => n,
+                        None => *waiting.insert(self.back_waiting().await),
+                    };
+                    cl.c.secret.back_request(&counts, waiting, &base, &self.now().to_rfc3339())
+                } else if digest {
                     cl.c.secret.digest_request(&counts, since.as_deref(), &base, &self.now().to_rfc3339())
                 } else {
                     cl.c.secret.quiet_request(&counts, &base, &self.now().to_rfc3339())
@@ -771,16 +789,27 @@ impl<S: crate::Scope> Engine<S> {
                 hangar_store::DigestOutcome::Retry(now_utc + wait)
             };
             let _ = store.finish_batch(cl.ch, &cl.batch, outcome, self.now(), digest).await;
+            if let Some(episode) = cl.back.as_deref() {
+                // Sent (or refused for good), or due again for the next pass when the post failed and the rows are back.
+                self.finish_back(episode, cl.ch.as_str(), ok || refused).await;
+            }
             if !nothing {
                 self.note_channel(cl.ch, code).await;
                 if ok {
-                    self.friction_folded(cl.ch.as_str(), if digest { "digest" } else { "quiet" }, cl.rows.len());
+                    let how = if cl.back.is_some() {
+                        "back"
+                    } else if digest {
+                        "digest"
+                    } else {
+                        "quiet"
+                    };
+                    self.friction_folded(cl.ch.as_str(), how, cl.rows.len());
                 }
             }
             sent += usize::from(ok && !nothing);
         }
         let mac_counts: Vec<(AlertKind, Option<String>)> = digest_rows.values().cloned().collect();
-        sent += self.show_mac_digests(now, &mac, &mac_counts).await;
+        sent += self.show_mac_digests(now, &settings, &mac, &mac_counts).await;
         if sent > 0 {
             self.inner.bus.publish("alert", None);
         }
@@ -880,7 +909,7 @@ impl<S: crate::Scope> Engine<S> {
         let now_utc = now.with_timezone(&Utc);
         let mut mac = MacHeld::default();
         self.promote_mac_critical(settings, now_utc).await;
-        if crate::quiet::quiet_end(&settings.macos_quiet, now_utc).is_some() {
+        if self.hold_for(&settings.macos_quiet, now_utc).held {
             return mac;
         }
         let st = store.digest_state(hangar_store::MAC_CHANNEL).await.unwrap_or_default();
@@ -918,11 +947,20 @@ impl<S: crate::Scope> Engine<S> {
     /// notification (at the one digest time), and what its quiet hours held as another (once they end). Shown
     /// first, then recorded by id: a stop in between shows it again, once; never lost. An alert saved while it was
     /// shown is simply still waiting for the next one.
-    async fn show_mac_digests(&self, now: chrono::DateTime<chrono::Local>, mac: &MacHeld, counts: &[(AlertKind, Option<String>)]) -> usize {
+    async fn show_mac_digests(
+        &self,
+        now: chrono::DateTime<chrono::Local>,
+        settings: &core::Settings,
+        mac: &MacHeld,
+        counts: &[(AlertKind, Option<String>)],
+    ) -> usize {
         let store = &self.inner.store;
         let base = self.alert_base();
         let at = self.now();
         let mut sent = 0;
+        // After being away this Mac says once that the owner is back, folding in what its hold kept (#71).
+        let now_utc = now.with_timezone(&Utc);
+        let back = if self.hold_for(&settings.macos_quiet, now_utc).held { None } else { self.claim_back(crate::away::MAC, now_utc).await };
         let n = mac.summary.1.len() + mac.low.1.len();
         if n > 0 {
             let since = mac.summary_at.map(|t| hangar_core::why::since_text(&t.with_timezone(&chrono::Local), &now));
@@ -945,9 +983,16 @@ impl<S: crate::Scope> Engine<S> {
             let when = if mac.low.0.is_empty() { mac.low_at.unwrap_or(at) } else { at };
             let _ = store.mac_shown(hangar_store::MAC_LOW, mac.low.0.clone(), when, Some(now.date_naive())).await;
         }
-        if !mac.quiet.1.is_empty() {
-            let own = core::digest_counts(&mac.quiet.1.iter().map(|r| (r.kind, r.automation.clone())).collect::<Vec<_>>());
-            let k = mac.quiet.1.len();
+        let own = core::digest_counts(&mac.quiet.1.iter().map(|r| (r.kind, r.automation.clone())).collect::<Vec<_>>());
+        let k = mac.quiet.1.len();
+        if let Some(episode) = &back {
+            let waiting = self.back_waiting().await;
+            self.inner.notifier.notify("Hangar: welcome back", &core::back_text(&own, waiting, &base));
+            // Shown, then marked: a stop in between shows it again at the next start, never not at all.
+            self.finish_back(episode, crate::away::MAC, true).await;
+            self.friction_folded("macos", "back", k);
+            sent += 1;
+        } else if !mac.quiet.1.is_empty() {
             self.inner.notifier.notify(
                 &format!("Hangar: {k} alert{} held during quiet hours", if k == 1 { "" } else { "s" }),
                 &core::quiet_text(&own, &base),
@@ -1020,6 +1065,8 @@ impl<S: crate::Scope> Engine<S> {
         self.load_snoozing().await;
         // A summary claimed but not settled when it stopped is sent again.
         let _ = self.inner.store.reset_digesting().await;
+        // A "you are back" message a stopped process was sending may or may not have gone: it is sent again (#71).
+        let _ = self.inner.store.reset_away_back().await;
         // A settings file that cannot be read says nothing about the channels:
         // what waits stays waiting for the next start, instead of being
         // dropped as if its channel were gone (#40 Y3-F10).
@@ -1074,8 +1121,7 @@ impl<S: crate::Scope> Engine<S> {
         } else {
             0
         };
-        let macos_quiet_waiting =
-            if s.macos_quiet.is_on() { self.inner.store.mac_waiting_tag("macos (quiet)").await.unwrap_or(0) } else { 0 };
+        let macos_quiet_waiting = self.inner.store.mac_waiting_tag("macos (quiet)").await.unwrap_or(0);
         AlertsView {
             channels,
             macos_when: s.macos_when,

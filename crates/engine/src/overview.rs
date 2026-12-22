@@ -36,8 +36,19 @@ pub struct Overview {
     pub automations_unhealthy: usize,
     pub problems: usize,
     pub paused_all: bool,
+    /// Away mode (#71) while it is on: what the banner on every page says.
+    pub away: Option<AwayBrief>,
     /// What the Library's tabs count (#30), as each page lists it.
     pub library: LibraryCounts,
+}
+
+/// Away mode as the banner shows it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AwayBrief {
+    /// The period, so a button that ends it names the one the page showed.
+    pub episode: String,
+    pub until: chrono::DateTime<chrono::Utc>,
+    pub critical_through: bool,
 }
 
 /// The Library's tabs (#30): skills and guidelines include automations' own.
@@ -119,8 +130,11 @@ impl<S: crate::Scope> Engine<S> {
             .keys()
             .filter(|id| self.cached_health(&format!("automation:{id}")).is_some_and(|h| h.status == CheckStatus::Fail))
             .count();
+        let inbox = waiting_drafts + waiting_suggestions + needs.len();
+        // A return (#71) is cleared the moment the Inbox is empty, not at a sampling pass.
+        self.away_note_inbox(inbox).await;
         Ok(Overview {
-            inbox: waiting_drafts + waiting_suggestions + needs.len(),
+            inbox,
             waiting_drafts,
             waiting_suggestions,
             waiting_needs: needs.len(),
@@ -136,6 +150,7 @@ impl<S: crate::Scope> Engine<S> {
             automations_unhealthy: unhealthy,
             problems: reg.problems.len(),
             paused_all: store.paused_all().await?,
+            away: self.away_on(self.now()).map(|a| AwayBrief { episode: a.episode, until: a.until, critical_through: a.critical_through }),
             library: LibraryCounts::of(&reg),
         })
     }

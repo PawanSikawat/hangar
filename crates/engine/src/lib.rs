@@ -24,6 +24,7 @@ pub mod auto;
 pub mod autopilot;
 pub mod autoretry;
 pub mod autoverify;
+pub mod away;
 pub mod batch;
 pub mod budget;
 pub mod bus;
@@ -90,6 +91,8 @@ pub mod tune;
 pub mod why;
 pub mod workspace;
 
+#[cfg(test)]
+mod away_tests;
 #[cfg(test)]
 mod quiet_tests;
 

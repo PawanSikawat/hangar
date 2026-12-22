@@ -288,6 +288,8 @@ pub struct Inner {
     pub(crate) watch_disk: bool,
     /// When the scheduler last looked for stalled cases.
     pub(crate) stale_checked: Mutex<Option<crate::Mono>>,
+    /// The last problem with `state/away.json` that was said, so one that stays is said once (#71).
+    pub(crate) away_warned: Mutex<Option<String>>,
     /// When the owner was last told Hangar could not save its records (#18).
     pub(crate) records_alarm: Mutex<Option<crate::Mono>>,
     /// Held by every edit of a definition file, from reading it to keeping
@@ -538,6 +540,7 @@ impl EngineBuilder {
                 evals_on_change: self.evals_on_change,
                 watch_disk: self.watch_disk,
                 stale_checked: Mutex::new(None),
+                away_warned: Mutex::new(None),
                 records_alarm: Mutex::new(None),
                 edits: tokio::sync::Mutex::new(()),
                 decisions: tokio::sync::Mutex::new(()),

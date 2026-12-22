@@ -16,10 +16,10 @@ use crate::notify::RecordingNotifier;
 use crate::quiet::window_around;
 use crate::snooze::SnoozeFor;
 
-const SLACK: &str = "https://hooks.slack.com/services/T0/B0/secretpart";
+pub(crate) const SLACK: &str = "https://hooks.slack.com/services/T0/B0/secretpart";
 const TELEGRAM: &str = "123456789:AAEabcdefghijklmnopqrstuvwxyz0123";
 
-fn home(notifications: bool) -> tempfile::TempDir {
+pub(crate) fn home(notifications: bool) -> tempfile::TempDir {
     let home = tempfile::tempdir().expect("tempdir");
     std::fs::write(home.path().join("hangar.yaml"), format!("notifications: {notifications}\nclaude_binary: sh\n")).expect("settings");
     std::fs::create_dir_all(home.path().join("automations/vote")).expect("mkdir");
@@ -27,18 +27,23 @@ fn home(notifications: bool) -> tempfile::TempDir {
     home
 }
 
-struct H {
-    e: Engine,
+pub(crate) struct H {
+    pub(crate) e: Engine,
     /// The engine's clock: quiet hours, digests and snoozes read the time the test sets (#66).
-    clock: crate::Clock,
-    notes: RecordingNotifier,
-    sender: RecordingSender,
+    pub(crate) clock: crate::Clock,
+    pub(crate) notes: RecordingNotifier,
+    pub(crate) sender: RecordingSender,
 }
 
 /// An engine on `home`, its records in `db` (a second one on the same file is a restart).
-fn engine(home: &Path, db: &Path) -> H {
+pub(crate) fn engine(home: &Path, db: &Path) -> H {
+    engine_answering(home, db, 200)
+}
+
+/// [`engine`] whose channels answer every post with `code`.
+pub(crate) fn engine_answering(home: &Path, db: &Path, code: u16) -> H {
     let notes = RecordingNotifier::default();
-    let sender = RecordingSender::answering(200);
+    let sender = RecordingSender::answering(code);
     let clock = crate::Clock::manual();
     let e = Engine::builder(home)
         .store(Store::open(db).expect("store"))
@@ -50,7 +55,7 @@ fn engine(home: &Path, db: &Path) -> H {
     H { e, clock, notes, sender }
 }
 
-async fn until<F: std::future::Future<Output = bool>>(mut f: impl FnMut() -> F) {
+pub(crate) async fn until<F: std::future::Future<Output = bool>>(mut f: impl FnMut() -> F) {
     for _ in 0..500 {
         if f().await {
             return;
@@ -61,7 +66,7 @@ async fn until<F: std::future::Future<Output = bool>>(mut f: impl FnMut() -> F) 
 }
 
 /// The rules a real call site declares for `kind` about `link` (see the site-by-site test below).
-fn rules_at(kind: Kind, link: &str) -> Rules {
+pub(crate) fn rules_at(kind: Kind, link: &str) -> Rules {
     let id = link.rsplit('/').next().unwrap_or_default();
     match kind {
         Kind::Approval => Rules::approval(id),
@@ -74,19 +79,19 @@ fn rules_at(kind: Kind, link: &str) -> Rules {
 }
 
 /// Raise `kind` for `vote` and wait until its record is saved (the alert task has then written its holds).
-async fn raise(h: &H, kind: Kind) {
+pub(crate) async fn raise(h: &H, kind: Kind) {
     let before = h.e.store().list_alerts(None, None, 100).await.expect("alerts").len();
     h.e.alert(Alert::new(kind, rules_at(kind, "runs/r1")).of("vote").at("runs/r1"), "Title", "Body");
     until(|| async { h.e.store().list_alerts(None, None, 100).await.expect("alerts").len() == before + 1 }).await;
     tokio::time::sleep(Duration::from_millis(30)).await;
 }
 
-async fn slack(h: &H, kinds: Vec<Kind>) {
+pub(crate) async fn slack(h: &H, kinds: Vec<Kind>) {
     h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK.into() }), kinds).await.expect("slack");
 }
 
 /// A draft of the `vote` automation in `status`.
-fn draft(id: &str, status: hangar_core::enums::DraftStatus) -> hangar_core::model::Draft {
+pub(crate) fn draft(id: &str, status: hangar_core::enums::DraftStatus) -> hangar_core::model::Draft {
     hangar_core::model::Draft {
         id: id.into(),
         run_id: "r".into(),
@@ -110,7 +115,7 @@ fn draft(id: &str, status: hangar_core::enums::DraftStatus) -> hangar_core::mode
 }
 
 /// A finished run `r` of `vote` (what a draft belongs to), reporting `deadline` when given.
-async fn save_run(h: &H, deadline: Option<chrono::DateTime<Utc>>) {
+pub(crate) async fn save_run(h: &H, deadline: Option<chrono::DateTime<Utc>>) {
     let run: hangar_core::model::Run = serde_json::from_value(serde_json::json!({
         "id": "r", "automation_id": "vote", "case_id": null, "trigger": "manual", "title": "Vote", "status": "succeeded",
         "closure": "closed", "summary": null, "error": null, "inputs": {}, "event": null, "findings": [], "cost_usd": null, "kind": "real",
@@ -122,18 +127,18 @@ async fn save_run(h: &H, deadline: Option<chrono::DateTime<Utc>>) {
 }
 
 /// Raise `kind` for `vote` about the page `link`, and wait until its record is saved.
-async fn raise_at(h: &H, kind: Kind, link: &str) {
+pub(crate) async fn raise_at(h: &H, kind: Kind, link: &str) {
     let before = h.e.store().list_alerts(None, None, 100).await.expect("alerts").len();
     h.e.alert(Alert::new(kind, rules_at(kind, link)).of("vote").at(link), "Title", "Body");
     until(|| async { h.e.store().list_alerts(None, None, 100).await.expect("alerts").len() == before + 1 }).await;
     tokio::time::sleep(Duration::from_millis(30)).await;
 }
 
-fn quiet_now(h: &H) -> Quiet {
+pub(crate) fn quiet_now(h: &H) -> Quiet {
     window_around(h.clock.local(), Dur::hours(1), Dur::hours(1))
 }
 
-fn text(body: &str) -> String {
+pub(crate) fn text(body: &str) -> String {
     serde_json::from_str::<serde_json::Value>(body).expect("json")["text"].as_str().unwrap_or_default().to_string()
 }
 
@@ -741,7 +746,7 @@ fn every_alert_raising_site_declares_the_rules_its_kind_expects() {
     let mut sites = 0;
     for f in std::fs::read_dir(&dir).expect("src") {
         let path = f.expect("entry").path();
-        if path.extension().is_none_or(|e| e != "rs") || path.ends_with("quiet_tests.rs") {
+        if path.extension().is_none_or(|e| e != "rs") || path.ends_with("quiet_tests.rs") || path.ends_with("away_tests.rs") {
             continue;
         }
         let text = std::fs::read_to_string(&path).expect("source");

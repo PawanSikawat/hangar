@@ -132,9 +132,15 @@ impl<S: crate::Scope> Engine<S> {
     /// `stale_after_days` one "check on it" item. A second one only after
     /// the owner said the first came too early (#14 slice 6), one week later
     /// for each such reminder, so the safety net stays for that case too.
+    ///
+    /// Not while the owner is away (#71): a reminder would only wait in the Inbox for a person who asked not to be
+    /// asked. The cases stay stale, so the first pass after the return raises them.
     pub async fn check_stale_cases(&self) -> usize {
         let reg = self.registry();
         let now = self.now();
+        if self.away_on(now).is_some() {
+            return 0;
+        }
         let mut created = 0;
         for a in reg.automations.values() {
             let Some(LifecycleSpec::Case(l)) = &a.spec.lifecycle else { continue };

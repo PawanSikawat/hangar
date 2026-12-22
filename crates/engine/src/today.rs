@@ -49,6 +49,12 @@ pub struct Line {
     pub when: Option<String>,
     /// The existing page the line's action opens.
     pub href: String,
+    /// For a draft on the return list (#71): the deadline that puts it first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<DateTime<Utc>>,
+    /// `deadline` as a phrase in the home's zone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadline_when: Option<String>,
     /// For a need: the Inbox row itself, with its question and recommendation (#46).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub need: Option<Need>,
@@ -97,6 +103,22 @@ pub struct NextSection {
     pub unreadable: Vec<String>,
 }
 
+/// Away mode as Today shows it (#71): while it is on, the banner; after it, the heading of the one list.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AwayToday {
+    /// `on` while away, `back` when the owner returned and has not looked since.
+    pub state: &'static str,
+    pub started_at: DateTime<Utc>,
+    pub until: DateTime<Utc>,
+    /// When it was or will be over, and whether the owner ended it early.
+    pub over_at: DateTime<Utc>,
+    pub ended_early: bool,
+    pub critical_through: bool,
+    /// `over_at` and `started_at` as phrases in the home's zone.
+    pub over_when: String,
+    pub started_when: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Today {
     /// When this was computed: what the page sends back to say it showed everything up to here.
@@ -112,6 +134,9 @@ pub struct Today {
     pub next: NextSection,
     /// "Nothing needs you. Next run: ..." Only when every source was read and nothing needs the owner.
     pub quiet: Option<String>,
+    /// Away mode (#71), while it is on or when the owner has just come back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub away: Option<AwayToday>,
 }
 
 /// What each source gave: its rows, or why they could not be read.
@@ -131,6 +156,9 @@ pub struct Sources {
     pub schedules: std::result::Result<Vec<(String, String)>, String>,
     /// `automation id -> stale_after_days`.
     pub stale_days: Vec<(String, u32)>,
+    /// The return list (#71) puts what waits in order of deadline and urgency: the waiting drafts' deadlines, by the
+    /// href of their line. `None` for the ordinary page, which keeps its order.
+    pub deadlines: Option<Vec<(String, DateTime<Utc>)>>,
 }
 
 fn e2s<T>(r: Result<T>) -> std::result::Result<T, String> {
@@ -164,8 +192,41 @@ impl<S: crate::Scope> Engine<S> {
         Z::Offset: std::fmt::Display,
     {
         let since = since.unwrap_or(now - Duration::hours(FIRST_VISIT_HOURS)).min(now);
-        let src = self.today_sources(since).await;
-        build(&src, tz, now, since, known)
+        // Away mode (#71): while it is on, a banner; once it is over and the owner has not looked since, the same
+        // list counts from the moment they left, and what waits is put in order of deadline and urgency.
+        let stored = self.away_state().ok().flatten();
+        let back = stored.clone().filter(|a| !a.is_on(now) && a.over_at() > since);
+        let from = back.as_ref().map_or(since, |a| since.min(a.started_at));
+        let mut src = self.today_sources(from).await;
+        if back.is_some() {
+            src.deadlines = Some(self.waiting_deadlines().await);
+        }
+        let mut today = build(&src, tz, now, from, known);
+        let phrase = |t: DateTime<Utc>| hangar_core::why::since_text(&t.with_timezone(tz), &now.with_timezone(tz));
+        today.away = stored.filter(|a| a.is_on(now) || back.is_some()).map(|a| AwayToday {
+            state: if a.is_on(now) { "on" } else { "back" },
+            started_at: a.started_at,
+            until: a.until,
+            over_at: a.over_at(),
+            ended_early: a.ended_at.is_some_and(|e| e < a.until),
+            critical_through: a.critical_through,
+            over_when: if a.is_on(now) { when_text(&a.until.with_timezone(tz), &now.with_timezone(tz)) } else { phrase(a.over_at()) },
+            started_when: phrase(a.started_at),
+        });
+        today
+    }
+
+    /// Each waiting draft's deadline, by the href of its line on Today.
+    async fn waiting_deadlines(&self) -> Vec<(String, DateTime<Utc>)> {
+        let waiting =
+            DraftFilter { statuses: vec![DraftStatus::Pending], limit: Some(crate::overview::INBOX_DRAFTS), ..Default::default() };
+        let mut out = Vec::new();
+        for d in self.store().list_drafts(waiting).await.unwrap_or_default() {
+            if let Some(at) = self.draft_deadline(&d).await {
+                out.push((format!("#/inbox/{}", d.id), at));
+            }
+        }
+        out
     }
 
     /// The owner has looked at Today up to `through` in the browser holding `token` (#49). Refused when a "since"
@@ -203,6 +264,7 @@ impl<S: crate::Scope> Engine<S> {
             Ok(out)
         };
         Sources {
+            deadlines: None,
             needs: self.needs().await,
             drafts: match store.list_drafts(waiting).await {
                 Ok(v) => Ok(self.awake_drafts(v).await),
@@ -277,6 +339,8 @@ where
             at,
             when,
             href,
+            deadline: None,
+            deadline_when: None,
             need: None,
         };
 
@@ -339,6 +403,14 @@ where
             }));
         }
         Err(e) => now_s.unreadable.push(unreadable("action items", e)),
+    }
+    // The return list (#71): what has a deadline first, soonest first, then what is critical, then the Inbox's own order.
+    if let Some(deadlines) = &src.deadlines {
+        for r in &mut rows {
+            r.deadline = deadlines.iter().find(|(h, _)| *h == r.href).map(|(_, at)| *at);
+            r.deadline_when = r.deadline.map(&phrase);
+        }
+        rows.sort_by_key(|r| (r.deadline.is_none(), r.deadline, !r.need.as_ref().is_some_and(|n| n.critical)));
     }
     now_s.more = rows.len().saturating_sub(NOW_MAX);
     rows.truncate(NOW_MAX);
@@ -429,6 +501,15 @@ where
         Err(e) => news.unreadable.push(unreadable("cases", e)),
     }
     found.sort_by_key(|a| std::cmp::Reverse(a.0));
+    // The return list (#71) tells what went out on its own first, then what ended, then runs; newest first within each.
+    if src.deadlines.is_some() {
+        let rank = |k: &str| match k {
+            "auto_sent" => 0,
+            "case_closed" => 1,
+            _ => 2,
+        };
+        found.sort_by_key(|(t, l)| (rank(l.kind), std::cmp::Reverse(*t)));
+    }
     news.total = found.len();
     if found.len() > SINCE_MAX_LINES {
         // A source that hit its cap stays, whatever it matched: it is "at least", never nothing.
@@ -536,7 +617,7 @@ where
         Some((t, id)) => format!("Nothing needs you. Next run: {id} at {}.", phrase(t)),
         None => "Nothing needs you.".to_string(),
     });
-    Today { generated_at: now, since, since_when: past(since), since_known, now: now_s, news, next: next_s, quiet }
+    Today { generated_at: now, since, since_when: past(since), since_known, now: now_s, news, next: next_s, quiet, away: None }
 }
 
 /// The delivered drafts that went out on their own (policy `auto`, not a shadow), and how many rows were read.
