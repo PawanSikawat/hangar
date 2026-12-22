@@ -1219,6 +1219,10 @@ impl<S: crate::Scope> Engine<S> {
     async fn agent_status(&self, agent: Agent, info: AgentInfo) -> AgentStatus {
         let reg = self.registry();
         let defaults = reg.settings.agent(agent);
+        // The busy flag is read before the stored state: the work stores its result before it clears the flag, so a
+        // view that sees it idle also sees that result (read the other way round, it could show idle with the old one).
+        let verifying = self.inner.verifying.lock().map(|v| v.contains(&agent)).unwrap_or(false);
+        let auto_checking = self.auto_checking(agent);
         let verification = self.agent_verification(agent).await;
         let needs = self.inner.executors.get(agent.as_str()).is_some_and(|e| e.needs_verification());
         let verified_current = verification.as_ref().is_some_and(|v| Some(&v.version) == info.version.as_ref() && v.probe >= PROBE);
@@ -1252,8 +1256,8 @@ impl<S: crate::Scope> Engine<S> {
             effort: defaults.effort,
             efforts: agent.efforts(),
             used_by: reg.automations.values().filter(|a| reg.executor_of(&a.spec).agent() == Some(agent)).map(|a| a.id.clone()).collect(),
-            verifying: self.inner.verifying.lock().map(|v| v.contains(&agent)).unwrap_or(false),
-            auto_checking: self.auto_checking(agent),
+            verifying,
+            auto_checking,
             auto_verify: reg.settings.auto_verify(agent),
             runs_waiting: self.runs_waiting_for(agent),
             needs_verification: needs,

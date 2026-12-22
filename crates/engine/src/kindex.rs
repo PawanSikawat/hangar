@@ -658,12 +658,14 @@ impl<S: crate::Scope> Engine<S> {
     pub fn knowledge_index(&self, id: &str) -> Result<IndexView> {
         let reg = self.registry();
         let k = reg.knowledge.get(id).ok_or_else(|| EngineError::NotFound(format!("knowledge {id}")))?;
+        // The busy flag is read before the stored state: the work stores its result before it clears the flag, so a
+        // view that sees it idle also sees that result (read the other way round, it could show idle with the old one).
+        let indexing = self.inner.indexing.lock().is_ok_and(|b| b.contains(id));
         let index = self.inner.kindex.pack(id)?;
         let changes = match &index {
             Some(p) if p.generation > 0 => self.inner.kindex.changed_since(id, p.generation - 1, 50)?,
             _ => vec![],
         };
-        let indexing = self.inner.indexing.lock().is_ok_and(|b| b.contains(id));
         Ok(IndexView { access: k.spec.access, index, changes, indexing })
     }
 

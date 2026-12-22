@@ -171,6 +171,9 @@ impl<S: crate::Scope> Engine<S> {
         let reg = self.registry();
         let k = reg.knowledge.get(id).ok_or_else(|| EngineError::NotFound(format!("knowledge {id}")))?;
         let Some(spec) = &k.spec.derive else { return Err(EngineError::Invalid(format!("{id} has no derive"))) };
+        // The busy flag is read before the stored state: the work stores its result before it clears the flag, so a
+        // view that sees it idle also sees that result (read the other way round, it could show idle with the old one).
+        let deriving = self.inner.deriving.lock().is_ok_and(|b| b.contains(id));
         let blocked = match self.inner.kindex.pack(id)? {
             None => Some("the pack is not indexed yet".to_string()),
             Some(p) if p.refused.is_some() => p.refused,
@@ -212,7 +215,7 @@ impl<S: crate::Scope> Engine<S> {
             month_usd: month,
             max_usd_per_month: spec.max_usd_per_month,
             max_values: spec.max_values,
-            deriving: self.inner.deriving.lock().is_ok_and(|b| b.contains(id)),
+            deriving,
             blocked,
         })
     }

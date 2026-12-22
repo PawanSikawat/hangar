@@ -318,13 +318,16 @@ impl<S: crate::Scope> Engine<S> {
 
     /// Where setup is.
     pub async fn setup_view(&self) -> SetupView {
-        let progress = self.setup_progress().await;
+        // Whether it runs is read before where it is: a drive saves its last step before it stops running, so
+        // a view that sees it stopped also sees that step. Read the other way round, a drive finishing between
+        // the two reads showed a stopped setup at a step it had already left.
         let (running, trials, notes) = self
             .inner
             .setup
             .lock()
             .map(|m| (m.running, m.trials.clone(), m.notes.clone()))
             .unwrap_or_else(|_| (false, BTreeMap::new(), BTreeMap::new()));
+        let progress = self.setup_progress().await;
         let state = match &progress {
             None => "new",
             Some(p) if p.dismissed => "dismissed",
