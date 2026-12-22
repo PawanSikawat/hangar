@@ -262,6 +262,7 @@ async fn alerts_a_stopped_hangar_left_waiting_are_sent_at_startup() {
         text: "Free disk space is low.".into(),
         sent_to: vec!["slack".into()],
         rules: hangar_core::alerts::Rules::normal(),
+        count: None,
     };
     h.e.store().save_alert(row).await.expect("alert");
     let d = |id: &str, ch: ChannelKind| hangar_store::Delivery {
@@ -283,6 +284,60 @@ async fn alerts_a_stopped_hangar_left_waiting_are_sent_at_startup() {
     assert!(h.e.store().pending_deliveries().await.expect("pending").is_empty(), "sent, and the one with no channel dropped");
 }
 
+/// #73: the number an alert's sentence was made from is kept with it, so what a stopped Hangar left
+/// waiting is sent with the same words (it said "after 2 automatic retries", and "3 evals failed", too).
+#[tokio::test]
+async fn a_resumed_alert_says_the_same_as_when_it_was_raised() {
+    let h = harness();
+    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK.into() }), vec![Kind::RunFailed, Kind::Evals])
+        .await
+        .expect("set up");
+    let now = chrono::Utc::now();
+    for (id, kind, count) in [("a1", Kind::RunFailed, Some(2)), ("a2", Kind::Evals, Some(3)), ("a3", Kind::RunFailed, None)] {
+        h.e.store()
+            .save_alert(hangar_store::AlertRow {
+                id: id.into(),
+                at: now,
+                kind,
+                automation: Some("vote".into()),
+                link: None,
+                text: "t".into(),
+                sent_to: vec!["slack".into()],
+                rules: hangar_core::alerts::Rules::normal(),
+                count,
+            })
+            .await
+            .expect("alert");
+        let back = h.e.store().get_alert(id).await.expect("get").expect("kept");
+        assert_eq!(back.count, count, "the count is stored with the alert");
+        h.e.store()
+            .add_delivery(hangar_store::Delivery {
+                id: format!("d-{id}"),
+                alert_id: id.into(),
+                channel: ChannelKind::Slack,
+                kind,
+                state: "pending".into(),
+                attempts: 0,
+                code: 0,
+                at: now,
+                next_try: None,
+                automation: Some("vote".into()),
+            })
+            .await
+            .expect("waiting");
+    }
+    assert_eq!(h.e.resume_alerts().await, 3);
+    let texts: Vec<String> = h
+        .sender
+        .requests()
+        .iter()
+        .map(|r| serde_json::from_str::<serde_json::Value>(&r.body).expect("json")["text"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(texts.iter().any(|t| t.starts_with("vote: a run failed after 2 automatic retries.")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.starts_with("vote: 3 evals failed.")), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "vote: a run failed."), "no count, the plain sentence: {texts:?}");
+}
+
 /// #40 Y3-F10: a settings file that cannot be read does not drop what waits.
 #[tokio::test]
 async fn deliveries_wait_while_the_alert_settings_cannot_be_read() {
@@ -298,6 +353,7 @@ async fn deliveries_wait_while_the_alert_settings_cannot_be_read() {
             text: "A run failed.".into(),
             sent_to: vec!["slack".into()],
             rules: hangar_core::alerts::Rules::normal(),
+            count: None,
         })
         .await
         .expect("alert");

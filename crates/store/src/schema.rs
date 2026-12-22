@@ -646,6 +646,8 @@ const MIGRATIONS: &[&str] = &[
     CREATE UNIQUE INDEX auto_retries_attempt ON auto_retries (root_id, attempt);
     CREATE INDEX auto_retries_due ON auto_retries (state, due_at);
     CREATE INDEX auto_retries_new_run ON auto_retries (new_run_id);
+    -- The number an alert's sentence was made from, so a send that resumes after a restart says the same.
+    ALTER TABLE alerts ADD COLUMN count INTEGER;
     "#,
 ];
 

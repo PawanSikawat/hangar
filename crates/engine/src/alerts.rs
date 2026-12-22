@@ -420,6 +420,7 @@ impl<S: crate::Scope> Engine<S> {
                 text: core::outward(&a, &e.alert_base()),
                 sent_to: to,
                 rules: a.rules.clone(),
+                count: a.count,
             };
             let id = row.id.clone();
             if mac {
@@ -792,7 +793,7 @@ impl<S: crate::Scope> Engine<S> {
             kind: row.kind,
             automation: row.automation.clone(),
             link: row.link.clone(),
-            count: None,
+            count: row.count,
             usd: None,
             rules: row.rules.clone(),
         }
@@ -1037,7 +1038,7 @@ impl<S: crate::Scope> Engine<S> {
                 let _ = self.inner.store.update_delivery(&d.id, "dropped", d.attempts, d.code, None).await;
                 continue;
             };
-            let a = Alert { kind: row.kind, automation: row.automation, link: row.link, count: None, usd: None, rules: row.rules };
+            let a = Alert { kind: row.kind, automation: row.automation, link: row.link, count: row.count, usd: None, rules: row.rules };
             let secret = ch.secret.clone();
             self.attempt(Delivery { attempts: 0, ..d }, &a, &secret, 0).await;
             n += 1;

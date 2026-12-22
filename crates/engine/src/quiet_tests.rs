@@ -607,6 +607,7 @@ async fn release_reads_only_the_rules_the_alert_declared() {
         text: "t".into(),
         sent_to: vec![],
         rules,
+        count: None,
     };
     // Whatever the kind: with `Never` it is always said, even about a decided draft.
     for k in Kind::ALL {
@@ -644,6 +645,7 @@ async fn an_old_row_with_no_rules_is_delivered_when_quiet_hours_end() {
             text: "t".into(),
             sent_to: vec!["slack (quiet)".into()],
             rules: Rules::from_json(None),
+            count: None,
         })
         .await
         .expect("alert");

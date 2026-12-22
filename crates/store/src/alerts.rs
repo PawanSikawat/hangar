@@ -28,6 +28,9 @@ pub struct AlertRow {
     pub sent_to: Vec<String>,
     /// What it declared about itself when it was raised (#50); [`Rules::legacy`] for one stored without.
     pub rules: Rules,
+    /// The number its sentence was made from (evals that failed, automatic retries that came first), kept
+    /// so a send that resumes after a restart says the same (#73).
+    pub count: Option<u32>,
 }
 
 /// One delivery of an alert to a channel.
@@ -87,6 +90,7 @@ fn alert_from(r: &Row<'_>) -> rusqlite::Result<AlertRow> {
         text: r.get("text")?,
         sent_to: to.split(',').filter(|s| !s.is_empty()).map(String::from).collect(),
         rules: Rules::from_json(r.get::<_, Option<String>>("rules")?.as_deref()),
+        count: r.get("count")?,
     })
 }
 
@@ -112,8 +116,8 @@ impl Store {
         self.call(move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute(
-                "INSERT INTO alerts (id, at, kind, automation, link, text, sent_to, rules) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![a.id, a.at, a.kind.as_str(), a.automation, a.link, a.text, a.sent_to.join(","), a.rules.to_json()],
+                "INSERT INTO alerts (id, at, kind, automation, link, text, sent_to, rules, count) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![a.id, a.at, a.kind.as_str(), a.automation, a.link, a.text, a.sent_to.join(","), a.rules.to_json(), a.count],
             )?;
             tx.execute("DELETE FROM alerts WHERE at < ?1", params![now - Duration::days(KEEP_DAYS)])?;
             // Finished deliveries go with them; waiting ones stay until sent or dropped.
@@ -654,6 +658,7 @@ mod tests {
             text: "t".into(),
             sent_to: vec!["macos".into()],
             rules: Rules::normal(),
+            count: None,
         }
     }
 
