@@ -23,127 +23,245 @@ pub(crate) struct ShadowRun {
 }
 
 /// The engine. Cheap to clone; every clone shares the same state.
+///
+/// `S` is what the handle is scoped to (#64). `Engine` alone is [`Live`]: it holds the live
+/// registry and is what the server, the scheduler and the CLI use. A run's own code uses
+/// `Engine<RunContext>`, a handle made for one run by `Engine::scope_of`: it shares everything
+/// the engine owns except the live registry, which it does not hold, so no code written against
+/// it can read the definitions as they are now instead of as the run started with them. That is
+/// checked by the compiler, not by a scan of the source (`crate::context`).
 #[derive(Clone, Debug)]
-pub struct Engine {
+pub struct Engine<S = Live> {
     pub(crate) inner: Arc<Inner>,
+    pub(crate) scope: S,
+}
+
+/// The scope of the engine every caller outside a run has: it holds the live registry. The field
+/// is private to this module, so `Engine::registry` is the only way to it.
+#[derive(Clone, Debug)]
+pub struct Live {
+    registry: Arc<RwLock<Arc<Registry>>>,
+}
+
+/// Whether a registry is still the loaded one: a yes or a no, never the registry (see [`Scope`]).
+pub(crate) type Currency = Arc<dyn Fn(&Arc<Registry>) -> bool + Send + Sync>;
+
+/// What a scope of the engine gives: the definitions its code works from, and whether they are still
+/// the loaded ones (#64). `Live` gives the registry as it is loaded now. A run's scope gives the
+/// snapshot the run started with, and can only say yes or no to "is this still the loaded one", through
+/// a predicate made when it was created: it never holds the live registry, so nothing written against it
+/// can read the definitions as they are now.
+pub trait Scope: Clone + Send + Sync + 'static {
+    /// The definitions this scope's code works from.
+    fn registry(&self) -> Arc<Registry>;
+    /// Whether `reg` is the registry the engine has loaded now.
+    fn is_current(&self, reg: &Arc<Registry>) -> bool;
+    /// The one way a scope edits the owner's definition files (see [`OwnerFiles`]).
+    fn owner_files(&self) -> OwnerFiles;
+    /// The one way a scope hands follow-up work to the live engine (see [`LiveWork`]).
+    fn live_work(&self, inner: &Arc<Inner>) -> LiveWork;
+}
+
+/// Work a run hands to the live engine to do on its own, after the run (#64). A run's end can start
+/// things that are not the run's: a check of the AI tool it waited for, the twin of a run in a model
+/// trial, the timer of an automatic send's undo window, the analysis its drafts' outcome calls for. They run
+/// on the live engine, with the definitions as they are by then, because they belong to the owner's
+/// whole home and not to the run. The run gets nothing back from them: `spawn` returns nothing, so
+/// this is a way to start live work, never to read live state. Every use is named here:
+///
+/// - `ensure_auto_verify`: the check of an AI tool a run is waiting for (`autoverify.rs`);
+/// - `send_after_undo_window`: the timer of an automatic send (`drafts.rs`);
+/// - `after_real_run`: the twin of a finished run in a model trial (`modeltrial.rs`);
+/// - `record_decision`: the analysis an outcome calls for (`analyse.rs`).
+#[derive(Clone, Debug)]
+pub struct LiveWork {
+    live: Live,
+    inner: Arc<Inner>,
+}
+
+impl LiveWork {
+    /// Run `work` on a task of the live engine.
+    pub(crate) fn spawn<F, Fut>(&self, work: F)
+    where
+        F: FnOnce(Engine) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let engine = Engine { inner: Arc::clone(&self.inner), scope: self.live.clone() };
+        tokio::spawn(work(engine));
+    }
+}
+
+/// The owner's definition files, as a run reaches them (#64). A run reads the definitions it started
+/// with, but some of what it finds must be written into the owner's files as they are now: an
+/// autopilot whose contract no longer holds is switched back to `approve` in the file on disk, and the
+/// loaded definitions are reloaded. That is a change to the live definitions, so it is the one door a
+/// run's scope has to them, and it opens on exactly one operation, never on a registry. Every use of it
+/// is named here:
+///
+/// - `revert_autopilot`: the autopilot gate (`autopilot_gate`) switching a draft's autopilot back.
+#[derive(Clone, Debug)]
+pub struct OwnerFiles {
+    live: Live,
+}
+
+impl OwnerFiles {
+    /// Switch an autopilot back to `approve` in the owner's file (`Engine::revert_autopilot`).
+    pub(crate) async fn revert_autopilot(
+        &self,
+        inner: &Arc<Inner>,
+        automation_id: &str,
+        action: &str,
+        how: &'static str,
+        draft_id: &str,
+        why: &str,
+    ) {
+        let engine = Engine { inner: Arc::clone(inner), scope: self.live.clone() };
+        engine.revert_autopilot(automation_id, action, how, draft_id, why).await;
+    }
+}
+
+impl Scope for Live {
+    fn registry(&self) -> Arc<Registry> {
+        self.registry.read().map(|r| Arc::clone(&r)).unwrap_or_else(|p| Arc::clone(&p.into_inner()))
+    }
+
+    fn is_current(&self, reg: &Arc<Registry>) -> bool {
+        self.registry.read().map(|r| Arc::ptr_eq(&r, reg)).unwrap_or(false)
+    }
+
+    fn owner_files(&self) -> OwnerFiles {
+        OwnerFiles { live: self.clone() }
+    }
+
+    fn live_work(&self, inner: &Arc<Inner>) -> LiveWork {
+        LiveWork { live: self.clone(), inner: Arc::clone(inner) }
+    }
+}
+
+impl Live {
+    /// A predicate for a run's scope: whether a registry is still the loaded one.
+    pub(crate) fn currency(&self) -> Currency {
+        let me = self.clone();
+        Arc::new(move |reg| me.is_current(reg))
+    }
 }
 
 #[derive(Debug)]
-pub(crate) struct Inner {
-    pub layout: Layout,
-    pub registry: RwLock<Arc<Registry>>,
-    pub store: Store,
-    pub bus: Bus,
-    pub executors: Executors,
-    pub notifier: Arc<dyn Notifier>,
+#[doc(hidden)]
+pub struct Inner {
+    pub(crate) layout: Layout,
+    pub(crate) store: Store,
+    pub(crate) bus: Bus,
+    pub(crate) executors: Executors,
+    pub(crate) notifier: Arc<dyn Notifier>,
     /// What sends alerts to channels (#26): `curl`, or a recorder in tests.
-    pub alert_sender: Arc<dyn crate::alerts::AlertSender>,
+    pub(crate) alert_sender: Arc<dyn crate::alerts::AlertSender>,
     /// Retries without waiting (an injected sender, in tests).
-    pub fast_alerts: bool,
+    pub(crate) fast_alerts: bool,
     /// The Telegram and Slack connections that let a draft be decided in a chat (#43).
-    pub chat: crate::chat::ChatKit,
-    pub chat_state: crate::remote::ChatState,
+    pub(crate) chat: crate::chat::ChatKit,
+    pub(crate) chat_state: crate::remote::ChatState,
     /// Held while a delivery is counted against the hour's cap and recorded.
-    pub alert_gate: tokio::sync::Mutex<()>,
+    pub(crate) alert_gate: tokio::sync::Mutex<()>,
     /// Drafts from Describe it (#32), kept for Save.
-    pub described: Mutex<Vec<crate::compose::KeptDraft>>,
+    pub(crate) described: Mutex<Vec<crate::compose::KeptDraft>>,
     /// Held for the length of one shadow run of a draft made from an example (#48), by the task
     /// that owns the run, until the run has ended.
-    pub trial_gate: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) trial_gate: Arc<tokio::sync::Mutex<()>>,
     /// First-run setup (#47): whether it is going, and what its tries showed (memory only).
-    pub setup: Mutex<crate::setup::SetupMem>,
+    pub(crate) setup: Mutex<crate::setup::SetupMem>,
     /// Shadow runs (#48), by run id: the private registry snapshot the run executes from (the live
     /// registry plus its unsaved draft, which nothing else ever sees) and the example it was given,
     /// which is never written to the run's row.
-    pub shadow: Mutex<HashMap<String, ShadowRun>>,
+    pub(crate) shadow: Mutex<HashMap<String, ShadowRun>>,
     /// A pass of daily summaries (#31) is going: `tick` starts at most one.
-    pub digesting: std::sync::atomic::AtomicBool,
+    pub(crate) digesting: std::sync::atomic::AtomicBool,
     /// Some row may be snoozed (#50): set when one is, and at start when one is stored. While it is
     /// off, an alert never needs to look.
-    pub snoozing: std::sync::atomic::AtomicBool,
+    pub(crate) snoozing: std::sync::atomic::AtomicBool,
     /// Set once Hangar is stopping (`stop_all_runs`): no run starts after it.
-    pub stopping: std::sync::atomic::AtomicBool,
+    pub(crate) stopping: std::sync::atomic::AtomicBool,
     /// Cancellation for runs that are queued or executing.
-    pub active: Mutex<HashMap<String, CancellationToken>>,
+    pub(crate) active: Mutex<HashMap<String, CancellationToken>>,
     /// Bounds how many runs execute at once.
-    pub slots: Arc<Semaphore>,
+    pub(crate) slots: Arc<Semaphore>,
     /// The slots (`live/slot-<n>`) no running run holds, and how many there are.
-    pub free_slots: Arc<Mutex<std::collections::BTreeSet<usize>>>,
-    pub slot_count: usize,
+    pub(crate) free_slots: Arc<Mutex<std::collections::BTreeSet<usize>>>,
+    pub(crate) slot_count: usize,
     /// The latest health report per subject (`app`, `automation:<id>`).
-    pub health: RwLock<BTreeMap<String, HealthReport>>,
+    pub(crate) health: RwLock<BTreeMap<String, HealthReport>>,
     /// Event sources being polled right now (never two polls of one source at once).
-    pub polling: Mutex<HashSet<String>>,
+    pub(crate) polling: Mutex<HashSet<String>>,
     /// Runs whose transcript lost a line (a full disk): held like unverifiable ones (#40 X1-F02).
-    pub transcript_lost: Mutex<HashSet<String>>,
+    pub(crate) transcript_lost: Mutex<HashSet<String>>,
     /// Whether this engine writes missing descriptions in the background.
-    pub auto_describe: bool,
-    pub describe_running: std::sync::atomic::AtomicBool,
-    pub describe_again: std::sync::atomic::AtomicBool,
+    pub(crate) auto_describe: bool,
+    pub(crate) describe_running: std::sync::atomic::AtomicBool,
+    pub(crate) describe_again: std::sync::atomic::AtomicBool,
     /// The definition whose description is being written now (its key).
-    pub describing: Mutex<Option<String>>,
+    pub(crate) describing: Mutex<Option<String>>,
     /// Whether this engine asks for proposed changes in the background (#4).
-    pub analyse: bool,
+    pub(crate) analyse: bool,
     /// The automation being analysed now.
-    pub analysing: Mutex<Option<String>>,
+    pub(crate) analysing: Mutex<Option<String>>,
     /// Whether `evals: on_change` automations run their evals after a change (#3).
-    pub evals_on_change: bool,
+    pub(crate) evals_on_change: bool,
     /// Whether runs wait when the disk is nearly full (#19).
-    pub watch_disk: bool,
+    pub(crate) watch_disk: bool,
     /// When the scheduler last looked for stalled cases.
-    pub stale_checked: Mutex<Option<std::time::Instant>>,
+    pub(crate) stale_checked: Mutex<Option<std::time::Instant>>,
     /// When the owner was last told Hangar could not save its records (#18).
-    pub records_alarm: Mutex<Option<std::time::Instant>>,
+    pub(crate) records_alarm: Mutex<Option<std::time::Instant>>,
     /// Held by every edit of a definition file, from reading it to keeping
     /// or undoing the change: two edits never interleave and lose one.
-    pub edits: tokio::sync::Mutex<()>,
+    pub(crate) edits: tokio::sync::Mutex<()>,
     /// Free GB on the home's disk and when it was measured (#19).
-    pub disk: Mutex<Option<(std::time::Instant, Option<f64>)>>,
+    pub(crate) disk: Mutex<Option<(std::time::Instant, Option<f64>)>>,
     /// When the owner was last told the disk is low, and how low (#19).
-    pub disk_alarm: Mutex<Option<(std::time::Instant, hangar_core::enums::CheckStatus)>>,
+    pub(crate) disk_alarm: Mutex<Option<(std::time::Instant, hangar_core::enums::CheckStatus)>>,
     /// Whether the scheduler is waiting for room on the disk (#19).
-    pub disk_waiting: std::sync::atomic::AtomicBool,
+    pub(crate) disk_waiting: std::sync::atomic::AtomicBool,
     /// AI tools whose safety check is running.
-    pub verifying: Mutex<HashSet<hangar_core::enums::Agent>>,
+    pub(crate) verifying: Mutex<HashSet<hangar_core::enums::Agent>>,
     /// Verify safety by itself, and the runs waiting for it (#42).
-    pub auto_verify: Mutex<crate::autoverify::AutoState>,
+    pub(crate) auto_verify: Mutex<crate::autoverify::AutoState>,
     /// Woken when a check ends, so waiting runs look again at once (#42).
-    pub verify_changed: tokio::sync::Notify,
+    pub(crate) verify_changed: tokio::sync::Notify,
     /// How long a run waits for a check at most (#42).
-    pub verify_wait: std::time::Duration,
+    pub(crate) verify_wait: std::time::Duration,
     /// Stands in for the real probe (tests, #42).
-    pub prober: Option<Arc<dyn crate::autoverify::Prober>>,
+    pub(crate) prober: Option<Arc<dyn crate::autoverify::Prober>>,
     /// What [`crate::agents::detect`] found, and when.
-    pub detected: Mutex<HashMap<hangar_core::enums::Agent, (std::time::Instant, crate::agents::AgentInfo)>>,
+    pub(crate) detected: Mutex<HashMap<hangar_core::enums::Agent, (std::time::Instant, crate::agents::AgentInfo)>>,
     /// The knowledge index (#15), `state/knowledge.db`.
-    pub kindex: hangar_store::KnowledgeIndex,
+    pub(crate) kindex: hangar_store::KnowledgeIndex,
     /// Packs being indexed right now (one job per pack).
-    pub indexing: Mutex<HashSet<String>>,
+    pub(crate) indexing: Mutex<HashSet<String>>,
     /// Knowledge packs being refreshed now (a slow pull is never started twice, #40 X1-F04).
-    pub refreshing: Mutex<HashSet<String>>,
+    pub(crate) refreshing: Mutex<HashSet<String>>,
     /// Live change feeds open on this engine (the server caps them).
-    pub live: std::sync::atomic::AtomicUsize,
+    pub(crate) live: std::sync::atomic::AtomicUsize,
     /// Values derived from packs (#15), `state/derived.db`.
-    pub derived: hangar_store::DerivedStore,
+    pub(crate) derived: hangar_store::DerivedStore,
     /// Packs being derived right now (one job per pack).
-    pub deriving: Mutex<HashSet<String>>,
+    pub(crate) deriving: Mutex<HashSet<String>>,
     /// How remote knowledge sources' hosts are resolved (#15).
-    pub resolver: crate::kremote::Resolver,
+    pub(crate) resolver: crate::kremote::Resolver,
     /// Model fixes waiting for the owner's Apply (#14 slice 16).
-    pub fixes: Mutex<Vec<crate::fix::Kept>>,
+    pub(crate) fixes: Mutex<Vec<crate::fix::Kept>>,
     /// Problems whose fix is being asked for right now (one ask each).
-    pub fix_asking: Mutex<HashSet<String>>,
+    pub(crate) fix_asking: Mutex<HashSet<String>>,
     /// The last `analyse.md` problem the owner was told about (told once).
-    pub rules_told: Mutex<Option<String>>,
+    pub(crate) rules_told: Mutex<Option<String>>,
     /// Packs' declared names, per pack generation (#15 slice 6).
-    pub entity_maps: Mutex<HashMap<String, Arc<crate::kentity::NameMap>>>,
+    pub(crate) entity_maps: Mutex<HashMap<String, Arc<crate::kentity::NameMap>>>,
     /// This process's friction session id, its monotonic clock and the writes waiting (#41).
-    pub friction_session: hangar_core::friction::Tag,
-    pub friction_clock: std::time::Instant,
-    pub friction_pending: std::sync::atomic::AtomicUsize,
+    pub(crate) friction_session: hangar_core::friction::Tag,
+    pub(crate) friction_clock: std::time::Instant,
+    pub(crate) friction_pending: std::sync::atomic::AtomicUsize,
     /// One-time steps (`new.enabled`, `new.first_run`) this process has claimed: events are written
     /// in the background, so the store alone cannot tell a second toggle a moment later.
-    pub friction_once: std::sync::Mutex<std::collections::HashSet<(hangar_core::friction::Kind, String)>>,
+    pub(crate) friction_once: std::sync::Mutex<std::collections::HashSet<(hangar_core::friction::Kind, String)>>,
 }
 
 /// Configures an [`Engine`].
@@ -291,9 +409,9 @@ impl EngineBuilder {
         };
         let chat = self.chat.unwrap_or_else(|| crate::chat::ChatKit::real(curl(), resolver.clone()));
         let engine = Engine {
+            scope: Live { registry: Arc::new(RwLock::new(Arc::new(registry))) },
             inner: Arc::new(Inner {
                 layout,
-                registry: RwLock::new(Arc::new(registry)),
                 store,
                 bus: Bus::default(),
                 executors: self.executors,
@@ -377,16 +495,21 @@ impl Engine {
             prober: None,
         }
     }
+}
 
-    /// The definitions as last loaded.
+impl<S: crate::Scope> Engine<S> {
+    /// The definitions this handle works from (#64): as last loaded for the live engine; for a run's
+    /// handle, the snapshot the run started with, never the live ones.
     pub fn registry(&self) -> Arc<Registry> {
-        self.inner.registry.read().map(|r| Arc::clone(&r)).unwrap_or_else(|p| Arc::clone(&p.into_inner()))
+        self.scope.registry()
     }
+}
 
+impl Engine {
     /// Re-read every definition from disk.
     pub fn reload(&self) -> Arc<Registry> {
         let fresh = Arc::new(Registry::load(self.inner.layout.root()));
-        if let Ok(mut r) = self.inner.registry.write() {
+        if let Ok(mut r) = self.scope.registry.write() {
             *r = Arc::clone(&fresh);
         }
         if let Ok(mut h) = self.inner.health.write() {
@@ -434,7 +557,9 @@ impl Engine {
         self.reload();
         true
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     pub fn store(&self) -> &Store {
         &self.inner.store
     }
@@ -442,7 +567,9 @@ impl Engine {
     pub fn bus(&self) -> &Bus {
         &self.inner.bus
     }
+}
 
+impl Engine {
     /// Claim one of at most `max` live feeds on this engine, released when
     /// the guard drops; `None` when all are taken.
     pub fn claim_live(&self, max: usize) -> Option<LiveFeed> {
@@ -453,7 +580,9 @@ impl Engine {
         }
         Some(LiveFeed(self.clone()))
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// A fresh private folder for a one-off tool call (triage, descriptions)
     /// under `state/scratch/`, never the shared system temp folder, where
     /// another process could have planted settings or symlinks.
@@ -568,13 +697,6 @@ impl Engine {
         report
     }
 
-    /// The registry a run executes from: its own snapshot when it is a shadow run (#48), else the
-    /// live one.
-    pub(crate) fn registry_of(&self, run_id: &str) -> Arc<Registry> {
-        let own = self.inner.shadow.lock().ok().and_then(|s| s.get(run_id).map(|r| Arc::clone(&r.reg)));
-        own.unwrap_or_else(|| self.registry())
-    }
-
     /// The inputs a shadow run was really given (its row keeps only a placeholder).
     pub(crate) fn shadow_inputs(&self, run_id: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
         self.inner.shadow.lock().ok().and_then(|s| s.get(run_id).map(|r| r.inputs.clone()))
@@ -584,7 +706,7 @@ impl Engine {
     /// still the loaded ones: a check started before a reload must never
     /// overwrite what the reload's own checks found (#28).
     async fn cache_if_current(&self, reg: &Arc<Registry>, report: &HealthReport) {
-        if Arc::ptr_eq(reg, &self.registry()) {
+        if self.scope.is_current(reg) {
             self.cache_health(report).await;
         }
     }
@@ -671,7 +793,9 @@ impl Engine {
         // Without the default AI tool's real row it is not the whole report.
         HealthReport { partial: !ask_tool, ..HealthReport::new(report.subject, checks) }
     }
+}
 
+impl Engine {
     /// Fail runs interrupted by a restart and attach an investigate item to each.
     pub async fn recover(&self) -> crate::Result<usize> {
         // First: what a Hangar that died left running is stopped (#21), and
@@ -763,8 +887,8 @@ impl Engine {
         // Config a stopped run left is reported like a finished run's (#40 Y5-F04 review).
         for (id, t) in &set_aside {
             if let Ok(run) = self.inner.store.get_run(id).await {
-                self.report_quarantined(&run, &t.quarantine).await;
-                self.report_refused(&run, &t.refused).await;
+                self.scope_of(&run).report_quarantined(&run, &t.quarantine).await;
+                self.scope_of(&run).report_refused(&run, &t.refused).await;
             }
         }
         // What a kill left on disk for them: the tool spec (named environment
@@ -775,7 +899,7 @@ impl Engine {
             crate::tools::finish(self.inner.layout.root(), &run.id);
         }
         for run in runs.iter().filter(|r| !r.is_eval()) {
-            self.attach_failure_item(run, run.error.as_deref().unwrap_or("interrupted")).await;
+            self.scope_of(run).attach_failure_item(run, run.error.as_deref().unwrap_or("interrupted")).await;
             self.refresh_closure(&run.id).await;
         }
         // Searches that found nothing in runs a stop ended (#14 slice 9).
@@ -791,6 +915,25 @@ impl Engine {
             tracing::warn!("{sets} eval set(s) were interrupted by the last shutdown");
         }
         Ok(runs.iter().filter(|r| !r.is_eval()).count())
+    }
+
+    /// The handle a run's code works through (#64): the registry the run executes from (its own
+    /// snapshot when it is a shadow run, else the live one as it is now: this is the one place a
+    /// run's registry is taken from the live one, when its scope is made), the executor resolved
+    /// from it, and the run's kind. Everything a run does afterwards reads those.
+    pub(crate) fn scope_of(&self, run: &hangar_core::model::Run) -> Engine<crate::context::RunContext> {
+        let own = self.inner.shadow.lock().ok().and_then(|s| s.get(&run.id).map(|r| Arc::clone(&r.reg)));
+        let reg = own.unwrap_or_else(|| self.registry());
+        Engine {
+            inner: Arc::clone(&self.inner),
+            scope: crate::context::RunContext::new(
+                reg,
+                run,
+                self.scope.currency(),
+                self.scope.owner_files(),
+                self.scope.live_work(&self.inner),
+            ),
+        }
     }
 }
 

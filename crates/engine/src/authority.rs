@@ -417,7 +417,7 @@ pub fn serving(home: &Path) -> Option<String> {
     v["listen"].as_str().map(String::from)
 }
 
-impl crate::Engine {
+impl<S: crate::Scope> crate::Engine<S> {
     /// Trade a one-time code for a session token, audited.
     pub async fn open_session(&self, code: &str, label: &str) -> Option<String> {
         let token = claim(self.layout().root(), code, label)?;

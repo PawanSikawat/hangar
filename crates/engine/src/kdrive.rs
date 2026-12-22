@@ -138,7 +138,7 @@ fn titled(title: &str, text: &str, markdown: bool) -> String {
     format!("# {title}\n\n{text}")
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// One pinned session: the approver allows only `plan`.
     pub(crate) async fn pinned_session(&self, pack: &str, plan: Vec<Planned>, budget_usd: f64) -> Session {
         let failed = |e: String| Session { answers: vec![None; plan.len()], error: Some(e), ..Default::default() };

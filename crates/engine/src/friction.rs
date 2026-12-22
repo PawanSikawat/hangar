@@ -82,7 +82,7 @@ fn ms(d: chrono::Duration) -> u64 {
     d.num_milliseconds().max(0) as u64
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Whether `friction_log` is on.
     pub fn friction_on(&self) -> bool {
         self.registry().settings.friction_log
@@ -104,14 +104,14 @@ impl Engine {
             self.inner.friction_pending.fetch_sub(1, Ordering::SeqCst);
             return;
         };
-        let (store, engine) = (self.inner.store.clone(), self.clone());
+        let (store, engine) = (self.inner.store.clone(), std::sync::Arc::clone(&self.inner));
         handle.spawn(async move {
             // Counted down however the write ends, a panic included, so a flush never waits for a write
             // that is gone.
-            struct Written(Engine);
+            struct Written(std::sync::Arc<crate::engine::Inner>);
             impl Drop for Written {
                 fn drop(&mut self) {
-                    self.0.inner.friction_pending.fetch_sub(1, Ordering::SeqCst);
+                    self.0.friction_pending.fetch_sub(1, Ordering::SeqCst);
                 }
             }
             let _written = Written(engine);
@@ -413,7 +413,9 @@ impl Engine {
         self.audit("me", "friction.deleted", "friction".into(), json!({ "events": n })).await;
         Ok(n)
     }
+}
 
+impl Engine {
     /// Turn the log on or off: the `friction_log` line of `hangar.yaml`.
     pub async fn set_friction_log(&self, on: bool) -> Result<()> {
         let line = format!("friction_log: {on}");

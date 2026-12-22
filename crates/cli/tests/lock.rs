@@ -41,6 +41,7 @@ fn live_run() -> Run {
         created_at: Utc::now(),
         started_at: Some(Utc::now()),
         finished_at: None,
+        kind: hangar_core::model::RunKind::Real,
         eval: None,
         stop: None,
     }

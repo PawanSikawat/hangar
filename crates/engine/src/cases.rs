@@ -71,7 +71,7 @@ pub fn reminder_limit(detail: &str) -> Option<u32> {
     detail.trim_end().strip_suffix(").")?.rsplit_once("(the limit is ")?.1.parse().ok()
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Close a case. The owner must give a reason; an event or a run that
     /// closes an already closed case changes nothing.
     pub async fn close_case(&self, id: &str, by: CaseCloser, reason: &str, run_id: Option<String>) -> Result<Case> {

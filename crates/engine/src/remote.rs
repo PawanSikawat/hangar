@@ -218,9 +218,7 @@ fn api_ok(reply: &crate::chat::ChatReply) -> std::result::Result<Value, (String,
     Err((format!("HTTP {}{}", reply.status, if why.is_empty() { String::new() } else { format!(": {why}") }), retry))
 }
 
-impl Engine {
-    // ---- what may be offered --------------------------------------------------------
-
+impl<S: crate::Scope> Engine<S> {
     /// Why `d` is never offered in a chat, or `None` when it may be. Failing
     /// to read the hold fails closed.
     pub async fn remote_refusal(&self, d: &Draft) -> Option<Refusal> {
@@ -562,7 +560,9 @@ impl Engine {
         }
         refused(text)
     }
+}
 
+impl Engine {
     /// A button was pressed in a chat. Checked in this order, each step before
     /// the next can have any effect: the channel is set up; the presser is the
     /// owner and the chat is the one offered in; the token is Hangar's, unused
@@ -653,7 +653,9 @@ impl Engine {
             Err(_) => self.stop_offer(&ch, &offer, "Not decided: Hangar could not record it. Use the Inbox.").await,
         }
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// End an offer without a decision: its message says why.
     async fn stop_offer(&self, ch: &Channel, offer: &Offer, text: &str) -> Outcome {
         let _ = self.inner.store.finish_offer(&offer.id).await;
@@ -876,7 +878,9 @@ impl Engine {
             self.inner.bus.publish("alert", None);
         }
     }
+}
 
+impl Engine {
     /// Start the connections of every channel set up to decide, and keep them
     /// in step with the settings, until Hangar stops. Called once by `serve`.
     pub fn spawn_chat(&self) {
@@ -895,7 +899,9 @@ impl Engine {
             e.chat_reconcile_stop();
         });
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     fn chat_reconcile_stop(&self) {
         if let Ok(mut r) = self.inner.chat_state.running.lock() {
             for (_, (_, c)) in r.drain() {
@@ -903,7 +909,9 @@ impl Engine {
             }
         }
     }
+}
 
+impl Engine {
     /// Start, replace or stop a connection per channel to match the settings.
     pub(crate) fn chat_reconcile(&self) {
         let want: HashMap<ChannelKind, Channel> = self.interactive_channels().into_iter().collect();
@@ -1201,6 +1209,7 @@ mod tests {
             steps: vec![],
             deadline: None,
             context: Default::default(),
+            kind: hangar_core::model::RunKind::Real,
             eval: None,
             stop: None,
             created_at: now,

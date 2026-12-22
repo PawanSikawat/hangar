@@ -191,7 +191,7 @@ fn prompt(kind: &str, rel: &str, text: &str) -> String {
     )
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Whether descriptions may be written now: `describe: auto` and the
     /// default AI tool ready.
     async fn can_describe(&self) -> bool {
@@ -227,7 +227,9 @@ impl Engine {
         }
         out
     }
+}
 
+impl Engine {
     /// Start [`Engine::describe_pending`] in the background, when this engine
     /// writes descriptions (`hangar serve`). A call while it runs makes it go
     /// round once more.
@@ -400,7 +402,9 @@ impl Engine {
         self.inner.bus.publish("description", Some(&key));
         outcome.map_err(EngineError::Invalid)
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Record why a description could not be written, so the Catalog shows it.
     async fn describe_failed(&self, key: &str, text: &str, fm: bool, why: &str) {
         let prev = self.inner.store.description(key).await.ok().flatten();

@@ -142,7 +142,7 @@ pub struct EntityCount {
     pub cut: bool,
 }
 
-impl crate::Engine {
+impl<S: crate::Scope> crate::Engine<S> {
     fn entity_map(&self, id: &str) -> crate::Result<std::sync::Arc<NameMap>> {
         let reg = self.registry();
         let k = reg.knowledge.get(id).ok_or_else(|| crate::EngineError::NotFound(format!("knowledge {id}")))?;

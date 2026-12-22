@@ -98,7 +98,9 @@ async fn a_run_ingests_items_and_applies_draft_policies() {
     }));
     let run = h.engine.start_run("vote", StartRun::manual(inputs("1.0rc1"))).await.expect("starts");
     assert_eq!(run.title, "Vote: 1.0rc1");
+    assert_eq!((run.kind, run.eval.as_deref()), (hangar_core::model::RunKind::Real, None), "a run of a saved automation is real");
     let run = settle(&h.engine, &run.id).await;
+    assert_eq!(run.kind, hangar_core::model::RunKind::Real);
     assert_eq!(run.status, RunStatus::Succeeded);
     assert_eq!(run.summary, Some(hangar_core::outside::Outside::new("Checked 1.0rc1; one regression.".to_string())));
     assert_eq!(run.findings.len(), 1);
@@ -545,6 +547,7 @@ async fn interrupted_runs_are_recovered_as_failed_and_open() {
         created_at: chrono::Utc::now(),
         started_at: None,
         finished_at: None,
+        kind: hangar_core::model::RunKind::Real,
         eval: None,
         stop: None,
     };

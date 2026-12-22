@@ -413,7 +413,7 @@ pub struct IndexView {
     pub indexing: bool,
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Paths an automation may write (knowledge it may write is never indexed or pulled).
     pub(crate) fn writable_paths(&self) -> Vec<PathBuf> {
         let reg = self.registry();

@@ -109,7 +109,7 @@ fn draft(id: &str, status: hangar_core::enums::DraftStatus) -> hangar_core::mode
 async fn save_run(h: &H, deadline: Option<chrono::DateTime<Utc>>) {
     let run: hangar_core::model::Run = serde_json::from_value(serde_json::json!({
         "id": "r", "automation_id": "vote", "case_id": null, "trigger": "manual", "title": "Vote", "status": "succeeded",
-        "closure": "closed", "summary": null, "error": null, "inputs": {}, "event": null, "findings": [], "cost_usd": null,
+        "closure": "closed", "summary": null, "error": null, "inputs": {}, "event": null, "findings": [], "cost_usd": null, "kind": "real",
         "deadline": deadline.map(|at| serde_json::json!({ "at": at, "what": "the vote closes" })),
         "created_at": Utc::now(), "started_at": null, "finished_at": null,
     }))

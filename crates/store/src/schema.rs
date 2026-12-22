@@ -584,6 +584,19 @@ const MIGRATIONS: &[&str] = &[
         since TEXT NOT NULL
     );
     "#,
+    // 41: what kind of run each row is (#64), written by the code that creates the run. The column has no default, so a
+    // run saved without a kind cannot be read back as `real` by mistake. Old rows are filled once, from the signals
+    // that were all there was: no eval set is a real run, a `trial:` set a model trial's twin, an `example-` set a
+    // shadow try of an example, any other set an eval. Nothing reads those signals after this.
+    r#"
+    ALTER TABLE runs ADD COLUMN kind TEXT;
+    UPDATE runs SET kind = CASE
+        WHEN eval_set IS NULL THEN 'real'
+        WHEN substr(eval_set, 1, 6) = 'trial:' THEN 'trial'
+        WHEN substr(eval_set, 1, 8) = 'example-' THEN 'shadow'
+        ELSE 'eval'
+    END;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -630,6 +643,54 @@ mod tests {
         migrate(&mut c).expect("second");
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
         assert_eq!(v as usize, MIGRATIONS.len());
+    }
+
+    #[test]
+    fn old_runs_get_their_kind_from_the_signals_there_were() {
+        let mut c = Connection::open_in_memory().expect("open");
+        for sql in &MIGRATIONS[..40] {
+            c.execute_batch(sql).expect("older schema");
+        }
+        c.pragma_update(None, "user_version", 40).expect("version");
+        let run = |id: &str, automation: &str, set: Option<&str>| {
+            c.execute(
+                "INSERT INTO runs (id, automation_id, trigger, title, status, closure, inputs, findings, created_at, eval_set)
+                 VALUES (?1, ?2, 'manual', 't', 'succeeded', 'open', '{}', '[]', '2026-11-30T10:00:00Z', ?3)",
+                rusqlite::params![id, automation, set],
+            )
+            .expect("run");
+        };
+        run("plain", "vote", None);
+        // A real run whose automation is named like an example is still a real run: no set, so no signal.
+        run("named", "example-review", None);
+        run("eval", "vote", Some("set-1"));
+        run("shadow", "vote", Some("example-9"));
+        run("trial", "vote", Some("trial:t1"));
+        // The prefixes are matched exactly: case and position matter.
+        run("shout", "vote", Some("EXAMPLE-9"));
+        run("inside", "vote", Some("my-example-9"));
+        migrate(&mut c).expect("migrates");
+        migrate(&mut c).expect("again");
+        let kinds: Vec<(String, String)> = c
+            .prepare("SELECT id, kind FROM runs ORDER BY id")
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows");
+        let kinds: Vec<(&str, &str)> = kinds.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        assert_eq!(
+            kinds,
+            [
+                ("eval", "eval"),
+                ("inside", "eval"),
+                ("named", "real"),
+                ("plain", "real"),
+                ("shadow", "shadow"),
+                ("shout", "eval"),
+                ("trial", "trial")
+            ]
+        );
     }
 
     #[test]

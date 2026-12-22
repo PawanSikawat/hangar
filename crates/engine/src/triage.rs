@@ -61,7 +61,7 @@ fn sha(text: &str) -> String {
     sha2::Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     fn rules_path(&self) -> std::path::PathBuf {
         self.layout().root().join(RULES_FILE)
     }

@@ -228,7 +228,7 @@ impl Store {
                            (c.flag IS NOT NULL OR EXISTS (SELECT 1 FROM audit a WHERE a.subject = 'run:' || d.run_id
                                 AND a.action IN ('run.tripped', 'run.flagged'))) AS suspect
                     FROM drafts d JOIN runs r ON r.id = d.run_id LEFT JOIN cases c ON c.id = r.case_id
-                    WHERE d.automation_id = ?1 AND d.created_at >= ?2 AND r.eval_set IS NULL)
+                    WHERE d.automation_id = ?1 AND d.created_at >= ?2 AND r.kind = 'real')
                  SELECT action,
                         SUM(policy != 'never' AND NOT at_ingest AND NOT suspect),
                         MAX(CASE WHEN policy != 'never' AND NOT at_ingest AND NOT suspect THEN created_at END),

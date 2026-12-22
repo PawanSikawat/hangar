@@ -51,7 +51,7 @@ pub struct StepHint {
     pub since: Option<usize>,
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// The steps of an automation its owner keeps re-running.
     pub async fn step_hints(&self, automation_id: &str) -> Result<Vec<StepHint>> {
         let reg = self.registry();
@@ -109,7 +109,9 @@ impl Engine {
         }
         Ok(out)
     }
+}
 
+impl Engine {
     /// On the owner's click: ask for one rule for a step they keep re-running.
     /// Serialised with the other proposals, so two clicks make one.
     pub async fn propose_step(&self, automation_id: &str, title: &str) -> Result<Option<Proposal>> {

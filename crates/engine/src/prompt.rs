@@ -372,6 +372,7 @@ mod tests {
             created_at: Utc::now(),
             started_at: None,
             finished_at: None,
+            kind: hangar_core::model::RunKind::Real,
             eval: None,
             stop: None,
         }

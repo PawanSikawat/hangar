@@ -379,7 +379,7 @@ fn prompt(
     )
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Deliver an approved draft through an agent action. Returns what to
     /// record as the outcome, or why nothing (or something unclear) happened.
     pub(crate) async fn deliver(&self, d: &Draft, a: &AgentAction<'_>, mode: Deliver) -> std::result::Result<Delivered, Failure> {

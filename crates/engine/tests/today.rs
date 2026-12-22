@@ -72,6 +72,7 @@ fn run(title: &str, finished: DateTime<Utc>, status: RunStatus) -> Run {
         created_at: finished - Duration::minutes(1),
         started_at: Some(finished - Duration::minutes(1)),
         finished_at: Some(finished),
+        kind: hangar_core::model::RunKind::Real,
         eval: None,
         stop: None,
     }

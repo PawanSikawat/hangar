@@ -351,6 +351,7 @@ async fn earned_autopilot(engine: &Engine) -> Result<()> {
             created_at: at,
             started_at: Some(at),
             finished_at: Some(at + chrono::Duration::seconds(30)),
+            kind: hangar_core::model::RunKind::Real,
             eval: None,
             stop: None,
         };
@@ -449,6 +450,7 @@ async fn batch_replies(engine: &Engine) -> Result<()> {
             created_at: at,
             started_at: Some(at),
             finished_at: Some(at + chrono::Duration::seconds(20)),
+            kind: hangar_core::model::RunKind::Real,
             eval: None,
             stop: None,
         };
@@ -534,6 +536,7 @@ async fn ci_watch(engine: &Engine) -> Result<()> {
             created_at: at,
             started_at: Some(at),
             finished_at: Some(at + chrono::Duration::seconds(40)),
+            kind: hangar_core::model::RunKind::Real,
             eval: None,
             stop: None,
         };
@@ -582,6 +585,7 @@ async fn review_costs(engine: &Engine) -> Result<()> {
             created_at: at,
             started_at: Some(at),
             finished_at: Some(at + chrono::Duration::minutes(9)),
+            kind: hangar_core::model::RunKind::Real,
             eval: None,
             stop: None,
         };

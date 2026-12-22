@@ -338,6 +338,7 @@ async fn a_deadline_case_is_reminded_although_its_runs_are_far_back() {
         created_at: at,
         started_at: Some(at),
         finished_at: Some(at),
+        kind: hangar_core::model::RunKind::Real,
         eval: None,
         stop: None,
     };

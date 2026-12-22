@@ -32,7 +32,7 @@ pub struct WhyView {
     pub last_run: Option<LastRun>,
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Why `id` does (not) run now, and when it runs next.
     pub async fn why(&self, id: &str) -> Result<WhyView> {
         let reg = self.registry();

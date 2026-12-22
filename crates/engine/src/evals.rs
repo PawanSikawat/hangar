@@ -255,7 +255,7 @@ pub struct CheckView {
     pub auto_note: Option<String>,
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// A content hash of everything an automation's runs see: its own files
     /// (not its evals), what it links, the home's settings, connectors and
     /// actions, its knowledge versions, the AI tool, model and tool version,
@@ -404,7 +404,9 @@ impl Engine {
             programs,
         })
     }
+}
 
+impl Engine {
     /// Start a set of an automation's evals (all, or the ones named). Returns
     /// at once; the set runs its evals one after another in the background.
     pub async fn start_evals(&self, automation_id: &str, only: &[String], actor: &str) -> Result<EvalSet> {
@@ -560,13 +562,15 @@ impl Engine {
         req.context.candidate_rule = rule.map(String::from);
         // A check of a cheaper model (#14 slice 7): the owner's own "Run with".
         req.model = model.map(String::from);
-        let run = self.start_run_in(automation_id, req, Some(set_id.to_string())).await?;
+        let run = self.start_run_as(automation_id, req, crate::runner::NewRun::Eval { set: set_id.to_string() }).await?;
         let run = self.wait_for(&run.id).await?;
         let observed = self.observed(&run);
         let checks = core::judge(&spec.expect, &observed);
         Ok(EvalResult { run_id: Some(run.id), passed: checks.iter().all(|c| c.ok), checks, observed, ..base })
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Why a proposed rule cannot be checked now, if it cannot (#14).
     async fn check_refusal(&self, p: &hangar_core::analyse::Proposal) -> Option<String> {
         if p.status != hangar_core::analyse::ProposalStatus::Pending {
@@ -609,7 +613,9 @@ impl Engine {
             },
         })
     }
+}
 
+impl Engine {
     /// Check a waiting proposed rule with the automation's evals: each eval
     /// runs without the rule and with it, back to back (#14). When the owner
     /// asks, or (actor `hangar`) when the automation opted in with
@@ -763,7 +769,9 @@ impl Engine {
             let _ = tokio::time::timeout(std::time::Duration::from_millis(500), changes.recv()).await;
         }
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     fn observed_path(&self, run_id: &str) -> PathBuf {
         self.inner.layout.run_dir(run_id).join(OBSERVED_FILE)
     }
@@ -851,7 +859,9 @@ impl Engine {
             let _ = tokio::time::timeout(std::time::Duration::from_millis(500), changes.recv()).await;
         }
     }
+}
 
+impl Engine {
     /// After a reload (`hangar serve`): automations with `evals: on_change`
     /// whose runs would now see something new run their evals once.
     pub async fn evals_on_change(&self) {
@@ -873,7 +883,9 @@ impl Engine {
             }
         }
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Shadow mode: how far an automation is (confirmed runs, of how many),
     /// when it has `shadow:`.
     pub async fn shadow_progress(&self, automation_id: &str) -> Option<(usize, usize)> {

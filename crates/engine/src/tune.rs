@@ -282,7 +282,7 @@ fn per_day(cron: &str) -> f64 {
     (n as f64 / 7.0 * 10.0).round() / 10.0
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// The file a suggestion changes: `actions.yaml` for a contract rule.
     fn suggestion_file(&self, s: &Suggestion) -> Result<PathBuf> {
         if crate::contract_tune::action_of(s).is_some() { Ok(self.layout().actions()) } else { self.automation_file(&s.automation_id) }
@@ -293,7 +293,9 @@ impl Engine {
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         Ok(a.dir.join(layout::AUTOMATION_FILE))
     }
+}
 
+impl Engine {
     /// Look at every scheduled automation, and suggest where it is due.
     pub async fn check_suggestions(&self) -> usize {
         let ids: Vec<String> = self.registry().automations.keys().cloned().collect();
@@ -317,7 +319,9 @@ impl Engine {
         }
         made + self.check_contracts().await + self.check_autopilots().await
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Suggest a slower schedule for one automation when its runs show it.
     pub async fn suggest_schedule(&self, automation_id: &str) -> Result<Option<Suggestion>> {
         if self.skipped(automation_id, TRIGGER_SCHEDULE.id) {
@@ -696,7 +700,9 @@ impl Engine {
         let since = self.inner.store.scheduled_yields(&s.automation_id, s.created_at).await.ok()?;
         since.iter().find(|y| y.run.status == RunStatus::Succeeded && !y.is_empty()).map(|_| "a scheduled run found something since".into())
     }
+}
 
+impl Engine {
     /// Change the schedule as suggested. `dry_run`: only show the change and
     /// the file's hash; otherwise `hash` must be that hash (the file is what
     /// the owner saw), and the edit is atomic, reloaded and undone if the
@@ -762,7 +768,9 @@ impl Engine {
         self.inner.bus.publish("suggestion", Some(id));
         Ok(preview(self.inner.store.get_suggestion(id).await?))
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Keep the setting as it is: this value is never suggested again.
     pub async fn dismiss_suggestion(&self, id: &str) -> Result<Suggestion> {
         if !self.inner.store.transition_suggestion(id, SuggestionStatus::Pending, SuggestionStatus::Dismissed, None).await? {
@@ -775,7 +783,9 @@ impl Engine {
         self.inner.bus.publish("suggestion", Some(id));
         Ok(s)
     }
+}
 
+impl Engine {
     /// Put the old schedule back, if the file still holds the one Hangar wrote.
     pub async fn undo_suggestion(&self, id: &str) -> Result<Suggestion> {
         let s = self.inner.store.get_suggestion(id).await?;
@@ -819,7 +829,9 @@ impl Engine {
         self.inner.bus.publish("suggestion", Some(id));
         self.inner.store.get_suggestion(id).await.map_err(Into::into)
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// At startup: a change a stop caught while being written is applied if
     /// the file holds the new schedule, otherwise it waits again.
     pub async fn settle_applying_suggestions(&self) -> usize {

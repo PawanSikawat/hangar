@@ -31,7 +31,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Everything besides drafts and suggestions that waits on the owner and is not snoozed (#50),
     /// critical first: the Inbox's list, and everything built on it (the Overview's Today). A snooze
     /// leaves a row out only while it runs; the cause is untouched, so a held automation stays blocked.

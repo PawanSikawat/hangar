@@ -86,7 +86,7 @@ pub struct BatchResult {
 /// Recipients each (automation, action) has already sent to: from drafts that went out.
 type Known = HashMap<(String, String), HashSet<String>>;
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     async fn known_recipients(&self) -> Result<Known> {
         let sent = self
             .inner
@@ -173,7 +173,9 @@ impl Engine {
         groups.retain(|g| g.drafts.len() >= MIN_GROUP);
         Ok(groups)
     }
+}
 
+impl Engine {
     /// Decide the drafts the owner saw, one by one, through the per-draft gate.
     /// `reason` is the rejection's reason, for [`Verb::Reject`].
     pub async fn decide_batch(&self, verb: Verb, shown: Vec<Shown>, reason: Option<String>) -> Result<BatchResult> {

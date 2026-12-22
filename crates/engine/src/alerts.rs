@@ -307,7 +307,7 @@ pub struct AlertsView {
     pub note: Option<String>,
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     fn alerts_path(&self) -> PathBuf {
         self.layout().root().join(hangar_core::layout::STATE_DIR).join(FILE)
     }
@@ -935,7 +935,9 @@ impl Engine {
         }
         sent
     }
+}
 
+impl Engine {
     /// From `tick`: the day's summaries, at most one pass at a time, never
     /// holding up the scheduler.
     pub(crate) fn spawn_digests(&self) {
@@ -958,7 +960,9 @@ impl Engine {
             });
         }
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Remove request folders (each holds a URL and a token) that a stopped
     /// Hangar left behind: those not touched for five minutes. Returns how many.
     pub fn sweep_alert_scratch(&self) -> usize {

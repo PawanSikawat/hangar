@@ -78,6 +78,7 @@ fn record(of: Option<&str>, focus: &[&str], note: Option<&str>) -> Run {
         created_at: at,
         started_at: Some(at),
         finished_at: Some(at),
+        kind: hangar_core::model::RunKind::Real,
         eval: None,
         stop: None,
     }

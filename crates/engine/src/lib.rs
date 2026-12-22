@@ -31,6 +31,7 @@ pub mod cases;
 pub mod catalog;
 pub mod chat;
 pub mod compose;
+mod context;
 pub mod contract_tune;
 pub mod definitions;
 pub mod deliver;
@@ -86,7 +87,8 @@ pub mod workspace;
 #[cfg(test)]
 mod quiet_tests;
 
-pub use engine::{Engine, EngineBuilder, LiveFeed};
+pub use context::RunContext;
+pub use engine::{Engine, EngineBuilder, Live, LiveFeed, LiveWork, OwnerFiles, Scope};
 pub use error::EngineError;
 
 pub type Result<T> = std::result::Result<T, EngineError>;

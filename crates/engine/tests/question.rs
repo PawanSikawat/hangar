@@ -162,6 +162,7 @@ async fn a_held_run_page_recommends_review_with_the_number_of_signs_and_never_re
     assert!(h.e.run_question(&run, Some(&done)).await.is_none());
     let mut eval = run.clone();
     eval.eval = Some("set".into());
+    eval.kind = hangar_core::model::RunKind::Eval;
     assert!(h.e.run_question(&eval, Some(&RunTrip { signals: vec![], tripped: true, held: true, waiting: true })).await.is_none());
 }
 

@@ -68,7 +68,7 @@ pub struct SkipChange {
     pub words: Vec<String>,
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     fn analyse_rules_path(&self) -> std::path::PathBuf {
         self.layout().root().join(RULES_FILE)
     }
@@ -290,7 +290,9 @@ impl Engine {
             _ => Err(EngineError::NotFound(format!("{element} no longer exists"))),
         }
     }
+}
 
+impl Engine {
     /// Stop suggesting: with `dry_run`, the exact change; otherwise written
     /// with `hash` (the file as previewed), compare-and-set on the offer.
     pub async fn apply_skip(&self, id: &str, dry_run: bool, hash: Option<&str>) -> Result<SkipChange> {
@@ -354,7 +356,9 @@ impl Engine {
             }
         }
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Keep suggesting: the offer comes back only after a new streak.
     pub async fn keep_suggesting(&self, id: &str) -> Result<()> {
         if !self.inner.store.transition_skip_offer(id, SkipStatus::Pending, SkipStatus::Kept, None).await? {
@@ -365,7 +369,9 @@ impl Engine {
         self.friction(hangar_core::friction::Kind::SuggestionRejected, |e| e.element = hangar_core::friction::Tag::new("skip").ok());
         Ok(())
     }
+}
 
+impl Engine {
     /// Undo a skip Hangar wrote: removes exactly its words, refused when the
     /// owner changed the list since.
     pub async fn undo_skip(&self, id: &str) -> Result<SkipChange> {
@@ -386,7 +392,9 @@ impl Engine {
         self.inner.bus.publish("registry", None);
         Ok(SkipChange { file: rel, diff: line_diff(&text, &new), hash: sha(&new), words: o.words })
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Settle offers a stop left `applying`: applied when every word is in
     /// the skip list, else back to pending.
     pub async fn settle_applying_skips(&self) -> usize {

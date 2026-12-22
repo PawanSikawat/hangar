@@ -20,7 +20,7 @@ const ITEM: &str = "Event source failing: ";
 /// The most of the source's own error text kept in the item and notification.
 const MAX_SAID: usize = 300;
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Record a poll that failed (`error` says why) and, once its source has
     /// failed long enough, tell the owner, once per spell of failing.
     pub(crate) async fn source_failed(&self, id: &str, at: chrono::DateTime<Utc>, error: String, interval_secs: u64) -> crate::Result<()> {

@@ -165,7 +165,7 @@ pub(crate) struct Evidence {
     pub drafts: HashMap<String, Draft>,
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// The owner's decisions on an action's drafts, as evidence.
     pub(crate) async fn contract_evidence(&self, action: &str) -> Result<Evidence> {
         let since = Utc::now() - Duration::days(core::WINDOW_DAYS);

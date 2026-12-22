@@ -45,7 +45,7 @@ pub(crate) struct Finished<'a> {
     pub results: &'a [EvalResult],
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Whether an automation lets Hangar apply its own Low-risk rules.
     fn auto_on(&self, automation_id: &str) -> bool {
         self.registry().automations.get(automation_id).is_some_and(|a| a.spec.analyse.auto_low())
@@ -83,7 +83,9 @@ impl Engine {
         }
         Ok(Some(AutoView { paused: self.auto_paused(automation_id).await? }))
     }
+}
 
+impl Engine {
     /// After a proposal is saved: with `auto: low` and a Low-risk facet,
     /// start its check; otherwise (or when it cannot start) tell the owner,
     /// when `tell` (a proposal the owner asked for needs no notice).
@@ -175,7 +177,9 @@ impl Engine {
         }
         self.inner.bus.publish("proposal", Some(f.proposal_id));
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Why a finished check does not let Hangar apply its rule.
     async fn auto_refusal(&self, f: &Finished<'_>) -> Option<String> {
         if let Some(why) = f.stopped {
@@ -205,7 +209,9 @@ impl Engine {
             Err(e) => Some(e.to_string()),
         }
     }
+}
 
+impl Engine {
     /// Accept the rule exactly as checked, as Hangar.
     async fn auto_apply(&self, f: &Finished<'_>) -> std::result::Result<(), String> {
         if !self.inner.store.start_applying_checked(f.proposal_id, f.rule).await.map_err(|e| e.to_string())? {
@@ -219,7 +225,9 @@ impl Engine {
         );
         Ok(())
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     pub(crate) fn automation_name(&self, automation_id: &str) -> String {
         self.registry().automations.get(automation_id).map_or_else(|| automation_id.to_string(), |a| a.spec.name.clone())
     }

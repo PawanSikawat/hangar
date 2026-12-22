@@ -125,7 +125,7 @@ pub struct Learning {
     pub auto: Option<crate::auto::AutoView>,
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Record the owner's decision on a draft as evidence. `approved` is the
     /// text as approved (`None`: rejected, with `reason`). Drafts from a
     /// flagged case or a run that showed signs of injection never count.
@@ -186,9 +186,8 @@ impl Engine {
         }
         self.check_measures(&proposed.automation_id).await;
         if kind != SignalKind::DraftAsWritten && self.inner.analyse {
-            let e = self.clone();
             let a = proposed.automation_id.clone();
-            tokio::spawn(async move {
+            self.scope.live_work(&self.inner).spawn(|e| async move {
                 let _ = e.analyse(&a, false).await;
             });
         }
@@ -324,7 +323,9 @@ impl Engine {
             }
         }
     }
+}
 
+impl Engine {
     /// Ask for one rule from the unused evidence, when there is enough of it.
     /// `again`: the owner pressed "Propose again" (ignores the daily limit and
     /// the pause after rejections, needs only one piece of evidence).
@@ -343,7 +344,9 @@ impl Engine {
         }
         out
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Keep the signals that are still safe evidence: record_decision checks
     /// the run and its case when the owner decides, but a run can trip or a case
     /// be flagged afterwards, and then what was learned from it is suspect too
@@ -367,7 +370,9 @@ impl Engine {
         }
         Ok(kept)
     }
+}
 
+impl Engine {
     async fn analyse_locked(&self, automation_id: &str, el: &str, again: bool) -> Result<Option<Proposal>> {
         if self.skipped(automation_id, GUIDELINE_TEXT.id) {
             return if again { Err(EngineError::Conflict(SKIPPED.into())) } else { Ok(None) };
@@ -444,7 +449,9 @@ impl Engine {
         self.after_proposed(&p, &r.automation.spec.name, true).await;
         Ok(Some(p))
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Ask the default AI tool, with no tools, for one rule: the rule (may be
     /// empty), why, and what should change. Metered as an analysis.
     pub(crate) async fn ask_rule(&self, automation_id: &str, prompt: String, system: &str) -> Result<(String, String, String)> {
@@ -498,7 +505,9 @@ impl Engine {
         let field = |k: &str| out.structured.as_ref().and_then(|v| v.get(k)).and_then(Value::as_str).unwrap_or_default().to_string();
         Ok((field("rule"), field("rationale"), field("expected")))
     }
+}
 
+impl Engine {
     /// Accept a proposal (with the owner's edit of the rule, if any): Hangar
     /// appends the rule to `learned.md`, atomically, undone if anything would
     /// no longer load.
@@ -563,7 +572,9 @@ impl Engine {
         self.inner.bus.publish("proposal", Some(id));
         self.inner.store.get_proposal(id).await.map_err(Into::into)
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// `learned.md` as accepting `rule` would leave it, as a guideline, for a
     /// check of a proposed rule (#14). Built by the same code as the accept,
     /// from the file on disk; nothing is written.
@@ -586,7 +597,9 @@ impl Engine {
         }
         sha2::Sha256::digest(&text).iter().map(|b| format!("{b:02x}")).collect()
     }
+}
 
+impl Engine {
     /// Append one checked rule to the automation's `learned.md`.
     async fn append_rule(&self, automation_id: &str, rule: &str) -> Result<String> {
         let path = self.learned_path(automation_id)?;
@@ -609,7 +622,9 @@ impl Engine {
         }
         self.edit_definition(&path, |text| learned_text(Some(text), rule).map_err(EngineError::Invalid), "this rule").await
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Reject a proposal; the reason is evidence for the next one.
     pub async fn reject_proposal(&self, id: &str, reason: Option<String>) -> Result<Proposal> {
         let reason = reason.map(|r| core::cut(&r, MAX_TEXT)).filter(|r| !r.is_empty());
@@ -672,7 +687,9 @@ impl Engine {
         }
         n
     }
+}
 
+impl Engine {
     /// Undo an accepted rule: remove exactly its line, refused if it is gone.
     pub async fn revert_proposal(&self, id: &str) -> Result<Proposal> {
         let p = self.inner.store.get_proposal(id).await?;
@@ -715,7 +732,9 @@ impl Engine {
         self.inner.bus.publish("proposal", Some(id));
         self.inner.store.get_proposal(id).await.map_err(Into::into)
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// At startup: a proposal a stop caught while being written is accepted
     /// if its line is in the file, otherwise failed (nothing was written).
     pub async fn settle_applying_proposals(&self) -> usize {

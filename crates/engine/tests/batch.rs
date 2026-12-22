@@ -183,6 +183,7 @@ async fn make(h: &H, p: P) -> Draft {
         created_at: at,
         started_at: Some(at),
         finished_at: Some(at),
+        kind: if p.eval { hangar_core::model::RunKind::Eval } else { hangar_core::model::RunKind::Real },
         eval: p.eval.then(|| "set".to_string()),
         stop: None,
     };

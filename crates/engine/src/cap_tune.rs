@@ -78,7 +78,7 @@ pub(crate) fn value_in(connector: &str, text: &str) -> Option<String> {
     nested_value(text, "capabilities", "connectors", connector)
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Keep what a finished run was granted and used (any AI tool: each
     /// executor writes its calls in one shape; never an eval run).
     pub(crate) fn record_usage(&self, run: &mut Run) {

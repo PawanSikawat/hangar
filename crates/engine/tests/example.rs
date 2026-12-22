@@ -486,6 +486,7 @@ async fn the_example_is_kept_nowhere_but_the_eval_not_in_the_run_row_nor_the_run
     assert!(v.trial.ran && v.trial.summary == "Signatures look fine.");
     let runs = eval_runs(&h).await;
     assert_eq!(runs.len(), 1, "the try is recorded, for its cost");
+    assert_eq!(runs[0].kind, hangar_core::model::RunKind::Shadow, "a try of an example is a shadow run");
     let row = serde_json::to_string(&runs[0]).expect("json");
     for secret in ["sam@example.org", "signatures", "Signatures look fine", "Release 2.1"] {
         assert!(!row.contains(secret), "{secret} in the run row: {row}");

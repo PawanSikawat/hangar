@@ -150,7 +150,7 @@ fn resolved_model(transcript: &str) -> Option<String> {
     })
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// The fingerprint a model check of this automation would be made at now.
     pub(crate) async fn model_print(&self, automation_id: &str) -> Result<String> {
         Ok(check_print(&self.eval_fingerprint(automation_id).await?, &self.model_files(automation_id)))
@@ -259,7 +259,9 @@ impl Engine {
         }
         Ok(Ok(ModelOffer { from: FROM.into(), to: TO.into(), evals: files.len(), runs, bound_usd: bound }))
     }
+}
 
+impl Engine {
     /// Check sonnet with the automation's evals, on the owner's click.
     pub async fn check_model(&self, automation_id: &str, actor: &str) -> Result<EvalSet> {
         if self.skipped(automation_id, EXECUTOR_MODEL.id) {
@@ -385,7 +387,9 @@ impl Engine {
         self.inner.bus.publish("eval", Some(automation_id));
         self.evals_in_background();
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     async fn store_print(&self, set_id: &str) -> Option<String> {
         self.inner.store.get_eval_set(set_id).await.ok().map(|s| s.fingerprint)
     }

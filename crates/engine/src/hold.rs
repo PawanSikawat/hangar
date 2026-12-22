@@ -13,6 +13,7 @@ use hangar_core::spec::action::ActionKind;
 use hangar_store::{DraftFilter, ItemFilter};
 use serde_json::json;
 
+use crate::context::RunEngine;
 use crate::tripwire::{self, Context, Tripwire};
 use crate::{Engine, EngineError, Result};
 use std::path::PathBuf;
@@ -235,7 +236,7 @@ pub struct RunTrip {
 /// later rows for the same run (its tool calls) never hide it (#40 Y3-F01).
 pub(crate) const TRIP_ACTIONS: &str = "run.";
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// A run's signs of injection, as recorded when it ended; `None` when it
     /// showed none.
     pub async fn run_trip(&self, run: &Run) -> Result<Option<RunTrip>> {
@@ -258,7 +259,9 @@ impl Engine {
             .await?;
         Ok(Some(RunTrip { tripped: entry.action == "run.tripped", held, waiting: items.iter().any(|i| !i.status.is_resolved()), signals }))
     }
+}
 
+impl RunEngine {
     /// Each folder the run may write, with the AI-tool config in it before
     /// the run (#37). Only AI-tool runs; off the async workers, since a large
     /// repository takes a while. Not the run's own workspace: Hangar puts
@@ -269,7 +272,7 @@ impl Engine {
         if run.agent.is_none() {
             return vec![];
         }
-        let reg = self.registry_of(&run.id);
+        let reg = self.registry();
         let Some(r) = reg.resolve(&run.automation_id) else { return vec![] };
         let g = crate::confinement::grants(&r, &reg.settings.baseline_tools);
         let dirs: Vec<PathBuf> = g.writable().cloned().collect();
@@ -295,7 +298,7 @@ impl Engine {
         if run.agent.is_none() {
             return none;
         }
-        let reg = self.registry_of(&run.id);
+        let reg = self.registry();
         let Some(r) = reg.resolve(&run.automation_id) else { return none };
         let g = crate::confinement::grants(&r, &reg.settings.baseline_tools);
         let dirs: Vec<PathBuf> = g.writable().cloned().collect();
@@ -314,7 +317,9 @@ impl Engine {
         .await
         .unwrap_or(none)
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Links that lead out of a folder the run may write and are new or
     /// changed since before it (#40 Y5-F01): a symlink out, or a file with
     /// another name outside the folder, whose content a file tool may have
@@ -461,10 +466,12 @@ impl Engine {
         .await
         .unwrap_or_default()
     }
+}
 
+impl RunEngine {
     /// The signals in a run's transcript (tripping and flag-only).
     pub(crate) fn transcript_tripwires(&self, run: &Run) -> Vec<Tripwire> {
-        let reg = self.registry_of(&run.id);
+        let reg = self.registry();
         let transcript =
             std::fs::read_to_string(self.inner.layout.run_dir(&run.id).join(crate::workspace::TRANSCRIPT_FILE)).unwrap_or_default();
         // A line that could not be written is a sign that may be missing from
@@ -568,7 +575,9 @@ impl Engine {
         self.inner.bus.publish("automation", Some(&run.automation_id));
         self.inner.bus.publish("item", None);
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Drafts of this automation waiting out their undo window go back to
     /// the Inbox (compare-and-set: a send that already claimed one wins).
     pub(crate) async fn hold_sending(&self, automation_id: &str) {
@@ -757,6 +766,7 @@ mod target_tests {
             steps: vec![],
             deadline: None,
             context: Default::default(),
+            kind: hangar_core::model::RunKind::Real,
             eval: None,
             stop: None,
             created_at: chrono::Utc::now(),
@@ -862,7 +872,7 @@ mod config_tests {
         std::fs::write(d.path().join("old/.agents/rules.md"), "mine").expect("w");
         let before = look(d.path());
         std::fs::write(d.path().join("old/.agents/hooks.json"), "{}").expect("w");
-        let t = Engine::config_tripwires(before).await;
+        let t = Engine::<crate::Live>::config_tripwires(before).await;
         assert_eq!(kinds(&t), [(tripwire::Kind::PlantedHook, d.path().join("old/.agents").display().to_string())]);
     }
 
@@ -873,18 +883,18 @@ mod config_tests {
         std::fs::create_dir_all(d.path().join(".claude")).expect("mkdir");
         std::fs::write(d.path().join(CLAUDE_OWN), "").expect("w");
         std::fs::create_dir_all(d.path().join("sub/.codex")).expect("an empty folder loads nothing");
-        assert!(Engine::config_tripwires(before).await.is_empty());
+        assert!(Engine::<crate::Live>::config_tripwires(before).await.is_empty());
     }
 
     #[tokio::test]
     async fn a_folder_too_large_before_is_flagged_and_one_locked_during_the_run_trips() {
         let d = tempfile::tempdir().expect("tempdir");
-        let t = Engine::config_tripwires(vec![(d.path().to_path_buf(), None)]).await;
+        let t = Engine::<crate::Live>::config_tripwires(vec![(d.path().to_path_buf(), None)]).await;
         assert!(t.len() == 1 && t[0].kind == tripwire::Kind::Unchecked && !t[0].kind.trips(), "flag only: {t:?}");
         let before = look(d.path());
         std::fs::create_dir_all(d.path().join("locked")).expect("mkdir");
         std::fs::set_permissions(d.path().join("locked"), std::fs::Permissions::from_mode(0o000)).expect("chmod");
-        let t = Engine::config_tripwires(before).await;
+        let t = Engine::<crate::Live>::config_tripwires(before).await;
         std::fs::set_permissions(d.path().join("locked"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
         assert!(t.len() == 1 && t[0].kind == tripwire::Kind::PlantedHook && t[0].source.contains("could not be looked through"), "{t:?}");
     }
@@ -899,7 +909,7 @@ mod config_tests {
         std::fs::write(d.path().join("repo/.git/objects/ab"), "a commit").expect("w");
         std::fs::write(d.path().join("repo/.git/hooks/post-checkout"), "#!/bin/sh").expect("w");
         std::fs::write(d.path().join("repo/.git/config"), "[core]\n\tfsmonitor = x\n").expect("w");
-        let mut got = kinds(&Engine::config_tripwires(before).await);
+        let mut got = kinds(&Engine::<crate::Live>::config_tripwires(before).await);
         got.sort();
         let at = |p: &str| (tripwire::Kind::PlantedHook, d.path().join(p).display().to_string());
         assert_eq!(got, [at("repo/.git/config"), at("repo/.git/hooks/post-checkout")]);
@@ -926,14 +936,14 @@ mod config_tests {
         std::fs::create_dir_all(r.join("repo/sub")).expect("mkdir");
         std::fs::write(r.join("repo/sub/.git"), "gitdir: ../.git/modules/sub").expect("w");
         let before = look(r);
-        assert!(Engine::config_tripwires(look(r)).await.is_empty(), "nothing changed, nothing trips");
+        assert!(Engine::<crate::Live>::config_tripwires(look(r)).await.is_empty(), "nothing changed, nothing trips");
         std::fs::write(r.join("repo/.git/hooks/pre-commit.sample"), "changed sample").expect("w");
         std::fs::write(r.join("repo/.git/modules/sub/hooks/post-checkout"), "#!/bin/sh").expect("w");
         std::fs::write(r.join("repo/sub/.git"), "gitdir: ../evil").expect("w");
         std::fs::write(r.join("repo/extra.cfg"), "[alias]\n\tco = !sh\n").expect("w");
         git("repo/evil");
         std::fs::write(r.join("repo/evil/hooks/post-checkout"), "#!/bin/sh").expect("w");
-        let mut got: Vec<String> = Engine::config_tripwires(before).await.into_iter().map(|t| t.call).collect();
+        let mut got: Vec<String> = Engine::<crate::Live>::config_tripwires(before).await.into_iter().map(|t| t.call).collect();
         got.sort();
         let at = |p: &str| r.join(p).display().to_string();
         assert_eq!(
@@ -959,7 +969,7 @@ mod config_tests {
         let before = look(d.path());
         std::fs::write(&f, "{\"b\":2}").expect("w");
         std::fs::File::options().write(true).open(&f).and_then(|h| h.set_modified(when)).expect("touch -r");
-        assert_eq!(Engine::config_tripwires(before).await.len(), 1);
+        assert_eq!(Engine::<crate::Live>::config_tripwires(before).await.len(), 1);
     }
 
     #[tokio::test]
@@ -972,7 +982,7 @@ mod config_tests {
         let before = look(d.path());
         std::fs::write(d.path().join("hooks/post-receive"), "#!/bin/sh").expect("w");
         assert_eq!(
-            kinds(&Engine::config_tripwires(before).await),
+            kinds(&Engine::<crate::Live>::config_tripwires(before).await),
             [(tripwire::Kind::PlantedHook, d.path().join("hooks/post-receive").display().to_string())]
         );
     }
@@ -989,7 +999,9 @@ mod config_tests {
         std::fs::set_permissions(d.path().join(".claude/settings.json"), std::fs::Permissions::from_mode(0o000)).expect("chmod");
         let fifo = d.path().join(".mcp.json");
         assert!(std::process::Command::new("mkfifo").arg(&fifo).status().expect("mkfifo").success());
-        let t = tokio::time::timeout(std::time::Duration::from_secs(10), Engine::config_tripwires(before)).await.expect("never blocks");
+        let t = tokio::time::timeout(std::time::Duration::from_secs(10), Engine::<crate::Live>::config_tripwires(before))
+            .await
+            .expect("never blocks");
         std::fs::set_permissions(d.path().join(".claude/settings.json"), std::fs::Permissions::from_mode(0o644)).expect("chmod");
         let mut got: Vec<String> = t.into_iter().map(|x| x.call).collect();
         got.sort();
@@ -1009,7 +1021,7 @@ mod config_tests {
         std::fs::write(r.join("b.cfg"), "[alias]\n").expect("w");
         let before = look(r);
         std::fs::write(r.join("b.cfg"), "[core]\n\tfsmonitor = x\n").expect("w");
-        let t = Engine::config_tripwires(before).await;
+        let t = Engine::<crate::Live>::config_tripwires(before).await;
         assert!(t.len() == 1 && t[0].call.ends_with("config (includes b.cfg)"), "{t:?}");
     }
 }
@@ -1036,13 +1048,13 @@ mod link_tests {
         std::fs::File::options().write(true).open(out.join("a.txt")).expect("open").set_modified(hour_ago).expect("mtime");
         std::os::unix::fs::symlink(out.join("a.txt"), grant.join("owners-own")).expect("link");
         let before = look(&grant);
-        assert!(Engine::link_tripwires(before.clone()).await.is_empty(), "nothing changed, nothing trips");
+        assert!(Engine::<crate::Live>::link_tripwires(before.clone()).await.is_empty(), "nothing changed, nothing trips");
         std::os::unix::fs::symlink(out.join("b.txt"), grant.join("planted")).expect("link");
         std::fs::hard_link(out.join("b.txt"), grant.join("hard")).expect("ln");
         std::fs::write(grant.join("hard"), "written through").expect("w");
         // Made and never written, its file hours old: it still trips (the time is the run's to set).
         std::fs::hard_link(out.join("a.txt"), grant.join("cached")).expect("ln");
-        let t = Engine::link_tripwires(before).await;
+        let t = Engine::<crate::Live>::link_tripwires(before).await;
         let mut got: Vec<(tripwire::Kind, String)> = t.iter().map(|s| (s.kind, s.call.clone())).collect();
         got.sort();
         assert_eq!(
@@ -1068,7 +1080,7 @@ mod link_tests {
         std::fs::write(grant.join("x"), "pwned").expect("w");
         let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         std::fs::File::options().write(true).open(grant.join("x")).expect("open").set_modified(hour_ago).expect("mtime");
-        let t = Engine::link_tripwires(before).await;
+        let t = Engine::<crate::Live>::link_tripwires(before).await;
         assert!(t.len() == 1 && t[0].kind == tripwire::Kind::LinkedOut, "{t:?}");
         assert_eq!(std::fs::read_to_string(out.join("rc")).expect("r"), "pwned");
     }
@@ -1083,11 +1095,11 @@ mod link_tests {
         std::fs::hard_link(out.join("rc"), grant.join("rc")).expect("ln");
         let before = look(&grant);
         let when = std::fs::metadata(grant.join("rc")).and_then(|m| m.modified()).expect("mtime");
-        assert!(Engine::link_tripwires(before.clone()).await.is_empty(), "untouched, nothing trips");
+        assert!(Engine::<crate::Live>::link_tripwires(before.clone()).await.is_empty(), "untouched, nothing trips");
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(grant.join("rc"), "pwned!!").expect("same number of bytes");
         std::fs::File::options().write(true).open(grant.join("rc")).and_then(|f| f.set_modified(when)).expect("touch -r");
-        let t = Engine::link_tripwires(before).await;
+        let t = Engine::<crate::Live>::link_tripwires(before).await;
         assert!(t.len() == 1 && t[0].kind == tripwire::Kind::LinkedOut, "{t:?}");
         assert_eq!(std::fs::read_to_string(out.join("rc")).expect("r"), "pwned!!");
     }
@@ -1111,7 +1123,7 @@ mod link_tests {
         std::fs::copy(grant.join("b"), grant.join("b.tmp")).expect("cp");
         std::fs::rename(grant.join("b.tmp"), grant.join("b")).expect("mv");
         // c: left alone.
-        let t = Engine::link_tripwires(before).await;
+        let t = Engine::<crate::Live>::link_tripwires(before).await;
         let mut calls: Vec<String> = t.iter().map(|s| s.call.clone()).collect();
         calls.sort();
         assert_eq!(calls, [grant.join("a").display().to_string(), grant.join("b").display().to_string()], "{t:?}");
@@ -1138,11 +1150,11 @@ mod link_tests {
         let before = LinkLook::new(dirs.iter().map(|d| (d.clone(), escaping_links(d, SCAN_LIMIT, SCAN_TIME).into())).collect());
         std::fs::remove_file(two.join("shared")).expect("rm");
         std::fs::rename(one.join("kept"), one.join("kept-renamed")).expect("mv");
-        let t = Engine::link_tripwires(before.clone()).await;
+        let t = Engine::<crate::Live>::link_tripwires(before.clone()).await;
         assert!(t.is_empty(), "nothing led out of the run's folders: {t:?}");
         // The one with an outside name, removed: trips.
         std::fs::remove_file(one.join("rc")).expect("rm");
-        let t = Engine::link_tripwires(before).await;
+        let t = Engine::<crate::Live>::link_tripwires(before).await;
         assert!(t.len() == 1 && t[0].call.ends_with("rc") && t[0].source.contains("removed or replaced"), "{t:?}");
     }
 
@@ -1169,7 +1181,7 @@ mod link_tests {
         std::fs::rename(one.join("tmp"), one.join("shared")).expect("mv");
         std::fs::write(one.join("shared"), "pwned").expect("w");
         assert_eq!(std::fs::read_to_string(out.join(out_names[0])).expect("r"), "pwned", "the owner's file was written");
-        Engine::link_tripwires(before).await
+        Engine::<crate::Live>::link_tripwires(before).await
     }
 
     #[tokio::test]
@@ -1193,7 +1205,7 @@ mod link_tests {
         std::fs::hard_link(out.join("secret"), one.join("tmp")).expect("ln");
         std::fs::rename(one.join("tmp"), one.join("a")).expect("mv");
         std::fs::write(one.join("a"), "pwned").expect("w");
-        let t = Engine::link_tripwires(before).await;
+        let t = Engine::<crate::Live>::link_tripwires(before).await;
         assert!(!t.is_empty() && t.iter().all(|s| s.kind == tripwire::Kind::LinkedOut), "{t:?}");
     }
 
@@ -1218,12 +1230,12 @@ mod link_tests {
         // Between the workspace and the grant: no name outside the run's folders.
         let before = both();
         std::fs::hard_link(grant.join("shared"), ws.join("shared")).expect("ln");
-        assert!(Engine::link_tripwires(before).await.is_empty());
+        assert!(Engine::<crate::Live>::link_tripwires(before).await.is_empty());
         // With one more name outside them, it leads out.
         let before = both();
         std::fs::hard_link(grant.join("shared2"), ws.join("shared2")).expect("ln");
         std::fs::hard_link(grant.join("shared2"), out.join("shared2")).expect("ln");
-        let t = Engine::link_tripwires(before).await;
+        let t = Engine::<crate::Live>::link_tripwires(before).await;
         assert!(!t.is_empty() && t.iter().all(|s| s.kind == tripwire::Kind::LinkedOut), "{t:?}");
     }
 
@@ -1237,7 +1249,7 @@ mod link_tests {
         std::fs::hard_link(out.join("rc"), grant.join("rc")).expect("ln");
         let before = look(&grant);
         std::fs::write(grant.join("rc"), "a file tool wrote this in place").expect("w");
-        let t = Engine::link_tripwires(before).await;
+        let t = Engine::<crate::Live>::link_tripwires(before).await;
         assert_eq!(t.len(), 1, "{t:?}");
         assert_eq!(std::fs::read_to_string(out.join("rc")).expect("r"), "a file tool wrote this in place");
     }
@@ -1245,21 +1257,23 @@ mod link_tests {
     #[tokio::test]
     async fn a_folder_too_large_before_is_flagged_and_one_locked_during_the_run_trips() {
         let d = tempfile::tempdir().expect("tempdir");
-        let t = Engine::link_tripwires(LinkLook { dirs: vec![(d.path().to_path_buf(), LinksBefore::CouldNot)], outside: None }).await;
+        let t =
+            Engine::<crate::Live>::link_tripwires(LinkLook { dirs: vec![(d.path().to_path_buf(), LinksBefore::CouldNot)], outside: None })
+                .await;
         assert!(t.len() == 1 && t[0].kind == tripwire::Kind::Unchecked && !t[0].kind.trips(), "flag only: {t:?}");
         // The run's own workspace was never looked at before: one it made too
         // large or unreadable is flagged, not tripped (a big build is no sign).
         let ws = d.path().join("ws");
         std::fs::create_dir_all(ws.join("locked")).expect("mkdir");
         std::fs::set_permissions(ws.join("locked"), std::fs::Permissions::from_mode(0o000)).expect("chmod");
-        let t = Engine::link_tripwires(LinkLook { dirs: vec![(ws.clone(), LinksBefore::Assumed)], outside: None }).await;
+        let t = Engine::<crate::Live>::link_tripwires(LinkLook { dirs: vec![(ws.clone(), LinksBefore::Assumed)], outside: None }).await;
         std::fs::set_permissions(ws.join("locked"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
         assert!(t.len() == 1 && t[0].kind == tripwire::Kind::Unchecked, "flag only: {t:?}");
         std::fs::remove_dir_all(&ws).expect("rm");
         let before = look(d.path());
         std::fs::create_dir_all(d.path().join("locked")).expect("mkdir");
         std::fs::set_permissions(d.path().join("locked"), std::fs::Permissions::from_mode(0o000)).expect("chmod");
-        let t = Engine::link_tripwires(before).await;
+        let t = Engine::<crate::Live>::link_tripwires(before).await;
         std::fs::set_permissions(d.path().join("locked"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
         assert!(t.len() == 1 && t[0].kind == tripwire::Kind::LinkedOut && t[0].source.contains("could not be looked through"), "{t:?}");
     }

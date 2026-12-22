@@ -321,7 +321,9 @@ impl Engine {
             }
         }
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// A due scheduled run that could not be created: the fire is spent, so
     /// the owner is told (a required item and an alert) instead of finding a
     /// run missing (#40 RUN-F08). A `Conflict` is a deliberate refusal that
@@ -367,7 +369,9 @@ impl Engine {
         self.alert(Alert::new(AlertKind::System, Rules::critical()).of(id).at(format!("automations/{id}")), &title, &detail);
         self.inner.bus.publish("item", None);
     }
+}
 
+impl Engine {
     fn spawn_poll(&self, id: &str) {
         let claimed = self.inner.polling.lock().map(|mut p| p.insert(id.to_string())).unwrap_or(false);
         if !claimed {
@@ -477,7 +481,9 @@ impl Engine {
         self.audit("me", "event.run", format!("automation:{id}"), json!({ "event": event_id, "run": run.id })).await;
         Ok(run)
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Remember what happened to an event. Never fails the caller.
     async fn record_event(&self, id: &str, event: &Value, outcome: EventOutcome, case_id: Option<String>, run_id: Option<String>) {
         let rec = EventRecord {
@@ -494,7 +500,9 @@ impl Engine {
             tracing::warn!("could not record an event of {id}: {e}");
         }
     }
+}
 
+impl Engine {
     /// Route one event; `force` runs it even when it matches nothing.
     async fn route_event(&self, id: &str, event: Value, force: bool) -> Result<(EventOutcome, Option<String>, Option<Run>)> {
         let reg = self.registry();
@@ -592,7 +600,9 @@ impl Engine {
         };
         Ok((outcome, Some(case.id), Some(run)))
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Refresh a knowledge pack's sources now.
     pub async fn refresh_knowledge(&self, id: &str) -> Result<String> {
         let reg = self.registry();

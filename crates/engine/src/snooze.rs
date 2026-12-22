@@ -120,7 +120,7 @@ pub fn until_in<Z: TimeZone>(tz: &Z, now: DateTime<Utc>, preset: &str) -> Option
     }
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// The most a row may be snoozed until, from `now`, with why: a held automation and a full disk
     /// come back within [`HOLD_SNOOZE_MAX`]; a draft is not snoozed past the deadline of its run or case.
     /// `None`: no limit. An error when the row is not there to be snoozed.

@@ -22,7 +22,7 @@ const EARLIER_RUNS: usize = 4;
 /// How far back to look for them: runs that do not count (tripped, flagged, a repeat of one input) are skipped over.
 const SCAN_RUNS: usize = 60;
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// The context a recommendation is judged in. `held` is the automation's hold; `tripwire` is about the
     /// run itself: it tripped, its case is flagged or it reported an injection. A state Hangar cannot read
     /// counts as held and as tripped: it fails closed.
@@ -89,7 +89,7 @@ impl Engine {
             ..Default::default()
         };
         let runs = self.inner.store.list_runs(filter).await.unwrap_or_default();
-        let granted = crate::overview_run::granted_programs(&self.registry_of(&run.id), &run.automation_id);
+        let granted = crate::overview_run::granted_programs(&self.registry(), &run.automation_id);
         let mut inputs: HashSet<String> = HashSet::from([input_of(run)]);
         let mut out = Vec::new();
         for r in runs {

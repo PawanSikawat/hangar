@@ -84,7 +84,7 @@ fn shown(d: &Draft) -> String {
     Sha256::digest(all.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// What exists in the home, for composing.
     fn compose_catalog(&self) -> Catalog {
         let reg = self.registry();
@@ -266,7 +266,9 @@ impl Engine {
         }
         hangar_core::deffix::syntax_problem(hangar_core::deffix::FileKind::Automation, text)
     }
+}
 
+impl Engine {
     /// Save a draft with the actions the owner ticked: composed again
     /// against the home as it is now (anything changed is refused, so the
     /// owner looks again), written paused in a new folder, kept only if it
@@ -319,7 +321,6 @@ impl Engine {
         Ok(draft.id)
     }
 }
-
 impl Engine {
     /// Write a composed automation paused, in a new folder: the one atomic way a new definition is
     /// written, by Describe it and by first-run setup (#47). Paused before it exists, with no tick

@@ -55,9 +55,13 @@ pub struct Run {
     /// What the run was given: knowledge versions, and for a re-run what it re-ran.
     #[serde(default)]
     pub context: RunContext,
-    /// The eval set this run belongs to (#3). An eval run never acts, never
-    /// leaves anything in the Inbox or action items, and is left out of
-    /// every list of runs unless asked for.
+    /// What kind of run this is (#64), set by the code that creates it and never worked out from a
+    /// name. Everything that treats a run differently (cleanup, friction, the autopilot, lists)
+    /// reads this.
+    pub kind: RunKind,
+    /// The eval set this run belongs to (#3), for every kind but `real`: which set to look it up
+    /// in, never what kind of run it is. A run that is not real never acts, never leaves anything
+    /// in the Inbox or action items, and is left out of every list of runs unless asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval: Option<String>,
     /// What stopped it, when one of its own limits did (#14): recorded from
@@ -93,10 +97,33 @@ crate::str_enum! {
     }
 }
 
+crate::str_enum! {
+    /// What a run is for (#64).
+    pub enum RunKind {
+        /// A run of a saved automation: it acts, and leaves findings, items and drafts.
+        Real => "real",
+        /// A run of an eval set (#3): it never acts or shows up as real work.
+        Eval => "eval",
+        /// A try of a draft made from an example (#47, #48): an eval-like run whose folders and
+        /// text are removed when it ends.
+        Shadow => "shadow",
+        /// The twin of a real run on another model (#14): it only informs its trial.
+        Trial => "trial",
+    }
+}
+
+impl RunKind {
+    /// Whether runs of this kind are real work. Every other kind must never act or show up as such.
+    pub fn is_real(self) -> bool {
+        self == RunKind::Real
+    }
+}
+
 impl Run {
-    /// Whether this run is an eval's (#3): it must never act or show up as real work.
+    /// Whether this run is not real work (an eval, shadow or trial run): it must never act or show
+    /// up as real work. Decided by its kind (#64), never by its set id.
     pub fn is_eval(&self) -> bool {
-        self.eval.is_some()
+        !self.kind.is_real()
     }
 }
 
@@ -712,5 +739,51 @@ mod tests {
         assert_eq!(HealthReport::new("a", vec![]).status, CheckStatus::Pass);
         assert_eq!(HealthReport::new("a", vec![check(CheckStatus::Pass), check(CheckStatus::Skip)]).status, CheckStatus::Pass);
         assert_eq!(HealthReport::new("a", vec![check(CheckStatus::Skip)]).status, CheckStatus::Skip);
+    }
+
+    fn run_of(kind: RunKind, eval: Option<&str>) -> Run {
+        Run {
+            id: "r".into(),
+            automation_id: "a".into(),
+            case_id: None,
+            trigger: TriggerKind::Manual,
+            title: "t".into(),
+            status: RunStatus::Queued,
+            closure: Closure::Open,
+            summary: None,
+            error: None,
+            inputs: Value::Null,
+            event: None,
+            findings: vec![],
+            cost_usd: None,
+            agent: None,
+            model: None,
+            tokens: None,
+            steps: vec![],
+            deadline: None,
+            context: RunContext::default(),
+            kind,
+            eval: eval.map(String::from),
+            stop: None,
+            created_at: Utc::now(),
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    #[test]
+    fn a_run_is_real_work_by_its_kind_and_never_by_its_set() {
+        for kind in RunKind::ALL {
+            assert_eq!(kind.is_real(), *kind == RunKind::Real);
+            assert_eq!(run_of(*kind, None).is_eval(), *kind != RunKind::Real, "{kind}");
+        }
+        // The set's name decides nothing: a shadow run whose set lacks the `example-` prefix is still not real,
+        // and a real run carrying a set that looks like one is still real.
+        assert!(run_of(RunKind::Shadow, Some("anything")).is_eval());
+        assert!(run_of(RunKind::Trial, Some("no-prefix")).is_eval());
+        assert!(!run_of(RunKind::Real, Some("example-1")).is_eval());
+        assert!(!run_of(RunKind::Real, Some("trial:1")).is_eval());
+        assert_eq!("shadow".parse::<RunKind>().expect("parses"), RunKind::Shadow);
+        assert!("probe".parse::<RunKind>().is_err());
     }
 }

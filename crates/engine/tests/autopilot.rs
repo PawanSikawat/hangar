@@ -143,6 +143,7 @@ async fn decide(h: &H, days_ago: i64, o: Opt) -> Draft {
         created_at: at,
         started_at: Some(at),
         finished_at: Some(at),
+        kind: if o.eval { hangar_core::model::RunKind::Eval } else { hangar_core::model::RunKind::Real },
         eval: o.eval.then(|| "set".to_string()),
         stop: None,
     };

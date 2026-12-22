@@ -56,7 +56,7 @@ pub struct GapsView {
     pub once: usize,
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Keep a finished run's searches that found nothing, and remove the
     /// file they were written to, whatever the run was.
     pub(crate) async fn record_gaps(&self, run: &Run) {

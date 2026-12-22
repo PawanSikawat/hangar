@@ -96,7 +96,7 @@ pub fn judge(mut t: DeliveryTarget, message_id: &str, read: (String, ResolvedMes
     Checked::Fine(t)
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Check a draft's delivery in the background (after ingest, and at
     /// startup for drafts a stop left unchecked).
     pub(crate) fn spawn_resolve(&self, id: &str) {

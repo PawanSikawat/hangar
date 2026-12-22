@@ -169,7 +169,12 @@ async fn three_pairs_the_same_and_cheaper_suggest_sonnet_and_the_real_runs_are_u
     assert_eq!(e.store().list_runs(RunFilter::default()).await.expect("runs").len(), 3);
     assert_eq!(e.store().list_drafts(DraftFilter::default()).await.expect("drafts").len(), 3, "only the real runs' drafts");
     let twin = e.store().get_run(view.pairs[0].twin_run.as_deref().expect("twin")).await.expect("twin");
-    assert!(twin.is_eval() && twin.model.as_deref() == Some("sonnet") && twin.eval.as_deref() == Some(format!("trial:{}", t.id).as_str()));
+    assert!(
+        twin.kind == hangar_core::model::RunKind::Trial
+            && twin.is_eval()
+            && twin.model.as_deref() == Some("sonnet")
+            && twin.eval.as_deref() == Some(format!("trial:{}", t.id).as_str())
+    );
     // The twin saw what the real run saw, not the real run itself (same case).
     let real = e.store().get_run(&view.pairs[0].real_run).await.expect("real");
     assert!(twin.case_id == real.case_id && twin.title == real.title && twin.trigger == real.trigger);

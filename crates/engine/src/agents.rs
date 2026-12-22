@@ -391,7 +391,7 @@ fn verification_key(agent: Agent) -> String {
     format!("verify:{agent}")
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// The stored safety check for a tool, if any.
     pub async fn agent_verification(&self, agent: Agent) -> Option<Verification> {
         let v = self.store().app_value(&verification_key(agent)).await.ok().flatten()?;
@@ -405,7 +405,9 @@ impl Engine {
         self.inner.bus.publish("agents", Some(v.agent.as_str()));
         Ok(())
     }
+}
 
+impl Engine {
     /// "Verify safety": run the tool once against a probe and judge the result.
     pub async fn verify_agent(&self, agent: Agent) -> Result<Verification> {
         self.verify_agent_by(agent, Starter::Owner).await
@@ -427,14 +429,18 @@ impl Engine {
     pub async fn verify_agent_by(&self, agent: Agent, by: Starter) -> Result<Verification> {
         self.verify_agent_since(agent, by, Utc::now()).await
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// A result recorded at or after `since` for the installed version at the current probe, if any.
     pub(crate) async fn recorded_since(&self, agent: Agent, since: chrono::DateTime<Utc>) -> Option<Verification> {
         let binary = self.registry().settings.binary(agent);
         let current = version(&process::locate(&process::resolve_program(&binary, Path::new("/")))?).await?;
         self.agent_verification(agent).await.filter(|v| v.at >= since && v.version == current && v.probe >= PROBE)
     }
+}
 
+impl Engine {
     /// [`Engine::verify_agent_by`] for a caller that has been waiting since `since`. A result recorded
     /// since then stands in for a new probe, and is looked for again **after** the slot is won: the
     /// check this caller waited for may have recorded its result and given the slot back between the
@@ -942,7 +948,9 @@ impl Engine {
         };
         Ok(v)
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Keep a finished check (unless it only could not run and an earlier pass stands) and audit it.
     async fn record_verification(&self, v: &Verification, by: Starter) -> Result<()> {
         let agent = v.agent;
@@ -1173,7 +1181,7 @@ pub(crate) fn unchecked_by(agent: Agent, v: &Verification) -> Vec<String> {
 /// How long a tool's detection is reused before it is asked again.
 const DETECT_TTL: Duration = Duration::from_secs(120);
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Detection for a tool, cached for a couple of minutes (`fresh` asks again).
     pub async fn detect_agent(&self, agent: Agent, fresh: bool) -> AgentInfo {
         if !fresh {
@@ -1256,7 +1264,9 @@ impl Engine {
             info,
         }
     }
+}
 
+impl Engine {
     /// Start "Verify safety" in the background; the result arrives as an
     /// `agents` change on the bus. Refused while one is running.
     pub fn start_agent_verification(&self, agent: Agent) -> Result<()> {

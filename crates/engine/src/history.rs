@@ -46,7 +46,7 @@ pub struct History {
     pub chain_broken: bool,
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Each shown `definition.*` entry with the element it belongs to, newest
     /// first. Proposals and suggestions are looked up in two queries.
     async fn owned_entries(&self) -> Result<Vec<(String, AuditEntry)>> {

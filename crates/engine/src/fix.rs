@@ -228,7 +228,7 @@ pub struct ProblemView {
     pub question: hangar_core::question::Question,
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// The problem `key` of `file`, and the file's path and kind. Refused for
     /// a problem that is gone or changed, for a folder, a symlink, or a file
     /// outside the home.
@@ -342,7 +342,9 @@ impl Engine {
             ask,
         })
     }
+}
 
+impl Engine {
     /// Ask the default AI tool for a fix of the lines around the problem.
     /// Its answer is checked and kept for Apply; nothing is written.
     pub async fn ask_fix(&self, file: &str, key: &str) -> Result<FixView> {
@@ -417,7 +419,9 @@ impl Engine {
             ask,
         })
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// One no-tools call: the window in, replacement lines and a sentence out.
     async fn ask_window(&self, kind: FileKind, p: &Problem, ask: &AskView) -> Result<(Vec<String>, String)> {
         let reg = self.registry();
@@ -486,7 +490,9 @@ impl Engine {
         })?;
         Ok((lines, v.get("summary").and_then(Value::as_str).unwrap_or_default().to_string()))
     }
+}
 
+impl Engine {
     /// Apply Hangar's fix (or a model's, by `fix_id`) to the problem `key` of
     /// `file`, worked out on the file with `hash`. Kept only when the problem
     /// is gone and nothing that loaded before stops loading.

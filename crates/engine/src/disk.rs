@@ -21,7 +21,7 @@ const DISK_CACHE: Duration = Duration::from_secs(10);
 /// A repeat of the same "disk space low" level at most this often.
 const DISK_ALARM_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Free GB on the home's disk (`None`: it could not be measured), from a
     /// measurement under ten seconds old unless `fresh`.
     pub(crate) async fn free_disk(&self, fresh: bool) -> Option<f64> {
@@ -73,7 +73,9 @@ impl Engine {
         }
         why.is_some()
     }
+}
 
+impl Engine {
     /// Remove the workspaces of finished runs older than `workspace_keep_days` (0: keep them), so
     /// they do not pile up for good (#40 Y5-F05). The run's record, transcript and drafts stay, and
     /// so does the workspace of a run that tripped an injection tripwire, which is evidence the

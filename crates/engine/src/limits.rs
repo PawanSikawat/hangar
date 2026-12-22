@@ -238,7 +238,7 @@ pub fn over_soft(reg: &Registry, run: &Run) -> Vec<OverSoft> {
         .collect()
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// The Limits card: every soft limit with its hard one and its window.
     pub async fn limit_states(&self, id: &str) -> Result<Vec<LimitState>> {
         let reg = self.registry();

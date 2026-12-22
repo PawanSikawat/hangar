@@ -68,7 +68,7 @@ fn entry(key: &str, value: &str, ty: ValueType, description: &str) -> String {
     format!("{key}: {{ {} }}", parts.join(", "))
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Every value, where each is used, and what is wrong.
     pub fn profile(&self) -> ProfileView {
         let reg = self.registry();
@@ -93,7 +93,9 @@ impl Engine {
             missing,
         }
     }
+}
 
+impl Engine {
     /// Add (`create`) or change one value. Checked by type first; written
     /// atomically; undone if any definition would gain a problem.
     pub async fn set_profile_value(
@@ -143,7 +145,9 @@ impl Engine {
         self.audit("me", "profile.changed", format!("profile:{key}"), json!({ "key": key, "change": "removed" })).await;
         Ok(self.profile())
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Addresses written out in definitions that a profile value could hold:
     /// ones in two or more files, and ones the profile already has. Reads the
     /// files as written; changes nothing.
@@ -174,7 +178,9 @@ impl Engine {
             })
             .collect()
     }
+}
 
+impl Engine {
     /// Edit `profile.yaml` as text and keep it only if no definition gains a problem.
     async fn edit_profile(&self, edit: impl FnOnce(&str) -> Result<String>) -> Result<()> {
         let _one_at_a_time = self.inner.edits.lock().await;

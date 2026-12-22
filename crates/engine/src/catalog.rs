@@ -35,7 +35,7 @@ pub struct CatalogEntry {
     pub lifecycle: Option<String>,
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Every definition, automations first.
     pub async fn catalog(&self) -> Vec<CatalogEntry> {
         let reg = self.registry();

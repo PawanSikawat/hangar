@@ -96,7 +96,7 @@ fn sha(text: &str, keep: &[String]) -> String {
     crate::evals::sha256(format!("{text}\0{}", keep.join("\0")).as_bytes())
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// The card's view of `id`: what its default lets it draft for unnamed,
     /// what its runs used, and whether Tighten… is offered.
     pub async fn action_scope(&self, id: &str) -> Result<ScopeView> {
@@ -148,7 +148,9 @@ impl Engine {
             file: self.layout().relative(&a.dir.join(layout::AUTOMATION_FILE)),
         })
     }
+}
 
+impl Engine {
     /// Tighten `id`: its default becomes `never` and each of `keep` is named
     /// with [`scope::kept_policy`] of the file's default. `dry_run`: only the change
     /// and the file's hash; otherwise `hash` must be that hash and `keep`

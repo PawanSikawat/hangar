@@ -156,9 +156,9 @@ pub(crate) struct ShadowDef {
     pub busy: &'static str,
 }
 
-/// A run of the shadow try of an example (#48): an eval run of an `example-` set.
+/// A run of the shadow try of an example (#48): decided by its kind (#64), never by its set's name.
 pub(crate) fn is_shadow(run: &hangar_core::model::Run) -> bool {
-    run.eval.as_deref().is_some_and(|e| e.starts_with(core::SHADOW_SET_PREFIX))
+    run.kind == hangar_core::model::RunKind::Shadow
 }
 
 /// What a shadow run's row keeps: its status and cost, nothing the model wrote from the example.
@@ -190,7 +190,9 @@ impl Engine {
         x.attempts += 1;
         Ok((x.clone(), Claim { engine: self, draft_id: draft_id.to_string(), armed: true }))
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Read the example: pasted text, or the named pull request or issue through `gh`.
     async fn read_example(&self, input: &ExampleInput) -> Result<(Origin, String, bool)> {
         let (origin, raw) = match input {
@@ -207,7 +209,9 @@ impl Engine {
         }
         Ok((origin, text, truncated))
     }
+}
 
+impl Engine {
     /// Draft an automation from an example, run it on the example in shadow, and keep it for Save.
     /// Nothing is written to the home.
     pub async fn describe_from_example(&self, req: ExampleRequest) -> Result<ExampleView> {
@@ -344,7 +348,7 @@ impl Engine {
         req.context.max_budget_usd = Some(cap);
         let set_id = format!("{}{}", core::SHADOW_SET_PREFIX, hangar_core::model::new_id());
         let shadow = ShadowRun { reg: snapshot, inputs: Default::default() };
-        let view = match self.start_run_with(&id, req, Some(set_id), Some(shadow)).await {
+        let view = match self.start_run_as(&id, req, crate::runner::NewRun::Shadow { set: set_id, run: shadow }).await {
             Err(e) => TrialView::not_run(e.to_string()),
             Ok(run) => {
                 let wait = self.wait_for(&run.id);
@@ -367,7 +371,9 @@ impl Engine {
         let _ = std::fs::remove_dir_all(&dir);
         view
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// What the finished shadow run did, from what it observed.
     fn shadow_view(&self, run: &hangar_core::model::Run) -> TrialView {
         let o = self.observed(run);
@@ -499,7 +505,7 @@ mod tests {
         let home = tempfile::tempdir().expect("home");
         std::fs::write(home.path().join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
         let e = Engine::builder(home.path()).store(Store::in_memory().expect("store")).build().expect("engine");
-        let run = |eval: Option<&str>| hangar_core::model::Run {
+        let run = |kind: hangar_core::model::RunKind, eval: Option<&str>| hangar_core::model::Run {
             id: "run-1".into(),
             automation_id: "vote".into(),
             case_id: None,
@@ -522,18 +528,31 @@ mod tests {
             created_at: chrono::Utc::now(),
             started_at: None,
             finished_at: None,
+            kind,
             eval: eval.map(String::from),
             stop: None,
         };
-        e.friction_run_waiting(&run(Some("example-1")), "preflight");
-        e.friction_hold_released(&run(Some("example-1")), chrono::Duration::seconds(5), None);
+        use hangar_core::model::RunKind;
+        // Decided by kind (#64): a shadow or trial run is skipped whatever its set is called, with or without one.
+        for r in [
+            run(RunKind::Shadow, Some("example-1")),
+            run(RunKind::Shadow, Some("plain-set")),
+            run(RunKind::Trial, None),
+            run(RunKind::Eval, Some("s")),
+        ] {
+            e.friction_run_waiting(&r, "preflight");
+            e.friction_hold_released(&r, chrono::Duration::seconds(5), None);
+        }
         e.friction_flush().await;
         let since = chrono::Utc::now() - chrono::Duration::days(1);
         assert!(e.store().friction_since(since).await.expect("log").is_empty(), "nobody waits on an eval run");
-        e.friction_run_waiting(&run(None), "preflight");
-        e.friction_hold_released(&run(None), chrono::Duration::seconds(5), None);
+        // A real run still does, even one carrying a set that looks like a shadow run's.
+        for r in [run(RunKind::Real, None), run(RunKind::Real, Some("example-1"))] {
+            e.friction_run_waiting(&r, "preflight");
+            e.friction_hold_released(&r, chrono::Duration::seconds(5), None);
+        }
         e.friction_flush().await;
-        assert_eq!(e.store().friction_since(since).await.expect("log").len(), 2, "a real run still does");
+        assert_eq!(e.store().friction_since(since).await.expect("log").len(), 4, "a real run still does");
     }
 
     fn engine_in(home: &std::path::Path) -> Engine {
@@ -566,6 +585,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             started_at: None,
             finished_at: None,
+            kind: hangar_core::model::RunKind::Shadow,
             eval: Some(format!("{}x", core::SHADOW_SET_PREFIX)),
             stop: None,
         }
@@ -616,6 +636,7 @@ mod tests {
         // A real run's folder next to it is not touched.
         let mut real = shadow_row("r3");
         real.eval = None;
+        real.kind = hangar_core::model::RunKind::Real;
         e.inner.store.save_run(real).await.expect("row");
         write_file(&home.path().join("runs/r3/prompt.md"), "kept");
         e.recover().await.expect("recover");
@@ -626,77 +647,110 @@ mod tests {
         assert!(home.path().join("runs/r3/prompt.md").exists(), "a real run keeps its record");
     }
 
+    /// Cleanup decides by a run's kind (#64), never by its set's name: a shadow run whose set lacks the
+    /// `example-` prefix is still swept, and a real run is never purged, whatever its set or its
+    /// automation is called.
+    #[tokio::test]
+    async fn cleanup_follows_the_kind_and_not_the_name() {
+        use hangar_core::model::RunKind;
+        let home = tempfile::tempdir().expect("home");
+        let e = engine_in(home.path());
+        let mut odd = shadow_row("s1");
+        odd.eval = Some("plain-set".into());
+        // A real run that carries a set which looks like a shadow run's, and one of an automation named like an example.
+        let mut lookalike = shadow_row("s2");
+        lookalike.kind = RunKind::Real;
+        lookalike.eval = Some(format!("{}y", core::SHADOW_SET_PREFIX));
+        let mut named = shadow_row("s3");
+        named.kind = RunKind::Real;
+        named.eval = None;
+        named.automation_id = "example-review".into();
+        for r in [&odd, &lookalike, &named] {
+            e.inner.store.save_run(r.clone()).await.expect("row");
+            write_file(&home.path().join("runs").join(&r.id).join("prompt.md"), "the item: SECRET-EXAMPLE");
+        }
+        assert_eq!(e.sweep_example_runs().await, 1, "only the shadow run is swept");
+        assert!(!home.path().join("runs/s1").exists(), "its folder is gone though its set has no prefix");
+        assert!(
+            home.path().join("runs/s2/prompt.md").exists() && home.path().join("runs/s3/prompt.md").exists(),
+            "a real run is never purged"
+        );
+        let error_of = |id: &str| {
+            let store = e.inner.store.clone();
+            let id = id.to_string();
+            async move { store.get_run(&id).await.expect("row").error }
+        };
+        assert!(error_of("s1").await.is_none(), "its text is cleared");
+        assert!(error_of("s2").await.is_some() && error_of("s3").await.is_some(), "a real run keeps its text");
+        // A late settle follows the kind the same way: the shadow run's folder is removed, a real run's moves into `runs/`.
+        write_file(&e.layout().live_dir_in(0, "s4").join("work.txt"), "SECRET-EXAMPLE");
+        let mut late = shadow_row("s4");
+        late.eval = Some("plain-set".into());
+        e.scope_of(&late).settle_late(&late).await.expect("late settle");
+        assert!(!home.path().join("runs/s4").exists() && !e.layout().live_dir_in(0, "s4").exists());
+        write_file(&e.layout().live_dir_in(0, "s5").join("work.txt"), "kept");
+        let mut real = shadow_row("s5");
+        real.kind = RunKind::Real;
+        real.eval = Some(format!("{}z", core::SHADOW_SET_PREFIX));
+        e.scope_of(&real).settle_late(&real).await.expect("late settle");
+        assert!(home.path().join("runs/s5").exists(), "a real run is never purged");
+    }
+
+    /// A run's scope holds the registry the run started with (#64): a reload of the live definitions
+    /// does not reach it, a shadow run's own snapshot is the one it gets, and it carries the run's kind and
+    /// the executor resolved from that registry.
+    #[tokio::test]
+    async fn a_runs_scope_keeps_its_own_registry_through_a_reload() {
+        use crate::Scope as _;
+        use hangar_core::model::RunKind;
+        let home = tempfile::tempdir().expect("home");
+        let e = engine_in(home.path());
+        write_file(&home.path().join("automations/job/automation.yaml"), "name: Job\nlifecycle: single\n");
+        e.reload();
+        let mut run = shadow_row("c1");
+        run.kind = RunKind::Real;
+        run.eval = None;
+        let scope = e.scope_of(&run);
+        let before = scope.registry();
+        assert!(Arc::ptr_eq(&before, &e.registry()) && scope.scope.is_current(&before));
+        write_file(&home.path().join("automations/other/automation.yaml"), "name: Other\nlifecycle: single\n");
+        let fresh = e.reload();
+        assert!(fresh.automations.contains_key("other") && !scope.registry().automations.contains_key("other"));
+        assert!(Arc::ptr_eq(&before, &scope.registry()) && !scope.scope.is_current(&before), "it keeps what it started with");
+        assert_eq!((scope.scope.kind(), scope.scope.run_id()), (RunKind::Real, "c1"));
+        assert!(scope.scope.executor().is_ok() && !scope.scope.overridden());
+        // A shadow run's private snapshot is what its scope has, though the live registry has no such automation.
+        let mut private = (*e.registry()).clone();
+        private.automations.insert("draft".into(), private.automations["job"].clone());
+        e.inner.shadow.lock().expect("lock").insert("c2".into(), ShadowRun { reg: Arc::new(private), inputs: Default::default() });
+        let mut shadow = shadow_row("c2");
+        shadow.automation_id = "draft".into();
+        let own = e.scope_of(&shadow);
+        assert!(own.registry().automations.contains_key("draft") && !e.registry().automations.contains_key("draft"));
+        assert_eq!(own.scope.kind(), RunKind::Shadow);
+        // An automation that is not in the snapshot has no executor: the run fails, it does not guess.
+        let mut gone = shadow_row("c3");
+        gone.automation_id = "ghost".into();
+        let nowhere = e.scope_of(&gone);
+        assert!(nowhere.scope.executor().is_err() && !nowhere.scope.overridden());
+    }
+
     #[tokio::test]
     async fn a_late_settle_of_a_shadow_run_recreates_nothing() {
         let home = tempfile::tempdir().expect("home");
         let e = engine_in(home.path());
         let run = shadow_row("r4");
         write_file(&e.layout().live_dir_in(0, "r4").join("work.txt"), "SECRET-EXAMPLE");
-        e.settle_late(&run).await.expect("late settle");
+        e.scope_of(&run).settle_late(&run).await.expect("late settle");
         assert!(!home.path().join("runs/r4").exists(), "nothing is moved into runs/");
         assert!(!e.layout().live_dir_in(0, "r4").exists());
         // A real run's late settle still moves its workspace into its record.
         let mut real = shadow_row("r5");
         real.eval = None;
+        real.kind = hangar_core::model::RunKind::Real;
         write_file(&e.layout().live_dir_in(0, "r5").join("work.txt"), "kept");
-        e.settle_late(&real).await.expect("late settle");
+        e.scope_of(&real).settle_late(&real).await.expect("late settle");
         assert!(home.path().join("runs/r5").exists());
-    }
-
-    /// A run's code reads its own registry (`registry_of`), never the live one: a shadow run's draft is
-    /// in no other registry, so a lookup of the live one finds no automation, grants, folders or caps.
-    /// Every function of the run's lifecycle that takes a run is scanned; a read of the live registry
-    /// needs a `live-registry-ok` note saying why it is right.
-    #[test]
-    fn code_that_has_a_run_never_reads_the_live_registry() {
-        let sources =
-            [("runner.rs", include_str!("runner.rs")), ("hold.rs", include_str!("hold.rs")), ("budget.rs", include_str!("budget.rs"))];
-        let mut bad = Vec::new();
-        for (name, text) in sources {
-            let lines: Vec<&str> = text.lines().collect();
-            let end = lines.iter().position(|l| l.trim_start().starts_with("#[cfg(test)]")).unwrap_or(lines.len());
-            let mut i = 0;
-            while i < end {
-                let l = lines[i];
-                if l.trim_start().starts_with("//") || !(l.contains("fn ") && (l.contains('(') || lines[i + 1].contains('('))) {
-                    i += 1;
-                    continue;
-                }
-                // The signature, up to the `{` or `;` that ends it.
-                let mut j = i;
-                let mut sig = String::new();
-                while j < end {
-                    sig.push_str(lines[j]);
-                    sig.push(' ');
-                    if lines[j].contains('{') || lines[j].trim_end().ends_with(';') {
-                        break;
-                    }
-                    j += 1;
-                }
-                let has_run = ["run: &Run", "run: &mut Run", "run: Run", "run_id: &str", "Meter<"].iter().any(|k| sig.contains(k));
-                if !has_run || !sig.contains('{') {
-                    i = j + 1;
-                    continue;
-                }
-                // The body: until the braces opened by the signature close.
-                let mut depth = 0i32;
-                let mut k = j;
-                loop {
-                    let line = lines[k];
-                    let code = line.split("//").next().unwrap_or_default();
-                    depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
-                    if (code.contains("self.registry()") || code.contains("engine.registry()")) && !line.contains("live-registry-ok") {
-                        bad.push(format!("{name}:{}: {}", k + 1, line.trim()));
-                    }
-                    if depth <= 0 || k + 1 >= end {
-                        break;
-                    }
-                    k += 1;
-                }
-                i = k + 1;
-            }
-        }
-        assert!(bad.is_empty(), "a function with a run reads the live registry:\n{}", bad.join("\n"));
     }
 
     #[tokio::test]
@@ -716,8 +770,8 @@ mod tests {
         reg.automations.insert("job".into(), drafted);
         e.inner.shadow.lock().expect("lock").insert("r6".into(), ShadowRun { reg: Arc::new(reg), inputs: Default::default() });
         let run = shadow_row("r6");
-        let configs = e.config_before(&run).await;
-        let links = e.links_before(&run, home.path().join("ws")).await;
+        let configs = e.scope_of(&run).config_before(&run).await;
+        let links = e.scope_of(&run).links_before(&run, home.path().join("ws")).await;
         let real = folder.path().canonicalize().unwrap_or_else(|_| folder.path().to_path_buf());
         let has = |dirs: Vec<std::path::PathBuf>| dirs.iter().any(|d| d == folder.path() || *d == real);
         assert!(has(configs.into_iter().map(|(d, _)| d).collect()), "the tool-config baseline covers the draft's folder");
@@ -735,10 +789,10 @@ mod tests {
         // folder itself changes.
         let runs = home.path().join("runs");
         std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o555)).expect("lock");
-        assert!(e.settle_late(&run).await.is_err(), "not settled: the loop keeps trying");
+        assert!(e.scope_of(&run).settle_late(&run).await.is_err(), "not settled: the loop keeps trying");
         assert!(home.path().join("runs/r7").exists(), "the folder itself is still there");
         std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o755)).expect("unlock");
-        e.settle_late(&run).await.expect("settled at the next try");
+        e.scope_of(&run).settle_late(&run).await.expect("settled at the next try");
         assert!(!home.path().join("runs/r7").exists());
     }
 }

@@ -61,7 +61,7 @@ fn owner_tags(tags: Vec<String>, already: &[String]) -> std::result::Result<Vec<
     Ok(tags)
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Create an item. With `triage`, the AI tool fills in what was left unset.
     pub async fn create_item(&self, n: NewItem) -> Result<ActionItem> {
         let title = n.title.trim().to_string();

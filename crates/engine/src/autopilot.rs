@@ -231,7 +231,7 @@ fn recipients(d: &Draft) -> Vec<String> {
     d.delivery.iter().flat_map(|x| x.to.iter().chain(&x.cc).cloned()).collect()
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// What produces an automation's drafts, as one print kept on every run: the
     /// inputs of `eval_fingerprint` (Hangar's version, the automation's own files
     /// but for the blocks an autopilot writes itself, the skills and guidelines
@@ -490,7 +490,9 @@ impl Engine {
         self.inner.bus.publish("suggestion", Some(&s.id));
         Ok(Some(s))
     }
+}
 
+impl Engine {
     /// Look at every action of every automation, and offer where the record is long enough.
     pub async fn check_autopilots(&self) -> usize {
         self.retry_autopilot_stops().await;
@@ -517,7 +519,9 @@ impl Engine {
         }
         made
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Why a pending autopilot suggestion no longer holds, if it does not: the
     /// record must still be as long, made under the same print, and every draft
     /// of it must pass the contract the owner was shown.
@@ -641,7 +645,7 @@ impl Engine {
         match self.inner.store.autopilot_stop(&d.automation_id, &d.action).await {
             Ok(None) => {}
             Ok(Some((_, why, draft))) => {
-                self.revert_autopilot(&d.automation_id, &d.action, "stopped", &draft, &why).await;
+                self.scope.owner_files().revert_autopilot(&self.inner, &d.automation_id, &d.action, "stopped", &draft, &why).await;
                 return Gate::Waits(format!("Waiting for you: autopilot is stopped ({why})."));
             }
             Err(_) => return Gate::Waits("Waiting for you: Hangar could not check whether autopilot was stopped.".into()),
@@ -680,7 +684,7 @@ impl Engine {
                 if recorded.is_none() || now.is_none() || recorded != now {
                     let why = "what produces the drafts (the model, a skill, a guideline or the definitions it reads) changed since the record it was earned on".to_string();
                     self.stop_for(&d.automation_id, &d.action, &d.id, &why).await;
-                    self.revert_autopilot(&d.automation_id, &d.action, "changed", &d.id, &why).await;
+                    self.scope.owner_files().revert_autopilot(&self.inner, &d.automation_id, &d.action, "changed", &d.id, &why).await;
                     return Gate::Waits("Waiting for you: autopilot was switched back, since what produces the drafts changed.".into());
                 }
                 // This draft's own run is another matter: a trial with another model, a run whose inputs
@@ -778,7 +782,9 @@ impl Engine {
             }
         }
     }
+}
 
+impl Engine {
     /// Switch an autopilot back to `approve`: one atomic edit of the
     /// automation's file (the policy and, when it can be removed, the entry),
     /// the suggestion marked undone with why, an audit entry, a friction event
@@ -861,7 +867,9 @@ impl Engine {
         self.inner.bus.publish("automation", Some(automation_id));
         self.inner.bus.publish("draft", Some(draft_id));
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// A switch-back that could not be done: on record and told, and the stop stays.
     async fn revert_failed(&self, automation_id: &str, action: &str, draft_id: &str, why: &str, rel: &str, error: &str) {
         tracing::error!("could not switch {automation_id}'s autopilot for {action} back: {error}");
@@ -882,7 +890,9 @@ impl Engine {
             &format!("{why}. Nothing goes on its own meanwhile, but Hangar could not change {rel}: {error}. Set the action to `approve` there by hand."),
         );
     }
+}
 
+impl Engine {
     /// After the owner's undo or rejection has been decided: switch the file back.
     pub(crate) async fn autopilot_doubt(&self, d: &Draft, how: &'static str) {
         if d.policy != Policy::Auto {
@@ -901,7 +911,9 @@ impl Engine {
             }
         }
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// A draft of an autopilot starts its undo window instead of going at once.
     pub(crate) async fn begin_auto_window(&self, d: Draft, secs: u64) {
         let at = d.send_at.unwrap_or_else(|| Utc::now() + Duration::seconds(secs as i64));

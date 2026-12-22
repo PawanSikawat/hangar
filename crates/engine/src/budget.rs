@@ -140,7 +140,7 @@ pub struct Month {
     pub by_kind: Vec<(String, hangar_store::Totals)>,
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// The caps for a call: the home's, and the automation's own.
     fn caps(&self, automation_id: Option<&str>) -> Vec<Cap> {
         Self::caps_in(&self.registry(), automation_id)
@@ -276,8 +276,8 @@ impl Engine {
         mut sink: LineSink,
     ) -> std::result::Result<ExecOutput, ExecError> {
         let period = period_now();
-        // A run's own registry (a shadow run's), else the live one.
-        let run_reg = run_id.map_or_else(|| self.registry(), |id| self.registry_of(id)); // live-registry-ok: a call that is no run's
+        // This handle's registry: a run's own snapshot from a run's handle, the live one for a call that is no run's.
+        let run_reg = self.registry();
         let caps = Self::caps_in(&run_reg, automation_id);
         // A Claude run's own cap: the tighter of its own, the home's per-run
         // default, and what the month leaves (never more than the caps allow).

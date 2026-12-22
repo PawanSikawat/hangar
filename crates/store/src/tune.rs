@@ -144,7 +144,7 @@ impl Store {
             let mut q = c.prepare(&format!(
                 "SELECT {}, (SELECT count(*) FROM action_items i WHERE i.run_id = runs.id) AS n_items,
                         (SELECT count(*) FROM drafts d WHERE d.run_id = runs.id) AS n_drafts
-                 FROM runs WHERE automation_id = ?1 AND (?3 = 0 OR trigger = 'schedule') AND eval_set IS NULL AND created_at >= ?2
+                 FROM runs WHERE automation_id = ?1 AND (?3 = 0 OR trigger = 'schedule') AND kind = 'real' AND created_at >= ?2
                  ORDER BY created_at DESC, id DESC",
                 crate::runs::COLUMNS
             ))?;
@@ -166,7 +166,7 @@ impl Store {
         let a = automation_id.to_string();
         self.call(move |c| {
             Ok(c.query_row(
-                "SELECT EXISTS (SELECT 1 FROM runs WHERE automation_id = ?1 AND eval_set IS NULL AND created_at >= ?2 AND created_at < ?3
+                "SELECT EXISTS (SELECT 1 FROM runs WHERE automation_id = ?1 AND kind = 'real' AND created_at >= ?2 AND created_at < ?3
                    AND (findings <> '[]' OR EXISTS (SELECT 1 FROM action_items i WHERE i.run_id = runs.id)
                         OR EXISTS (SELECT 1 FROM drafts d WHERE d.run_id = runs.id)))",
                 params![a, since, before],

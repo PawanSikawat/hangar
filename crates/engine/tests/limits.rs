@@ -74,6 +74,7 @@ fn run(usd: f64, mins: i64, days_ago: i64) -> Run {
         created_at: start,
         started_at: Some(start),
         finished_at: Some(start + Duration::minutes(mins)),
+        kind: hangar_core::model::RunKind::Real,
         eval: None,
         stop: None,
     }
@@ -140,6 +141,7 @@ async fn only_measured_runs_count() {
     let e = &h.e;
     let mut eval = run(9.0, 50, 1);
     eval.eval = Some("set".into());
+    eval.kind = hangar_core::model::RunKind::Eval;
     let mut rerun = run(9.0, 50, 2);
     rerun.context.rerun_of = Some("r0".into());
     let mut stopped = run(4.9, 50, 3);

@@ -124,7 +124,7 @@ async fn an_eval_run_is_judged_and_leaves_nothing_real_behind() {
     assert!(e.store().list_runs(RunFilter::default()).await.expect("runs").is_empty(), "left out of every list");
     let runs = e.store().list_runs(RunFilter { eval_set: Some(set.id.clone()), ..Default::default() }).await.expect("runs");
     assert_eq!(runs.len(), 2);
-    assert!(runs.iter().all(|r| r.is_eval() && r.deadline.is_none() && r.case_id.is_none()));
+    assert!(runs.iter().all(|r| r.kind == hangar_core::model::RunKind::Eval && r.is_eval() && r.deadline.is_none() && r.case_id.is_none()));
     assert_eq!(e.store().list_runs(RunFilter { include_evals: true, ..Default::default() }).await.expect("runs").len(), 2);
     // Retry and Re-run are for real work.
     let id = clean.run_id.clone().expect("ran");
@@ -575,6 +575,7 @@ async fn eval_runs_never_count_toward_a_soft_limit() {
         let start = chrono::Utc::now() - chrono::Duration::days(days);
         let mut r = settle_free_run(start);
         r.eval = Some("set".into());
+        r.kind = hangar_core::model::RunKind::Eval;
         e.store().save_run(r).await.expect("run");
     }
     e.check_limits("vote").await;
@@ -610,6 +611,7 @@ fn settle_free_run(start: chrono::DateTime<chrono::Utc>) -> hangar_core::model::
         created_at: start,
         started_at: Some(start),
         finished_at: Some(start + chrono::Duration::minutes(5)),
+        kind: hangar_core::model::RunKind::Real,
         eval: None,
         stop: None,
     }

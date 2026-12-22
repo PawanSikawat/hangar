@@ -98,7 +98,7 @@ enum Read {
     Failed(ReadError),
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Fetch one `confluence` source.
     pub(crate) async fn fetch_confluence(&self, src: &ConfluenceSource<'_>) -> Fetched {
         let failed = if src.owner { Failed::default() } else { Failed::parse(src.prev_fetch.and_then(|f| f.version.as_deref())) };

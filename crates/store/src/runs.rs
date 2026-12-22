@@ -36,7 +36,7 @@ pub struct RunFilter {
 /// Ids bound in one `IN (…)` lookup.
 const IDS_PER_QUERY: usize = 500;
 
-pub(crate) const COLUMNS: &str = "id, automation_id, case_id, trigger, title, status, closure, summary, error, inputs, event, findings, cost_usd, created_at, started_at, finished_at, agent, model, tokens, steps, deadline, context, eval_set, stop";
+pub(crate) const COLUMNS: &str = "id, automation_id, case_id, trigger, title, status, closure, summary, error, inputs, event, findings, cost_usd, created_at, started_at, finished_at, agent, model, tokens, steps, deadline, context, eval_set, stop, kind";
 
 pub(crate) fn from_row(r: &Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
@@ -63,6 +63,7 @@ pub(crate) fn from_row(r: &Row<'_>) -> rusqlite::Result<Run> {
         deadline: json_opt(r, "deadline")?,
         context: json_opt(r, "context")?.unwrap_or_default(),
         eval: r.get("eval_set")?,
+        kind: vocab(r, "kind")?,
         stop: json_opt(r, "stop")?,
     })
 }
@@ -74,7 +75,7 @@ pub(crate) fn get(c: &Connection, id: &str) -> rusqlite::Result<Option<Run>> {
 pub(crate) fn save(c: &Connection, run: &Run) -> rusqlite::Result<()> {
     c.execute(
         &format!(
-            "INSERT INTO runs ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+            "INSERT INTO runs ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
              ON CONFLICT(id) DO UPDATE SET
                case_id = excluded.case_id, title = excluded.title, status = excluded.status,
                closure = excluded.closure, summary = excluded.summary, error = excluded.error,
@@ -108,6 +109,7 @@ pub(crate) fn save(c: &Connection, run: &Run) -> rusqlite::Result<()> {
             to_json(&run.context),
             run.eval,
             run.stop.as_ref().map(to_json),
+            run.kind.as_str(),
         ],
     )?;
     Ok(())
@@ -184,7 +186,7 @@ impl Store {
                 sql.push_str(" AND eval_set = ?");
                 args.push(Sql::Text(set));
             } else if !f.include_evals {
-                sql.push_str(" AND eval_set IS NULL");
+                sql.push_str(" AND kind = 'real'");
             }
             if let Some(a) = f.automation_id {
                 sql.push_str(" AND automation_id = ?");

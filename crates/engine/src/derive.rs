@@ -142,7 +142,7 @@ pub struct DeriveReport {
     pub cost_usd: f64,
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// The documents a pack's derivations cover (at most `max_values`), with their nodes.
     fn derive_targets(&self, id: &str, max: u32) -> Result<Vec<(String, DocNodes)>> {
         let docs = self.inner.kindex.outline(id, None, max as usize)?;

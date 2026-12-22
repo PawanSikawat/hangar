@@ -177,7 +177,7 @@ pub fn refused_by_hangar(outcome: Option<&str>) -> bool {
     outcome.is_some_and(|o| o.starts_with("Refused"))
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Mark older pending drafts of the same message as superseded by `newer`,
     /// so the inbox never holds two versions of one reply. Each is moved out of
     /// `pending` atomically: one being approved at this moment is left alone.
@@ -424,8 +424,7 @@ impl Engine {
         via: hangar_core::remote::Via,
         auto: Option<String>,
     ) {
-        let engine = self.clone();
-        tokio::spawn(async move {
+        self.scope.live_work(&self.inner).spawn(|engine| async move {
             tokio::time::sleep(wait).await;
             // Claimed atomically, and only for this window: an Undo that won
             // the race left it `pending`, and an Undo then a new approval
@@ -558,7 +557,9 @@ impl Engine {
         self.refresh_closure(&d.run_id).await;
         self.inner.bus.publish("item", None);
     }
+}
 
+impl Engine {
     /// Undo a Send during its undo window: the draft is pending again, unchanged.
     pub async fn undo_send(&self, id: &str) -> Result<Draft> {
         // An automatic send's undo stops its autopilot first, durably: if that
@@ -588,7 +589,9 @@ impl Engine {
         self.autopilot_doubt(&d, "undone").await;
         Ok(d)
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// At startup: a draft left in its undo window by a stop was not sent; put
     /// it back in the Inbox rather than send it unattended.
     pub async fn restore_sending_drafts(&self) -> usize {
@@ -656,7 +659,9 @@ impl Engine {
         }
         n
     }
+}
 
+impl Engine {
     pub async fn reject_draft(&self, id: &str, reason: Option<String>) -> Result<Draft> {
         self.reject_draft_via(id, reason, Origin::inbox()).await
     }
@@ -701,7 +706,9 @@ impl Engine {
         self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Reject, origin.via, &d)).await;
         Ok(d)
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Carry out an approved draft's action and record what happened.
     /// An automatic send whose message Hangar could not check goes back to
     /// the Inbox, where "not checked" is shown, with an approval alert.

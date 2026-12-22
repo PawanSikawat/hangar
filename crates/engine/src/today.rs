@@ -137,7 +137,7 @@ fn e2s<T>(r: Result<T>) -> std::result::Result<T, String> {
     r.map_err(|e| e.to_string())
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Today for a browser whose last-seen is `last_seen`, in the home's time zone.
     pub async fn today(&self, last_seen: Option<DateTime<Utc>>) -> Today {
         self.today_in(&chrono::Local, Utc::now(), last_seen).await

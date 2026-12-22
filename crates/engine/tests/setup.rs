@@ -311,7 +311,7 @@ async fn a_starter_try_is_a_shadow_run_that_leaves_nothing_behind() {
     let all = h.e.store().list_runs(RunFilter { include_evals: true, uncapped: true, ..Default::default() }).await.expect("runs");
     assert_eq!(all.len(), 1);
     let run = &all[0];
-    assert!(run.eval.as_deref().is_some_and(|e| e.starts_with(hangar_core::example::SHADOW_SET_PREFIX)), "{:?}", run.eval);
+    assert_eq!(run.kind, hangar_core::model::RunKind::Shadow, "{:?}", run.eval);
     assert!(run.summary.is_none() && run.findings.is_empty() && run.steps.is_empty(), "nothing the model wrote is kept");
     assert!(!h.home.path().join("runs").join(&run.id).exists(), "its record folder is gone");
     let request = &h.exec.requests()[0];

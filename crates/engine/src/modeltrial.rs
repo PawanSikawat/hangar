@@ -77,7 +77,7 @@ pub struct TrialView {
     pub max_twins: usize,
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// Whether an automation can act through drafts alone, so a twin of its
     /// run can repeat nothing in the world; `Err(why)` otherwise. Decided
     /// from what a run would really be granted.
@@ -170,7 +170,9 @@ impl Engine {
         self.inner.bus.publish("eval", Some(automation_id));
         Ok(t)
     }
+}
 
+impl Engine {
     /// Stop the running trial, on the owner's click.
     pub async fn stop_trial(&self, automation_id: &str, actor: &str) -> Result<Trial> {
         let t = self.inner.store.latest_trial(automation_id).await?.filter(|t| t.status == TrialStatus::Running);
@@ -184,7 +186,9 @@ impl Engine {
         }
         Ok(self.inner.store.get_trial(&t.id).await?)
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     async fn end_trial(&self, t: &Trial, status: TrialStatus, reason: Option<String>, outcome: Option<TrialOutcome>, actor: &str) -> bool {
         if !self.inner.store.end_trial(&t.id, status, reason.clone(), outcome.clone()).await.unwrap_or(false) {
             return false;
@@ -324,9 +328,12 @@ impl Engine {
         if !self.inner.store.claim_pair(&t.id, &run.id, Utc::now()).await.unwrap_or(false) {
             return;
         }
-        tokio::spawn(self.clone().twin(t, run.clone()));
+        let run = run.clone();
+        self.scope.live_work(&self.inner).spawn(|engine| engine.twin(t, run));
     }
+}
 
+impl Engine {
     /// The twin's task, boxed: a twin's own end goes through `finish` again,
     /// so its future cannot name its own type.
     fn twin(self, t: Trial, real: Run) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
@@ -346,7 +353,10 @@ impl Engine {
             model: Some(TO.into()),
             context: RunContext { history_before: Some(real.created_at), ..RunContext::default() },
         };
-        let twin = match self.start_run_in(&real.automation_id, req, Some(format!("{TRIAL_PREFIX}{}", t.id))).await {
+        let twin = match self
+            .start_run_as(&real.automation_id, req, crate::runner::NewRun::Trial { set: format!("{TRIAL_PREFIX}{}", t.id) })
+            .await
+        {
             Ok(twin) => twin,
             Err(e) => {
                 let _ = self.inner.store.move_pair(&t.id, &real.id, PairState::Claimed, PairState::Discarded, None).await;
@@ -381,7 +391,9 @@ impl Engine {
         }
         self.judge_trial_now(&t).await;
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Judge a trial from its finished pairs; end it when it has a result.
     async fn judge_trial_now(&self, t: &Trial) {
         let pairs = self.finished_pairs(t).await;
@@ -555,6 +567,7 @@ mod tests {
             steps: vec![],
             deadline: None,
             context: RunContext::default(),
+            kind: hangar_core::model::RunKind::Real,
             eval: None,
             stop: None,
             created_at: started,

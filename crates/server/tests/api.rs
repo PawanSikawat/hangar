@@ -1168,6 +1168,7 @@ async fn a_slower_schedule_is_suggested_changed_and_undone_through_the_api() {
             created_at: at(hours),
             started_at: Some(at(hours)),
             finished_at: Some(at(hours)),
+            kind: hangar_core::model::RunKind::Real,
             eval: None,
             stop: None,
         };
@@ -1941,6 +1942,7 @@ async fn an_earned_autopilot_is_offered_accepted_and_switched_back_through_the_a
             created_at: at,
             started_at: Some(at),
             finished_at: Some(at),
+            kind: hangar_core::model::RunKind::Real,
             eval: None,
             stop: None,
         };
@@ -2057,6 +2059,7 @@ async fn pending_log(a: &App, body: &str) -> hangar_core::model::Draft {
         created_at: now,
         started_at: Some(now),
         finished_at: Some(now),
+        kind: hangar_core::model::RunKind::Real,
         eval: None,
         stop: None,
     };

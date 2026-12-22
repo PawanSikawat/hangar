@@ -179,9 +179,7 @@ impl Drop for Running {
     }
 }
 
-impl Engine {
-    // ---- finding: read-only ---------------------------------------------------------
-
+impl<S: crate::Scope> Engine<S> {
     /// Whether the GitHub CLI is installed and signed in (`gh auth status`, the exit code only: nothing
     /// it prints is read or kept, and a token is never stored).
     async fn setup_gh(&self) -> &'static str {
@@ -427,7 +425,9 @@ impl Engine {
     }
 
     // ---- confirming: the one step that writes ------------------------------------------
+}
 
+impl Engine {
     fn setup_claim(&self) -> Result<Running> {
         let mut m = self.inner.setup.lock().map_err(|_| EngineError::Conflict("busy".into()))?;
         if m.running {
@@ -543,7 +543,9 @@ impl Engine {
         p.finished_at = Some(Utc::now());
         self.setup_step(&mut p, Step::Done).await;
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// The tool failed its check or could not be set as the default: nothing was written for it, it is
     /// passed over with the reason, and setup goes back to finding so the next tool is offered.
     async fn setup_skip(&self, p: &mut Progress, tool: Agent, why: &str) {
@@ -553,7 +555,9 @@ impl Engine {
         p.starters.clear();
         self.setup_step(p, Step::Find).await;
     }
+}
 
+impl Engine {
     /// The tool is trusted for its installed version, running Verify safety first when it has not been
     /// checked. The reason, in a sentence, when it is not.
     async fn setup_trust(&self, tool: Agent) -> std::result::Result<(), String> {
@@ -665,7 +669,9 @@ impl Engine {
         })
         .await
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// The first good shadow try of this home: the time since the home was made (what `hangar init`
     /// does), once ever.
     async fn setup_first_good_try(&self, p: &Progress) {

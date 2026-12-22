@@ -65,7 +65,7 @@ impl LibraryCounts {
 /// The most drafts the Inbox lists, and so counts (#28).
 pub const INBOX_DRAFTS: usize = 1000;
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     pub async fn overview(&self) -> Result<Overview> {
         // Counted as the Inbox lists them (#28): snoozed proposals that are
         // due wake and offers for a facet the owner now skips are not

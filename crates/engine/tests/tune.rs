@@ -82,6 +82,7 @@ fn run(automation: &str, trigger: TriggerKind, status: RunStatus, hours: i64, fo
         created_at: at,
         started_at: Some(at),
         finished_at: Some(at),
+        kind: hangar_core::model::RunKind::Real,
         eval: None,
         stop: None,
     }
@@ -123,6 +124,7 @@ async fn a_quiet_schedule_is_suggested_once_and_changed_only_by_the_owner() {
     save(e, run("ci", TriggerKind::Manual, RunStatus::Failed, 5, false)).await;
     let mut eval = run("ci", TriggerKind::Schedule, RunStatus::Failed, 6, false);
     eval.eval = Some("set".into());
+    eval.kind = hangar_core::model::RunKind::Eval;
     save(e, eval).await;
 
     assert_eq!(e.check_suggestions().await, 1);

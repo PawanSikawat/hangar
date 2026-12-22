@@ -30,6 +30,7 @@ fn run(automation: &str, status: RunStatus) -> Run {
         created_at: Utc::now(),
         started_at: None,
         finished_at: None,
+        kind: hangar_core::model::RunKind::Real,
         eval: None,
         stop: None,
     }
@@ -730,6 +731,7 @@ async fn an_automations_drafts_are_counted_per_action_from_its_kept_runs_only() 
     let kept = run("a", RunStatus::Succeeded);
     let mut eval = run("a", RunStatus::Succeeded);
     eval.eval = Some("set".into());
+    eval.kind = hangar_core::model::RunKind::Eval;
     let tripped = run("a", RunStatus::Succeeded);
     let mut on_flagged = run("a", RunStatus::Succeeded);
     let case = Case {
@@ -897,4 +899,41 @@ async fn offers_past_their_expiry_are_closed_once() {
     let due = s.expire_offers(Utc::now()).await.expect("expired");
     assert_eq!(due.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["o8"]);
     assert!(s.expire_offers(Utc::now()).await.expect("once").is_empty());
+}
+
+/// A run's kind is what lists, yields and counts decide by (#64), never its eval set's name: a shadow
+/// run with an unremarkable set id is left out of every list of real runs, and a real run is kept
+/// whatever its set looks like.
+#[tokio::test]
+async fn lists_decide_by_a_runs_kind_not_by_its_set() {
+    let s = Store::in_memory().expect("store");
+    let mut real = run("a", RunStatus::Succeeded);
+    real.eval = Some("example-looks-like-a-shadow-set".into());
+    let mut shadow = run("a", RunStatus::Succeeded);
+    shadow.kind = RunKind::Shadow;
+    shadow.eval = Some("plain-set".into());
+    let mut eval = run("a", RunStatus::Succeeded);
+    eval.kind = RunKind::Eval;
+    eval.eval = Some("example-x".into());
+    let mut trial = run("a", RunStatus::Succeeded);
+    trial.kind = RunKind::Trial;
+    trial.eval = Some("t1".into());
+    for r in [&real, &shadow, &eval, &trial] {
+        s.save_run(r.clone()).await.expect("run");
+    }
+    let ids = |runs: Vec<Run>| {
+        let mut v: Vec<String> = runs.into_iter().map(|r| r.id).collect();
+        v.sort();
+        v
+    };
+    let listed = s.list_runs(RunFilter::default()).await.expect("list");
+    assert_eq!(ids(listed), [real.id.clone()], "only the real run is listed");
+    let all = s.list_runs(RunFilter { include_evals: true, ..Default::default() }).await.expect("all");
+    assert_eq!(all.len(), 4);
+    let kinds = |id: &str| all.iter().find(|r| r.id == id).map(|r| r.kind);
+    assert_eq!(kinds(&shadow.id), Some(RunKind::Shadow));
+    assert_eq!(kinds(&trial.id), Some(RunKind::Trial));
+    assert_eq!(kinds(&real.id), Some(RunKind::Real));
+    let by_set = s.list_runs(RunFilter { eval_set: Some("plain-set".into()), ..Default::default() }).await.expect("by set");
+    assert_eq!(ids(by_set), [shadow.id.clone()], "a set is still looked up by its name");
 }

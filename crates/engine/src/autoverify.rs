@@ -88,7 +88,7 @@ pub(crate) fn verified_for(v: &Verification, current: &str) -> bool {
     v.version == current && v.trusted()
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     fn auto_state<T>(&self, f: impl FnOnce(&mut AutoState) -> T) -> Option<T> {
         self.inner.auto_verify.lock().ok().map(|mut s| f(&mut s))
     }
@@ -190,8 +190,7 @@ impl Engine {
         if !self.auto_state(|s| s.working.insert(agent)).unwrap_or(false) {
             return;
         }
-        let engine = self.clone();
-        tokio::spawn(async move {
+        self.scope.live_work(&self.inner).spawn(|engine| async move {
             engine.auto_verify_loop(agent).await;
             engine.auto_state(|s| s.working.remove(&agent));
             engine.inner.verify_changed.notify_waiters();
@@ -199,7 +198,9 @@ impl Engine {
         });
         self.inner.bus.publish("agents", Some(agent.as_str()));
     }
+}
 
+impl Engine {
     /// Check the installed version, then look again: whatever is installed when a check ends is
     /// what the next check is for, so a newer version supersedes an older one.
     async fn auto_verify_loop(&self, agent: Agent) {
@@ -249,7 +250,9 @@ impl Engine {
             self.refresh_health_in_background();
         }
     }
+}
 
+impl<S: crate::Scope> Engine<S> {
     /// Whether the stored check is for `current` at the current probe, passed or failed: that
     /// version is not checked again by Hangar (a failure stands until the owner presses Re-check).
     async fn checked_for(&self, agent: Agent, current: &str) -> bool {

@@ -282,7 +282,7 @@ pub(crate) fn granted_programs(reg: &hangar_core::Registry, automation_id: &str)
     granted
 }
 
-impl Engine {
+impl<S: crate::Scope> Engine<S> {
     /// The overview of one run.
     pub async fn run_overview(&self, run_id: &str) -> Result<RunOverview> {
         let run: Run = self.inner.store.get_run(run_id).await?;
