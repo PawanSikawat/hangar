@@ -481,9 +481,11 @@ const money = (x) => (x == null ? "no cost reported" : `$${x.toFixed(2)}`);
 async function working(steps) {
   // A dialog with nothing to press but Cancel; the request goes on, and its answer is dropped.
   const w = dialog("New automation", html`<div class="stack"><div class="trial">${steps.map(([st, text, sub]) => html`<div class="hd">${pill(st, st === "done" ? "ok" : st === "working" ? "info" : "")} ${text} <span class="muted">· ${sub}</span></div>`)}${skelCards(1)}</div></div>`, SAY_CANCEL, { icon: "plus", wide: true });
-  let cancelled = false;
-  w.then(() => { cancelled = true; });
-  return { cancelled: () => cancelled, close: () => document.querySelector(".scrim")?.remove() };
+  // Closing it is pressing its Cancel, so the dialog ends as any other does (it unhooks its Escape
+  // listener); only a press by the owner counts as cancelling.
+  let ours = false, cancelled = false;
+  w.then(() => { if (!ours) cancelled = true; });
+  return { cancelled: () => cancelled, close: () => { ours = true; document.querySelector('.scrim [data-act="no"]')?.click(); } };
 }
 
 function trialView(t) {
