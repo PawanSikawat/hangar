@@ -106,10 +106,18 @@ impl Engine {
         };
         let (store, engine) = (self.inner.store.clone(), self.clone());
         handle.spawn(async move {
+            // Counted down however the write ends, a panic included, so a flush never waits for a write
+            // that is gone.
+            struct Written(Engine);
+            impl Drop for Written {
+                fn drop(&mut self) {
+                    self.0.inner.friction_pending.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _written = Written(engine);
             if let Err(err) = store.add_friction(vec![e]).await {
                 tracing::debug!("a friction event was dropped: {err}");
             }
-            engine.inner.friction_pending.fetch_sub(1, Ordering::SeqCst);
         });
     }
 
@@ -270,6 +278,8 @@ impl Engine {
         if !self.friction_on() || run.is_eval() {
             return;
         }
+        // Events are written in batches: what this question reads may still be queued.
+        self.friction_flush().await;
         let store = &self.inner.store;
         let id = run.automation_id.as_str();
         if store.has_friction(Kind::NewSaved, id).await.unwrap_or(false) {

@@ -669,7 +669,16 @@ impl Engine {
     /// The first good shadow try of this home: the time since the home was made (what `hangar init`
     /// does), once ever.
     async fn setup_first_good_try(&self, p: &Progress) {
-        if !self.friction_on() || self.inner.store.first_friction(Kind::SetupFirstGoodTry).await.map(|f| f.is_some()).unwrap_or(true) {
+        if !self.friction_on() {
+            return;
+        }
+        // Events are written in batches, and two tries can end together: wait for what is queued, read,
+        // then claim the step in this process so it is recorded once.
+        self.friction_flush().await;
+        if self.inner.store.first_friction(Kind::SetupFirstGoodTry).await.map(|f| f.is_some()).unwrap_or(true) {
+            return;
+        }
+        if !self.inner.friction_once.lock().is_ok_and(|mut s| s.insert((Kind::SetupFirstGoodTry, String::new()))) {
             return;
         }
         let born =
