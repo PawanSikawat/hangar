@@ -400,6 +400,7 @@ impl Engine {
         let result = self.post_offer(&ch, channel, &d.id, remote::text_hash(&d), chat, &m, m.truncated, &link).await;
         match result {
             Ok(_) => {
+                self.close_if_decided_meanwhile(draft_id).await;
                 self.friction_notification(channel.as_str(), AlertKind::Approval.as_str(), Some(&format!("inbox/{}", d.id)), false);
                 self.audit(
                     "hangar",
@@ -414,6 +415,16 @@ impl Engine {
                 tracing::warn!("could not offer a draft in {channel}: {e}");
                 Ok(false)
             }
+        }
+    }
+
+    /// A decision that landed while an offer was being posted closed the offers it found, not this
+    /// one: an offer of a draft that is no longer waiting is closed at once, like any other.
+    async fn close_if_decided_meanwhile(&self, draft_id: &str) {
+        let store = &self.inner.store;
+        if store.get_draft(draft_id).await.is_ok_and(|d| d.status != DraftStatus::Pending) {
+            let via = store.decided_via(draft_id).await.ok().flatten().unwrap_or(Via::Inbox);
+            self.close_remote(draft_id, via, "this was decided while it was being offered here. Open Hangar to see it.".into()).await;
         }
     }
 
@@ -1202,6 +1213,41 @@ mod tests {
         e.store().close_offers(&d.id, Via::Telegram).await.expect("decided in Telegram");
         assert_eq!(e.store().decided_via(&d.id).await.expect("via"), Some(Via::Telegram));
         (t, e, d)
+    }
+
+    #[tokio::test]
+    async fn an_offer_posted_while_its_draft_was_decided_is_closed_at_once() {
+        let (_t, e, d) = engine_with_decided(DraftStatus::Sending, "vote").await;
+        let now = Utc::now();
+        let late = Offer {
+            id: "o2".into(),
+            draft_id: d.id.clone(),
+            channel: ChannelKind::Slack,
+            text_hash: "h".into(),
+            chat: "C1".into(),
+            message_ref: "2".into(),
+            created_at: now,
+            expires_at: now + chrono::Duration::hours(24),
+            state: "open".into(),
+            decided_via: None,
+        };
+        e.store().add_offer(late, vec![]).await.expect("offer");
+        e.close_if_decided_meanwhile(&d.id).await;
+        let offers = e.store().offers_for(&d.id).await.expect("offers");
+        assert!(offers.iter().all(|o| o.state == "closed"), "{offers:?}");
+        assert_eq!(e.store().decided_via(&d.id).await.expect("via"), Some(Via::Telegram), "where it was decided is kept");
+
+        // A draft still waiting keeps its offer.
+        let (_t2, e2, d2) = engine_with_decided(DraftStatus::Pending, "vote").await;
+        let open = Offer {
+            id: "o3".into(),
+            draft_id: d2.id.clone(),
+            state: "open".into(),
+            ..e.store().offers_for(&d.id).await.expect("offers")[0].clone()
+        };
+        e2.store().add_offer(open, vec![]).await.expect("offer");
+        e2.close_if_decided_meanwhile(&d2.id).await;
+        assert!(e2.store().offers_for(&d2.id).await.expect("offers").iter().any(|o| o.id == "o3" && o.state == "open"));
     }
 
     #[tokio::test]
