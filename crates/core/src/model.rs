@@ -84,6 +84,40 @@ pub enum StopReason {
 }
 
 crate::str_enum! {
+    /// Why a failed run's cause is one that passes on its own (#73). Decided from what the tool
+    /// reports as structured data (its result's error fields) or from the executor's own timeout,
+    /// never from words an agent or an outsider could write.
+    pub enum Passing {
+        /// The provider refused for now (HTTP 429, or a rate-limit error type).
+        RateLimited => "rate_limited",
+        /// The provider or its service was down or overloaded (HTTP 5xx, an overloaded error).
+        Unavailable => "unavailable",
+        /// The tool could not reach the provider at all (a refused or lost connection).
+        Network => "network",
+        /// It timed out before it made a single tool call.
+        Timeout => "timeout",
+    }
+}
+
+/// How a run fits a chain of automatic retries (#73): which run began it and which attempt this
+/// is, what ended it, and why no retry followed. Written by Hangar only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoRetry {
+    /// The first attempt of the chain (its own id for the first attempt).
+    pub root: String,
+    /// 0 for the first attempt, 1 and 2 for the retries.
+    pub attempt: u8,
+    /// How many retries the chain was allowed when this attempt ended (`auto_retry_waits_secs`).
+    pub of: u8,
+    /// The passing cause this attempt failed with, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Passing>,
+    /// Why this failed attempt was not retried (it may have acted, the retries ran out, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_retried: Option<String>,
+}
+
+crate::str_enum! {
     /// Which setting a run's cost cap came from: the tightest one applies.
     pub enum CapSource {
         /// The automation's own `executor.max_budget_usd`.
@@ -204,6 +238,9 @@ pub struct RunContext {
     /// manifest could not be settled): the reason a draft of it waits for the owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub print_note: Option<String>,
+    /// Where it stands in a chain of automatic retries (#73).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_retry: Option<AutoRetry>,
 }
 
 /// What Hangar did with one event from an event source.

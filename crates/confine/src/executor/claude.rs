@@ -210,6 +210,25 @@ pub fn build_args(req: &ExecRequest, system_file: &Path) -> Vec<String> {
     a
 }
 
+/// Whether an error result says its cause passes on its own, from the result's own structured
+/// fields only (checked 2026-12-23 against Claude Code 2.1.332 with a local server answering 429,
+/// 529 and a closed port): `api_error_status` (the HTTP status), `api_error_type` (the body's
+/// `error.type`) and `api_error` (the tool's typed kind, `connection_failed` with no status for
+/// a refused connection). Never the result's text.
+fn passing_cause(r: &Value) -> Option<hangar_core::model::Passing> {
+    use hangar_core::model::Passing;
+    let status = r.get("api_error_status").and_then(Value::as_u64);
+    let text = |k: &str| r.get(k).and_then(Value::as_str);
+    match (status, text("api_error"), text("api_error_type")) {
+        (Some(429), ..) | (_, Some("rate_limit"), _) | (_, _, Some("rate_limit_error")) => Some(Passing::RateLimited),
+        (Some(500 | 502 | 503 | 504 | 529), ..) | (_, Some("overloaded" | "server_error"), _) | (_, _, Some("overloaded_error")) => {
+            Some(Passing::Unavailable)
+        }
+        (_, Some("connection_failed"), _) => Some(Passing::Network),
+        _ => None,
+    }
+}
+
 /// What the stream told us, accumulated line by line.
 #[derive(Debug, Default)]
 struct StreamState {
@@ -248,6 +267,9 @@ impl StreamState {
             // The kind comes from the result's own field, never from text.
             if subtype == "error_max_budget_usd" {
                 return Err(ExecError::BudgetStopped { message, cap_usd: None, cap_from: None });
+            }
+            if let Some(cause) = passing_cause(&r) {
+                return Err(ExecError::Temporary { message, cause });
             }
             return Err(ExecError::Failed(message));
         }
@@ -531,6 +553,54 @@ mod tests {
             .expect_err("fails");
         assert_eq!(e, ExecError::Failed("Claude stopped after 40 turns: it reached its turn limit (out of turns)".into()));
         assert!(finish(&[]).is_err());
+    }
+
+    /// #73: a cause that passes on its own comes from the result's structured fields (lines as
+    /// Claude Code 2.1.332 wrote them against a local server, 2026-12-23), never from its text.
+    #[test]
+    fn an_error_result_with_a_passing_cause_is_its_own_kind_decided_from_fields_not_text() {
+        use hangar_core::model::Passing;
+        let cause = |line: &str| match finish(&[line]).expect_err("fails") {
+            ExecError::Temporary { cause, message } => Some((cause, message)),
+            ExecError::Failed(_) => None,
+            other => panic!("{other:?}"),
+        };
+        let rate = r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"api_error_type":"rate_limit_error","terminal_reason":"api_error","result":"API Error: Request rejected (429) · probe"}"#;
+        assert_eq!(cause(rate).map(|c| c.0), Some(Passing::RateLimited));
+        assert!(cause(rate).is_some_and(|c| c.1.starts_with("Claude stopped: ")), "the same words as any failure");
+        let over = r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":529,"api_error_type":"overloaded_error","result":"API Error: 529"}"#;
+        assert_eq!(cause(over).map(|c| c.0), Some(Passing::Unavailable));
+        let refused = r#"{"type":"result","subtype":"success","is_error":true,"api_error":"connection_failed","result":"API Error: Connection refused (ECONNREFUSED)"}"#;
+        assert_eq!(cause(refused).map(|c| c.0), Some(Passing::Network));
+        // Each field alone is enough, and a typed kind needs no status.
+        for (line, want) in [
+            (r#"{"type":"result","is_error":true,"api_error":"rate_limit"}"#, Passing::RateLimited),
+            (r#"{"type":"result","is_error":true,"api_error":"overloaded"}"#, Passing::Unavailable),
+            (r#"{"type":"result","is_error":true,"api_error":"server_error"}"#, Passing::Unavailable),
+            (r#"{"type":"result","is_error":true,"api_error_type":"rate_limit_error"}"#, Passing::RateLimited),
+            (r#"{"type":"result","is_error":true,"api_error_type":"overloaded_error"}"#, Passing::Unavailable),
+            (r#"{"type":"result","is_error":true,"api_error_status":503}"#, Passing::Unavailable),
+            (r#"{"type":"result","is_error":true,"api_error_status":500}"#, Passing::Unavailable),
+        ] {
+            assert_eq!(cause(line).map(|c| c.0), Some(want), "{line}");
+        }
+        // Not passing: a refused key, a bad request, an unknown kind, no field at all, and words that merely sound passing.
+        for line in [
+            r#"{"type":"result","is_error":true,"api_error_status":401,"api_error_type":"authentication_error","result":"Failed to authenticate"}"#,
+            r#"{"type":"result","is_error":true,"api_error_status":400,"api_error_type":"invalid_request_error"}"#,
+            r#"{"type":"result","is_error":true,"api_error":"unknown"}"#,
+            r#"{"type":"result","is_error":true,"subtype":"error_max_turns","result":"API Error: 429 rate limit, overloaded, connection refused"}"#,
+            r#"{"type":"result","is_error":true,"result":"rate_limit_error 529 connection_failed"}"#,
+        ] {
+            assert!(cause(line).is_none(), "{line}");
+        }
+        // A success is never an error, whatever its fields say.
+        assert!(finish(&[r#"{"type":"result","is_error":false,"api_error_status":429}"#]).is_ok());
+        // The budget stop keeps its own kind.
+        assert!(matches!(
+            finish(&[r#"{"type":"result","subtype":"error_max_budget_usd","is_error":true,"api_error_status":429}"#]),
+            Err(ExecError::BudgetStopped { .. })
+        ));
     }
 
     /// #40 Z3-F03: a shell that may write a folder writes a hard link in it in

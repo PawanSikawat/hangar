@@ -58,6 +58,9 @@ pub struct Settings {
     /// Record, on this machine only, how much effort Hangar asks of you (#41): kinds, ids,
     /// counts and durations, never text. Off records nothing new.
     pub friction_log: bool,
+    /// The waits before each automatic retry of a run that failed for a passing reason (#73),
+    /// in seconds: at most 2, so at most 2 retries. Empty turns automatic retries off.
+    pub auto_retry_waits_secs: Vec<u64>,
 }
 
 /// What the whole home may spend. Caps are in USD: tokens are not
@@ -82,6 +85,9 @@ pub fn check_usd(field: &str, v: Option<f64>) -> Option<String> {
 /// undo the automation's list of allowed programs.
 /// The largest `max_workspace_gb` (100 TB): above that it is no cap at all.
 pub const MAX_WORKSPACE_GB: u64 = 100_000;
+
+/// The most automatic retries of one failed run (#73).
+pub const MAX_AUTO_RETRIES: usize = 2;
 
 pub const BASELINE_TOOLS: &[&str] = &[
     "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "diff", "sort", "uniq", "pwd", "echo", "date", "which", "file", "shasum",
@@ -110,6 +116,7 @@ impl Default for Settings {
             secret_paths_extra: vec![],
             budget: HomeBudget::default(),
             friction_log: true,
+            auto_retry_waits_secs: vec![5 * 60, 30 * 60],
         }
     }
 }
@@ -137,6 +144,11 @@ impl Settings {
             if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 p.push(format!("`pass_env`: `{v}` is not a variable name"));
             }
+        }
+        if self.auto_retry_waits_secs.len() > MAX_AUTO_RETRIES || self.auto_retry_waits_secs.iter().any(|w| !(1..=86_400).contains(w)) {
+            p.push(format!(
+                "`auto_retry_waits_secs` must hold at most {MAX_AUTO_RETRIES} waits of 1 to 86400 seconds (empty: no automatic retries)"
+            ));
         }
         if !(1..=3600).contains(&self.tick_secs) {
             p.push("`tick_secs` must be between 1 and 3600".into());
@@ -281,6 +293,22 @@ mod tests {
         }
         let ok: Settings = yaml::from_str("triage_model: sonnet\nagents:\n  claude: { model: claude-sonnet-4-5 }\n").expect("parses");
         assert!(ok.validate().is_empty(), "{:?}", ok.validate());
+    }
+
+    #[test]
+    fn automatic_retries_are_two_at_most_and_can_be_switched_off() {
+        // #73
+        let s = Settings::default();
+        assert_eq!(s.auto_retry_waits_secs, [300, 1800]);
+        assert!(s.validate().is_empty());
+        for ok in ["[]", "[1]", "[60, 86400]"] {
+            let s: Settings = yaml::from_str(&format!("auto_retry_waits_secs: {ok}")).expect("parses");
+            assert!(s.validate().is_empty(), "{ok}: {:?}", s.validate());
+        }
+        for bad in ["[1, 2, 3]", "[0]", "[86401]"] {
+            let s: Settings = yaml::from_str(&format!("auto_retry_waits_secs: {bad}")).expect("parses");
+            assert_eq!(s.validate().len(), 1, "{bad}");
+        }
     }
 
     #[test]

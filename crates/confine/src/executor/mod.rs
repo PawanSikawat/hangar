@@ -99,6 +99,10 @@ pub enum ExecError {
     /// `metered` adds which cap it was.
     #[error("{message}")]
     BudgetStopped { message: String, cap_usd: Option<f64>, cap_from: Option<hangar_core::model::CapSource> },
+    /// The tool reported, in its own error fields, a cause that passes on its own (#73): a rate
+    /// limit, an overloaded or unavailable provider, a refused connection. Never decided from text.
+    #[error("{message}")]
+    Temporary { message: String, cause: hangar_core::model::Passing },
     #[error("cancelled")]
     Cancelled,
     /// Not started: a folder the run may write holds a hard link to a file
