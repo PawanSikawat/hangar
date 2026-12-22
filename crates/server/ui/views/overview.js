@@ -6,6 +6,7 @@ import { html, v, head, card, tbl, empty, skelCards, lnk, runPill, label, alert,
 import { layout, load, ago } from "../page.js";
 import { onChange } from "../live.js";
 import { todayBlock } from "../today.js";
+import { wireAway } from "../away-actions.js";
 import { questionOf } from "../question.js";
 import { bindQuestion } from "../question-bind.js";
 import { needHandlers } from "../need-handlers.js";
@@ -132,7 +133,8 @@ export async function renderOverview(host) {
     seen.drawn(today.news.unreadable.length ? null : today.generated_at);
   };
   await load(detail, draw, { skel: skelCards(3), what: "today" });
-  const off = onChange(["run", "item", "draft", "health", "registry", "trigger", "spend", "proposal", "suggestion", "alert", "automation", "case", "snooze"], draw, 800);
+  wireAway(detail, draw);
+  const off = onChange(["away", "run", "item", "draft", "health", "registry", "trigger", "spend", "proposal", "suggestion", "alert", "automation", "case", "snooze"], draw, 800);
   const visibility = () => { seen.visibility(); trust.visibility(); };
   document.addEventListener("visibilitychange", visibility);
   return () => {

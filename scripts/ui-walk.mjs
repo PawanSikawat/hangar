@@ -2662,6 +2662,82 @@ await step("runs-retry-gave-way", async () => {
   await api("POST", "/reload");
 });
 
+// Away mode (#71): the switch on Settings and Today, the banner on every page, and the one list on return.
+await step("settings-away", async () => {
+  await go("#/settings");
+  await b.until("document.getElementById('away-card')", 8000);
+  await expect(() => b.eval("document.getElementById('away-card').textContent.includes('Critical alerts still break through') && document.getElementById('away-card').textContent.includes('Nothing is decided for you')"), "the switch says what it does");
+  await expect(() => b.eval("document.getElementById('away-card').textContent.includes('Hangar, welcome back')"), "and what each place says on return");
+  await shoot("settings-away");
+  // The owner clears the critical box: it is explicit, for the period, and the card says so once it is on.
+  await b.eval("(() => { const c = document.querySelector('#away-card input[name=critical_through]'); c.checked = false; c.dispatchEvent(new Event('change', { bubbles: true })); return true; })()");
+  await b.eval("(() => { const s = document.querySelector('#away-card select[name=until]'); s.value = 'week'; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()");
+  await shoot("settings-away-critical-off");
+  await b.click('#away-card [data-away="start"]');
+  await expect(async () => (await api("GET", "/away")).on === true, "the switch is stored");
+  const on = await api("GET", "/away");
+  if (on.away.critical_through !== false) throw new Error("the cleared box must reach the server");
+  await b.until("document.querySelector('.away-banner')", 8000);
+  await expect(() => b.eval("document.querySelector('.away-banner').textContent.includes('critical alerts wait too')"), "the banner says what it holds");
+  await expect(() => b.eval("document.getElementById('away-card').textContent.includes('Back now')"), "the card has Back now");
+  await shoot("settings-away-on");
+});
+await step("overview-away", async () => {
+  await go("#/overview");
+  await b.until("document.querySelector('.away-banner')", 8000);
+  await expect(() => b.eval("!document.querySelector('#view [data-away=\"start\"]')"), "the Away… button gives way to the banner");
+  await shoot("overview-away");
+  await go("#/inbox");
+  await expect(() => b.eval("!!document.querySelector('.away-banner')"), "the banner is on every page");
+});
+await step("overview-away-return", async () => {
+  await b.click('.away-banner [data-away="end"]');
+  await expect(async () => (await api("GET", "/away")).on === false, "Back now ends it");
+  await expect(() => b.eval("!document.querySelector('.away-banner')"), "the banner goes");
+  await go("#/overview");
+  await b.until("document.body.textContent.includes('Welcome back')", 8000);
+  await expect(() => b.eval("document.body.textContent.includes('While you were away') && document.body.textContent.includes('Waiting for you')"), "one list: what happened, then what waits");
+  await expect(() => b.eval("document.body.textContent.indexOf('While you were away') < document.body.textContent.indexOf('Waiting for you')"), "in that order");
+  await shoot("overview-away-return");
+});
+await step("overview-away-dialog", async () => {
+  await go("#/overview");
+  await b.until("document.querySelector('#view [data-away=\"start\"]')", 8000);
+  await b.click('#view [data-away="start"]');
+  await b.until("document.querySelector('.dialog select[name=until]')");
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('Nothing is decided for you')"), "the dialog says what it does");
+  await shoot("overview-away-dialog");
+  await b.click('.dialog [data-act="no"]');
+  await expect(async () => (await api("GET", "/away")).on === false, "cancelling changes nothing");
+  // A time in the past is refused before it is sent.
+  await b.click('#view [data-away="start"]');
+  await b.until("document.querySelector('.dialog select[name=until]')");
+  await b.eval("(() => { const s = document.querySelector('.dialog select[name=until]'); s.value = 'pick'; s.dispatchEvent(new Event('change', { bubbles: true })); const i = document.querySelector('.dialog input[name=at]'); i.value = '2020-01-01T10:00'; i.dispatchEvent(new Event('input', { bubbles: true })); return true; })()");
+  await b.click('.dialog [data-act="yes"]');
+  // The dialog stays, with the problem said in the form and what was typed still there; nothing was sent.
+  await b.until("document.querySelector('.dialog [data-away-error]')?.textContent.includes('future')", 8000);
+  await expect(() => b.eval("!!document.querySelector('.dialog') && document.querySelector('.dialog input[name=at]').value === '2020-01-01T10:00' && document.querySelector('.dialog select[name=until]').value === 'pick'"), "the dialog is still open with the owner's values");
+  await expect(async () => (await api("GET", "/away")).on === false, "a past time is refused");
+  await shoot("overview-away-dialog-invalid");
+  await b.click('.dialog [data-act="no"]');
+});
+// A period on, then Change… shows its own end and a stale form is refused (compare-and-set).
+await step("overview-away-change", async () => {
+  const until = new Date(Date.now() + 3 * 86400e3).toISOString();
+  const on = await api("PUT", "/away", { until, critical_through: true });
+  await go("#/overview");
+  await b.until("document.querySelector('.away-banner [data-away=\"change\"]')", 8000);
+  await b.click('.away-banner [data-away="change"]');
+  await b.until("document.querySelector('.dialog select[name=until]')");
+  await expect(() => b.eval("document.querySelector('.dialog select[name=until]').value === 'pick' && document.querySelector('.dialog input[name=at]').value.length === 16"), "Change… shows the running end, not tomorrow");
+  await shoot("overview-away-change");
+  // Another browser ends it meanwhile: this form is stale, the request is refused and the page says so.
+  await api("DELETE", `/away?episode=${on.away.episode}`);
+  await b.click('.dialog [data-act="yes"]');
+  await b.until("document.querySelector('.toast.warn')?.textContent.includes('changed elsewhere')", 8000);
+  await expect(async () => (await api("GET", "/away")).on === false, "the stale change did not switch it back on");
+});
+
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,
 // and blocks it from then on.
 await step("agents-verify-failed", async () => {

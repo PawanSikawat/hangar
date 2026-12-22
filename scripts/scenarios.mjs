@@ -942,6 +942,58 @@ await scenario(29, "Approve where you are: a draft decided from Telegram once, o
   await s.api("DELETE", "/alerts/channels/telegram");
 });
 
+await scenario(71, "Away mode: Hangar keeps working and stops asking, holds the interruption, keeps it across a crash, and tells one list on return", async () => {
+  const dir = fresh("s71");
+  let s = await new Server(["test", "--dir", dir, "--listen", `127.0.0.1:${PORT + 3}`, "--no-open"], PORT + 3).start();
+  try {
+    const held = (await s.get("/automations/discussions")).state?.tripped_by;
+    if (held) await s.api("POST", `/runs/${held}/not-an-attack`);
+    check((await s.get("/away")).on === false, "not away to begin with");
+    const up = await s.api("PUT", "/alerts/channels/telegram", { secret: { type: "telegram", token: "123456789:AAEabcdefghijklmnopqrstuvwxyz0123", chat: "5123456789" }, kinds: ["approval"] });
+    check(up.status === 200, "a channel is set up", JSON.stringify(up.json).slice(0, 150));
+    const past = new Date(Date.now() - 3600e3).toISOString();
+    check((await s.api("PUT", "/away", { until: past })).status === 422, "a time that is not ahead is refused");
+    const until = new Date(Date.now() + 3 * 86400e3).toISOString();
+    const on = await s.api("PUT", "/away", { until });
+    check(on.status === 200 && on.json.on === true && on.json.away.critical_through === true, "away until a time, critical alerts through by default", JSON.stringify(on.json).slice(0, 200));
+    check((await s.get("/overview")).away?.critical_through === true, "every page's banner has it");
+    // Work goes on: a run on a new thread finishes and its draft waits, undecided.
+    const ev = (await s.get("/automations/discussions/events")).find((x) => /legacy plugin/.test(x.title || ""));
+    const run = await s.api("POST", `/automations/discussions/events/${encodeURIComponent(ev.event_id)}/run`);
+    check(run.status === 200, "a run starts while away", JSON.stringify(run.json).slice(0, 150));
+    const draft = await s.until(async () => (await s.get("/drafts?limit=1000")).find((d) => d.run_id === run.json.id), 30000, "the run's draft");
+    check(draft.status === "pending", "its draft waits: being away decided nothing", draft.status);
+    const finished = await runDone(s, run.json.id);
+    check(finished.status === "succeeded", "the run succeeded", finished.status);
+    // The interruption was held, in the quiet-hours state, not sent.
+    const row = await s.until(async () => (await s.get("/alerts?limit=50")).find((r) => r.kind === "approval" && r.link === `inbox/${draft.id}`), 15000, "the alert's record");
+    check(row.sent_to.includes("telegram (quiet)") && !row.sent_to.includes("telegram"), "held for the channel, not sent", JSON.stringify(row.sent_to));
+    const view = await s.get("/alerts/settings");
+    check(view.channels.find((c) => c.channel === "telegram")?.quiet_waiting >= 1, "the channel shows what it holds", JSON.stringify(view.channels).slice(0, 200));
+    const before = await s.get("/away");
+    check(before.held >= 1 && before.on, "the switch says what is held");
+    // A crash: the period is kept, and so is what was held.
+    await s.kill("SIGKILL");
+    s = await new Server(["--home", dir, "serve", "--listen", `127.0.0.1:${PORT + 3}`], PORT + 3).start();
+    const after = await s.get("/away");
+    check(after.on === true && after.away.episode === before.away.episode, "a restart keeps the period", JSON.stringify(after).slice(0, 200));
+    check((await s.get("/alerts/settings")).channels.find((c) => c.channel === "telegram")?.quiet_waiting >= 1, "and what it held");
+    check((await s.get("/drafts?limit=1000")).find((d) => d.id === draft.id)?.status === "pending", "the draft still waits");
+    // Back now: Today tells one list. (The channel goes first, so nothing is posted to a real address.)
+    await s.api("DELETE", "/alerts/channels/telegram");
+    const back = await s.api("DELETE", "/away");
+    check(back.status === 200 && back.json.on === false, "Back now ends it", JSON.stringify(back.json).slice(0, 150));
+    check((await s.api("DELETE", "/away")).status === 409, "ending it twice says it is not on");
+    check((await s.get("/overview")).away == null, "the banner is gone");
+    const today = await s.get(`/today?since=${encodeURIComponent(new Date(Date.now() - 3600e3).toISOString())}&known=true`);
+    check(today.away?.state === "back", "Today is the return list", JSON.stringify(today.away));
+    check(today.now.lines.some((l) => l.kind === "draft") || today.now.more > 0, "what waits is on it");
+    check(new Date(today.since) <= new Date(on.json.away.started_at), "counted from when the owner left", today.since);
+    const audit = (await s.get("/audit?limit=300")).map((a) => a.action);
+    check(["away.on", "away.off"].every((a) => audit.includes(a)), "switching it is audited", audit.filter((a) => a.startsWith("away")).join());
+  } finally { await s.kill(); }
+});
+
 if (demo) await demo.kill();
 
 await scenario(9, "Crash in the undo window: nothing is sent, the draft comes back", async () => {

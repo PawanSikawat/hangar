@@ -10,6 +10,8 @@ import { dialog, toast, globalKeys } from "./page.js";
 import { navigate } from "./router.js";
 import { onConnection } from "./live.js";
 import { copyText, pref } from "./utils.js";
+import { awayBanner, whenText } from "./away.js";
+import { wireAway } from "./away-actions.js";
 
 // [group, [[key, icon, label, hash, badge?]]]
 export const NAV = [
@@ -173,10 +175,15 @@ export async function refreshBadges() {
     }
   }
   const banner = document.getElementById("sys-banner");
-  banner.hidden = !o.paused_all;
-  if (o.paused_all) {
-    banner.innerHTML = v(html`<div class="alert warn paused-banner">${ic("pause")}<div><b>Everything is paused.</b> Schedules and event sources will not fire; manual runs still work.</div><button type="button" class="btn sm" id="resume-all">${ic("play")}Resume</button></div>`);
-    banner.querySelector("#resume-all").onclick = async () => { await post("/pause", { paused: false }); refreshBadges(); toast("Resumed"); };
+  banner.hidden = !o.paused_all && !o.away;
+  // Away mode (#71) is shown on every page, with its own two buttons (wired once, on the banner itself).
+  const away = o.away ? awayBanner({ until_when: whenText(o.away.until), critical_through: o.away.critical_through, episode: o.away.episode }) : "";
+  const paused = o.paused_all ? html`<div class="alert warn paused-banner">${ic("pause")}<div><b>Everything is paused.</b> Schedules and event sources will not fire; manual runs still work.</div><button type="button" class="btn sm" id="resume-all">${ic("play")}Resume</button></div>` : "";
+  banner.innerHTML = v(html`${paused}${away}`);
+  if (o.paused_all) banner.querySelector("#resume-all").onclick = async () => { await post("/pause", { paused: false }); refreshBadges(); toast("Resumed"); };
+  if (!banner.dataset.wired) {
+    banner.dataset.wired = "1";
+    wireAway(banner, refreshBadges);
   }
 }
 

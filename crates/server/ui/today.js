@@ -5,6 +5,7 @@
 // file. Text from runs, cases and items reaches the page through `html`, which escapes it.
 
 import { html, card, ring, btn, lnk } from "./components.js";
+import { backNote } from "./away.js";
 
 const KIND = {
   need: "Inbox", draft: "Draft", item: "Action item", suggestions: "Suggestions",
@@ -22,11 +23,13 @@ const RUN_TONE = { succeeded: "ok", failed: "bad", blocked: "bad", cancelled: ""
 export function line(l, { question = () => "" } = {}) {
   const tone = l.kind === "need" ? (l.need?.critical ? "bad" : "warn") : l.kind === "run" ? RUN_TONE[l.detail] ?? "" : TONE[l.kind] ?? "";
   const sub = [KIND[l.kind] || l.kind, l.kind === "need" || l.kind === "schedule" ? "" : l.detail].filter(Boolean).join(" · ");
+  // On the return list (#71) a draft with a deadline says when it is, which is what puts it first.
+  const when = l.deadline_when ? `deadline ${l.deadline_when}` : l.when || "";
   const q = l.kind === "need" && l.need ? question(l.need) : "";
   return html`<div class="tl-line" data-kind="${l.kind}">
     <span class="tl-ring">${ring(tone)}</span>
     <span class="tl-what"><span class="tl-title">${l.title}</span><span class="tl-sub">${sub}${l.automation ? html` · ${lnk(l.automation, `#/automations/${l.automation}`)}` : ""}</span></span>
-    <span class="tl-when">${l.when || ""}</span>
+    <span class="tl-when${l.deadline_when ? " dl" : ""}">${when}</span>
     ${q ? html`<span class="tl-go"></span>${q}` : html`<a class="tl-go" href="${l.href}">${ACTION[l.kind] || "Open"}</a>`}
   </div>`;
 }
@@ -41,27 +44,33 @@ const unreadable = (text) => html`<div class="tl-line" data-kind="unreadable">
 
 const more = (n, what, href) => (n > 0 ? html`<div class="tl-more">and ${n} more ${what}${href ? html` · ${lnk("open", href)}` : ""}</div>` : "");
 
-/** What waits on the owner, or why nothing does. */
+/** What waits on the owner, or why nothing does. Once they are back from being away (#71) it is "Waiting for you",
+ *  soonest deadline first; the "Away…" switch is here, on the page the owner leaves from. */
 export function nowCard(t, opts) {
   const lines = t.now.lines.map((l) => line(l, opts));
+  const back = t.away?.state === "back";
   const body = t.quiet
     ? html`<div class="tl-quiet">${ring("ok")}<span><b>${t.quiet}</b></span></div>`
     : html`${t.now.unreadable.map(unreadable)}${lines}${more(t.now.more, "in the Inbox", "#/inbox")}`;
-  return card({ icon: "inbox", title: "Now", aside: t.quiet || !t.now.lines.length ? "" : `${t.now.lines.length + t.now.more} waiting on you`, right: lnk("open the inbox", "#/inbox"), body: html`<div class="tl">${body}</div>` });
+  const aside = t.quiet || !t.now.lines.length ? "" : `${t.now.lines.length + t.now.more} waiting on you${back ? ", soonest deadline first" : ""}`;
+  const away = t.away?.state === "on" ? "" : btn("Away…", { cls: "sm", icon: "clock", data: { away: "start" } });
+  return card({ icon: "inbox", title: back ? "Waiting for you" : "Now", aside, right: html`${away}${lnk("open the inbox", "#/inbox")}`, body: html`<div class="tl">${body}</div>` });
 }
 
-/** What happened while the owner was away: lines, or counts with links once there are too many. */
+/** What happened while the owner was away: lines, or counts with links once there are too many. After being away
+ *  (#71) it is the first card, "While you were away": what went out on its own, then what ended. */
 export function newsCard(t) {
   const n = t.news;
-  const aside = t.since_known ? `since you were last here, ${t.since_when}` : `the last day: this browser has not looked yet`;
+  const back = t.away?.state === "back";
+  const aside = back ? `from ${t.away.started_when} to ${t.away.over_when}` : t.since_known ? `since you were last here, ${t.since_when}` : `the last day: this browser has not looked yet`;
   const counted = n.counts.length
     ? html`<div class="tl-line" data-kind="summary"><span class="tl-ring"></span><span class="tl-what"><span class="tl-title">${n.total} things happened: too many to list</span><span class="tl-sub">Counts by kind, each with its page.</span></span><span class="tl-when"></span><span class="tl-go"></span></div>
       ${n.counts.map((c) => html`<div class="tl-line" data-kind="count"><span class="tl-ring"></span><span class="tl-what"><span class="tl-title">${c.at_least ? "at least " : ""}${c.n} ${c.label}</span></span><span class="tl-when"></span><a class="tl-go" href="${c.href}">Open</a></div>`)}`
     : "";
   // A source that hit its query's cap is "at least", in both modes, with where to see the rest.
   const capped = n.counts.length ? "" : n.capped.map((c) => html`<div class="tl-line" data-kind="capped"><span class="tl-ring">${ring("warn")}</span><span class="tl-what"><span class="tl-title">at least ${c.n} ${c.label}</span><span class="tl-sub">only the newest are listed here; the rest are on their page</span></span><span class="tl-when"></span><a class="tl-go" href="${c.href}">Open</a></div>`);
-  const empty = !n.lines.length && !n.counts.length && !n.capped.length && !n.unreadable.length ? html`<div class="empty-line">Nothing ran, went out or closed on its own ${t.since_known ? "since you were last here" : "in the last day"}.</div>` : "";
-  return card({ icon: "runs", title: "Since you were last here", aside, body: html`<div class="tl">${n.unreadable.map(unreadable)}${n.lines.map((l) => line(l))}${capped}${counted}${empty}</div>` });
+  const empty = !n.lines.length && !n.counts.length && !n.capped.length && !n.unreadable.length ? html`<div class="empty-line">Nothing ran, went out or closed on its own ${back ? "while you were away" : t.since_known ? "since you were last here" : "in the last day"}.</div>` : "";
+  return card({ icon: back ? "clock" : "runs", title: back ? "While you were away" : "Since you were last here", aside, body: html`<div class="tl">${n.unreadable.map(unreadable)}${n.lines.map((l) => line(l))}${capped}${counted}${empty}</div>` });
 }
 
 /** What comes next: scheduled runs, what is due, what is about to go stale. */
@@ -71,5 +80,9 @@ export function nextCard(t) {
   return card({ icon: "clock", title: "Next", aside: "the next day, and due within 3 days", body: html`<div class="tl">${n.unreadable.map(unreadable)}${n.lines.map((l) => line(l))}${more(n.more, "later", "")}${empty}</div>` });
 }
 
-/** The whole timeline. */
-export const todayBlock = (t, opts) => html`<div class="today">${nowCard(t, opts)}${newsCard(t)}${nextCard(t)}</div>`;
+/** The whole timeline. Once the owner is back from being away (#71) it is one list: what went out and ended while
+ *  they were gone, then what waits. */
+export function todayBlock(t, opts) {
+  if (t.away?.state === "back") return html`<div class="today">${backNote(t.away, t.now.lines.length + t.now.more)}${newsCard(t)}${nowCard(t, opts)}${nextCard(t)}</div>`;
+  return html`<div class="today">${nowCard(t, opts)}${newsCard(t)}${nextCard(t)}</div>`;
+}

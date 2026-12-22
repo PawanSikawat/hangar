@@ -4,6 +4,9 @@ import { api, post, put, del, signOutEverywhere } from "../api.js";
 import { html, v, head, card, kv, grid, btn, toggle, skelDetail, code, tbl, lnk, input, select, empty, pill, alert, diff } from "../components.js";
 import { layout, load, toast, dialog } from "../page.js";
 import { refreshBadges } from "../shell.js";
+import { onChange } from "../live.js";
+import { awayCard } from "../away.js";
+import { awayModel, wireAway } from "../away-actions.js";
 import { fmtAge } from "../utils.js";
 
 const TOOLS = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" };
@@ -191,10 +194,11 @@ function wireAnalyse(slot, a) {
 export async function renderSettings(host) {
   const { detail } = layout(host, "canvas");
   const draw = async () => {
-    const [meta, overview, sessions, profile, triage, answers] = await Promise.all([api("/meta"), api("/overview"), api("/sessions"), api("/profile"), api("/triage"), api("/analyse/answers")]);
+    const [meta, overview, sessions, profile, triage, answers, away] = await Promise.all([api("/meta"), api("/overview"), api("/sessions"), api("/profile"), api("/triage"), api("/analyse/answers"), api("/away")]);
     const s = meta.settings;
     detail.innerHTML = v(html`
       ${head("Settings", [html`<span class="mono">${meta.home}</span>`, `v${meta.version}`], "Hangar is local-first: definitions are files in this folder (keep it in a local git repository if you like), and everything it records stays on this machine.")}
+      <div id="away-slot">${awayCard(awayModel(away, meta.os))}</div>
       ${card({ icon: "settings", title: "Switches", body: html`<div class="pad stack">${toggle("Pause every schedule and event source (manual runs still work)", overview.paused_all, { name: "pause" })}</div>`, right: btn("Reload definitions", { icon: "refresh", cls: "sm", data: { reload: "1" } }) })}
       ${card({ icon: "server", title: "hangar.yaml", aside: "edit the file to change these", body: grid(4, [
         kv("Listens on", html`<span class="mono">${s.listen}</span>`), kv("Runs at once", s.max_concurrent_runs), kv("AI tools", html`${TOOLS[s.default_agent] || s.default_agent} (default) · ${lnk("manage", "#/agents")}`), kv("Triage", `${TOOLS[s.default_agent] || s.default_agent} · ${s.triage_model || (s.agents?.[s.default_agent] || {}).model || "its default model"}`),
@@ -232,4 +236,9 @@ export async function renderSettings(host) {
     };
   };
   await load(detail, draw, { skel: skelDetail(3), what: "settings" });
+  wireAway(detail, draw);
+  // Another browser (or the clock) changed it: the card shows what is true now.
+  // Never under the owner's hands: a form they are typing in is left alone (a stale send is refused by the server).
+  const off = onChange(["away"], () => { if (!document.activeElement?.closest?.("#away-card")) draw(); }, 300);
+  return () => off();
 }
