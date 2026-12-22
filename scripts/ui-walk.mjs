@@ -2609,6 +2609,24 @@ await step("runs-retry-last-failed", async () => {
   if (first.items.length) throw new Error("an attempt that was retried left no item");
   await shoot("runs-retry-last-failed");
 });
+await step("runs-retry-middle", async () => {
+  // A try in the middle of the chain: Hangar retried it, so its failure is not the alert, and nothing says it is.
+  const middle = (await rateRuns()).find((r) => r.context?.auto_retry?.attempt === 1);
+  await go(`#/runs/${middle.id}?show=failed`);
+  await expect(() => b.eval("document.body.textContent.includes('This try failed, and Hangar retried it automatically') && !document.body.textContent.includes('the retries are over') && !document.body.textContent.includes('after 1 automatic retry') && document.body.textContent.includes('The run failed.')"), "a middle try says it was retried, with the failure detail and no 'one alert' claim");
+  await shoot("runs-retry-middle");
+});
+await step("runs-retry-timeout", async () => {
+  // A run that one of its own limits stopped keeps its alert and its raise button beside the retry chain. The fake
+  // never times out before a tool call, so the last try's detail is read as the API gives it, with a timeout stop
+  // added, and drawn by the real page.
+  const last = (await rateRuns()).find((r) => r.context?.auto_retry?.attempt === 2);
+  const forged = { ...(await api("GET", `/runs/${last.id}`)), stop: { kind: "timeout", limit_secs: 7200 } };
+  await go("#/runs?automation=rate-check");
+  await b.eval(`(() => { const real = window.fetch; window.fetch = (u, o) => (/\\/api\\/runs\\/${last.id}$/.test(String(u)) ? Promise.resolve(new Response(${JSON.stringify(JSON.stringify(forged))}, { headers: { "content-type": "application/json" } })) : real(u, o)); location.hash = "#/runs/${last.id}?automation=rate-check"; return true; })()`);
+  await expect(() => b.eval("document.body.textContent.includes('Timed out after 2 h') && !!document.querySelector('[data-raise]') && document.body.textContent.includes('after 2 automatic retries')"), "the timeout alert and its button stay, beside the retry chain");
+  await shoot("runs-retry-timeout");
+});
 await step("runs-retry-list", async () => {
   await go("#/runs?automation=rate-check");
   await expect(() => b.eval("document.querySelector('#view .rows').textContent.includes('retried automatically (2 of 2)') && document.querySelector('#view .rows').textContent.includes('retried automatically (1 of 2)')"), "each attempt says where it stands");

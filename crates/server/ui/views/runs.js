@@ -96,20 +96,28 @@ function retryBlock(r) {
   if (!x) return { html: "", failure: false };
   const failed = r.status === "failed";
   const cause = x.cause ? `${PASSING[x.cause] || "It failed for a passing reason"}, a cause that passes on its own.` : "";
-  if (failed && x.next) {
-    return { failure: true, html: html`${alert(`Retrying automatically at ${hhmm(x.next.due_at)} (${x.next.attempt} of ${x.max}).`, html`${cause} Hangar runs it again then and tells you only if the last try fails too: nothing is asked of you now. Retry in the header starts it now and cancels this one.${r.error ? html` <span class="muted">${ticks(r.error)}</span>` : ""}`, "info")}${attemptsCard(x, r)}` };
+  // A run that one of its own limits stopped keeps that alert, with its button: this block never hides or repeats it.
+  const stopped = !!r.stop;
+  const later = x.attempts.some((a) => a.attempt > x.attempt);
+  if (failed && x.next && x.next.after === r.id) {
+    return { failure: !stopped, html: html`${alert(`Retrying automatically at ${hhmm(x.next.due_at)} (${x.next.attempt} of ${x.max}).`, html`${cause} Hangar runs it again then and tells you only if the last try fails too: nothing is asked of you now. Retry in the header starts it now and cancels this one.${r.error && !stopped ? html` <span class="muted">${ticks(r.error)}</span>` : ""}`, "info")}${attemptsCard(x, r)}` };
   }
   if (!failed && x.attempt > 0) {
     const active = r.status === "queued" || r.status === "running";
     const lead = active ? `Retried automatically (${x.attempt} of ${x.max}).` : r.status === "succeeded" ? `It worked on automatic retry ${x.attempt} of ${x.max}.` : `Automatic retry ${x.attempt} of ${x.max} ended ${r.status}.`;
     return { failure: false, html: html`${alert(lead, active && x.attempt === x.max ? "The last automatic try. If it fails too, you get the usual failed-run alert, naming the retries." : "", "info")}${attemptsCard(x, r)}` };
   }
+  if (failed && later) {
+    // Not the last try: Hangar retried it, so this run's failure is not the alert you get; the last try's is.
+    return { failure: false, html: html`${alert("This try failed, and Hangar retried it automatically.", "Open the later tries below: if the last one fails too, its page is the one alert you get.", "info")}${attemptsCard(x, r)}` };
+  }
   if (failed) {
     const n = x.attempt;
     const lead = n > 0 ? `The run failed, after ${n} automatic ${n === 1 ? "retry" : "retries"}.` : "The run failed.";
     // With every retry used the sentence below says it; before that, the reason a retry did not follow is the news.
-    const why = x.why_not && n < x.max ? html`. It was not retried on its own: ${x.why_not}.` : "";
-    return { failure: true, html: html`${alert(lead, html`${ticks(r.error || "")}${why}${n > 0 ? ". The retries are over, so this is the one alert you get. Retry in the header runs it again." : ""}`, "bad")}${x.attempts.length > 1 ? attemptsCard(x, r) : ""}` };
+    const why = x.why_not && n < x.max ? html`It was not retried on its own: ${x.why_not}. ` : "";
+    const over = n > 0 ? "The retries are over, so this is the one alert you get. Retry in the header runs it again." : "";
+    return { failure: !stopped, html: html`${alert(lead, html`${stopped || !r.error ? "" : html`${ticks(r.error)}. `}${why}${over}`, "bad")}${x.attempts.length > 1 ? attemptsCard(x, r) : ""}` };
   }
   return { failure: false, html: "" };
 }
