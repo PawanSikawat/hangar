@@ -258,8 +258,45 @@ async fn propose(h: &H, body: &str) -> Draft {
     h.e.store().list_drafts(Default::default()).await.expect("drafts").into_iter().find(|d| d.run_id == run.id).expect("its draft")
 }
 
+/// A run of `digest` proposing one `note` draft with `body`: the draft as it was seen *inside* its undo window
+/// (taken from the store the moment it is there, so "sending" is seen however slow the rest of the run is),
+/// and the run it came from, which is still finishing.
+async fn enter_window(h: &H, body: &str) -> (Draft, String) {
+    h.exec.push_json(
+        json!({ "summary": "s", "drafts": [{ "action": "note", "target": "example/lumen#7", "subject": "Weekly digest", "body": body }] }),
+    );
+    let run = h.e.start_run("digest", StartRun::manual(Map::new())).await.expect("starts");
+    for _ in 0..3000 {
+        let found = h.e.store().list_drafts(Default::default()).await.expect("drafts").into_iter().find(|d| d.run_id == run.id);
+        if let Some(d) = found.filter(|d| d.status != DraftStatus::Pending && (d.status != DraftStatus::Sending || d.send_at.is_some())) {
+            return (d, run.id);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for the draft to enter its window");
+}
+
+/// `enter_window`, then the run let finish. The engine re-checks the run's own print when the window closes,
+/// so a test that waits for the send needs the run done by then; on a loaded machine a run can take seconds,
+/// which is why these tests use a window of `WINDOW_SECS` and not one second. A run that outlasts it stops the
+/// test with a clear message instead of failing somewhere after.
+async fn propose_in_window(h: &H, body: &str) -> Draft {
+    let (d, run) = enter_window(h, body).await;
+    wait_for("the run to finish", || async { h.e.store().get_run(&run).await.expect("run").status.is_terminal() && !h.e.is_active(&run) })
+        .await;
+    let closes = d.send_at.expect("its window");
+    assert!(
+        now() + chrono::Duration::milliseconds(500) < closes,
+        "the run outlasted the {WINDOW_SECS} s undo window: the machine is too loaded"
+    );
+    d
+}
+
+/// An undo window long enough for a whole run to finish inside it on a loaded machine.
+const WINDOW_SECS: u32 = 8;
+
 async fn wait_for<F: std::future::Future<Output = bool>>(what: &str, mut f: impl FnMut() -> F) {
-    for _ in 0..1500 {
+    for _ in 0..3000 {
         if f().await {
             return;
         }
@@ -522,9 +559,9 @@ async fn an_autopilot_draft_inside_its_contract_waits_out_the_undo_window_then_g
     let v = offered(&h, "note").await.expect("offered");
     accept(&h, &v).await;
     // A short window, written by hand, to wait it out.
-    write(h.home.path(), "automations/digest/automation.yaml", &file(&h).replace("undo_secs: 600", "undo_secs: 2"));
+    write(h.home.path(), "automations/digest/automation.yaml", &file(&h).replace("undo_secs: 600", "undo_secs: 8"));
     h.e.reload();
-    let d = propose(&h, "Digest ready: https://github.com/example/lumen/pull/8").await;
+    let d = propose_in_window(&h, "Digest ready: https://github.com/example/lumen/pull/8").await;
     assert_eq!((d.status, d.policy), (DraftStatus::Sending, Policy::Auto), "it is in its undo window, not sent");
     assert!(d.send_at.is_some_and(|at| at > now()));
     let id = d.id.clone();
@@ -646,12 +683,20 @@ async fn a_change_of_what_produces_the_drafts_switches_an_earned_autopilot_back_
 async fn an_automation_held_during_the_window_does_not_send_and_waits_for_the_owner() {
     let h = harness();
     on(&h).await;
-    write(h.home.path(), "automations/digest/automation.yaml", &file(&h).replace("undo_secs: 600", "undo_secs: 1"));
+    write(h.home.path(), "automations/digest/automation.yaml", &file(&h).replace("undo_secs: 600", "undo_secs: 3"));
     h.e.reload();
-    let d = propose(&h, "Digest ready").await;
+    let (d, _) = enter_window(&h, "Digest ready").await;
     assert_eq!(d.status, DraftStatus::Sending);
     h.e.store().trip("digest", "r").await.expect("trip");
     let id = d.id.clone();
+    // Held, it does not go early either: until the window is nearly over it is still counting down. The status
+    // is read first and the clock after, so a read that is still inside the window must have seen `sending`.
+    let closes = d.send_at.expect("its window");
+    tokio::time::sleep(((closes - chrono::Duration::milliseconds(300)) - now()).to_std().unwrap_or_default()).await;
+    let status = h.e.store().get_draft(&id).await.expect("draft").status;
+    if now() < closes {
+        assert_eq!(status, DraftStatus::Sending, "nothing happens to it before its window closes");
+    }
     wait_for("it to go back", || async { h.e.store().get_draft(&id).await.expect("draft").status == DraftStatus::Pending }).await;
     let back = h.e.store().get_draft(&id).await.expect("draft");
     assert_eq!(back.outcome.as_deref(), Some(hangar_engine::hold::HELD_OUTCOME));
@@ -763,9 +808,9 @@ async fn a_change_a_stop_caught_while_being_written_is_settled_from_the_file_at_
 #[tokio::test]
 async fn an_autopilot_written_by_hand_sends_after_its_window_and_shows_what_it_sent_since() {
     let h = harness_with(
-        "name: PR digest\npermissions: { default: approve, note: auto }\nautopilot:\n  note:\n    undo_secs: 1\n    contract:\n      targets: [\"example/lumen#7\"]\n      links: [\"github.com\"]\n",
+        "name: PR digest\npermissions: { default: approve, note: auto }\nautopilot:\n  note:\n    undo_secs: 8\n    contract:\n      targets: [\"example/lumen#7\"]\n      links: [\"github.com\"]\n",
     );
-    let d = propose(&h, "Digest https://github.com/example/lumen/pull/9").await;
+    let d = propose_in_window(&h, "Digest https://github.com/example/lumen/pull/9").await;
     assert_eq!(d.status, DraftStatus::Sending);
     let id = d.id.clone();
     wait_for("the send", || async { h.e.store().get_draft(&id).await.expect("draft").status == DraftStatus::Sent }).await;
@@ -774,9 +819,9 @@ async fn an_autopilot_written_by_hand_sends_after_its_window_and_shows_what_it_s
     // A record made for the same action, applied, shows its sent and waiting drafts.
     let h = harness();
     let v = on_with_record(&h).await;
-    write(h.home.path(), "automations/digest/automation.yaml", &file(&h).replace("undo_secs: 600", "undo_secs: 1"));
+    write(h.home.path(), "automations/digest/automation.yaml", &file(&h).replace("undo_secs: 600", "undo_secs: 8"));
     h.e.reload();
-    let d = propose(&h, "Digest https://github.com/example/lumen/pull/9").await;
+    let d = propose_in_window(&h, "Digest https://github.com/example/lumen/pull/9").await;
     let id = d.id.clone();
     wait_for("the send", || async { h.e.store().get_draft(&id).await.expect("draft").status == DraftStatus::Sent }).await;
     let view = h.e.suggestion(&v.suggestion.id).await.expect("view");
@@ -861,9 +906,9 @@ async fn a_draft_in_its_window_does_not_go_when_the_autopilot_was_narrowed_or_re
     for (name, edit) in [("narrowed", "links: [\"github.com\"]"), ("switched to approve", "note: auto")] {
         let h = harness();
         on(&h).await;
-        write(h.home.path(), "automations/digest/automation.yaml", &file(&h).replace("undo_secs: 600", "undo_secs: 2"));
+        write(h.home.path(), "automations/digest/automation.yaml", &file(&h).replace("undo_secs: 600", "undo_secs: 8"));
         h.e.reload();
-        let d = propose(&h, "Digest https://github.com/example/lumen/pull/9").await;
+        let d = propose_in_window(&h, "Digest https://github.com/example/lumen/pull/9").await;
         assert_eq!(d.status, DraftStatus::Sending, "{name}");
         let text = if name == "narrowed" { file(&h).replace(edit, "links: []") } else { file(&h).replace(edit, "note: approve") };
         write(h.home.path(), "automations/digest/automation.yaml", &text);
