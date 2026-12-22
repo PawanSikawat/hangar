@@ -256,15 +256,17 @@ impl Store {
         .await
     }
 
-    /// End one offer without a decision (a refusal said why): its tokens die.
-    pub async fn finish_offer(&self, id: &str) -> Result<()> {
+    /// End one offer without a decision (a refusal said why): its tokens die. Whether this call closed it:
+    /// false when it was already closed (decided by a press, or closed by another path), so a caller that
+    /// edits the message afterwards does not overwrite what that path wrote.
+    pub async fn finish_offer(&self, id: &str) -> Result<bool> {
         let id = id.to_string();
         self.call(move |c| {
             let tx = c.transaction()?;
-            tx.execute("UPDATE remote_offers SET state = 'closed' WHERE id = ?1", [&id])?;
+            let closed = tx.execute("UPDATE remote_offers SET state = 'closed' WHERE id = ?1 AND state = 'open'", [&id])? == 1;
             tx.execute("UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id = ?2", params![Utc::now(), id])?;
             tx.commit()?;
-            Ok(())
+            Ok(closed)
         })
         .await
     }

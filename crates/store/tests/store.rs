@@ -876,8 +876,9 @@ async fn a_chat_token_is_used_once_in_time_and_takes_its_sibling_with_it() {
 
     // Finishing one offer, closing a channel's, expiring and pruning.
     s.add_offer(offer("o6", "d6", ChannelKind::Telegram, 24), vec![("tf".into(), Verb::Approve)]).await.expect("offer");
-    s.finish_offer("o6").await.expect("finished");
+    assert!(s.finish_offer("o6").await.expect("finished"), "this call closed it");
     assert_eq!(s.use_token("tf", Utc::now()).await.expect("finished"), TokenUse::Used);
+    assert!(!s.finish_offer("o6").await.expect("again"), "an offer already closed is not closed again");
     s.add_offer(offer("o7", "d7", ChannelKind::Slack, 24), vec![("tg".into(), Verb::Approve)]).await.expect("offer");
     s.set_offer_message("o7", "78").await.expect("posted");
     s.set_offer_message("o2", "79").await.expect("posted");

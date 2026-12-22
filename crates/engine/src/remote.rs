@@ -650,15 +650,18 @@ impl<S: crate::Scope> Engine<S> {
                 // here, with those credentials, and hand back so a fresh offer is made under the new ones.
                 let now_config = self.alert_settings().ok().and_then(|s| s.channels.get(&channel).map(|c| self.chat_config(c)));
                 if now_config.as_deref() != Some(offer.config.as_str()) {
-                    let posted = Offer { message_ref: reference, ..offer.clone() };
-                    self.edit_or_warn(
-                        ch,
-                        channel,
-                        &posted,
-                        "Hangar: this channel changed, so these buttons no longer work. Open Hangar to decide.",
-                    )
-                    .await;
-                    let _ = self.inner.store.finish_offer(&offer.id).await;
+                    // Close it first, so its buttons are dead before the edit's network call; a press that got in
+                    // first decided the draft and wrote its own text, which this edit must not overwrite.
+                    if self.inner.store.finish_offer(&offer.id).await.unwrap_or(false) {
+                        let posted = Offer { message_ref: reference, ..offer.clone() };
+                        self.edit_or_warn(
+                            ch,
+                            channel,
+                            &posted,
+                            "Hangar: this channel changed, so these buttons no longer work. Open Hangar to decide.",
+                        )
+                        .await;
+                    }
                     return Ok(Posted::Changed);
                 }
                 Ok(Posted::Sent)
