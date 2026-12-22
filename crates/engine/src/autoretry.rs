@@ -79,6 +79,8 @@ pub struct Attempt {
     /// 0 for the first attempt.
     pub attempt: u8,
     pub status: RunStatus,
+    /// When it started.
+    pub at: chrono::DateTime<Utc>,
 }
 
 /// The next retry of a chain, waiting for its time.
@@ -130,7 +132,10 @@ impl<S: crate::Scope> Engine<S> {
             e.element = run.context.auto_retry.as_ref().and_then(|a| a.cause).and_then(|c| tag(c.as_str()));
         });
         self.alert(
-            Alert::new(AlertKind::RunFailed, Rules::normal()).of(&run.automation_id).at(format!("runs/{}", run.id)),
+            Alert::new(AlertKind::RunFailed, Rules::normal())
+                .of(&run.automation_id)
+                .at(format!("runs/{}", run.id))
+                .count(usize::from(retries)),
             &format!("Failed: {}", run.title),
             &body,
         );
@@ -416,7 +421,7 @@ impl Engine {
             std::iter::once((0u8, root.clone())).chain(rows.iter().filter_map(|r| Some((r.attempt, r.new_run_id.clone()?))))
         {
             if let Ok(r) = self.inner.store.get_run(&id).await {
-                attempts.push(Attempt { id, attempt, status: r.status });
+                attempts.push(Attempt { id, attempt, status: r.status, at: r.created_at });
             }
         }
         let next = rows.iter().find(|r| r.state == RETRY_PENDING).map(|r| NextRetry {

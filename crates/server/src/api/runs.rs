@@ -33,6 +33,8 @@ pub struct RunRow {
     possible_injection: bool,
     /// `verify` while the run waits for Verify safety on its tool (#42).
     waiting_for: Option<&'static str>,
+    /// When its automatic retry is due, while one waits (#73).
+    retrying_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 pub async fn list(State(e): State<Engine>, Query(q): Query<RunQuery>) -> ApiResult<Vec<RunRow>> {
@@ -52,12 +54,18 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<RunQuery>) -> ApiResu
         .filter(|i| !i.status.is_resolved())
         .filter_map(|i| i.run_id)
         .collect();
+    let retrying = e.store().pending_auto_retry_times().await?;
     Ok(Json(
         e.store()
             .list_runs(f)
             .await?
             .into_iter()
-            .map(|run| RunRow { possible_injection: waiting.contains(&run.id), waiting_for: e.run_waiting_for(&run.id), run })
+            .map(|run| RunRow {
+                possible_injection: waiting.contains(&run.id),
+                waiting_for: e.run_waiting_for(&run.id),
+                retrying_at: retrying.get(&run.id).copied(),
+                run,
+            })
             .collect(),
     ))
 }

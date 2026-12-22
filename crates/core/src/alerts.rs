@@ -310,6 +310,7 @@ fn sentence(a: &Alert) -> String {
     let n = a.count.unwrap_or(0);
     match a.kind {
         Kind::Approval => "a draft waits for your approval.".into(),
+        Kind::RunFailed if n > 0 => format!("a run failed after {n} automatic {}.", if n == 1 { "retry" } else { "retries" }),
         Kind::RunFailed => "a run failed.".into(),
         Kind::RunBlocked => "a run was blocked before it started.".into(),
         Kind::Held => "a run showed signs of prompt injection; the automation is held.".into(),
@@ -891,6 +892,11 @@ mod tests {
     fn outward_text_is_hangars_own_words() {
         let a = Alert::new(Kind::RunFailed, Rules::normal()).of("pr-review").at("runs/0193");
         assert_eq!(outward(&a, BASE), "pr-review: a run failed. Open: http://127.0.0.1:7878/#/runs/0193");
+        // After automatic retries (#73) the alert says how many came first, in Hangar's own words.
+        let retried = |n: usize| outward(&Alert::new(Kind::RunFailed, Rules::normal()).of("pr-review").count(n), BASE);
+        assert_eq!(retried(1), "pr-review: a run failed after 1 automatic retry.");
+        assert_eq!(retried(2), "pr-review: a run failed after 2 automatic retries.");
+        assert_eq!(retried(0), "pr-review: a run failed.");
         assert_eq!(outward(&Alert::new(Kind::Disk, Rules::critical()), BASE), "Free disk space is low.");
         assert_eq!(
             outward(&Alert::new(Kind::Budget, Rules::normal()).usd(120.0), BASE),

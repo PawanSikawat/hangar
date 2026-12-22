@@ -64,6 +64,56 @@ async function raiseLimit(r) {
   } catch (e) { toast(`Not changed: ${e.message}`, "bad"); }
 }
 
+/** #73: where a run stands in a chain of automatic retries, as the list says it. */
+const hhmm = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+function retryTag(r) {
+  const a = r.context?.auto_retry;
+  if (!a) return "";
+  if (a.attempt > 0) return html`<span class="info">retried automatically (${a.attempt} of ${a.of})</span>`;
+  if (r.retrying_at) return html`<span class="info">retrying at ${hhmm(r.retrying_at)}</span>`;
+  return a.not_retried ? html`<span class="muted">not retried</span>` : a.cause ? html`<span class="muted">retried automatically</span>` : "";
+}
+const PASSING = {
+  rate_limited: "The provider rate-limited it",
+  unavailable: "The provider was down or overloaded",
+  network: "The tool could not reach the provider",
+  timeout: "It timed out before it made a single tool call",
+};
+const tryName = (n, max) => (n === 0 ? "First try" : `Retry ${n} of ${max}`);
+/** The attempts of a chain, each linked, and the retry that waits. */
+function attemptsCard(x, r) {
+  const rows = x.attempts.map((a) => [tryName(a.attempt, x.max), a.id === r.id ? html`<b>this run</b>` : lnk("open", `#/runs/${a.id}`), runPill(a.status), hhmm(a.at)]);
+  if (x.next) rows.push([tryName(x.next.attempt, x.max), html`<span class="muted">waits until ${hhmm(x.next.due_at)}</span>`, pill("waiting", "info"), ""]);
+  return card({
+    icon: "refresh", title: "Automatic retries", tag: `${rows.length} of ${x.max + 1} tries`, id: "retries-card",
+    body: tbl(["Try", "Run", "Result", ["When", "nw"]], rows),
+    note: "A run that failed because of a rate limit, a provider that is down or a lost connection is tried again by itself, up to twice, only when it cannot have acted yet. Hangar decides that from what the tool reports, never from what the run said.",
+  });
+}
+/** What the run page says about automatic retries; `failure` is true when it also stands for the failure alert. */
+function retryBlock(r) {
+  const x = r.auto_retry;
+  if (!x) return { html: "", failure: false };
+  const failed = r.status === "failed";
+  const cause = x.cause ? `${PASSING[x.cause] || "It failed for a passing reason"}, a cause that passes on its own.` : "";
+  if (failed && x.next) {
+    return { failure: true, html: html`${alert(`Retrying automatically at ${hhmm(x.next.due_at)} (${x.next.attempt} of ${x.max}).`, html`${cause} Hangar runs it again then and tells you only if the last try fails too: nothing is asked of you now. Retry in the header starts it now and cancels this one.${r.error ? html` <span class="muted">${ticks(r.error)}</span>` : ""}`, "info")}${attemptsCard(x, r)}` };
+  }
+  if (!failed && x.attempt > 0) {
+    const active = r.status === "queued" || r.status === "running";
+    const lead = active ? `Retried automatically (${x.attempt} of ${x.max}).` : r.status === "succeeded" ? `It worked on automatic retry ${x.attempt} of ${x.max}.` : `Automatic retry ${x.attempt} of ${x.max} ended ${r.status}.`;
+    return { failure: false, html: html`${alert(lead, active && x.attempt === x.max ? "The last automatic try. If it fails too, you get the usual failed-run alert, naming the retries." : "", "info")}${attemptsCard(x, r)}` };
+  }
+  if (failed) {
+    const n = x.attempt;
+    const lead = n > 0 ? `The run failed, after ${n} automatic ${n === 1 ? "retry" : "retries"}.` : "The run failed.";
+    // With every retry used the sentence below says it; before that, the reason a retry did not follow is the news.
+    const why = x.why_not && n < x.max ? html`. It was not retried on its own: ${x.why_not}.` : "";
+    return { failure: true, html: html`${alert(lead, html`${ticks(r.error || "")}${why}${n > 0 ? ". The retries are over, so this is the one alert you get. Retry in the header runs it again." : ""}`, "bad")}${x.attempts.length > 1 ? attemptsCard(x, r) : ""}` };
+  }
+  return { failure: false, html: "" };
+}
+
 export async function renderRuns(host, params) {
   const { list, detail, select: selectPane } = layout(host, "split");
   let p = params;
@@ -86,7 +136,7 @@ export async function renderRuns(host, params) {
       return;
     }
     patch(rowsEl, runs.map((r) => row(runRing(r.status), html`<a href="${hashFor(`#/runs/${r.id}`, p.query)}">${r.title}</a>`, ago(r.created_at),
-      meta([r.waiting_for === "verify" ? html`<span class="warn">waiting for Verify safety</span>` : label(r.status), r.automation_id, label(r.trigger), r.possible_injection ? html`<span class="bad">possible injection</span>` : r.status !== "queued" && r.status !== "running" && r.closure !== "closed" ? label(r.closure) : ""]), { on: r.id === p.id, id: r.id })));
+      meta([r.waiting_for === "verify" ? html`<span class="warn">waiting for Verify safety</span>` : label(r.status), r.automation_id, label(r.trigger), retryTag(r), r.possible_injection ? html`<span class="bad">possible injection</span>` : r.status !== "queued" && r.status !== "running" && r.closure !== "closed" ? label(r.closure) : ""]), { on: r.id === p.id, id: r.id })));
   }
 
   rowsEl.addEventListener("click", (e) => {
@@ -253,6 +303,7 @@ function renderRun(el, r, { back, keepTranscript = null }) {
   ]);
   const gens = (r.context?.knowledge || []).filter((k) => k.generation != null).map((k) => `${k.id} at generation ${k.generation}`).join(", ");
   const held = !!r.trip?.held;
+  const retries = retryBlock(r);
   const findings = r.findings.map((f) => [pill(f.severity, f.severity === "blocker" ? "bad" : f.severity === "issue" ? "warn" : ""), f.title, f.detail || ""]);
   el.innerHTML = v(html`
     ${dhead(html`${runPill(r.status)}${r.status !== "queued" && r.status !== "running" && !r.eval ? closurePill(r.closure) : ""}${r.eval ? pill("eval", "info") : ""}${held ? pill("held", "bad") : ""}`,
@@ -268,7 +319,8 @@ function renderRun(el, r, { back, keepTranscript = null }) {
     <div id="deadline-slot"></div>
     <div id="ov-slot"></div>
     ${overSoftAlert(r)}
-    ${r.stop ? stopAlert(r) : r.error ? alert(r.status === "blocked" ? "Blocked before it started." : "The run failed.", ticks(r.error), r.status === "blocked" ? "warn" : "bad") : ""}
+    ${retries.html}
+    ${retries.failure ? "" : r.stop ? stopAlert(r) : r.error ? alert(r.status === "blocked" ? "Blocked before it started." : "The run failed.", ticks(r.error), r.status === "blocked" ? "warn" : "bad") : ""}
     ${r.question?.kind === "blocked" ? questionOf(r.question, BLOCKED_HANDLERS) : ""}
     ${r.summary ? card({ icon: "info", title: "Summary", body: html`<div class="md">${md(r.summary)}</div>` }) : active ? card({ title: "Summary", body: html`<div class="empty-line">Running… the transcript below updates live.</div>` }) : ""}
     ${r.case ? card({ icon: "case", title: "Case", aside: r.case.title, right: html`${r.case.flag ? pill("flagged", "bad") : ""}${pill(r.case.status, r.case.status === "active" ? "info" : "")}${lnk("open the case", `#/cases/${r.case.id}`)}` }) : ""}

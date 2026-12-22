@@ -114,6 +114,15 @@ impl Store {
         .await
     }
 
+    /// When each pending retry is due, by the failed run it follows (the Runs list's "retrying at").
+    pub async fn pending_auto_retry_times(&self) -> Result<std::collections::BTreeMap<String, DateTime<Utc>>> {
+        self.call(move |c| {
+            let mut q = c.prepare("SELECT run_id, due_at FROM auto_retries WHERE state = 'pending'")?;
+            Ok(q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, DateTime<Utc>>(1)?)))?.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
     /// Every retry of one automation in a state (`pending`, `started`), oldest first.
     pub async fn auto_retries_in(&self, automation_id: &str, state: &str) -> Result<Vec<AutoRetryRow>> {
         let (automation_id, state) = (automation_id.to_string(), state.to_string());
@@ -190,6 +199,10 @@ mod tests {
         // Not due before its time.
         assert!(s.due_auto_retries(t - chrono::Duration::seconds(1)).await.expect("due").is_empty());
         assert_eq!(s.due_auto_retries(t).await.expect("due").len(), 2);
+        assert_eq!(
+            s.pending_auto_retry_times().await.expect("times").into_iter().collect::<Vec<_>>(),
+            [("r1".to_string(), t), ("r2".to_string(), t)]
+        );
         // One claim wins; a drop of what was claimed from `pending` finds nothing.
         assert!(s.claim_auto_retry("r1", t).await.expect("claim"));
         assert!(!s.claim_auto_retry("r1", t).await.expect("claimed"));

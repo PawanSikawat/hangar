@@ -2756,6 +2756,7 @@ async fn a_run_that_will_be_retried_says_so_on_its_page_and_in_the_list() {
     // The list shows the place in the chain from the run's own record.
     let list = a.get("/api/runs?automation=lone").await;
     assert_eq!(list[0]["context"]["auto_retry"]["attempt"], 0);
+    assert_eq!(list[0]["retrying_at"], detail["auto_retry"]["next"]["due_at"], "the list says when");
     // A run with nothing to do with retries has no such block.
     a.exec.push_json(json!({ "summary": "s" }));
     let (_, other) = a.send("POST", "/api/automations/lone/runs", Some(json!({ "inputs": {} }))).await;
