@@ -1,0 +1,65 @@
+---
+import Base from '../layouts/Base.astro';
+import Header from '../components/Header.astro';
+import Footer from '../components/Footer.astro';
+
+const GH = 'https://github.com/PawanSikawat/hangar/blob/main';
+const docs = [
+  ['Getting started', 'getting-started.md', 'Installing, the offline demo, your own home, every command, and writing definitions with your AI tool.'],
+  ['Using the app', 'using-the-app.md', 'The pages of the web app, their keys, and when a run counts as closed.'],
+  ['Writing definitions', 'definitions.md', 'Every field of every file: automations, skills, knowledge, guidelines, connectors and actions, with examples.'],
+  ['Principles', 'principles.md', 'The rules Hangar is built on.'],
+  ['Architecture', 'architecture.md', 'Crates, the run lifecycle, confinement, storage and the API.'],
+];
+const more = [
+  ['Roadmap', `${GH}/docs/roadmap.md`],
+  ['Extending Hangar', `${GH}/docs/extending.md`],
+  ['Contributing', `${GH}/CONTRIBUTING.md`],
+  ['Security policy', `${GH}/SECURITY.md`],
+];
+---
+
+<Base title="Docs | Hangar" description="Where Hangar's documentation lives: getting started, using the app, writing definitions, principles and architecture, kept in the repository.">
+  <Header />
+  <main id="main" class="docs-page">
+    <section class="section">
+      <div class="wrap">
+        <span class="eyebrow">Docs</span>
+        <h1>Documentation lives with the code.</h1>
+        <p class="lede">
+          Hangar&rsquo;s docs are Markdown files in the repository, versioned with each release, so they always match the code.
+          Start with Getting started.
+        </p>
+        <ul class="docs-list">
+          {docs.map(([t, f, d]) => (
+            <li>
+              <a href={`${GH}/docs/${f}`}>
+                <h2>{t}<span aria-hidden="true"> ↗</span></h2>
+                <p>{d}</p>
+              </a>
+            </li>
+          ))}
+        </ul>
+        <p class="more">
+          Also:
+          {more.map(([t, h], i) => (<Fragment>{i ? ' · ' : ' '}<a href={h}>{t}</a></Fragment>))}
+        </p>
+      </div>
+    </section>
+  </main>
+  <Footer />
+</Base>
+
+<style>
+  .docs-page h1 { font-size: clamp(2rem, 4.5vw, 3rem); margin-top: 1rem; }
+  .lede { margin-top: 1rem; font-size: 1.08rem; color: var(--ink-soft); max-width: 42rem; }
+  .docs-list { list-style: none; padding: 0; margin: 2.5rem 0 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+  .docs-list a { display: block; height: 100%; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.4rem 1.5rem; transition: border-color 0.16s ease, transform 0.16s ease; }
+  .docs-list a:hover { border-color: var(--violet-bright); transform: translateY(-2px); }
+  .docs-list h2 { font-size: 1.2rem; }
+  .docs-list h2 span { color: var(--violet-text); }
+  .docs-list p { margin-top: 0.5rem; color: var(--ink-soft); font-size: 0.95rem; }
+  .more { margin-top: 2rem; color: var(--ink-soft); }
+  .more a { color: var(--violet-text); text-decoration: underline; text-underline-offset: 3px; }
+  @media (max-width: 720px) { .docs-list { grid-template-columns: 1fr; } }
+</style>

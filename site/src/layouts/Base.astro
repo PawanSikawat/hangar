@@ -1,0 +1,156 @@
+---
+import '../styles/global.css';
+
+interface Props {
+  title?: string;
+  description?: string;
+}
+
+const base = import.meta.env.BASE_URL; // "/hangar/" or "/hangar/dev/"
+const {
+  title = 'Hangar: let AI agents do recurring work unattended, and still trust what they do',
+  description = 'Hangar is a local-first control plane for Claude Code, Codex and Antigravity. It confines each run, holds every outward action for your approval, and learns from your decisions.',
+} = Astro.props;
+
+const canonical = new URL(Astro.url.pathname, Astro.site).href;
+const ogImage = new URL(`${base}og.png`, Astro.site).href;
+// The staging preview must not be indexed next to production.
+const isPreview = base.endsWith('/dev/');
+
+const fonts = `
+@font-face { font-family: 'Geist'; src: url('${base}fonts/Geist-Variable.woff2') format('woff2'); font-weight: 100 900; font-display: swap; font-style: normal; }
+@font-face { font-family: 'Geist Mono'; src: url('${base}fonts/GeistMono-Variable.woff2') format('woff2'); font-weight: 100 900; font-display: swap; font-style: normal; }`;
+
+const jsonLd = {
+  '@context': 'https://schema.org',
+  '@type': 'SoftwareApplication',
+  name: 'Hangar',
+  applicationCategory: 'DeveloperApplication',
+  operatingSystem: 'macOS, Linux',
+  description,
+  url: new URL(base, Astro.site).href,
+  codeRepository: 'https://github.com/PawanSikawat/hangar',
+  license: 'https://spdx.org/licenses/MIT.html https://spdx.org/licenses/Apache-2.0.html',
+  offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+};
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href={`${base}favicon.svg`} type="image/svg+xml" />
+    <link rel="icon" type="image/png" sizes="32x32" href={`${base}favicon-32.png`} />
+    <link rel="icon" type="image/png" sizes="16x16" href={`${base}favicon-16.png`} />
+    <link rel="icon" href={`${base}favicon.ico`} sizes="any" />
+    <link rel="apple-touch-icon" href={`${base}apple-touch-icon.png`} />
+    <link rel="manifest" href={`${base}site.webmanifest`} />
+
+    <!-- Apply the saved theme before paint so there is no flash. Dark is the default. -->
+    <script is:inline>
+      document.documentElement.classList.add('js');
+      (() => {
+        try {
+          const t = localStorage.getItem('theme');
+          if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="canonical" href={canonical} />
+    <link rel="alternate" type="text/plain" href={`${base}llms.txt`} title="llms.txt" />
+    {isPreview && <meta name="robots" content="noindex, nofollow" />}
+
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta name="theme-color" content="#0b0c10" />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:site_name" content="Hangar" />
+    <meta property="og:image" content={ogImage} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={ogImage} />
+
+    <style is:inline set:html={fonts}></style>
+    <link rel="preload" href={`${base}fonts/Geist-Variable.woff2`} as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href={`${base}fonts/GeistMono-Variable.woff2`} as="font" type="font/woff2" crossorigin />
+
+    <script type="application/ld+json" is:inline set:html={JSON.stringify(jsonLd)} />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <slot />
+
+    <script is:inline>
+      // Scroll reveal: progressive enhancement, respects reduced motion.
+      (() => {
+        const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        const items = document.querySelectorAll('[data-reveal]');
+        if (reduce || !('IntersectionObserver' in window)) {
+          items.forEach((el) => el.classList.add('is-in'));
+          return;
+        }
+        const io = new IntersectionObserver(
+          (entries) => entries.forEach((e) => {
+            if (e.isIntersecting) { e.target.classList.add('is-in'); io.unobserve(e.target); }
+          }),
+          { rootMargin: '0px 0px -8% 0px', threshold: 0.08 }
+        );
+        items.forEach((el) => io.observe(el));
+      })();
+
+      // External links open in a new tab.
+      document.querySelectorAll('a[href^="http://"], a[href^="https://"]').forEach((a) => {
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+      });
+
+      // Theme toggle: flips dark and light and remembers the choice.
+      (() => {
+        const btn = document.getElementById('theme-toggle');
+        if (!btn) return;
+        btn.addEventListener('click', () => {
+          const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+          document.documentElement.setAttribute('data-theme', next);
+          try { localStorage.setItem('theme', next); } catch (e) {}
+        });
+      })();
+
+      // Copy-to-clipboard for the install command.
+      document.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('[data-copy]');
+        if (!btn) return;
+        navigator.clipboard?.writeText(btn.getAttribute('data-copy')).then(() => {
+          btn.classList.add('copied');
+          const prev = btn.getAttribute('aria-label');
+          btn.setAttribute('aria-label', 'Copied');
+          setTimeout(() => {
+            btn.classList.remove('copied');
+            if (prev) btn.setAttribute('aria-label', prev);
+          }, 1600);
+        });
+      });
+    </script>
+
+    <style>
+      .skip-link {
+        position: absolute;
+        left: 0.75rem;
+        top: -3rem;
+        z-index: 100;
+        background: var(--violet);
+        color: #fff;
+        padding: 0.5rem 0.9rem;
+        border-radius: 8px;
+        font-size: 0.9rem;
+        transition: top 0.16s ease;
+      }
+      .skip-link:focus { top: 0.75rem; }
+    </style>
+  </body>
+</html>

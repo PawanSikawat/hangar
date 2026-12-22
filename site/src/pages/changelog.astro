@@ -1,0 +1,84 @@
+---
+import Base from '../layouts/Base.astro';
+import Header from '../components/Header.astro';
+import Footer from '../components/Footer.astro';
+import { loadReleases, renderBlocks, REPO } from '../lib/releases.js';
+
+const RELEASES = `https://github.com/${REPO}/releases`;
+const { entries, error } = await loadReleases();
+const fmtDay = (d: string) => new Date(d + 'T00:00:00Z').toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+// The install snippet is on the home page; every release repeats it.
+const skip = /^install or upgrade$/i;
+---
+
+<Base title="Changelog | Hangar" description="Every Hangar release: what is new, what was fixed, and how to upgrade.">
+  <Header />
+  <main id="main" class="changelog-page">
+    <section class="section cl-head">
+      <div class="wrap">
+        <span class="eyebrow">Changelog</span>
+        <h1>What&rsquo;s new in Hangar</h1>
+        <p class="lede">
+          One entry per release, taken from <a href={RELEASES}>GitHub Releases</a> when this site is built.
+        </p>
+      </div>
+    </section>
+    <section class="section cl-body">
+      <div class="wrap">
+        {error && (
+          <p class="cl-empty">The release history could not be loaded when this page was built. Every release is on <a href={RELEASES}>GitHub Releases</a>.</p>
+        )}
+        <ol class="cl-timeline">
+          {entries.map((e) => (
+            <li class="cl-entry">
+              <div class="cl-when">
+                <time datetime={e.day}>{fmtDay(e.day)}</time>
+                <a class="cl-headline" href={e.url}>{e.name}</a>
+              </div>
+              <div class="cl-card">
+                {e.sections.filter((s) => !skip.test(s.title)).map((s) => (
+                  <div class="cl-section">
+                    {s.title && <h2>{s.title}</h2>}
+                    <Fragment set:html={renderBlocks(s.blocks)} />
+                  </div>
+                ))}
+              </div>
+            </li>
+          ))}
+        </ol>
+      </div>
+    </section>
+  </main>
+  <Footer />
+</Base>
+
+<style is:global>
+  .changelog-page .cl-head { padding-bottom: 1.5rem; }
+  .changelog-page h1 { font-size: clamp(2rem, 4.5vw, 3rem); margin-top: 1rem; }
+  .changelog-page .lede { margin-top: 1rem; font-size: 1.08rem; color: var(--ink-soft); max-width: 42rem; }
+  .changelog-page .lede a, .changelog-page .cl-empty a { color: var(--violet-text); text-decoration: underline; text-underline-offset: 3px; }
+  .changelog-page .cl-body { padding-top: 1.5rem; }
+  .changelog-page .cl-timeline { list-style: none; margin: 0; padding: 0; display: grid; gap: 2rem; }
+  .changelog-page .cl-entry { display: grid; grid-template-columns: 11rem minmax(0, 1fr); gap: 1.5rem; }
+  .changelog-page .cl-when { display: flex; flex-direction: column; gap: 0.35rem; position: sticky; top: 5.5rem; align-self: start; padding-top: 0.2rem; }
+  .changelog-page .cl-when time { font-size: 0.85rem; color: var(--ink-faint); }
+  .changelog-page .cl-headline { font-family: var(--font-mono); font-weight: 600; color: var(--violet-text); }
+  .changelog-page .cl-headline:hover { text-decoration: underline; }
+  .changelog-page .cl-card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.3rem 1.5rem; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.2rem; box-shadow: var(--shadow-sm); min-width: 0; }
+  .changelog-page .cl-section { min-width: 0; }
+  .changelog-page .cl-section h2 { font-family: var(--font-mono); font-size: 0.78rem; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-soft); margin: 0 0 0.6rem; }
+  .changelog-page .cl-section p { color: var(--ink-soft); font-size: 0.95rem; }
+  .changelog-page .cl-section p + p, .changelog-page .cl-section p + pre, .changelog-page .cl-section pre + p { margin-top: 0.7rem; }
+  .changelog-page .cl-section ul { margin: 0; padding-left: 1.1rem; display: grid; gap: 0.5rem; font-size: 0.94rem; line-height: 1.5; }
+  .changelog-page .cl-section ul ul { margin-top: 0.35rem; gap: 0.2rem; color: var(--ink-soft); }
+  .changelog-page .cl-section li::marker { color: var(--violet-bright); }
+  .changelog-page .cl-section code { font-size: 0.85em; background: var(--surface-2); border: 1px solid var(--line); border-radius: 4px; padding: 0 0.3rem; }
+  .changelog-page .cl-section pre { background: var(--term-bg); color: var(--term-fg); border: 1px solid var(--line); border-radius: 10px; padding: 0.8rem 1rem; overflow-x: auto; font-size: 0.84rem; }
+  .changelog-page .cl-section pre code { background: none; border: 0; padding: 0; font-size: inherit; }
+  .changelog-page .cl-section a { color: var(--violet-text); }
+  .changelog-page .cl-empty { color: var(--ink-soft); }
+  @media (max-width: 720px) {
+    .changelog-page .cl-entry { grid-template-columns: minmax(0, 1fr); gap: 0.6rem; }
+    .changelog-page .cl-when { position: static; flex-direction: row; align-items: baseline; gap: 0.8rem; }
+  }
+</style>

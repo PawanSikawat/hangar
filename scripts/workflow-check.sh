@@ -11,14 +11,14 @@ if [ -n "$unpinned" ]; then
   echo "$unpinned" >&2
   status=1
 fi
-# Only the two signing jobs may mint an attestation, and they build nothing: a
+# Only the two signing jobs and the Pages deploy job (site.yml, which builds nothing) may hold the token; a
 # job that compiles (any build step, a dependency's build script) never holds
 # `id-token` or `attestations` (#40 Z1-F05).
 for f in .github/workflows/*.yml; do
   awk -v f="$f" '
     function check() {
       if (job == "") return
-      if (sign && job != "attest:" && job != "attest-installer:") { print f ": job " job " holds id-token/attestations but is not a signing job"; bad = 1 }
+      if (sign && job != "attest:" && job != "attest-installer:" && job != "deploy:") { print f ": job " job " holds id-token/attestations but is not a signing job"; bad = 1 }
       if (sign && build) { print f ": signing job " job " also builds code"; bad = 1 }
     }
     /^  [a-z0-9_-]+:$/ { check(); job = $1; build = 0; sign = 0 }

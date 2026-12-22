@@ -1,0 +1,50 @@
+---
+const base = import.meta.env.BASE_URL;
+const GH = 'https://github.com/PawanSikawat/hangar';
+const INSTALL = 'curl -fsSL https://github.com/PawanSikawat/hangar/releases/latest/download/install.sh | sh';
+const steps = [
+  ['hangar test', 'an offline demo with sample data, opened in your browser'],
+  ['hangar init', 'example definitions in ~/Hangar'],
+  ['hangar serve --open', 'the app, at http://127.0.0.1:7878'],
+];
+---
+
+<section class="section" id="install">
+  <div class="wrap card" data-reveal>
+    <span class="eyebrow">Install</span>
+    <h2>One command, then try it offline.</h2>
+    <p class="lead">
+      Installs the release binary for your Mac (Apple silicon or Intel) or Linux x86_64 into <code>~/.local/bin</code>.
+      It checks the build&rsquo;s attestation first, which needs the <a href="https://cli.github.com">GitHub CLI</a> installed (not signed in).
+    </p>
+    <div class="install">
+      <span class="prompt" aria-hidden="true">$</span>
+      <code>{INSTALL}</code>
+      <button class="copy" type="button" data-copy={INSTALL} aria-label="Copy the install command" title="Copy">
+        <svg class="i-copy" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M5 15V5a2 2 0 0 1 2-2h10" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>
+        <svg class="i-check" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m5 13 4 4L19 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </div>
+    <ol class="steps">
+      {steps.map(([c, d]) => <li><code>{c}</code><span>{d}</span></li>)}
+    </ol>
+    <p class="fine">
+      Real runs need an AI tool signed in (Claude Code, Codex or Antigravity) that has passed Hangar&rsquo;s safety check; the demo needs none.
+      From source, signing in and every command: <a href={`${GH}/blob/main/docs/getting-started.md`}>Getting started</a>.
+      Latest release: <a href={`${base}changelog`}>changelog</a>.
+    </p>
+  </div>
+</section>
+
+<style>
+  .card { background: radial-gradient(80% 120% at 50% -10%, var(--violet-wash), transparent 60%), var(--surface); border: 1px solid var(--line); border-radius: 22px; padding: clamp(2rem, 5vw, 3.5rem); }
+  h2 { font-size: clamp(1.9rem, 4vw, 2.8rem); margin-top: 1rem; }
+  .lead { color: var(--ink-soft); margin: 1rem 0 1.6rem; max-width: 42rem; font-size: 1.05rem; }
+  .lead code, .fine { font-size: 0.9em; }
+  .lead a, .fine a { color: var(--violet-text); text-decoration: underline; text-underline-offset: 3px; }
+  .steps { list-style: none; padding: 0; margin: 1.6rem 0 0; display: grid; gap: 0.6rem; }
+  .steps li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.4rem 1rem; }
+  .steps code { background: var(--term-bg); color: var(--term-fg); border: 1px solid var(--line); border-radius: 6px; padding: 0.15rem 0.6rem; font-size: 0.87rem; }
+  .steps span { color: var(--ink-soft); font-size: 0.95rem; }
+  .fine { margin-top: 1.6rem; color: var(--ink-faint); max-width: 44rem; }
+</style>

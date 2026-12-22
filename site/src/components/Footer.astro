@@ -1,0 +1,70 @@
+---
+import Logo from './Logo.astro';
+const GH = 'https://github.com/PawanSikawat/hangar';
+const base = import.meta.env.BASE_URL;
+const cols = [
+  {
+    title: 'Hangar',
+    links: [
+      { label: 'Overview', href: base },
+      { label: 'Docs', href: `${base}docs` },
+      { label: 'Changelog', href: `${base}changelog` },
+      { label: 'llms.txt', href: `${base}llms.txt` },
+    ],
+  },
+  {
+    title: 'Project',
+    links: [
+      { label: 'GitHub', href: GH },
+      { label: 'Releases', href: `${GH}/releases` },
+      { label: 'Roadmap', href: `${GH}/blob/main/docs/roadmap.md` },
+      { label: 'Contributing', href: `${GH}/blob/main/CONTRIBUTING.md` },
+    ],
+  },
+  {
+    title: 'Legal',
+    links: [
+      { label: 'MIT licence', href: `${GH}/blob/main/LICENSE-MIT` },
+      { label: 'Apache-2.0 licence', href: `${GH}/blob/main/LICENSE-APACHE` },
+      { label: 'Security', href: `${GH}/blob/main/SECURITY.md` },
+    ],
+  },
+];
+---
+
+<footer class="footer">
+  <div class="wrap footer-grid">
+    <div class="footer-brand">
+      <a class="brand" href={base} aria-label="Hangar home"><Logo size={24} /><span>Hangar</span></a>
+      <p>A local-first control plane for your agentic automations.</p>
+    </div>
+    {cols.map((c) => (
+      <nav class="footer-col" aria-label={c.title}>
+        <h4>{c.title}</h4>
+        <ul>{c.links.map((l) => <li><a href={l.href}>{l.label}</a></li>)}</ul>
+      </nav>
+    ))}
+  </div>
+  <div class="wrap footer-base">
+    <span>MIT OR Apache-2.0</span>
+    <span class="footer-mono">local first · confined runs · nothing outward without you</span>
+  </div>
+</footer>
+
+<style>
+  .footer { border-top: 1px solid var(--line); background: var(--surface-2); padding-block: clamp(2.8rem, 5vw, 4rem) 1.5rem; }
+  .footer-grid { display: grid; grid-template-columns: 1.6fr repeat(3, 1fr); gap: 2rem; }
+  .brand { display: inline-flex; align-items: center; gap: 0.55rem; font-family: var(--font-display); font-weight: 700; font-size: 1.1rem; }
+  .footer-brand p { margin-top: 0.8rem; color: var(--ink-soft); font-size: 0.92rem; max-width: 20rem; }
+  .footer-col h4 { font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--ink-faint); margin-bottom: 1rem; font-weight: 500; }
+  .footer-col ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.6rem; }
+  .footer-col a { color: var(--ink-soft); font-size: 0.92rem; transition: color 0.15s ease; }
+  .footer-col a:hover { color: var(--violet-text); }
+  .footer-base { margin-top: 2.5rem; padding-top: 1.4rem; border-top: 1px solid var(--line-soft); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem; font-size: 0.82rem; color: var(--ink-faint); }
+  .footer-mono { font-family: var(--font-mono); }
+  @media (max-width: 760px) {
+    .footer-grid { grid-template-columns: 1fr 1fr; }
+    .footer-brand { grid-column: 1 / -1; }
+  }
+  @media (max-width: 440px) { .footer-grid { grid-template-columns: 1fr; } }
+</style>

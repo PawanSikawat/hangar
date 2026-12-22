@@ -1,0 +1,40 @@
+---
+const tools = [
+  { name: 'Claude Code', cmd: 'claude' },
+  { name: 'Codex', cmd: 'codex' },
+  { name: 'Antigravity', cmd: 'agy' },
+];
+---
+
+<section class="section" id="tools">
+  <div class="wrap">
+    <div class="section-head" data-reveal>
+      <span class="eyebrow">Works with the three AI tools</span>
+      <h2>Bring the tool you already sign in to.</h2>
+      <p>
+        Each automation runs on Claude Code, Codex or Antigravity, confined by that tool&rsquo;s own sandbox. Each tool must pass
+        <strong>Verify safety</strong> once per installed version before it runs anything, and Hangar re-checks on its own when
+        a tool is installed or updated. Skills are the shared agent-skill format, so the same <code>SKILL.md</code> works on all three.
+      </p>
+    </div>
+    <ul class="tools" data-reveal>
+      {tools.map((t) => (
+        <li>
+          <h3>{t.name}</h3>
+          <code>{t.cmd}</code>
+          <p>Runs confined by its own sandbox, after Verify safety passes for the installed version.</p>
+        </li>
+      ))}
+    </ul>
+  </div>
+</section>
+
+<style>
+  .tools { list-style: none; padding: 0; margin: 2.5rem 0 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.2rem; }
+  .tools li { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.5rem; display: flex; flex-direction: column; gap: 0.5rem; }
+  .tools h3 { font-size: 1.2rem; }
+  .tools code { align-self: flex-start; font-size: 0.8rem; color: var(--violet-text); background: var(--violet-wash); border-radius: 5px; padding: 0.1rem 0.5rem; }
+  .tools p { color: var(--ink-soft); font-size: 0.93rem; }
+  :global(.section-head code) { font-size: 0.88em; }
+  @media (max-width: 800px) { .tools { grid-template-columns: 1fr; } }
+</style>

@@ -1,0 +1,112 @@
+name: Site
+
+# Publishes the website to GitHub Pages:
+#   main      -> https://pawansikawat.github.io/hangar/       (production, base /hangar/)
+#   site-dev  -> https://pawansikawat.github.io/hangar/dev/   (staging preview, base /hangar/dev/)
+# The preview is optional: when the site-dev branch does not exist, only production ships.
+# A release and a 6-hourly run rebuild the site so /changelog follows the GitHub releases.
+
+on:
+  push:
+    branches: [main, site-dev]
+    paths:
+      - "site/**"
+      - ".github/workflows/site.yml"
+  release:
+    types: [published]
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: main
+          persist-credentials: false
+
+      - name: Detect the site-dev branch
+        id: dev
+        run: |
+          if git ls-remote --exit-code --heads "https://github.com/${GITHUB_REPOSITORY}.git" site-dev >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out site-dev
+        if: steps.dev.outputs.exists == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: site-dev
+          path: dev
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: main/site/package-lock.json
+
+      - name: Build main (base /hangar/)
+        working-directory: main/site
+        env:
+          BASE_PATH: /hangar/
+          # Read-only: /changelog is built from this repository's releases.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          npm ci
+          npm run build
+          npm run check:links
+
+      - name: Assemble the site root
+        run: |
+          mkdir -p out
+          cp -R main/site/dist/. out/
+
+      - name: Build site-dev (base /hangar/dev/)
+        if: steps.dev.outputs.exists == 'true'
+        working-directory: dev/site
+        env:
+          BASE_PATH: /hangar/dev/
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          npm ci
+          npm run build
+          npm run check:links
+
+      - name: Add the preview under dev/
+        if: steps.dev.outputs.exists == 'true'
+        run: |
+          mkdir -p out/dev
+          cp -R dev/site/dist/. out/dev/
+
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: out
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

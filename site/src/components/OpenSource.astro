@@ -1,0 +1,43 @@
+---
+const GH = 'https://github.com/PawanSikawat/hangar';
+---
+
+<section class="section section--alt" id="open-source">
+  <div class="wrap grid">
+    <div class="section-head" data-reveal>
+      <span class="eyebrow">Open source</span>
+      <h2>Licensed MIT OR Apache-2.0.</h2>
+      <p>
+        Use Hangar under either the <a href={`${GH}/blob/main/LICENSE-MIT`}>MIT licence</a> or the
+        <a href={`${GH}/blob/main/LICENSE-APACHE`}>Apache License 2.0</a>, at your option. The code is public, and
+        security holes are reported privately: see the <a href={`${GH}/blob/main/SECURITY.md`}>security policy</a>.
+      </p>
+      <p>
+        <a class="btn btn--ghost" href={GH}>Star or read the source</a>
+      </p>
+    </div>
+    <div class="status" data-reveal>
+      <h3>Honest status</h3>
+      <p>
+        Built and tested: definitions and validation, the scheduler, the Claude Code, Codex, Antigravity and command executors with
+        per-tool confinement and a safety check, health checks, the Inbox and outward actions, action items, knowledge refresh,
+        the audit log, the web UI and the CLI.
+      </p>
+      <p>
+        Not built yet: export and import of automations, storage providers (Notion, Confluence), and a native macOS wrapper.
+        See the <a href={`${GH}/blob/main/docs/roadmap.md`}>roadmap</a>.
+      </p>
+    </div>
+  </div>
+</section>
+
+<style>
+  .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: clamp(2rem, 5vw, 4rem); align-items: start; }
+  .section-head a:not(.btn), .status a { color: var(--violet-text); text-decoration: underline; text-underline-offset: 3px; }
+  .section-head .btn { margin-top: 0.4rem; text-decoration: none; color: var(--ink); }
+  .status { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.7rem; }
+  .status h3 { font-size: 1.2rem; margin-bottom: 0.7rem; }
+  .status p { color: var(--ink-soft); font-size: 0.95rem; }
+  .status p + p { margin-top: 0.8rem; }
+  @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+</style>

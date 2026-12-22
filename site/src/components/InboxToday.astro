@@ -1,0 +1,62 @@
+---
+const items = [
+  {
+    tag: 'Today',
+    title: 'One timeline, not a dashboard to hunt through.',
+    body: 'The Overview shows what waits on you now, what happened since you were last here, and what runs next. When everything was read and nothing waits, it says so, and only then.',
+    quote: 'Nothing needs you. Next run: pr-digest at today 09:00.',
+  },
+  {
+    tag: 'Recommended answers',
+    title: 'Every question comes with a recommendation.',
+    body: 'Whenever Hangar asks you something, the page says what it recommends, why (with numbers from your own records) and what each choice does. Enter takes the recommended answer through the same button you would click. A choice that gives a run more power says "Widens:" first, and is never recommended while its automation is held.',
+    quote: 'Recommended: Review. Refused in 3 of its last 5 runs.',
+    note: 'Illustrative wording',
+  },
+  {
+    tag: 'Batch approve',
+    title: 'Similar drafts, approved together after you read each one.',
+    body: 'Drafts of one action from one automation show as one row. Open it, read every draft in full, take any out, and approve the rest with one key. Each draft still passes its own checks and gets its own undo window. New recipients, flagged or held work and drafts outside their contract always stay on their own row.',
+    quote: '4 Reply on the dev list drafts from pr-review',
+    note: 'Illustrative wording',
+  },
+  {
+    tag: 'Earned autopilot',
+    title: 'Autopilot is earned, and one rejection ends it.',
+    body: 'After you approve ten drafts of one action from one automation in a row, over a week, without changing a word, Hangar offers to let that action send on its own: inside a contract built from what you approved, with a 10-minute undo window. The first draft you reject or undo switches it back to approval. Destructive actions and flagged cases are never offered.',
+    quote: 'Let team-note drafts from pr-digest send on their own?',
+  },
+];
+---
+
+<section class="section section--alt" id="inbox">
+  <div class="wrap">
+    <div class="section-head" data-reveal>
+      <span class="eyebrow">The Inbox and Today</span>
+      <h2>Deciding should take seconds, not attention.</h2>
+      <p>Hangar&rsquo;s goal is a human in the loop who is asked as rarely, and as cheaply, as it can be, without ever lowering what must be approved.</p>
+    </div>
+    <div class="grid">
+      {items.map((it, i) => (
+        <article class="card" data-reveal style={`--reveal-delay:${(i % 2) * 0.08}s`}>
+          <span class="tag">{it.tag}</span>
+          <h3>{it.title}</h3>
+          <p>{it.body}</p>
+          <blockquote>{it.quote}</blockquote>
+          {it.note && <small>{it.note}, in the style of the app.</small>}
+        </article>
+      ))}
+    </div>
+  </div>
+</section>
+
+<style>
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.2rem; margin-top: 2.8rem; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.7rem; box-shadow: var(--shadow-sm); display: flex; flex-direction: column; gap: 0.8rem; }
+  .card h3 { font-size: 1.25rem; }
+  .card p { color: var(--ink-soft); font-size: 0.97rem; }
+  .tag { font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--violet-text); }
+  blockquote { margin: auto 0 0; padding: 0.7rem 0.95rem; border-left: 3px solid var(--violet); background: var(--violet-wash); border-radius: 0 8px 8px 0; font-family: var(--font-mono); font-size: 0.84rem; color: var(--ink); }
+  small { color: var(--ink-faint); font-size: 0.78rem; margin-top: -0.3rem; }
+  @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+</style>

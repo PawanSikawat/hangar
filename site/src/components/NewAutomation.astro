@@ -1,0 +1,72 @@
+---
+import Shot from './Shot.astro';
+const defaults = ['nothing sent without your approval', 'read-only connectors', 'no programs, hosts or write access', 'at most 15 minutes a run and $5 a month', 'paused until you resume it'];
+---
+
+<section class="section" id="new">
+  <div class="wrap">
+    <div class="section-head" data-reveal>
+      <span class="eyebrow">Get work automated</span>
+      <h2>A new automation in one sentence.</h2>
+      <p>
+        Open <strong>Automations</strong>, click <strong>New…</strong> and say what you want done, in your own words:
+        &ldquo;Every Monday at 9, summarise my open pull requests and post a team note.&rdquo;
+      </p>
+    </div>
+
+    <div class="row" data-reveal>
+      <div class="text">
+        <h3>1. Say it</h3>
+        <p>Your AI tool drafts the automation. Hangar, not the AI tool, decides what it may do, so every new automation starts safe:</p>
+        <ul>{defaults.map((d) => <li>{d}</li>)}</ul>
+        <p>Anything more it would need is listed for you to add yourself.</p>
+      </div>
+      <Shot name="new-automation" alt="The New automation dialog with the sentence: Every Monday at 9, summarise my open pull requests and post a team note." />
+    </div>
+
+    <div class="row flip" data-reveal>
+      <div class="text">
+        <h3>2. See the exact file</h3>
+        <p>
+          You see the <code>automation.yaml</code> Hangar will write: a Monday 9:00 schedule, two steps, read-only GitHub access,
+          nothing sent without approval. Click <strong>Save</strong>, then <strong>Run</strong>, or resume it to run on its schedule.
+        </p>
+      </div>
+      <Shot name="new-automation-drafted" alt="The drafted automation.yaml: a Monday 9:00 schedule, two steps, read-only GitHub access, nothing sent without approval." />
+    </div>
+
+    <div class="example" data-reveal>
+      <span class="tag">From an example</span>
+      <h3>Or start from something that already happened.</h3>
+      <p>
+        In <strong>New…</strong>, paste a message or name a GitHub pull request or issue, and say &ldquo;do this every time&rdquo;.
+        Hangar writes the file with the same safe defaults, tries it once on your example with nothing sent, and saves it paused,
+        with the example as its first eval.
+      </p>
+      <p class="terminal-note">
+        Prefer the terminal? <code>hangar skills install</code> adds agent skills for Claude Code, Codex and Antigravity that design an
+        automation with you from a description of the job.
+      </p>
+    </div>
+  </div>
+</section>
+
+<style>
+  .row { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: clamp(1.5rem, 4vw, 3.5rem); align-items: center; margin-top: 3.5rem; }
+  .row.flip { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); }
+  .row.flip .text { order: 2; }
+  .text h3 { font-size: 1.4rem; margin-bottom: 0.8rem; }
+  .text p { color: var(--ink-soft); }
+  .text p code, .example code { font-size: 0.88em; background: var(--surface); border: 1px solid var(--line); border-radius: 5px; padding: 0.05rem 0.35rem; }
+  .text ul { margin: 0.9rem 0; padding-left: 1.2rem; color: var(--ink); display: grid; gap: 0.3rem; }
+  .text ul li::marker { color: var(--violet-bright); }
+  .example { margin-top: 3.5rem; background: var(--violet-wash); border: 1px solid color-mix(in srgb, var(--violet-bright) 35%, transparent); border-radius: var(--radius); padding: clamp(1.5rem, 3vw, 2.2rem); max-width: 52rem; }
+  .example h3 { font-size: 1.4rem; margin: 0.7rem 0; }
+  .example p { color: var(--ink-soft); }
+  .terminal-note { margin-top: 0.9rem; font-size: 0.93rem; }
+  .tag { font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--violet-text); }
+  @media (max-width: 860px) {
+    .row, .row.flip { grid-template-columns: minmax(0, 1fr); }
+    .row.flip .text { order: 0; }
+  }
+</style>

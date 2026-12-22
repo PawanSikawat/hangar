@@ -1,0 +1,65 @@
+---
+const pillars = [
+  {
+    n: '01',
+    title: 'Confined runs, checked',
+    lead: 'Each run gets only the programs, folders, hosts and connector levels its definition declares, enforced by the AI tool’s own sandbox.',
+    body: 'Before a tool version runs anything, Verify safety probes that sandbox for real: a write outside the run, a secret folder, an unlisted host, Hangar’s own API on loopback. Hangar judges the result itself, not by what the tool reports. A tool that cannot enforce the limits does not get the run.',
+  },
+  {
+    n: '02',
+    title: 'Every outward action held for you',
+    lead: 'Agents never send or post. They propose drafts.',
+    body: 'Each action has a policy (auto, approve or never) and an optional contract Hangar checks on every draft. A gate lets the outward tool fire once, with exactly the text you approved. Your credentials stay out of runs, and every decision is in the audit log.',
+  },
+  {
+    n: '03',
+    title: 'It learns from your decisions',
+    lead: 'Hangar learns rules from how you edit and reject drafts, checks them against your evals before you accept, and measures them afterwards.',
+    body: 'It suggests slower schedules, cheaper models, tighter contracts and narrower grants, each a one-line change you see first. You can let it apply low-risk wording on its own, only when every eval passes.',
+  },
+];
+const more = [
+  ['Built for untrusted input', 'Tripwires judge what a run did, not what it said. When one trips, Hangar holds the automation and keeps its drafts waiting for you.'],
+  ['Yours, in plain files', 'Definitions are files in a folder you own. Runs, costs and decisions stay on your machine, in a hash-chained audit log.'],
+  ['Repairs what it safely can', 'A run that hit its own limit gets a one-click raise; a definition that does not load gets Fix….'],
+];
+---
+
+<section class="section section--alt" id="control">
+  <div class="wrap">
+    <div class="section-head" data-reveal>
+      <span class="eyebrow">How it keeps you in control</span>
+      <h2>Trust that is checked, not assumed.</h2>
+      <p>Three rules, in this order of importance. When convenience and safety disagree, safety wins.</p>
+    </div>
+    <div class="pillars">
+      {pillars.map((p, i) => (
+        <article class="card" data-reveal style={`--reveal-delay:${i * 0.08}s`}>
+          <span class="n">{p.n}</span>
+          <h3>{p.title}</h3>
+          <p class="lead">{p.lead}</p>
+          <p>{p.body}</p>
+        </article>
+      ))}
+    </div>
+    <div class="more" data-reveal>
+      {more.map(([t, d]) => (
+        <div><h4>{t}</h4><p>{d}</p></div>
+      ))}
+    </div>
+  </div>
+</section>
+
+<style>
+  .pillars { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.2rem; margin-top: 2.8rem; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.7rem; box-shadow: var(--shadow-sm); display: flex; flex-direction: column; gap: 0.8rem; }
+  .card h3 { font-size: 1.3rem; }
+  .card p { color: var(--ink-soft); font-size: 0.97rem; }
+  .card .lead { color: var(--ink); font-weight: 500; }
+  .n { font-family: var(--font-mono); font-size: 0.74rem; color: var(--violet-text); letter-spacing: 0.1em; }
+  .more { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.5rem; margin-top: 2.5rem; padding-top: 2rem; border-top: 1px solid var(--line); }
+  .more h4 { font-size: 1rem; margin-bottom: 0.4rem; }
+  .more p { color: var(--ink-soft); font-size: 0.92rem; }
+  @media (max-width: 900px) { .pillars, .more { grid-template-columns: 1fr; } }
+</style>

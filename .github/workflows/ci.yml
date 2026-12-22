@@ -126,6 +126,29 @@ jobs:
       # Pinned actions, no signing token in a job that builds (#40 Z1-F05, Z1-F06).
       - run: sh scripts/workflow-check.sh
 
+  site:
+    name: Website
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      # Builds under both bases the deploy uses and checks every link and asset resolves.
+      - name: Test, build and check links
+        working-directory: site
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          npm ci
+          npm test
+          npm run build
+          npm run check:links
+          BASE_PATH=/hangar/dev/ npm run build
+          BASE_PATH=/hangar/dev/ npm run check:links
+
   ui:
     name: UI walkthrough
     runs-on: ubuntu-latest

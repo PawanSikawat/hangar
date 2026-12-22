@@ -1,0 +1,52 @@
+---
+const tools = ['Claude Code', 'Codex', 'Antigravity'];
+const flow = [
+  { k: 'Trigger', v: 'a schedule, an event, or you' },
+  { k: 'Run', v: 'your AI tool, confined' },
+  { k: 'Result', v: 'summary, findings, action items' },
+  { k: 'Drafts', v: 'proposed, never sent' },
+  { k: 'Inbox', v: 'you approve or reject' },
+  { k: 'Outward action', v: 'exactly the text you approved' },
+];
+---
+
+<section class="section" id="what">
+  <div class="wrap">
+    <div class="section-head" data-reveal>
+      <span class="eyebrow">What it is</span>
+      <h2>A control plane around the AI tools you already use.</h2>
+      <p>
+        Hangar runs on your Mac. It schedules and follows runs of <strong>Claude Code</strong>, <strong>Codex</strong> and
+        <strong>Antigravity</strong>, confines each run to exactly what its definition allows, holds every outward action
+        for your decision, and learns from how you decide.
+      </p>
+      <p>
+        Scheduled agents are now built into the coding tools themselves. Hangar is the layer around them for work that
+        reads untrusted input and touches the outside world: mailing lists, pull requests, inboxes, shared docs.
+      </p>
+    </div>
+    <ul class="tools" aria-label="Supported AI tools" data-reveal>
+      {tools.map((t) => <li>{t}</li>)}
+    </ul>
+    <ol class="flow" data-reveal>
+      {flow.map((f, i) => (
+        <li>
+          <span class="n">{String(i + 1).padStart(2, '0')}</span>
+          <strong>{f.k}</strong>
+          <span>{f.v}</span>
+        </li>
+      ))}
+    </ol>
+  </div>
+</section>
+
+<style>
+  .tools { list-style: none; padding: 0; margin: 2rem 0 0; display: flex; flex-wrap: wrap; gap: 0.6rem; }
+  .tools li { font-family: var(--font-mono); font-size: 0.85rem; color: var(--violet-text); border: 1px solid color-mix(in srgb, var(--violet-bright) 45%, transparent); border-radius: 999px; padding: 0.3rem 0.95rem; }
+  .flow { list-style: none; padding: 0; margin: 2.5rem 0 0; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 0.75rem; }
+  .flow li { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 1rem; display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.88rem; color: var(--ink-soft); }
+  .flow strong { color: var(--ink); font-size: 1rem; font-weight: 600; }
+  .n { font-family: var(--font-mono); font-size: 0.72rem; color: var(--violet-text); }
+  @media (max-width: 960px) { .flow { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 560px) { .flow { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+</style>
