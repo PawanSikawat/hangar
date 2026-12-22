@@ -455,6 +455,10 @@ Asked for by the owner (2026-12-23): ten more ways for Hangar to need the owner 
 - **A weekly recap (#79):** what Hangar did, the owner's own time, and the one next step.
 - **Short replies in chat (#80):** snooze, why, and reject with a reason, read by a parser, never a model.
 
+### Less interaction (#71–#80)
+
+- **Retry runs that failed for a passing reason, on their own (#73, done):** a rate limit, an overloaded provider or a refused connection is read from Claude Code's own result fields (`api_error_status`, `api_error_type`, `api_error`), never from text; a timeout before any tool call from the run's transcript blocks. Up to 2 retries after 5 and 30 minutes (`auto_retry_waits_secs`), only for runs that act through drafts alone (the model trial's rule, now one function), never held, flagged, tripped or over a budget, and only the last attempt alerts, naming the retries. A pending retry is a row settled by compare-and-set (survives a restart, never runs twice); the automation's next run, whoever starts it, makes it give way. The run page and the Runs list show "retried automatically (n of 2)" with the attempts linked; the friction log counts failed-run alerts per week, before and after. Codex and Antigravity report no structured cause (checked 2026-12-23), so their failures alert at once, as before; a timeout before any tool call is retried for every tool.
+
 ### All three AI tools, everywhere (#33–#37)
 
 Asked for by the owner (2026-12-19): every feature works with Claude Code, Codex and Antigravity unless a tool strictly cannot. Describe it (#32) now does.

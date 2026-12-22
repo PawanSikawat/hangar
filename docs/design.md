@@ -63,6 +63,8 @@ Each one's detail says what happened and has the one button that deals with it (
 - Friction (#41): `question.resolved` (time open, whether a recommendation was shown, whether it was taken) and `question.left` (opened, then left unanswered), by kind. Settings → Friction shows the times for taken, other and no recommendation, and the weekly trend compares before and after.
 Mocked as `question-*` on the inbox, runs, health and automations pages; walked the same.
 
+**Automatic retries on the run page and in the list** (#73; `ui/views/runs.js`, `retryBlock` and `retryTag`). A run that will be retried says so in an info alert ("Retrying automatically at 14:35 (1 of 2)") above an "Automatic retries" card that lists each try (the first, retry 1 of 2, retry 2 of 2) with its result and a link, `this run` marking the page's own; a retry says "Retried automatically (n of 2)". Nothing is asked of the owner while one is coming, so there is no action item and no question. The last attempt's failure is the usual red alert, saying how many retries came first and, when none follows, why not (it may have acted, the automation's next run started, a hold). The list shows "retried automatically (n of 2)", "retrying at 14:35" or "not retried" in each row's meta line. Mocked as `retry-*` on the runs page; walked the same.
+
 **New… on Automations** (#32): a sentence, then the file Hangar would write, the actions to tick (none by default, each with or without a contract), what was left out, and Save, which opens the new automation paused.
 
 **Why it does (not) run** (`ui/why.js`, #29): one line under every automation's title, built only from Hangar's own records (`GET /automations/:id/why`):
