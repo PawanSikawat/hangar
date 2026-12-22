@@ -1,3 +1,4 @@
+import { questionBlock } from "../question.js";
 import {
   view, layout, top, html, raw, v, row, dhead, head, card, btn, input, empty, alert, skelRows, skelCards, skelDetail, tbl, pill, tag, lnk, meta, chip,
   checkRing, checkPill, runPill, closurePill, field, keys, fold, dialog, dialogActions, toasts, select, code, grid, kv, diff, check, ic,
@@ -480,18 +481,21 @@ function gapsConflict() {
   toasts([["Not dismissed: it found nothing in another case since you opened this page (4 cases now, not 3). Look at it again.", "bad"]]);
 }
 
+const SQ = (kind) => ({ kind: "suggestion", recommended: "change", reason: kind === "remind" ? "you said Too early on 3 cases" : "its last 12 runs on 6 days found nothing",
+  choices: [{ id: "change", label: "Change…", effect: kind === "remind" ? "Reminds about pr-review cases after 21 days instead of 14." : "Runs pr-digest hourly instead of every 30 minutes; undo from its Learning card.", widens: false },
+    { id: "keep", label: "Keep as is", effect: "Changes nothing and is not suggested again.", widens: false }] });
 /** #14 slice 5: settings Hangar suggests from the automation's own runs.
  * `mode`: "pending", "applied", "none". */
 function settingsCard(mode = "pending") {
   const rows = {
-    pending: [[pill("suggested", "info"), html`${lnk("Run it hourly instead of every 30 minutes", "#")}<div class="sub2">12 scheduled runs on 6 days found nothing · $0.84 · 2h ago</div>${diff([["-", "cron: '*/30 * * * *'"], ["+", "cron: '0 * * * *'"]])}`, html`<div class="tune-btns">${btn("Keep as is", { cls: "sm" })}${btn("Change…", { cls: "sm", kind: "primary" })}</div>`]],
+    pending: [[pill("suggested", "info"), html`${lnk("Run it hourly instead of every 30 minutes", "#")}<div class="sub2">12 scheduled runs on 6 days found nothing · $0.84 · 2h ago</div>${diff([["-", "cron: '*/30 * * * *'"], ["+", "cron: '0 * * * *'"]])}`, questionBlock(SQ("schedule"), null, { compact: true })]],
     applied: [
       [pill("applied", "ok"), html`Run it hourly instead of every 30 minutes<div class="sub2">${pill("since", "ok")} 7 runs, 1 found something · applied 3d ago</div>`, btn("Undo", { cls: "sm", icon: "refresh" })],
       [pill("kept as is"), html`Run it every 2 hours<div class="sub2">kept as is 2w ago: not suggested again</div>`, ""],
     ],
     none: [],
     // #14 slice 6: reminders, from the owner's Too early clicks.
-    remind: [[pill("suggested", "info"), html`${lnk("Remind about its cases after 21 days instead of 14", "#")}<div class="sub2">you said Too early on 3 cases · 1h ago</div>${diff([["-", "stale_after_days: 14"], ["+", "stale_after_days: 21"]])}`, html`<div class="tune-btns">${btn("Keep as is", { cls: "sm" })}${btn("Change…", { cls: "sm", kind: "primary" })}</div>`]],
+    remind: [[pill("suggested", "info"), html`${lnk("Remind about its cases after 21 days instead of 14", "#")}<div class="sub2">you said Too early on 3 cases · 1h ago</div>${diff([["-", "stale_after_days: 14"], ["+", "stale_after_days: 21"]])}`, questionBlock(SQ("remind"), null, { compact: true })]],
   }[mode];
   return card({
     icon: "sparkle", title: "Learning", aside: mode === "remind" ? "settings, from your decisions" : "settings, from its own runs",

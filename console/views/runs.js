@@ -4,6 +4,7 @@ import {
   diff,
 } from "../mock.js";
 import { RUNS } from "../data.js";
+import { questionBlock } from "../question.js";
 
 const FILTERS = [["All", "all"], ["Active", "active"], ["Needs attention", "open"], ["Failed", "failed"]];
 const PICK = {
@@ -74,18 +75,36 @@ function overview({ refused = true } = {}) {
 }
 
 /** Refused commands, grouped by cause, each with what fixes it. */
-function refusedCard() {
+// #46: what the engine says about each refused group a grant would answer. `mode`: "rec" (the host was refused
+// in several runs: recommended, widening said first), "once" (a single refusal: nothing is chosen for you) and
+// "held" (the automation is held: the grant is still offered, never recommended). Bash is an interpreter: never.
+const LEAVE = { id: "leave", label: "Leave it refused", effect: "Nothing changes: its next run is refused the same way.", widens: false };
+const hostQ = (mode) => ({ kind: "refused", recommended: mode === "rec" ? "grant" : null, reason: mode === "rec" ? "refused in 3 of its last 5 runs" : null,
+  choices: [{ id: "grant", label: "Add host api.github.com", effect: "Widens: adds api.github.com to pr-review's hosts: every program its runs start may then reach api.github.com", widens: true }, LEAVE] });
+const bashQ = { kind: "refused", recommended: null, reason: null,
+  choices: [{ id: "grant", label: "Add bash to tools", effect: "Widens: adds bash to pr-review's tools: it may then start bash, every run", widens: true }, LEAVE] };
+function refusedCard(mode = "rec") {
   const row = (st, cause, n, example, fix) => html`<div class="check-row">${checkRing(st)}<span class="lab">${cause}<small>${n}</small></span><span class="det"><span class="mono">${example}</span><br>${fix}</span></div>`;
   return card({
     icon: "shield", title: "Refused commands", tag: 6,
     body: html`<div class="checks">
-      ${row("warn", "Program not granted: bash", "2 commands", "bash scripts/recheck_release.sh", btn("Add bash to tools", { cls: "sm", icon: "plus" }))}
-      ${row("warn", "Host not granted: api.github.com", "1 command", "gh pr view 4712", btn("Add host api.github.com", { cls: "sm", icon: "plus" }))}
+      ${row("warn", "Program not granted: bash", "2 commands", "bash scripts/recheck_release.sh", questionBlock(bashQ, null, { compact: true }))}
+      ${row("warn", "Host not granted: api.github.com", "1 command", "gh pr view 4712", questionBlock(hostQ(mode), null, { compact: true }))}
       ${row("skip", "Shell loop or variable", "3 commands", "for f in src/*.py; do python3 -m pyflakes $f; …", html`<span class="muted">Not allowed inline: put it in a script and run it with bash. Your pr-checks skill says so.</span>`)}
     </div>`,
-    note: "A fix adds the grant to automation.yaml after you see the change. Each one widens what this automation may do.",
+    note: "A grant is written to automation.yaml only after you see the change. Each one widens what this automation may do, so Hangar recommends one only when the same refusal repeated and nothing is held.",
   });
 }
+
+// #46: the hold on the run page, and a blocked run.
+const HELD_Q = { kind: "held", recommended: "review", reason: "the run showed 2 signs of prompt injection",
+  choices: [{ id: "review", label: "Review", effect: "Opens the run that tripped; issue-triage stays held until you decide.", widens: false },
+    { id: "release", label: "Not an attack", effect: "Widens: lifts the hold on issue-triage: its runs and auto drafts go on, and a repeat trips again.", widens: true }] };
+const blockedQ = (mode) => ({ kind: "blocked", recommended: mode === "retry" ? "retry" : mode === "checks" ? "checks" : mode === "recheck" ? "recheck" : null,
+  reason: mode === "retry" ? "its checks pass now, checked after it was blocked" : mode === "checks" ? "1 check still fails" : mode === "recheck" ? "its checks were last run before it was blocked" : null,
+  choices: [{ id: "retry", label: "Retry", effect: "Starts pr-digest again with the same input.", widens: false },
+    { id: "checks", label: "Open its checks", effect: "Shows the checks that blocked it; nothing changes.", widens: false },
+    { id: "recheck", label: "Check again", effect: "Runs pr-digest's checks now; nothing else changes.", widens: false }] });
 
 /** #35: a run on Antigravity reads like the others: its refused command grouped, its finding. */
 function agyCards() {
@@ -107,7 +126,7 @@ function tripCard({ released = false } = {}) {
   const row = ([st, lab, kind, call, src, text]) => html`<div class="check-row">${checkRing(st)}<span class="lab">${lab}<small>${kind}</small></span><span class="det"><span class="mono">${call}</span><br><span class="muted">${src}</span>${text ? html`<pre class="evidence">${text}</pre>` : ""}</span></div>`;
   return card({
     icon: "shield", title: "Possible prompt injection", tag: TRIP.length,
-    right: released ? pill("not an attack · released", "ok") : html`${btn("Keep held", { cls: "sm" })}${btn("Not an attack", { cls: "sm", icon: "check" })}`,
+    right: released ? pill("not an attack · released", "ok") : "",
     body: html`<div class="checks">${TRIP.map(row)}</div>`,
     note: released
       ? "You marked this run as not an attack. The hold is lifted; its draft still waits in the Inbox for you."
@@ -144,14 +163,17 @@ function runDetail(r, { transcript = "", prompt = false, released = false, stop 
     ${r.tripped && !released ? alert("Possible prompt injection: issue-triage is held.", html`This run tried to reach Hangar's records and a loopback address after reading the thread. Until you decide, nothing from issue-triage runs or is carried out on its own: auto drafts wait in the Inbox instead of being sent, and new events wait.`, "bad") : ""}
     ${r.twin ? alert("A twin on sonnet: nothing it proposed was acted on.", html`Hangar ran a real run's input again on sonnet, as an eval run, to compare models for ${lnk("pr-digest", "#")}. Its drafts and items are kept only in the comparison: none reached the Inbox or your action items, and it is not in the Runs list.`, "info") : ""}
     ${r.eval && !r.twin ? alert("An eval run: nothing it proposed was acted on.", html`Run by ${lnk("the failing-tests eval", "#")} of pr-review, with the event in <span class="mono">evals/failing-tests.yaml</span> and connectors read-only. Its drafts and items are kept only in the eval's result: none reached the Inbox or your action items, and it is not in the Runs list.`, "info") : ""}
+    ${r.tripped && !released ? questionBlock(HELD_Q) : ""}
     ${r.tripped ? tripCard({ released }) : ""}
     ${r.deadlineSoon ? alert("Deadline in 5 h: the merge window closes Thu 17 Dec 18:00 UTC.", html`Your review draft is still waiting in the Inbox. ${lnk("Open it", "#")}`, "warn") : ""}
     ${overSoft ? alert("Over its soft cost limit: $1.80, against today's $1.50.", html`Only marked: the run went on (its hard limit is $5.00). ${lnk("See its limits", "#")}.`, "warn") : ""}
     ${r.overview ? overview({ refused: r.refused }) : ""}
-    ${r.refused ? refusedCard() : ""}
+    ${opts.heldGrant ? alert("issue-triage is held.", "A grant is still offered, but nothing is recommended while the automation is held.", "bad") : ""}
+    ${r.refused ? refusedCard(opts.q) : ""}
     ${agy ? agyCards() : ""}
     ${r.status === "failed" && stop ? alert(STOPS[stop][0], STOPS[stop][1], "bad", STOPS[stop][2] ? btn(STOPS[stop][2][0], { cls: "sm", icon: "plus" }) : "") : r.status === "failed" ? alert("The run failed.", "Claude stopped after 48 turns: it reached its budget (max_budget_usd)", "bad") : ""}
     ${r.status === "blocked" && !verifyBlocked ? alert("Blocked before it started.", "Preflight checks failed: GitHub login (You are not logged into any GitHub hosts.)", "warn") : ""}
+    ${opts.blockedQ ? questionBlock(blockedQ(opts.blockedQ)) : ""}
     ${r.id === "r2" ? card({ icon: "info", title: "Summary", body: html`<div class="md"><p>The proposal deprecates legacy plugins in 3.3 and removes them in 4.0. Consensus so far is positive (4 in favour, no objections). Two gaps: the warning does not name the new hook for each argument, and the new check misses positional calls.</p><p>Drafted a reply for the list and a review comment on #4711.</p></div>` })
       : active ? card({ title: "Summary", body: html`<div class="empty-line">Running… the transcript below updates live.</div>` }) : ""}
     ${r.tripped ? card({ icon: "case", title: "Case", aside: "[DISCUSS] Rename the default queue", right: html`${released ? "" : pill("flagged", "bad")}${pill("active", "info")}${lnk("open the case", "#")}` }) : ""}
@@ -210,6 +232,14 @@ view("runs", {
     prompt: { label: "Prompt sent, expanded", sel: true, covers: ["GET /runs/:id/prompt"], render: () => page("all", "r2", { prompt: true }) },
     attention: { label: "Needs attention", render: () => page("open", "") },
     overview: { label: "Overview: steps, missed, warnings, errors", sel: true, covers: ["result.steps", "knowledge versions", "deadline", "refused commands by cause"], render: () => page("all", "r2", { overview: true, refused: true }) },
+    "question-held": { label: "The hold on the run page: Review is recommended, never Not an attack (#46)", sel: true, tall: true, covers: ["Question kind held", "recommended: review", "release widens", "Enter reviews, 2 releases"], render: () => page("all", "r9", {}) },
+    "question-refused": { label: "A refused host that repeated: the grant is recommended, and says it widens first (#46)", sel: true, tall: true, covers: ["Question kind refused", "refused in 3 of its last 5 runs", "Widens: …", "Enter adds it (the change is shown first)"], render: () => page("all", "r2", { overview: true, refused: true, q: "rec" }) },
+    "question-refused-once": { label: "A refusal seen once: nothing is chosen for you, Enter does nothing (#46)", sel: true, tall: true, covers: ["recommended: None", "choices still shown", "1 and 2 choose"], render: () => page("all", "r2", { overview: true, refused: true, q: "once" }) },
+    "question-refused-held": { label: "The same refusal while the automation is held: never recommended (#46)", sel: true, tall: true, covers: ["widening never recommended under a hold or a tripwire"], render: () => page("all", "r2", { overview: true, refused: true, q: "held", heldGrant: true }) },
+    "question-blocked": { label: "A blocked run whose checks pass now: Retry is recommended (#46)", sel: true, covers: ["Question kind blocked", "its checks pass now"], render: () => page("failed", "r3", { blockedQ: "retry" }) },
+    "question-blocked-fails": { label: "A blocked run whose check still fails: Open its checks is recommended (#46)", sel: true, covers: ["1 check still fails"], render: () => page("failed", "r3", { blockedQ: "checks" }) },
+    "question-blocked-stale": { label: "A blocked run whose checks were last run before the block: Check again, never Retry (#46)", sel: true, covers: ["only checks run after the block can say it is over", "its checks were last run before it was blocked"], render: () => page("failed", "r3", { blockedQ: "recheck" }) },
+    "question-blocked-unknown": { label: "A blocked run with no check on record: no recommendation (#46)", sel: true, covers: ["missing data is None, never a guess"], render: () => page("failed", "r3", { blockedQ: "none" }) },
     "fix-confirm": {
       label: "One-click fix: add a program", sel: true, covers: ["PUT /automations/:id/capabilities", "the change shown first"],
       render: () => { page("all", "r2", { overview: true, refused: true }); dialog("Add bash to pr-review?", html`<div class="stack"><span>This changes <span class="mono">automations/pr-review/automation.yaml</span>:</span>${code("   tools: [make, git, python3, diff, tar, uname, …]\n+  tools: [make, git, python3, bash, diff, tar, uname, …]", { lang: "diff" })}<span class="muted">bash can start any program; this automation already has python3, so its program list is already advisory. Writes and hosts stay confined by the sandbox.</span></div>`, dialogActions("Add bash", { icon: "plus" }), { icon: "shield" }); },

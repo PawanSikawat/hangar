@@ -1,5 +1,10 @@
+import { questionBlock } from "../question.js";
 import { view, layout, top, html, head, card, btn, tbl, lnk, checkRing, checkPill, stats, skelDetail, toasts, dialog, dialogActions, diff, alert } from "../mock.js";
 
+// #46: a definition problem asks Fix… or Open Health; Hangar's own fix is recommended, a fix it would have to ask a tool for is not.
+const PQ = (rec) => ({ kind: "problem", recommended: rec ? "fix" : null, reason: rec ? "Hangar has a fix: quote the value on line 9" : null,
+  choices: [{ id: "open", label: "Open Health", effect: "Shows the problem with the rest of the checks; nothing changes.", widens: false },
+    { id: "fix", label: "Fix…", effect: "Shows the exact change first and writes nothing until you agree.", widens: false }] });
 const row = (status, label, cat, det, fix = "") => html`<div class="check-row">${checkRing(status)}<span class="lab">${label}<small>${cat}</small></span><span class="det">${det}</span>${fix && status !== "pass" ? html`<span class="fix">Fix: <code>${fix}</code></span>` : ""}</div>`;
 const checks = (rows) => html`<div class="checks">${rows}</div>`;
 
@@ -21,8 +26,8 @@ function page({ allGood = false, problems = false, loading = false, checked = fa
     ${head("Health", ["Checks come from each automation's definition: its executor, tools, paths, connectors, knowledge and extra checks. A failing check blocks runs."])}
     <div class="note-act">${stats([["Healthy", count("pass"), "ok"], ["Warnings", count("warn"), count("warn") ? "warn" : ""], ["Failing", count("fail"), count("fail") ? "bad" : ""], ["Definition problems", problems ? 2 : 0, problems ? "bad" : ""]])}${btn("Re-check everything", { icon: "refresh" })}</div>
     ${problems ? card({ icon: "alert", title: "Definition problems", tag: 2, body: tbl(["File", "Problem", ""], [
-      [html`<span class="mono">automations/release-notes/automation.yaml</span>`, html`mapping values are not allowed in this context at line 9 column 24 <span class="muted">(a value containing “: ” must be quoted, or written as a <code>></code> or <code>|</code> block)</span><div class="sub2 ok">Hangar can fix this: quote the value on line 9.</div>`, btn("Fix…", { cls: "sm", icon: "check" })],
-      [html`<span class="mono">automations/issue-triage/automation.yaml</span>`, html`mapping values are not allowed in this context at line 14 column 19`, btn("Fix…", { cls: "sm" })]]),
+      [html`<span class="mono">automations/release-notes/automation.yaml</span>`, html`mapping values are not allowed in this context at line 9 column 24 <span class="muted">(a value containing “: ” must be quoted, or written as a <code>></code> or <code>|</code> block)</span><div class="sub2 ok">Hangar can fix this: quote the value on line 9.</div>`, questionBlock(PQ(true), ["fix"], { compact: true })],
+      [html`<span class="mono">automations/issue-triage/automation.yaml</span>`, html`mapping values are not allowed in this context at line 14 column 19`, questionBlock(PQ(false), ["fix"], { compact: true })]]),
       note: "Fix… shows the exact change before anything is written. Or fix the file yourself; Hangar reloads definitions on its own." }) : ""}
     ${card({ icon: "server", title: "Hangar", right: checkPill("pass"), body: checks(APP) })}
     ${Object.entries(reports).sort(([, [a]], [, [b]]) => ["fail", "warn", "skip", "pass"].indexOf(a) - ["fail", "warn", "skip", "pass"].indexOf(b)).map(([id, [st, rows]]) => card({ icon: "bot", title: id, right: html`${checkPill(st)}${lnk("open", "#")}`, body: checks(rows) }))}`);

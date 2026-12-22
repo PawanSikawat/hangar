@@ -1,5 +1,6 @@
 import { view, layout, top, html, raw, alert, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, pill, lnk, meta, runRing, keys, dialog, dialogActions, toasts, checkRing, tbl } from "../mock.js";
 import { DRAFTS, RUNS, CONTRACT } from "../data.js";
+import { questionBlock } from "../question.js";
 import { tuneConfirm } from "./automations.js";
 
 // The action's contract, ticked against the draft's current text. `broken`
@@ -61,13 +62,29 @@ function needRow(n, on) {
   return row(checkRing(n.critical ? "fail" : "warn"), html`<a href="#">${n.title}</a>`, n.since, meta([html`<span class="${tone}">${label}</span>`, n.sub]), { on, id: n.key });
 }
 
+// #46: what the engine says for each kind of row. One block, the same on every page.
+const ch = (id, label, effect, widens = false) => ({ id, label, effect, widens });
+const NEED_Q = {
+  held: { kind: "held", recommended: "review", reason: "the run showed 2 signs of prompt injection", choices: [ch("review", "Review", "Opens the run that tripped; issue-triage stays held until you decide.")] },
+  health: { kind: "health", recommended: "open", reason: "1 of 1 failing check names a remedy", choices: [ch("recheck", "Check again", "Runs its checks now; nothing is changed."), ch("open", "Open its checks", "Shows each failing check and its remedy.")] },
+  problem: { kind: "problem", recommended: "fix", reason: "Hangar has a fix: quote the value on line 9", choices: [ch("open", "Open Health", "Shows the problem with the rest of the checks; nothing changes."), ch("fix", "Fix…", "Shows the exact change first and writes nothing until you agree.")] },
+  channel: { kind: "channel", recommended: "test", reason: "its last send got HTTP 404", choices: [ch("test", "Test again", "Sends one test to Slack; alerts to it wait until it gets through."), ch("open", "Open Alerts", "Shows the channel's settings; nothing changes.")] },
+  verify: { kind: "verify", recommended: "open", reason: "2 safety checks not run yet", choices: [ch("open", "Open AI tools", "Shows codex's Verify safety; its runs are not blocked.")] },
+  verify_failed: { kind: "verify_failed", recommended: "open", reason: "Codex 0.178.0 failed its check, so its runs are blocked until it passes", choices: [ch("open", "Open AI tools", "Shows why Codex 0.178.0 failed; nothing changes."), ch("reverify", "Re-check", "Runs the safety check on Codex 0.178.0 again.")] },
+};
+const sq = (kind, rec, reason, change, widens = false) => ({ kind: "suggestion", recommended: rec ? "change" : null, reason: rec ? reason : null, choices: [ch("change", "Change", change, widens), ch("keep", "Keep as is", "Changes nothing and is not suggested again.")] });
+const SCHEDULE_Q = sq("schedule", true, "its last 12 runs on 6 days found nothing", "Runs Lumen CI watch hourly instead of every 30 minutes; undo from its Learning card.");
+const AUTOPILOT_Q = sq("autopilot", true, "you approved its last 10 drafts unchanged over 12 days", "Widens: Lumen digest's drafts then go out on their own, inside the contract and after an undo window; the first draft you reject or undo switches it back.", true);
+const PROPOSAL_Q = (rec) => ({ kind: "proposal", recommended: rec, reason: rec === "accept" ? "from 3 of your decisions, low risk, and every eval passes with it" : rec === "reject" ? "with it, 1 eval fail" : null,
+  choices: [ch("accept", "Accept", "Adds one line to pr-review's own learned.md; nothing else changes."), ch("reject", "Reject", "Drops it; it is not proposed again."), ch("snooze", "Snooze a week", "Hides it for a week.")] });
 function needDetail(n) {
   const [label, tone] = NEED_LABEL[n.kind];
   return html`
     ${dhead(html`${pill(label, tone === "bad" ? "bad" : tone === "info" ? "info" : "warn")}<span class="muted">waiting on you since ${n.since} ago · leaves when fixed</span>`,
-      html`${n.second ? btn(n.second, {}) : ""}${btn(n.button, { kind: "primary", icon: n.kind === "problem" ? "edit" : n.kind === "channel" ? "send" : "runs" })}`,
+      "",
       { href: "#", label: "Inbox" })}
     ${head(n.title, [n.auto ? lnk(n.auto, "#") : "Hangar", `since ${n.since} ago`])}
+    ${questionBlock(NEED_Q[n.kind])}
     ${alert(n.what, "", n.critical ? "bad" : "warn")}`;
 }
 
@@ -117,9 +134,10 @@ function proposalDetail({ editing = false, status = "pending", check = "" } = {}
   ]);
   return html`
     ${dhead(html`${pill(pending ? "proposed change" : status, pending ? "info" : status === "accepted" ? "ok" : "")}<span class="muted">learned from your decisions · low risk</span>`,
-      pending ? html`${btn("Reject", { icon: "x", kbd: "r" })}${btn("Snooze a week", { icon: "clock" })}${editing ? "" : btn("Edit", { icon: "edit", kbd: "e" })}${btn("Accept", { kind: "primary", icon: "check", kbd: "a" })}` : "",
+      pending && !editing ? btn("Edit", { icon: "edit", kbd: "e" }) : "",
       { href: "#", label: "Inbox" })}
     ${head(`Add a rule to ${PROPOSAL.name}'s guidelines`, [lnk(PROPOSAL.automation, "#"), "from 3 of your decisions", html`proposed ${PROPOSAL.age} ago`])}
+    ${pending ? questionBlock(PROPOSAL_Q(check === "fine" || check === "fixes" ? "accept" : check === "breaks" ? "reject" : null), null, editing ? { suspended: "You are editing the rule: the recommendation was for the rule as proposed, and Enter does nothing." } : {}) : ""}
     ${status === "accepted" ? alert("Accepted: the rule is in learned.md.", html`The automation's next runs read it. Revert it from ${lnk("the automation's Learning card", "#")} if it does not help.`, "ok") : ""}
     ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${PROPOSAL.file}</span>`,
       body: editing
@@ -153,9 +171,10 @@ function suggestionDetail({ status = "pending" } = {}) {
   const pending = status === "pending";
   return html`
     ${dhead(html`${pill(pending ? "suggested setting" : status, pending ? "info" : status === "applied" ? "ok" : "")}<span class="muted">from its runs · medium risk</span>`,
-      pending ? html`${btn("Keep as is", { icon: "x", kbd: "r" })}${btn("Change…", { kind: "primary", icon: "check", kbd: "a" })}` : "",
+      "",
       { href: "#", label: "Inbox" })}
     ${head(`Run ${SUGGESTION.name} less often`, [lnk(SUGGESTION.automation, "#"), "from 12 scheduled runs on 6 days", html`suggested ${SUGGESTION.age} ago`])}
+    ${pending ? questionBlock(SCHEDULE_Q) : ""}
     ${status === "applied" ? alert("Changed: it now runs hourly.", html`Undo it from ${lnk("the automation's Learning card", "#")} while the file still says hourly.`, "ok") : ""}
     ${status === "stale" ? alert("No longer suggested.", "A scheduled run at 14:30 found something: a new failure on main. Nothing was changed.", "warn") : ""}
     ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${SUGGESTION.file}</span>`,
@@ -585,6 +604,12 @@ view("inbox", {
   label: "Inbox", icon: "inbox", summary: "Outward actions automations proposed. Nothing leaves without passing through here.",
   states: {
     needs: { label: "Everything waiting on you, by urgency (#28)", covers: ["GET /needs", "held first", "health checks, definitions, alert channels, disk", "one count"], badges: { inbox: 9 }, render: () => { top(["Work", "Inbox"]); const { list: L, detail: D } = layout("split"); L(list("pending", "", { needs: true })); D(empty("Select something", "Drafts, suggestions, and anything else that needs you: each with the one button that deals with it.", { icon: "inbox" })); } },
+    "question-suggestion": { label: "A suggested setting: the recommendation, its reason and its effect; Enter changes (#46)", sel: true, covers: ["Question kind suggestion", "reason quotes 12 runs, 6 days", "Change… opens the exact line first", "1 changes, 2 keeps"], render: () => suggestionPage() },
+    "question-autopilot": { label: "An earned autopilot widens what runs may do: it says so first, with the Widens mark (#46)", sel: true, tall: true, covers: ["widens: true", "never recommended under a hold or tripwire (then it goes stale)"], render: () => { top(["Work", "Inbox", "Earned autopilot"]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", AP.id, { ap: "offer", sug: false })); D(html`${head("Let team-note drafts from pr-digest send on their own?", [lnk("pr-digest", "#"), "you approved the last 10 unchanged", "over 12 days"])}${questionBlock(AUTOPILOT_Q)}`); } },
+    "question-proposal-editing": { label: "A rule being edited: the recommendation was for the rule as proposed, so nothing is recommended and no key answers (#46)", sel: true, covers: ["a question applies only to the state it was computed for", "Accept for an edit no check covers asks first"], render: () => proposalPage({ check: "fine", editing: true }) },
+    "question-none": { label: "A proposed rule not checked yet: nothing is chosen for you, Enter does nothing (#46)", sel: true, covers: ["recommended: None", "choices and effects still shown", "digits 1 to 3 choose"], render: () => proposalPage({ check: "unchecked" }) },
+    "question-proposal-breaks": { label: "A proposed rule whose check found a break: Reject is recommended (#46)", sel: true, covers: ["with it, 1 eval fail"], render: () => proposalPage({ check: "breaks" }) },
+    "question-proposal-checked": { label: "A low-risk rule that every eval passes with: Accept is recommended (#46)", sel: true, covers: ["from 3 of your decisions, low risk, every eval passes"], render: () => proposalPage({ check: "fine" }) },
     "need-held": { label: "A held automation: open the run that tripped (#28)", sel: true, covers: ["tripped_by", "Not an attack is on the run"], badges: { inbox: 9 }, render: () => { top(["Work", "Inbox", NEEDS[0].title]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", NEEDS[0].key, { needs: true })); D(needDetail(NEEDS[0])); } },
     "need-health": { label: "A failing health check: its runs are blocked (#28)", sel: true, covers: ["cached reports, Fail checks only", "never a check's output", "Check again"], badges: { inbox: 9 }, render: () => { top(["Work", "Inbox", NEEDS[1].title]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", NEEDS[1].key, { needs: true })); D(needDetail(NEEDS[1])); } },
     "need-problem": { label: "A definition that does not load: Fix… (#28)", sel: true, covers: ["problem_views", "Fix… dialog"], badges: { inbox: 9 }, render: () => { top(["Work", "Inbox", NEEDS[2].title]); const { list: L, detail: D } = layout("split", { sel: true }); L(list("pending", NEEDS[2].key, { needs: true })); D(needDetail(NEEDS[2])); } },
