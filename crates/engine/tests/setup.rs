@@ -41,7 +41,7 @@ const TOOL: &str = r#"case "$1 $2" in
   "--version "*) echo "tool 1.0.0";;
   "auth status") echo '{"loggedIn":true,"authMethod":"test"}';;
   "login status") echo "Logged in (test)";;
-  "mcp list") printf 'claude.ai Gmail: https://example.invalid/mcp - \xe2\x9c\x93 Connected\nclaude.ai Calendar: https://example.invalid/mcp - \xe2\x9c\x97 Failed to connect\n';;
+  "mcp list") printf 'claude.ai Gmail: https://example.invalid/mcp - \342\234\223 Connected\nclaude.ai Calendar: https://example.invalid/mcp - \342\234\227 Failed to connect\n';;
   "debug models") echo '{"models":[]}';;
 esac"#;
 
