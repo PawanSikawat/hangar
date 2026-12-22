@@ -1305,7 +1305,15 @@ async fn an_unfinished_run_near_its_deadline_gets_one_reminder() {
     assert!(item.detail.contains("1 draft(s) waiting"), "{}", item.detail);
     assert!(h.notes.sent.lock().expect("lock").iter().any(|(t, _)| t.contains("the vote closes")));
     // The alert declared its own urgency rule (#50): critical once its deadline is within the hour, kept with it.
-    let stored = e.store().list_alerts(Some(hangar_core::alerts::Kind::Deadline), None, 5).await.expect("alerts");
+    // The record is written by the alert's own task, after the notification: wait for it.
+    let mut stored = vec![];
+    for _ in 0..500 {
+        stored = e.store().list_alerts(Some(hangar_core::alerts::Kind::Deadline), None, 5).await.expect("alerts");
+        if !stored.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     let deadline = run.deadline.as_ref().expect("deadline").at;
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].rules, hangar_core::alerts::Rules::deadline(deadline));
