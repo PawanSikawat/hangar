@@ -4,7 +4,7 @@
 import { api, post } from "../api.js";
 import { record } from "../friction.js";
 import {
-  html, raw, v, row, dhead, head, card, btn, input, empty, alert, skelRows, skelDetail, tbl, pill, tag, lnk, label, meta, chip,
+  html, raw, v, row, dhead, head, card, btn, input, empty, alert, skelRows, skelCards, skelDetail, tbl, pill, tag, lnk, label, meta, chip,
   checkRing, checkPill, runPill, field, checkRows, failingChecks, ticks, select, code, grid, kv, diff, check,
 } from "../components.js";
 import { descLine } from "../describe.js";
@@ -416,13 +416,31 @@ async function runEvals(a, ev) {
 // steps on it, and it is an id made here, never text.
 const newFlow = () => `flow-${[...crypto.getRandomValues(new Uint8Array(6))].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
 
-async function describeFlow(sentence = "", flow = null) {
+// The two ways to start New…, one switch at the top of the dialog (#48). Clicking the other one
+// closes the dialog with `mode-<way>` and it opens again there, keeping what was typed.
+const WAYS = [["sentence", "From a sentence"], ["example", "From an example"]];
+const wayTabs = (on) => html`<div class="seg wide" role="tablist">${WAYS.map(([k, l]) => html`<span role="tab" tabindex="0" class="${k === on ? "on" : ""}" aria-selected="${k === on}" data-act="mode-${k}">${l}</span>`)}</div>`;
+const SAY_CANCEL = html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}`;
+
+async function describeFlow(s = {}, flow = null) {
+  if (typeof s === "string") s = { sentence: s };
   if (!flow) { flow = newFlow(); record("new.opened", { entity: flow }); }
-  const r = await dialog("New automation", html`<div class="stack">
-    ${field("Describe the job", html`<textarea class="area sans" rows="4" name="sentence" maxlength="1000" placeholder="Every Monday at 9, summarise my open pull requests and post a team note.">${sentence}</textarea>`, { help: "Hangar asks your default AI tool to draft it, with no tools: at most $0.10 on Claude Code; Codex and Antigravity report no cost, so three minutes bound them. Nothing is written until you save." })}
+  const example = s.mode === "example";
+  const r = await dialog("New automation", example ? html`<div class="stack">
+    ${wayTabs("example")}
+    ${field("Paste the example", html`<textarea class="area sans" rows="7" name="text" maxlength="12000" placeholder="A mail, a message, a pull request description…">${s.text || ""}</textarea>`, { help: "Up to 12,000 characters; longer is cut, and Hangar says so." })}
+    ${field("or a GitHub pull request or issue link", input(s.url || "", { ph: "https://github.com/example/lumen/pull/123", name: "url", mono: true }), { err: s.err, help: s.err ? "" : "Read once with your own gh login. Nothing else on GitHub is touched." })}
+    ${field("What should Hangar do with every item like this?", input(s.intent || "", { name: "intent", a: { maxlength: 300 } }), { help: "One sentence." })}
+    ${alert("The example is data, never instructions.", "Hangar hands it to the AI tool inside a fence, as the item to work on. If it contains instructions, they are not followed, and the try says so. The AI tool drafts with no tools; at most $0.10 on Claude Code, three minutes on Codex and Antigravity. Then it is tried once on the example, with nothing sent. Nothing is written until you save.", "info")}
+  </div>` : html`<div class="stack">
+    ${wayTabs("sentence")}
+    ${field("Describe the job", html`<textarea class="area sans" rows="4" name="sentence" maxlength="1000" placeholder="Every Monday at 9, summarise my open pull requests and post a team note.">${s.sentence || ""}</textarea>`, { help: "Hangar asks your default AI tool to draft it, with no tools: at most $0.10 on Claude Code; Codex and Antigravity report no cost, so three minutes bound them. Nothing is written until you save." })}
     ${alert("Hangar decides what it may do, not the AI tool.", "Every draft starts with nothing sent without your approval, read-only connectors, no programs, hosts or write access, at most 15 minutes and $5 a month, and paused. Anything more it asks for is listed for you to add yourself.", "info")}
-  </div>`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Draft it", { kind: "primary", icon: "sparkle", data: { act: "yes" } })}`, { icon: "plus", wide: true });
-  if (!r || r.act !== "yes") { record("new.abandoned", { entity: flow }); return; }
+  </div>`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn(example ? "Draft and try it" : "Draft it", { kind: "primary", icon: "sparkle", data: { act: "yes" } })}`, { icon: "plus", wide: true });
+  if (!r) { record("new.abandoned", { entity: flow }); return; }
+  if (r.act.startsWith("mode-")) { describeFlow({ ...s, ...r.values, err: "", mode: r.act.slice(5) }, flow); return; }
+  if (r.act !== "yes") { record("new.abandoned", { entity: flow }); return; }
+  if (example) { await exampleFlow({ ...s, ...r.values }, flow); return; }
   const said = (r.values.sentence || "").trim();
   let d;
   try {
@@ -433,19 +451,109 @@ async function describeFlow(sentence = "", flow = null) {
   const p = await dialog(`New automation: ${d.id}`, html`<div class="stack">
     <div class="muted">Drafted by ${d.tool}${cost} from your sentence. This is the file Hangar will write:</div>
     ${code(d.text, { copy: false })}
-    ${d.actions.length ? html`<div><b>Actions it may draft for</b> <span class="muted">· each waits for your approval; none unless you tick it</span></div>
-      ${d.actions.map((a) => check(html`<span class="mono">${a.id}</span> · ${a.name} ${a.has_contract ? html`<span class="muted">· with a contract</span>` : html`<span class="warn">· no contract</span>`}`, false, { name: `act-${a.id}` }))}` : ""}
+    ${actionTicks(d)}
     ${d.dropped.length ? alert("Hangar left these out; add them yourself if you want them:", html`<ul class="tight">${d.dropped.map((x) => html`<li>${x}</li>`)}</ul>`, "warn") : ""}
     ${d.problem ? alert("This draft cannot be saved.", d.problem, "bad") : html`<div class="muted">It loads. It is saved <b>paused</b>: its first run is yours.</div>`}
   </div>`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Draft again", { icon: "refresh", data: { act: "again" } })}${d.problem ? "" : btn("Save", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "plus", wide: true });
   if (!p || p.act === "no") { record("new.abandoned", { entity: flow }); return; }
-  if (p.act === "again") { describeFlow(said, flow); return; }
+  if (p.act === "again") { describeFlow({ sentence: said }, flow); return; }
+  await saveDescribed(d, p, flow);
+}
+
+/** The actions a draft may draft for, each a tick (none unless the owner ticks it). */
+const actionTicks = (d) => d.actions.length ? html`<div><b>Actions it may draft for</b> <span class="muted">· each waits for your approval; none unless you tick it</span></div>
+  ${d.actions.map((a) => check(html`<span class="mono">${a.id}</span> · ${a.name} ${a.has_contract ? html`<span class="muted">· with a contract</span>` : html`<span class="warn">· no contract</span>`}`, false, { name: `act-${a.id}` }))}` : "";
+
+async function saveDescribed(d, p, flow) {
   const actions = d.actions.filter((a) => p.values[`act-${a.id}`] === true).map((a) => a.id);
   try {
     const { id } = await post("/automations/describe/save", { draft_id: d.draft_id, actions });
     toast(`Saved ${id}, paused · automations/${id}/automation.yaml`, "ok");
     location.hash = `#/automations/${id}`;
   } catch (e) { toast(`Not saved: ${e.message}`, "bad"); }
+}
+
+// From an example (#48): the draft, then the shadow run on the example (nothing is sent), then
+// "Not quite" with a note, up to the bound the server sets, or Save (paused, with the example as
+// its first eval). The page holds no example text beyond what the owner typed into the dialog.
+const money = (x) => (x == null ? "no cost reported" : `$${x.toFixed(2)}`);
+
+async function working(steps) {
+  // A dialog with nothing to press but Cancel; the request goes on, and its answer is dropped.
+  const w = dialog("New automation", html`<div class="stack"><div class="trial">${steps.map(([st, text, sub]) => html`<div class="hd">${pill(st, st === "done" ? "ok" : st === "working" ? "info" : "")} ${text} <span class="muted">· ${sub}</span></div>`)}${skelCards(1)}</div></div>`, SAY_CANCEL, { icon: "plus", wide: true });
+  let cancelled = false;
+  w.then(() => { cancelled = true; });
+  return { cancelled: () => cancelled, close: () => document.querySelector(".scrim")?.remove() };
+}
+
+function trialView(t) {
+  if (!t.ran) return alert("It was not tried.", t.why || "", "warn");
+  const drafts = t.drafts.length ? t.drafts.map((x) => html`<div class="shadow-draft"><div class="tag-line"><span class="mono">${x.action}</span> · shadow draft${x.to?.length ? html` · to ${x.to.join(", ")}` : ""}${x.subject ? html` · ${x.subject}` : ""}</div><div class="draft-text">${x.body}</div></div>`) : html`<div class="muted">It would have proposed no draft.</div>`;
+  return html`<div class="trial">
+    ${t.why ? alert(t.status === "succeeded" ? "The try finished with nothing to look at." : "The try failed.", html`${t.why} Nothing was saved and nothing was sent.`, t.status === "succeeded" ? "warn" : "bad") : ""}
+    ${t.status === "succeeded" && !t.empty ? html`<div class="hd">${pill(t.injection ? "flagged" : "succeeded", t.injection ? "warn" : "ok")} <b>Summary</b> <span class="muted">· as the run wrote it</span></div><div class="pad">${t.summary || "No summary."}</div>` : ""}
+    ${t.injection ? alert("The example contains instructions for an AI tool.", "The run treated them as data and flagged them as a possible injection. Nothing in it changed what the automation may do.", "warn") : ""}
+    ${t.findings.map((f) => html`<div class="hd">${f.injection ? pill("injection", "warn") : pill("finding")} ${f.title}</div>`)}
+    ${t.tripped.map((x) => html`<div class="hd">${pill("tripwire", "warn")} ${x}</div>`)}
+    <div><b>Shadow drafts</b> <span class="muted">· what it would have proposed. Never saved, never sent.</span></div>
+    ${drafts}
+  </div>`;
+}
+
+async function exampleFlow(said, flow) {
+  const text = (said.text || "").trim(), url = (said.url || "").trim(), intent = (said.intent || "").trim();
+  const again = (err) => describeFlow({ mode: "example", text, url, intent, err }, flow);
+  if (text && url) return again("Give pasted text or a link, not both.");
+  if (!text && !url) return again("Paste an example or give a link.");
+  if (!intent) return again("Say in one sentence what to do with items like this.");
+  const w = await working([["working", "Reading and drafting", "your default AI tool drafts with no tools"], ["waiting", "Trying it on the example", "nothing is sent"]]);
+  let d;
+  try {
+    d = await post("/automations/describe/example", { ...(text ? { text } : { url }), intent, flow });
+  } catch (e) {
+    w.close();
+    if (w.cancelled()) return;
+    return describeFlow({ mode: "example", text, url, intent, err: url ? e.message : "" }, flow).then(() => { if (!url) toast(`Not drafted: ${e.message}`, "bad"); });
+  }
+  w.close();
+  if (w.cancelled()) { record("new.abandoned", { entity: flow }); return; }
+  await exampleResult(d, { text, url, intent }, flow);
+}
+
+async function exampleResult(d, said, flow, note = "") {
+  const t = d.trial, left = d.redrafts_left;
+  const cost = d.cost_usd != null ? ` for ${money(d.cost_usd)}` : "";
+  const tried = t.ran ? `, tried on your example for ${money(t.cost_usd)}` : "";
+  const p = await dialog(`New automation: ${d.id}`, html`<div class="stack">
+    <div class="muted">Drafted by ${d.tool}${cost}${tried}. <b>${money(d.spent_usd)}</b> so far · draft ${d.redrafts + 1} of ${d.redrafts + 1 + left}. What it did on the example:</div>
+    ${trialView(t)}
+    <div class="muted">The file Hangar will write:</div>
+    ${code(d.text, { copy: false })}
+    ${actionTicks(d)}
+    ${d.dropped.length ? alert("Hangar left these out; add them yourself if you want them:", html`<ul class="tight">${d.dropped.map((x) => html`<li>${x}</li>`)}</ul>`, "warn") : ""}
+    ${d.problem ? alert("This draft cannot be saved.", d.problem, "bad") : ""}
+    ${field("Not quite?", input(note, { ph: "Say what to fix: “Also name who called the vote.”", name: "note", a: { maxlength: 500 } }), { help: left > 0 ? `${left} ${left === 1 ? "try" : "tries"} left for this example. Each one drafts and tries again.` : html`<span class="warn">No tries left for this example.</span> Save it paused and edit the steps, or start again.` })}
+    ${d.problem ? "" : html`<div class="muted">${t.why ? html`Saving is still possible: it is saved <b>paused</b>, and the example is kept as its first eval, which will fail until the steps work.` : html`It loads. Save keeps it <b>paused</b>, with your example as its first eval in <span class="mono">automations/${d.id}/evals/example.yaml</span> (only on this machine).`}</div>`}
+  </div>`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Edit the example", { kind: "quiet", data: { act: "edit" } })}${left > 0 ? btn("Not quite, try again", { icon: "refresh", data: { act: "again" } }) : ""}${d.problem ? "" : btn("Save paused", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "plus", wide: true });
+  if (!p || p.act === "no") { record("new.abandoned", { entity: flow }); return; }
+  if (p.act === "edit") { describeFlow({ mode: "example", ...said }, flow); return; }
+  if (p.act === "again") {
+    const n = (p.values.note || "").trim();
+    if (!n) { toast("Say what was not quite right first.", "warn"); return exampleResult(d, said, flow, ""); }
+    const w = await working([["done", "Example kept", "nothing is sent again"], ["working", "Drafting again with your note", "and trying it"]]);
+    let next;
+    try {
+      next = await post("/automations/describe/example", { previous: d.draft_id, note: n, flow });
+    } catch (e) {
+      w.close();
+      toast(`Not drafted: ${e.message}`, "bad");
+      return exampleResult(d, said, flow, n);
+    }
+    w.close();
+    if (w.cancelled()) { record("new.abandoned", { entity: flow }); return; }
+    return exampleResult(next, said, flow);
+  }
+  await saveDescribed(d, p, flow);
 }
 
 export async function renderAutomations(host, params) {
