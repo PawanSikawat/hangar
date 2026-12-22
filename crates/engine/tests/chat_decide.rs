@@ -1168,8 +1168,8 @@ async fn a_socket_that_drops_at_once_is_redialled_with_growing_waits_and_telegra
     // Waits of 20, 40, 80, 160, 200 ms (give or take a quarter): about eight dials, not the forty-five
     // a wait that went back to 20 ms after every hello would make.
     assert!(h.fake.connects() >= 3 && h.fake.connects() < 16, "{} dials in 900 ms", h.fake.connects());
-    let st = h.e.chat_status(ChannelKind::Slack).expect("status");
-    assert_eq!(st.state, "paused");
+    // Between dials it waits ("paused"); a sample can land on a dial ("connecting"), so wait for the wait.
+    until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "paused")).await;
 
     // Telegram says "retry in 2 seconds": the next wait is that, not the 20 ms of the test's backoff.
     h.fake.set(|s| s.retry_after = Some(2));
