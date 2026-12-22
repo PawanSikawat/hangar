@@ -10,8 +10,15 @@ Rules for any AI tool or person changing the website. The repository-wide rules 
 - Site changes land on `site-dev` first, are reviewed on the preview, and are promoted by a pull request from
   `site-dev` to `main`. Do not open feature branch to `main` pull requests for the site: that makes the two
   branches diverge. If they diverge, fast-forward `site-dev` to `main` once, then resume.
-- `.github/workflows/site.yml` builds both and publishes them together. It also runs on every published
-  release and every six hours, so `/changelog` follows the GitHub releases.
+- `.github/workflows/site.yml` builds both and publishes them together. It runs only from `main`'s copy of
+  the workflow (a push to `main` touching `site/`, every six hours, or by hand), never from `site-dev`:
+  a `site-dev` push cannot change what deploys. After pushing `site-dev`, run
+  `gh workflow run site.yml --ref main` (or wait up to six hours). The six-hourly run keeps `/changelog`
+  following the GitHub releases (a `release` trigger would run on a tag ref, which the `github-pages`
+  environment refuses).
+- The `site-dev` code is built in its own job with no permissions and no token. Production files come only
+  from `main`'s build, and the preview is copied only into `dev/`, with symlinks rejected. The preview's
+  changelog uses the anonymous GitHub API and may show the "could not be loaded" line when it is rate-limited.
 
 ## Base-aware paths (always)
 
@@ -40,5 +47,5 @@ npm test
 
 The workflow follows the repository's rules (`.agents/rules/releasing.md`): every `uses:` pinned to a full commit
 SHA with the version as a trailing comment, first-party `actions/*` only, `contents: read` by default with
-`pages: write` and `id-token: write` only on the deploy job, which builds nothing. Run `sh scripts/workflow-check.sh`
-after editing it.
+`pages: write` and `id-token: write` only on the deploy job, which has no `run:` step, checkout or local action.
+Run `sh scripts/workflow-check.sh` and `sh scripts/workflow-check-test.sh` after editing it.

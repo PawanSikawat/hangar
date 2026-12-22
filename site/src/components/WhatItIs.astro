@@ -6,7 +6,7 @@ const flow = [
   { k: 'Result', v: 'summary, findings, action items' },
   { k: 'Drafts', v: 'proposed, never sent' },
   { k: 'Inbox', v: 'you approve or reject' },
-  { k: 'Outward action', v: 'exactly the text you approved' },
+  { k: 'Outward action', v: 'exactly the text that was approved' },
 ];
 ---
 
@@ -16,9 +16,11 @@ const flow = [
       <span class="eyebrow">What it is</span>
       <h2>A control plane around the AI tools you already use.</h2>
       <p>
-        Hangar runs on your Mac. It schedules and follows runs of <strong>Claude Code</strong>, <strong>Codex</strong> and
-        <strong>Antigravity</strong>, confines each run to exactly what its definition allows, holds every outward action
-        for your decision, and learns from how you decide.
+        Hangar runs on your Mac; release builds also exist for Linux x86_64 (glibc 2.35+). It schedules and follows runs of
+        <strong>Claude Code</strong>, <strong>Codex</strong> and <strong>Antigravity</strong>, confines each run to what its
+        definition declares (within what each tool can enforce, see below), keeps outward actions waiting for your decision
+        unless you&rsquo;ve set an action to auto, and learns from how you decide. Every auto action runs inside its contract,
+        with an undo window.
       </p>
       <p>
         Scheduled agents are now built into the coding tools themselves. Hangar is the layer around them for work that

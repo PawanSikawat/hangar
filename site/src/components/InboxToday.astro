@@ -10,15 +10,13 @@ const items = [
     tag: 'Recommended answers',
     title: 'Every question comes with a recommendation.',
     body: 'Whenever Hangar asks you something, the page says what it recommends, why (with numbers from your own records) and what each choice does. Enter takes the recommended answer through the same button you would click. A choice that gives a run more power says "Widens:" first, and is never recommended while its automation is held.',
-    quote: 'Recommended: Review. Refused in 3 of its last 5 runs.',
-    note: 'Illustrative wording',
+    quote: 'refused in 3 of its last 5 runs',
   },
   {
     tag: 'Batch approve',
     title: 'Similar drafts, approved together after you read each one.',
     body: 'Drafts of one action from one automation show as one row. Open it, read every draft in full, take any out, and approve the rest with one key. Each draft still passes its own checks and gets its own undo window. New recipients, flagged or held work and drafts outside their contract always stay on their own row.',
     quote: '4 Reply on the dev list drafts from pr-review',
-    note: 'Illustrative wording',
   },
   {
     tag: 'Earned autopilot',
@@ -43,7 +41,6 @@ const items = [
           <h3>{it.title}</h3>
           <p>{it.body}</p>
           <blockquote>{it.quote}</blockquote>
-          {it.note && <small>{it.note}, in the style of the app.</small>}
         </article>
       ))}
     </div>
@@ -57,6 +54,5 @@ const items = [
   .card p { color: var(--ink-soft); font-size: 0.97rem; }
   .tag { font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--violet-text); }
   blockquote { margin: auto 0 0; padding: 0.7rem 0.95rem; border-left: 3px solid var(--violet); background: var(--violet-wash); border-radius: 0 8px 8px 0; font-family: var(--font-mono); font-size: 0.84rem; color: var(--ink); }
-  small { color: var(--ink-faint); font-size: 0.78rem; margin-top: -0.3rem; }
   @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
 </style>

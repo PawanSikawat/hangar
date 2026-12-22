@@ -30,9 +30,11 @@ the page says so and links to the releases instead of failing the build.
 ## Deploy
 
 `.github/workflows/site.yml` builds `main`'s `site/` into `/hangar/` and, when a `site-dev` branch
-exists, that branch's `site/` into `/hangar/dev/`. It runs on pushes to either branch that touch `site/`,
-on every published release, every six hours, and by hand. One-time setup: repository **Settings > Pages >
-Source: GitHub Actions**. See [AGENTS.md](AGENTS.md) for the working rules.
+exists, that branch's `site/` into `/hangar/dev/`. It always runs from `main`'s copy of the workflow: on
+pushes to `main` that touch `site/`, every six hours (which also refreshes the changelog), and by hand.
+After pushing `site-dev`, run `gh workflow run site.yml --ref main` or wait up to six hours.
+One-time setup: repository **Settings > Pages > Source: GitHub Actions**.
+See [AGENTS.md](AGENTS.md) for the working rules.
 
 ## Brand
 

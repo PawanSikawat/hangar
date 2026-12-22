@@ -118,12 +118,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: shellcheck install.sh scripts/install-test.sh scripts/wait-for-ci.sh scripts/wait-for-ci-test.sh scripts/workflow-check.sh
+      - run: shellcheck install.sh scripts/install-test.sh scripts/wait-for-ci.sh scripts/wait-for-ci-test.sh scripts/workflow-check.sh scripts/workflow-check-test.sh
       # Under the runner's /bin/sh (dash), with stand-ins for gh and curl (#12).
       - run: sh scripts/install-test.sh
       # The release gate's wait, with a stand-in gh (#40 Z1-F08).
       - run: sh scripts/wait-for-ci-test.sh
       # Pinned actions, no signing token in a job that builds (#40 Z1-F05, Z1-F06).
+      - run: sh scripts/workflow-check-test.sh
       - run: sh scripts/workflow-check.sh
 
   site:
@@ -134,8 +135,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: site/package-lock.json
       # Builds under both bases the deploy uses and checks every link and asset resolves.
       - name: Test, build and check links
         working-directory: site
