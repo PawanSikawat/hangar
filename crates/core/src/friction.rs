@@ -102,6 +102,12 @@ str_enum! {
         SnoozeSet => "snooze.set",
         /// A snoozed row came back (#50): `element` is its kind, `duration_ms` how long it was away.
         SnoozeReturned => "snooze.returned",
+        /// The owner came back from being away (#71): `count` is how many rows waited in the Inbox, `duration_ms` how
+        /// long they were away.
+        AwayReturned => "away.returned",
+        /// Every row that waited on a return is decided (#71): `count` is how many waited, `duration_ms` how long
+        /// they took to clear.
+        AwayCleared => "away.cleared",
         InboxSample => "inbox.sample",
         NewOpened => "new.opened",
         NewDrafted => "new.drafted",
@@ -622,6 +628,10 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         inbox_len.add(e.at, u64::from(e.count.unwrap_or(0)));
         inbox_oldest.add(e.at, e.duration_ms.unwrap_or(0));
     }
+    let mut away_clear = Samples::default();
+    for e in of_kind(Kind::AwayCleared) {
+        away_clear.add(e.at, e.duration_ms.unwrap_or(0));
+    }
     // A run waiting for a safety check Hangar runs itself is kept apart (`element` verify): the owner
     // did nothing in it, so it must not mix with the holds only the owner can clear.
     for e in of_kind(Kind::HoldReleased) {
@@ -865,6 +875,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         m(&q_plain, "question.resolve_time_plain", "Questions", "Time to answer, no recommendation shown", Unit::Ms),
         m(&per_sitting, "decide.per_sitting", "Decisions", "Decisions per sitting", Unit::Count),
         m(&inbox_len, "wait.inbox_length", "Waiting on you", "Inbox length", Unit::Count),
+        m(&away_clear, "away.clear_time", "Away", "Time to clear what waited after being away", Unit::Ms),
         m(&inbox_oldest, "wait.inbox_oldest", "Waiting on you", "Oldest row in the Inbox", Unit::Ms),
         m(&held, "wait.held", "Waiting on you", "Held by something only you can do", Unit::Ms),
         m(&verify_wait, "wait.verify", "Waiting on Hangar", "Held while Hangar checks a tool (nothing for you to do)", Unit::Ms),
@@ -983,6 +994,21 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
             None,
         ),
         tally("notify.snoozed", "Interruptions", "Rows snoozed", count_of(Kind::SnoozeSet), None),
+        tally(
+            "away.waiting",
+            "Away",
+            "Rows that waited when the owner came back from being away",
+            of_kind(Kind::AwayReturned).map(|e| e.count.unwrap_or(0) as usize).sum(),
+            None,
+        ),
+        tally("away.returns", "Away", "Returns from being away", count_of(Kind::AwayReturned), None),
+        tally(
+            "away.cleared",
+            "Away",
+            "Returns whose rows were all decided",
+            count_of(Kind::AwayCleared),
+            Some(count_of(Kind::AwayReturned)),
+        ),
         tally(
             "notify.snooze_returned",
             "Interruptions",

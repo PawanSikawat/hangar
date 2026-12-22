@@ -479,6 +479,12 @@ impl Secret {
         self.build(&a, quiet_text(counts, base), Heading::Quiet, Some(counts), base, at)
     }
 
+    /// The one folded message that says the owner is back (#71): what was held, how much waits, a link to Today.
+    pub fn back_request(&self, counts: &[DigestCount], waiting: usize, base: &str, at: &str) -> (String, String) {
+        let a = Alert::new(Kind::System, Rules::normal()).at("today");
+        self.build(&a, back_text(counts, waiting, base), Heading::Back, Some(counts), base, at)
+    }
+
     fn build(&self, a: &Alert, text: String, heading: Heading, counts: Option<&[DigestCount]>, base: &str, at: &str) -> (String, String) {
         match self {
             Secret::Slack { url } => (url.clone(), serde_json::json!({ "text": slack_escape(&text) }).to_string()),
@@ -487,14 +493,14 @@ impl Secret {
                 format!("https://api.telegram.org/bot{token}/sendMessage"),
                 serde_json::json!({ "chat_id": chat, "text": text }).to_string(),
             ),
-            Secret::Webhook { url } if matches!(heading, Heading::Summary | Heading::Quiet) => (
+            Secret::Webhook { url } if matches!(heading, Heading::Summary | Heading::Quiet | Heading::Back) => (
                 url.clone(),
                 serde_json::json!({
-                    "kind": if heading == Heading::Quiet { "quiet" } else { "digest" },
+                    "kind": match heading { Heading::Quiet => "quiet", Heading::Back => "back", _ => "digest" },
                     "severity": "info",
                     "text": text,
                     "counts": counts.unwrap_or_default(),
-                    "link": format!("{}/#/alerts", base.trim_end_matches('/')),
+                    "link": format!("{}/#/{}", base.trim_end_matches('/'), if heading == Heading::Back { "today" } else { "alerts" }),
                     "at": at,
                 })
                 .to_string(),
@@ -543,6 +549,7 @@ fn teams_card(a: &Alert, heading: Heading, text: &str) -> serde_json::Value {
         Heading::Test => ("Test", true),
         Heading::Summary => ("Daily summary", true),
         Heading::Quiet => ("Held during quiet hours", true),
+        Heading::Back => ("Welcome back", true),
     };
     let heading = title;
     let color = match urgency(a, Utc::now()).severity() {
@@ -577,6 +584,8 @@ enum Heading {
     Summary,
     /// What quiet hours held (#50).
     Quiet,
+    /// The owner is back from being away (#71).
+    Back,
 }
 
 /// When a channel (or this Mac) gets alerts (#31): each at once, or the
@@ -653,6 +662,27 @@ pub fn quiet_text(counts: &[DigestCount], base: &str) -> String {
 
 /// `head`, then each kind's count, then the link: the shape of every folded message.
 fn folded_text(head: &str, counts: &[DigestCount], base: &str) -> String {
+    format!("{head}: {}. Open: {}/#/alerts", kind_parts(counts).join("; "), base.trim_end_matches('/'))
+}
+
+/// What a message that says the owner is back says (#71): the counts of what was held while they were away, then how
+/// many things wait for them in the Inbox, and a link to Today, where the one list is. Counts and a link only.
+pub fn back_text(counts: &[DigestCount], waiting: usize, base: &str) -> String {
+    let held = if counts.is_empty() {
+        "nothing was held".to_string()
+    } else {
+        format!("held while you were away, {}", kind_parts(counts).join("; "))
+    };
+    let waits = match waiting {
+        0 => "Nothing waits for you.".to_string(),
+        1 => "1 thing waits for you.".to_string(),
+        n => format!("{n} things wait for you."),
+    };
+    format!("Hangar, welcome back: {held}. {waits} Open: {}/#/today", base.trim_end_matches('/'))
+}
+
+/// Each kind's "label: count (automations)", in `Kind`'s order.
+fn kind_parts(counts: &[DigestCount]) -> Vec<String> {
     let mut parts = Vec::new();
     for kind in Kind::ALL {
         let of: Vec<&DigestCount> = counts.iter().filter(|c| c.kind == *kind).collect();
@@ -670,7 +700,7 @@ fn folded_text(head: &str, counts: &[DigestCount], base: &str) -> String {
         let who = if who.is_empty() { String::new() } else { format!(" ({})", who.join(", ")) };
         parts.push(format!("{}: {total}{who}", kind.label()));
     }
-    format!("{head}: {}. Open: {}/#/alerts", parts.join("; "), base.trim_end_matches('/'))
+    parts
 }
 
 /// Slack's mrkdwn: `<`, `>` and `&` escaped, so nothing becomes a link or a mention.
