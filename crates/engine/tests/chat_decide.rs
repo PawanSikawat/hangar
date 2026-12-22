@@ -2,6 +2,8 @@
 //! both services: an HTTP server for the Bot and Web APIs and a WebSocket
 //! server for Slack's Socket Mode. Nothing here reaches a real service.
 
+mod common;
+
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -1028,14 +1030,15 @@ async fn curl_carries_a_chat_call_with_its_token_in_a_private_file_and_hands_bac
     use hangar_engine::alerts::CurlSender;
     use hangar_engine::chat::{ChatCall, ChatHttp, CurlChat};
     let t = tempfile::tempdir().expect("tempdir");
-    let d = t.path().display();
-    let script = format!(
-        "#!/bin/sh\necho \"$@\" > \"{d}/args\"\nout=''\nwhile [ $# -gt 0 ]; do if [ \"$1\" = -K ]; then cp \"$2\" \"{d}/config\"; fi; if [ \"$1\" = --output ]; then out=\"$2\"; fi; shift; done\nprintf '{{\"ok\":true,\"ts\":\"1.2\"}}' > \"$out\"\nprintf 200\n"
+    let curl = common::stand_in(
+        &t.path().join("curl"),
+        &json!({
+            "args_file": t.path().join("args"),
+            "config_file": t.path().join("config"),
+            "output_body": "{\"ok\":true,\"ts\":\"1.2\"}",
+            "default": "200",
+        }),
     );
-    let curl = t.path().join("curl");
-    std::fs::write(&curl, script).expect("script");
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).expect("exec");
     let chat = CurlChat(CurlSender { scratch: t.path().join("scratch"), resolve: resolver(), curl });
     let call = |url: &str| ChatCall { url: url.into(), bearer: Some(BOT.into()), body: "{\"a\":1}".into(), max_time: 37 };
 
@@ -1320,9 +1323,7 @@ async fn a_cancelled_chat_call_removes_its_request_folder_and_startup_sweeps_old
     use hangar_engine::chat::{ChatCall, ChatHttp, CurlChat};
     let t = tempfile::tempdir().expect("tempdir");
     let curl = t.path().join("curl");
-    std::fs::write(&curl, "#!/bin/sh\nsleep 5\n").expect("script");
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).expect("exec");
+    common::stand_in(&curl, &json!({ "sleep_ms": 5000 }));
     let scratch = t.path().join("scratch");
     let chat = CurlChat(CurlSender { scratch: scratch.clone(), resolve: resolver(), curl });
     let call = ChatCall { url: "https://slack.com/api/chat.update".into(), bearer: Some(BOT.into()), body: "{}".into(), max_time: 20 };

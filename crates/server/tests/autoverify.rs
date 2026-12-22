@@ -2,6 +2,8 @@
 //! list and the run's detail, the AI tools page's data carries who started the check, and a
 //! failure is one row in `/api/needs`.
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -74,9 +76,7 @@ async fn a_waiting_run_and_a_failed_check_show_in_the_api() {
     let mut claude = std::path::PathBuf::new();
     for a in [Agent::Claude, Agent::Codex, Agent::Antigravity] {
         let rel = format!("bin/{a}");
-        std_write(&rel, "#!/bin/sh\necho tool 3.1.4\n");
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(r.join(&rel), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        common::stand_in(&r.join(&rel), &json!({ "default": "tool 3.1.4\n" }));
         yaml.push_str(&format!("  {a}: {{ binary: '{}' }}\n", r.join(&rel).display()));
         if a == Agent::Claude {
             claude = r.join(&rel);

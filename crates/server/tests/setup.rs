@@ -1,8 +1,8 @@
 //! First-run setup over HTTP (#47): finding is a read that writes nothing, one POST confirms, the page
 //! follows the view, and a starter is switched on only by its own route.
 
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,14 +51,6 @@ impl Prober for Passes {
     }
 }
 
-fn script(root: &Path, rel: &str, body: &str) -> std::path::PathBuf {
-    let p = root.join(rel);
-    std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).expect("write");
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    p
-}
-
 struct Api {
     router: axum::Router,
     token: String,
@@ -86,12 +78,14 @@ impl Api {
 async fn setup_is_found_confirmed_followed_and_switched_on_over_http() {
     let home = tempfile::tempdir().expect("home");
     let r = home.path();
-    let tool = script(
-        r,
-        "bin/claude",
-        "case \"$1 $2\" in\n  \"--version \"*) echo \"tool 1.0.0\";;\n  \"auth status\") echo '{\"loggedIn\":true}';;\nesac",
+    let tool = common::stand_in(
+        &r.join("bin/claude"),
+        &json!({ "rules": [
+            { "args": "--version", "say": "tool 1.0.0\n" },
+            { "args": "auth status", "say": "{\"loggedIn\":true}\n" },
+        ] }),
     );
-    let gh = script(r, "bin/gh", "exit 0");
+    let gh = common::stand_in(&r.join("bin/gh"), &json!({ "exit": 0 }));
     std::fs::write(
         r.join("hangar.yaml"),
         format!(

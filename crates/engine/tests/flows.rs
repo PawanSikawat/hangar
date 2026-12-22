@@ -1,5 +1,7 @@
 //! End-to-end engine flows with a scripted executor and a temporary home.
 
+mod common;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -628,12 +630,7 @@ async fn ai_tools_run_only_after_a_safety_check_and_run_with_picks_another() {
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
     // A stand-in Codex that reports a version on every platform.
-    write(r, "bin/codex", "#!/bin/sh\necho codex-cli 9.9.9\n");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(r.join("bin/codex"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
+    common::tool_printing(&r.join("bin/codex"), "codex-cli 9.9.9");
     let fake = r.join("bin/codex").display().to_string();
     write(
         r,
@@ -2294,11 +2291,7 @@ impl hangar_engine::executor::Executor for ProbeShell {
 /// A stand-in for an AI tool's program: Verify safety reads its `--version` first, and `/bin/sh` gives
 /// no usable answer where it is dash (Linux), so the probe tests name this instead.
 fn standin_tool(home: &Path) -> String {
-    use std::os::unix::fs::PermissionsExt;
-    let path = home.join("standin-tool");
-    std::fs::write(&path, "#!/bin/sh\necho 'standin 1.0.0'\n").expect("write the stand-in");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    path.display().to_string()
+    common::tool_printing(&home.join("standin-tool"), "standin 1.0.0").display().to_string()
 }
 
 #[tokio::test]
@@ -3686,9 +3679,7 @@ impl hangar_engine::executor::Executor for OutOfCredits {
 #[tokio::test]
 async fn a_verify_that_could_not_run_keeps_the_earlier_pass() {
     let home = tempfile::tempdir().expect("tempdir");
-    let bin = home.path().join("fake-claude");
-    write(home.path(), "fake-claude", "#!/bin/sh\necho '9.8.7'\n");
-    std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
+    let bin = common::tool_printing(&home.path().join("fake-claude"), "9.8.7");
     write(home.path(), "hangar.yaml", &format!("notifications: false\nclaude_binary: {}\n", bin.display()));
     let engine = Engine::builder(home.path())
         .store(Store::in_memory().expect("store"))

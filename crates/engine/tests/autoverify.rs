@@ -2,6 +2,8 @@
 //! runs wait instead of failing, a failure is one Inbox row, and a version that has not passed
 //! never runs an automation, for each tool.
 
+mod common;
+
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -31,9 +33,7 @@ fn write(root: &Path, rel: &str, text: &str) {
 /// tells Hangar the binary changed.
 fn install(root: &Path, agent: Agent, v: &str, tick: u64) -> PathBuf {
     let path = root.join("bin").join(agent.as_str());
-    write(root, &format!("bin/{agent}"), &format!("#!/bin/sh\necho tool {v}\n"));
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    common::tool_printing(&path, &format!("tool {v}"));
     let f = std::fs::OpenOptions::new().write(true).open(&path).expect("open");
     f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000 + tick)).expect("mtime");
     path
@@ -600,7 +600,7 @@ async fn the_row_of_a_check_that_could_not_run_goes_when_a_recheck_passes() {
 #[tokio::test]
 async fn a_slow_version_does_not_hold_the_scheduler() {
     let f = fixture(Agent::Claude, "", vec![], None);
-    write(&f.root, "bin/claude", "#!/bin/sh\nsleep 4\necho tool 2.0.0\n");
+    common::stand_in(&f.root.join("bin/claude"), &json!({ "sleep_ms": 4000, "default": "tool 2.0.0\n" }));
     let t = std::time::Instant::now();
     // The whole tick, which also runs the stale pass and the disk check (once none had a health
     // report yet, that asked the tool's version and waited for it): it returns at once.
@@ -614,9 +614,8 @@ async fn a_slow_version_does_not_hold_the_scheduler() {
 #[tokio::test]
 async fn a_failed_version_look_is_not_repeated_at_once() {
     let d = tempfile::tempdir().expect("tempdir");
-    write(d.path(), "tool", "#!/bin/sh\necho ran >> \"$0.count\"\necho nothing to see\n");
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(d.path().join("tool"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let count = d.path().join("tool.count");
+    common::stand_in(&d.path().join("tool"), &json!({ "count_file": count, "default": "nothing to see\n" }));
     assert_eq!(version(&d.path().join("tool")).await, None);
     assert_eq!(version(&d.path().join("tool")).await, None);
     let runs = std::fs::read_to_string(d.path().join("tool.count")).expect("count");
@@ -679,10 +678,8 @@ async fn the_owners_check_asks_for_the_version_again_and_never_records_unknown()
     let d = tempfile::tempdir().expect("tempdir");
     // The tool answers nothing readable until the test says otherwise (a file it reads, not a count of
     // its starts: a start that fails, as a just-written script can on Linux, must not shift the answers).
-    write(d.path(), "tool", "#!/bin/sh\nif [ -e \"$0.ready\" ]; then echo tool 3.1.4; else echo nothing; fi\n");
-    use std::os::unix::fs::PermissionsExt;
     let tool = d.path().join("tool");
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    common::stand_in(&tool, &json!({ "ready_file": d.path().join("tool.ready"), "say_ready": "tool 3.1.4\n", "default": "nothing\n" }));
     assert_eq!(version(&tool).await, None, "the first look fails and is remembered");
     write(d.path(), "tool.ready", "");
     assert_eq!(version(&tool).await, None, "and is not repeated at once");
@@ -690,9 +687,7 @@ async fn the_owners_check_asks_for_the_version_again_and_never_records_unknown()
 
     // The tool never gives a version: the check is refused, nothing is recorded.
     let home = tempfile::tempdir().expect("tempdir");
-    write(home.path(), "bin/mute", "#!/bin/sh\necho nothing\n");
-    let mute = home.path().join("bin/mute");
-    std::fs::set_permissions(&mute, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mute = common::tool_printing(&home.path().join("bin/mute"), "nothing");
     write(
         home.path(),
         "hangar.yaml",

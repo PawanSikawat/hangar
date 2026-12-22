@@ -55,6 +55,7 @@ The 2026-12-16 review found that every serious hole was a guarantee assumed inst
 - Rust: no `unsafe`, no `unwrap`/`expect` outside tests, typed errors (`EngineError`, `StoreError`, `ApiError`), clippy clean with `-D warnings`. Small modules with a doc comment saying what they own.
 - UI: markup only through `components.js` (`html\`…\``, which escapes); page CSS in `views.css` with tokens only; no new dependency or build step.
 - Every behaviour has a test at the lowest layer that can show it (unit in the module, flows in `crates/engine/tests`, HTTP in `crates/server/tests`, the binary in `crates/cli/tests`). A changed assertion is a red flag: justify it or investigate the code.
+- Tests never wait for time to pass, and never write a shell script as an AI tool (#66). The engine reads time only through its `Clock`: a test that needs an undo window, a deadline, a backoff or a timeout builds `Clock::manual()`, passes it with `EngineBuilder::clock` and advances it. A stand-in AI tool is a copy of `hangar-stand-in` (engine and server tests, `tests/common`) or `hangar fake-claude` / `fake-codex` / `fake-agy` (the binary's tests), so it behaves the same on macOS and Linux. A shell script is for a test of the shell feature itself (a command executor, an event source).
 - Think through failure modes: an empty event source, a definition that fails to load, a run killed mid-way, two edits racing, a disk that is full.
 - When you touch code that falls below this standard, fix it rather than flag it; call out anything large enough to need a conversation.
 

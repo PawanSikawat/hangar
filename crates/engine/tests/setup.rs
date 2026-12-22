@@ -3,8 +3,9 @@
 //! untrusted tool is passed over with its reason; no tool falls back to the demo; a half-done setup
 //! resumes after a restart; and the friction measures.
 
+mod common;
+
 use std::collections::{BTreeMap, HashMap};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,21 +30,19 @@ fn write(root: &Path, rel: &str, text: &str) {
     std::fs::write(p, text).expect("write");
 }
 
-fn script(root: &Path, rel: &str, body: &str) -> PathBuf {
-    write(root, rel, &format!("#!/bin/sh\n{body}\n"));
-    let p = root.join(rel);
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    p
+/// A stand-in AI tool at `path`: a version, a signed-in answer, and (for `claude`) its connectors.
+fn tool(path: &Path, version: &str) -> PathBuf {
+    common::stand_in(
+        path,
+        &serde_json::json!({ "rules": [
+            { "args": "--version", "say": format!("tool {version}\n") },
+            { "args": "auth status", "say": "{\"loggedIn\":true,\"authMethod\":\"test\"}\n" },
+            { "args": "login status", "say": "Logged in (test)\n" },
+            { "args": "mcp list", "say": "claude.ai Gmail: https://example.invalid/mcp - \u{2713} Connected\nclaude.ai Calendar: https://example.invalid/mcp - \u{2717} Failed to connect\n" },
+            { "args": "debug models", "say": "{\"models\":[]}\n" },
+        ] }),
+    )
 }
-
-/// A stand-in AI tool: a version, a signed-in answer, and (for `claude`) its connectors.
-const TOOL: &str = r#"case "$1 $2" in
-  "--version "*) echo "tool 1.0.0";;
-  "auth status") echo '{"loggedIn":true,"authMethod":"test"}';;
-  "login status") echo "Logged in (test)";;
-  "mcp list") printf 'claude.ai Gmail: https://example.invalid/mcp - \342\234\223 Connected\nclaude.ai Calendar: https://example.invalid/mcp - \342\234\227 Failed to connect\n';;
-  "debug models") echo '{"models":[]}';;
-esac"#;
 
 /// Passes or fails each tool's check, as the test says, and counts the checks it was asked for.
 #[derive(Debug, Default)]
@@ -102,24 +101,25 @@ struct H {
 }
 
 struct Opts {
-    gh: Option<&'static str>,
+    /// The exit status of the stand-in `gh` (`None`: there is none).
+    gh: Option<i32>,
     codex: bool,
     claude: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { gh: Some("exit 0"), codex: true, claude: true }
+        Opts { gh: Some(0), codex: true, claude: true }
     }
 }
 
 fn settings(root: &Path, o: &Opts) -> String {
     let tool = |name: &str, on: bool| match on {
-        true => script(root, &format!("bin/{name}"), TOOL).display().to_string(),
+        true => self::tool(&root.join(format!("bin/{name}")), "1.0.0").display().to_string(),
         false => root.join("bin/none").display().to_string(),
     };
     let gh = match o.gh {
-        Some(body) => script(root, "bin/gh", body).display().to_string(),
+        Some(code) => common::stand_in(&root.join("bin/gh"), &serde_json::json!({ "exit": code })).display().to_string(),
         None => root.join("bin/no-gh").display().to_string(),
     };
     format!(
@@ -389,7 +389,7 @@ async fn a_found_tool_that_is_known_to_fail_is_shown_with_its_reason_and_cannot_
 
 #[tokio::test]
 async fn no_tool_at_all_offers_the_offline_demo_and_starts_nothing() {
-    let h = harness(Opts { claude: false, codex: false, gh: Some("exit 0") });
+    let h = harness(Opts { claude: false, codex: false, gh: Some(0) });
     let d = h.e.setup_detect().await;
     assert!(d.proposed.is_none() && d.offline_demo && d.starters.is_empty(), "{d:?}");
     assert!(d.tools.iter().all(|t| t.state == "missing"));
@@ -403,9 +403,9 @@ async fn what_is_offered_follows_what_was_found() {
     let no_gh = harness(Opts { gh: None, ..Opts::default() });
     assert_eq!(no_gh.e.setup_detect().await.gh, "missing");
     assert_eq!(ids(&no_gh.e.setup_detect().await), ["first-mail-digest"]);
-    let signed_out = harness(Opts { gh: Some("exit 1"), ..Opts::default() });
+    let signed_out = harness(Opts { gh: Some(1), ..Opts::default() });
     assert_eq!(signed_out.e.setup_detect().await.gh, "signed_out");
-    let nothing = harness(Opts { gh: Some("exit 1"), claude: false, codex: true });
+    let nothing = harness(Opts { gh: Some(1), claude: false, codex: true });
     assert!(ids(&nothing.e.setup_detect().await).is_empty(), "no gh and no connector: no starter");
     // A starter that is not offered cannot be confirmed.
     let r = nothing.e.setup_start(Agent::Codex, vec!["first-pr-digest".into()]).await;
@@ -574,7 +574,7 @@ async fn a_resumed_setup_checks_the_tool_again_before_it_writes_whatever_step_it
     p.starters = vec!["first-pr-digest".into()];
     h.e.store().set_app_value("setup", &serde_json::to_value(&p).expect("json")).await.expect("saved");
     // The tool is upgraded while setup is stopped, and the new version fails its check.
-    script(h.home.path(), "bin/claude", &TOOL.replace("tool 1.0.0", "tool 2.0.0"));
+    tool(&h.home.path().join("bin/claude"), "2.0.0");
     h.judge.fail.lock().expect("lock").insert(Agent::Claude, "A write outside the run folder succeeded.".into());
     let before = snapshot(h.home.path());
     h.e.setup_resume().await.expect("resumed");
@@ -594,7 +594,7 @@ async fn a_tool_passed_over_is_a_record_not_a_verdict_and_can_be_retried_once_fi
     settled(&h.e).await;
     // The owner fixes the tool: a new version, which passes.
     h.judge.fail.lock().expect("lock").clear();
-    script(h.home.path(), "bin/claude", &TOOL.replace("tool 1.0.0", "tool 2.0.0"));
+    tool(&h.home.path().join("bin/claude"), "2.0.0");
     let d = h.e.setup_detect().await;
     let claude = d.tools.iter().find(|t| t.id == Agent::Claude).expect("claude");
     assert_eq!(claude.state, "unchecked", "the live status wins");

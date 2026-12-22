@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# The engine's stand-in AI tool (`../engine/src/bin/hangar-stand-in.rs`), built again here so these
+# tests can copy it (a package's tests only see its own binaries). Tests only.
+[[bin]]
+name = "hangar-stand-in-server"
+path = "../engine/src/bin/hangar-stand-in.rs"
+
 [dependencies]
 axum.workspace = true
 chrono.workspace = true

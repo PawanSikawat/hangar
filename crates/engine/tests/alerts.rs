@@ -3,6 +3,8 @@
 //! text; a cap per kind and hour holds back a flood; a failing channel is
 //! told about once; settings and secrets stay in `state/`, never shown.
 
+mod common;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -348,15 +350,10 @@ async fn the_next_alert_says_how_many_the_cap_held_back() {
 
 /// A stand-in for curl: records its arguments and its config file, answers `code`.
 fn fake_curl(dir: &Path, code: &str) -> std::path::PathBuf {
-    let p = dir.join("curl");
-    let script = format!(
-        "#!/bin/sh\necho \"$@\" > \"{d}/args\"\nwhile [ $# -gt 0 ]; do if [ \"$1\" = -K ]; then cp \"$2\" \"{d}/config\"; fi; shift; done\nprintf {code}\n",
-        d = dir.display()
-    );
-    std::fs::write(&p, script).expect("script");
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("exec");
-    p
+    common::stand_in(
+        &dir.join("curl"),
+        &serde_json::json!({ "args_file": dir.join("args"), "config_file": dir.join("config"), "default": code }),
+    )
 }
 
 fn resolver(ip: &'static str) -> hangar_engine::kremote::Resolver {

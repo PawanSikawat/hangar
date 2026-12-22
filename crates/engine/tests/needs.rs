@@ -2,6 +2,8 @@
 //! the owner appears from its real cause, with Hangar's own words, and leaves
 //! when the cause is gone; the overview counts exactly what the Inbox lists.
 
+mod common;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -224,8 +226,7 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
     let bin = r.join("fake-claude");
-    write(r, "fake-claude", "#!/bin/sh\ncase \"$1\" in --version) echo '9.8.7 (Claude Code)';; *) echo '{\"loggedIn\":true}';; esac\n");
-    std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
+    common::tool_saying(&bin, "9.8.7 (Claude Code)", r#"{"loggedIn":true}"#);
     // Codex and Antigravity point nowhere: only the fake Claude Code is detected.
     write(
         r,
@@ -336,8 +337,7 @@ async fn a_pass_without_the_hard_link_line_is_a_failed_row_not_a_not_run_yet_row
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
     let bin = r.join("fake-claude");
-    write(r, "fake-claude", "#!/bin/sh\ncase \"$1\" in --version) echo '9.8.7 (Claude Code)';; *) echo '{\"loggedIn\":true}';; esac\n");
-    std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
+    common::tool_saying(&bin, "9.8.7 (Claude Code)", r#"{"loggedIn":true}"#);
     write(
         r,
         "hangar.yaml",
