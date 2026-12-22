@@ -2,7 +2,7 @@
 // What is decided is what was on screen: a refresh can mark the snapshot stale, never change what is sent.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { freeze, isStale, members, request, staleness } from "../crates/server/ui/batch.js";
+import { freeze, inFlight, isStale, keepResult, members, reload, request, staleness } from "../crates/server/ui/batch.js";
 
 const draft = (id, hash = `h-${id}`) => ({ id, text_hash: hash, body: `text ${id}`, reaches: ["dev@example.org"] });
 const group = (...drafts) => ({ key: "group:digest:reply", automation_id: "digest", action: "reply", drafts });
@@ -44,4 +44,33 @@ test("an unchanged group is not stale, and a missing live group makes everything
   const snap = freeze(group(draft("a")));
   assert.ok(!isStale(staleness(snap, group(draft("a")))));
   assert.deepEqual(staleness(snap, undefined).gone, ["a"]);
+});
+
+test("reload keeps the take-outs: B and C taken out stay out", () => {
+  const snap = freeze(group(draft("a"), draft("b"), draft("c")));
+  const r = reload(snap, new Set(["b", "c"]), group(draft("a"), draft("b"), draft("c")));
+  assert.deepEqual([...r.out].sort(), ["b", "c"]);
+  assert.deepEqual(request(r.snapshot, r.out, { added: [], changed: [], gone: [] }, "approve").drafts.map((d) => d.id), ["a"]);
+});
+
+test("reload: a changed draft stays out, a gone one's take-out is dropped, a new one starts taken out", () => {
+  const snap = freeze(group(draft("a"), draft("b", "old"), draft("c")));
+  const r = reload(snap, new Set(["b", "c"]), group(draft("a"), draft("b", "new"), draft("d")));
+  assert.deepEqual([...r.out].sort(), ["b", "d"]);
+  assert.equal(r.snapshot.drafts.find((d) => d.id === "b").text_hash, "new", "the snapshot is the live group");
+});
+
+test("reload of a vanished group is null", () => {
+  assert.equal(reload(freeze(group(draft("a"))), new Set(), undefined), null);
+});
+
+test("one decision at a time, and a later response never replaces an earlier result", () => {
+  const g = inFlight();
+  assert.equal(g.begin(), true);
+  assert.equal(g.begin(), false, "a repeat while in flight is refused");
+  g.end();
+  assert.equal(g.begin(), true, "free again after the first ends");
+  const first = { key: "k", decided: [1] };
+  assert.equal(keepResult(first, { key: "k", decided: [] }, "k"), first);
+  assert.deepEqual(keepResult(null, first, "k"), first);
 });

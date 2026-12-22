@@ -14,7 +14,7 @@ import { setCrumbs } from "../shell.js";
 import { fixProblem } from "../fix.js";
 import { copyText } from "../utils.js";
 import { noteBatch } from "../friction.js";
-import { freeze, staleness, isStale, members, request } from "../batch.js";
+import { freeze, staleness, isStale, members, request, reload, inFlight, keepResult } from "../batch.js";
 import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, actionOf } from "../suggest.js";
 
 /** The action's contract, each rule ticked against the draft's text (Hangar checks it, not the agent). */
@@ -118,7 +118,8 @@ export async function renderInbox(host, params) {
   let needs = [];
   let groups = []; // drafts that may be decided together (#45), computed by the server on every refresh
   // The open batch (#45): a frozen snapshot of what is drawn, what was taken out, how the live group differs, the result.
-  let batch = { key: "", snapshot: null, out: new Set(), stale: { added: [], changed: [], gone: [] }, cursor: 0, result: null };
+  let batch = { key: "", snapshot: null, out: new Set(), stale: { added: [], changed: [], gone: [] }, cursor: 0, result: null, vanished: false };
+  const deciding = inFlight();
   const showing = () => p.query.get("show") || "pending";
 
   list.innerHTML = v(html`<div class="list-top"></div><div class="rows"></div><div class="keys"></div>`);
@@ -769,7 +770,7 @@ export async function renderInbox(host, params) {
 
   /** A group is open on its list of drafts (not on a result). */
   const batchOpen = () => !!shown?.group && shown.id === p.id && !batch.result && !!batch.snapshot;
-  const freshBatch = (key) => ({ key, snapshot: null, out: new Set(), stale: { added: [], changed: [], gone: [] }, cursor: 0, result: null });
+  const freshBatch = (key) => ({ key, snapshot: null, out: new Set(), stale: { added: [], changed: [], gone: [] }, cursor: 0, result: null, vanished: false });
 
   /** After each refresh: freeze the group the first time it is seen; afterwards only note how the live group differs. */
   function syncBatch() {
@@ -780,14 +781,21 @@ export async function renderInbox(host, params) {
       return;
     }
     batch.stale = staleness(batch.snapshot, g);
+    batch.vanished = !g;
   }
 
-  /** Take the live group as the new snapshot: nothing is taken out, and the owner reads what is drawn. */
+  /** Take the live group as the new snapshot: take-outs are kept, drafts new to the group start taken out (see `reload`). */
   function reloadBatch() {
     const g = groups.find((x) => x.key === batch.key);
-    if (!g) return;
-    batch.snapshot = freeze(g);
-    batch.out = new Set();
+    const r = reload(batch.snapshot, batch.out, g);
+    if (!r) {
+      batch.vanished = true;
+      renderGroup(batch.key);
+      return;
+    }
+    batch.snapshot = r.snapshot;
+    batch.out = r.out;
+    batch.vanished = false;
     batch.stale = { added: [], changed: [], gone: [] };
     batch.cursor = 0;
     renderGroup(batch.key);
@@ -839,11 +847,13 @@ export async function renderInbox(host, params) {
     setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, title]);
     clearInterval(countdown);
     const res = batch.result;
-    const taking = members(g, batch.out, batch.stale).length;
+    const taking = batch.vanished ? 0 : members(g, batch.out, batch.stale).length;
     const top = detail.scrollTop;
     setKeys(!res);
     const st = batch.stale;
-    const staleNote = !res && isStale(st)
+    const staleNote = !res && batch.vanished
+      ? alert("These drafts are no longer a group.", html`Decide them one by one in the Inbox. ${lnk("Back to the Inbox", hashFor("#/inbox", p.query))}`, "warn")
+      : !res && isStale(st)
       ? alert("This batch changed while you were reading it.", html`${[st.added.length ? `${st.added.length} new draft${st.added.length === 1 ? "" : "s"} joined` : "", st.changed.length ? `${st.changed.length} changed` : "", st.gone.length ? `${st.gone.length} left` : ""].filter(Boolean).join(", ")}. What you approve is only what is shown below, minus anything changed or taken out. ${btn("Reload", { cls: "sm", icon: "refresh", data: { breload: "1" } })}`, "warn")
       : "";
     detail.innerHTML = v(html`
@@ -898,15 +908,18 @@ export async function renderInbox(host, params) {
   async function batchDecide(verb, reason) {
     const snapshot = batch.snapshot;
     const body = request(snapshot, batch.out, batch.stale, verb, reason);
-    if (!body.drafts.length) return;
+    if (!body.drafts.length || batch.vanished || batch.result || !deciding.begin()) return;
+    const key = batch.key;
     try {
       const res = await post("/drafts/batch", body);
       noteBatch(res.decided.map((d) => d.id));
-      batch.result = { ...res, snapshot };
+      batch.result = keepResult(batch.result, { ...res, snapshot, key }, key);
       const said = `${res.decided.length} ${verb === "approve" ? "approved" : "rejected"}${res.skipped.length ? `, ${res.skipped.length} skipped` : ""}`;
       toast(said, res.skipped.length ? "info" : "ok");
     } catch (e) {
       toast(e.message, "bad");
+    } finally {
+      deciding.end();
     }
     await refresh();
     await showDetail();
@@ -981,7 +994,7 @@ export async function renderInbox(host, params) {
   const isSuggestion = (x) => x && "to_words" in x;
   const decideSetting = async (x, how) => { if (x.status === "pending" && await how(x)) next(x.id); };
   const stopKeys = pageKeys({
-    a: () => { const d = acting("a", "approve"); if (isGroup(d)) { batchApprove(); return; } if (isSuggestion(d)) { decideSetting(d, changeSetting); return; } if (isProposal(d)) { if (d.status === "pending") accept(d); return; } if (d && d.status === "pending" && d.can_send && !stillChecking(d)) approve(d); },
+    a: (e) => { if (e?.repeat) return; const d = acting("a", "approve"); if (isGroup(d)) { batchApprove(); return; } if (isSuggestion(d)) { decideSetting(d, changeSetting); return; } if (isProposal(d)) { if (d.status === "pending") accept(d); return; } if (d && d.status === "pending" && d.can_send && !stillChecking(d)) approve(d); },
     e: () => { const d = acting("e", "edit"); if (isProposal(d) && d.status === "pending") { renderProposal(d, { editing: true }); detail.querySelector('input[name="rule"]')?.focus(); } },
     d: () => { const d = acting("d", "draft"); if (d && d.status === "pending" && d.can_draft && !stillChecking(d)) approve(d, "draft"); },
     u: () => { const d = acting("u", "undo"); if (d && d.status === "sending") undo(d); },
@@ -992,7 +1005,7 @@ export async function renderInbox(host, params) {
     k: () => (batchOpen() ? moveBatch(-1) : false),
     x: () => (batchOpen() ? takeOut(batch.cursor) : false),
     h: () => { const d = acting("h", "mark as sent by hand"); if (d && d.status === "failed" && d.nothing_sent) byHand(d); },
-    r: () => { const d = acting("r", "reject"); if (isGroup(d)) { batchReject(); return; } if (isSuggestion(d)) { decideSetting(d, keepSetting); return; } if (isProposal(d)) { if (d.status === "pending") rejectProposal(d); return; } if (d && d.status === "pending") reject(d); },
+    r: (e) => { if (e?.repeat) return; const d = acting("r", "reject"); if (isGroup(d)) { batchReject(); return; } if (isSuggestion(d)) { decideSetting(d, keepSetting); return; } if (isProposal(d)) { if (d.status === "pending") rejectProposal(d); return; } if (d && d.status === "pending") reject(d); },
   });
 
   rowsEl.innerHTML = v(skelRows(4));
@@ -1014,7 +1027,7 @@ export async function renderInbox(host, params) {
   return {
     async update(next) {
       p = next;
-      if (p.id !== batch.key) batch = { key: p.id, snapshot: null, out: new Set(), stale: { added: [], changed: [], gone: [] }, cursor: 0, result: null };
+      if (p.id !== batch.key) batch = freshBatch(p.id);
       await refresh();
       await showDetail();
     },
