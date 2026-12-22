@@ -445,6 +445,20 @@ impl Engine {
     /// one-click fix for a refused command. `dry_run` only returns the change.
     /// Returns the changed lines and the file.
     pub async fn add_grant(&self, id: &str, kind: GrantKind, value: &str, dry_run: bool) -> Result<(String, String)> {
+        self.add_grant_seen(id, kind, value, dry_run, None).await
+    }
+
+    /// [`Self::add_grant`] for a decision made on what the owner was shown (#62): `seen` is
+    /// [`hangar_core::seen::change`] of the change the dialog showed, compared with the change this
+    /// would write, inside the edit itself, so a file that changed in between is never written.
+    pub async fn add_grant_seen(
+        &self,
+        id: &str,
+        kind: GrantKind,
+        value: &str,
+        dry_run: bool,
+        seen: Option<&str>,
+    ) -> Result<(String, String)> {
         // Exactly one plain name (#8): no wildcard, list or YAML syntax can make
         // one click grant more than the one program or host the owner saw.
         let value = match kind {
@@ -464,7 +478,18 @@ impl Engine {
         if dry_run {
             return Ok((diff, rel));
         }
-        self.edit_definition(&path, |t| add_capability(t, key, value).map_err(EngineError::Invalid), &format!("{key} {value}")).await?;
+        self.edit_definition(
+            &path,
+            |t| {
+                let edited = add_capability(t, key, value).map_err(EngineError::Invalid)?;
+                if seen.is_some_and(|s| s != hangar_core::seen::change(&rel, &line_diff(t, &edited))) {
+                    return Err(EngineError::Conflict(hangar_core::seen::CHANGED.into()));
+                }
+                Ok(edited)
+            },
+            &format!("{key} {value}"),
+        )
+        .await?;
         self.audit("me", "definition.granted", format!("automation:{id}"), json!({ "kind": key, "value": value, "file": rel })).await;
         Ok((diff, rel))
     }

@@ -838,7 +838,7 @@ export async function renderAutomations(host, params) {
         });
         learnSlot.querySelectorAll("[data-revert]").forEach((b) => (b.onclick = async () => {
           try {
-            await post(`/proposals/${b.dataset.revert}/revert`);
+            await post(`/proposals/${b.dataset.revert}/revert`, undefined, l.proposals.find((r) => r.id === b.dataset.revert)?.seen);
             toast(`Rule removed from ${l.file}`, "ok");
             showDetail();
           } catch (e) { toast(e.message, "bad"); }

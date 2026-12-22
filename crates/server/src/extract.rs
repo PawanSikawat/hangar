@@ -1,11 +1,33 @@
 //! A JSON body that may be left out, without ever dropping one that was sent.
 
 use axum::body::to_bytes;
-use axum::extract::{FromRequest, Request};
+use axum::extract::{FromRequest, FromRequestParts, Request};
+use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use serde::de::DeserializeOwned;
 
 use crate::error::ApiError;
+
+/// What the page drew when the owner decided (#62): the `seen` fingerprint of the item, from the
+/// `X-Hangar-Seen` header. `None` when it was left out: the decision is refused then, never let through.
+#[derive(Debug, Clone, Default)]
+pub struct Seen(pub Option<String>);
+
+impl Seen {
+    /// The value, for the engine's comparison.
+    pub fn as_deref(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Seen {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let value = parts.headers.get("x-hangar-seen").and_then(|v| v.to_str().ok()).map(str::trim).filter(|v| !v.is_empty());
+        Ok(Seen(value.map(String::from)))
+    }
+}
 
 /// The most a JSON body may hold (axum's own `Json` allows the same).
 const LIMIT: usize = 2 * 1024 * 1024;

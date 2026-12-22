@@ -284,6 +284,9 @@ pub struct Inner {
     /// Held by every edit of a definition file, from reading it to keeping
     /// or undoing the change: two edits never interleave and lose one.
     pub(crate) edits: tokio::sync::Mutex<()>,
+    /// One decision at a time on a non-draft item (#62): its `seen` is compared and the decision made
+    /// under this, so two decisions cannot both pass on one fingerprint.
+    pub(crate) decisions: tokio::sync::Mutex<()>,
     /// Free GB on the home's disk and when it was measured (#19).
     pub(crate) disk: Mutex<Option<(std::time::Instant, Option<f64>)>>,
     /// When the owner was last told the disk is low, and how low (#19).
@@ -515,6 +518,7 @@ impl EngineBuilder {
                 stale_checked: Mutex::new(None),
                 records_alarm: Mutex::new(None),
                 edits: tokio::sync::Mutex::new(()),
+                decisions: tokio::sync::Mutex::new(()),
                 disk: Mutex::new(None),
                 disk_alarm: Mutex::new(None),
                 disk_waiting: std::sync::atomic::AtomicBool::new(false),

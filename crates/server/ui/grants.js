@@ -19,7 +19,7 @@ export async function applyGrant(automationId, fix) {
     html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn(fix.kind === "tool" ? `Add ${fix.value}` : "Add host", { kind: "primary", icon: "plus", data: { act: "yes" } })}`, { icon: "shield" });
   if (!ok || ok.act !== "yes") return false;
   try {
-    await post(`/automations/${automationId}/grants`, { kind: fix.kind, value: fix.value });
+    await post(`/automations/${automationId}/grants`, { kind: fix.kind, value: fix.value }, preview.seen);
     toast(`Saved to ${preview.file}; the next run can use it`, "ok");
     return true;
   } catch (e) {

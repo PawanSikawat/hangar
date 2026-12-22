@@ -30,8 +30,13 @@ let lockedHandler = null;
 /** What to do when the server says this page has no session. */
 export function whenLocked(fn) { lockedHandler = fn; }
 
-export async function api(path, { method = "GET", body } = {}) {
+/**
+ * `seen`: the fingerprint of the item the owner decided on, as it was drawn (#62). The server compares it
+ * with the item's current one and decides nothing if it changed, or if none is sent.
+ */
+export async function api(path, { method = "GET", body, seen } = {}) {
   const headers = {};
+  if (seen) headers["X-Hangar-Seen"] = seen;
   const t = token();
   if (t) headers["X-Hangar-Token"] = t;
   if (method !== "GET") headers["X-Hangar"] = "1";
@@ -56,7 +61,7 @@ export async function api(path, { method = "GET", body } = {}) {
   return data;
 }
 
-export const post = (path, body) => api(path, { method: "POST", body });
+export const post = (path, body, seen) => api(path, { method: "POST", body, seen });
 export const patchJson = (path, body) => api(path, { method: "PATCH", body });
 export const del = (path) => api(path, { method: "DELETE" });
 export const put = (path, body) => api(path, { method: "PUT", body });

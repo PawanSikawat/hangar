@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::parse_list;
 use crate::error::ApiResult;
+use crate::extract::Seen;
+use hangar_engine::seen::Subject;
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -26,6 +28,8 @@ pub struct ProposalView {
     evidence_signals: Vec<Signal>,
     /// Accept, reject or snooze, with Hangar's recommendation (#46); pending ones only.
     question: Option<hangar_core::question::Question>,
+    /// The fingerprint of what is shown (#62): accepting, rejecting, snoozing or reverting names it.
+    seen: String,
 }
 
 async fn view(e: &Engine, p: Proposal) -> ApiResult<ProposalView> {
@@ -33,7 +37,8 @@ async fn view(e: &Engine, p: Proposal) -> ApiResult<ProposalView> {
     let automation_name = e.registry().automations.get(&automation_id).map_or_else(|| automation_id.clone(), |a| a.spec.name.clone());
     let evidence_signals = e.store().signals_by_id(&p.evidence).await?;
     let question = e.proposal_question(&p).await;
-    Ok(Json(ProposalView { proposal: p, automation_id, automation_name, evidence_signals, question }))
+    let seen = hangar_core::seen::proposal(&p, question.as_ref());
+    Ok(Json(ProposalView { proposal: p, automation_id, automation_name, evidence_signals, question, seen }))
 }
 
 pub async fn list(State(e): State<Engine>, Query(q): Query<ProposalQuery>) -> ApiResult<Vec<ProposalView>> {
@@ -62,10 +67,12 @@ pub struct AcceptBody {
 pub async fn accept(
     State(e): State<Engine>,
     Path(id): Path<String>,
+    seen: Seen,
     crate::extract::OptJson(b): crate::extract::OptJson<AcceptBody>,
 ) -> ApiResult<ProposalView> {
     let rule = b.rule;
-    let p = e.accept_proposal(&id, rule).await?;
+    // The rule as the owner edited it is theirs to change: what they were shown is the proposal.
+    let p = e.guarded(Subject::Proposal(&id), seen.as_deref(), e.accept_proposal(&id, rule)).await?;
     view(&e, p).await
 }
 
@@ -78,19 +85,20 @@ pub struct RejectBody {
 pub async fn reject(
     State(e): State<Engine>,
     Path(id): Path<String>,
+    seen: Seen,
     crate::extract::OptJson(b): crate::extract::OptJson<RejectBody>,
 ) -> ApiResult<ProposalView> {
-    let p = e.reject_proposal(&id, b.reason).await?;
+    let p = e.guarded(Subject::Proposal(&id), seen.as_deref(), e.reject_proposal(&id, b.reason)).await?;
     view(&e, p).await
 }
 
-pub async fn snooze(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<ProposalView> {
-    let p = e.snooze_proposal(&id).await?;
+pub async fn snooze(State(e): State<Engine>, Path(id): Path<String>, seen: Seen) -> ApiResult<ProposalView> {
+    let p = e.guarded(Subject::Proposal(&id), seen.as_deref(), e.snooze_proposal(&id)).await?;
     view(&e, p).await
 }
 
-pub async fn revert(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<ProposalView> {
-    let p = e.revert_proposal(&id).await?;
+pub async fn revert(State(e): State<Engine>, Path(id): Path<String>, seen: Seen) -> ApiResult<ProposalView> {
+    let p = e.guarded(Subject::Proposal(&id), seen.as_deref(), e.revert_proposal(&id)).await?;
     view(&e, p).await
 }
 

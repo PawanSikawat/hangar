@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::parse_list;
 use crate::error::ApiResult;
+use crate::extract::Seen;
+use hangar_engine::seen::Subject;
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -100,20 +102,26 @@ pub struct ApplyBody {
     hash: Option<String>,
 }
 
+/// Change: the exact change with `dry_run` (a preview, nothing decided), else written on the
+/// suggestion as it was shown (`seen`) and the file as it was previewed (`hash`).
 pub async fn apply(
     State(e): State<Engine>,
     Path(id): Path<String>,
+    seen: Seen,
     crate::extract::OptJson(b): crate::extract::OptJson<ApplyBody>,
 ) -> ApiResult<TunePreview> {
-    Ok(Json(e.apply_suggestion(&id, b.hash.as_deref(), b.dry_run).await?))
+    if b.dry_run {
+        return Ok(Json(e.apply_suggestion(&id, b.hash.as_deref(), true).await?));
+    }
+    Ok(Json(e.guarded(Subject::Suggestion(&id), seen.as_deref(), e.apply_suggestion(&id, b.hash.as_deref(), false)).await?))
 }
 
-pub async fn dismiss(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<SuggestionView> {
-    let s = e.dismiss_suggestion(&id).await?;
+pub async fn dismiss(State(e): State<Engine>, Path(id): Path<String>, seen: Seen) -> ApiResult<SuggestionView> {
+    let s = e.guarded(Subject::Suggestion(&id), seen.as_deref(), e.dismiss_suggestion(&id)).await?;
     Ok(Json(e.suggestion(&s.id).await?))
 }
 
-pub async fn undo(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<SuggestionView> {
-    let s = e.undo_suggestion(&id).await?;
+pub async fn undo(State(e): State<Engine>, Path(id): Path<String>, seen: Seen) -> ApiResult<SuggestionView> {
+    let s = e.guarded(Subject::Suggestion(&id), seen.as_deref(), e.undo_suggestion(&id)).await?;
     Ok(Json(e.suggestion(&s.id).await?))
 }

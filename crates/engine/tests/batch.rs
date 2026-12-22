@@ -238,8 +238,8 @@ async fn known(h: &H, action: &'static str, to: Option<&'static str>) {
     make(h, P { status: DraftStatus::Sent, to, ..P::new(action, "earlier") }).await;
 }
 
-fn shown(d: &Draft) -> Shown {
-    Shown { id: d.id.clone(), text_hash: hangar_core::remote::text_hash(d) }
+fn shown(h: &H, d: &Draft) -> Shown {
+    Shown { id: d.id.clone(), seen: hangar_core::seen::draft(d, &h.e.contract_checks(d), false) }
 }
 
 async fn groups(h: &H) -> Vec<(String, Vec<String>)> {
@@ -278,12 +278,12 @@ async fn similar_drafts_group_by_automation_and_action_and_a_lone_one_does_not()
     // Another automation sends this action to nobody it has sent to before: never in a group, however many.
     make(&h, P { automation: "other", ..P::new("log", "o2") }).await;
     assert_eq!(groups(&h).await.len(), 1);
-    let out = h.e.decide_batch(Verb::Approve, vec![shown(&other_a)], None).await.expect("batch");
+    let out = h.e.decide_batch(Verb::Approve, vec![shown(&h, &other_a)], None).await.expect("batch");
     assert_eq!(out.skipped.len(), 1);
     assert!(out.skipped[0].why.contains(Alone::NewRecipient.reason()), "{}", out.skipped[0].why);
     // The hash a group gives is the hash of exactly that text.
     let g = h.e.draft_groups().await.expect("groups");
-    assert!(g[0].drafts.iter().all(|(d, hash)| *hash == hangar_core::remote::text_hash(d)));
+    assert!(g[0].drafts.iter().all(|(d, hash)| *hash == hangar_core::seen::draft(d, &h.e.contract_checks(d), false)));
 }
 
 /// One draft that must stay alone next to a clean group: it is out of the group, and a batch that names it skips it, with the reason.
@@ -291,7 +291,7 @@ async fn stays_alone(h: &H, odd: Draft, why: Alone) {
     let clean = groups(h).await;
     assert_eq!(clean.len(), 1, "the clean group stays");
     assert!(!clean[0].1.contains(&odd.id), "{why:?}: left out of the group");
-    let out = h.e.decide_batch(Verb::Approve, vec![shown(&odd)], None).await.expect("batch");
+    let out = h.e.decide_batch(Verb::Approve, vec![shown(h, &odd)], None).await.expect("batch");
     assert!(out.decided.is_empty(), "{why:?}: nothing decided: {out:?}");
     assert_eq!(out.skipped.len(), 1);
     assert!(out.skipped[0].why.contains(why.reason()), "{why:?}: {}", out.skipped[0].why);
@@ -367,7 +367,7 @@ async fn every_draft_that_must_stay_alone_does() {
     h.e.store().trip("digest", "some-run").await.expect("trip");
     assert!(groups(&h).await.is_empty(), "held: the whole group goes");
     let d = h.e.store().list_drafts(Default::default()).await.expect("drafts").into_iter().find(|d| d.body == "one").expect("one");
-    let out = h.e.decide_batch(Verb::Approve, vec![shown(&d)], None).await.expect("batch");
+    let out = h.e.decide_batch(Verb::Approve, vec![shown(&h, &d)], None).await.expect("batch");
     assert!(out.skipped[0].why.contains(Alone::Held.reason()), "{out:?}");
 }
 
@@ -401,7 +401,7 @@ async fn an_action_that_is_not_the_one_a_draft_was_proposed_against_keeps_it_alo
         .build()
         .expect("engine");
     assert!(fresh.draft_groups().await.expect("groups").is_empty());
-    let out = fresh.decide_batch(Verb::Approve, vec![shown(&a)], None).await.expect("batch");
+    let out = fresh.decide_batch(Verb::Approve, vec![shown(&h, &a)], None).await.expect("batch");
     assert!(out.skipped[0].why.contains(Alone::ContractEdited.reason()), "{out:?}");
     // A draft proposed after the edit is as good as ever; one with no record of its action (from before) is alone.
     h.e.reload();
@@ -410,7 +410,7 @@ async fn an_action_that_is_not_the_one_a_draft_was_proposed_against_keeps_it_alo
     let mut bare = later.0.clone();
     bare.id = new_id();
     h.e.store().save_draft(bare.clone()).await.expect("saved without a digest");
-    let out = h.e.decide_batch(Verb::Approve, vec![shown(&bare)], None).await.expect("batch");
+    let out = h.e.decide_batch(Verb::Approve, vec![shown(&h, &bare)], None).await.expect("batch");
     assert!(out.skipped[0].why.contains(Alone::ContractEdited.reason()), "no record of the action: {out:?}");
 }
 
@@ -457,7 +457,7 @@ async fn a_batch_sends_exactly_the_shown_texts_and_skips_one_that_changed_or_was
     let seen: Vec<Shown> = h.e.draft_groups().await.expect("groups")[0]
         .drafts
         .iter()
-        .map(|(d, hash)| Shown { id: d.id.clone(), text_hash: hash.clone() })
+        .map(|(d, hash)| Shown { id: d.id.clone(), seen: hash.clone() })
         .collect();
     assert_eq!(seen.len(), 4);
     // The second is changed after it was shown, the third is decided somewhere else.
@@ -467,14 +467,14 @@ async fn a_batch_sends_exactly_the_shown_texts_and_skips_one_that_changed_or_was
     h.e.reject_draft(&ds[2].id, None).await.expect("rejected meanwhile");
     // And one the page never showed is named with a made-up hash.
     let mut ask = seen.clone();
-    ask.push(Shown { id: "no-such-draft".into(), text_hash: "0".repeat(64) });
+    ask.push(Shown { id: "no-such-draft".into(), seen: "0".repeat(64) });
 
     let out = h.e.decide_batch(Verb::Approve, ask, None).await.expect("batch");
     let decided: Vec<&str> = out.decided.iter().map(|d| d.id.as_str()).collect();
     assert_eq!(decided, [ds[3].id.as_str(), ds[0].id.as_str()], "{out:?}");
     assert!(out.decided.iter().all(|d| d.status == DraftStatus::Sent), "{out:?}");
     let why = |id: &str| out.skipped.iter().find(|s| s.id == id).map(|s| s.why.clone()).unwrap_or_default();
-    assert!(why(&ds[1].id).contains("changed after it was shown"), "{}", why(&ds[1].id));
+    assert!(why(&ds[1].id).contains("changed since you looked"), "{}", why(&ds[1].id));
     assert!(why(&ds[2].id).contains(Alone::NotPending.reason()), "{}", why(&ds[2].id));
     assert!(why("no-such-draft").contains("not there"), "{}", why("no-such-draft"));
     // Exactly the shown texts went out, in the order shown, and nothing else did.
@@ -499,11 +499,14 @@ async fn a_failure_in_the_middle_is_listed_beside_what_went_out() {
     let ok1 = make(&h, P::new("log", "kept")).await;
     let bad = make(&h, P { target: Some(bad_target.into()), ..P::new("log", "never lands") }).await;
     let ok2 = make(&h, P::new("log", "also kept")).await;
-    let ghost = Shown { id: "gone".into(), text_hash: "0".into() };
+    let ghost = Shown { id: "gone".into(), seen: "0".into() };
     // One that is not in the same state any more: decided somewhere else.
     let gone = make(&h, P::new("log", "gone meanwhile")).await;
     h.e.reject_draft(&gone.id, None).await.expect("rejected");
-    let out = h.e.decide_batch(Verb::Approve, vec![shown(&ok1), shown(&bad), shown(&ok2), ghost, shown(&gone)], None).await.expect("batch");
+    let out =
+        h.e.decide_batch(Verb::Approve, vec![shown(&h, &ok1), shown(&h, &bad), shown(&h, &ok2), ghost, shown(&h, &gone)], None)
+            .await
+            .expect("batch");
     let by_id = |id: &str| out.decided.iter().find(|d| d.id == id).map(|d| d.status);
     assert_eq!(by_id(&ok1.id), Some(DraftStatus::Sent));
     assert_eq!(by_id(&ok2.id), Some(DraftStatus::Sent));
@@ -524,11 +527,11 @@ async fn a_batch_names_one_automations_one_action_and_a_sensible_number_of_draft
     let a = make(&h, P::new("log", "one")).await;
     let r = make(&h, P { to: Some("x@example.org"), ..P::new("reply", "r") }).await;
     let o = make(&h, P { automation: "other", ..P::new("log", "o") }).await;
-    for bad in [vec![], vec![shown(&a), shown(&a)], vec![shown(&a), shown(&r)], vec![shown(&a), shown(&o)]] {
+    for bad in [vec![], vec![shown(&h, &a), shown(&h, &a)], vec![shown(&h, &a), shown(&h, &r)], vec![shown(&h, &a), shown(&h, &o)]] {
         let err = h.e.decide_batch(Verb::Approve, bad, None).await.expect_err("refused");
         assert!(matches!(err, EngineError::Invalid(_)), "{err:?}");
     }
-    let many: Vec<Shown> = (0..51).map(|i| Shown { id: format!("d{i}"), text_hash: "0".into() }).collect();
+    let many: Vec<Shown> = (0..51).map(|i| Shown { id: format!("d{i}"), seen: "0".into() }).collect();
     assert!(matches!(h.e.decide_batch(Verb::Approve, many, None).await, Err(EngineError::Invalid(_))));
     assert_eq!(status(&h, &a).await.status, DraftStatus::Pending, "a refused request decides nothing");
 }
@@ -540,7 +543,7 @@ async fn a_batch_rejects_the_drafts_shown_with_one_reason_and_skips_the_changed(
     let a = make(&h, P::new("log", "one")).await;
     let b = make(&h, P::new("log", "two")).await;
     let c = make(&h, P::new("log", "three")).await;
-    let ask = vec![shown(&a), shown(&b), shown(&c)];
+    let ask = vec![shown(&h, &a), shown(&h, &b), shown(&h, &c)];
     let mut changed = status(&h, &b).await;
     changed.body.push('!');
     h.e.store().update_draft(changed, DraftStatus::Pending).await.expect("changed");
@@ -589,7 +592,7 @@ async fn each_batched_approval_counts_in_the_autopilot_streak_as_an_unchanged_ap
         }
         v
     };
-    let ask: Vec<Shown> = ds.iter().map(shown).collect();
+    let ask: Vec<Shown> = ds.iter().map(|d| shown(&h, d)).collect();
     let out = h.e.decide_batch(Verb::Approve, ask, None).await.expect("batch");
     assert_eq!(out.decided.len(), 5, "{out:?}");
     // Five batched approvals make ten in a row: each was the owner's own unchanged approval.
@@ -608,7 +611,7 @@ async fn a_batch_carries_no_edits_so_it_only_ever_records_approvals_as_written()
     known(&h, "log", None).await;
     let a = make(&h, P::new("log", "one")).await;
     make(&h, P::new("log", "two")).await;
-    let out = h.e.decide_batch(Verb::Approve, vec![shown(&a)], None).await.expect("batch");
+    let out = h.e.decide_batch(Verb::Approve, vec![shown(&h, &a)], None).await.expect("batch");
     let signals = h.e.store().signals("automation:digest", Utc::now() - chrono::Duration::days(1)).await.expect("signals");
     assert!(signals.iter().all(|s| s.kind == SignalKind::DraftAsWritten), "{signals:?}");
     assert_eq!(out.decided.len(), 1);
@@ -625,7 +628,7 @@ async fn every_batched_draft_gets_its_full_undo_window_and_each_can_be_undone_al
         ds.push(make(&h, P { to: Some("dev@example.org"), ..P::new("reply", &format!("reply {i}")) }).await);
     }
     let start = Utc::now();
-    let out = h.e.decide_batch(Verb::Approve, ds.iter().map(shown).collect(), None).await.expect("batch");
+    let out = h.e.decide_batch(Verb::Approve, ds.iter().map(|d| shown(&h, d)).collect(), None).await.expect("batch");
     assert!(out.decided.iter().all(|d| d.status == DraftStatus::Sending), "{out:?}");
     let waiting = |h: &H, d: &Draft| {
         let (e, id) = (h.e.clone(), d.id.clone());
@@ -673,7 +676,7 @@ async fn drafts_decided_in_a_batch_are_marked_in_the_friction_log_and_others_are
     let ds = [make(&h, P::new("log", "a")).await, make(&h, P::new("log", "b")).await, make(&h, P::new("log", "c")).await];
     let lone = make(&h, P::new("log", "alone")).await;
     h.e.approve_draft(&lone.id, Default::default()).await.expect("approved alone");
-    h.e.decide_batch(Verb::Approve, ds.iter().map(shown).collect(), None).await.expect("batch");
+    h.e.decide_batch(Verb::Approve, ds.iter().map(|d| shown(&h, d)).collect(), None).await.expect("batch");
     let ev: Vec<_> = friction(&h).await.into_iter().filter(|e| e.kind == Kind::DraftDecided).collect();
     assert_eq!(ev.len(), 4);
     let batched: Vec<_> = ev.iter().filter(|e| e.flag == Some(true)).collect();

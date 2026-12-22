@@ -155,6 +155,40 @@ async fn a_failing_alert_channel_waits_until_a_test_gets_through() {
     assert!(e.needs().await[0].detail.contains("no answer"));
 }
 
+/// #62: a row is answered on the row as it was drawn: a stale or missing `seen` sends nothing.
+#[tokio::test]
+async fn a_failing_channel_is_tested_only_on_the_row_as_it_was_drawn() {
+    let (_home, e) = home();
+    e.set_alert_channel(
+        ChannelKind::Slack,
+        Some(Secret::Slack { url: "https://hooks.slack.com/services/T0/B0/x".into() }),
+        vec![Kind::Held],
+    )
+    .await
+    .expect("set up");
+    let failing = |code| ChannelStatus { last_code: Some(code), failing_since: Some(Utc::now()), told: true, last_sent: None };
+    e.store().set_channel_status(ChannelKind::Slack, failing(404)).await.expect("failing");
+    let drawn = hangar_core::seen::need(&e.needs().await[0]);
+    // The row says something else by the time the owner presses Test again.
+    e.store().set_channel_status(ChannelKind::Slack, failing(500)).await.expect("failing differently");
+    let answer = |choice: &'static str, seen: Option<String>| {
+        let e = e.clone();
+        async move { e.answer_need("channel:slack", choice, seen.as_deref()).await.map_err(|e| e.to_string()) }
+    };
+    assert_eq!(answer("test", Some(drawn.clone())).await, Err(hangar_core::seen::CHANGED.to_string()));
+    assert_eq!(answer("test", None).await, Err(hangar_core::seen::MISSING.to_string()));
+    assert_eq!(answer("test", Some(String::new())).await, Err(hangar_core::seen::MISSING.to_string()));
+    assert!(!e.needs().await.is_empty(), "no test went out, so it still waits");
+    let drawn = hangar_core::seen::need(&e.needs().await[0]);
+    // A choice the row does not offer, and one that is a page and not a decision, are refused.
+    assert!(answer("recheck", Some(drawn.clone())).await.is_err());
+    assert!(answer("open", Some(drawn.clone())).await.is_err());
+    assert_eq!(answer("test", Some(drawn)).await.map(|v| v["code"].clone()), Ok(serde_json::json!(200)));
+    assert!(e.needs().await.is_empty(), "a test that got through clears it");
+    // The row is gone: what was drawn has changed.
+    assert_eq!(answer("test", Some("x".into())).await, Err(hangar_core::seen::CHANGED.to_string()));
+}
+
 #[tokio::test]
 async fn the_count_is_the_inbox_as_listed() {
     let (home, e) = home();
@@ -283,6 +317,14 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
     assert_eq!((fq.kind, fq.recommended), (hangar_core::question::QuestionKind::VerifyFailed, Some("open")));
     assert_eq!(fq.reason.as_deref(), Some("Claude Code 9.8.7 failed its check, so its runs are blocked until it passes"));
     assert!(e.agent_statuses(false).await.iter().all(|s| s.unchecked.is_empty()));
+    // Re-check answers the row as it was drawn (#62), and starts the safety check again.
+    let drawn = hangar_core::seen::need(&needs[0]);
+    assert_eq!(
+        e.answer_need("verify:claude", "reverify", Some("stale")).await.map_err(|e| e.to_string()),
+        Err(hangar_core::seen::CHANGED.to_string())
+    );
+    let started = e.answer_need("verify:claude", "reverify", Some(&drawn)).await.expect("answered");
+    assert_eq!(started["started"], true);
 }
 
 /// A stored pass without the hard-link line (PROBE 6) is not verified: the Inbox has the failed

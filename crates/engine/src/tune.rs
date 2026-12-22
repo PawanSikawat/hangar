@@ -110,6 +110,8 @@ pub struct SuggestionView {
     pub autopilot: Option<crate::autopilot::AutopilotView>,
     /// What deciding it asks, with Hangar's recommendation (#46); pending ones only.
     pub question: Option<hangar_core::question::Question>,
+    /// The fingerprint of what this shows (#62): a decision on it sends it back.
+    pub seen: String,
 }
 
 /// What Change would write (a dry run), and what it wrote.
@@ -558,6 +560,16 @@ impl<S: crate::Scope> Engine<S> {
     pub(crate) async fn view(&self, s: Suggestion) -> Result<SuggestionView> {
         let mut v = self.view_without_question(s).await?;
         v.question = self.suggestion_question(&v).await;
+        v.seen = hangar_core::seen::suggestion(
+            &v.suggestion,
+            &hangar_core::seen::SuggestionFacts {
+                name: &v.name,
+                file: &v.file,
+                from_words: &v.from_words,
+                to_words: &v.to_words,
+                question: v.question.as_ref(),
+            },
+        );
         Ok(v)
     }
 
@@ -576,6 +588,7 @@ impl<S: crate::Scope> Engine<S> {
                 contract,
                 autopilot: None,
                 question: None,
+                seen: String::new(),
                 suggestion: s,
             });
         }
@@ -595,6 +608,7 @@ impl<S: crate::Scope> Engine<S> {
                 contract: None,
                 autopilot,
                 question: None,
+                seen: String::new(),
                 suggestion: s,
             });
         }
@@ -621,6 +635,7 @@ impl<S: crate::Scope> Engine<S> {
             contract: None,
             autopilot: None,
             question: None,
+            seen: String::new(),
             grant_measure: if s.status == SuggestionStatus::Applied { self.grant_measure(&s).await } else { None },
             suggestion: s,
         })

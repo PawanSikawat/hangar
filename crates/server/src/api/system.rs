@@ -79,6 +79,22 @@ pub async fn needs(State(e): State<Engine>) -> ApiResult<Vec<hangar_core::needs:
     Ok(Json(e.needs().await))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerBody {
+    choice: String,
+}
+
+/// Answer a need row's question on the spot (#62), on the row as it was drawn (`X-Hangar-Seen`).
+pub async fn answer_need(
+    State(e): State<Engine>,
+    axum::extract::Path(key): axum::extract::Path<String>,
+    seen: crate::extract::Seen,
+    Json(b): Json<AnswerBody>,
+) -> ApiResult<Value> {
+    Ok(Json(e.answer_need(&key, &b.choice, seen.as_deref()).await?))
+}
+
 /// Server-sent events: `{kind, id}` per change. Lagging clients get a `resync`.
 /// Live connections open at once. The UI shares one across all its tabs, so
 /// this only stops a runaway client from holding unbounded subscriptions.

@@ -12,7 +12,11 @@ use hangar_store::DraftFilter;
 use serde::{Deserialize, Serialize};
 
 use super::parse_list;
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
+use crate::extract::Seen;
+use hangar_core::remote::Via;
+use hangar_engine::remote::Origin;
+use hangar_engine::seen::Subject;
 
 #[derive(Deserialize)]
 pub struct DraftQuery {
@@ -39,8 +43,9 @@ pub struct DraftView {
     /// Agent actions: it has tools to search mail for the thread.
     can_search: bool,
     undo_secs: Option<u64>,
-    /// The hash of exactly this text ([`hangar_core::remote::text_hash`]): what a batch names (#45).
-    text_hash: String,
+    /// The fingerprint of exactly what is shown here ([`hangar_core::seen::draft`], #62): every decision
+    /// on this draft (an approval, a rejection, a batch, a chat button) names it and is refused if it changed.
+    seen: String,
     /// Who it reaches (`hangar_core::batch::reaches`): the one list the Inbox shows and a batch checks.
     reaches: Vec<String>,
     /// The action's contract, each rule against the draft's current text.
@@ -78,10 +83,7 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiRe
 async fn view(e: &Engine, d: Draft) -> DraftView {
     let reg = e.registry();
     let run = e.store().get_run(&d.run_id).await.ok();
-    let flagged = match run.as_ref().and_then(|r| r.case_id.as_deref()) {
-        Some(c) => e.store().get_case(c).await.is_ok_and(|c| c.flag.is_some()),
-        None => false,
-    };
+    let flagged = e.draft_flagged(&d).await;
     let run_title = run.map(|r| r.title);
     let action = reg.actions.get(&d.action);
     let (via, can_send, can_draft, can_search, undo_secs) = match action.map(|a| &a.kind) {
@@ -94,19 +96,7 @@ async fn view(e: &Engine, d: Draft) -> DraftView {
         ),
         _ => (None, true, false, false, None),
     };
-    let named: Vec<String> = d.delivery.iter().flat_map(|x| x.to.iter().chain(&x.cc)).cloned().collect();
-    let contract = action
-        .and_then(|a| a.contract.as_ref())
-        .map(|c| {
-            c.evaluate(&hangar_core::contract::DraftText {
-                automation: &d.automation_id,
-                target: d.target.as_deref(),
-                subject: d.subject.as_deref(),
-                body: &d.body,
-                recipients: &named,
-            })
-        })
-        .unwrap_or_default();
+    let contract = e.contract_checks(&d);
     let snooze_limit =
         if d.status == DraftStatus::Pending { e.draft_deadline(&d).await.filter(|at| *at > chrono::Utc::now()) } else { None };
     DraftView {
@@ -123,7 +113,7 @@ async fn view(e: &Engine, d: Draft) -> DraftView {
         can_draft,
         can_search,
         undo_secs,
-        text_hash: hangar_core::remote::text_hash(&d),
+        seen: e.draft_seen(&d).await,
         reaches: hangar_core::batch::reaches(&d),
         draft: d,
     }
@@ -136,7 +126,7 @@ pub struct GroupView {
     automation_id: String,
     action: String,
     action_name: Option<String>,
-    /// Each draft whole, with the hash of exactly the text in it.
+    /// Each draft whole, with its `seen`.
     drafts: Vec<DraftView>,
 }
 
@@ -163,7 +153,7 @@ pub async fn groups(State(e): State<Engine>) -> ApiResult<Vec<GroupView>> {
 #[serde(deny_unknown_fields)]
 pub struct BatchBody {
     verb: hangar_engine::batch::Verb,
-    /// The drafts exactly as shown: each id with the hash of its text.
+    /// The drafts exactly as shown: each id with its `seen`.
     drafts: Vec<hangar_engine::batch::Shown>,
     reason: Option<String>,
 }
@@ -192,10 +182,24 @@ pub struct ApproveBody {
 pub async fn approve(
     State(e): State<Engine>,
     Path(id): Path<String>,
+    seen: Seen,
     crate::extract::OptJson(b): crate::extract::OptJson<ApproveBody>,
 ) -> ApiResult<Draft> {
+    let origin = seen_origin(&e, &id, seen).await?;
     let edit = DraftEdit { body: b.body, subject: b.subject, target: b.target };
-    Ok(Json(e.decide_draft(&id, edit, b.mode).await?))
+    Ok(Json(e.decide_draft_via(&id, edit, b.mode, origin).await?))
+}
+
+/// An Inbox decision that names what it was made on (#62): the gate compares it with the draft
+/// before the draft is claimed and again once it is. One that names nothing is refused here.
+async fn seen_origin(e: &Engine, id: &str, seen: Seen) -> Result<Origin, ApiError> {
+    match seen.0 {
+        Some(hash) => Ok(Origin { via: Via::Inbox, expect: Some(hash) }),
+        None => {
+            e.store().get_draft(id).await?;
+            Err(e.refuse_missing(Subject::Draft(id)).await.into())
+        }
+    }
 }
 
 /// Undo a Send during its undo window.
@@ -227,7 +231,9 @@ pub struct RejectBody {
 pub async fn reject(
     State(e): State<Engine>,
     Path(id): Path<String>,
+    seen: Seen,
     crate::extract::OptJson(b): crate::extract::OptJson<RejectBody>,
 ) -> ApiResult<Draft> {
-    Ok(Json(e.reject_draft(&id, b.reason).await?))
+    let origin = seen_origin(&e, &id, seen).await?;
+    Ok(Json(e.reject_draft_via(&id, b.reason, origin).await?))
 }

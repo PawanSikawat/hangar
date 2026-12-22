@@ -25,7 +25,7 @@ use chrono::Utc;
 use hangar_core::batch::{self, Alone, Facts, MAX_BATCH, MIN_GROUP};
 use hangar_core::enums::DraftStatus;
 use hangar_core::model::Draft;
-use hangar_core::remote::{self, Via};
+use hangar_core::remote::Via;
 use hangar_core::spec::action::ActionKind;
 use serde::{Deserialize, Serialize};
 
@@ -41,12 +41,12 @@ pub enum Verb {
     Reject,
 }
 
-/// One draft as the owner saw it: its id and the hash of its text ([`remote::text_hash`]).
+/// One draft as the owner saw it: its id and its `seen` ([`hangar_core::seen::draft`]).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shown {
     pub id: String,
-    pub text_hash: String,
+    pub seen: String,
 }
 
 /// Drafts the Inbox may decide together: one automation, one action.
@@ -55,7 +55,7 @@ pub struct Group {
     pub key: String,
     pub automation_id: String,
     pub action: String,
-    /// In the order the Inbox lists drafts, each with the hash of exactly this text.
+    /// In the order the Inbox lists drafts, each with its `seen`: the fingerprint of exactly what the Inbox shows for it.
     pub drafts: Vec<(Draft, String)>,
 }
 
@@ -162,7 +162,7 @@ impl<S: crate::Scope> Engine<S> {
                 continue;
             }
             let key = batch::group_key(&d);
-            let hash = remote::text_hash(&d);
+            let hash = self.draft_seen(&d).await;
             match groups.iter_mut().find(|g| g.key == key) {
                 Some(g) => g.drafts.push((d, hash)),
                 None => {
@@ -215,7 +215,7 @@ impl Engine {
                 out.skipped.push(Skipped { id: d.id, why: format!("it must be decided on its own: {}", why.reason()) });
                 continue;
             }
-            let origin = Origin { via: Via::Inbox, expect: Some(s.text_hash.clone()) };
+            let origin = Origin { via: Via::Inbox, expect: Some(s.seen.clone()) };
             let done = match verb {
                 Verb::Approve => self.decide_draft_in(&d.id, DraftEdit::default(), Deliver::Send, origin, Some(&together)).await,
                 Verb::Reject => self.reject_draft_in(&d.id, reason.clone(), origin, Some(&together)).await,

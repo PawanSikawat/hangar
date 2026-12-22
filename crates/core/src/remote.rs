@@ -171,43 +171,6 @@ pub fn action_refusal(action: Option<&ActionSpec>, connector: Option<&ConnectorS
     None
 }
 
-/// The hash a button is bound to: everything a decision is about, as one
-/// digest. It covers what the chat shows (target, subject, body, the people
-/// it goes to, the automation and the action) and is compared again at the
-/// gate that sends, so a draft that changed in between is refused.
-pub fn text_hash(d: &Draft) -> String {
-    let mut h = Sha256::new();
-    let mut field = |name: &str, value: &str| {
-        // Length-prefixed, so no value can pose as the start of the next.
-        h.update(name.as_bytes());
-        h.update((value.len() as u64).to_le_bytes());
-        h.update(value.as_bytes());
-    };
-    field("automation", &d.automation_id);
-    field("action", &d.action);
-    field("target", d.target.as_deref().unwrap_or(""));
-    field("subject", d.subject.as_deref().unwrap_or(""));
-    field("body", &d.body);
-    field("why", d.rationale.as_deref().unwrap_or(""));
-    if let Some(x) = &d.delivery {
-        field("message", x.message_id.as_deref().unwrap_or(""));
-        field("thread", x.thread_id.as_deref().unwrap_or(""));
-        if let Some(r) = &x.resolved {
-            // What the chat says the reply answers: its sender, subject and thread.
-            field("r.sender", &r.sender);
-            field("r.subject", &r.subject);
-            field("r.thread", r.thread_id.as_deref().unwrap_or(""));
-        }
-        for (i, to) in x.to.iter().enumerate() {
-            field(&format!("to{i}"), to);
-        }
-        for (i, cc) in x.cc.iter().enumerate() {
-            field(&format!("cc{i}"), cc);
-        }
-    }
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// A new one-time token: 128 random bits as hex. Unlike an id it is never
 /// time-ordered, so one cannot be guessed from another.
 pub fn new_token() -> String {
@@ -443,38 +406,6 @@ mod tests {
     }
 
     #[test]
-    fn the_hash_covers_everything_a_decision_is_about() {
-        let d = draft();
-        let base = text_hash(&d);
-        assert_eq!(base, text_hash(&d.clone()), "stable");
-        let mut variants = vec![];
-        for edit in [
-            |d: &mut Draft| d.body.push('!'),
-            |d: &mut Draft| d.subject = Some("Re: other".into()),
-            |d: &mut Draft| d.target = Some("x".into()),
-            |d: &mut Draft| d.action = "other".into(),
-            |d: &mut Draft| d.automation_id = "other".into(),
-            |d: &mut Draft| d.delivery.as_mut().expect("delivery").to = vec!["evil@example.org".into()],
-            |d: &mut Draft| d.delivery.as_mut().expect("delivery").cc = vec!["dev@example.org".into()],
-            |d: &mut Draft| d.delivery.as_mut().expect("delivery").message_id = Some("m".into()),
-        ] {
-            let mut e = d.clone();
-            edit(&mut e);
-            variants.push(text_hash(&e));
-        }
-        variants.push(base.clone());
-        let n = variants.len();
-        variants.sort();
-        variants.dedup();
-        assert_eq!(variants.len(), n, "every change gives a different hash");
-        // A value cannot pose as the start of the next field.
-        let (mut a, mut b) = (draft(), draft());
-        (a.subject, a.body) = (Some("ab".into()), "c".into());
-        (b.subject, b.body) = (Some("a".into()), "bc".into());
-        assert_ne!(text_hash(&a), text_hash(&b));
-    }
-
-    #[test]
     fn tokens_are_hashed_and_callbacks_round_trip() {
         let t = "0123456789abcdef0123456789abcdef";
         let (a, b) = (new_token(), new_token());
@@ -549,7 +480,7 @@ mod tests {
         let m = message(&d, "Reply", "http://h", TELEGRAM_LIMIT);
         assert!(m.text.contains("Replies to: [VOTE] 1.0 from RM <rm@example.org>"), "{}", m.text);
         // The thread and what Hangar read are in the hash, and so is the "why".
-        let base = text_hash(&d);
+        let base = crate::seen::draft(&d, &[], false);
         for edit in [
             |d: &mut Draft| d.delivery.as_mut().expect("d").thread_id = Some("t2".into()),
             |d: &mut Draft| d.delivery.as_mut().expect("d").resolved.as_mut().expect("r").sender = "evil@example.org".into(),
@@ -559,7 +490,7 @@ mod tests {
         ] {
             let mut e = d.clone();
             edit(&mut e);
-            assert_ne!(text_hash(&e), base);
+            assert_ne!(crate::seen::draft(&e, &[], false), base);
         }
         // The "why" is one line without links or hidden characters; the subject cannot start a line of its own.
         let mut hostile = draft();

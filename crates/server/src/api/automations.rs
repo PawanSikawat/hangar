@@ -117,9 +117,21 @@ pub struct GrantBody {
 }
 
 /// A one-click fix: grant one more program or host (`dry_run` shows the change).
-pub async fn grant(State(e): State<Engine>, Path(id): Path<String>, Json(b): Json<GrantBody>) -> ApiResult<Value> {
-    let (diff, file) = e.add_grant(&id, b.kind, &b.value, b.dry_run).await?;
-    Ok(Json(json!({ "diff": diff, "file": file, "applied": !b.dry_run })))
+///
+/// The dry run returns the change and its `seen`; writing it names that `seen` (#62) and is refused,
+/// inside the edit, if the change it would write is no longer the one shown.
+pub async fn grant(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    seen: crate::extract::Seen,
+    Json(b): Json<GrantBody>,
+) -> ApiResult<Value> {
+    if !b.dry_run && seen.0.is_none() {
+        return Err(e.refuse_missing(hangar_engine::seen::Subject::Change(&id)).await.into());
+    }
+    let (diff, file) = e.add_grant_seen(&id, b.kind, &b.value, b.dry_run, seen.as_deref().filter(|_| !b.dry_run)).await?;
+    let seen = hangar_core::seen::change(&file, &diff);
+    Ok(Json(json!({ "diff": diff, "file": file, "applied": !b.dry_run, "seen": seen })))
 }
 
 #[derive(Deserialize)]

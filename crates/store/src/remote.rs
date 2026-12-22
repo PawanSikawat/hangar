@@ -19,7 +19,7 @@ pub struct Offer {
     pub id: String,
     pub draft_id: String,
     pub channel: ChannelKind,
-    /// The hash of the draft's text and recipients as shown.
+    /// The draft's `seen` when offered (`hangar_core::seen::draft`, #62): the column keeps its name from before it was one fingerprint. An offer made before then no longer matches and is refused at the press, which is the safe way to fail.
     pub text_hash: String,
     /// The chat or channel it was posted in.
     pub chat: String,

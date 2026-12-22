@@ -92,6 +92,8 @@ pub struct LearnedRule {
     #[serde(flatten)]
     pub proposal: Proposal,
     pub measure: Option<Measure>,
+    /// The fingerprint of what the card shows of it (#62): Revert names it.
+    pub seen: String,
 }
 
 /// What the automation page's Learning card shows.
@@ -256,15 +258,15 @@ impl<S: crate::Scope> Engine<S> {
     pub(crate) async fn measured(&self, el: &str, proposals: &[Proposal]) -> Result<Vec<LearnedRule>> {
         let decisions = self.inner.store.decisions(el).await?;
         let now = Utc::now();
-        Ok(proposals
-            .iter()
-            .map(|p| {
-                let measure = (p.status == ProposalStatus::Accepted)
-                    .then(|| measure(p, &decisions, &std::fs::read_to_string(self.layout().root().join(&p.file)).unwrap_or_default(), now))
-                    .flatten();
-                LearnedRule { proposal: p.clone(), measure }
-            })
-            .collect())
+        let mut out = Vec::with_capacity(proposals.len());
+        for p in proposals {
+            let measure = (p.status == ProposalStatus::Accepted)
+                .then(|| measure(p, &decisions, &std::fs::read_to_string(self.layout().root().join(&p.file)).unwrap_or_default(), now))
+                .flatten();
+            let seen = hangar_core::seen::proposal(p, self.proposal_question(p).await.as_ref());
+            out.push(LearnedRule { proposal: p.clone(), measure, seen });
+        }
+        Ok(out)
     }
 
     /// After a decision: tell the owner, once, when an accepted rule turned

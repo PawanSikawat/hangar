@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { freeze, inFlight, isStale, keepResult, members, reload, request, staleness } from "../crates/server/ui/batch.js";
 
-const draft = (id, hash = `h-${id}`) => ({ id, text_hash: hash, body: `text ${id}`, reaches: ["dev@example.org"] });
+const draft = (id, hash = `h-${id}`) => ({ id, seen: hash, body: `text ${id}`, reaches: ["dev@example.org"] });
 const group = (...drafts) => ({ key: "group:digest:reply", automation_id: "digest", action: "reply", drafts });
 
 test("a draft that joins the group while it is open is never in the request", () => {
@@ -22,21 +22,21 @@ test("the request carries the hash of the text that was drawn, not the live one"
   const live = group(draft("a", "new"), draft("b"));
   const stale = staleness(snap, live);
   assert.deepEqual(stale.changed, ["a"]);
-  assert.deepEqual(request(snap, new Set(), stale, "approve").drafts, [{ id: "b", text_hash: "h-b" }], "a changed draft is left out");
+  assert.deepEqual(request(snap, new Set(), stale, "approve").drafts, [{ id: "b", seen: "h-b" }], "a changed draft is left out");
   const bare = request(snap, new Set(), { added: [], changed: [], gone: [] }, "approve");
-  assert.equal(bare.drafts.find((d) => d.id === "a").text_hash, "old", "even unmarked, the drawn hash is sent");
+  assert.equal(bare.drafts.find((d) => d.id === "a").seen, "old", "even unmarked, the drawn hash is sent");
 });
 
 test("taken out, changed and gone drafts are not decided; the snapshot is a copy", () => {
   const live = group(draft("a"), draft("b"), draft("c"), draft("d"));
   const snap = freeze(live);
-  live.drafts[0].text_hash = "mutated";
+  live.drafts[0].seen = "mutated";
   live.drafts.pop();
-  assert.equal(snap.drafts[0].text_hash, "h-a", "freezing copies");
+  assert.equal(snap.drafts[0].seen, "h-a", "freezing copies");
   const stale = staleness(snap, group(draft("a", "changed"), draft("b"), draft("d")));
   assert.deepEqual([stale.changed, stale.gone, stale.added], [["a"], ["c"], []]);
   assert.deepEqual(members(snap, new Set(["d"]), stale).map((d) => d.id), ["b"]);
-  assert.deepEqual(request(snap, new Set(["b"]), stale, "reject", "no").drafts, [{ id: "d", text_hash: "h-d" }]);
+  assert.deepEqual(request(snap, new Set(["b"]), stale, "reject", "no").drafts, [{ id: "d", seen: "h-d" }]);
   assert.equal(request(snap, new Set(), stale, "reject", "").reason, null);
 });
 
@@ -57,7 +57,7 @@ test("reload: a changed draft stays out, a gone one's take-out is dropped, a new
   const snap = freeze(group(draft("a"), draft("b", "old"), draft("c")));
   const r = reload(snap, new Set(["b", "c"]), group(draft("a"), draft("b", "new"), draft("d")));
   assert.deepEqual([...r.out].sort(), ["b", "d"]);
-  assert.equal(r.snapshot.drafts.find((d) => d.id === "b").text_hash, "new", "the snapshot is the live group");
+  assert.equal(r.snapshot.drafts.find((d) => d.id === "b").seen, "new", "the snapshot is the live group");
 });
 
 test("reload of a vanished group is null", () => {

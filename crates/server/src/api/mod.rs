@@ -24,6 +24,7 @@ pub fn routes() -> Router<Engine> {
         .route("/meta", get(system::meta))
         .route("/overview", get(system::overview))
         .route("/needs", get(system::needs))
+        .route("/needs/{key}/answer", post(system::answer_need))
         .route("/today", get(system::today))
         .route("/today/seen", post(system::seen))
         .route("/events", get(system::events))

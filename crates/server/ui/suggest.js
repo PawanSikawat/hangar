@@ -50,7 +50,7 @@ export async function changeSetting(x) {
     html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Change", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "clock", wide: true });
   if (d?.act !== "yes") return false;
   try {
-    const done = await post(`/suggestions/${x.id}/apply`, { hash: dry.hash });
+    const done = await post(`/suggestions/${x.id}/apply`, { hash: dry.hash }, x.seen);
     toast(isAutopilot(x) ? `Autopilot on: ${x.autopilot.action_name} drafts go on their own after ${x.autopilot.window} · saved to ${done.file}` : isLimit(x) ? `Soft ${limitWord(x)} limit now ${x.to_words} · saved to ${done.file}` : isGrant(x) ? `Now ${x.to_words} · saved to ${done.file}` : isContract(x) ? `Contract tightened: ${x.to_words} · saved to ${done.file}` : isReminder(x) ? `Reminders now ${x.to_words} · saved to ${done.file}` : isModel(x) ? `Now on ${x.to} · saved to ${done.file}` : `Schedule changed to ${x.to_words} · saved to ${done.file}`, "ok");
     return true;
   } catch (e) { toast(`Not changed: ${e.message}`, "bad"); return false; }
@@ -59,7 +59,7 @@ export async function changeSetting(x) {
 /** Keep the setting: that value is never suggested again. */
 export async function keepSetting(x) {
   try {
-    await post(`/suggestions/${x.id}/dismiss`);
+    await post(`/suggestions/${x.id}/dismiss`, undefined, x.seen);
     toast(isAutopilot(x) ? `Kept as is. ${x.automation_id}'s ${x.autopilot.action_name} drafts keep waiting for you.` : `Kept as is. Hangar will not suggest ${x.to_words} for ${isContract(x) ? actionOf(x) : x.automation_id} again.`, "ok");
     return true;
   } catch (e) { toast(e.message, "bad"); return false; }
@@ -68,7 +68,7 @@ export async function keepSetting(x) {
 /** Put the old schedule back, if the file still holds the one Hangar wrote. */
 export async function undoSetting(x) {
   try {
-    await post(`/suggestions/${x.id}/undo`);
+    await post(`/suggestions/${x.id}/undo`, undefined, x.seen);
     toast(isAutopilot(x) ? `Undone: ${x.name}'s ${x.autopilot.action_name} drafts wait for you again` : isLimit(x) ? `Undone: ${x.name}'s soft ${limitWord(x)} limit is ${x.from_words} again` : isGrant(x) ? `Undone: ${x.name} has ${x.from_words} again` : isContract(x) ? `Undone: ${x.name}'s contract no longer says ${x.to_words}` : isReminder(x) ? `Undone: ${x.name} reminds ${x.from_words} again` : isModel(x) ? `Undone: ${x.name} uses ${x.from} again` : `Undone: ${x.name} runs ${x.from_words} again`, "ok");
     return true;
   } catch (e) { toast(`Not undone: ${e.message}`, "bad"); return false; }

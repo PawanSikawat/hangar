@@ -16,6 +16,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, appendFile
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { drawnSeen } from "./lib/drawn.mjs";
 
 const argv = process.argv.slice(2);
 const opt = (name, fallback) => { const i = argv.indexOf(name); if (i < 0) return fallback; const v = argv[i + 1]; argv.splice(i, 2); return v; };
@@ -88,7 +89,9 @@ class Server {
     return token;
   }
   async api(method, path, body) {
-    const r = await fetch(`${this.base}/api${path}`, { method, headers: { "content-type": "application/json", "x-hangar": "1", "x-hangar-token": this.token }, body: body ? JSON.stringify(body) : undefined });
+    // A decision names what the page drew (#62): the item's current `seen`, as the page would hold it.
+    const seen = await drawnSeen((p) => this.get(p), method, path, body);
+    const r = await fetch(`${this.base}/api${path}`, { method, headers: { "content-type": "application/json", "x-hangar": "1", "x-hangar-token": this.token, ...(seen ? { "x-hangar-seen": seen } : {}) }, body: body ? JSON.stringify(body) : undefined });
     const text = await r.text();
     let json; try { json = JSON.parse(text); } catch { json = text; }
     return { status: r.status, json };

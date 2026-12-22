@@ -16,6 +16,7 @@ import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readdirSync, readFil
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { drawnSeen } from "./lib/drawn.mjs";
 import { launch, sleep } from "./lib/browser.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -62,8 +63,10 @@ const codeOf = (link) => new URL(link).hash.replace(/^#auth=/, "");
 const token = (await (await fetch(`${base}/api/session`, { method: "POST", headers: { "content-type": "application/json", "x-hangar": "1" }, body: JSON.stringify({ code: codeOf(signInLink()) }) })).json()).token;
 if (!token) throw new Error("could not sign the walkthrough in");
 
-const api = async (method, path, body) => {
-  const r = await fetch(`${base}/api${path}`, { method, headers: { "content-type": "application/json", "x-hangar": "1", "x-hangar-token": token }, body: body ? JSON.stringify(body) : undefined });
+const api = async (method, path, body, seen) => {
+  // A decision names what the page drew (#62): the item's current `seen`, as the page would hold it.
+  seen ??= await drawnSeen((p) => api("GET", p), method, path, body);
+  const r = await fetch(`${base}/api${path}`, { method, headers: { "content-type": "application/json", "x-hangar": "1", "x-hangar-token": token, ...(seen ? { "x-hangar-seen": seen } : {}) }, body: body ? JSON.stringify(body) : undefined });
   if (!r.ok) throw new Error(`${method} ${path}: ${r.status} ${await r.text()}`);
   return r.json();
 };
@@ -320,7 +323,7 @@ await step("inbox-flagged", async () => {
 const groupKey = async () => (await api("GET", "/drafts/groups")).find((g) => g.automation_id === "pr-review" && g.action === "list-reply")?.key;
 await step("inbox-group-row", async () => {
   const g = (await api("GET", "/drafts/groups")).find((x) => x.automation_id === "pr-review");
-  if (!g || g.drafts.length !== 4 || g.drafts.some((d) => !/^[0-9a-f]{64}$/.test(d.text_hash))) throw new Error(`the group of four replies, each with a hash: ${JSON.stringify(g?.drafts?.length)}`);
+  if (!g || g.drafts.length !== 4 || g.drafts.some((d) => !/^[0-9a-f]{64}$/.test(d.seen))) throw new Error(`the group of four replies, each with a hash: ${JSON.stringify(g?.drafts?.length)}`);
   await go("#/inbox");
   await expect(() => b.eval("document.querySelector('.rows')?.textContent.includes('4 Reply on the dev list drafts from pr-review') && !document.querySelector('.rows')?.textContent.includes('Pin the CI image')"), "one row for the group, its members not listed beside it");
   await expect(() => b.eval("document.querySelector('.rows')?.textContent.includes('Rename the default queue')"), "the flagged reply still on its own row");

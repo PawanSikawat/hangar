@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 
 use super::parse_list;
 use crate::error::ApiResult;
+use crate::extract::Seen;
+use hangar_engine::seen::Subject;
 
 #[derive(Deserialize)]
 pub struct RunQuery {
@@ -80,6 +82,8 @@ pub struct RunDetail {
     case: Option<Case>,
     /// Over a soft limit, against today's limits (#25).
     over_soft: Vec<hangar_engine::limits::OverSoft>,
+    /// The fingerprint of what the page shows about the run (#62): Not an attack and Retry name it.
+    seen: String,
 }
 
 pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<RunDetail> {
@@ -99,7 +103,9 @@ pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResul
     } else {
         vec![]
     };
+    let seen = e.seen_of(hangar_engine::seen::Subject::Run(&id)).await?;
     Ok(Json(RunDetail {
+        seen,
         active: e.is_active(&id),
         waiting_for: e.run_waiting_for(&id),
         run,
@@ -145,12 +151,12 @@ pub async fn cancel(State(e): State<Engine>, Path(id): Path<String>) -> ApiResul
 }
 
 /// The owner looked at a run that showed signs of injection: not an attack.
-pub async fn not_an_attack(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Run> {
-    Ok(Json(e.not_an_attack(&id).await?))
+pub async fn not_an_attack(State(e): State<Engine>, Path(id): Path<String>, seen: Seen) -> ApiResult<Run> {
+    Ok(Json(e.guarded(Subject::Run(&id), seen.as_deref(), e.not_an_attack(&id)).await?))
 }
 
-pub async fn retry(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Run> {
-    Ok(Json(e.retry_run(&id).await?))
+pub async fn retry(State(e): State<Engine>, Path(id): Path<String>, seen: Seen) -> ApiResult<Run> {
+    Ok(Json(e.guarded(Subject::Run(&id), seen.as_deref(), e.retry_run(&id)).await?))
 }
 
 #[derive(Deserialize, Default)]

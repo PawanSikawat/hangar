@@ -72,6 +72,7 @@ pub mod remote;
 pub mod resolve;
 pub mod runner;
 pub mod scope;
+pub mod seen;
 pub mod setup;
 pub mod snooze;
 pub mod sources;

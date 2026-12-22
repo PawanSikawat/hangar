@@ -28,8 +28,9 @@ str_enum! {
     }
 }
 
-/// One thing waiting on the owner.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// One thing waiting on the owner. Serialized with its `seen` (#62), always computed from the row
+/// itself, so no view that shows a need can leave it out or send a stale one.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Need {
     pub kind: NeedKind,
     /// Stable while the cause lasts, and safe in a URL: `held:<id>`,
@@ -38,20 +39,43 @@ pub struct Need {
     pub key: String,
     /// Shown first (a held automation, a nearly full disk).
     pub critical: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub automation: Option<String>,
     /// What the row's button acts on: the run that tripped, the problem's
     /// key, the channel, `app`.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
     pub title: String,
     pub detail: String,
     pub href: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<DateTime<Utc>>,
     /// The question this row asks, with Hangar's recommendation (#46).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub question: Option<crate::question::Question>,
+}
+
+impl Serialize for Need {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+        let mut s = ser.serialize_struct("Need", 12)?;
+        s.serialize_field("kind", &self.kind)?;
+        s.serialize_field("key", &self.key)?;
+        s.serialize_field("critical", &self.critical)?;
+        if let Some(a) = &self.automation {
+            s.serialize_field("automation", a)?;
+        }
+        if let Some(x) = &self.subject {
+            s.serialize_field("subject", x)?;
+        }
+        s.serialize_field("title", &self.title)?;
+        s.serialize_field("detail", &self.detail)?;
+        s.serialize_field("href", &self.href)?;
+        if let Some(x) = &self.since {
+            s.serialize_field("since", x)?;
+        }
+        if let Some(q) = &self.question {
+            s.serialize_field("question", q)?;
+        }
+        s.serialize_field("seen", &crate::seen::need(self))?;
+        s.end()
+    }
 }
 
 /// Critical first, then by kind, then by key: the same order every time.

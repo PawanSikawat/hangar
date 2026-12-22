@@ -59,8 +59,8 @@ const KEEP_OFFERS_DAYS: i64 = 30;
 #[derive(Debug, Clone)]
 pub struct Origin {
     pub via: Via,
-    /// The hash of the text the owner saw ([`remote::text_hash`]): the gate
-    /// refuses the decision if the draft no longer has it.
+    /// The `seen` of what the owner was shown ([`hangar_core::seen::draft`]): the gate
+    /// refuses the decision if the draft is no longer that.
     pub expect: Option<String>,
 }
 
@@ -399,7 +399,7 @@ impl<S: crate::Scope> Engine<S> {
         let m = remote::message(&d, &name, &base, limit);
         let link = format!("{}/#/inbox/{}", base.trim_end_matches('/'), d.id);
         let chat = self.chat_target(&ch);
-        let result = self.post_offer(&ch, channel, &d.id, remote::text_hash(&d), chat, &m, m.truncated, &link).await;
+        let result = self.post_offer(&ch, channel, &d.id, self.draft_seen(&d).await, chat, &m, m.truncated, &link).await;
         match result {
             Ok(_) => {
                 self.close_if_decided_meanwhile(draft_id).await;
@@ -621,7 +621,7 @@ impl Engine {
             let text = format!("Already decided: it is {} now.", d.status);
             return self.stop_offer(&ch, &offer, &text).await;
         }
-        if remote::text_hash(&d) != offer.text_hash {
+        if self.draft_seen(&d).await != offer.text_hash {
             self.audit("me", "remote.refused", format!("draft:{id}"), json!({ "channel": p.channel, "why": "changed" })).await;
             return self.stop_offer(&ch, &offer, "This draft changed after it was shown. Nothing was decided; open it in Hangar.").await;
         }

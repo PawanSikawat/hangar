@@ -275,8 +275,8 @@ impl<S: crate::Scope> Engine<S> {
         }
         let reg = self.policy_now();
         let current = self.inner.store.get_draft(id).await?;
-        if origin.expect.as_deref().is_some_and(|h| h != hangar_core::remote::text_hash(&current)) {
-            return Err(EngineError::Conflict("the draft changed after it was shown; open it in Hangar".into()));
+        if self.seen_differs(&origin, &current, DraftStatus::Pending).await {
+            return Err(self.seen_refusal(id, "changed").await);
         }
         let kind = reg.action(&current.action).map(|a| a.kind.clone());
         let undo = match (&kind, mode) {
@@ -336,8 +336,8 @@ impl<S: crate::Scope> Engine<S> {
         // read is caught here. (In the Inbox the owner reads the page, with its
         // warning, and may approve a held draft on purpose: no such check.)
         let claimed = self.inner.store.get_draft(id).await?;
-        let refusal = if origin.expect.as_deref().is_some_and(|h| h != hangar_core::remote::text_hash(&claimed)) {
-            Some("the draft changed after it was shown; open it in Hangar".to_string())
+        let refusal = if self.seen_differs(&origin, &claimed, DraftStatus::Pending).await {
+            Some(hangar_core::seen::CHANGED.to_string())
         } else if origin.via != hangar_core::remote::Via::Inbox {
             self.remote_refusal(&claimed).await.map(|why| format!("not decided here: {} Open it in Hangar", why.reason()))
         } else {
@@ -680,10 +680,8 @@ impl Engine {
         origin: Origin,
         together: Option<&Together>,
     ) -> Result<Draft> {
-        if let Some(h) = &origin.expect
-            && *h != hangar_core::remote::text_hash(&self.inner.store.get_draft(id).await?)
-        {
-            return Err(EngineError::Conflict("the draft changed after it was shown; open it in Hangar".into()));
+        if self.seen_differs(&origin, &self.inner.store.get_draft(id).await?, DraftStatus::Pending).await {
+            return Err(self.seen_refusal(id, "changed").await);
         }
         let before = self.inner.store.get_draft(id).await?;
         if before.status == DraftStatus::Pending {

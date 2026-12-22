@@ -65,10 +65,21 @@ fn app_with(actions: &str) -> App {
 }
 
 impl App {
+    /// A request as the page makes it: a decision carries the `seen` of the item as it is drawn right
+    /// now (what the page would have in hand), so a test of anything else reads as before.
     async fn send(&self, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let seen = self.drawn(method, uri, body.as_ref()).await;
+        self.send_seen(method, uri, body, seen.as_deref()).await
+    }
+
+    /// A request that sends exactly this `seen` (or none): the tests of the guard itself.
+    async fn send_seen(&self, method: &str, uri: &str, body: Option<Value>, seen: Option<&str>) -> (StatusCode, Value) {
         let mut req = Request::builder().method(method).uri(uri).header("host", "127.0.0.1:7878").header("x-hangar-token", &self.token);
         if method != "GET" {
             req = req.header("x-hangar", "1");
+        }
+        if let Some(s) = seen {
+            req = req.header("x-hangar-seen", s);
         }
         let req = match body {
             Some(b) => req.header("content-type", "application/json").body(Body::from(b.to_string())),
@@ -79,6 +90,44 @@ impl App {
         let status = res.status();
         let bytes = res.into_body().collect().await.expect("body").to_bytes();
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// The `seen` the page holds for the item a decision on `uri` is about: read from the same view the
+    /// page draws it from. An item that is not there gets a placeholder, so its own refusal shows.
+    async fn drawn(&self, method: &str, uri: &str, body: Option<&Value>) -> Option<String> {
+        if method != "POST" {
+            return None;
+        }
+        let path = uri.strip_prefix("/api")?;
+        let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        let read = |uri: String| async move {
+            let (s, v) = self.send_seen("GET", &uri, None, None).await;
+            (s == StatusCode::OK).then_some(v)
+        };
+        let seen = match parts.as_slice() {
+            ["drafts", id, "approve" | "reject"] => {
+                read("/api/drafts".into()).await.and_then(|l| l.as_array()?.iter().find(|d| d["id"] == *id).map(|d| d["seen"].clone()))
+            }
+            ["proposals", id, "accept" | "reject" | "snooze" | "revert"] => {
+                read(format!("/api/proposals/{id}")).await.map(|v| v["seen"].clone())
+            }
+            ["suggestions", id, "apply" | "dismiss" | "undo"] => read(format!("/api/suggestions/{id}")).await.map(|v| v["seen"].clone()),
+            ["runs", id, "not-an-attack" | "retry"] => read(format!("/api/runs/{id}")).await.map(|v| v["seen"].clone()),
+            ["needs", key, "answer"] => {
+                let key = key.replace("%3A", ":");
+                read("/api/needs".into())
+                    .await
+                    .and_then(|l| l.as_array()?.iter().find(|n| n["key"] == key.as_str()).map(|n| n["seen"].clone()))
+            }
+            ["automations", id, "grants"] if body.is_some_and(|b| b["dry_run"] != json!(true)) => {
+                let mut preview = body.cloned().unwrap_or_default();
+                preview["dry_run"] = json!(true);
+                let (s, v) = self.send_seen("POST", uri, Some(preview), None).await;
+                (s == StatusCode::OK).then(|| v["seen"].clone())
+            }
+            _ => return None,
+        };
+        Some(seen.and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "not-drawn".into()))
     }
 
     async fn get(&self, uri: &str) -> Value {
@@ -2100,14 +2149,14 @@ async fn similar_drafts_are_listed_as_groups_and_decided_through_one_route_that_
     assert_eq!((groups[0]["key"].as_str(), groups[0]["action_name"].as_str()), (Some("group:vote:log"), Some("Log")));
     let members = groups[0]["drafts"].as_array().expect("drafts").clone();
     assert_eq!(members.len(), 3);
-    assert!(members.iter().all(|d| d["text_hash"].as_str().is_some_and(|h| h.len() == 64) && d["body"].is_string()));
+    assert!(members.iter().all(|d| d["seen"].as_str().is_some_and(|h| h.len() == 64) && d["body"].is_string()));
     // Who it reaches is on the draft, from the one function a batch checks (the target, for this action).
     assert!(members.iter().all(|d| d["reaches"] == json!(["example/lumen#7"])), "{members:?}");
-    let hash_of = |id: &str| members.iter().find(|d| d["id"] == id).map(|d| d["text_hash"].clone()).expect("member");
+    let hash_of = |id: &str| members.iter().find(|d| d["id"] == id).map(|d| d["seen"].clone()).expect("member");
     // The single list carries the same hash.
     let listed = a.get("/api/drafts?status=pending").await;
     assert_eq!(
-        listed.as_array().and_then(|l| l.iter().find(|d| d["id"] == json!(one.id)).map(|d| d["text_hash"].clone())),
+        listed.as_array().and_then(|l| l.iter().find(|d| d["id"] == json!(one.id)).map(|d| d["seen"].clone())),
         Some(hash_of(&one.id))
     );
 
@@ -2116,9 +2165,9 @@ async fn similar_drafts_are_listed_as_groups_and_decided_through_one_route_that_
     changed.body = "second, rewritten".into();
     a.engine.store().update_draft(changed, hangar_core::enums::DraftStatus::Pending).await.expect("changed");
     let body = json!({ "verb": "approve", "drafts": [
-        { "id": one.id, "text_hash": hash_of(&one.id) },
-        { "id": two.id, "text_hash": hash_of(&two.id) },
-        { "id": three.id, "text_hash": hash_of(&three.id) },
+        { "id": one.id, "seen": hash_of(&one.id) },
+        { "id": two.id, "seen": hash_of(&two.id) },
+        { "id": three.id, "seen": hash_of(&three.id) },
     ] });
     let (s, out) = a.send("POST", "/api/drafts/batch", Some(body.clone())).await;
     assert_eq!(s, StatusCode::OK, "{out}");
@@ -2128,7 +2177,7 @@ async fn similar_drafts_are_listed_as_groups_and_decided_through_one_route_that_
         "{out}"
     );
     assert_eq!(out["skipped"][0]["id"], json!(two.id));
-    assert!(out["skipped"][0]["why"].as_str().is_some_and(|w| w.contains("changed after it was shown")), "{out}");
+    assert!(out["skipped"][0]["why"].as_str().is_some_and(|w| w.contains("changed since you looked")), "{out}");
     assert_eq!(std::fs::read_to_string(a._home.path().join("out.log")).expect("log"), "firstthird");
     // Sent again, nothing goes twice.
     let (_, again) = a.send("POST", "/api/drafts/batch", Some(body)).await;
@@ -2149,7 +2198,7 @@ async fn similar_drafts_are_listed_as_groups_and_decided_through_one_route_that_
         .send(
             "POST",
             "/api/drafts/batch",
-            Some(json!({ "verb": "reject", "reason": "later", "drafts": [{ "id": two.id, "text_hash": "wrong" }] })),
+            Some(json!({ "verb": "reject", "reason": "later", "drafts": [{ "id": two.id, "seen": "wrong" }] })),
         )
         .await;
     assert_eq!(s, StatusCode::OK);
@@ -2166,7 +2215,7 @@ async fn a_batch_whose_request_is_dropped_midway_still_ends_with_every_draft_dec
     let mut shown = vec![];
     for i in 0..4 {
         let d = pending_log(&a, &format!("draft {i}")).await;
-        shown.push(json!({ "id": d.id, "text_hash": hangar_core::remote::text_hash(&d) }));
+        shown.push(json!({ "id": d.id, "seen": a.engine.draft_seen(&d).await }));
     }
     // The request is dropped while the second draft is still being carried out.
     let sent = tokio::time::timeout(
@@ -2387,4 +2436,390 @@ async fn quiet_hours_the_digest_and_snoozes_are_set_and_listed_through_the_api()
     let limits: Vec<(Value, Value)> =
         pending.as_array().expect("list").iter().map(|d| (d["body"].clone(), d["snooze_limit"].clone())).collect();
     assert!(limits.contains(&(json!("+1"), Value::Null)) && limits.contains(&(json!("+2"), json!("2999-01-01T00:00:00Z"))), "{limits:?}");
+}
+
+// ---- #62: a decision acts on exactly what was seen ------------------------------------------------
+
+const LOG_ACTION: &str = "log:\n  name: Log\n  type: command\n  command: [sh, -c, 'cat >> HOME/out.log && echo logged']\n  stdin: body\n";
+
+/// A decision that names `seen` is refused as changed, and decides nothing.
+fn assert_changed(r: &(StatusCode, Value), what: &str) {
+    assert_eq!(r.0, StatusCode::CONFLICT, "{what}: {}", r.1);
+    assert!(r.1["error"].as_str().is_some_and(|e| e.contains("changed since you looked")), "{what}: {}", r.1);
+}
+
+/// A decision that names nothing is refused, never let through.
+fn assert_unnamed(r: &(StatusCode, Value), what: &str) {
+    assert_eq!(r.0, StatusCode::UNPROCESSABLE_ENTITY, "{what}: {}", r.1);
+    assert!(r.1["error"].as_str().is_some_and(|e| e.contains("`seen`")), "{what}: {}", r.1);
+}
+
+async fn the_seen(a: &App, uri: &str) -> String {
+    a.get(uri).await["seen"].as_str().expect("a view carries its seen").to_string()
+}
+
+async fn drawn_draft(a: &App, id: &str) -> String {
+    let l = a.get("/api/drafts?status=pending").await;
+    l.as_array().and_then(|l| l.iter().find(|d| d["id"] == id).map(|d| d["seen"].as_str().unwrap_or_default().to_string())).expect("drawn")
+}
+
+#[tokio::test]
+async fn an_inbox_decision_on_a_draft_changed_after_it_was_drawn_decides_nothing() {
+    use hangar_core::enums::DraftStatus;
+    let a = app_with(LOG_ACTION);
+    let (one, two) = (pending_log(&a, "first").await, pending_log(&a, "second").await);
+    let (seen_one, seen_two) = (drawn_draft(&a, &one.id).await, drawn_draft(&a, &two.id).await);
+    assert_ne!(seen_one, seen_two, "the text differs");
+    // Each changes after it was drawn.
+    for d in [&one, &two] {
+        let mut changed = a.engine.store().get_draft(&d.id).await.expect("draft");
+        changed.body = "something else entirely".into();
+        assert!(a.engine.store().update_draft(changed, DraftStatus::Pending).await.expect("edited"));
+    }
+    let approve = format!("/api/drafts/{}/approve", one.id);
+    let reject = format!("/api/drafts/{}/reject", two.id);
+    assert_changed(&a.send_seen("POST", &approve, Some(json!({})), Some(&seen_one)).await, "approve");
+    assert_changed(&a.send_seen("POST", &reject, Some(json!({ "reason": "no" })), Some(&seen_two)).await, "reject");
+    for d in [&one, &two] {
+        assert_eq!(a.engine.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending, "decided nothing");
+    }
+    assert!(!a._home.path().join("out.log").exists(), "nothing went out");
+    // A decision that names nothing is refused, and says why; so is one that names another item's.
+    assert_unnamed(&a.send_seen("POST", &approve, Some(json!({})), None).await, "approve without seen");
+    assert_unnamed(&a.send_seen("POST", &reject, Some(json!({})), None).await, "reject without seen");
+    assert_changed(&a.send_seen("POST", &approve, Some(json!({})), Some(&seen_two)).await, "another draft's seen");
+    // Refusals are audited, with no text in them.
+    let audit = a.get(&format!("/api/audit?subject=draft:{}", one.id)).await;
+    let refused: Vec<&Value> = audit.as_array().expect("audit").iter().filter(|e| e["action"] == "decision.refused").collect();
+    assert_eq!(refused.len(), 3, "{audit}");
+    assert!(refused.iter().all(|e| e["detail"].to_string().len() < 40), "{refused:?}");
+    // What the owner then sees is decided: the changed text, drawn again.
+    let fresh = drawn_draft(&a, &one.id).await;
+    assert_ne!(fresh, seen_one);
+    let (s, done) = a.send_seen("POST", &approve, Some(json!({})), Some(&fresh)).await;
+    assert_eq!((s, done["status"].as_str()), (StatusCode::OK, Some("sent")), "{done}");
+    assert_eq!(std::fs::read_to_string(a._home.path().join("out.log")).expect("log"), "something else entirely");
+    let fresh = drawn_draft(&a, &two.id).await;
+    assert_eq!(a.send_seen("POST", &reject, Some(json!({ "reason": "no" })), Some(&fresh)).await.0, StatusCode::OK);
+    // An unknown draft is not found, whatever was sent.
+    assert_eq!(a.send_seen("POST", "/api/drafts/nope/approve", None, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.send_seen("POST", "/api/drafts/nope/reject", None, Some("x")).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_batch_names_the_seen_of_each_draft_and_skips_the_changed() {
+    use hangar_core::enums::DraftStatus;
+    let a = app_with(LOG_ACTION);
+    pending_log(&a, "earlier").await;
+    let (one, two) = (pending_log(&a, "first").await, pending_log(&a, "second").await);
+    let three = pending_log(&a, "third").await;
+    let groups = a.get("/api/drafts/groups").await;
+    let seen_of = |id: &str| {
+        groups[0]["drafts"].as_array().and_then(|d| d.iter().find(|d| d["id"] == id).map(|d| d["seen"].clone())).expect("member")
+    };
+    let shown: Vec<Value> = [&one, &two, &three].iter().map(|d| json!({ "id": d.id, "seen": seen_of(&d.id) })).collect();
+    let mut changed = a.engine.store().get_draft(&two.id).await.expect("draft");
+    changed.body = "second, but asking for more".into();
+    a.engine.store().update_draft(changed, DraftStatus::Pending).await.expect("edited");
+    // A draft that names no `seen` is not a draft the batch understands.
+    let (s, _) = a.send_seen("POST", "/api/drafts/batch", Some(json!({ "verb": "reject", "drafts": [{ "id": one.id }] })), None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(a.engine.store().get_draft(&one.id).await.expect("draft").status, DraftStatus::Pending);
+    let (s, out) = a.send("POST", "/api/drafts/batch", Some(json!({ "verb": "reject", "drafts": shown }))).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert_eq!(out["decided"].as_array().map(Vec::len), Some(2), "{out}");
+    assert_eq!(out["skipped"][0]["id"], json!(two.id));
+    assert!(out["skipped"][0]["why"].as_str().is_some_and(|w| w.contains("changed since you looked")), "{out}");
+    assert_eq!(a.engine.store().get_draft(&two.id).await.expect("draft").status, DraftStatus::Pending);
+    // An empty `seen` is no `seen`.
+    let (_, out) = a.send("POST", "/api/drafts/batch", Some(json!({ "verb": "reject", "drafts": [{ "id": two.id, "seen": "" }] }))).await;
+    assert_eq!(out["decided"].as_array().map(Vec::len), Some(0), "{out}");
+}
+
+fn proposal(id: &str, status: hangar_core::analyse::ProposalStatus) -> hangar_core::analyse::Proposal {
+    hangar_core::analyse::Proposal {
+        id: id.into(),
+        element: "automation:vote".into(),
+        facet: "guideline.text".into(),
+        file: "automations/vote/guidelines/learned.md".into(),
+        rule: format!("Say {id} first."),
+        rationale: "You wrote it three times.".into(),
+        expected: "Fewer edits.".into(),
+        evidence: vec![],
+        risk: hangar_core::analyse::Risk::Low,
+        status,
+        reason: None,
+        created_at: chrono::Utc::now(),
+        decided_at: None,
+        snooze_until: None,
+        accepted_at: None,
+        applied_by: None,
+    }
+}
+
+#[tokio::test]
+async fn a_proposal_decided_after_its_rule_changed_decides_nothing() {
+    use hangar_core::analyse::ProposalStatus as S;
+    let a = app();
+    let cases = [("p-accept", "accept", json!({})), ("p-reject", "reject", json!({ "reason": "no" })), ("p-snooze", "snooze", json!({}))];
+    for (id, _, _) in &cases {
+        a.engine.store().save_proposal(proposal(id, S::Pending)).await.expect("saved");
+    }
+    let mut stale = std::collections::HashMap::new();
+    for (id, _, _) in &cases {
+        stale.insert(*id, the_seen(&a, &format!("/api/proposals/{id}")).await);
+        assert!(a.engine.store().set_proposal_rule(id, "A rule that says something else.").await.expect("rule"));
+    }
+    for (id, verb, body) in &cases {
+        let uri = format!("/api/proposals/{id}/{verb}");
+        assert_changed(&a.send_seen("POST", &uri, Some(body.clone()), Some(&stale[id])).await, verb);
+        assert_unnamed(&a.send_seen("POST", &uri, Some(body.clone()), None).await, verb);
+        assert_eq!(a.engine.store().get_proposal(id).await.expect("proposal").status, S::Pending, "{verb} decided nothing");
+    }
+    assert!(!a._home.path().join("automations/vote/guidelines/learned.md").exists(), "nothing was written");
+    // Drawn again, each is decided.
+    for (id, verb, body) in &cases {
+        let fresh = the_seen(&a, &format!("/api/proposals/{id}")).await;
+        let (s, v) = a.send_seen("POST", &format!("/api/proposals/{id}/{verb}"), Some(body.clone()), Some(&fresh)).await;
+        assert_eq!(s, StatusCode::OK, "{verb}: {v}");
+    }
+    // Revert: an accepted rule that changed after it was drawn (its reason) is not reverted.
+    let drawn = the_seen(&a, "/api/proposals/p-accept").await;
+    assert!(
+        a.engine
+            .store()
+            .transition_proposal("p-accept", S::Accepted, S::Accepted, Some("Measured worse.".into()), None)
+            .await
+            .expect("moved")
+    );
+    let revert = "/api/proposals/p-accept/revert";
+    assert_changed(&a.send_seen("POST", revert, None, Some(&drawn)).await, "revert");
+    assert_unnamed(&a.send_seen("POST", revert, None, None).await, "revert");
+    assert_eq!(a.engine.store().get_proposal("p-accept").await.expect("proposal").status, S::Accepted);
+    let (s, v) = a.send("POST", revert, None).await;
+    assert_eq!((s, v["status"].as_str()), (StatusCode::OK, Some("reverted")), "{v}");
+}
+
+#[tokio::test]
+async fn a_suggestion_decided_after_it_changed_decides_nothing() {
+    use hangar_core::tune::{Suggestion, SuggestionStatus as S};
+    let a = app();
+    write(a._home.path(), "automations/ci/automation.yaml", "name: CI watch\ntrigger: { type: schedule, cron: '*/30 * * * *' }\n");
+    a.engine.reload();
+    write(a._home.path(), "automations/ci2/automation.yaml", "name: CI two\ntrigger: { type: schedule, cron: '*/30 * * * *' }\n");
+    a.engine.reload();
+    for (id, automation) in [("s-apply", "ci"), ("s-dismiss", "ci2")] {
+        let s = Suggestion {
+            id: id.into(),
+            automation_id: automation.into(),
+            facet: "trigger.schedule".into(),
+            from: "*/30 * * * *".into(),
+            to: "0 * * * *".into(),
+            runs: 10,
+            evidence: vec![],
+            days: 5,
+            cost_usd: None,
+            status: S::Pending,
+            reason: None,
+            created_at: chrono::Utc::now(),
+            decided_at: None,
+        };
+        assert!(a.engine.store().add_suggestion(s).await.expect("added"));
+    }
+    let drawn = the_seen(&a, "/api/suggestions/s-apply").await;
+    let drawn_dismiss = the_seen(&a, "/api/suggestions/s-dismiss").await;
+    // The automation is renamed after the page drew the suggestion: what it says changed.
+    write(a._home.path(), "automations/ci/automation.yaml", "name: CI watcher\ntrigger: { type: schedule, cron: '*/30 * * * *' }\n");
+    write(a._home.path(), "automations/ci2/automation.yaml", "name: CI two, renamed\ntrigger: { type: schedule, cron: '*/30 * * * *' }\n");
+    a.engine.reload();
+    assert_ne!(the_seen(&a, "/api/suggestions/s-apply").await, drawn);
+    // The preview decides nothing, so it needs no `seen`; the change does.
+    let (s, dry) = a.send_seen("POST", "/api/suggestions/s-apply/apply", Some(json!({ "dry_run": true })), None).await;
+    assert_eq!(s, StatusCode::OK, "{dry}");
+    let apply = "/api/suggestions/s-apply/apply";
+    assert_changed(&a.send_seen("POST", apply, Some(json!({ "hash": dry["hash"] })), Some(&drawn)).await, "apply");
+    assert_unnamed(&a.send_seen("POST", apply, Some(json!({ "hash": dry["hash"] })), None).await, "apply");
+    assert_changed(&a.send_seen("POST", "/api/suggestions/s-dismiss/dismiss", None, Some(&drawn_dismiss)).await, "dismiss");
+    assert_unnamed(&a.send_seen("POST", "/api/suggestions/s-dismiss/dismiss", None, None).await, "dismiss");
+    for id in ["s-apply", "s-dismiss"] {
+        assert_eq!(a.engine.store().get_suggestion(id).await.expect("suggestion").status, S::Pending, "{id} decided nothing");
+    }
+    assert!(
+        std::fs::read_to_string(a._home.path().join("automations/ci/automation.yaml")).expect("file").contains("*/30"),
+        "nothing written"
+    );
+    // Drawn again: applied, then undone; each on what was drawn.
+    let fresh = the_seen(&a, "/api/suggestions/s-apply").await;
+    let (s, done) = a.send_seen("POST", apply, Some(json!({ "hash": dry["hash"] })), Some(&fresh)).await;
+    assert_eq!((s, done["suggestion"]["status"].as_str()), (StatusCode::OK, Some("applied")), "{done}");
+    let drawn = the_seen(&a, "/api/suggestions/s-apply").await;
+    assert!(
+        a.engine.store().transition_suggestion("s-apply", S::Applied, S::Applied, Some("Measured since.".into())).await.expect("moved")
+    );
+    let undo = "/api/suggestions/s-apply/undo";
+    assert_changed(&a.send_seen("POST", undo, None, Some(&drawn)).await, "undo");
+    assert_unnamed(&a.send_seen("POST", undo, None, None).await, "undo");
+    assert_eq!(a.send("POST", undo, None).await.0, StatusCode::OK, "drawn again");
+    let fresh = the_seen(&a, "/api/suggestions/s-dismiss").await;
+    assert_eq!(a.send_seen("POST", "/api/suggestions/s-dismiss/dismiss", None, Some(&fresh)).await.0, StatusCode::OK);
+}
+
+fn blocked_run(id: &str) -> hangar_core::model::Run {
+    let now = chrono::Utc::now();
+    hangar_core::model::Run {
+        id: id.into(),
+        automation_id: "vote".into(),
+        case_id: None,
+        trigger: hangar_core::enums::TriggerKind::Manual,
+        title: "Vote".into(),
+        status: hangar_core::enums::RunStatus::Blocked,
+        closure: hangar_core::enums::Closure::Closed,
+        summary: None,
+        error: Some("Preflight checks failed: a tool is missing".into()),
+        inputs: json!({}),
+        event: None,
+        findings: vec![],
+        cost_usd: None,
+        agent: None,
+        model: None,
+        tokens: None,
+        steps: vec![],
+        deadline: None,
+        context: Default::default(),
+        created_at: now,
+        started_at: Some(now),
+        finished_at: Some(now),
+        eval: None,
+        stop: None,
+    }
+}
+
+#[tokio::test]
+async fn a_run_retried_or_released_after_it_changed_decides_nothing() {
+    let a = app();
+    a.engine.store().save_run(blocked_run("r-blocked")).await.expect("run");
+    let drawn = the_seen(&a, "/api/runs/r-blocked").await;
+    let mut changed = blocked_run("r-blocked");
+    changed.error = Some("Preflight checks failed: another tool is missing".into());
+    a.engine.store().save_run(changed).await.expect("changed");
+    for verb in ["retry", "not-an-attack"] {
+        let uri = format!("/api/runs/r-blocked/{verb}");
+        assert_changed(&a.send_seen("POST", &uri, None, Some(&drawn)).await, verb);
+        assert_unnamed(&a.send_seen("POST", &uri, None, None).await, verb);
+    }
+    let runs = a.get("/api/runs?automation=vote").await;
+    assert_eq!(runs.as_array().map(Vec::len), Some(1), "no retry started");
+    a.exec.push_json(json!({ "summary": "s" }));
+    let (s, v) = a.send("POST", "/api/runs/r-blocked/retry", None).await;
+    assert_eq!(s, StatusCode::OK, "drawn again: {v}");
+    // Release: the run is not waiting for a look, which is the answer once the `seen` passes.
+    let (s, _) = a.send("POST", "/api/runs/r-blocked/not-an-attack", None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_grant_is_written_only_as_the_exact_change_that_was_shown() {
+    let a = app();
+    write(a._home.path(), "automations/plain/automation.yaml", "name: Plain\ncapabilities:\n  tools: [git]\n");
+    a.engine.reload();
+    let uri = "/api/automations/plain/grants";
+    let (s, dry) = a.send_seen("POST", uri, Some(json!({ "kind": "tool", "value": "jq", "dry_run": true })), None).await;
+    assert_eq!(s, StatusCode::OK, "{dry}");
+    let shown = dry["seen"].as_str().expect("the preview carries its seen").to_string();
+    let apply = json!({ "kind": "tool", "value": "jq" });
+    assert_unnamed(&a.send_seen("POST", uri, Some(apply.clone()), None).await, "grant without seen");
+    // The file changes after the dialog showed the diff: the change it would write is another change.
+    write(a._home.path(), "automations/plain/automation.yaml", "name: Plain\ncapabilities:\n  tools: [git, make]\n");
+    a.engine.reload();
+    assert_changed(&a.send_seen("POST", uri, Some(apply.clone()), Some(&shown)).await, "grant");
+    let file = std::fs::read_to_string(a._home.path().join("automations/plain/automation.yaml")).expect("file");
+    assert!(!file.contains("jq"), "nothing written: {file}");
+    // Shown again, it is written.
+    let (_, dry) = a.send_seen("POST", uri, Some(json!({ "kind": "tool", "value": "jq", "dry_run": true })), None).await;
+    let (s, done) = a.send_seen("POST", uri, Some(apply), dry["seen"].as_str()).await;
+    assert_eq!((s, done["applied"].clone()), (StatusCode::OK, json!(true)), "{done}");
+    assert!(std::fs::read_to_string(a._home.path().join("automations/plain/automation.yaml")).expect("file").contains("jq"));
+}
+
+#[tokio::test]
+async fn a_need_is_answered_only_as_it_was_drawn() {
+    let a = app();
+    write(a._home.path(), "automations/vote/automation.yaml", "name: Vote\ncapabilities:\n  tools: [hangar-test-missing-program]\n");
+    a.engine.reload();
+    a.engine.automation_health("vote").await;
+    let needs = a.get("/api/needs").await;
+    let row = needs.as_array().and_then(|n| n.iter().find(|n| n["key"] == "health:vote")).expect("a health row").clone();
+    let drawn = row["seen"].as_str().expect("a need carries its seen").to_string();
+    assert_eq!(drawn.len(), 64);
+    let today = a.get("/api/today").await;
+    let on_today = today["now"]["lines"]
+        .as_array()
+        .and_then(|l| l.iter().find(|l| l["need"]["key"] == "health:vote").and_then(|l| l["need"]["seen"].as_str().map(String::from)));
+    assert_eq!(on_today.as_deref(), Some(drawn.as_str()), "Today carries the same seen");
+    // A second failing check changes the row after it was drawn.
+    write(
+        a._home.path(),
+        "automations/vote/automation.yaml",
+        "name: Vote\ncapabilities:\n  tools: [hangar-test-missing-program, hangar-test-missing-two]\n",
+    );
+    a.engine.reload();
+    a.engine.automation_health("vote").await;
+    let uri = "/api/needs/health%3Avote/answer";
+    assert_changed(&a.send_seen("POST", uri, Some(json!({ "choice": "recheck" })), Some(&drawn)).await, "recheck");
+    assert_unnamed(&a.send_seen("POST", uri, Some(json!({ "choice": "recheck" })), None).await, "recheck");
+    // Drawn again, it is answered; a choice the row does not offer, or one that is a page, is not.
+    let needs = a.get("/api/needs").await;
+    let fresh = needs
+        .as_array()
+        .and_then(|n| n.iter().find(|n| n["key"] == "health:vote").map(|n| n["seen"].as_str().unwrap_or_default().to_string()))
+        .expect("row");
+    let (s, v) = a.send_seen("POST", uri, Some(json!({ "choice": "recheck" })), Some(&fresh)).await;
+    assert_eq!((s, v["checked"].clone()), (StatusCode::OK, json!(true)), "{v}");
+    assert_eq!(a.send_seen("POST", uri, Some(json!({ "choice": "release" })), Some(&fresh)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(a.send_seen("POST", uri, Some(json!({ "choice": "open" })), Some(&fresh)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // A row whose cause is gone has changed.
+    let gone = a.send_seen("POST", "/api/needs/health%3Anobody/answer", Some(json!({ "choice": "recheck" })), Some(&fresh)).await;
+    assert_changed(&gone, "gone");
+}
+
+#[tokio::test]
+async fn a_draft_whose_contract_or_case_changed_after_it_was_drawn_is_refused() {
+    let a = app_with(LOG_ACTION);
+    let d = pending_log(&a, "first").await;
+    let approve = format!("/api/drafts/{}/approve", d.id);
+    let drawn = drawn_draft(&a, &d.id).await;
+    // The action's contract changes after the Inbox drew the draft beside its rules.
+    let with_contract = format!("{LOG_ACTION}  contract: {{ max_chars: 5000 }}\n").replace("HOME", &a._home.path().display().to_string());
+    write(a._home.path(), "actions.yaml", &with_contract);
+    a.engine.reload();
+    assert_changed(&a.send_seen("POST", &approve, Some(json!({})), Some(&drawn)).await, "contract");
+    // Its case is flagged for possible prompt injection after it was drawn.
+    let drawn = drawn_draft(&a, &d.id).await;
+    let now = chrono::Utc::now();
+    let case = hangar_core::model::Case {
+        id: "c1".into(),
+        automation_id: "vote".into(),
+        key: "k".into(),
+        title: "A thread".into(),
+        url: None,
+        status: hangar_core::enums::CaseStatus::Active,
+        created_at: now,
+        updated_at: now,
+        closed: None,
+        deadline: None,
+        flag: None,
+    };
+    a.engine.store().save_case(case).await.expect("case");
+    let mut run = a.engine.store().get_run(&d.run_id).await.expect("run");
+    run.case_id = Some("c1".into());
+    a.engine.store().save_run(run).await.expect("run");
+    let drawn_with_case = drawn_draft(&a, &d.id).await;
+    assert_eq!(drawn_with_case, drawn, "an unflagged case changes nothing the page shows");
+    a.engine.store().set_case_flag("c1", Some("possible prompt injection".into())).await.expect("flagged");
+    assert_changed(&a.send_seen("POST", &approve, Some(json!({})), Some(&drawn)).await, "flag");
+    assert_eq!(a.engine.store().get_draft(&d.id).await.expect("draft").status, hangar_core::enums::DraftStatus::Pending);
+    assert!(!a._home.path().join("out.log").exists(), "nothing went out");
+    // Seen flagged, it is the owner's decision to make (the Inbox shows the warning).
+    let flagged = drawn_draft(&a, &d.id).await;
+    assert_eq!(a.send_seen("POST", &approve, Some(json!({})), Some(&flagged)).await.0, StatusCode::OK);
 }

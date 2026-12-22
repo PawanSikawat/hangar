@@ -547,7 +547,7 @@ export async function renderInbox(host, params) {
       if (ok?.act !== "yes") return false;
     }
     try {
-      const res = await post(`/proposals/${x.id}/accept`, rule != null ? { rule } : {});
+      const res = await post(`/proposals/${x.id}/accept`, rule != null ? { rule } : {}, x.seen);
       toast(`Rule added · saved to ${res.file}`, "ok");
       next(x.id);
       return true;
@@ -561,7 +561,7 @@ export async function renderInbox(host, params) {
     const r = await dialog("Reject this rule?", html`<div>Your reason is kept and shown to the next analysis, so it does not propose the same again.</div>${input("", { name: "reason", ph: "Why (optional)" })}`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Reject", { kind: "primary", data: { act: "yes" } })}`, { icon: "x" });
     if (!r || r.act !== "yes") return false;
     try {
-      await post(`/proposals/${x.id}/reject`, { reason: r.values.reason || null });
+      await post(`/proposals/${x.id}/reject`, { reason: r.values.reason || null }, x.seen);
       toast("Rejected; the reason is kept for the next proposal");
       next(x.id);
       return true;
@@ -573,7 +573,7 @@ export async function renderInbox(host, params) {
 
   async function snooze(x) {
     try {
-      await post(`/proposals/${x.id}/snooze`);
+      await post(`/proposals/${x.id}/snooze`, undefined, x.seen);
       toast("Snoozed for a week", "info");
       next(x.id);
       return true;
@@ -604,7 +604,7 @@ export async function renderInbox(host, params) {
     const target = detail.querySelector('input[name="target"]')?.value;
     try {
       if (d.action_kind === "manual") await copyText(body).catch(() => {});
-      const res = await post(`/drafts/${d.id}/approve`, { body, subject: subject ?? null, target: target ?? null, mode });
+      const res = await post(`/drafts/${d.id}/approve`, { body, subject: subject ?? null, target: target ?? null, mode }, d.seen);
       if (res.status === "sending") {
         // Stay on it: the undo window is shown here.
         toast(`Sending in ${d.undo_secs} s; Undo stops it`, "info");
@@ -679,7 +679,7 @@ export async function renderInbox(host, params) {
     const r = await dialog("Reject this draft?", html`<div>The automation is not told; the rejection is recorded.</div>${input("", { name: "reason", ph: "Why (optional)" })}`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Reject", { kind: "primary", data: { act: "yes" } })}`, { icon: "x" });
     if (!r || r.act !== "yes") return;
     try {
-      await post(`/drafts/${d.id}/reject`, { reason: r.values.reason || null });
+      await post(`/drafts/${d.id}/reject`, { reason: r.values.reason || null }, d.seen);
       toast("Rejected");
       next(d.id);
     } catch (e) {
@@ -1037,7 +1037,10 @@ export async function renderInbox(host, params) {
       toast(`Opened: ${name} · press ${key} again to ${verb} it`, "info");
       return undefined;
     }
-    return shown?.id === p.id ? current() : undefined;
+    // What is on screen, never the live list: a refresh may have changed the item since it was drawn, and a
+    // decision must name what the owner was shown (#62).
+    if (shown?.id !== p.id) return undefined;
+    return shown.group ? current() : shown;
   };
   const isGroup = (x) => x && Array.isArray(x.drafts) && /^group:/.test(x.id || "");
   const isProposal = (x) => x && "rule" in x;

@@ -293,7 +293,7 @@ function renderRun(el, r, { back, keepTranscript = null }) {
   });
   el.querySelector("[data-raise]")?.addEventListener("click", () => raiseLimit(r));
   const retry = async () => {
-    try { const n = await post(`/runs/${r.id}/retry`); toast("Retrying", "info", { href: `#/runs/${n.id}`, label: "Open" }); return undefined; } catch (e) { toast(e.message, "bad"); return false; }
+    try { const n = await post(`/runs/${r.id}/retry`, undefined, r.seen); toast("Retrying", "info", { href: `#/runs/${n.id}`, label: "Open" }); return undefined; } catch (e) { toast(e.message, "bad"); return false; }
   };
   el.querySelector("[data-retry]")?.addEventListener("click", retry);
   // The hold and a blocked run ask their question (#46): the handlers are the old buttons' own.
@@ -302,7 +302,7 @@ function renderRun(el, r, { back, keepTranscript = null }) {
       review: () => { toast(`${r.automation_id} stays held until you decide.`, "info"); return undefined; },
       release: async () => {
         try {
-          await post(`/runs/${r.id}/not-an-attack`);
+          await post(`/runs/${r.id}/not-an-attack`, undefined, r.seen);
           const pending = r.drafts.filter((d) => d.status === "pending").length;
           toast(`Hold lifted on ${r.automation_id}${pending ? ` · ${pending === 1 ? "its draft waits" : `${pending} drafts wait`} in the Inbox` : ""}`, "ok", pending ? { href: "#/inbox", label: "Open" } : undefined);
           return undefined;
