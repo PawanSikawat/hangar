@@ -88,13 +88,14 @@ impl DesktopCall {
 }
 
 /// The notifier for this platform: the session D-Bus on Linux, `osascript` on macOS, nothing elsewhere.
-pub fn platform_notifier() -> Arc<dyn Notifier> {
+pub fn platform_notifier(clock: &crate::Clock) -> Arc<dyn Notifier> {
     #[cfg(target_os = "linux")]
     {
-        Arc::new(crate::notify_dbus::LinuxNotifier::from_env())
+        Arc::new(crate::notify_dbus::LinuxNotifier::from_env(clock))
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = clock;
         Arc::new(MacNotifier)
     }
 }
@@ -257,7 +258,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_platform_notifier_never_fails_without_a_desktop() {
-        let n = super::platform_notifier();
+        let n = super::platform_notifier(&crate::Clock::system());
         n.notify("t", "b");
         let _ = n.desktop_status().await;
     }

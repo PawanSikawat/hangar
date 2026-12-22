@@ -475,7 +475,7 @@ impl EngineBuilder {
         };
         let notifier: Arc<dyn Notifier> = match self.notifier {
             Some(n) => n,
-            None if registry.settings.notifications => crate::notify::platform_notifier(),
+            None if registry.settings.notifications => crate::notify::platform_notifier(&self.clock.clone().unwrap_or_default()),
             None => Arc::new(RecordingNotifier::default()),
         };
         let slot_count = registry.settings.max_concurrent_runs.max(1);

@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use zbus::Connection;
 use zbus::Variant;
 
+use crate::Clock;
 use crate::notify::{DesktopCall, DesktopStatus, Notifier};
 
 const SERVICE: &str = "org.freedesktop.Notifications";
@@ -63,6 +64,8 @@ struct Session {
 struct Inner {
     address: Option<String>,
     timeout: Duration,
+    /// Where the timeouts count time (a test advances a manual clock).
+    clock: Clock,
     session: tokio::sync::Mutex<Option<Session>>,
     /// The reason it is unavailable has been logged.
     said: AtomicBool,
@@ -76,14 +79,14 @@ pub struct LinuxNotifier {
 
 impl LinuxNotifier {
     /// For the session this process runs in.
-    pub fn from_env() -> Self {
+    pub fn from_env(clock: &Clock) -> Self {
         let address = session_address(|k| std::env::var(k).ok(), |p| std::path::Path::new(p).exists());
-        Self::with(address, TIMEOUT)
+        Self::with(address, TIMEOUT, clock.clone())
     }
 
     /// For the bus at `address` (`None`: there is none), giving up after `timeout` per step.
-    fn with(address: Option<String>, timeout: Duration) -> Self {
-        Self { inner: Arc::new(Inner { address, timeout, session: tokio::sync::Mutex::new(None), said: AtomicBool::new(false) }) }
+    fn with(address: Option<String>, timeout: Duration, clock: Clock) -> Self {
+        Self { inner: Arc::new(Inner { address, timeout, clock, session: tokio::sync::Mutex::new(None), said: AtomicBool::new(false) }) }
     }
 
     /// The open session, connecting first when there is none. A failure is logged once.
@@ -105,9 +108,9 @@ impl LinuxNotifier {
         }
         let step = |e: zbus::Error| SendError::Failed(e.to_string());
         let build = zbus::connection::Builder::address(address).build();
-        let conn = tokio::time::timeout(self.inner.timeout, build).await.map_err(|_| SendError::TimedOut)?.map_err(step)?;
+        let conn = self.inner.clock.timeout(self.inner.timeout, build).await.map_err(|_| SendError::TimedOut)?.map_err(step)?;
         let caps = conn.call_method(Some(SERVICE), PATH, Some(SERVICE), "GetCapabilities", &());
-        let reply = tokio::time::timeout(self.inner.timeout, caps).await.map_err(|_| SendError::TimedOut)?.map_err(step)?;
+        let reply = self.inner.clock.timeout(self.inner.timeout, caps).await.map_err(|_| SendError::TimedOut)?.map_err(step)?;
         let capabilities: Vec<String> = reply.body().deserialize().map_err(|e| SendError::Failed(e.to_string()))?;
         let session = Session { conn, markup: capabilities.iter().any(|c| c == "body-markup") };
         *slot = Some(session.clone());
@@ -121,7 +124,7 @@ impl LinuxNotifier {
         let hints: std::collections::HashMap<&str, Variant<'_>> = call.hints.iter().map(|(k, v)| (*k, Variant::from(v.as_str()))).collect();
         let args = (call.app_name, call.replaces_id, call.icon, &call.summary, &call.body, &call.actions, hints, call.expire_timeout);
         let sent = session.conn.call_method(Some(SERVICE), PATH, Some(SERVICE), "Notify", &args);
-        let out = tokio::time::timeout(self.inner.timeout, sent).await;
+        let out = self.inner.clock.timeout(self.inner.timeout, sent).await;
         let failed = match out {
             Ok(Ok(_)) => return Ok(()),
             Ok(Err(e)) => SendError::Failed(e.to_string()),
@@ -156,7 +159,7 @@ impl Notifier for LinuxNotifier {
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use zbus::interface;
 
@@ -242,7 +245,7 @@ mod tests {
     #[tokio::test]
     async fn the_text_reaches_the_service_as_dbus_arguments() {
         let (address, _dir, received, task) = serve(&["body", "actions"], false).await;
-        let n = LinuxNotifier::with(Some(address), Duration::from_secs(10));
+        let n = LinuxNotifier::with(Some(address), Duration::from_secs(10), Clock::system());
         n.send("Failed: Sam's run", "It broke\nbadly\u{7}").await.expect("sent");
         let got = received.lock().expect("ok").clone();
         let want = (
@@ -262,7 +265,7 @@ mod tests {
     #[tokio::test]
     async fn a_server_that_renders_markup_gets_the_body_escaped() {
         let (address, _dir, received, task) = serve(&["body", "body-markup"], false).await;
-        let n = LinuxNotifier::with(Some(address), Duration::from_secs(10));
+        let n = LinuxNotifier::with(Some(address), Duration::from_secs(10), Clock::system());
         n.send("<b>t</b>", "<a href=\"x\">go</a>").await.expect("sent");
         let got = received.lock().expect("ok").clone();
         assert_eq!(got[0].3, "<b>t</b>");
@@ -273,13 +276,16 @@ mod tests {
     #[tokio::test]
     async fn notify_sends_in_the_background_and_a_second_one_reuses_the_connection() {
         let (address, _dir, received, task) = serve(&[], false).await;
-        let n = LinuxNotifier::with(Some(address), Duration::from_secs(10));
+        let n = LinuxNotifier::with(Some(address), Duration::from_secs(10), Clock::system());
         assert_eq!(n.desktop_status().await, DesktopStatus::Available);
         n.notify("one", "first");
         n.notify("two", "second");
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while received.lock().expect("ok").len() < 2 {
-            assert!(Instant::now() < deadline, "the notifications never arrived");
+        // `notify` only queues the send: nothing has reached the service when it returns.
+        assert!(received.lock().expect("ok").is_empty());
+        for _ in 0..1_000_000 {
+            if received.lock().expect("ok").len() == 2 {
+                break;
+            }
             tokio::task::yield_now().await;
         }
         let mut titles: Vec<String> = received.lock().expect("ok").iter().map(|r| r.3.clone()).collect();
@@ -293,7 +299,7 @@ mod tests {
     #[tokio::test]
     async fn no_process_carries_the_text_in_its_arguments() {
         let (address, _dir, _received, task) = serve(&[], false).await;
-        let n = LinuxNotifier::with(Some(address), Duration::from_secs(10));
+        let n = LinuxNotifier::with(Some(address), Duration::from_secs(10), Clock::system());
         let subject = "unique-subject-text-5f1c";
         n.send(subject, subject).await.expect("sent");
         let out = std::process::Command::new("ps").args(["-eo", "args"]).output().expect("ps");
@@ -305,7 +311,7 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_session_bus_nothing_is_attempted_and_status_says_why() {
-        let n = LinuxNotifier::with(None, Duration::from_secs(10));
+        let n = LinuxNotifier::with(None, Duration::from_secs(10), Clock::system());
         assert_eq!(n.send("t", "b").await, Err(SendError::NoBus));
         let DesktopStatus::Unavailable(why) = n.desktop_status().await else { panic!("available") };
         assert!(why.contains("no session bus"), "{why}");
@@ -315,10 +321,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_bus_address_nobody_listens_on_is_unavailable_not_an_error() {
-        let n = LinuxNotifier::with(Some("unix:path=/nonexistent/hangar-test-bus".into()), Duration::from_secs(10));
+        let n = LinuxNotifier::with(Some("unix:path=/nonexistent/hangar-test-bus".into()), Duration::from_secs(10), Clock::system());
         let DesktopStatus::Unavailable(why) = n.desktop_status().await else { panic!("available") };
         assert!(why.starts_with("no notification service answered"), "{why}");
-        let bad = LinuxNotifier::with(Some("not an address".into()), Duration::from_secs(10));
+        let bad = LinuxNotifier::with(Some("not an address".into()), Duration::from_secs(10), Clock::system());
         assert!(matches!(bad.send("t", "b").await, Err(SendError::Failed(_))));
     }
 
@@ -342,22 +348,29 @@ mod tests {
                 std::mem::forget(conn);
             }
         });
-        let n = LinuxNotifier::with(Some(format!("unix:path={}", path.display())), Duration::from_secs(10));
+        let n = LinuxNotifier::with(Some(format!("unix:path={}", path.display())), Duration::from_secs(10), Clock::system());
         let DesktopStatus::Unavailable(why) = n.desktop_status().await else { panic!("available") };
         assert!(why.starts_with("no notification service answered"), "{why}");
         task.abort();
     }
 
-    /// A service that never answers: the send gives up, `notify` itself returns at once.
+    /// A service that never answers: the send gives up when its time is up.
     #[tokio::test]
-    async fn a_service_that_never_answers_times_out_and_never_blocks() {
+    async fn a_service_that_never_answers_times_out() {
         let (address, _dir, received, task) = serve(&[], true).await;
-        let n = LinuxNotifier::with(Some(address), Duration::from_millis(300));
-        let started = Instant::now();
-        n.notify("t", "b");
-        assert!(started.elapsed() < Duration::from_millis(250), "notify waited for the service");
-        assert_eq!(n.send("t", "b").await, Err(SendError::TimedOut));
-        assert!(!received.lock().expect("ok").is_empty(), "the call did reach the service");
+        let clock = Clock::manual();
+        let n = LinuxNotifier::with(Some(address), Duration::from_secs(5), clock.clone());
+        let sending = {
+            let n = n.clone();
+            tokio::spawn(async move { n.send("t", "b").await })
+        };
+        // The service has the call and stays silent; only then does the clock move.
+        while received.lock().expect("ok").is_empty() {
+            tokio::task::yield_now().await;
+        }
+        clock.until_timers(1).await;
+        clock.advance(Duration::from_secs(5));
+        assert_eq!(sending.await.expect("joined"), Err(SendError::TimedOut));
         // The next send starts from a fresh connection.
         assert!(n.inner.session.lock().await.is_none());
         task.abort();
@@ -365,7 +378,7 @@ mod tests {
 
     #[test]
     fn notify_outside_a_runtime_does_nothing() {
-        LinuxNotifier::with(None, Duration::from_secs(1)).notify("t", "b");
+        LinuxNotifier::with(None, Duration::from_secs(1), Clock::system()).notify("t", "b");
     }
 
     #[test]
@@ -395,7 +408,7 @@ mod tests {
 
     #[tokio::test]
     async fn from_env_reads_this_process() {
-        let n = LinuxNotifier::from_env();
+        let n = LinuxNotifier::from_env(&Clock::system());
         // Whatever this machine has, asking never panics or hangs.
         let _ = n.desktop_status().await;
     }
