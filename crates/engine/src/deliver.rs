@@ -382,7 +382,14 @@ fn prompt(
 impl<S: crate::Scope> Engine<S> {
     /// Deliver an approved draft through an agent action. Returns what to
     /// record as the outcome, or why nothing (or something unclear) happened.
-    pub(crate) async fn deliver(&self, d: &Draft, a: &AgentAction<'_>, mode: Deliver) -> std::result::Result<Delivered, Failure> {
+    /// `reg` is the one read of the owner's definitions the whole decision to send was made from (#64).
+    pub(crate) async fn deliver(
+        &self,
+        d: &Draft,
+        a: &AgentAction<'_>,
+        mode: Deliver,
+        reg: &crate::engine::CurrentPolicy,
+    ) -> std::result::Result<Delivered, Failure> {
         let tool = match mode {
             Deliver::Send => a.send.ok_or_else(|| Failure::nothing_sent("this outbox can only create drafts".into()))?,
             Deliver::Draft => a.draft.ok_or_else(|| Failure::nothing_sent("this outbox cannot create drafts".into()))?,
@@ -391,7 +398,6 @@ impl<S: crate::Scope> Engine<S> {
             return Err(Failure::nothing_sent(format!("Claude Code delivers this action and is not ready: {}", b.detail)));
         }
         let executor = self.inner.executors.get("claude").ok_or_else(|| Failure::nothing_sent("no Claude Code executor".into()))?;
-        let reg = self.policy_now();
         let connector = reg.connector(a.connector).map_or(a.connector, |c| c.name.as_str()).to_string();
         // One folder per attempt: a retry after Back to Inbox must not count
         // the earlier attempt's call as a second one.

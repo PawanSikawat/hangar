@@ -157,26 +157,110 @@ async fn an_action_removed_while_the_run_went_on_is_never_carried_out_under_the_
     assert_eq!(d[0].policy, Policy::Never, "an action that is gone is refused, not run");
 }
 
-#[tokio::test]
-async fn a_connector_removed_before_the_owner_approves_means_the_send_does_not_happen() {
-    let agent =
-        "reply:\n  name: Reply\n  type: agent\n  connector: gmail\n  send: mcp__g__reply\n  instructions: Reply to dev@example.org.\n";
-    let h = harness(agent, "name: Vote\npermissions: { default: approve }\n", |r| {
-        write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    write: [mcp__g__reply]\n");
-    });
-    h.exec.push_json(json!({ "summary": "Done.", "outcome": "findings", "drafts": [{ "action": "reply", "body": "ok" }] }));
+/// An agent action with no undo window, so an approval is carried out at once.
+const AGENT: &str = "reply:\n  name: Reply\n  type: agent\n  connector: gmail\n  find: [mcp__g__search]\n  send: mcp__g__reply\n  verify: mcp__g__get\n  undo_secs: 0\n  instructions: Reply to dev@example.org.\n";
+
+/// A run that proposes one `reply` draft (with `delivery`), then ends; returns that draft.
+async fn pending_reply(h: &H, delivery: serde_json::Value) -> hangar_core::model::Draft {
+    h.exec.push_json(
+        json!({ "summary": "Done.", "outcome": "findings", "drafts": [{ "action": "reply", "body": "ok", "delivery": delivery }] }),
+    );
     let run = h.engine.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
     until("the run to reach the tool", || h.exec.requests().len() == 1).await;
     h.exec.release();
     settle(&h.engine, &run.id).await;
-    let d = drafts(&h).await;
+    let d = drafts(h).await;
     assert_eq!((d.len(), d[0].status), (1, DraftStatus::Pending));
+    d[0].clone()
+}
+
+fn gmail_removed(h: &H) {
     write(h.home.path(), "connectors.yaml", "other:\n  name: Other\n  levels:\n    read: [mcp__o__get]\n");
     h.engine.reload();
-    let _ = h.engine.approve_draft(&d[0].id, hangar_engine::drafts::DraftEdit::default()).await;
+}
+
+fn gmail(r: &Path) {
+    write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search, mcp__g__get]\n    write: [mcp__g__reply]\n");
+}
+
+#[tokio::test]
+async fn a_connector_removed_before_the_owner_approves_means_the_send_does_not_happen() {
+    let h = harness(AGENT, "name: Vote\npermissions: { default: approve }\n", gmail);
+    let d = pending_reply(&h, json!({ "to": ["dev@example.org"] })).await;
+    gmail_removed(&h);
+    // A delivery run for the removed connector would wait on the held tool: that is a failure, not a hang.
+    let decided = tokio::time::timeout(Duration::from_secs(15), h.engine.approve_draft(&d.id, hangar_engine::drafts::DraftEdit::default()));
+    let done = decided.await.expect("the refusal is immediate, no delivery run is waited for").expect("decided");
     assert_eq!(h.exec.requests().len(), 1, "no delivery run was started for the removed connector");
-    let after = h.engine.store().get_draft(&d[0].id).await.expect("draft");
-    assert_ne!(after.status, DraftStatus::Sent);
+    let outcome = done.outcome.as_deref().unwrap_or_default();
+    assert!(outcome.contains("connector `gmail` is no longer defined") && outcome.contains("Nothing was sent"), "{outcome}");
+    assert_ne!(done.status, DraftStatus::Sent);
+    let stored = h.engine.store().get_draft(&d.id).await.expect("draft");
+    assert_eq!((stored.status, stored.outcome), (done.status, done.outcome));
+}
+
+#[tokio::test]
+async fn a_removed_connectors_verify_tool_is_never_granted_to_a_check_run() {
+    let h = harness(AGENT, "name: Vote\npermissions: { default: approve, reply: auto }\n", gmail);
+    h.exec.push_json(json!({ "summary": "Done.", "outcome": "findings", "drafts": [
+        { "action": "reply", "body": "ok", "delivery": { "message_id": "m1", "to": ["dev@example.org"] } }
+    ] }));
+    let run = h.engine.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    until("the run to reach the tool", || h.exec.requests().len() == 1).await;
+    // The connector is removed while the run goes on; its automatic draft names a message to check.
+    gmail_removed(&h);
+    h.exec.release();
+    settle(&h.engine, &run.id).await;
+    assert_eq!(h.exec.requests().len(), 1, "no check run was spawned: the verify tool of a removed connector is not granted");
+    let d = drafts(&h).await;
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0].status, DraftStatus::Pending, "an unchecked automatic send waits for the owner");
+    let why = d[0].delivery.as_ref().and_then(|t| t.unchecked.as_deref()).unwrap_or_default();
+    assert!(why.contains("no longer defined"), "the check says why it was not run: {why}");
+}
+
+/// Two automatic drafts of one slow action: the owner changes the action's policy while the first is
+/// being carried out, and the second must not go out under the old one (#64).
+async fn second_of_two_slow_drafts(after: &str) -> (H, std::path::PathBuf, std::path::PathBuf, Vec<hangar_core::model::Draft>) {
+    let slow = "slow:\n  name: Slow\n  type: command\n  command: [sh, -c, 'sleep 2; cat >> \"$0\"', '{target}']\n  stdin: body\n";
+    let h = harness(slow, "name: Vote\npermissions: { default: approve, slow: auto }\n", |_| {});
+    let (one, two) = (h.home.path().join("one.log"), h.home.path().join("two.log"));
+    h.exec.push_json(json!({ "summary": "Done.", "outcome": "findings", "drafts": [
+        { "action": "slow", "target": one.display().to_string(), "body": "first" },
+        { "action": "slow", "target": two.display().to_string(), "body": "second" }
+    ] }));
+    let run = h.engine.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
+    until("the run to reach the tool", || h.exec.requests().len() == 1).await;
+    h.exec.release();
+    for _ in 0..1000 {
+        if drafts(&h).await.iter().any(|d| d.status == DraftStatus::Approved) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    write(h.home.path(), "automations/vote/automation.yaml", after);
+    h.engine.reload();
+    settle(&h.engine, &run.id).await;
+    let all = drafts(&h).await;
+    (h, one, two, all)
+}
+
+#[tokio::test]
+async fn an_automatic_draft_after_the_first_waits_when_its_action_is_switched_to_approve_meanwhile() {
+    let (_h, one, two, all) = second_of_two_slow_drafts("name: Vote\npermissions: { default: approve }\n").await;
+    let second = all.iter().find(|d| d.body == "second").expect("second");
+    assert_eq!(second.status, DraftStatus::Pending, "{:?}", second.outcome);
+    assert!(second.outcome.as_deref().is_some_and(|o| o.contains("set to approve now")), "{:?}", second.outcome);
+    assert!(one.exists() && !two.exists(), "the first, already under way, was sent; the second was not");
+}
+
+#[tokio::test]
+async fn an_automatic_draft_after_the_first_is_refused_when_its_action_is_switched_to_never_meanwhile() {
+    let (_h, one, two, all) = second_of_two_slow_drafts("name: Vote\npermissions: { default: approve, slow: never }\n").await;
+    let second = all.iter().find(|d| d.body == "second").expect("second");
+    assert_eq!(second.status, DraftStatus::Rejected, "{:?}", second.outcome);
+    assert!(second.outcome.as_deref().is_some_and(|o| o.contains("set to never now")), "{:?}", second.outcome);
+    assert!(one.exists() && !two.exists(), "the first, already under way, was sent; the second was not");
 }
 
 #[tokio::test]

@@ -732,16 +732,28 @@ impl<S: crate::Scope> Engine<S> {
         d
     }
 
+    /// An automatic send the owner's current definitions no longer allow at all (its action is now `never`):
+    /// closed as refused, with the reason, instead of carried out (#64).
+    async fn refuse_auto(&self, mut d: Draft, actor: &str, why: &str) -> Draft {
+        if !self.inner.store.transition_draft(&d.id, DraftStatus::Approved, DraftStatus::Rejected).await.unwrap_or(false) {
+            return d;
+        }
+        d.status = DraftStatus::Rejected;
+        d.decided_at = Some(Utc::now());
+        d.outcome = Some(why.to_string());
+        let _ = self.inner.store.update_draft(d.clone(), DraftStatus::Rejected).await;
+        self.audit(actor, "draft.refused", format!("draft:{}", d.id), json!({ "why": why })).await;
+        self.undone_remote(&d.id).await;
+        self.inner.bus.publish("draft", Some(&d.id));
+        d
+    }
+
     /// `by_owner`: the owner approved it (an automation's id is never taken
     /// for the owner).
     pub(crate) async fn carry_out(&self, mut d: Draft, actor: &str, by_owner: bool, mode: Deliver) -> Draft {
-        // The owner's definitions as they are now, never the run's snapshot (#64).
-        let reg = self.policy_now();
-        // The last check before anything runs: the contract may have been
-        // tightened since the draft was proposed or approved.
-        let broken = contract_violations(&reg, &d);
         // An `auto` draft goes out without anyone looking: where it goes is
-        // checked here first, as the Inbox would have.
+        // checked here first, as the Inbox would have. (This can take minutes, so the decision below
+        // reads the owner's definitions only after it: one decision, one read.)
         let mut misdirected = None;
         if d.delivery.as_ref().is_some_and(hangar_core::model::DeliveryTarget::checking) {
             match self.check_delivery(&d).await {
@@ -753,6 +765,20 @@ impl<S: crate::Scope> Engine<S> {
             }
             if let Some(t) = &d.delivery {
                 let _ = self.inner.store.set_delivery(&d.id, t).await;
+            }
+        }
+        // The owner's definitions as they are now, read once for this decision and never the run's snapshot
+        // (#64): the contract may have been tightened, the action or its connector changed or removed, or the
+        // action's policy switched since the draft was proposed or approved.
+        let reg = self.policy_now();
+        let broken = contract_violations(&reg, &d);
+        // An automatic send is only ever carried out while the action is still `auto` (#64): switched to
+        // approve, it waits for the owner; switched to never, it is refused. The owner's own approval stands.
+        if !by_owner && mode == Deliver::Send {
+            match reg.permissions_of(&d.automation_id).policy_for(&d.action) {
+                hangar_core::enums::Policy::Auto => {}
+                hangar_core::enums::Policy::Approve => return self.wait_for_owner(d, actor, POLICY_CHANGED_APPROVE).await,
+                hangar_core::enums::Policy::Never => return self.refuse_auto(d, actor, POLICY_CHANGED_NEVER).await,
             }
         }
         // The Inbox shows "not checked" to the owner; an automatic send has
@@ -792,7 +818,7 @@ impl<S: crate::Scope> Engine<S> {
                     instructions,
                     destination,
                 };
-                self.deliver(&d, &a, mode).await
+                self.deliver(&d, &a, mode, &reg).await
             }
             Some((_, ActionKind::Command { command, stdin, timeout_secs })) => {
                 let values: BTreeMap<&str, String> = [
@@ -942,6 +968,12 @@ impl<S: crate::Scope> Engine<S> {
 /// Why an automatic reply waits for the owner (#40 OUT-F11).
 pub const UNCHECKED_AUTO: &str =
     "Waiting for you: its policy is auto, but Hangar could not check the message it replies to, and nobody would see that.";
+
+/// Why an automatic send waits when its action was switched to approve after the draft was proposed (#64).
+pub const POLICY_CHANGED_APPROVE: &str = "Waiting for you: its action is set to approve now, so it is no longer sent on its own.";
+
+/// Why an automatic send is refused when its action was switched to never after the draft was proposed (#64).
+pub const POLICY_CHANGED_NEVER: &str = "Refused: its action is set to never now. Nothing was sent.";
 
 /// Why an automatic reply that would search for its message waits for the owner (#40 Y6-F04).
 pub const SEARCHED_AUTO: &str = "Waiting for you: its policy is auto, but it names no message and no people, so the delivering run would search your mail for the message to reply to, and nobody would see which.";

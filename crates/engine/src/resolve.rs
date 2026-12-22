@@ -157,7 +157,10 @@ impl<S: crate::Scope> Engine<S> {
         let reg = self.policy_now();
         let Some(action) = reg.action(&d.action) else { return unchecked(t, "its action is no longer in actions.yaml".into()) };
         let ActionKind::Agent { connector, verify, .. } = &action.kind else { return Checked::Fine(t) };
-        let via = reg.connector(connector).map_or(connector.as_str(), |c| c.name.as_str()).to_string();
+        // A connector the owner removed is never granted to a check run: nothing is spawned for it (#64).
+        let Some(via) = reg.connector(connector).map(|c| c.name.clone()) else {
+            return unchecked(t, format!("its connector `{connector}` is no longer defined"));
+        };
         let contract_to = action.contract.as_ref().map(|c| c.to.clone()).unwrap_or_default();
         let Some(verify) = verify.clone() else {
             return unchecked(t, "the action has no `verify` tool to read a message by its id".into());
