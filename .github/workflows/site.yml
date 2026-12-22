@@ -154,7 +154,9 @@ jobs:
 
   deploy:
     needs: assemble
-    if: github.ref == 'refs/heads/main'
+    # A skipped job earlier in the chain (build-dev, with no site-dev branch) would skip this one too
+    # without an explicit condition: deploy exactly when assemble succeeded.
+    if: github.ref == 'refs/heads/main' && !cancelled() && needs.assemble.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       pages: write
