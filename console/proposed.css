@@ -78,3 +78,28 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .quiet-line b { color: var(--text-2); font-weight: 600; }
 /* The one explicit opt-out: critical alerts stay silent in quiet hours. */
 .quiet-opt { padding: 8px 12px; border: 1px solid var(--warn); border-radius: var(--r-sm); }
+
+/* #71 Away mode */
+/* The banner under the top bar, on every page while away: the paused banner's shape, in the calm colour. */
+.away-banner { display: flex; align-items: center; gap: 10px; }
+.away-banner .away-btns { margin-left: auto; display: inline-flex; gap: 8px; }
+/* The switch: a lede, then the two choices and what they mean. */
+.away-form { display: grid; gap: 14px; }
+.away-lede { margin: 0; color: var(--text-2); }
+.away-opt { padding: 8px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); display: grid; gap: 4px; }
+/* The waiting drafts with a deadline: the ones inside the period are marked in words as well as colour. */
+.away-deadlines { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); }
+.away-deadlines ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; }
+.away-deadlines li { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; }
+.away-deadlines .when { min-width: 4.5rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.away-deadlines li.inside .when { color: var(--warn); }
+.away-flag { color: var(--warn); font-size: var(--fs-sm); }
+.away-on { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; }
+/* What each place says on return: Hangar's own words, as a recipient reads them. */
+.away-return { border-top: 1px solid var(--line-soft); display: grid; gap: 8px; }
+.away-msgs { display: grid; gap: 8px; }
+.away-msg { display: grid; gap: 2px; padding: 8px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); overflow-wrap: anywhere; }
+.away-to { color: var(--muted); font-size: var(--fs-sm); }
+/* Today after the return: a deadline is the reason a line is first. */
+.tl-when.dl { color: var(--warn); }
+.away-back { margin-bottom: 4px; }

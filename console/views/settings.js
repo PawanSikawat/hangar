@@ -1,4 +1,5 @@
 import { view, layout, top, html, head, card, kv, grid, btn, toggle, code, tbl, toasts, lnk, input, select, dialog, dialogActions, empty, pill, alert, diff } from "../mock.js";
+import { awayCard } from "../away.js";
 
 const LAYOUT = [
   ["hangar.yaml", "these settings"],
@@ -100,10 +101,21 @@ Never propose a rule that shortens a review.</textarea><div class="tune-btns" st
     note: html`Your rules go into every proposal Hangar asks a model for (rules from your edits, rules for a step) as yours. Schedules, reminders, models, contracts and connector levels are worked out from records with no model, so these rules do not change them: turn one off for an automation with <span class="mono">analyse: skip</span>. Counts come from your own clicks only.` });
 }
 
-function page({ paused = false, reloaded = false, profile = {}, triage = null, analyse = null } = {}) {
+/** #71: the Away switch. `on`: away now; `critical`: whether critical alerts break through; `error`: a state file that cannot be read. */
+const AWAY_DEADLINES = [
+  { when: "Thu 12:00", subject: "Re: [VOTE] Release 3.3.0rc1", automation: "release-vote", inside: true },
+  { when: "Fri 08:00", subject: "Reply to the security report", automation: "pr-review", inside: true },
+  { when: "Mon 10:00", subject: "Weekly digest for the platform channel", automation: "pr-digest", inside: false },
+];
+const awayModel = ({ on = false, critical = true, error = "", deadlines = AWAY_DEADLINES } = {}) => ({
+  on, critical, critical_through: critical, until_when: "Fri 18:00", started_when: "today 08:41", held: on ? "4 alerts are" : "", error, deadlines, preset: "tomorrow",
+});
+
+function page({ paused = false, reloaded = false, profile = {}, triage = null, analyse = null, away = null } = {}) {
   top(["App", "Settings"]);
   layout("canvas").detail(html`
     ${head("Settings", [html`<span class="mono">~/Hangar</span>`, "v0.1.0"], "Hangar is local-first: definitions are files in this folder (keep it in a local git repository if you like), and everything it records stays on this machine.")}
+    ${away ? awayCard(away) : ""}
     ${card({ icon: "settings", title: "Switches", right: btn("Reload definitions", { icon: "refresh", cls: "sm" }), body: html`<div class="pad stack">${toggle("Pause every schedule and event source (manual runs still work)", paused)}</div>` })}
     ${card({ icon: "server", title: "hangar.yaml", aside: "edit the file to change these", body: grid(4, [
       kv("Listens on", html`<span class="mono">127.0.0.1:7878</span>`), kv("Runs at once", 2), kv("AI tools", html`Claude Code (default), Codex · ${lnk("manage", "#")}`), kv("Triage", "Claude Code · haiku"),
@@ -123,6 +135,13 @@ view("settings", {
   states: {
     default: { label: "Settings", covers: ["GET /meta", "pause all", "reload"], render: () => page({ reloaded: true }) },
     paused: { label: "Everything paused", paused: true, render: () => page({ paused: true }) },
+    away: { label: "Away: the switch, what it does, what you get on return", covers: ["PUT /away", "critical alerts break through by default", "deadlines inside the period named, not decided", "the message each channel gets"], narrow: true, render: () => page({ away: awayModel() }) },
+    "away-on": { label: "Away until Fri 18:00", covers: ["GET /away", "Back now", "Change…", "what is held so far"], narrow: true, render: () => page({ away: awayModel({ on: true }) }) },
+    "away-critical-off": { label: "Away with critical alerts turned off for the period", covers: ["explicit, per period", "deadlines then wait too, and it says so"], render: () => page({ away: awayModel({ critical: false }) }) },
+    "away-no-deadlines": { label: "Away: no waiting draft has a deadline", covers: ["the deadline note when there is nothing to name"], render: () => page({ away: awayModel({ deadlines: [] }) }) },
+    "away-error": { label: "The away state cannot be read: loud, and nothing is held", covers: ["state/away.json unreadable", "never written over"], render: () => page({ away: awayModel({ error: "state/away.json cannot be read (expected value at line 1)." }) }) },
+    "away-invalid": { label: "A time in the past is refused", covers: ["PUT /away → 400", "nothing changed"], render: () => { page({ away: awayModel() }); toasts([["Not set: pick a time in the future.", "bad"]]); } },
+    "away-back-now": { label: "Back now: what happens next", covers: ["DELETE /away", "held alerts go out as one message per channel"], render: () => { page({ away: awayModel() }); toasts([[html`Welcome back. <b>4 held alerts</b> go out as one message on each channel.`, "ok", "Open Today"]]); } },
     profile: { label: "Profile: your named values and what uses each", covers: ["GET /profile", "used by: definition and field", "type"], render: () => page() },
     "profile-edit": { label: "Editing a profile value in place", covers: ["PUT /profile/:key", "validated by type before writing", "atomic, reloaded"], render: () => page({ profile: { editing: "name" } }) },
     "profile-saved": { label: "Saved: every definition that uses it changes at once", render: () => { page(); toasts([[html`<b>name</b> saved · profile.yaml · used by 1 definition`, "ok"]]); } },

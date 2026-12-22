@@ -1,4 +1,5 @@
-import { view, layout, top, html, head, card, tbl, empty, lnk, runPill, alert, skelCards, btn, ic } from "../mock.js";
+import { view, layout, top, html, head, card, tbl, empty, lnk, runPill, alert, skelCards, btn, ic, dialog, dialogActions, v } from "../mock.js";
+import { awayBanner, awayForm } from "../away.js";
 import { RUNS } from "../data.js";
 import { questionBlock } from "../question.js";
 import { todayBlock } from "../today.js";
@@ -70,10 +71,55 @@ const TODAY = (o = {}) => ({
   quiet: null, ...o,
 });
 const QUIET_NEWS = [NEWS[0], NEWS[3]];
+
+// ---- Away mode (#71) ----
+const DEADLINES = [
+  { when: "Thu 12:00", subject: "Re: [VOTE] Release 3.3.0rc1", automation: "release-vote", inside: true },
+  { when: "Fri 08:00", subject: "Reply to the security report", automation: "pr-review", inside: true },
+  { when: "Mon 10:00", subject: "Weekly digest for the platform channel", automation: "pr-digest", inside: false },
+];
+const AWAY_ON = { state: "on", started_when: "today 08:41", over_when: "Fri 18:00", until_when: "Fri 18:00", ended_early: false, critical_through: true };
+const AWAY_BACK = { state: "back", started_when: "Mon 18:00", over_when: "Fri 09:00", ended_early: false, critical_through: true };
+/** What came back, in the order the return list tells it: what went out on its own, what ended, then runs. */
+const RETURN_NEWS = [
+  L("auto_sent", "Release note for 3.2", { detail: "post sent on its own", automation: "pr-digest", when: "Wed 07:15", href: "#/inbox/d1?show=decided" }),
+  L("auto_sent", "Weekly digest for the platform channel", { detail: "post sent on its own", automation: "pr-digest", when: "Mon 09:00", href: "#/inbox/d2?show=decided" }),
+  L("case_closed", "Vote on the 3.2.1 candidate", { detail: "closed by event", automation: "release-vote", when: "Tue 22:10" }),
+  L("run", "Weekly digest", { detail: "succeeded", automation: "pr-digest", when: "Thu 09:00" }),
+  L("run", "CI watch: 2 failures on main", { detail: "failed", automation: "ci-watch", when: "Thu 08:30" }),
+];
+/** What waits, with its deadline when it has one: soonest deadline first, then critical, then the Inbox's own order. */
+const RETURN_NOW = [
+  L("draft", "Re: [VOTE] Release 3.3.0rc1", { detail: "reply draft waiting", automation: "release-vote", when: "Wed 17:40", deadline_when: "Thu 12:00", href: "#/inbox/d3" }),
+  L("draft", "Reply to the security report", { detail: "reply draft waiting", automation: "pr-review", when: "Wed 20:02", deadline_when: "Fri 08:00", href: "#/inbox/d4" }),
+  NOW[0],
+  NOW[1],
+  L("draft", "Weekly digest for the platform channel", { detail: "post draft waiting", automation: "pr-digest", when: "Mon 09:00", deadline_when: "Mon 10:00", href: "#/inbox/d2" }),
+  NOW[5],
+];
+const RETURN = (o = {}) => TODAY({
+  since: "2026-12-14T18:00:00Z", since_when: "Mon 18:00", since_known: true,
+  away: AWAY_BACK,
+  now: { lines: RETURN_NOW, more: 0, unreadable: [] },
+  news: { lines: RETURN_NEWS, counts: [], capped: [], total: RETURN_NEWS.length, unreadable: [] },
+  ...o,
+});
+/** The banner every page shows while away (the shell draws it from the overview). */
+function showAway(m) {
+  const b = document.getElementById("sys-banner");
+  b.hidden = false;
+  b.innerHTML = v(awayBanner(m));
+}
+/** The "Away until…" dialog the Today button opens. */
+function awayDialog({ critical = true, preset = "tomorrow" } = {}) {
+  const deadlines = DEADLINES.map((d) => ({ ...d, inside: preset === "week" ? true : d.inside }));
+  const form = awayForm({ preset, critical, deadlines });
+  dialog("Away until…", form, html`${btn("Cancel", { kind: "quiet" })}${btn("Away until…", { kind: "primary", icon: "clock" })}`, { icon: "clock" });
+}
 const cant = (what) => `couldn't read ${what}: database is locked`;
 const q = (n) => questionBlock(n.question, null, { compact: true });
 
-function overview({ calm = false, problems = 0, first = false, spend = "ok", today = TODAY() } = {}) {
+function overview({ calm = false, problems = 0, first = false, spend = "ok", today = TODAY(), banner = null, dlg = null } = {}) {
   top(["Work", "Today"]);
   const { detail } = layout("canvas");
   const runs = first ? [] : calm ? RUNS.filter((r) => r.status === "succeeded" && r.closure === "closed") : RUNS.slice(0, 6);
@@ -91,6 +137,8 @@ function overview({ calm = false, problems = 0, first = false, spend = "ok", tod
     ${first ? "" : spendCard(spend)}
     ${card({ icon: "runs", title: "Recent runs", right: lnk("all", "#"), body: runs.length ? tbl(["Status", "Run", "Automation", "Trigger", ["Started", "nw"]], runs.map((r) => [runPill(r.status), r.title, r.auto, r.trigger.replace("_", " "), `${r.age} ago`])) : html`<div class="empty-line">No runs yet.</div>` })}
     ${card({ icon: "bot", title: "Automations", body: first ? html`<div class="pad">No automations yet · ${lnk("how to add one", "#")}</div>` : html`<div class="pad">4 automations · <span class="bad">1 failing health checks</span> · ${lnk("see them", "#")}</div>` })}`);
+  if (banner) showAway(banner);
+  if (dlg) awayDialog(dlg);
 }
 
 const calmToday = () => TODAY({ now: { lines: [], more: 0, unreadable: [] }, news: { lines: QUIET_NEWS, counts: [], capped: [], total: 2, unreadable: [] }, next: { lines: NEXT.slice(0, 2), more: 0, unreadable: [] }, quiet: "Nothing needs you. Next run: ci-watch at today 09:30." });
@@ -105,6 +153,14 @@ view("overview", {
     "long-absence": { label: "A long absence: counts by kind, each with its page", covers: ["more than 20 lines is a summary", "a capped query says at least"], tall: true, render: () => overview({ today: TODAY({ since_when: "3 weeks ago", news: { lines: [], counts, capped: counts.filter((c) => c.at_least), total: 186, unreadable: [] } }) }) },
     "unreadable": { label: "A source cannot be read: its own line, never silence", covers: ["couldn't read cases", "the other sections still show"], tall: true, render: () => overview({ today: TODAY({ news: { lines: [NEWS[0], NEWS[1]], counts: [], capped: [], total: 2, unreadable: [cant("cases")] }, next: { lines: NEXT.slice(0, 3), more: 0, unreadable: [cant("cases")] } }) }) },
     "not-quiet": { label: "Nothing waits, but a source is unreadable: not the quiet state", covers: ["quiet only when every source was read"], tall: true, render: () => overview({ today: TODAY({ now: { lines: [], more: 0, unreadable: [cant("drafts")] }, news: { lines: QUIET_NEWS, counts: [], capped: [], total: 2, unreadable: [] }, next: { lines: NEXT.slice(0, 2), more: 0, unreadable: [] } }) }) },
+    "away": { label: "Away until Fri 18:00: the banner, on every page", covers: ["PUT /away", "banner with Back now and Change…", "Hangar keeps working, holds what would interrupt", "the Away… button gives way to the banner"], tall: true, badges: { inbox: 9 }, render: () => overview({ banner: AWAY_ON, today: TODAY({ away: AWAY_ON }) }) },
+    "away-dialog": { label: "Away…: when you are back, critical alerts, the deadlines it names", covers: ["presets and a picked time", "critical alerts break through by default", "a deadline inside the period is named, still not decided"], render: () => overview({ dlg: {} }) },
+    "away-dialog-week": { label: "Away… for a week: every deadline inside it is named", covers: ["the list follows the time chosen"], render: () => overview({ dlg: { preset: "week" } }) },
+    "away-dialog-critical-off": { label: "Away…, critical alerts turned off for the period", covers: ["explicit, for this period only", "says what it means for the deadlines"], render: () => overview({ dlg: { critical: false } }) },
+    "away-return": { label: "Back: one list, what went out and ended, then what waits, soonest deadline first", covers: ["GET /today with away.state back", "reuses Since you were last here", "waiting drafts ordered by deadline, then critical", "counts from when you left"], tall: true, badges: { inbox: 9 }, render: () => overview({ today: RETURN() }) },
+    "away-return-early": { label: "Back now: ended from the banner", covers: ["DELETE /away", "says you ended it"], tall: true, badges: { inbox: 9 }, render: () => overview({ today: RETURN({ away: { ...AWAY_BACK, over_when: "Wed 14:20", ended_early: true } }) }) },
+    "away-return-quiet": { label: "Back, and nothing waits", covers: ["the quiet state still says it only when every source was read"], tall: true, badges: { inbox: 0 }, render: () => overview({ calm: true, today: RETURN({ now: { lines: [], more: 0, unreadable: [] }, quiet: "Nothing needs you. Next run: ci-watch at today 09:30.", next: { lines: NEXT.slice(0, 2), more: 0, unreadable: [] } }) }) },
+    "away-return-long": { label: "Back from a long absence: counts by kind, then what waits", covers: ["more than 20 lines is a summary", "a capped query says at least"], tall: true, badges: { inbox: 9 }, render: () => overview({ today: RETURN({ since_when: "Mon 14 Dec", news: { lines: [], counts, capped: counts.filter((c) => c.at_least), total: 186, unreadable: [] } }) }) },
     problems: { label: "Definition problems", covers: ["problems alert"], render: () => overview({ problems: 2 }) },
     "spend-near": { label: "Spend at 80% of the home's cap", covers: ["GET /costs", "notified once"], tall: true, render: () => overview({ spend: "near" }) },
     "spend-reached": { label: "The home's budget is reached", covers: ["what waits and what still runs", "where to raise it"], tall: true, render: () => overview({ spend: "reached" }) },
