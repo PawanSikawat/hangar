@@ -163,8 +163,11 @@ const SETTINGS_FIX: &str = "Remove the allow rules from your Antigravity setting
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct AgentInfo {
     pub binary: String,
-    /// The program's full path, when found.
+    /// The program's full path, when found and runnable.
     pub path: Option<PathBuf>,
+    /// Why a program that exists cannot run on this machine (built for another CPU); `path` is
+    /// then empty, so the tool counts as not installed, with this as the reason.
+    pub unrunnable: Option<String>,
     pub version: Option<String>,
     /// `Some(false)` when the tool says it is signed out.
     pub signed_in: Option<bool>,
@@ -199,6 +202,55 @@ fn version_of(text: &str) -> Option<String> {
         .map(|w| w.trim_start_matches('v'))
         .find(|w| w.split('.').count() >= 2 && w.chars().next().is_some_and(|c| c.is_ascii_digit()))
         .map(String::from)
+}
+
+/// The CPU an ELF header names, by its `e_machine` number.
+fn elf_machine_name(machine: u16) -> Option<&'static str> {
+    Some(match machine {
+        3 => "x86",
+        40 => "32-bit ARM",
+        62 => "x86_64",
+        183 => "aarch64",
+        243 => "riscv",
+        _ => return None,
+    })
+}
+
+/// Whether the program at `path` is a binary built for another CPU than `host` (`std::env::consts::ARCH`),
+/// which the system refuses to start ("exec format error"). Read from the file's ELF header, since a
+/// failed start is not reliable evidence: glibc retries an unrunnable file as a shell script. A
+/// tool without a build for this machine's CPU (an x86_64-only download on an ARM box) is told apart
+/// from one that is broken, so it shows as not installed with this reason.
+fn foreign_binary_for(path: &Path, host: &str) -> Option<String> {
+    use std::io::Read as _;
+    let mut head = [0u8; 20];
+    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    if &head[..4] != b"\x7fELF" {
+        return None;
+    }
+    let raw = [head[18], head[19]];
+    let machine = match head[5] {
+        1 => u16::from_le_bytes(raw),
+        2 => u16::from_be_bytes(raw),
+        _ => return None,
+    };
+    let want = match host {
+        "x86_64" => 62,
+        "aarch64" => 183,
+        "arm" => 40,
+        "x86" => 3,
+        "riscv64" => 243,
+        _ => return None,
+    };
+    if machine == want {
+        return None;
+    }
+    let built = elf_machine_name(machine).map_or_else(|| format!("another CPU (ELF machine {machine})"), String::from);
+    Some(format!("it is built for {built}, not {host}: it has no build for this machine's CPU"))
+}
+
+fn foreign_binary(path: &Path) -> Option<String> {
+    foreign_binary_for(path, std::env::consts::ARCH)
 }
 
 /// Versions by (program, modified time), so a run's preflight does not start
@@ -266,6 +318,12 @@ pub async fn detect(settings: &Settings, agent: Agent) -> AgentInfo {
     }
     let Some(path) = process::locate(&process::resolve_program(&binary, Path::new("/"))) else { return info };
     info.version = version(&path).await;
+    if info.version.is_none() {
+        if let Some(why) = foreign_binary(&path) {
+            info.unrunnable = Some(why);
+            return info;
+        }
+    }
     match agent {
         Agent::Claude => {
             if let Some(o) = output(&path, &["auth", "status"], 20).await {
@@ -505,7 +563,15 @@ impl Engine {
         })?;
         // A record for a version nobody could read would never match the installed one: the owner is
         // told, and nothing is recorded (the memo of a failed read is not trusted for this).
-        let version = version_fresh(&path).await.ok_or_else(|| {
+        let version = version_fresh(&path).await;
+        if let (None, Some(why)) = (&version, foreign_binary(&path)) {
+            return Err(EngineError::Invalid(format!(
+                "{} is not installed for this machine: `{}` cannot run here: {why}",
+                agent.name(),
+                settings.binary(agent)
+            )));
+        }
+        let version = version.ok_or_else(|| {
             EngineError::Invalid(format!(
                 "Hangar could not read {}'s version (`--version` gave no usable answer), so the check was not run and nothing was recorded. Try again.",
                 agent.name()
@@ -1077,6 +1143,17 @@ impl<S: crate::Scope> Engine<S> {
             ));
             return out;
         };
+        if version(&path).await.is_none() {
+            if let Some(why) = foreign_binary(&path) {
+                out.push(blocker(
+                    agent,
+                    "agent:installed",
+                    format!("{name} is not installed for this machine: `{binary}` cannot run here: {why}"),
+                    &format!("Install a {name} build for this machine's CPU, or use another AI tool, then check the AI tools page"),
+                ));
+                return out;
+            }
+        }
         if agent == Agent::Antigravity {
             if let Some(p) = antigravity_user_settings_problem() {
                 out.push(blocker(agent, "agent:settings", p, SETTINGS_FIX));
@@ -1230,7 +1307,9 @@ impl<S: crate::Scope> Engine<S> {
         // counts for nothing, so it is not shown as enforced.
         let counted = current.filter(|v| v.trusted() || !v.passed);
         let enforce = enforcement(agent, counted, info.user_settings_problem.as_deref(), &info.hooks);
-        let (status, problem) = if info.path.is_none() {
+        let (status, problem) = if let Some(why) = &info.unrunnable {
+            ("missing", Some(format!("`{}` cannot run on this machine: {why}", info.binary)))
+        } else if info.path.is_none() {
             ("missing", Some(format!("`{}` was not found", info.binary)))
         } else if info.signed_in == Some(false) {
             ("signed_out", Some(format!("{} is not signed in", agent.name())))
@@ -1369,6 +1448,38 @@ mod tests {
         assert_eq!(version_of("codex-cli 0.176.0").as_deref(), Some("0.176.0"));
         assert_eq!(version_of("agy v1.5.25\n").as_deref(), Some("1.5.25"));
         assert_eq!(version_of("no version here"), None);
+    }
+
+    #[test]
+    fn a_binary_for_another_cpu_is_told_apart() {
+        let dir = tempfile::tempdir().expect("dir");
+        let elf = |name: &str, class_data: u8, machine: [u8; 2]| {
+            let mut b = vec![0u8; 20];
+            b[..4].copy_from_slice(b"\x7fELF");
+            b[5] = class_data;
+            b[18..20].copy_from_slice(&machine);
+            let p = dir.path().join(name);
+            std::fs::write(&p, b).expect("write");
+            p
+        };
+        let arm = elf("arm", 1, 183u16.to_le_bytes());
+        let why = foreign_binary_for(&arm, "x86_64").expect("foreign");
+        assert!(why.contains("built for aarch64, not x86_64"), "{why}");
+        assert_eq!(foreign_binary_for(&arm, "aarch64"), None, "the right CPU");
+        let big = elf("big", 2, 62u16.to_be_bytes());
+        assert!(foreign_binary_for(&big, "aarch64").is_some_and(|w| w.contains("built for x86_64")), "big-endian header");
+        assert!(foreign_binary_for(&elf("odd", 1, 999u16.to_le_bytes()), "x86_64").is_some_and(|w| w.contains("ELF machine 999")));
+        assert_eq!(foreign_binary_for(&elf("bad", 7, [0, 0]), "x86_64"), None, "an unreadable byte order says nothing");
+        assert_eq!(foreign_binary_for(&arm, "sparc"), None, "an unknown host says nothing");
+        for (host, m) in [("arm", 40u16), ("x86", 3), ("riscv64", 243)] {
+            assert_eq!(foreign_binary_for(&elf(host, 1, m.to_le_bytes()), host), None, "{host}");
+        }
+        let script = dir.path().join("script");
+        std::fs::write(&script, "#!/bin/sh\necho 1.2.3\n").expect("write");
+        assert_eq!(foreign_binary_for(&script, "x86_64"), None, "a script is not a foreign binary");
+        std::fs::write(dir.path().join("short"), "ELF").expect("write");
+        assert_eq!(foreign_binary_for(&dir.path().join("short"), "x86_64"), None);
+        assert_eq!(foreign_binary_for(&dir.path().join("missing"), "x86_64"), None);
     }
 
     #[test]
