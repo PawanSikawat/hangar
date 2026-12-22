@@ -55,7 +55,10 @@ async fn a_tool_built_for_another_cpu_is_not_installed_with_the_reason() {
     assert!(claude.info.path.is_none() && claude.info.unrunnable.is_some());
 
     let ready = e.agent_ready(Agent::Claude).await;
-    assert!(ready.len() == 1 && ready[0].id == "agent:installed" && ready[0].detail.contains("not installed for this machine"), "{ready:?}");
+    assert!(
+        ready.len() == 1 && ready[0].id == "agent:installed" && ready[0].detail.contains("not installed for this machine"),
+        "{ready:?}"
+    );
 
     let verify = e.verify_agent(Agent::Claude).await.expect_err("nothing to verify");
     assert!(verify.to_string().contains("not installed for this machine"), "{verify}");
