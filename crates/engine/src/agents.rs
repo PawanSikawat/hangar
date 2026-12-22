@@ -425,24 +425,35 @@ impl Engine {
     /// (which clears the detected cache and publishes the change). The record and the audit line say who
     /// started it (#42).
     pub async fn verify_agent_by(&self, agent: Agent, by: Starter) -> Result<Verification> {
-        let waited_from = Utc::now();
+        self.verify_agent_since(agent, by, Utc::now()).await
+    }
+
+    /// A result recorded at or after `since` for the installed version at the current probe, if any.
+    pub(crate) async fn recorded_since(&self, agent: Agent, since: chrono::DateTime<Utc>) -> Option<Verification> {
+        let binary = self.registry().settings.binary(agent);
+        let current = version(&process::locate(&process::resolve_program(&binary, Path::new("/")))?).await?;
+        self.agent_verification(agent).await.filter(|v| v.at >= since && v.version == current && v.probe >= PROBE)
+    }
+
+    /// [`Engine::verify_agent_by`] for a caller that has been waiting since `since`. A result recorded
+    /// since then stands in for a new probe, and is looked for again **after** the slot is won: the
+    /// check this caller waited for may have recorded its result and given the slot back between the
+    /// caller's last look and its claim, and a second full probe would then be run for nothing.
+    pub(crate) async fn verify_agent_since(&self, agent: Agent, by: Starter, since: chrono::DateTime<Utc>) -> Result<Verification> {
         loop {
             if let Some(slot) = self.claim_verify(agent) {
+                if let Some(v) = self.recorded_since(agent, since).await {
+                    drop(slot);
+                    return Ok(v);
+                }
                 return self.verify_slotted(agent, by, slot).await;
             }
             let woken = self.inner.verify_changed.notified();
             tokio::pin!(woken);
             woken.as_mut().enable();
             tokio::select! { () = woken => {}, () = tokio::time::sleep(Duration::from_secs(2)) => {} }
-            let binary = self.registry().settings.binary(agent);
-            let current = match process::locate(&process::resolve_program(&binary, Path::new("/"))) {
-                Some(p) => version(&p).await,
-                None => None,
-            };
-            if let (Some(v), Some(cur)) = (self.agent_verification(agent).await, current) {
-                if v.at >= waited_from && v.version == cur && v.probe >= PROBE {
-                    return Ok(v);
-                }
+            if let Some(v) = self.recorded_since(agent, since).await {
+                return Ok(v);
             }
         }
     }

@@ -877,4 +877,22 @@ mod tests {
         p = saved_progress(Step::Done);
         assert!(!e.setup_tell_abandoned(&mut p));
     }
+
+    /// The interleaving behind VER-F01 cannot be forced from outside (it sits between a waiter's last
+    /// look and its claim), so the step that closes it is tested directly: a caller that has waited since
+    /// before a result was recorded, and then wins a free slot, returns that result and runs no probe.
+    #[tokio::test]
+    async fn a_caller_that_wins_the_slot_after_a_result_was_recorded_returns_it_without_probing() {
+        let (_home, e, exec) = home_with_a_written_starter(true).await;
+        let recorded = e.agent_verification(Agent::Claude).await.expect("recorded");
+        let waited_since = recorded.at - chrono::Duration::seconds(5);
+        // No prober is installed: a second probe would start the real one on the stand-in tool and fail.
+        let v = e.verify_agent_since(Agent::Claude, Starter::Owner, waited_since).await.expect("the recorded result");
+        assert_eq!(v, recorded, "the result recorded meanwhile, not a new check");
+        assert!(e.claim_verify(Agent::Claude).is_some(), "the slot was given back");
+        // A result from before the wait does not stand in for a check.
+        let later = recorded.at + chrono::Duration::seconds(5);
+        assert!(e.recorded_since(Agent::Claude, later).await.is_none());
+        assert!(exec.requests().is_empty());
+    }
 }
