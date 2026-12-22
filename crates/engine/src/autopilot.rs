@@ -1002,6 +1002,10 @@ impl Engine {
                 ),
                 href: format!("#/inbox/{}", text("draft")),
                 since: Some(e.at),
+                question: Some(hangar_core::question::ask(
+                    &hangar_core::question::Facts::Autopilot { automation: automation.clone() },
+                    hangar_core::question::Ctx::default(),
+                )),
             });
         }
         notes

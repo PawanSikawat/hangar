@@ -108,6 +108,8 @@ pub struct SuggestionView {
     pub grant_measure: Option<(usize, usize)>,
     /// For an autopilot (#44): the record, the contract and the window.
     pub autopilot: Option<crate::autopilot::AutopilotView>,
+    /// What deciding it asks, with Hangar's recommendation (#46); pending ones only.
+    pub question: Option<hangar_core::question::Question>,
 }
 
 /// What Change would write (a dry run), and what it wrote.
@@ -550,6 +552,12 @@ impl Engine {
     }
 
     pub(crate) async fn view(&self, s: Suggestion) -> Result<SuggestionView> {
+        let mut v = self.view_without_question(s).await?;
+        v.question = self.suggestion_question(&v).await;
+        Ok(v)
+    }
+
+    async fn view_without_question(&self, s: Suggestion) -> Result<SuggestionView> {
         if let Some(action) = crate::contract_tune::action_of(&s) {
             let contract = self.contract_view(&s).await;
             return Ok(SuggestionView {
@@ -563,6 +571,7 @@ impl Engine {
                 grant_measure: None,
                 contract,
                 autopilot: None,
+                question: None,
                 suggestion: s,
             });
         }
@@ -581,6 +590,7 @@ impl Engine {
                 grant_measure: None,
                 contract: None,
                 autopilot,
+                question: None,
                 suggestion: s,
             });
         }
@@ -606,6 +616,7 @@ impl Engine {
             measure,
             contract: None,
             autopilot: None,
+            question: None,
             grant_measure: if s.status == SuggestionStatus::Applied { self.grant_measure(&s).await } else { None },
             suggestion: s,
         })

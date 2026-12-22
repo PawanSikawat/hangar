@@ -49,6 +49,9 @@ pub struct Need {
     pub href: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<DateTime<Utc>>,
+    /// The question this row asks, with Hangar's recommendation (#46).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<crate::question::Question>,
 }
 
 /// Critical first, then by kind, then by key: the same order every time.
@@ -104,6 +107,7 @@ mod tests {
             detail: String::new(),
             href: "#/health".into(),
             since: None,
+            question: None,
         }
     }
 

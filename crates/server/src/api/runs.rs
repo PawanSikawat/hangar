@@ -73,6 +73,8 @@ pub struct RunDetail {
     lookups: Vec<hangar_engine::kindex::Lookup>,
     /// Signs of prompt injection it showed, and whether the owner decided (#2).
     trip: Option<hangar_engine::hold::RunTrip>,
+    /// What the run asks of the owner, with Hangar's recommendation (#46): the hold, or a blocked run.
+    question: Option<hangar_core::question::Question>,
     items: Vec<ActionItem>,
     drafts: Vec<Draft>,
     case: Option<Case>,
@@ -90,6 +92,7 @@ pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResul
     };
     let tool_calls = hangar_engine::tools::calls(e.layout().root(), &id).into_iter().filter(|c| c.phase != "started").collect();
     let trip = e.run_trip(&run).await?;
+    let question = e.run_question(&run, trip.as_ref()).await;
     let lookups = hangar_engine::kindex::lookups(e.layout().root(), &id);
     let over_soft = if run.status == hangar_core::enums::RunStatus::Succeeded && run.stop.is_none() && !run.is_eval() {
         hangar_engine::limits::over_soft(&e.registry(), &run)
@@ -106,6 +109,7 @@ pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResul
         tool_calls,
         lookups,
         trip,
+        question,
         over_soft,
     }))
 }

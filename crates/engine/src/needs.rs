@@ -8,6 +8,7 @@
 use hangar_core::enums::{Agent, CheckStatus};
 use hangar_core::model::CheckResult;
 use hangar_core::needs::{self as core, Need, NeedKind};
+use hangar_core::question::{Ctx, Facts, ask};
 
 use crate::Engine;
 
@@ -36,18 +37,23 @@ impl Engine {
     pub async fn needs(&self) -> Vec<Need> {
         let reg = self.registry();
         let mut out = Vec::new();
-        let row = |kind,
-                   key: String,
-                   critical,
-                   automation: Option<String>,
-                   subject: Option<String>,
-                   title: String,
-                   detail: String,
-                   href: String| Need { kind, key, critical, automation, subject, title, detail, href, since: None };
+        let row =
+            |kind,
+             key: String,
+             critical,
+             automation: Option<String>,
+             subject: Option<String>,
+             title: String,
+             detail: String,
+             href: String| Need { kind, key, critical, automation, subject, title, detail, href, since: None, question: None };
 
         let held = or_unreadable(&mut out, "holds", self.store().held_automations().await);
         for (id, run) in held.into_iter().filter(|(id, _)| reg.automations.contains_key(id)) {
-            out.push(row(
+            let signals = match self.store().get_run(&run).await {
+                Ok(r) => self.run_trip(&r).await.ok().flatten().map(|t| t.signals.len()),
+                Err(_) => None,
+            };
+            let mut n = row(
                 NeedKind::Held,
                 format!("held:{id}"),
                 true,
@@ -56,13 +62,17 @@ impl Engine {
                 format!("{id} is held: a run showed signs of prompt injection"),
                 "Nothing it triggers runs, and its auto drafts wait for you. Review the run; if it was not an attack, say so there.".into(),
                 format!("#/runs/{run}"),
-            ));
+            );
+            n.question = Some(ask(&Facts::Held { automation: id.clone(), signals }, Ctx { held: true, tripwire: true }));
+            out.push(n);
         }
 
         let fix_keys: Vec<String> = reg.problems.iter().map(hangar_core::deffix::problem_key).collect();
-        for ((p, key), url_key) in reg.problems.iter().zip(fix_keys.iter().cloned()).zip(core::problem_keys(&fix_keys)) {
+        let views = self.problem_views(None);
+        for (((p, key), url_key), view) in reg.problems.iter().zip(fix_keys.iter().cloned()).zip(core::problem_keys(&fix_keys)).zip(&views)
+        {
             let automation = (p.kind == Some("automation")).then(|| p.id.clone()).flatten();
-            out.push(row(
+            let mut n = row(
                 NeedKind::Problem,
                 url_key,
                 false,
@@ -71,7 +81,9 @@ impl Engine {
                 format!("{} does not load", core::one_line(&p.file, 120)),
                 core::one_line(&p.message, 160),
                 "#/health".into(),
-            ));
+            );
+            n.question = Some(ask(&Facts::Problem { fixable: view.fixable, hangar_fix: view.fix.clone() }, Ctx::default()));
+            out.push(n);
         }
 
         for id in reg.automations.keys() {
@@ -82,7 +94,9 @@ impl Engine {
             if fails.is_empty() {
                 continue;
             }
-            out.push(row(
+            let with_remedy = fails.iter().filter(|c| c.remedy.is_some()).count();
+            let ctx = self.question_ctx(Some(id), None).await;
+            let mut n = row(
                 NeedKind::Health,
                 format!("health:{id}"),
                 false,
@@ -95,7 +109,9 @@ impl Engine {
                 ),
                 labels(&fails),
                 format!("#/automations/{id}"),
-            ));
+            );
+            n.question = Some(ask(&Facts::Health { automation: Some(id.clone()), failing: fails.len(), with_remedy }, ctx));
+            out.push(n);
         }
 
         out.extend(self.autopilot_notes().await);
@@ -120,6 +136,8 @@ impl Engine {
                 "#/alerts".into(),
             );
             n.since = st.failing_since;
+            n.question =
+                Some(ask(&Facts::Channel { channel: channel_name(&channel).into(), code: st.last_code.map(i64::from) }, Ctx::default()));
             out.push(n);
         }
 
@@ -158,6 +176,7 @@ impl Engine {
                 "#/agents".into(),
             );
             n.since = Some(v.at);
+            n.question = Some(ask(&Facts::Verify { tool: agent.name().to_string(), missing: missing.len() }, Ctx::default()));
             out.push(n);
         }
 
@@ -199,6 +218,7 @@ impl Engine {
                 "#/agents".into(),
             );
             n.since = since;
+            n.question = Some(ask(&Facts::VerifyFailed { tool: agent.name().to_string(), version: current.to_string() }, Ctx::default()));
             out.push(n);
         }
 
@@ -227,6 +247,10 @@ fn app_needs(app: &hangar_core::model::HealthReport) -> Vec<Need> {
             detail: labels(&fails),
             href: "#/health".into(),
             since: None,
+            question: Some(ask(
+                &Facts::Health { automation: None, failing: fails.len(), with_remedy: fails.iter().filter(|c| c.remedy.is_some()).count() },
+                Ctx::default(),
+            )),
         });
     }
     if let Some(disk) = app.checks.iter().find(|c| c.id == "disk" && matches!(c.status, CheckStatus::Warn | CheckStatus::Fail)) {
@@ -241,6 +265,7 @@ fn app_needs(app: &hangar_core::model::HealthReport) -> Vec<Need> {
             detail: core::one_line(&disk.detail, 120),
             href: "#/health".into(),
             since: None,
+            question: Some(ask(&Facts::Disk { free: Some(core::one_line(&disk.detail, 60)).filter(|f| !f.is_empty()) }, Ctx::default())),
         });
     }
     out
@@ -266,6 +291,7 @@ fn unreadable(what: &str, error: &str) -> Need {
         detail: core::one_line(error, 160),
         href: "#/health".into(),
         since: None,
+        question: None,
     }
 }
 

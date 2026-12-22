@@ -589,6 +589,10 @@ async fn the_first_undo_switches_it_back_atomically_with_an_audit_entry_and_a_no
     assert_eq!((a.actor.as_str(), a.detail["how"].as_str(), a.detail["draft"].as_str()), ("hangar", Some("undone"), Some(d.id.as_str())));
     let notes: Vec<_> = h.e.needs().await.into_iter().filter(|n| n.key.starts_with("autopilot:")).collect();
     assert_eq!(notes.len(), 1, "an Inbox note");
+    assert_eq!(
+        notes[0].question.as_ref().map(|q| (q.kind, q.recommended)),
+        Some((hangar_core::question::QuestionKind::Autopilot, Some("open")))
+    );
     assert!(notes[0].title.contains("went back to approval") && notes[0].detail.contains("you undid"), "{notes:?}");
     // The draft is back with the owner, and the next one waits for them.
     assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
@@ -1327,4 +1331,25 @@ async fn hangars_own_atomic_write_temporaries_change_neither_the_print_the_stamp
     // And one gone again by the end of a run changes nothing either.
     std::fs::remove_file(h.home.path().join("automations/digest").join(&name)).expect("gone");
     assert_eq!(stamp, h.e.print_inputs(&h.e.registry(), "digest").expect("inputs").stamp());
+}
+
+/// #46: the offer's question widens (drafts then go out on their own), quotes the record in the store,
+/// and goes away once the automation is held.
+#[tokio::test]
+async fn the_autopilot_offer_is_a_widening_question_recommended_only_when_calm() {
+    let h = harness();
+    record(&h, 10, 12).await;
+    let v = offered(&h, "note").await.expect("offered");
+    let a = v.autopilot.as_ref().expect("its record");
+    let q = v.question.as_ref().expect("a question");
+    assert_eq!(q.recommended, Some("change"));
+    assert_eq!(q.reason, Some(format!("you approved its last {} drafts unchanged over {} days", a.count, a.days)));
+    let change = q.choices.iter().find(|c| c.id == "change").expect("change");
+    assert!(change.widens && change.effect.starts_with("Widens: PR digest's drafts then go out on their own"), "{}", change.effect);
+    // Held: the offer goes stale at once, so nothing pending is left to recommend (the guard for a
+    // widening choice itself is tested on the question and on a refused grant, which survive a hold).
+    h.e.store().trip("digest", "some-run").await.expect("trip");
+    let held = h.e.suggestion(&v.suggestion.id).await.expect("view");
+    assert_eq!(held.suggestion.status, SuggestionStatus::Stale);
+    assert!(held.question.is_none());
 }

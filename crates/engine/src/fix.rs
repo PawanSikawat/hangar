@@ -224,6 +224,8 @@ pub struct ProblemView {
     pub key: String,
     pub fixable: bool,
     pub fix: Option<String>,
+    /// Fix… or open Health, with Hangar's recommendation (#46).
+    pub question: hangar_core::question::Question,
 }
 
 impl Engine {
@@ -265,7 +267,11 @@ impl Engine {
                     let (_, fixes, _) = chain(k, &text);
                     (!fixes.is_empty()).then(|| fixes.iter().map(|f| f.what.clone()).collect::<Vec<_>>().join(", then "))
                 });
-                ProblemView { problem: p.clone(), key: deffix::problem_key(p), fixable: kind.is_some(), fix }
+                let question = hangar_core::question::ask(
+                    &hangar_core::question::Facts::Problem { fixable: kind.is_some(), hangar_fix: fix.clone() },
+                    hangar_core::question::Ctx::default(),
+                );
+                ProblemView { problem: p.clone(), key: deffix::problem_key(p), fixable: kind.is_some(), fix, question }
             })
             .collect()
     }

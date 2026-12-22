@@ -249,6 +249,11 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
     let n = &needs[0];
     assert!(!n.critical && n.kind == NeedKind::Verify && n.href == "#/agents" && n.since.is_some());
     assert!(n.title == "Claude Code: 7 safety checks not run yet" && n.detail.contains("since Claude Code 9.8.7 was verified"), "{n:?}");
+    let vq = n.question.as_ref().expect("a question");
+    assert_eq!(
+        (vq.kind, vq.recommended, vq.reason.as_deref()),
+        (hangar_core::question::QuestionKind::Verify, Some("open"), Some("7 safety checks not run yet"))
+    );
     // A verify that ran them clears it; one that failed says more on its own.
     let all: Vec<CheckResult> = [
         "ran",
@@ -274,6 +279,9 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
     assert_eq!(needs[0].title, "Claude Code 9.8.7 did not pass its safety check");
     assert!(needs[0].detail.contains("Hangar will not run Claude Code until a check passes"), "{}", needs[0].detail);
     assert_eq!(needs[0].href, "#/agents");
+    let fq = needs[0].question.as_ref().expect("a question");
+    assert_eq!((fq.kind, fq.recommended), (hangar_core::question::QuestionKind::VerifyFailed, Some("open")));
+    assert_eq!(fq.reason.as_deref(), Some("Claude Code 9.8.7 failed its check, so its runs are blocked until it passes"));
     assert!(e.agent_statuses(false).await.iter().all(|s| s.unchecked.is_empty()));
 }
 

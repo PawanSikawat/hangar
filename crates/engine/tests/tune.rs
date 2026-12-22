@@ -428,3 +428,25 @@ async fn analyse_skip_stops_offers_and_makes_pending_ones_stale() {
         "{report:?}"
     );
 }
+
+/// #46: a pending suggestion carries its question; the numbers in its reason are the stored ones, and a
+/// decided one asks nothing.
+#[tokio::test]
+async fn a_pending_suggestion_asks_with_a_recommendation_quoting_the_store() {
+    let h = harness(&[("ci", CI)]);
+    quiet(&h.e, "ci").await;
+    assert_eq!(h.e.check_suggestions().await, 1);
+    let v = h.e.suggestions(Some("ci"), &[SuggestionStatus::Pending]).await.expect("list").remove(0);
+    let q = v.question.as_ref().expect("a question");
+    assert_eq!(q.recommended, Some("change"));
+    assert_eq!(q.reason, Some(format!("its last {} runs on {} days found nothing", v.suggestion.runs, v.suggestion.days)));
+    assert!(q.choices.iter().all(|c| !c.widens), "a slower schedule widens nothing");
+    assert!(q.choices.iter().any(|c| c.id == "keep"));
+    // A hold does not take a non-widening recommendation away.
+    h.e.store().trip("ci", "some-run").await.expect("trip");
+    let held = h.e.suggestion(&v.suggestion.id).await.expect("view");
+    assert!(held.question.is_none_or(|q| q.recommended == Some("change")));
+    // Once decided it asks nothing.
+    h.e.dismiss_suggestion(&v.suggestion.id).await.expect("dismissed");
+    assert!(h.e.suggestion(&v.suggestion.id).await.expect("view").question.is_none());
+}

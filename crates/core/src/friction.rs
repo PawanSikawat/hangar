@@ -106,6 +106,11 @@ str_enum! {
         /// An autopilot switched back to approval by the first rejection or undo of an auto-sent draft (#44).
         AutopilotReverted => "autopilot.reverted",
         ActionRefused => "action.refused",
+        /// A question with its recommendation was decided (#46): `element` is its kind, `count` 1 when
+        /// a recommendation was shown, `flag` whether it was the one taken, `duration_ms` the time open.
+        QuestionResolved => "question.resolved",
+        /// A question was opened and left without a decision (#46); fields as for a resolved one.
+        QuestionLeft => "question.left",
         Click => "click",
         Key => "key",
         ViewEnter => "view.enter",
@@ -135,6 +140,8 @@ impl Kind {
                 | Kind::NewAbandoned
                 | Kind::FixOpened
                 | Kind::FixCancelled
+                | Kind::QuestionResolved
+                | Kind::QuestionLeft
                 | Kind::Click
                 | Kind::Key
                 | Kind::ViewEnter
@@ -750,6 +757,33 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         }
     }
 
+    // Questions with a recommendation (#46): the time to answer, by whether the recommendation was
+    // taken, so a before and after (the weekly trend) and with and without one can be read.
+    let (mut q_all, mut q_taken, mut q_other, mut q_plain) =
+        (Samples::default(), Samples::default(), Samples::default(), Samples::default());
+    let mut q_kinds: BTreeMap<String, usize> = BTreeMap::new();
+    let mut q_left_kinds: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut q_with_rec, mut q_taken_n) = (0usize, 0usize);
+    for e in of_kind(Kind::QuestionResolved) {
+        let kind = e.element.as_ref().map_or("other", Tag::as_str).to_string();
+        *q_kinds.entry(kind).or_default() += 1;
+        let shown = e.count == Some(1);
+        q_with_rec += usize::from(shown);
+        q_taken_n += usize::from(shown && e.flag == Some(true));
+        if let Some(d) = e.duration_ms {
+            q_all.add(e.at, d);
+            match (shown, e.flag == Some(true)) {
+                (false, _) => &mut q_plain,
+                (true, true) => &mut q_taken,
+                (true, false) => &mut q_other,
+            }
+            .add(e.at, d);
+        }
+    }
+    for e in of_kind(Kind::QuestionLeft) {
+        *q_left_kinds.entry(e.element.as_ref().map_or("other", Tag::as_str).to_string()).or_default() += 1;
+    }
+
     let m = |s: &Samples, key: &str, area, label: &str, unit| s.measure(key, area, label, unit, now);
     let measures = vec![
         m(&ready_to_seen, "decide.ready_to_seen", "Decisions", "Draft ready to seen", Unit::Ms),
@@ -761,6 +795,10 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         m(&grouped_time, "decide.grouped_seen_to_decided", "Decisions", "Seen to decided, per draft in a batch", Unit::Ms),
         m(&single_inputs, "decide.single_inputs", "Decisions", "Clicks and keys per draft, one at a time", Unit::Count),
         m(&grouped_inputs, "decide.grouped_inputs", "Decisions", "Clicks and keys per draft in a batch", Unit::Count),
+        m(&q_all, "question.resolve_time", "Questions", "Time to answer a question", Unit::Ms),
+        m(&q_taken, "question.resolve_time_taken", "Questions", "Time to answer, recommendation taken", Unit::Ms),
+        m(&q_other, "question.resolve_time_other", "Questions", "Time to answer, another choice taken", Unit::Ms),
+        m(&q_plain, "question.resolve_time_plain", "Questions", "Time to answer, no recommendation shown", Unit::Ms),
         m(&per_sitting, "decide.per_sitting", "Decisions", "Decisions per sitting", Unit::Count),
         m(&inbox_len, "wait.inbox_length", "Waiting on you", "Inbox length", Unit::Count),
         m(&inbox_oldest, "wait.inbox_oldest", "Waiting on you", "Oldest row in the Inbox", Unit::Ms),
@@ -822,6 +860,21 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         tally("decide.edited", "Decisions", "Edited then decided", by_how(How::Edit), Some(decisions.len())),
         tally("decide.rejected", "Decisions", "Rejected", by_how(How::Reject), Some(decisions.len())),
         tally("decide.batched", "Decisions", "Decided in a batch", grouped.len(), Some(decisions.len())),
+        Tally {
+            parts: q_kinds.into_iter().collect(),
+            ..tally("question.resolved", "Questions", "Questions answered", count_of(Kind::QuestionResolved), None)
+        },
+        tally("question.taken", "Questions", "Recommendation taken", q_taken_n, Some(q_with_rec)),
+        Tally {
+            parts: q_left_kinds.into_iter().collect(),
+            ..tally(
+                "question.left",
+                "Questions",
+                "Opened and left without an answer",
+                count_of(Kind::QuestionLeft),
+                Some(count_of(Kind::QuestionLeft) + count_of(Kind::QuestionResolved)),
+            )
+        },
         sizes,
         by_channel,
         tally("decide.undone", "Decisions", "Sends undone in the window", count_of(Kind::DraftUndone), Some(sent)),
@@ -1043,6 +1096,40 @@ mod tests {
         for k in Kind::ALL {
             assert_eq!(k.as_str().parse::<Kind>().expect("round trip"), *k);
         }
+    }
+
+    #[test]
+    fn questions_are_timed_by_whether_the_recommendation_was_taken_and_left_ones_counted() {
+        let q = |kind: Kind, el: &str, ms: u64, shown: u32, taken: bool| Event {
+            element: Some(tag(el)),
+            count: Some(shown),
+            duration_ms: Some(ms),
+            flag: Some(taken),
+            ..ev(kind, 3)
+        };
+        let evs = vec![
+            q(Kind::QuestionResolved, "refused", 1_000, 1, true),
+            q(Kind::QuestionResolved, "refused", 3_000, 1, true),
+            q(Kind::QuestionResolved, "held", 9_000, 1, false),
+            q(Kind::QuestionResolved, "problem", 20_000, 0, false),
+            q(Kind::QuestionLeft, "held", 5_000, 1, false),
+            Event { element: None, ..q(Kind::QuestionLeft, "x", 1, 0, false) },
+            Event { element: None, duration_ms: None, ..q(Kind::QuestionResolved, "x", 1, 1, true) },
+        ];
+        let s = summarise(&evs, at(5));
+        assert_eq!(measure(&s, "question.resolve_time_taken").p50, Some(1_000));
+        assert_eq!(measure(&s, "question.resolve_time_other").p50, Some(9_000));
+        assert_eq!(measure(&s, "question.resolve_time_plain").p50, Some(20_000));
+        assert_eq!(measure(&s, "question.resolve_time").n, 4, "a resolved event with no duration is counted, not timed");
+        let t = tally_of(&s, "question.taken");
+        assert_eq!((t.n, t.of), (3, Some(4)), "taken of those that showed a recommendation");
+        let r = tally_of(&s, "question.resolved");
+        assert_eq!(r.n, 5);
+        assert!(r.parts.contains(&("refused".into(), 2)) && r.parts.contains(&("other".into(), 1)), "{:?}", r.parts);
+        let l = tally_of(&s, "question.left");
+        assert_eq!((l.n, l.of), (2, Some(7)));
+        assert!(l.parts.contains(&("held".into(), 1)) && l.parts.contains(&("other".into(), 1)));
+        assert!(Kind::QuestionResolved.from_page() && Kind::QuestionLeft.from_page());
     }
 
     #[test]

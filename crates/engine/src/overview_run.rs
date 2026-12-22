@@ -56,6 +56,8 @@ pub struct RefusedGroup {
     /// How to fix it when no one-click fix applies.
     pub advice: String,
     pub fix: Option<Fix>,
+    /// Grant it or leave it, with Hangar's recommendation (#46); only when a one-click grant applies.
+    pub question: Option<hangar_core::question::Question>,
 }
 
 /// Everything the run page's Overview card shows.
@@ -288,7 +290,7 @@ impl Engine {
         let granted = granted_programs(&reg, &run.automation_id);
         let transcript = std::fs::read_to_string(self.inner.layout.run_dir(&run.id).join("transcript.jsonl")).unwrap_or_default();
         let (tool_calls, failed_calls, mut errors, refused_map) = scan(&transcript, &granted);
-        let refused: Vec<RefusedGroup> = refused_map
+        let mut refused: Vec<RefusedGroup> = refused_map
             .into_iter()
             .map(|(cause, cmds)| {
                 let (label, advice, fix) = describe(&cause);
@@ -298,9 +300,10 @@ impl Engine {
                         examples.push(c.clone());
                     }
                 }
-                RefusedGroup { count: cmds.len(), label, advice, fix, examples, cause }
+                RefusedGroup { count: cmds.len(), label, advice, fix, examples, cause, question: None }
             })
             .collect();
+        self.refused_questions(&run, &mut refused).await;
         let missed: Vec<String> = run
             .steps
             .iter()

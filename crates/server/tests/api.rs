@@ -741,6 +741,19 @@ async fn a_run_that_tripped_shows_why_and_the_owner_decides_through_the_api() {
         "{detail}"
     );
     assert_eq!(detail["trip"]["signals"][0]["kind"], "loopback");
+    // The run page asks the hold question (#46): Review is recommended with the count of signs; releasing widens.
+    let q = &detail["question"];
+    assert_eq!((q["kind"].as_str(), q["recommended"].as_str()), (Some("held"), Some("review")), "{q}");
+    assert_eq!(q["reason"], "the run showed 1 sign of prompt injection");
+    let release = q["choices"].as_array().and_then(|c| c.iter().find(|c| c["id"] == "release")).expect("release");
+    assert!(release["widens"] == true && release["effect"].as_str().is_some_and(|e| e.starts_with("Widens: ")), "{release}");
+    // The same question is on the Inbox row.
+    let needs = a.get("/api/needs").await;
+    let row = needs.as_array().and_then(|n| n.iter().find(|n| n["key"] == "held:vote")).expect("held row");
+    assert_eq!((row["question"]["kind"].as_str(), row["question"]["recommended"].as_str()), (Some("held"), Some("review")));
+    let overview = a.get(&format!("/api/runs/{id}/overview")).await;
+    let group = overview["refused"].as_array().and_then(|g| g.iter().find(|g| g["fix"].is_object())).expect("a host group");
+    assert_eq!(group["question"], Value::Null, "loopback is not a name Hangar offers to grant: no question, so no recommendation");
     assert_eq!(a.get("/api/automations/vote").await["state"]["tripped_by"], json!(id));
     let (s, refused) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
     assert_eq!(s, StatusCode::CONFLICT);
@@ -749,6 +762,7 @@ async fn a_run_that_tripped_shows_why_and_the_owner_decides_through_the_api() {
     let (s, _) = a.send("POST", &format!("/api/runs/{id}/not-an-attack"), None).await;
     assert_eq!(s, StatusCode::OK);
     let after = a.get(&format!("/api/runs/{id}")).await;
+    assert_eq!(after["question"], Value::Null, "nothing left to decide");
     assert_eq!((after["trip"]["held"].as_bool(), after["trip"]["waiting"].as_bool()), (Some(false), Some(false)));
     assert_eq!(a.get("/api/automations/vote").await["state"]["tripped_by"], Value::Null);
     let (s, _) = a.send("POST", &format!("/api/runs/{id}/not-an-attack"), None).await;
@@ -838,12 +852,19 @@ async fn proposed_changes_are_decided_in_the_inbox_and_shown_on_the_automation()
     let pending = a.get("/api/proposals?status=pending").await;
     assert_eq!(pending[0]["automation_name"], "Vote");
     assert_eq!(pending[0]["evidence_signals"].as_array().map(Vec::len), Some(3));
+    // Its question (#46): the three choices, and no recommendation before it is checked.
+    assert_eq!((pending[0]["question"]["kind"].as_str(), pending[0]["question"]["recommended"].clone()), (Some("proposal"), Value::Null));
+    assert_eq!(
+        pending[0]["question"]["choices"].as_array().map(|c| c.iter().map(|c| c["id"].as_str().unwrap_or_default()).collect::<Vec<_>>()),
+        Some(vec!["accept", "reject", "snooze"])
+    );
     assert_eq!(a.get("/api/overview").await["inbox"].as_u64(), Some(inbox_before + 1), "the Inbox counts it");
     let (s, _) = a.send("POST", &format!("/api/proposals/{id}/accept"), Some(json!({ "rule": "Mail ops@example.org" }))).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "an edit is checked like the model's rule");
     let (s, acc) =
         a.send("POST", &format!("/api/proposals/{id}/accept"), Some(json!({ "rule": "Say (non-binding) after your +1." }))).await;
     assert_eq!((s, acc["status"].as_str()), (StatusCode::OK, Some("accepted")), "{acc}");
+    assert_eq!(acc["question"], Value::Null, "a decided proposal asks nothing");
     assert_eq!(a.get(&format!("/api/proposals/{id}")).await["rule"], "Say (non-binding) after your +1.");
     let l = a.get("/api/automations/vote/learning").await;
     assert_eq!((l["proposals"][0]["measure"]["outcome"].as_str(), l["measuring"].as_bool()), (Some("measuring"), Some(true)), "{l}");
@@ -1858,8 +1879,8 @@ async fn the_friction_log_is_written_in_batches_summarised_exported_and_deleted(
     let view = a.get("/api/friction").await;
     assert_eq!((view["enabled"].clone(), view["events"].as_u64(), view["retention_days"].as_i64()), (json!(true), Some(2), Some(180)));
     // 16 fixed measures, wait.verify, three New… step times, (#43) notification-to-action in Telegram and in Slack,
-    // and (#45) seen-to-decided and inputs per draft, one at a time and in a batch.
-    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(26));
+    // (#45) seen-to-decided and inputs per draft, one at a time and in a batch, and (#46) four question times.
+    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(30));
     let dead = view["summary"]["tallies"].as_array().and_then(|t| t.iter().find(|x| x["key"] == "nav.dead_ends")).cloned();
     assert_eq!(dead.map(|d| (d["n"].as_u64(), d["of"].as_u64())), Some((Some(1), Some(0))), "a page left, none entered: a count, no rate");
 
@@ -2175,4 +2196,53 @@ async fn a_batch_whose_request_is_dropped_midway_still_ends_with_every_draft_dec
         mine.iter().map(|d| d.status).collect::<Vec<_>>()
     );
     assert_eq!(batch_audit().await.len(), 1, "the batch finished and said so");
+}
+
+/// #46: a refused host is a question on the run's overview, recommended only after it was refused in
+/// several runs, with the widening said first; the page's question events are kept and summarised.
+#[tokio::test]
+async fn a_repeated_refusal_asks_for_its_grant_and_the_page_reports_what_it_answered() {
+    let a = app();
+    write(
+        a._home.path(),
+        "automations/plain/automation.yaml",
+        "name: Plain
+capabilities:
+  tools: [git]
+",
+    );
+    a.send("POST", "/api/reload", None).await;
+    let mut last = String::new();
+    for _ in 0..3 {
+        a.exec.push_transcript(vec![json!({"type": "user", "message": {"content": [{"type": "tool_result", "is_error": true, "content": "curl: (56)\n<sandbox_violations>\ndeny network-outbound api.example.org:443 (user denied)"}]}}).to_string()]);
+        a.exec.push_json(json!({ "summary": "s" }));
+        let (_, run) = a.send("POST", "/api/automations/plain/runs", None).await;
+        last = run["id"].as_str().expect("id").to_string();
+        for _ in 0..500 {
+            let d = a.get(&format!("/api/runs/{last}")).await;
+            if d["status"] == "succeeded" && d["active"] == false {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    let ov = a.get(&format!("/api/runs/{last}/overview")).await;
+    let q = &ov["refused"][0]["question"];
+    assert_eq!(
+        (q["kind"].as_str(), q["recommended"].as_str(), q["reason"].as_str()),
+        (Some("refused"), Some("grant"), Some("refused in 3 of its last 3 runs")),
+        "{ov}"
+    );
+    assert_eq!(q["choices"][0]["widens"], true);
+    assert!(q["choices"][0]["effect"].as_str().is_some_and(|e| e.starts_with("Widens: adds api.example.org to plain's hosts")), "{q}");
+    // The page says how a question went: the time, whether a recommendation was shown and taken. Ids and numbers only.
+    let batch = json!({ "session": "tab-q", "events": [
+        { "kind": "question.resolved", "element": "refused", "count": 1, "flag": true, "duration_ms": 900, "mono_ms": 1 },
+        { "kind": "question.left", "element": "held", "count": 1, "flag": false, "duration_ms": 4000, "mono_ms": 2 } ] });
+    let (s, v) = a.send("POST", "/api/friction/events", Some(batch)).await;
+    assert_eq!((s, v["recorded"].as_u64()), (StatusCode::OK, Some(2)), "{v}");
+    let view = a.get("/api/friction").await;
+    let tally = |k: &str| view["summary"]["tallies"].as_array().and_then(|t| t.iter().find(|x| x["key"] == k)).cloned().expect("tally");
+    assert_eq!((tally("question.taken")["n"].as_u64(), tally("question.taken")["of"].as_u64()), (Some(1), Some(1)));
+    assert_eq!((tally("question.left")["n"].as_u64(), tally("question.left")["of"].as_u64()), (Some(1), Some(2)));
 }

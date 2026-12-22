@@ -24,13 +24,16 @@ pub struct ProposalView {
     automation_id: String,
     automation_name: String,
     evidence_signals: Vec<Signal>,
+    /// Accept, reject or snooze, with Hangar's recommendation (#46); pending ones only.
+    question: Option<hangar_core::question::Question>,
 }
 
 async fn view(e: &Engine, p: Proposal) -> ApiResult<ProposalView> {
     let automation_id = p.element.strip_prefix("automation:").unwrap_or_default().to_string();
     let automation_name = e.registry().automations.get(&automation_id).map_or_else(|| automation_id.clone(), |a| a.spec.name.clone());
     let evidence_signals = e.store().signals_by_id(&p.evidence).await?;
-    Ok(Json(ProposalView { proposal: p, automation_id, automation_name, evidence_signals }))
+    let question = e.proposal_question(&p).await;
+    Ok(Json(ProposalView { proposal: p, automation_id, automation_name, evidence_signals, question }))
 }
 
 pub async fn list(State(e): State<Engine>, Query(q): Query<ProposalQuery>) -> ApiResult<Vec<ProposalView>> {
