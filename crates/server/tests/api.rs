@@ -9,7 +9,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hangar_engine::Engine;
 use hangar_engine::executor::{Executors, ScriptedExecutor};
-use hangar_engine::notify::RecordingNotifier;
+use hangar_engine::notify::{ActionsStatus, RecordingNotifier};
 use hangar_store::Store;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -36,6 +36,11 @@ fn app() -> App {
 
 /// The app with this `actions.yaml`.
 fn app_with(actions: &str) -> App {
+    app_with_notifier(actions, RecordingNotifier::default())
+}
+
+/// [`app_with`], with this notifier (a stand-in notification service, for the desktop's buttons).
+fn app_with_notifier(actions: &str, notifier: RecordingNotifier) -> App {
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
     // Codex and Antigravity point nowhere, so tests never start the real tools.
@@ -56,7 +61,7 @@ fn app_with(actions: &str) -> App {
     let engine = Engine::builder(r)
         .store(Store::in_memory().expect("store"))
         .executors(Executors::default().with("claude", Arc::new(exec.clone())))
-        .notifier(Arc::new(RecordingNotifier::default()))
+        .notifier(Arc::new(notifier))
         .build()
         .expect("engine");
     let code = hangar_engine::authority::new_code(home.path()).expect("code");
@@ -3018,4 +3023,38 @@ async fn away_mode_is_switched_on_changed_and_ended_through_the_api() {
     assert_eq!((s, v["on"].as_bool(), v["over_at"].is_string()), (StatusCode::OK, Some(false), true), "{v}");
     let (_, o) = a.send("GET", "/api/overview", None).await;
     assert!(o["away"].is_null());
+
+async fn approving_from_notifications_is_a_switch_the_server_refuses_where_buttons_cannot_work() {
+    let notifier = RecordingNotifier::default();
+    let a = app_with_notifier("reply:\n  name: Reply\n  type: manual\n", notifier.clone());
+    let put = |on: bool| a.send("PUT", "/api/alerts/macos/decide", Some(json!({ "on": on })));
+    // Notifications off, then macOS: refused with the reason, and the switch stays off.
+    let (s, v) = put(true).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(v.to_string().contains("notifications: false"), "{v}");
+    notifier.set_status(ActionsStatus::Unsupported);
+    let (s, v) = put(true).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(v.to_string().contains("macOS notifications cannot carry buttons"), "{v}");
+    let view = a.get("/api/alerts/settings").await;
+    assert_eq!((view["desktop_decide"]["on"].clone(), view["desktop_decide"]["state"].clone()), (json!(false), json!("macos")));
+    // A server with buttons: on, and the page gets its state.
+    notifier.set_status(ActionsStatus::Available { owner: ":1.50".into() });
+    let (s, v) = put(true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!((v["desktop_decide"]["on"].clone(), v["desktop_decide"]["state"].clone()), (json!(true), json!("available")));
+    notifier.set_status(ActionsStatus::NoActions("the notification server has no buttons".into()));
+    let view = a.get("/api/alerts/settings").await;
+    assert_eq!((view["desktop_decide"]["on"].clone(), view["desktop_decide"]["state"].clone()), (json!(true), json!("no_actions")));
+    assert!(view["desktop_decide"]["detail"].as_str().is_some_and(|d| d.contains("no buttons")));
+    // Off is always allowed.
+    let (s, v) = put(false).await;
+    assert_eq!((s, v["desktop_decide"]["on"].clone()), (StatusCode::OK, json!(false)));
+    assert_eq!(
+        a.send("PUT", "/api/alerts/macos/decide", Some(json!({ "on": true, "owner": "x" }))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    // The desktop is where an offer is made, never a channel to set up.
+    assert_eq!(a.send("PUT", "/api/alerts/channels/desktop", Some(json!({ "kinds": [] }))).await.0, StatusCode::NOT_FOUND);
+    assert!(view["channels"].as_array().is_some_and(|c| c.len() == 4 && c.iter().all(|c| c["channel"] != "desktop")), "{view}");
 }

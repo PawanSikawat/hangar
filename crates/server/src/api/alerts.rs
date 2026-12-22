@@ -20,7 +20,8 @@ pub struct AlertQuery {
 }
 
 fn channel(s: &str) -> Result<ChannelKind, ApiError> {
-    s.parse().map_err(|e: hangar_core::enums::UnknownVariant| ApiError::not_found(e.to_string()))
+    // `desktop` is where a draft's offer was made (#72), never a channel to set up.
+    s.parse().ok().filter(|k| ChannelKind::targets().any(|t| t == *k)).ok_or_else(|| ApiError::not_found(format!("no channel `{s}`")))
 }
 
 /// The newest alerts, of one kind or automation when asked.
@@ -87,6 +88,19 @@ pub async fn set_muted(State(e): State<Engine>, Json(b): Json<MutedBody>) -> Api
     if let Some(w) = b.when {
         e.set_alert_when(None, w).await?;
     }
+    Ok(Json(e.alerts_view().await))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecideBody {
+    on: bool,
+}
+
+/// Decide a waiting draft from the desktop notification (#72): the owner's switch. Refused, with the reason,
+/// where this machine cannot carry buttons (macOS, a server without actions, no session bus).
+pub async fn set_desktop_decide(State(e): State<Engine>, Json(b): Json<DecideBody>) -> ApiResult<AlertsView> {
+    e.set_desktop_decide(b.on).await?;
     Ok(Json(e.alerts_view().await))
 }
 
