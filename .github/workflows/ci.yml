@@ -2,7 +2,8 @@
 # advisory audit, install.sh's checks, a walk through every screen of the
 # real app against the offline demo (`hangar test`), and the release's smoke
 # test on the release's own Linux runners (x86_64 and ARM64). A release waits for this
-# to pass on its commit.
+# to pass on its commit. A change to the docs alone skips the jobs it cannot affect
+# (`scripts/ci-changes.sh`, compared with the last commit on main whose CI passed).
 name: CI
 
 on:
@@ -21,8 +22,36 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+      site: ${{ steps.changes.outputs.site }}
+      install: ${{ steps.changes.outputs.install }}
+      base: ${{ steps.changes.outputs.base }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        # Never through a pipe: a pipe's status is its last command's, so a failed script would
+        # still pass with no outputs. A missing output is also read as "run it" below.
+        run: |
+          sh scripts/ci-changes.sh > "$RUNNER_TEMP/changes"
+          cat "$RUNNER_TEMP/changes"
+          cat "$RUNNER_TEMP/changes" >> "$GITHUB_OUTPUT"
+
   rust:
     name: Format, lints, tests
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     runs-on: ubuntu-latest
     env:
       # Full debug info for every test binary filled the runner's disk.
@@ -58,6 +87,8 @@ jobs:
 
   coverage:
     name: Changed-line coverage (95%)
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -97,11 +128,15 @@ jobs:
       # Of the Rust lines this change adds or edits outside tests, at least 95% must run in the tests.
       - name: Changed lines are covered
         env:
-          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+          # A push is compared with the last commit on main whose CI passed, so a code change
+          # whose own run a newer push cancelled is still measured.
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || needs.changes.outputs.base || github.event.before }}
         run: node scripts/patch-coverage.mjs --base "$BASE" --lcov lcov.info --min 95
 
   audit:
     name: Dependency advisories
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -115,12 +150,16 @@ jobs:
 
   install:
     name: Install script
+    needs: changes
+    if: needs.changes.outputs.code != 'false' || needs.changes.outputs.install != 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: shellcheck install.sh scripts/install-test.sh scripts/wait-for-ci.sh scripts/wait-for-ci-test.sh scripts/workflow-check.sh scripts/workflow-check-test.sh
+      - run: shellcheck install.sh scripts/install-test.sh scripts/wait-for-ci.sh scripts/wait-for-ci-test.sh scripts/workflow-check.sh scripts/workflow-check-test.sh scripts/ci-changes.sh scripts/ci-changes-test.sh
       # Under the runner's /bin/sh (dash), with stand-ins for gh and curl (#12).
       - run: sh scripts/install-test.sh
+      # Which jobs a change needs, with a stand-in gh and a scratch repository.
+      - run: sh scripts/ci-changes-test.sh
       # The release gate's wait, with a stand-in gh (#40 Z1-F08).
       - run: sh scripts/wait-for-ci-test.sh
       # Pinned actions, no signing token in a job that builds (#40 Z1-F05, Z1-F06).
@@ -129,6 +168,8 @@ jobs:
 
   site:
     name: Website
+    needs: changes
+    if: needs.changes.outputs.site != 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -150,6 +191,8 @@ jobs:
 
   ui:
     name: UI walkthrough
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -195,6 +238,8 @@ jobs:
 
   release-smoke:
     name: Release smoke test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     # The release builds Linux binaries on ubuntu-22.04 (glibc 2.35) and runs this there; its
     # procps `kill` differs from ubuntu-latest's, and once took the release's runner down.
     # The same on GitHub's ARM runner (#52), so ARM breakage (a dependency, a path, a tool's
