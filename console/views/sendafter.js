@@ -283,6 +283,30 @@ function actionsPage() {
       note: "The policy stays approve. Turning it off, or an undo of a send, removes the send_after entry; drafts then wait for you as before. Each draft sent this way counts toward earned autopilot as an unchanged approval." })}`);
 }
 
+/** #85: a changed delay and a turn-off say so in History, and the toast offers Undo; Undo is one more row. */
+function entryHistoryPage(kind) {
+  top(["Govern", "Actions"]);
+  const rows = {
+    changed: [[html`<b>you</b>`, html`Send unless you stop it, delay of ${ACTION}: 30 min → 10 min`, "just now"]],
+    off: [[html`<b>you</b>`, html`Send unless you stop it turned off for ${ACTION}: its drafts wait for you again`, "just now"]],
+    undone: [
+      [html`<b>you</b>`, html`Send unless you stop it turned back on for ${ACTION}, after 30 min`, "just now"],
+      [html`<b>you</b>`, html`Send unless you stop it turned off for ${ACTION}: its drafts wait for you again`, "1m"],
+    ],
+    "undone-delay": [
+      [html`<b>you</b>`, html`Send unless you stop it, delay of ${ACTION} put back to 30 min`, "just now"],
+      [html`<b>you</b>`, html`Send unless you stop it, delay of ${ACTION}: 30 min → 10 min`, "1m"],
+    ],
+  }[kind];
+  layout("canvas").detail(html`
+    ${head("Weekly PR digest", ["History"])}
+    ${card({ icon: "clock", title: "History", aside: "changes made through Hangar, newest first", body: html`${tbl(["By", "Change", "Since"], [...rows, [html`<b>you</b>`, "Tags set: reports", "6d"]])}<div class="pad muted">Edits you make in an editor are not recorded here. Undo and Revert stay on their own cards.</div>` })}`);
+  if (kind === "changed") toasts([["Delay changed", "ok", "Undo"]]);
+  if (kind === "off") toasts([["Turned off: its drafts wait for you again", "ok", "Undo"]]);
+  if (kind === "undone") toasts([["Put back: the entry is as it was", "ok"]]);
+  if (kind === "undone-delay") toasts([["Put back: the entry is as it was", "ok"], ["Not undone: This setting was changed again since, so it cannot be undone from here.", "bad"]]);
+}
+
 function todayLine({ title, sub, when, go }) {
   return html`<div class="tl-line"><span class="tl-ring">${ring("warn")}</span><span class="tl-what"><span class="tl-title">${title}</span><span class="tl-sub">${sub}</span></span><span class="tl-when">${when}</span><span class="tl-go" style="display:flex;gap:12px;align-items:center">${go}</span></div>`;
 }
@@ -364,6 +388,10 @@ view("sendafter", {
     "offer-applied": { label: "Applied: on since 18 Dec, with Undo", sel: true, tall: true, covers: ["counts sent and stopped since", "Undo"], render: () => { offerPage("applied"); toasts([["Send unless you stop it is on for team-note. Each draft waits 30 minutes after a notification reached you.", "ok"]]); } },
     "reverted-note": { label: "A note: send unless you stop it went back to approval after an undo", sel: true, covers: ["need kind send_after_off", "14 days", "audit send_after.reverted"], render: revertedNote },
     actions: { label: "Actions: the note beside the policy, and the entry with its counts", shape: "canvas", nav: "actions", tall: true, covers: ["send_after entries", "sent and stopped counts", "Change delay…, Turn off"], render: actionsPage },
+    "entry-changed": { label: "Delay changed: a History row, and Undo in the toast", sel: true, covers: ["send_after.changed in History", "Undo puts the old delay back"], render: () => entryHistoryPage("changed") },
+    "entry-off": { label: "Turned off: a History row, and Undo in the toast", sel: true, covers: ["send_after.changed in History", "Undo puts the entry back"], render: () => entryHistoryPage("off") },
+    "entry-undone-delay": { label: "A delay put back; a later change blocks an older one's Undo, in plain words", sel: true, covers: ["send_after.undone for a delay", "refusals in words, no ids"], render: () => entryHistoryPage("undone-delay") },
+    "entry-undone": { label: "Undone: the entry is back, and History says so", sel: true, covers: ["send_after.undone in History", "once, and only while nothing changed it"], render: () => entryHistoryPage("undone") },
     today: { label: "Today: the countdown line with Stop", shape: "canvas", nav: "overview", covers: ["GET /today draft lines carry the countdown", "Stop on the line"], render: todayPage },
     chat: { label: "Telegram, Slack and the desktop notification: the offer, after Stop, after sent", shape: "canvas", nav: "alerts", tall: true, covers: ["the offer message is the notification", "button once, exact text"], render: chatPage },
     friction: { label: "Friction log: decisions per week, sent unless stopped, stopped", shape: "canvas", nav: "settings", tall: true, covers: ["friction kinds countdown.sent, countdown.stopped", "decisions per week before and after"], render: frictionPage },

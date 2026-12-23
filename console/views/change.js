@@ -234,6 +234,15 @@ function stepDialog(kind, state, o = {}) {
 
 // ---- refusals and failures --------------------------------------------------------------------------------------
 
+/** #85: after 4 minutes with no answer the working modal says so and offers the only way out. What it says about the
+ *  files depends on the step: asking and trying write nothing; Apply may already have. */
+function stillWaitingDialog(written = false) {
+  dialog("Change: Weekly PR digest", html`<div class="stack">${alert("Still waiting for the tool…", written
+      ? "It has not answered in 4 minutes. It may already be written: open the automation's Definition and History before trying again. Your sentence is kept: it is in the Change… box when the page is back."
+      : "It has not answered in 4 minutes. Nothing has been written. Your sentence is kept: it is in the Change… box when the page is back.", "warn")}${echo()}</div>`,
+    html`${btn("Reload the page", { kind: "primary", icon: "refresh" })}`, { icon: "sparkle", wide: true });
+}
+
 function staleDialog() {
   dialog("Change: Weekly PR digest", html`<div class="stack">
     ${alert("The files changed after this preview, so nothing was applied.", html`${mono("automation.yaml")} was edited 2 min ago, outside Change…. The proposal was made against ${mono("a3f9…c21e")}; the file is now ${mono("7be0…44d1")}. Nothing was written.`, "warn")}
@@ -295,6 +304,8 @@ view("change", {
     "step-shadow": { label: "No evals: one shadow try on a recent real event, nothing sent", sel: true, tall: true, covers: ["shadow try", "drafts never send", "the event named"], render: P(() => stepDialog("shadow", "done"), OPEN) },
     "step-shadow-failed": { label: "The shadow try failed: Apply anyway, recorded as untried", sel: true, covers: ["failed try", "Apply anyway"], render: P(() => stepDialog("shadow", "failed"), OPEN) },
     "step-shadow-failed-widen": { label: "The shadow try failed with a widening change ticked: no Apply anyway", sel: true, covers: ["widening needs a passing try or evals"], render: P(() => stepDialog("shadow", "failed", { widen: true }), OPEN) },
+    "still-waiting": { label: "A request that never answers: after 4 minutes, a way out", sel: true, covers: ["locked working modal gets Reload the page after a generous timeout", "asking and trying: nothing has been written", "the sentence is kept for the reload"], render: P(() => stillWaitingDialog(false), OPEN) },
+    "still-waiting-write": { label: "Apply never answers: it may already be written, so look before trying again", sel: true, covers: ["the write step does not claim nothing was written"], render: P(() => stillWaitingDialog(true), OPEN) },
     stale: { label: "Refused: the files changed after the preview", sel: true, covers: ["previewed hash checked inside the edit lock", "nothing written"], render: P(staleDialog, OPEN) },
     "no-load": { label: "Refused: the definition would not load afterwards", sel: true, covers: ["loads after the edit or nothing is written", "the reason"], render: P(noLoadDialog, OPEN) },
     applied: { label: "Applied: the card with Undo, and the History row", sel: true, tall: true, covers: ["audit entry", "Undo", "History row"], render: P(() => toasts([["Changed Weekly PR digest: 2 files. Evals 3 of 3.", "ok", "Undo"]]), { card: "applied", history: "applied" }) },
