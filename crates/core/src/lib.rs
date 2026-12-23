@@ -68,6 +68,7 @@ pub mod spec;
 pub mod tag_edit;
 pub mod triage;
 pub mod trial;
+pub mod routine;
 pub mod tune;
 pub mod why;
 pub mod yaml;
